@@ -48,7 +48,12 @@
 #   probe-nwdaf       consumers (an AF and a non-AF), registered by curl from the
 #                     nrf pod's `probe` sidecar (nrf-probe.yaml), since #1617
 #                     step f with their own certificates
-nrf     NRF     6b1d7e3c-0000-4000-8000-0000000000f0  172.23.0.10
+# Outside this repo (docker-compose.sbi-roundtrip.yml fills their volumes):
+#   sbi-rt-af,        nextgsim's interop-e2e nightly: its sbi-roundtrip client
+#   sbi-rt-nef,       registers at the default stack's NRF as an AF, a NEF and
+#   sbi-rt-chf        a CHF (the refused consumer), each pinned with
+#                     NF_INSTANCE_ID to the ID of its row here
+nrf     NRF    6b1d7e3c-0000-4000-8000-0000000000f0  172.23.0.10
 ausf    AUSF    6b1d7e3c-0000-4000-8000-00000000a05f  172.23.0.11
 udm     UDM     6b1d7e3c-0000-4000-8000-000000000d10  172.23.0.12
 udr     UDR     6b1d7e3c-0000-4000-8000-000000000d00  172.23.0.20
@@ -80,3 +85,6 @@ fl-af         AF      6b1d7e3c-0000-4000-8000-00000000480a  -
 gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -
 probe-nwdaf   NWDAF   6b1d7e3c-0000-4000-8000-0000000480bb  -
+sbi-rt-af     AF      6b1d7e3c-0000-4000-8000-00000000457a  -
+sbi-rt-nef    NEF     6b1d7e3c-0000-4000-8000-00000000457e  -
+sbi-rt-chf    CHF     6b1d7e3c-0000-4000-8000-00000000c4f0  -
