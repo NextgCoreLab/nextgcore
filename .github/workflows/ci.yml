@@ -1040,6 +1040,10 @@ jobs:
     # one job gates all three. See specs/cross-repo-e2e-gating.md (#349).
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run (59 min): with swap headroom a
+    # memory squeeze slows the build instead of killing it, and this turns a
+    # swap-thrash into a clear timeout instead of a 6-hour hang.
+    timeout-minutes: 120
     needs: test
     # #422: the PAIR this run validated, resolved ONCE here and consumed by both
     # E2E jobs below. `ref: main` is a moving target, so three independent
@@ -1089,6 +1093,30 @@ jobs:
           echo "| nextgsim | \`${sim_sha}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "nextgcore=${core_sha}"
           echo "nextgsim=${sim_sha}"
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (NextgCoreLab/nextgsim#278). A sampler
+        # records peak RAM and swap for the "Peak memory" step; it outlives
+        # this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
 
       - name: Build builder image
         run: |
@@ -1195,9 +1223,20 @@ jobs:
           echo "All ${expected} expected images present (25 NFs + the core base)."
           docker images | grep nextgcore | sort
 
+      - name: Peak memory
+        if: always()
+        run: |
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   docker-e2e:
     name: Docker E2E
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run (58 min): with swap headroom a
+    # memory squeeze slows the build instead of killing it, and this turns a
+    # swap-thrash into a clear timeout instead of a 6-hour hang.
+    timeout-minutes: 120
     needs: docker-build
     env:
       # docker-compose.yml fails fast without it (#837): no Grafana credential
@@ -1239,6 +1278,30 @@ jobs:
             exit 1
           fi
           echo "nextgsim ${actual} — same commit docker-build built the images from."
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (NextgCoreLab/nextgsim#278). A sampler
+        # records peak RAM and swap for the "Peak memory" step; it outlives
+        # this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
 
       - name: Build all images (repeat for job isolation)
         run: |
@@ -2272,6 +2335,13 @@ jobs:
           cd nextgcore/docker/rust
           docker compose -f docker-compose.yml -f docker-compose.oauth2.yml down -v
 
+      - name: Peak memory
+        if: always()
+        run: |
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # The EPC end-to-end stage (#303). Until nextgsim #186 it could assert only
   # bring-up and PFCP association health (#328, option D), because nothing spoke
   # S1AP or LTE NAS on the UE side. It still asserts all of that first -- the
@@ -2287,6 +2357,10 @@ jobs:
   docker-e2e-epc:
     name: EPC E2E (LTE attach + 0%-loss ping)
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run (63 min): with swap headroom a
+    # memory squeeze slows the build instead of killing it, and this turns a
+    # swap-thrash into a clear timeout instead of a 6-hour hang.
+    timeout-minutes: 130
     needs: docker-build
     steps:
       - name: Checkout nextgcore
@@ -2321,6 +2395,30 @@ jobs:
             exit 1
           fi
           echo "nextgsim ${actual} — same commit docker-build built the images from."
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (NextgCoreLab/nextgsim#278). A sampler
+        # records peak RAM and swap for the "Peak memory" step; it outlives
+        # this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
 
       - name: Build builder + extract binaries
         run: |
@@ -2538,6 +2636,13 @@ jobs:
         run: |
           cd nextgcore/docker/rust
           docker compose -f docker-compose-epc.yml down -v
+
+      - name: Peak memory
+        if: always()
+        run: |
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
 
   # ====================================================================
   # #422: record the (nextgcore, nextgsim) pair this run VALIDATED.
