@@ -73,11 +73,34 @@ trap 'rm -rf "$WORK"' EXIT
 
 now() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
 
+# Periodic broadcast lines that drown every other line in a tail: the UE logs
+# SIB1 and SIB2 for each cell about six times a second (nextgsim-ue
+# src/rrc/task.rs, "SIB1 from cell"), so an unfiltered 50-line tail spans ~3 s.
+NOISE='Broadcast RRC|SIB[0-9]+ from cell'
+
+# <container>'s log (colour stripped, broadcast noise dropped) on stdout.
+# Extra arguments go to `docker logs` (--since, --tail).
+quiet_logs() {
+    local c="$1"; shift
+    docker logs "$@" "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -vE "$NOISE" || true
+}
+
 fail() {
     echo "FAIL: ${SCENARIO} -- $*"
+    echo "----- $UE: IPv4 addresses and links at the failure -----"
+    docker exec "$UE" ip -4 -o addr show 2>&1 | sed 's/^/  /' || true
+    docker exec "$UE" ip -o link show 2>&1 | sed 's/^/  /' || true
+    local c n
     for c in "$UE" "$GNB" "$AMF"; do
-        echo "----- $c since the scenario started (tail) -----"
-        docker logs --since "$SINCE" "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -v "Broadcast RRC" | tail -40 || true
+        n=$(quiet_logs "$c" --since "$SINCE" | wc -l | tr -d " ")
+        echo "----- $c since the scenario started (tail, ${n} lines) -----"
+        quiet_logs "$c" --since "$SINCE" | tail -40
+        # A precondition fails milliseconds after SINCE, so that window is empty
+        # and says nothing about how the state was reached: show what came before.
+        if [ "$n" -lt 5 ]; then
+            echo "----- $c before the scenario started (last 60 lines) -----"
+            quiet_logs "$c" --tail 5000 | tail -60
+        fi
     done
     exit 1
 }
@@ -132,6 +155,27 @@ ue_ip() {
 ue_tun() {
     docker exec "$UE" ip -4 -o addr show 2>/dev/null \
         | awk '$2 ~ /^uesimtun/ { print $2; exit }'
+}
+
+# require_ue_ip: the scenario precondition "the UE holds a PDU session address".
+# Sets UE_IP or FAILs. Unlike ue_ip it runs in the scenario's own shell, so a
+# `docker exec` that fails is reported as that, not as a missing address (ue_ip
+# discards the error and prints nothing either way). Five reads a second apart:
+# a settled UE answers the first; one that lost its session fails all five.
+UE_IP=""
+require_ue_ip() {
+    local out="" rc=0 i
+    for i in 1 2 3 4 5; do
+        rc=0
+        out=$(docker exec "$UE" ip -4 -o addr show 2>&1) || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            UE_IP=$(printf '%s\n' "$out" | awk '$2 ~ /^uesimtun/ { split($4, a, "/"); print a[1]; exit }')
+            [ -n "$UE_IP" ] && return 0
+        fi
+        sleep 1
+    done
+    [ "$rc" -eq 0 ] || fail "could not read the UE's addresses: docker exec exited ${rc}: ${out}"
+    fail "the UE has no PDU session address on a uesimtun interface (its IPv4 addresses: $(printf '%s\n' "$out" | awk '{ printf "%s %s; ", $2, $4 }'))"
 }
 
 # ping_exact <container> <dst> [-I iface]: require all COUNT replies (0% loss).
@@ -201,7 +245,7 @@ pass() { echo "PASS: ${SCENARIO} -- $*"; }
 # ---------------------------------------------------------------------------
 scenario_idle_uplink() {
     begin idle-uplink "CM-IDLE, then uplink data: UE-triggered Service Request, ${COUNT}/${COUNT} ping (nextgsim #267)"
-    [ -n "$(ue_ip)" ] || fail "the UE has no PDU session address on a uesimtun interface"
+    require_ue_ip
     ensure_idle
     local tun; tun=$(ue_tun)
     # The FIRST packet of this ping is what triggers the Service Request. Before
@@ -216,8 +260,8 @@ scenario_idle_uplink() {
 
 scenario_paging() {
     begin paging "CM-IDLE, then downlink data from the UPF: Paging, Service Request, downlink ping answered"
-    local ip; ip=$(ue_ip)
-    [ -n "$ip" ] || fail "the UE has no PDU session address on a uesimtun interface"
+    require_ue_ip
+    local ip="$UE_IP"
     ensure_idle
     # Downlink to an idle UE: the UPF buffers it and reports to the SMF, the SMF
     # asks the AMF (N1N2MessageTransfer), the AMF pages through the gNB and the UE
@@ -260,8 +304,8 @@ scenario_deregister() {
 scenario_network_rereg() {
     begin network-rereg "UDM DeregistrationNotification REREGISTRATION_REQUIRED: prompt re-registration, PDU session, ${COUNT}/${COUNT} ping (nextgcore #580, nextgsim #265 #272)"
     local old_ip code t0 t1
-    old_ip=$(ue_ip)
-    [ -n "$old_ip" ] || fail "the UE has no PDU session to lose"
+    require_ue_ip
+    old_ip="$UE_IP"
     # Make sure the UE is CM-CONNECTED: the deferred-registration path (#265) is
     # the connected one, and it is the one that used to wait for T3510.
     ensure_connected
@@ -315,8 +359,8 @@ scenario_network_rereg() {
 
 scenario_amf_restart() {
     begin amf-restart "AMF restart with the UE context store (#686): the UE comes back under its stored context, same PDU session, no new SM context, ${COUNT}/${COUNT} ping"
-    local ip; ip=$(ue_ip)
-    [ -n "$ip" ] || fail "the UE has no PDU session address on a uesimtun interface"
+    require_ue_ip
+    local ip="$UE_IP"
     # CM-IDLE first, so the AMF stores the UE as it will find it after the restart,
     # then long enough for the once-a-second store sweep to write it.
     ensure_idle

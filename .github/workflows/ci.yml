@@ -1946,6 +1946,27 @@ jobs:
             || { echo "::error::the AMF never logged sending a Service Accept, so \
                  handle_service_request_nas did not reach the emitters"; \
                  tail -100 /tmp/amf.log; exit 1; }
+          # AFTER the accepted Service Request the session must carry data again: a
+          # separate claim from the trigger above, made on a fresh ping once the NAS
+          # exchange is done. Run 45828704072 is why: its trigger ping got 0/5 where
+          # every other nightly gets 5/5, the step stayed green on the NAS lines, and
+          # the UE was found with no uesimtun address four minutes later, at the
+          # paging step, which then failed for a reason it could not show. At least
+          # one reply in three, so a lost first packet cannot fail it. Well inside the
+          # service-request probe's 240 s window, which the next step checks.
+          if ! docker compose exec -T ue ping -c 3 -W 3 10.45.0.1 > /tmp/sr-ping.txt 2>&1 \
+               || ! grep -qE '[1-9][0-9]* (packets )?received' /tmp/sr-ping.txt; then
+            echo "::error::the Service Request was accepted but the PDU session carries no \
+                  data: no reply in 3 pings to the UPF gateway. The UE's addresses, its \
+                  ping, and its log since the Service Request (SIB broadcasts dropped):"
+            docker compose exec -T ue ip -4 -o addr show || true
+            cat /tmp/sr-ping.txt
+            docker compose logs --no-color ue 2>&1 | grep -vE 'Broadcast RRC|SIB[0-9]+ from cell' \
+              | sed -n '/Sending Service Request (/,$p' | tail -80
+            docker compose logs --no-color smf 2>&1 | tail -40
+            exit 1
+          fi
+          tail -2 /tmp/sr-ping.txt
           echo "the UE went CM-IDLE and came back through a real Service Request"
 
       - name: "Assert the AMF DELIVERED the SERVICE REQUEST Namf notifications (#403)"
@@ -2097,9 +2118,17 @@ jobs:
 
       - name: Collect logs on failure
         if: failure()
+        # Per service, broadcast noise dropped. A plain `logs --tail=50` showed the
+        # UE's last ~3 s only: nextgsim's UE logs "SIB1/SIB2 from cell" about six
+        # times a second, so run 45828704072's paging failure kept none of the UE
+        # history that explained it.
         run: |
           cd nextgcore/docker/rust
-          docker compose logs --tail=50
+          for s in $(docker compose ps -a --services); do
+            echo "===== ${s} (last 80 lines, SIB broadcasts dropped) ====="
+            docker compose logs --no-color --tail=5000 "$s" 2>&1 \
+              | grep -vE 'Broadcast RRC|SIB[0-9]+ from cell' | tail -80 || true
+          done
 
       - name: Teardown
         if: always()
