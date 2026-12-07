@@ -396,6 +396,12 @@ jobs:
     needs: publish-gate
     if: ${{ !cancelled() && needs.publish-gate.outputs.enabled == 'true' }}
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run of the same Dockerfile.builder build
+    # (ci.yml docker-build, 61 min; this workflow has no runs to time yet):
+    # with swap headroom a memory squeeze slows the build instead of killing
+    # it, and this turns a swap-thrash into a clear timeout instead of a
+    # 6-hour hang.
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -411,6 +417,30 @@ jobs:
           repository: NextgCoreLab/nextgsim
           ref: ${{ needs.publish-gate.outputs.nextgsim_sha }}
           path: nextgsim
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (NextgCoreLab/nextgsim#278). A sampler
+        # records peak RAM and swap for the "Peak memory" step; it outlives
+        # this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       # The same build ci.yml's docker-build runs: Dockerfile.builder in a
       # Debian bookworm toolchain, matching the runtime base in Dockerfile.core.
@@ -451,6 +481,15 @@ jobs:
           path: /tmp/release-binaries/
           retention-days: 1
           if-no-files-found: error
+
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
 
   publish-core:
     name: Publish nextgcore-core

@@ -1,0 +1,36 @@
+# Certificate volumes for nextgsim's SBI round-trip client (#1617).
+#
+# nextgsim's interop-e2e nightly runs its sbi-roundtrip client against the
+# default stack's NRF, which serves only TLS and refuses NFRegister from a
+# caller without a certificate naming the registered nfInstanceId and nfType
+# (#1611, #1917). The client registers three consumers, so it presents three
+# certificates: rows sbi-rt-af, sbi-rt-nef and sbi-rt-chf of
+# certs/nf-identities.txt.
+#
+# This overlay only gives sbi-tls three more volumes to fill. The client is a
+# one-off `docker run` on the stack's network, outside this file, and mounts
+# one of them read-only at /etc/nextgcore/certs:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.sbi-roundtrip.yml \
+#     run --rm --no-deps sbi-tls
+#   docker volume ls -q --filter label=com.docker.compose.project=rust \
+#     --filter label=com.docker.compose.volume=tls-sbi-rt-af
+#
+# (the project is this directory's name, rust, unless COMPOSE_PROJECT_NAME
+# says otherwise). check-nf-identities.py keeps these volume names in step
+# with the table rows.
+#
+# Re-running sbi-tls keeps the PKI it already issued (compose-tls-init.sh), so
+# the NFs' certificates do not change under them.
+
+services:
+  sbi-tls:
+    volumes:
+      - tls-sbi-rt-af:/tls/sbi-rt-af
+      - tls-sbi-rt-nef:/tls/sbi-rt-nef
+      - tls-sbi-rt-chf:/tls/sbi-rt-chf
+
+volumes:
+  tls-sbi-rt-af:
+  tls-sbi-rt-nef:
+  tls-sbi-rt-chf:

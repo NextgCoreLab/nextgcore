@@ -9,6 +9,72 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Write back the fields of a working copy that the caller changed (#2291). For each
+/// listed field, `$from.f` replaces `$to.f` when it differs from `$before.f`, the value
+/// read when the copy was taken, so a field the caller left alone keeps whatever
+/// another task wrote meanwhile. Used inside [`SmfContext::sess_modify`] and
+/// [`SmfContext::bearer_modify`] by the handlers that build up a copy across awaits.
+macro_rules! merge_changed {
+    ($to:expr, $from:expr, $before:expr; $($field:ident),+ $(,)?) => {
+        $(
+            if $from.$field != $before.$field {
+                $to.$field = $from.$field.clone();
+            }
+        )+
+    };
+}
+pub(crate) use merge_changed;
+
+/// #2291: a deterministic interleaving point. Each handler that holds a working copy
+/// across an await calls this right before it writes its changes back, so a test can
+/// run "another task's" update exactly there ([`set_interleave`]). Nothing outside
+/// tests. Called with no context lock held, so a hook may use the context.
+#[inline]
+pub(crate) fn interleave(site: &'static str) {
+    #[cfg(test)]
+    {
+        let mut hooks = INTERLEAVE.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, f) in hooks.iter_mut() {
+            if *at == site {
+                f();
+            }
+        }
+    }
+    let _ = site;
+}
+
+#[cfg(test)]
+type InterleaveHook = (&'static str, Box<dyn FnMut() + Send>);
+#[cfg(test)]
+static INTERLEAVE: std::sync::Mutex<Vec<InterleaveHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Run `f` at interleaving point `site` until the returned guard drops (tests). The
+/// tests that use it hold [`PROCESS_STATE_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) fn set_interleave(
+    site: &'static str,
+    f: impl FnMut() + Send + 'static,
+) -> InterleaveGuard {
+    INTERLEAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((site, Box::new(f)));
+    InterleaveGuard(site)
+}
+
+#[cfg(test)]
+pub(crate) struct InterleaveGuard(&'static str);
+
+#[cfg(test)]
+impl Drop for InterleaveGuard {
+    fn drop(&mut self) {
+        INTERLEAVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(at, _)| *at != self.0);
+    }
+}
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -282,14 +348,14 @@ pub enum MaxIntegrityProtectedDataRate {
 }
 
 /// IP Address (IPv4 or IPv6)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct IpAddr {
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
 }
 
 /// QoS parameters
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Qos {
     pub index: u8, // 5QI
     pub arp_priority_level: u8,
@@ -751,7 +817,7 @@ impl V2xQosProfile {
 }
 
 /// Session AMBR
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionAmbr {
     pub uplink: u64,
     pub downlink: u64,
@@ -2473,7 +2539,7 @@ impl SmfContext {
     ///
     /// **Takes one lock at a time, holding at most one at any instant.** This
     /// file carries several documented lock-ordering rules (see `sess_remove`,
-    /// `sess_update`, `sess_find_by_ipv4`); a function holding three guards at
+    /// `sess_modify`, `sess_find_by_ipv4`); a function holding three guards at
     /// once would be a new inversion waiting to happen. Cloning each map out and
     /// dropping its guard before taking the next means this function cannot
     /// participate in any cycle, whatever order the mutators use.
@@ -3371,7 +3437,19 @@ impl SmfContext {
         smf_ue_list.get(&id).cloned()
     }
 
-    /// Update UE in the context
+    /// Change UE `id` in place under the UE list's write lock (#2291); see
+    /// [`Self::sess_modify`]. A UE removed meanwhile is not resurrected (`None`).
+    /// `f` must not call back into the context.
+    pub fn ue_modify<R>(&self, id: u64, f: impl FnOnce(&mut SmfUe) -> R) -> Option<R> {
+        let mut list = self.smf_ue_list.write().ok()?;
+        let ue = list.get_mut(&id)?;
+        let r = f(ue);
+        ue.id = id;
+        Some(r)
+    }
+
+    /// Write a whole UE copy back (tests only, #2291; see `sess_update`).
+    #[cfg(test)]
     pub fn ue_update(&self, ue: &SmfUe) -> bool {
         if let Ok(mut smf_ue_list) = self.smf_ue_list.write() {
             if let Some(existing) = smf_ue_list.get_mut(&ue.id) {
@@ -3638,7 +3716,7 @@ impl SmfContext {
 
     /// Find session by IPv4 address
     pub fn sess_find_by_ipv4(&self, addr: Ipv4Addr) -> Option<SmfSess> {
-        // Lock order sess_list < ipv4_hash (matches sess_remove/sess_update).
+        // Lock order sess_list < ipv4_hash (matches sess_remove/sess_modify).
         let sess_list = self.sess_list.read().ok()?;
         let ipv4_hash = self.ipv4_hash.read().ok()?;
         ipv4_hash
@@ -3648,7 +3726,7 @@ impl SmfContext {
 
     /// Find session by IPv6 prefix
     pub fn sess_find_by_ipv6(&self, addr: &[u8; 8]) -> Option<SmfSess> {
-        // Lock order sess_list < ipv6_hash (matches sess_remove/sess_update).
+        // Lock order sess_list < ipv6_hash (matches sess_remove/sess_modify).
         let sess_list = self.sess_list.read().ok()?;
         let ipv6_hash = self.ipv6_hash.read().ok()?;
         ipv6_hash
@@ -3658,7 +3736,7 @@ impl SmfContext {
 
     /// Find session by paging N1N2 message location
     pub fn sess_find_by_paging_n1n2message_location(&self, location: &str) -> Option<SmfSess> {
-        // Lock order sess_list < n1n2message_hash (matches sess_remove/sess_update/
+        // Lock order sess_list < n1n2message_hash (matches sess_remove/sess_modify/
         // sess_set_paging_n1n2message_location).
         let sess_list = self.sess_list.read().ok()?;
         let n1n2message_hash = self.n1n2message_hash.read().ok()?;
@@ -3667,49 +3745,82 @@ impl SmfContext {
             .and_then(|&id| sess_list.get(&id).cloned())
     }
 
-    /// Update session in the context
-    pub fn sess_update(&self, sess: &SmfSess) -> bool {
-        if let (Ok(mut sess_list), Ok(mut ipv4_hash), Ok(mut ipv6_hash), Ok(mut n1n2message_hash)) = (
-            self.sess_list.write(),
-            self.ipv4_hash.write(),
-            self.ipv6_hash.write(),
-            self.n1n2message_hash.write(),
-        ) {
-            if let Some(existing) = sess_list.get_mut(&sess.id) {
-                // Update IPv4 hash if changed
-                if existing.ipv4_addr != sess.ipv4_addr {
-                    if let Some(old_addr) = existing.ipv4_addr {
-                        ipv4_hash.remove(&u32::from(old_addr));
-                    }
-                    if let Some(new_addr) = sess.ipv4_addr {
-                        ipv4_hash.insert(u32::from(new_addr), sess.id);
-                    }
-                }
-                // Update IPv6 hash if changed
-                if existing.ipv6_prefix != sess.ipv6_prefix {
-                    if let Some((_, old_addr)) = existing.ipv6_prefix {
-                        let prefix: [u8; 8] = old_addr.octets()[..8].try_into().unwrap_or([0; 8]);
-                        ipv6_hash.remove(&prefix);
-                    }
-                    if let Some((_, new_addr)) = sess.ipv6_prefix {
-                        let prefix: [u8; 8] = new_addr.octets()[..8].try_into().unwrap_or([0; 8]);
-                        ipv6_hash.insert(prefix, sess.id);
-                    }
-                }
-                // Update N1N2 message hash if changed
-                if existing.paging_n1n2message_location != sess.paging_n1n2message_location {
-                    if let Some(ref old_loc) = existing.paging_n1n2message_location {
-                        n1n2message_hash.remove(old_loc);
-                    }
-                    if let Some(ref new_loc) = sess.paging_n1n2message_location {
-                        n1n2message_hash.insert(new_loc.clone(), sess.id);
-                    }
-                }
-                *existing = sess.clone();
-                return true;
+    /// Change session `id` in place, under the session list's write lock, and keep the
+    /// IPv4, IPv6 and N1N2-location indexes in step with what `f` changed (#2291).
+    ///
+    /// The way to update a session: a task that takes a copy (`sess_find_*`), awaits
+    /// (a PFCP round trip, an SBI call) and then writes the whole copy back reverts
+    /// whatever another task changed meanwhile (a report, a release, a
+    /// modification). Here only the fields `f` touches change. A session removed
+    /// meanwhile is not found, so it is never resurrected; `None` is returned.
+    ///
+    /// `f` runs with the session list and the three indexes locked, so it must not
+    /// call back into the context, and it cannot await.
+    pub fn sess_modify<R>(&self, id: u64, f: impl FnOnce(&mut SmfSess) -> R) -> Option<R> {
+        let (mut sess_list, mut ipv4_hash, mut ipv6_hash, mut n1n2message_hash) = (
+            self.sess_list.write().ok()?,
+            self.ipv4_hash.write().ok()?,
+            self.ipv6_hash.write().ok()?,
+            self.n1n2message_hash.write().ok()?,
+        );
+        let sess = sess_list.get_mut(&id)?;
+        let (ipv4, ipv6, location) = (
+            sess.ipv4_addr,
+            sess.ipv6_prefix,
+            sess.paging_n1n2message_location.clone(),
+        );
+        let r = f(sess);
+        // The id is the key: `f` cannot move the session to another one.
+        sess.id = id;
+        if ipv4 != sess.ipv4_addr {
+            if let Some(old) = ipv4 {
+                ipv4_hash.remove(&u32::from(old));
+            }
+            if let Some(new) = sess.ipv4_addr {
+                ipv4_hash.insert(u32::from(new), id);
             }
         }
-        false
+        if ipv6 != sess.ipv6_prefix {
+            let prefix = |a: Ipv6Addr| -> [u8; 8] { a.octets()[..8].try_into().unwrap_or([0; 8]) };
+            if let Some((_, old)) = ipv6 {
+                ipv6_hash.remove(&prefix(old));
+            }
+            if let Some((_, new)) = sess.ipv6_prefix {
+                ipv6_hash.insert(prefix(new), id);
+            }
+        }
+        if location != sess.paging_n1n2message_location {
+            if let Some(old) = location {
+                n1n2message_hash.remove(&old);
+            }
+            if let Some(ref new) = sess.paging_n1n2message_location {
+                n1n2message_hash.insert(new.clone(), id);
+            }
+        }
+        Some(r)
+    }
+
+    /// [`Self::sess_modify`] on the session `sm_context_ref` names.
+    pub fn sess_modify_by_sm_context_ref<R>(
+        &self,
+        sm_context_ref: &str,
+        f: impl FnOnce(&mut SmfSess) -> R,
+    ) -> Option<R> {
+        let id = self.sess_find_by_sm_context_ref(sm_context_ref)?.id;
+        // Re-checked under the lock: the reference may have moved meanwhile.
+        self.sess_modify(id, |s| {
+            (s.sm_context_ref.as_deref() == Some(sm_context_ref)).then(|| f(s))
+        })
+        .flatten()
+    }
+
+    /// Write a whole session copy back (tests only, #2291): outside tests a copy
+    /// written back whole is a lost update, so production code uses
+    /// [`Self::sess_modify`].
+    #[cfg(test)]
+    pub fn sess_update(&self, sess: &SmfSess) -> bool {
+        self.sess_modify(sess.id, |existing| *existing = sess.clone())
+            .is_some()
     }
 
     /// Set paging N1N2 message location for session
@@ -3899,7 +4010,19 @@ impl SmfContext {
         None
     }
 
-    /// Update bearer in the context
+    /// Change bearer `id` in place under the bearer list's write lock (#2291); see
+    /// [`Self::sess_modify`]. A bearer removed meanwhile is not resurrected (`None`).
+    /// `f` must not call back into the context.
+    pub fn bearer_modify<R>(&self, id: u64, f: impl FnOnce(&mut SmfBearer) -> R) -> Option<R> {
+        let mut bearer_list = self.bearer_list.write().ok()?;
+        let bearer = bearer_list.get_mut(&id)?;
+        let r = f(bearer);
+        bearer.id = id;
+        Some(r)
+    }
+
+    /// Write a whole bearer copy back (tests only, #2291; see `sess_update`).
+    #[cfg(test)]
     pub fn bearer_update(&self, bearer: &SmfBearer) -> bool {
         if let Ok(mut bearer_list) = self.bearer_list.write() {
             if let Some(existing) = bearer_list.get_mut(&bearer.id) {
@@ -4308,6 +4431,103 @@ pub fn smf_context_init(max_ue: usize, max_sess: usize, max_bearer: usize) {
 #[cfg(test)]
 pub(crate) static PROCESS_STATE_TEST_LOCK: TestLock = TestLock::with_census();
 
+/// #2270 (R47 on #2282): the environment knobs smfd tests set. They are read
+/// on the session paths every [`PROCESS_STATE_TEST_LOCK`] holder runs, so that
+/// lock owns them. `every_env_knob_a_test_sets_is_restored_2270` fails if a test
+/// sets one not listed here.
+#[cfg(test)]
+pub(crate) const AMBIENT_ENV: &[&str] = &[
+    "NRF_URI",
+    "NSACF_URI",
+    "PCF_URI",
+    "SMF_INDIRECT_FORWARDING_TIMER_MS",
+    "SMF_N2_INDIRECT_FORWARDING",
+    "SMF_PGW_FQDN",
+    "SMF_UE_UNREACHABLE_UPF_POLICY",
+    "SMF_UP_PATH_FAILURE_HOLD_SECS",
+    "SMF_URR_MEASUREMENT_PERIOD",
+    "SMF_URR_TIME_QUOTA",
+    "SMF_URR_VOLUME_QUOTA",
+    "SMF_URR_VOLUME_THRESHOLD",
+    "UDM_SBI_ADDR",
+    "UDM_SBI_PORT",
+];
+
+/// #2270 (R47 on #2282): puts the process-globals [`PROCESS_STATE_TEST_LOCK`]
+/// owns back as they were when it was made, when it drops, whether the test
+/// passed or panicked. Before, a test cleared what it set only on success, so a
+/// failing test left `PCF_URI` (or a UDM, a switch, an I-UPF) set and the next
+/// lock holder met it.
+///
+/// It restores:
+/// - the [`AMBIENT_ENV`] knobs;
+/// - the udm, easdf and eps_iwk switches;
+/// - the configured I-UPF;
+/// - the up_path test hold;
+/// - amfd's PGW-discovery NRF override. No smfd production code sets that, so
+///   its baseline in this binary is `None`.
+///
+/// It borrows the lock's guard: it can be made only while the lock is held, and
+/// it drops (restores) before the lock is released. Make it right after taking
+/// the lock, before the test sets anything.
+///
+/// REVERT-VERIFIED (knock-on): with a panic forced in
+/// `a_late_create_failure_releases_the_session_without_announcing_it` right after
+/// it sets `PCF_URI`, `only_the_serving_amf_..._1860` run after it still passes.
+/// With that test's `AmbientRestore` removed as well, the `PCF_URI` it leaves
+/// names a stopped PCF, and `_1860` fails `504 PEER_NOT_RESPONDING` (#2270).
+#[cfg(test)]
+#[must_use = "it restores when it drops"]
+pub(crate) struct AmbientRestore<'held> {
+    env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    udm: bool,
+    easdf: Option<crate::easdf::EasdfConfig>,
+    eps_iwk: bool,
+    iupf: Option<(Arc<crate::pfcp_path::PfcpClient>, Vec<String>)>,
+    up_hold: Option<std::time::Duration>,
+    _held: &'held TestLockGuard,
+}
+
+#[cfg(test)]
+impl<'held> AmbientRestore<'held> {
+    pub(crate) fn new(held: &'held TestLockGuard) -> Self {
+        assert!(
+            held.is_of(&PROCESS_STATE_TEST_LOCK),
+            "AmbientRestore restores PROCESS_STATE_TEST_LOCK's globals: pass its guard"
+        );
+        Self {
+            env: AMBIENT_ENV
+                .iter()
+                .map(|k| (*k, std::env::var_os(k)))
+                .collect(),
+            udm: crate::udm::enabled(),
+            easdf: crate::easdf::config_for_test(),
+            eps_iwk: crate::eps_iwk::enabled(),
+            iupf: crate::iupf::get_for_test(),
+            up_hold: crate::up_path::hold_for_test(),
+            _held: held,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for AmbientRestore<'_> {
+    fn drop(&mut self) {
+        for (k, v) in &self.env {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        crate::udm::set_for_test(self.udm);
+        crate::easdf::set_for_test(self.easdf.take());
+        crate::eps_iwk::set_for_test(self.eps_iwk);
+        crate::iupf::set(self.iupf.take());
+        crate::up_path::set_hold_for_test(self.up_hold);
+        nextgcore_amfd::sbi_path::set_pgw_discovery_nrf_for_test(None);
+    }
+}
+
 /// A test lock that knows its holder (#979).
 ///
 /// A `tokio::sync::Mutex<()>` cannot say who holds it, so [`require_test_lock`]
@@ -4560,6 +4780,11 @@ pub(crate) struct TestLockGuard {
 
 #[cfg(test)]
 impl TestLockGuard {
+    /// #2270: whether this guard holds `lock`, for a restore that borrows it.
+    pub(crate) fn is_of(&self, lock: &'static TestLock) -> bool {
+        std::ptr::eq(self.lock, lock)
+    }
+
     fn new(lock: &'static TestLock, guard: tokio::sync::MutexGuard<'static, ()>) -> Self {
         lock.set_holder(Some(std::thread::current().id()));
         let census = if lock.census { Census::take() } else { None };
@@ -4917,6 +5142,51 @@ mod tests {
         let found = ctx.sess_find_by_ipv4("10.45.0.1".parse().unwrap());
         assert!(found.is_some());
         assert_eq!(found.unwrap().psi, 1);
+    }
+
+    /// #2291: `sess_modify` changes only what its closure touches, keeps the IPv4
+    /// index in step, and does nothing to a session that is gone (no resurrection);
+    /// `bearer_modify` likewise.
+    #[test]
+    fn modify_in_place_reindexes_and_never_resurrects_2291() {
+        let mut ctx = SmfContext::new();
+        ctx.init(100, 200, 400);
+        let ue = ctx.ue_add_by_supi("imsi-001010000022911").unwrap();
+        let sess = ctx.sess_add_by_psi(ue.id, 1).unwrap();
+        let old: Ipv4Addr = "10.45.22.1".parse().unwrap();
+        let new: Ipv4Addr = "10.45.22.2".parse().unwrap();
+        ctx.sess_modify(sess.id, |s| {
+            s.ipv4_addr = Some(old);
+            s.full_dnn = Some("kept".into());
+        });
+        assert_eq!(
+            ctx.sess_modify(sess.id, |s| s.ipv4_addr = Some(new)),
+            Some(())
+        );
+        assert!(
+            ctx.sess_find_by_ipv4(old).is_none(),
+            "the old address is unindexed"
+        );
+        let found = ctx
+            .sess_find_by_ipv4(new)
+            .expect("the new address is indexed");
+        assert_eq!(
+            found.full_dnn.as_deref(),
+            Some("kept"),
+            "untouched fields stay"
+        );
+
+        let bearer = ctx.qos_flow_add(sess.id).unwrap();
+        ctx.bearer_modify(bearer.id, |b| b.qfi = 9);
+        assert_eq!(ctx.bearer_find_by_id(bearer.id).unwrap().qfi, 9);
+
+        ctx.bearer_remove(bearer.id);
+        ctx.sess_remove(sess.id);
+        assert_eq!(ctx.sess_modify(sess.id, |s| s.psi = 7), None);
+        assert_eq!(ctx.bearer_modify(bearer.id, |b| b.qfi = 7), None);
+        assert!(ctx.sess_find_by_id(sess.id).is_none(), "not resurrected");
+        assert!(ctx.bearer_find_by_id(bearer.id).is_none(), "nor its bearer");
+        assert!(ctx.sess_find_by_ipv4(new).is_none());
     }
 
     #[test]
@@ -6321,5 +6591,291 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The smfd sources, as (file, text).
+    fn smfd_sources_2270() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).expect("src") {
+                let p = e.expect("entry").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).expect("read");
+                    out.push((p.display().to_string(), text));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
+        out
+    }
+
+    /// The fns of `text`: (name, is a test, body). A fn ends at the first line
+    /// back at its own indentation that starts with `}`.
+    fn fns_2270(text: &str) -> Vec<(String, bool, String)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        let mut test_attr = false;
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("#[test]") || t.starts_with("#[tokio::test") {
+                test_attr = true;
+            }
+            let Some(at) = t.find("fn ") else { continue };
+            let head = &t[..at];
+            if !head
+                .split_whitespace()
+                .all(|w| matches!(w, "pub" | "pub(crate)" | "async" | "const" | "unsafe"))
+                || t.trim_end().ends_with(';')
+            {
+                continue;
+            }
+            let name: String = t[at + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let indent = l.len() - t.len();
+            let end = lines[i + 1..]
+                .iter()
+                .position(|m| {
+                    m.len() - m.trim_start().len() == indent && m.trim_start().starts_with('}')
+                })
+                .map_or(lines.len(), |p| i + 1 + p);
+            out.push((name, test_attr, lines[i + 1..end].join("\n")));
+            test_attr = false;
+        }
+        out
+    }
+
+    /// Sets every global [`AmbientRestore`] covers, for its test.
+    fn set_every_ambient_global_2270(
+        client: &Arc<crate::pfcp_path::PfcpClient>,
+        udm: bool,
+        eps_iwk: bool,
+    ) {
+        for k in AMBIENT_ENV {
+            std::env::set_var(k, "set-2270");
+        }
+        crate::udm::set_for_test(udm);
+        crate::easdf::set_for_test(Some(crate::easdf::EasdfConfig {
+            nrf_uri: "http://127.0.0.1:2270".to_string(),
+            edge_fqdn_patterns: vec!["edge.2270.example".to_string()],
+        }));
+        crate::eps_iwk::set_for_test(eps_iwk);
+        crate::iupf::set(Some((client.clone(), Vec::new())));
+        crate::up_path::set_hold_for_test(Some(std::time::Duration::from_millis(2270)));
+        nextgcore_amfd::sbi_path::set_pgw_discovery_nrf_for_test(Some(
+            "http://127.0.0.1:2270".to_string(),
+        ));
+    }
+
+    /// **#2270** (R47 on #2285, 2): [`AmbientRestore`] puts back every global it
+    /// covers, when it drops and when a panic drops it. Every test that sets one
+    /// of them relies on this.
+    ///
+    /// REVERT-VERIFIED: with `AmbientRestore::drop` emptied, "put back when the
+    /// guard drops" fails.
+    #[tokio::test]
+    async fn ambient_restore_puts_every_global_back_on_drop_and_on_panic_2270() {
+        let state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = sock.local_addr().unwrap();
+        let client = Arc::new(crate::pfcp_path::PfcpClient::new(
+            sock,
+            peer,
+            [127, 0, 0, 1],
+        ));
+        let now = || {
+            (
+                AMBIENT_ENV.iter().map(std::env::var_os).collect::<Vec<_>>(),
+                crate::udm::enabled(),
+                crate::easdf::config_for_test().map(|c| (c.nrf_uri, c.edge_fqdn_patterns)),
+                crate::eps_iwk::enabled(),
+                crate::iupf::client().map(|c| Arc::as_ptr(&c) as usize),
+                crate::up_path::hold_for_test(),
+                nextgcore_amfd::sbi_path::pgw_discovery_nrf_for_test(),
+            )
+        };
+        let before = now();
+        {
+            let _restore = AmbientRestore::new(&state);
+            set_every_ambient_global_2270(&client, !before.1, !before.3);
+            let set = now();
+            assert!(
+                set.0
+                    .iter()
+                    .all(|v| v.as_deref() == Some("set-2270".as_ref()))
+                    && set.1 != before.1
+                    && set.2.is_some()
+                    && set.3 != before.3
+                    && set.4.is_some()
+                    && set.5.is_some()
+                    && set.6.is_some(),
+                "every global is set"
+            );
+        }
+        assert_eq!(now(), before, "put back when the guard drops");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _restore = AmbientRestore::new(&state);
+            set_every_ambient_global_2270(&client, !before.1, !before.3);
+            panic!("a test fails while it holds the guard (#2270)");
+        }));
+        assert!(panicked.is_err(), "the body panicked");
+        assert_eq!(now(), before, "put back when a panic drops it");
+    }
+
+    /// **#2270** (R47 on #2282, b): every environment knob an smfd test sets is
+    /// one [`AmbientRestore`] puts back, and every fn that takes the process-state
+    /// lock and sets one of its globals, itself or through a helper, holds an
+    /// `AmbientRestore`. A test that cleared what it set only on success left it
+    /// set for the next lock holder when it panicked.
+    ///
+    /// REVERT-VERIFIED: with `PCF_URI` taken out of `AMBIENT_ENV`, the first half
+    /// fails naming it; with one test's `AmbientRestore` line removed, the second
+    /// fails naming that test.
+    #[test]
+    fn every_env_knob_a_test_sets_is_restored_2270() {
+        const SETTERS: &[&str] = &[
+            "udm::set_for_test(",
+            "easdf::set_for_test(",
+            "eps_iwk::set_for_test(",
+            "iupf::set(",
+            "up_path::set_hold_for_test(",
+            "set_pgw_discovery_nrf_for_test(",
+        ];
+        const LOCKS: &[&str] = &[
+            "PROCESS_STATE_TEST_LOCK.lock()",
+            "UP_PATH_TEST_LOCK.lock()",
+            "RELEASE_STATE_TEST_LOCK.lock()",
+            "PROCESS_STATE_TEST_LOCK.blocking_lock()",
+        ];
+        // Not helpers: production startup, and the setters and restores themselves.
+        const NOT_HELPERS: &[&str] = &["main", "set", "drop", "new", "set_for_test", "enable"];
+        // This scanner names the patterns it looks for.
+        const SCANNER: &[&str] = &[
+            "every_env_knob_a_test_sets_is_restored_2270",
+            "fns_2270",
+            "smfd_sources_2270",
+        ];
+        let sources = smfd_sources_2270();
+        let mut unlisted = Vec::new();
+        for (file, text) in &sources {
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("std::env::set_var(") {
+                rest = &rest[at + "std::env::set_var(".len()..];
+                let arg = rest.trim_start();
+                if let Some(q) = arg.strip_prefix('"') {
+                    let key = &q[..q.find('"').expect("closing quote")];
+                    // An env key, not this scanner's own pattern literals.
+                    let is_key = !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                    if is_key && !AMBIENT_ENV.contains(&key) {
+                        unlisted.push(format!("{file}: {key}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            unlisted.is_empty(),
+            "set by a test, not in AMBIENT_ENV: {unlisted:#?}"
+        );
+
+        let all: Vec<(String, bool, String)> = sources
+            .iter()
+            .flat_map(|(_, t)| fns_2270(t))
+            .filter(|(n, _, _)| !SCANNER.contains(&n.as_str()))
+            .collect();
+        let direct =
+            |b: &str| b.contains("std::env::set_var(") || SETTERS.iter().any(|s| b.contains(s));
+        let mut helpers: std::collections::BTreeSet<String> = all
+            .iter()
+            .filter(|(n, t, b)| !t && !NOT_HELPERS.contains(&n.as_str()) && direct(b))
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        loop {
+            let more: Vec<String> = all
+                .iter()
+                .filter(|(n, t, b)| {
+                    !t && !NOT_HELPERS.contains(&n.as_str())
+                        && !helpers.contains(n)
+                        && helpers.iter().any(|h| b.contains(&format!("{h}(")))
+                })
+                .map(|(n, _, _)| n.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            helpers.extend(more);
+        }
+        // R47 on #2285 (1): a guard counts only bound to a name. `let _ = ...` (or
+        // no `let`) drops it at once, restoring before the test sets anything.
+        let named_guard_at = |b: &str| -> Option<usize> {
+            let mut off = 0;
+            for line in b.split_inclusive('\n') {
+                if line.contains("AmbientRestore::new(") {
+                    let t = line.trim_start();
+                    if let Some(rest) = t.strip_prefix("let ") {
+                        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                        let name: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !name.is_empty() && name != "_" {
+                            return Some(off);
+                        }
+                    }
+                }
+                off += line.len();
+            }
+            None
+        };
+        // Where the fn first sets a global, itself or through a helper.
+        let first_set_at = |b: &str| -> Option<usize> {
+            std::iter::once("std::env::set_var(".to_string())
+                .chain(SETTERS.iter().map(|s| s.to_string()))
+                .chain(helpers.iter().map(|h| format!("{h}(")))
+                .filter_map(|p| b.find(&p))
+                .min()
+        };
+        let unguarded: Vec<&String> = all
+            .iter()
+            .filter(|(_, _, b)| {
+                LOCKS.iter().any(|l| b.contains(l))
+                    && first_set_at(b).is_some_and(|set| {
+                        // Named, and made before the first set (R47's option).
+                        named_guard_at(b).is_none_or(|g| g > set)
+                    })
+            })
+            .map(|(n, _, _)| n)
+            .collect();
+        assert!(
+            unguarded.is_empty(),
+            "take the process-state lock and set its globals without a named \
+             AmbientRestore made before the first set: {unguarded:#?}"
+        );
+        let dropped_at_once: Vec<&String> = all
+            .iter()
+            .filter(|(_, _, b)| {
+                b.lines().any(|l| {
+                    l.contains("AmbientRestore::new(") && {
+                        let t = l.trim_start();
+                        !t.starts_with("let ")
+                            || t.starts_with("let _ =")
+                            || t.starts_with("let _=")
+                    }
+                })
+            })
+            .map(|(n, _, _)| n)
+            .collect();
+        assert!(
+            dropped_at_once.is_empty(),
+            "an AmbientRestore not bound to a name drops at once: {dropped_at_once:#?}"
+        );
     }
 }
