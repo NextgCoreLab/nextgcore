@@ -525,3 +525,89 @@ async fn a_retransmission_during_the_apply_is_not_executed_again_2287() {
     assert_eq!(sessions.load(std::sync::atomic::Ordering::Relaxed), 1);
     upf.stop();
 }
+
+/// **#2287 (R1 M1), the #1631 case end to end.** A session's downlink FAR is BUFF
+/// and a packet is buffered; the SMF sends Update FAR to BUFF|NOCP (UE idle). The
+/// apply finds the buffered packet and raises a Downlink Data Report at once, and
+/// the data plane reports the event applied only 300 ms later. The Modification
+/// Response, which waits for that, still reaches the SMF before the report. smfd
+/// records the user plane DEACTIVATED on the response and pages only then; a
+/// report that overtook it was ignored, and the episode is reported once, so the
+/// UE was never paged (R1 measured 296 of 300 reports first under load).
+///
+/// REVERT-VERIFIED: with `send_and_track_report` holding nothing, this fails at
+/// "the Modification Response precedes the Downlink Data Report".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_its_change_triggers_follows_the_response_2287() {
+    let upf = SlowUpf::start(Duration::ZERO).await;
+    // UL PDR 1 -> FAR 1 (FORW to N6); DL PDR 2 (Core, UE 10.45.0.23) -> FAR 2 (BUFF).
+    let mut pdi = tlv(20, &[0]);
+    pdi.extend(tlv(21, &[0x05]));
+    pdi.extend(tlv(93, &[0x02, 10, 45, 0, 23]));
+    let mut pdr = tlv(56, &1u16.to_be_bytes());
+    pdr.extend(tlv(29, &100u32.to_be_bytes()));
+    pdr.extend(tlv(2, &pdi));
+    pdr.extend(tlv(108, &1u32.to_be_bytes()));
+    let mut far = tlv(108, &1u32.to_be_bytes());
+    far.extend(tlv(44, &[0x02, 0x00]));
+    far.extend(tlv(4, &tlv(42, &[1])));
+    let mut dl_pdi = tlv(20, &[1]);
+    dl_pdi.extend(tlv(93, &[0x06, 10, 45, 0, 23]));
+    let mut dl_pdr = tlv(56, &2u16.to_be_bytes());
+    dl_pdr.extend(tlv(29, &200u32.to_be_bytes()));
+    dl_pdr.extend(tlv(2, &dl_pdi));
+    dl_pdr.extend(tlv(108, &2u32.to_be_bytes()));
+    let mut dl_far = tlv(108, &2u32.to_be_bytes());
+    dl_far.extend(tlv(44, &[0x04, 0x00])); // BUFF
+    let mut est = tlv(60, &[0, 127, 0, 0, 1]);
+    let mut fseid = vec![0x02];
+    fseid.extend_from_slice(&0x2287_0006u64.to_be_bytes());
+    fseid.extend_from_slice(&[127, 0, 0, 1]);
+    est.extend(tlv(57, &fseid));
+    est.extend(tlv(1, &pdr));
+    est.extend(tlv(3, &far));
+    est.extend(tlv(1, &dl_pdr));
+    est.extend(tlv(3, &dl_far));
+    let resp = exchange(&upf.smf, upf.pfcp_addr, &pfcp(50, Some(0), 2, &est), 51).await;
+    let upf_seid = up_seid(&resp);
+    let session = upf
+        .dp
+        .sessions
+        .find_by_seid(upf_seid)
+        .expect("in the data plane");
+    // Buffered under BUFF without NOCP: no report yet (TS 29.244 §5.2.3.1).
+    session.buffer_dl_packet(vec![0x45, 0, 0, 20], None);
+
+    // Update FAR 2 -> BUFF|NOCP, reported applied 300 ms after its apply.
+    upf.dp
+        .set_mark_delay_for_test(Some(Duration::from_millis(300)));
+    let mut upd = tlv(108, &2u32.to_be_bytes());
+    upd.extend(tlv(44, &[0x0C, 0x00]));
+    upf.smf
+        .send_to(&pfcp(52, Some(upf_seid), 3, &tlv(10, &upd)), upf.pfcp_addr)
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(order.contains(&53) && order.contains(&56)) {
+        let Ok(r) = tokio::time::timeout_at(deadline, upf.smf.recv_from(&mut buf)).await else {
+            break;
+        };
+        let (n, _) = r.unwrap();
+        if n > 1 && (buf[1] == 53 || buf[1] == 56) {
+            order.push(buf[1]);
+        }
+    }
+    assert!(
+        order.contains(&56),
+        "the buffered packet is reported: {order:?}"
+    );
+    assert_eq!(
+        order.first(),
+        Some(&53),
+        "the Modification Response precedes the Downlink Data Report: {order:?}"
+    );
+    upf.stop();
+}

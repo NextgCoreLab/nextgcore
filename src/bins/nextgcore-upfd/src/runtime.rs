@@ -259,6 +259,10 @@ pub fn start(
                 tokio::time::sleep(d).await;
             }
             crate::handle_pfcp_session_event(&dp_for_pfcp, event).await;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(d) = dp_for_pfcp.mark_delay_for_test() {
+                tokio::time::sleep(d).await;
+            }
             events_applied.mark_applied();
         }
         log::info!("PFCP session event handler finished");

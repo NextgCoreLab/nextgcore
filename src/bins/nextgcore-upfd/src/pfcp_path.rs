@@ -425,8 +425,35 @@ struct Answer {
 /// behind an apply.
 struct DeferredAnswer {
     place: u64,
-    answer: Answer,
+    /// The session the answer is about: a Session Report Request for it waits
+    /// behind the answer (`held`).
+    upf_seid: u64,
+    /// `None` once [`PfcpServer::run`] is sending it. The entry stays queued until
+    /// the reports held behind it are sent too, so a report raised in between still
+    /// follows the response.
+    answer: Option<Answer>,
     queued_at: std::time::Instant,
+    /// #2287 (R1 M1): the Session Report Requests for `upf_seid` raised while the
+    /// answer waited, sent right after it.
+    held: Vec<HeldReport>,
+}
+
+/// #2287 (R1 M1): a Session Report Request held behind a queued answer for its
+/// session, as [`PfcpServer::send_and_track_report`] was given it.
+///
+/// A change's response used to go out before the change reached the data plane,
+/// so every report the change caused followed it. Now the response waits for the
+/// apply while the report task sends at once, and a Downlink Data Report for the
+/// packets an Update FAR to BUFF|NOCP found buffered (#1631) reached the SMF before
+/// that Modification's response. smfd records the user plane DEACTIVATED only on
+/// the response and pages only a DEACTIVATED session, so it ignored the report,
+/// and upfd reports a buffering episode once: the UE was never paged.
+struct HeldReport {
+    smf_seid: u64,
+    smf_addr: SocketAddr,
+    payload: Vec<u8>,
+    what: String,
+    usage: Vec<crate::data_plane::UrrReportEntry>,
 }
 
 /// The upper bounds of [`ApplyWaitStats`]' histogram buckets, in seconds.
@@ -4259,8 +4286,10 @@ impl PfcpServer {
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(DeferredAnswer {
                         place,
-                        answer,
+                        upf_seid: answer.upf_seid,
+                        answer: Some(answer),
                         queued_at: std::time::Instant::now(),
+                        held: Vec::new(),
                     });
                 self.apply_wait.awaiting.fetch_add(1, Ordering::Relaxed);
             }
@@ -4269,8 +4298,9 @@ impl PfcpServer {
     }
 
     /// #2287: send the queued answers whose event the data plane has applied, in
-    /// order. A data plane that stopped reporting (its consumer ended) gets every
-    /// queued answer sent, with a warning, and later requests answered at once.
+    /// order, each followed by the Session Report Requests held behind it (R1 M1). A
+    /// data plane that stopped reporting (its consumer ended) gets every queued
+    /// answer sent, with a warning, and later requests answered at once.
     async fn send_applied_answers(&self, applied: &mut Option<tokio::sync::watch::Receiver<u64>>) {
         if applied.is_none() {
             *applied = self
@@ -4286,28 +4316,37 @@ impl PfcpServer {
         let stopped = rx.has_changed().is_err();
         let upto = *rx.borrow_and_update();
         if stopped {
-            *self.applied.write().unwrap_or_else(|e| e.into_inner()) = None;
+            // R1 m2: only the pair this receiver belongs to. A data plane reporting
+            // through a newer pair keeps its answers waiting.
+            let mut current = self.applied.write().unwrap_or_else(|e| e.into_inner());
+            if current.as_ref().is_some_and(|a| a.0.same_channel(rx)) {
+                *current = None;
+            }
+            drop(current);
             *applied = None;
         }
         loop {
+            // Taken out of its entry, which stays at the front while it is sent.
             let next = {
                 let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-                match q.front() {
-                    Some(d) if stopped || d.place <= upto => q.pop_front(),
+                match q.front_mut() {
+                    Some(d) if stopped || d.place <= upto => {
+                        d.answer.take().map(|answer| (d.place, d.queued_at, answer))
+                    }
                     _ => None,
                 }
             };
-            let Some(d) = next else {
+            let Some((place, queued_at, answer)) = next else {
                 break;
             };
             self.apply_wait.awaiting.fetch_sub(1, Ordering::Relaxed);
-            let waited = d.queued_at.elapsed();
-            if d.place > upto {
+            let waited = queued_at.elapsed();
+            if place > upto {
                 log::warn!(
                     "{} for SEID {:#x} sent without its change reported applied: the data \
                      plane stopped",
-                    d.answer.what,
-                    d.answer.upf_seid
+                    answer.what,
+                    answer.upf_seid
                 );
             } else {
                 self.apply_wait.observe(waited);
@@ -4315,12 +4354,31 @@ impl PfcpServer {
                     log::warn!(
                         "{} for SEID {:#x} waited {waited:?} for the data plane, longer than \
                          T1 ({PFCP_T1_DURATION:?}): the CP function has retransmitted",
-                        d.answer.what,
-                        d.answer.upf_seid
+                        answer.what,
+                        answer.upf_seid
                     );
                 }
             }
-            self.send_answer(&d.answer).await;
+            self.send_answer(&answer).await;
+            // R1 M1: then the reports held behind it, including any raised while it
+            // was sent (its own QoS stop reports among them). The entry goes only
+            // when none is left, under the lock a new report is attached under.
+            loop {
+                let held = {
+                    let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                    match q.front_mut() {
+                        Some(d) if !d.held.is_empty() => std::mem::take(&mut d.held),
+                        Some(_) => {
+                            q.pop_front();
+                            break;
+                        }
+                        None => break,
+                    }
+                };
+                for h in held {
+                    self.send_held_report(answer.upf_seid, h).await;
+                }
+            }
         }
     }
 
@@ -5327,6 +5385,12 @@ impl PfcpServer {
     /// is removed from the pending set when the matching Session Report
     /// Response arrives (see `handle_message`) or abandoned after N1 retries
     /// (see `retransmit_pending_reports`).
+    ///
+    /// #2287 (R1 M1): while an answer about `upf_seid` waits for the data plane,
+    /// the report waits behind it ([`HeldReport`]) and is sent right after it, so a
+    /// response still precedes the reports its change triggers. `Ok` then means
+    /// queued; a held report that cannot be sent stays pending, so T1 retransmits
+    /// it and N1 gives its usage back, as for a lost one.
     async fn send_and_track_report(
         &self,
         upf_seid: u64,
@@ -5336,6 +5400,55 @@ impl PfcpServer {
         what: &str,
         usage: Vec<crate::data_plane::UrrReportEntry>,
     ) -> Result<(), String> {
+        {
+            let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = q.iter_mut().rev().find(|d| d.upf_seid == upf_seid) {
+                d.held.push(HeldReport {
+                    smf_seid,
+                    smf_addr,
+                    payload: payload.to_vec(),
+                    what: what.to_string(),
+                    usage,
+                });
+                log::debug!(
+                    "{what} for SEID {upf_seid:#x} held behind the response that is waiting \
+                     for the data plane"
+                );
+                return Ok(());
+            }
+        }
+        self.transmit_report(upf_seid, smf_seid, smf_addr, payload, usage, false)
+            .await
+            .map_err(|e| format!("Failed to send {what}: {e}"))
+    }
+
+    /// #2287 (R1 M1): send a report that waited behind an answer. Not sent, it
+    /// stays pending: T1 retransmits it and N1 gives its usage back.
+    async fn send_held_report(&self, upf_seid: u64, h: HeldReport) {
+        if let Err(e) = self
+            .transmit_report(upf_seid, h.smf_seid, h.smf_addr, &h.payload, h.usage, true)
+            .await
+        {
+            log::warn!(
+                "{} for SEID {upf_seid:#x} not sent ({e}); T1 retransmits it",
+                h.what
+            );
+        }
+    }
+
+    /// Register a Session Report Request for T1/N1 (§7.2.2.3) and send it. One that
+    /// cannot be sent stays pending when `keep_unsent` (a report held behind an
+    /// answer, whose caller was told it was queued, [`Self::send_held_report`]);
+    /// otherwise it is dropped and its caller gets the error.
+    async fn transmit_report(
+        &self,
+        upf_seid: u64,
+        smf_seid: u64,
+        smf_addr: SocketAddr,
+        payload: &[u8],
+        usage: Vec<crate::data_plane::UrrReportEntry>,
+        keep_unsent: bool,
+    ) -> std::io::Result<()> {
         let seq = self.alloc_seq();
         let message = self.build_response(
             pfcp_type::SESSION_REPORT_REQUEST,
@@ -5362,9 +5475,12 @@ impl PfcpServer {
         }
 
         if let Err(e) = self.send_request(&message, smf_addr).await {
-            // Send failed outright: drop the pending entry, nothing to retry on.
-            self.pending_reports.lock().await.remove(&seq);
-            return Err(format!("Failed to send {what}: {e}"));
+            // Send failed outright: drop the pending entry, nothing to retry on,
+            // unless its caller has already been told it is on its way.
+            if !keep_unsent {
+                self.pending_reports.lock().await.remove(&seq);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -5728,6 +5844,180 @@ mod tests {
             .expect("answered at once without a reporting data plane");
         assert_eq!(resp[1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
         assert_eq!(server.apply_wait.awaiting(), 0);
+    }
+
+    /// **#2287 (R1 M1).** A Session Report Request for a session whose answer is
+    /// waiting for the data plane waits behind that answer: the report is raised
+    /// while the Establishment's response is queued, nothing reaches the SMF, and
+    /// once the event is applied the response arrives first and the report right
+    /// after it. Sent at once, the report overtook the response, and smfd, which
+    /// acts on the response, ignored it (a Downlink Data Report for a session not
+    /// yet DEACTIVATED is not paged).
+    ///
+    /// REVERT-VERIFIED: with `send_and_track_report` holding nothing, this fails at
+    /// "the report waits behind the response".
+    #[tokio::test]
+    async fn a_report_for_a_session_with_a_waiting_answer_follows_it_2287() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let (events_applied, applied) = applied_events();
+        server.set_applied_events(applied);
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_f_seid(&crate::n4_build::FSeid {
+            seid: 0x2287_0003,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+            ipv6: None,
+        });
+        b.add_tlv(
+            pfcp_ie::CREATE_PDR,
+            &pdr_body_on(1, 100, 1, 1, 1, 0x2287_0003),
+        );
+        b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, None, None));
+        smf.send_to(&encode_pfcp(50, Some(0), 2, &b.build()), addr)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            event.is_some(),
+            "the establishment is sent to the data plane"
+        );
+        let mut upf_seid = None;
+        for _ in 0..200 {
+            if server.apply_wait.awaiting() == 1 {
+                upf_seid = server.sessions.read().await.keys().copied().next();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let upf_seid = upf_seid.expect("the response waits for the data plane");
+
+        server
+            .send_downlink_data_report(upf_seid, 0x2287_0003, 1, None)
+            .await
+            .expect("queued");
+        let mut buf = vec![0u8; 4096];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                smf.recv_from(&mut buf)
+            )
+            .await
+            .is_err(),
+            "the report waits behind the response"
+        );
+
+        events_applied.mark_applied();
+        let mut types = Vec::new();
+        while types.len() < 2 {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                    .await
+                    .expect("the response and the report arrive")
+                    .unwrap();
+            types.push(buf[..n][1]);
+        }
+        assert_eq!(
+            types,
+            vec![
+                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                pfcp_type::SESSION_REPORT_REQUEST
+            ],
+            "the response first, then the report its session raised meanwhile"
+        );
+        assert_eq!(
+            server.pending_report_count().await,
+            1,
+            "the report is tracked"
+        );
+    }
+
+    /// **#2287 (R1 m2).** A data plane whose reporting pair ended clears only that
+    /// pair: one the server was given since keeps answers waiting. Cleared
+    /// unconditionally, the old pair's end turned waiting off for good.
+    ///
+    /// REVERT-VERIFIED: with the stopped pair cleared without `same_channel`, this
+    /// fails at "the newer pair still makes the response wait".
+    #[tokio::test]
+    async fn a_stopped_pair_does_not_clear_a_newer_one_2287() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let (first, applied) = applied_events();
+        server.set_applied_events(applied);
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        let establishment = |seq: u32, cp_seid: u64| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+            b.add_f_seid(&crate::n4_build::FSeid {
+                seid: cp_seid,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+                ipv6: None,
+            });
+            b.add_tlv(
+                pfcp_ie::CREATE_PDR,
+                &pdr_body_on(1, 100, 1, 1, 1, cp_seid as u32),
+            );
+            b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+            b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+            b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, None, None));
+            encode_pfcp(50, Some(0), seq, &b.build())
+        };
+        let mut buf = vec![0u8; 4096];
+
+        // The loop holds the first pair: its mark answers.
+        smf.send_to(&establishment(2, 0x2287_0004), addr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        for _ in 0..200 {
+            if server.apply_wait.awaiting() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        first.mark_applied();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("answered through the first pair")
+                .unwrap();
+        assert_eq!(buf[..n][1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
+
+        // A newer pair, then the first one ends.
+        let (second, applied) = applied_events();
+        server.set_applied_events(applied);
+        drop(first);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        smf.send_to(&establishment(3, 0x2287_0005), addr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        let mut waiting = false;
+        for _ in 0..200 {
+            if server.apply_wait.awaiting() == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(waiting, "the newer pair still makes the response wait");
+        // The newer pair counts from 0: its first mark is the second event.
+        second.mark_applied();
+        second.mark_applied();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("answered once the newer pair reports it")
+                .unwrap();
+        assert_eq!(buf[..n][1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
     }
 
     #[tokio::test]
