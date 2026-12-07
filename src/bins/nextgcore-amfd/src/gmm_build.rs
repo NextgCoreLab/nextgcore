@@ -797,26 +797,14 @@ pub fn build_security_mode_reject(gmm_cause: GmmCause) -> Vec<u8> {
     nextgcore_msg::build_5gmm_message(&msg).to_vec()
 }
 
-/// Build Service Accept message (plain inner; wrap with nas_5gs_security_encode).
-///
-/// nas-06 Phase 2 (Tier C): encoded via nextgcore-nas — bare header, plus the
-/// optional PDU session status (0x50, LV: len 2 + the PSI bitmap little-endian
-/// on the wire per TS 24.501 §9.11.3.44). Locked by `golden_service_accept`.
-pub fn build_service_accept(amf_ue: &AmfUe) -> Option<Vec<u8>> {
-    let msg = nextgcore_msg::FiveGmmMessage::ServiceAccept(nextgcore_msg::ServiceAccept {
-        pdu_session_status: pdu_session_status_ie(amf_ue),
-        pdu_session_reactivation_result: None,
-        eap_message: None,
-        t3448_value: None,
-    });
-    Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
-}
-
-/// SERVICE ACCEPT for a Service Request from CM-IDLE (#518, TS 24.501 §8.2.17):
+/// SERVICE ACCEPT (plain inner; wrap with nas_5gs_security_encode) for a Service
+/// Request from CM-IDLE (#518) or on the UE's NG connection (TS 24.501 §8.2.17):
 /// `pdu_session_status` is the AMF's view after the request's local releases
 /// (included when the UE sent its own), `reactivation_result` has bit n set for a
 /// PSI whose user plane could not be re-activated (§9.11.3.42, included when the
-/// UE sent an Uplink data status).
+/// UE sent an Uplink data status). The PDU session status is 0x50, LV: len 2 + the
+/// PSI bitmap little-endian on the wire (§9.11.3.44). Locked by
+/// `golden_service_accept`.
 pub fn build_service_accept_for_sessions(
     pdu_session_status: Option<u16>,
     reactivation_result: Option<u16>,
@@ -835,15 +823,20 @@ pub fn build_service_accept_for_sessions(
 /// nas-06 Phase 2 (Tier C): encoded via nextgcore-nas. Byte-identical to the prior hand-
 /// rolled output — mandatory 5GMM cause, then the optional PDU session status
 /// (0x50). Locked by `golden_service_reject`.
-pub fn build_service_reject(amf_ue: &AmfUe, gmm_cause: GmmCause) -> Vec<u8> {
-    build_service_reject_with_backoff(amf_ue, gmm_cause, None)
+///
+/// `pdu_session_status` is the AMF's sessions, given when the SERVICE REQUEST
+/// carried a PDU session status (TS 24.501 §5.6.1.5); `None` leaves the IE out.
+/// It is the caller's to give, from the request it rejects: an AMF UE context
+/// holds no copy of a request's IEs.
+pub fn build_service_reject(gmm_cause: GmmCause, pdu_session_status: Option<u16>) -> Vec<u8> {
+    build_service_reject_with_backoff(gmm_cause, pdu_session_status, None)
 }
 
 /// Build a Service Reject carrying an optional T3346 back-off
 /// (TS 24.501 §5.3.5, §8.2.18). See [`build_registration_reject_with_backoff`].
 pub fn build_service_reject_with_backoff(
-    amf_ue: &AmfUe,
     gmm_cause: GmmCause,
+    pdu_session_status: Option<u16>,
     t3346_secs: Option<u64>,
 ) -> Vec<u8> {
     let t3346_value = t3346_secs.and_then(|secs| {
@@ -858,26 +851,11 @@ pub fn build_service_reject_with_backoff(
     });
     let msg = nextgcore_msg::FiveGmmMessage::ServiceReject(nextgcore_msg::ServiceReject {
         gmm_cause: gmm_cause as u8,
-        pdu_session_status: pdu_session_status_ie(amf_ue),
+        pdu_session_status: pdu_session_status.map(|psi| PduSessionStatus { length: 2, psi }),
         t3346_value,
         eap_message: None,
     });
     nextgcore_msg::build_5gmm_message(&msg).to_vec()
-}
-
-/// The optional PDU-session-status IE (0x50) shared by Service Accept/Reject:
-/// present only when the UE has session status to report, carrying the semantic
-/// PSI bitmap (bit n == PSI n); the nextgcore-nas encoder writes the fixed length
-/// octet 2 and the u16 little-endian on the wire (TS 24.501 §9.11.3.44).
-fn pdu_session_status_ie(amf_ue: &AmfUe) -> Option<PduSessionStatus> {
-    if amf_ue.pdu_session_status_present {
-        Some(PduSessionStatus {
-            length: 2,
-            psi: get_pdu_session_status(amf_ue),
-        })
-    } else {
-        None
-    }
 }
 
 /// Build Deregistration Accept message (UE-initiated; plain inner).
@@ -1222,21 +1200,6 @@ fn encode_guti(guti: &Guti5gs) -> Vec<u8> {
     data
 }
 
-/// Get PDU session status bitmap (bit n == PSI n).
-///
-/// The value is the semantic bitmap; the nextgcore-nas encoder writes it
-/// little-endian on the wire (TS 24.501 §9.11.3.44: octet 3 carries PSI 0-7),
-/// so no byte-swap is applied here.
-fn get_pdu_session_status(amf_ue: &AmfUe) -> u16 {
-    let mut psimask: u16 = 0;
-
-    for sess in &amf_ue.sessions {
-        psimask |= 1 << sess.psi;
-    }
-
-    psimask
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
@@ -1348,8 +1311,6 @@ mod tests {
             amf_pointer: 1,
             tmsi: 0x12345678,
         };
-        ue.pdu_session_status_present = false;
-        ue.sessions = vec![];
         ue
     }
 
@@ -1949,42 +1910,31 @@ mod tests {
 
     #[test]
     fn golden_service_accept() {
-        let mut ue = create_test_amf_ue();
         // PSS absent -> bare header.
-        ue.pdu_session_status_present = false;
-        assert_eq!(build_service_accept(&ue), Some(vec![0x7e, 0x00, 0x4e]));
+        assert_eq!(
+            build_service_accept_for_sessions(None, None),
+            vec![0x7e, 0x00, 0x4e]
+        );
         // PSS present, one session PSI=1 -> bitmap 0x0002, little-endian on the
         // wire (TS 24.501 §9.11.3.44: octet 3 = PSI 0-7) -> 0x02 0x00. Hard-coded
         // expected independently locks the 0x50 / length-2 / LE framing.
-        ue.pdu_session_status_present = true;
-        ue.sessions = vec![crate::context::AmfSessRef {
-            psi: 1,
-            sm_context_in_smf: false,
-        }];
         assert_eq!(
-            build_service_accept(&ue),
-            Some(vec![0x7e, 0x00, 0x4e, 0x50, 0x02, 0x02, 0x00])
+            build_service_accept_for_sessions(Some(1 << 1), None),
+            vec![0x7e, 0x00, 0x4e, 0x50, 0x02, 0x02, 0x00]
         );
     }
 
     #[test]
     fn golden_service_reject() {
-        let mut ue = create_test_amf_ue();
         // PSS absent -> header + mandatory 5GMM cause.
-        ue.pdu_session_status_present = false;
         assert_eq!(
-            build_service_reject(&ue, GmmCause::Congestion),
+            build_service_reject(GmmCause::Congestion, None),
             vec![0x7e, 0x00, 0x4d, 22]
         );
         // PSS present, one session PSI=1 -> cause + 0x50 LV, PSI bitmap 0x0002
         // little-endian on the wire -> 0x02 0x00 (TS 24.501 §9.11.3.44).
-        ue.pdu_session_status_present = true;
-        ue.sessions = vec![crate::context::AmfSessRef {
-            psi: 1,
-            sm_context_in_smf: false,
-        }];
         assert_eq!(
-            build_service_reject(&ue, GmmCause::Congestion),
+            build_service_reject(GmmCause::Congestion, Some(1 << 1)),
             vec![0x7e, 0x00, 0x4d, 22, 0x50, 0x02, 0x02, 0x00]
         );
     }
@@ -2070,8 +2020,7 @@ mod tests {
 
     #[test]
     fn test_build_service_reject() {
-        let amf_ue = create_test_amf_ue();
-        let msg = build_service_reject(&amf_ue, GmmCause::Congestion);
+        let msg = build_service_reject(GmmCause::Congestion, None);
 
         assert!(!msg.is_empty());
         assert_eq!(msg[0], NEXTGCORE_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM);
@@ -2343,11 +2292,10 @@ mod tests {
 
     #[test]
     fn a_congestion_service_reject_carries_the_t3346_ie() {
-        let ue = AmfUe::default();
-        let plain = build_service_reject(&ue, GmmCause::Congestion);
+        let plain = build_service_reject(GmmCause::Congestion, None);
         assert!(!plain.contains(&0x5F), "precondition: no back-off, no IE");
 
-        let with_backoff = build_service_reject_with_backoff(&ue, GmmCause::Congestion, Some(360));
+        let with_backoff = build_service_reject_with_backoff(GmmCause::Congestion, None, Some(360));
         // 360 s is 1 x decihour: unit 010, value 1 -> 0x41. Coarsest-first, so NOT
         // 6 x 1 minute (0x26).
         let iei = with_backoff

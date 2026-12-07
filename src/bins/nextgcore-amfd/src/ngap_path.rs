@@ -1955,6 +1955,9 @@ enum JoinThen {
         ran_ue_ngap_id: u32,
         /// The sessions being re-activated, in Uplink data status order.
         sessions: Vec<(u8, String, crate::context::SNssai)>,
+        /// The Accept's session IEs; a session not activated joins the
+        /// reactivation result.
+        accept: ConnectedAccept,
     },
     EpsPreparation(Box<EpsPreparationRest>),
     /// #922 part 3: a PATH SWITCH REQUEST, acknowledged once its sessions' SMFs have
@@ -4066,9 +4069,11 @@ impl NgapServer {
                     amf_ue_ngap_id,
                     initial_ue.ran_ue_ngap_id,
                 );
+                // No context, so no session to report (TS 24.501 §5.6.1.5), and the
+                // reject goes unprotected, so the UE would not act on one anyway.
                 let reject = gmm_build::build_service_reject(
-                    &AmfUe::default(),
                     GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+                    None,
                 );
                 self.send_nas_pdu(
                     association_id,
@@ -4549,6 +4554,7 @@ impl NgapServer {
                     ul_nas.amf_ue_ngap_id,
                     ul_nas.ran_ue_ngap_id,
                     &inner,
+                    sec_hdr,
                 )
                 .await?;
             }
@@ -6999,8 +7005,9 @@ impl NgapServer {
     }
 
     /// Release and re-activate a registration update's sessions (#759, TS 24.501
-    /// §5.5.1.3.4, TS 23.502 §4.2.2.2.2 steps 17-21). This is the Service Request's
-    /// plan applied to the REGISTRATION REQUEST's IEs:
+    /// §5.5.1.3.4, TS 23.502 §4.2.2.2.2 steps 17-21), or those of a Service Request on
+    /// the UE's NG connection (`procedure`, TS 24.501 §5.6.1.4.1, TS 23.502 §4.2.3.2).
+    /// This is the Service Request's plan applied to the request's IEs:
     /// - each held PSI the PDU session status reports inactive is released at its
     ///   SMF and forgotten;
     /// - each PSI in the Uplink data status is activated at its SMF
@@ -7019,6 +7026,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ies: ServiceRequestSessionIes,
         page: Option<&crate::context::PagingContext>,
+        procedure: SessionReconcile,
     ) -> UpdatePlan {
         let held: Vec<(u8, Option<String>, crate::context::SNssai)> = {
             let ctx = crate::context::amf_self();
@@ -7100,7 +7108,8 @@ impl NgapServer {
                         {
                             log::warn!(
                                 "UE {amf_ue_ngap_id}: SMF release of PSI {psi} (inactive at \
-                                 the UE, registration update) failed: {e}"
+                                 the UE, {}) failed: {e}",
+                                procedure.name()
                             );
                         }
                         None
@@ -7110,8 +7119,9 @@ impl NgapServer {
             // refs, its SMF, its handover transfer and its `sess_list` entry).
             self.forget_session(amf_ue_ngap_id, *psi);
             log::info!(
-                "UE {amf_ue_ngap_id}: PSI {psi} released, the registration update reports it \
-                 inactive (TS 24.501 §5.5.1.3.4)"
+                "UE {amf_ue_ngap_id}: PSI {psi} released, the {} reports it inactive ({})",
+                procedure.name(),
+                procedure.clause()
             );
         }
         let mut failed: u16 = 0;
@@ -7449,7 +7459,12 @@ impl NgapServer {
                 )
                 .await;
         };
-        let plan = self.reconcile_update_sessions(amf_ue_ngap_id, ies, page.as_ref());
+        let plan = self.reconcile_update_sessions(
+            amf_ue_ngap_id,
+            ies,
+            page.as_ref(),
+            SessionReconcile::RegistrationUpdate,
+        );
         if plan.activate.is_empty() {
             return self
                 .send_registration_accept_reconciled(
@@ -9084,43 +9099,55 @@ impl NgapServer {
         log::warn!("Service Request in Initial UE Message rejected (#9): {why}");
         // #758: the ID is allocated to this connection with no NAS context behind it.
         self.remember_contextless_ue_id(association_id, amf_ue_ngap_id, ran_ue_ngap_id);
-        let reject = gmm_build::build_service_reject(
-            &AmfUe::default(),
-            GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
-        );
+        // No NAS context behind the ID: no session to report (TS 24.501 §5.6.1.5).
+        let reject =
+            gmm_build::build_service_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork, None);
         self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
             .await?;
         Ok(())
     }
 
-    /// The connected-mode half of a Service Request's user-plane re-activation
-    /// (TS 23.502 §4.2.3.2): every PSI in the Uplink data status that the AMF holds
-    /// an SM context for, as (PSI, SM context, S-NSSAI).
-    fn connected_service_request_sessions(
+    /// The session IEs of a Service Request that came on the UE's NG connection
+    /// (TS 24.501 §8.2.16): its PDU session status and Uplink data status, parsed.
+    ///
+    /// `nas` is the message the Uplink NAS Transport path verified and, when it was
+    /// ciphered, deciphered. A UE in 5GMM-IDLE sends its Service Request as an
+    /// initial NAS message instead (§4.4.6): integrity protected but not ciphered
+    /// (`sec_hdr` [`security_header::INTEGRITY_PROTECTED`]), with the cleartext IEs
+    /// outside and the whole request, these two IEs included, in a NAS message
+    /// container whose value part is ciphered under the same uplink NAS COUNT as the
+    /// MAC (TS 33.501 §6.4.6). That container is deciphered here, as the CM-IDLE
+    /// path deciphers it. Read as it came, its ciphertext was never these IEs.
+    fn connected_service_request_ies(
         &self,
         amf_ue_ngap_id: u64,
         nas: &[u8],
-    ) -> Vec<(u8, String, crate::context::SNssai)> {
-        // `nas` is the plain message: the Uplink NAS Transport path already
-        // deciphered it, so a NAS message container needs no second pass.
-        let ies = service_request_session_ies(nas, &|_value: &mut Vec<u8>| {});
-        let held: Vec<(u8, Option<String>, crate::context::SNssai)> = {
-            let ctx = crate::context::amf_self();
-            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .sess_list_for_ue(amf_ue_ngap_id)
-                .into_iter()
-                .map(|s| {
-                    let r = self
-                        .sm_context_refs
-                        .get(&(amf_ue_ngap_id, s.psi))
-                        .cloned()
-                        .or(s.sm_context_ref.clone());
-                    (s.psi, r, s.s_nssai)
-                })
-                .collect()
-        };
-        connected_sessions_to_activate(amf_ue_ngap_id, &held, ies.uplink_data_status)
+        sec_hdr: u8,
+    ) -> ServiceRequestSessionIes {
+        let cipher = (sec_hdr == security_header::INTEGRITY_PROTECTED)
+            .then(|| self.ue_auth_state.get(amf_ue_ngap_id))
+            .flatten()
+            .map(|s| {
+                (
+                    s.amf_ue.selected_enc_algorithm,
+                    s.amf_ue.knas_enc,
+                    s.amf_ue.ul_count,
+                    s.amf_ue.access_type,
+                )
+            })
+            .filter(|(enc_alg, ..)| *enc_alg != 0);
+        service_request_session_ies(nas, &|value: &mut Vec<u8>| {
+            if let Some((enc_alg, knas_enc, ul_count, access_type)) = cipher {
+                nas_security::nas_encrypt(
+                    enc_alg,
+                    &knas_enc,
+                    ul_count,
+                    access_type,
+                    nas_security::direction::UPLINK,
+                    value,
+                );
+            }
+        })
     }
 
     async fn handle_service_request_nas(
@@ -9129,6 +9156,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         nas: &[u8],
+        sec_hdr: u8,
     ) -> Result<()> {
         let service_type = service_request_service_type(nas).unwrap_or(0);
         log::info!("Service Request from UE {amf_ue_ngap_id}: service_type={service_type}");
@@ -9141,48 +9169,58 @@ impl NgapServer {
 
         if !has_context {
             // TS 24.501 Section 5.6.1.5: cause #9 forces re-registration
+            // No security context to protect the reject with, so the UE would not
+            // act on a PDU session status in it (TS 24.501 §5.6.1.5).
             let reject = gmm_build::build_service_reject(
-                &AmfUe::default(),
                 GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+                None,
             );
             self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                 .await?;
             return Ok(());
         }
 
-        // PDU session status (IEI 0x50, TLV) if present
-        self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
-            let mut pos = 4;
-            state.amf_ue.pdu_session_status_present = false;
-            while pos + 1 < nas.len() {
-                if nas[pos] == 0x50 {
-                    let len = nas[pos + 1] as usize;
-                    if len >= 2 && pos + 2 + len <= nas.len() {
-                        state.amf_ue.pdu_session_status_present = true;
-                        state.amf_ue.pdu_session_status =
-                            ((nas[pos + 2] as u16) << 8) | nas[pos + 3] as u16;
-                    }
-                    break;
-                }
-                pos += 1;
-            }
-        });
-
+        // #2298, TS 24.501 §5.6.1.4.1, as on the CM-IDLE path and for a registration update:
+        // - a held PSI the UE's PDU session status reports inactive is released,
+        //   here and at its SMF;
+        // - the Accept's PDU session status, when the UE sent one, is the AMF's own
+        //   sessions after that release;
+        // - the PDU session reactivation result, when the UE sent an Uplink data
+        //   status, flags each PSI whose user plane could not be re-activated
+        //   (§8.2.17.3).
+        // The IEs are parsed, not found by scanning the octets for 0x50: a scan
+        // matched a 5G-S-TMSI or ciphertext octet, and the Accept then said every
+        // session was inactive, so the UE released them all (the 14-octet Accept of
+        // nextgcore #2297's run 45828704072).
+        //
         // TS 23.502 §4.2.3.2 steps 4-12 for a UE that is already CM-CONNECTED: the
         // sessions in its Uplink data status get their user plane back --
         // Nsmf_PDUSession_UpdateSMContext (upCnxState ACTIVATING), then a PDU SESSION
-        // RESOURCE SETUP REQUEST carrying the SMF's N2 SM information (#682).
+        // RESOURCE SETUP REQUEST carrying the SMF's N2 SM information (#682). A
+        // session whose user plane is already up on this connection is not set up a
+        // second time (#1728).
         //
         // #922: the ACTIVATINGs run off the NGAP task, and the rest of the procedure
         // (`finish_connected_service_request`) runs when the last one is answered.
-        let sessions = self.connected_service_request_sessions(amf_ue_ngap_id, nas);
-        if sessions.is_empty() {
+        let ies = self.connected_service_request_ies(amf_ue_ngap_id, nas, sec_hdr);
+        let UpdatePlan { outcome, activate } = self.reconcile_update_sessions(
+            amf_ue_ngap_id,
+            ies,
+            None,
+            SessionReconcile::ServiceRequest,
+        );
+        let accept = ConnectedAccept {
+            pdu_session_status: outcome.pdu_session_status,
+            reactivation_result: outcome.reactivation_result,
+        };
+        if activate.is_empty() {
             return self
                 .finish_connected_service_request(
                     association_id,
                     amf_ue_ngap_id,
                     ran_ue_ngap_id,
                     Vec::new(),
+                    accept,
                 )
                 .await;
         }
@@ -9190,7 +9228,8 @@ impl NgapServer {
             association_id,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
-            sessions,
+            activate,
+            accept,
         );
         Ok(())
     }
@@ -9203,6 +9242,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         sessions: Vec<(u8, String, crate::context::SNssai)>,
+        accept: ConnectedAccept,
     ) {
         let psis: Vec<u8> = sessions.iter().map(|(psi, _, _)| *psi).collect();
         let refs: Vec<(u8, String)> = sessions
@@ -9216,6 +9256,7 @@ impl NgapServer {
                 association_id,
                 ran_ue_ngap_id,
                 sessions,
+                accept,
             },
         );
         for (psi, sm_ref) in refs {
@@ -9232,12 +9273,17 @@ impl NgapServer {
     /// SESSION RESOURCE SETUP REQUEST, and the Service Accept rides the first one
     /// that goes out (TS 23.502 §4.2.3.2 step 12). Then the CM-CONNECTED reports and
     /// the 5G-GUTI reallocation.
+    ///
+    /// `accept` is the Service Accept's PDU session status and PDU session
+    /// reactivation result (TS 24.501 §8.2.17.2, §8.2.17.3), each present only when
+    /// the request carried the IE that asks for it.
     async fn finish_connected_service_request(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         activated: Vec<(u8, crate::context::SNssai, Vec<u8>)>,
+        accept: ConnectedAccept,
     ) -> Result<()> {
         let connected = self.ue_auth_state.get(amf_ue_ngap_id).is_some_and(|s| {
             !s.is_cm_idle()
@@ -9256,10 +9302,10 @@ impl NgapServer {
             }
             return Ok(());
         }
-        let plain = {
-            let state = self.ue_auth_state.get(amf_ue_ngap_id).expect("checked");
-            gmm_build::build_service_accept(&state.amf_ue).unwrap_or_default()
-        };
+        let plain = gmm_build::build_service_accept_for_sessions(
+            accept.pdu_session_status,
+            accept.reactivation_result,
+        );
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &plain) else {
             return Ok(());
         };
@@ -10058,7 +10104,7 @@ impl NgapServer {
                     "MAC verification failed for a SERVICE REQUEST from UE \
                      {amf_ue_ngap_id}: SERVICE REJECT #9 (TS 24.501 §4.4.4.3)"
                 );
-                let reject = self.integrity_failure_service_reject(amf_ue_ngap_id);
+                let reject = Self::integrity_failure_service_reject();
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                     .await?;
                 Ok(())
@@ -10076,17 +10122,14 @@ impl NgapServer {
 
     /// The SERVICE REJECT the §4.4.4.3 exception sends: 5GMM cause #9, plain, because the
     /// security context that would have protected it is the one that just failed.
-    fn integrity_failure_service_reject(&self, amf_ue_ngap_id: u64) -> Vec<u8> {
-        // Owned rather than borrowed: the store hands out a CLONE, not a guard
-        // (#341), so there is nothing left to borrow from once the lock is
-        // released. `unwrap_or_default` replaces the previous local-plus-reference
-        // dance.
-        let amf_ue = self
-            .ue_auth_state
-            .get(amf_ue_ngap_id)
-            .map(|s| s.amf_ue)
-            .unwrap_or_default();
-        gmm_build::build_service_reject(&amf_ue, GmmCause::UeIdentityCannotBeDerivedByTheNetwork)
+    ///
+    /// No PDU session status: the request's own IEs failed the integrity check, so the
+    /// AMF does not act on them, and the UE acts on the IE in a SERVICE REJECT only
+    /// when that is integrity protected (TS 24.501 §5.6.1.5). It used to come from a
+    /// per-UE flag a byte scan of an earlier Service Request had set, with a bitmap of
+    /// a session list nothing filled: every PSI inactive.
+    fn integrity_failure_service_reject() -> Vec<u8> {
+        gmm_build::build_service_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork, None)
     }
 
     /// Handle UE-initiated Deregistration Request (TS 24.501 Section 5.5.2.2):
@@ -13402,6 +13445,7 @@ impl NgapServer {
                 association_id,
                 ran_ue_ngap_id,
                 sessions,
+                mut accept,
             } => {
                 for (psi, sm_ref, _) in &sessions {
                     if waiting.contains(psi) {
@@ -13413,22 +13457,29 @@ impl NgapServer {
                         );
                     }
                 }
-                let activated: Vec<(u8, crate::context::SNssai, Vec<u8>)> = sessions
-                    .into_iter()
-                    .filter_map(|(psi, _, s_nssai)| match answers.remove(&psi) {
-                        Some(JoinAnswer::Activated(Ok(t))) => Some((psi, s_nssai, t)),
-                        Some(JoinAnswer::Activated(Err(e))) => {
-                            log::warn!("UE {amf_ue_ngap_id}: PSI {psi} UP activation failed: {e}");
-                            None
+                let mut activated: Vec<(u8, crate::context::SNssai, Vec<u8>)> = Vec::new();
+                for (psi, _, s_nssai) in sessions {
+                    match answers.remove(&psi) {
+                        Some(JoinAnswer::Activated(Ok(t))) => activated.push((psi, s_nssai, t)),
+                        other => {
+                            if let Some(JoinAnswer::Activated(Err(e))) = other {
+                                log::warn!(
+                                    "UE {amf_ue_ngap_id}: PSI {psi} UP activation failed: {e}"
+                                );
+                            }
+                            // TS 24.501 §8.2.17.3, §9.11.3.42: not re-established.
+                            if let Some(r) = accept.reactivation_result.as_mut() {
+                                *r |= 1 << psi;
+                            }
                         }
-                        _ => None,
-                    })
-                    .collect();
+                    }
+                }
                 self.finish_connected_service_request(
                     association_id,
                     amf_ue_ngap_id,
                     ran_ue_ngap_id,
                     activated,
+                    accept,
                 )
                 .await
             }
@@ -22794,6 +22845,45 @@ struct UpdatePlan {
     activate: Vec<(u8, String, crate::context::SNssai)>,
 }
 
+/// Which procedure's session IEs `reconcile_update_sessions` applies, for its logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionReconcile {
+    /// A mobility or periodic registration update (#759).
+    RegistrationUpdate,
+    /// A Service Request on the UE's NG connection.
+    ServiceRequest,
+}
+
+impl SessionReconcile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::RegistrationUpdate => "registration update",
+            Self::ServiceRequest => "Service Request",
+        }
+    }
+
+    /// Where TS 24.501 has the AMF release a session the UE reports inactive.
+    fn clause(self) -> &'static str {
+        match self {
+            Self::RegistrationUpdate => "TS 24.501 §5.5.1.3.4",
+            Self::ServiceRequest => "TS 24.501 §5.6.1.4.1",
+        }
+    }
+}
+
+/// The session IEs of a CM-CONNECTED Service Request's SERVICE ACCEPT
+/// (TS 24.501 §8.2.17): each is `Some` only when the request carried the IE that
+/// asks for it (§5.6.1.4.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ConnectedAccept {
+    /// The AMF's sessions after the request's releases (§8.2.17.2): when the
+    /// request carried a PDU session status.
+    pdu_session_status: Option<u16>,
+    /// Bit n set: PSI n's user plane was not re-established (§8.2.17.3,
+    /// §9.11.3.42): when the request carried an Uplink data status.
+    reactivation_result: Option<u16>,
+}
+
 /// What `reconcile_update_sessions` did (#759).
 struct UpdateSessionOutcome {
     /// The PDU session status for the Accept: `Some` when the UE sent one.
@@ -22891,37 +22981,6 @@ pub(crate) fn service_request_session_ies(
         uplink_data_status: sr.uplink_data_status.map(|u| u.psi),
         pdu_session_status: sr.pdu_session_status.map(|p| p.psi),
     }
-}
-
-/// The sessions a CM-CONNECTED Service Request re-activates: each PSI in the
-/// Uplink data status that the AMF holds an SM context for (TS 23.502 §4.2.3.2).
-/// Release on PDU session status is the CM-IDLE path's job.
-pub(crate) fn connected_sessions_to_activate(
-    amf_ue_ngap_id: u64,
-    held: &[(u8, Option<String>, crate::context::SNssai)],
-    uplink_data_status: Option<u16>,
-) -> Vec<(u8, String, crate::context::SNssai)> {
-    let plan = plan_service_request_sessions(
-        &held.iter().map(|(psi, _, _)| *psi).collect::<Vec<_>>(),
-        ServiceRequestSessionIes {
-            uplink_data_status,
-            pdu_session_status: None,
-        },
-        &[],
-    );
-    plan.activate
-        .into_iter()
-        .filter_map(|psi| match held.iter().find(|(p, _, _)| *p == psi) {
-            Some((_, Some(r), s_nssai)) => Some((psi, r.clone(), s_nssai.clone())),
-            _ => {
-                log::warn!(
-                    "UE {amf_ue_ngap_id}: Service Request asks to activate PSI {psi}, which has \
-                     no SM context"
-                );
-                None
-            }
-        })
-        .collect()
 }
 
 /// What a Service Request asks of the AMF's sessions (#518).
@@ -31794,8 +31853,15 @@ mod tests {
         let mut nas = vec![0x7E, 0x00, 0x4C, 0x10, 0x00, 0x07, 0xF4, 0x55, 0x6A];
         nas.extend_from_slice(&tmsi.to_be_bytes());
         nas.extend_from_slice(&[0x40, 0x02, 0x20, 0x00, 0x50, 0x02, 0x20, 0x00]);
-        let sessions = ngap.connected_service_request_sessions(ue, &nas);
-        ngap.start_connected_reactivations(assoc, ue, 51, sessions);
+        let ies = ngap.connected_service_request_ies(ue, &nas, security_header::PLAIN_NAS_MESSAGE);
+        let plan = ngap.reconcile_update_sessions(ue, ies, None, SessionReconcile::ServiceRequest);
+        ngap.start_connected_reactivations(
+            assoc,
+            ue,
+            51,
+            plan.activate,
+            ConnectedAccept::default(),
+        );
         ngap.sbi_offload.settle().await;
 
         let seq: Vec<(String, Instant)> = seen
@@ -42842,7 +42908,7 @@ mod tests {
         // The message the exception sends, asserted on the bytes rather than on a log
         // line. The send itself cannot succeed here (the test server has no association),
         // which is why the assertion is on what is BUILT.
-        let reject = ngap.integrity_failure_service_reject(amf_ue_ngap_id);
+        let reject = NgapServer::integrity_failure_service_reject();
         assert_eq!(
             reject.get(2).copied(),
             Some(message_type::SERVICE_REJECT),
@@ -42853,6 +42919,11 @@ mod tests {
             Some(GmmCause::UeIdentityCannotBeDerivedByTheNetwork as u8),
             "TS 24.501 §4.4.4.3 names 5GMM cause #9, not a discard"
         );
+        // #2298: and nothing after the cause. The request failed the integrity check,
+        // so its IEs are not acted on; a PDU session status here used to come from a
+        // per-UE flag an earlier Service Request's byte scan had set (TS 24.501
+        // §5.6.1.5).
+        assert_eq!(reject, vec![0x7E, 0x00, 0x4D, 0x09], "{reject:02x?}");
 
         // And the handler reaches that branch for this message type.
         assert_eq!(
@@ -43104,23 +43175,6 @@ mod tests {
     }
 
     // ---- #406: the AMF learns a location from every message that reports one ----
-
-    /// A CM-CONNECTED Service Request re-activates exactly the held sessions its
-    /// Uplink data status names (TS 23.502 §4.2.3.2; nextgsim #288).
-    #[test]
-    fn a_connected_service_request_activates_the_sessions_with_uplink_data() {
-        let slice = crate::context::SNssai { sst: 1, sd: None };
-        let held = vec![
-            (1u8, Some("ref-1".to_string()), slice.clone()),
-            (2u8, Some("ref-2".to_string()), slice.clone()),
-            (3u8, None, slice.clone()),
-        ];
-        // PSI 1 and PSI 3 have uplink data; PSI 3 has no SM context.
-        let picked = connected_sessions_to_activate(7, &held, Some((1 << 1) | (1 << 3)));
-        let picked: Vec<(u8, String)> = picked.into_iter().map(|(p, r, _)| (p, r)).collect();
-        assert_eq!(picked, vec![(1, "ref-1".to_string())]);
-        assert!(connected_sessions_to_activate(7, &held, None).is_empty());
-    }
 
     /// #669: Update/Release for an SM context go to the SMF that created it, not to
     /// `SMF_SBI_ADDR`; a context with no recorded owner keeps the old fallback.
