@@ -29,16 +29,21 @@
 //!   mapping retrieval. This tree has no GMLC; lmfd resolves the mapping for the
 //!   SL-RTT ranging it performs (TS 23.586 §4.3.9 has the GMLC do it on its
 //!   behalf), so the LMF is admitted too, a stated stand-in. Any other caller is
-//!   refused (403), on the verified NF type
-//!   ([`nextgcore_sbi::owner_binding::nf_type_refusal`]), before the body is
-//!   read.
+//!   refused (403), on the verified NF type (the rule of
+//!   [`nextgcore_sbi::owner_binding::nf_type_refusal`], for either type, in one
+//!   pass: [`consumer_refusal`]), before the body is read.
 //! - **Not served:** the `fetch` custom operation (§5.6.4.2, a V-NEF fetching a
 //!   roaming UE's SUPI), which #2271 does not ask for: the router answers 404.
 //! - **Errors:** an unparseable body is 400 (INVALID_MSG_FORMAT), a body with
-//!   none or both identifiers 400 (MANDATORY_IE_INCORRECT); a UDR this NEF has
-//!   no address for, cannot reach, or that answers anything but 200 or 404 gives
-//!   503. TS 29.591 defines no application errors for this API (Table
-//!   5.6.7.3-1).
+//!   none or both identifiers 400 (MANDATORY_IE_INCORRECT). TS 29.591 defines no
+//!   application errors for this API (Table 5.6.7.3-1), so a UDR failure gets the
+//!   TS 29.500 Table 5.2.7.2-1 cause that says what happened (R1 on #2300): the
+//!   UDR answered 5xx, 502 INBOUND_SERVER_ERROR; it could not be reached, 504
+//!   TARGET_NF_NOT_REACHABLE; no UDR is configured, or it answered anything else
+//!   but 200 or 404, 500 SYSTEM_FAILURE.
+//! - **Supported features:** Table 5.6.8-1 defines none. A request that offers
+//!   `suppFeat` (a hex bitmask, TS 29.571 `SupportedFeatures`) gets the common
+//!   ones back, `"0"` (TS 29.500 §6.6.2); a malformed one is 400.
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_bad_request, send_error, send_method_not_allowed};
@@ -73,8 +78,11 @@ pub enum MapUeIdQuery {
 /// `appLayerId` and `gpsi`. Both are identifiers this core can carry in a
 /// query (the identity character set), and the GPSI is one it can name
 /// (`msisdn-` or `extid-`, TS 29.571 `Gpsi`), as for the provisioning
-/// ([`crate::ueid_mapping::mapping_of`]). `Err((cause, detail))`.
-pub fn parse_map_ue_id_info(body: Option<&str>) -> Result<MapUeIdQuery, (&'static str, String)> {
+/// ([`crate::ueid_mapping::mapping_of`]). Also whether it offered `suppFeat`.
+/// `Err((cause, detail))`.
+pub fn parse_map_ue_id_info(
+    body: Option<&str>,
+) -> Result<(MapUeIdQuery, bool), (&'static str, String)> {
     let raw = body.ok_or(("MANDATORY_IE_MISSING", "missing request body".to_string()))?;
     let v: Value = serde_json::from_str(raw)
         .ok()
@@ -93,7 +101,19 @@ pub fn parse_map_ue_id_info(body: Option<&str>) -> Result<MapUeIdQuery, (&'stati
             )),
         }
     };
-    match (field("appLayerId")?, field("gpsi")?) {
+    // TS 29.571 SupportedFeatures: a hex bitmask. Offered, it is answered with
+    // the common features (TS 29.500 §6.6.2).
+    let supp_feat = match v.get("suppFeat") {
+        None => false,
+        Some(Value::String(f)) if f.chars().all(|c| c.is_ascii_hexdigit()) => true,
+        Some(_) => {
+            return Err((
+                "MANDATORY_IE_INCORRECT",
+                "suppFeat is not a SupportedFeatures hex string (TS 29.571)".to_string(),
+            ))
+        }
+    };
+    let query = match (field("appLayerId")?, field("gpsi")?) {
         (Some(_), Some(_)) => Err((
             "MANDATORY_IE_INCORRECT",
             "appLayerId and gpsi are mutually exclusive (TS 29.591 §5.6.6.2.4)".to_string(),
@@ -110,8 +130,13 @@ pub fn parse_map_ue_id_info(body: Option<&str>) -> Result<MapUeIdQuery, (&'stati
             "MANDATORY_IE_INCORRECT",
             format!("gpsi {gpsi:?} is not a GPSI (msisdn- or extid-)"),
         )),
-    }
+    }?;
+    Ok((query, supp_feat))
 }
+
+/// The features this NEF supports for Nnef_UEId: none, Table 5.6.8-1 defines
+/// none (TS 29.571 `SupportedFeatures`, "0").
+pub const SUPPORTED_FEATURES: &str = "0";
 
 /// The counterparts a TS 29.519 `array(UeIdMappingInfo)` gives `query`: the
 /// distinct Application Layer IDs mapped to its GPSI, or the distinct GPSIs
@@ -139,15 +164,37 @@ pub fn counterparts(body: &Value, query: &MapUeIdQuery) -> Vec<String> {
     out
 }
 
+/// Why the UDR's mappings could not be read: the TS 29.500 Table 5.2.7.2-1
+/// status, title and cause, and the detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdrFailure {
+    pub status: u16,
+    pub title: &'static str,
+    pub cause: &'static str,
+    pub detail: String,
+}
+
+impl UdrFailure {
+    fn system(detail: impl Into<String>) -> Self {
+        Self {
+            status: 500,
+            title: "Internal Server Error",
+            cause: "SYSTEM_FAILURE",
+            detail: detail.into(),
+        }
+    }
+}
+
 /// The UDR's UE ID mappings for `query`, as its JSON array, or why there are
-/// none to read (`Err`, a 503).
-async fn udr_read(query: &MapUeIdQuery) -> Result<Value, String> {
+/// none to read ([`UdrFailure`]).
+async fn udr_read(query: &MapUeIdQuery) -> Result<Value, UdrFailure> {
     let udr = nef_self()
         .read()
         .ok()
         .and_then(|c| c.udr_uri())
-        .ok_or("no UDR is configured (--udr-uri)")?;
-    let (host, port) = crate::parse_host_port(&udr).ok_or("invalid UDR URI")?;
+        .ok_or_else(|| UdrFailure::system("no UDR is configured (--udr-uri)"))?;
+    let (host, port) =
+        crate::parse_host_port(&udr).ok_or_else(|| UdrFailure::system("invalid UDR URI"))?;
     let client = crate::service_client(&host, port, NfType::Udr);
     let filter = match query {
         MapUeIdQuery::ByGpsi(g) => {
@@ -165,16 +212,70 @@ async fn udr_read(query: &MapUeIdQuery) -> Result<Value, String> {
             "/nudr-dr/v2/application-data/ueid-mappings?{filter}"
         ))
         .await
-        .map_err(|e| format!("UDR read failed: {e}"))?;
+        .map_err(|e| UdrFailure {
+            status: 504,
+            title: "Gateway Timeout",
+            cause: "TARGET_NF_NOT_REACHABLE",
+            detail: format!("UDR read failed: {e}"),
+        })?;
     match resp.status {
         200 => serde_json::from_str::<Value>(resp.http.content.as_deref().unwrap_or(""))
             .ok()
             .filter(Value::is_array)
-            .ok_or_else(|| "the UDR's answer is not a JSON array".to_string()),
+            .ok_or_else(|| UdrFailure::system("the UDR's answer is not a JSON array")),
         // TS 29.519 §6.2.26: no mapping held for the filter.
         404 => Ok(Value::Array(Vec::new())),
-        s => Err(format!("UDR read answered {s}")),
+        s @ 500..=599 => Err(UdrFailure {
+            status: 502,
+            title: "Bad Gateway",
+            cause: "INBOUND_SERVER_ERROR",
+            detail: format!("UDR read answered {s}"),
+        }),
+        s => Err(UdrFailure::system(format!("UDR read answered {s}"))),
     }
+}
+
+/// The 403 for a caller that is neither a GMLC nor an LMF, or `None` to go on
+/// (#2271; R1 on #2300: one pass for both types, one refusal).
+///
+/// The rule is `owner_binding::nf_type_refusal_with`'s, for a set of types:
+/// - a caller whose credentials are no identity is refused;
+/// - a typed, non-relay client certificate decides by its own NF types;
+/// - otherwise the token's verified subject must be one the NRF lists as one of
+///   the types (cached by `owner_binding`), and a failed lookup refuses;
+/// - under the dev profile, a caller with neither a token nor a typed
+///   certificate (plaintext, nothing to verify) is admitted, as there.
+pub async fn consumer_refusal(request: &SbiRequest) -> Option<SbiResponse> {
+    use nextgcore_sbi::owner_binding as ob;
+    const OPERATION: &str = "Nnef_UEId UE ID mapping retrieval";
+    let production = ob::identity_required();
+    let forbidden = |why: &str| {
+        log::debug!("{OPERATION} refused: {why}");
+        Some(nextgcore_sbi::server::send_forbidden(
+            &format!("{OPERATION}: {why}"),
+            None,
+        ))
+    };
+    if let Err(why) = ob::verified_consumer_id_with(request, production) {
+        return forbidden(&why);
+    }
+    let types = &request.peer_cert_nf_types;
+    let typed_certificate = !types.is_empty() && !ob::is_relay_certificate(types);
+    let token = request
+        .oauth2_subject
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !production && !token && !typed_certificate {
+        return None;
+    }
+    let mut why = Vec::new();
+    for nf_type in CONSUMERS {
+        match ob::verified_nf_type_with(request, *nf_type, production).await {
+            Ok(()) => return None,
+            Err(e) => why.push(e),
+        }
+    }
+    forbidden(&why.join("; "))
 }
 
 /// `/nnef-ueid/v1/get-ueid-mapping`, as dispatched by the router.
@@ -183,44 +284,32 @@ pub async fn route(method: &str, request: &SbiRequest) -> SbiResponse {
         return send_method_not_allowed(method, GET_UEID_MAPPING);
     }
     // The consumer's NF type first, before anything is read (module docs).
-    let mut refusal = None;
-    for nf_type in CONSUMERS {
-        match nextgcore_sbi::owner_binding::nf_type_refusal(
-            request,
-            *nf_type,
-            "Nnef_UEId UE ID mapping retrieval",
-        )
-        .await
-        {
-            None => {
-                refusal = None;
-                break;
-            }
-            Some(r) => refusal = Some(r),
-        }
-    }
-    if let Some(r) = refusal {
+    if let Some(r) = consumer_refusal(request).await {
         return r;
     }
-    let query = match parse_map_ue_id_info(request.http.content.as_deref()) {
+    let (query, supp_feat) = match parse_map_ue_id_info(request.http.content.as_deref()) {
         Ok(q) => q,
         Err((cause, detail)) => return send_bad_request(&detail, Some(cause)),
     };
     let body = match udr_read(&query).await {
         Ok(b) => b,
-        Err(e) => {
-            log::warn!("Nnef_UEId UE ID mapping retrieval: {e}");
-            return send_error(503, "Service Unavailable", &e, None);
+        Err(f) => {
+            log::warn!("Nnef_UEId UE ID mapping retrieval: {}", f.detail);
+            return send_error(f.status, f.title, &f.detail, Some(f.cause));
         }
     };
     let found = counterparts(&body, &query);
     match found.as_slice() {
         [] => SbiResponse::with_status(204),
         [one] => {
-            let answer = match query {
+            let mut answer = match query {
                 MapUeIdQuery::ByGpsi(_) => serde_json::json!({ "appLayerId": one }),
                 MapUeIdQuery::ByAppLayerId(_) => serde_json::json!({ "gpsi": one }),
             };
+            // TS 29.500 §6.6.2: the features both support; Table 5.6.8-1 has none.
+            if supp_feat {
+                answer["suppFeat"] = serde_json::json!(SUPPORTED_FEATURES);
+            }
             SbiResponse::with_status(200).with_body(answer.to_string(), "application/json")
         }
         many => {
@@ -417,12 +506,16 @@ mod tests {
     }
 
     /// **#2271.** No UE is named when the mapping is not 1:1 (TS 29.522
-    /// §4.4.32.1): two IDs on one GPSI is 500. A UDR that fails, or that this NEF
-    /// has no address for, is 503: the consumer is told there is no answer, not
-    /// that there is no mapping.
+    /// §4.4.32.1): two IDs on one GPSI is 500. A UDR failure is told apart, with
+    /// the TS 29.500 Table 5.2.7.2-1 cause that says what happened (R1 on
+    /// #2300): the UDR answered 5xx, 502 INBOUND_SERVER_ERROR; it could not be
+    /// reached, 504 TARGET_NF_NOT_REACHABLE; no UDR is configured, 500
+    /// SYSTEM_FAILURE. The consumer is told there is no answer, not that there is
+    /// no mapping.
     ///
     /// REVERT-VERIFIED: with the first of several counterparts returned, the 1:N
-    /// GPSI gets a 200 ("not 1:1").
+    /// GPSI gets a 200 ("not 1:1"); with every UDR failure a 503 again, "the UDR
+    /// answered 5xx" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // the std guard serialises the NEF context
     async fn no_ue_is_named_without_a_1_to_1_mapping_or_a_udr_2271() {
@@ -440,14 +533,67 @@ mod tests {
         let resp = route("POST", &from(LMF_2271, json!({"gpsi": "msisdn-42271"}))).await;
         assert_eq!(resp.status, 500, "not 1:1: {:?}", resp.http.content);
 
-        let (_d, down, _) = udr(Vec::new(), true).await;
-        reset_with(Some(&down));
+        let cause = |r: &SbiResponse| body(r)["cause"].as_str().unwrap_or("").to_string();
+        let (_d, failing, _) = udr(Vec::new(), true).await;
+        reset_with(Some(&failing));
         let resp = route("POST", &from(LMF_2271, json!({"gpsi": "msisdn-42271"}))).await;
-        assert_eq!(resp.status, 503, "the UDR failed");
+        assert_eq!(
+            (resp.status, cause(&resp).as_str()),
+            (502, "INBOUND_SERVER_ERROR"),
+            "the UDR answered 5xx"
+        );
+
+        let gone = nextgcore_sbi::test_support::down_port();
+        reset_with(Some(&format!("http://127.0.0.1:{}", gone.port())));
+        let resp = route("POST", &from(LMF_2271, json!({"gpsi": "msisdn-42271"}))).await;
+        assert_eq!(
+            (resp.status, cause(&resp).as_str()),
+            (504, "TARGET_NF_NOT_REACHABLE"),
+            "the UDR cannot be reached"
+        );
 
         reset_with(None);
         let resp = route("POST", &from(LMF_2271, json!({"gpsi": "msisdn-42271"}))).await;
-        assert_eq!(resp.status, 503, "no UDR configured");
+        assert_eq!(
+            (resp.status, cause(&resp).as_str()),
+            (500, "SYSTEM_FAILURE"),
+            "no UDR configured"
+        );
+    }
+
+    /// **#2271 (R1 on #2300), TS 29.500 §6.6.2.** A request offering `suppFeat`
+    /// gets the features both support back: none, Table 5.6.8-1 defines none, so
+    /// `"0"`. One that does not offer it gets no `suppFeat`, and a malformed one
+    /// is 400.
+    ///
+    /// REVERT-VERIFIED: with `suppFeat` ignored, the answer carries none ("the
+    /// common features").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the std guard serialises the NEF context
+    async fn offered_supported_features_are_answered_2271() {
+        let _g = crate::context::lock_nef_context_for_test();
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(LMF_2271, NfType::Lmf);
+        let (_u, uri, _) = udr(vec![mapping("ue-g-2271", "msisdn-72271")], false).await;
+        reset_with(Some(&uri));
+        let resp = route(
+            "POST",
+            &from(LMF_2271, json!({"gpsi": "msisdn-72271", "suppFeat": "1"})),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        assert_eq!(
+            body(&resp),
+            json!({"appLayerId": "ue-g-2271", "suppFeat": "0"}),
+            "the common features"
+        );
+        let resp = route("POST", &from(LMF_2271, json!({"gpsi": "msisdn-72271"}))).await;
+        assert_eq!(body(&resp), json!({"appLayerId": "ue-g-2271"}));
+        let resp = route(
+            "POST",
+            &from(LMF_2271, json!({"gpsi": "msisdn-72271", "suppFeat": "xyz"})),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{:?}", resp.http.content);
     }
 
     /// **#2271.** The router serves the custom operation at its TS 29.591 URI
