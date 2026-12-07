@@ -52,6 +52,16 @@ jobs:
         # not needed) and costs one extra compile of the workspace.
         run: cd src && cargo check --workspace --all-features --all-targets
 
+      - name: Every deploy profile's cargo feature is on in its build (#2308)
+        # The recipes build a profile as `-p <its NFs> --features <pkg>/<feature>`
+        # (deploy/eks/README.md, build-images.sh). #2308: upfd's self
+        # dev-dependency made Cargo read `nextgcore-upfd/compute-aware-upf` as
+        # that dependency's feature, so the 6G profile shipped a default upfd and
+        # every job above stayed green. This reads each profile's build (each
+        # demo overlay too) from Cargo's unit graph and fails on a named feature
+        # that is off. Nothing is compiled: a few seconds.
+        run: deploy/eks/lib/check-profile-features.sh
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -138,12 +148,17 @@ jobs:
         # memory" step prints. A shrinking margin then shows up as a number
         # before it shows up as a dead runner. The sampler outlives this step:
         # the runner reaps orphans only at job end.
+        #
+        # #2308: `--features nextgcore-upfd/test-support` runs upfd's own tests
+        # that need its test hooks (the in-process UPF, the per-session metrics),
+        # which a self dev-dependency used to enable. smfd's dev-dependency turns
+        # the feature on in this run anyway; the flag does not lean on that.
         run: |
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done > "$RUNNER_TEMP/mem.log" ) &
-          cd src && cargo test --workspace
+          cd src && cargo test --workspace --features nextgcore-upfd/test-support
 
       - name: cargo test smfd, one test thread (test-isolation guards)
         # #723, #979: smfd's `require_test_lock` guards (teardown_association, the
@@ -274,7 +289,9 @@ jobs:
         # #643: the workspace is warning-clean across all targets (tests
         # included), so any new warning fails the build. Test-serialisation
         # locks that are held across `.await` are tokio mutexes, not std ones.
-        run: cd src && cargo clippy --workspace --all-targets -- -D warnings
+        # #2308: upfd's own tests need its test-support feature, passed here
+        # rather than through a self dev-dependency.
+        run: cd src && cargo clippy --workspace --all-targets --features nextgcore-upfd/test-support -- -D warnings
 
       - name: cargo clippy (non-default features)
         # Same reasoning as the test job's non-default step: a gated module is
@@ -337,6 +354,7 @@ jobs:
         nextgcore-smfd:demo-d443a-edge-budget
         nextgcore-eesd:demo-d443a-edge-budget
         nextgcore-upfd:compute-aware-upf
+        nextgcore-upfd:compute-aware-upf,test-support
         nextgcore-udmd:nes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

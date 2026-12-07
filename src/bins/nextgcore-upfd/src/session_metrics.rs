@@ -55,7 +55,8 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Serialises the tests that set [`MODE`] (declared beside it). Also under the
 /// `test-support` feature (#2208, R41 on #2231): the binary's tests set the mode
-/// too, and they compile against this library without `cfg(test)`.
+/// too, and they compile against this library without `cfg(test)`. That feature
+/// comes from `--features`, not from a self dev-dependency (#2308).
 #[cfg(any(test, feature = "test-support"))]
 pub static MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

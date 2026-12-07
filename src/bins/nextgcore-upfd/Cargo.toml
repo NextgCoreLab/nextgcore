@@ -15,6 +15,15 @@ path = "src/lib.rs"
 name = "nextgcore-upfd"
 path = "src/main.rs"
 
+# #2208: the UPF run in-process through its library, as another crate's test runs
+# it, so it needs the library's test hooks the way another crate gets them: the
+# test-support feature. `cargo test -p nextgcore-upfd --features test-support`
+# runs it; the workspace test and clippy runs in CI pass the feature.
+[[test]]
+name = "in_process_upf_2208"
+path = "tests/in_process_upf_2208.rs"
+required-features = ["test-support"]
+
 [features]
 ## Issue #20: attach a Load Control Information IE (TS 29.244 7.4.3.2:
 ## Sequence Number + Metric = session-occupancy percentage from get_load())
@@ -24,8 +33,16 @@ path = "src/main.rs"
 ## Enable with: cargo build -p nextgcore-upfd --features compute-aware-upf
 compute-aware-upf = []
 ## #2208 (R41 on #2231): test-only items of the library (`session_metrics::
-## MODE_TEST_LOCK`), for the binary's own tests and for other crates' in-process
-## tests. Off in every production build.
+## MODE_TEST_LOCK`, the data plane's apply and mark delays, the PFCP server's
+## send stall), for the binary's own tests, this package's in-process test and
+## other crates' in-process tests. Off in every production build.
+##
+## #2308: enabled by the `--features` flag (`--features test-support`, or
+## `nextgcore-upfd/test-support` from a workspace run), never by a dev-dependency
+## of this package on itself. A self dev-dependency named `nextgcore-upfd` made
+## Cargo read every `--features nextgcore-upfd/<feature>` as a feature of that
+## dependency, which a non-test build never activates, so the 6G profile's
+## `nextgcore-upfd/compute-aware-upf` built a default upfd.
 test-support = []
 
 [dependencies]
@@ -51,8 +68,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-# The binary's tests compile against the library: they need its test-support items.
-nextgcore-upfd = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true
