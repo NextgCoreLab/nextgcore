@@ -238,6 +238,9 @@ struct MetricsSources {
     /// The forwarding data plane whose `stats` are rendered as the
     /// `upf_dataplane_*_total` counters (#581). The same `Arc` the forwarding task runs.
     data_plane: Arc<DataPlane>,
+    /// #2287: how long PFCP responses waited for the data plane to apply their
+    /// change. The server's own handle.
+    apply_wait: Arc<pfcp_path::ApplyWaitStats>,
 }
 
 static METRICS_SOURCES: std::sync::OnceLock<MetricsSources> = std::sync::OnceLock::new();
@@ -287,6 +290,11 @@ fn render_metrics() -> String {
             session_metrics::render(mode, &src.data_plane.sessions.sessions_snapshot())
         }
     };
+    // #2287: before install no response has waited, so zeros are accurate.
+    let apply_wait = match METRICS_SOURCES.get() {
+        Some(src) => src.apply_wait.render_prometheus(),
+        None => pfcp_path::ApplyWaitStats::default().render_prometheus(),
+    };
     let unauthorized = pfcp_path::PFCP_UNAUTHORIZED.load(Ordering::Relaxed);
     // #1368: the families every NF serves first (NRF client, process; the UPF serves
     // no SBI, so its SBI families stay empty), then the UPF's own.
@@ -309,6 +317,7 @@ fn render_metrics() -> String {
          # TYPE upf_up gauge\n\
          upf_up 1\n"
     ));
+    body.push_str(&apply_wait);
     body.push_str(&dataplane);
     body.push_str(&per_session);
     body
@@ -554,6 +563,7 @@ async fn main() -> Result<()> {
         associated: pfcp_server.associated_handle(),
         sessions: pfcp_server.session_count_handle(),
         data_plane: data_plane.clone(),
+        apply_wait: pfcp_server.apply_wait_handle(),
     });
 
     // #2208: the UPF's tasks, started by the library so an in-process test runs the
@@ -973,6 +983,10 @@ mod tests {
             "# TYPE upf_dataplane_ul_packets_total counter",
             "upf_dataplane_ul_packets_total 0",
             "upf_dataplane_dl_packets_total 0",
+            // #2287: no response has waited for the data plane yet.
+            "# TYPE upf_pfcp_apply_wait_seconds histogram",
+            "upf_pfcp_apply_wait_seconds_count 0",
+            "upf_pfcp_responses_awaiting_apply 0",
         ] {
             assert!(
                 body.contains(expected),
@@ -987,10 +1001,12 @@ mod tests {
         dp.stats.ul_packets.store(20, Ordering::Relaxed);
         dp.stats.ul_bytes.store(1680, Ordering::Relaxed);
         dp.stats.dl_packets.store(19, Ordering::Relaxed);
+        let apply_wait = Arc::new(pfcp_path::ApplyWaitStats::default());
         let _ = METRICS_SOURCES.set(MetricsSources {
             associated: associated.clone(),
             sessions,
             data_plane: dp.clone(),
+            apply_wait: apply_wait.clone(),
         });
         let body = render_metrics();
         assert!(
@@ -1027,6 +1043,21 @@ mod tests {
             render_metrics().contains("upf_dataplane_dl_packets_total 20"),
             "the data-plane counters must be re-read on every scrape"
         );
+
+        // #2287: the apply waits come from the server's installed handle, live.
+        apply_wait.observe(std::time::Duration::from_millis(40));
+        let body = render_metrics();
+        for expected in [
+            "upf_pfcp_apply_wait_seconds_bucket{le=\"0.01\"} 0",
+            "upf_pfcp_apply_wait_seconds_bucket{le=\"0.05\"} 1",
+            "upf_pfcp_apply_wait_seconds_bucket{le=\"+Inf\"} 1",
+            "upf_pfcp_apply_wait_seconds_count 1",
+        ] {
+            assert!(
+                body.contains(expected),
+                "missing {expected} after an apply wait, in:\n{body}"
+            );
+        }
 
         // #1455: the per-session families. In this test because they read the same
         // once-installed `METRICS_SOURCES`.

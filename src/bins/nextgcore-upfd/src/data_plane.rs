@@ -3698,6 +3698,14 @@ pub struct DataPlane {
     pub sessions: SessionManager,
     /// Shutdown flag
     pub shutdown: Arc<AtomicBool>,
+    /// #2287, tests: how long the runtime waits before applying each session
+    /// event, to make a slow data plane deterministic.
+    #[cfg(any(test, feature = "test-support"))]
+    apply_delay_for_test: std::sync::Mutex<Option<std::time::Duration>>,
+    /// #2287 (R1 M1), tests: how long the runtime waits after applying each session
+    /// event before it reports it applied, to make a slow report deterministic.
+    #[cfg(any(test, feature = "test-support"))]
+    mark_delay_for_test: std::sync::Mutex<Option<std::time::Duration>>,
     /// Statistics
     pub stats: DataPlaneStats,
     /// Channel toward the PFCP layer for Session Report triggers
@@ -4085,9 +4093,50 @@ fn drop_log_lines(
 pub const DROPS_BY_REASON_METRIC: &str = "upf_dataplane_dropped_packets_by_reason_total";
 
 impl DataPlane {
+    /// #2287, tests: delay the runtime's apply of each session event by `d`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_apply_delay_for_test(&self, d: Option<std::time::Duration>) {
+        *self
+            .apply_delay_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = d;
+    }
+
+    /// The delay [`Self::set_apply_delay_for_test`] set.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_delay_for_test(&self) -> Option<std::time::Duration> {
+        *self
+            .apply_delay_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// #2287 (R1 M1), tests: delay the runtime's report that a session event is
+    /// applied by `d`, after the apply (and whatever reports it raised).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_mark_delay_for_test(&self, d: Option<std::time::Duration>) {
+        *self
+            .mark_delay_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = d;
+    }
+
+    /// The delay [`Self::set_mark_delay_for_test`] set.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_delay_for_test(&self) -> Option<std::time::Duration> {
+        *self
+            .mark_delay_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Create a new data plane context
     pub fn new(shutdown: Arc<AtomicBool>) -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            apply_delay_for_test: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            mark_delay_for_test: std::sync::Mutex::new(None),
             tun: None,
             nat_exclude: Vec::new(),
             gtpu_socket: None,
