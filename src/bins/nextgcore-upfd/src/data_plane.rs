@@ -2670,6 +2670,28 @@ pub struct DataPlaneSession {
 }
 
 impl DataPlaneSession {
+    /// [`DataPlane::take_urr_reports`] of this session, which need not be in the
+    /// session table any more: a Session Deletion takes its final reports from the
+    /// session it holds once the data plane has removed it, so they carry the usage
+    /// counted until the session stopped forwarding (#2301).
+    pub fn take_urr_reports(&self, only: Option<&[u32]>) -> Vec<UrrReportEntry> {
+        let urrs: Vec<(u32, Arc<DataPlaneUrr>)> = self
+            .urrs
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| only.is_none_or(|ids| ids.contains(id)))
+            .map(|(id, urr)| (*id, Arc::clone(urr)))
+            .collect();
+        urrs.into_iter()
+            .map(|(urr_id, urr)| {
+                let reason = urr.report_reason();
+                let usage = urr.take_report(false);
+                UrrReportEntry::new(self, urr_id, urr.next_ur_seqn(), usage, reason)
+            })
+            .collect()
+    }
+
     /// The session's UE IPv4 address, copied out of its lock.
     pub fn ue_ipv4(&self) -> Option<Ipv4Addr> {
         *self.ue_ipv4.read().unwrap()
@@ -5718,24 +5740,10 @@ impl DataPlane {
     /// `trigger` here only as a placeholder: the caller encodes the TERMR/IMMER
     /// trigger it is building.
     pub fn take_urr_reports(&self, upf_seid: u64, only: Option<&[u32]>) -> Vec<UrrReportEntry> {
-        let Some(session) = self.sessions.find_by_seid(upf_seid) else {
-            return Vec::new();
-        };
-        let urrs: Vec<(u32, Arc<DataPlaneUrr>)> = session
-            .urrs
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(id, _)| only.is_none_or(|ids| ids.contains(id)))
-            .map(|(id, urr)| (*id, Arc::clone(urr)))
-            .collect();
-        urrs.into_iter()
-            .map(|(urr_id, urr)| {
-                let reason = urr.report_reason();
-                let usage = urr.take_report(false);
-                UrrReportEntry::new(&session, urr_id, urr.next_ur_seqn(), usage, reason)
-            })
-            .collect()
+        self.sessions
+            .find_by_seid(upf_seid)
+            .map(|session| session.take_urr_reports(only))
+            .unwrap_or_default()
     }
 
     /// The sessions with at least one URR report due now, as `(upf_seid, smf_seid)`
