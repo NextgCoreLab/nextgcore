@@ -741,24 +741,67 @@ async fn register_self_instance() {
 /// and retrieves "subscription data by the UDM".
 const UDM_CONTEXT_WRITER_NF_TYPES: &[&str] = &["UDM"];
 
-/// #2079: why `request`, a write of the UDM's context data, may not be applied,
-/// or `None` if it may (or is not such a write). TS 29.504 §5.2.1.2: the UDR
-/// authorizes per data set and answers an illegal data access with an explicit
-/// cause.
+/// The one NF type that may use the resources a resource scope guards, the
+/// refusal's reason, and what the log calls the access (TS 29.504 §5.2.1.2:
+/// the UDR authorizes per data set). `None`: no NF-type rule here.
 ///
-/// Which writes: those [`nextgcore_sbi::resource_scope::required_resource_scope`]
-/// puts under `nudr-dr:subscription-data` or `...:registrations:write`, the
-/// same table the SBI server's scope gate and every consumer's token request
-/// read. GETs are not touched.
+/// - #2079: the UDM's context-data writes (`nudr-dr:subscription-data`,
+///   `...:registrations:write`); their GETs need no resource scope, so are not
+///   gated.
+/// - #2303: every method on the Ranging/SL UE ID mappings (the three
+///   `ueid-mappings` scopes). TS 23.586 §4.3.5 has the UDR store the mapping an
+///   AF provisions, and §4.3.7 has the NEF both request that store and read it
+///   to answer the GMLC (Nnef_UEId, TS 29.591); no other NF reads or writes it.
+///   The operator's pre-provisioning (§4.3.5 NOTE, TS 29.519 Table 5.2.x NOTE 2)
+///   is O&M: the state file, or plain HTTP under the `dev` profile.
+fn scope_owner(scope: &str) -> Option<(nextgcore_sbi::types::NfType, &'static str, &'static str)> {
+    use nextgcore_sbi::resource_scope::{
+        NUDR_DR_REGISTRATIONS_WRITE, NUDR_DR_SUBSCRIPTION_DATA, NUDR_DR_UEID_MAPPINGS_CREATE,
+        NUDR_DR_UEID_MAPPINGS_DELETE, NUDR_DR_UEID_MAPPINGS_READ,
+    };
+    use nextgcore_sbi::types::NfType;
+    if scope == NUDR_DR_SUBSCRIPTION_DATA || scope == NUDR_DR_REGISTRATIONS_WRITE {
+        return Some((
+            NfType::Udm,
+            "only the UDM writes this subscription-data context resource (TS 29.505)",
+            "UDM context write",
+        ));
+    }
+    if [
+        NUDR_DR_UEID_MAPPINGS_READ,
+        NUDR_DR_UEID_MAPPINGS_CREATE,
+        NUDR_DR_UEID_MAPPINGS_DELETE,
+    ]
+    .contains(&scope)
+    {
+        return Some((
+            NfType::Nef,
+            "only the NEF reads or writes the Ranging/SL UE ID mappings (TS 23.586 §4.3.5, \
+             §4.3.7)",
+            "UE ID mapping access",
+        ));
+    }
+    None
+}
+
+/// #2079, #2303: why `request`, an access to a resource only one NF type may
+/// use ([`scope_owner`]), may not be served, or `None` if it may (or is no such
+/// access). TS 29.504 §5.2.1.2: the UDR authorizes per data set and answers an
+/// illegal data access with an explicit cause.
+///
+/// Which accesses: those [`nextgcore_sbi::resource_scope::required_resource_scope`]
+/// puts under a scope [`scope_owner`] names, the same table the SBI server's
+/// scope gate and every consumer's token request read.
 ///
 /// The caller is read only from what this process verified, in this order:
 /// 1. a certificate and token naming different NF instances
 ///    (`owner_binding::verified_consumer_id`): refused;
 /// 2. a verified access token's scope must carry the resource scope
-///    (`token_grants`), which the NRF grants to the UDM alone
+///    (`token_grants`), which the NRF grants to the owning type alone
 ///    (`UDR_RESOURCE_SCOPES`, TS 29.510 NOTE 11): else 403 `insufficient_scope`;
 /// 3. and 4. are the shared NF-type gate, `owner_binding::nf_type_refusal_with(..,
-///    Udm, .., production)` (#2082, #2210: called, not copied):
+///    owner, .., production)` (#2082, #2210: called, not copied). Below, for the
+///    UDM; the NEF's rule is the same with NEF:
 /// 3. under the `dev` SBI profile (plaintext, nothing to verify) a caller with
 ///    no token and no certificate typing it is admitted;
 /// 4. otherwise the shared rule `owner_binding::verified_nf_type(.., Udm)`
@@ -772,26 +815,21 @@ const UDM_CONTEXT_WRITER_NF_TYPES: &[&str] = &["UDM"];
 ///
 /// A direct typed certificate is decided without an `.await` that yields, so
 /// such a refusal completes on its first poll.
-async fn udm_context_write_refusal(request: &SbiRequest, production: bool) -> Option<SbiResponse> {
+async fn data_access_refusal(request: &SbiRequest, production: bool) -> Option<SbiResponse> {
     use nextgcore_sbi::owner_binding;
-    use nextgcore_sbi::resource_scope::{
-        required_resource_scope, token_grants, NUDR_DR_REGISTRATIONS_WRITE,
-        NUDR_DR_SUBSCRIPTION_DATA,
-    };
-    let scope = match required_resource_scope(&request.header.method, &request.header.uri) {
-        Some(s) if s == NUDR_DR_SUBSCRIPTION_DATA || s == NUDR_DR_REGISTRATIONS_WRITE => s,
-        _ => return None,
-    };
+    use nextgcore_sbi::resource_scope::{required_resource_scope, token_grants};
+    let scope = required_resource_scope(&request.header.method, &request.header.uri)?;
+    let (owner, reason, access) = scope_owner(scope)?;
     if let Err(why) = owner_binding::verified_consumer_id_with(request, production) {
         // debug, not warn: a peer can send these at will (#1620 review m7).
-        log::debug!("UDM context write refused: {why}");
+        log::debug!("{access} refused: {why}");
         return Some(nextgcore_sbi::server::send_forbidden(&why, None));
     }
     if let Some(granted) = request.oauth2_scope.as_deref() {
         if !token_grants(granted, scope) {
             // The scope is a constant, but it is derived from the request URI, which
             // the #1018 log lint treats as a callback URI: the 403 body names it.
-            log::debug!("UDM context write refused: the token lacks the resource scope");
+            log::debug!("{access} refused: the token lacks the resource scope");
             return Some(
                 nextgcore_sbi::server::BearerRefusal::InsufficientScope {
                     scope: scope.to_string(),
@@ -805,22 +843,17 @@ async fn udm_context_write_refusal(request: &SbiRequest, production: bool) -> Op
         }
     }
     // #2210: steps 3 and 4 are the shared NF-type gate, not a copy of it, so
-    // this write follows every change to that rule. One `production` decides
+    // this access follows every change to that rule. One `production` decides
     // the identity and the type check alike.
-    owner_binding::nf_type_refusal_with(
-        request,
-        nextgcore_sbi::types::NfType::Udm,
-        "only the UDM writes this subscription-data context resource (TS 29.505)",
-        production,
-    )
-    .await
+    owner_binding::nf_type_refusal_with(request, owner, reason, production).await
 }
 
 /// SBI request handler for UDR
 async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
-    // #2079: a write of the UDM's context data from any other NF is refused
+    // #2079: a write of the UDM's context data from any other NF, and (#2303) any
+    // access to the UE ID mappings from an NF other than the NEF, is refused
     // before anything is routed, counted, stored or notified.
-    if let Some(refused) = udm_context_write_refusal(&request, production_profile()).await {
+    if let Some(refused) = data_access_refusal(&request, production_profile()).await {
         return refused;
     }
     // #1334: Nudr operations, counted by outcome.
@@ -5220,6 +5253,23 @@ const UDR_RESOURCE_SCOPES: &[(&str, &str, &str)] = &[
         nextgcore_sbi::resource_scope::NUDR_DR_REGISTRATIONS_WRITE,
         "UDM",
     ),
+    // #2303: the Ranging/SL UE ID mappings, the NEF's alone (TS 23.586 §4.3.5,
+    // §4.3.7; `scope_owner`).
+    (
+        "nudr-dr",
+        nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_READ,
+        "NEF",
+    ),
+    (
+        "nudr-dr",
+        nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_CREATE,
+        "NEF",
+    ),
+    (
+        "nudr-dr",
+        nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_DELETE,
+        "NEF",
+    ),
 ];
 
 /// The `allowedOperationsPerNfType` of UDR service `name`, or `None` when the
@@ -5696,7 +5746,12 @@ mod tests {
     /// `allowedOperationsPerNfType`, every NF type `allowedNfTypes` admits with
     /// the service-level scope (TS 29.510 Table 6.1.6.2.3-1 NOTE 11: a type left
     /// out would be barred from the whole service), and grants the
-    /// AuthenticationSubscription scopes to the UDM alone.
+    /// AuthenticationSubscription scopes to the UDM alone, and (#2303) the UE ID
+    /// mapping scopes to the NEF alone.
+    ///
+    /// REVERT-VERIFIED (#2303): without the NEF's entries in
+    /// `UDR_RESOURCE_SCOPES`, the NEF is registered with `nudr-dr` alone and
+    /// this fails at "the NEF's UE ID mapping scopes".
     #[test]
     fn the_profile_grants_the_auth_subscription_scopes_to_the_udm_only_1811() {
         use nextgcore_sbi::resource_scope::{
@@ -5737,8 +5792,18 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
+        assert_eq!(
+            ops["NEF"],
+            json!([
+                "nudr-dr",
+                nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_READ,
+                nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_CREATE,
+                nextgcore_sbi::resource_scope::NUDR_DR_UEID_MAPPINGS_DELETE
+            ]),
+            "the NEF's UE ID mapping scopes"
+        );
         assert_eq!(ops.len(), allowed.len(), "one entry per allowed NF type");
-        for nf_type in allowed.iter().filter(|t| **t != "UDM") {
+        for nf_type in allowed.iter().filter(|t| !["UDM", "NEF"].contains(*t)) {
             assert_eq!(ops[*nf_type], json!(["nudr-dr"]), "{nf_type}");
         }
         assert!(
@@ -8659,7 +8724,7 @@ udr:
             .build()
             .expect("runtime");
         let refused = |r: &SbiRequest, production: bool| {
-            rt.block_on(udm_context_write_refusal(r, production))
+            rt.block_on(data_access_refusal(r, production))
                 .map(|resp| resp.status)
         };
         let (pcf, udm, scp) = ("pcf-0001", "udm-0001", "scp-0001");
@@ -9673,6 +9738,227 @@ udr:
         assert_eq!(get("/m-a".into()).await.status, 404);
         let _ = client.delete(&format!("{base}/m-b")).await;
         udr.stop().await.expect("stop");
+    }
+
+    /// **#2303.** Only the NEF reads or writes the Ranging/SL UE ID mappings
+    /// (TS 23.586 §4.3.5, §4.3.7), through the REAL router behind the UDR's
+    /// OAuth2 listener. A PCF or an LMF holding every `ueid-mappings` scope (the
+    /// NRF grants them to the NEF alone; here forged) is refused 403 on the
+    /// collection and individual GET, a PUT that would replace or create a
+    /// mapping, and a DELETE, and nothing changes. A NEF token without the
+    /// resource scope is refused too. The NEF provisions, reads and deletes.
+    ///
+    /// REVERT-VERIFIED: with `scope_owner` naming no owner for the
+    /// `ueid-mappings` scopes, the PCF's collection GET is answered 200 and the
+    /// "refused" assertion fails; with `required_resource_scope` answering `None`
+    /// for `ueid-mappings`, the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_nef_reads_or_writes_the_ueid_mappings_2303() {
+        use nextgcore_sbi::resource_scope::{
+            NUDR_DR_UEID_MAPPINGS_CREATE as CREATE, NUDR_DR_UEID_MAPPINGS_DELETE as DELETE,
+            NUDR_DR_UEID_MAPPINGS_READ as READ,
+        };
+        use nextgcore_sbi::test_support::oauth2 as stand_in;
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let (udr_listener, udr_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let mut cfg = udr_oauth2_listener(NextgcoreSbiServerConfig::new(udr_addr));
+        cfg.oauth2_jwks = Some(stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID));
+        let udr = SbiServer::on_listener(cfg, udr_listener);
+        udr.start(udr_sbi_request_handler)
+            .await
+            .expect("UDR SBI server starts");
+        let client = SbiClient::with_host_port("127.0.0.1", udr_addr.port());
+        let (nef, pcf, lmf) = ("nef-2303", "pcf-2303", "lmf-2303");
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(nef, nextgcore_sbi::NfType::Nef);
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(pcf, nextgcore_sbi::NfType::Pcf);
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(lmf, nextgcore_sbi::NfType::Lmf);
+        let all = format!("nudr-dr {READ} {CREATE} {DELETE}");
+        let bearer = |sub: &str, scope: &str| {
+            format!(
+                "Bearer {}",
+                stand_in::es256_access_token_for(&sk, stand_in::TEST_NRF_KID, "UDR", scope, sub)
+            )
+        };
+        let send = |req: SbiRequest, auth: String| {
+            let req = req.with_header("authorization", auth);
+            let client = &client;
+            async move { client.send_request(req).await.expect("response") }
+        };
+        let base = "/nudr-dr/v2/application-data/ueid-mappings";
+        let one = format!("{base}/m-2303-a");
+        let mapping =
+            json!({"rsUeIdMappingInfo": {"appLayerId": "ue-a-2303", "gpsi": "msisdn-12303"}});
+        let hijack =
+            json!({"rsUeIdMappingInfo": {"appLayerId": "ue-a-2303", "gpsi": "msisdn-92303"}});
+        let other =
+            json!({"rsUeIdMappingInfo": {"appLayerId": "ue-b-2303", "gpsi": "msisdn-22303"}});
+
+        let put = |path: &str, body: &serde_json::Value| {
+            SbiRequest::put(path).with_json_body(body).expect("json")
+        };
+        let created = send(put(&one, &mapping), bearer(nef, &all)).await;
+        assert_eq!(
+            created.status, 201,
+            "the NEF provisions: {:?}",
+            created.http.content
+        );
+
+        for sub in [pcf, lmf] {
+            let attempts = [
+                (
+                    "GET",
+                    send(
+                        SbiRequest::get(format!("{base}?gpsis=msisdn-12303")),
+                        bearer(sub, &all),
+                    )
+                    .await,
+                ),
+                (
+                    "GET one",
+                    send(SbiRequest::get(&one), bearer(sub, &all)).await,
+                ),
+                (
+                    "PUT replace",
+                    send(put(&one, &hijack), bearer(sub, &all)).await,
+                ),
+                (
+                    "PUT create",
+                    send(put(&format!("{base}/m-2303-b"), &other), bearer(sub, &all)).await,
+                ),
+                (
+                    "DELETE",
+                    send(SbiRequest::delete(&one), bearer(sub, &all)).await,
+                ),
+            ];
+            for (what, r) in &attempts {
+                assert_eq!(r.status, 403, "refused: {sub} {what}: {:?}", r.http.content);
+            }
+        }
+        let unscoped = send(SbiRequest::get(&one), bearer(nef, "nudr-dr")).await;
+        assert_eq!(
+            unscoped.status, 403,
+            "the NEF's token without the resource scope: {:?}",
+            unscoped.http.content
+        );
+
+        let read = send(
+            SbiRequest::get(format!("{base}?gpsis=msisdn-12303")),
+            bearer(nef, &all),
+        )
+        .await;
+        assert_eq!(read.status, 200);
+        assert_eq!(
+            json_of(&read),
+            json!([mapping]),
+            "unchanged by the refused writes"
+        );
+        let absent = send(
+            SbiRequest::get(format!("{base}/m-2303-b")),
+            bearer(nef, &all),
+        )
+        .await;
+        assert_eq!(absent.status, 404, "a refused PUT created nothing");
+        let deleted = send(SbiRequest::delete(&one), bearer(nef, &all)).await;
+        assert_eq!(deleted.status, 204, "the NEF deletes");
+        udr.stop().await.expect("stop");
+    }
+
+    /// **#2303.** The NF-type half of the UE ID mapping gate, over the verified
+    /// identity alone, the #2079 rule with the NEF as the owner
+    /// (`owner_binding::nf_type_refusal_with`, called, not copied): a typed
+    /// certificate decides on the direct path, a relayed token behind an SCP;
+    /// production refuses a caller with neither, `dev` admits it (the operator's
+    /// pre-provisioning, TS 23.586 §4.3.5 NOTE); every method is gated.
+    ///
+    /// REVERT-VERIFIED: with `scope_owner` naming no owner for the
+    /// `ueid-mappings` scopes, the PCF certificate is admitted ("direct
+    /// certificate decides").
+    #[test]
+    fn the_verified_nf_type_decides_a_ueid_mapping_access_2303() {
+        use nextgcore_sbi::resource_scope::{
+            NUDR_DR_UEID_MAPPINGS_CREATE as CREATE, NUDR_DR_UEID_MAPPINGS_DELETE as DELETE,
+            NUDR_DR_UEID_MAPPINGS_READ as READ,
+        };
+        let base = "/nudr-dr/v2/application-data/ueid-mappings";
+        let one = format!("{base}/m-2303-c");
+        let all = format!("nudr-dr {READ} {CREATE} {DELETE}");
+        let req = |method: &str, cert: Option<(&str, &[&str])>, token: Option<(&str, &str)>| {
+            let mut r = match method {
+                "GET" => SbiRequest::get(base),
+                "PUT" => SbiRequest::put(&one),
+                _ => SbiRequest::delete(&one),
+            };
+            if let Some((id, types)) = cert {
+                r.peer_cert_nf_instance_id = Some(id.to_string());
+                r.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+            }
+            if let Some((sub, scope)) = token {
+                r.oauth2_subject = Some(sub.to_string());
+                r.oauth2_scope = Some(scope.to_string());
+            }
+            r
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let refused = |r: &SbiRequest, production: bool| {
+            rt.block_on(data_access_refusal(r, production))
+                .map(|resp| resp.status)
+        };
+        let (nef, pcf, scp) = ("nef-2303-c", "pcf-2303-c", "scp-2303-c");
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(nef, nextgcore_sbi::NfType::Nef);
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(pcf, nextgcore_sbi::NfType::Pcf);
+        for method in ["GET", "PUT", "DELETE"] {
+            for t in ["PCF", "UDM", "AUSF", "LMF", "GMLC", "AF"] {
+                assert_eq!(
+                    refused(&req(method, Some((pcf, &[t])), Some((pcf, &all))), true),
+                    Some(403),
+                    "direct certificate decides: {method} by a {t} certificate"
+                );
+            }
+            assert_eq!(
+                refused(&req(method, Some((nef, &["NEF"])), Some((nef, &all))), true),
+                None,
+                "{method} by the NEF"
+            );
+            assert_eq!(
+                refused(&req(method, Some((scp, &["SCP"])), Some((nef, &all))), true),
+                None,
+                "{method}: the NEF's token relayed by an SCP"
+            );
+            assert_eq!(
+                refused(&req(method, Some((scp, &["SCP"])), Some((pcf, &all))), true),
+                Some(403),
+                "{method}: a PCF's token relayed by an SCP"
+            );
+            assert_eq!(
+                refused(
+                    &req(method, Some((nef, &["NEF"])), Some((nef, "nudr-dr"))),
+                    true
+                ),
+                Some(403),
+                "{method}: the NEF's token without the resource scope"
+            );
+            assert_eq!(
+                refused(&req(method, None, None), true),
+                Some(403),
+                "{method}: production, no identity"
+            );
+            assert_eq!(
+                refused(&req(method, None, None), false),
+                None,
+                "{method}: dev, no identity (operator pre-provisioning)"
+            );
+        }
+        // Other application data stays ungated here.
+        assert_eq!(
+            refused(
+                &SbiRequest::put("/nudr-dr/v2/application-data/pfds/app-1"),
+                true
+            ),
+            None
+        );
     }
 
     /// #2260 (R48 MAJOR 2 on #2265): two writers mapping one Application Layer

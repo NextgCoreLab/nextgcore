@@ -5,9 +5,10 @@
 //! Application Layer ID and a GPSI (TS 23.586 §4.3.7 and §4.3.10). The NEF
 //! checks that the AF is authorised, and then stores the mapping in the UDR as
 //! application data (TS 29.519 §6.2.27,
-//! `PUT /nudr-dr/v2/application-data/ueid-mappings/{ueMappingId}`). lmfd reads
-//! the mapping from there to decide which Application Layer IDs a UE may report
-//! as (#2260).
+//! `PUT /nudr-dr/v2/application-data/ueid-mappings/{ueMappingId}`). The NEF
+//! alone reads it back (Nnef_UEId, [`crate::nnef_ueid`], #2271): udrd serves the
+//! mappings to no other NF (#2303). lmfd asks the NEF through that service to
+//! decide which Application Layer IDs a UE may report as (#2260).
 //!
 //! - **Collection** `{apiRoot}/3gpp-ueid/v1/{afId}/pp`:
 //!   - GET lists the AF's provisionings;
