@@ -1,7 +1,11 @@
-# NOT YET RUN: this file has not been brought up end to end (the validation
-# host has no docker compose); EKS (deploy/eks/overlays/demo-d443a-edge-budget)
-# is the only validated path. A manual run capturing the success signal is the
-# gate before anything claims compose support.
+# FIRST RUN (nextgsim#580, 2026-12-07, Docker 29.7 / Docker Desktop arm64): up
+# end to end. Every act gave EKS run 8's signal (Act 2: EES-SEL ...
+# selected=[eas-regional], eas-local's registration untouched). That run found
+# and fixed: dn could not be `internal` (below); the EAS healthcheck needed
+# CAP_KILL; and, outside this file, the EAS/EEC token target and the EEC's
+# https NRF literal (nextgsim#596: needs its nextgsim images, whose EAS and EEC
+# read the EES instance id set in configs/demo-d443a). Results: nextgsim's
+# docs-book/src/demos/d443a-edge-budget.md.
 #
 # D443A compose stack (nextgsim#471): eesd picks the edge server on a
 # UPF-measured communication + compute budget. The 5GC (smfd with N6 delay
@@ -11,7 +15,10 @@
 #
 # STANDALONE, NOT AN OVERLAY (the docker-compose.demo-n2ho.yml rule): the base
 # file publishes host ports, and compose merges `ports:` lists. This file
-# publishes nothing, and both networks are `internal` (no route off the host).
+# publishes nothing, and nothing in it has a route off the host: core is
+# `internal`; dn cannot be (#580, below), so every container on it runs
+# configs/demo-d443a/dn-isolate.sh first (no default route, the bridge gateway
+# prohibited, no IPv6; it refuses to run if a route off the host remains).
 # It shares the base stack's 172.23.0.0/24, so the two cannot run at once.
 #
 #   network  subnet          who
@@ -30,7 +37,11 @@
 # nfType "EES" at the NRF (the EES is not an NRF NF type, TS 29.510; the NRF
 # grants eees-* scopes only with such a producer, #1391).
 #
-# The acts (netem needs NET_ADMIN in these containers, and sch_netem on the host):
+# The acts (netem needs NET_ADMIN in these containers, and sch_netem on the host;
+# configs/demo-d443a/netem-preflight.sh checks both, by name, on a throwaway veth
+# (never eth0's qdiscs, so a recreated gnb-netem cannot undo Act 3), in each EAS
+# and in gnb-netem at start, and a CI job runs it first:
+#   docker compose -f docker-compose.demo-d443a.yml run --rm --no-deps --entrypoint sh eas-local /etc/d443a/netem-preflight.sh):
 #   Act 2  docker compose -f docker-compose.demo-d443a.yml exec eas-local tc qdisc change dev eth0 root netem delay 20ms   (its distance 4 -> 20 ms)
 #   Act 3  docker compose -f docker-compose.demo-d443a.yml exec gnb-netem tc qdisc add dev eth0 root netem delay 20ms
 #            (all of the gNB's egress, N3 included: netem only, no prio qdisc or u32 classifier)
@@ -407,10 +418,13 @@ services:
     command:
       - >-
         iptables -t nat -A POSTROUTING -s 10.60.0.0/24 -d 172.23.0.0/24 -j MASQUERADE &&
+        sh /etc/d443a/dn-isolate.sh upf &&
         exec nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 172.23.0.7 --gtpu-addr 172.23.0.7
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers 172.23.0.4
     volumes:
       - ./configs/5gc/upf.yaml:/etc/nextgcore/upf.yaml:ro
+      # dn's isolation (#580): no route off the host, the bridge gateway prohibited.
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
     networks:
       core:
         ipv4_address: 172.23.0.7
@@ -487,6 +501,8 @@ services:
     command: []
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
+      - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-local:/etc/nextgcore/certs:ro
@@ -494,7 +510,11 @@ services:
       dn:
         ipv4_address: 10.60.0.11
     healthcheck:
-      test: ["CMD-SHELL", "kill -0 1"]
+      # Not `kill -0 1` (#580, found by the first compose run): PID 1 is
+      # nr-she-eas as this EAS's own uid, and the check runs as root without
+      # CAP_KILL (cap_drop: ALL), so kill answered EPERM and the EAS never
+      # became healthy. Its name under /proc is readable without a capability.
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -535,6 +555,8 @@ services:
     command: []
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
+      - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-regional:/etc/nextgcore/certs:ro
@@ -542,7 +564,8 @@ services:
       dn:
         ipv4_address: 10.60.0.12
     healthcheck:
-      test: ["CMD-SHELL", "kill -0 1"]
+      # As eas-local's: no CAP_KILL here (#580).
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -583,6 +606,8 @@ services:
     command: []
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
+      - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-cloud:/etc/nextgcore/certs:ro
@@ -590,7 +615,8 @@ services:
       dn:
         ipv4_address: 10.60.0.13
     healthcheck:
-      test: ["CMD-SHELL", "kill -0 1"]
+      # As eas-local's: no CAP_KILL here (#580).
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -635,7 +661,11 @@ services:
     user: root
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
-    entrypoint: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $$!; done"]
+    # The netem preflight first (#580): without NET_ADMIN or sch_netem this exits
+    # at start with a named error, not at Act 3.
+    entrypoint: ["sh", "-c", "sh /etc/d443a/netem-preflight.sh gnb-netem || exit 1; trap 'exit 0' TERM; while :; do sleep 3600 & wait $$!; done"]
+    volumes:
+      - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
     depends_on:
       gnb:
         condition: service_healthy
@@ -681,14 +711,29 @@ networks:
   core:
     driver: bridge
     internal: true
+    enable_ipv6: false
     ipam:
       config:
         - subnet: 172.23.0.0/24
           gateway: 172.23.0.1
-  # The EAS data network (N6): the UPF and the three EASes only. No route off the host.
+  # The EAS data network (N6): the UPF and the three EASes only. NOT `internal`
+  # (#580, found by the first compose run): Docker drops every packet an internal
+  # bridge carries whose source or destination is outside the bridge's subnet
+  # (its DOCKER-INTERNAL chain), so the EASes' replies to the UEs (10.45.0.0/16)
+  # and their calls to core through the UPF never arrived. No route off the host
+  # all the same, but enforced by the containers, not by Docker: no published
+  # port, no masquerade, no IPv6, and every service on dn runs
+  # configs/demo-d443a/dn-isolate.sh before its process (no default route, the
+  # bridge gateway 10.60.0.1 prohibited, exit if a route off the host remains).
+  # The label names that guard; certs/check-compose-isolation.py asserts every
+  # service on this network mounts and runs it.
   dn:
     driver: bridge
-    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    labels:
+      nextg.route-guard: configs/demo-d443a/dn-isolate.sh
     ipam:
       config:
         - subnet: 10.60.0.0/24

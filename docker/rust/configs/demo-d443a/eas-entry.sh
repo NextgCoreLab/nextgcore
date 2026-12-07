@@ -10,6 +10,10 @@
 # on EKS each EAS publishes into a directory of its own).
 set -eu
 : "${EAS_DIST_MS:?}" "${EAS_UID:?}" "${EAS_ID:?}" "${EAS_IP:?}" "${EAS_MR:?}" "${EAS_AVL:?}" "${EAS_NF_ID:?}" "${D443A_MODE:?}"
+# dn is not `internal` (the compose file's networks, #580): no route off the host
+# all the same, enforced here (no default route, the bridge gateway prohibited,
+# no IPv4 or IPv6 route off the host, else this EAS does not run).
+sh /etc/d443a/dn-isolate.sh "${EAS_ID}"
 ip route replace 10.45.0.0/16 via 10.60.0.2
 # eesd and the NRF on core, through the UPF (which masquerades dn -> core).
 ip route replace 172.23.0.0/24 via 10.60.0.2
@@ -17,6 +21,8 @@ ip route replace 172.23.0.0/24 via 10.60.0.2
 # one way, so upfd's STAMP one-way N6 delay is half of it (local 4 -> 2 ms,
 # regional 6 -> 3, cloud 40 -> 20, the plan's Act 1 values). Act 2 changes
 # eas-local's to 20 ms (the header's act commands).
+# Fails loudly, by name, without NET_ADMIN or the host's sch_netem (#580).
+sh /etc/d443a/netem-preflight.sh "${EAS_ID}"
 tc qdisc add dev eth0 root netem delay "${EAS_DIST_MS:?}ms"
 # The shared JWK directory, sticky and world-writable like /tmp, so each EAS uid
 # publishes its own public JWK there (no CHOWN in this container).

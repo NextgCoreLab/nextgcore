@@ -38,6 +38,10 @@ data:
   eas.yaml: |
     ees:
       api_root: "http://ees.nextg-system.svc.cluster.local:7777"
+      # The EES stand-in's nfInstanceId (ees.yaml): the eees-easregistration
+      # token is requested for it (targetNfInstanceId, nextgsim#596); the NRF
+      # mints no token for the type "EES" (nextgcore#1753).
+      nf_instance_id: "6b1d7e3c-0000-4000-8000-00000000471e"
       oauth2:
         nrf: "https://nrf.nextg-system.svc.cluster.local:7777"
         nf_instance_id: "@ID@"

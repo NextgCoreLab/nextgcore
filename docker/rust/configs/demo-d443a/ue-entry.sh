@@ -19,6 +19,9 @@ eec:
   req_comp: 100
   deadline_ms: 15
   job_port: 9471
+  # The EES stand-in's nfInstanceId (ees-entry.sh): the EEC's token names it
+  # (targetNfInstanceId, nextgsim#596; no token for the type "EES", #1753).
+  ees_nf_instance_id: 6b1d7e3c-0000-4000-8000-00000000471e
   oauth2:
     nrf: "https://172.23.0.10:7777"
     nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec

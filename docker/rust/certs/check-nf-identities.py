@@ -20,7 +20,12 @@ compose files in step:
      (mounts it at /tls/<name>) and the service waits for it;
    - every UUID the service configures (its environment, its command, the
      host files it bind-mounts) is that row's nfInstanceId, and there is one:
-     whatever pins its ID, the certificate names the same;
+     whatever pins its ID, the certificate names the same. The one exception
+     is a PEER TARGET (nextgsim#580/#596): the producer instance an NF asks
+     the NRF for a token for (TS 29.510 targetNfInstanceId), under the key
+     `ees_nf_instance_id`, or `nf_instance_id` directly in an `ees:` block
+     (D443A's EAS and EEC naming the EES stand-in). It is exempt only where
+     it is so named, and it must itself be a table row's ID;
    - an NRF client other than the NRF names its pair and the trust anchor
      with NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / NEXTGCORE_NRF_TLS_CA.
    And every volume sbi-tls itself fills, in any compose file, is mounted
@@ -43,7 +48,8 @@ compose files in step:
    - <name> is a table row (or ca: the CA certificate alone, for a client
      that only discovers);
    - the container mounting it pins that row's nfInstanceId and no other
-     UUID (its env, args, command and the ConfigMap keys it reads), or, when
+     UUID (its env, args, command and the ConfigMap keys it reads; a peer
+     target as in rule 3 excepted, and checked to be a row), or, when
      one container hands several rows to processes of their own (the d443a
      EAS sidecar), each mounted row's ID is in what it configures;
    - a client other than the NRF names its pair and the CA with
@@ -191,6 +197,57 @@ def configured_text(service, read_file):
     return '\n'.join(parts)
 
 
+# nextgsim#580/#596: a PEER TARGET nfInstanceId, the producer instance an NF asks
+# the NRF for a token for (TS 29.510 targetNfInstanceId), not the NF's own.
+PEER_TARGET = re.compile(r'^\s*ees_nf_instance_id:\s*["\']?(%s)["\']?\s*(?:#.*)?$' % UUID.pattern)
+NF_ID_LINE = re.compile(r'^\s*nf_instance_id:\s*["\']?(%s)["\']?\s*(?:#.*)?$' % UUID.pattern)
+BLOCK_KEY = re.compile(r'^\s*([A-Za-z0-9_-]+):\s*(?:#.*)?$')
+
+
+def peer_target_lines(text):
+    """[(line number, uuid)] of every peer target in `text`: `ees_nf_instance_id:
+    <uuid>`, or `nf_instance_id: <uuid>` whose enclosing block (by indentation)
+    is `ees:`. Line based, since what an NF reads is often a template or a
+    shell heredoc rather than YAML: `oauth2.nf_instance_id`, the NF's own, is
+    not one."""
+    out, stack = [], []
+    for n, line in enumerate(text.split('\n')):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        m = PEER_TARGET.match(line)
+        if m:
+            out.append((n, m.group(1).lower()))
+            continue
+        m = NF_ID_LINE.match(line)
+        if m and stack and stack[-1][1] == 'ees':
+            out.append((n, m.group(1).lower()))
+            continue
+        b = BLOCK_KEY.match(line)
+        if b:
+            stack.append((indent, b.group(1)))
+    return out
+
+
+def without_peer_targets(text):
+    """`text` without its peer-target lines, so their IDs are not read as the
+    NF's own while the same ID anywhere else still is."""
+    drop = {n for n, _ in peer_target_lines(text)}
+    return '\n'.join(l for n, l in enumerate(text.split('\n')) if n not in drop)
+
+
+def check_peer_targets(where, table, text):
+    """Every peer target `text` names is a row of certs/nf-identities.txt: the
+    NF asks for a token for an NF whose certificate names that ID."""
+    ids = {want.lower() for _, want in table.values()}
+    return ['%s names %s as a peer target (ees_nf_instance_id / ees.nf_instance_id), '
+            'which no row of certs/nf-identities.txt has' % (where, u)
+            for _, u in peer_target_lines(text) if u not in ids]
+
+
 def depends_on(service):
     deps = service.get('depends_on') or {}
     return set(deps) if isinstance(deps, (dict, list)) else set()
@@ -243,7 +300,9 @@ def check_certificates(table, fname, services, read_file):
                               % (where, INIT, row, row))
             if INIT not in depends_on(service):
                 errors.append('%s does not depend on %s' % (where, INIT))
-            ids = {u.lower() for u in UUID.findall(configured_text(service, read_file))}
+            text = configured_text(service, read_file)
+            errors += check_peer_targets(where, table, text)
+            ids = {u.lower() for u in UUID.findall(without_peer_targets(text))}
             if not ids:
                 errors.append('%s pins no nfInstanceId; its certificate names urn:uuid:%s'
                               % (where, want))
@@ -406,7 +465,8 @@ def check_k8s(table, fname, docs):
                                   'certificate, or nf-tls-ca to discover only)' % where)
                 continue
             env = k8s_env(c)
-            ids = {u.lower() for u in UUID.findall(text)}
+            errors += check_peer_targets(where, table, text)
+            ids = {u.lower() for u in UUID.findall(without_peer_targets(text))}
             image = str(c.get('image', ''))
             uid = (c.get('securityContext') or {}).get(
                 'runAsUser', (pod.get('securityContext') or {}).get('runAsUser'))
@@ -464,7 +524,7 @@ def check_k8s(table, fname, docs):
                     allowlist = nrf_allowlist(k8s_texts(c, pod, configmaps))
                     errors += check_nrf_allowlist(w, table, allowlist)
                     ids = {u.lower() for t in k8s_texts(c, pod, configmaps)
-                           for u in UUID.findall(without_nrf_allowlist(t))}
+                           for u in UUID.findall(without_peer_targets(without_nrf_allowlist(t)))}
                 if not ids:
                     errors.append('%s pins no nfInstanceId; its certificate names urn:uuid:%s'
                                   % (w, want))
@@ -837,6 +897,35 @@ def self_test():
     for service, change, needle in cases3:
         errs = broken(service, change)
         assert any(needle in e for e in errs), (service, change, errs)
+    # nextgsim#580/#596: a peer target (the EES an EAS/EEC asks a token for) is
+    # exempt where it is so named and is a row; anywhere else, or unknown, not.
+    ees_id = '6b1d7e3c-0000-4000-8000-00000000471e'
+    table3p = dict(table3, **{'ees-standin': ('EES', ees_id)})
+    for name, text in (
+            ('eec key', 'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\n'
+                        'ees_nf_instance_id: %s\n' % ees_id),
+            ('ees block', 'ees:\n  api_root: "http://e:7777"\n  nf_instance_id: "%s"\n'
+                          '  oauth2:\n    nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\n'
+                          % ees_id)):
+        f = {'./configs/ue-entry.sh': text}
+        errs = check(table3p, ok3, f.get)
+        assert errs == [], (name, errs)
+    unknown = '6b1d7e3c-0000-4000-8000-0000000004ff'
+    for name, text, needle in (
+            ('unknown peer target',
+             'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\n'
+             'ees_nf_instance_id: %s\n' % unknown,
+             'names %s as a peer target' % unknown),
+            ('own-ID mismatch under oauth2, not ees',
+             'ees:\n  nf_instance_id: "%s"\n  oauth2:\n    nf_instance_id: %s\n'
+             % (ees_id, unknown),
+             'configures %s, but its certificate names' % unknown),
+            ('the peer ID outside a peer-target key',
+             'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\nid: %s\n' % ees_id,
+             'configures %s, but its certificate names' % ees_id)):
+        f = {'./configs/ue-entry.sh': text}
+        errs = check(table3p, ok3, f.get)
+        assert any(needle in e for e in errs), (name, errs)
     # Rule 3, sbi-tls on its own: an overlay that only adds volumes to it.
     overlay = 'docker-compose.overlay.yml'
     assert check(table3, {overlay: {'services': {INIT: {'volumes': ['tls-eec:/tls/eec']}}}}) == []
@@ -955,6 +1044,24 @@ def self_test():
     ]
     for edit, needle in cases6:
         errs = broken6(edit)
+        assert any(needle in e for e in errs), (needle, errs)
+    # nextgsim#580/#596, rule 6: the EAS sidecar's config names the EES as a peer
+    # target (a row): exempt there; an unknown one, or the same ID elsewhere, not.
+    t6p = dict(t6, **{'ees-standin': ('EES', '6b1d7e3c-0000-4000-8000-00000000471e')})
+    def eases_with(extra):
+        return lambda d: d[0]['data'].update({'eases': d[0]['data']['eases'] + extra})
+    peer = 'ees:\n  nf_instance_id: "6b1d7e3c-0000-4000-8000-00000000471e"\n'
+    docs = copy.deepcopy(good6)
+    eases_with(peer)(docs)
+    assert check_k8s(t6p, 'r', docs) == [], check_k8s(t6p, 'r', docs)
+    for extra, needle in (
+            ('ees_nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000004ff\n',
+             'names 6b1d7e3c-0000-4000-8000-0000000004ff as a peer target'),
+            ('peer: 6b1d7e3c-0000-4000-8000-00000000471e\n',
+             'configures 6b1d7e3c-0000-4000-8000-00000000471e, which none')):
+        docs = copy.deepcopy(good6)
+        eases_with(extra)(docs)
+        errs = check_k8s(t6p, 'r', docs)
         assert any(needle in e for e in errs), (needle, errs)
     # #2052: the NRF's nf_set_allowlist names the AMF's ID; that is not the NRF
     # configuring another identity, but it must name a row of a type it admits.
