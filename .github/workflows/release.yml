@@ -418,8 +418,6 @@ jobs:
           ref: ${{ needs.publish-gate.outputs.nextgsim_sha }}
           path: nextgsim
 
-      # The same build ci.yml's docker-build runs: Dockerfile.builder in a
-      # Debian bookworm toolchain, matching the runtime base in Dockerfile.core.
       - name: Add swap headroom
         # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
@@ -444,6 +442,8 @@ jobs:
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
+      # The same build ci.yml's docker-build runs: Dockerfile.builder in a
+      # Debian bookworm toolchain, matching the runtime base in Dockerfile.core.
       - name: Build the binaries
         run: |
           set -euo pipefail
