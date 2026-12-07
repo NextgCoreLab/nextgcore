@@ -1060,7 +1060,19 @@ mod tests {
         }
 
         // #1455: the per-session families. In this test because they read the same
-        // once-installed `METRICS_SOURCES`.
+        // once-installed `METRICS_SOURCES`. They set the library's mode, so they take
+        // its `MODE_TEST_LOCK`, which this binary's tests see only under the
+        // library's test-support feature (#2308: enabled by `--features`, not by a
+        // self dev-dependency). The workspace test run in CI passes it; a lone
+        // `cargo test -p nextgcore-upfd` needs `--features test-support` for them.
+        #[cfg(feature = "test-support")]
+        per_session_families(&dp);
+    }
+
+    /// #1455: the per-session families on the endpoint, against the installed
+    /// `METRICS_SOURCES` (so only from the test that installs them, above).
+    #[cfg(feature = "test-support")]
+    fn per_session_families(dp: &DataPlane) {
         let _mode = session_metrics::MODE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
