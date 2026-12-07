@@ -288,11 +288,11 @@ its own self-test in `lib/test-rollout-wait.sh`.
 To pin a release or redeploy an older build, set `IMAGE_TAG` on **both**
 scripts; `IMAGE_TAG=latest` still works but warns.
 
-## Peer addressing: Service names, re-resolved by the NFs
+## Peer addressing: Service names and NRF profiles, re-resolved by the NFs
 
-Every peer is named by its Service, and the process that dials it re-resolves
-the name. So a single pod restart (new pod IP) recovers on its own, with no
-dependent restarted by hand:
+Every peer is named by its Service or found through the NRF, and the process
+that dials it re-resolves it. So a single pod restart (new pod IP) recovers on
+its own, with no dependent restarted by hand:
 
 | dialler -> peer | config | re-resolved |
 |---|---|---|
@@ -300,7 +300,18 @@ dependent restarted by hand:
 | gNB -> AMF (NGAP) | `amf_configs[].address: amf.<ns>.svc...` | on every reconnect, and every 5 s (nextgsim #286) |
 | gNB -> UPF (GTP-U) | `upf_addr: upf.<ns>.svc...` | per PDU session (the SMF's UL tunnel address) |
 | UE -> gNB (RLS) | `gnb_search_list: [gnb.<ns>.svc...]` | at start, every 5 s, on losing the cell (nextgsim #286) |
-| SBI consumers -> producers | NRF discovery | on a transport failure, with a resend to the new instance (#664, #669) |
+| SBI consumers -> producers, a new request | NRF discovery | from the discovery cache (kept current by the NRF's notifications, #668), else an NRF lookup. A transport failure to an endpoint the cache still names evicts that profile and resends the request once to another instance of the service (#664). |
+| AMF -> SMF, an existing PDU session | the SMF that created the SM context (#669): its endpoint and its `nfInstanceId` | before every exchange: that same instance's current endpoint, from the discovery cache or one NRF lookup (#2309) |
+
+A PDU session's exchanges must reach the SMF holding its context, so they are
+pinned to that SMF at creation (#669). Before #2309 the pin was the SMF pod's IP
+alone. A re-created SMF pod registers under the same pinned `nfInstanceId`
+(`NEXTGCORE_SMF_INSTANCE_ID`) at a new IP. The old pod's NRF deregistration had
+already dropped its cached profile, so nothing was cached at the old IP, the #664
+resend found nothing, and every exchange for the session waited out a connect
+timeout to the dead pod. amfd now follows the instance ID, and only that
+instance: a 404 from another instance after a #664 resend releases nothing (see
+"SMF durable state" for what a lost context does).
 
 The amf, gnb and upf Services are **headless** (`patches/headless-services.yaml`)
 so the names resolve to pod IPs: that is what lets a moved pod be noticed, and
@@ -314,8 +325,12 @@ What a restart of each pod does now (validated on devtest1):
 - **UPF**: the SMF re-resolves, sees the new Recovery Time Stamp, and releases
   each PDU session with 5GSM #39 "reactivation requested" (#667); the AMF
   delivers it (#666) and the UE re-establishes the session.
-- **SMF**: the PFCP association is not released on shutdown (#677), so the UPF
-  keeps forwarding while the new SMF associates.
+- **SMF**: without a state file, a graceful shutdown releases the PFCP
+  association and sends each UE PDU Session Release Command #39, and the UE
+  re-establishes its session (#718). With a state file that survives, the
+  association is kept and the next smfd restores the sessions (#677). A new pod
+  without the state (an `emptyDir` lost with its pod, the overlay removed) is
+  covered in "SMF durable state" (#2309).
 - **AMF**: the gNB notices the move, releases its UEs and re-runs NG Setup; the
   UE's Service Request is rejected #9 and it registers again (#675).
 - **gNB**: the UE re-resolves the gNB name. A UE that attached to the OLD gNB pod
@@ -512,6 +527,21 @@ on current EKS. Installing one is a cluster and IAM change.
 Remove the patch before re-running `deploy-eks.sh`. `kubectl apply` keeps fields
 that `kubectl patch` added, so delete them with a JSON patch that removes the env
 entry, the volume mount and the volume.
+
+**Removing the patch, or re-creating the pod, loses the sessions.** Removing the
+patch is a rollout, so the new smfd pod starts with no state. A pod re-created
+over an `emptyDir` does too. The old smfd kept the PFCP association and sent no
+#39, so at first nothing tells the UE. When the new smfd associates, upfd clears
+the old association's sessions. amfd finds out at each session's next SMF
+exchange: the DEACTIVATED of an AN release, a release the gNB reports, or the
+ACTIVATING of a Service Request or registration update. The new smfd answers 404
+CONTEXT_NOT_FOUND, and amfd releases the session locally. The Service Accept or Registration Accept then
+carries a PDU session status IE without that session, so the UE releases it too
+(TS 24.501 §5.6.1.4.1) and can establish a new one (#2309).
+
+amfd reaches the new pod because it follows the SMF's `nfInstanceId`, which
+`NEXTGCORE_SMF_INSTANCE_ID` pins, to the pod's new IP. It does not keep dialling
+the IP where the session was created.
 
 ## UDM durable state (optional, off by default)
 
