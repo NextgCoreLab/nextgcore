@@ -410,6 +410,9 @@ async fn applied_moved(applied: &mut Option<tokio::sync::watch::Receiver<u64>>) 
 /// #2287: a response to a Session Establishment, Modification or Deletion, and
 /// what follows it on the wire.
 struct Answer {
+    /// The response. With `final_usage`, a Session Deletion Response without its
+    /// Usage Reports, which stands in for it (its Sequence Number) until it is sent:
+    /// [`PfcpServer::send_answer`] builds the one sent.
     response: Vec<u8>,
     to: SocketAddr,
     /// The response's name, for the logs.
@@ -424,6 +427,22 @@ struct Answer {
     /// harvested just before the Deletion was handled) would be refused, and its
     /// usage, reset at the harvest, would be in no report.
     reports_follow: bool,
+    /// #2301: a Session Deletion Response's final usage, taken when it is sent.
+    final_usage: Option<FinalUsage>,
+}
+
+/// #2301, TS 29.244 §6.3.4.3: a Session Deletion Response includes "any pending
+/// Usage Report(s)", with the TERMR trigger (§7.5.7.2). The response waits until
+/// the data plane has removed the session (#2287), and the session forwards, and
+/// counts, until then; so its final reports are taken when it is sent, from the
+/// data-plane session held here, which still has its URRs once out of the table.
+/// Taken on receipt, they left out what the session forwarded while the deletion
+/// was applied, and that usage was in no report: no harvest finds the session once
+/// the PFCP table has dropped it (#821), and its URRs went with it.
+struct FinalUsage {
+    session: Arc<crate::data_plane::DataPlaneSession>,
+    smf_seid: u64,
+    sequence_number: u32,
 }
 
 /// #2287 (R45 M1): an [`Answer`] that goes out once the data plane has applied
@@ -975,6 +994,10 @@ pub struct PfcpServer {
     deferred: std::sync::Mutex<std::collections::VecDeque<DeferredAnswer>>,
     /// #2287 (R45): how long they waited, for `/metrics`.
     apply_wait: Arc<ApplyWaitStats>,
+    /// #2301, tests: a stall of the receive loop right after it hands a session
+    /// event to the data plane ([`Self::set_send_stall_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    send_stall_for_test: std::sync::Mutex<Option<std::time::Duration>>,
     /// Active sessions: UPF SEID -> SessionInfo
     sessions: tokio::sync::RwLock<HashMap<u64, PfcpSessionInfo>>,
     /// How many sessions [`Self::sessions`] holds, published for
@@ -1458,6 +1481,8 @@ impl PfcpServer {
             applied: std::sync::RwLock::new(None),
             deferred: std::sync::Mutex::new(std::collections::VecDeque::new()),
             apply_wait: Arc::new(ApplyWaitStats::default()),
+            #[cfg(any(test, feature = "test-support"))]
+            send_stall_for_test: std::sync::Mutex::new(None),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             session_count: Arc::new(AtomicUsize::new(0)),
             association: tokio::sync::RwLock::new(None),
@@ -3119,6 +3144,7 @@ impl PfcpServer {
                 upf_seid,
                 stop_reports: Vec::new(),
                 reports_follow: true,
+                final_usage: None,
             },
         )
         .await;
@@ -4153,6 +4179,7 @@ impl PfcpServer {
                 upf_seid,
                 reports_follow: true,
                 stop_reports,
+                final_usage: None,
             },
         )
         .await;
@@ -4205,12 +4232,24 @@ impl PfcpServer {
         let smf_seid = session_info.smf_seid;
         let ue_ipv4 = session_info.ue_ipv4;
 
-        // Final usage reports (TS 29.244 7.5.7.1: Usage Report within
-        // Session Deletion Response with the TERMR trigger) pulled from the
-        // data-plane URR accounting state
-        let usage_reports = self.collect_final_usage_reports(upf_seid);
+        // Final usage reports (TS 29.244 §7.5.7.2: Usage Report within Session
+        // Deletion Response, with the TERMR trigger) from the data-plane URR
+        // accounting state: #2301, taken when the response is sent, once the data
+        // plane has removed the session ([`FinalUsage`]). Without a data-plane
+        // session there are none.
+        let final_usage = self
+            .data_plane
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|dp| dp.sessions.find_by_seid(upf_seid))
+            .map(|session| FinalUsage {
+                session,
+                smf_seid,
+                sequence_number: header.sequence_number,
+            });
         let resp_payload =
-            build_session_deletion_response(pfcp_type::SESSION_DELETION_RESPONSE, &usage_reports);
+            build_session_deletion_response(pfcp_type::SESSION_DELETION_RESPONSE, &[]);
 
         let response = self.build_response(
             pfcp_type::SESSION_DELETION_RESPONSE,
@@ -4233,12 +4272,24 @@ impl PfcpServer {
                 reports_follow: false,
                 upf_seid,
                 stop_reports: Vec::new(),
+                final_usage,
             },
         )
         .await;
 
         log::info!("Session {upf_seid:#x} deleted");
         Ok(())
+    }
+
+    /// #2301 (R1 m1 on #2289), tests: stall the receive loop for `d` right after
+    /// it hands a session event whose answer waits to the data plane, the window
+    /// R1 forced with a 5 ms stall. Awaited, so a data plane stand-in runs in it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_send_stall_for_test(&self, d: Option<std::time::Duration>) {
+        *self
+            .send_stall_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = d;
     }
 
     /// #2287: the data plane reports which session events it has applied; from
@@ -4338,6 +4389,16 @@ impl PfcpServer {
             }
             return;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let stall = *self
+                .send_stall_for_test
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = stall {
+                tokio::time::sleep(d).await;
+            }
+        }
         *sent = place;
     }
 
@@ -4428,7 +4489,13 @@ impl PfcpServer {
 
     /// Send `a`'s response, then its QoS monitoring stop reports (§5.24.4.3).
     async fn send_answer(&self, a: &Answer) {
-        if let Err(e) = self.reply(&a.response, a.to).await {
+        // #2301: a Deletion's final usage, taken now that the session is out of the
+        // data plane.
+        let with_usage = a.final_usage.as_ref().map(|f| self.deletion_response(f));
+        if let Err(e) = self
+            .reply(with_usage.as_deref().unwrap_or(&a.response), a.to)
+            .await
+        {
             // `reply` recorded it first (#1851): the CP function's retransmission
             // is answered with it, as when the datagram is lost on the way.
             log::warn!(
@@ -4447,6 +4514,24 @@ impl PfcpServer {
                 log::warn!("QoS monitoring stop report was NOT sent: {e}");
             }
         }
+    }
+
+    /// #2301: the Session Deletion Response with the session's final usage
+    /// ([`FinalUsage`]), taken now.
+    fn deletion_response(&self, f: &FinalUsage) -> Vec<u8> {
+        let usage_reports = Self::usage_reports(
+            f.session.take_urr_reports(None),
+            UsageReportReason::Termination,
+        );
+        let payload =
+            build_session_deletion_response(pfcp_type::SESSION_DELETION_RESPONSE, &usage_reports);
+        self.build_response(
+            pfcp_type::SESSION_DELETION_RESPONSE,
+            f.smf_seid,
+            f.sequence_number,
+            &payload,
+            true,
+        )
     }
 
     /// #2287 (R45): how long responses waited for the data plane, for `/metrics`.
@@ -4852,8 +4937,10 @@ impl PfcpServer {
         Arc::clone(&self.session_count)
     }
 
-    /// Collect final usage reports (TERMR trigger) from the data-plane URRs
-    /// of a session that is being deleted.
+    /// Collect final usage reports (TERMR trigger) from the data-plane URRs of a
+    /// session still in the data plane. Tests only: a Session Deletion takes them
+    /// from the session it holds, when it answers ([`FinalUsage`], #2301).
+    #[cfg(test)]
     fn collect_final_usage_reports(&self, upf_seid: u64) -> Vec<crate::n4_build::UsageReport> {
         self.collect_usage_reports(upf_seid, None, UsageReportReason::Termination)
     }
@@ -4880,7 +4967,15 @@ impl PfcpServer {
             Some(dp) => dp,
             None => return Vec::new(),
         };
-        dp.take_urr_reports(upf_seid, only)
+        Self::usage_reports(dp.take_urr_reports(upf_seid, only), reason)
+    }
+
+    /// The Usage Reports of the URR usage `taken`, with the trigger of `reason`.
+    fn usage_reports(
+        taken: Vec<crate::data_plane::UrrReportEntry>,
+        reason: UsageReportReason,
+    ) -> Vec<crate::n4_build::UsageReport> {
+        taken
             .into_iter()
             .map(|r| {
                 let mut trigger = crate::n4_build::UsageReportTrigger::default();
@@ -6133,6 +6228,176 @@ mod tests {
                 .unwrap();
         assert_eq!(buf[..n][1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
         assert_eq!(server.apply_wait.awaiting(), 0, "nothing stays waiting");
+    }
+
+    /// An Establishment of one UL PDR, FAR, QER and URR 1 for CP SEID `cp_seid`.
+    fn establishment_2301(seq: u32, cp_seid: u32) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_f_seid(&crate::n4_build::FSeid {
+            seid: cp_seid.into(),
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+            ipv6: None,
+        });
+        b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body_on(1, 100, 1, 1, 1, cp_seid));
+        b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, None, None));
+        encode_pfcp(50, Some(0), seq, &b.build())
+    }
+
+    /// **#2301, TS 29.244 §6.3.4.3 / §7.5.7.2.** A Session Deletion Response
+    /// carries the session's final usage, including what it counted while the
+    /// deletion was applied. The response waits until the data plane has removed
+    /// the session (#2287), and the session forwards until then; its final reports
+    /// were taken on receipt, so that usage was in no report: no harvest finds a
+    /// session the PFCP table has dropped (#821), and its URRs went with it. A
+    /// retransmitted Deletion Request is answered with the same final usage.
+    ///
+    /// REVERT-VERIFIED: with the final reports taken on receipt, this fails at
+    /// "the usage counted while the deletion was applied" (400, not 1300).
+    #[tokio::test]
+    async fn a_deletion_s_final_usage_covers_its_apply_2301() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let (events_applied, applied) = applied_events();
+        server.set_applied_events(applied);
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        async fn event(rx: &mut mpsc::Receiver<PfcpSessionEvent>) -> PfcpSessionEvent {
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("the event reaches the data plane")
+        }
+        let mut buf = vec![0u8; 4096];
+        smf.send_to(&establishment_2301(2, 0x2301_0003), addr)
+            .await
+            .unwrap();
+        crate::handle_pfcp_session_event(&dp, event(&mut rx).await).await;
+        events_applied.mark_applied();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("the establishment is answered")
+                .unwrap();
+        assert_eq!(buf[..n][1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
+        let upf_seid = server
+            .sessions
+            .read()
+            .await
+            .keys()
+            .copied()
+            .next()
+            .expect("the session");
+        let urr = urr1(&dp, upf_seid);
+        urr.record(400, true);
+
+        // The Deletion: its answer waits while the data plane applies it.
+        let deletion = encode_pfcp(54, Some(upf_seid), 3, &[]);
+        smf.send_to(&deletion, addr).await.unwrap();
+        let deleted = event(&mut rx).await;
+        for _ in 0..200 {
+            if server.apply_wait.awaiting() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.apply_wait.awaiting(), 1, "the answer waits");
+        // The session forwards until the data plane removes it.
+        urr.record(900, true);
+        crate::handle_pfcp_session_event(&dp, deleted).await;
+        assert!(dp.sessions.find_by_seid(upf_seid).is_none(), "removed");
+        events_applied.mark_applied();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("the deletion is answered once applied")
+                .unwrap();
+        assert_eq!(buf[..n][1], pfcp_type::SESSION_DELETION_RESPONSE);
+        assert_eq!(
+            usage_reports_of(&buf[..n], pfcp_ie::USAGE_REPORT_SDR),
+            vec![(1, 1300)],
+            "the usage counted while the deletion was applied"
+        );
+        assert_eq!(urr.usage().total_bytes(), 0, "taken");
+
+        smf.send_to(&deletion, addr).await.unwrap();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("the retransmission is answered")
+                .unwrap();
+        assert_eq!(
+            usage_reports_of(&buf[..n], pfcp_ie::USAGE_REPORT_SDR),
+            vec![(1, 1300)],
+            "from the duplicate cache, with the final usage"
+        );
+    }
+
+    /// **#2301 (R1 m1 on #2289).** The answer is queued before its event reaches
+    /// the data plane. A data plane already running elsewhere can apply the event
+    /// and raise a report while the loop is still handing the event over, and the
+    /// report finds the answer to wait behind. R1 probed that window with a 5 ms
+    /// stall of the loop right after the hand-over (0 of 200 then: a data plane
+    /// the loop wakes waits in that worker's LIFO slot). Here the stall is
+    /// awaited ([`PfcpServer::set_send_stall_for_test`]), so the data plane
+    /// stand-in runs inside it every time.
+    ///
+    /// REVERT-VERIFIED: with the answer queued after the hand-over and its stall,
+    /// as before #2301, this fails at "the response first" (the report arrives
+    /// first).
+    #[tokio::test]
+    async fn a_report_raised_during_the_hand_over_follows_the_response_2301() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let (events_applied, applied) = applied_events();
+        server.set_applied_events(applied);
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        server.set_send_stall_for_test(Some(std::time::Duration::from_millis(5)));
+        // The data plane stand-in: it applies the event the moment it gets it,
+        // and the session raises a report.
+        let data_plane = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                let event = rx.recv().await;
+                assert!(event.is_some(), "the establishment reaches the data plane");
+                events_applied.mark_applied();
+                let upf_seid = server.sessions.read().await.keys().copied().next();
+                let upf_seid = upf_seid.expect("the session");
+                server
+                    .send_downlink_data_report(upf_seid, 0x2301_0004, 1, None)
+                    .await
+                    .expect("sent or held");
+                (rx, events_applied)
+            })
+        };
+        smf.send_to(&establishment_2301(2, 0x2301_0004), addr)
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut types = Vec::new();
+        while types.len() < 2 {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                    .await
+                    .expect("the response and the report arrive")
+                    .unwrap();
+            types.push(buf[..n][1]);
+        }
+        assert_eq!(
+            types,
+            vec![
+                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                pfcp_type::SESSION_REPORT_REQUEST
+            ],
+            "the response first"
+        );
+        let _keep = data_plane.await.expect("the stand-in ran");
     }
 
     /// **#2287 (R1 m2).** A data plane whose reporting pair ended clears only that
