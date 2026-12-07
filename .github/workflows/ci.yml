@@ -354,6 +354,7 @@ jobs:
         nextgcore-smfd:demo-d443a-edge-budget
         nextgcore-eesd:demo-d443a-edge-budget
         nextgcore-upfd:compute-aware-upf
+        nextgcore-upfd:compute-aware-upf,test-support
         nextgcore-udmd:nes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

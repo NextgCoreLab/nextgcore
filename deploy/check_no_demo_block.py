@@ -56,6 +56,8 @@ REF_ALLOW = [
     'deploy/eks/profiles/demo/*',
     'k8s/demo-check.sh',
     'k8s/demo-check-selftest.sh',
+    # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
+    'deploy/eks/lib/check-profile-features.sh',
 ]
 
 # `demo:` as a YAML mapping key (optionally quoted) at the start of a line, or
