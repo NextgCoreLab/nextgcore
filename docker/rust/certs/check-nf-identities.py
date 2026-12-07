@@ -23,6 +23,12 @@ compose files in step:
      whatever pins its ID, the certificate names the same;
    - an NRF client other than the NRF names its pair and the trust anchor
      with NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / NEXTGCORE_NRF_TLS_CA.
+   And every volume sbi-tls itself fills, in any compose file, is mounted
+   tls-<name>:/tls/<name> for a table row <name>. An overlay that only adds
+   volumes to sbi-tls, for an NRF client outside this repo
+   (docker-compose.sbi-roundtrip.yml), has no service of its own for the
+   rules above to check; this keeps its names in step with the table.
+   The table itself names no nfInstanceId twice.
 4. Only sbi-tls mounts the host's certs/ directory (which may hold a host
    run's ca.key) or the sbi_pki volume (which holds the stack's CA key).
 5. No NF -> NRF URI in the compose files or under configs/ is http://: every
@@ -133,6 +139,15 @@ def read_table(path):
     return rows
 
 
+def duplicate_ids(table):
+    """Rule 3: an nfInstanceId on two rows (two certificates, one identity)."""
+    by_id = {}
+    for name, (_, nf_id) in sorted(table.items()):
+        by_id.setdefault(nf_id.lower(), []).append(name)
+    return ['certs/nf-identities.txt: rows %s all name urn:uuid:%s' % (', '.join(names), nf_id)
+            for nf_id, names in sorted(by_id.items()) if len(names) > 1]
+
+
 def environment(service):
     env = service.get('environment') or {}
     if isinstance(env, list):
@@ -186,6 +201,17 @@ def check_certificates(table, fname, services, read_file):
     errors = []
     init = services.get(INIT) if isinstance(services.get(INIT), dict) else {}
     filled = {t: s for s, t in mounts(init)}
+    # What sbi-tls fills, checked on its own: an overlay may add only volumes.
+    for target, source in sorted(filled.items()):
+        if not target.startswith('/tls/'):
+            continue
+        row = target[len('/tls/'):]
+        if source != 'tls-' + row:
+            errors.append('%s: %s fills /tls/%s from %s, not tls-%s'
+                          % (fname, INIT, row, source, row))
+        if row not in table:
+            errors.append('%s: %s fills /tls/%s, but certs/nf-identities.txt has no row %s'
+                          % (fname, INIT, row, row))
     for name, service in sorted(services.items()):
         if not isinstance(service, dict):
             continue
@@ -811,6 +837,23 @@ def self_test():
     for service, change, needle in cases3:
         errs = broken(service, change)
         assert any(needle in e for e in errs), (service, change, errs)
+    # Rule 3, sbi-tls on its own: an overlay that only adds volumes to it.
+    overlay = 'docker-compose.overlay.yml'
+    assert check(table3, {overlay: {'services': {INIT: {'volumes': ['tls-eec:/tls/eec']}}}}) == []
+    for vols, needle in (
+            (['tls-zzz:/tls/zzz'], 'fills /tls/zzz, but certs/nf-identities.txt has no row zzz'),
+            (['tls-eecx:/tls/eec'], 'fills /tls/eec from tls-eecx, not tls-eec'),
+            (['tls-zzz:/tls/eec'], 'fills /tls/eec from tls-zzz, not tls-eec')):
+        errs = check(table3, {overlay: {'services': {INIT: {'volumes': vols}}}})
+        assert len(errs) == 1 and needle in errs[0], (vols, errs)
+    # ... and the same in a stack whose own NFs are all right.
+    errs = broken(INIT, {'volumes': good_init['volumes'] + ['tls-zzz:/tls/zzz']})
+    assert errs == ['%s: %s fills /tls/zzz, but certs/nf-identities.txt has no row zzz'
+                    % (other, INIT)], errs
+    # The table names no nfInstanceId twice (case-insensitively).
+    assert duplicate_ids(table3) == []
+    errs = duplicate_ids(dict(table3, twin=('NEF', table3['eec'][1].upper())))
+    assert len(errs) == 1 and 'rows eec, twin' in errs[0], errs
     # Rule 5: an http:// NRF URI, in a block or a setting, is refused.
     bad = {
         'nrf:\n  - uri: http://nrf:7777\n': ':2:',
@@ -1015,8 +1058,8 @@ def main(argv):
             return None
         with open(full, encoding='utf-8', errors='replace') as f:
             return f.read()
-    errors = check(table, stacks, read_file)
-    shipped = sorted(glob.glob(os.path.join(COMPOSE_DIR, 'docker-compose*.yml'))) + sorted(
+    errors = duplicate_ids(table) + check(table, stacks, read_file)
+    shipped =sorted(glob.glob(os.path.join(COMPOSE_DIR, 'docker-compose*.yml'))) + sorted(
         p for p in glob.glob(os.path.join(COMPOSE_DIR, 'configs', '**', '*'), recursive=True)
         if os.path.isfile(p))
     for path in shipped:

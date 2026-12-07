@@ -13,7 +13,12 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.sbi-roundtrip.yml \
 #     run --rm --no-deps sbi-tls
-#   docker volume ls -q --filter label=com.docker.compose.volume=tls-sbi-rt-af
+#   docker volume ls -q --filter label=com.docker.compose.project=rust \
+#     --filter label=com.docker.compose.volume=tls-sbi-rt-af
+#
+# (the project is this directory's name, rust, unless COMPOSE_PROJECT_NAME
+# says otherwise). check-nf-identities.py keeps these volume names in step
+# with the table rows.
 #
 # Re-running sbi-tls keeps the PKI it already issued (compose-tls-init.sh), so
 # the NFs' certificates do not change under them.

@@ -53,7 +53,7 @@
 #   sbi-rt-nef,       registers at the default stack's NRF as an AF, a NEF and
 #   sbi-rt-chf        a CHF (the refused consumer), each pinned with
 #                     NF_INSTANCE_ID to the ID of its row here
-nrf     NRF    6b1d7e3c-0000-4000-8000-0000000000f0  172.23.0.10
+nrf     NRF     6b1d7e3c-0000-4000-8000-0000000000f0  172.23.0.10
 ausf    AUSF    6b1d7e3c-0000-4000-8000-00000000a05f  172.23.0.11
 udm     UDM     6b1d7e3c-0000-4000-8000-000000000d10  172.23.0.12
 udr     UDR     6b1d7e3c-0000-4000-8000-000000000d00  172.23.0.20
