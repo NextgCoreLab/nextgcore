@@ -18,6 +18,12 @@
 //! [`ResponseCache`] keeps, per peer IP address and UDP port and Sequence Number, a
 //! digest of the request and the response sent to it, for [`DUPLICATE_WINDOW`]. It
 //! is used for every request type the server answers.
+//!
+//! #2287: a Session Establishment, Modification or Deletion is answered only once
+//! its change is in effect in the data plane, and the server reads on meanwhile.
+//! Such a request is kept as PENDING ([`ResponseCache::defer`]): a retransmission
+//! that arrives before the response is dropped ([`Replay::Pending`]), not executed
+//! again, and the response fills the entry when it is sent.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
@@ -53,7 +59,8 @@ struct Fingerprint {
 #[derive(Debug)]
 struct Cached {
     request: Fingerprint,
-    response: Vec<u8>,
+    /// `None` while the response waits for the data plane (#2287).
+    response: Option<Vec<u8>>,
     /// Which insertion this is: the [`ResponseCache::order`] item that stands for
     /// it carries the same stamp, and the time expiry reads. Unique even when two
     /// insertions share an `Instant`, so a replaced entry's old item can never
@@ -67,13 +74,28 @@ struct InFlight {
     key: Key,
     request: Fingerprint,
     response: Option<Vec<u8>>,
+    /// Its response goes out later, once the data plane has applied its change
+    /// (#2287, [`ResponseCache::defer`]).
+    deferred: bool,
+}
+
+/// What [`ResponseCache::replay`] found for a retransmitted request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replay {
+    /// The response its original got: send it again.
+    Response(Vec<u8>),
+    /// Its original is still waiting for the data plane (#2287): drop the
+    /// retransmission. The response goes out once the change is in effect.
+    Pending,
 }
 
 /// Recent responses to requests, for answering retransmissions (TS 29.244 §6.4).
 ///
 /// Use: [`Self::replay`] before handling a request (a hit is answered from the
-/// cache and not handled); [`Self::begin`] when it is handled; [`Self::record`] for
-/// every response sent; [`Self::finish`] when the handler returns.
+/// cache, or dropped while its original is pending, and not handled);
+/// [`Self::begin`] when it is handled; [`Self::defer`] when its response waits for
+/// the data plane; [`Self::record`] for every response sent; [`Self::finish`] when
+/// the handler returns.
 #[derive(Debug)]
 pub struct ResponseCache {
     entries: HashMap<Key, Cached>,
@@ -128,8 +150,9 @@ impl ResponseCache {
         }
     }
 
-    /// The response to send again when `request` from `peer` with Sequence Number
-    /// `seq` is a retransmission of one already answered within the window.
+    /// What to do when `request` from `peer` with Sequence Number `seq` is a
+    /// retransmission of one handled within the window: send its response again,
+    /// or drop it while that response waits for the data plane (#2287).
     ///
     /// Only the SAME request is a retransmission (§6.4: same content). A different
     /// request reusing a recent Sequence Number -- a peer that restarted and numbers
@@ -140,13 +163,16 @@ impl ResponseCache {
         seq: u32,
         request: &[u8],
         now: Instant,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Replay> {
         self.expire(now);
         let fp = self.fingerprint(request);
         self.entries
             .get(&(peer, seq))
             .filter(|c| c.request == fp)
-            .map(|c| c.response.clone())
+            .map(|c| match &c.response {
+                Some(r) => Replay::Response(r.clone()),
+                None => Replay::Pending,
+            })
     }
 
     /// The server starts handling `request` from `peer` with Sequence Number `seq`.
@@ -155,33 +181,59 @@ impl ResponseCache {
             key: (peer, seq),
             request: self.fingerprint(request),
             response: None,
+            deferred: false,
         });
     }
 
+    /// #2287: `response`, to `to`, answers the request in flight but is sent only
+    /// once the data plane has applied its change. When the request is kept
+    /// ([`Self::finish`]) it is PENDING until then: a retransmission is dropped,
+    /// not executed again, and [`Self::record`] fills the entry when the response
+    /// is sent.
+    pub fn defer(&mut self, to: SocketAddr, response: &[u8]) {
+        let Some(seq) = response_sequence_number(response) else {
+            return;
+        };
+        if let Some(f) = self.in_flight.as_mut().filter(|f| f.key == (to, seq)) {
+            f.deferred = true;
+        }
+    }
+
     /// `response` is being sent to `to`. It is kept when it answers the request in
-    /// flight (same peer endpoint and Sequence Number), otherwise ignored.
+    /// flight (same peer endpoint and Sequence Number), or a pending one whose
+    /// response waited for the data plane (#2287); otherwise ignored.
     pub fn record(&mut self, to: SocketAddr, response: &[u8]) {
         let Some(seq) = response_sequence_number(response) else {
             return;
         };
         if let Some(f) = self.in_flight.as_mut().filter(|f| f.key == (to, seq)) {
             f.response = Some(response.to_vec());
+            return;
+        }
+        if let Some(c) = self
+            .entries
+            .get_mut(&(to, seq))
+            .filter(|c| c.response.is_none())
+        {
+            c.response = Some(response.to_vec());
         }
     }
 
     /// The request in flight has been handled. Its response is kept when `keep` and
-    /// one was sent; a request that got no response (held, or failed before
-    /// answering) is handled afresh when retransmitted.
+    /// one was sent, or kept as pending when it was deferred ([`Self::defer`]); a
+    /// request that got no response (held, or failed before answering) is handled
+    /// afresh when retransmitted.
     pub fn finish(&mut self, keep: bool, now: Instant) {
         let Some(InFlight {
             key,
             request,
-            response: Some(response),
+            response,
+            deferred,
         }) = self.in_flight.take()
         else {
             return;
         };
-        if !keep {
+        if !keep || (response.is_none() && !deferred) {
             return;
         }
         self.expire(now);
@@ -217,7 +269,8 @@ impl ResponseCache {
     /// Forget every kept response: the peer's requests from here on belong to a new
     /// association (a new Setup, or a restart detected), so a request matching one
     /// of the old ones is the new incarnation's and is handled, not answered with
-    /// what its predecessor was told. The request in flight is unaffected.
+    /// what its predecessor was told. Pending ones go too: their responses are
+    /// still sent, but not kept. The request in flight is unaffected.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -293,7 +346,7 @@ mod tests {
         answer(&mut c, peer(8805), 77, b"request", &resp);
         assert_eq!(
             c.replay(peer(8805), 77, b"request", Instant::now()),
-            Some(resp)
+            Some(Replay::Response(resp))
         );
     }
 
@@ -424,7 +477,7 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(
             c.replay(peer(8805), 1, &[49], Instant::now()),
-            Some(node_response(1, 49)),
+            Some(Replay::Response(node_response(1, 49))),
             "the live entry is not evicted by its predecessors' stale items"
         );
     }
@@ -446,8 +499,14 @@ mod tests {
         c.begin(peer(8805), 2, b"c");
         c.record(peer(8805), &node_response(2, 2));
         c.finish(true, t);
-        assert_eq!(c.replay(peer(8805), 1, b"b", t), Some(node_response(1, 1)));
-        assert_eq!(c.replay(peer(8805), 2, b"c", t), Some(node_response(2, 2)));
+        assert_eq!(
+            c.replay(peer(8805), 1, b"b", t),
+            Some(Replay::Response(node_response(1, 1)))
+        );
+        assert_eq!(
+            c.replay(peer(8805), 2, b"c", t),
+            Some(Replay::Response(node_response(2, 2)))
+        );
     }
 
     #[test]
@@ -463,7 +522,83 @@ mod tests {
         let later = t0 + Duration::from_secs(13);
         assert_eq!(
             c.replay(peer(8805), 1, b"new", later),
-            Some(node_response(1, 1))
+            Some(Replay::Response(node_response(1, 1)))
         );
+    }
+
+    /// **#2287, TS 29.244 §6.4.** A request whose response waits for the data
+    /// plane is kept as pending: its retransmission is dropped, not handled
+    /// again; the response, once sent, fills the entry, and a later
+    /// retransmission gets it.
+    #[test]
+    fn a_deferred_request_is_pending_until_its_response_is_sent_2287() {
+        let mut c = ResponseCache::default();
+        let resp = session_response(12);
+        c.begin(peer(8805), 12, b"establishment");
+        c.defer(peer(8805), &resp);
+        c.finish(true, Instant::now());
+        assert_eq!(
+            c.replay(peer(8805), 12, b"establishment", Instant::now()),
+            Some(Replay::Pending),
+            "a retransmission while the change is applied is dropped, not executed"
+        );
+
+        // Another request is handled meanwhile; the deferred response goes out.
+        c.begin(peer(8805), 13, b"heartbeat");
+        c.record(peer(8805), &node_response(13, 0));
+        c.record(peer(8805), &resp);
+        c.finish(true, Instant::now());
+        assert_eq!(
+            c.replay(peer(8805), 12, b"establishment", Instant::now()),
+            Some(Replay::Response(resp.clone())),
+            "once sent, the response answers a retransmission"
+        );
+        assert_eq!(
+            c.replay(peer(8805), 13, b"heartbeat", Instant::now()),
+            Some(Replay::Response(node_response(13, 0)))
+        );
+
+        // A response for a key nothing waits on is not kept, and a kept one is
+        // not overwritten.
+        c.record(peer(8805), &session_response(99));
+        assert!(c
+            .replay(peer(8805), 99, b"anything", Instant::now())
+            .is_none());
+        c.record(peer(8805), &session_response(12));
+        assert_eq!(
+            c.replay(peer(8805), 12, b"establishment", Instant::now()),
+            Some(Replay::Response(resp))
+        );
+    }
+
+    /// **#2287.** A deferred request from a peer whose responses are not kept
+    /// leaves nothing; a deferral for another request than the one in flight
+    /// marks nothing; a clear drops a pending entry, and its later response is
+    /// not kept.
+    #[test]
+    fn a_pending_entry_follows_keep_the_key_and_clear_2287() {
+        let mut c = ResponseCache::default();
+        c.begin(peer(8805), 1, b"stranger");
+        c.defer(peer(8805), &session_response(1));
+        c.finish(false, Instant::now());
+        assert!(c.is_empty());
+
+        c.begin(peer(8805), 2, b"request");
+        c.defer(peer(8806), &session_response(2)); // another port
+        c.defer(peer(8805), &session_response(3)); // another seq
+        c.finish(true, Instant::now());
+        assert!(
+            c.is_empty(),
+            "a request neither answered nor deferred is not kept"
+        );
+
+        c.begin(peer(8805), 4, b"deletion");
+        c.defer(peer(8805), &session_response(4));
+        c.finish(true, Instant::now());
+        c.clear();
+        c.record(peer(8805), &session_response(4));
+        assert!(c
+            .replay(peer(8805), 4, b"deletion", Instant::now())
+            .is_none());
     }
 }

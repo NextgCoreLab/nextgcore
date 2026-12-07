@@ -372,8 +372,6 @@ pub fn pfcp_close(ctx: &mut PfcpPathContext) {
 // PFCP Session Event (for data plane notification)
 // ============================================================================
 
-/// Event sent to data plane when PFCP session is created/modified/deleted
-#[derive(Debug, Clone)]
 /// #2287: the data plane's side of [`AppliedEvents`]: the consumer of the
 /// session event channel marks each event applied, in order.
 pub struct EventsApplied(tokio::sync::watch::Sender<u64>);
@@ -398,6 +396,103 @@ pub fn applied_events() -> (EventsApplied, AppliedEvents) {
     (EventsApplied(tx), AppliedEvents(rx))
 }
 
+/// #2287: resolves when the data plane's applied count moves, or its consumer
+/// ends; never without one. Cancel safe (`watch::Receiver::changed`).
+async fn applied_moved(applied: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match applied {
+        Some(rx) => {
+            let _ = rx.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// #2287: a response to a Session Establishment, Modification or Deletion, and
+/// what follows it on the wire.
+struct Answer {
+    response: Vec<u8>,
+    to: SocketAddr,
+    /// The response's name, for the logs.
+    what: &'static str,
+    upf_seid: u64,
+    /// The QoS monitoring stop reports, sent after the response (§5.24.4.3).
+    stop_reports: Vec<crate::qos_flow_mon::SrrReport>,
+}
+
+/// #2287 (R45 M1): an [`Answer`] that goes out once the data plane has applied
+/// the event at `place` in the session event channel. Queued rather than awaited,
+/// so the receive loop reads on: Heartbeats and other requests are not held
+/// behind an apply.
+struct DeferredAnswer {
+    place: u64,
+    answer: Answer,
+    queued_at: std::time::Instant,
+}
+
+/// The upper bounds of [`ApplyWaitStats`]' histogram buckets, in seconds.
+pub const APPLY_WAIT_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 3.0, 10.0];
+
+/// #2287 (R45): how long responses waited for the data plane to apply their
+/// change, and how many wait now, for `/metrics`. A wait near the CP function's T1
+/// (3 s) means it retransmits; this is how an operator sees that coming.
+#[derive(Debug, Default)]
+pub struct ApplyWaitStats {
+    /// Cumulative: `buckets[i]` counts the waits of at most
+    /// `APPLY_WAIT_BUCKETS[i]` seconds.
+    buckets: [AtomicU64; APPLY_WAIT_BUCKETS.len()],
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+    awaiting: AtomicUsize,
+}
+
+impl ApplyWaitStats {
+    /// One response waited `waited`.
+    pub fn observe(&self, waited: std::time::Duration) {
+        let secs = waited.as_secs_f64();
+        for (bound, bucket) in APPLY_WAIT_BUCKETS.iter().zip(&self.buckets) {
+            if secs <= *bound {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    /// How many responses wait for the data plane now.
+    pub fn awaiting(&self) -> usize {
+        self.awaiting.load(Ordering::Relaxed)
+    }
+
+    /// `upf_pfcp_apply_wait_seconds` (histogram) and
+    /// `upf_pfcp_responses_awaiting_apply` (gauge), in Prometheus text format.
+    pub fn render_prometheus(&self) -> String {
+        let name = "upf_pfcp_apply_wait_seconds";
+        let mut out = format!(
+            "# HELP {name} Time a PFCP Session Establishment, Modification or Deletion Response waited for the data plane to apply its change (TS 29.244 6.3.2.3, 6.3.3.3, 6.3.4.3)\n\
+             # TYPE {name} histogram\n"
+        );
+        for (bound, bucket) in APPLY_WAIT_BUCKETS.iter().zip(&self.buckets) {
+            out.push_str(&format!(
+                "{name}_bucket{{le=\"{bound}\"}} {}\n",
+                bucket.load(Ordering::Relaxed)
+            ));
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
+        out.push_str(&format!(
+            "{name}_bucket{{le=\"+Inf\"}} {count}\n{name}_sum {sum}\n{name}_count {count}\n\
+             # HELP upf_pfcp_responses_awaiting_apply PFCP responses waiting for the data plane to apply their change\n\
+             # TYPE upf_pfcp_responses_awaiting_apply gauge\n\
+             upf_pfcp_responses_awaiting_apply {}\n",
+            self.awaiting()
+        ));
+        out
+    }
+}
+
+/// Event sent to data plane when PFCP session is created/modified/deleted
+#[derive(Debug, Clone)]
 pub enum PfcpSessionEvent {
     /// Session established - create forwarding rules
     SessionEstablished {
@@ -839,6 +934,11 @@ pub struct PfcpServer {
     /// #2287: how many of them the data plane has applied, when its consumer
     /// reports it ([`Self::set_applied_events`]; `runtime::start` does).
     applied: std::sync::RwLock<Option<AppliedEvents>>,
+    /// #2287 (R45 M1): the responses waiting for the data plane, in channel
+    /// order; [`Self::run`] sends each once its event is applied.
+    deferred: std::sync::Mutex<std::collections::VecDeque<DeferredAnswer>>,
+    /// #2287 (R45): how long they waited, for `/metrics`.
+    apply_wait: Arc<ApplyWaitStats>,
     /// Active sessions: UPF SEID -> SessionInfo
     sessions: tokio::sync::RwLock<HashMap<u64, PfcpSessionInfo>>,
     /// How many sessions [`Self::sessions`] holds, published for
@@ -1320,6 +1420,8 @@ impl PfcpServer {
             session_tx,
             events_sent: tokio::sync::Mutex::new(0),
             applied: std::sync::RwLock::new(None),
+            deferred: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            apply_wait: Arc::new(ApplyWaitStats::default()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             session_count: Arc::new(AtomicUsize::new(0)),
             association: tokio::sync::RwLock::new(None),
@@ -1615,6 +1717,10 @@ impl PfcpServer {
     pub async fn run(&self) -> Result<(), std::io::Error> {
         let mut buf = vec![0u8; 65536];
         log::info!("PFCP server starting main loop");
+        // #2287 (R45 M1): the data plane's count of applied session events, when
+        // it reports one. The loop wakes when it moves, to send the responses that
+        // waited for it, and otherwise reads on.
+        let mut applied: Option<tokio::sync::watch::Receiver<u64>> = None;
 
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
@@ -1623,14 +1729,16 @@ impl PfcpServer {
             }
 
             // Use timeout to check shutdown periodically
-            let recv_result = tokio::time::timeout(
-                tokio::time::Duration::from_millis(100),
-                self.socket.recv_from(&mut buf),
-            )
-            .await;
+            let recv_result = tokio::select! {
+                r = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(100),
+                    self.socket.recv_from(&mut buf),
+                ) => Some(r),
+                () = applied_moved(&mut applied) => None,
+            };
 
             match recv_result {
-                Ok(Ok((len, src_addr))) => {
+                Some(Ok(Ok((len, src_addr)))) => {
                     let data = &buf[..len];
                     log::trace!("PFCP received {len} bytes from {src_addr}");
 
@@ -1638,13 +1746,16 @@ impl PfcpServer {
                         log::error!("PFCP message handling error: {e}");
                     }
                 }
-                Ok(Err(e)) => {
+                Some(Ok(Err(e))) => {
                     log::error!("PFCP socket error: {e}");
                 }
-                Err(_) => {
-                    // Timeout - continue loop
+                Some(Err(_)) | None => {
+                    // Timeout, or the data plane applied more - continue loop
                 }
             }
+
+            // #2287: answer what the data plane has applied by now.
+            self.send_applied_answers(&mut applied).await;
 
             // Drive PFCP request retransmission (T1) / give-up (N1) for any
             // outstanding Session Report Requests (TS 29.244 §7.2.2.3). The
@@ -1699,17 +1810,31 @@ impl PfcpServer {
                     data,
                     std::time::Instant::now(),
                 );
-            if let Some(response) = cached {
-                log::debug!(
-                    "PFCP request type={} seq={} from {src_addr} is a retransmission: \
-                     resending its response, not executing it again",
-                    header.msg_type,
-                    header.sequence_number
-                );
-                self.resend_cached(&response, src_addr)
-                    .await
-                    .map_err(|e| format!("Send error: {e}"))?;
-                return Ok(());
+            match cached {
+                Some(crate::pfcp_dup::Replay::Response(response)) => {
+                    log::debug!(
+                        "PFCP request type={} seq={} from {src_addr} is a retransmission: \
+                         resending its response, not executing it again",
+                        header.msg_type,
+                        header.sequence_number
+                    );
+                    self.resend_cached(&response, src_addr)
+                        .await
+                        .map_err(|e| format!("Send error: {e}"))?;
+                    return Ok(());
+                }
+                Some(crate::pfcp_dup::Replay::Pending) => {
+                    // #2287: the original's change is still being applied; its
+                    // response goes out once it is in effect.
+                    log::debug!(
+                        "PFCP request type={} seq={} from {src_addr} is a retransmission \
+                         of one still being applied: dropped, its response follows",
+                        header.msg_type,
+                        header.sequence_number
+                    );
+                    return Ok(());
+                }
+                None => {}
             }
         }
 
@@ -2949,13 +3074,17 @@ impl PfcpServer {
         // in the duplicate cache (`reply` records it first, #1851), so the CP
         // function's retransmission is answered with it and both ends hold the
         // same session, as when the datagram is lost on the way.
-        self.apply_session_event(event).await;
-        if let Err(e) = self.reply(&response, src_addr).await {
-            log::warn!(
-                "Session Establishment Response for SEID {upf_seid:#x} not sent ({e}); \
-                 a retransmitted request is answered from the duplicate cache"
-            );
-        }
+        self.answer_once_applied(
+            Some(event),
+            Answer {
+                response,
+                to: src_addr,
+                what: "Session Establishment Response",
+                upf_seid,
+                stop_reports: Vec::new(),
+            },
+        )
+        .await;
 
         log::info!(
             "Session established: UPF_SEID={upf_seid:#x}, SMF_SEID={smf_seid:#x}, UE_IP={ue_ipv4:?}, UL_TEID={ul_teid:#x}, DL_TEID={dl_teid:#x}"
@@ -3952,48 +4081,43 @@ impl PfcpServer {
             || send_end_marker
             || drop_buffered;
 
-        if has_changes {
-            let event = PfcpSessionEvent::SessionModified {
+        let event = has_changes.then_some(PfcpSessionEvent::SessionModified {
+            upf_seid,
+            dl_teid: updated_dl_teid,
+            gnb_addr: updated_gnb_addr,
+            removed_pdr_ids,
+            removed_far_ids,
+            removed_qer_ids,
+            removed_urr_ids,
+            created_pdrs,
+            created_fars,
+            created_qers,
+            created_urrs,
+            updated_pdrs,
+            updated_fars: mod_fars,
+            updated_qers: mod_qers,
+            updated_urrs: mod_urrs,
+            updated_bars: mod_bars,
+            send_end_marker,
+            drop_buffered,
+            old_dl_tunnel,
+        });
+
+        // #2287: in effect before it is answered (TS 29.244 §6.3.3.3:
+        // "accepted and performed successfully"). #1389 part 3: what a stopped QoS
+        // monitoring measured is reported once more (§5.24.4.3), after the
+        // response.
+        self.answer_once_applied(
+            event,
+            Answer {
+                response,
+                to: src_addr,
+                what: "Session Modification Response",
                 upf_seid,
-                dl_teid: updated_dl_teid,
-                gnb_addr: updated_gnb_addr,
-                removed_pdr_ids,
-                removed_far_ids,
-                removed_qer_ids,
-                removed_urr_ids,
-                created_pdrs,
-                created_fars,
-                created_qers,
-                created_urrs,
-                updated_pdrs,
-                updated_fars: mod_fars,
-                updated_qers: mod_qers,
-                updated_urrs: mod_urrs,
-                updated_bars: mod_bars,
-                send_end_marker,
-                drop_buffered,
-                old_dl_tunnel,
-            };
-
-            // #2287: in effect before it is answered (TS 29.244 §6.3.3.3:
-            // "accepted and performed successfully").
-            self.apply_session_event(event).await;
-        }
-
-        self.reply(&response, src_addr)
-            .await
-            .map_err(|e| format!("Send error: {e}"))?;
-
-        // #1389 part 3: what a stopped QoS monitoring measured is reported once
-        // more (§5.24.4.3), after the response.
-        if !stop_reports.is_empty() {
-            if let Err(e) = self
-                .send_qos_monitoring_report(upf_seid, &stop_reports)
-                .await
-            {
-                log::warn!("QoS monitoring stop report was NOT sent: {e}");
-            }
-        }
+                stop_reports,
+            },
+        )
+        .await;
 
         log::info!("Session {upf_seid:#x} modified");
         Ok(())
@@ -4062,11 +4186,17 @@ impl PfcpServer {
         // §6.3.4.3: "deleted successfully"), so a CP function that reuses what the response released finds
         // nothing of this session still forwarding.
         let event = PfcpSessionEvent::SessionDeleted { upf_seid, ue_ipv4 };
-        self.apply_session_event(event).await;
-
-        self.reply(&response, src_addr)
-            .await
-            .map_err(|e| format!("Send error: {e}"))?;
+        self.answer_once_applied(
+            Some(event),
+            Answer {
+                response,
+                to: src_addr,
+                what: "Session Deletion Response",
+                upf_seid,
+                stop_reports: Vec::new(),
+            },
+        )
+        .await;
 
         log::info!("Session {upf_seid:#x} deleted");
         Ok(())
@@ -4091,30 +4221,135 @@ impl PfcpServer {
         Some(*sent)
     }
 
-    /// #2287: send `event` and wait until the data plane has applied it, so the
-    /// response that follows is about a change in effect. TS 29.244 answers
+    /// #2287: send `event` to the data plane and `answer` once the event is in
+    /// effect there, so a response is about a change in effect. TS 29.244 answers
     /// success when the rules "are stored and applied" (§6.3.2.3), the
     /// modifications "accepted and performed successfully" (§6.3.3.3), the session
-    /// and its rules "deleted successfully" (§6.3.4.3). A
-    /// CP function orders its requests on the responses (the SMF updates an
-    /// I-UPF before the PSA it relays for, so the PSA's flushed buffer meets an
-    /// I-UPF already forwarding); answering on receipt let the PSA's change
-    /// overtake the I-UPF's. Without a data plane reporting (a test reading the
-    /// channel itself) it is only sent.
-    async fn apply_session_event(&self, event: PfcpSessionEvent) {
-        let Some(place) = self.send_session_event(event).await else {
-            return;
+    /// and its rules "deleted successfully" (§6.3.4.3). A CP function orders its
+    /// requests on the responses (the SMF updates an I-UPF before the PSA it relays
+    /// for, so the PSA's flushed buffer meets an I-UPF already forwarding);
+    /// answering on receipt let the PSA's change overtake the I-UPF's.
+    ///
+    /// R45 M1: the answer is QUEUED, not awaited, so the receive loop reads on and
+    /// a slow data plane delays only this response, never a Heartbeat or another
+    /// request; [`Self::run`] sends it when the data plane's count reaches the
+    /// event. Its request is pending in the duplicate cache meanwhile, so a
+    /// retransmission is dropped rather than executed again (§6.4).
+    ///
+    /// Answered at once with no event, without a data plane reporting (a test
+    /// reading the channel itself), or when the event could not be sent.
+    async fn answer_once_applied(&self, event: Option<PfcpSessionEvent>, answer: Answer) {
+        let place = match event {
+            Some(event) => self.send_session_event(event).await,
+            None => None,
         };
-        let applied = self
+        let reporting = self
             .applied
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(AppliedEvents(mut rx)) = applied {
-            if rx.wait_for(|n| *n >= place).await.is_err() {
-                log::warn!("the data plane stopped before applying a session event");
+            .is_some();
+        match place {
+            Some(place) if reporting => {
+                self.replies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .defer(answer.to, &answer.response);
+                self.deferred
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(DeferredAnswer {
+                        place,
+                        answer,
+                        queued_at: std::time::Instant::now(),
+                    });
+                self.apply_wait.awaiting.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => self.send_answer(&answer).await,
+        }
+    }
+
+    /// #2287: send the queued answers whose event the data plane has applied, in
+    /// order. A data plane that stopped reporting (its consumer ended) gets every
+    /// queued answer sent, with a warning, and later requests answered at once.
+    async fn send_applied_answers(&self, applied: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+        if applied.is_none() {
+            *applied = self
+                .applied
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|a| a.0.clone());
+        }
+        let Some(rx) = applied.as_mut() else {
+            return;
+        };
+        let stopped = rx.has_changed().is_err();
+        let upto = *rx.borrow_and_update();
+        if stopped {
+            *self.applied.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *applied = None;
+        }
+        loop {
+            let next = {
+                let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                match q.front() {
+                    Some(d) if stopped || d.place <= upto => q.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some(d) = next else {
+                break;
+            };
+            self.apply_wait.awaiting.fetch_sub(1, Ordering::Relaxed);
+            let waited = d.queued_at.elapsed();
+            if d.place > upto {
+                log::warn!(
+                    "{} for SEID {:#x} sent without its change reported applied: the data \
+                     plane stopped",
+                    d.answer.what,
+                    d.answer.upf_seid
+                );
+            } else {
+                self.apply_wait.observe(waited);
+                if waited > PFCP_T1_DURATION {
+                    log::warn!(
+                        "{} for SEID {:#x} waited {waited:?} for the data plane, longer than \
+                         T1 ({PFCP_T1_DURATION:?}): the CP function has retransmitted",
+                        d.answer.what,
+                        d.answer.upf_seid
+                    );
+                }
+            }
+            self.send_answer(&d.answer).await;
+        }
+    }
+
+    /// Send `a`'s response, then its QoS monitoring stop reports (§5.24.4.3).
+    async fn send_answer(&self, a: &Answer) {
+        if let Err(e) = self.reply(&a.response, a.to).await {
+            // `reply` recorded it first (#1851): the CP function's retransmission
+            // is answered with it, as when the datagram is lost on the way.
+            log::warn!(
+                "{} for SEID {:#x} not sent ({e}); a retransmitted request is answered \
+                 from the duplicate cache",
+                a.what,
+                a.upf_seid
+            );
+            return;
+        }
+        if !a.stop_reports.is_empty() {
+            if let Err(e) = self
+                .send_qos_monitoring_report(a.upf_seid, &a.stop_reports)
+                .await
+            {
+                log::warn!("QoS monitoring stop report was NOT sent: {e}");
             }
         }
+    }
+
+    /// #2287 (R45): how long responses waited for the data plane, for `/metrics`.
+    pub fn apply_wait_handle(&self) -> Arc<ApplyWaitStats> {
+        self.apply_wait.clone()
     }
 
     /// Attach the data plane so PFCP handlers can pull final URR counters
@@ -5380,6 +5615,119 @@ mod tests {
             b.add_u32(pfcp_ie::RECOVERY_TIME_STAMP, rts);
         }
         b.build()
+    }
+
+    /// **#2287 (R45 M1).** With a data plane that reports what it applied, a
+    /// Session Establishment's response WAITS (queued, the loop reading on) and
+    /// goes out once its event is marked applied. When the data plane stops
+    /// reporting (its consumer ended), the waiting response goes out anyway, and
+    /// later requests are answered at once, as with no reporting data plane.
+    ///
+    /// REVERT-VERIFIED: with `send_applied_answers` not sending on a stopped data
+    /// plane, this fails at "the data plane stopped"; with it not observing the
+    /// wait, at "the wait is observed for /metrics".
+    #[tokio::test]
+    async fn a_waiting_response_goes_out_when_applied_or_when_the_data_plane_stops_2287() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let (events_applied, applied) = applied_events();
+        server.set_applied_events(applied);
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        /// Each on its own SMF-named TEID (`cp_seid`'s low 32 bits): two sessions
+        /// cannot share one (#1834).
+        fn establishment(seq: u32, cp_seid: u64) -> Vec<u8> {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+            b.add_f_seid(&crate::n4_build::FSeid {
+                seid: cp_seid,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+                ipv6: None,
+            });
+            b.add_tlv(
+                pfcp_ie::CREATE_PDR,
+                &pdr_body_on(1, 100, 1, 1, 1, cp_seid as u32),
+            );
+            b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+            b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+            b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, None, None));
+            encode_pfcp(50, Some(0), seq, &b.build())
+        }
+        async fn event(rx: &mut mpsc::Receiver<PfcpSessionEvent>) -> Option<PfcpSessionEvent> {
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+        async fn answered(smf: &UdpSocket) -> Option<Vec<u8>> {
+            let mut buf = vec![0u8; 4096];
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                    .await
+                    .ok()?
+                    .ok()?;
+            buf.truncate(n);
+            Some(buf)
+        }
+        /// Whether `n` responses wait for the data plane, within a second.
+        async fn awaiting(server: &PfcpServer, n: usize) -> bool {
+            for _ in 0..200 {
+                if server.apply_wait.awaiting() == n {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        }
+
+        // Applied: answered.
+        smf.send_to(&establishment(2, 0x22_87), addr).await.unwrap();
+        assert!(
+            matches!(
+                event(&mut rx).await,
+                Some(PfcpSessionEvent::SessionEstablished { .. })
+            ),
+            "the establishment is sent to the data plane"
+        );
+        assert!(
+            awaiting(&server, 1).await,
+            "the response waits for the data plane"
+        );
+        events_applied.mark_applied();
+        let resp = answered(&smf).await.expect("answered once applied");
+        assert_eq!(resp[1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert!(awaiting(&server, 0).await);
+        assert_eq!(
+            server.apply_wait.count.load(Ordering::Relaxed),
+            1,
+            "the wait is observed for /metrics"
+        );
+
+        // The data plane stops before applying the next one.
+        smf.send_to(&establishment(3, 0x22_88), addr).await.unwrap();
+        assert!(
+            event(&mut rx).await.is_some(),
+            "the establishment is sent to the data plane"
+        );
+        assert!(
+            awaiting(&server, 1).await,
+            "the response waits for the data plane"
+        );
+        drop(events_applied);
+        let resp = answered(&smf)
+            .await
+            .expect("the data plane stopped: the waiting response goes out");
+        assert_eq!(resp[1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
+        assert!(awaiting(&server, 0).await);
+
+        // From then on answered at once.
+        smf.send_to(&establishment(4, 0x22_89), addr).await.unwrap();
+        let resp = answered(&smf)
+            .await
+            .expect("answered at once without a reporting data plane");
+        assert_eq!(resp[1], pfcp_type::SESSION_ESTABLISHMENT_RESPONSE);
+        assert_eq!(server.apply_wait.awaiting(), 0);
     }
 
     #[tokio::test]
@@ -14088,7 +14436,7 @@ mod tests {
         );
         assert_eq!(
             kept,
-            Some(resp.clone()),
+            Some(crate::pfcp_dup::Replay::Response(resp.clone())),
             "the refusal must be kept for a retransmission"
         );
         assert_eq!(exchange(&smf, addr, &request).await, resp);

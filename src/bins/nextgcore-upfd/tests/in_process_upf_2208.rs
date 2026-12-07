@@ -312,3 +312,216 @@ async fn each_session_procedure_is_answered_once_in_effect_2287() {
         libc::close(test_n6);
     }
 }
+
+/// A UPF started in process as the binary starts it, its data plane applying
+/// each session event `apply_delay` late, with an SMF stand-in associated.
+struct SlowUpf {
+    shutdown: Arc<AtomicBool>,
+    server: Arc<PfcpServer>,
+    dp: Arc<DataPlane>,
+    rt: runtime::Runtime,
+    pfcp_addr: SocketAddr,
+    n6: (RawFd, RawFd),
+    smf: UdpSocket,
+}
+
+impl SlowUpf {
+    async fn start(apply_delay: Duration) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let server = PfcpServer::new("127.0.0.1:0".parse().unwrap(), shutdown.clone(), tx)
+            .await
+            .unwrap();
+        server.set_allowed_peers(
+            nextgcore_pfcp::peer_policy::PeerAllowlist::parse("127.0.0.1").unwrap(),
+        );
+        let pfcp_addr = server.local_addr().unwrap();
+        let server = Arc::new(server);
+        let mut dp = DataPlane::new(shutdown.clone());
+        dp.bind_gtpu("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let dp = Arc::new(dp);
+        dp.set_apply_delay_for_test(Some(apply_delay));
+        let n6 = n6_pair();
+        let rt = runtime::start(
+            server.clone(),
+            dp.clone(),
+            rx,
+            shutdown.clone(),
+            runtime::RuntimeOptions {
+                n6: runtime::N6::Fd(n6.0),
+                path_qos_probe_interval: None,
+                qos_flow_monitoring: None,
+                n6_delay_probe_interval: None,
+            },
+        );
+        let smf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut a = tlv(60, &[0, 127, 0, 0, 1]);
+        a.extend(tlv(96, &0xe8a0_0000u32.to_be_bytes()));
+        let resp = exchange(&smf, pfcp_addr, &pfcp(5, None, 1, &a), 6).await;
+        assert_eq!(
+            ies(&resp).into_iter().find(|(t, _)| *t == 19).unwrap().1,
+            vec![1],
+            "associated"
+        );
+        Self {
+            shutdown,
+            server,
+            dp,
+            rt,
+            pfcp_addr,
+            n6,
+            smf,
+        }
+    }
+
+    /// The next message of type `want` from the UPF, within `within`, skipping
+    /// the requests it sends on its own (Heartbeats).
+    async fn next(&self, want: u8, within: Duration) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 4096];
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let r = tokio::time::timeout_at(deadline, self.smf.recv_from(&mut buf)).await;
+            let (n, _) = r.ok()?.unwrap();
+            if n > 1 && buf[1] == want {
+                return Some(buf[..n].to_vec());
+            }
+        }
+    }
+
+    fn stop(self) {
+        self.rt.abort();
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            libc::close(self.n6.0);
+            libc::close(self.n6.1);
+        }
+    }
+}
+
+/// A Session Establishment Request (seq `seq`, CP SEID `cp_seid`): one UL PDR
+/// for UE `ue` with CHOOSE F-TEID, and its FAR toward N6.
+fn establishment(seq: u32, cp_seid: u64, ue: [u8; 4]) -> Vec<u8> {
+    let mut pdi = tlv(20, &[0]);
+    pdi.extend(tlv(21, &[0x05]));
+    let mut ue_ie = vec![0x02];
+    ue_ie.extend_from_slice(&ue);
+    pdi.extend(tlv(93, &ue_ie));
+    let mut pdr = tlv(56, &1u16.to_be_bytes());
+    pdr.extend(tlv(29, &100u32.to_be_bytes()));
+    pdr.extend(tlv(2, &pdi));
+    pdr.extend(tlv(108, &1u32.to_be_bytes()));
+    let mut far = tlv(108, &1u32.to_be_bytes());
+    far.extend(tlv(44, &[0x02, 0x00]));
+    far.extend(tlv(4, &tlv(42, &[1])));
+    let mut est = tlv(60, &[0, 127, 0, 0, 1]);
+    let mut fseid = vec![0x02];
+    fseid.extend_from_slice(&cp_seid.to_be_bytes());
+    fseid.extend_from_slice(&[127, 0, 0, 1]);
+    est.extend(tlv(57, &fseid));
+    est.extend(tlv(1, &pdr));
+    est.extend(tlv(3, &far));
+    pfcp(50, Some(0), seq, &est)
+}
+
+/// The UP F-SEID's SEID of a Session Establishment Response.
+fn up_seid(resp: &[u8]) -> u64 {
+    let up = ies(resp)
+        .into_iter()
+        .find(|(t, _)| *t == 57)
+        .expect("UP F-SEID")
+        .1;
+    u64::from_be_bytes(up[1..9].try_into().unwrap())
+}
+
+/// #2287 (R45 M1): a response that waits for the data plane does not hold the
+/// receive loop. With the data plane applying 2 s late, a Heartbeat Request sent
+/// 50 ms after a Session Establishment is answered at once, and the
+/// Establishment's response still comes only once the session is in effect.
+/// Waited inline in the loop, the Heartbeat Response came after 1.95 s (R45's
+/// probe): a stalled data plane stopped Heartbeat answers, so the SMF would
+/// declare the association lost.
+///
+/// REVERT-VERIFIED: with the wait inline in the handler (round 1), this fails at
+/// "the Heartbeat is answered at once".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heartbeat_is_answered_during_a_slow_apply_2287() {
+    let upf = SlowUpf::start(Duration::from_secs(2)).await;
+    let t0 = tokio::time::Instant::now();
+    upf.smf
+        .send_to(
+            &establishment(2, 0x2287_0001, [10, 45, 0, 21]),
+            upf.pfcp_addr,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let hb = pfcp(1, None, 3, &tlv(96, &0xe8a0_0000u32.to_be_bytes()));
+    upf.smf.send_to(&hb, upf.pfcp_addr).await.unwrap();
+
+    let resp = upf
+        .next(2, Duration::from_millis(700))
+        .await
+        .expect("the Heartbeat is answered at once, not after the 2 s apply");
+    assert_eq!(&resp[4..7], &[0, 0, 3], "the Heartbeat Response to seq 3");
+
+    let resp = upf
+        .next(51, Duration::from_secs(4))
+        .await
+        .expect("the Establishment is answered once applied");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(1900),
+        "answered after the apply, not on receipt ({:?})",
+        t0.elapsed()
+    );
+    assert!(
+        upf.dp.sessions.find_by_seid(up_seid(&resp)).is_some(),
+        "in the data plane when answered"
+    );
+    upf.stop();
+}
+
+/// #2287, TS 29.244 §6.4: a Session Establishment retransmitted while its change
+/// is being applied is not executed again; the one response goes out once the
+/// session is in effect, and a retransmission after it is answered from the
+/// duplicate cache with the same bytes. Without the pending entry the receive
+/// loop, now reading on during the apply, executed the retransmission as a new
+/// request.
+///
+/// REVERT-VERIFIED: with `ResponseCache::defer` marking nothing, this fails at
+/// "one session".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retransmission_during_the_apply_is_not_executed_again_2287() {
+    let upf = SlowUpf::start(Duration::from_millis(800)).await;
+    let sessions = upf.server.session_count_handle();
+    let request = establishment(2, 0x2287_0002, [10, 45, 0, 22]);
+    upf.smf.send_to(&request, upf.pfcp_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    upf.smf.send_to(&request, upf.pfcp_addr).await.unwrap();
+
+    let first = upf
+        .next(51, Duration::from_secs(3))
+        .await
+        .expect("the Establishment is answered");
+    assert!(
+        upf.dp.sessions.find_by_seid(up_seid(&first)).is_some(),
+        "in the data plane when answered"
+    );
+    // The apply of a second session would take another 800 ms: wait it out.
+    let second = upf.next(51, Duration::from_millis(1500)).await;
+    assert_eq!(
+        sessions.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "one session: the retransmission was not executed again"
+    );
+    assert!(second.is_none(), "one response: {second:?}");
+
+    upf.smf.send_to(&request, upf.pfcp_addr).await.unwrap();
+    let again = upf
+        .next(51, Duration::from_millis(500))
+        .await
+        .expect("a retransmission after the response is answered at once");
+    assert_eq!(again, first, "with the response the original got");
+    assert_eq!(sessions.load(std::sync::atomic::Ordering::Relaxed), 1);
+    upf.stop();
+}

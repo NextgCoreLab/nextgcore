@@ -4089,7 +4089,6 @@ fn drop_log_lines(
 pub const DROPS_BY_REASON_METRIC: &str = "upf_dataplane_dropped_packets_by_reason_total";
 
 impl DataPlane {
-    /// Create a new data plane context
     /// #2287, tests: delay the runtime's apply of each session event by `d`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_apply_delay_for_test(&self, d: Option<std::time::Duration>) {
@@ -4108,6 +4107,7 @@ impl DataPlane {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Create a new data plane context
     pub fn new(shutdown: Arc<AtomicBool>) -> Self {
         Self {
             #[cfg(any(test, feature = "test-support"))]
