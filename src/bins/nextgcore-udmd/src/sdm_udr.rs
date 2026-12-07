@@ -771,7 +771,11 @@ async fn udr_unsubscribe(supi: &str, leg: &UdrLeg) {
 /// Reconcile `supi`'s leg after the answer to the operation that changed what it
 /// needs.
 pub fn spawn_reconcile(supi: &str) {
-    spawn_reconcile_attempt(supi.to_string(), 0);
+    // The generation is read here, at the spawn, as `spawn_worker` reads its own:
+    // read inside the task, at its first poll, a reconcile spawned before a
+    // restart and first polled after it would take the restarted state for its
+    // own (#1896 follow-up, nightly run 45020845018).
+    spawn_reconcile_attempt(supi.to_string(), 0, GENERATION.load(Ordering::SeqCst));
 }
 
 /// The most reconciles of one SUPI in a row whose UDR subscribe failed; after them
@@ -784,14 +788,15 @@ fn reconcile_backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.min(6).saturating_sub(1)).min(60))
 }
 
-/// Run reconcile `attempt` of `supi` now. A failed UDR subscribe is retried with
-/// backoff (#1775 review minor): the AMF subscribes once per registration, so
-/// without the retry a UDR that was down at that moment left the UE without am-data
-/// notifications until it registered again.
-fn spawn_reconcile_attempt(supi: String, attempt: u32) {
+/// Run reconcile `attempt` of `supi` now, for the state of `generation`. A failed
+/// UDR subscribe is retried with backoff (#1775 review minor): the AMF subscribes
+/// once per registration, so without the retry a UDR that was down at that moment
+/// left the UE without am-data notifications until it registered again. The
+/// retries keep the first attempt's `generation`, so a restart ends them.
+fn spawn_reconcile_attempt(supi: String, attempt: u32, generation: u64) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(async move {
-        let retry = Box::pin(reconcile(&supi)).await;
+        let retry = Box::pin(reconcile(&supi, generation)).await;
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         if !retry {
             return;
@@ -805,7 +810,7 @@ fn spawn_reconcile_attempt(supi: String, attempt: u32) {
             return;
         }
         tokio::time::sleep(reconcile_backoff(next)).await;
-        spawn_reconcile_attempt(supi, next);
+        spawn_reconcile_attempt(supi, next, generation);
     });
 }
 
@@ -822,12 +827,17 @@ pub async fn wait_idle() {
 /// Make `supi`'s leg exist exactly while an SDM subscription of `supi` monitors its
 /// am-data and this UDM has a callback address to give. `true` when the leg is
 /// wanted and the UDR subscribe failed, so it is worth retrying.
-pub async fn reconcile(supi: &str) -> bool {
+///
+/// `generation` is the state the reconcile was spawned for ([`spawn_reconcile`]).
+pub async fn reconcile(supi: &str, generation: u64) -> bool {
     // #1896 follow-up: a reconcile that a restart (`GENERATION`) overtook keeps
     // nothing. It decided on the state before the restart, and writing that into
-    // the restarted state removed what the restart had restored.
-    let generation = GENERATION.load(Ordering::SeqCst);
+    // the restarted state removed what the restart had restored. One overtaken
+    // before it ran does not run at all: not even its UDR subscribe.
     let current = || GENERATION.load(Ordering::SeqCst) == generation;
+    if !current() {
+        return false;
+    }
     let lock = supi_lock(supi);
     let mut retry = false;
     {
@@ -860,7 +870,7 @@ pub async fn reconcile(supi: &str) -> bool {
                         }
                     };
                     if kept {
-                        Box::pin(resync(supi)).await;
+                        Box::pin(resync(supi, generation)).await;
                     }
                 }
                 // The SDM subscription stands; the leg is retried with backoff.
@@ -1025,10 +1035,10 @@ async fn read_am_data(supi: &str) -> Option<Value> {
 /// dropped it, the UDM was down) is told by nothing else. The first leg of a SUPI
 /// has nothing to diff against, and tells nothing. A read that an accepted change
 /// overtook is retaken; one that cannot be made leaves `resync` set, and
-/// [`refresh_legs`] retries it.
-async fn resync(supi: &str) {
+/// [`refresh_legs`] retries it. `generation` is the state it runs for: its
+/// caller's, so a restart between the caller and this keeps nothing either.
+async fn resync(supi: &str, generation: u64) {
     // #1896 follow-up: as in `reconcile`, a restart in between keeps nothing.
-    let generation = GENERATION.load(Ordering::SeqCst);
     for _ in 0..3 {
         let Some(before) = told(supi) else {
             return;
@@ -1201,7 +1211,7 @@ pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
         each.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
             if told(&supi).is_some_and(|t| t.resync) {
-                Box::pin(resync(&supi)).await;
+                Box::pin(resync(&supi, GENERATION.load(Ordering::SeqCst))).await;
             }
             let outcome = Box::pin(refresh_leg(&supi, l)).await;
             (supi, outcome)
@@ -3250,6 +3260,96 @@ mod tests {
             !persisted.legs.contains_key(supi),
             "no leg from before the restart"
         );
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// **#1896 follow-up, the CI flake again (nightly run 45020845018).** A
+    /// reconcile SPAWNED before a restart belongs to the state before it, however
+    /// late its task is first polled. The fence above read the generation when the
+    /// task began to run, so a task spawned before the crash (here by the SDM
+    /// subscribe of `a_1836_snapshot_is_migrated_to_the_log_1896`) and first polled
+    /// on another worker just after `clear_legs` adopted the restarted state: the
+    /// subscription not yet removed, the leg already gone, it made a new leg and
+    /// its resync wrote the crash-emptied queue, so the file lost the queue (the
+    /// nightly's backtrace: `spawn_reconcile_attempt` -> `reconcile` -> `resync`).
+    ///
+    /// On this single-threaded runtime the spawned task cannot run before the
+    /// test yields, so the order is fixed: spawn, the crash's `clear_legs`, the
+    /// task's first poll (it reads the subscription and the missing leg), then the
+    /// crash's `ue_remove_all`.
+    ///
+    /// REVERT-VERIFIED: with `spawn_reconcile_attempt` reading the generation
+    /// inside its task again, the file holds a new leg ("the restored leg") and
+    /// no queue ("the queue").
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_reconcile_spawned_before_a_restart_keeps_nothing_after_it_1896() {
+        let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        set_notify_base(Some("http://127.0.0.1:1".to_string()));
+        let supi = "imsi-001010000018964";
+        let token = "0123456789abcdef0123456789a18964";
+        let snapshot = Snapshot {
+            sdm_subscriptions: vec![SavedSdmSubscription {
+                id: "sdm-18964".to_string(),
+                supi: supi.to_string(),
+                nf_instance_id: Some("amf-18964".to_string()),
+                callback_reference: Some("http://127.0.0.1:9/cb/sdm-notify/s".to_string()),
+                monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
+                // A record written before #1865 has no owner.
+                owner: None,
+            }],
+            legs: HashMap::from([(
+                supi.to_string(),
+                UdrLeg {
+                    subscription_path: "/nudr-dr/v2/subscription-data/subs-to-notify/78"
+                        .to_string(),
+                    token: token.to_string(),
+                    callback_reference: String::new(),
+                    expiry: None,
+                },
+            )]),
+            queues: HashMap::from([(
+                supi.to_string(),
+                VecDeque::from([Queued {
+                    changes: vec![json!({"op": "REPLACE", "path": "/gpsis",
+                                         "newValue": ["msisdn-2"]})],
+                    pending: None,
+                }]),
+            )]),
+            told: HashMap::from([(supi.to_string(), Told::default())]),
+        };
+        let path = temp_state_path("1896-spawned");
+        nextgcore_core::state_store::write_snapshot(
+            &path,
+            &serde_json::to_value(&snapshot).expect("doc"),
+        )
+        .expect("a #1836 file");
+        assert_eq!(init_state(Some(path.clone())).await, Ok(1));
+        assert!(token_matches(supi, token), "restored");
+
+        // Spawned before the crash; with no await before `clear_legs`, not polled.
+        spawn_reconcile(supi);
+        clear_legs();
+        // Its first poll: the SDM subscription is still held, the leg is gone.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        udm_self().read().expect("ctx").ue_remove_all();
+        wait_idle().await;
+
+        let persisted = match crate::state_log::StateLog::open(&path).expect("opens").1 {
+            crate::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
+            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        };
+        assert_eq!(
+            persisted.legs.get(supi).map(|l| l.token.as_str()),
+            Some(token),
+            "the restored leg"
+        );
+        assert!(persisted.queues.contains_key(supi), "the queue");
         clear_legs();
         init_state(None).await.expect("memory-only");
         let _ = std::fs::remove_file(&path);
