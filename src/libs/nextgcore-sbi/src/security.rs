@@ -2717,8 +2717,9 @@ mod audience_binding_guards {
             ("nextgcore-lmfd/src/main.rs", "fn build_lmf_nf_profile("),
             ("nextgcore-mbsmfd/src/main.rs", "fn build_mbsmf_nf_profile("),
             // #2178: nefd's profile is built by the shared
-            // `nextgcore_sbi::nf_profiles::nef` (checked below).
-            ("nextgcore-nefd/src/ueid.rs", "pub fn nf_service("),
+            // `nextgcore_sbi::nf_profiles::nef` (checked below). #2271: its
+            // nnef-ueid service is in that builder too; the D445A demo only adds
+            // AF to it (`ueid::admit_af`), so nefd has no service builder of its own.
             ("nextgcore-nsacfd/src/main.rs", "fn build_nsacf_nf_profile("),
             ("nextgcore-nssfd/src/main.rs", "fn build_nssf_nf_profile("),
             ("nextgcore-nwdafd/src/main.rs", "fn nwdaf_services("),

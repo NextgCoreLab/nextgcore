@@ -49,8 +49,8 @@
 //! A UE names itself by the applicationLayerID in its own SLPP-Message, and
 //! nothing on the wire ties that to its SUPI. #2260: the binding comes from the
 //! 5GC, not from the UE. Before an SL-RTT run, the LMF reads the Application
-//! Layer IDs the UDR maps to the target's GPSI (TS 23.586 §4.3.5, TS 29.519
-//! §6.2.26, [`crate::nudr_client`]) and binds those to the target
+//! Layer IDs the NEF maps to the target's GPSI (TS 23.586 §4.3.5, #2271:
+//! Nnef_UEId, TS 29.591 §5.6.4.3, [`crate::nnef_client`]) and binds those to the target
 //! ([`AppIdBindings`], bounded, idle entries expire). Before #2260 the first UE
 //! to claim an ID in a solicited answer kept it, and every later claim
 //! refreshed it, so a UE ranged often enough held another UE's ID for good.

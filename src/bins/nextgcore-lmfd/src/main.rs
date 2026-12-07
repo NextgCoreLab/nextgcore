@@ -49,8 +49,8 @@ mod positioning;
 mod site_config;
 mod slpp; // #557: SLPP sidelink positioning (TS 38.355, TS 38.305 §8.15.2) // #103: cell/TRP coordinates from configuration
 
-// #2260: the Application Layer IDs the 5GC maps to a UE.
-mod nudr_client;
+// #2260, #2271: the Application Layer IDs the 5GC maps to a UE, from the NEF.
+mod nnef_client;
 
 pub use context::*;
 
@@ -1565,9 +1565,10 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
         return None;
     }
     let deadline = tokio::time::Instant::now() + budget;
-    // #2260: the Application Layer IDs the 5GC maps to the target (TS 23.586
-    // §4.3.5, TS 29.519 §6.2.26), read for its GPSI before anything is asked of
-    // it. Only a report under one of them is held, and only it yields a range.
+    // #2260, #2271: the Application Layer IDs the 5GC maps to the target (TS 23.586
+    // §4.3.5), resolved for its GPSI through the NEF (Nnef_UEId, TS 29.591
+    // §5.6.4.3) before anything is asked of it. Only a report under one of them
+    // is held, and only it yields a range.
     let Some(gpsi) = input.gpsi.as_deref() else {
         log::warn!(
             "SLPP ranging for {target}: no GPSI in the request, so no Application Layer \
@@ -1575,12 +1576,12 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
         );
         return None;
     };
-    let Some(ids) = nudr_client::authorised_app_layer_ids(gpsi).await else {
+    let Some(ids) = nnef_client::authorised_app_layer_ids(gpsi).await else {
         log::warn!("SLPP ranging for {target}: its Application Layer IDs could not be read");
         return None;
     };
     if ids.is_empty() {
-        log::warn!("SLPP ranging for {target}: the UDR maps no Application Layer ID to it");
+        log::warn!("SLPP ranging for {target}: the NEF maps no Application Layer ID to it");
         return None;
     }
     slpp::app_id_bindings().authorise(target, &ids);
@@ -9006,80 +9007,96 @@ mod positioning_chain_strict_peer {
         SbiServer,
         tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
     ) {
-        let (amf, nrf, _udr, rx) = start_positioning_harness_with_udr(supi, None).await;
+        let (amf, nrf, _nef, rx) = start_positioning_harness_with_nef(supi, None).await;
         (amf, nrf, rx)
     }
 
-    /// #2260: [`start_positioning_harness`], plus, when `ueid_mappings` is given,
-    /// a UDR the NRF also returns, whose `nudr-dr` answers
-    /// `GET /application-data/ueid-mappings?gpsis=..` (TS 29.519 §6.2.26) with the
-    /// `UeIdMappingInfo` entries of `ueid_mappings` for those GPSIs.
-    async fn start_positioning_harness_with_udr(
+    /// #2271: the NEF a positioning harness lists in the NRF.
+    enum NefStub {
+        /// Serves TS 29.591 `POST /nnef-ueid/v1/get-ueid-mapping` from these
+        /// `UeIdMappingInfo` entries as nefd does: by `gpsi` the Application Layer
+        /// ID, by `appLayerId` the GPSI (§5.6.6.2.4); 204 for none; 500 for more
+        /// than one (not 1:1).
+        Table(serde_json::Value),
+        /// Listed by the NRF, but nothing listens on its port.
+        Down(nextgcore_sbi::test_support::DownPort),
+    }
+
+    /// #2260, #2271: [`start_positioning_harness`], plus, when `nef` is given, a
+    /// NEF the NRF also returns with its `nnef-ueid` service.
+    async fn start_positioning_harness_with_nef(
         supi: String,
-        ueid_mappings: Option<serde_json::Value>,
+        nef: Option<NefStub>,
     ) -> (
         SbiServer,
         SbiServer,
         Option<SbiServer>,
         tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
     ) {
-        let mut udr_instance = None;
-        let mut udr_server = None;
-        if let Some(table) = ueid_mappings {
-            let (udr_listener, udr_addr) =
-                nextgcore_sbi::test_support::bound_listener().into_parts();
-            let server = SbiServer::on_listener(SbiServerConfig::new(udr_addr), udr_listener);
-            server
-                .start(move |req: SbiRequest| {
-                    let table = table.clone();
-                    async move {
-                        let path = req.header.uri.split('?').next().unwrap_or("");
-                        if req.header.method != "GET"
-                            || path != "/nudr-dr/v2/application-data/ueid-mappings"
-                        {
-                            return SbiResponse::with_status(404);
+        let mut nef_instance = None;
+        let mut nef_server = None;
+        let mut nef_port = None;
+        match nef {
+            None => {}
+            Some(NefStub::Down(down)) => nef_port = Some(down.port()),
+            Some(NefStub::Table(table)) => {
+                let (nef_listener, nef_addr) =
+                    nextgcore_sbi::test_support::bound_listener().into_parts();
+                let server = SbiServer::on_listener(SbiServerConfig::new(nef_addr), nef_listener);
+                server
+                    .start(move |req: SbiRequest| {
+                        let table = table.clone();
+                        async move {
+                            if req.header.method != "POST"
+                                || req.header.uri != crate::nnef_client::GET_UEID_MAPPING_PATH
+                            {
+                                return SbiResponse::with_status(404);
+                            }
+                            let body: serde_json::Value =
+                                serde_json::from_str(req.http.content.as_deref().unwrap_or("null"))
+                                    .unwrap_or_default();
+                            let (key, give) = if body.get("gpsi").is_some() {
+                                ("gpsi", "appLayerId")
+                            } else {
+                                ("appLayerId", "gpsi")
+                            };
+                            let want = body[key].as_str().unwrap_or_default().to_string();
+                            let mut found: Vec<String> = Vec::new();
+                            for m in table.as_array().into_iter().flatten() {
+                                let m = &m["rsUeIdMappingInfo"];
+                                if m[key].as_str() == Some(want.as_str()) {
+                                    if let Some(o) = m[give].as_str() {
+                                        if !found.iter().any(|f| f == o) {
+                                            found.push(o.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            match found.as_slice() {
+                                [] => SbiResponse::with_status(204),
+                                [one] => SbiResponse::ok().with_body(
+                                    serde_json::json!({ give: one }).to_string(),
+                                    "application/json",
+                                ),
+                                _ => SbiResponse::with_status(500),
+                            }
                         }
-                        // By `gpsis` or by `app-layer-ids` (TS 29.519 Table 6.2.26.3.1-1).
-                        let (member, query) = match req.http.params.get("gpsis") {
-                            Some(q) => ("gpsi", q.clone()),
-                            None => (
-                                "appLayerId",
-                                req.http
-                                    .params
-                                    .get("app-layer-ids")
-                                    .cloned()
-                                    .unwrap_or_default(),
-                            ),
-                        };
-                        let wanted: Vec<&str> = query.split(',').collect();
-                        let hits: Vec<serde_json::Value> = table
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|m| {
-                                m["rsUeIdMappingInfo"][member]
-                                    .as_str()
-                                    .is_some_and(|g| wanted.contains(&g))
-                            })
-                            .cloned()
-                            .collect();
-                        SbiResponse::ok().with_body(
-                            serde_json::Value::Array(hits).to_string(),
-                            "application/json",
-                        )
-                    }
-                })
-                .await
-                .expect("udr stub start");
-            udr_instance = Some(serde_json::json!({
-                "nfInstanceId": "udr-2260",
+                    })
+                    .await
+                    .expect("nef stub start");
+                nef_port = Some(nef_addr.port());
+                nef_server = Some(server);
+            }
+        }
+        if let Some(port) = nef_port {
+            nef_instance = Some(serde_json::json!({
+                "nfInstanceId": "nef-2271",
                 "nfServices": [{
-                    "serviceName": "nudr-dr",
+                    "serviceName": "nnef-ueid",
                     "scheme": "http",
-                    "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": udr_addr.port() }]
+                    "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }]
                 }]
             }));
-            udr_server = Some(server);
         }
         let (tap_tx, tap_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(4);
 
@@ -9150,7 +9167,7 @@ mod positioning_chain_strict_peer {
                 "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": amf_port }]
             }]
         })];
-        instances.extend(udr_instance);
+        instances.extend(nef_instance);
         let search = serde_json::json!({ "nfInstances": instances }).to_string();
         nrf_server
             .start(move |_req: SbiRequest| {
@@ -9164,7 +9181,7 @@ mod positioning_chain_strict_peer {
             .set_nrf_uri(format!("http://127.0.0.1:{nrf_port}"))
             .await;
 
-        (amf_server, nrf_server, udr_server, tap_rx)
+        (amf_server, nrf_server, nef_server, tap_rx)
     }
 
     // =======================================================================
@@ -9498,7 +9515,7 @@ mod positioning_chain_strict_peer {
             );
         }
         seed_amf_connected_ue(&supi);
-        // #2260: the UE's Application Layer ID is the one the UDR maps to its
+        // #2260, #2271: the UE's Application Layer ID is the one the NEF maps to its
         // GPSI. The golden's A5A5A5 octets are no UTF-8 string, so no
         // ApplicationlayerId can name them; the UE here reports as "ue-557".
         let me: &[u8] = b"ue-557";
@@ -9510,11 +9527,11 @@ mod positioning_chain_strict_peer {
                 rx_tx_tc: 326.0,
             }],
         );
-        let (amf_server, nrf_server, _udr, mut tap_rx) = start_positioning_harness_with_udr(
+        let (amf_server, nrf_server, _nef, mut tap_rx) = start_positioning_harness_with_nef(
             supi.clone(),
-            Some(serde_json::json!([
+            Some(NefStub::Table(serde_json::json!([
                 {"rsUeIdMappingInfo": {"appLayerId": "ue-557", "gpsi": "msisdn-10557"}}
-            ])),
+            ]))),
         )
         .await;
         let located_as_me = {
@@ -9616,20 +9633,16 @@ mod positioning_chain_strict_peer {
         let _ = nrf_server.stop().await;
     }
 
-    /// **#2260, fail closed.** When the UDR maps the UE's Application Layer ID
-    /// to another GPSI (TS 29.519 §6.2.26), the LMF authorises no ID for the
-    /// target. It sends it no SLPP at all and returns the location without a
-    /// distance, even with the peer's half held under that ID.
-    ///
-    /// REVERT-VERIFIED: with the authorisation skipped (the run goes on with no
-    /// authorised ID), lmfd sends RequestCapabilities.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_id_the_udr_maps_to_another_gpsi_gets_no_sl_rtt_run_2260() {
+    /// #2260, #2271: a DetermineLocation asking SL-RTT ranging for `supi` (GPSI
+    /// msisdn-12260) with the peer's half held under "ue-2260", against `nef`:
+    /// asserts that no ID is authorised, so no SLPP is sent and the location comes
+    /// back without a distance.
+    async fn assert_no_sl_rtt_run(supi: &str, nef: NefStub) {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _slpp = crate::slpp::SLPP_GLOBALS_TEST_LOCK.lock().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let _serial = chain_lock().lock().await;
-        let supi = "imsi-001010000002260".to_string();
+        let supi = supi.to_string();
         lmf_context_init(1024);
         prime_lmf_self();
         {
@@ -9648,13 +9661,8 @@ mod positioning_chain_strict_peer {
                 rx_tx_tc: 326.0,
             }],
         );
-        let (amf_server, nrf_server, _udr, mut tap_rx) = start_positioning_harness_with_udr(
-            supi.clone(),
-            Some(serde_json::json!([
-                {"rsUeIdMappingInfo": {"appLayerId": "ue-2260", "gpsi": "msisdn-OTHER"}}
-            ])),
-        )
-        .await;
+        let (amf_server, nrf_server, _nef, mut tap_rx) =
+            start_positioning_harness_with_nef(supi.clone(), Some(nef)).await;
         let body = format!(
             r#"{{"supi":"{supi}","gpsi":"msisdn-12260","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
                 "ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},"eutraCellId":"0000001"}},
@@ -9691,80 +9699,59 @@ mod positioning_chain_strict_peer {
         let _ = nrf_server.stop().await;
     }
 
-    /// **#2260 (R48 on #2265), defence in depth.** An Application Layer ID the
-    /// UDR maps to the target's GPSI *and* to another GPSI (a 1:N mapping
-    /// written around the UDR's 1:1 check) is authorised for no one: the LMF
-    /// sends the target no SLPP and returns no distance.
+    /// **#2260, #2271, fail closed: no mapping.** The NEF maps "ue-2260" to
+    /// another GPSI, so for the target's GPSI it answers 204 (TS 29.591
+    /// §5.6.4.3). The LMF authorises no ID for the target. It sends it no SLPP at
+    /// all and returns the location without a distance, even with the peer's half
+    /// held under that ID.
     ///
-    /// REVERT-VERIFIED: with the second read by `app-layer-ids` skipped (every
-    /// ID read by GPSI kept), lmfd sends RequestCapabilities.
+    /// REVERT-VERIFIED: with the authorisation skipped (the run goes on with no
+    /// authorised ID), lmfd sends RequestCapabilities.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_id_the_udr_maps_to_two_gpsis_is_no_one_s_2260() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _slpp = crate::slpp::SLPP_GLOBALS_TEST_LOCK.lock().await;
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-        let _serial = chain_lock().lock().await;
-        let supi = "imsi-001010000022602".to_string();
-        lmf_context_init(1024);
-        prime_lmf_self();
-        {
-            let ctx = lmf_self();
-            let g = ctx.read().unwrap();
-            g.set_cell_coord(
-                "pci-77".to_string(),
-                crate::positioning::TrpCoord::new(40.1, -74.5, 0.0),
-            );
-        }
-        seed_amf_connected_ue(&supi);
-        crate::slpp::sl_rtt_store().note(
-            b"ZZZ",
-            &[crate::slpp::SlRttHalf {
-                peer: b"ue-2260".to_vec(),
-                rx_tx_tc: 326.0,
-            }],
-        );
-        let (amf_server, nrf_server, _udr, mut tap_rx) = start_positioning_harness_with_udr(
-            supi.clone(),
-            Some(serde_json::json!([
+    async fn an_id_the_nef_maps_to_another_gpsi_gets_no_sl_rtt_run_2271() {
+        assert_no_sl_rtt_run(
+            "imsi-001010000002260",
+            NefStub::Table(serde_json::json!([
+                {"rsUeIdMappingInfo": {"appLayerId": "ue-2260", "gpsi": "msisdn-OTHER"}}
+            ])),
+        )
+        .await;
+    }
+
+    /// **#2260 (R48 on #2265), #2271, defence in depth.** An Application Layer
+    /// ID mapped to the target's GPSI *and* to another GPSI (a 1:N mapping
+    /// written around the UDR's 1:1 check) is authorised for no one. The NEF
+    /// gives the ID for the GPSI, but no single GPSI for the ID, so the LMF's
+    /// reverse check refuses it: no SLPP and no distance.
+    ///
+    /// REVERT-VERIFIED: with the reverse retrieval by `appLayerId` skipped (the
+    /// ID for the GPSI kept), lmfd sends RequestCapabilities.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_id_mapped_to_two_gpsis_is_no_one_s_2271() {
+        assert_no_sl_rtt_run(
+            "imsi-001010000022602",
+            NefStub::Table(serde_json::json!([
                 {"rsUeIdMappingInfo": {"appLayerId": "ue-2260", "gpsi": "msisdn-12260"}},
                 {"rsUeIdMappingInfo": {"appLayerId": "ue-2260", "gpsi": "msisdn-OTHER"}}
             ])),
         )
         .await;
-        let body = format!(
-            r#"{{"supi":"{supi}","gpsi":"msisdn-12260","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
-                "ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},"eutraCellId":"0000001"}},
-                "maxRespTime":20,
-                "requestedRangingSlResult":["RANGING"],
-                "relatedUes":[{{"applicationlayerId":"ZZZ","relatedUeType":"REFERENCE_UE"}}]}}"#
-        );
-        let req =
-            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
-        let det = tokio::spawn(async move { handle_determine_location(&req).await });
-        answer_capability_request(&mut tap_rx, &supi, true, false).await;
-        let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
-        let ul_lpp = build_ecid_lpp(77, 60, 800, txn);
-        assert_eq!(
-            notify_n1(&amfd_notify_request(&corr, &supi, &ul_lpp))
-                .await
-                .status,
-            204
-        );
-        let resp = tokio::time::timeout(Duration::from_secs(20), det)
-            .await
-            .expect("DetermineLocation did not hang")
-            .expect("no panic");
-        assert_eq!(resp.status, 200);
-        let v = body_json(&resp);
-        assert!(v["locationEstimate"].is_object(), "the location is kept");
-        assert!(v.get("distanceDirection").is_none(), "no distance: {v}");
-        assert!(
-            tap_rx.try_recv().is_err(),
-            "no SLPP was sent to a target with no authorised ID"
-        );
-        crate::slpp::sl_rtt_store().clear();
-        let _ = amf_server.stop().await;
-        let _ = nrf_server.stop().await;
+    }
+
+    /// **#2271, fail closed: the NEF is down.** The NRF lists a NEF whose
+    /// `nnef-ueid` port has nothing listening. The mapping cannot be resolved, so
+    /// no ID is authorised: no SLPP and no distance, and the UDR is not read
+    /// instead (lmfd has no UDR path any more).
+    ///
+    /// REVERT-VERIFIED: with an unresolved mapping taken as "no check" (the run
+    /// goes on), lmfd sends RequestCapabilities.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreachable_nef_gets_no_sl_rtt_run_2271() {
+        assert_no_sl_rtt_run(
+            "imsi-001010000022603",
+            NefStub::Down(nextgcore_sbi::test_support::down_port()),
+        )
+        .await;
     }
 
     /// The next downlink LPP the harness captured, and its transaction number.

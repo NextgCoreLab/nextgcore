@@ -29,9 +29,11 @@
 //!   are skipped: the demo runs the UPF without NAT toward the AF's network.
 //! - **The token scope `nnef-ueid` is nextgcore NRF policy**, not 3GPP surface:
 //!   the 3GPP OpenAPI of this northbound API defines no scope (TS 23.222 and
-//!   TS 33.122 put it behind CAPIF). The NEF's NF profile offers `nnef-ueid` with
-//!   service-level `allowedNfTypes: [AF]`, so the NRF mints that scope only for
-//!   an AF-typed consumer (TS 29.510 §6.1.6.2.3, `authorize_access_token`).
+//!   TS 33.122 put it behind CAPIF). `nnef-ueid` is the NF-facing Nnef_UEId
+//!   service (TS 29.591 §5.6, #2271), offered to the GMLC and the LMF; while
+//!   this route is served the NEF's NF profile offers it to AF consumers too
+//!   ([`admit_af`]), so the NRF mints the scope for an AF-typed consumer (TS
+//!   29.510 §6.1.6.2.3, `authorize_access_token`).
 //! - **TS 29.522 is not vendored.** The shapes follow the Rel-18 OpenAPI
 //!   `TS29522_UEId.yaml` (3gpp-ueid 1.1.1): `UeIdReq` has `afId` (required) and
 //!   exactly one of `ueIpAddr` / `ueMacAddr`; `UeIdInfo` has `externalId`
@@ -192,24 +194,24 @@ fn configure(
     })
 }
 
-/// The `nfServices[]` entry the NEF profile adds while the route is served: the
-/// service the NRF authorises the `nnef-ueid` scope against, for AF consumers
-/// only.
-pub fn nf_service(
-    nf_instance_id: &str,
-    sbi_addr: &str,
-    sbi_port: u16,
-    scheme: nextgcore_sbi::types::UriScheme,
-) -> serde_json::Value {
-    serde_json::json!({
-        "serviceInstanceId": format!("{nf_instance_id}-{SERVICE_NAME}"),
-        "serviceName": SERVICE_NAME,
-        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.1.1"}],
-        "scheme": scheme.as_str(),
-        "nfServiceStatus": "REGISTERED",
-        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-        "allowedNfTypes": ["AF"]
-    })
+/// While the route is served, the NEF profile's `nnef-ueid` service (#2271:
+/// Nnef_UEId, offered to the GMLC and the LMF by the shared
+/// `nextgcore_sbi::nf_profiles::nef`) is offered to AF consumers too, so the NRF
+/// mints the scope this route checks for an AF.
+pub fn admit_af(profile: &mut serde_json::Value) {
+    let Some(services) = profile["nfServices"].as_array_mut() else {
+        return;
+    };
+    for svc in services
+        .iter_mut()
+        .filter(|s| s["serviceName"] == SERVICE_NAME)
+    {
+        if let Some(types) = svc["allowedNfTypes"].as_array_mut() {
+            if !types.iter().any(|t| t == "AF") {
+                types.push(serde_json::json!("AF"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -866,11 +868,21 @@ mod tests {
     }
 
     /// The NRF policy half of "AF-typed": while the route is served the NEF
-    /// profile offers `nnef-ueid` to AF consumers only; otherwise not at all.
+    /// profile offers `nnef-ueid` to AF consumers too, in the one `nnef-ueid`
+    /// entry (#2271: Nnef_UEId, otherwise offered to the GMLC and the LMF only).
+    ///
+    /// REVERT-VERIFIED (#2271): with `admit_af` doing nothing, the AF is missing
+    /// from the served list.
     #[test]
     fn the_profile_offers_nnef_ueid_to_af_only_while_serving() {
         let services = |p: &serde_json::Value| -> Vec<serde_json::Value> {
             p["nfServices"].as_array().cloned().unwrap_or_default()
+        };
+        let ueid = |p: &serde_json::Value| -> Vec<serde_json::Value> {
+            services(p)
+                .into_iter()
+                .filter(|s| s["serviceName"] == SERVICE_NAME)
+                .collect()
         };
         let off = crate::build_nf_profile(
             "nef-480",
@@ -878,9 +890,11 @@ mod tests {
             7817,
             nextgcore_sbi::types::UriScheme::Http,
         );
-        assert!(services(&off)
-            .iter()
-            .all(|s| s["serviceName"] != SERVICE_NAME));
+        assert_eq!(
+            ueid(&off).first().map(|s| s["allowedNfTypes"].clone()),
+            Some(serde_json::json!(["GMLC", "LMF"])),
+            "not served: Nnef_UEId's consumers only"
+        );
 
         let rt = runtime();
         let st = rt.block_on(state("http://127.0.0.1:1", "http://127.0.0.1:1"));
@@ -891,11 +905,13 @@ mod tests {
             7817,
             nextgcore_sbi::types::UriScheme::Http,
         );
-        let svc = services(&on)
-            .into_iter()
-            .find(|s| s["serviceName"] == SERVICE_NAME)
-            .expect("nnef-ueid offered");
-        assert_eq!(svc["allowedNfTypes"], serde_json::json!(["AF"]));
+        let entries = ueid(&on);
+        assert_eq!(entries.len(), 1, "one nnef-ueid entry: {entries:?}");
+        assert_eq!(
+            entries[0]["allowedNfTypes"],
+            serde_json::json!(["GMLC", "LMF", "AF"]),
+            "served: the AF too"
+        );
         assert!(services(&on)
             .iter()
             .any(|s| s["serviceName"] == "nnef-eventexposure"));

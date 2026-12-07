@@ -59,11 +59,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod context;
+mod nnef_ueid;
 mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried until delivered
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
 #[cfg(feature = "demo-d445a-fl-t8")]
 mod ueid;
-mod ueid_mapping; // #2260: TS 29.522 §5.25 UE ID Mapping Information Provisioning
+mod ueid_mapping; // #2260: TS 29.522 §5.25 UE ID Mapping Information Provisioning // #2271: TS 29.591 §5.6 Nnef_UEId UE ID mapping retrieval
 
 pub use context::*;
 
@@ -854,6 +855,11 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         }
         ["3gpp-ueid", "v1", af_id, "pp", pp_id] => {
             ueid_mapping::route(method, af_id, Some(pp_id), &request).await
+        }
+        // #2271: TS 29.591 §5.6.4.3 Nnef_UEId UEIDMappingInfoRetrieval, for NF
+        // consumers (the GMLC, and the LMF standing in for it).
+        ["nnef-ueid", "v1", nnef_ueid::GET_UEID_MAPPING] => {
+            nnef_ueid::route(method, &request).await
         }
         // nextgsim#480: TS 29.522 UE ID retrieval. The router's own 404 unless
         // demo d445a-fl-t8 is active.
@@ -3688,13 +3694,12 @@ fn build_nf_profile(
     // #2178: the shared builder, so nrfd's tests reason about this profile.
     #[allow(unused_mut)]
     let mut profile = nextgcore_sbi::nf_profiles::nef(nf_instance_id, sbi_addr, sbi_port, scheme);
-    // nextgsim#480: offer nnef-ueid to AF consumers only, so the NRF mints that
-    // scope for nothing else.
+    // nextgsim#480: the demo's AF-facing route reuses the nnef-ueid scope, so
+    // while it is served the service is offered to AF consumers too (#2271: the
+    // service itself is Nnef_UEId, offered to the GMLC and the LMF).
     #[cfg(feature = "demo-d445a-fl-t8")]
     if ueid::serving() {
-        if let Some(services) = profile["nfServices"].as_array_mut() {
-            services.push(ueid::nf_service(nf_instance_id, sbi_addr, sbi_port, scheme));
-        }
+        ueid::admit_af(&mut profile);
     }
     nextgcore_sbi::nf_addressing::classify_profile_host(profile, sbi_addr)
 }
@@ -4332,10 +4337,17 @@ mod tests {
         );
         assert_eq!(profile["nfType"], "NEF");
         assert_eq!(profile["nfStatus"], "REGISTERED");
-        // #2141: the UCMF discovers the NEF to type a NEF provisioner.
+        // #2141: the UCMF discovers the NEF to type a NEF provisioner. #2271: the
+        // GMLC and the LMF consume nnef-ueid.
         assert_eq!(
             profile["allowedNfTypes"],
-            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF"])
+            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF"])
+        );
+        // #2271: Nnef_UEId (TS 29.591 §5.6), for the GMLC and the LMF only.
+        assert_eq!(profile["nfServices"][1]["serviceName"], "nnef-ueid");
+        assert_eq!(
+            profile["nfServices"][1]["allowedNfTypes"],
+            serde_json::json!(["GMLC", "LMF"])
         );
         assert_eq!(
             profile["nfServices"][0]["serviceName"],
@@ -6754,11 +6766,16 @@ mod tests {
         assert!(!names.is_empty(), "the profile must advertise something");
 
         for name in &names {
-            // The advertised service's subscription resource must not 404. A
-            // deliberately-invalid body is used so this asserts ROUTING, not
-            // validation: a 400 proves the route exists and rejected the body,
-            // where a 404 would prove nothing is mounted.
-            let request = SbiRequest::post(format!("/{name}/v1/subscriptions"))
+            // The advertised service's resource must not 404: its subscriptions,
+            // or (#2271) Nnef_UEId's custom operation, which has no resource
+            // (TS 29.591 §5.6.3). A deliberately-invalid body is used so this
+            // asserts ROUTING, not validation: a 400 proves the route exists and
+            // rejected the body, where a 404 would prove nothing is mounted.
+            let resource = match name.as_str() {
+                nnef_ueid::SERVICE_NAME => nnef_ueid::GET_UEID_MAPPING,
+                _ => "subscriptions",
+            };
+            let request = SbiRequest::post(format!("/{name}/v1/{resource}"))
                 .with_json_body(&serde_json::json!({}))
                 .expect("serialize");
             let response = block_on(nef_sbi_request_handler(request));
