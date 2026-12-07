@@ -807,6 +807,17 @@ jobs:
           set -euo pipefail
           python3 deploy/check_no_demo_block.py --self-test
           python3 deploy/check_no_demo_block.py
+      - name: Every service on a route-guarded compose network runs its guard (nextgsim#580)
+        # The D443A stack's dn cannot be `internal` (Docker drops routed traffic
+        # on an internal bridge), so its "no route off the host" is enforced by
+        # each container (configs/demo-d443a/dn-isolate.sh), not by Docker. A
+        # network labelled nextg.route-guard must have IPv6 and masquerade off,
+        # and every service on it must mount and run its guard first.
+        working-directory: nextgcore
+        run: |
+          set -euo pipefail
+          python3 docker/rust/check-compose-isolation.py --self-test
+          python3 docker/rust/check-compose-isolation.py
       - name: Dev PKI names the IDs the stacks register (nextgcore#1617)
         # Each NF certificate carries urn:uuid:<nfInstanceId> and RFC 9310
         # NFTypes (TS 33.310 §6.1.3c.3) from docker/rust/certs/nf-identities.txt;

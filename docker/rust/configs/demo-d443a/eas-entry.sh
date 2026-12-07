@@ -11,12 +11,9 @@
 set -eu
 : "${EAS_DIST_MS:?}" "${EAS_UID:?}" "${EAS_ID:?}" "${EAS_IP:?}" "${EAS_MR:?}" "${EAS_AVL:?}" "${EAS_NF_ID:?}" "${D443A_MODE:?}"
 # dn is not `internal` (the compose file's networks, #580): no route off the host
-# all the same, so the default route goes and none may remain.
-ip route del default 2>/dev/null || true
-if ip route get 1.1.1.1 >/dev/null 2>&1; then
-  echo "eas ${EAS_ID}: a route off the host remains (dn must have none, #580)" >&2
-  exit 1
-fi
+# all the same, enforced here (no default route, the bridge gateway prohibited,
+# no IPv4 or IPv6 route off the host, else this EAS does not run).
+sh /etc/d443a/dn-isolate.sh "${EAS_ID}"
 ip route replace 10.45.0.0/16 via 10.60.0.2
 # eesd and the NRF on core, through the UPF (which masquerades dn -> core).
 ip route replace 172.23.0.0/24 via 10.60.0.2

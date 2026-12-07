@@ -16,8 +16,9 @@
 # STANDALONE, NOT AN OVERLAY (the docker-compose.demo-n2ho.yml rule): the base
 # file publishes host ports, and compose merges `ports:` lists. This file
 # publishes nothing, and nothing in it has a route off the host: core is
-# `internal`; dn cannot be (#580, below), so every container on it deletes its
-# default route at start and refuses to run if a route off the host remains.
+# `internal`; dn cannot be (#580, below), so every container on it runs
+# configs/demo-d443a/dn-isolate.sh first (no default route, the bridge gateway
+# prohibited, no IPv6; it refuses to run if a route off the host remains).
 # It shares the base stack's 172.23.0.0/24, so the two cannot run at once.
 #
 #   network  subnet          who
@@ -37,8 +38,9 @@
 # grants eees-* scopes only with such a producer, #1391).
 #
 # The acts (netem needs NET_ADMIN in these containers, and sch_netem on the host;
-# configs/demo-d443a/netem-preflight.sh checks both, by name, in each EAS and in
-# gnb-netem at start, and a CI job runs it first:
+# configs/demo-d443a/netem-preflight.sh checks both, by name, on a throwaway veth
+# (never eth0's qdiscs, so a recreated gnb-netem cannot undo Act 3), in each EAS
+# and in gnb-netem at start, and a CI job runs it first:
 #   docker compose -f docker-compose.demo-d443a.yml run --rm --no-deps --entrypoint sh eas-local /etc/d443a/netem-preflight.sh):
 #   Act 2  docker compose -f docker-compose.demo-d443a.yml exec eas-local tc qdisc change dev eth0 root netem delay 20ms   (its distance 4 -> 20 ms)
 #   Act 3  docker compose -f docker-compose.demo-d443a.yml exec gnb-netem tc qdisc add dev eth0 root netem delay 20ms
@@ -416,13 +418,13 @@ services:
     command:
       - >-
         iptables -t nat -A POSTROUTING -s 10.60.0.0/24 -d 172.23.0.0/24 -j MASQUERADE &&
-        { ip route del default 2>/dev/null || true; } &&
-        if ip route get 1.1.1.1 >/dev/null 2>&1; then
-        echo "upf: a route off the host remains (dn must have none, #580)" >&2; exit 1; fi &&
+        sh /etc/d443a/dn-isolate.sh upf &&
         exec nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 172.23.0.7 --gtpu-addr 172.23.0.7
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers 172.23.0.4
     volumes:
       - ./configs/5gc/upf.yaml:/etc/nextgcore/upf.yaml:ro
+      # dn's isolation (#580): no route off the host, the bridge gateway prohibited.
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
     networks:
       core:
         ipv4_address: 172.23.0.7
@@ -500,6 +502,7 @@ services:
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
       - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-local:/etc/nextgcore/certs:ro
@@ -553,6 +556,7 @@ services:
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
       - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-regional:/etc/nextgcore/certs:ro
@@ -603,6 +607,7 @@ services:
     volumes:
       - ./configs/demo-d443a/eas-entry.sh:/etc/d443a/eas-entry.sh:ro
       - ./configs/demo-d443a/netem-preflight.sh:/etc/d443a/netem-preflight.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443a/dn-isolate.sh:ro
       - ./configs/demo-d443a/eas.yaml.in:/etc/d443a/eas.yaml.in:ro
       - d443a_cca:/var/lib/d443a/cca
       - tls-eas-cloud:/etc/nextgcore/certs:ro
@@ -706,6 +711,7 @@ networks:
   core:
     driver: bridge
     internal: true
+    enable_ipv6: false
     ipam:
       config:
         - subnet: 172.23.0.0/24
@@ -715,12 +721,19 @@ networks:
   # bridge carries whose source or destination is outside the bridge's subnet
   # (its DOCKER-INTERNAL chain), so the EASes' replies to the UEs (10.45.0.0/16)
   # and their calls to core through the UPF never arrived. No route off the host
-  # all the same: no published port, no masquerade on the bridge, and the UPF and
-  # each EAS delete their default route at start (and exit if one remains).
+  # all the same, but enforced by the containers, not by Docker: no published
+  # port, no masquerade, no IPv6, and every service on dn runs
+  # configs/demo-d443a/dn-isolate.sh before its process (no default route, the
+  # bridge gateway 10.60.0.1 prohibited, exit if a route off the host remains).
+  # The label names that guard; certs/check-compose-isolation.py asserts every
+  # service on this network mounts and runs it.
   dn:
     driver: bridge
+    enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
+    labels:
+      nextg.route-guard: configs/demo-d443a/dn-isolate.sh
     ipam:
       config:
         - subnet: 10.60.0.0/24
