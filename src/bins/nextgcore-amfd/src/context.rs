@@ -5153,14 +5153,6 @@ pub struct AmfUe {
     pub nas_ue_tsc: u8,
     /// NAS UE KSI
     pub nas_ue_ksi: u8,
-    /// PDU session status present flag
-    pub pdu_session_status_present: bool,
-    /// PDU session status
-    pub pdu_session_status: u16,
-    /// Uplink data status present flag
-    pub uplink_data_status_present: bool,
-    /// Uplink data status
-    pub uplink_data_status: u16,
     /// Switch off flag (for deregistration)
     pub switch_off: bool,
     /// T3560 timer running flag
@@ -5171,8 +5163,6 @@ pub struct AmfUe {
     pub pending_n1_sm_msg: Option<Vec<u8>>,
     /// Pending PSI
     pub pending_psi: Option<u8>,
-    /// Sessions list (for PDU session status calculation)
-    pub sessions: Vec<AmfSessRef>,
     /// AUTN as Vec for variable length
     pub autn: Vec<u8>,
 
@@ -5347,22 +5337,11 @@ impl std::fmt::Debug for AmfUe {
         d.field("nas_ksi", &self.nas_ksi);
         d.field("nas_ue_tsc", &self.nas_ue_tsc);
         d.field("nas_ue_ksi", &self.nas_ue_ksi);
-        d.field(
-            "pdu_session_status_present",
-            &self.pdu_session_status_present,
-        );
-        d.field("pdu_session_status", &self.pdu_session_status);
-        d.field(
-            "uplink_data_status_present",
-            &self.uplink_data_status_present,
-        );
-        d.field("uplink_data_status", &self.uplink_data_status);
         d.field("switch_off", &self.switch_off);
         d.field("t3560_running", &self.t3560_running);
         d.field("imeisv", &self.imeisv);
         d.field("pending_n1_sm_msg", &self.pending_n1_sm_msg);
         d.field("pending_psi", &self.pending_psi);
-        d.field("sessions", &self.sessions);
         d.field("autn", &"<redacted>");
         d.field("unauthenticated_emergency", &self.unauthenticated_emergency);
         d.field("redcap_indication", &self.redcap_indication);
@@ -5760,15 +5739,6 @@ impl UavAuthorizationContext {
     }
 }
 
-/// Reference to an AMF session (for PDU session status)
-#[derive(Debug, Clone, Default)]
-pub struct AmfSessRef {
-    /// PSI
-    pub psi: u8,
-    /// SM context in SMF flag
-    pub sm_context_in_smf: bool,
-}
-
 /// The UE-AMBR (DL, UL) in bit/s a RedCap UE is held to (Rel-17, TS 38.101): the
 /// subscribed UE-AMBR is capped at these at registration, and again whenever the
 /// subscription changes it (#1776 review).
@@ -5920,16 +5890,11 @@ impl AmfUe {
             nas_ksi: NEXTGCORE_NAS_KSI_NO_KEY_IS_AVAILABLE,
             nas_ue_tsc: 0,
             nas_ue_ksi: NEXTGCORE_NAS_KSI_NO_KEY_IS_AVAILABLE,
-            pdu_session_status_present: false,
-            pdu_session_status: 0,
-            uplink_data_status_present: false,
-            uplink_data_status: 0,
             switch_off: false,
             t3560_running: false,
             imeisv: None,
             pending_n1_sm_msg: None,
             pending_psi: None,
-            sessions: Vec::new(),
             autn: vec![0u8; NEXTGCORE_AUTN_LEN],
             // Default deny, like `slice_admission_granted`: a session is treated as an
             // unauthenticated emergency one only where the AUSF-failure arm says so (#361).

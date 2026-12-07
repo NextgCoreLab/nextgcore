@@ -302,21 +302,11 @@ pub fn handle_service_request(
     // `ngap_path::handle_service_request_nas`, once the Service Accept has egressed --
     // see the note in `handle_registration_request`.
 
-    // Handle PDU session status
-    if let Some(psi) = request.pdu_session_status {
-        amf_ue.pdu_session_status_present = true;
-        amf_ue.pdu_session_status = psi;
-    } else {
-        amf_ue.pdu_session_status_present = false;
-    }
-
-    // Handle uplink data status
-    if let Some(status) = request.uplink_data_status {
-        amf_ue.uplink_data_status_present = true;
-        amf_ue.uplink_data_status = status;
-    } else {
-        amf_ue.uplink_data_status_present = false;
-    }
+    // The PDU session status and Uplink data status are not copied into the UE
+    // context: they belong to this request, and the live path
+    // (`ngap_path::handle_service_request_nas`) parses them from it and answers
+    // them in the same procedure (TS 24.501 §5.6.1.4.1). A per-UE copy outlived
+    // its request and was read by a later SERVICE REJECT.
 
     GmmCause::RequestAccepted
 }
@@ -930,7 +920,7 @@ mod tests {
         let result = handle_service_request(&mut amf_ue, &ran_ue, &request, true, false);
 
         assert_eq!(result, GmmCause::RequestAccepted);
-        assert!(amf_ue.pdu_session_status_present);
+        assert_eq!(amf_ue.nas_ue_ksi, 1);
     }
 
     #[test]

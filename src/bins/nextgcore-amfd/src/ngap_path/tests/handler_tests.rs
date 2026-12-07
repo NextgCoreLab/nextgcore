@@ -670,6 +670,449 @@ async fn a_setup_whose_send_fails_hands_the_accept_to_the_next_setup() {
     assert_protected_service_accept(nas_pdu.as_deref().expect("PSI 2's setup carries it"));
 }
 
+// ---------------------------------------------------------------------------
+// #2298: the CM-CONNECTED Service Accept's PDU session status and reactivation
+// result (TS 24.501 §5.6.1.4.1, §8.2.17)
+// ---------------------------------------------------------------------------
+
+/// A plain SERVICE REQUEST like [`service_request`], with the 5G-TMSI `tmsi`, an
+/// Uplink data status (IEI 0x40) for `uplink_psis` and a PDU session status (IEI
+/// 0x50, §9.11.3.44: octet 3 PSI 7..0, octet 4 PSI 15..8) for `status_psis`.
+fn service_request_with(
+    tmsi: [u8; 4],
+    uplink_psis: Option<u16>,
+    status_psis: Option<u16>,
+) -> Vec<u8> {
+    let mut sr = service_request(None);
+    sr.truncate(9);
+    sr.extend_from_slice(&tmsi);
+    if let Some(bitmap) = uplink_psis {
+        sr.extend_from_slice(&[0x40, 0x02, bitmap as u8, (bitmap >> 8) as u8]);
+    }
+    if let Some(bitmap) = status_psis {
+        sr.extend_from_slice(&[0x50, 0x02, bitmap as u8, (bitmap >> 8) as u8]);
+    }
+    sr
+}
+
+/// Drive the protected NAS `nas` from a connected UE through the Uplink NAS
+/// Transport dispatch, and return the decoded NGAP it caused.
+async fn connected_nas(server: &mut NgapServer, ue: u64, ran: u32, nas: &[u8]) -> Vec<(u64, Sent)> {
+    server
+        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, nas))
+        .await
+        .expect("the Service Request is handled");
+    settle_offloaded_sbi(server).await;
+    take_sent_ngap(server)
+        .into_iter()
+        .map(|(a, p)| (a, decode_sent(&p)))
+        .collect()
+}
+
+/// The plain SERVICE ACCEPT of the one standalone Accept in `sent` (NEA0, so the
+/// plain message follows the 7-octet security header).
+fn standalone_accept_plain(sent: &[(u64, Sent)], ue: u64) -> Vec<u8> {
+    assert_only_a_standalone_accept(sent, ue);
+    let Sent::DownlinkNas { nas_pdu, .. } = &sent[0].1 else {
+        unreachable!("checked");
+    };
+    nas_pdu[7..].to_vec()
+}
+
+/// Forget the sessions a test here left in the process-global context.
+fn forget_sessions(ue: u64) {
+    let ctx = crate::context::amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    for sess in guard.sess_list_for_ue(ue) {
+        guard.sess_remove(sess.id);
+    }
+}
+
+/// **#2298** (nextgcore #2297's run 45828704072). A 5G-S-TMSI octet 0x50 followed
+/// by an octet that reads as a fitting length is not a PDU session status IE. The
+/// AMF found its IEs by scanning the octets for 0x50, so this request, which
+/// carries none, got an Accept with a PDU session status, and its bitmap came from
+/// a session list nothing filled: every PSI inactive. The UE then releases PSI 1
+/// locally (§5.6.1.4.1 a), which the AMF still holds. Parsed, the request has no
+/// session IE, so the Accept is the bare message (§8.2.17).
+///
+/// REVERT-VERIFIED: with the 0x50 scan back, this fails at "the bare Accept".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tmsi_octet_0x50_puts_no_pdu_session_status_in_the_accept_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_801u64, 98);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "srstatus-tmsi-1", port);
+
+    // 5G-TMSI 0x50023344: octet 9 is 0x50, octet 10 (2) fits the 13-octet request.
+    let sr = service_request_with([0x50, 0x02, 0x33, 0x44], None, None);
+    assert_eq!(
+        service_request_session_ies(&sr, &|_| {}),
+        ServiceRequestSessionIes::default(),
+        "precondition: the request carries no session IE"
+    );
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 0)).await;
+
+    assert!(
+        calls.lock().expect("calls").is_empty(),
+        "nothing released or activated"
+    );
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E],
+        "the bare Accept: no PDU session status, no reactivation result"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298**, TS 24.501 §5.6.1.4.1 / §8.2.17.2. A request that carries a PDU
+/// session status gets one back, and it is the AMF's: PSI 1 and PSI 2, which the
+/// AMF holds, are active (octet 3 = 0b0000_0110). The bitmap used to OR a session
+/// list nothing filled, so it was 0x0000 and the UE released both.
+///
+/// REVERT-VERIFIED: with the status built from an empty session list, this fails
+/// at "the AMF's sessions".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pdu_session_status_is_answered_with_the_amf_s_sessions_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_802u64, 99);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "srstatus-both-1", port);
+    hold_session(&mut server, ue, 2, "srstatus-both-2", port);
+
+    let sr = service_request_with([0x11, 0x22, 0x33, 0x44], None, Some((1 << 1) | (1 << 2)));
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 0)).await;
+
+    assert!(calls.lock().expect("calls").is_empty(), "nothing released");
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x50, 0x02, 0x06, 0x00],
+        "the AMF's sessions, PSI 1 and PSI 2"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298**, TS 24.501 §5.6.1.4.1 a). PSI 2, which the AMF holds, is inactive at
+/// the UE: the AMF releases it locally and at its SMF, and the Accept's PDU session
+/// status no longer has it. The connected path used to leave that release to the
+/// CM-IDLE path, so the AMF kept a session the UE no longer had.
+///
+/// REVERT-VERIFIED: with the connected path releasing nothing, this fails at "PSI
+/// 2 is released at its SMF".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_the_ue_reports_inactive_is_released_and_left_out_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_803u64, 100);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "srstatus-rel-1", port);
+    hold_session(&mut server, ue, 2, "srstatus-rel-2", port);
+
+    let sr = service_request_with([0x11, 0x22, 0x33, 0x44], None, Some(1 << 1));
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 0)).await;
+
+    let calls = calls.lock().expect("calls").clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(u, _)| u.ends_with("/sm-contexts/srstatus-rel-2/release")),
+        "PSI 2 is released at its SMF: {calls:?}"
+    );
+    assert_eq!(calls.len(), 1, "and nothing else: {calls:?}");
+    {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            guard.sess_find_by_psi(ue, 2).is_none(),
+            "PSI 2 is gone here"
+        );
+        assert!(guard.sess_find_by_psi(ue, 1).is_some(), "PSI 1 stays");
+    }
+    assert!(!server.sm_context_refs.contains_key(&(ue, 2)));
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x50, 0x02, 0x02, 0x00],
+        "the AMF's sessions after the release: PSI 1"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298**, TS 24.501 §8.2.17.3 / §9.11.3.42. A request with an Uplink data
+/// status gets a PDU session reactivation result: PSI 1's activation is refused by
+/// its SMF and PSI 3 has no SM context, so both are flagged (octet 3 =
+/// 0b0000_1010). The connected path sent none.
+///
+/// REVERT-VERIFIED: with no reactivation result in the connected Accept, this
+/// fails at "PSI 1 and PSI 3 not re-established".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uplink_data_status_gets_a_reactivation_result_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_804u64, 101);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "fail-srstatus-react-1", port);
+
+    let sr = service_request_with([0x11, 0x22, 0x33, 0x44], Some((1 << 1) | (1 << 3)), None);
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 0)).await;
+
+    assert_eq!(calls.lock().expect("calls").len(), 1, "PSI 1 was attempted");
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x26, 0x02, 0x0A, 0x00],
+        "PSI 1 and PSI 3 not re-established"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298**, #1728's rule on the connected path. PSI 1's user plane is already
+/// up on this connection: an Uplink data status naming it activates nothing, since
+/// a second PDU SESSION RESOURCE SETUP would be refused by the gNB (TS 38.413
+/// §8.2.1.4) and the refusal would make the SMF deactivate a working downlink. It
+/// is not a failed re-activation either.
+///
+/// REVERT-VERIFIED: without the `up_active` filter, this fails at "no activation".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_user_plane_is_up_is_not_set_up_again_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_805u64, 102);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "srstatus-up-1", port);
+    server.mark_up_active(ue, 1);
+
+    let sr = service_request_with([0x11, 0x22, 0x33, 0x44], Some(1 << 1), None);
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 0)).await;
+
+    assert!(
+        calls.lock().expect("calls").is_empty(),
+        "no activation: {:?}",
+        calls.lock().expect("calls")
+    );
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x26, 0x02, 0x00, 0x00],
+        "PSI 1 is not a failure"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298**, TS 24.501 §4.4.6. A UE in 5GMM-IDLE sends its Service Request as an
+/// initial NAS message: integrity protected, not ciphered, the session IEs inside
+/// a NAS message container whose value part is ciphered (TS 33.501 §6.4.6). When
+/// that request reaches the AMF on the NG connection it still holds, its IEs are
+/// read from the deciphered container: PSI 1's user plane is re-activated, and the
+/// Accept, riding PSI 1's setup, carries the PDU session status (PSI 1) and a
+/// reactivation result with no failure. Read as it came, the ciphertext was no IE,
+/// or, scanned for 0x50, a random one.
+///
+/// REVERT-VERIFIED: with the container not deciphered, this fails at "PSI 1's user
+/// plane is re-activated".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_request_from_5gmm_idle_is_read_from_its_ciphered_container_2298() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_806u64, 103);
+    secured_registered_ue(&mut server, ue, ran);
+    server.ue_auth_state.with_mut(ue, |s| {
+        s.amf_ue.selected_enc_algorithm = 2;
+        s.amf_ue.knas_enc = [0x22; 16];
+    });
+    let ue_keys = server.ue_auth_state.get(ue).expect("the UE").amf_ue.clone();
+    hold_session(&mut server, ue, 1, "srstatus-idle-1", port);
+
+    let cleartext = service_request_with([0x11, 0x22, 0x33, 0x44], None, None);
+    let full = service_request_with([0x11, 0x22, 0x33, 0x44], Some(1 << 1), Some(1 << 1));
+    // Uplink NAS COUNT 5, not the stored baseline: the container is deciphered
+    // under the message's own COUNT (TS 33.501 §6.4.6), as on the #609 path.
+    let nas = super::protected_initial_registration(&ue_keys, &cleartext, &full, 5);
+    assert_eq!(nas[1], security_header::INTEGRITY_PROTECTED, "precondition");
+    let sent = connected_nas(&mut server, ue, ran, &nas).await;
+
+    let calls = calls.lock().expect("calls").clone();
+    assert!(
+        calls.len() == 1
+            && calls[0].0.ends_with("/sm-contexts/srstatus-idle-1/modify")
+            && calls[0].1["upCnxState"] == "ACTIVATING",
+        "PSI 1's user plane is re-activated: {calls:?}"
+    );
+    assert_eq!(sent.len(), 1, "one NGAP PDU, the setup request: {sent:?}");
+    let Sent::SetupRequest { items, nas_pdu, .. } = &sent[0].1 else {
+        panic!("a PDU SESSION RESOURCE SETUP REQUEST, got {:?}", sent[0].1);
+    };
+    assert_eq!(items, &vec![setup_item(1, transfer_for("srstatus-idle-1"))]);
+    let protected = nas_pdu.as_deref().expect("the Accept rides the setup");
+    assert_eq!(
+        protected[1],
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+        "{protected:02x?}"
+    );
+    let mut plain = protected[7..].to_vec();
+    nas_security::nas_encrypt(
+        2,
+        &ue_keys.knas_enc,
+        u32::from(protected[6]),
+        ACCESS_TYPE_3GPP,
+        nas_security::direction::DOWNLINK,
+        &mut plain,
+    );
+    assert_eq!(
+        plain,
+        vec![0x7E, 0x00, 0x4E, 0x50, 0x02, 0x02, 0x00, 0x26, 0x02, 0x00, 0x00],
+        "PDU session status PSI 1, reactivation result no failure"
+    );
+    forget_sessions(ue);
+}
+
+/// **#2298, R1 M1 on #2299** (TS 38.413 §8.2.1.4, §8.2.2). PSI 5's user plane
+/// is up on the UE's NG connection, and the UE's Service Request reports it
+/// inactive. The AMF releases it at its SMF and forgets it, and releases it at
+/// the gNB too: a PDU SESSION RESOURCE RELEASE COMMAND for PSI 5 goes out before
+/// the Accept. When the UE then establishes PSI 5 again, the AMF holds nothing
+/// to release, so the new setup is all that goes out, and the gNB, which no
+/// longer holds the PSI, can take it. Without the release command the gNB kept
+/// PSI 5's DRB and N3 tunnel and refused that setup.
+///
+/// REVERT-VERIFIED: with the release command not sent, this fails at "the gNB
+/// releases PSI 5 before the Accept".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_released_session_up_at_the_gnb_is_released_there_2298() {
+    let (_smf, port, seen) = releasing_smf().await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_807u64, 104);
+    ue_ready_for_sessions(&mut server, ue, ran);
+    establish_psi5_with_initial_request(&mut server, ue, ran).await;
+    let _ = take_sent_ngap(&mut server);
+    assert!(
+        server.up_active.contains(&(ue, 5)),
+        "precondition: PSI 5's user plane is up on this connection"
+    );
+
+    // The UE reports no active session (PDU session status 0x0000).
+    let sr = service_request_with([0x11, 0x22, 0x33, 0x44], None, Some(0));
+    let sent = connected_nas(&mut server, ue, ran, &ue_protect(&sr, 1)).await;
+    server.sbi_offload.settle().await;
+    assert!(
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .any(|u| u.ends_with("/sm-contexts/est-1036-1/release")),
+        "released at its SMF"
+    );
+    let release = sent
+        .iter()
+        .position(|(_, s)| matches!(s, Sent::ReleaseCommand { psis, .. } if psis == &[5]));
+    let accept = sent
+        .iter()
+        .position(|(_, s)| matches!(s, Sent::DownlinkNas { .. }));
+    assert!(
+        matches!((release, accept), (Some(r), Some(a)) if r < a),
+        "the gNB releases PSI 5 before the Accept: {sent:?}"
+    );
+    assert!(!server.up_active.contains(&(ue, 5)));
+
+    // The UE establishes PSI 5 again: a new create and a setup, nothing else.
+    let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(ue, ran, &ul_nas_transport_initial_request(&request, 2)),
+        )
+        .await
+        .expect("handled");
+    settle_establishments(&mut server).await;
+    server.sbi_offload.settle().await;
+    let uris = seen.lock().expect("seen").clone();
+    assert_eq!(uris.len(), 3, "create, release, create: {uris:?}");
+    assert!(uris[2].ends_with("/sm-contexts"), "{uris:?}");
+    let sent: Vec<Sent> = take_sent_ngap(&mut server)
+        .into_iter()
+        .map(|(_, p)| decode_sent(&p))
+        .collect();
+    assert!(
+        sent.iter()
+            .any(|s| matches!(s, Sent::SetupRequest { items, .. }
+            if items.first().map(|i| i.psi) == Some(5))),
+        "PSI 5 is set up again: {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|s| matches!(s, Sent::ReleaseCommand { .. })),
+        "nothing left to release at the gNB: {sent:?}"
+    );
+    server.forget_ue(ue);
+}
+
+/// **#2298, R1 M1 on #2299, the registration update on the same connection.**
+/// The shared release loop serves a mobility update too: PSI 2's user plane is up
+/// on this connection and the request's PDU session status reports it inactive,
+/// so a PDU SESSION RESOURCE RELEASE COMMAND for PSI 2 goes out before the
+/// Registration Accept, which reports PSI 1 alone.
+///
+/// REVERT-VERIFIED: with the release command not sent on the registration path,
+/// this fails at "the gNB releases PSI 2 before the Accept".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connected_update_releases_an_up_session_at_the_gnb_2298() {
+    // #1933: the Registration Accept resolves the PCF for the UE policy create.
+    let _pcf = crate::test_support::SMF_ENV_LOCK.lock().await;
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_229_808u64, 105);
+    registered_ue_with_guti(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "reg2298-1", port);
+    hold_session(&mut server, ue, 2, "reg2298-2", port);
+    server.mark_up_active(ue, 2);
+
+    let rr = ue_protect(
+        &update_registration_request(
+            crate::gmm_build::registration_type::MOBILITY_UPDATING,
+            None,
+            Some(1 << 1),
+        ),
+        0,
+    );
+    let _ = server
+        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &rr))
+        .await;
+    settle_offloaded_sbi(&mut server).await;
+    assert!(
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|(u, _)| u.ends_with("/sm-contexts/reg2298-2/release")),
+        "PSI 2 is released at its SMF"
+    );
+    let sent: Vec<Sent> = take_sent_ngap(&mut server)
+        .into_iter()
+        .map(|(_, p)| decode_sent(&p))
+        .collect();
+    let release = sent
+        .iter()
+        .position(|s| matches!(s, Sent::ReleaseCommand { psis, .. } if psis == &[2]));
+    let accept = sent
+        .iter()
+        .position(|s| matches!(s, Sent::DownlinkNas { .. }));
+    assert!(
+        matches!((release, accept), (Some(r), Some(a)) if r < a),
+        "the gNB releases PSI 2 before the Accept: {sent:?}"
+    );
+    let Some(Sent::DownlinkNas { nas_pdu, .. }) = accept.map(|a| &sent[a]) else {
+        unreachable!("checked");
+    };
+    assert_eq!(
+        registration_accept_of(nas_pdu)
+            .pdu_session_status
+            .map(|p| p.psi),
+        Some(1 << 1)
+    );
+    server.forget_ue(ue);
+}
+
 // ---- #745 follow-ups (review of #830): Path Switch with SM contexts held at an SMF ----
 
 /// A stand-in SMF for Path Switch: records `(ref, n2SmInfoType)` of every update and
