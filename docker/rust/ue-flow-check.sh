@@ -76,7 +76,13 @@ now() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
 # Periodic broadcast lines that drown every other line in a tail: the UE logs
 # SIB1 and SIB2 for each cell about six times a second (nextgsim-ue
 # src/rrc/task.rs, "SIB1 from cell"), so an unfiltered 50-line tail spans ~3 s.
-NOISE='Broadcast RRC|SIB[0-9]+ from cell'
+# Only the INFO/DEBUG broadcast lines and the gNB's per-PDU "Broadcast RRC:
+# channel=" line go: the UE's WARN lines about an undecodable SIB1 (task.rs
+# "Failed to parse broadcast SIB1 from cell", "... carries no PLMN") and the
+# gNB's "Broadcast RRC on .. dropped: no UE discovered" are the diagnosis when
+# the broadcast itself breaks. tracing prints the level before the message, so
+# a WARN line never matches the second alternative.
+NOISE='Broadcast RRC: channel=|(DEBUG|INFO).*SIB[0-9]+ from cell'
 
 # <container>'s log (colour stripped, broadcast noise dropped) on stdout.
 # Extra arguments go to `docker logs` (--since, --tail).
@@ -98,7 +104,7 @@ fail() {
         # A precondition fails milliseconds after SINCE, so that window is empty
         # and says nothing about how the state was reached: show what came before.
         if [ "$n" -lt 5 ]; then
-            echo "----- $c before the scenario started (last 60 lines) -----"
+            echo "----- $c: the last 60 lines of its log -----"
             quiet_logs "$c" --tail 5000 | tail -60
         fi
     done
@@ -158,11 +164,12 @@ ue_tun() {
 }
 
 # require_ue_ip: the scenario precondition "the UE holds a PDU session address".
-# Sets UE_IP or FAILs. Unlike ue_ip it runs in the scenario's own shell, so a
+# Sets UE_IP and UE_TUN (its interface) or FAILs. Unlike ue_ip it runs in the scenario's own shell, so a
 # `docker exec` that fails is reported as that, not as a missing address (ue_ip
 # discards the error and prints nothing either way). Five reads a second apart:
 # a settled UE answers the first; one that lost its session fails all five.
 UE_IP=""
+UE_TUN=""
 require_ue_ip() {
     local out="" rc=0 i
     for i in 1 2 3 4 5; do
@@ -170,6 +177,7 @@ require_ue_ip() {
         out=$(docker exec "$UE" ip -4 -o addr show 2>&1) || rc=$?
         if [ "$rc" -eq 0 ]; then
             UE_IP=$(printf '%s\n' "$out" | awk '$2 ~ /^uesimtun/ { split($4, a, "/"); print a[1]; exit }')
+            UE_TUN=$(printf '%s\n' "$out" | awk '$2 ~ /^uesimtun/ { print $2; exit }')
             [ -n "$UE_IP" ] && return 0
         fi
         sleep 1
@@ -247,7 +255,11 @@ scenario_idle_uplink() {
     begin idle-uplink "CM-IDLE, then uplink data: UE-triggered Service Request, ${COUNT}/${COUNT} ping (nextgsim #267)"
     require_ue_ip
     ensure_idle
-    local tun; tun=$(ue_tun)
+    # Read again after ensure_idle (CM-IDLE must keep the PDU session's TUN), and
+    # through require_ue_ip: a bare $(ue_tun) exits silently under set -e when
+    # docker exec fails.
+    require_ue_ip
+    local tun="$UE_TUN"
     # The FIRST packet of this ping is what triggers the Service Request. Before
     # nextgsim #267 the UE sent it to a gNB that had no context for it: 19/20.
     ping_exact "$UE" "$TARGET" -I "$tun"

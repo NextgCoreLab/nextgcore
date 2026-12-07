@@ -1961,9 +1961,15 @@ jobs:
                   ping, and its log since the Service Request (SIB broadcasts dropped):"
             docker compose exec -T ue ip -4 -o addr show || true
             cat /tmp/sr-ping.txt
-            docker compose logs --no-color ue 2>&1 | grep -vE 'Broadcast RRC|SIB[0-9]+ from cell' \
+            docker compose logs --no-color ue 2>&1 | grep -vE 'Broadcast RRC: channel=|(DEBUG|INFO).*SIB[0-9]+ from cell' \
               | sed -n '/Sending Service Request (/,$p' | tail -80
             docker compose logs --no-color smf 2>&1 | tail -40
+            # The Service Accept as the AMF built it and as the gNB carried it:
+            # its NAS length tells a bare accept from one with an optional IE.
+            docker compose logs --no-color amf 2>&1 \
+              | grep -E 'Service Request|Service Accept' | tail -20 || true
+            docker compose logs --no-color gnb 2>&1 \
+              | grep -E 'Downlink NAS Transport' | tail -10 || true
             exit 1
           fi
           tail -2 /tmp/sr-ping.txt
@@ -2127,7 +2133,7 @@ jobs:
           for s in $(docker compose ps -a --services); do
             echo "===== ${s} (last 80 lines, SIB broadcasts dropped) ====="
             docker compose logs --no-color --tail=5000 "$s" 2>&1 \
-              | grep -vE 'Broadcast RRC|SIB[0-9]+ from cell' | tail -80 || true
+              | grep -vE 'Broadcast RRC: channel=|(DEBUG|INFO).*SIB[0-9]+ from cell' | tail -80 || true
           done
 
       - name: Teardown
