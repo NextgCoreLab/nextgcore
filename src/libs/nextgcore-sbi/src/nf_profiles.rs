@@ -14,13 +14,22 @@
 /// it is the change that adds NWDAF here, with its consumer path.
 pub const NEF_EVENT_EXPOSURE_CONSUMERS: &[&str] = &["AF", "AMF", "UDM", "SCP"];
 
+/// #2271: the NF types that consume `nnef-ueid`'s UE ID mapping retrieval (TS
+/// 29.591 §4.7.1.3.2, `UEIDMappingInfoRetrieval`): the GMLC, and the LMF, which
+/// nefd admits as this tree's stand-in for the GMLC (nefd `nnef_ueid`). The
+/// service's other operation (`fetch`, for a V-NEF) is not served.
+pub const NEF_UEID_CONSUMERS: &[&str] = &["GMLC", "LMF"];
+
 /// The NEF profile's `allowedNfTypes`: the service consumers, plus the UCMF,
 /// which discovers the NEF to verify a NEF provisioner's type (#2141) and is
-/// granted no NEF service ([`NEF_EVENT_EXPOSURE_CONSUMERS`]).
-pub const NEF_PROFILE_ALLOWED_NF_TYPES: &[&str] = &["AF", "AMF", "UDM", "SCP", "UCMF"];
+/// granted no NEF service ([`NEF_EVENT_EXPOSURE_CONSUMERS`],
+/// [`NEF_UEID_CONSUMERS`]).
+pub const NEF_PROFILE_ALLOWED_NF_TYPES: &[&str] =
+    &["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF"];
 
 /// The NEF's NFProfile (TS 29.510 §6.1.6.2.2) as nefd registers it, without
-/// its demo-only services: nfType NEF advertising `nnef-eventexposure`.
+/// its demo-only grants: nfType NEF advertising `nnef-eventexposure` and (#2271)
+/// `nnef-ueid`.
 pub fn nef(
     nf_instance_id: &str,
     sbi_addr: &str,
@@ -43,6 +52,16 @@ pub fn nef(
                 // #2160: the NRF grants a service token only to a type both
                 // levels allow (TS 29.510 §6.1.6.2.3).
                 "allowedNfTypes": NEF_EVENT_EXPOSURE_CONSUMERS
+            },
+            {
+                // #2271: TS 29.591 §5.6, Nnef_UEId (TS29591_Nnef_UEId.yaml 1.1.1).
+                "serviceInstanceId": format!("{nf_instance_id}-nnef-ueid"),
+                "serviceName": "nnef-ueid",
+                "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.1.1"}],
+                "scheme": scheme.as_str(),
+                "nfServiceStatus": "REGISTERED",
+                "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
+                "allowedNfTypes": NEF_UEID_CONSUMERS
             }
         ],
         "allowedNfTypes": NEF_PROFILE_ALLOWED_NF_TYPES,

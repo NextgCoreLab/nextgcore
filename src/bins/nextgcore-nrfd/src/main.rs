@@ -7044,6 +7044,55 @@ mod tests {
         );
     }
 
+    /// #2271: the NEF's nnef-ueid service (TS 29.591 §5.6, Nnef_UEId) is granted
+    /// to the GMLC and the LMF (its stand-in, nefd `nnef_ueid`) and to nothing
+    /// else: an AF, without the D445A demo that adds it, and an AMF are refused
+    /// that scope while the AF keeps nnef-eventexposure. The profile is nefd's
+    /// own (`nextgcore_sbi::nf_profiles::nef`).
+    ///
+    /// REVERT-VERIFIED: with LMF missing from the service's `allowedNfTypes`, the
+    /// LMF is refused ("granted").
+    #[test]
+    fn the_nnef_ueid_scope_is_granted_to_the_gmlc_and_the_lmf_2271() {
+        let nef = NfProfile::from_json(&nextgcore_sbi::nf_profiles::nef(
+            "aaaaaaaa-2271-4000-8000-0000000000ef",
+            "10.0.0.9",
+            7817,
+            nextgcore_sbi::types::UriScheme::Http,
+        ))
+        .expect("NEF profile");
+        let ask = |nf_type: &str, service: &str| {
+            let requested: Vec<String> = vec![service.into()];
+            authorize_access_token(
+                &auth_consumer(nf_type),
+                nf_type,
+                "NEF",
+                &requested,
+                std::slice::from_ref(&nef),
+                &[],
+                &[],
+            )
+        };
+        for nf_type in ["LMF", "GMLC"] {
+            assert_eq!(
+                ask(nf_type, "nnef-ueid").ok(),
+                Some(vec!["nnef-ueid".to_string()]),
+                "{nf_type} granted"
+            );
+        }
+        for nf_type in ["AF", "AMF"] {
+            assert_eq!(
+                ask(nf_type, "nnef-ueid").expect_err(nf_type).0,
+                "unauthorized_client",
+                "{nf_type} refused"
+            );
+        }
+        assert!(
+            ask("AF", "nnef-eventexposure").is_ok(),
+            "the AF keeps its service"
+        );
+    }
+
     /// #1811: only the UDM is granted the AuthenticationSubscription scope.
     /// A PCF or NEF asking for it gets the service scope alone (RFC 6749 §3.3
     /// lets the server narrow the request), so its token cannot read K at the

@@ -29,9 +29,11 @@
 //!   are skipped: the demo runs the UPF without NAT toward the AF's network.
 //! - **The token scope `nnef-ueid` is nextgcore NRF policy**, not 3GPP surface:
 //!   the 3GPP OpenAPI of this northbound API defines no scope (TS 23.222 and
-//!   TS 33.122 put it behind CAPIF). The NEF's NF profile offers `nnef-ueid` with
-//!   service-level `allowedNfTypes: [AF]`, so the NRF mints that scope only for
-//!   an AF-typed consumer (TS 29.510 §6.1.6.2.3, `authorize_access_token`).
+//!   TS 33.122 put it behind CAPIF). `nnef-ueid` is the NF-facing Nnef_UEId
+//!   service (TS 29.591 §5.6, #2271), offered to the GMLC and the LMF; while
+//!   this route is served the NEF's NF profile offers it to AF consumers too
+//!   ([`admit_af`]), so the NRF mints the scope for an AF-typed consumer (TS
+//!   29.510 §6.1.6.2.3, `authorize_access_token`).
 //! - **TS 29.522 is not vendored.** The shapes follow the Rel-18 OpenAPI
 //!   `TS29522_UEId.yaml` (3gpp-ueid 1.1.1): `UeIdReq` has `afId` (required) and
 //!   exactly one of `ueIpAddr` / `ueMacAddr`; `UeIdInfo` has `externalId`
@@ -43,8 +45,10 @@
 //! and answers only while `demo.d445a-fl-t8` is active; otherwise it is the
 //! router's ordinary 404. It checks its own bearer token whatever the listener
 //! does, and fails closed: no or an invalid token is 401, a valid token without
-//! the `nnef-ueid` scope is 403, and unavailable verification keys are 503. No
-//! identity is returned in any of those cases.
+//! the `nnef-ueid` scope is 403, and unavailable verification keys are 503. The
+//! token's subject must then be an AF (#2271, R1 M1 on #2300): the scope also
+//! belongs to Nnef_UEId's GMLC and LMF consumers, so it no longer implies an AF,
+//! and any other subject is 403. No identity is returned in any of those cases.
 //!
 //! The listener-wide `NEXTGCORE_SBI_OAUTH2_REQUIRE` is NOT what protects this
 //! route, and must stay off in the demo: nextgcore-sbi applies it to every route,
@@ -192,24 +196,24 @@ fn configure(
     })
 }
 
-/// The `nfServices[]` entry the NEF profile adds while the route is served: the
-/// service the NRF authorises the `nnef-ueid` scope against, for AF consumers
-/// only.
-pub fn nf_service(
-    nf_instance_id: &str,
-    sbi_addr: &str,
-    sbi_port: u16,
-    scheme: nextgcore_sbi::types::UriScheme,
-) -> serde_json::Value {
-    serde_json::json!({
-        "serviceInstanceId": format!("{nf_instance_id}-{SERVICE_NAME}"),
-        "serviceName": SERVICE_NAME,
-        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.1.1"}],
-        "scheme": scheme.as_str(),
-        "nfServiceStatus": "REGISTERED",
-        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-        "allowedNfTypes": ["AF"]
-    })
+/// While the route is served, the NEF profile's `nnef-ueid` service (#2271:
+/// Nnef_UEId, offered to the GMLC and the LMF by the shared
+/// `nextgcore_sbi::nf_profiles::nef`) is offered to AF consumers too, so the NRF
+/// mints the scope this route checks for an AF.
+pub fn admit_af(profile: &mut serde_json::Value) {
+    let Some(services) = profile["nfServices"].as_array_mut() else {
+        return;
+    };
+    for svc in services
+        .iter_mut()
+        .filter(|s| s["serviceName"] == SERVICE_NAME)
+    {
+        if let Some(types) = svc["allowedNfTypes"].as_array_mut() {
+            if !types.iter().any(|t| t == "AF") {
+                types.push(serde_json::json!("AF"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +345,30 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
             return problem(counter, response);
         }
     };
+    // #2271 (R1 M1 on #2300): the caller must be an AF. The `nnef-ueid` scope no
+    // longer says so: it is Nnef_UEId's, which the NRF grants to the GMLC and
+    // the LMF too. The token's verified subject is checked as an AF the way
+    // every NF-type gate is (`owner_binding::verified_nf_type`), before the body
+    // is read or any producer is asked.
+    let mut caller = request.clone();
+    caller.oauth2_subject = Some(af.clone());
+    if let Err(why) =
+        nextgcore_sbi::owner_binding::verified_nf_type(&caller, nextgcore_sbi::types::NfType::Af)
+            .await
+    {
+        nextgcore_demo::demo_log!(
+            warn,
+            DEMO_KEY,
+            "ueid refused: the caller {af} is not an AF ({why}); no identity returned"
+        );
+        return problem(
+            &FORBIDDEN,
+            nextgcore_sbi::server::send_forbidden(
+                "UE ID retrieval is for an AF (TS 23.502 §4.15.10)",
+                None,
+            ),
+        );
+    }
     let req = match parse_ue_id_req(request.http.content.as_deref()) {
         Ok(r) => r,
         Err(why) => {
@@ -569,6 +597,14 @@ mod tests {
     }
 
     fn token(sk: &p256::ecdsa::SigningKey, aud: &str, scope: &str) -> String {
+        token_for(sk, aud, scope, AF_SUB)
+    }
+
+    /// The AF the tests' tokens name, which the NRF (stand-in) lists as an AF.
+    const AF_SUB: &str = "fl-af-1";
+
+    /// A token for `sub`.
+    fn token_for(sk: &p256::ecdsa::SigningKey, aud: &str, scope: &str, sub: &str) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         use p256::ecdsa::{signature::Signer, Signature};
@@ -579,7 +615,7 @@ mod tests {
             + 3600;
         let header = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{KID}"}}"#);
         let claims = serde_json::json!({
-            "iss": "NRF", "sub": "fl-af-1", "aud": aud, "scope": scope, "exp": exp, "iat": 0
+            "iss": "NRF", "sub": sub, "aud": aud, "scope": scope, "exp": exp, "iat": 0
         })
         .to_string();
         let h = URL_SAFE_NO_PAD.encode(header.as_bytes());
@@ -669,6 +705,10 @@ mod tests {
     }
 
     async fn state(bsf_uri: &str, udm_uri: &str) -> Arc<UeIdState> {
+        nextgcore_sbi::owner_binding::seed_nf_type_for_test(
+            AF_SUB,
+            nextgcore_sbi::types::NfType::Af,
+        );
         let jwks_cache = nextgcore_sbi::oauth::JwksCache::new("http://127.0.0.1:1/unused");
         jwks_cache.seed(jwks(&signing_key())).await;
         Arc::new(UeIdState {
@@ -755,9 +795,11 @@ mod tests {
     }
 
     /// **Auth criterion**: no token, a token for another NF type's audience, a
-    /// forged signature, or a token without the `nnef-ueid` scope (what any
-    /// non-AF consumer holds, since the NRF grants that scope to AF types only)
-    /// is 401/403, returns no identity, and reaches neither the BSF nor the UDM.
+    /// forged signature, or a token without the `nnef-ueid` scope is 401/403,
+    /// returns no identity, and reaches neither the BSF nor the UDM. (#2271: the
+    /// scope is also Nnef_UEId's, granted to the GMLC and the LMF, so it does not
+    /// make the caller an AF; the subject's type is checked too, see
+    /// `a_non_af_holder_of_the_scope_gets_403_and_no_identity_2271`.)
     ///
     /// #1780, TS 29.500 §6.7.3 (the shared server gate's answers): no token is
     /// 401 with no `error`; garbage or a forged signature 401 `invalid_token`;
@@ -839,6 +881,42 @@ mod tests {
         });
     }
 
+    /// **#2271, R1 M1 on #2300.** The `nnef-ueid` scope is Nnef_UEId's too, and
+    /// the NRF grants it to the GMLC and the LMF. A valid NEF-audience token with
+    /// that scope whose subject is an LMF, or one the NRF lists as no AF, gets 403,
+    /// returns no identity, and reaches neither the BSF nor the UDM. The AF's
+    /// token still gets its answer.
+    ///
+    /// REVERT-VERIFIED: without the AF check, the LMF's token gets the 200 with
+    /// the External Identifier.
+    #[test]
+    fn a_non_af_holder_of_the_scope_gets_403_and_no_identity_2271() {
+        runtime().block_on(async {
+            let (_b, bsf_uri, bsf_seen) = stub(bsf).await;
+            let (_u, udm_uri, udm_seen) = stub(udm).await;
+            let st = state(&bsf_uri, &udm_uri).await;
+            let lmf = "aaaaaaaa-2271-4000-8000-0000000000a1";
+            nextgcore_sbi::owner_binding::seed_nf_type_for_test(
+                lmf,
+                nextgcore_sbi::types::NfType::Lmf,
+            );
+            for sub in [lmf, "aaaaaaaa-2271-4000-8000-0000000000a2"] {
+                let t = token_for(&signing_key(), "NEF", SERVICE_NAME, sub);
+                let resp = retrieve(&st, &request(IP, Some(&t))).await;
+                assert_eq!(resp.status, 403, "{sub}: {:?}", resp.http.content);
+                let text = resp.http.content.clone().unwrap_or_default();
+                assert!(!text.contains(EXT) && !text.contains(SUPI), "{sub}: {text}");
+            }
+            assert!(bsf_seen.lock().unwrap().is_empty(), "the BSF is not asked");
+            assert!(udm_seen.lock().unwrap().is_empty(), "the UDM is not asked");
+
+            let t = token(&signing_key(), "NEF", SERVICE_NAME);
+            let resp = retrieve(&st, &request(IP, Some(&t))).await;
+            assert_eq!(resp.status, 200, "the AF: {:?}", resp.http.content);
+            assert_eq!(body(&resp), serde_json::json!({"externalId": EXT}));
+        });
+    }
+
     /// **Demo off**: the route is the router's own 404, the same answer as a
     /// path that does not exist. On, the router reaches it (401 without a
     /// token), and only POST is allowed.
@@ -866,11 +944,21 @@ mod tests {
     }
 
     /// The NRF policy half of "AF-typed": while the route is served the NEF
-    /// profile offers `nnef-ueid` to AF consumers only; otherwise not at all.
+    /// profile offers `nnef-ueid` to AF consumers too, in the one `nnef-ueid`
+    /// entry (#2271: Nnef_UEId, otherwise offered to the GMLC and the LMF only).
+    ///
+    /// REVERT-VERIFIED (#2271): with `admit_af` doing nothing, the AF is missing
+    /// from the served list.
     #[test]
     fn the_profile_offers_nnef_ueid_to_af_only_while_serving() {
         let services = |p: &serde_json::Value| -> Vec<serde_json::Value> {
             p["nfServices"].as_array().cloned().unwrap_or_default()
+        };
+        let ueid = |p: &serde_json::Value| -> Vec<serde_json::Value> {
+            services(p)
+                .into_iter()
+                .filter(|s| s["serviceName"] == SERVICE_NAME)
+                .collect()
         };
         let off = crate::build_nf_profile(
             "nef-480",
@@ -878,9 +966,11 @@ mod tests {
             7817,
             nextgcore_sbi::types::UriScheme::Http,
         );
-        assert!(services(&off)
-            .iter()
-            .all(|s| s["serviceName"] != SERVICE_NAME));
+        assert_eq!(
+            ueid(&off).first().map(|s| s["allowedNfTypes"].clone()),
+            Some(serde_json::json!(["GMLC", "LMF"])),
+            "not served: Nnef_UEId's consumers only"
+        );
 
         let rt = runtime();
         let st = rt.block_on(state("http://127.0.0.1:1", "http://127.0.0.1:1"));
@@ -891,11 +981,13 @@ mod tests {
             7817,
             nextgcore_sbi::types::UriScheme::Http,
         );
-        let svc = services(&on)
-            .into_iter()
-            .find(|s| s["serviceName"] == SERVICE_NAME)
-            .expect("nnef-ueid offered");
-        assert_eq!(svc["allowedNfTypes"], serde_json::json!(["AF"]));
+        let entries = ueid(&on);
+        assert_eq!(entries.len(), 1, "one nnef-ueid entry: {entries:?}");
+        assert_eq!(
+            entries[0]["allowedNfTypes"],
+            serde_json::json!(["GMLC", "LMF", "AF"]),
+            "served: the AF too"
+        );
         assert!(services(&on)
             .iter()
             .any(|s| s["serviceName"] == "nnef-eventexposure"));
