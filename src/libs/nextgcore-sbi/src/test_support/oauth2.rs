@@ -39,12 +39,25 @@ pub struct SeenRequest {
 pub type SeenRequests = Arc<Mutex<Vec<SeenRequest>>>;
 
 /// A compact ES256 access token signed by `sk` under `kid`, for audience `aud`
-/// and scope `scope`, expiring in an hour.
+/// and scope `scope`, expiring in an hour; its subject is `consumer`.
 pub fn es256_access_token(
     sk: &p256::ecdsa::SigningKey,
     kid: &str,
     aud: &str,
     scope: &str,
+) -> String {
+    es256_access_token_for(sk, kid, aud, scope, "consumer")
+}
+
+/// [`es256_access_token`] for subject `sub` (#2303), so tests can tell several
+/// consumers' NF types apart (`owner_binding::seed_nf_type_for_test`) without
+/// sharing one subject.
+pub fn es256_access_token_for(
+    sk: &p256::ecdsa::SigningKey,
+    kid: &str,
+    aud: &str,
+    scope: &str,
+    sub: &str,
 ) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -55,7 +68,7 @@ pub fn es256_access_token(
         .unwrap_or(0);
     let header = serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": kid }).to_string();
     let claims = serde_json::json!({
-        "iss": "NRF", "sub": "consumer", "aud": aud,
+        "iss": "NRF", "sub": sub, "aud": aud,
         "scope": scope, "exp": now + 3600, "iat": now,
     })
     .to_string();

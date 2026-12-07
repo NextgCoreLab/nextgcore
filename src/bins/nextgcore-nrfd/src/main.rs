@@ -7142,6 +7142,64 @@ mod tests {
         }
     }
 
+    /// **#2303.** The UE ID mapping scopes udrd registers for the NEF alone
+    /// (`UDR_RESOURCE_SCOPES`, pinned by udrd's
+    /// `the_profile_grants_the_auth_subscription_scopes_to_the_udm_only_1811`):
+    /// the NEF asking for one gets it with the service scope; a PCF or an LMF
+    /// gets the service scope alone, so its token cannot pass udrd's scope gate.
+    ///
+    /// REVERT-VERIFIED: with NOTE 11 ignored (each resource scope authorized
+    /// as its service, `authorizes_service`), the PCF gets the read scope and
+    /// this fails at "PCF does not get".
+    #[test]
+    fn the_ueid_mapping_scopes_are_granted_to_the_nef_only_2303() {
+        use nextgcore_sbi::resource_scope::{
+            NUDR_DR_UEID_MAPPINGS_CREATE as CREATE, NUDR_DR_UEID_MAPPINGS_DELETE as DELETE,
+            NUDR_DR_UEID_MAPPINGS_READ as READ,
+        };
+        let udr = auth_producer(
+            "UDR",
+            serde_json::json!([{
+                "serviceInstanceId": "udr-dr",
+                "serviceName": "nudr-dr",
+                "allowedNfTypes": ["UDM", "PCF", "NEF", "LMF"],
+                "allowedOperationsPerNfType": {
+                    "UDM": ["nudr-dr", AUTH_SUBS_READ, AUTH_SUBS_MODIFY],
+                    "PCF": ["nudr-dr"],
+                    "NEF": ["nudr-dr", READ, CREATE, DELETE],
+                    "LMF": ["nudr-dr"]
+                }
+            }]),
+            Some(serde_json::json!(["UDM", "PCF", "NEF", "LMF"])),
+        );
+        for scope in [READ, CREATE, DELETE] {
+            let requested: Vec<String> = vec!["nudr-dr".into(), scope.into()];
+            let ask = |nf_type: &str| {
+                authorize_access_token(
+                    &auth_consumer(nf_type),
+                    nf_type,
+                    "UDR",
+                    &requested,
+                    std::slice::from_ref(&udr),
+                    &[],
+                    &[],
+                )
+            };
+            assert_eq!(
+                ask("NEF").expect("the NEF is authorized"),
+                requested,
+                "the NEF gets {scope}"
+            );
+            for nf_type in ["PCF", "LMF"] {
+                assert_eq!(
+                    ask(nf_type).expect("the service scope is still granted"),
+                    vec!["nudr-dr".to_string()],
+                    "{nf_type} does not get {scope}"
+                );
+            }
+        }
+    }
+
     /// #1828: two UDRs whose `allowedOperationsPerNfType` maps disagree. One
     /// grants the PCF the AuthenticationSubscription read scope; the standard
     /// one grants it to the UDM alone. A type-targeted token (aud=UDR, accepted

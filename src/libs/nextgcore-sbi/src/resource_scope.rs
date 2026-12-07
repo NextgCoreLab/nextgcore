@@ -29,7 +29,9 @@
 //! `registrations:write` scopes on the UDM's context-data and
 //! authentication-status writes (#2079), and `TS29536_Nnsacf_NSAC.yaml`
 //! `LocalNumberUpdate` on `/slices/local-configs/update` (TS 29.536 Table
-//! 6.1.9-1, #1892).
+//! 6.1.9-1, #1892), and `TS29519_Application_Data.yaml`'s `ueid-mappings`
+//! scopes on `/application-data/ueid-mappings[/{ueMappingId}]` (TS 29.504
+//! Table 6.1.7-1, #2303).
 
 /// TS 29.505 / TS 29.504 Table 6.1.7-1: read the AuthenticationSubscription
 /// resource (K, OPc/TOPc, SQN).
@@ -84,6 +86,23 @@ const UDM_SUBSCRIPTION_COLLECTIONS: &[&str] = &["sdm-subscriptions", "ee-subscri
 /// well.
 pub const NAUSF_AUTH_UE_AUTHENTICATIONS: &str = "nausf-auth:ue-authentications";
 
+/// TS 29.504 Table 6.1.7-1: access to the ApplicationData data set. Offered by
+/// `TS29519_Application_Data.yaml`, beside `nudr-dr`, on every application-data
+/// operation, and the alternative it gives to each `ueid-mappings` scope
+/// ([`token_grants`], #2303).
+pub const NUDR_DR_APPLICATION_DATA: &str = "nudr-dr:application-data";
+/// TS 29.504 Table 6.1.7-1: "Access to read UE Id Mappings" (#2303),
+/// `TS29519_Application_Data.yaml` `GetUeIdMappings` and
+/// `GetIndividualUeIdMapping`.
+pub const NUDR_DR_UEID_MAPPINGS_READ: &str = "nudr-dr:application-data:ueid-mappings:read";
+/// TS 29.504 Table 6.1.7-1: "Access to create UE Id Mappings" (#2303), the
+/// yaml's `CreateOrReplaceIndividualUeIdMapping` (PUT): the table has no
+/// `:modify`, so a replacing PUT needs it too.
+pub const NUDR_DR_UEID_MAPPINGS_CREATE: &str = "nudr-dr:application-data:ueid-mappings:create";
+/// TS 29.504 Table 6.1.7-1: "Access to delete UE Id Mappings" (#2303), the
+/// yaml's `DeleteIndividualUeIdMappingData`.
+pub const NUDR_DR_UEID_MAPPINGS_DELETE: &str = "nudr-dr:application-data:ueid-mappings:delete";
+
 /// TS 29.536 Table 6.1.9-1: "Access (from a primary NSACF) to update the
 /// network slice local configuration" of a distributed NSACF (#1892).
 pub const NNSACF_NSAC_LOCAL_CONFIGS_UPDATE: &str = "nnsacf-nsac:local-configs-update";
@@ -113,6 +132,12 @@ pub const NNSACF_NSAC_LOCAL_CONFIGS_UPDATE: &str = "nnsacf-nsac:local-configs-up
 /// `nnsacf-nsac` `slices/local-configs/update` (TS 29.536 `LocalNumberUpdate`,
 /// POST) needs [`NNSACF_NSAC_LOCAL_CONFIGS_UPDATE`] for every method, so a
 /// method nsacfd answers 405 cannot be the one that slips through either.
+///
+/// #2303: every method on `application-data/ueid-mappings[/...]`, the position
+/// udrd's router dispatches it on: GET / HEAD -> [`NUDR_DR_UEID_MAPPINGS_READ`],
+/// DELETE -> [`NUDR_DR_UEID_MAPPINGS_DELETE`], any other ->
+/// [`NUDR_DR_UEID_MAPPINGS_CREATE`], so a method udrd answers 405 needs a scope
+/// too.
 pub fn required_resource_scope(method: &str, uri: &str) -> Option<&'static str> {
     let path = uri.split('?').next().unwrap_or(uri);
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -123,10 +148,22 @@ pub fn required_resource_scope(method: &str, uri: &str) -> Option<&'static str> 
     {
         return Some(NNSACF_NSAC_LOCAL_CONFIGS_UPDATE);
     }
+    let read = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+    if parts.first() == Some(&"nudr-dr")
+        && parts.get(2) == Some(&"application-data")
+        && parts.get(3) == Some(&"ueid-mappings")
+    {
+        return Some(if read {
+            NUDR_DR_UEID_MAPPINGS_READ
+        } else if method.eq_ignore_ascii_case("DELETE") {
+            NUDR_DR_UEID_MAPPINGS_DELETE
+        } else {
+            NUDR_DR_UEID_MAPPINGS_CREATE
+        });
+    }
     if parts.first() != Some(&"nudr-dr") || parts.get(2) != Some(&"subscription-data") {
         return None;
     }
-    let read = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
     let auth_data = parts.get(4) == Some(&"authentication-data");
     if auth_data && parts.get(5) == Some(&"authentication-subscription") {
         return Some(if read {
@@ -167,10 +204,19 @@ pub fn required_resource_scope(method: &str, uri: &str) -> Option<&'static str> 
 /// [`NUDR_DR_SUBSCRIPTION_DATA`]: `TS29505_Subscription_Data.yaml` offers the
 /// two as alternatives on every NF-registration write (`nudr-dr` +
 /// `nudr-dr:subscription-data`, OR `nudr-dr` +
-/// `nudr-dr:subscription-data:registrations:write`).
+/// `nudr-dr:subscription-data:registrations:write`). Likewise (#2303)
+/// [`NUDR_DR_APPLICATION_DATA`] for each `ueid-mappings` scope, the
+/// alternative `TS29519_Application_Data.yaml` offers on those operations.
 pub fn token_grants(token_scope: &str, required: &str) -> bool {
     let has = |s: &str| token_scope.split_whitespace().any(|t| t == s);
-    has(required) || (required == NUDR_DR_REGISTRATIONS_WRITE && has(NUDR_DR_SUBSCRIPTION_DATA))
+    let ueid_mappings = [
+        NUDR_DR_UEID_MAPPINGS_READ,
+        NUDR_DR_UEID_MAPPINGS_CREATE,
+        NUDR_DR_UEID_MAPPINGS_DELETE,
+    ];
+    has(required)
+        || (required == NUDR_DR_REGISTRATIONS_WRITE && has(NUDR_DR_SUBSCRIPTION_DATA))
+        || (ueid_mappings.contains(&required) && has(NUDR_DR_APPLICATION_DATA))
 }
 
 /// The space-delimited scope a consumer requests from the NRF to invoke
@@ -286,6 +332,71 @@ mod tests {
             "/nnsacf-nsac/v1/slices/roaming-quotas/query",
         ] {
             assert_eq!(required_resource_scope("POST", uri), None, "{uri}");
+        }
+    }
+
+    /// #2303: spelled as TS 29.504 Table 6.1.7-1 and
+    /// `TS29519_Application_Data.yaml` define them, required on every method at
+    /// the position udrd routes `ueid-mappings` on, and granted by the yaml's
+    /// `nudr-dr:application-data` alternative; other application data stays on
+    /// the service scope.
+    #[test]
+    fn the_ueid_mappings_need_their_resource_scope_2303() {
+        assert_eq!(
+            NUDR_DR_UEID_MAPPINGS_READ,
+            "nudr-dr:application-data:ueid-mappings:read"
+        );
+        assert_eq!(
+            NUDR_DR_UEID_MAPPINGS_CREATE,
+            "nudr-dr:application-data:ueid-mappings:create"
+        );
+        assert_eq!(
+            NUDR_DR_UEID_MAPPINGS_DELETE,
+            "nudr-dr:application-data:ueid-mappings:delete"
+        );
+        assert_eq!(NUDR_DR_APPLICATION_DATA, "nudr-dr:application-data");
+        for uri in [
+            "/nudr-dr/v2/application-data/ueid-mappings",
+            "/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-1",
+            "/nudr-dr/v2/application-data/ueid-mappings/",
+            "/nudr-dr/v2/application-data/ueid-mappings/m-1",
+            "nudr-dr/v1/application-data/ueid-mappings/m-1/extra",
+        ] {
+            for (m, scope) in [
+                ("GET", NUDR_DR_UEID_MAPPINGS_READ),
+                ("head", NUDR_DR_UEID_MAPPINGS_READ),
+                ("PUT", NUDR_DR_UEID_MAPPINGS_CREATE),
+                ("POST", NUDR_DR_UEID_MAPPINGS_CREATE),
+                ("PATCH", NUDR_DR_UEID_MAPPINGS_CREATE),
+                ("DELETE", NUDR_DR_UEID_MAPPINGS_DELETE),
+                ("delete", NUDR_DR_UEID_MAPPINGS_DELETE),
+            ] {
+                assert_eq!(required_resource_scope(m, uri), Some(scope), "{m} {uri}");
+            }
+        }
+        assert_eq!(
+            access_token_scope(
+                "nudr-dr",
+                "PUT",
+                "/nudr-dr/v2/application-data/ueid-mappings/m-1"
+            ),
+            "nudr-dr nudr-dr:application-data:ueid-mappings:create"
+        );
+        for s in [NUDR_DR_UEID_MAPPINGS_READ, NUDR_DR_UEID_MAPPINGS_DELETE] {
+            assert!(token_grants(&format!("nudr-dr {s}"), s), "{s}");
+            assert!(token_grants("nudr-dr nudr-dr:application-data", s), "{s}");
+            assert!(!token_grants("nudr-dr", s), "{s}");
+        }
+        assert!(!token_grants(
+            "nudr-dr nudr-dr:application-data:ueid-mappings:read",
+            NUDR_DR_UEID_MAPPINGS_DELETE
+        ));
+        for uri in [
+            "/nudr-dr/v2/application-data/pfds",
+            "/nudr-dr/v2/application-data/am-influence-data/x",
+            "/nudr-dr/v2/exposure-data/ueid-mappings",
+        ] {
+            assert_eq!(required_resource_scope("PUT", uri), None, "{uri}");
         }
     }
 
