@@ -7089,6 +7089,7 @@ impl NgapServer {
         // reports inactive from being released.
         plan.activate
             .retain(|psi| !self.up_active.contains(&(amf_ue_ngap_id, *psi)));
+        let mut released_up: Vec<u8> = Vec::new();
         for psi in &plan.release {
             if let Some(r) = held
                 .iter()
@@ -7114,6 +7115,13 @@ impl NgapServer {
                         }
                         None
                     });
+            }
+            // #2298 (R1 M1 on #2299): read before `forget_session`, which clears
+            // it, as `release_colliding_session` does. A user plane up at the gNB
+            // is released there too: left, it would make the gNB refuse the PSI's
+            // next setup (TS 38.413 §8.2.1.4).
+            if self.up_active.contains(&(amf_ue_ngap_id, *psi)) {
+                released_up.push(*psi);
             }
             // #826 review m3: #799's one funnel for a session that is over (its
             // refs, its SMF, its handover transfer and its `sess_list` entry).
@@ -7144,7 +7152,40 @@ impl NgapServer {
                 activated,
             },
             activate,
+            released_up,
         }
+    }
+
+    /// #2298 (R1 M1 on #2299): one PDU SESSION RESOURCE RELEASE COMMAND (TS 38.413
+    /// §8.2.2) for `psis`, released by the AMF while their user plane was set up
+    /// on the UE's current NG connection (`UpdatePlan::released_up`). Sent before
+    /// the Accept. Without it the gNB keeps their DRBs and N3 tunnels, and a later
+    /// setup of the same PSI is refused (§8.2.1.4).
+    async fn release_at_gnb(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        psis: &[u8],
+    ) -> Result<()> {
+        if psis.is_empty() {
+            return Ok(());
+        }
+        match crate::ngap_asn1::build_pdu_session_resource_release_command_asn1(
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            psis,
+        ) {
+            Some(release) => {
+                self.send_to_association(association_id, &release).await?;
+                log::info!(
+                    "UE {amf_ue_ngap_id}: PDU Session Resource Release Command for {psis:?}, \
+                     released while their user plane was up"
+                );
+            }
+            None => log::error!("Failed to build PDU Session Resource Release Command"),
+        }
+        Ok(())
     }
 
     /// TS 23.502 §4.2.2.2.2 step 21 (#759, #922 part 3): the registration update's
@@ -7465,6 +7506,15 @@ impl NgapServer {
             page.as_ref(),
             SessionReconcile::RegistrationUpdate,
         );
+        // #2298 (R1 M1 on #2299): a released session still up at the gNB on this
+        // connection is released there, before the Accept.
+        self.release_at_gnb(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            &plan.released_up,
+        )
+        .await?;
         if plan.activate.is_empty() {
             return self
                 .send_registration_accept_reconciled(
@@ -9203,12 +9253,20 @@ impl NgapServer {
         // #922: the ACTIVATINGs run off the NGAP task, and the rest of the procedure
         // (`finish_connected_service_request`) runs when the last one is answered.
         let ies = self.connected_service_request_ies(amf_ue_ngap_id, nas, sec_hdr);
-        let UpdatePlan { outcome, activate } = self.reconcile_update_sessions(
+        let UpdatePlan {
+            outcome,
+            activate,
+            released_up,
+        } = self.reconcile_update_sessions(
             amf_ue_ngap_id,
             ies,
             None,
             SessionReconcile::ServiceRequest,
         );
+        // R1 M1 on #2299: a released session still up at the gNB is released there,
+        // before the Accept (TS 38.413 §8.2.1.4).
+        self.release_at_gnb(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &released_up)
+            .await?;
         let accept = ConnectedAccept {
             pdu_session_status: outcome.pdu_session_status,
             reactivation_result: outcome.reactivation_result,
@@ -22843,6 +22901,11 @@ struct UpdatePlan {
     outcome: UpdateSessionOutcome,
     /// (PSI, SM context, S-NSSAI) of each session to activate at its SMF.
     activate: Vec<(u8, String, crate::context::SNssai)>,
+    /// #2298 (R1 M1 on #2299): the released PSIs whose user plane was set up on
+    /// the UE's current NG connection ([`NgapServer::up_active`]). The gNB still
+    /// holds their resources, so the caller releases them there
+    /// ([`NgapServer::release_at_gnb`]) before the Accept.
+    released_up: Vec<u8>,
 }
 
 /// Which procedure's session IEs `reconcile_update_sessions` applies, for its logs.
