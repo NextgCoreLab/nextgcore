@@ -1059,7 +1059,7 @@ def main(argv):
         with open(full, encoding='utf-8', errors='replace') as f:
             return f.read()
     errors = duplicate_ids(table) + check(table, stacks, read_file)
-    shipped =sorted(glob.glob(os.path.join(COMPOSE_DIR, 'docker-compose*.yml'))) + sorted(
+    shipped = sorted(glob.glob(os.path.join(COMPOSE_DIR, 'docker-compose*.yml'))) + sorted(
         p for p in glob.glob(os.path.join(COMPOSE_DIR, 'configs', '**', '*'), recursive=True)
         if os.path.isfile(p))
     for path in shipped:
