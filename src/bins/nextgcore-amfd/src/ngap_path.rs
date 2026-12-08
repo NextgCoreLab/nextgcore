@@ -32,6 +32,7 @@ use crate::nas_security;
 use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
 use crate::ngap_sm::NgapFsm;
+use crate::sbi_path::{split_authority, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use nextgcore_ngap_gen::generated as ngap_gen;
 
@@ -1571,11 +1572,16 @@ pub struct NgapServer {
     /// can be left incremented. [`STALE_MAPPING_RESOLVE`] bounds a slot whose
     /// job never reports at all.
     pub(crate) mapping_resolves: HashMap<Vec<u8>, MappingResolve>,
-    /// The SMF that holds each SM context, as (host, port) (#669). Written beside
+    /// The SMF that holds each SM context (#669): the endpoint it was created at
+    /// and, since #2309, that SMF's NF instance ID. Written beside
     /// `sm_context_refs` at Create; Update/Release go here rather than to
     /// `SMF_SBI_ADDR`, which after an SMF restart may still route to the old pod
-    /// and with several SMFs names the wrong one.
-    sm_context_smfs: HashMap<(u64, u8), (String, u16)>,
+    /// and with several SMFs names the wrong one. Exchanges dial
+    /// [`SessionSmf::dial`], which follows the instance to a new endpoint.
+    sm_context_smfs: HashMap<(u64, u8), SessionSmf>,
+    /// R1 m1 on #2311: the last SMF move ([`crate::sbi_path::smf_moves_since`])
+    /// applied to `sm_context_smfs`.
+    applied_smf_move: u64,
     /// The target gNB's SCTP association for a UE with an N2 handover in flight,
     /// keyed by AMF-UE-NGAP-ID.
     ///
@@ -1795,8 +1801,9 @@ struct PendingEstablishment {
     status_nonce: String,
     /// #2058: the SMF every attempt goes to, instead of a fresh selection: that of the
     /// emergency PDU session's routing context, for an "existing emergency PDU session"
-    /// (TS 24.501 §5.4.5.2.5 a) vii)). `None` selects as usual.
-    smf: Option<(String, u16)>,
+    /// (TS 24.501 §5.4.5.2.5 a) vii)). `None` selects as usual. Each attempt dials
+    /// it, following its instance to a new endpoint (#2309, R1 m2 on #2311).
+    smf: Option<SessionSmf>,
 }
 
 /// #774 review M1: the earlier registration's sessions are being released at
@@ -1899,6 +1906,14 @@ pub(crate) enum SmfAnswer {
         psi: u8,
         answer: JoinAnswer,
     },
+    /// #2309: the SMF answered a DEACTIVATED (an AN release, an NG Reset) or a
+    /// PDU SESSION RESOURCE NOTIFY's release (`PDU_RES_NTY_REL`) with 404
+    /// CONTEXT_NOT_FOUND: it holds no SM context `sm_ref` for the session.
+    SmContextLost {
+        amf_ue_ngap_id: u64,
+        psi: u8,
+        sm_ref: String,
+    },
 }
 
 /// #778 / #922: a downlink setup that waits for its ACTIVATING. The setup goes out
@@ -1924,6 +1939,10 @@ pub(crate) struct DownlinkActivation {
 pub(crate) enum JoinAnswer {
     /// An ACTIVATING's N2 SM information (the transfer), or why there is none.
     Activated(Result<Vec<u8>, String>),
+    /// #2309: the SMF answered the ACTIVATING with 404 CONTEXT_NOT_FOUND: it holds
+    /// no SM context `sm_ref`. [`NgapServer::finish_smf_join`] releases the session
+    /// locally; the re-activation counts as failed.
+    SmContextLost { sm_ref: String },
     /// A PREPARED's N2 SM answer containers, or why there are none.
     Prepared(Result<Vec<Vec<u8>>, String>),
     /// #922 part 3: an N2 SM update's answer, `(n2SmInfoType, n2SmInfo)`, or why there
@@ -2014,7 +2033,8 @@ struct IdleServiceRequestRest {
     sessions: Vec<crate::ngap_asn1::CxtReqSession>,
     /// The sessions being re-activated: (PSI, SM context, S-NSSAI).
     activate: Vec<(u8, Option<String>, crate::context::SNssai)>,
-    /// The PDU session status to report, when the UE sent one.
+    /// The PDU session status to report: when the UE sent one, or the AMF must
+    /// synchronize it (#2309).
     pdu_session_status: Option<u16>,
     /// Whether the UE sent an Uplink data status, so a re-activation result is due.
     uplink_data_status: bool,
@@ -2271,6 +2291,7 @@ impl NgapServer {
             sm_context_refs: HashMap::new(),
             mapping_resolves: HashMap::new(),
             sm_context_smfs: HashMap::new(),
+            applied_smf_move: crate::sbi_path::smf_moves_since(u64::MAX).0,
             handover_target_assoc: HashMap::new(),
             handover_target_transfers: HashMap::new(),
             handover_pending_target: HashMap::new(),
@@ -3636,12 +3657,11 @@ impl NgapServer {
                 // NG connection is gone, so no UE Context Release Command either.
                 Some((_, AbortedProcedure::Deregistration)) => {
                     smf_work.extend(self.ue_sm_contexts(amf_ue_ngap_id).into_iter().map(
-                        |(psi, sm_ref, host, port)| NgResetSmfCall::Release {
+                        |(psi, sm_ref, smf)| NgResetSmfCall::Release {
                             amf_ue_ngap_id,
                             psi,
                             sm_ref,
-                            host,
-                            port,
+                            smf,
                         },
                     ));
                     self.terminate_policy_associations(amf_ue_ngap_id);
@@ -3654,12 +3674,11 @@ impl NgapServer {
                     // #778: the reset ended every user plane on the NG connection.
                     self.clear_up_active_for_ue(amf_ue_ngap_id);
                     smf_work.extend(self.ue_sm_contexts(amf_ue_ngap_id).into_iter().map(
-                        |(psi, sm_ref, host, port)| NgResetSmfCall::Deactivate {
+                        |(psi, sm_ref, smf)| NgResetSmfCall::Deactivate {
                             amf_ue_ngap_id,
                             psi,
                             sm_ref,
-                            host,
-                            port,
+                            smf,
                         },
                     ));
                     self.start_reachability_supervision(amf_ue_ngap_id).await;
@@ -7099,10 +7118,11 @@ impl NgapServer {
                 // #922 part 3: off the NGAP task. Durable and keyed on the session, as
                 // the Service Request's: the UE no longer has it, so this release must
                 // reach the SMF whatever the UE does next.
-                let (smf_host, smf_port) = self.smf_target_for(amf_ue_ngap_id, *psi);
+                let session_smf = self.smf_target_for(amf_ue_ngap_id, *psi);
                 let psi = *psi;
                 self.sbi_offload
                     .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                        let (smf_host, smf_port) = session_smf.dial().await;
                         if let Err(e) =
                             crate::sbi_path::call_smf_release_sm_context(&smf_host, smf_port, &r)
                                 .await
@@ -7133,13 +7153,16 @@ impl NgapServer {
             );
         }
         let mut failed: u16 = 0;
+        let mut unknown: u16 = 0;
         let mut activate = Vec::new();
         for psi in &plan.activate {
             match held.iter().find(|(p, _, _)| p == psi) {
                 Some((_, Some(r), s_nssai)) => activate.push((*psi, r.clone(), s_nssai.clone())),
-                _ => failed |= 1 << psi,
+                Some(_) => failed |= 1 << psi,
+                None => unknown |= 1 << psi,
             }
         }
+        failed |= unknown;
         let remaining: u16 = held
             .iter()
             .map(|(p, _, _)| *p)
@@ -7147,7 +7170,11 @@ impl NgapServer {
             .fold(0, |m, p| m | (1 << p));
         UpdatePlan {
             outcome: UpdateSessionOutcome {
-                pdu_session_status: ies.pdu_session_status.map(|_| remaining),
+                // #2309: also when the UE asked to re-activate a session the AMF does
+                // not hold (one its SMF lost): PDU session status synchronization
+                // (TS 24.501 §5.6.1.4.1, §5.5.1.3.4) has the UE release it locally.
+                pdu_session_status: (ies.pdu_session_status.is_some() || unknown != 0)
+                    .then_some(remaining),
                 reactivation_result: ies.uplink_data_status.map(|_| failed),
                 activated,
             },
@@ -8652,10 +8679,11 @@ impl NgapServer {
                 // #922: off the NGAP task. Durable and keyed on the session: the UE
                 // no longer has it, so this release must reach the SMF whatever the
                 // UE does next, and before any later exchange for the PSI.
-                let (smf_host, smf_port) = self.smf_target_for(amf_ue_ngap_id, *psi);
+                let session_smf = self.smf_target_for(amf_ue_ngap_id, *psi);
                 let psi = *psi;
                 self.sbi_offload
                     .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                        let (smf_host, smf_port) = session_smf.dial().await;
                         if let Err(e) =
                             crate::sbi_path::call_smf_release_sm_context(&smf_host, smf_port, &r)
                                 .await
@@ -8719,7 +8747,11 @@ impl NgapServer {
             paging,
             sessions,
             activate,
-            pdu_session_status: sr_ies.pdu_session_status.map(|_| remaining),
+            // #2309: also when the UE asked to re-activate a session the AMF does not
+            // hold (one its SMF lost): PDU session status synchronization (TS 24.501
+            // §5.6.1.4.1) has the UE release it locally.
+            pdu_session_status: (sr_ies.pdu_session_status.is_some() || unknown != 0)
+                .then_some(remaining),
             uplink_data_status: sr_ies.uplink_data_status.is_some(),
             unknown_failed: unknown,
         };
@@ -9333,8 +9365,9 @@ impl NgapServer {
     /// the 5G-GUTI reallocation.
     ///
     /// `accept` is the Service Accept's PDU session status and PDU session
-    /// reactivation result (TS 24.501 §8.2.17.2, §8.2.17.3), each present only when
-    /// the request carried the IE that asks for it.
+    /// reactivation result (TS 24.501 §8.2.17.2, §8.2.17.3), each present when the
+    /// request carried the IE that asks for it, and the status also when the AMF must
+    /// synchronize it (#2309).
     async fn finish_connected_service_request(
         &mut self,
         association_id: u64,
@@ -10606,7 +10639,7 @@ impl NgapServer {
     /// Durable, keyed on (owner, PSI): forgetting `owner` must not drop a release,
     /// or the context leaks at the SMF and UPF.
     fn offload_superseded_releases(&mut self, owner: u64, new_ue: u64) {
-        let releases: Vec<(u8, String, Option<(String, u16)>)> = {
+        let releases: Vec<(u8, String, Option<SessionSmf>)> = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
             let amf_ue_id = guard
@@ -10644,7 +10677,7 @@ impl NgapServer {
             self.sbi_offload
                 .spawn_keyed_durable((owner, psi), move || async move {
                     let (host, port) = match smf {
-                        Some(owner_smf) => owner_smf,
+                        Some(owner_smf) => owner_smf.dial().await,
                         None => crate::sbi_path::resolve_nf_endpoint_async(
                             crate::sbi_path::SbiServiceType::NsmfPdusession,
                         )
@@ -10727,6 +10760,18 @@ impl NgapServer {
         let ctx = crate::context::amf_self();
         let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
         guard.sess_list_for_ue(amf_ue_ngap_id).len()
+    }
+
+    /// #2309: the PDU sessions the context holds for `amf_ue_ngap_id`, as a PDU
+    /// session status bitmap (TS 24.501 §9.11.3.44: bit n is PSI n).
+    fn held_session_bitmap(&self, amf_ue_ngap_id: u64) -> u16 {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .sess_list_for_ue(amf_ue_ngap_id)
+            .iter()
+            .filter(|s| s.psi < 16)
+            .fold(0, |m, s| m | (1 << s.psi))
     }
 
     /// Network-initiated Deregistration Request (TS 24.501 Section 5.5.2.3).
@@ -12513,7 +12558,7 @@ impl NgapServer {
             // #922: the ACTIVATING runs off the NGAP task, keyed on the session.
             // TS 23.502 §4.2.3.3 step 4: its answer is the transfer, so the setup
             // goes out from `apply_downlink_activation` once it is in.
-            let (host, port) = self.smf_target_for(amf_ue_ngap_id, psi);
+            let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
             let pending = DownlinkActivation {
                 amf_ue_ngap_id,
                 psi,
@@ -12526,6 +12571,7 @@ impl NgapServer {
             };
             self.sbi_offload
                 .spawn_keyed((amf_ue_ngap_id, psi), move || async move {
+                    let (host, port) = session_smf.dial().await;
                     let mut pending = pending;
                     pending.result = crate::sbi_path::call_smf_activate_up_connection(
                         &host,
@@ -12714,10 +12760,18 @@ impl NgapServer {
         // PSI and must not be reconstructed from one.
         self.sm_context_refs
             .insert((amf_ue_ngap_id, psi), resp.sm_context_ref.clone());
-        // #669: and WHICH SMF holds it.
+        // #669: and WHICH SMF holds it; #2309: by its NF instance ID too, so a
+        // re-created SMF pod at a new IP is still found.
         match resp.smf_authority.as_deref().and_then(split_authority) {
-            Some(owner) => {
-                self.sm_context_smfs.insert((amf_ue_ngap_id, psi), owner);
+            Some(endpoint) => {
+                self.sm_context_smfs.insert(
+                    (amf_ue_ngap_id, psi),
+                    SessionSmf {
+                        endpoint,
+                        instance: resp.smf_instance_id.clone(),
+                        shared: resp.smf_shared,
+                    },
+                );
             }
             None => {
                 self.sm_context_smfs.remove(&(amf_ue_ngap_id, psi));
@@ -12745,13 +12799,14 @@ impl NgapServer {
             // at the SMF, and the 5GSM message sent back to the UE as not forwarded
             // (TS 24.501 §5.4.5.2.5 a), §5.4.5.3.1 case e): 5GMM #90). The SMF's
             // Accept is not relayed.
-            let (smf_host, smf_port) = self.smf_target_for(amf_ue_ngap_id, psi);
+            let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
             let sm_ref = resp.sm_context_ref.clone();
             // Off the NGAP task, keyed on the session so it reaches the SMF before
             // any later CreateSMContext for the same PSI. Durable: the UE leaving
             // must not drop it, or the context leaks at the SMF.
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                    let (smf_host, smf_port) = session_smf.dial().await;
                     if let Err(e) =
                         crate::sbi_path::call_smf_release_sm_context(&smf_host, smf_port, &sm_ref)
                             .await
@@ -12983,7 +13038,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         psi: u8,
         request_type: Option<u8>,
-    ) -> Option<(String, u16)> {
+    ) -> Option<SessionSmf> {
         if request_type != Some(REQUEST_TYPE_EXISTING_EMERGENCY_PDU_SESSION) {
             return None;
         }
@@ -13174,9 +13229,10 @@ impl NgapServer {
         // released rather than lost. The SBI client's own timeout bounds it.
         self.sbi_offload
             .spawn_keyed((amf_ue_ngap_id, psi), move || async move {
-                // #2058: the emergency session's own SMF, else a selection.
+                // #2058: the emergency session's own SMF (where its instance is now,
+                // #2309), else a selection.
                 let smf = match pinned_smf {
-                    Some(smf) => smf,
+                    Some(smf) => smf.dial().await,
                     None => crate::sbi_path::resolve_nf_endpoint_async(
                         crate::sbi_path::SbiServiceType::NsmfPdusession,
                     )
@@ -13212,6 +13268,8 @@ impl NgapServer {
 
     /// Apply every outcome the off-task SBI work produced, on the NGAP task.
     async fn process_sbi_outcomes(&mut self) {
+        // R1 m1 on #2311: an exchange notes a move before its outcome is queued.
+        self.apply_smf_moves();
         while let Some(outcome) = self.sbi_offload.try_recv() {
             match outcome {
                 crate::sbi_offload::SbiOutcome::N2Handover(answer) => {
@@ -13320,6 +13378,14 @@ impl NgapServer {
             } => {
                 self.apply_n1_relayed(amf_ue_ngap_id, psi, what, result)
                     .await
+            }
+            SmfAnswer::SmContextLost {
+                amf_ue_ngap_id,
+                psi,
+                sm_ref,
+            } => {
+                self.forget_lost_session(amf_ue_ngap_id, psi, &sm_ref);
+                Ok(())
             }
             SmfAnswer::JoinPart { join, psi, answer } => {
                 let Some(j) = self.smf_joins.get_mut(&join) else {
@@ -13478,9 +13544,33 @@ impl NgapServer {
             amf_ue_ngap_id,
             waiting,
             mut answers,
-            then,
+            mut then,
             ..
         } = j;
+        // #2309: a session whose SMF no longer holds its context is released here,
+        // and the Accept reports the AMF's sessions after it (PDU session status
+        // synchronization, TS 24.501 §5.6.1.4.1, §5.5.1.3.4), so the UE releases the
+        // session locally too instead of keeping a PSI nothing serves. Its
+        // re-activation still counts as failed below: it is not an `Activated`.
+        let mut lost = false;
+        for (psi, answer) in &answers {
+            if let JoinAnswer::SmContextLost { sm_ref } = answer {
+                lost |= self.forget_lost_session(amf_ue_ngap_id, *psi, sm_ref);
+            }
+        }
+        if lost {
+            let held = Some(self.held_session_bitmap(amf_ue_ngap_id));
+            match &mut then {
+                JoinThen::IdleServiceRequest(rest) => rest.pdu_session_status = held,
+                JoinThen::ConnectedServiceRequest { accept, .. } => {
+                    accept.pdu_session_status = held
+                }
+                JoinThen::RegistrationUpdate(rest) => rest.outcome.pdu_session_status = held,
+                JoinThen::EpsPreparation(_)
+                | JoinThen::PathSwitch(_)
+                | JoinThen::ModifyIndication(_) => {}
+            }
+        }
         match then {
             JoinThen::IdleServiceRequest(rest) => {
                 let mut transfers = HashMap::new();
@@ -13577,9 +13667,10 @@ impl NgapServer {
         sm_ref: String,
         why: &'static str,
     ) {
-        let (host, port) = self.smf_target_for(amf_ue_ngap_id, psi);
+        let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
         self.sbi_offload
             .spawn_keyed_moot((amf_ue_ngap_id, psi), move || async move {
+                let (host, port) = session_smf.dial().await;
                 match crate::sbi_path::call_smf_deactivate_up_connection(&host, port, &sm_ref).await
                 {
                     Ok(()) => log::info!(
@@ -13609,15 +13700,26 @@ impl NgapServer {
             );
             self.sbi_offload.supersede_moot(key);
         }
-        let (host, port) = self.smf_target_for(amf_ue_ngap_id, psi);
+        let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
         self.sbi_offload.spawn_keyed(key, move || async move {
-            let result = crate::sbi_path::call_smf_activate_up_connection(&host, port, &sm_ref)
-                .await
-                .map_err(|e| e.to_string());
+            let smf = session_smf.dial_checked().await;
+            let answer = match crate::sbi_path::call_smf_activate_up_connection(
+                &smf.host, smf.port, &sm_ref,
+            )
+            .await
+            {
+                // R1 M1 on #2311: only the session's own SMF can say it lost it.
+                Err(e) if smf.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                    JoinAnswer::SmContextLost { sm_ref }
+                }
+                result => JoinAnswer::Activated(
+                    result.map_err(|e| crate::sbi_path::smf_failure_text(&e, &smf)),
+                ),
+            };
             Some(crate::sbi_offload::SbiOutcome::Smf(SmfAnswer::JoinPart {
                 join,
                 psi,
-                answer: JoinAnswer::Activated(result),
+                answer,
             }))
         });
     }
@@ -15174,8 +15276,7 @@ impl NgapServer {
                 amf_ue_ngap_id,
                 psi,
                 sm_ref,
-                host,
-                port,
+                smf,
             } => {
                 let key = (amf_ue_ngap_id, psi);
                 // A second reset before the first one's call ran: one is enough. Only
@@ -15183,15 +15284,30 @@ impl NgapServer {
                 // for the session is durable and still runs first (#978 review, m6).
                 let superseded = self.sbi_offload.supersede_key(key);
                 self.sbi_offload.spawn_keyed_moot(key, move || async move {
-                    match crate::sbi_path::call_smf_deactivate_up_connection(&host, port, &sm_ref)
-                        .await
+                    let at = smf.dial_checked().await;
+                    match crate::sbi_path::call_smf_deactivate_up_connection(
+                        &at.host, at.port, &sm_ref,
+                    )
+                    .await
                     {
                         Ok(()) => log::info!(
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (NG Reset)"
                         ),
+                        // #2309: the SMF lost the session; the NGAP task forgets it.
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                            return Some(crate::sbi_offload::SbiOutcome::Smf(
+                                SmfAnswer::SmContextLost {
+                                    amf_ue_ngap_id,
+                                    psi,
+                                    sm_ref,
+                                },
+                            ));
+                        }
                         Err(e) => log::warn!(
                             "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation after NG \
-                             Reset failed: {e}"
+                             Reset failed: {}",
+                            crate::sbi_path::smf_failure_text(&e, &at)
                         ),
                     }
                     None
@@ -15202,10 +15318,10 @@ impl NgapServer {
                 amf_ue_ngap_id,
                 psi,
                 sm_ref,
-                host,
-                port,
+                smf,
             } => {
                 self.sbi_offload.spawn(async move {
+                    let (host, port) = smf.dial().await;
                     match crate::sbi_path::call_smf_release_sm_context(&host, port, &sm_ref).await {
                         Ok(()) => log::info!(
                             "UE {amf_ue_ngap_id}: PSI {psi} released (de-registration aborted by \
@@ -15256,16 +15372,13 @@ impl NgapServer {
         }
     }
 
-    /// Every SM context of a UE as `(psi, smContextRef, SMF host, SMF port)`: the copy a
-    /// task off the NGAP loop needs to address each session at the SMF that holds it.
-    fn ue_sm_contexts(&self, amf_ue_ngap_id: u64) -> Vec<(u8, String, String, u16)> {
+    /// Every SM context of a UE as `(psi, smContextRef, SMF)`: the copy a task off the
+    /// NGAP loop needs to address each session at the SMF that holds it.
+    fn ue_sm_contexts(&self, amf_ue_ngap_id: u64) -> Vec<(u8, String, SessionSmf)> {
         self.sm_context_refs
             .iter()
             .filter(|((ue, _), _)| *ue == amf_ue_ngap_id)
-            .map(|((_, psi), r)| {
-                let (host, port) = self.smf_target_for(amf_ue_ngap_id, *psi);
-                (*psi, r.clone(), host, port)
-            })
+            .map(|((_, psi), r)| (*psi, r.clone(), self.smf_target_for(amf_ue_ngap_id, *psi)))
             .collect()
     }
 
@@ -15286,19 +15399,32 @@ impl NgapServer {
         // §4.2.6: step 5 follows the release of the N2 connection (steps 2-4), and
         // nothing on N2 waits for the SMF's answer.
         for (psi, sm_ref) in refs {
-            let (smf_host, smf_port) = self.smf_target_for(amf_ue_ngap_id, psi);
+            let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
             self.sbi_offload
                 .spawn_keyed_moot((amf_ue_ngap_id, psi), move || async move {
+                    let at = session_smf.dial_checked().await;
                     match crate::sbi_path::call_smf_deactivate_up_connection(
-                        &smf_host, smf_port, &sm_ref,
+                        &at.host, at.port, &sm_ref,
                     )
                     .await
                     {
                         Ok(()) => log::info!(
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (AN release)"
                         ),
+                        // #2309: the SMF lost the session; the NGAP task forgets it.
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                            return Some(crate::sbi_offload::SbiOutcome::Smf(
+                                SmfAnswer::SmContextLost {
+                                    amf_ue_ngap_id,
+                                    psi,
+                                    sm_ref,
+                                },
+                            ));
+                        }
                         Err(e) => log::warn!(
-                            "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation failed: {e}"
+                            "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation failed: {}",
+                            crate::sbi_path::smf_failure_text(&e, &at)
                         ),
                     }
                     None
@@ -15813,6 +15939,66 @@ impl NgapServer {
         }
     }
 
+    /// R1 m1 on #2311: re-pin the sessions of each SMF instance an exchange found
+    /// at a new endpoint ([`SessionSmf::dial_checked`]). The UE context store then
+    /// records the current endpoint, and later exchanges dial it without logging
+    /// the move again.
+    fn apply_smf_moves(&mut self) {
+        let (applied, moves) = crate::sbi_path::smf_moves_since(self.applied_smf_move);
+        self.applied_smf_move = applied;
+        for (id, endpoint) in moves {
+            let mut moved = 0usize;
+            for smf in self.sm_context_smfs.values_mut() {
+                if smf.instance.as_deref() == Some(id.as_str()) && smf.endpoint != endpoint {
+                    smf.endpoint = endpoint.clone();
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                log::info!(
+                    "SMF instance {id} is now at {}:{}: {moved} session(s) re-pinned",
+                    endpoint.0,
+                    endpoint.1
+                );
+            }
+        }
+    }
+
+    /// #2309: the SMF answered 404 CONTEXT_NOT_FOUND for UE `amf_ue_ngap_id`'s PSI
+    /// `psi`: it holds no SM context `sm_ref` (TS 29.502 §6.1.7.3). Nothing at the
+    /// SMF or the UPF serves the session any more (a stateless SMF replaced a durable
+    /// one, or an `emptyDir` state file went with its pod), so the AMF releases it
+    /// locally. The UE learns of it from the PDU session status IE of its next Service
+    /// Accept or Registration Accept (TS 24.501 §5.6.1.4.1, §5.5.1.3.4). Only that
+    /// context is forgotten: a newer one established under the same PSI is kept.
+    /// Returns whether the session was released.
+    fn forget_lost_session(&mut self, amf_ue_ngap_id: u64, psi: u8, sm_ref: &str) -> bool {
+        let current = self
+            .sm_context_refs
+            .get(&(amf_ue_ngap_id, psi))
+            .cloned()
+            .or_else(|| {
+                let ctx = crate::context::amf_self();
+                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .sess_find_by_psi(amf_ue_ngap_id, psi)
+                    .and_then(|s| s.sm_context_ref)
+            });
+        if current.as_deref() != Some(sm_ref) {
+            log::info!(
+                "UE {amf_ue_ngap_id}: PSI {psi}: the SMF holds no SM context {sm_ref}, which \
+                 the AMF no longer holds either"
+            );
+            return false;
+        }
+        log::warn!(
+            "UE {amf_ue_ngap_id}: PSI {psi}: the SMF holds no SM context {sm_ref} (404 \
+             CONTEXT_NOT_FOUND); the PDU session is released locally"
+        );
+        self.forget_session(amf_ue_ngap_id, psi);
+        true
+    }
+
     /// Drop one PDU session's state (#756): released at the SMF, so nothing will
     /// address it again.
     ///
@@ -16004,7 +16190,7 @@ impl NgapServer {
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
                     let (host, port) = match owner {
-                        Some(owner) => owner,
+                        Some(owner) => owner.dial().await,
                         None => match crate::sbi_path::resolve_nf_endpoint_async(
                             crate::sbi_path::SbiServiceType::NsmfPdusession,
                         )
@@ -16758,10 +16944,11 @@ impl NgapServer {
             if !awaiting.insert(psi) {
                 continue;
             }
-            let (host, port) = self.smf_target_for(ue, psi);
+            let session_smf = self.smf_target_for(ue, psi);
             let transfer = item.transfer.clone();
             let target_id = target_id.clone();
             self.sbi_offload.spawn_keyed((ue, psi), move || async move {
+                let (host, port) = session_smf.dial().await;
                 let answer = crate::sbi_path::call_smf_n2_handover_step(
                     &host,
                     port,
@@ -16986,9 +17173,10 @@ impl NgapServer {
             if !awaiting.insert(psi) {
                 continue;
             }
-            let (host, port) = self.smf_target_for(ue, psi);
+            let session_smf = self.smf_target_for(ue, psi);
             let transfer = item.transfer.clone();
             self.sbi_offload.spawn_keyed((ue, psi), move || async move {
+                let (host, port) = session_smf.dial().await;
                 let answer = crate::sbi_path::call_smf_n2_handover_step(
                     &host,
                     port,
@@ -17033,9 +17221,10 @@ impl NgapServer {
             if !awaiting.insert(psi) {
                 continue;
             }
-            let (host, port) = self.smf_target_for(ue, psi);
+            let session_smf = self.smf_target_for(ue, psi);
             let transfer = failed.transfer.clone();
             self.sbi_offload.spawn_keyed((ue, psi), move || async move {
+                let (host, port) = session_smf.dial().await;
                 let answer = crate::sbi_path::call_smf_n2_handover_step(
                     &host,
                     port,
@@ -17340,9 +17529,10 @@ impl NgapServer {
             let Some(sm_ref) = self.sm_context_refs.get(&(amf_ue_ngap_id, psi)).cloned() else {
                 continue;
             };
-            let (host, port) = self.smf_target_for(amf_ue_ngap_id, psi);
+            let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                    let (host, port) = session_smf.dial().await;
                     match crate::sbi_path::call_smf_n2_handover(
                         &host,
                         port,
@@ -17382,11 +17572,12 @@ impl NgapServer {
                 log::warn!("HandoverNotify for UE {ue}: PSI {psi} has no SM context");
                 continue;
             };
-            let (host, port) = self.smf_target_for(ue, psi);
+            let session_smf = self.smf_target_for(ue, psi);
             // Durable (#978 review, m6): an NG Reset or a re-activation that supersedes the
             // session's queued work must not drop the handover's completion.
             self.sbi_offload
                 .spawn_keyed_durable((ue, psi), move || async move {
+                    let (host, port) = session_smf.dial().await;
                     let complete = || {
                         crate::sbi_path::call_smf_n2_handover(
                             &host,
@@ -17427,11 +17618,12 @@ impl NgapServer {
             let Some(sm_ref) = self.sm_context_refs.get(&(ue, psi)).cloned() else {
                 continue;
             };
-            let (host, port) = self.smf_target_for(ue, psi);
+            let session_smf = self.smf_target_for(ue, psi);
             // Durable (#978 review, m6): an NG Reset or a re-activation that supersedes the
             // session's queued work must not drop the handover's completion.
             self.sbi_offload
                 .spawn_keyed_durable((ue, psi), move || async move {
+                    let (host, port) = session_smf.dial().await;
                     match crate::sbi_path::call_smf_deactivate_up_connection(&host, port, &sm_ref)
                         .await
                     {
@@ -20429,12 +20621,12 @@ impl NgapServer {
     /// site in this file uses).
     /// The SMF holding UE `amf_ue_ngap_id`'s PSI `psi` SM context (#669), falling
     /// back to [`Self::smf_sbi_target`] for a context created before this was
-    /// recorded.
-    fn smf_target_for(&self, amf_ue_ngap_id: u64, psi: u8) -> (String, u16) {
+    /// recorded. The exchange off the NGAP task dials [`SessionSmf::dial`] (#2309).
+    fn smf_target_for(&self, amf_ue_ngap_id: u64, psi: u8) -> SessionSmf {
         self.sm_context_smfs
             .get(&(amf_ue_ngap_id, psi))
             .cloned()
-            .unwrap_or_else(Self::smf_sbi_target)
+            .unwrap_or_else(|| Self::smf_sbi_target().into())
     }
 
     fn smf_sbi_target() -> (String, u16) {
@@ -20533,9 +20725,10 @@ impl NgapServer {
             );
             return false;
         };
-        let (host, port) = self.smf_target_for(amf_ue_ngap_id, pdu_session_id);
+        let session_smf = self.smf_target_for(amf_ue_ngap_id, pdu_session_id);
         let transfer = transfer.to_vec();
         let work = move || async move {
+            let (host, port) = session_smf.dial().await;
             let result = crate::sbi_path::call_smf_update_sm_context_n2(
                 &host,
                 port,
@@ -21298,7 +21491,7 @@ impl NgapServer {
             // #922 part 3: off the NGAP task, durable (the SMF must learn the NG-RAN
             // released the session whatever the UE does next); the N1 it answers with is
             // delivered by `apply_notify_released`.
-            let (host, port) = self.smf_target_for(notify.amf_ue_ngap_id, item.pdu_session_id);
+            let session_smf = self.smf_target_for(notify.amf_ue_ngap_id, item.pdu_session_id);
             let (ue, psi, ran) = (
                 notify.amf_ue_ngap_id,
                 item.pdu_session_id,
@@ -21307,16 +21500,34 @@ impl NgapServer {
             let transfer = item.transfer.clone();
             self.sbi_offload
                 .spawn_keyed_durable((ue, psi), move || async move {
-                    let result = crate::sbi_path::call_smf_update_sm_context_n2(
-                        &host,
-                        port,
+                    let at = session_smf.dial_checked().await;
+                    let result = match crate::sbi_path::call_smf_update_sm_context_n2(
+                        &at.host,
+                        at.port,
                         &sm_context_ref,
                         "PDU_RES_NTY_REL",
                         &transfer,
                     )
                     .await
-                    .map(|resp| resp.n1_sm_msg)
-                    .map_err(|e| format!("SMF update (ref={sm_context_ref}) failed: {e}"));
+                    {
+                        // #2309: the SMF lost the session; the NGAP task forgets it.
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                            return Some(crate::sbi_offload::SbiOutcome::Smf(
+                                SmfAnswer::SmContextLost {
+                                    amf_ue_ngap_id: ue,
+                                    psi,
+                                    sm_ref: sm_context_ref,
+                                },
+                            ));
+                        }
+                        result => result.map(|resp| resp.n1_sm_msg).map_err(|e| {
+                            format!(
+                                "SMF update (ref={sm_context_ref}) failed: {}",
+                                crate::sbi_path::smf_failure_text(&e, &at)
+                            )
+                        }),
+                    };
                     Some(crate::sbi_offload::SbiOutcome::Smf(
                         SmfAnswer::NotifyReleased {
                             amf_ue_ngap_id: ue,
@@ -21589,9 +21800,10 @@ impl NgapServer {
         if let Some(ngap_id) = amf_ue_ngap_id {
             for (psi, sm_context_ref) in sm_context_refs {
                 log::info!("Releasing SMF SM Context: PSI={psi}, ref={sm_context_ref}");
-                let (smf_host, smf_port) = self.smf_target_for(ngap_id, psi);
+                let session_smf = self.smf_target_for(ngap_id, psi);
                 self.sbi_offload
                     .spawn_keyed_durable((ngap_id, psi), move || async move {
+                        let (smf_host, smf_port) = session_smf.dial().await;
                         match crate::sbi_path::call_smf_release_sm_context(
                             &smf_host,
                             smf_port,
@@ -22935,12 +23147,13 @@ impl SessionReconcile {
 }
 
 /// The session IEs of a CM-CONNECTED Service Request's SERVICE ACCEPT
-/// (TS 24.501 §8.2.17): each is `Some` only when the request carried the IE that
-/// asks for it (§5.6.1.4.1).
+/// (TS 24.501 §8.2.17): each is `Some` when the request carried the IE that asks
+/// for it (§5.6.1.4.1), and the PDU session status also when the AMF must
+/// synchronize it (#2309).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ConnectedAccept {
     /// The AMF's sessions after the request's releases (§8.2.17.2): when the
-    /// request carried a PDU session status.
+    /// request carried a PDU session status, or the AMF must synchronize it (#2309).
     pdu_session_status: Option<u16>,
     /// Bit n set: PSI n's user plane was not re-established (§8.2.17.3,
     /// §9.11.3.42): when the request carried an Uplink data status.
@@ -22949,7 +23162,8 @@ struct ConnectedAccept {
 
 /// What `reconcile_update_sessions` did (#759).
 struct UpdateSessionOutcome {
-    /// The PDU session status for the Accept: `Some` when the UE sent one.
+    /// The PDU session status for the Accept: `Some` when the UE sent one, or the
+    /// AMF must synchronize it (#2309).
     pdu_session_status: Option<u16>,
     /// The PDU session reactivation result: `Some` when the UE sent an Uplink
     /// data status. Bit n set = PSI n failed.
@@ -23003,11 +23217,12 @@ fn smf_n1_for_session(n1: &[u8], psi: u8) -> bool {
 }
 
 /// The SMF an exchange for an existing session goes to (#669): the one holding its
-/// context, else the selected one. Resolving it can be an NRF lookup, so this runs
-/// inside the off-task exchange (#922), never on the NGAP task.
-async fn smf_or_selected(owner: Option<(String, u16)>) -> (String, u16) {
+/// context (followed to its current endpoint, #2309), else the selected one.
+/// Resolving it can be an NRF lookup, so this runs inside the off-task exchange
+/// (#922), never on the NGAP task.
+async fn smf_or_selected(owner: Option<SessionSmf>) -> (String, u16) {
     match owner {
-        Some(owner) => owner,
+        Some(owner) => owner.dial().await,
         None => crate::sbi_path::resolve_nf_endpoint_async(
             crate::sbi_path::SbiServiceType::NsmfPdusession,
         )
@@ -23994,15 +24209,6 @@ fn path_switch_failure(
     )
 }
 
-/// `host:port` -> (host, port); `None` when the port is missing or invalid.
-fn split_authority(authority: &str) -> Option<(String, u16)> {
-    let (host, port) = authority.rsplit_once(':')?;
-    Some((
-        host.trim_matches(['[', ']']).to_string(),
-        port.parse().ok()?,
-    ))
-}
-
 /// The NAS context an Uplink-NAS-borne PLAIN initial REGISTRATION REQUEST gets
 /// when its NG connection has none (#675), or `None` for anything else. Mirrors the
 /// Initial UE Message path: location from the message's mandatory User Location
@@ -24404,8 +24610,7 @@ enum NgResetSmfCall {
         amf_ue_ngap_id: u64,
         psi: u8,
         sm_ref: String,
-        host: String,
-        port: u16,
+        smf: SessionSmf,
     },
     /// Release for a UE whose network-initiated de-registration the reset aborted
     /// (TS 24.501 §5.5.2.3.5 b)).
@@ -24413,8 +24618,7 @@ enum NgResetSmfCall {
         amf_ue_ngap_id: u64,
         psi: u8,
         sm_ref: String,
-        host: String,
-        port: u16,
+        smf: SessionSmf,
     },
 }
 
@@ -31400,7 +31604,7 @@ mod tests {
             ngap.ue_auth_state.insert(ue, state);
             ngap.sm_context_refs.insert((ue, 5), sm_ref.clone());
             ngap.sm_context_smfs
-                .insert((ue, 5), ("127.0.0.1".to_string(), port));
+                .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
             // #778: its user plane is up on the connection the reset ends.
             ngap.mark_up_active(ue, 5);
 
@@ -31571,7 +31775,7 @@ mod tests {
                 ngap.sm_context_refs
                     .insert((ue, psi), format!("smctx-754-slow-{ue}-{psi}"));
                 ngap.sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), port).into());
             }
         }
 
@@ -31748,7 +31952,7 @@ mod tests {
                 ngap.sm_context_refs
                     .insert((ue, psi), format!("ref-754-{ue}-{psi}"));
                 ngap.sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), port).into());
             }
         }
 
@@ -31897,7 +32101,7 @@ mod tests {
         ngap.sm_context_refs
             .insert((ue, 5), "ref-848-conn-5".to_string());
         ngap.sm_context_smfs
-            .insert((ue, 5), ("127.0.0.1".to_string(), port));
+            .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
 
         ngap.handle_ng_reset(
             assoc,
@@ -31982,7 +32186,7 @@ mod tests {
                 ngap.sm_context_refs
                     .insert((id, 5), format!("smctx-754-hole-{id}"));
                 ngap.sm_context_smfs
-                    .insert((id, 5), ("127.0.0.1".to_string(), port));
+                    .insert((id, 5), ("127.0.0.1".to_string(), port).into());
             }
         };
         let (a, b) = (7_754_401u64, 7_754_402u64);
@@ -32062,7 +32266,7 @@ mod tests {
         ngap.sm_context_refs
             .insert((dereg, 5), "smctx-754-dereg".to_string());
         ngap.sm_context_smfs
-            .insert((dereg, 5), ("127.0.0.1".to_string(), port));
+            .insert((dereg, 5), ("127.0.0.1".to_string(), port).into());
         ngap.handover_target_assoc.insert(cuc, (target, 99));
         ngap.handover_target_transfers.insert((cuc, 5), vec![0xB1]);
 
@@ -32164,7 +32368,7 @@ mod tests {
         ngap.sm_context_refs
             .insert((dereg, 5), "smctx-885-dereg".to_string());
         ngap.sm_context_smfs
-            .insert((dereg, 5), ("127.0.0.1".to_string(), port));
+            .insert((dereg, 5), ("127.0.0.1".to_string(), port).into());
 
         for (ue, ran, _) in ues {
             ngap.handle_ue_context_release_complete(assoc, &release_complete_pdu(ue, Some(ran)))
@@ -32261,7 +32465,7 @@ mod tests {
             ngap.sm_context_refs
                 .insert((ue, 5), format!("smctx-754-{ue}"));
             ngap.sm_context_smfs
-                .insert((ue, 5), ("127.0.0.1".to_string(), port));
+                .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
         }
 
         ngap.handle_ng_reset(
@@ -33537,7 +33741,7 @@ mod tests {
             server.sm_context_refs.insert((ue, psi), r.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
 
         let plmn = plmn_id_to_ngap_bytes(&PlmnId::new("001", "01"));
@@ -34232,7 +34436,7 @@ mod tests {
                 server.sm_context_refs.insert((ue, psi), format!("{r}-{n}"));
                 server
                     .sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
             }
 
             // Preparation toward A, which admits both sessions.
@@ -34445,7 +34649,7 @@ mod tests {
             server.sm_context_refs.insert((ue, psi), r.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
         let cancel = crate::gnb_pdus::handover_cancel(&crate::ngap_types::HandoverCancel {
             amf_ue_ngap_id: ue,
@@ -34655,7 +34859,7 @@ mod tests {
             server.sm_context_refs.insert((ue, psi), r.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
 
         server
@@ -34788,7 +34992,7 @@ mod tests {
             server.sm_context_refs.insert((ue, psi), r.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
         server
             .handle_handover_required(
@@ -34920,7 +35124,7 @@ mod tests {
                 server.sm_context_refs.insert((ue, psi), r.to_string());
                 server
                     .sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
             }
             server
                 .handle_handover_required(
@@ -34979,7 +35183,7 @@ mod tests {
             .insert((ue, 1), "noprep-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         server
             .handle_handover_required(source, &handover_required_pdu(ue, source_ran, gnb_t, &[1]))
             .await
@@ -35008,7 +35212,7 @@ mod tests {
             .insert((ue, 1), "nocmd-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         server
             .handle_handover_required(source, &handover_required_pdu(ue, source_ran, gnb_t, &[1]))
             .await
@@ -35086,7 +35290,7 @@ mod tests {
             .insert((ue, 5), "ref-804-5".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 5), ("127.0.0.1".to_string(), port));
+            .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
         server
             .handle_handover_cancel(source, &cancel(ue, 11))
             .await
@@ -35167,7 +35371,7 @@ mod tests {
             server.sm_context_refs.insert((ue, 1), sm_ref.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         };
         let no_state_left = |server: &NgapServer, ue: u64| {
             !server.handover_pending_target.contains_key(&ue)
@@ -35303,7 +35507,7 @@ mod tests {
                 server.sm_context_refs.insert((ue, psi), r.to_string());
                 server
                     .sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
             }
         };
 
@@ -35443,7 +35647,7 @@ mod tests {
         server.sm_context_refs.insert((ue, 1), "isr-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         // An intra-5GS preparation, its HANDOVER REQUEST sent.
         server
             .handle_handover_required(source, &handover_required_pdu(ue, ran, gnb_t, &[1]))
@@ -35525,7 +35729,7 @@ mod tests {
             .insert((ue, 1), "flaky-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         server.handover_target_assoc.insert(ue, (target, 81));
         server.handover_target_transfers.insert((ue, 1), vec![0xA1]);
         server
@@ -35583,7 +35787,7 @@ mod tests {
                 server.sm_context_refs.insert((ue, psi), r.clone());
                 server
                     .sm_context_smfs
-                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                    .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
             }
             server
                 .handle_handover_required(source, &handover_required_pdu(ue, ran, gnb_t, &[1, 2]))
@@ -35682,7 +35886,7 @@ mod tests {
             .insert((ue, 1), "order-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         server
             .handle_handover_required(source, &handover_required_pdu(ue, ran, gnb_t, &[1]))
             .await
@@ -35749,7 +35953,7 @@ mod tests {
             server.sm_context_refs.insert((ue, psi), r.to_string());
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
         server
             .handle_handover_required(source, &handover_required_pdu(ue, ran, gnb_a, &[1, 2]))
@@ -35901,7 +36105,7 @@ mod tests {
                 .insert((ue, psi), format!("up778-{psi}"));
             server
                 .sm_context_smfs
-                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+                .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
             server.mark_up_active(ue, psi);
         }
 
@@ -35987,7 +36191,7 @@ mod tests {
         server.sm_context_refs.insert((ue, 1), "drop-1".to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
         server
             .handle_handover_required(source, &handover_required_pdu(ue, source_ran, gnb_t, &[1]))
             .await
@@ -36313,9 +36517,10 @@ mod tests {
         server
             .sm_context_refs
             .insert((amf_ue_ngap_id, 5), "status-5".to_string());
-        server
-            .sm_context_smfs
-            .insert((amf_ue_ngap_id, 5), ("127.0.0.1".to_string(), smf_port));
+        server.sm_context_smfs.insert(
+            (amf_ue_ngap_id, 5),
+            ("127.0.0.1".to_string(), smf_port).into(),
+        );
 
         let ack = crate::gnb_pdus::handover_request_acknowledge(
             &crate::ngap_types::HandoverRequestAcknowledge {
@@ -37080,7 +37285,7 @@ mod tests {
         server.sm_context_refs.insert((ue, 1), sm_ref.to_string());
         server
             .sm_context_smfs
-            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
     }
 
     /// The UE `ue` was released as by an NG Reset: CM-IDLE, the mobile reachable timer
@@ -37975,7 +38180,7 @@ mod tests {
         ngap.sm_context_refs
             .insert((ue, 5), "smctx-1465".to_string());
         ngap.sm_context_smfs
-            .insert((ue, 5), ("127.0.0.1".to_string(), port));
+            .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
 
         let complete = [0x2E, 5, 0, 0xCC];
         let reject = [0x2E, 5, 0, 0xCD, 83];
@@ -38097,7 +38302,7 @@ mod tests {
         ngap.sm_context_refs
             .insert((ue, 5), "smctx-1471".to_string());
         ngap.sm_context_smfs
-            .insert((ue, 5), ("127.0.0.1".to_string(), port));
+            .insert((ue, 5), ("127.0.0.1".to_string(), port).into());
 
         let status = vec![0x2E, 5, 0, 0xD6, 0x2F];
         let auth = vec![0x2E, 5, 0, 0xC6, 0x00, 0x04, 0x02, 0x01, 0x00, 0x04];
@@ -38268,9 +38473,10 @@ mod tests {
         server
             .sm_context_refs
             .insert((amf_ue_ngap_id, psi), sm_ref.to_string());
-        server
-            .sm_context_smfs
-            .insert((amf_ue_ngap_id, psi), ("127.0.0.1".to_string(), smf_port));
+        server.sm_context_smfs.insert(
+            (amf_ue_ngap_id, psi),
+            ("127.0.0.1".to_string(), smf_port).into(),
+        );
         server
             .handover_target_assoc
             .insert(amf_ue_ngap_id, (target, target_ran));
@@ -39166,8 +39372,10 @@ mod tests {
         let (_smf, smf_port, _calls) = handler_tests::path_switch_smf().await;
         ngap.sm_context_refs
             .insert((amf_ue_ngap_id, 1), "ps466-1".to_string());
-        ngap.sm_context_smfs
-            .insert((amf_ue_ngap_id, 1), ("127.0.0.1".to_string(), smf_port));
+        ngap.sm_context_smfs.insert(
+            (amf_ue_ngap_id, 1),
+            ("127.0.0.1".to_string(), smf_port).into(),
+        );
         ngap.sent_ngap = Some(Vec::new());
         let _ = ngap.handle_path_switch_request(2, &pdu).await;
         drive_sbi(&mut ngap).await;
@@ -39328,8 +39536,10 @@ mod tests {
         let (_smf, smf_port, _calls) = handler_tests::path_switch_smf().await;
         ngap.sm_context_refs
             .insert((amf_ue_ngap_id, 1), "ps1420-1".to_string());
-        ngap.sm_context_smfs
-            .insert((amf_ue_ngap_id, 1), ("127.0.0.1".to_string(), smf_port));
+        ngap.sm_context_smfs.insert(
+            (amf_ue_ngap_id, 1),
+            ("127.0.0.1".to_string(), smf_port).into(),
+        );
         ngap.sent_ngap = Some(Vec::new());
         let fires_before = crate::namf_server::ues_in_area_fires_on_this_thread();
         let _ = ngap.handle_path_switch_request(2, &pdu).await;
@@ -43251,19 +43461,19 @@ mod tests {
         let mut ngap = test_ngap_server().await;
         ngap.sm_context_refs.insert((7_669_001, 1), "1".to_string());
         ngap.sm_context_smfs
-            .insert((7_669_001, 1), ("10.10.18.36".to_string(), 7777));
+            .insert((7_669_001, 1), ("10.10.18.36".to_string(), 7777).into());
         assert_eq!(
-            ngap.smf_target_for(7_669_001, 1),
+            ngap.smf_target_for(7_669_001, 1).endpoint,
             ("10.10.18.36".to_string(), 7777)
         );
         assert_eq!(
-            ngap.smf_target_for(7_669_001, 2),
+            ngap.smf_target_for(7_669_001, 2).endpoint,
             NgapServer::smf_sbi_target(),
             "no recorded owner: the environment fallback"
         );
         ngap.rekey_ue_sessions(7_669_001, 7_669_002);
         assert_eq!(
-            ngap.smf_target_for(7_669_002, 1),
+            ngap.smf_target_for(7_669_002, 1).endpoint,
             ("10.10.18.36".to_string(), 7777),
             "the owner follows the UE across an AMF UE NGAP ID change"
         );
@@ -43572,8 +43782,10 @@ mod tests {
         let (_smf, smf_port, _calls) = handler_tests::path_switch_smf().await;
         ngap.sm_context_refs
             .insert((amf_ue_ngap_id, 1), "ps406-1".to_string());
-        ngap.sm_context_smfs
-            .insert((amf_ue_ngap_id, 1), ("127.0.0.1".to_string(), smf_port));
+        ngap.sm_context_smfs.insert(
+            (amf_ue_ngap_id, 1),
+            ("127.0.0.1".to_string(), smf_port).into(),
+        );
         ngap.sent_ngap = Some(Vec::new());
         let _ = ngap.handle_path_switch_request(2, &pdu).await;
         drive_sbi(&mut ngap).await;

@@ -25,7 +25,7 @@ fn hold_blackholed(server: &mut NgapServer, ue: u64, psi: u8, sm_ref: &str) {
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     server
         .sm_context_smfs
-        .insert((ue, psi), (BLACKHOLE.0.to_string(), BLACKHOLE.1));
+        .insert((ue, psi), (BLACKHOLE.0.to_string(), BLACKHOLE.1).into());
 }
 
 /// Apply off-task outcomes, collecting what is sent, until `done` holds for the

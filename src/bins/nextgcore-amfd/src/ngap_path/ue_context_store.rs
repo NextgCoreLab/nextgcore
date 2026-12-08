@@ -74,7 +74,7 @@
 //! and trust domain as the UDR's subscriber K/OPc, so it needs the same access control
 //! (authentication, network policy). No key or COUNT is logged (#861).
 
-use super::{NgapServer, UeNasContext};
+use super::{NgapServer, SessionSmf, UeNasContext};
 use crate::context::{
     AssignedEbi, Bitrate, GmmCapability, Guti5gs, NrCgi, PlmnId, PolicyAssociation, SNssai, Tai5gs,
     UeNetworkCapability, UeSecurityCapability,
@@ -113,6 +113,14 @@ pub struct StoredSession {
     pub sm_context_ref: String,
     /// The SMF holding the SM context (#669), as `(host, port)`.
     pub smf: Option<(String, u16)>,
+    /// #2309: that SMF's NF instance ID, so a restored session follows the SMF to a
+    /// new endpoint; absent when it was not known, or written before #2309.
+    #[serde(default)]
+    pub smf_instance: Option<String>,
+    /// R1 M1 on #2311: several discovered SMFs shared the endpoint at Create, so no
+    /// 404 from it is trusted; false when written before.
+    #[serde(default)]
+    pub smf_shared: bool,
     pub s_nssai: SNssai,
     pub dnn: Option<String>,
     /// The nonce of the session's `smContextStatusUri` token (#1518); absent for a
@@ -686,10 +694,13 @@ impl NgapServer {
         let mut by_ue: HashMap<u64, Vec<StoredSession>> = HashMap::new();
         for ((ue_id, psi), sm_ref) in &self.sm_context_refs {
             let sess = guard.sess_find_by_psi(*ue_id, *psi);
+            let smf = self.sm_context_smfs.get(&(*ue_id, *psi));
             by_ue.entry(*ue_id).or_default().push(StoredSession {
                 psi: *psi,
                 sm_context_ref: sm_ref.clone(),
-                smf: self.sm_context_smfs.get(&(*ue_id, *psi)).cloned(),
+                smf: smf.map(|s| s.endpoint.clone()),
+                smf_instance: smf.and_then(|s| s.instance.clone()),
+                smf_shared: smf.is_some_and(|s| s.shared),
                 s_nssai: sess.as_ref().map(|s| s.s_nssai.clone()).unwrap_or_default(),
                 status_nonce: sess
                     .as_ref()
@@ -1012,7 +1023,14 @@ impl NgapServer {
             self.sm_context_refs
                 .insert((id, s.psi), s.sm_context_ref.clone());
             if let Some(smf) = &s.smf {
-                self.sm_context_smfs.insert((id, s.psi), smf.clone());
+                self.sm_context_smfs.insert(
+                    (id, s.psi),
+                    SessionSmf {
+                        endpoint: smf.clone(),
+                        instance: s.smf_instance.clone(),
+                        shared: s.smf_shared,
+                    },
+                );
             }
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());

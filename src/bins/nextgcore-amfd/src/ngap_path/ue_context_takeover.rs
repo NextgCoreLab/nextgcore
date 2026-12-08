@@ -716,7 +716,7 @@ impl NgapServer {
         let Some(key) = self.sm_context_status_key_for_new_session(amf_ue_ngap_id) else {
             return;
         };
-        for (psi, sm_ref, host, port) in contexts {
+        for (psi, sm_ref, smf) in contexts {
             let held = {
                 let ctx = crate::context::amf_self();
                 let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -755,8 +755,7 @@ impl NgapServer {
             let update = ServingUpdate {
                 amf_ue_ngap_id,
                 psi,
-                host,
-                port,
+                smf,
                 sm_ref,
                 serving,
                 attempt: 1,
@@ -1056,8 +1055,9 @@ impl RestorePeerLimits {
 struct ServingUpdate {
     amf_ue_ngap_id: u64,
     psi: u8,
-    host: String,
-    port: u16,
+    /// The SMF holding the context. The restore limits are its recorded
+    /// endpoint's; the update itself dials [`SessionSmf::dial`] (#2309).
+    smf: SessionSmf,
     sm_ref: String,
     serving: serde_json::Value,
     /// The attempt this job makes, from 1.
@@ -1085,26 +1085,26 @@ impl ServingUpdate {
         let permits = match (&self.limits, permits) {
             (None, _) => None,
             (Some(_), Some(p)) => Some(p),
-            (Some(limits), None) => match limits.try_take(&self.host, self.port) {
-                Some(p) => Some(p),
-                None => {
-                    // The restore's share is in use: wait for it without the key.
-                    let limits = Arc::clone(limits);
-                    requeue.requeue_when(async move {
-                        let permits = limits.take(&self.host, self.port).await;
-                        self.job(permits)
-                    });
-                    return None;
+            (Some(limits), None) => {
+                match limits.try_take(&self.smf.endpoint.0, self.smf.endpoint.1) {
+                    Some(p) => Some(p),
+                    None => {
+                        // The restore's share is in use: wait for it without the key.
+                        let limits = Arc::clone(limits);
+                        requeue.requeue_when(async move {
+                            let (host, port) = &self.smf.endpoint;
+                            let permits = limits.take(host, *port).await;
+                            self.job(permits)
+                        });
+                        return None;
+                    }
                 }
-            },
+            }
         };
-        let result = crate::sbi_path::call_smf_update_serving_amf(
-            &self.host,
-            self.port,
-            &self.sm_ref,
-            &self.serving,
-        )
-        .await;
+        let (host, port) = self.smf.dial().await;
+        let result =
+            crate::sbi_path::call_smf_update_serving_amf(&host, port, &self.sm_ref, &self.serving)
+                .await;
         drop(permits);
         let Err(e) = result else {
             return self

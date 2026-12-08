@@ -1110,6 +1110,212 @@ pub struct SmContextCreateResponse {
     /// request was sent to, or the one the SBI client resent it to (#664). Every
     /// later Update/Release for this context must go to it.
     pub smf_authority: Option<String>,
+    /// #2309: that SMF's NF instance ID, the "SMF ID" the AMF stores with the
+    /// session (TS 23.502 §4.3.2.2.1 step 2), when the discovery cache holds
+    /// exactly one SMF at `smf_authority`. `None` for an SMF reached through
+    /// `SMF_SBI_ADDR`, which no profile describes.
+    pub smf_instance_id: Option<String>,
+    /// #2309 (R1 M1 on #2311): two or more discovered SMFs were at
+    /// `smf_authority`, so which one holds the context is unknown.
+    pub smf_shared: bool,
+}
+
+/// #2309: the SMF holding a PDU session's SM context (#669). `endpoint` is where
+/// the context was created (or where its instance was last found); `instance` is
+/// that SMF's NF instance ID, when known.
+///
+/// The endpoint alone is not enough. An SMF pod that is re-created registers
+/// under the same (pinned) instance ID at a new pod IP. The old pod's NRF
+/// deregistration has already dropped its cached profile, so nothing is cached at
+/// the old endpoint and the SBI client's failover (#664) finds no replacement for
+/// it. Every exchange for the session then waited out a connect timeout to the
+/// dead IP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionSmf {
+    pub endpoint: (String, u16),
+    pub instance: Option<String>,
+    /// R1 M1 on #2311: no instance is recorded because two or more discovered
+    /// SMFs were at `endpoint` at Create. Nothing ties an answer from there to the
+    /// SMF that holds the context, so no 404 from it is trusted.
+    pub shared: bool,
+}
+
+impl From<(String, u16)> for SessionSmf {
+    fn from(endpoint: (String, u16)) -> Self {
+        Self {
+            endpoint,
+            instance: None,
+            shared: false,
+        }
+    }
+}
+
+/// Where an exchange for a session goes (#2309), and whether that endpoint is
+/// known to be the session's own SMF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DialledSmf {
+    pub host: String,
+    pub port: u16,
+    /// R1 M1 on #2311: the endpoint is the session's own SMF. Either its instance
+    /// was found there, in the discovery cache or at the NRF, or no instance is
+    /// recorded and the endpoint is not one several discovered SMFs shared (an
+    /// address naming one SMF, such as `SMF_SBI_ADDR` without an NRF). Only then
+    /// does a 404 CONTEXT_NOT_FOUND from it mean the session's context is lost. A
+    /// fallback to the recorded endpoint of an instance nobody lists is not
+    /// verified: another SMF may have the IP by now.
+    pub verified: bool,
+}
+
+impl SessionSmf {
+    /// Where the session's next exchange goes: [`Self::dial_checked`]'s endpoint.
+    pub(crate) async fn dial(&self) -> (String, u16) {
+        let d = self.dial_checked().await;
+        (d.host, d.port)
+    }
+
+    /// Where the session's next exchange goes: the SMF instance's Nsmf_PDUSession
+    /// endpoint in the discovery cache, else the recorded `endpoint`. An instance
+    /// missing from the cache (evicted on a failure, or this AMF restarted and
+    /// restored the session) is looked up at the NRF once, which refreshes the
+    /// cache's SMF profiles. Only that same instance is ever followed. A move it
+    /// finds is noted for the NGAP task, which re-pins the instance's sessions
+    /// ([`smf_moves_since`]). Runs inside the off-task exchange (#922), never on
+    /// the NGAP task.
+    pub(crate) async fn dial_checked(&self) -> DialledSmf {
+        let at = |(host, port): (String, u16), verified| DialledSmf {
+            host,
+            port,
+            verified,
+        };
+        let Some(id) = self.instance.as_deref() else {
+            return at(self.endpoint.clone(), !self.shared);
+        };
+        let current = match cached_smf_endpoint(id).await {
+            Some(ep) => Some(ep),
+            None => match amf_nrf_discover("SMF", service_name::NSMF_PDUSESSION).await {
+                Ok(()) => cached_smf_endpoint(id).await,
+                Err(e) => {
+                    log::warn!("SMF instance {id} is not cached and the NRF lookup failed: {e}");
+                    None
+                }
+            },
+        };
+        match current {
+            Some(ep) => {
+                if ep != self.endpoint {
+                    log::info!(
+                        "SMF instance {id} moved from {}:{} to {}:{}; the session's exchange \
+                         goes to the new endpoint",
+                        self.endpoint.0,
+                        self.endpoint.1,
+                        ep.0,
+                        ep.1
+                    );
+                    note_smf_move(id, &ep);
+                }
+                at(ep, true)
+            }
+            None => at(self.endpoint.clone(), false),
+        }
+    }
+}
+
+/// R1 m1 on #2311: the SMF instances found at a new endpoint, in the order found:
+/// `(sequence, instance ID, endpoint)`. Written off the NGAP task by
+/// [`SessionSmf::dial_checked`]; each NGAP task applies the entries past the last
+/// sequence it applied ([`smf_moves_since`]), so the store records the current
+/// endpoint and later exchanges dial it directly. Bounded: an NGAP task that fell
+/// more than [`SMF_MOVES_KEPT`] moves behind re-reads the cache on its next
+/// exchange anyway.
+struct SmfMoves {
+    next: u64,
+    log: std::collections::VecDeque<(u64, String, (String, u16))>,
+}
+
+const SMF_MOVES_KEPT: usize = 256;
+
+static SMF_MOVES: std::sync::Mutex<SmfMoves> = std::sync::Mutex::new(SmfMoves {
+    next: 1,
+    log: std::collections::VecDeque::new(),
+});
+
+fn note_smf_move(id: &str, endpoint: &(String, u16)) {
+    let mut moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    if moves
+        .log
+        .back()
+        .is_some_and(|(_, i, ep)| i == id && ep == endpoint)
+    {
+        return;
+    }
+    let seq = moves.next;
+    moves.next += 1;
+    moves.log.push_back((seq, id.to_string(), endpoint.clone()));
+    if moves.log.len() > SMF_MOVES_KEPT {
+        moves.log.pop_front();
+    }
+}
+
+/// R1 m1 on #2311: the SMF moves noted after sequence `after`, oldest first, and
+/// the sequence to pass next time.
+pub(crate) fn smf_moves_since(after: u64) -> (u64, Vec<(String, (String, u16))>) {
+    let moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    let newer = moves
+        .log
+        .iter()
+        .filter(|(seq, ..)| *seq > after)
+        .map(|(_, id, ep)| (id.clone(), ep.clone()))
+        .collect();
+    (moves.next - 1, newer)
+}
+
+/// #2309: the Nsmf_PDUSession endpoint of the cached SMF instance `id`.
+async fn cached_smf_endpoint(id: &str) -> Option<(String, u16)> {
+    global_context()
+        .get_nf_instance(id)
+        .await
+        .filter(|i| i.nf_type == nextgcore_sbi::types::NfType::Smf)?
+        .endpoint_for(nextgcore_sbi::types::SbiServiceType::NsmfPdusession)
+}
+
+/// #2309: the cached SMFs whose Nsmf_PDUSession endpoint is an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmfsAt {
+    /// None: an address no discovered SMF names (`SMF_SBI_ADDR`).
+    None,
+    /// Exactly one: its NF instance ID.
+    One(String),
+    /// Two or more: a shared address says nothing about which one answered.
+    Several,
+}
+
+/// #2309: which cached SMFs have their Nsmf_PDUSession endpoint at `host:port`.
+async fn smfs_at(host: &str, port: u16) -> SmfsAt {
+    let service = nextgcore_sbi::types::SbiServiceType::NsmfPdusession;
+    let mut at = global_context()
+        .find_nf_instances_by_service(service)
+        .await
+        .into_iter()
+        .filter(|i| {
+            i.nf_type == nextgcore_sbi::types::NfType::Smf
+                && i.endpoint_for(service)
+                    .is_some_and(|(h, p)| h == host && p == port)
+        })
+        .map(|i| i.id);
+    match (at.next(), at.next()) {
+        (None, _) => SmfsAt::None,
+        (Some(id), None) => SmfsAt::One(id),
+        (Some(_), Some(_)) => SmfsAt::Several,
+    }
+}
+
+/// `host:port` -> (host, port); `None` when the port is missing or invalid.
+pub(crate) fn split_authority(authority: &str) -> Option<(String, u16)> {
+    let (host, port) = authority.rsplit_once(':')?;
+    Some((
+        host.trim_matches(['[', ']']).to_string(),
+        port.parse().ok()?,
+    ))
 }
 
 /// Extract an N1/N2 binary payload referenced from the JSON root of an SMF
@@ -1492,11 +1698,22 @@ pub async fn call_smf_create_sm_context(
         .authority
         .clone()
         .or_else(|| Some(format!("{smf_host}:{smf_port}")));
+    let at = match smf_authority.as_deref().and_then(split_authority) {
+        Some((host, port)) => smfs_at(&host, port).await,
+        None => SmfsAt::None,
+    };
+    let smf_shared = at == SmfsAt::Several;
+    let smf_instance_id = match at {
+        SmfsAt::One(id) => Some(id),
+        SmfsAt::None | SmfsAt::Several => None,
+    };
     Ok(SmContextCreateResponse {
         n1_sm_msg,
         n2_sm_info,
         sm_context_ref,
         smf_authority,
+        smf_instance_id,
+        smf_shared,
     })
 }
 
@@ -1529,9 +1746,59 @@ pub async fn call_smf_deactivate_up_connection(
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF UP deactivation failed: {e}")))?;
     if !response.is_success() {
-        return Err(status_failure("SMF UP deactivation", &response));
+        return Err(sm_context_update_failure("SMF UP deactivation", &response));
     }
     Ok(())
+}
+
+/// #2309: the error for an SMF's non-success `response` to the SM context update
+/// `what`: [`sm_context_lost`]'s, else [`status_failure`].
+fn sm_context_update_failure(what: &str, response: &SbiResponse) -> SbiError {
+    sm_context_lost(response).unwrap_or_else(|| status_failure(what, response))
+}
+
+/// #2309: a 404 CONTEXT_NOT_FOUND answer to an SM context update, as
+/// [`SbiError::SmfRefused`]: the SMF holds no context under that reference (TS
+/// 29.502 §6.1.3.3.4.2.2, §6.1.7.3), which [`sm_context_not_found`] tells apart from
+/// a failure. `None` for any other answer.
+///
+/// Only an answer from the endpoint the AMF dialled counts, the session's own SMF
+/// instance ([`SessionSmf::dial`]). When the SBI client resent the request to
+/// another instance of the service (#664, `authority` set), that instance may be
+/// another SMF, which never held the context: its 404 says nothing about the
+/// session, which may still live at its own SMF.
+fn sm_context_lost(response: &SbiResponse) -> Option<SbiError> {
+    if response.status != 404 || response.header.authority.is_some() {
+        return None;
+    }
+    let cause = problem_cause(response.http.content.as_deref());
+    (cause.as_deref() == Some("CONTEXT_NOT_FOUND"))
+        .then_some(SbiError::SmfRefused { status: 404, cause })
+}
+
+/// #2309 (R1 M1 on #2311): how an SMF exchange's failure `e` at `at` is logged. A
+/// 404 CONTEXT_NOT_FOUND from an endpoint not known to be the session's own SMF
+/// says why it is not taken as a lost context.
+pub(crate) fn smf_failure_text(e: &SbiError, at: &DialledSmf) -> String {
+    if !at.verified && sm_context_not_found(e) {
+        format!(
+            "{e}; not taken as a lost context: {}:{} is not known to be the session's SMF",
+            at.host, at.port
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// #2309: whether the SMF answered that it holds no such SM context (404
+/// CONTEXT_NOT_FOUND). The session is gone at the SMF: an SMF that lost its state
+/// (a stateless pod replacing a durable one, an `emptyDir` lost with its pod)
+/// answers this for every context it held.
+pub(crate) fn sm_context_not_found(e: &SbiError) -> bool {
+    matches!(
+        e,
+        SbiError::SmfRefused { status: 404, cause: Some(c) } if c == "CONTEXT_NOT_FOUND"
+    )
 }
 
 /// How many times a peer update (#1329: the serving-AMF updates of a takeover or a
@@ -1723,7 +1990,7 @@ pub async fn call_smf_activate_up_connection(
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF UP activation failed: {e}")))?;
     if !response.is_success() {
-        return Err(status_failure("SMF UP activation", &response));
+        return Err(sm_context_update_failure("SMF UP activation", &response));
     }
     let response_body: serde_json::Value = response
         .http
@@ -1910,10 +2177,12 @@ pub async fn call_smf_update_sm_context_n2(
         .map_err(|e| SbiError::RequestFailed(format!("SMF update failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(SbiError::RequestFailed(format!(
-            "SMF update ({n2_sm_info_type}) returned status {}",
-            response.status
-        )));
+        return Err(sm_context_lost(&response).unwrap_or_else(|| {
+            SbiError::RequestFailed(format!(
+                "SMF update ({n2_sm_info_type}) returned status {}",
+                response.status
+            ))
+        }));
     }
 
     let response_body: serde_json::Value = response
@@ -8325,6 +8594,286 @@ mod body_cap_tests {
         })
         .await;
         set_pgw_discovery_nrf_for_test(None);
+        server.stop().await.expect("stop");
+    }
+}
+
+/// #2309: a session's SMF is followed by its NF instance ID, and an SMF that holds
+/// no such SM context is told apart from one that failed.
+#[cfg(test)]
+mod tests_session_smf_2309 {
+    use super::*;
+    use nextgcore_sbi::types::{NfType, SbiServiceType as S};
+
+    /// The SMF instances a test cached, removed again on drop, even when the test
+    /// panics: a leftover SMF profile would be selected by other tests.
+    struct Cached(&'static [&'static str]);
+
+    impl Drop for Cached {
+        fn drop(&mut self) {
+            let ids = self.0;
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("cleanup runtime");
+                    rt.block_on(async {
+                        for id in ids {
+                            global_context().remove_nf_instance(id).await;
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    async fn cache_smf(id: &str, host: &str, port: u16) {
+        let mut smf = NfInstance::new(id, NfType::Smf);
+        smf.ipv4_addresses = vec![host.to_string()];
+        let mut svc = NfService::new(service_name::NSMF_PDUSESSION, S::NsmfPdusession);
+        svc.port = port;
+        smf.add_service(svc);
+        global_context().add_nf_instance(smf).await;
+    }
+
+    fn session_smf(instance: Option<&str>) -> SessionSmf {
+        SessionSmf {
+            endpoint: ("10.244.0.30".to_string(), 7777),
+            instance: instance.map(str::to_string),
+            shared: false,
+        }
+    }
+
+    /// The session was created at 10.244.0.30, and its SMF instance is now cached at
+    /// 127.0.0.9: the exchange goes there. Without an instance ID, or with one
+    /// neither cached nor known to an NRF, it goes where the session was created.
+    ///
+    /// REVERT-VERIFIED: dialling the recorded endpoint fails at "the instance's
+    /// current endpoint".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exchange_dials_the_smf_instance_where_it_is_now() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["smf-2309-dial"]);
+        cache_smf("smf-2309-dial", "127.0.0.9", 17_777).await;
+
+        assert_eq!(
+            session_smf(Some("smf-2309-dial")).dial().await,
+            ("127.0.0.9".to_string(), 17_777),
+            "the instance's current endpoint"
+        );
+        assert_eq!(
+            session_smf(None).dial().await,
+            ("10.244.0.30".to_string(), 7777),
+            "no instance ID: where the session was created"
+        );
+        assert_eq!(
+            session_smf(Some("smf-2309-unknown")).dial().await,
+            ("10.244.0.30".to_string(), 7777),
+            "an instance nobody knows: where the session was created"
+        );
+    }
+
+    /// Only the session's own SMF instance is followed. Another SMF instance in the
+    /// cache, live and serving Nsmf_PDUSession, is never dialled instead: it holds
+    /// no context of this session.
+    ///
+    /// REVERT-VERIFIED: resolving through any cached SMF (the first one serving
+    /// the service) fails at "not another SMF instance".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exchange_never_dials_another_smf_instance() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["smf-2309-third"]);
+        cache_smf("smf-2309-third", "127.0.0.16", 17_784).await;
+
+        assert_eq!(
+            session_smf(Some("smf-2309-mine")).dial().await,
+            ("10.244.0.30".to_string(), 7777),
+            "not another SMF instance"
+        );
+    }
+
+    /// A stand-in NRF that counts its discovery requests and lists no instance.
+    async fn counting_nrf() -> (
+        nextgcore_sbi::server::SbiServer,
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        server
+            .start(move |req: SReq| {
+                let counter = std::sync::Arc::clone(&counter);
+                async move {
+                    if req.header.uri.contains("/nnrf-disc/") {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    SResp::with_status(200)
+                        .with_body(r#"{"nfInstances":[]}"#.to_string(), "application/json")
+                }
+            })
+            .await
+            .expect("stand-in NRF starts");
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (server, addr.port(), hits)
+    }
+
+    /// Puts back the NRF URI a test replaced, even when the test panics.
+    struct NrfUriBack(Option<String>);
+
+    impl Drop for NrfUriBack {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("cleanup runtime");
+                    rt.block_on(async {
+                        match previous {
+                            Some(uri) => global_context().set_nrf_uri(uri).await,
+                            None => global_context().clear_nrf_uri().await,
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    /// Following the instance costs nothing when it has not moved: an instance
+    /// cached at the recorded endpoint, and a session with no instance ID, are
+    /// dialled with no NRF lookup. Only an instance missing from the cache is
+    /// looked up, once per exchange.
+    ///
+    /// REVERT-VERIFIED: with the NRF asked before the cache, this fails at "no
+    /// lookup for a cached instance".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unmoved_instance_is_dialled_with_no_nrf_lookup() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["smf-2309-same"]);
+        let (nrf, nrf_port, hits) = counting_nrf().await;
+        let _back = NrfUriBack(global_context().get_nrf_uri().await);
+        global_context()
+            .set_nrf_uri(format!("http://127.0.0.1:{nrf_port}"))
+            .await;
+        cache_smf("smf-2309-same", "10.244.0.30", 7777).await;
+        let lookups = || hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        for _ in 0..3 {
+            assert_eq!(
+                session_smf(Some("smf-2309-same")).dial().await,
+                ("10.244.0.30".to_string(), 7777)
+            );
+            assert_eq!(session_smf(None).dial().await.1, 7777);
+        }
+        assert_eq!(lookups(), 0, "no lookup for a cached instance");
+
+        assert_eq!(
+            session_smf(Some("smf-2309-uncached")).dial().await,
+            ("10.244.0.30".to_string(), 7777)
+        );
+        assert_eq!(lookups(), 1, "one lookup for an instance the cache lacks");
+        nrf.stop().await.expect("stop");
+    }
+
+    /// The instance ID recorded at Create is the one cached SMF at the answering
+    /// endpoint. None is recorded when no cached SMF is there, or when two are: a
+    /// shared address does not say which instance answered, and is told apart
+    /// (R1 M1 on #2311), so no 404 from it is trusted.
+    ///
+    /// REVERT-VERIFIED: without the uniqueness check, this fails at "two SMFs at one
+    /// endpoint".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_recorded_instance_is_the_one_smf_at_the_answering_endpoint() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["smf-2309-one", "smf-2309-shared-a", "smf-2309-shared-b"]);
+        cache_smf("smf-2309-one", "127.0.0.10", 17_778).await;
+        cache_smf("smf-2309-shared-a", "127.0.0.11", 17_779).await;
+        cache_smf("smf-2309-shared-b", "127.0.0.11", 17_779).await;
+
+        assert_eq!(
+            smfs_at("127.0.0.10", 17_778).await,
+            SmfsAt::One("smf-2309-one".to_string())
+        );
+        assert_eq!(
+            smfs_at("127.0.0.11", 17_779).await,
+            SmfsAt::Several,
+            "two SMFs at one endpoint"
+        );
+        assert_eq!(smfs_at("127.0.0.12", 17_780).await, SmfsAt::None);
+    }
+
+    /// A stand-in SMF answering every SM context update by its ref: `gone` 404
+    /// CONTEXT_NOT_FOUND (smfd's SmContextUpdateError), `bare` 404 with no body,
+    /// anything else 500.
+    async fn refusing_smf() -> (nextgcore_sbi::server::SbiServer, u16) {
+        use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        server
+            .start(|req: SReq| async move {
+                if req.header.uri.contains("/sm-contexts/gone/") {
+                    let error = serde_json::json!({
+                        "error": { "status": 404, "cause": "CONTEXT_NOT_FOUND" },
+                    });
+                    SResp::with_status(404).with_body(error.to_string(), "application/json")
+                } else if req.header.uri.contains("/sm-contexts/bare/") {
+                    SResp::with_status(404)
+                } else {
+                    SResp::with_status(500)
+                }
+            })
+            .await
+            .expect("stand-in SMF starts");
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (server, addr.port())
+    }
+
+    /// TS 29.502 §6.1.3.3.4.2.2, §6.1.7.3: a 404 CONTEXT_NOT_FOUND to an ACTIVATING
+    /// or a DEACTIVATED means the SMF holds no such context. A 404 without that
+    /// cause, and a 500, are failures, not a lost context.
+    ///
+    /// REVERT-VERIFIED: with every refusal mapped by `status_failure`, this fails at
+    /// "ACTIVATING, CONTEXT_NOT_FOUND".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_404_context_not_found_is_told_apart_from_a_failure() {
+        let (server, port) = refusing_smf().await;
+        let lost = |r: SbiResult<()>| r.err().is_some_and(|e| sm_context_not_found(&e));
+
+        let activated = call_smf_activate_up_connection("127.0.0.1", port, "gone").await;
+        assert!(lost(activated.map(drop)), "ACTIVATING, CONTEXT_NOT_FOUND");
+        assert!(
+            lost(call_smf_deactivate_up_connection("127.0.0.1", port, "gone").await),
+            "DEACTIVATED, CONTEXT_NOT_FOUND"
+        );
+        for sm_ref in ["bare", "boom"] {
+            let activated = call_smf_activate_up_connection("127.0.0.1", port, sm_ref).await;
+            assert!(!lost(activated.map(drop)), "ACTIVATING, {sm_ref}");
+            assert!(
+                !lost(call_smf_deactivate_up_connection("127.0.0.1", port, sm_ref).await),
+                "DEACTIVATED, {sm_ref}"
+            );
+        }
         server.stop().await.expect("stop");
     }
 }

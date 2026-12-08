@@ -76,7 +76,7 @@ async fn a_handover_request_follows_the_smf_answers_without_a_poll_timeout() {
         server.sm_context_refs.insert((ue, psi), r.to_string());
         server
             .sm_context_smfs
-            .insert((ue, psi), ("127.0.0.1".to_string(), smf_port));
+            .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
     }
     server
         .handle_handover_required(source, &handover_required_pdu(ue, ran, gnb_t, &[1, 2]))
