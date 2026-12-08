@@ -27,6 +27,7 @@ k8s/demo-check.sh off off           # the demo-off control (this directory's dem
 k8s/demo-check.sh <key> <mode>      # deploy/eks/overlays/demo-<key>, mode <mode>
 k8s/demo-check.sh <key> off         # demo-<key>'s topology and scenario, no demo: block
 DEMO_VARIANT=<arm> k8s/demo-check.sh <key> <mode>   # a scenario arm that is not a mode
+KIND_SKIP_INTERNET_TCP=true KUBE_CONTEXT=kind-<name> k8s/demo-check.sh <key> <mode>   # Docker Desktop kind
 ```
 
 `<key> off` is a demo's own demo-off arm: the post-render drops the toggles
@@ -47,6 +48,28 @@ go to `<key>/<mode>+<variant>/`.
 5. deletes the namespace.
 
 Read its header for the knobs (`KUBE_CONTEXT`, `KEEP`, image tags).
+
+**Docker Desktop kind (#2325).** Docker Desktop delivers inbound internet TCP
+to a kind node with bad checksums, so the base e2e's `curl https` fails there
+on every profile, while ping, DNS and in-cluster TCP pass.
+`KIND_SKIP_INTERNET_TCP=true` reports that one check as
+`SKIPPED (environment)` instead of failing the run on it.
+- It applies only when the curl is the e2e's only failure and got no HTTP
+  response. The e2e must exit 1 with exactly one `FAIL` line, the curl https
+  line with a result of `000` or a curl error (an HTTP status means TCP
+  worked), `PASS` for ping and dig, and its own
+  `e2e-internet PROFILE=<p>: FAIL (1 step(s))` summary, so an e2e that died
+  part-way never passes. Any other e2e failure still fails the run.
+- The script refuses the flag (exit 2, before deploying) unless every node of
+  the cluster has a `kind://` providerID, so an EKS run can never skip the
+  check. A node list it cannot read refuses too, with kubectl's error.
+- Nothing is hidden. `e2e_rc=` and `e2e-internet.log` stay raw.
+  `verdict.txt` adds three lines. The first is `SKIPPED (environment): ...`
+  with its reason only when the rule held, `internet TCP: PASS (...)` when the
+  e2e passed, and otherwise `internet TCP: NOT SKIPPED (rule not met: ...)`
+  naming the first condition that failed. Then `internet_tcp_raw=` (the curl
+  line as the e2e printed it) and `e2e_internet_tcp_only=`.
+- `VERDICT:` is then the scenario verdict: every check except a skipped one.
 
 ## Writing `demo-<key>/`
 
