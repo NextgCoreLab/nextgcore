@@ -301,7 +301,7 @@ its own, with no dependent restarted by hand:
 | gNB -> UPF (GTP-U) | `upf_addr: upf.<ns>.svc...` | per PDU session (the SMF's UL tunnel address) |
 | UE -> gNB (RLS) | `gnb_search_list: [gnb.<ns>.svc...]` | at start, every 5 s, on losing the cell (nextgsim #286) |
 | SBI consumers -> producers, a new request | NRF discovery | from the discovery cache (kept current by the NRF's notifications, #668), else an NRF lookup. A transport failure to an endpoint the cache still names evicts that profile and resends the request once to another instance of the service (#664). |
-| AMF -> SMF, an existing PDU session | the SMF that created the SM context (#669): its endpoint and its `nfInstanceId` | before every exchange: that same instance's current endpoint, from the discovery cache or one NRF lookup (#2309) |
+| AMF -> SMF, an existing PDU session | the SMF that created the SM context (#669): its endpoint and its `nfInstanceId` | before every exchange: that same instance's current endpoint, from the discovery cache or one NRF lookup; when neither lists the instance, the recorded endpoint. A move found is recorded on the session (#2309). |
 
 A PDU session's exchanges must reach the SMF holding its context, so they are
 pinned to that SMF at creation (#669). Before #2309 the pin was the SMF pod's IP
@@ -309,9 +309,18 @@ alone. A re-created SMF pod registers under the same pinned `nfInstanceId`
 (`NEXTGCORE_SMF_INSTANCE_ID`) at a new IP. The old pod's NRF deregistration had
 already dropped its cached profile, so nothing was cached at the old IP, the #664
 resend found nothing, and every exchange for the session waited out a connect
-timeout to the dead pod. amfd now follows the instance ID, and only that
-instance: a 404 from another instance after a #664 resend releases nothing (see
-"SMF durable state" for what a lost context does).
+timeout to the dead pod. amfd now follows the instance ID, never another
+instance.
+
+A 404 CONTEXT_NOT_FOUND releases the session (see "SMF durable state") only when
+it comes from an endpoint known to be the session's SMF: its instance found there
+in the discovery cache or at the NRF, or an address that names a single SMF (for
+example `SMF_SBI_ADDR` in a deployment without an NRF). A 404 releases nothing
+when it comes from the recorded endpoint of an instance nobody lists, from an
+endpoint that several discovered SMFs shared when the session was created, or
+from another instance after a #664 resend: another SMF may hold that address by
+then. Even a verified endpoint can be another SMF if the cache is stale and the
+IP was reused; only a check of the producer's identity would close that.
 
 The amf, gnb and upf Services are **headless** (`patches/headless-services.yaml`)
 so the names resolve to pod IPs: that is what lets a moved pod be noticed, and

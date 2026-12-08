@@ -2168,6 +2168,7 @@ async fn the_session_records_the_smf_instance_that_created_it_2309() {
         Some(&SessionSmf {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: Some("smf-2309-creator".to_string()),
+            shared: false,
         }),
         "the SMF instance is recorded"
     );
@@ -2475,6 +2476,7 @@ async fn a_late_success_for_an_earlier_request_is_released_not_applied() {
                 sm_context_ref: "late-796".to_string(),
                 smf_authority: Some(format!("127.0.0.1:{smf_port}")),
                 smf_instance_id: None,
+                smf_shared: false,
             }),
         })
         .await
@@ -7383,6 +7385,7 @@ async fn a_service_request_after_the_smf_lost_its_state_releases_the_session_230
         SessionSmf {
             endpoint: (OLD_SMF_POD.0.to_string(), OLD_SMF_POD.1),
             instance: Some("smf-2309-moved".to_string()),
+            shared: false,
         },
     );
     server.forced_amf_ue_ngap_id = Some(new_id);
@@ -7631,6 +7634,7 @@ async fn a_404_from_another_smf_after_a_failover_releases_nothing_2309() {
         SessionSmf {
             endpoint: ("127.0.0.1".to_string(), dead),
             instance: Some("smf-2309-own".to_string()),
+            shared: false,
         },
     );
 
@@ -7726,4 +7730,230 @@ async fn a_mobility_update_from_cm_idle_releases_a_session_its_smf_lost_2309() {
     );
     server.forced_amf_ue_ngap_id = None;
     server.forget_ue(new_id);
+}
+
+/// **#2309, R1 M1 on #2311 (a).** PSI 1's SMF instance is neither cached nor
+/// listed by an NRF, so the ACTIVATING falls back to the recorded endpoint. By now
+/// another SMF may hold that IP: the stand-in there answers 404 CONTEXT_NOT_FOUND.
+/// Nothing ties that answer to the session's own SMF, so the AMF keeps PSI 1, and
+/// the Accept only reports the re-activation failed.
+///
+/// REVERT-VERIFIED: trusting the fallback's 404, this fails at the Accept's octets
+/// (a PDU session status without PSI 1), and PSI 1 is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_404_from_an_unconfirmed_fallback_releases_nothing_2309() {
+    let (_smf, port, calls) = activating_smf().await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_230_981u64, 115);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "gone-2309-unconf-1", port);
+    server.sm_context_smfs.insert(
+        (ue, 1),
+        SessionSmf {
+            endpoint: ("127.0.0.1".to_string(), port),
+            instance: Some("smf-2309-unlisted".to_string()),
+            shared: false,
+        },
+    );
+
+    let sent = connected_service_request(&mut server, ue, ran, Some(1 << 1)).await;
+
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        1,
+        "the fallback was dialled"
+    );
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x26, 0x02, 0x02, 0x00],
+        "PSI 1 not re-established, and no PDU session status"
+    );
+    assert!(holds_session(&server, ue, 1), "PSI 1 is kept");
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2309, R1 M1 on #2311 (b).** PSI 1 was created at an endpoint several
+/// discovered SMFs shared, so no instance is recorded and the session is marked
+/// shared. A 404 CONTEXT_NOT_FOUND from there may come from an SMF that never held
+/// the context: PSI 1 is kept.
+///
+/// REVERT-VERIFIED: trusting a shared endpoint's 404, this fails at the Accept's
+/// octets, and PSI 1 is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_404_from_a_shared_endpoint_releases_nothing_2309() {
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_230_982u64, 116);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "gone-2309-shared-1", port);
+    server.sm_context_smfs.insert(
+        (ue, 1),
+        SessionSmf {
+            endpoint: ("127.0.0.1".to_string(), port),
+            instance: None,
+            shared: true,
+        },
+    );
+
+    let sent = connected_service_request(&mut server, ue, ran, Some(1 << 1)).await;
+
+    assert_eq!(calls.lock().expect("calls").len(), 1);
+    assert_eq!(
+        standalone_accept_plain(&sent, ue),
+        vec![0x7E, 0x00, 0x4E, 0x26, 0x02, 0x02, 0x00],
+        "PSI 1 not re-established, and no PDU session status"
+    );
+    assert!(holds_session(&server, ue, 1), "PSI 1 is kept");
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2309, R1 M1 on #2311 (b), at Create.** Two discovered SMFs share the
+/// endpoint the context is created at, so no instance is recorded, and the
+/// session is marked shared.
+///
+/// REVERT-VERIFIED: without the shared mark, this fails at "marked shared".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_created_at_a_shared_endpoint_is_marked_shared_2309() {
+    let (_smf, port, creates) = scripted_create_smf(Vec::new()).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2309-twin-a", "smf-2309-twin-b"],
+        held_down: ("127.0.0.1", port),
+    };
+    cache_smf_instance("smf-2309-twin-a", port).await;
+    cache_smf_instance("smf-2309-twin-b", port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_230_983u64, 117);
+    ue_ready_for_sessions(&mut server, ue, ran);
+
+    request_psi_5(&mut server, ue, ran).await;
+
+    assert_eq!(creates.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        server.sm_context_smfs.get(&(ue, 5)),
+        Some(&SessionSmf {
+            endpoint: ("127.0.0.1".to_string(), port),
+            instance: None,
+            shared: true,
+        }),
+        "marked shared"
+    );
+    server.forget_ue(ue);
+}
+
+/// **#2309, R1 m1 on #2311.** PSI 1's SMF instance moved: the session still names
+/// the old pod's IP, and the instance is cached at the stand-in. The ACTIVATING
+/// follows it there and succeeds, and the NGAP task re-pins the session to the new
+/// endpoint, so the store keeps the current one and later exchanges dial it
+/// without logging a move again.
+///
+/// REVERT-VERIFIED: without the re-pin, this fails at "re-pinned".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_re_pinned_where_its_smf_instance_now_is_2309() {
+    let (_smf, port, calls) = activating_smf().await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2309-repin"],
+        held_down: OLD_SMF_POD,
+    };
+    cache_smf_instance("smf-2309-repin", port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_230_984u64, 118);
+    secured_registered_ue(&mut server, ue, ran);
+    hold_session(&mut server, ue, 1, "srv-2309-repin-1", port);
+    server.sm_context_smfs.insert(
+        (ue, 1),
+        SessionSmf {
+            endpoint: (OLD_SMF_POD.0.to_string(), OLD_SMF_POD.1),
+            instance: Some("smf-2309-repin".to_string()),
+            shared: false,
+        },
+    );
+
+    let sent = connected_service_request(&mut server, ue, ran, Some(1 << 1)).await;
+
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        1,
+        "the new pod was asked"
+    );
+    assert!(
+        matches!(sent.first(), Some((_, Sent::SetupRequest { .. }))),
+        "the user plane is set up: {sent:?}"
+    );
+    assert_eq!(
+        server
+            .sm_context_smfs
+            .get(&(ue, 1))
+            .map(|s| s.endpoint.clone()),
+        Some(("127.0.0.1".to_string(), port)),
+        "re-pinned"
+    );
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2309, R1 m2 on #2311 (#2058).** An "existing emergency PDU session" request
+/// goes to the emergency session's SMF, followed to where its instance is now: the
+/// session names a dead endpoint, and the instance is cached at the stand-in.
+///
+/// REVERT-VERIFIED: with the recorded endpoint dialled as before, this fails at
+/// "the create reaches the instance's new endpoint".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn an_existing_emergency_session_request_follows_its_smf_instance_2309() {
+    let (_owner, owner_port, owner_seen) = create_body_recording_smf_2041().await;
+    let (_selected, selected_port, selected_seen) = create_body_recording_smf_2041().await;
+    let _env = super::SmfEnvGuard::acquire(selected_port).await;
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    let _seeded = SeededSmfs {
+        ids: &["smf-2309-emergency"],
+        held_down: ("127.0.0.1", dead),
+    };
+    cache_smf_instance("smf-2309-emergency", owner_port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_230_985u64, 119u32);
+    emergency_registered_ue_2041(&mut server, ue, ran, true);
+    assert!(server.emergency.assign_emergency_pdu_session(ue, 5));
+    server.sm_context_smfs.insert(
+        (ue, 5),
+        SessionSmf {
+            endpoint: ("127.0.0.1".to_string(), dead),
+            instance: Some("smf-2309-emergency".to_string()),
+            shared: false,
+        },
+    );
+    let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(ue, ran, &ul_nas_transport_2041(&request, 4, None, None, 0)),
+        )
+        .await
+        .expect("handled");
+    settle_establishments(&mut server).await;
+    server.sbi_offload.settle().await;
+    server.forget_ue(ue);
+
+    let owner_creates = owner_seen.lock().expect("seen").clone();
+    assert_eq!(
+        owner_creates.len(),
+        1,
+        "the create reaches the instance's new endpoint"
+    );
+    assert_eq!(
+        owner_creates[0]["requestType"],
+        "EXISTING_EMERGENCY_PDU_SESSION"
+    );
+    assert!(
+        selected_seen.lock().expect("seen").is_empty(),
+        "no SMF is selected afresh"
+    );
 }

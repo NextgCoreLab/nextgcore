@@ -290,46 +290,71 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
 
 /// **#2309.** A session's SMF instance ID is stored beside its endpoint and restored
 /// with it, so after an AMF restart the session still follows its SMF to a new pod
-/// IP. A record written before #2309 has none and restores with none.
+/// IP; so is the mark of an endpoint several SMFs shared at Create (R1 M1 on #2311).
+/// A record written before #2309 has neither and restores with neither.
 ///
-/// REVERT-VERIFIED: without `smf_instance` in the record, this fails at "stored".
+/// REVERT-VERIFIED: without `smf_instance` in the record, and without `smf_shared`,
+/// this fails at "stored".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_session_keeps_its_smf_instance_2309() {
     let _env = SmfEnvGuard::acquire(9).await;
     crate::context::amf_context_init(64, 1024, 4096);
-    let backend = Arc::new(MemoryBackend::default());
-    let (old_id, tmsi) = (23_090_101u64, 0x2309_0101u32);
-    let supi = "imsi-001010002309101";
-    let mut before = storing_server(&backend).await;
-    seed_registered_ue(&mut before, old_id, tmsi, supi, "ref-2309-a", 9, false);
-    let smf = SessionSmf {
-        endpoint: ("10.244.0.30".to_string(), 7777),
-        instance: Some("6b1d7e3c-0000-4000-8000-0000000005f0".to_string()),
-    };
-    before.sm_context_smfs.insert((old_id, 5), smf.clone());
-    store_now(&mut before).await;
-    let stored = backend.get(supi).expect("the registered UE is stored");
-    assert_eq!(stored.sessions[0].smf_instance, smf.instance, "stored");
-    crash(&mut before, old_id);
-    drop(before);
+    // R1 M1 on #2311: a session created at an endpoint several SMFs shared keeps
+    // that too, so its 404s stay untrusted after a restart.
+    let cases = [
+        (
+            (23_090_101u64, 0x2309_0101u32, "imsi-001010002309101"),
+            SessionSmf {
+                endpoint: ("10.244.0.30".to_string(), 7777),
+                instance: Some("6b1d7e3c-0000-4000-8000-0000000005f0".to_string()),
+                shared: false,
+            },
+        ),
+        (
+            (23_090_102, 0x2309_0102, "imsi-001010002309102"),
+            SessionSmf {
+                endpoint: ("10.244.0.31".to_string(), 7777),
+                instance: None,
+                shared: true,
+            },
+        ),
+    ];
+    for ((old_id, tmsi, supi), smf) in cases {
+        let backend = Arc::new(MemoryBackend::default());
+        let mut before = storing_server(&backend).await;
+        seed_registered_ue(&mut before, old_id, tmsi, supi, "ref-2309-a", 9, false);
+        before.sm_context_smfs.insert((old_id, 5), smf.clone());
+        store_now(&mut before).await;
+        let stored = backend.get(supi).expect("the registered UE is stored");
+        assert_eq!(
+            (
+                &stored.sessions[0].smf_instance,
+                stored.sessions[0].smf_shared
+            ),
+            (&smf.instance, smf.shared),
+            "stored"
+        );
+        crash(&mut before, old_id);
+        drop(before);
 
-    let backend = only(&backend, supi);
-    let mut after = storing_server(&backend).await;
-    open_with(
-        &mut after,
-        Arc::clone(&backend) as Arc<dyn UeContextBackend>,
-    )
-    .await;
-    let (new_id, _) = after
-        .ue_auth_state
-        .find_by_supi(supi)
-        .expect("the UE is restored");
-    assert_eq!(
-        after.sm_context_smfs.get(&(new_id, 5)),
-        Some(&smf),
-        "restored"
-    );
-    crash(&mut after, new_id);
+        let backend = only(&backend, supi);
+        let mut after = storing_server(&backend).await;
+        open_with(
+            &mut after,
+            Arc::clone(&backend) as Arc<dyn UeContextBackend>,
+        )
+        .await;
+        let (new_id, _) = after
+            .ue_auth_state
+            .find_by_supi(supi)
+            .expect("the UE is restored");
+        assert_eq!(
+            after.sm_context_smfs.get(&(new_id, 5)),
+            Some(&smf),
+            "restored"
+        );
+        crash(&mut after, new_id);
+    }
 
     // A session stored before #2309.
     let old: super::super::ue_context_store::StoredSession =
@@ -342,7 +367,7 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
             "dnn": null,
         }))
         .expect("a pre-#2309 session reads");
-    assert_eq!(old.smf_instance, None);
+    assert_eq!((old.smf_instance, old.smf_shared), (None, false));
 }
 
 /// **#1329.** After its own restart this AMF instance has a new address (its pod IP), but

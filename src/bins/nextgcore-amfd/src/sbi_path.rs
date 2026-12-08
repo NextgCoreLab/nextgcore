@@ -1115,21 +1115,29 @@ pub struct SmContextCreateResponse {
     /// exactly one SMF at `smf_authority`. `None` for an SMF reached through
     /// `SMF_SBI_ADDR`, which no profile describes.
     pub smf_instance_id: Option<String>,
+    /// #2309 (R1 M1 on #2311): two or more discovered SMFs were at
+    /// `smf_authority`, so which one holds the context is unknown.
+    pub smf_shared: bool,
 }
 
 /// #2309: the SMF holding a PDU session's SM context (#669). `endpoint` is where
-/// the context was created; `instance` is that SMF's NF instance ID, when known.
+/// the context was created (or where its instance was last found); `instance` is
+/// that SMF's NF instance ID, when known.
 ///
 /// The endpoint alone is not enough. An SMF pod that is re-created registers
-/// under the same (pinned) instance ID at a new pod IP. The NRF's
-/// NF_PROFILE_CHANGED (#668) then moves the cached profile to the new IP, so
-/// nothing is cached at the old endpoint any more and the SBI client's failover
-/// (#664) finds no replacement for it. Every exchange for the session then waited
-/// out a connect timeout to the dead IP.
+/// under the same (pinned) instance ID at a new pod IP. The old pod's NRF
+/// deregistration has already dropped its cached profile, so nothing is cached at
+/// the old endpoint and the SBI client's failover (#664) finds no replacement for
+/// it. Every exchange for the session then waited out a connect timeout to the
+/// dead IP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSmf {
     pub endpoint: (String, u16),
     pub instance: Option<String>,
+    /// R1 M1 on #2311: no instance is recorded because two or more discovered
+    /// SMFs were at `endpoint` at Create. Nothing ties an answer from there to the
+    /// SMF that holds the context, so no 404 from it is trusted.
+    pub shared: bool,
 }
 
 impl From<(String, u16)> for SessionSmf {
@@ -1137,20 +1145,50 @@ impl From<(String, u16)> for SessionSmf {
         Self {
             endpoint,
             instance: None,
+            shared: false,
         }
     }
 }
 
+/// Where an exchange for a session goes (#2309), and whether that endpoint is
+/// known to be the session's own SMF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DialledSmf {
+    pub host: String,
+    pub port: u16,
+    /// R1 M1 on #2311: the endpoint is the session's own SMF. Either its instance
+    /// was found there, in the discovery cache or at the NRF, or no instance is
+    /// recorded and the endpoint is not one several discovered SMFs shared (an
+    /// address naming one SMF, such as `SMF_SBI_ADDR` without an NRF). Only then
+    /// does a 404 CONTEXT_NOT_FOUND from it mean the session's context is lost. A
+    /// fallback to the recorded endpoint of an instance nobody lists is not
+    /// verified: another SMF may have the IP by now.
+    pub verified: bool,
+}
+
 impl SessionSmf {
+    /// Where the session's next exchange goes: [`Self::dial_checked`]'s endpoint.
+    pub(crate) async fn dial(&self) -> (String, u16) {
+        let d = self.dial_checked().await;
+        (d.host, d.port)
+    }
+
     /// Where the session's next exchange goes: the SMF instance's Nsmf_PDUSession
     /// endpoint in the discovery cache, else the recorded `endpoint`. An instance
     /// missing from the cache (evicted on a failure, or this AMF restarted and
     /// restored the session) is looked up at the NRF once, which refreshes the
-    /// cache's SMF profiles. Runs inside the off-task exchange (#922), never on
+    /// cache's SMF profiles. Only that same instance is ever followed. A move it
+    /// finds is noted for the NGAP task, which re-pins the instance's sessions
+    /// ([`smf_moves_since`]). Runs inside the off-task exchange (#922), never on
     /// the NGAP task.
-    pub(crate) async fn dial(&self) -> (String, u16) {
+    pub(crate) async fn dial_checked(&self) -> DialledSmf {
+        let at = |(host, port): (String, u16), verified| DialledSmf {
+            host,
+            port,
+            verified,
+        };
         let Some(id) = self.instance.as_deref() else {
-            return self.endpoint.clone();
+            return at(self.endpoint.clone(), !self.shared);
         };
         let current = match cached_smf_endpoint(id).await {
             Some(ep) => Some(ep),
@@ -1163,21 +1201,72 @@ impl SessionSmf {
             },
         };
         match current {
-            Some(ep) if ep != self.endpoint => {
-                log::info!(
-                    "SMF instance {id} moved from {}:{} to {}:{}; the session's exchange goes \
-                     to the new endpoint",
-                    self.endpoint.0,
-                    self.endpoint.1,
-                    ep.0,
-                    ep.1
-                );
-                ep
+            Some(ep) => {
+                if ep != self.endpoint {
+                    log::info!(
+                        "SMF instance {id} moved from {}:{} to {}:{}; the session's exchange \
+                         goes to the new endpoint",
+                        self.endpoint.0,
+                        self.endpoint.1,
+                        ep.0,
+                        ep.1
+                    );
+                    note_smf_move(id, &ep);
+                }
+                at(ep, true)
             }
-            Some(ep) => ep,
-            None => self.endpoint.clone(),
+            None => at(self.endpoint.clone(), false),
         }
     }
+}
+
+/// R1 m1 on #2311: the SMF instances found at a new endpoint, in the order found:
+/// `(sequence, instance ID, endpoint)`. Written off the NGAP task by
+/// [`SessionSmf::dial_checked`]; each NGAP task applies the entries past the last
+/// sequence it applied ([`smf_moves_since`]), so the store records the current
+/// endpoint and later exchanges dial it directly. Bounded: an NGAP task that fell
+/// more than [`SMF_MOVES_KEPT`] moves behind re-reads the cache on its next
+/// exchange anyway.
+struct SmfMoves {
+    next: u64,
+    log: std::collections::VecDeque<(u64, String, (String, u16))>,
+}
+
+const SMF_MOVES_KEPT: usize = 256;
+
+static SMF_MOVES: std::sync::Mutex<SmfMoves> = std::sync::Mutex::new(SmfMoves {
+    next: 1,
+    log: std::collections::VecDeque::new(),
+});
+
+fn note_smf_move(id: &str, endpoint: &(String, u16)) {
+    let mut moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    if moves
+        .log
+        .back()
+        .is_some_and(|(_, i, ep)| i == id && ep == endpoint)
+    {
+        return;
+    }
+    let seq = moves.next;
+    moves.next += 1;
+    moves.log.push_back((seq, id.to_string(), endpoint.clone()));
+    if moves.log.len() > SMF_MOVES_KEPT {
+        moves.log.pop_front();
+    }
+}
+
+/// R1 m1 on #2311: the SMF moves noted after sequence `after`, oldest first, and
+/// the sequence to pass next time.
+pub(crate) fn smf_moves_since(after: u64) -> (u64, Vec<(String, (String, u16))>) {
+    let moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    let newer = moves
+        .log
+        .iter()
+        .filter(|(seq, ..)| *seq > after)
+        .map(|(_, id, ep)| (id.clone(), ep.clone()))
+        .collect();
+    (moves.next - 1, newer)
 }
 
 /// #2309: the Nsmf_PDUSession endpoint of the cached SMF instance `id`.
@@ -1189,10 +1278,19 @@ async fn cached_smf_endpoint(id: &str) -> Option<(String, u16)> {
         .endpoint_for(nextgcore_sbi::types::SbiServiceType::NsmfPdusession)
 }
 
-/// #2309: the NF instance ID of the cached SMF whose Nsmf_PDUSession endpoint is
-/// `host:port`. `None` when no cached SMF is there, or more than one is (a shared
-/// Service name says nothing about which instance answered).
-async fn smf_instance_at(host: &str, port: u16) -> Option<String> {
+/// #2309: the cached SMFs whose Nsmf_PDUSession endpoint is an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmfsAt {
+    /// None: an address no discovered SMF names (`SMF_SBI_ADDR`).
+    None,
+    /// Exactly one: its NF instance ID.
+    One(String),
+    /// Two or more: a shared address says nothing about which one answered.
+    Several,
+}
+
+/// #2309: which cached SMFs have their Nsmf_PDUSession endpoint at `host:port`.
+async fn smfs_at(host: &str, port: u16) -> SmfsAt {
     let service = nextgcore_sbi::types::SbiServiceType::NsmfPdusession;
     let mut at = global_context()
         .find_nf_instances_by_service(service)
@@ -1204,8 +1302,11 @@ async fn smf_instance_at(host: &str, port: u16) -> Option<String> {
                     .is_some_and(|(h, p)| h == host && p == port)
         })
         .map(|i| i.id);
-    let first = at.next()?;
-    at.next().is_none().then_some(first)
+    match (at.next(), at.next()) {
+        (None, _) => SmfsAt::None,
+        (Some(id), None) => SmfsAt::One(id),
+        (Some(_), Some(_)) => SmfsAt::Several,
+    }
 }
 
 /// `host:port` -> (host, port); `None` when the port is missing or invalid.
@@ -1597,9 +1698,14 @@ pub async fn call_smf_create_sm_context(
         .authority
         .clone()
         .or_else(|| Some(format!("{smf_host}:{smf_port}")));
-    let smf_instance_id = match smf_authority.as_deref().and_then(split_authority) {
-        Some((host, port)) => smf_instance_at(&host, port).await,
-        None => None,
+    let at = match smf_authority.as_deref().and_then(split_authority) {
+        Some((host, port)) => smfs_at(&host, port).await,
+        None => SmfsAt::None,
+    };
+    let smf_shared = at == SmfsAt::Several;
+    let smf_instance_id = match at {
+        SmfsAt::One(id) => Some(id),
+        SmfsAt::None | SmfsAt::Several => None,
     };
     Ok(SmContextCreateResponse {
         n1_sm_msg,
@@ -1607,6 +1713,7 @@ pub async fn call_smf_create_sm_context(
         sm_context_ref,
         smf_authority,
         smf_instance_id,
+        smf_shared,
     })
 }
 
@@ -1667,6 +1774,20 @@ fn sm_context_lost(response: &SbiResponse) -> Option<SbiError> {
     let cause = problem_cause(response.http.content.as_deref());
     (cause.as_deref() == Some("CONTEXT_NOT_FOUND"))
         .then_some(SbiError::SmfRefused { status: 404, cause })
+}
+
+/// #2309 (R1 M1 on #2311): how an SMF exchange's failure `e` at `at` is logged. A
+/// 404 CONTEXT_NOT_FOUND from an endpoint not known to be the session's own SMF
+/// says why it is not taken as a lost context.
+pub(crate) fn smf_failure_text(e: &SbiError, at: &DialledSmf) -> String {
+    if !at.verified && sm_context_not_found(e) {
+        format!(
+            "{e}; not taken as a lost context: {}:{} is not known to be the session's SMF",
+            at.host, at.port
+        )
+    } else {
+        e.to_string()
+    }
 }
 
 /// #2309: whether the SMF answered that it holds no such SM context (404
@@ -8519,6 +8640,7 @@ mod tests_session_smf_2309 {
         SessionSmf {
             endpoint: ("10.244.0.30".to_string(), 7777),
             instance: instance.map(str::to_string),
+            shared: false,
         }
     }
 
@@ -8667,7 +8789,8 @@ mod tests_session_smf_2309 {
 
     /// The instance ID recorded at Create is the one cached SMF at the answering
     /// endpoint. None is recorded when no cached SMF is there, or when two are: a
-    /// shared address does not say which instance answered.
+    /// shared address does not say which instance answered, and is told apart
+    /// (R1 M1 on #2311), so no 404 from it is trusted.
     ///
     /// REVERT-VERIFIED: without the uniqueness check, this fails at "two SMFs at one
     /// endpoint".
@@ -8680,15 +8803,15 @@ mod tests_session_smf_2309 {
         cache_smf("smf-2309-shared-b", "127.0.0.11", 17_779).await;
 
         assert_eq!(
-            smf_instance_at("127.0.0.10", 17_778).await.as_deref(),
-            Some("smf-2309-one")
+            smfs_at("127.0.0.10", 17_778).await,
+            SmfsAt::One("smf-2309-one".to_string())
         );
         assert_eq!(
-            smf_instance_at("127.0.0.11", 17_779).await,
-            None,
+            smfs_at("127.0.0.11", 17_779).await,
+            SmfsAt::Several,
             "two SMFs at one endpoint"
         );
-        assert_eq!(smf_instance_at("127.0.0.12", 17_780).await, None);
+        assert_eq!(smfs_at("127.0.0.12", 17_780).await, SmfsAt::None);
     }
 
     /// A stand-in SMF answering every SM context update by its ref: `gone` 404

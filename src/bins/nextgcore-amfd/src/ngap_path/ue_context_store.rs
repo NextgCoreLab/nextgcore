@@ -117,6 +117,10 @@ pub struct StoredSession {
     /// new endpoint; absent when it was not known, or written before #2309.
     #[serde(default)]
     pub smf_instance: Option<String>,
+    /// R1 M1 on #2311: several discovered SMFs shared the endpoint at Create, so no
+    /// 404 from it is trusted; false when written before.
+    #[serde(default)]
+    pub smf_shared: bool,
     pub s_nssai: SNssai,
     pub dnn: Option<String>,
     /// The nonce of the session's `smContextStatusUri` token (#1518); absent for a
@@ -696,6 +700,7 @@ impl NgapServer {
                 sm_context_ref: sm_ref.clone(),
                 smf: smf.map(|s| s.endpoint.clone()),
                 smf_instance: smf.and_then(|s| s.instance.clone()),
+                smf_shared: smf.is_some_and(|s| s.shared),
                 s_nssai: sess.as_ref().map(|s| s.s_nssai.clone()).unwrap_or_default(),
                 status_nonce: sess
                     .as_ref()
@@ -1023,6 +1028,7 @@ impl NgapServer {
                     SessionSmf {
                         endpoint: smf.clone(),
                         instance: s.smf_instance.clone(),
+                        shared: s.smf_shared,
                     },
                 );
             }

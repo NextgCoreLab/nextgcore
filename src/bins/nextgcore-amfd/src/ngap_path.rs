@@ -1579,6 +1579,9 @@ pub struct NgapServer {
     /// and with several SMFs names the wrong one. Exchanges dial
     /// [`SessionSmf::dial`], which follows the instance to a new endpoint.
     sm_context_smfs: HashMap<(u64, u8), SessionSmf>,
+    /// R1 m1 on #2311: the last SMF move ([`crate::sbi_path::smf_moves_since`])
+    /// applied to `sm_context_smfs`.
+    applied_smf_move: u64,
     /// The target gNB's SCTP association for a UE with an N2 handover in flight,
     /// keyed by AMF-UE-NGAP-ID.
     ///
@@ -1798,8 +1801,9 @@ struct PendingEstablishment {
     status_nonce: String,
     /// #2058: the SMF every attempt goes to, instead of a fresh selection: that of the
     /// emergency PDU session's routing context, for an "existing emergency PDU session"
-    /// (TS 24.501 §5.4.5.2.5 a) vii)). `None` selects as usual.
-    smf: Option<(String, u16)>,
+    /// (TS 24.501 §5.4.5.2.5 a) vii)). `None` selects as usual. Each attempt dials
+    /// it, following its instance to a new endpoint (#2309, R1 m2 on #2311).
+    smf: Option<SessionSmf>,
 }
 
 /// #774 review M1: the earlier registration's sessions are being released at
@@ -2287,6 +2291,7 @@ impl NgapServer {
             sm_context_refs: HashMap::new(),
             mapping_resolves: HashMap::new(),
             sm_context_smfs: HashMap::new(),
+            applied_smf_move: crate::sbi_path::smf_moves_since(u64::MAX).0,
             handover_target_assoc: HashMap::new(),
             handover_target_transfers: HashMap::new(),
             handover_pending_target: HashMap::new(),
@@ -12764,6 +12769,7 @@ impl NgapServer {
                     SessionSmf {
                         endpoint,
                         instance: resp.smf_instance_id.clone(),
+                        shared: resp.smf_shared,
                     },
                 );
             }
@@ -13032,7 +13038,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         psi: u8,
         request_type: Option<u8>,
-    ) -> Option<(String, u16)> {
+    ) -> Option<SessionSmf> {
         if request_type != Some(REQUEST_TYPE_EXISTING_EMERGENCY_PDU_SESSION) {
             return None;
         }
@@ -13043,9 +13049,7 @@ impl NgapServer {
         if emergency_psi != Some(psi) {
             return None;
         }
-        self.sm_context_smfs
-            .get(&(amf_ue_ngap_id, psi))
-            .map(|smf| smf.endpoint.clone())
+        self.sm_context_smfs.get(&(amf_ue_ngap_id, psi)).cloned()
     }
 
     /// The routing-failure answer (#796): a DL NAS TRANSPORT carrying the UE's own
@@ -13225,9 +13229,10 @@ impl NgapServer {
         // released rather than lost. The SBI client's own timeout bounds it.
         self.sbi_offload
             .spawn_keyed((amf_ue_ngap_id, psi), move || async move {
-                // #2058: the emergency session's own SMF, else a selection.
+                // #2058: the emergency session's own SMF (where its instance is now,
+                // #2309), else a selection.
                 let smf = match pinned_smf {
-                    Some(smf) => smf,
+                    Some(smf) => smf.dial().await,
                     None => crate::sbi_path::resolve_nf_endpoint_async(
                         crate::sbi_path::SbiServiceType::NsmfPdusession,
                     )
@@ -13263,6 +13268,8 @@ impl NgapServer {
 
     /// Apply every outcome the off-task SBI work produced, on the NGAP task.
     async fn process_sbi_outcomes(&mut self) {
+        // R1 m1 on #2311: an exchange notes a move before its outcome is queued.
+        self.apply_smf_moves();
         while let Some(outcome) = self.sbi_offload.try_recv() {
             match outcome {
                 crate::sbi_offload::SbiOutcome::N2Handover(answer) => {
@@ -13695,16 +13702,19 @@ impl NgapServer {
         }
         let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
         self.sbi_offload.spawn_keyed(key, move || async move {
-            let (host, port) = session_smf.dial().await;
+            let smf = session_smf.dial_checked().await;
             let answer = match crate::sbi_path::call_smf_activate_up_connection(
-                &host, port, &sm_ref,
+                &smf.host, smf.port, &sm_ref,
             )
             .await
             {
-                Err(e) if crate::sbi_path::sm_context_not_found(&e) => {
+                // R1 M1 on #2311: only the session's own SMF can say it lost it.
+                Err(e) if smf.verified && crate::sbi_path::sm_context_not_found(&e) => {
                     JoinAnswer::SmContextLost { sm_ref }
                 }
-                result => JoinAnswer::Activated(result.map_err(|e| e.to_string())),
+                result => JoinAnswer::Activated(
+                    result.map_err(|e| crate::sbi_path::smf_failure_text(&e, &smf)),
+                ),
             };
             Some(crate::sbi_offload::SbiOutcome::Smf(SmfAnswer::JoinPart {
                 join,
@@ -15274,15 +15284,18 @@ impl NgapServer {
                 // for the session is durable and still runs first (#978 review, m6).
                 let superseded = self.sbi_offload.supersede_key(key);
                 self.sbi_offload.spawn_keyed_moot(key, move || async move {
-                    let (host, port) = smf.dial().await;
-                    match crate::sbi_path::call_smf_deactivate_up_connection(&host, port, &sm_ref)
-                        .await
+                    let at = smf.dial_checked().await;
+                    match crate::sbi_path::call_smf_deactivate_up_connection(
+                        &at.host, at.port, &sm_ref,
+                    )
+                    .await
                     {
                         Ok(()) => log::info!(
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (NG Reset)"
                         ),
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        Err(e) if crate::sbi_path::sm_context_not_found(&e) => {
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id,
@@ -15293,7 +15306,8 @@ impl NgapServer {
                         }
                         Err(e) => log::warn!(
                             "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation after NG \
-                             Reset failed: {e}"
+                             Reset failed: {}",
+                            crate::sbi_path::smf_failure_text(&e, &at)
                         ),
                     }
                     None
@@ -15388,9 +15402,9 @@ impl NgapServer {
             let session_smf = self.smf_target_for(amf_ue_ngap_id, psi);
             self.sbi_offload
                 .spawn_keyed_moot((amf_ue_ngap_id, psi), move || async move {
-                    let (smf_host, smf_port) = session_smf.dial().await;
+                    let at = session_smf.dial_checked().await;
                     match crate::sbi_path::call_smf_deactivate_up_connection(
-                        &smf_host, smf_port, &sm_ref,
+                        &at.host, at.port, &sm_ref,
                     )
                     .await
                     {
@@ -15398,7 +15412,8 @@ impl NgapServer {
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (AN release)"
                         ),
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        Err(e) if crate::sbi_path::sm_context_not_found(&e) => {
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id,
@@ -15408,7 +15423,8 @@ impl NgapServer {
                             ));
                         }
                         Err(e) => log::warn!(
-                            "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation failed: {e}"
+                            "UE {amf_ue_ngap_id}: PSI {psi} user-plane deactivation failed: {}",
+                            crate::sbi_path::smf_failure_text(&e, &at)
                         ),
                     }
                     None
@@ -15920,6 +15936,31 @@ impl NgapServer {
         let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
         for sess in guard.sess_list_for_ue(amf_ue_ngap_id) {
             guard.sess_remove(sess.id);
+        }
+    }
+
+    /// R1 m1 on #2311: re-pin the sessions of each SMF instance an exchange found
+    /// at a new endpoint ([`SessionSmf::dial_checked`]). The UE context store then
+    /// records the current endpoint, and later exchanges dial it without logging
+    /// the move again.
+    fn apply_smf_moves(&mut self) {
+        let (applied, moves) = crate::sbi_path::smf_moves_since(self.applied_smf_move);
+        self.applied_smf_move = applied;
+        for (id, endpoint) in moves {
+            let mut moved = 0usize;
+            for smf in self.sm_context_smfs.values_mut() {
+                if smf.instance.as_deref() == Some(id.as_str()) && smf.endpoint != endpoint {
+                    smf.endpoint = endpoint.clone();
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                log::info!(
+                    "SMF instance {id} is now at {}:{}: {moved} session(s) re-pinned",
+                    endpoint.0,
+                    endpoint.1
+                );
+            }
         }
     }
 
@@ -21459,10 +21500,10 @@ impl NgapServer {
             let transfer = item.transfer.clone();
             self.sbi_offload
                 .spawn_keyed_durable((ue, psi), move || async move {
-                    let (host, port) = session_smf.dial().await;
+                    let at = session_smf.dial_checked().await;
                     let result = match crate::sbi_path::call_smf_update_sm_context_n2(
-                        &host,
-                        port,
+                        &at.host,
+                        at.port,
                         &sm_context_ref,
                         "PDU_RES_NTY_REL",
                         &transfer,
@@ -21470,7 +21511,8 @@ impl NgapServer {
                     .await
                     {
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        Err(e) if crate::sbi_path::sm_context_not_found(&e) => {
+                        // R1 M1 on #2311: only the session's own SMF can say so.
+                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id: ue,
@@ -21479,9 +21521,12 @@ impl NgapServer {
                                 },
                             ));
                         }
-                        result => result
-                            .map(|resp| resp.n1_sm_msg)
-                            .map_err(|e| format!("SMF update (ref={sm_context_ref}) failed: {e}")),
+                        result => result.map(|resp| resp.n1_sm_msg).map_err(|e| {
+                            format!(
+                                "SMF update (ref={sm_context_ref}) failed: {}",
+                                crate::sbi_path::smf_failure_text(&e, &at)
+                            )
+                        }),
                     };
                     Some(crate::sbi_offload::SbiOutcome::Smf(
                         SmfAnswer::NotifyReleased {
