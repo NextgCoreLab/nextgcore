@@ -2950,8 +2950,36 @@ fn is_tokened_callback_keyword(segment: &str) -> bool {
     )
 }
 
-/// SBI request handler for SMF
+/// SBI request handler for SMF.
+///
+/// #2312: every Nsmf_PDUSession answer names this SMF in a `3gpp-Sbi-Producer-Id`
+/// header (its NF instance ID, TS 29.500 §5.2.3.2.8). An AMF trusts a 404
+/// CONTEXT_NOT_FOUND as "this session's context is lost" only from the SMF
+/// instance it recorded for the session, so it can tell this SMF's answer from
+/// another SMF's that took the address (a re-created pod's IP reused before the
+/// NRF reported the move). The header is a custom one that TS 29.500 has a
+/// producer send in a creation response for a resource another producer created;
+/// sending it on every Nsmf_PDUSession answer extends that use, and an SCP
+/// forwards a producer's header unmodified (§6.10.3.4).
 async fn smf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
+    let pdu_session = request
+        .header
+        .uri
+        .trim_start_matches('/')
+        .starts_with("nsmf-pdusession/");
+    let mut response = smf_sbi_route(request).await;
+    if pdu_session {
+        response
+            .http
+            .set_producer_nf_instance_id(nextgcore_sbi::nf_instance_id::nf_instance_id(
+                nextgcore_sbi::types::NfType::Smf,
+            ));
+    }
+    response
+}
+
+/// [`smf_sbi_request_handler`]'s routing: the answer to `request`.
+async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
     let method = request.header.method.as_str();
     let uri = &request.header.uri;
 
@@ -30805,6 +30833,48 @@ mod tests {
         );
         let resp = handle_sm_context_update(&reference, &known).await;
         assert_eq!(resp.status, 200, "a known ref must still be served");
+    }
+
+    /// #2312: every Nsmf_PDUSession answer names this SMF's NF instance in a
+    /// `3gpp-Sbi-Producer-Id`, the 404 CONTEXT_NOT_FOUND an AMF acts on included,
+    /// so the AMF can tell it from another SMF's answer at the same address. Other
+    /// services' answers are left alone.
+    ///
+    /// REVERT-VERIFIED: without the header, this fails at "the 404 names its
+    /// producer".
+    #[tokio::test]
+    async fn nsmf_pdusession_answers_name_this_smf_as_their_producer_2312() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let me = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Smf)
+            .to_ascii_lowercase();
+        let unknown = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts/nope-2312/modify")
+            .with_body(
+                serde_json::json!({ "upCnxState": "ACTIVATING" }).to_string(),
+                "application/json",
+            );
+        let resp = smf_sbi_request_handler(unknown).await;
+        assert_eq!(resp.status, 404);
+        assert_eq!(
+            resp.http.producer_nf_instance_id().as_deref(),
+            Some(me.as_str()),
+            "the 404 names its producer: {:?}",
+            resp.http.producer_id()
+        );
+        let release = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts/nope-2312/release")
+            .with_body("{}".to_string(), "application/json");
+        let resp = smf_sbi_request_handler(release).await;
+        assert_eq!(resp.status, 404);
+        assert_eq!(
+            resp.http.producer_nf_instance_id().as_deref(),
+            Some(me.as_str())
+        );
+        let other = smf_sbi_request_handler(SbiRequest::get("/nsmf-oam/v1/nothing")).await;
+        assert_eq!(
+            other.http.producer_id(),
+            None,
+            "not an Nsmf_PDUSession answer"
+        );
     }
 
     /// #78 criterion 4: Release on an unknown ref is 404 + ProblemDetails, and a

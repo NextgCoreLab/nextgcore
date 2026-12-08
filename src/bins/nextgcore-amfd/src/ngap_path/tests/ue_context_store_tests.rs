@@ -370,6 +370,206 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
     assert_eq!((old.smf_instance, old.smf_shared), (None, false));
 }
 
+/// #2312: the record of UE `supi`, with PDU session 5 at the SMF on `smf_port`, as an
+/// AMF before #2309 wrote it: no `smf_instance`, no `smf_shared`.
+async fn pre_2309_record(
+    old_id: u64,
+    tmsi: u32,
+    supi: &str,
+    sm_ref: &str,
+    smf_port: u16,
+) -> StoredUeContext {
+    let backend = Arc::new(MemoryBackend::default());
+    let mut before = storing_server(&backend).await;
+    seed_registered_ue(&mut before, old_id, tmsi, supi, sm_ref, smf_port, false);
+    store_now(&mut before).await;
+    let rec = backend.get(supi).expect("the registered UE is stored");
+    crash(&mut before, old_id);
+    let mut doc = mongodb::bson::to_document(&rec).expect("encodes");
+    for session in doc.get_array_mut("sessions").expect("sessions") {
+        let mongodb::bson::Bson::Document(session) = session else {
+            panic!("a session document: {session:?}");
+        };
+        assert!(session.remove("smf_instance").is_some());
+        assert!(session.remove("smf_shared").is_some());
+    }
+    mongodb::bson::from_document(doc).expect("a pre-#2309 record decodes")
+}
+
+/// #2312: the AMF restores `rec` from its store, as `amf_ngap_open` does, and the UE
+/// comes back with a Service Request for PSI 5 (`protected_idle_service_request`),
+/// handled under AMF UE NGAP ID `sr_id`. Returns the AMF and the SERVICE ACCEPT its
+/// INITIAL CONTEXT SETUP REQUEST carries.
+async fn service_request_after_restore(
+    rec: &StoredUeContext,
+    tmsi: u32,
+    sr_id: u64,
+) -> (NgapServer, nextgcore_nas::fiveg::message::ServiceAccept) {
+    use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
+    let backend = Arc::new(MemoryBackend::default());
+    backend.put(rec).expect("put");
+    let mut after = storing_server(&backend).await;
+    after.sent_ngap = Some(Vec::new());
+    open_with(
+        &mut after,
+        Arc::clone(&backend) as Arc<dyn UeContextBackend>,
+    )
+    .await;
+    let (new_id, restored) = after
+        .ue_auth_state
+        .find_by_supi(&rec.supi)
+        .expect("the UE is restored");
+    assert_eq!(
+        after
+            .sm_context_smfs
+            .get(&(new_id, 5))
+            .map(|s| (s.instance.clone(), s.shared)),
+        Some((None, false)),
+        "restored with no SMF instance, not shared"
+    );
+    let _ = take_sent_ngap(&mut after);
+
+    after.forced_amf_ue_ngap_id = Some(sr_id);
+    let ue = restored.amf_ue;
+    let nas = protected_idle_service_request(&ue, tmsi, ue.ul_count + 1);
+    let _ = after
+        .handle_initial_ue_message(1, &service_request_initial_ue(nas))
+        .await;
+    settle_offloaded_sbi(&mut after).await;
+    after.forced_amf_ue_ngap_id = None;
+
+    let sent = take_sent_ngap(&mut after);
+    let ics = sent
+        .iter()
+        .find_map(|(_, pdu)| super::handler_tests::decode_ics(pdu))
+        .unwrap_or_else(|| panic!("an INITIAL CONTEXT SETUP REQUEST: {sent:02x?}"));
+    assert_eq!(ics.amf_ue_ngap_id, sr_id);
+    let nas = ics.nas_pdu.expect("the Accept rides the ICS");
+    assert_eq!(
+        nas.get(1),
+        Some(&security_header::INTEGRITY_PROTECTED_AND_CIPHERED),
+        "{nas:02x?}"
+    );
+    // The downlink COUNT moved on at the restore past an SQN wrap (0x0102 + 127):
+    // the overflow is the restored one, the SQN the PDU's.
+    let count = (ue.dl_count & !0xFF) | u32::from(nas[6]);
+    let mut plain = nas[7..].to_vec();
+    nas_security::nas_encrypt(
+        ue.selected_enc_algorithm,
+        &ue.knas_enc,
+        count,
+        ue.access_type,
+        nas_security::direction::DOWNLINK,
+        &mut plain,
+    );
+    let accept = match parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(&plain)) {
+        Ok(FiveGmmMessage::ServiceAccept(a)) => a,
+        other => panic!("a SERVICE ACCEPT, got {other:?}"),
+    };
+    (after, accept)
+}
+
+/// **#2312, R1's n1 on #2311**, the one-SMF topology. A session restored from a record
+/// written before #2309 has no SMF instance, and its `smf_shared` defaults to false.
+/// Its endpoint is the configured `SMF_SBI_ADDR` target, and the SMF there answers its
+/// ACTIVATING with 404 CONTEXT_NOT_FOUND: the session is released locally, and the
+/// Service Accept reports PSI 5 neither active nor re-established.
+///
+/// REVERT-VERIFIED: treating every instance-less session as unverified (a missing
+/// `smf_shared` read as unknown), this fails at "PSI 5 released".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_2309_session_at_smf_sbi_addr_is_released_when_its_smf_lost_it_2312() {
+    // The Initial Context Setup names this AMF's served GUAMI, which is process-global.
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_smf, port, calls) =
+        super::handler_tests::activating_smf_as(Some("smf-2312-restored-a")).await;
+    let _env = SmfEnvGuard::acquire(port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guami = super::handler_tests::ServeFixtureGuami::install();
+    let (old_id, sr_id, tmsi) = (23_120_101u64, 23_120_111u64, 0x2312_0101u32);
+    let rec = pre_2309_record(
+        old_id,
+        tmsi,
+        "imsi-001010002312101",
+        "gone-2312-restored-a",
+        port,
+    )
+    .await;
+
+    let (mut after, accept) = service_request_after_restore(&rec, tmsi, sr_id).await;
+
+    assert!(
+        calls.lock().expect("calls").iter().any(|(uri, body)| uri
+            .ends_with("/sm-contexts/gone-2312-restored-a/modify")
+            && body["upCnxState"] == "ACTIVATING"),
+        "the ACTIVATING reaches the configured SMF"
+    );
+    assert_eq!(
+        (
+            accept.pdu_session_status.map(|p| p.psi),
+            accept.pdu_session_reactivation_result
+        ),
+        (Some(0), Some(1 << 5)),
+        "PSI 5 released: neither active nor re-established"
+    );
+    assert!(
+        !super::handler_tests::holds_session(&after, sr_id, 5),
+        "the AMF released PSI 5"
+    );
+    crash(&mut after, sr_id);
+}
+
+/// **#2312, R1's n1 on #2311**, the upgrade window with several SMFs. A session
+/// restored from a record written before #2309 has its old SMF pod's IP, no SMF
+/// instance, and `smf_shared` defaulted to false. The configured `SMF_SBI_ADDR`
+/// target is elsewhere; whatever SMF now has that IP answers 404 CONTEXT_NOT_FOUND,
+/// naming itself. Nothing ties it to the session's SMF: PSI 5 is kept, and the
+/// Service Accept reports it active and not re-established.
+///
+/// REVERT-VERIFIED: trusting a non-shared instance-less session anywhere, as #2311
+/// did, this fails at "PSI 5 kept".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_2309_session_away_from_smf_sbi_addr_is_kept_on_a_404_2312() {
+    // The Initial Context Setup names this AMF's served GUAMI, which is process-global.
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_smf, port, calls) =
+        super::handler_tests::activating_smf_as(Some("smf-2312-restored-b")).await;
+    let _env = SmfEnvGuard::acquire(9).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guami = super::handler_tests::ServeFixtureGuami::install();
+    let (old_id, sr_id, tmsi) = (23_120_102u64, 23_120_112u64, 0x2312_0102u32);
+    let rec = pre_2309_record(
+        old_id,
+        tmsi,
+        "imsi-001010002312102",
+        "gone-2312-restored-b",
+        port,
+    )
+    .await;
+
+    let (mut after, accept) = service_request_after_restore(&rec, tmsi, sr_id).await;
+
+    assert!(
+        calls.lock().expect("calls").iter().any(|(uri, body)| uri
+            .ends_with("/sm-contexts/gone-2312-restored-b/modify")
+            && body["upCnxState"] == "ACTIVATING"),
+        "the ACTIVATING reaches the recorded endpoint"
+    );
+    assert_eq!(
+        (
+            accept.pdu_session_status.map(|p| p.psi),
+            accept.pdu_session_reactivation_result
+        ),
+        (Some(1 << 5), Some(1 << 5)),
+        "PSI 5 kept: active, not re-established"
+    );
+    assert!(
+        super::handler_tests::holds_session(&after, sr_id, 5),
+        "the AMF keeps PSI 5"
+    );
+    crash(&mut after, sr_id);
+}
+
 /// **#1329.** After its own restart this AMF instance has a new address (its pod IP), but
 /// the UDM, the SMF and the PCF of a restored UE still hold the callback addresses of the
 /// process that stored it. At the UE's first verified message the AMF gives them its

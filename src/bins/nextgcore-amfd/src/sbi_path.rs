@@ -113,7 +113,15 @@ pub enum SbiError {
     /// the ProblemDetails `cause` when its body carried one (TS 29.500 §5.2.7.2).
     /// Kept apart from [`SbiError::RequestFailed`] so the AMF can tell an SMF
     /// that asks to be re-selected (NF_FAILOVER, 503) from one that refused.
-    SmfRefused { status: u16, cause: Option<String> },
+    ///
+    /// `producer` (#2312) is the NF instance ID the answer's
+    /// `3gpp-Sbi-Producer-Id` named, lowercased, when it named one: the SMF that
+    /// answered, by its own account.
+    SmfRefused {
+        status: u16,
+        cause: Option<String>,
+        producer: Option<String>,
+    },
     /// Response parse error
     ResponseParseError(String),
     /// Timeout
@@ -151,7 +159,7 @@ impl std::fmt::Display for SbiError {
             SbiError::ServiceNotFound(s) => write!(f, "Service not found: {s}"),
             SbiError::NfInstanceNotFound => write!(f, "NF instance not found"),
             SbiError::RequestFailed(s) => write!(f, "Request failed: {s}"),
-            SbiError::SmfRefused { status, cause } => match cause {
+            SbiError::SmfRefused { status, cause, .. } => match cause {
                 Some(c) => write!(f, "Request failed: SMF returned status {status} ({c})"),
                 None => write!(f, "Request failed: SMF returned status {status}"),
             },
@@ -1156,13 +1164,18 @@ impl From<(String, u16)> for SessionSmf {
 pub(crate) struct DialledSmf {
     pub host: String,
     pub port: u16,
+    /// #2312: the SMF instance recorded for the session, if any. A 404
+    /// CONTEXT_NOT_FOUND means its context is lost only when the answer's
+    /// `3gpp-Sbi-Producer-Id` names this instance ([`sm_context_lost_at`]).
+    pub instance: Option<String>,
     /// R1 M1 on #2311: the endpoint is the session's own SMF. Either its instance
     /// was found there, in the discovery cache or at the NRF, or no instance is
-    /// recorded and the endpoint is not one several discovered SMFs shared (an
-    /// address naming one SMF, such as `SMF_SBI_ADDR` without an NRF). Only then
-    /// does a 404 CONTEXT_NOT_FOUND from it mean the session's context is lost. A
-    /// fallback to the recorded endpoint of an instance nobody lists is not
-    /// verified: another SMF may have the IP by now.
+    /// recorded and the endpoint is the configured `SMF_SBI_ADDR` target, which
+    /// neither the session's record nor the discovery cache shows several SMFs at
+    /// (#2312, R1's n1 on #2311). A fallback to the recorded endpoint of an
+    /// instance nobody lists is not verified: another SMF may have the IP by now.
+    /// Only an instance-less session's 404 is decided by this; a session with an
+    /// instance is decided by the answer's producer ([`sm_context_lost_at`]).
     pub verified: bool,
 }
 
@@ -1185,10 +1198,20 @@ impl SessionSmf {
         let at = |(host, port): (String, u16), verified| DialledSmf {
             host,
             port,
+            instance: self.instance.clone(),
             verified,
         };
         let Some(id) = self.instance.as_deref() else {
-            return at(self.endpoint.clone(), !self.shared);
+            // #2312 (R1's n1 on #2311): an instance-less session is trusted only at
+            // the configured SMF_SBI_ADDR target, the one-SMF topology. A session
+            // restored from a store record written before #2309 has a pod IP and
+            // no instance; another SMF may have taken that IP. Its `smf_shared`
+            // defaulted to false, so the discovery cache is asked again: several
+            // SMFs at the address now leave it unverified too.
+            let verified = !self.shared
+                && is_smf_sbi_target(&self.endpoint)
+                && smfs_at(&self.endpoint.0, self.endpoint.1).await != SmfsAt::Several;
+            return at(self.endpoint.clone(), verified);
         };
         let current = match cached_smf_endpoint(id).await {
             Some(ep) => Some(ep),
@@ -1650,6 +1673,7 @@ pub async fn call_smf_create_sm_context(
         return Err(SbiError::SmfRefused {
             status: response.status,
             cause: problem_cause(response.http.content.as_deref()),
+            producer: response.http.producer_nf_instance_id(),
         });
     }
 
@@ -1772,22 +1796,88 @@ fn sm_context_lost(response: &SbiResponse) -> Option<SbiError> {
         return None;
     }
     let cause = problem_cause(response.http.content.as_deref());
-    (cause.as_deref() == Some("CONTEXT_NOT_FOUND"))
-        .then_some(SbiError::SmfRefused { status: 404, cause })
+    (cause.as_deref() == Some("CONTEXT_NOT_FOUND")).then(|| SbiError::SmfRefused {
+        status: 404,
+        cause,
+        producer: response.http.producer_nf_instance_id(),
+    })
 }
 
 /// #2309 (R1 M1 on #2311): how an SMF exchange's failure `e` at `at` is logged. A
-/// 404 CONTEXT_NOT_FOUND from an endpoint not known to be the session's own SMF
-/// says why it is not taken as a lost context.
+/// 404 CONTEXT_NOT_FOUND that is not taken as a lost context says why.
 pub(crate) fn smf_failure_text(e: &SbiError, at: &DialledSmf) -> String {
-    if !at.verified && sm_context_not_found(e) {
-        format!(
+    if !sm_context_not_found(e) || sm_context_lost_at(e, at) {
+        return e.to_string();
+    }
+    match (at.instance.as_deref(), sm_context_producer(e)) {
+        (Some(id), Some(producer)) => format!(
+            "{e}; not taken as a lost context: the answer from {}:{} names SMF instance \
+             {producer}, not the session's {id}",
+            at.host, at.port
+        ),
+        (Some(id), None) => format!(
+            "{e}; not taken as a lost context: the answer from {}:{} names no producer \
+             (3gpp-Sbi-Producer-Id), so nothing shows it is the session's SMF instance {id}",
+            at.host, at.port
+        ),
+        (None, _) => format!(
             "{e}; not taken as a lost context: {}:{} is not known to be the session's SMF",
             at.host, at.port
-        )
-    } else {
-        e.to_string()
+        ),
     }
+}
+
+/// #2312: the SMF instance a 404 CONTEXT_NOT_FOUND names as its producer.
+fn sm_context_producer(e: &SbiError) -> Option<&str> {
+    match e {
+        SbiError::SmfRefused { producer, .. } => producer.as_deref(),
+        _ => None,
+    }
+}
+
+/// #2312: whether the SMF's answer `e` at `at` means the session's SM context is
+/// lost, so the AMF releases the session locally.
+///
+/// It must be a 404 CONTEXT_NOT_FOUND ([`sm_context_not_found`]), and it must come
+/// from the session's own SMF:
+/// - a session with a recorded SMF instance: the answer's `3gpp-Sbi-Producer-Id`
+///   names that instance. Only the producer can rule out another SMF that took
+///   the address while the AMF's discovery cache still named the session's
+///   instance there (a re-created pod's IP reused before the NRF reported the
+///   move). A missing or different producer leaves it a re-activation failure,
+///   as does every answer from an SMF that does not send the header;
+/// - a session without one: the endpoint is the configured `SMF_SBI_ADDR`
+///   target, and neither the session's record nor the discovery cache shows
+///   several SMFs there ([`DialledSmf::verified`]).
+pub(crate) fn sm_context_lost_at(e: &SbiError, at: &DialledSmf) -> bool {
+    if !sm_context_not_found(e) {
+        return false;
+    }
+    match at.instance.as_deref() {
+        Some(id) => sm_context_producer(e).is_some_and(|p| p.eq_ignore_ascii_case(id)),
+        None => at.verified,
+    }
+}
+
+/// The SMF an AMF without NRF discovery dials (`SMF_SBI_ADDR`, `SMF_SBI_PORT`),
+/// and the only endpoint where #2312 trusts a session without a recorded SMF
+/// instance.
+pub(crate) fn smf_sbi_target() -> (String, u16) {
+    let host = std::env::var("SMF_SBI_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port: u16 = std::env::var("SMF_SBI_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7777);
+    (host, port)
+}
+
+/// #2312: whether `endpoint`, as a session records it, is [`smf_sbi_target`]. The
+/// host is compared case-insensitively (RFC 3986 §3.2.2) and without IPv6 brackets,
+/// which [`split_authority`] drops when the endpoint is recorded.
+fn is_smf_sbi_target(endpoint: &(String, u16)) -> bool {
+    let (host, port) = smf_sbi_target();
+    let bare = |h: &str| h.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    endpoint.1 == port && bare(&endpoint.0) == bare(&host)
 }
 
 /// #2309: whether the SMF answered that it holds no such SM context (404
@@ -1797,7 +1887,7 @@ pub(crate) fn smf_failure_text(e: &SbiError, at: &DialledSmf) -> String {
 pub(crate) fn sm_context_not_found(e: &SbiError) -> bool {
     matches!(
         e,
-        SbiError::SmfRefused { status: 404, cause: Some(c) } if c == "CONTEXT_NOT_FOUND"
+        SbiError::SmfRefused { status: 404, cause: Some(c), .. } if c == "CONTEXT_NOT_FOUND"
     )
 }
 
@@ -8818,6 +8908,156 @@ mod tests_session_smf_2309 {
     /// CONTEXT_NOT_FOUND (smfd's SmContextUpdateError), `bare` 404 with no body,
     /// anything else 500.
     async fn refusing_smf() -> (nextgcore_sbi::server::SbiServer, u16) {
+        refusing_smf_as(None).await
+    }
+
+    /// Clears `SMF_SBI_ADDR` and `SMF_SBI_PORT` again, even when the test panics.
+    struct SmfTargetBack;
+
+    impl Drop for SmfTargetBack {
+        fn drop(&mut self) {
+            std::env::remove_var("SMF_SBI_ADDR");
+            std::env::remove_var("SMF_SBI_PORT");
+        }
+    }
+
+    /// #2312: an instance-less session's endpoint is verified only when it is the
+    /// configured `SMF_SBI_ADDR` target (the host in any case, an IPv6 one with or
+    /// without brackets), not marked shared, and not where the discovery cache has
+    /// several SMFs now. A pod IP elsewhere, as a session restored from a record
+    /// written before #2309 has, is not, even on the target's port: the shipped k8s
+    /// shape, `SMF_SBI_ADDR` the SMF Service's name and the pod IP both on 7777.
+    ///
+    /// REVERT-VERIFIED: without the target check, this fails at "another port";
+    /// comparing the endpoint verbatim, at "the target"; comparing the port alone,
+    /// at "an old pod IP on the target's port"; keeping IPv6 brackets, at "an IPv6
+    /// target configured in brackets"; without the dial-time cache check, at
+    /// "several SMFs at the target now".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_less_session_is_verified_only_at_the_configured_smf_2312() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _env = crate::test_support::SMF_ENV_LOCK.lock().await;
+        let _back = SmfTargetBack;
+        let _cached = Cached(&["smf-2312-twin-a", "smf-2312-twin-b"]);
+        let verified = |host: &str, port: u16, shared: bool| {
+            let smf = SessionSmf {
+                endpoint: (host.to_string(), port),
+                instance: None,
+                shared,
+            };
+            async move { smf.dial_checked().await.verified }
+        };
+
+        std::env::set_var("SMF_SBI_ADDR", "SMF.Example.Svc");
+        std::env::set_var("SMF_SBI_PORT", "17790");
+        assert!(
+            verified("smf.example.svc", 17_790, false).await,
+            "the target"
+        );
+        assert!(!verified("smf.example.svc", 17_790, true).await, "shared");
+        assert!(
+            !verified("smf.example.svc", 17_791, false).await,
+            "another port"
+        );
+        assert!(
+            !verified("10.244.0.30", 17_790, false).await,
+            "an old pod IP on the target's port"
+        );
+
+        // R1's m1: the shipped k8s shape (amf.yaml, smf.yaml).
+        std::env::set_var("SMF_SBI_ADDR", "smf.nextg-system.svc.cluster.local");
+        std::env::set_var("SMF_SBI_PORT", "7777");
+        assert!(
+            verified("smf.nextg-system.svc.cluster.local", 7777, false).await,
+            "the Service"
+        );
+        assert!(
+            !verified("10.244.0.30", 7777, false).await,
+            "an old pod IP on the Service's port"
+        );
+        std::env::set_var("SMF_SBI_PORT", "17790");
+
+        std::env::set_var("SMF_SBI_ADDR", "[FD00::23:12]");
+        assert!(
+            verified("fd00::23:12", 17_790, false).await,
+            "an IPv6 target configured in brackets"
+        );
+
+        std::env::set_var("SMF_SBI_ADDR", "127.0.0.23");
+        cache_smf("smf-2312-twin-a", "127.0.0.23", 17_790).await;
+        assert!(verified("127.0.0.23", 17_790, false).await, "one SMF there");
+        cache_smf("smf-2312-twin-b", "127.0.0.23", 17_790).await;
+        assert!(
+            !verified("127.0.0.23", 17_790, false).await,
+            "several SMFs at the target now"
+        );
+    }
+
+    /// #2312: a 404 CONTEXT_NOT_FOUND is the session's lost context only from its own
+    /// SMF: for a session with an instance, an answer whose `3gpp-Sbi-Producer-Id`
+    /// names that instance (in any case), wherever it was dialled; for one without, a
+    /// verified endpoint. The producer an answer names crosses the wire.
+    ///
+    /// REVERT-VERIFIED: deciding a session with an instance by the endpoint fails at
+    /// "the session's instance, at an unverified endpoint".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_sessions_own_smf_loses_its_context_2312() {
+        let at = |instance: Option<&str>, verified| DialledSmf {
+            host: "127.0.0.1".to_string(),
+            port: 7777,
+            instance: instance.map(str::to_string),
+            verified,
+        };
+        let (named, port) = refusing_smf_as(Some("54804518-4191-46B3-955C-AC631F953ED8")).await;
+        let e = call_smf_deactivate_up_connection("127.0.0.1", port, "gone")
+            .await
+            .expect_err("404");
+        assert!(sm_context_not_found(&e), "{e}");
+        assert!(
+            sm_context_lost_at(&e, &at(Some("54804518-4191-46b3-955c-ac631f953ed8"), false)),
+            "the session's instance, at an unverified endpoint"
+        );
+        assert!(
+            !sm_context_lost_at(&e, &at(Some("another-smf"), true)),
+            "another"
+        );
+        assert!(
+            sm_context_lost_at(&e, &at(None, true)),
+            "verified, no instance"
+        );
+        assert!(
+            !sm_context_lost_at(&e, &at(None, false)),
+            "unverified, no instance"
+        );
+        let bare = call_smf_deactivate_up_connection("127.0.0.1", port, "bare")
+            .await
+            .expect_err("404");
+        assert!(
+            !sm_context_lost_at(&bare, &at(None, true)),
+            "no CONTEXT_NOT_FOUND"
+        );
+        named.stop().await.expect("stop");
+
+        let (quiet, port) = refusing_smf_as(None).await;
+        let e = call_smf_deactivate_up_connection("127.0.0.1", port, "gone")
+            .await
+            .expect_err("404");
+        assert!(
+            !sm_context_lost_at(&e, &at(Some("54804518-4191-46b3-955c-ac631f953ed8"), true)),
+            "no producer, at a verified endpoint"
+        );
+        assert!(
+            sm_context_lost_at(&e, &at(None, true)),
+            "verified, no instance"
+        );
+        quiet.stop().await.expect("stop");
+    }
+
+    /// [`refusing_smf`], every answer of which names `producer` in a
+    /// `3gpp-Sbi-Producer-Id` (#2312); `None` names none.
+    async fn refusing_smf_as(
+        producer: Option<&'static str>,
+    ) -> (nextgcore_sbi::server::SbiServer, u16) {
         use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -8826,8 +9066,8 @@ mod tests_session_smf_2309 {
             listener,
         );
         server
-            .start(|req: SReq| async move {
-                if req.header.uri.contains("/sm-contexts/gone/") {
+            .start(move |req: SReq| async move {
+                let mut response = if req.header.uri.contains("/sm-contexts/gone/") {
                     let error = serde_json::json!({
                         "error": { "status": 404, "cause": "CONTEXT_NOT_FOUND" },
                     });
@@ -8836,7 +9076,11 @@ mod tests_session_smf_2309 {
                     SResp::with_status(404)
                 } else {
                     SResp::with_status(500)
+                };
+                if let Some(id) = producer {
+                    response.http.set_producer_nf_instance_id(id);
                 }
+                response
             })
             .await
             .expect("stand-in SMF starts");
