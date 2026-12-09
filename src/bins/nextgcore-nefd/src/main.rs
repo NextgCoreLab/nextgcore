@@ -6228,6 +6228,16 @@ mod tests {
     ///
     /// REVERT-VERIFIED: with `CreateHandoff::abandon` ignoring a finished 201, this
     /// fails: the record and the AMF subscription stay.
+    ///
+    /// #2329: the create is polled exactly once. It used to be polled under a 1 ms
+    /// `timeout`, which polls its future before it looks at the clock: on a loaded
+    /// host the create's task could finish before the timer was seen, and the test
+    /// itself then read the 201. Nothing was abandoned, the record stayed, and the
+    /// test failed at "the record is removed" (7 of 192 runs under CPU load, each
+    /// with the 201 read). REVERT-VERIFIED: with the create polled under a 200 ms
+    /// `timeout` (so it always finishes inside it), this fails at "answered on its
+    /// first poll"; with the old unchecked `timeout` at 200 ms, at "the record is
+    /// removed".
     #[test]
     fn a_create_whose_201_is_never_read_is_removed_1877() {
         let _guard = lock_globals();
@@ -6247,8 +6257,14 @@ mod tests {
                     &request,
                     NorthboundApi::T8MonitoringEvent,
                 ));
-                // Polled once (enough to start it), then never read.
-                let _ = tokio::time::timeout(Duration::from_millis(1), &mut create).await;
+                // Polled exactly once, which spawns the create's task, and never
+                // again: its 201 is never read. On this current-thread runtime the
+                // task cannot have run before this first poll returns.
+                let first = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(create.as_mut(), cx))
+                })
+                .await;
+                assert!(first.is_pending(), "answered on its first poll");
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while nef_self().read().unwrap().subscription_count() == 0 {
                     assert!(tokio::time::Instant::now() < deadline, "never stored");
@@ -6257,8 +6273,12 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 // Dropped here: the 201 is built and nobody reads it.
             }
+            // The removal drops the record before it sends the DELETE
+            // (`spawn_abandoned_create_removal`); both are waited for regardless.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while deletes_1877(&seen) == 0 && tokio::time::Instant::now() < deadline {
+            while (deletes_1877(&seen) == 0 || nef_self().read().unwrap().subscription_count() != 0)
+                && tokio::time::Instant::now() < deadline
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let held = nef_self().read().unwrap().subscription_count();
