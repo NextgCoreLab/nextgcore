@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run one demo arm on EKS and capture its evidence (nextgcore#1395, nextgsim#458).
+# Run one demo arm on a Kubernetes cluster (local kind; EKS was retired on
+# 2026-12-06) and capture its evidence (nextgcore#1395, nextgsim#458).
 #
 #   k8s/demo-check.sh <key> <mode>      deploy/eks/overlays/demo-<key>, mode <mode>
 #   k8s/demo-check.sh off off           the demo-OFF control: deploy/eks/overlays/demo
@@ -17,6 +18,10 @@
 #      (and the `latest` link beside it);
 #   4. print PASS or FAIL from the assertions below;
 #   5. delete the namespace, on success AND on failure (KEEP=true keeps it).
+#      verdict.txt records teardown=ok, incomplete (still there after 600 s)
+#      or unknown (the API did not answer, so it may still be there); the
+#      last two FAIL the run. Only a namespace this run went on to create is
+#      ever deleted.
 #
 # Assertions every run makes, on top of the e2e and the scenario:
 #   off      no process logged "DEMO MODE ACTIVE", no "[demo:" line, and no scrape
@@ -79,7 +84,8 @@
 #
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
-# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit hex keys.
+# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit hex keys
+# (byte by byte, whatever the locale); one left in any artefact FAILs the run.
 #
 # Exit: 0 PASS, 1 FAIL, 2 usage or environment error.
 set -uo pipefail
@@ -124,6 +130,20 @@ ln -sfn "${STAMP}" "${OUT_ROOT}/${KEY}/${ARM}/latest"
 
 log()  { printf '\033[0;32m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log"; }
 fail_env() { printf '\033[0;31m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log" >&2; exit 2; }
+# Bearer tokens, JWTs and 128-bit hex keys out of a text stream: every log and
+# artefact, and kubectl's error text before it goes into run.log.
+scrub() {
+  # 128-bit hex: explicit non-word boundaries, since BSD sed has no \b (#2327).
+  # [^0-9A-Za-z_] is GNU's \W, so this matches where \b...\b did. Twice: one
+  # pass consumes the boundary between two adjacent keys and skips the second.
+  # LC_ALL=C: in a UTF-8 locale BSD sed stops at the first invalid byte
+  # ("illegal byte sequence"), so a pod log was cut short there and an
+  # artefact kept unscrubbed (#2327).
+  local hex='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX128]\2/g'
+  LC_ALL=C sed -E -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
+                  -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED-JWT]/g' \
+                  -e "${hex}" -e "${hex}"
+}
 
 # A private kubeconfig holding only KUBE_CONTEXT, so deploy-eks.sh (which uses
 # the current context) cannot land on whatever context the shell had.
@@ -135,22 +155,50 @@ kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" > "${KCFG}" 2
 export KUBECONFIG="${KCFG}"
 K=(kubectl -n "${NS}")
 
-TORN_DOWN=false
+# Nothing is ours until deploy-eks.sh is about to create the namespace
+# (TORN_DOWN=false there), so no early exit can tear down a namespace this run
+# did not create (#2326).
+TORN_DOWN=true
 TEARDOWN=kept
 # The flattened kubeconfig can hold client keys or tokens: removed on every
 # exit path, whether or not teardown has anything to do.
 on_exit() { teardown; rm -f "${KCFG}"; }
+# NS_STATE=present|absent|unknown. A failed get is "unknown", never "absent":
+# with the API unreachable, "not found" cannot be told apart from "could not
+# ask" (#2326). NS_ERR is kubectl's last line then, scrubbed: it goes into
+# run.log, in teardown after the artefacts were scrubbed.
+ns_probe() {
+  local out rc
+  out="$(kubectl get namespace "${NS}" --ignore-not-found -o name 2>&1)"; rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    NS_STATE=unknown; NS_ERR="$(printf '%s\n' "${out}" | tail -n 1 | scrub)"; NS_ERR="${NS_ERR:0:200}"
+  elif grep -qxF "namespace/${NS}" <<<"${out}"; then
+    NS_STATE=present
+  else
+    NS_STATE=absent
+  fi
+}
 teardown() {
   [[ "${TORN_DOWN}" == true ]] && return
   TORN_DOWN=true
   if [[ "${KEEP:-false}" == true ]]; then
     log "KEEP=true: namespace ${NS} left up"
-  elif kubectl get namespace "${NS}" >/dev/null 2>&1; then
+    return
+  fi
+  ns_probe
+  if [[ "${NS_STATE}" == unknown ]]; then
+    TEARDOWN=unknown
+    log "teardown: cannot tell whether namespace ${NS} exists, nothing deleted (${NS_ERR}); check it and delete it by hand"
+  elif [[ "${NS_STATE}" == present ]]; then
     log "teardown: deleting namespace ${NS}"
-    kubectl delete namespace "${NS}" --wait=true --timeout=600s >>"${OUT}/run.log" 2>&1
-    if kubectl get namespace "${NS}" >/dev/null 2>&1; then
+    kubectl delete namespace "${NS}" --wait=true --timeout=600s 2>&1 | scrub >>"${OUT}/run.log"
+    ns_probe
+    if [[ "${NS_STATE}" == present ]]; then
       TEARDOWN=incomplete
       log "teardown: namespace ${NS} still present after 600 s"
+    elif [[ "${NS_STATE}" == unknown ]]; then
+      TEARDOWN=unknown
+      log "teardown: delete sent, but the API did not answer afterwards (${NS_ERR}); namespace ${NS} may still be there"
     else
       TEARDOWN=ok
       log "teardown: namespace ${NS} gone"
@@ -171,13 +219,11 @@ KIND_LINUXKIT=no
 if [[ "${SKIP_INET}" == true ]]; then
   if ! nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.providerID}{"\t"}{.status.nodeInfo.kernelVersion}{"\n"}{end}' 2>/dev/null)"; then
     # Unreadable is not "no node": ask once more for kubectl's own error.
-    nodes_err="$(kubectl get nodes -o name 2>&1 >/dev/null | tail -n 1)"
-    TORN_DOWN=true   # refused before deploying: nothing of ours to delete
-    fail_env "KIND_SKIP_INTERNET_TCP refused: cannot list the nodes of ${KUBE_CONTEXT} to check it is kind (kubectl get nodes failed: ${nodes_err:0:200}); the internet-TCP check is skipped only on kind"
+    nodes_err="$(kubectl get nodes -o name 2>&1 >/dev/null | tail -n 1 | scrub)"; nodes_err="${nodes_err:0:200}"
+    fail_env "KIND_SKIP_INTERNET_TCP refused: cannot list the nodes of ${KUBE_CONTEXT} to check it is kind (kubectl get nodes failed: ${nodes_err:-no error text on retry}); the internet-TCP check is skipped only on kind"
   fi
   not_kind="$(awk -F'\t' 'NF && $2 !~ /^kind:\/\// { printf "%s%s providerID=%s", (n++ ? ", " : ""), $1, ($2 == "" ? "none" : $2) }' <<<"${nodes}")"
   if [[ -z "${nodes}" || -n "${not_kind}" ]]; then
-    TORN_DOWN=true   # refused before deploying: nothing of ours to delete
     fail_env "KIND_SKIP_INTERNET_TCP refused: ${KUBE_CONTEXT} is not a kind cluster (${not_kind:-no node listed}); the internet-TCP check is skipped only on kind"
   fi
   KIND_NODES="$(awk -F'\t' 'NF { printf "%s%s %s kernel %s", (n++ ? ", " : ""), $1, $2, $3 }' <<<"${nodes}")"
@@ -185,9 +231,13 @@ if [[ "${SKIP_INET}" == true ]]; then
   # fault established, so only then does the reason name it.
   awk -F'\t' 'NF && $3 !~ /-linuxkit$/ { bad = 1 } END { exit bad }' <<<"${nodes}" && KIND_LINUXKIT=yes
 fi
-if kubectl get namespace "${NS}" >/dev/null 2>&1; then
+ns_probe
+if [[ "${NS_STATE}" == present ]]; then
   TORN_DOWN=true   # not ours: never delete a namespace this run did not create
   fail_env "namespace ${NS} already exists (another demo run?). Delete it or wait."
+elif [[ "${NS_STATE}" == unknown ]]; then
+  # Deploying now could land in another run's namespace, and teardown would then delete it.
+  fail_env "cannot tell whether namespace ${NS} exists (${NS_ERR}); not deploying"
 fi
 
 log "cluster=${KUBE_CONTEXT} namespace=${NS} overlay=${OVERLAY} key=${KEY} mode=${MODE}${VARIANT:+ variant=${VARIANT}}"
@@ -201,6 +251,7 @@ if [[ "${YES:-false}" != true ]]; then
 fi
 
 # --- 1. deploy ---------------------------------------------------------------
+TORN_DOWN=false   # deploy-eks.sh creates the namespace: from here on it is ours
 log "deploying (deploy-eks.sh PROFILE=demo, log: deploy.log)"
 if ! echo y | env PROFILE=demo DEMO_OVERLAY="${OVERLAY}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" \
     ENABLE_DATAPLANE="${ENABLE_DATAPLANE:-true}" EPHEMERAL_STORAGE="${EPHEMERAL_STORAGE:-true}" \
@@ -229,11 +280,11 @@ if [[ "${DEPLOY_OK}" == true ]]; then
 fi
 
 # --- 3. capture ----------------------------------------------------------------
-scrub() {
-  sed -E -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
-         -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED-JWT]/g' \
-         -e 's/\b[0-9a-fA-F]{32}\b/[REDACTED-HEX128]/g'
-}
+# From here on every tool reads the artefacts as bytes (scrub() sets its own
+# LC_ALL=C, since it runs earlier too). In a UTF-8 locale BSD sort refuses a
+# whole input holding an invalid byte and BSD grep skips the line, so
+# log-chain.txt came out empty and a leak was not seen (#2327).
+export LC_ALL=C
 log "capturing pods, events, logs and /metrics"
 "${K[@]}" get pods -o wide >"${OUT}/pods.txt" 2>&1
 "${K[@]}" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
@@ -275,7 +326,8 @@ done < <(find "${OUT}" -type f -print0)
 
 # --- 4. verdict ----------------------------------------------------------------
 FAILS=()
-LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+# A 128-bit hex key, with the scrub's own boundaries, is a leak too (#2327).
+LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)'
 if leaks="$(grep -rlE "${LEAK_RE}" "${OUT}" 2>/dev/null)" && [[ -n "${leaks}" ]]; then
   FAILS+=("credential pattern left in: ${leaks//$'\n'/ }")
 fi
@@ -323,7 +375,7 @@ fi
 metric_hits="$(cat "${OUT}"/metrics/*.prom 2>/dev/null | grep -c '^nextg_demo_enabled{' || true)"
 banner_hits="$(grep -c 'DEMO MODE ACTIVE' "${OUT}/log-chain.txt" || true)"
 prefix_hits="$(grep -c '\[demo:' "${OUT}/log-chain.txt" || true)"
-scrapes="$(find "${OUT}/metrics" -name '*.prom' | wc -l)"
+scrapes="$(find "${OUT}/metrics" -name '*.prom' | wc -l | tr -d ' ')"   # BSD wc pads (#2327)
 [[ "${scrapes}" -gt 0 ]] || FAILS+=("no /metrics scrape captured")
 if [[ -z "${DEMO_KEY}" || "${DEMO_MODE}" == off ]]; then
   [[ "${banner_hits}" == 0 ]] || FAILS+=("demo-off: ${banner_hits} DEMO MODE ACTIVE line(s)")
@@ -372,9 +424,9 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
 } >"${OUT}/verdict.txt"
 teardown
 echo "teardown=${TEARDOWN}" >>"${OUT}/verdict.txt"
-if [[ "${TEARDOWN}" == incomplete ]]; then
-  FAILS+=("teardown incomplete")
-  echo "VERDICT: FAIL (teardown incomplete)" >>"${OUT}/verdict.txt"
+if [[ "${TEARDOWN}" == incomplete || "${TEARDOWN}" == unknown ]]; then
+  FAILS+=("teardown ${TEARDOWN}")
+  echo "VERDICT: FAIL (teardown ${TEARDOWN})" >>"${OUT}/verdict.txt"
 fi
 tee -a "${OUT}/run.log" <"${OUT}/verdict.txt"
 [[ ${#FAILS[@]} -eq 0 ]]

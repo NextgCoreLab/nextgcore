@@ -35,7 +35,8 @@
 #        kept;
 #      - true on kind, each condition of the rule broken alone (e2e rc 2;
 #        a second FAIL line the summary did not count; the FAIL not the curl;
-#        an HTTP 403 on the curl line or on the line after it; no ping line; no
+#        an HTTP 403 on the curl line or on the line after it, bare or with
+#        kubectl's "command terminated" text glued on as live; no ping line; no
 #        dig line; no summary; only an unanchored one): FAIL, and
 #        "internet TCP: NOT SKIPPED (rule not met: <that condition>)";
 #      - true on kind, ping, dig, the UPF counters or the NRF TLS gate failing
@@ -45,9 +46,27 @@
 #        raw PASS line kept;
 #      - true against an EKS node, a mixed kind and EKS node list or no node:
 #        exit 2, "is not a kind cluster"; an unreadable node list: exit 2
-#        naming kubectl's error; each before any deploy, kubeconfig removed,
+#        naming kubectl's error, scrubbed, or saying the retry printed none;
+#        each before any deploy, kubeconfig removed,
 #        someone else's namespace kept;
 #      - any other value: exit 2
+#   9. teardown (#2326): the namespace present then gone -> teardown=ok; absent
+#      -> teardown=ok, no delete; the API unreachable before the delete or
+#      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the API
+#      unreachable at the pre-check -> exit 2 before any deploy; cluster-info
+#      failing while namespaces are readable -> exit 2 with someone else's
+#      namespace kept
+#  10. the 128-bit hex scrub, checked on its result with whatever sed the host
+#      has (no dialect-specific syntax, #2327): a 32-hex token and two adjacent
+#      ones become [REDACTED-HEX128], a 40-hex SHA and 33 hex digits are left
+#      alone (and are not a leak); scrapes= is digits only (BSD wc pads)
+#  11. bytes, not characters (#2327), in C.UTF-8: a line with an invalid byte
+#      before a token and a key -> both redacted in deploy.log and the pod log,
+#      the lines after it and log-chain.txt kept, VERDICT: PASS; an artefact
+#      the scrub cannot rewrite, holding only a hex key after an invalid byte
+#      -> VERDICT: FAIL naming it; kubectl's error text carrying a token (the
+#      namespace probe at the pre-check and in teardown, the delete) -> scrubbed
+#      in run.log, which teardown writes after the artefact scrub
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
 # Exit 0 when all hold.
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
@@ -62,6 +81,20 @@ cp "${SRC}" "${T}/k8s/demo-check.sh"
 cat > "${T}/deploy/eks/deploy-eks.sh" <<'EOF'
 #!/bin/bash
 echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
+# 128-bit hex values the scrub must catch, two of them adjacent, and a 40-hex
+# SHA and 33 hex digits it must leave alone (#2327). deploy.log is scrubbed
+# once (pod logs twice: at capture, then with every artefact).
+echo "sm context ref 0123456789abcdef0123456789ABCDEF, udr subscription 00112233445566778899aabbccddeeff/ffeeddccbbaa99887766554433221100, image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0"
+# FAKE_DEPLOY_NS: the deploy creates the namespace. FAKE_API_DOWN=teardown:
+# the API stops answering namespace calls once the deploy is done.
+if [[ -n "${FAKE_DEPLOY_NS:-}" ]]; then touch "${FAKE_NS}"; fi
+# FAKE_BADBYTE: an invalid UTF-8 byte before a token and a key, then one more
+# line (#2327).
+if [[ -n "${FAKE_BADBYTE:-}" ]]; then
+  printf 'deploy \377 Authorization: Bearer badbytetoken0123456789 key 0123456789abcdef0123456789abcdef\n'
+  echo "deploy after-bad-byte"
+fi
+if [[ "${FAKE_API_DOWN:-}" == teardown ]]; then touch "${FAKE_NS}.down"; fi
 EOF
 cat > "${T}/deploy/eks/e2e-internet.sh" <<'EOF'
 #!/bin/bash
@@ -105,14 +138,34 @@ echo "e2e-internet PROFILE=demo: FAIL (${FAKE_E2E_COUNT:-${n}} step(s))"; exit "
 EOF
 cat > "${T}/bin/kubectl" <<'EOF'
 #!/bin/bash
+# FAKE_ERR_TOKEN: kubectl's error lines carry a bearer token (#2327).
+tok=""; if [[ -n "${FAKE_ERR_TOKEN:-}" ]]; then tok=" (Authorization: Bearer errtoken0123456789)"; fi
 case "$*" in
   "config view"*) echo "apiVersion: v1"; echo "# ${FAKE_MARK}" ;;
-  "cluster-info") ;;
-  "get namespace nextg-demo") [[ -f "${FAKE_NS}" ]] || exit 1 ;;
-  "delete namespace"*) rm -f "${FAKE_NS}" ;;
+  "cluster-info") [[ -z "${FAKE_CLUSTER_INFO_FAIL:-}" ]] || { echo 'cluster-info: forbidden' >&2; exit 1; } ;;
+  "get namespace nextg-demo"*)
+    # An unreachable API: from the start (FAKE_API_DOWN=always), or once the
+    # deploy or the delete wrote ${FAKE_NS}.down.
+    if [[ "${FAKE_API_DOWN:-}" == always || -f "${FAKE_NS}.down" ]]; then
+      echo "Unable to connect to the server: dial tcp 127.0.0.1:6443: i/o timeout${tok}" >&2; exit 1
+    fi
+    if [[ "$*" == *--ignore-not-found* ]]; then
+      if [[ -f "${FAKE_NS}" ]]; then echo "namespace/nextg-demo"; fi
+    else
+      [[ -f "${FAKE_NS}" ]] || { echo 'Error from server (NotFound): namespaces "nextg-demo" not found' >&2; exit 1; }
+    fi ;;
+  "delete namespace"*)
+    # FAKE_API_DOWN=after-delete: the delete times out with the namespace still
+    # there, and the API stops answering.
+    if [[ "${FAKE_API_DOWN:-}" == after-delete ]]; then
+      touch "${FAKE_NS}.down"; echo "error: timed out waiting for the condition on namespaces/nextg-demo${tok}" >&2; exit 1
+    fi
+    rm -f "${FAKE_NS}" ;;
   *"get nodes"*)
+    # FAKE_JSONPATH_FAILS: the list fails once, silently, and the retry reads.
+    if [[ -n "${FAKE_JSONPATH_FAILS:-}" && "$*" == *jsonpath* ]]; then exit 1; fi
     [[ -z "${FAKE_NODES_DENIED:-}" ]] \
-      || { echo 'Error from server (Forbidden): nodes is forbidden: User "demo" cannot list resource "nodes" in API group "" at the cluster scope' >&2; exit 1; }
+      || { echo "Error from server (Forbidden): nodes is forbidden: User \"demo\" cannot list resource \"nodes\" in API group \"\" at the cluster scope${tok}" >&2; exit 1; }
     printf '%b' "${FAKE_NODES:-}" ;;
   *"{.image}"*)
     printf 'amf-1\treg/nextg/amf:core-tag \ngnb-1\treg/nextg/gnb:sim-tag \n'
@@ -121,6 +174,11 @@ case "$*" in
   *"{.spec.initContainers[*].name} {.spec.containers[*].name}"*) echo "amf" ;;
   *"logs amf-1 -c amf"*)
     echo "2026-11-11T00:00:00Z amf up, Bearer zzzzzzzzzzzzzzzzzz"
+    echo "2026-11-11T00:00:00Z udr subscription 00112233445566778899aabbccddeeff/ffeeddccbbaa99887766554433221100"
+    if [[ -n "${FAKE_BADBYTE:-}" ]]; then
+      printf '2026-11-11T00:00:02Z amf \377 Authorization: Bearer badbytetoken0123456789 key 0123456789abcdef0123456789abcdef\n'
+      echo "2026-11-11T00:00:03Z amf after-bad-byte"
+    fi
     if [[ -n "${FAKE_DEMO:-}" ]]; then
       echo "2026-11-11T00:00:01Z [2026-11-11T00:00:01.000Z WARN  nextgcore_demo] DEMO MODE ACTIVE: ${FAKE_DEMO}"
     fi ;;
@@ -154,7 +212,7 @@ cleanup() {   # also any kubeconfig a broken demo-check.sh left behind
   rm -rf -- "${T}"
 }
 trap cleanup EXIT
-run() { PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
+run() { rm -f "${T}/ns.down"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
 kcfgs() { grep -lF "${MARK}" "${KDIR}"/nextg-demo-kcfg-* 2>/dev/null | wc -l | tr -d ' '; }
 bad=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
@@ -189,6 +247,12 @@ mkdir -p "${T}/deploy/eks/overlays/demo-k1"
 cat > "${T}/deploy/eks/overlays/demo-k1/scenario.sh" <<'EOF'
 #!/bin/bash
 echo "scenario mode=${DEMO_MODE} variant=${DEMO_VARIANT}" > "${OUT}/scenario-env.txt"
+# FAKE_UNSCRUBBABLE: an artefact the scrub cannot rewrite (a 254-byte name
+# leaves no room for the .scrub suffix under NAME_MAX 255, for root too),
+# holding only a 128-bit hex key after an invalid UTF-8 byte (#2327).
+if [[ -n "${FAKE_UNSCRUBBABLE:-}" ]]; then
+  printf 'key \377 0123456789abcdef0123456789abcdef\n' > "${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
+fi
 exit "${FAKE_SCEN_RC:-0}"
 EOF
 chmod +x "${T}/deploy/eks/overlays/demo-k1/scenario.sh"
@@ -282,6 +346,8 @@ notskipped "curl https passes, only the UPF fails (the curl https line)" 1 "${NO
 notskipped "the curl https got HTTP 403 (no HTTP response)" 1 "${NOT_CURL}" FAKE_E2E=curl FAKE_CURL_CODE=403 FAKE_CURL_NEXT=none
 notskipped "a curl error, then HTTP 403 on the next line (no HTTP response)" 1 "the curl https got HTTP status 403" \
   FAKE_E2E=curl 'FAKE_CURL_CODE=curl: (56) Recv failure: Connection reset by peer' FAKE_CURL_NEXT=403
+notskipped "a curl error, then 403 with kubectl's exit line glued on, as live (no HTTP response)" 1 "the curl https got HTTP status 403" \
+  FAKE_E2E=curl 'FAKE_CURL_CODE=curl: (56) Recv failure: Connection reset by peer' 'FAKE_CURL_NEXT=403command terminated with exit code 56'
 notskipped "no ping line at all (PASS ping)" 1 "no PASS ping" FAKE_E2E=curl FAKE_E2E_OMIT=ping
 notskipped "no dig line at all (PASS dig)" 1 "no PASS dig" FAKE_E2E=curl FAKE_E2E_OMIT=dig
 notskipped "the e2e died after the curl https, rc 1, no summary (summary)" 1 "${NO_SUMMARY}" FAKE_E2E=curl FAKE_E2E_STOP=curl
@@ -332,6 +398,12 @@ refused "an unreadable node list" "KIND_SKIP_INTERNET_TCP refused: cannot list t
   FAKE_NODES="${KIND_NODE}" FAKE_NODES_DENIED=1
 check "flag on, an unreadable node list: names kubectl's error, not \"no node listed\"" \
   'grep -qF "(kubectl get nodes failed: Error from server (Forbidden): nodes is forbidden: User " "${L}/run.log" && ! grep -q "no node listed" "${L}/run.log"'
+refused "a node list that fails once, then reads" "(kubectl get nodes failed: no error text on retry)" \
+  FAKE_NODES="${KIND_NODE}" FAKE_JSONPATH_FAILS=1
+refused "an unreadable node list, kubectl's error carrying a token" "(kubectl get nodes failed: Error from server (Forbidden): " \
+  FAKE_NODES="${KIND_NODE}" FAKE_NODES_DENIED=1 FAKE_ERR_TOKEN=1
+check "flag on, that refusal: kubectl's error scrubbed in run.log" \
+  'grep -qF "Bearer [REDACTED])" "${L}/run.log" && ! grep -q errtoken "${L}/run.log"'
 touch "${T}/ns"
 refused "an EKS node, with someone else's namespace up" "${NOT_KIND}" FAKE_NODES="${EKS_NODE}"
 check "flag on, refused: someone else's namespace not deleted" '[[ -f ${T}/ns ]]'
@@ -341,6 +413,85 @@ check "flag on, refused as unreadable: someone else's namespace not deleted" '[[
 rm -f "${T}/ns"
 YES=true KIND_SKIP_INTERNET_TCP=yes run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "KIND_SKIP_INTERNET_TCP=yes: exit 2" '[[ ${rc} == 2 ]]'
+
+# Teardown (#2326): "not found" told apart from "could not ask", and nothing
+# deleted that this run did not create.
+L="${T}/out/off/off/latest"
+# Each run in its own artefact directory: two runs within one second share it
+# (the stamp is to the second), and run.log is appended to.
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, namespace present then gone: deleted, teardown=ok" \
+  '[[ ${rc} == 0 && ! -e ${T}/ns ]] && grep -qx "teardown=ok" "${L}/verdict.txt" && grep -q "teardown: namespace nextg-demo gone" "${L}/run.log"'
+rm -rf "${T}/out/off/off"
+YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, namespace absent: nothing to delete, teardown=ok" \
+  '[[ ${rc} == 0 ]] && grep -qx "teardown=ok" "${L}/verdict.txt" && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && ! grep -q "teardown: deleting" "${L}/run.log"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, API unreachable before the delete: teardown=unknown, FAIL, kubectl's error logged" \
+  '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: cannot tell whether namespace nextg-demo exists, nothing deleted (Unable to connect to the server: " "${L}/run.log"'
+check "teardown, API unreachable before the delete: no delete sent" '[[ -f ${T}/ns ]] && ! grep -q "teardown: deleting" "${L}/run.log"'
+rm -f "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, API unreachable after the delete: teardown=unknown, FAIL, not \"gone\"" \
+  '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: delete sent, but the API did not answer afterwards (Unable to connect to the server: " "${L}/run.log" && ! grep -q "namespace nextg-demo gone" "${L}/run.log"'
+rm -f "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete FAKE_ERR_TOKEN=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, the delete's and the probe's errors carrying a token: scrubbed in run.log (written after the artefact scrub)" \
+  '[[ ${rc} == 1 ]] && grep -qF "error: timed out waiting for the condition on namespaces/nextg-demo (Authorization: Bearer [REDACTED])" "${L}/run.log" && grep -q "teardown: delete sent, but the API did not answer afterwards (Unable to connect to the server: .*Bearer \[REDACTED\])" "${L}/run.log" && ! grep -rq errtoken "${L}/"'
+rm -f "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_API_DOWN=always run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "API unreachable at the namespace pre-check: exit 2, nothing deployed, kubeconfig removed" \
+  '[[ ${rc} == 2 && ! -e "${L}/deploy.log" && $(kcfgs) == 0 ]] && grep -q "cannot tell whether namespace nextg-demo exists (Unable to connect to the server: .*); not deploying" "${L}/run.log"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_API_DOWN=always FAKE_ERR_TOKEN=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "API unreachable at the pre-check, its error carrying a token: scrubbed in run.log" \
+  '[[ ${rc} == 2 ]] && grep -q "cannot tell whether namespace nextg-demo exists (Unable to connect to the server: .*Bearer \[REDACTED\])); not deploying" "${L}/run.log" && ! grep -q errtoken "${L}/run.log"'
+touch "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_CLUSTER_INFO_FAIL=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "cannot reach cluster (namespaces still readable): exit 2, someone else's namespace not deleted" \
+  '[[ ${rc} == 2 && -f ${T}/ns && $(kcfgs) == 0 ]] && grep -q "cannot reach cluster devtest1" "${L}/run.log" && ! grep -q "teardown: deleting" "${L}/run.log"'
+rm -f "${T}/ns"
+
+# The 128-bit hex scrub and scrapes= with this host's tools (#2327).
+rm -rf "${T}/out/off/off"
+YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "scrub: each 32-hex token redacted, two adjacent ones included" \
+  '[[ ${rc} == 0 ]] && grep -qF "sm context ref [REDACTED-HEX128], udr subscription [REDACTED-HEX128]/[REDACTED-HEX128], " "${L}/deploy.log" && grep -qF "udr subscription [REDACTED-HEX128]/[REDACTED-HEX128]" "${L}/logs/amf-1_amf.log" && ! grep -rqE "(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)" "${L}/"'
+check "scrub: a 40-hex SHA and 33 hex digits are left as they are" \
+  'grep -qF "image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0" "${L}/deploy.log"'
+check "scrapes=: digits only, no padding" 'grep -qE " scrapes=1$" "${L}/verdict.txt"'
+check "leak check: a 40-hex SHA and 33 hex digits are not a leak" \
+  '[[ ${rc} == 0 ]] && ! grep -q "credential pattern" "${L}/verdict.txt"'
+
+# An invalid UTF-8 byte before a token and a key, in a UTF-8 locale (C.UTF-8:
+# macOS and glibc both have it). BSD sed stopped at the byte, so the pod log
+# was cut short there and deploy.log kept unscrubbed (#2327).
+rm -rf "${T}/out/off/off"
+YES=true FAKE_BADBYTE=1 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+L="${T}/out/off/off/latest"
+check "invalid byte: the token and the key on its line are redacted" \
+  'LC_ALL=C grep -qF "Bearer [REDACTED] key [REDACTED-HEX128]" "${L}/deploy.log" && LC_ALL=C grep -qF "Bearer [REDACTED] key [REDACTED-HEX128]" "${L}/logs/amf-1_amf.log" && ! LC_ALL=C grep -rqF badbytetoken "${L}/"'
+check "invalid byte: the lines after it are kept" \
+  'grep -qx "deploy after-bad-byte" "${L}/deploy.log" && grep -qx "2026-11-11T00:00:03Z amf after-bad-byte" "${L}/logs/amf-1_amf.log"'
+check "invalid byte: log-chain.txt holds every pod-log line, that one included" \
+  '[[ $(wc -l <"${L}/log-chain.txt") -eq 4 ]] && grep -q "\[amf-1_amf\] amf after-bad-byte$" "${L}/log-chain.txt"'
+check "invalid byte: VERDICT: PASS, no .scrub file left" \
+  '[[ ${rc} == 0 ]] && grep -q "VERDICT: PASS" "${L}/verdict.txt" && [[ -z $(find "${L}/" -name "*.scrub") ]]'
+
+# An artefact the scrub cannot rewrite, holding only a 128-bit hex key after an
+# invalid byte: the leak check counts hex keys and reads bytes, so the run
+# FAILs naming that file and no other (#2327).
+rm -rf "${T}/out/k1/off"
+YES=true FAKE_UNSCRUBBABLE=1 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+L="${T}/out/k1/off/latest"
+check "leak check: a hex key the scrub could not reach FAILs the run, naming its file" \
+  '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
 
 # GNU and BSD sed both take -i with an attached suffix.
 sed -i.orig 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh" \
