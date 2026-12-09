@@ -3,7 +3,7 @@
 //!
 //! # What it adds (only with the cargo feature AND the `demo:` block on)
 //! - A `QOS_MON` consumer: at startup eesd subscribes to `Nsmf_EventExposure`
-//!   (TS 29.508 §4.2.2.2) at `ees.edge_budget.smf_uri`, for any UE
+//!   (TS 29.508 §4.2.3.2) at `ees.edge_budget.smf_uri`, for any UE
 //!   (`anyUeInd`), PERIODIC every `rep_period_s`, negotiating QoSMonitoring
 //!   (`supportedFeatures` "10", feature 5). It checks the subscription every
 //!   [`CHECK_INTERVAL`] and re-creates it on a 404 (an SMF restart loses it).
