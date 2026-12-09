@@ -44,6 +44,38 @@
 #                      The images' own references are recorded as core_image=
 #                      and sim_image= (the gnb), plus ue_image= when it differs,
 #                      read from the deployed pods.
+#   KIND_SKIP_INTERNET_TCP=true
+#                      kind only (nextgcore#2325, nextgsim#458 C1). Docker Desktop
+#                      delivers inbound internet TCP to a kind node with bad
+#                      checksums, so the base e2e's curl https cannot pass there.
+#                      With this set, that one check is reported as
+#                      "SKIPPED (environment)" and does not fail the run, but
+#                      only when it is the e2e's only failure and it got no
+#                      HTTP response. The rule, every part required: e2e rc 1;
+#                      exactly one FAIL line; that line is the curl https, its
+#                      result 000 or a curl error (an HTTP status, there or on
+#                      the next line, means TCP worked: not this fault); PASS
+#                      for ping and for dig; and the e2e's own
+#                      "e2e-internet PROFILE=<p>: FAIL (1 step(s))" summary, so
+#                      an e2e that died part-way never passes. Any other e2e
+#                      failure still FAILs the run, including DNS, the UPF
+#                      counters, the 6G smoke and the NRF TLS gate (in-cluster
+#                      TCP).
+#                      Refused (exit 2, before anything is deployed) unless
+#                      every node of the cluster has a kind:// providerID, so a
+#                      run on EKS or any other real cluster can never skip it;
+#                      a node list kubectl cannot read refuses too, naming
+#                      kubectl's error.
+#                      Nothing is hidden: e2e_rc= and e2e-internet.log stay raw.
+#                      verdict.txt adds three lines. The first is one of:
+#                        SKIPPED (environment): ... Why: ...   the rule held
+#                        internet TCP: PASS (...)               e2e rc 0
+#                        internet TCP: NOT SKIPPED (rule not met: <condition>)
+#                      then internet_tcp_raw= (the curl line as the e2e printed
+#                      it) and e2e_internet_tcp_only=yes|no with the count of
+#                      the other FAIL lines. VERDICT: is then the scenario
+#                      verdict: every check except a SKIPPED one.
+#                      Unset, empty or false: off, exactly as without it.
 #
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
@@ -69,6 +101,9 @@ NS="nextg-demo"
 VARIANT="${DEMO_VARIANT:-}"
 [[ -z "${VARIANT}" || "${VARIANT}" =~ ${NAME_RE} ]] \
   || { echo "DEMO_VARIANT must be [a-z0-9-]+" >&2; exit 2; }
+SKIP_INET="${KIND_SKIP_INTERNET_TCP:-false}"
+[[ "${SKIP_INET}" == true || "${SKIP_INET}" == false ]] \
+  || { echo "KIND_SKIP_INTERNET_TCP must be true or false" >&2; exit 2; }
 if [[ "${KEY}" == off ]]; then
   [[ "${MODE}" == off ]] || { echo "the demo-off control is: $0 off off" >&2; exit 2; }
   [[ -z "${VARIANT}" ]] || { echo "the demo-off control takes no DEMO_VARIANT" >&2; exit 2; }
@@ -127,6 +162,29 @@ teardown() {
 trap on_exit EXIT
 
 kubectl cluster-info >/dev/null 2>&1 || fail_env "cannot reach cluster ${KUBE_CONTEXT}"
+# KIND_SKIP_INTERNET_TCP=true: kind only. kind starts every node's kubelet
+# with a kind://<provider>/<cluster>/<node> providerID. EKS nodes carry
+# aws:///..., and the providerID is immutable once set. Every node must
+# match, and an empty or unreadable node list refuses too.
+KIND_NODES=""
+KIND_LINUXKIT=no
+if [[ "${SKIP_INET}" == true ]]; then
+  if ! nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.providerID}{"\t"}{.status.nodeInfo.kernelVersion}{"\n"}{end}' 2>/dev/null)"; then
+    # Unreadable is not "no node": ask once more for kubectl's own error.
+    nodes_err="$(kubectl get nodes -o name 2>&1 >/dev/null | tail -n 1)"
+    TORN_DOWN=true   # refused before deploying: nothing of ours to delete
+    fail_env "KIND_SKIP_INTERNET_TCP refused: cannot list the nodes of ${KUBE_CONTEXT} to check it is kind (kubectl get nodes failed: ${nodes_err:0:200}); the internet-TCP check is skipped only on kind"
+  fi
+  not_kind="$(awk -F'\t' 'NF && $2 !~ /^kind:\/\// { printf "%s%s providerID=%s", (n++ ? ", " : ""), $1, ($2 == "" ? "none" : $2) }' <<<"${nodes}")"
+  if [[ -z "${nodes}" || -n "${not_kind}" ]]; then
+    TORN_DOWN=true   # refused before deploying: nothing of ours to delete
+    fail_env "KIND_SKIP_INTERNET_TCP refused: ${KUBE_CONTEXT} is not a kind cluster (${not_kind:-no node listed}); the internet-TCP check is skipped only on kind"
+  fi
+  KIND_NODES="$(awk -F'\t' 'NF { printf "%s%s %s kernel %s", (n++ ? ", " : ""), $1, $2, $3 }' <<<"${nodes}")"
+  # Docker Desktop's VM kernel ends in -linuxkit: only there is the checksum
+  # fault established, so only then does the reason name it.
+  awk -F'\t' 'NF && $3 !~ /-linuxkit$/ { bad = 1 } END { exit bad }' <<<"${nodes}" && KIND_LINUXKIT=yes
+fi
 if kubectl get namespace "${NS}" >/dev/null 2>&1; then
   TORN_DOWN=true   # not ours: never delete a namespace this run did not create
   fail_env "namespace ${NS} already exists (another demo run?). Delete it or wait."
@@ -134,6 +192,9 @@ fi
 
 log "cluster=${KUBE_CONTEXT} namespace=${NS} overlay=${OVERLAY} key=${KEY} mode=${MODE}${VARIANT:+ variant=${VARIANT}}"
 log "artefacts: ${OUT}"
+if [[ "${SKIP_INET}" == true ]]; then
+  log "KIND_SKIP_INTERNET_TCP=true on kind (${KIND_NODES}): the base e2e's curl https is reported SKIPPED (environment) if it is the e2e's only failure"
+fi
 if [[ "${YES:-false}" != true ]]; then
   read -r -p "Deploy ${OVERLAY} into ${KUBE_CONTEXT}/${NS}? [y/N] " reply
   [[ "${reply}" =~ ^[Yy]$ ]] || { TORN_DOWN=true; log "aborted"; exit 2; }
@@ -219,7 +280,45 @@ if leaks="$(grep -rlE "${LEAK_RE}" "${OUT}" 2>/dev/null)" && [[ -n "${leaks}" ]]
   FAILS+=("credential pattern left in: ${leaks//$'\n'/ }")
 fi
 [[ "${DEPLOY_OK}" == true ]] || FAILS+=("deploy")
-[[ "${E2E_RC}" == 0 ]] || FAILS+=("base e2e (rc ${E2E_RC})")
+# KIND_SKIP_INTERNET_TCP=true: is the curl https the e2e's only failure, with
+# no HTTP response? The rule is mechanical (the #467 plan's §8), so no ping,
+# DNS, counter, smoke or TLS-gate regression, and no e2e that died part-way,
+# can pass as the known fault. Each condition is checked in turn and the first
+# one not met is named. Sets INET_RAW (the curl line as printed), INET_OTHER
+# (the other FAIL lines), INET_ONLY (yes|no) and INET_WHY (that condition).
+inet_skip_eval() {
+  local elog="$1" fails next http_re='^[1-9][0-9]{2}([^0-9]|$)'
+  INET_RAW="$(grep -E '^(PASS|FAIL)  curl --interface ' "${elog}" 2>/dev/null | head -n 1)"
+  INET_OTHER="$(grep '^FAIL ' "${elog}" 2>/dev/null | grep -cvE '^FAIL  curl --interface ')"
+  fails="$(grep -c '^FAIL ' "${elog}" 2>/dev/null)"
+  # curl's stderr and its -w '%{http_code}' arrive in either order: the line
+  # after the curl FAIL line can carry the status.
+  next="$(awk 'f { print; exit } /^FAIL  curl --interface / { f = 1 }' "${elog}" 2>/dev/null)"
+  INET_ONLY=no
+  if [[ "${E2E_RC}" != 1 ]]; then
+    INET_WHY="e2e rc ${E2E_RC}"
+  elif [[ "${fails:-0}" != 1 ]]; then
+    INET_WHY="${fails:-0} FAIL lines, ${INET_OTHER} of them not the curl https"
+  elif ! grep -qE '^FAIL  curl --interface [^ ]+ https://[^ ]+ \([^)]*\): (000|curl: \()' "${elog}"; then
+    INET_WHY="the FAIL line is not a curl https with no HTTP response (000 or a curl error)"
+  elif [[ "${next}" =~ ${http_re} ]]; then
+    INET_WHY="the curl https got HTTP status ${next:0:3}"
+  elif ! grep -q '^PASS  ping ' "${elog}"; then
+    INET_WHY="no PASS ping"
+  elif ! grep -q '^PASS  dig ' "${elog}"; then
+    INET_WHY="no PASS dig"
+  elif ! grep -qE '^e2e-internet PROFILE=[a-z0-9]+: FAIL \(1 step\(s\)\)$' "${elog}"; then
+    INET_WHY='no "e2e-internet PROFILE=<p>: FAIL (1 step(s))" summary, e2e incomplete'
+  else
+    INET_ONLY=yes; INET_WHY=""
+  fi
+}
+if [[ "${SKIP_INET}" == true ]]; then
+  inet_skip_eval "${OUT}/e2e-internet.log"
+  [[ "${E2E_RC}" == 0 || "${INET_ONLY}" == yes ]] || FAILS+=("base e2e (rc ${E2E_RC})")
+else
+  [[ "${E2E_RC}" == 0 ]] || FAILS+=("base e2e (rc ${E2E_RC})")
+fi
 [[ "${SCEN_RC}" == none || "${SCEN_RC}" == 0 ]] || FAILS+=("scenario (rc ${SCEN_RC})")
 metric_hits="$(cat "${OUT}"/metrics/*.prom 2>/dev/null | grep -c '^nextg_demo_enabled{' || true)"
 banner_hits="$(grep -c 'DEMO MODE ACTIVE' "${OUT}/log-chain.txt" || true)"
@@ -252,6 +351,23 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
     || echo "ue_image=${ue_image}"
   echo "deploy=${DEPLOY_OK} e2e_rc=${E2E_RC} scenario_rc=${SCEN_RC} scrapes=${scrapes}"
   echo "demo_banner_lines=${banner_hits} demo_prefix_lines=${prefix_hits} nextg_demo_enabled_series=${metric_hits}"
+  if [[ "${SKIP_INET}" == true ]]; then
+    # One line, chosen by the rule's result: SKIPPED only when it held.
+    if [[ "${INET_ONLY}" == yes ]]; then
+      if [[ "${KIND_LINUXKIT}" == yes ]]; then
+        cause="where Docker Desktop delivers inbound internet TCP with bad checksums"
+      else
+        cause="where the curl https got no HTTP response; the node kernel is not Docker Desktop's linuxkit, so the bad-checksum fault seen there is not established for this host"
+      fi
+      echo "SKIPPED (environment): internet TCP, the base e2e's curl https, not counted in VERDICT. Why: KIND_SKIP_INTERNET_TCP=true on kind cluster ${KUBE_CONTEXT} (${KIND_NODES}), ${cause} (nextgcore#2325, nextgsim#458 C1)"
+    elif [[ "${E2E_RC}" == 0 ]]; then
+      echo "internet TCP: PASS (KIND_SKIP_INTERNET_TCP=true, nothing skipped)"
+    else
+      echo "internet TCP: NOT SKIPPED (rule not met: ${INET_WHY})"
+    fi
+    echo "internet_tcp_raw=${INET_RAW:-none (no curl line in e2e-internet.log; e2e_rc=${E2E_RC})}"
+    echo "e2e_internet_tcp_only=${INET_ONLY} e2e_other_fail_lines=${INET_OTHER}"
+  fi
   if [[ ${#FAILS[@]} -eq 0 ]]; then echo "VERDICT: PASS"; else printf 'FAIL: %s\n' "${FAILS[@]}"; echo "VERDICT: FAIL"; fi
 } >"${OUT}/verdict.txt"
 teardown

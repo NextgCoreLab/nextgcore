@@ -22,8 +22,35 @@
 #   7. <key> <mode> (demo on): PASS with the banner in a pod log and the
 #      nextg_demo_enabled series inside >64 KiB of /metrics (a `cat | grep -q`
 #      SIGPIPE under pipefail would miss it); FAIL naming both without them
-# Needs bash, python3 and coreutils only. Exit 0 when all hold.
-# shellcheck disable=SC2016,SC2317  # check() evals its single-quoted conditions
+#   8. KIND_SKIP_INTERNET_TCP (#2325), the e2e stub printing e2e-internet.sh's
+#      step lines (FAKE_E2E names the failing steps, the other FAKE_E2E_* and
+#      FAKE_CURL_* knobs break one part of the rule at a time):
+#      - unset, empty or false, with the curl https the only failure: FAIL as
+#        today, and no environment line;
+#      - true on a kind node, the curl https the only failure with no HTTP
+#        response (curl: (28) with a 000 line after it, or 000curl: (28)):
+#        VERDICT: PASS, one environment line, the SKIPPED (environment) one with
+#        its reason (Docker Desktop named only when every kernel is linuxkit),
+#        the raw curl line in verdict.txt and in e2e-internet.log, e2e_rc=1
+#        kept;
+#      - true on kind, each condition of the rule broken alone (e2e rc 2;
+#        a second FAIL line the summary did not count; the FAIL not the curl;
+#        an HTTP 403 on the curl line or on the line after it; no ping line; no
+#        dig line; no summary; only an unanchored one): FAIL, and
+#        "internet TCP: NOT SKIPPED (rule not met: <that condition>)";
+#      - true on kind, ping, dig, the UPF counters or the NRF TLS gate failing
+#        too, the e2e exiting 2: FAIL, NOT SKIPPED; the scenario failing or the
+#        demo banner missing: FAIL;
+#      - true on kind with every step passing: PASS, "internet TCP: PASS", the
+#        raw PASS line kept;
+#      - true against an EKS node, a mixed kind and EKS node list or no node:
+#        exit 2, "is not a kind cluster"; an unreadable node list: exit 2
+#        naming kubectl's error; each before any deploy, kubeconfig removed,
+#        someone else's namespace kept;
+#      - any other value: exit 2
+# Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
+# Exit 0 when all hold.
+# shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
 set -uo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/demo-check.sh"
@@ -38,15 +65,55 @@ echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
 EOF
 cat > "${T}/deploy/eks/e2e-internet.sh" <<'EOF'
 #!/bin/bash
-echo "token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"; echo "e2e PASS"
+echo "token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
+# FAKE_E2E unset: a passing e2e. "die": an environment error (rc 2). Else the
+# comma-separated steps that FAIL, in e2e-internet.sh's line format. To break
+# one part of the KIND_SKIP_INTERNET_TCP rule at a time: FAKE_E2E_OMIT (steps
+# not printed at all), FAKE_E2E_STOP (die after that step: no summary, then
+# FAKE_E2E_TAIL as a last line), FAKE_E2E_COUNT (the summary's count),
+# FAKE_E2E_RC (the exit code), FAKE_CURL_CODE (the curl FAIL's result) and
+# FAKE_CURL_NEXT (the line after it; "none" for no line).
+case "${FAKE_E2E:-}" in
+  "") echo "e2e PASS"; exit 0 ;;
+  die) echo "ERROR no Running UE pod (app.kubernetes.io/name=ue) in nextg-demo" >&2; exit 2 ;;
+esac
+n=0
+step() {
+  if [[ ",${FAKE_E2E_OMIT:-}," != *",$1,"* ]]; then
+    if [[ ",${FAKE_E2E}," == *",$1,"* ]]; then
+      echo "FAIL  $3"; n=$((n + 1))
+      # The curl FAIL as on Docker Desktop kind (#1346): kubectl exec's own line follows.
+      if [[ "$1" == curl && "${FAKE_CURL_NEXT:-}" != none ]]; then echo "${FAKE_CURL_NEXT:-000command terminated with exit code 28}"; fi
+    else
+      echo "PASS  $2"
+    fi
+  fi
+  if [[ "$1" == "${FAKE_E2E_STOP:-}" ]]; then
+    if [[ -n "${FAKE_E2E_TAIL:-}" ]]; then echo "${FAKE_E2E_TAIL}"; fi
+    exit "${FAKE_E2E_RC:-1}"
+  fi
+}
+step ping "ping -I uesimtun0 -c 10 8.8.8.8: 0% loss" "ping -I uesimtun0 -c 10 8.8.8.8: 100% loss"
+step dig "dig @8.8.8.8 -b 10.45.0.2 example.com: 93.184.215.14" "dig @8.8.8.8 -b 10.45.0.2 example.com: no A record (;; connection timed out)"
+step curl "curl --interface uesimtun0 https://example.com (93.184.215.14): 200" \
+  "curl --interface uesimtun0 https://example.com (93.184.215.14): ${FAKE_CURL_CODE:-curl: (28) Connection timed out after 20002 milliseconds}"
+step upf "UPF data plane stats: UL 10->40 pkts, DL 8->38 pkts" "UPF data plane stats did not increase within 45s: UL 10->10, DL 8->8"
+step nrf-tls "8 NFs REGISTERED at the NRF over TLS" "NF -> NRF over TLS: amf not REGISTERED"
+echo
+if (( n == 0 )); then echo "e2e-internet PROFILE=demo: PASS"; exit "${FAKE_E2E_RC:-0}"; fi
+echo "e2e-internet PROFILE=demo: FAIL (${FAKE_E2E_COUNT:-${n}} step(s))"; exit "${FAKE_E2E_RC:-1}"
 EOF
 cat > "${T}/bin/kubectl" <<'EOF'
 #!/bin/bash
 case "$*" in
-  "config view"*) echo "apiVersion: v1" ;;
+  "config view"*) echo "apiVersion: v1"; echo "# ${FAKE_MARK}" ;;
   "cluster-info") ;;
   "get namespace nextg-demo") [[ -f "${FAKE_NS}" ]] || exit 1 ;;
   "delete namespace"*) rm -f "${FAKE_NS}" ;;
+  *"get nodes"*)
+    [[ -z "${FAKE_NODES_DENIED:-}" ]] \
+      || { echo 'Error from server (Forbidden): nodes is forbidden: User "demo" cannot list resource "nodes" in API group "" at the cluster scope' >&2; exit 1; }
+    printf '%b' "${FAKE_NODES:-}" ;;
   *"{.image}"*)
     printf 'amf-1\treg/nextg/amf:core-tag \ngnb-1\treg/nextg/gnb:sim-tag \n'
     if [[ -n "${FAKE_UE_TAG:-}" ]]; then printf 'ue-1\treg/nextg/ue:%s \n' "${FAKE_UE_TAG}"; fi ;;
@@ -74,8 +141,21 @@ esac
 EOF
 chmod +x "${T}/bin/kubectl" "${T}"/deploy/eks/*.sh "${T}/k8s/demo-check.sh"
 
-run() { PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
-kcfgs() { find "${T}/tmp" -name 'nextg-demo-kcfg-*' | wc -l; }
+# demo-check.sh's private kubeconfig comes from `mktemp -t`: under TMPDIR with
+# GNU mktemp, in the per-user temp dir on macOS (which ignores TMPDIR). The
+# stub writes this run's marker into it, so only this self-test's files count.
+probe="$(TMPDIR="${T}/tmp" mktemp -t nextg-demo-probe-XXXXXX)"; KDIR="$(dirname "${probe}")"; rm -f "${probe}"
+MARK="demo-check-selftest ${T}"
+cleanup() {   # also any kubeconfig a broken demo-check.sh left behind
+  local f
+  for f in "${KDIR}"/nextg-demo-kcfg-*; do
+    if [[ -e "${f}" ]] && grep -qF "${MARK}" "${f}"; then rm -f -- "${f}"; fi
+  done
+  rm -rf -- "${T}"
+}
+trap cleanup EXIT
+run() { PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
+kcfgs() { grep -lF "${MARK}" "${KDIR}"/nextg-demo-kcfg-* 2>/dev/null | wc -l | tr -d ' '; }
 bad=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
 
@@ -101,13 +181,15 @@ check "scrubbed run: no ue_image= without a ue pod" '! grep -q "^ue_image=" "${L
 check "scrubbed run: VERDICT: PASS, teardown=ok" 'grep -q "VERDICT: PASS" "${L}/verdict.txt" && grep -q "teardown=ok" "${L}/verdict.txt"'
 check "scrubbed run: no token or JWT in any artefact" \
   '! grep -rqE "Bearer [A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\." "${L}/"'
-check "scrubbed run: artefacts mode 600" '[[ $(stat -c %a "${L}/deploy.log") == 600 ]]'
+perm() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }   # GNU, then BSD
+check "scrubbed run: artefacts mode 600" '[[ $(perm "${L}/deploy.log") == 600 ]]'
 
 mkdir -p "${T}/deploy/eks/overlays/demo-k1"
 : > "${T}/deploy/eks/overlays/demo-k1/kustomization.yaml"
 cat > "${T}/deploy/eks/overlays/demo-k1/scenario.sh" <<'EOF'
 #!/bin/bash
 echo "scenario mode=${DEMO_MODE} variant=${DEMO_VARIANT}" > "${OUT}/scenario-env.txt"
+exit "${FAKE_SCEN_RC:-0}"
 EOF
 chmod +x "${T}/deploy/eks/overlays/demo-k1/scenario.sh"
 YES=true DEMO_VARIANT=fault-x run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
@@ -142,7 +224,127 @@ YES=true FAKE_DEMO=k1=other run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; 
 check "demo on with another mode's banner and series: FAIL" \
   '[[ ${rc} == 1 ]] && grep -q "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt" && grep -q "FAIL: no nextg_demo_enabled{demo=k1,mode=on} series" "${L}/verdict.txt"'
 
-sed -i 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh"
+# KIND_SKIP_INTERNET_TCP (#2325): the base e2e's curl https on Docker Desktop kind.
+KIND_NODE='kind-control-plane\tkind://docker/kind/kind-control-plane\t7.0.12-linuxkit\n'
+KIND_HOST_NODE='kind-worker\tkind://docker/kind/kind-worker\t6.8.0-49-generic\n'
+EKS_NODE='ip-10-0-1-23.ec2.internal\taws:///us-west-2a/i-0abc1234def567890\t6.1.115-126.197.amzn2023.aarch64\n'
+CURL_FAIL='FAIL  curl --interface uesimtun0 https://example.com (93.184.215.14): curl: (28) Connection timed out after 20002 milliseconds'
+SKIP_HEAD="SKIPPED (environment): internet TCP, the base e2e's curl https, not counted in VERDICT. Why: KIND_SKIP_INTERNET_TCP=true on kind cluster devtest1 (kind-control-plane kind://docker/kind/kind-control-plane kernel 7.0.12-linuxkit), where Docker Desktop delivers inbound internet TCP with bad checksums"
+NOT_LINUXKIT="where the curl https got no HTTP response; the node kernel is not Docker Desktop's linuxkit, so the bad-checksum fault seen there is not established for this host"
+NOT_CURL="the FAIL line is not a curl https with no HTTP response (000 or a curl error)"
+NO_SUMMARY='no "e2e-internet PROFILE=<p>: FAIL (1 step(s))" summary, e2e incomplete'
+L="${T}/out/off/off/latest"
+skipline() { grep '^SKIPPED (environment): ' "${L}/verdict.txt"; }
+inetline() { grep -E '^(SKIPPED \(environment\)|internet TCP): ' "${L}/verdict.txt"; }
+
+for v in unset "" false; do
+  if [[ "${v}" == unset ]]; then
+    YES=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  else
+    YES=true KIND_SKIP_INTERNET_TCP="${v}" FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  fi
+  check "flag ${v:-empty}, curl https the only e2e failure: FAIL as today" \
+    '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL" "${L}/verdict.txt"'
+  check "flag ${v:-empty}: no environment line in verdict.txt" '! grep -qE "SKIPPED|internet_tcp|internet TCP" "${L}/verdict.txt"'
+done
+
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, kind, curl https the only e2e failure: exit 0, VERDICT: PASS, no FAIL line" \
+  '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && ! grep -q "^FAIL" "${L}/verdict.txt"'
+check "flag on: the item is SKIPPED (environment), with why, and it is the only environment line" \
+  '[[ "$(inetline)" == "${SKIP_HEAD} (nextgcore#2325, nextgsim#458 C1)" ]]'
+check "flag on: the raw curl line in verdict.txt and in e2e-internet.log" \
+  'grep -qxF "internet_tcp_raw=${CURL_FAIL}" "${L}/verdict.txt" && grep -qxF "${CURL_FAIL}" "${L}/e2e-internet.log"'
+check "flag on: e2e_rc=1 kept, the rule result recorded" \
+  'grep -q " e2e_rc=1 " "${L}/verdict.txt" && grep -qx "e2e_internet_tcp_only=yes e2e_other_fail_lines=0" "${L}/verdict.txt"'
+check "flag on: the run log names the kind node" 'grep -q "KIND_SKIP_INTERNET_TCP=true on kind (kind-control-plane kind://" "${L}/run.log"'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_CURL_CODE='000curl: (28) Connection timed out after 20002 milliseconds' FAKE_CURL_NEXT=none \
+  FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, the curl https as 000curl: (28) on one line (seen live): SKIPPED, PASS" \
+  '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && [[ -n "$(skipline)" ]]'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}${KIND_HOST_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, a kind node without a linuxkit kernel: SKIPPED, the reason does not name Docker Desktop as the cause" \
+  '[[ ${rc} == 0 ]] && skipline | grep -qF "kernel 6.8.0-49-generic), ${NOT_LINUXKIT} (nextgcore#2325" && ! skipline | grep -q "where Docker Desktop delivers"'
+
+# Every part of the rule alone (R1 M1): each log breaks exactly one
+# condition, so it FAILs only through that condition, which the NOT SKIPPED
+# line names.
+notskipped() {   # <label> <expected e2e rc> <expected condition> <run env...>
+  local erc="$2" why="$3"
+  YES=true KIND_SKIP_INTERNET_TCP=true FAKE_NODES="${KIND_NODE}" run env "${@:4}" "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  check "flag on, $1: FAIL, NOT SKIPPED naming it" \
+    '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc ${erc})" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: NOT SKIPPED (rule not met: ${why})" ]] && grep -q "^e2e_internet_tcp_only=no " "${L}/verdict.txt"'
+}
+notskipped "a complete curl-only log but e2e rc 2 (rc)" 2 "e2e rc 2" FAKE_E2E=curl FAKE_E2E_RC=2
+notskipped "a FAIL line the summary did not count (one FAIL line)" 1 "2 FAIL lines, 1 of them not the curl https" \
+  FAKE_E2E=curl,upf FAKE_E2E_COUNT=1
+notskipped "curl https passes, only the UPF fails (the curl https line)" 1 "${NOT_CURL}" FAKE_E2E=upf
+notskipped "the curl https got HTTP 403 (no HTTP response)" 1 "${NOT_CURL}" FAKE_E2E=curl FAKE_CURL_CODE=403 FAKE_CURL_NEXT=none
+notskipped "a curl error, then HTTP 403 on the next line (no HTTP response)" 1 "the curl https got HTTP status 403" \
+  FAKE_E2E=curl 'FAKE_CURL_CODE=curl: (56) Recv failure: Connection reset by peer' FAKE_CURL_NEXT=403
+notskipped "no ping line at all (PASS ping)" 1 "no PASS ping" FAKE_E2E=curl FAKE_E2E_OMIT=ping
+notskipped "no dig line at all (PASS dig)" 1 "no PASS dig" FAKE_E2E=curl FAKE_E2E_OMIT=dig
+notskipped "the e2e died after the curl https, rc 1, no summary (summary)" 1 "${NO_SUMMARY}" FAKE_E2E=curl FAKE_E2E_STOP=curl
+notskipped "no summary, a nested line ending in one (anchored summary)" 1 "${NO_SUMMARY}" \
+  FAKE_E2E=curl FAKE_E2E_STOP=curl 'FAKE_E2E_TAIL=  6g-smoke PROFILE=demo: FAIL (1 step(s))'
+
+for other in ping dig upf nrf-tls; do
+  YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E="curl,${other}" FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  check "flag on, curl https and ${other} fail: FAIL, NOT SKIPPED" \
+    '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL" "${L}/verdict.txt" && grep -qx "e2e_internet_tcp_only=no e2e_other_fail_lines=1" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: NOT SKIPPED (rule not met: 2 FAIL lines, 1 of them not the curl https)" ]]'
+done
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=ping FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, ping fails and curl https passes: FAIL, NOT SKIPPED" \
+  '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && grep -q "^internet_tcp_raw=PASS  curl " "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: NOT SKIPPED (rule not met: ${NOT_CURL})" ]]'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=die FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, the e2e exits 2: FAIL, no curl line to report, NOT SKIPPED" \
+  '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc 2)" "${L}/verdict.txt" && grep -qx "internet_tcp_raw=none (no curl line in e2e-internet.log; e2e_rc=2)" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: NOT SKIPPED (rule not met: e2e rc 2)" ]]'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=all-pass FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "flag on, every e2e step passes: PASS, internet TCP: PASS, the raw PASS line kept" \
+  '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: PASS (KIND_SKIP_INTERNET_TCP=true, nothing skipped)" ]] && grep -qx "internet_tcp_raw=PASS  curl --interface uesimtun0 https://example.com (93.184.215.14): 200" "${L}/verdict.txt" && grep -qx "e2e_internet_tcp_only=no e2e_other_fail_lines=0" "${L}/verdict.txt"'
+
+L="${T}/out/k1/on/latest"
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" FAKE_DEMO=k1=on run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?
+check "flag on, demo on with banner and series: PASS" '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && [[ -n "$(skipline)" ]]'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" FAKE_DEMO=k1=on FAKE_SCEN_RC=3 run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?
+check "flag on, the scenario fails: FAIL naming it" '[[ ${rc} == 1 ]] && grep -qx "FAIL: scenario (rc 3)" "${L}/verdict.txt"'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?
+check "flag on, demo on without a banner: FAIL naming it" \
+  '[[ ${rc} == 1 ]] && grep -qx "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt"'
+
+L="${T}/out/off/off/latest"
+NOT_KIND="KIND_SKIP_INTERNET_TCP refused: devtest1 is not a kind cluster ("
+refused() {   # <label> <refusal text> <run env...>: refused before deploying, nothing left behind
+  local refusal="$2"
+  rm -rf "${T}/out/off/off"
+  YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl run env "${@:3}" "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  check "flag on, $1: exit 2 with the named refusal" '[[ ${rc} == 2 ]] && grep -qF "${refusal}" "${L}/run.log"'
+  check "flag on, $1: nothing deployed, no verdict, kubeconfig removed" \
+    '[[ ! -e "${L}/deploy.log" && ! -e "${L}/verdict.txt" && $(kcfgs) == 0 ]]'
+}
+refused "an EKS node" "${NOT_KIND}" FAKE_NODES="${EKS_NODE}"
+check "flag on, an EKS node: the refusal names its providerID" \
+  'grep -q "(ip-10-0-1-23.ec2.internal providerID=aws:///us-west-2a/i-0abc1234def567890)" "${L}/run.log"'
+refused "a kind node and an EKS node" "${NOT_KIND}" FAKE_NODES="${KIND_NODE}${EKS_NODE}"
+refused "no node listed" "${NOT_KIND}" FAKE_NODES=
+check "flag on, no node listed: says so" 'grep -q "(no node listed)" "${L}/run.log"'
+refused "an unreadable node list" "KIND_SKIP_INTERNET_TCP refused: cannot list the nodes of devtest1 to check it is kind (kubectl get nodes failed: " \
+  FAKE_NODES="${KIND_NODE}" FAKE_NODES_DENIED=1
+check "flag on, an unreadable node list: names kubectl's error, not \"no node listed\"" \
+  'grep -qF "(kubectl get nodes failed: Error from server (Forbidden): nodes is forbidden: User " "${L}/run.log" && ! grep -q "no node listed" "${L}/run.log"'
+touch "${T}/ns"
+refused "an EKS node, with someone else's namespace up" "${NOT_KIND}" FAKE_NODES="${EKS_NODE}"
+check "flag on, refused: someone else's namespace not deleted" '[[ -f ${T}/ns ]]'
+refused "an unreadable node list, with someone else's namespace up" "cannot list the nodes of devtest1" \
+  FAKE_NODES="${KIND_NODE}" FAKE_NODES_DENIED=1
+check "flag on, refused as unreadable: someone else's namespace not deleted" '[[ -f ${T}/ns ]]'
+rm -f "${T}/ns"
+YES=true KIND_SKIP_INTERNET_TCP=yes run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "KIND_SKIP_INTERNET_TCP=yes: exit 2" '[[ ${rc} == 2 ]]'
+
+# GNU and BSD sed both take -i with an attached suffix.
+sed -i.orig 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh" \
+  && rm -f "${T}/k8s/demo-check.sh.orig"
 YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 L="${T}/out/off/off/latest"
 check "unscrubbed run: FAIL naming the leak" \
