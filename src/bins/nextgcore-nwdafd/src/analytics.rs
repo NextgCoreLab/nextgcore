@@ -510,29 +510,43 @@ impl AnalyticsEngine {
         self.cell_locations.get(&cell_id)
     }
 
-    /// Returns a mobility prediction for a UE (simplified: next cell = most-visited)
+    /// Predicts a UE's next cell from its cell history: the cell it moved to most
+    /// often from the cell it is in now. Only the transitions out of the current
+    /// cell count (a first-order transition count over the held history), not how
+    /// often each cell was visited.
+    ///
+    /// #2328: a tie goes to the candidate whose latest transition out of the
+    /// current cell is the most recent in the history (report order). The answer
+    /// depends on the history alone; before, it followed `HashMap` iteration
+    /// order, which differs from one process (and one map) to the next.
+    ///
+    /// `prediction_probability` is the predicted cell's share of the transitions
+    /// out of the current cell. With none yet, `predicted_next_cell` is `None` and
+    /// the probability 0.
     pub fn predict_mobility(&self, supi: &str) -> Option<UeMobilityPrediction> {
         let history = self.ue_cells.get(supi)?;
-        if history.is_empty() {
-            return None;
-        }
-        let current_cell = history.last().expect("value expected").0;
+        let current_cell = history.last()?.0;
 
-        // Count transitions to find most likely next cell
-        let mut next_counts: HashMap<u64, u32> = HashMap::new();
-        for i in 0..history.len().saturating_sub(1) {
-            if history[i].0 == current_cell {
-                *next_counts.entry(history[i + 1].0).or_default() += 1;
+        // Per candidate next cell: the transitions into it from the current cell,
+        // and the history index of the latest one.
+        let mut next_counts: HashMap<u64, (u32, usize)> = HashMap::new();
+        for (i, step) in history.windows(2).enumerate() {
+            if step[0].0 == current_cell {
+                let (count, latest) = next_counts.entry(step[1].0).or_default();
+                *count += 1;
+                *latest = i;
             }
         }
 
+        // Most transitions, then the most recent one. No two candidates share a
+        // latest index, so the key is unique and the map's order cannot matter.
         let (next_cell, count) = next_counts
             .iter()
-            .max_by_key(|(_, c)| *c)
-            .map(|(c, n)| (Some(*c), *n))
+            .max_by_key(|(_, &(count, latest))| (count, latest))
+            .map(|(&cell, &(count, _))| (Some(cell), count))
             .unwrap_or((None, 0));
 
-        let total = next_counts.values().sum::<u32>().max(1);
+        let total = next_counts.values().map(|&(n, _)| n).sum::<u32>().max(1);
         let probability = count as f64 / total as f64;
 
         Some(UeMobilityPrediction {
@@ -685,6 +699,70 @@ mod tests {
         assert_eq!(pred.current_cell, 2); // last cell is 2
                                           // From cell 2, most transitions go to cell 1
         assert_eq!(pred.predicted_next_cell, Some(1));
+    }
+
+    /// #2328: a tie between candidate next cells goes to the most recent
+    /// transition out of the current cell, the same way on every call. Each call
+    /// builds a fresh `HashMap` (a fresh `RandomState`), and 49 tied candidates
+    /// give its iteration order room to differ, so a pick that followed the map
+    /// would not come out the same 200 times.
+    ///
+    /// REVERT-VERIFIED: with the code before #2328 (the tie left to `max_by_key`
+    /// over the map's order), this fails at "49 cells tied at one transition each"
+    /// (cell 21, 23 or 48 in three runs); ranking by recency alone, at "7 moved
+    /// last of the two".
+    #[test]
+    fn a_tie_between_next_cells_goes_to_the_most_recent_transition_2328() {
+        let predict = |cells: &[u64]| {
+            let mut engine = AnalyticsEngine::new();
+            for (t, &cell) in cells.iter().enumerate() {
+                engine.ingest_ue_cell("imsi-001010000002328", cell, t as u64);
+            }
+            engine
+                .predict_mobility("imsi-001010000002328")
+                .expect("a history is held")
+        };
+
+        // From cell 1000 to each of 49 cells once, in order, back to 1000 each
+        // time: the last of them is the most recent.
+        let current = 1000;
+        let mut tied = Vec::new();
+        for next in 1..=49 {
+            tied.extend([current, next]);
+        }
+        tied.push(current);
+        for _ in 0..200 {
+            let pred = predict(&tied);
+            assert_eq!(
+                pred.predicted_next_cell,
+                Some(49),
+                "49 cells tied at one transition each"
+            );
+            assert!((pred.prediction_probability - 1.0 / 49.0).abs() < 1e-12);
+        }
+
+        // The issue's example: B→A, then B→C, now in B. C is the more recent.
+        let (a, b, c) = (0xA, 0xB, 0xC);
+        for _ in 0..200 {
+            let pred = predict(&[b, a, b, c, b]);
+            assert_eq!(
+                (pred.current_cell, pred.predicted_next_cell),
+                (b, Some(c)),
+                "the issue's B→A, B→C example"
+            );
+            assert_eq!(pred.prediction_probability, 0.5);
+        }
+
+        // The count comes first: 7 and 8 have two transitions each, 9 only one,
+        // though 9's is the most recent of all. Of 7 and 8, the one that moved
+        // last wins.
+        for _ in 0..200 {
+            let pred = predict(&[5, 7, 5, 8, 5, 8, 5, 7, 5, 9, 5]);
+            assert_eq!(pred.predicted_next_cell, Some(7), "7 moved last of the two");
+            let pred = predict(&[5, 7, 5, 8, 5, 7, 5, 8, 5, 9, 5]);
+            assert_eq!(pred.predicted_next_cell, Some(8), "8 moved last of the two");
+            assert_eq!(pred.prediction_probability, 0.4);
+        }
     }
 
     /// #1428: past the bound, the SUPI reported least recently is evicted with
