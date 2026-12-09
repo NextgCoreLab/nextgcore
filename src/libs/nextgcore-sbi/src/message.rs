@@ -475,6 +475,25 @@ impl SbiHttpMessage {
         self.set_header(custom_header::PRODUCER_ID, producer_id);
     }
 
+    /// #2312: name `nf_instance_id` as the producer of this response, in the
+    /// `3gpp-Sbi-Producer-Id` header's `nfinst=<id>` form (TS 29.500 §5.2.3.2.8).
+    pub fn set_producer_nf_instance_id(&mut self, nf_instance_id: &str) {
+        self.set_producer_id(format!("nfinst={nf_instance_id}"));
+    }
+
+    /// #2312: the NF instance ID the `3gpp-Sbi-Producer-Id` header names, its
+    /// `nfinst` parameter (TS 29.500 §5.2.3.2.8), lowercased. `None` without the
+    /// header, or when the header has no non-empty `nfinst`: a value that does not
+    /// follow the ABNF names no producer.
+    pub fn producer_nf_instance_id(&self) -> Option<String> {
+        self.producer_id()?.split(';').find_map(|param| {
+            let (key, value) = param.split_once('=')?;
+            let value = value.trim();
+            (key.trim().eq_ignore_ascii_case("nfinst") && !value.is_empty())
+                .then(|| value.to_ascii_lowercase())
+        })
+    }
+
     /// Get the `3gpp-Sbi-Discovery-target-nf-type` header value.
     pub fn discovery_target_nf_type(&self) -> Option<&String> {
         self.get_header(discovery_header::TARGET_NF_TYPE)
@@ -1464,6 +1483,44 @@ pub struct InvalidParam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2312: the Producer-Id is written in TS 29.500 §5.2.3.2.8's `nfinst=` form
+    /// and read back as its `nfinst`, lowercased, whatever other parameters ride
+    /// with it. A header without an `nfinst` names no producer.
+    ///
+    /// REVERT-VERIFIED: writing the bare ID fails at the header's value; reading a
+    /// bare value as the ID, at the bare UUID case.
+    #[test]
+    fn the_producer_nf_instance_id_round_trips_and_parses_the_abnf_2312() {
+        let mut http = SbiHttpMessage::new();
+        assert_eq!(http.producer_nf_instance_id(), None, "no header");
+        http.set_producer_nf_instance_id("54804518-4191-46B3-955C-AC631F953ED8");
+        assert_eq!(
+            http.producer_id().map(String::as_str),
+            Some("nfinst=54804518-4191-46B3-955C-AC631F953ED8")
+        );
+        assert_eq!(
+            http.producer_nf_instance_id().as_deref(),
+            Some("54804518-4191-46b3-955c-ac631f953ed8")
+        );
+        for (value, want) in [
+            (
+                "nfinst=54804518-4191-46b3-955c-ac631f953ed8; nfservinst=xyz",
+                Some("54804518-4191-46b3-955c-ac631f953ed8"),
+            ),
+            (
+                "nfservinst=xyz ; NFINST = abc ; nfset=set1.smfset",
+                Some("abc"),
+            ),
+            ("nfservinst=xyz", None),
+            ("nfinst=", None),
+            ("54804518-4191-46b3-955c-ac631f953ed8", None),
+            ("", None),
+        ] {
+            http.set_producer_id(value);
+            assert_eq!(http.producer_nf_instance_id().as_deref(), want, "{value:?}");
+        }
+    }
 
     #[test]
     fn test_sbi_header() {

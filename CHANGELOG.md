@@ -17,6 +17,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `add /reportingOptions/expiry` (#2133), which a udmd from before #2133 answers 400. nefd falls
   back once to the whole-object form, which keeps legs alive across a rolling upgrade but replaces
   the UDM's other `reportingOptions` members, so upgrade udmd first.
+- **Upgrade smfd before amfd, or both together** (#2312). An amfd with #2312 releases a PDU
+  session with a recorded SMF instance on a 404 CONTEXT_NOT_FOUND only when the answer's
+  `3gpp-Sbi-Producer-Id` names that instance. An smfd from before #2312 names no producer, so
+  until smfd is upgraded, a session its SMF lost is kept as a failed re-activation instead of
+  being released. The check assumes SMF instance IDs are unique per network (nextgcore#2331).
 
 ### Added
 - udmd's durable state file (#1836) gets a volume on Kubernetes (#1885). The Helm chart's

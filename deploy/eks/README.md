@@ -313,14 +313,39 @@ timeout to the dead pod. amfd now follows the instance ID, never another
 instance.
 
 A 404 CONTEXT_NOT_FOUND releases the session (see "SMF durable state") only when
-it comes from an endpoint known to be the session's SMF: its instance found there
-in the discovery cache or at the NRF, or an address that names a single SMF (for
-example `SMF_SBI_ADDR` in a deployment without an NRF). A 404 releases nothing
-when it comes from the recorded endpoint of an instance nobody lists, from an
-endpoint that several discovered SMFs shared when the session was created, or
-from another instance after a #664 resend: another SMF may hold that address by
-then. Even a verified endpoint can be another SMF if the cache is stale and the
-IP was reused; only a check of the producer's identity would close that.
+it comes from the session's own SMF (#2312):
+
+- **A session with a recorded SMF instance:** the answer's `3gpp-Sbi-Producer-Id`
+  header (TS 29.500 §5.2.3.2.8) must name that instance. smfd names itself in
+  every Nsmf_PDUSession answer. The producer's own word covers the case no
+  endpoint check can: the discovery cache still names the instance at an IP that
+  another SMF has taken, before the NRF reports the move.
+- **A session without one:** its endpoint must be the configured `SMF_SBI_ADDR`
+  target (the one-SMF topology without an NRF). It must not be one that several
+  discovered SMFs shared when the session was created, nor one that several
+  discovered SMFs serve now. The second check covers a session restored from a
+  store record written before #2309, which records no sharing.
+
+A 404 releases nothing in these cases:
+
+- it names another producer, or none (an SMF that does not send the header: an
+  smfd from before #2312, or another vendor's);
+- it comes from an instance-less session's other address, for example the old
+  pod IP of a session restored from a store record written before #2309;
+- it comes from another instance after a #664 resend.
+
+The UE then gets a failed re-activation and keeps the session.
+
+Upgrade smfd before amfd, or both together. An amfd with #2312 does not trust a
+404 without a `3gpp-Sbi-Producer-Id` for a session with a recorded SMF instance.
+So until smfd is upgraded, a session its SMF lost is kept as a failed
+re-activation instead of being released.
+
+The producer check assumes each SMF's instance ID is unique per network, as TS
+29.510 requires: a 404 from another SMF that carries the same ID is trusted.
+The shipped manifests and compose files all pin one ID
+(`NEXTGCORE_SMF_INSTANCE_ID`), so give each stack that shares a pod network its
+own (nextgcore#2331).
 
 The amf, gnb and upf Services are **headless** (`patches/headless-services.yaml`)
 so the names resolve to pod IPs: that is what lets a moved pod be noticed, and
@@ -544,7 +569,8 @@ over an `emptyDir` does too. The old smfd kept the PFCP association and sent no
 the old association's sessions. amfd finds out at each session's next SMF
 exchange: the DEACTIVATED of an AN release, a release the gNB reports, or the
 ACTIVATING of a Service Request or registration update. The new smfd answers 404
-CONTEXT_NOT_FOUND, and amfd releases the session locally. The Service Accept or Registration Accept then
+CONTEXT_NOT_FOUND, naming itself as the producer (#2312), and amfd releases the
+session locally. The Service Accept or Registration Accept then
 carries a PDU session status IE without that session, so the UE releases it too
 (TS 24.501 §5.6.1.4.1) and can establish a new one (#2309).
 

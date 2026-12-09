@@ -2162,10 +2162,12 @@ fn smf_failing_over(e: &crate::sbi_path::SbiError) -> bool {
         crate::sbi_path::SbiError::SmfRefused {
             status: 500,
             cause: Some(c),
+            ..
         } => c == "NF_FAILOVER",
         crate::sbi_path::SbiError::SmfRefused {
             status: 504,
             cause: Some(c),
+            ..
         } => c == "UPF_NOT_RESPONDING",
         _ => false,
     }
@@ -13708,8 +13710,8 @@ impl NgapServer {
             )
             .await
             {
-                // R1 M1 on #2311: only the session's own SMF can say it lost it.
-                Err(e) if smf.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                // #2312: only the session's own SMF, as its Producer-Id shows, can say it lost it.
+                Err(e) if crate::sbi_path::sm_context_lost_at(&e, &smf) => {
                     JoinAnswer::SmContextLost { sm_ref }
                 }
                 result => JoinAnswer::Activated(
@@ -15294,8 +15296,8 @@ impl NgapServer {
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (NG Reset)"
                         ),
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        // R1 M1 on #2311: only the session's own SMF can say so.
-                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                        // #2312: only the session's own SMF, as its Producer-Id shows, can say so.
+                        Err(e) if crate::sbi_path::sm_context_lost_at(&e, &at) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id,
@@ -15412,8 +15414,8 @@ impl NgapServer {
                             "UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (AN release)"
                         ),
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        // R1 M1 on #2311: only the session's own SMF can say so.
-                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                        // #2312: only the session's own SMF, as its Producer-Id shows, can say so.
+                        Err(e) if crate::sbi_path::sm_context_lost_at(&e, &at) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id,
@@ -20630,12 +20632,7 @@ impl NgapServer {
     }
 
     fn smf_sbi_target() -> (String, u16) {
-        let host = std::env::var("SMF_SBI_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string());
-        let port: u16 = std::env::var("SMF_SBI_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(7777);
-        (host, port)
+        crate::sbi_path::smf_sbi_target()
     }
 
     /// Build a PathSwitchRequestAcknowledge's switched list from the SMF's ANSWERS (#70).
@@ -21511,8 +21508,8 @@ impl NgapServer {
                     .await
                     {
                         // #2309: the SMF lost the session; the NGAP task forgets it.
-                        // R1 M1 on #2311: only the session's own SMF can say so.
-                        Err(e) if at.verified && crate::sbi_path::sm_context_not_found(&e) => {
+                        // #2312: only the session's own SMF, as its Producer-Id shows, can say so.
+                        Err(e) if crate::sbi_path::sm_context_lost_at(&e, &at) => {
                             return Some(crate::sbi_offload::SbiOutcome::Smf(
                                 SmfAnswer::SmContextLost {
                                     amf_ue_ngap_id: ue,
