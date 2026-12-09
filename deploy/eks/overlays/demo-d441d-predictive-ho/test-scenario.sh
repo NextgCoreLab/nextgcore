@@ -19,6 +19,12 @@
 #   5. the model files are nextgsim's tools/d440b-model ones, byte for byte.
 #   6. nextgsim's scorer self-test (scripts/demo/test_d441d_score.py), the one
 #      scenario.sh scores with.
+#   7. d441d_table: an lsq seed counts only above the lead gate, A3_SLACK_MS
+#      (D441D_A3_SLACK_MS), and the failure names it; a3 is not lead-gated. The
+#      run path builds the table with it, once, from MIN of the seeds, and calls
+#      the scorer's table nowhere else. d441d_scorer_ok refuses a missing scorer
+#      and one from before nextgsim#467 PR 1 (no --min-lead-ms), takes
+#      nextgsim's, and runs before the first episode.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -170,6 +176,59 @@ ok "model/ is nextgsim's tools/d440b-model, byte for byte"
 [[ "${score_py}" == "${core}/../nextgsim/scripts/demo/d441d_score.py" ]] || not_ok "score_py ${score_py}"
 python3 -I "${sim}/scripts/demo/test_d441d_score.py" >"${work}/score.out" 2>&1 \
     && ok "nextgsim's d441d_score.py self-test passes" || { cat "${work}/score.out" >&2; not_ok "scorer self-test"; }
+
+# --- 7. the pass rule: the lead gate ---------------------------------------------------------
+# One scored seed per arm, the scorer's columns (compose run 20261209, lsq and a3
+# seed 1): the lsq seed's lead lower bound is 2992 ms.
+cols='seed\tarm\toutcome\tchain\tpredictor\tlead_lo_ms\tlead_hi_ms\ta3_lo_ms\ta3_hi_ms\ta3_report_ms\tpingpong\treturns\tfailures\tfallbacks\tstranded\texhausted\n'
+# shellcheck disable=SC2059  # the format is the fixed rows above
+printf "${cols}"'1\tlsq\tpredictive\tok\tlsq\t2992\t5592\t1796832898600\t1796832901200\t-\t0\t0\t0\t0\t0\t0\n' > "${work}/rows-lsq.tsv"
+# shellcheck disable=SC2059
+printf "${cols}"'1\ta3\ta3\tok\t-\t-\t-\t1796836724600\t1796836727200\t1796836725638\t0\t0\t0\t0\t0\t0\n' > "${work}/rows-a3.tsv"
+gate() { A3_SLACK_MS="$1"; shift; d441d_table "$@" > "${work}/table.out" 2>&1; }
+gate 250 lsq 1 1 "${work}/rows-lsq.tsv" && grep -qF '| 1/1 |' "${D}/table.md" \
+    && ok "d441d_table: lsq passes with its lead (2992 ms) above the 250 ms gate" \
+    || { cat "${work}/table.out" >&2; not_ok "lsq at a 250 ms gate"; }
+! gate 3000 lsq 1 1 "${work}/rows-lsq.tsv" \
+    && grep -qF 'fewer than 1 of 1 seeds passed (chained with lead lower bound > 3000 ms)' "${work}/table.out" \
+    && grep -qF 'lead lower bound > 3000 ms on 0/1 seeds' "${D}/table.md" \
+    && ok "d441d_table: lsq fails with its lead below a 3000 ms gate, and says so" \
+    || { cat "${work}/table.out" >&2; not_ok "lsq at a 3000 ms gate"; }
+gate 3000 a3 1 1 "${work}/rows-a3.tsv" \
+    && ok "d441d_table: a3 is not lead-gated" || { cat "${work}/table.out" >&2; not_ok "a3 at a 3000 ms gate"; }
+! gate 250 a3 "1 2" 2 "${work}/rows-a3.tsv" \
+    && grep -qF 'fewer than 2 of 2 seeds passed (chained)' "${work}/table.out" \
+    && ok "d441d_table: a3's failure names only the chain" || { cat "${work}/table.out" >&2; not_ok "a3 failure wording"; }
+A3_SLACK_MS="${D441D_A3_SLACK_MS:-250}"
+# The run path (below the sourced return) tables the scored rows with d441d_table,
+# MIN of them, exactly once; the scorer's table is called only inside d441d_table.
+ret_line="$(grep -n 'then return 0; fi$' "${here}/scenario.sh" | head -1 | cut -d: -f1)"
+# shellcheck disable=SC2016  # the literal call, not an expansion
+call='d441d_table "${SCORE_ARM}" "${SEEDS[*]}" "${MIN}" "${rows}"'
+calls="$(grep -nxF "${call}" "${here}/scenario.sh" || true)"
+# shellcheck disable=SC2016
+[[ -n "${ret_line}" && "$(grep -c . <<< "${calls}")" == 1 && "${calls%%:*}" -gt "${ret_line}" ]] \
+    && [[ "$(grep -cF '"${score_py}" table --arm' "${here}/scenario.sh")" == 1 ]] \
+    && [[ "$(grep -c '^[^#]*d441d_table "' "${here}/scenario.sh")" == 1 ]] \
+    && ok "scenario.sh tables the run with d441d_table, MIN of the seeds, once, and the scorer nowhere else" \
+    || not_ok "scenario.sh's table call (want exactly one line: ${call}, after line ${ret_line:-?})"
+# shellcheck disable=SC2016
+printf '%s\n' 'import argparse, sys' 'p = argparse.ArgumentParser(); s = p.add_subparsers()' \
+    't = s.add_parser("table"); t.add_argument("--arm"); t.add_argument("rows")' 'p.parse_args()' \
+    > "${work}/old_score.py"
+scorer_out="$(score_py="${work}/old_score.py" d441d_scorer_ok)" && scorer_old=0 || scorer_old=$?
+scorer_none="$(score_py="${work}/none.py" d441d_scorer_ok)" && scorer_missing=0 || scorer_missing=$?
+# The run path checks it before the first episode (the first `for seed`).
+# shellcheck disable=SC2016
+pre="$(grep -nxF 'scorer_err="$(d441d_scorer_ok)" || die "${scorer_err}"' "${here}/scenario.sh" || true)"
+first_seed="$(grep -n '^for seed ' "${here}/scenario.sh" | head -1 | cut -d: -f1)"
+d441d_scorer_ok > "${work}/scorer.out" \
+    && [[ "$(grep -c . <<< "${pre}")" == 1 && "${pre%%:*}" -gt "${ret_line}" && -n "${first_seed}" \
+        && "${pre%%:*}" -lt "${first_seed}" ]] \
+    && [[ "${scorer_old}" == 1 && "${scorer_out}" == *"predates nextgsim#467 PR 1"* ]] \
+    && [[ "${scorer_missing}" == 1 && "${scorer_none}" == "no scorer at ${work}/none.py"* ]] \
+    && ok "d441d_scorer_ok: run before the first episode; takes nextgsim's scorer, refuses a missing one and one without --min-lead-ms" \
+    || { cat "${work}/scorer.out" >&2; echo "old: ${scorer_out}; missing: ${scorer_none}" >&2; not_ok "d441d_scorer_ok"; }
 
 bash -n "${here}/scenario.sh" && ok "scenario.sh parses" || not_ok "scenario.sh parse"
 echo "1..${n}"
