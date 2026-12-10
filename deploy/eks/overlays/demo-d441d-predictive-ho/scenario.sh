@@ -21,7 +21,10 @@
 # Arms (DEMO_MODE, DEMO_VARIANT):
 #   a3 | lsq | onnx    K seeds; pass: every arm chained on all K (lsq/onnx take
 #                      K-2 only for K >= 10: the 24-seed compose table; the
-#                      coordinator's ruling on the operator's decision, 2026-11-18)
+#                      coordinator's ruling on the operator's decision, 2026-11-18).
+#                      An lsq or onnx seed counts only when it also leads A3:
+#                      the lead's lower bound above D441D_A3_SLACK_MS (the lead
+#                      gate, nextgsim#467 plan §5)
 #   off                demo-check's demo-off arm: one seed, the base A3 handover
 #                      and no demo line (demo-check asserts the rest)
 #   lsq + invalid      gnb-west restarted with mode bogus: it must log UnknownMode
@@ -30,7 +33,8 @@
 #                      HandoverDemoConflict and not become Ready; then restored
 #   a3 + runtime-switch  one seed: before the route starts, `set mode=bogus` is
 #                      rejected and audited and `show` stays a3, then `set
-#                      mode=lsq` is audited; the seed must score as lsq
+#                      mode=lsq` is audited; the seed is scored as lsq, lead
+#                      gate included (SCORE_ARM=lsq)
 # Also captured: gnb-west's `nr-cli nwdaf-status`, `demo ... show` and `demo
 # metrics` (the gNB has no /metrics listener), the last as $OUT/metrics/gnb.prom,
 # which demo-check.sh reads with the NF scrapes (runtime-switch: taken before
@@ -40,7 +44,8 @@
 # A HandoverNotify more than D441D_EPISODE_S after the route start, or none, is a
 # failure (decision Q4); a `HandoverNotify ... rejected` does not end the wait.
 # Environment: D441D_SEEDS, D441D_EPISODE_S, D441D_SETTLE_S, D441D_PINGPONG_MS,
-# D441D_A3_SLACK_MS (a3: report vs the replica's range, default 250),
+# D441D_A3_SLACK_MS (a3: report vs the replica's range; lsq and onnx: the lead
+# gate; default 250),
 # D441D_SCORE (default ../nextgsim/scripts/demo/d441d_score.py).
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -108,10 +113,38 @@ d441d_banner() {
         || { fail "[gnb-west] no 'DEMO MODE ACTIVE: d441d-predictive-ho=$2' banner"; return 1; }
 }
 
+# d441d_table ARM SEEDS MIN ROWS: the arm's table from the episodes' rows, to
+# ${D}/table.md; it passes with MIN of the seeds (SEEDS, space-separated). An lsq
+# or onnx seed counts only when it also leads A3 by more than A3_SLACK_MS, the
+# slack the a3 arm gives the replica (d441d_score.py --min-lead-ms); a3 and off
+# need only the chain.
+d441d_table() {
+    local rule=chained seeds
+    read -r -a seeds <<< "$2"
+    case "$1" in lsq | onnx) rule="chained with lead lower bound > ${A3_SLACK_MS} ms" ;; esac
+    python3 -I "${score_py}" table --arm "$1" --seeds "$2" --min-chains "$3" \
+        --min-lead-ms "${A3_SLACK_MS}" "$4" > "${D}/table.md" \
+        || { fail "[$1] fewer than $3 of ${#seeds[@]} seeds passed (${rule})"; return 1; }
+}
+
+# d441d_scorer_ok: the scorer is there and its table takes --min-lead-ms
+# (nextgsim#467 PR 1). Checked before any episode runs: an older scorer would
+# otherwise surface only at the table, after every episode, as a gate failure.
+# Prints the reason and returns 1 when not.
+d441d_scorer_ok() {
+    local help
+    [[ -f "${score_py}" ]] \
+        || { echo "no scorer at ${score_py} (nextgsim checked out beside nextgcore?)"; return 1; }
+    help="$(python3 -I "${score_py}" table --help 2>&1)" \
+        || { echo "${score_py} table --help failed: ${help}"; return 1; }
+    [[ "${help}" == *--min-lead-ms* ]] \
+        || { echo "the scorer at ${score_py} predates nextgsim#467 PR 1 (its table has no --min-lead-ms)"; return 1; }
+}
+
 # Sourced by test-scenario.sh for the functions above; run, the checks below.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
-[[ -f "${score_py}" ]] || die "no scorer at ${score_py} (nextgsim checked out beside nextgcore?)"
+scorer_err="$(d441d_scorer_ok)" || die "${scorer_err}"
 VARIANT="${DEMO_VARIANT:-}"
 case "${DEMO_MODE}:${VARIANT}" in
     a3: | lsq: | onnx: | off: | lsq:invalid | lsq:conflict | a3:runtime-switch) ;;
@@ -291,8 +324,7 @@ for seed in "${SEEDS[@]}"; do
         --pingpong-ms "${PINGPONG_MS}" --a3-slack-ms "${A3_SLACK_MS}" | tee -a "${rows}"
 done
 
-python3 -I "${score_py}" table --arm "${SCORE_ARM}" --seeds "${SEEDS[*]}" --min-chains "${MIN}" "${rows}" > "${D}/table.md" \
-    || fail "[${SCORE_ARM}] fewer than ${MIN} of ${N} seeds held the chain"
+d441d_table "${SCORE_ARM}" "${SEEDS[*]}" "${MIN}" "${rows}"
 cat "${D}/table.md"
 (( fails == 0 )) && echo "D441D ${DEMO_MODE}${VARIANT:++${VARIANT}}: every assertion holds"
 (( fails == 0 ))
