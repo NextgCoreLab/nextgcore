@@ -2118,7 +2118,7 @@ These issues are open in this release:
     gNB/UE image build context, and the Grafana admin Secret (#1098, #1099, #1100 → PR #1104)
   - Every Service is ClusterIP; CI fails on any published port (#1365 → PR #1366)
   - deploy.sh stops on a failed Secret lookup instead of taking it for absent (PR #1380)
-  - Bound every nc -z wait probe with a 2 s connect timeout (#1506 → PR #1572)
+  - Every netcat wait probe sets a 2 s connect timeout with `-w 2` (#1506 → PR #1572)
   - Rollout waits fail fast on a crash-looping pod (#1651 → PR #1671)
 - **deploy**
   - The exposure check scans List items and ephemeralContainers (#1365 → PR #1370)
