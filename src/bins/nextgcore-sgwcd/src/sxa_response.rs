@@ -586,6 +586,8 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
         log::error!("S11 server not open: cannot answer the Create Session Request");
         return;
     };
+    // #2353: after the SEID is stored, before the MME's Create Session Response.
+    crate::context::race_point("csr_send");
     match s11_build::build_create_session_response(&sess, seq, server.restart_counter()) {
         Ok(response) => {
             if let Err(e) = server.send_response(peer, &response) {

@@ -34,7 +34,7 @@
 //! (step 4), the PGW is told the bearer was not created while the MME holds it. That
 //! needs the SGW-U to fail between two modifications it just accepted; it is logged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -94,12 +94,15 @@ pub(crate) fn in_flight(pgw_peer: SocketAddr, pgw_seq: u32) -> bool {
         p.values()
             .any(|r| r.pgw_peer == pgw_peer && r.pgw_seq == pgw_seq)
     }) || held()
+        .list
         .iter()
         .any(|h| h.pgw_peer == pgw_peer && h.msg.header.sequence_number == pgw_seq)
 }
 
 /// A Create Bearer Request for a session whose Sxa establishment is still in
-/// flight (#1283): it has no SGW-U SEID yet, so its rules cannot be installed.
+/// flight (#1283): it has no SGW-U SEID yet, so its rules cannot be installed; or
+/// the SEID is stored but the MME has not had the Create Session Response yet
+/// (#2353: the establishment is awaiting its drain).
 /// A PGW activating a bearer at attach (TS 23.401 §5.4.1, Annex F) sends it
 /// right after its Create Session Response, which can beat the SGW-U's answer.
 struct Held {
@@ -112,25 +115,57 @@ struct Held {
     at: std::time::Instant,
 }
 
-static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// What `HELD` guards. One lock, so that a request's hold decision and an
+/// establishment's drain are one critical section each (#2353).
+struct Holds {
+    list: Vec<Held>,
+    /// The sessions whose Sxa establishment for a Create Session has been sent and
+    /// not yet drained (#2353): from just before the PFCP request leaves until
+    /// `on_session_established` drains, `on_session_failed` runs, or the session goes
+    /// (the sweep). The SGW-U's SEID is stored before the Create Session Response
+    /// goes to the MME, so a request for one of these sessions is held even when the
+    /// SEID is there; the drain, after that response, carries it out. Bounded by the
+    /// establishments in flight.
+    awaiting_drain: BTreeSet<u64>,
+}
+
+static HELD: Mutex<Holds> = Mutex::new(Holds {
+    list: Vec::new(),
+    awaiting_drain: BTreeSet::new(),
+});
 
 /// How long a held request may wait for its session's establishment: well
 /// within the PGW's S5/S8 transaction.
 const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+fn held() -> std::sync::MutexGuard<'static, Holds> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A PFCP Session Establishment for session `sess_id`'s Create Session is about to
+/// be sent (#2353): its Create Bearer Requests wait for `on_session_established`'s
+/// drain from now on.
+pub(crate) fn establishment_sent(sess_id: u64) {
+    held().awaiting_drain.insert(sess_id);
+}
+
+/// The establishment `establishment_sent` announced was not sent after all.
+pub(crate) fn establishment_not_sent(sess_id: u64) {
+    held().awaiting_drain.remove(&sess_id);
 }
 
 /// Session `sess_id`'s Sxa establishment succeeded: its held Create Bearer
 /// Requests are carried out now (#1283).
 pub(crate) fn on_session_established(sess_id: u64) {
     let ready: Vec<Held> = {
-        let mut list = held();
-        let (ready, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|h| h.sess_id == sess_id);
-        *list = kept;
+        let mut holds = held();
+        holds.awaiting_drain.remove(&sess_id);
+        let (ready, kept): (Vec<_>, Vec<_>) =
+            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
+        holds.list = kept;
         ready
     };
+    crate::context::race_point("held_drained");
     let Some(server) = server() else {
         return;
     };
@@ -149,9 +184,11 @@ pub(crate) fn on_session_established(sess_id: u64) {
 /// held Create Bearer Requests are refused "Context not found" (#1283).
 pub(crate) fn on_session_failed(sess_id: u64) {
     let gone: Vec<Held> = {
-        let mut list = held();
-        let (gone, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|h| h.sess_id == sess_id);
-        *list = kept;
+        let mut holds = held();
+        holds.awaiting_drain.remove(&sess_id);
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
+        holds.list = kept;
         gone
     };
     refuse_held(gone);
@@ -166,17 +203,24 @@ pub(crate) fn on_session_failed(sess_id: u64) {
 /// carrying it out earlier would put the Create Bearer Request ahead of that
 /// response at the MME, the ordering #1283 exists for. If the hook never runs,
 /// HOLD_MAX refuses it.
+///
+/// It also forgets the establishment of a session that went without a drain or a
+/// failure (#2353), which keeps `awaiting_drain` bounded by the sessions there are.
 pub(crate) fn sweep_held() {
     let ctx = sgwc_self();
     let gone: Vec<Held> = {
-        let mut list = held();
-        if list.is_empty() {
+        let mut holds = held();
+        if holds.list.is_empty() && holds.awaiting_drain.is_empty() {
             return;
         }
-        let (gone, kept): (Vec<_>, Vec<_>) = list
+        holds
+            .awaiting_drain
+            .retain(|&id| ctx.sess_find_by_id(id).is_some());
+        let (gone, kept): (Vec<_>, Vec<_>) = holds
+            .list
             .drain(..)
             .partition(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none());
-        *list = kept;
+        holds.list = kept;
         gone
     };
     refuse_held(gone);
@@ -185,7 +229,7 @@ pub(crate) fn sweep_held() {
 /// Make every held request `by` older. Test-only.
 #[cfg(test)]
 pub(crate) fn age_held_for_test(by: std::time::Duration) {
-    for h in held().iter_mut() {
+    for h in held().list.iter_mut() {
         h.at -= by;
     }
 }
@@ -193,7 +237,13 @@ pub(crate) fn age_held_for_test(by: std::time::Duration) {
 /// The number of held requests (tests).
 #[cfg(test)]
 pub(crate) fn held_count() -> usize {
-    held().len()
+    held().list.len()
+}
+
+/// The number of establishments awaiting their drain (tests).
+#[cfg(test)]
+pub(crate) fn awaiting_drain_count() -> usize {
+    held().awaiting_drain.len()
 }
 
 fn refuse_held(gone: Vec<Held>) {
@@ -453,31 +503,69 @@ pub(crate) fn on_pgw_request(
         refuse_now(sess.pgw_s5c_teid, gtp_cause::NO_RESOURCES_AVAILABLE);
         return;
     };
-    // #1283 (after the request's own checks): the session's Sxa establishment is still in flight (no SGW-U SEID):
-    // hold the request until it completes, rather than modifying SEID 0.
-    if sess.sgwu_sxa_seid == 0 {
+    // #1283 (after the request's own checks): a session whose Sxa establishment is
+    // still in flight has no SGW-U SEID, so the request is held until it completes,
+    // rather than modifying SEID 0. It is carried out by `on_session_established`'s
+    // drain, which runs after the MME's Create Session Response, so the Create Bearer
+    // Request reaches the MME after that response.
+    //
+    // #2353: the decision is taken under the HELD lock, on a fresh read of the
+    // session, for every request. `sess` is a copy taken before the checks above, and
+    // the establishment can move on after it was taken:
+    // - the drain can run before this request is in HELD, which left it there until
+    //   HOLD_MAX refused it 64 (nightly 48623961822);
+    // - the SEID is stored before the Create Session Response is sent, so "SEID
+    //   stored" is not "drained": carried out on the SEID alone, its Create Bearer
+    //   Request could overtake that response.
+    // So it is carried out now only when the session has its SEID and is not awaiting
+    // its drain; otherwise it is held. The drain clears `awaiting_drain` and takes the
+    // held requests in one critical section, so a request decided here either finds
+    // the drain done or is found by it.
+    let unestablished = sess.sgwu_sxa_seid == 0;
+    crate::context::race_point("create_bearer_hold");
+    let (ready, expired) = {
+        let mut holds = held();
+        let ready = ctx
+            .sess_find_by_id(sess.id)
+            .filter(|s| s.sgwu_sxa_seid != 0 && !holds.awaiting_drain.contains(&s.id));
+        match ready {
+            Some(ready) => (Some(ready), Vec::new()),
+            // Still being established, or gone: held. If it went, the sweep refuses
+            // the request.
+            None => {
+                // Logged under the lock, so it precedes the drain's "carried out now".
+                log::info!(
+                    "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is \
+                     still being established; held",
+                    sess.id
+                );
+                let (old, kept): (Vec<_>, Vec<_>) = holds
+                    .list
+                    .drain(..)
+                    .partition(|h| h.at.elapsed() >= HOLD_MAX);
+                holds.list = kept;
+                holds.list.push(Held {
+                    sess_id: sess.id,
+                    pgw_teid: sess.pgw_s5c_teid,
+                    msg: msg.clone(),
+                    pgw_peer,
+                    command,
+                    at: std::time::Instant::now(),
+                });
+                (None, old)
+            }
+        }
+    };
+    refuse_held(expired);
+    let Some(sess) = ready else {
+        return;
+    };
+    if unestablished {
         log::info!(
-            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is still being \
-             established at the SGW-U; held",
+            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} was established \
+             meanwhile; carried out now",
             sess.id
         );
-        let expired: Vec<Held> = {
-            let mut list = held();
-            let (old, kept): (Vec<_>, Vec<_>) =
-                list.drain(..).partition(|h| h.at.elapsed() >= HOLD_MAX);
-            *list = kept;
-            list.push(Held {
-                sess_id: sess.id,
-                pgw_teid: sess.pgw_s5c_teid,
-                msg: msg.clone(),
-                pgw_peer,
-                command,
-                at: std::time::Instant::now(),
-            });
-            old
-        };
-        refuse_held(expired);
-        return;
     }
 
     let mut bearer_ids = Vec::new();
@@ -858,5 +946,7 @@ pub(crate) fn mme_silent(mme_peer: SocketAddr, s11_seq: u32) {
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
     with_pending(|p| p.clear());
-    held().clear();
+    let mut holds = held();
+    holds.list.clear();
+    holds.awaiting_drain.clear();
 }
