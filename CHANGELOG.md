@@ -12,699 +12,2250 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
-### Upgrade notes
-- **Upgrade udmd before nefd** (#2154). nefd refreshes its UDM Nudm_EE legs with
-  `add /reportingOptions/expiry` (#2133), which a udmd from before #2133 answers 400. nefd falls
-  back once to the whole-object form, which keeps legs alive across a rolling upgrade but replaces
-  the UDM's other `reportingOptions` members, so upgrade udmd first.
-- **Upgrade smfd before amfd, or both together** (#2312). An amfd with #2312 releases a PDU
-  session with a recorded SMF instance on a 404 CONTEXT_NOT_FOUND only when the answer's
-  `3gpp-Sbi-Producer-Id` names that instance. An smfd from before #2312 names no producer, so
-  until smfd is upgraded, a session its SMF lost is kept as a failed re-activation instead of
-  being released. The check assumes SMF instance IDs are unique per network (nextgcore#2331).
+## [0.2.0] — 2026-12-10
 
-### Added
-- udmd's durable state file (#1836) gets a volume on Kubernetes (#1885). The Helm chart's
-  `udm.durableState` (off by default) mounts a ReadWriteOnce claim, or an emptyDir, at
-  `/var/lib/nextgcore` and sets `NEXTGCORE_UDM_STATE_FILE`; the kustomize components
-  `k8s/components/udm-durable-state[-emptydir]` do the same for `k8s/`, and
-  `UDM_DURABLE_STATE=pvc|emptydir` for `deploy-eks.sh` (gp3; `auto` keeps the live mode). One
-  writer per file: one `Recreate` replica, and the chart refuses `udm.replicas > 1` or a
-  ReadWriteMany claim with durable state on. An emptyDir survives a container restart, not a pod
-  reschedule. CI renders every mode offline and checks the volume, mount and env appear only when
-  enabled.
-- amfd records when it learnt a UE's location (nextgsim#488). Every User Location Information
-  the RAN reports (InitialUEMessage, Uplink NAS Transport, Handover Notify, Path Switch) stamps
-  `ue_location_timestamp`, so on the default path `NrLocation.ueLocationTimestamp` (TS 29.571
-  §5.4.4.9) appears in LOCATION_REPORT and ProvideLocationInfo, ProvideLocationInfo reports
-  `locationAge`, and Namf_MT domain selection info reports `lastActTime` for a connected UE. All
-  three are optional fields, omitted while the time is unknown. The UE context store persists the
-  stamp (`location_timestamp`, defaulted, so older records still load); a corrupt or implausible
-  stamp is treated as unknown.
-- Releases publish their container images to Docker Hub (#420). On a version tag, `release.yml`
-  pushes every image in `docker/release-images.json` as `<namespace>/<image>:<version>`, then
-  moves `latest` once every versioned push has succeeded. The images are `nextgcore-core`, one
-  `nextgcore-<nf>` per daemon (28) and `nextgcore-webui`. nextgsim publishes its gNB, UE, eNB
-  and LTE UE images the same way. Publishing needs the `DOCKERHUB_USERNAME` and
-  `DOCKERHUB_TOKEN` repository secrets, and is skipped with a notice without them. A CI check
-  fails when a daemon, Dockerfile or deployed image is missing from the list. See
-  `docs/ci-and-release.md`, "Docker Hub images".
-- The `docker/webui` image runs on Node 22 LTS (was the end-of-life Node 19) as the `node` user,
-  and no longer downloads the docker-compose-wait binary at build time. Order its start after
-  MongoDB with compose `depends_on` health conditions (#420).
-
-### Changed
-- **Breaking:** udrd serves the AuthenticationSubscription resource
-  (`.../authentication-data/authentication-subscription`: K, OPc/TOPc, SQN) only to a token that
-  also carries its TS 29.505 resource scope. GET needs
-  `nudr-dr:subscription-data:authentication-subscription:read`; PATCH and the provisioning PUT
-  need `...:modify`. Anything else is refused `403 insufficient_scope` before anything is read
-  (#1811, TS 33.501 §13.4.1). udrd registers `allowedOperationsPerNfType` on `nudr-dr` that grants
-  the two scopes to the UDM only, and nrfd grants resource scopes per TS 29.510 Table 6.1.6.2.3-1
-  NOTE 11. Upgrade impact:
-  - Upgrade nrfd and udmd with or before udrd. An older NRF drops the resource scope, and an
-    older udmd does not request it. Either way udrd refuses the UDM's GET with 403, so 5G AKA
-    fails and registrations stop.
-  - The provisioning PUT, with OAuth2 on, needs a token carrying `:modify`. The NRF grants that
-    only to a UDM.
-  - A UDM reached through an SCP in Model D without attestation loses AKA (403). With no
-    `3gpp-Sbi-Client-Credentials` from the consumer, the SCP's token is SCP-attested, and the UDR
-    grants the SCP `nudr-dr` only. No shipped stack routes UDM to UDR through the SCP: udmd sends
-    Nudr directly. The SCP's `trust_requester_identity` (code-only, off) would assert the
-    consumer's identity unattested. That lets any SCP client claim to be a UDM and obtain a K-read
-    token, so leave it off.
-  - A UDR registered with a custom `allowedOperationsPerNfType` must list every NF type it
-    serves with its scopes. A type left out is barred from `nudr-dr` entirely.
-- **Breaking:** nrfd refuses NFRegister / NFUpdate / NFDeregister from a caller with no verified
-  client certificate identity (`urn:uuid:` URI SAN, TS 33.310 §6.1.3c.3), plaintext included:
-  `400 INVALID_CLIENT`, nothing stored (#1617 step f, operator decision). There is no opt-out.
-  Every shipped stack (compose, Kind, EKS overlays, Helm) already presents NF certificates; a
-  cleartext NRF now serves discovery and tokens only, and WARNs at startup. The d445a scenario's
-  probe consumers register from a `probe` sidecar on the nrf pod with their own certificates (rows
-  `probe-af`, `probe-nwdaf`). An NRF that does not register itself drops its own entry restored
-  from the state file. Tests that run a real nrfd use `nextgcore_sbi::test_support::DevPki`.
-- The compose stacks run NF -> NRF over TLS (#1617). Each stack's NRF serves TLS on its one SBI
-  listener and asks every client for a certificate (`client_auth: optional`). A new one-shot
-  `sbi-tls` service issues the dev PKI (`certs/generate-dev-certs.sh`) into a volume only it
-  mounts, then gives each NRF client its own volume with its certificate and its key, `0400` and
-  owned by that container's user. Every NRF client dials `https://` with
-  `NEXTGCORE_NRF_TLS_CA` / `_CLIENT_CERT` / `_CLIENT_KEY` and pins the nfInstanceId its
-  certificate names, the nextgsim AFs of the demo stacks included (new `nf-identities.txt` rows).
-  No NF bind-mounts `docker/rust/certs/` any more, and the inert `TLS_CERT` / `TLS_KEY` /
-  `TLS_CA` variables are gone. `nextgcore-core` now ships `openssl`. A client still dialling
-  `http://` the NRF fails at the TLS handshake: point it at `https://` and give it the CA.
-- The Kubernetes deployments run NF -> NRF over TLS too (#1617): the Kind manifests
-  (`k8s/`), every EKS profile with an NRF, and the demo overlays. The NRF's `nrf.yaml` serves
-  TLS with `client_auth: optional`. `k8s/deploy.sh` and `deploy-eks.sh` run the new
-  `k8s/nf-tls-secrets.sh`, which issues the Secrets for each NRF client and the NRF (its
-  certificate, key and the CA certificate; never the CA key) under names versioned by their CA
-  (`nf-tls-<name>-<version>`), keeps them on a re-run while they are current, and never
-  modifies a version in use, so a failed or interrupted re-issue leaves the stack on its CA. Each NRF client mounts only its own Secret (`0440`, pod `fsGroup`),
-  dials `https://`, sets `NEXTGCORE_NRF_TLS_CA` / `_CLIENT_CERT` / `_CLIENT_KEY` and
-  `NEXTGCORE_NRF_TLS_SERVER_NAME=nrf` (the URIs name the cluster FQDN; `nrf.crt` names
-  `DNS:nrf`), and pins the nfInstanceId its certificate names; the NRF pins its own. New
-  `nf-identities.txt` row `gnb-exporter` (the d441a gNB congestion exporter). The demo scripts
-  that curl the NRF use `https://nrf:7777` with `--cacert`. `deploy-eks.sh`'s data-plane UPF
-  swap now keeps the volumes a sidecar mounts. `check-nf-identities.py --k8s` (CI `manifests`)
-  checks every rendered kustomization. A client still dialling `http://` the NRF fails at the
-  TLS handshake.
-- The Helm chart runs NF -> NRF over TLS (#1617). Its NRF serves TLS with `client_auth:
-  optional`; every NF dials `https://<release>-nrf...` and mounts Secret
-  `nf-tls-<nf>-<global.nrfTls.secretVersion>` (`0440`, pod `fsGroup`) with
-  `NEXTGCORE_NRF_TLS_*` and server name `global.nrfTls.serverName` (default `nrf`). Every NF,
-  the NRF included, now pins a derived `nfInstanceId` (the AMF's is unchanged for the same
-  `global.siteId`), overridable per NF with `<nf>.nfInstanceId`, and the rendered ConfigMap
-  `<release>-nf-identities` lists each NF's ID and type. The new
-  `deploy/helm/nf-tls-secrets.sh` issues the dev Secrets for those IDs and prints the version;
-  production PKIs issue each NF a certificate naming its `urn:uuid` (also required for
-  `global.sbiProfile=production` with OAuth2, #1667). `k8s/nf-tls-secrets.sh` gains `--ids`
-  (another identity table) and `--prune <namespace> <version>`, which deletes superseded
-  Secret versions unless something still mounts them. **Breaking for Helm users:** the render
-  fails with an empty `global.siteId` unless every `nfInstanceId` is pinned (the `lookup`
-  fallback to the kube-system UID is gone: it was empty under `helm template`, so certificates
-  would name IDs the install does not pin; to keep an AMF ID derived that way, pin
-  `amf.nfInstanceId`); `global.sbi.scheme` other than `https` fails the render; a pinned
-  `<nf>.nfInstanceId`, `amf.nfInstanceId` included (which used to accept any string), must be
-  a lower-case UUID version 4 (TS 29.571 §5.3.2); the NRF and every NRF client refuse
-  `replicas > 1`, and the clients roll out with strategy Recreate. `check-nf-identities.py
-  --helm` (CI `manifests`) checks the renders and refusals.
-- The image HEALTHCHECK works (#1617). `Dockerfile.core` probed `curl -sf
-  http://localhost:7777/health`, an HTTP/1.1 request the h2-only SBI server never answers, so a
-  plain `docker run` of any NF image reported unhealthy, and the NRF now serves only TLS. The new
-  `/usr/local/bin/nf-healthcheck` asks for `/health` over HTTP/2: h2c first, then TLS verified
-  against `/etc/nextgcore/certs/ca.crt` as `nrf` for the NRF (`NF_HEALTH_TLS_NAME` / `_TLS_CA` /
-  `NF_HEALTH_ADDR` / `_PORT` for others); it never skips verification. The compose stacks and
-  the Kubernetes probes keep their own checks.
-- The Kubernetes e2e checks NF -> NRF over TLS (#1617): `k8s/e2e-test.sh` and
-  `deploy/eks/e2e-internet.sh` (every profile with an NRF, so every `k8s/demo-check.sh` run) run
-  the new `k8s/nrf-tls-gate.sh`: each core NF type REGISTERED at the NRF and
-  `nrf_nf_management_unverified_total` 0 at registration and after heartbeats, read inside the
-  NRF pod. `check-nf-identities.py --helm` renders NOTES.txt offline (no kube context is ever
-  contacted), and CI pins helm v3.17.0.
-- mmed binds a configured IPv6 S1-MME address. Before, a bracketed IPv6 `mme.s1ap.server`
-  address without a port (`[fd00::5]`) was dropped as unparsable, and the IPv6 server list
-  `s1ap_list6` was never filled or read, so such a config fell back to `127.0.0.1:36412`. IPv6
-  entries now go in `s1ap_list6`, and the bind takes the first IPv4 entry, else the first IPv6
-  one. Loopback remains the default only when nothing is configured (#1299 follow-up).
-  The bracketed-IPv6 parse fix covers every mmed listen address read through the same parser:
-  S11 (`mme.gtpc.server`), N26 (`mme.n26.server`) and SBc-AP (`mme.sbcap.server`, and the CBC
-  allowlist). Those bind the same way: the first IPv4 entry, else the first IPv6 one (#1312).
-- A configuration file that does not parse now fails startup with the parse error, where it
-  was ignored and the daemon fell back to its defaults (loopback binds among them). Affects
-  amfd, nrfd, ausfd, bsfd, nssfd, pcfd, udmd, udrd, smfd, dccfd, eesd, lmfd, mbsmfd, nsacfd,
-  nwdafd and pind. A missing file is still no configuration (#1312, #1313 review).
-- dccfd, eesd, lmfd, mbsmfd, nsacfd, nwdafd and pind bind `<nf>.sbi.server[0]` from their YAML
-  when `--sbi-addr` / `--sbi-port` are not given; the flags still win (#1312).
-- **ausfd, bsfd, nssfd, pcfd, udmd and udrd: `--sbi-addr` / `--sbi-port` now beat
-  `<nf>.sbi.server[0]`**, which used to override them; the order is the flags, then the YAML,
-  then `127.0.0.1` (#1312). No shipped deployment passes the flags, so none changes its bind.
-- The SBI host registered with the NRF and put in callback URIs is set apart from the bind
-  (#1312): `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `<nf>.sbi.server[0].advertise`,
-  else the bind address when it is not a wildcard. A wildcard is never advertised: an NF that
-  binds `0.0.0.0` or `::` with nothing to advertise does not register with the NRF, and logs
-  why. pcfd then also publishes no self identity, so it builds no callback URI, absolute
-  resourceUri or BSF PcfBinding endpoint on the wildcard (each is skipped). Applies to ausfd, bsfd, nssfd, pcfd, udmd, udrd, dccfd, lmfd, mbsmfd, nsacfd and nwdafd,
-  and to eesd's ECS registration. The k8s manifests, the EKS profiles (which build on them)
-  and the Helm chart set `NEXTGCORE_SBI_ADVERTISE` to the pod IP for the first six.
-- Every NF's NFProfile puts its advertised host where its type belongs (TS 29.510
-  §6.1.6.2.2, #1324): an IPv4 literal in `ipv4Addresses`, an IPv6 literal (unbracketed) in
-  `ipv6Addresses`, an FQDN as `fqdn`, and each NFService `ipEndPoints` entry as `ipv4Address`,
-  `ipv6Address`, or port only for an FQDN. Before, an IPv6 or FQDN advertise host went into
-  `ipv4Addresses` and gave the NRF an invalid profile. One helper,
-  `nextgcore_sbi::nf_addressing`, serves amfd, ausfd, bsfd, dccfd, easdfd, lmfd, mbsmfd,
-  nefd, nrfd, nsacfd, nssfd, nwdafd, pcfd, smfd, tsctsf, ucmfd, udmd, udrd and upfd, and their
-  self NF instances. IPv4 profiles are unchanged. The consumers read a peer's address the same
-  way: an endpoint's `ipv4Address` or `ipv6Address`, else the service's or the NF's `fqdn`,
-  `ipv4Addresses` or `ipv6Addresses`. Before, almost all of them read only IPv4, so an IPv6 or
-  FQDN peer could not be resolved (amfd, ausfd, dccfd, lmfd, mbsmfd, nssfd, pcfd, smfd, tsctsf,
-  udmd, and `NfInstance::endpoint_for`). upfd's N3 `interfaceUpfInfoList` entry carries
-  `ipv4EndpointAddresses`, `ipv6EndpointAddresses` or `endpointFqdn` by type, and pcfd's
-  PcfBinding `pcfIpEndPoints` uses `ipv6Address` for an IPv6 host and `pcfFqdn` for an FQDN.
-- **amfd, smfd, nefd and ucmfd refuse to start on a wildcard SBI bind with nothing to
-  advertise**, where they put `0.0.0.0` (amfd, nefd, ucmfd), `127.0.0.1` or `::` (smfd) in
-  the callback URIs, `Location` / resource URIs and NFProfiles they hand peers (#1322). The
-  advertised host is `NEXTGCORE_SBI_ADVERTISE` (and `--sbi-advertise` for nefd and ucmfd),
-  else `<nf>.sbi.server[0].advertise` (amfd, smfd), else the bind when it is not a wildcard.
-  `SMF_SBI_ADVERTISE_URI` and nefd's `--notify-base` still win, and are refused when they name
-  no host or a wildcard. amfd's callback URIs now follow `amf.sbi.server[0]` too; they used
-  `AMF_SBI_ADDR` or `127.0.0.1` even when the YAML set the bind. easdfd and tsctsf take
-  `--sbi-advertise` and skip NRF registration rather than register a wildcard. pcfd no longer
-  sends a BSF PcfBinding when it has no advertised host (logged once). The k8s, EKS and Helm
-  manifests set `NEXTGCORE_SBI_ADVERTISE` to the pod IP for amf and smf as well. No shipped
-  deployment binds these NFs to a wildcard with nothing to advertise.
-- The inert `metrics.server` blocks are gone from the shipped configs and both ConfigMaps: no
-  daemon read them. The metrics listeners are set by environment variables, listed in
-  `docs-book/src/observability.md` (#1312).
-- The shipped-config parse tests also parse each NF config as the Helm chart renders it; CI
-  installs helm for them (#1312, #1317 review).
-- **mmed: S1-MME binds `127.0.0.1:36412` when `mme.s1ap.server` is unset**, where it bound the
-  wildcard `0.0.0.0` (#1299). Break risk: a deployment that relied on the implicit wildcard
-  (no `mme.s1ap.server`) no longer accepts eNBs from other hosts; it logs a warning and needs
-  `mme.s1ap.server` set. Every shipped config (`docker/rust/configs/epc/mme.yaml`, which the
-  EKS EPC profile also uses) sets it.
-- mmed serves SBc-AP toward a CBC when `mme.sbcap` is configured (TS 29.168: Write-Replace and
-  Stop Warning, and the PWS Restart / Failure Indication relay of TS 23.007 §15A.1.2), off by
-  default, CBC allowlist (#1071).
-- lmfd reads an NRPPa E-UTRA AoA (`valueAngleOfArrival-EUTRA`, 0..719) per TS 36.133 Table
-  10.2.1-1: 0.5 degree bins, counter-clockwise from North (TS 36.214 §5.2.7). It is turned into
-  the AoA solver's clockwise bearing, at the bin midpoint. Before, it took the report value as
-  the angle, which was both twice too large and the wrong way round (#1269).
-- smfd (PGW-C) picks packet filter precedences under one allocator per PDN connection, and
-  counts the precedences of procedures still in flight. A Bearer Resource Command's added
-  filters are only stored once the SGW-C accepts them. Before, an activation or a Command
-  on another bearer in that window could pick the same precedence, and the UE would delete
-  one of the two filters (TS 24.301 §6.4.2.4 d) 2); #1296 review).
-- An IPv6 SBI address goes in square brackets in the URIs built from it (RFC 3986 §3.2.2):
-  pcfd's apiRoot and callback URIs; the apiRoot or self/callback base of amfd, ausfd, lmfd, nefd,
-  nrfd, nwdafd, smfd, ucmfd, udmd and udrd; seppd's N32f forward URI; and the SBI client's and
-  SCP's base URI and connect address. Before, an IPv6 address gave `http://fd00::1:7777/...`,
-  which is not a valid URI (Refs #1277). The shared helper
-  `nextgcore_sbi::uri_encode::uri_authority` does the bracketing. Its first change missed some
-  URIs; those are covered by the #1298 entry.
-- Every daemon's listen addresses accept an IPv6 address, bracketed or not:
-  - the SBI bind of amfd, ausfd, bsfd, dccfd, easdfd, eesd, lmfd, mbsmfd, nefd, nrfd, nsacfd, nssfd,
-    nwdafd, pcfd, pind, smfd, tsctsf, ucmfd, udmd and udrd;
-  - smfd's PFCP bind, easdfd's DNS/UDP bind, amfd's N26 bind and the metrics servers.
-  Before, `format!("{addr}:{port}")` made `fd00::1:7777`, which is not a socket address, and the
-  daemon failed at startup. Something that is not an IP literal is still refused at startup with
-  an error naming the value, and never replaced by a wildcard. The defaults are unchanged.
-  The remaining unbracketed URIs are bracketed as well: nwdafd's NRF callback, seppd's N32f
-  client URI and local apiRoot, and scpd's forward target URI and its client, OAuth2-client and
-  circuit-breaker keys. An IPv6 producer behind the SCP is now reached (#1298).
-- smfd (PGW-C) gives the packet filters of a dedicated bearer precedences that no filter of the
-  PDN connection uses, keeping their relative order. This applies to local PCC rules and to the
-  filters a Bearer Resource Command adds or replaces. Before, every local rule numbered its
-  filters 0, 1, …. A second rule on the same PDN connection then duplicated the first rule's
-  precedences, and the UE deleted the older filters, or the whole bearer (TS 24.301 §6.4.2.4 d) 2))
-  (#1293). A Delete Bearer Command whose bearers all have a Delete Bearer Request in flight is now
-  answered with a Delete Bearer Failure Indication, cause #101 "Collision with network
-  initiated request" (TS 29.274 §7.2.17.2). Before, it got no answer (#619).
-- An IPv6 SBI address goes in square brackets in every URI a daemon builds from it
-  (RFC 3986 §3.2.2). That covers pcfd's apiRoot and callback URIs, the apiRoot or self/callback
-  base of amfd, ausfd, lmfd, nefd, nrfd, nwdafd, smfd, ucmfd, udmd and udrd, seppd's N32f
-  forward URI, and the SBI client's and SCP's base URI and connect address. Before, an IPv6
-  address gave `http://fd00::1:7777/...`, which is not a valid URI (Refs #1277). One shared
-  helper, `nextgcore_sbi::uri_encode::uri_authority`, does it. The bind-address parse has
-  the same defect and is tracked in #1298.
-- lmfd reads the LPP NR PRS-RSRP of a Multi-RTT or DL-TDOA measurement (`nr-DL-PRS-RSRP-Result`)
-  as `v − 157` dBm, the lower edge of TS 38.133 Table 10.1.24.3.1-1. It read `v − 140`, the
-  E-UTRA RSRP offset, which put every PRS-RSRP 16-17 dB too high (#1278).
-- pcfd's `resourceUri`, in AM and UE PolicyUpdates (notifications and Update responses) and in
-  SM policy notifications, is now the complete resource URI `{apiRoot}/<apiName>/...` (TS 29.501
-  §4.4.1), with the configured FQDN as host when there is one. Before, it was the bare path. The
-  TS 29.507 / 29.512 / 29.525 notes let a consumer use either the complete URI or its
-  apiSpecificResourceUriPart (#1277).
-- lmfd decodes the NR E-CID quantities of an NRPPa E-CID report into physical values, so NR
-  E-CID against a real NR gNB gives a fix where it gave 500 `POSITIONING_FAILED`. NR-TADV is the
-  round trip of TS 38.133 §13.5.1 Table 13.5.1-1, used as the E-CID timing term (bin
-  midpoint). The serving cell's SS/CSI-RSRP and RSRQ rank the cell (§10.1.6.1, §10.1.11.1), a
-  GCS AoA NR becomes a bearing (§13.4.1), and the UE Rx-Tx (§10.1.25.3.1, k = 5) is decoded but
-  ranges nothing (#859).
-- lmfd decodes NR-RSTD, UE Rx-Tx and gNB Rx-Tx reports (LPP and NRPPa) to the bin midpoint of
-  TS 38.133 Tables 10.1.23.3.1-x, 10.1.25.3.1-x and 13.2.1-x. Before, it took the upper edge,
-  a bias of half a reporting step (8 ns, about 2.4 m, at k = 5). NR SS/CSI-RSRP reads as the
-  bin's lower edge, `v − 157` dBm (Table 10.1.6.1-1), where it read the upper edge (#1270).
-- pcfd now acts on a change of the UE's policy data at the UDR (the policy-data notification
-  it already subscribes to) for the UE's AM and UE policy associations, not only its SM
-  sessions (TS 29.513 §5.1.2.2, §5.6.2.2.2). A changed AM policy is pushed to the AMF with
-  Npcf_AMPolicyControl_UpdateNotify, `POST {notificationUri}/update`, whose PolicyUpdate carries
-  only the changed `rfsp`/`servAreaRes` (TS 29.507 §4.2.4.2, §4.2.3.3). `ueAmbr` is not sent:
-  this PCF does not negotiate UE-AMBR_Authorization. A changed URSP is delivered to the UE as a
-  new MANAGE UE POLICY COMMAND over N1N2. Nothing is sent when nothing changed, or when the UDR
-  read fails. Before, nothing in pcfd sent a PCF-initiated AM or UE policy change. A new UE policy
-  delivery now stops the T3501 loop of the one it replaces, so the old command is not
-  retransmitted. A UE policy association whose request names no serving PLMN (`servingPlmn` or
-  `guami`) gets no MANAGE UE POLICY COMMAND, where it used to get a section for the test PLMN
-  001-01 (#1261).
-- smfd keeps each SM context's UPF N3 uplink F-TEID in the durable snapshot (`upfUlEndpoints`),
-  so a restored PDU session can still have its user plane activated, be paged for downlink data,
-  or be handed over (#1230). Before, a restart lost it, and those all failed: activation was
-  answered 500, and the paging transfer had no UL NG-U tunnel (TS 38.413 §9.3.4.1). A Downlink
-  Data Report for a restored session now pages the UE.
-  **Upgrade:** smfd 0.1.0 had no durable state. The snapshots affected are 0.2.0-dev ones
-  written before #1230, which have no endpoints. No session is released for that. A native
-  5G session's endpoint is recovered from the UPF the first time it is needed: PDR 1 is
-  removed and created again with the UPF choosing the F-TEID, once per session even when
-  requests race. That happens at the UP activation, the paging, a handover preparation or
-  a Modify Indication. For a session that is still connected and handed over before going
-  idle, uplink is lost from that point until the UE has moved. An EPS→5GS-migrated session
-  from such a snapshot is released at boot with #39 "reactivation requested", and its UE
-  re-establishes it (TS 24.501 §6.3.3).
-  **Rollback:** the snapshot version stays 2, and `upfUlEndpoints` is an extra field that a
-  pre-#1230 build ignores. That build reads the file and drops the field at its next write,
-  and the next upgrade recovers the endpoints as above.
-- smfd sends a restored session's boot "RELEASED" notifications (#193) after boot,
-  16 at a time, and writes the snapshot once for all of them. Before, it wrote it once per
-  session and waited for each AMF in turn, all before the SMF served anything.
-- smfd's PDU SESSION ESTABLISHMENT REJECT leaves out the Back-off timer value IE for #26 and #69
-  when the request is for emergency services (SmContextCreateData `requestType`
-  INITIAL_EMERGENCY_REQUEST or EXISTING_EMERGENCY_PDU_SESSION), and for #26, #27 and #69 when the
-  UE is configured for high priority access, so the UE can retry at once (TS 24.501 §6.4.1.4.1).
-  High priority access is the AMF's `3gpp-Sbi-Message-Priority` header with a higher priority
-  than the default 24, i.e. a numerically lower value, 0 being the highest (TS 23.502 §4.3.2.2.1
-  step 3, TS 29.500 §5.2.3.2.2, §6.8.4), which amfd sets for a priority UE
-  (#1222), or `priorityUserInd` (TS 29.502, home-routed and V-SMF insertion) (#1188).
-- smfd's EBI assignment request (`Namf_Communication_EBIAssignment`) now gives the default flow's
-  ARP as NOT_PREEMPT / NOT_PREEMPTABLE, the same ARP the N2 default QoS flow carries. Before, it
-  said PREEMPTABLE, so the AMF could revoke the EBI for a higher-priority request that the RAN
-  would never pre-empt (TS 23.502 §4.11.1.4.1). Both now come from one source,
-  `n2_transfer::Arp::default_flow` (#1179). Its priority level is clamped into 1..=15 there, so
-  a policy level of 0 or above 15 is the same clamped value on N2 as in the EBI assignment
-  (#1179).
-- smfd (PGW-C) codes EPS bearer rates in kbit/s on S5/S8 and holds them in bit/s, as N4 and N2
-  read them (TS 29.274 §8.15, §8.16). The Create Session Request's Bearer QoS and a Bearer
-  Resource Command's Flow QoS on an existing bearer were stored unconverted, so their MBR/GBR
-  reached the PGW-U QER and the EPS→5GS mapping 1000 times too low. The Create Session Response
-  and the Update Bearer Request sent the stored bit/s values as kbit/s, so the values seen on
-  the wire change. A rate is rounded up to whole kbit/s and capped at the 5-octet field (#1165).
-- smfd's N1N2MessageTransfer for a network-triggered Service Request (buffered downlink data)
-  now carries the session's PDUSessionResourceSetupRequestTransfer, as an
-  `application/vnd.3gpp.ngap` part that `ngapData` references. It includes the UPF N3 tunnel,
-  every QoS flow and the Session-AMBR (TS 23.502 §4.2.3.3 step 3a, TS 29.518 §6.1.6.2.27). It
-  also carries the paged flow's `5qi` and `arp` (§6.1.6.2.18). The non-conformant JSON
-  `ngapData: {qfi}` is gone. With no recorded user plane, no policy binding, or a transfer that
-  fails to encode, no N1N2MessageTransfer is sent: paging a UE for a session that cannot be
-  activated only drains its battery, and an `n2InfoContent` without `ngapData` (M) is malformed.
-  The data stays buffered and the error names the session (#1162).
-- smfd (PGW-C): a Create Session Request for the [IMSI, EBI, interface type] of an existing PDN
-  connection deletes that connection first, at the PGW-U too, and frees its PDN address (TS
-  29.274 §7.2.1). If the EBI belongs to a dedicated bearer, only that bearer and its PGW-U rules
-  are deleted. Before, every MME or SGW-C restart left one more PGW-U session and address for
-  the same UE. A dedicated bearer whose rules this PGW-C did not install (one that came over
-  N26) cannot be removed alone, so its whole PDN connection goes: a deviation from §7.2.1, which
-  deletes only the bearer. An SGW-C whose Restart counter moves ahead has the PDN connections of
-  its old incarnation deleted (TS 23.007 §18, §17.1A.1): those set up under another counter, and
-  those set up with no Recovery IE no later than the last message that showed the old counter.
-  One set up after that, of unknown incarnation, is kept, so a same-address restart does not
-  delete the new incarnation's live connections. The deletions run in the background, 16 at a
-  time, after the message that showed the restart is answered
-  (`smf_s5s8_sgw_restart_pdn_deleted_total`, `smf_s5s8_sgw_restart_deletions_running`). The
-  counter is read from the Recovery IE of a Create Session Request or an Echo. Create Session
-  Requests are served one at a time per IMSI. A retransmitted Create Session Request is answered
-  with the response already sent (TS 29.274 §7.6) and is not served again (#1194).
-- smfd discovers the NSACF per S-NSSAI. NRF discovery carries the session's `snssais` (TS 29.510
-  §6.2.3.2.3.1), and the instance taken is one whose `sNssais` or `perPlmnSnssaiList` serves it.
-  A profile with neither serves any slice (§6.1.6.2.2). The discovery cache is keyed by the
-  S-NSSAI too. Before, the first NSACF was used for every slice (TS 23.501 §5.15.11). `NSACF_URI`
-  still names one NSACF for all slices (#1164).
-- smfd sends a PDU session's NSACF DECREASE to the NSACF that admitted it, recorded on its
-  policy binding (and in the durable snapshot), instead of re-discovering one: with two NSACFs
-  for a slice and the NRF's order changed, the count leaked on the first. The NSACF discovery
-  also honours the `nnsacf-nsac` service's own `sNssais` / `perPlmnSnssaiList` (TS 29.510
-  §6.1.6.2.3), reads a `perPlmnSnssaiList` for the serving PLMN only, skips an instance whose
-  endpoint cannot be read (and reaches an FQDN-only one by its FQDN) rather than giving up, and
-  an SM Context Create whose S-NSSAI SD is not 6 hex digits (TS 29.571 §5.4.4.2) is answered 400
-  INVALID_MSG_FORMAT (#1164). That answer is an SmContextCreateError carrying the N1 PDU SESSION
-  ESTABLISHMENT REJECT (5GSM cause #31) when the request carried an N1 SM message (TS 29.502
-  §5.2.2.2.1), so the UE is answered at once rather than running out T3580. A DECREASE that has to
-  resolve its NSACF again (no NSACF recorded) resolves it for the serving PLMN the session was
-  admitted in, which the policy binding now records (#1164).
-- smfd ignores the Recovery Time Stamp in a PFCP Association Setup Response, and keeps a UPF's
-  Recovery Time Stamp in memory only (TS 23.007 §19A; TS 29.244 Table 7.4.4.2-1 NOTE). A new
-  association starts with no stored stamp, and its first Heartbeat stamp is the baseline. Whether
-  a UPF that re-associates still holds the SMF's sessions is answered by session retention: no
-  PSREI in the response releases them (#718). Before, a changed stamp at Association Setup was
-  taken as a restart, and the stamp was persisted as `upfRecoveryTimeStamps` in the durable
-  snapshot to seed that check after an SMF restart. A snapshot's `upfRecoveryTimeStamps` is now
-  ignored on load and dropped at the next write. The stored stamp is forgotten when the
-  association goes down. A session request answered with cause 72 "No established PFCP
-  Association" (a UPF that restarted after the Association Setup) tears the association down and
-  releases that UPF's sessions, so it is set up again (#966). Only the association the request
-  was sent on: a late cause 72 answering a request sent before a re-association leaves the
-  association set up since, and its sessions, in place. The association is the one the request left on, read as
-  each transmission is sent (#966).
-- smfd takes its durable snapshot through a poisoned lock: the maps and the IPv4 pool are read
-  as the panicking writer left them, and the poison is logged. Before, a poisoned map was written
-  as empty over the last good snapshot, and the next restart restored nothing (#1178). The
-  poison is then cleared, so the map's writers (which skip a poisoned lock) and the IPv4 pool's
-  allocation resume, and it is logged once per poisoning rather than at every write. That holds
-  with the durable state off too (the default, where no snapshot is taken): every `persist()`
-  heals a poisoned context map, and the IPv4 pool uses its bitmap through a poison and clears
-  it at every allocation and release (#1178). Every lock of the SMF context, and the global
-  context's own, is now taken through a poison and cleared at its next use, so a reader or
-  writer that skipped a poisoned lock no longer waits for anything else to heal it (#1178).
-- smfd answers its own SM Context Create and Update errors as SmContextCreateError /
-  SmContextUpdateError (TS 29.502 Tables 6.1.3.2.3.1-3, 6.1.3.3.4.2.2-2): the ProblemDetails is
-  under `error`, at `application/json`. A failed activation adds `upCnxState: DEACTIVATED`, and a
-  failed handover preparation adds `hoState: NONE` with a Handover Preparation Unsuccessful
-  Transfer. N1/N2 SM information that is missing is 400 MANDATORY_IE_MISSING, and present but
-  erroneous 403 N1_SM_ERROR / N2_SM_ERROR. A UDM that cannot be reached is 500 SYSTEM_FAILURE,
-  or 504 PEER_NOT_RESPONDING when it did not answer. Causes now come from the TS 29.502 / 29.500
-  tables: SSC_NOT_SUPPORTED, PDUTYPE_NOT_SUPPORTED, 500 INSUFFICIENT_RESOURCES_SLICE (an NSACF refusal),
-  SUBSCRIPTION_DENIED (a PCF refusal) and PEER_NOT_RESPONDING (no PCF answer). A third-party AMF
-  that read a top-level `cause` must read `error.cause` (#1097). The UE's PDU SESSION
-  ESTABLISHMENT REJECT for an NSACF refusal carries 5GSM #69 "insufficient resources for
-  specific slice" (TS 24.501 §4.6.3.1, §6.2.8); it was #67, the S-NSSAI+DNN cause.
-- amfd refuses to start on a config it cannot serve NG Setup with. It used to start an AMF
-  that failed every NG Setup. The cases:
-  - a `plmn_support` entry with no usable S-NSSAI, meaning none configured or every one
-    `sst: 0`. The Slice Support List must hold at least one slice (TS 38.413 §9.3.1.17);
-  - a `plmn_support` or `guami` list that resolves to nothing: empty, or no entry with a
-    usable PLMN ID. The NG Setup Response's PLMN Support List and Served GUAMI List are
-    SIZE(1..) (TS 38.413 §9.2.6.2).
-
-  The error names the file, and the PLMN as MCC/MNC. A refused config applies nothing. These
-  are the exceptions to lenient config loading (#1060, #1070).
-- amfd: a `guami`, `tai`, `plmn_support`, `integrity_order` or `ciphering_order` list in the
-  config replaces the AMF's list instead of being appended to it (#1070).
+Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when
+there was no issue). `NextgCoreLab/nextgsim#n` is an issue or PR in the simulator repository.
 
 ### Upgrade notes
-- **Listeners default to loopback, not every interface (#1308, #1305). This can break a
+- **Upgrade udmd before nefd** (#2154 → PR #2158). nefd refreshes its UDM Nudm_EE legs with
+  `add /reportingOptions/expiry` (#2133 → PR #2152), which a udmd from before #2133 answers 400.
+  nefd falls back once to the whole-object form, which keeps legs alive across a rolling upgrade but
+  replaces the UDM's other `reportingOptions` members, so upgrade udmd first.
+- **Upgrade smfd before amfd, or both together** (#2312 → PR #2338). An amfd with #2312 releases a
+  PDU session with a recorded SMF instance on a 404 CONTEXT_NOT_FOUND only when the answer's
+  `3gpp-Sbi-Producer-Id` names that instance. An smfd from before #2312 names no producer, so until
+  smfd is upgraded, a session its SMF lost is kept as a failed re-activation instead of being
+  released. The check assumes SMF instance IDs are unique per network (#2331).
+- **Listeners default to loopback, not every interface (#1308, #1305 → PR #1310). This can break a
   bare-metal deployment.** A daemon started without a listen address used to bind `0.0.0.0`, so it
-  accepted connections on every interface of the host. Now it binds `127.0.0.1` and logs a
-  warning at startup that names the setting a remote peer needs. A peer on another host cannot
-  reach a loopback listener, so **a bare-metal or host-network deployment that relied on the
-  implicit wildcard must now set the address** to one of the host's private addresses (or
-  `0.0.0.0`, knowingly):
-  - SBI: `--sbi-addr` for ausfd, bsfd, dccfd, easdfd, eesd, lmfd, mbsmfd, nefd, nrfd, nsacfd,
-    nssfd, nwdafd, pcfd, pind, tsctsf, ucmfd, udmd and udrd (ausfd, bsfd, dccfd, easdfd, eesd,
-    lmfd, mbsmfd, nsacfd, nssfd, nwdafd, pcfd, pind, udmd and udrd also take
-    `<nf>.sbi.server[0].address` from the config file, after the flag (#1312); nrfd and the
-    others do not), and `smf.sbi.server[0].address` for smfd. amfd (`AMF_SBI_ADDR`), scpd and
-    seppd were loopback already and now warn as well.
+  accepted connections on every interface of the host. Now it binds `127.0.0.1` and logs a warning
+  at startup that names the setting a remote peer needs. A peer on another host cannot reach a
+  loopback listener, so **a bare-metal or host-network deployment that relied on the implicit
+  wildcard must now set the address** to one of the host's private addresses (or `0.0.0.0`,
+  knowingly):
+  - SBI: `--sbi-addr` for ausfd, bsfd, dccfd, easdfd, eesd, lmfd, mbsmfd, nefd, nrfd, nsacfd, nssfd,
+    nwdafd, pcfd, pind, tsctsf, ucmfd, udmd and udrd (ausfd, bsfd, dccfd, easdfd, eesd, lmfd,
+    mbsmfd, nsacfd, nssfd, nwdafd, pcfd, pind, udmd and udrd also take `<nf>.sbi.server[0].address`
+    from the config file, after the flag (#1312 → PR #1317, PR #1321); nrfd and the others do not),
+    and `smf.sbi.server[0].address` for smfd. amfd (`AMF_SBI_ADDR`), scpd and seppd were loopback
+    already and now warn as well.
   - amfd NGAP: `--ngap-addr` (`ip:port`). `amf.ngap.server` in the config file does not set it.
   - smfd N4 PFCP: `SMF_PFCP_ADDR`. Unset, the PFCP Node ID and the CP F-SEID address are now
     `127.0.0.1` too, not a routed address the socket did not listen on.
   - sgwcd: `SGWC_S11_BIND` (S11/S5-C GTP-C) and `SGWC_PFCP_BIND_ADDR` (Sxa).
   - sgwud: `SGWU_GTPU_BIND` (S1-U/S5-U GTP-U) and `PFCP_BIND_ADDR` (Sxa).
-  - hssd S6a: `--diameter-addr` or `hss.diameter.addr`. A value that is not an IP address now
-    fails startup; it used to fall back to `0.0.0.0`.
+  - hssd S6a: `--diameter-addr` or `hss.diameter.addr`. A value that is not an IP address now fails
+    startup; it used to fall back to `0.0.0.0`.
   - pcrfd Gx/Rx: `--diameter-addr` (`ip:port`) or `pcrf.diameter.addr`.
   - easdfd DNS/UDP (`dns-udp` feature): `--dns-udp-addr` or `easdf.dns.udp_address`.
 
-  The `/metrics` listeners (#837), upfd and webui were loopback already. mmed's S1-MME and SBc-AP
-  are changed separately (#1299). Every shipped deployment now passes its binds explicitly, so
-  none of them changes behaviour: `docker/rust/docker-compose.yml` (nrf `--sbi-addr`, amf
-  `--ngap-addr`, also in `docker-compose.kernel-sctp.yml`), `docker/rust/docker-compose-epc.yml`
-  (hss, pcrf, sgwc, sgwu), `k8s/manifests/{nrf,amf}.yaml` (and so the EKS 5G profile, whose
-  amf patch already set `--ngap-addr`), the Helm chart's nrf and amf, and the EKS EPC profile
-  (hss, pcrf, sgwc, sgwu). Those binds stay `0.0.0.0` inside the container or pod, which publishes
-  nothing beyond `127.0.0.1` (compose) or the cluster network. No published port or NodePort
-  changed.
-- **PFCP Recovery Time Stamp: upgrade the user plane and the control plane together
-  (#1033).** TS 29.244 §8.2.65 defines the Recovery Time Stamp only as NTP-era seconds (since
-  1900-01-01). 0.1.x sent Unix seconds; 0.2.0 sends NTP seconds (#995) and reads a received
-  stamp as sent. The transition shim that also read a stamp as Unix seconds
-  (`nextgcore_pfcp::recovery_time::normalize_received`, in smfd, sgwcd, sgwud and upfd) is
-  removed and never shipped in a release. So a 0.1.x peer's stamp now reads as a time about 70
-  years off, and restart detection against it (TS 23.007 §19A) is unreliable in a mixed
-  0.1.x / 0.2.0 deployment:
+  The `/metrics` listeners (#837 → PR #850), upfd and webui were loopback already. mmed's S1-MME and
+  SBc-AP are changed separately (PR #1299). Every shipped deployment now passes its binds
+  explicitly, so none of them changes behaviour: `docker/rust/docker-compose.yml` (nrf `--sbi-addr`,
+  amf `--ngap-addr`, also in `docker-compose.kernel-sctp.yml`), `docker/rust/docker-compose-epc.yml`
+  (hss, pcrf, sgwc, sgwu), `k8s/manifests/{nrf,amf}.yaml` (and so the EKS 5G profile, whose amf
+  patch already set `--ngap-addr`), the Helm chart's nrf and amf, and the EKS EPC profile (hss,
+  pcrf, sgwc, sgwu). Those binds stay `0.0.0.0` inside the container or pod, which publishes nothing
+  beyond `127.0.0.1` (compose) or the cluster network. No published port or NodePort changed.
+- **PFCP Recovery Time Stamp: upgrade the user plane and the control plane together (#1033 →
+  PR #1168, PR #1302).** TS 29.244 §8.2.65 defines the Recovery Time Stamp only as NTP-era seconds
+  (since 1900-01-01). 0.1.x sent Unix seconds; 0.2.0 sends NTP seconds (#995 → PR #1004) and reads a
+  received stamp as sent. The transition shim that also read a stamp as Unix seconds
+  (`nextgcore_pfcp::recovery_time::normalize_received`, in smfd, sgwcd, sgwud and upfd) is removed
+  and never shipped in a release. So a 0.1.x peer's stamp now reads as a time about 70 years off,
+  and restart detection against it (TS 23.007 §19A) is unreliable in a mixed 0.1.x / 0.2.0
+  deployment:
   - a changed stamp can be read as a restart, which releases that peer's sessions;
-  - a real restart can be missed. A 0.2.0 SGW-C holding a 0.1.x SGW-U's stamp reads the
-    upgraded SGW-U's NTP stamp as older (RFC 1982) and does not re-establish its sessions.
-    smfd logs that a 0.1.x UPF's stored stamp "is in the future".
+  - a real restart can be missed. A 0.2.0 SGW-C holding a 0.1.x SGW-U's stamp reads the upgraded
+    SGW-U's NTP stamp as older (RFC 1982) and does not re-establish its sessions. smfd logs that a
+    0.1.x UPF's stored stamp "is in the future".
 
-  A rolling upgrade from 0.1.x is not supported. Upgrade every PFCP function in one
-  maintenance window, in this order:
+  A rolling upgrade from 0.1.x is not supported. Upgrade every PFCP function in one maintenance
+  window, in this order:
   1. the user plane: upfd and sgwud;
   2. the control plane straight after: smfd, sgwcd and mbsmfd.
 
-  The 0.1.x control plane takes any changed stamp as a restart, so it sees each upgraded user
-  plane function as restarted, which it is. The 0.2.0 user plane then sees each upgraded control
-  plane function as restarted, which it also is. Do not upgrade the control plane first. Each
-  upgrade restarts its function, so expect PDU sessions and bearers through it to be released
-  and set up again. smfd keeps no peer stamps (#966), so a 0.1.x snapshot's
+  The 0.1.x control plane takes any changed stamp as a restart, so it sees each upgraded user plane
+  function as restarted, which it is. The 0.2.0 user plane then sees each upgraded control plane
+  function as restarted, which it also is. Do not upgrade the control plane first. Each upgrade
+  restarts its function, so expect PDU sessions and bearers through it to be released and set up
+  again. smfd keeps no peer stamps (#966 → PR #1191, PR #1244, PR #1275), so a 0.1.x snapshot's
   `upfRecoveryTimeStamps` is ignored.
+- **Upgrade together (PFCP wire format):** two IE encodings are now spec-correct, and an upgraded
+  and a non-upgraded peer disagree on them until both sides are upgraded:
+  - Apply Action octets 5 and 6 (TS 29.244 §8.2.26): smfd and upfd (#1008 → PR #1019);
+  - the Remote GTP-U Peer V4/V6 flags (§8.2.70, Figure 8.2.70-1: bit 1 V6, bit 2 V4) in the shared
+    `nextgcore-pfcp` codec: sgwud with sgwcd, and upfd with smfd, for the PFCP Node Report (#994 →
+    PR #1028). A rolling upgrade must move each CP/UP pair at the same time.
+- **Deploy together (GTPv2-C S5/S8):** smfd (PGW-C) and sgwcd (SGW-C) now put every F-TEID at the IE
+  instance TS 29.274 gives it (#1113 → PR #1114):
+  - smfd's Create Session Response carries the PGW S5/S8-C F-TEID at instance 1 (Table 7.2.2-1). It
+    was at 0, so sgwcd stored PGW TEID 0 and relayed no Delete Session on detach, and the PGW
+    session, its PGW-U PFCP session and the UE address leaked;
+  - smfd's F-TEIDs are well-formed for IPv6-only S5/S8 addresses (no V4 flag without an IPv4
+    address) and carry the S2b interface types 32/33 untruncated;
+  - smfd's Create Bearer Request carries the S5/S8-U PGW F-TEID at instance 1 (Table 7.2.3-2), with
+    its mandatory TFT and Charging Id;
+  - sgwcd builds the S5/S8 Modify Bearer Request with the S5/S8-U SGW F-TEID at instance 1 (Table
+    7.2.7-2). It has no production caller yet; smfd also accepts the old instance 2 when its
+    interface type is S5/S8 SGW GTP-U.
 
-## [0.2.0] — Unreleased (draft for operator review)
-
-Draft built from the PRs merged into `main` since the 0.1.0 tag (2026-07-02), cross-checked
-against `git log 0.1.0..main`. Every bullet cites its PR; the operator reviews this section
-before the tag. The validation line is filled from the release run, not carried over.
+  The detach leak ends when smfd is upgraded. An upgraded sgwcd also reads an old smfd's instance-0
+  F-TEID when its interface type names the PGW, so a rolling upgrade in either order does not leak.
+  Upgrade both in the same rollout all the same.
 
 ### Highlights
-- **Generated ASN.1 codecs.** NGAP, S1AP, NRPPa, LPP, NR RRC and LTE RRC are generated from
-  the 3GPP ASN.1 by the NextgCoreLab/asn1-codegen compiler (pinned at v0.1.0) instead of being
-  hand-written (#440, #519, #520, #579). amfd, mmed, lmfd, smfd and mbsmfd encode and decode on
-  them (#417, #514, #515 stage PRs below).
+- **The nextgcore side of twelve AI-native and 6G demos** (NextgCoreLab/nextgsim#458). The
+  thirteenth, D444C, runs in nextgsim alone. The core side covers:
+  - NWDAF UE-mobility analytics, ML model provisioning and monitoring;
+  - AMF paging strategies driven by the NWDAF and by the gNB's recommendation;
+  - the PCF's congestion loop to Session-AMBR, and EES edge selection on a UPF-measured budget;
+  - demo toggles, EKS and kind overlays, and `k8s/demo-check.sh`.
+
+  See [Demos](#demos-feature-gated-off-by-default).
+- **NF → NRF over TLS** in every shipped deployment: compose, Kind, Helm and the Kubernetes e2e
+  (#1617). The AuthenticationSubscription is served only to a token with its TS 29.505 resource
+  scope (#1811).
+- **Safer defaults.** Listeners bind loopback unless configured (#1308, #1305), and a config that
+  does not parse fails startup. amfd, smfd, nefd and ucmfd refuse a wildcard SBI bind with nothing
+  to advertise. Every daemon accepts IPv6 listen addresses, and SBI URIs bracket IPv6 hosts.
+- **Wire-format corrections that should be upgraded together:**
+  - PFCP Apply Action, the Remote GTP-U Peer flags, and the NTP-era Recovery Time Stamp;
+  - GTPv2-C S5/S8 F-TEID instances.
+
+  See Upgrade notes.
+- **Generated ASN.1 codecs.** NGAP, S1AP, NRPPa, LPP, NR RRC and LTE RRC are generated from the 3GPP
+  ASN.1 by the NextgCoreLab/asn1-codegen compiler (pinned at v0.1.0) instead of being hand-written
+  (PR #440, PR #519, PR #520, PR #579, PR #603). amfd, mmed, lmfd, smfd and mbsmfd encode and decode
+  on them (#417, #514, #515 stage PRs below).
 - **A real EPC.** mmed, sgwcd/sgwud, hssd and the PGW side of smfd complete an LTE attach with a
-  nextgsim eNB and UE, and the EPC stage of the E2E asserts the attach and a 0%-loss ping (#509).
+  nextgsim eNB and UE, and the EPC stage of the E2E asserts the attach and a 0%-loss ping (PR #509).
 - **Paging and Service Request.** CM-IDLE UEs are paged; a Service Request from CM-IDLE or
-  CM-CONNECTED re-activates the user plane and delivers the paged N1 (#516, #521, #550, #652,
-  #683, #685).
-- **EPS↔5GS interworking over N26**, idle and connected mode, both directions (#409, #416, #474,
-  #477, #483, #598, #621, #624).
-- **RACS**: a new UCMF NF (`nextgcore-ucmfd`) and the AMF side of RACS (#569, #578, #603).
+  CM-CONNECTED re-activates the user plane and delivers the paged N1 (PR #516, PR #521, PR #550,
+  PR #652, PR #683, PR #685).
+- **EPS↔5GS interworking over N26**, idle and connected mode, both directions (PR #409, PR #416,
+  PR #474, PR #477, PR #483, PR #598, PR #621, PR #624).
+- **RACS**: a new UCMF NF (`nextgcore-ucmfd`) and the AMF side of RACS (PR #569, PR #578, PR #603).
 - **EKS deployment** with `PROFILE=5g|epc|6g`, a UE-to-internet check and pod-restart recovery
-  (#127, #656, #660, #663, #681).
-- **Nightly gate** on the 0.2.0 UE flows: paging, idle uplink, de-registration, UDM
-  re-registration (#651).
+  (PR #127, PR #656, PR #660, PR #663, PR #681).
+- **Nightly gate** on the 0.2.0 UE flows: paging, idle uplink, de-registration, UDM re-registration
+  (PR #651).
 
-### Generated ASN.1 codecs
-- New crates `nextgcore-ngap-gen` (#440), `nextgcore-s1ap-gen` (#519), `nextgcore-nrppa-gen`
-  and `nextgcore-lpp-gen` (#520), plus the NR/LTE RRC generated crates used by ucmfd (#603);
-  the compiler is pinned to NextgCoreLab/asn1-codegen v0.1.0, no longer to a nextgsim commit (#579).
-- amfd moved procedure families onto the generated NGAP codec, applying TS 38.413 §10.3.4 error
-  handling: NG Setup (#443, #444), UE Context Release (#446), PDU Session Resource Release/Setup
-  (#448, #449), Initial Context Setup (#458), NAS transport (#504), Paging (#513), NG Reset
-  (#532), Overload Start/Stop (#534), the handover family (#539, #556, #562), Path Switch (#566),
-  RAN Configuration Update (#571), Error Indication (#572), MBS (#574), PWS, NRPPa transport and
-  PDU Session Resource Notify (#575). Production amfd no longer depends on `nextgcore-asn1c` (#576).
-- smfd (#590) and mbsmfd (#597) build their N2 SM transfers on the generated codec; consumers
-  outside amfd/smfd/mmed left the hand-written NGAP crate (#623).
-- mmed moved all of S1AP onto the generated codec, applying TS 36.413 §10.3.4: S1 Setup (#523),
-  NAS transport (#526), Initial Context Setup (#531), UE Context Release (#533), E-RAB management
-  (#535), Paging (#538), handover (#543, #551), Reset and Error Indication (#545), Path Switch
-  (#547), the rest (#552); the hand-written S1AP codec left production (#555).
-- lmfd uses generated NRPPa (#522, #524) and LPP with NR capabilities and the Rel-18 time arms (#544).
-- Codec fixes found on the way: extension bits, criticalities and object sets (#456, #463, #464,
-  #470), 16,383-octet ceiling lifted (#460), misdecoded eNB TargetID (#556), NG Reset
-  connection-list length form (#532).
-
-### LTE / EPC
-- S1-MME over SCTP (#153), uplink NAS dispatch into EMM/ESM (#154), a real NAS security context
-  (#155), EMM abnormal cases (#156), config parsing (#158).
-- S6a: freeDiameter `.conf` parsing (#159), AIR (#160), CLR/IDR (#161), ULR/ULA (#162, #163),
-  APN matching (#164), multiplexed instead of serialised (#149); HSS-initiated CLR/NOR/DSR/RSR
-  (#282); hssd opens the subscriber store at startup (#484).
-- Attach end to end: S11 endpoint on the shared GTP codec (#316), accept content from negotiated
-  state (#317), attach reaching S11 (#330), Create Session after the ULA with IMSI and PAA
-  (#486), K_eNB derivation (#487), Bearer Contexts and Modify Bearer Request (#499), EBI/ESM
-  octet packing (#498), ATTACH/PDN CONNECTIVITY REJECT on a refused Create Session (#494), S1
-  release after ATTACH REJECT (#473), protected downlink ESM (#503), and the E2E assertion (#509).
-- SGW/PGW: GTP-C path management and restart restoration (#214), Sxa results gating S11 and DDN
-  end to end (#312), S5/S8 on both legs (#318, #385, #388, #493, #507, #508), Create Session
-  retransmission and configured addresses (#489), Delete/Modify Bearer Command relayed (#634),
-  Commands closed on their triggered message (#611).
-- sgwud: real Sxa PFCP transport (#302), Error Indication, BAR/DDN buffering, End Marker, QER
-  (#216), path failure detection and Node Report (#218, #307), URR usage measurement and reports
-  (#266, #269, #427).
-- S1AP: missing elementary procedures (#168), setup failure/error indication handling (#165),
-  Paging (#166), S1 Status Transfer, data forwarding and Handover Cancel (#337), interworking
-  handover types and mapped QCI (#348); E-RAB Release/Modification Indication, Location
-  Reporting (#598); Change Notification Request toward the PGW (#616).
-- Diameter: application registry and CER/CEA negotiation (#150), Origin-State-Id and bounded
-  answers (#148, #286), peer-restart detection (#366), failover with the T flag (#332),
-  Message Length < 20 rejected (#617); pcrfd reacts to Event-Triggers and restarted PCEFs (#281,
-  #372); hssd/pcrfd parse their YAML Diameter config (#147).
-
-### Paging and Service Request
-- Page CM-IDLE UEs and let the Service Request answer the page (#516); deliver the paged N1 and
-  re-activate uplink sessions (#521); network-triggered service and idle-mode user-plane
-  resumption end to end (#550); a page after a Service Request from CM-IDLE reaches the UE (#652).
-- Service Request from CM-CONNECTED re-activates the user plane (#683), with the Service Accept
-  in the PDU Session Resource Setup Request (#685); N1N2MessageTransfer and Resource Release to a
-  CM-CONNECTED UE (#671); an integrity-protected Registration Request from CM-IDLE (#650).
-- NAS fixes behind these flows: Service Request ngKSI/service-type half-octet order (#553), TV
-  IEs and the ESR M-TMSI (#639), fixed-layout IEs within their length (#631), every decoder
-  returns `Err` on short input (#612).
-
-### EPS↔5GS interworking (N26)
-- Non-N26 seam (#345), EBI assignment over Namf and Mapped EPS bearer contexts (#290, #297).
-- Idle-mode 5GS→EPS context transfer (#409), connected-mode Forward Relocation (#416).
-- EPS→5GS handover with this AMF as target (#474), the PGW-C+SMF side (#477), 5GS→EPS Handover
-  Command with the F-Container type (#483), ueEpsPdnConnection consumed on CreateSMContext (#419).
-- mmed as EPS→5GS source (#598), data-forwarding tunnels and every EPS bearer as a QoS flow
-  (#621), Relocation Cancel (#624), N26/S10 transactions close (#632).
-
-### RACS (TS 23.501 §5.4.4.1a)
-- New NF `nextgcore-ucmfd` with Nucmf_UECapabilityManagement and Nucmf_Provisioning (#569);
-  TS 36.331/38.331 transcoding, paging derivation and delete notification (#603).
-- amfd: Nucmf client, NGAP UE Radio Capability ID mapping and info indication, IE 264, NAS ID (#578).
-
-### 5GC control plane (selected)
-- amfd: gNB-initiated NGAP dispatch arms (#120, #222), N2/Xn mobility control plane (#333) and
-  the {NH, NCC} chain (#213), the unwired 5GMM procedures (#354), one authoritative UE store
-  (#374) and one AmfContext (#371), UE context retrieval from the old AMF (#390), unauthenticated
-  emergency registration under operator policy (#389), PWS (#401, #405), Namf producer surface and
-  event fire points (#398, #402, #407, #410), UDM dereg-notify handling (#605, #626), AM policy
-  termination on every deregistration (#640), one UE id space (#644), several lock-order and
-  deadlock fixes (#604, #638, #646, #647).
-- amfd **refuses to start** in two cases:
-  - a `plmn_support` entry with no usable S-NSSAI (none, or only `sst: 0`; TS 38.413
-    §9.3.1.17);
-  - a `plmn_support` or `guami` list that resolves to nothing (TS 38.413 §9.2.6.2).
-
-  Check configs before upgrading (#1060, #1070).
-- smfd: UE-initiated 5GSM procedures (#224), SM context registration/404s/N2 handover/DDN paging
-  (#283), UDM interaction and event exposure (#292, #298), durable PFCP/binding/IP-pool store
-  (#279), URR quotas over N4 (#376), dual connectivity and Notify-released sessions (#633), UPF
-  restart releases with reactivation (#672), graceful restart keeps the PFCP association (#678),
-  `UPF_PFCP_ADDR` accepts a hostname (#665), subscribed default DNN (#265, #364).
-- udmd/udrd/pcfd/nrfd/nssfd/bsfd/nsacfd conformance passes (#219, #220, #227–#232, #237–#241,
-  #243, #253, #263, #311, #339, #350, #377); RFC 3339 migration onto `nextgcore_sbi::datetime`
-  (#246–#250).
-- Other NFs: nefd (#33, #199, #268), easdfd (#35, #277, #288), tsctsf (#37, #285, #322), lmfd
-  (#278, #324, #358, #559), eesd (#270, #274, #323), dccfd (#275), mbsmfd (#294, #300, #309, #379),
-  nwdafd (#169–#177, #198), seppd (#202, #271), scpd (#152, #255–#260).
-
-### SBI and security
-- Production SBI security profile on by default for the core NFs, outbound calls follow it (#188,
-  #189); fail closed when an OAuth2 token cannot be obtained (#181); UDR audience binding (#182).
-- nrfd: authenticated token requester (#185), persisted ES256 signing key (#184), x5c in the CCA
-  bound to the NF Instance ID (#395); identity from a verified TLS peer certificate (#195).
-- One NFProfile per startup (#394), deregister on shutdown and a validityPeriod-bounded discovery
-  cache (#244), re-register on a 404 heartbeat (#437), evict a cached profile on transport failure
-  (#438), redial a dead pooled connection (#565), resend to a peer restarted at a new address
-  (#670), route SM Context Update/Release to the SMF holding the context (#679).
-- §6.4.2.2 overload abatement by default (#383); OAuth2 overlay shows the secure posture (#391).
-- Hybrid X25519MLKEM768 TLS under the `pqc-tls` feature (#30).
-- webui no longer returns subscriber keys, authenticates `/api`, and has no default admin (#179);
-  SQN stored as BSON Int64 (#137).
-
-### Deployment
-- **Upgrade together (PFCP wire format):** two IE encodings are now spec-correct, and an
-  upgraded and a non-upgraded peer disagree on them until both sides are upgraded:
-  - Apply Action octets 5 and 6 (TS 29.244 §8.2.26): smfd and upfd (#1008, #1019);
-  - the Remote GTP-U Peer V4/V6 flags (§8.2.70, Figure 8.2.70-1: bit 1 V6, bit 2 V4) in
-    the shared `nextgcore-pfcp` codec: sgwud with sgwcd, and upfd with smfd, for the
-    PFCP Node Report (#994, #1028).
-  A rolling upgrade must move each CP/UP pair at the same time.
-- **Operational change:** smfd registers with the NRF as `UNDISCOVERABLE`. It turns `REGISTERED`
-  only once the N4 association its new sessions use is up, and goes back to `UNDISCOVERABLE`
-  while that association is down (TS 29.510 Table 6.1.6.3.7-1, §5.2.2.3.2). A restarted SMF
-  is no longer discovered before it has a UPF.
-  - amfd re-selects an SMF on a 504 UPF_NOT_RESPONDING within the #796 window, instead of
-    answering 5GSM #26.
-  - upfd holds a Setup from an address its host-named PFCP allowlist does not list, while the
-    names are re-resolved off the receive task, and judges it against the fresh answer. Still
-    fail-closed (#1112).
-- **Deploy together (GTPv2-C S5/S8):** smfd (PGW-C) and sgwcd (SGW-C) now put every
-  F-TEID at the IE instance TS 29.274 gives it (#1113):
-  - smfd's Create Session Response carries the PGW S5/S8-C F-TEID at instance 1 (Table
-    7.2.2-1). It was at 0, so sgwcd stored PGW TEID 0 and relayed no Delete Session on
-    detach, and the PGW session, its PGW-U PFCP session and the UE address leaked;
-  - smfd's F-TEIDs are well-formed for IPv6-only S5/S8 addresses (no V4 flag without an
-    IPv4 address) and carry the S2b interface types 32/33 untruncated;
-  - smfd's Create Bearer Request carries the S5/S8-U PGW F-TEID at instance 1 (Table
-    7.2.3-2), with its mandatory TFT and Charging Id;
-  - sgwcd builds the S5/S8 Modify Bearer Request with the S5/S8-U SGW F-TEID at instance 1
-    (Table 7.2.7-2). It has no production caller yet; smfd also accepts the old instance 2
-    when its interface type is S5/S8 SGW GTP-U.
-
-  The detach leak ends when smfd is upgraded. An upgraded sgwcd also reads an old smfd's
-  instance-0 F-TEID when its interface type names the PGW, so a rolling upgrade in either
-  order does not leak. Upgrade both in the same rollout all the same.
-- smfd answers PFCP Node Reports and acts on user plane path failure and recovery; a
-  path still down after `SMF_UP_PATH_FAILURE_HOLD_SECS` (default 120 s) releases its
-  sessions with #39 (#994, #1028).
-- **Operational change:** smfd, sgwcd, upfd, sgwud and mbsmfd refuse to start when the local
-  clock reads before 2020-01-01, because their PFCP Recovery Time Stamp, now NTP-era seconds per
-  TS 29.244 §8.2.65 (#995, #1004), would be wrong. On RTC-less hosts, start them after
-  `time-sync.target`, give the pod an NTP-wait init container, or rely on the restart policy
-  (#1040). See the configuration overview, "A set clock is required". 0.2.0 does not read a
-  0.1.x peer's Unix-seconds stamp: upgrade the user plane, then the control plane, in one
-  window. See "Upgrade notes" under [Unreleased] (#1033).
-- EKS overlay for the matched-pair E2E on a shared cluster (#127), image tags by git SHA (#146,
-  #431), rollout reporting (#439).
-- `deploy/eks` script interface `PROFILE=5g|epc|6g` (#656), `e2e-internet.sh` UE-to-internet
-  check (#660), re-runs keep live MongoDB storage and UPF data-plane modes (#663), 5G peers
-  addressed by Service name with the pinned-peer restarts dropped (#681).
-- k8s base advertises pod IPs and seeds idempotently (#135); the Helm chart renders a working
-  5GC control plane (#136); SBI-profile opt-out fixed in k8s/Helm (#432).
-- Docker: UDR durable state on by default (#194), PGW-C/PGW-U deployed for S5/S8 (#385), pinned
-  builder toolchain (#138), scoped build-context ignore (#140).
-
-### CI and release
-- Cross-repo E2E runs nightly (#378); a nightly gate on the 0.2.0 UE flows (#651).
-- Each E2E run records the (nextgcore, nextgsim) commit pair it validated (#425); a release is cut
-  by promoting an E2E-validated pair (#426).
-- A failed NF image build fails `docker-build` (#424); every cargo feature compiles and CI checks
-  all features (#466); EPC bring-up asserted on real readiness (#381).
-
-### Fuzzing
-- `src/fuzz` builds as its own workspace and every target drives the real decoders, including the
-  generated NGAP/S1AP/NRPPa/LPP codecs (#599).
-
-### SCTP
-- The patched pure-Rust `sctp-proto` lives in `src/vendor/sctp-proto` and the userspace backend
-  carries the PPID verbatim (#468); the kernel backend reassembles partial deliveries until
-  `MSG_EOR` (#517), pins its structs against libc's ABI (#429, #442); the dead userspace client
-  was removed and the kernel client kept (#441). Diameter over kernel SCTP behind a default-off
-  feature (#151).
-
-### 6G research prototypes (feature-gated, off by default)
-- HTTP/3 SBI transport spike (#28), ISAC sensing pipeline (#29), NTN timing advance (#31),
-  compute-aware UPF selection (#34), per-NF energy metrics (#36), intent-driven policy loop (#38),
-  network-state snapshot (#39), NWDAF inference with an ONNX subset (#40), slice-SLA observe loop (#41).
-
-### Removed
-- Hand-written codecs: E1AP/F1AP/XnAP modules in `nextgcore-asn1c` (#459), the hand-written LPP
-  codec and its UPER engine (#563), the hand-written NRPPa codec (#527), the hand-written S1AP
-  oracle (#560).
-- Dead code that read as working: the udmd state-machine SBI half (#262) and a second Nudm
-  implementation (#243), bsfd/nwdafd registries (#245), upfd rule and session models (#336, #342),
-  seppd security modules (#271).
-
-### Fixed (test isolation)
-- Process-global test locks declared beside their globals and fixtures in per-process temp dirs
-  (#314, #367, #369, #567, #568, #604, #610, #615, #642, #674).
+### Demos (feature-gated, off by default)
+The core side of the 13 working demos: twelve have one, and D444C runs in nextgsim alone. Each
+demo's page, with its components, run recipe and Results, is in the nextgsim book, linked from each
+entry below. The models the demos load are in the models table of nextgcore's AI-stack page
+(`docs-book/src/concepts/ai-stack.md`); PR #2335 adds that table:
+<https://nextgcorelab.github.io/nextgcore/book/concepts/ai-stack.html#models-used-by-the-demos>.
+- **Framework**
+  - nextgcore-demo toggle crate and no-demo-in-shipped-profiles CI guard (#1394 → PR #1410)
+  - EKS demo profile, demo overlays and k8s/demo-check.sh (#1395 → PR #1413)
+  - Standalone two-gNB N2 handover compose, no published ports (TS 38.413 §9.3.1.5;
+    NextgCoreLab/nextgsim#456 → PR #1414)
+  - demo-check records the deployed images and SIM_SHA, not ../nextgsim's HEAD (PR #1434)
+  - `demo-check.sh` takes `KIND_SKIP_INTERNET_TCP` to report the Docker Desktop kind internet-TCP
+    check as SKIPPED (environment), instead of failing every verdict (#2325 → PR #2339).
+  - `demo-check.sh` reports teardown as `unknown`, not `ok`, when it cannot ask the API server
+    whether the namespace is gone, and fails the run. On macOS, the artefact scrub, the leak check
+    and the `scrapes=` count work with BSD `sed`, `grep` and `wc`, even on a log with an invalid
+    UTF-8 byte. The leak check also fails a run in which a 32-hex key survives the scrub (#2326,
+    #2327 → PR #2342).
+  - The AI-stack docs list the models the demos use, and what each AI piece really is (PR #2335).
+- **D447A, live-state knowledge exposure (nkef-live)** (NextgCoreLab/nextgsim#488)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d447a-nkef-live.html)
+  - demo-d447a-nkef-live overlay and scenario (NextgCoreLab/nextgsim#488 → PR #1426)
+- **D440B, verified model loading** (NextgCoreLab/nextgsim#463)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d440b-model-verify.html)
+  - Demo overlay demo-d440b-model-verify (NextgCoreLab/nextgsim#463 → PR #1427)
+- **D446A, agent conflict over a booster cell** (NextgCoreLab/nextgsim#483)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d446a-agent-conflict.html)
+  - Source gNB and cause in the HandoverRequired log, gNB id in HandoverFailure (TS 38.413 §9.3.1.6;
+    NextgCoreLab/nextgsim#483 → PR #1418)
+  - demo-d446a-agent-conflict overlay, a second gNB and the D446A scenario
+    (NextgCoreLab/nextgsim#483 → PR #1423)
+  - D446A scenario reads gNB-A's gnb container (NextgCoreLab/nextgsim#483 → PR #1437)
+  - D446A UE pod sends a deterministic uplink burst before lb-1 is needed (#1630 → PR #1632)
+  - D446A fails closed when the UE pod cannot turn IPv6 off (#1630 → PR #1649)
+- **D441C, UE Mobility analytics from AMF location events** (NextgCoreLab/nextgsim#466)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d441c-amf-mobility.html)
+  - UE_MOBILITY from AMF LOCATION_REPORT events, demo d441c-amf-mobility (TS 29.520 §4.3.2.2.2;
+    NextgCoreLab/nextgsim#466 → PR #1425)
+  - LOCATION_REPORT on HANDOVER NOTIFY and Path Switch (TS 23.502 §4.9.1.2.2;
+    NextgCoreLab/nextgsim#466 → PR #1419)
+- **D444A, app adaptation to a network-signalled Session-AMBR** (NextgCoreLab/nextgsim#477)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d444a-ambr-adapt.html)
+  - demo-d444a-ambr-adapt overlay and scenario (NextgCoreLab/nextgsim#477 → PR #1446)
+  - D444A capture survives UE log rotation (NextgCoreLab/nextgsim#477 → PR #1472)
+- **D441A, RAN-fed User Data Congestion loop** (NextgCoreLab/nextgsim#465)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d441a-congestion-loop.html)
+  - D441A RAN-fed User Data Congestion loop to Session-AMBR (TS 23.288 §6.8;
+    NextgCoreLab/nextgsim#465 → PR #1447)
+  - D441A scenario load saturates C, and its captures survive (NextgCoreLab/nextgsim#465 → PR #1477)
+  - D441A restore hysteresis clears the throttled occupancy band (#1480 → PR #1481)
+  - D441A scenario fails a broken or idle UE-B load step and bounds the restore (#1484 → PR #1485)
+  - D441A congestion loop restore-path hardening (#1453 → PR #1530)
+  - Tests:
+    - One test context capacity, so the demo-d441a lib run no longer fills max UEs (#1714 →
+      PR #1743)
+- **D441E, MTLF→AnLF model provisioning and retrain** (NextgCoreLab/nextgsim#468)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d441e-model-retrain.html)
+  - Versioned, content-addressed MLModelProvision artefacts and per-version Notify
+    (TS 23.288 §6.2E.2; NextgCoreLab/nextgsim#468 → PR #1454)
+  - AnLF model client with D440B's model verification (demo d441e-model-retrain), ModelProvisionExt
+    negotiation, nwdaf.role (TS 29.500 §6.6.2; NextgCoreLab/nextgsim#463, NextgCoreLab/nextgsim#468
+    → PR #1464)
+  - Nnwdaf_MLModelMonitor (demo d441e-model-retrain): Register, Subscribe at the AnLF, accuracy
+    Notify into FeedbackRegistry (NextgCoreLab/nextgsim#468 → PR #1473)
+  - MTLF AR refit on an accuracy drop, re-provisioned as v2 (demo d441e-model-retrain)
+    (TS 23.288 §6.2E.3.3; NextgCoreLab/nextgsim#468 → PR #1491)
+  - D441E compose stack, check and revert arms, EKS overlay, CI job (NextgCoreLab/nextgsim#468 →
+    PR #1495)
+- **D445A, federated learning over real PDU sessions** (NextgCoreLab/nextgsim#480)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d445a-fl-t8.html)
+  - D445A AF-specific UE ID retrieval and `extid-` GPSIs (TS 23.502 §4.15.10;
+    NextgCoreLab/nextgsim#480 → PR #1490)
+  - D445A EKS overlay, compose stack, revert arms and checks (NextgCoreLab/nextgsim#480 → PR #1492)
+- **D441D, predictive N2 handover vs A3** (NextgCoreLab/nextgsim#467)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d441d-predictive-ho.html)
+  - D441D overlay, scenario and images (NextgCoreLab/nextgsim#467 → PR #1782)
+  - D441D scenario: every seed scored on bash 4.2; refusal arms wait for the new pod; restore drops
+    resourceVersion (NextgCoreLab/nextgsim#467 → PR #1806)
+  - The D441D overlay builds its images for the Docker server's architecture, with the ONNX Runtime
+    pins taken from nextgsim's `scripts/ort-pins.env`. Every binary copied into an image must be an
+    ELF file for that architecture, and the scenario scores lsq and onnx seeds with the 250 ms lead
+    gate (NextgCoreLab/nextgsim#467 → PR #2341).
+- **D440C, NWDAF UE-mobility analytics steer AMF paging** (NextgCoreLab/nextgsim#464)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d440c-nwdaf-paging.html)
+  - paging.strategy nwdaf-mobility: page the gNB of the NWDAF-predicted cell first
+    (TS 23.501 §5.4.3.1; NextgCoreLab/nextgsim#464 → PR #1456)
+  - Paging Attempt Information under the staged paging strategies (TS 38.413 §9.3.1.72;
+    NextgCoreLab/nextgsim#464 → PR #1466)
+  - Demo d440c-nwdaf-paging: modes, demo log lines, assistance data from the NWDAF prediction
+    (NextgCoreLab/nextgsim#464 → PR #1469)
+  - D440C EKS overlay, scenario and arms (NextgCoreLab/nextgsim#464 → PR #1496)
+- **D440A, gNB-predicted paging, recommended RAN nodes first** (NextgCoreLab/nextgsim#462)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d440a-ai-paging.html)
+  - Demo d440a-ai-paging over recommended-first, and its devtest1 overlay (TS 38.413 §8.3.3.2;
+    NextgCoreLab/nextgsim#462 → PR #1783)
+- **D444C, task-oriented classification vs raw** (NextgCoreLab/nextgsim#479)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d444c-task-vs-raw.html)
+  - No nextgcore change: the demo runs in nextgsim, as a crate and a portable Kubernetes Job.
+- **D443A, the EES picks the edge server on a UPF-measured budget** (NextgCoreLab/nextgsim#471)
+  - [Demo page](https://nextgcorelab.github.io/nextgsim/book/demos/d443a-edge-budget.html)
+  - --nat-exclude and opt-in per-session byte counters (TS 23.502 §4.15.10; #1455,
+    NextgCoreLab/nextgsim#471 → PR #1463)
+  - Demo d443a-edge-budget, EES selection on a UPF-measured comm + compute budget
+    (TS 24.558 §5.2.2.2; NextgCoreLab/nextgsim#471 → PR #1523)
+  - D443A edge-budget overlay, arms and compose stack (TS 23.558 §6.2; #1648,
+    NextgCoreLab/nextgsim#471 → PR #1555)
+  - The D443A compose stack runs end to end (routable dn with no route off the host, EAS
+    healthcheck, named netem preflight, EES instance id) (NextgCoreLab/nextgsim#580 → PR #2307)
 
 ### Known limitations / deferred to next release
-Issues labelled `post-0.2.0` (open, as of this draft):
-- #686 amfd: an AMF restart loses every UE context (no AMF restoration); each UE re-registers.
-- #668 amfd: no NRF NF-status subscription; a changed peer profile is noticed only on failure.
-- #653 amfd: no service restoration after a radio link failure when the mobility update has no
-  follow-on request.
-- #641 mmed / #619 smfd (PGW-C): no dedicated EPS bearer activation.
-- #614, #607 sgwcd: Change Notification and bearer Responses are not relayed to the PGW.
-- #630 nextgcore-nas: a malformed optional IE fails the message instead of being ignored.
-- #655 pcfd, #654 ausfd: dead C-port handlers that would re-take a held context lock.
-- #643 clippy: 77 `await_holding_lock` warnings in amfd test code.
-- #417 amfd/smfd/mmed: the hand-written NGAP crate is not yet fully deleted.
+These issues are open in this release:
+- #2348 `k8s/demo-check.sh`: `verdict.txt` can say `VERDICT: PASS` and then
+  `VERDICT: FAIL (teardown ...)`.
+- #2347 `k8s/demo-check.sh`: 256-bit (64-hex) keys are neither scrubbed nor caught by the leak
+  check.
+- #2343 `deploy/eks/deploy-eks.sh`: requires the aws CLI and AWS credentials even when it deploys to
+  local kind.
+- #2340 amfd: with no NAS security context, a protected uplink's message type is read from a MAC
+  byte.
+- #2337 `docker/rust/docker-compose.demo-n2ho.yml`: its fixed project name, subnet and `:latest`
+  tags stop two demo stacks sharing a Docker host.
+- #2336 `k8s/demo-check.sh`: a run is not marked VOID (environment) when the host slept during it.
+- #2332 nwdafd: a repeated location report counts as a self-transition, so `predict_mobility` can
+  predict "stays in the current cell". Since #2328, that self-transition wins every tie when the
+  last two reports are the same cell.
+- #2331 amfd/smfd: a matching producer ID on an unverified-fallback 404 releases a session, so SMF
+  instance IDs must be unique per network.
+- #2330 amfd: the SM context at Create still takes its SMF instance from the NRF cache, not from the
+  201's producer.
+- #2324 eesd: an EAS discovery with no match answers 200 with an empty `discoveredEas` instead of
+  204 (TS 24.558 §5.3.2.2.2).
+- #2323 nefd: LOCATION_REPORTING never asks the AMF for cell-level reports, so an AF never learns of
+  an intra-TA handover.
+- #2322 upfd: reads its `--config` file and discards it, so a `demo:` block is silently ignored.
+- #2321 nextgcore-sbi: an `SbiRequest` carries no peer address, so a handler cannot see which client
+  connected.
+- #2320 nextgcore-sbi: SBI auth refusals (401/403) are neither logged nor counted at the producer.
+- #2319 eesd: an ACR status update never completes the UE's INITIATED ACR, and ACTResultInfo's
+  required fields are not checked.
+- #2318 eesd: ACCharacteristics is modelled flat instead of `{acProf}`, so a conformant AC filter is
+  silently ignored.
+- #2317 eesd: EAS discovery notifications ignore `easEventType`, and fire only on a new
+  registration.
+- #2316 nwdafd: the legacy sensing feature is still in place (to be retired once senfd lands).
+- #2315 smfd: PCF PCC rules are never enforced, neither from the initial SmPolicyDecision nor from
+  Update Notify (no SDF PDR/QER).
+- #2314 smfd: session match-all PDRs at precedence 100 outrank PCC-rule SDF PDRs.
+- #2313 smfd: the SM policy `pccRules` delta merge skips null (removal) entries and duplicates
+  same-id rules (TS 29.512).
+
+<details><summary>All 1276 changes by area (click to expand)</summary>
+
+#### Generated ASN.1 codecs
+- New crates `nextgcore-ngap-gen` (PR #440), `nextgcore-s1ap-gen` (PR #519), `nextgcore-nrppa-gen`
+  and `nextgcore-lpp-gen` (PR #520), plus the NR/LTE RRC generated crates used by ucmfd (PR #603);
+  the compiler is pinned to NextgCoreLab/asn1-codegen v0.1.0, no longer to a nextgsim commit
+  (PR #579).
+- amfd moved procedure families onto the generated NGAP codec, applying TS 38.413 §10.3.4 error
+  handling: NG Setup (PR #443, PR #444), UE Context Release (PR #446), PDU Session Resource
+  Release/Setup (PR #448, PR #449), Initial Context Setup (PR #458), NAS transport (PR #504), Paging
+  (PR #513), NG Reset (PR #532), Overload Start/Stop (PR #534), the handover family (PR #539,
+  PR #556, PR #562), Path Switch (PR #566), RAN Configuration Update (PR #571), Error Indication
+  (PR #572), MBS (PR #574), PWS, NRPPa transport and PDU Session Resource Notify (PR #575).
+  Production amfd no longer depends on `nextgcore-asn1c` (PR #576).
+- smfd (PR #590) and mbsmfd (PR #597) build their N2 SM transfers on the generated codec; consumers
+  outside amfd/smfd/mmed left the hand-written NGAP crate (PR #623).
+- mmed moved all of S1AP onto the generated codec, applying TS 36.413 §10.3.4: S1 Setup (PR #523),
+  NAS transport (PR #526), Initial Context Setup (PR #531), UE Context Release (PR #533), E-RAB
+  management (PR #535), Paging (PR #538), handover (PR #543, PR #551), Reset and Error Indication
+  (PR #545), Path Switch (PR #547), the rest (PR #552); the hand-written S1AP codec left production
+  (PR #555).
+- lmfd uses generated NRPPa (PR #522, PR #524) and LPP with NR capabilities and the Rel-18 time arms
+  (PR #544).
+- Codec fixes found on the way: extension bits, criticalities and object sets (PR #456, PR #463,
+  PR #464, PR #470), 16,383-octet ceiling lifted (PR #460), misdecoded eNB TargetID (PR #556), NG
+  Reset connection-list length form (PR #532).
+- Modify family on the generated codec; relay each N2 SM container with its own type; answer Modify
+  Indications (TS 29.502 §6.1.6.3.12; #525 → PR #528)
+- Pin asn1-codegen aa0db6c, which no longer caps log at Info in release (#1433 → PR #1436)
+- Pin nextgsim 2f27979, so LPP's NR methods survive the generated codec (#515 → PR #536)
+- Memory headroom for the generated RRC codecs (#627 → PR #628)
+- Drop the dead nextgcore-asn1c dev-dependency (#417 → PR #2194)
+- Drop the last nextgcore-asn1c dev-dependency (#417 → PR #2252)
+- Delete nextgcore-ngap and nextgcore-asn1c (#417 → PR #2253)
+- Tests:
+  - ngap_asn1's hand-written oracles become hand-derived NGAP goldens (#417 → PR #2241)
+
+#### LTE / EPC
+- S1-MME over SCTP (PR #153), uplink NAS dispatch into EMM/ESM (PR #154), a real NAS security
+  context (PR #155), EMM abnormal cases (PR #156), config parsing (PR #158).
+- S6a: freeDiameter `.conf` parsing (PR #159), AIR (PR #160), CLR/IDR (PR #161), ULR/ULA (PR #162,
+  PR #163), APN matching (PR #164), multiplexed instead of serialised (PR #149); HSS-initiated
+  CLR/NOR/DSR/RSR (PR #282); hssd opens the subscriber store at startup (PR #484).
+- Attach end to end: S11 endpoint on the shared GTP codec (PR #316), accept content from negotiated
+  state (PR #317), attach reaching S11 (PR #330), Create Session after the ULA with IMSI and PAA
+  (PR #486), K_eNB derivation (PR #487), Bearer Contexts and Modify Bearer Request (PR #499),
+  EBI/ESM octet packing (PR #498), ATTACH/PDN CONNECTIVITY REJECT on a refused Create Session
+  (PR #494), S1 release after ATTACH REJECT (PR #473), protected downlink ESM (PR #503), and the E2E
+  assertion (PR #509).
+- SGW/PGW: GTP-C path management and restart restoration (PR #214), Sxa results gating S11 and DDN
+  end to end (PR #312), S5/S8 on both legs (PR #318, PR #385, PR #388, PR #493, PR #507, PR #508),
+  Create Session retransmission and configured addresses (PR #489), Delete/Modify Bearer Command
+  relayed (PR #634), Commands closed on their triggered message (PR #611).
+- sgwud: real Sxa PFCP transport (PR #302), Error Indication, BAR/DDN buffering, End Marker, QER
+  (PR #216), path failure detection and Node Report (PR #218, PR #307), URR usage measurement and
+  reports (PR #266, PR #269, PR #427).
+- S1AP: missing elementary procedures (PR #168), setup failure/error indication handling (PR #165),
+  Paging (PR #166), S1 Status Transfer, data forwarding and Handover Cancel (PR #337), interworking
+  handover types and mapped QCI (PR #348); E-RAB Release/Modification Indication, Location Reporting
+  (PR #598); Change Notification Request toward the PGW (PR #616).
+- Diameter: application registry and CER/CEA negotiation (PR #150), Origin-State-Id and bounded
+  answers (PR #148, PR #286), peer-restart detection (PR #366), failover with the T flag (PR #332),
+  Message Length < 20 rejected (PR #617); pcrfd reacts to Event-Triggers and restarted PCEFs
+  (PR #281, PR #372); hssd/pcrfd parse their YAML Diameter config (PR #147).
+- mmed binds a configured IPv6 S1-MME address. Before, a bracketed IPv6 `mme.s1ap.server` address
+  without a port (`[fd00::5]`) was dropped as unparsable, and the IPv6 server list `s1ap_list6` was
+  never filled or read, so such a config fell back to `127.0.0.1:36412`. IPv6 entries now go in
+  `s1ap_list6`, and the bind takes the first IPv4 entry, else the first IPv6 one. Loopback remains
+  the default only when nothing is configured (PR #1314). The bracketed-IPv6 parse fix covers every
+  mmed listen address read through the same parser: S11 (`mme.gtpc.server`), N26 (`mme.n26.server`)
+  and SBc-AP (`mme.sbcap.server`, and the CBC allowlist). Those bind the same way: the first IPv4
+  entry, else the first IPv6 one (#1312).
+- **mmed: S1-MME binds `127.0.0.1:36412` when `mme.s1ap.server` is unset**, where it bound the
+  wildcard `0.0.0.0` (PR #1299). Break risk: a deployment that relied on the implicit wildcard (no
+  `mme.s1ap.server`) no longer accepts eNBs from other hosts; it logs a warning and needs
+  `mme.s1ap.server` set. Every shipped config (`docker/rust/configs/epc/mme.yaml`, which the EKS EPC
+  profile also uses) sets it.
+- mmed serves SBc-AP toward a CBC when `mme.sbcap` is configured (TS 29.168: Write-Replace and Stop
+  Warning, and the PWS Restart / Failure Indication relay of TS 23.007 §15A.1.2), off by default,
+  CBC allowlist (#1071 → PR #1073, PR #1267, PR #1299).
+- smfd (PGW-C) picks packet filter precedences under one allocator per PDN connection, and counts
+  the precedences of procedures still in flight. A Bearer Resource Command's added filters are only
+  stored once the SGW-C accepts them. Before, an activation or a Command on another bearer in that
+  window could pick the same precedence, and the UE would delete one of the two filters
+  (TS 24.301 §6.4.2.4 d) 2); PR #1307).
+- smfd (PGW-C) gives the packet filters of a dedicated bearer precedences that no filter of the PDN
+  connection uses, keeping their relative order. This applies to local PCC rules and to the filters
+  a Bearer Resource Command adds or replaces. Before, every local rule numbered its filters 0, 1, ….
+  A second rule on the same PDN connection then duplicated the first rule's precedences, and the UE
+  deleted the older filters, or the whole bearer (TS 24.301 §6.4.2.4 d) 2)) (#1293 → PR #1296). A
+  Delete Bearer Command whose bearers all have a Delete Bearer Request in flight is now answered
+  with a Delete Bearer Failure Indication, cause `#101` "Collision with network initiated request"
+  (TS 29.274 §7.2.17.2). Before, it got no answer (#619 → PR #1170, PR #1182, PR #1264, PR #1276,
+  PR #1284, PR #1290).
+- smfd (PGW-C) codes EPS bearer rates in kbit/s on S5/S8 and holds them in bit/s, as N4 and N2 read
+  them (TS 29.274 §8.15, §8.16). The Create Session Request's Bearer QoS and a Bearer Resource
+  Command's Flow QoS on an existing bearer were stored unconverted, so their MBR/GBR reached the
+  PGW-U QER and the EPS→5GS mapping 1000 times too low. The Create Session Response and the Update
+  Bearer Request sent the stored bit/s values as kbit/s, so the values seen on the wire change. A
+  rate is rounded up to whole kbit/s and capped at the 5-octet field (#1165 → PR #1221).
+- smfd (PGW-C): a Create Session Request for the [IMSI, EBI, interface type] of an existing PDN
+  connection deletes that connection first, at the PGW-U too, and frees its PDN address
+  (TS 29.274 §7.2.1). If the EBI belongs to a dedicated bearer, only that bearer and its PGW-U rules
+  are deleted. Before, every MME or SGW-C restart left one more PGW-U session and address for the
+  same UE. A dedicated bearer whose rules this PGW-C did not install (one that came over N26) cannot
+  be removed alone, so its whole PDN connection goes: a deviation from §7.2.1, which deletes only
+  the bearer. An SGW-C whose Restart counter moves ahead has the PDN connections of its old
+  incarnation deleted (TS 23.007 §18, §17.1A.1): those set up under another counter, and those set
+  up with no Recovery IE no later than the last message that showed the old counter. One set up
+  after that, of unknown incarnation, is kept, so a same-address restart does not delete the new
+  incarnation's live connections. The deletions run in the background, 16 at a time, after the
+  message that showed the restart is answered (`smf_s5s8_sgw_restart_pdn_deleted_total`,
+  `smf_s5s8_sgw_restart_deletions_running`). The counter is read from the Recovery IE of a Create
+  Session Request or an Echo. Create Session Requests are served one at a time per IMSI. A
+  retransmitted Create Session Request is answered with the response already sent (TS 29.274 §7.6)
+  and is not served again (#1194 → PR #1198).
+- **mmed**
+  - Network-initiated dedicated bearer activation toward the eNB and the UE (TS 23.401 §5.4.1; #641
+    → PR #1216)
+  - E-RAB bit rates above 10 Gbit/s go in the Rel-15 Extended E-RAB Bit Rate IEs
+    (TS 36.413 §9.2.1.18; #1250 → PR #1251)
+  - The Serving GW's Update Bearer Request modifies the dedicated bearer toward the eNB and the UE
+    (TS 23.401 §5.4.2.1; #641 → PR #1265)
+  - The UE's bearer resource allocation / modification goes to the SGW as a Bearer Resource Command
+    (TS 23.401 §5.4.5; #1282 → PR #1292)
+  - A local PCC rule in the EPC PGW-C config, so every attach activates a dedicated bearer (#1336 →
+    PR #1337)
+  - Stop telling the CBC a public warning was broadcast when nothing was sent (TS 29.168 §5.1.2.2;
+    PR #167)
+  - Accept a minimal PDN CONNECTIVITY REQUEST, and process a protected ATTACH REQUEST the network
+    cannot verify (TS 24.301 §4.4.4.3; #481 → PR #485)
+  - A PGW-initiated Delete Bearer Request for the last PDN detaches the UE, re-attach required
+    (TS 23.401 §5.4.4.1; #688 → PR #693)
+  - A restarted Serving GW detaches its UEs, re-attach required (TS 23.007 §18; #689 → PR #699)
+  - A SERVICE REJECT is followed by an S1 UE Context Release (TS 23.401 §5.3.4.1; #702 → PR #704)
+  - A lost S6a connection to the HSS is redialled every Tc (#708 → PR #709)
+  - Path Switch and Handover Notify tell the SGW the target eNB's S1-U F-TEIDs
+    (TS 23.401 §5.5.1.1.2; #730 → PR #781)
+  - Network-detach collisions (TS 24.301 §5.5.2.3.5) and the CLR detach type/T3422
+    (TS 24.301 §5.5.2.3.5; #732, #733 → PR #828)
+  - Retransmitted N26 initial messages are answered from the response cache (#735 → PR #840)
+  - UE-associated S1AP messages are resolved by the sending eNB and the UE S1AP ID pair
+    (TS 36.413 §10.6; #731 → PR #847)
+  - An unanswered E-RAB modification is confirmed failed; endpoints written only when accepted (#736
+    → PR #852)
+  - Never log authentication vectors, keys or SQNs (PR #861)
+  - PGW-initiated partial bearer delete reaches the eNB and UE before it is answered
+    (TS 23.401 §5.4.4.1; #734 → PR #863)
+  - The UE-AMBR is the sum of the active APN-AMBRs up to the subscribed value (TS 23.401 §4.7.3;
+    #811 → PR #869)
+  - Remaining UE-associated S1AP pair checks, and reused eNB UE S1AP IDs (TS 36.413 §10.6; #846 →
+    PR #880)
+  - A Cancel Location is ignored only during a CLR-started detach; T3422 expiry without S1 completes
+    an overtaken detach; N26 cache tests (TS 24.301 §5.5.2.3.4; PR #897)
+  - Extended UE-AMBR above 10 Gbit/s, deferral during ICS or handover, and a failure metric
+    (TS 36.413 §9.2.1.20; PR #916)
+  - The N26 peer T3/N3 are capped, and the CLR guard is documented (PR #943)
+  - No endpoint write for a dead association; §8.2.4.4 abnormal indications release the UE
+    (TS 36.413 §8.2.4.4; PR #949)
+  - A stale S11 Recovery is verified by an Echo Request; a peer that lost its counter is a restart
+    (TS 23.007 §18; PR #955)
+  - EPC idle mode -- S1 release with RAB, DDN paging (T3413 repeat, Failure Indication), SERVICE
+    REQUEST ICS + MBR (TS 23.401 §5.3.5; #956 → PR #961)
+  - Page an ECM-IDLE UE before a reactivation-requested bearer deactivation (TS 23.401 §5.4.4.1;
+    #862 → PR #984)
+  - The stale-Recovery probe is rate-limited per peer; an S1-U rollback restores the previous
+    endpoint only while the tunnel still holds this request's write (PR #987)
+  - A deferred UE-AMBR change is dropped on ECM-IDLE and on ICS failure (PR #988)
+  - An unprotected TAU does not answer a deactivation paging; every Modify Bearer write advances the
+    tunnel generation (PR #1000)
+  - An S1 release in progress takes no UE-AMBR modification (TS 23.401 §5.3.5; PR #1005)
+  - Indexed MBR confirm, bounded release-page cycles, cause literals from the shared table (#1023 →
+    PR #1049)
+  - Export the TAC counter, and retire the value-only eNB lookup (#741 → PR #1057)
+  - A capped DDN is answered "Unable to page UE", a rejected GTPv1 request is "System failure", and
+    an orphan UE is removed (TS 29.274 §7.2.11.2; PR #1063)
+  - An eNB's PWS RESTART INDICATION is dispatched and its warnings re-sent (TS 36.413 §8.13.3; #1068
+    → PR #1069)
+  - An eNB's PWS FAILURE INDICATION is dispatched, validated, counted and logged (TS 36.413 §8.12.4;
+    PR #1076)
+  - A PWS FAILURE INDICATION is acted on per TS 23.041, its cell list logged at debug (TS 23.041;
+    PR #1077)
+  - UE-initiated detach and re-attach delete the PDN connections at the gateways
+    (TS 23.401 §5.3.8.2.1; #1103 → PR #1106)
+  - A test-local context no longer purges the deferred UE-AMBR index (#1096, #1109 → PR #1119)
+  - Stop-gap: a Create Bearer Request is refused "Service not supported", not dropped
+    (TS 29.274 §7.2.4; #641 → PR #1153)
+  - A TAU REQUEST's EPS bearer context status deactivates the bearers the UE reports inactive
+    (TS 24.301 §5.5.3.2.4; #993 → PR #1166)
+  - A local S1 release of a connected UE sends Release Access Bearers (TS 36.413 §10.6; #891 →
+    PR #1167)
+  - IPv6 and dual-stack S1-U eNB endpoints reach the Serving GW (TS 29.274 §8.22; #948 → PR #1169)
+  - The TAU REQUEST parser reads the UE network capability at 0x58 and skips TV IEs by their fixed
+    lengths (#1172 → PR #1177)
+  - A dual-stack SGW S1-U endpoint goes to the eNB as a 160-bit Transport Layer Address
+    (TS 36.413 §9.2.2.1; #1175 → PR #1184)
+  - E-RAB ARP pre-emption flags follow TS 36.413 coding, not GTP's (TS 36.413; #1180 → PR #1186)
+  - The APN-AMBR IE is coded in kbit/s from the session's bit/s, per TS 24.301 §9.9.4.2
+    (TS 24.301 §9.9.4.2; #1181 → PR #1187)
+  - An E-RAB GBR bit rate past 10 Gbit/s is sent as 10 Gbit/s (TS 36.413 §9.2.1.19; #1204 →
+    PR #1207)
+  - A late ACCEPT is deactivated; an activation is paused and re-attempted across a handover, and
+    ends with its PDN connection (TS 24.301 §7.3.2 g); #641 → PR #1245)
+  - An accepted TAU REQUEST no longer deadlocks the UE pool; the TAU ACCEPT goes out
+    (TS 24.301 §5.5.3.2.6 c); #1249 → PR #1254)
+  - The NAS Access Point Name IE is TS 23.003 labels (TS 23.003; #1350 → PR #1352)
+  - The APN encoder refuses an invalid APN, the EKS verify loop fails closed, and smfd's durable
+    state is documented (TS 23.003 §9.1; PR #1356)
+  - An APN the NAS IE cannot carry rejects the attach with ESM `#27`, not an empty APN
+    (TS 24.301 §6.5.1.4; PR #1361)
+  - A completed detach marks the S1 release before the UE context goes (#1911 → PR #1951)
+  - Tests:
+    - A re-attach's AUTHENTICATION RESPONSE protected with a context the network dropped (#488 →
+      PR #490)
+    - Pin every S1AP IE criticality to the TS 36.413 object sets (TS 36.413; #737 → PR #855)
+    - N26 socket test waits for the procedure; per-process config temp files (#934 → PR #942)
+    - A UE context release in progress takes no UE-AMBR modification (PR #1045)
+    - The path-switch failure tests wait for the detach, not for the DSR (TS 23.401 §5.3.8.3; #954 →
+      PR #1133)
+- **sgwcd**
+  - The Session Establishment's Node ID and CP F-SEID name the configured node IP (#703 → PR #705)
+  - Modify Bearer switches every bearer context, answers each, and waits for the SGW-U (#766, #838 →
+    PR #839)
+  - Roll back the DL endpoint on an SGW-U refusal, and hold parked EBIs (PR #937)
+  - A per-tunnel generation guards the MBR rollback (PR #991)
+  - Relay the MME's Delete Session Request to the PGW over S5/S8 (TS 29.274 §7.2.9.1; #1025 →
+    PR #1032)
+  - PFCPSMReq-Flags DROBU is bit 1; sgwud honours DROBU and SNDEM (TS 29.244 §8.2.31; #1041 →
+    PR #1042)
+  - Abandoned PGW sessions deleted, failed restorations counted, SGW-U-initiated association,
+    release decided before the MBR answer (TS 29.244 §6.2.6.2.1; #1010 → PR #1052)
+  - A colliding Create Session Request deletes the old PDN connection on the SGW-U
+    (TS 29.274 §7.2.1; PR #1121)
+  - An SGW-U-initiated association is recorded before the Association Setup Response
+    (TS 29.244 §6.2.6.2.1; #1126 → PR #1128)
+  - The MME's Update/Delete Bearer Response is relayed to the PGW (TS 23.401 §5.4.2.1; #607, #710 →
+    PR #1146)
+  - An IPv6-only S1-U eNodeB F-TEID gives the downlink FAR an IPv6 outer header (TS 29.274 §8.22;
+    #936 → PR #1148)
+  - The MME's Change Notification Request is relayed to the PGW, and the answer back
+    (TS 23.401 §5.9.2; #614 → PR #1161)
+  - An IPv6-only PGW-U S5/S8-U F-TEID gives the uplink FAR an IPv6 outer header (TS 29.274 §8.22;
+    #1156 → PR #1183)
+  - The PGW's Create Bearer Request sets up the dedicated bearer at the SGW-U and on both legs
+    (TS 23.401 §5.4.1; #607 → PR #1189)
+  - A Create Session the PGW never answers is answered Remote peer not responding and removed
+    (TS 29.274 §8.4; #1152 → PR #1190)
+  - The S11 Create Session Response carries the S5/S8-U PGW F-TEID at instance 2 (#1132 → PR #1193)
+  - A PGW restart or S5/S8 path failure deletes the PDN connections anchored at it
+    (TS 23.007 §16.1A.2; #1137 → PR #1195)
+  - The abandoned-Create list is capped, evicting the oldest (#1152 → PR #1218)
+  - Recovery IE on first contact with a peer; no foreign Recovery relayed (TS 29.274 §7.2.0; #1220 →
+    PR #1223)
+  - PGW restart/path-failure cleanup matches a PGW's IPv6 S5/S8-C address (TS 23.007 §16.1A.2; #1208
+    → PR #1233)
+  - Recovery is carried until the peer answers a request; responses with an optional Recovery are
+    handled (TS 29.274 §7.2.0; PR #1248)
+  - A PGW address is kept without a PAA, and IPv4-mapped peers match (TS 23.007 §16.1A.2; PR #1258)
+  - Recovery after a peer restart; refused EBIs held; per-type T3, not N3 (TS 29.274 §7.2.0;
+    PR #1263)
+  - A Create Bearer Request during the session's Sxa establishment is held until it completes
+    (TS 23.401 §5.4.1; #1283 → PR #1285)
+  - The DDN send path no longer reverts the MME's Data Notification Delay (TS 29.274 §7.2.11.2;
+    #2288 → PR #2290)
+  - Tests:
+    - A Node Report in spec bytes (Remote GTP-U Peer V4 = bit 2) releases the S1-U toward its IPv4
+      peer (TS 29.244 §7.4.5.1; PR #1065)
+    - The V6 case of a spec-bytes Node Report releases the S1-U toward its IPv6 peer (PR #1066)
+    - The refusal-vs-later-write test waits on the SGW-U, not on arrival order (#1111 → PR #1122)
+    - The CSR retransmission test waits for the response to complete the transaction
+      (TS 29.274 §7.6; #909 → PR #1141)
+    - The stand-in SGW-U counts distinct PFCP requests, not retransmissions (TS 29.244 §7.6; #1158 →
+      PR #1160)
+    - The association-lost test waits for the UE removal, not just the PGW's delete (#1197 →
+      PR #1199)
+    - DSR relay test asserts one PGW sequence number, not an exact retransmission count (#1209,
+      #1219 → PR #1212)
+    - PGW-cleanup tests wait for the local removal, not the DBR's arrival (#1213 → PR #1215)
+    - The MME-silent CBR undo test waits for the SGW-U's removal (TS 29.274 §8.4; #1224 → PR #1231)
+    - The N3-exhausted CSR test waits for the removal; three siblings wait for their own SGW-U
+      records (#1272 → PR #1281)
+- **sgwud**
+  - Start at the configured log level, not env_logger's error-only default (PR #502)
+  - An Establishment is matched to a session by the CP F-SEID, not the CP SEID (TS 29.244 §5.6.1;
+    #700 → PR #701)
+  - MBR token buckets go with their session and QER (#773 → PR #795)
+  - GTP-U path-table leak, stranded BUFF packet, node-id window (TS 23.007 §20.3.1; #823 → PR #831)
+  - A rejected Session Establishment removes the session it created (#836 → PR #875)
+  - Answer a retransmitted PFCP request from a response cache (TS 29.244 §6.4; #905 → PR #908)
+  - NOCP set means notify -- BUFF|NOCP reports the first buffered downlink packet
+    (TS 29.244 §8.2.26; #972 → PR #973)
+  - SNDEM sends End Markers only when the Update FAR switches the tunnel (TS 29.244 §8.2.31;
+    PR #1054)
+  - Tests:
+    - Every test that writes the GTP-U path table holds its lock (#827 → PR #841)
+    - Pin the BUFF->FORW flush wiring (#866 → PR #871)
+    - Update FAR leaving BUFF, end to end over Sxa (#914 → PR #917)
+    - A restart flushes pinned entries, in-flight requests count against the cap, and unhandled
+      types are not cached (PR #1044)
+    - A test's GTP-U server closes when the test ends (#1135 → PR #1136)
+- **hssd**
+  - A busy answer spends no attempt and is age-capped; REOPEN timing pinned (PR #967)
+  - S6a requests resent by the sweep or on reconnect carry the Diameter T flag (#1021 → PR #1149)
+  - Tests:
+    - Tests that set the SWx init flag hold one lock (#2259 → PR #2262)
+- **pcrfd**
+  - Open the subscriber store at startup, so a CCA-I carries the provisioned policy (#1459 →
+    PR #1539)
+  - Fail store reads fast for 3 s after an outage read (TS 29.212 §4.5.1; #1553 → PR #1589)
+  - A freeDiameter directive whose value does not parse is warned about (#1536 → PR #1647)
+  - pcrf.md describes the parsed pcrf.diameter and pcrf.freeDiameter (#1536 → PR #1622)
+- **diameter**
+  - Device-Watchdog on the Diameter session; a silent HSS is redialled (RFC 6733 §5.5) (#729 →
+    PR #816)
+  - REOPEN uses NumDWA and Throwaway; a Tw parse warning (PR #899)
+
+#### Paging and Service Request
+- Page CM-IDLE UEs and let the Service Request answer the page (PR #516); deliver the paged N1 and
+  re-activate uplink sessions (PR #521); network-triggered service and idle-mode user-plane
+  resumption end to end (PR #550); a page after a Service Request from CM-IDLE reaches the UE
+  (PR #652).
+- Service Request from CM-CONNECTED re-activates the user plane (PR #683), with the Service Accept
+  in the PDU Session Resource Setup Request (PR #685); N1N2MessageTransfer and Resource Release to a
+  CM-CONNECTED UE (PR #671); an integrity-protected Registration Request from CM-IDLE (PR #650).
+- NAS fixes behind these flows: Service Request ngKSI/service-type half-octet order (PR #553), TV
+  IEs and the ESR M-TMSI (PR #639), fixed-layout IEs within their length (PR #631), every decoder
+  returns `Err` on short input (PR #612).
+
+#### EPS↔5GS interworking (N26)
+- Non-N26 seam (PR #345), EBI assignment over Namf and Mapped EPS bearer contexts (PR #290,
+  PR #297).
+- Idle-mode 5GS→EPS context transfer (PR #409), connected-mode Forward Relocation (PR #416).
+- EPS→5GS handover with this AMF as target (PR #474), the PGW-C+SMF side (PR #477), 5GS→EPS Handover
+  Command with the F-Container type (PR #483), ueEpsPdnConnection consumed on CreateSMContext
+  (PR #419).
+- mmed as EPS→5GS source (PR #598), data-forwarding tunnels and every EPS bearer as a QoS flow
+  (PR #621), Relocation Cancel (PR #624), N26/S10 transactions close (PR #632).
+
+#### RACS (TS 23.501 §5.4.4.1a)
+- New NF `nextgcore-ucmfd` with Nucmf_UECapabilityManagement and Nucmf_Provisioning (PR #569);
+  TS 36.331/38.331 transcoding, paging derivation and delete notification (PR #603).
+- amfd: Nucmf client, NGAP UE Radio Capability ID mapping and info indication, IE 264, NAS ID
+  (PR #578).
+
+#### 5GC control plane
+- amfd: gNB-initiated NGAP dispatch arms (PR #120, PR #222), N2/Xn mobility control plane (PR #333)
+  and the {NH, NCC} chain (PR #213), the unwired 5GMM procedures (PR #354), one authoritative UE
+  store (PR #374) and one AmfContext (PR #371), UE context retrieval from the old AMF (PR #390),
+  unauthenticated emergency registration under operator policy (PR #389), PWS (PR #401, PR #405),
+  Namf producer surface and event fire points (PR #398, PR #402, PR #407, PR #410), UDM dereg-notify
+  handling (PR #605, PR #626), AM policy termination on every deregistration (PR #640), one UE id
+  space (PR #644), several lock-order and deadlock fixes (PR #604, PR #638, PR #646, PR #647).
+- amfd **refuses to start** in two cases:
+  - a `plmn_support` entry with no usable S-NSSAI (none, or only `sst: 0`; TS 38.413 §9.3.1.17);
+  - a `plmn_support` or `guami` list that resolves to nothing (TS 38.413 §9.2.6.2).
+
+  Check configs before upgrading (PR #1060, PR #1070).
+- smfd: UE-initiated 5GSM procedures (PR #224), SM context registration/404s/N2 handover/DDN paging
+  (PR #283), UDM interaction and event exposure (PR #292, PR #298), durable PFCP/binding/IP-pool
+  store (PR #279), URR quotas over N4 (PR #376), dual connectivity and Notify-released sessions
+  (PR #633), UPF restart releases with reactivation (PR #672), graceful restart keeps the PFCP
+  association (PR #678), `UPF_PFCP_ADDR` accepts a hostname (PR #665), subscribed default DNN
+  (PR #265, PR #364).
+- udmd/udrd/pcfd/nrfd/nssfd/bsfd/nsacfd conformance passes (PR #219, PR #220, PR #227, PR #228,
+  PR #229, PR #230, PR #231, PR #232, PR #237, PR #238, PR #239, PR #240, PR #241, PR #243, PR #253,
+  PR #263, PR #311, PR #339, PR #350, PR #377); RFC 3339 migration onto `nextgcore_sbi::datetime`
+  (PR #246, PR #247, PR #248, PR #249, PR #250).
+- Other NFs: nefd (PR #33, PR #199, PR #268), easdfd (PR #35, PR #277, PR #288), tsctsf (PR #37,
+  PR #285, PR #322), lmfd (PR #278, PR #324, PR #358, PR #559), eesd (PR #270, PR #274, PR #323),
+  dccfd (PR #275), mbsmfd (PR #294, PR #300, PR #309, PR #379), nwdafd (PR #169, PR #170, PR #173,
+  PR #174, PR #176, PR #177, PR #198), seppd (PR #202, PR #271), scpd (PR #152, PR #255, PR #256,
+  PR #257, PR #258, PR #260).
+- **amfd**
+  - amfd records when it learnt a UE's location (NextgCoreLab/nextgsim#488 → PR #1422). Every User
+    Location Information the RAN reports (InitialUEMessage, Uplink NAS Transport, Handover Notify,
+    Path Switch) stamps `ue_location_timestamp`, so on the default path
+    `NrLocation.ueLocationTimestamp` (TS 29.571 §5.4.4.9) appears in LOCATION_REPORT and
+    ProvideLocationInfo, ProvideLocationInfo reports `locationAge`, and Namf_MT domain selection
+    info reports `lastActTime` for a connected UE. All three are optional fields, omitted while the
+    time is unknown. The UE context store persists the stamp (`location_timestamp`, defaulted, so
+    older records still load); a corrupt or implausible stamp is treated as unknown.
+  - amfd refuses to start on a config it cannot serve NG Setup with. It used to start an AMF that
+    failed every NG Setup. The cases:
+    - a `plmn_support` entry with no usable S-NSSAI, meaning none configured or every one `sst: 0`.
+      The Slice Support List must hold at least one slice (TS 38.413 §9.3.1.17);
+    - a `plmn_support` or `guami` list that resolves to nothing: empty, or no entry with a usable
+      PLMN ID. The NG Setup Response's PLMN Support List and Served GUAMI List are SIZE(1..)
+      (TS 38.413 §9.2.6.2).
+
+    The error names the file, and the PLMN as MCC/MNC. A refused config applies nothing. These are
+    the exceptions to lenient config loading (PR #1060, PR #1070).
+  - amfd: a `guami`, `tai`, `plmn_support`, `integrity_order` or `ciphering_order` list in the
+    config replaces the AMF's list instead of being appended to it (PR #1070).
+  - Pin nextgsim 6b97b4b and drop the NextgCoreLab/nextgsim#218 iE-Extensions guards
+    (TS 38.413 §10.3.4.2; #417, NextgCoreLab/nextgsim#218 → PR #454)
+  - Pin nextgsim aa3dc2b, so short Transport Layer Addresses agree (#417 → PR #471)
+  - Pin nextgsim f545a28, and keep QFI and BitRate inside what the specs define (TS 23.501 §5.7.1.1;
+    #417 → PR #501)
+  - Pin nextgsim f2d8a59, so short AMF and RAN node names agree (#417 → PR #511)
+  - Registered UE contexts survive an AMF restart (same-AMF restoration) (TS 23.501 §5.21.2.3; #686
+    → PR #1176)
+  - Another AMF of the AMF Set takes over the UE of a failed AMF (TS 23.501 §5.21.2.3; #686 →
+    PR #1185)
+  - UE context store wiring (Helm/EKS/Docker), real-binary AMF restart proof, DL COUNT margin 127
+    (#686 → PR #1201)
+  - Store Recommended RAN Nodes for Paging; paging.strategy recommended-first (TS 38.413 §8.3.3.2,
+    TS 23.502 §4.2.3.3; #1442 → PR #1448)
+  - Derive T3512 from config instead of hardcoding it (TS 24.008 §10.5.7.4; PR #133)
+  - Read the amf.time timer keys the shipped configs declare (PR #145)
+  - Convey the real subscriber and serving network on N11 SmContextCreate (#73 → PR #203)
+  - Decode the full PEI and refuse a SUPI derived from a protected SUCI (TS 24.501 §9.11.3.4; #73 →
+    PR #206)
+  - Retrieve the GPSI from am-data and convey it on N11 (#205 → PR #261)
+  - NIA0 emergency-only, TUAK, key zeroization, SNPN SN name (TS 33.501 §6.7.2; #115 → PR #331)
+  - A refusal whose NAS reject cannot be sent must still release the UE (#359 → PR #362)
+  - The unhandled-procedure Error Indication carries the UE's NGAP IDs (TS 38.413 §9.2.7.1; #447 →
+    PR #452)
+  - Dispatch UE Context Release Request on procedure 42, not 41 (#451 → PR #453)
+  - An initial Registration on a connection with no NAS context gets one (TS 24.501 §5.5.1.2; #675 →
+    PR #676)
+  - Deliver N1N2 PDU_RES_SETUP_REQ / PDU_RES_MOD_REQ; page when idle; re-check CM-IDLE at drain
+    (TS 29.518 §5.2.2.3.1; #757 → PR #778)
+  - A source-leg Release Complete after a handover leaves the UE connected (TS 38.413 §9.2.2.6; #738
+    → PR #782)
+  - Relay the RAN status to the target under the target's RAN UE NGAP ID (TS 38.413 §8.4.2.2; #740 →
+    PR #787)
+  - UECM registration under the pinnable nfInstanceId; ignore dereg-notify for a registration no
+    longer held (TS 29.503 §5.3.2.2.2; #753 → PR #789)
+  - Prune per-session state when a UE or PDU session goes away (TS 23.502 §4.2.2.3; #756 → PR #799)
+  - An abandoned handover preparation leaves no session transfer behind (TS 23.502 §4.9.1.3.3; #742
+    → PR #800)
+  - Error Indication, not a fresh NAS context, for an unallocated AMF UE NGAP ID (TS 38.413 §10.6;
+    #758 → PR #808)
+  - An unusable Release Complete never supervises a CONNECTED UE (TS 38.413 §10.3.4.2; #802 →
+    PR #815)
+  - mobility/periodic Registration honours PDU session status and Uplink data status
+    (TS 24.501 §5.5.1.3.4; #759 → PR #826)
+  - A Path Switch Request with a duplicated PDU Session ID is failed (TS 38.413 §8.4.4.4; #745 →
+    PR #830)
+  - The Handover Request carries each PDU session's own S-NSSAI (TS 38.413 §9.2.3.4; #743 → PR #833)
+  - A Handover Required for an unsupported type or target gets a Preparation Failure
+    (TS 38.413 §8.4.1.3; #744 → PR #844)
+  - NG Reset moves its registered UEs to CM-IDLE with the user plane deactivated
+    (TS 38.413 §8.7.4.2.1; #754 → PR #848)
+  - The N26 server answers retransmitted requests from its response cache (TS 29.274 §7.6; #755 →
+    PR #851)
+  - N26 Target Identification per TS 29.274 §8.51 (TS 29.274 §8.51; #741, #882 → PR #858)
+  - UE-associated NGAP on its own SCTP stream (TS 38.412 §7; #813 → PR #870)
+  - A PDU session establishment while no SMF is reachable is retried, then answered 5GMM `#90`
+    (TS 23.502 §4.3.2.2.1; #796 → PR #877)
+  - A RACS Configuration Update Command never replaces the pending NAS retransmission
+    (TS 24.501 §5.4.4.6; #746 → PR #893)
+  - A session with no S-NSSAI is never handed over as SST 0 (TS 23.501 §5.15.2.2; #743 → PR #920)
+  - Bounded RACS retired-ID set; Mapping Request UCMF lookups off the NGAP task
+    (TS 38.413 §8.14.3.3; #747 → PR #925)
+  - An initial registration of a genuine UE releases the subscriber's earlier sessions
+    (TS 24.501 §5.5.1.2.8 f); #774 → PR #926)
+  - An unusable Release Complete arms no UE (TS 24.501 §5.3.7; #921 → PR #929)
+  - NRF NF status subscriptions for the cached peer types, renewed; the callback only evicts
+    (TS 29.510 §5.2.2.5; #668 → PR #940)
+  - A discovered LMF is kept, so AMF→LMF positioning works through the NRF (TS 29.510 §6.2.3.2.3.1;
+    #938 → PR #977)
+  - N2 handover goes through the SMF both ways (TS 23.502 §4.9.1.3.2; #804, #964 → PR #978)
+  - N2 handover legs: Notify only from the target, intra-gNB source, step 6a timer
+    (TS 38.413 §8.4.3; #803, #805, #806 → PR #986)
+  - EPS→5GS execution sends the FRCN before any SMF COMPLETED (TS 23.502 §4.11.1.2.2.3; #945 →
+    PR #996)
+  - An SMF's PREPARED without an EPS Bearer Setup List moves no bearer (TS 23.502 §4.11.1.2.2.2;
+    #946 → PR #1002)
+  - One UE-association gate for UE-associated NGAP (TS 38.413 §10.6; #739 → PR #1009)
+  - An undecodable NGAP message is answered with Error Indication (TS 38.413 §10.2; #999 → PR #1012)
+  - Re-read the outbound stream count of a new or restarted association (PR #1027)
+  - Handover refusal cleanup and cause precedence (TS 38.413 §10.3.4.2; #744 → PR #1043)
+  - RACS re-assigns a retired UE radio capability ID, and honours TAC-keyed deletions
+    (TS 23.501 §5.4.4.1; #748 → PR #1046)
+  - An NG Setup, an SCTP restart or an association loss resets the gNB's UE connections
+    (TS 38.413 §8.7.1.1; #1039 → PR #1048)
+  - The PREPARED wait counts against TNGRELOCprep; a failed Completed is retried once; PREPARED is
+    written back (TS 38.413 §8.4.1.2; PR #1062)
+  - The UP-active flag ends where the user plane does (PR #1067)
+  - Abort paths release the UE's PDU sessions at the SMF before forgetting it (TS 23.502 §4.2.2.3.2;
+    #845 → PR #1078)
+  - An N1N2 transfer while the UE is already being paged is refused 409, not overwriting the first
+    (TS 23.502 §4.2.3.3; #749 → PR #1079)
+  - The first CreateSMContext and a UE-requested release run off the NGAP task (#922 → PR #1081)
+  - A registration update from CM-IDLE with no follow-on request releases the connection once
+    complete (TS 24.501 §5.3.1.3 b); #653 → PR #1084)
+  - The remaining NGAP-handler N11 calls run off the NGAP task (TS 23.502 §4.3.3.2; #922 → PR #1086)
+  - An N1N2 retry after a paging conflict stops once the session is released, and honours the full
+    retryAfter (TS 29.518 §5.2.2.3.1; PR #1088)
+  - Namf readers take the UE's CM state from the live NGAP record; a CM-IDLE UE's positioning
+    transfer pages it (#1087 → PR #1089)
+  - A replaced association is dropped at every layer and shut down (TS 38.413 §8.7.1.1; PR #1093)
+  - A registration update's ICS records its sessions, and the registration answers the page
+    (TS 24.501 §5.6.2.2.1; #1102 → PR #1105)
+  - Re-select on NF_FAILOVER/503; 5GSM cause `#26` carries a back-off timer (TS 24.501 §6.4.1.4.3;
+    #1101 → PR #1107)
+  - An initial request for a PSI the AMF holds releases that session first (TS 24.501 §5.4.5.2.5 a)
+    12)) (TS 24.501 §5.4.5.2.5 a); #1036 → PR #1118)
+  - A UE Context Release Command with no usable Release Complete is completed locally
+    (TS 38.413 §10.3.4.2; #923 → PR #1120)
+  - A UE Context Release Complete aborts the UE's running NAS procedure (#885 → PR #1124)
+  - LMF selection by served area, priority and capacity (TS 23.273 §5.1; #997 → PR #1127)
+  - An off-task SBI answer ends the NGAP poll's receive wait (#981 → PR #1129)
+  - The last NGAP-handler N11 calls run off the NGAP task (TS 23.502 §4.3.4.2; #922 → PR #1138)
+  - A UE radio capability ID counts as delivered only on its REGISTRATION or CONFIGURATION UPDATE
+    COMPLETE (TS 24.501 §5.4.4.6 c); #889 → PR #1139)
+  - A Handover Cancel during a 5GS→EPS preparation sends the target MME a Relocation Cancel Request
+    (TS 23.502 §4.11.1.2.3; #963 → PR #1143)
+  - A handover's gNB target matches PLMN, gNB ID and its bit length (TS 38.413 §9.3.1.6; #1140 →
+    PR #1155)
+  - Namf_Location CancelLocation reaches the LMF holding the location request (TS 23.273 §6.3.3;
+    #1157 → PR #1159)
+  - An SMF's Handover Preparation Unsuccessful Transfer reaches the source (TS 29.502 §5.2.2.3.4.2;
+    #1171 → PR #1196)
+  - SHUTDOWN on stop, ABORT for out-of-the-blue packets (RFC 9260 §9.2, §8.4) (#1142 → PR #1234)
+  - An AMF Set takeover re-points the UDM SDM subscription and the PCF policy associations
+    (TS 23.501 §5.21.2.3; #1210 → PR #1237)
+  - AM/UE policy notifications follow TS 29.507 / 29.525 (TS 29.507; #1247 → PR #1257)
+  - A policy termination for an association the UE does not hold is refused (#1247 → PR #1260)
+  - A PWS Restart Indication is forwarded to every CBC (TS 23.527 §7.3; #686 → PR #1266)
+  - An N26 preparation's guard removes only its own in-progress record (TS 23.502 §4.11.1.2.2.3;
+    #1274 → PR #1289)
+  - The YAML listen addresses are honoured, the command line overriding them (#1311 → PR #1313)
+  - A restart restore re-points the UE's UDM, SMFs and PCF at the new process (TS 23.501 §5.21.2.3;
+    #1329 → PR #1330)
+  - SmContextCreateData carries servingNfId (#1331 → PR #1335)
+  - Peer-update retries scoped, no key or permit held across backoff, bounded restore (#1329 →
+    PR #1344)
+  - Log a delivered Namf_EventExposure notify at INFO (TS 29.518 §5.3.2.4; #1433 → PR #1435)
+  - Relay PDU SESSION MODIFICATION COMPLETE (0xCC) and COMMAND REJECT (0xCD) to the SMF
+    (TS 23.502 §4.3.3.2; #1465 → PR #1470)
+  - Nwdaf-mobility reaches the NWDAF: keep discovered NWDAF profiles; ask for a pure prediction
+    (TS 23.501 §6.3.13; #1504 → PR #1507)
+  - Statistics are not a prediction; restore the SBI globals the #1504 test changed (#1504, #1508 →
+    PR #1544)
+  - Relay the UE's other 5GSM messages to the SMF, and answer them (TS 24.501 §5.4.5.2.3 a); #1471 →
+    PR #1548)
+  - LOCATION_REPORT at Registration and Service Request goes through locationFilterList (#1424 →
+    PR #1550)
+  - A Path Switch fires PRESENCE_IN_AOI_REPORT and UES_IN_AREA_REPORT (TS 29.518 §6.2; #1420 →
+    PR #1551)
+  - A CM-IDLE drop is tested, and log continuations fixed (#1471 → PR #1569)
+  - The UE-requested modification's fallback reject is MODIFICATION REJECT (0xCA), not COMPLETE
+    (0xCC) (#1546 → PR #1591)
+  - A registration update fires PRESENCE_IN_AOI_REPORT and UES_IN_AREA_REPORT (TS 29.518 §6.2; #1549
+    → PR #1594)
+  - Admit the UDM's token-less dereg-notify on an OAuth2-required listener by its verified mTLS
+    identity (#1522 → PR #1601)
+  - Serialise the paging-strategy tests with the tests that queue a page (#1588 → PR #1619)
+  - A UE-requested modification the SMF refuses gets the SMF's own MODIFICATION REJECT
+    (TS 29.502 §5.2.2.3.1; #1590 → PR #1623)
+  - A registration update from CM-IDLE fires CONNECTIVITY_STATE_REPORT and REACHABILITY_REPORT
+    (TS 29.518 §6.2; #1593 → PR #1624)
+  - Tokened callback URIs admitted without a bearer on OAuth2 listeners (TS 33.501 §13.4.1; #1518 →
+    PR #1625)
+  - Remove the tests' any-UE event subscriptions when they end (#1614, #1638 → PR #1626)
+  - Forward a UE's PDU SESSION RELEASE REQUEST to the SMF and relay its answer (TS 23.502 §4.3.4.2;
+    #1637 → PR #1643)
+  - Refuse an N1 over 65,535 octets instead of truncating it, and cap SMF response bodies
+    (TS 24.501 §9.11.3.39; #1636 → PR #1670)
+  - Cap every peer client's answer bodies, and refuse an over-long N1 before it is answered (#1674 →
+    PR #1683)
+  - REACHABILITY_REPORT follows the subscription's reachabilityFilter (#1641 → PR #1687)
+  - A deregistration stops the UE's paging at once and notifies the requester (TS 24.501 §5.6.2.2.1;
+    #1650 → PR #1689)
+  - An inter-AMF arrival reports CONNECTED once, and a release before that report reports no IDLE
+    (TS 23.502 §4.2.2.2.2; #1645 → PR #1695)
+  - A DEREGISTRATION REQUEST from 5GMM-IDLE deregisters the UE (TS 24.501 §5.5.2.2.1; #1691 →
+    PR #1703)
+  - A successful initial registration stops the page it answered (TS 29.518 §5.2.2.3.2; #1698 →
+    PR #1708)
+  - An N1N2 504 sends no failure notification; a skipped N1 is a 200 (#1704 → PR #1720)
+  - The CM-IDLE report fires with the mobile reachable timer disabled (TS 29.518 §6.2; #1701 →
+    PR #1722)
+  - A 5G-TMSI is unique within the AMF, through a registry with a grace release (TS 23.003 §2.10.1;
+    #1692 → PR #1723)
+  - An EPS->5GS arrival is registered, so its mobility update gets no second Initial Context Setup
+    (TS 33.501 §8.4.2; #1700 → PR #1725)
+  - An inter-AMF registration takes over the transferred event subscriptions (TS 29.518 §6.1.6.2.25;
+    #1699 → PR #1726)
+  - An initial registration's Accept reports LOCATION_REPORT again (#1716 → PR #1730)
+  - An EPS->5GS handover marks its sessions up, so a registration update does not set them up again
+    (TS 24.501 §5.5.1.3.2; #1728 → PR #1744)
+  - A pre-#1518 context moves to tokened callbacks once each peer accepts the re-issued URI
+    (TS 29.507 §4.2.3.1; #1518, #1642 → PR #1756)
+  - A LOCATION_REPORT subscription is first told where the UE is (TS 29.518 §5.3.2.2.2; #1737 →
+    PR #1759)
+  - The UDM's SDM data change notification is served on a tokened callbackReference and applied
+    (#1748 → PR #1764)
+  - An inter-AMF registration commits the context transfer once the UE is authenticated
+    (TS 23.502 §4.2.2.2.2; #1731 → PR #1765)
+  - The UEContextTransfer answer carries the UE's event subscriptions (TS 29.518 §6.1.6.2.25; #1727
+    → PR #1770)
+  - An SBI callback while authentication waits on the AUSF is applied, not refused (#1774 →
+    PR #1789)
+  - RegistrationStatusUpdates to one old AMF are sent in order, latest wins (TS 23.502 §4.2.2.2.2;
+    #1769 → PR #1804)
+  - A LOCATION_REPORT for a CM-IDLE UE pages it first; ONE_TIME is told once (TS 29.518 §5.3.2.2.2;
+    #1760 → PR #1810)
+  - A ContextDelete releases only the broadcast context it names (#1818 → PR #1830)
+  - A PERIODIC LOCATION_REPORT is reported on its repPeriod (TS 29.518 §5.3.2.2.2; #1819 → PR #1833)
+  - A UE-AMBR change for a CM-CONNECTED UE is sent to NG-RAN in a UE Context Modification
+    (TS 23.502 §4.5.1; #1776 → PR #1846)
+  - A timed-out RegistrationStatusUpdate cannot be the last one applied (TS 29.518 §5.2.2.2.2; #1820
+    → PR #1847)
+  - Racing transfer pages never overwrite each other; a joined LMF is told the page failed
+    (TS 23.502 §4.2.3.3; #1837 → PR #1850)
+  - Namf_MBSBroadcast drives NGAP Broadcast Session Setup / Release (TS 23.247 §7.3; #1796 →
+    PR #1853)
+  - MaxReports is honoured, and PERIODIC covers every event with a state (#1832 → PR #1882)
+  - MbsContextRef is unique across restarts, and broadcast contexts are bounded (#1856 → PR #1888)
+  - The status lane's unsettled window outlives the lane, and 502-504 are not answers
+    (TS 29.500 §6.10; #1857 → PR #1893)
+  - The two #1818 tests take MBS_CONTEXT_LOCK, so main is green again (#1818, #1880 → PR #1894)
+  - An SM transfer takes over a positioning-only page; LMF transfers sharing one callback URI are
+    each told (TS 23.502 §4.2.3.3; #1858 → PR #1895)
+  - Count a UE out at the NSACF on deregistration, removal and a denied registration, with a
+    reconciler (TS 23.502 §4.2.11.2; #1876 → PR #1940)
+  - NSAC rejects only the denied S-NSSAI, the registration goes on with the others
+    (TS 23.502 §4.2.11.2; #1942 → PR #1995)
+  - An NG Reset that supersedes waiting SMF activations closes their join (#1924 → PR #2001)
+  - An NSAC INCREASE's wait covers the DECREASE, and a late DECREASE is re-counted (#1945 →
+    PR #2002)
+  - The NSAC Rejected NSSAI is reported once; degrade-open policy documented (TS 23.502 §4.2.11.2;
+    #1999 → PR #2017)
+  - A deregistration during the NSAC re-count is counted out after it; the DECREASE bound covers the
+    token fetch (TS 23.502 §4.2.11.2; #2005 → PR #2034)
+  - An unauthenticated emergency registration gets its Accept: the ICS names the emergency S-NSSAI
+    (TS 23.501 §5.16.4.1; #2033 → PR #2037)
+  - Clear rejected_nssai at registration start, tested on the NSAC-less path (#2022 → PR #2040)
+  - The NSAC admitting slot is held by a guard, counted, and parks what it owes (#2036 → PR #2046)
+  - A UE registered for emergency services gets emergency PDU sessions only (TS 24.501 §3.1; #2041 →
+    PR #2051)
+  - An "existing emergency PDU session" request goes to its emergency session's SMF
+    (TS 24.501 §5.4.5.2.5 a); #2058, #2071 → PR #2072)
+  - Refuse a numeric or malformed MCC/MNC instead of padding it (TS 23.003 §2.2; #2115 → PR #2127)
+  - Route uplink LPP by its Additional information, not the last LMF (TS 24.501 §5.4.5.3.2; #2256 →
+    PR #2261)
+  - The CM-CONNECTED Service Accept's PDU session status is parsed, the AMF's own, and present when
+    TS 24.501 says (TS 24.501; #2298 → PR #2299)
+  - Follow a session's SMF instance and release a session its SMF lost (TS 23.502 §4.3.2.2.1; #2309
+    → PR #2311)
+  - Decode the gNB's own encoded PDU Session Resource Notify, not our own builder's
+    (NextgCoreLab/nextgsim#98 → PR #357)
+  - The emergency context is keyed by the full AMF UE NGAP ID, not a truncated u32
+    (TS 38.413 §9.3.3.1; #353 → PR #355)
+  - Release the emergency context when the UE goes away (#356 → PR #360)
+  - NGAP domain values move into amfd; nextgcore-ngap leaves amfd, smfd and mmed (#417 → PR #2248)
+  - The UE_MOBILITY query carries endTs only (TS 29.520 §4.3.2.2.2; #1511 → PR #1545)
+  - Tests:
+    - Handler-level tests for the connected Service Request user plane and Accept-in-Setup
+      (TS 23.502 §4.2.3.2; #760 → PR #768)
+    - Capture the NGAP a handler sends (test seam) (PR #769)
+    - NGAP capture records the SCTP stream; delete the bypassing NgapServerHandle::send
+      (TS 38.412 §7; PR #825)
+    - The SMF-restart SM Context Create test runs in its own process; await the SBI teardown (#673 →
+      PR #868)
+    - Path Switch duplicate PSI reaches no SMF; unswitched sessions are released (#745 → PR #901)
+    - Reject paths of RCU, PWS indication, Uplink NRPPa and Notify driven through the handler; §10.2
+      Error Indication (TS 38.413 §10.2; #752 → PR #910)
+    - The #600 AMF-UE-NGAP-ID key test reads only its own records (#600, #927 → PR #970)
+    - The N26 response cache is purged by the next request (PR #1051)
+    - Three amfd test races: SMF env reader, freed down-SMF port, in-flight budget (#1034, #1050 →
+      PR #1064)
+    - NG Reset offload asserts wait for the permits instead of racing them (#1056 → PR #1080)
+    - An async test guard or tokio test lock is always awaited (PR #1082)
+    - SMF-down ports are held bound in tests, and the config is validated before it is loaded
+      (TS 23.502 §4.9.1.3.2; PR #1083)
+    - The await scan derives its locks and guards, covers cross-crate users, ignores comments and
+      strings (PR #1085)
+    - The #1095 and #1056-class flakes wait on state, not on timing windows (#1056, #1095 →
+      PR #1123)
+    - The NG Reset offload test counts only its own SMF requests (#1205 → PR #1226)
+    - A dropped SbiOffload aborts the work it spawned (test builds) (#1238 → PR #1240)
+    - The event sink counts only its own notify path; NSACF degrade test dials a refused port (#1315
+      → PR #1318)
+    - A Service Request's ACTIVATING is not even one backoff late (PR #1347)
+    - The #981 wake tests bound their turns by 5 s, not the 100 ms receive timeout (#981, #1566 →
+      PR #1587)
+    - Every test that adds or pumps pages holds PAGING_MAP_TEST_LOCK (#1693 → PR #1709)
+    - One lock order for the dereg-queue and NF-cache test locks (#1711 → PR #1712)
+    - Every test that resolves the PCF holds the PCF env lock (#1933 → PR #1973)
+    - Every test of the shared UE store, NGAP queues and AUSF endpoint takes the lock beside it,
+      enforced; a failed NAS-timer abort no longer ends the sweep (#1974 → PR #2007)
+    - Root-cause the amfd flakes left after #2007 (#2008 → PR #2038)
+    - A taken metrics port is retried on a fresh one in demo_config (#1963 → PR #2055)
+    - MBS and PWS oracles and stand-ins are hand-derived NGAP goldens (#417 → PR #2207)
+    - UE-associated and handover gNB stand-ins are hand-derived NGAP PDUs (#417 → PR #2213)
+    - No test releases the shared association or swaps the served GUAMIs outside CONTEXT_GUARD
+      (#2039 → PR #2224)
+    - Four session and PWS builders pinned as whole hand-derived PDUs (#417, #2219 → PR #2247)
+  - amfd releases a PDU session with a recorded SMF instance on a 404 CONTEXT_NOT_FOUND only when
+    the answer's `3gpp-Sbi-Producer-Id` names that instance, and smfd names itself as the producer
+    (TS 29.500, TS 23.502 §4.3.2.2.1; #2312 → PR #2338).
+- **smfd**
+  - smfd keeps each SM context's UPF N3 uplink F-TEID in the durable snapshot (`upfUlEndpoints`), so
+    a restored PDU session can still have its user plane activated, be paged for downlink data, or
+    be handed over (#1230 → PR #1241). Before, a restart lost it, and those all failed: activation
+    was answered 500, and the paging transfer had no UL NG-U tunnel (TS 38.413 §9.3.4.1). A Downlink
+    Data Report for a restored session now pages the UE. **Upgrade:** smfd 0.1.0 had no durable
+    state. The snapshots affected are 0.2.0-dev ones written before #1230, which have no endpoints.
+    No session is released for that. A native 5G session's endpoint is recovered from the UPF the
+    first time it is needed: PDR 1 is removed and created again with the UPF choosing the F-TEID,
+    once per session even when requests race. That happens at the UP activation, the paging, a
+    handover preparation or a Modify Indication. For a session that is still connected and handed
+    over before going idle, uplink is lost from that point until the UE has moved. An
+    EPS→5GS-migrated session from such a snapshot is released at boot with 5GSM cause `#39`
+    "reactivation requested", and its UE re-establishes it (TS 24.501 §6.3.3). **Rollback:** the
+    snapshot version stays 2, and `upfUlEndpoints` is an extra field that a pre-#1230 build ignores.
+    That build reads the file and drops the field at its next write, and the next upgrade recovers
+    the endpoints as above.
+  - smfd sends a restored session's boot "RELEASED" notifications (#193 → PR #320) after boot, 16 at
+    a time, and writes the snapshot once for all of them. Before, it wrote it once per session and
+    waited for each AMF in turn, all before the SMF served anything.
+  - smfd's PDU SESSION ESTABLISHMENT REJECT leaves out the Back-off timer value IE for 5GSM causes
+    `#26` and `#69` when the request is for emergency services (SmContextCreateData `requestType`
+    INITIAL_EMERGENCY_REQUEST or EXISTING_EMERGENCY_PDU_SESSION), and for causes `#26`, `#27` and
+    `#69` when the UE is configured for high priority access, so the UE can retry at once
+    (TS 24.501 §6.4.1.4.1). High priority access is the AMF's `3gpp-Sbi-Message-Priority` header
+    with a higher priority than the default 24, i.e. a numerically lower value, 0 being the highest
+    (TS 23.502 §4.3.2.2.1 step 3, TS 29.500 §5.2.3.2.2, §6.8.4), which amfd sets for a priority UE
+    (#1222 → PR #1232), or `priorityUserInd` (TS 29.502, home-routed and V-SMF insertion) (#1188 →
+    PR #1217, PR #1287).
+  - smfd's EBI assignment request (`Namf_Communication_EBIAssignment`) now gives the default flow's
+    ARP as NOT_PREEMPT / NOT_PREEMPTABLE, the same ARP the N2 default QoS flow carries. Before, it
+    said PREEMPTABLE, so the AMF could revoke the EBI for a higher-priority request that the RAN
+    would never pre-empt (TS 23.502 §4.11.1.4.1). Both now come from one source,
+    `n2_transfer::Arp::default_flow` (#1179 → PR #1214, PR #1280). Its priority level is clamped
+    into 1..=15 there, so a policy level of 0 or above 15 is the same clamped value on N2 as in the
+    EBI assignment (#1179).
+  - smfd's N1N2MessageTransfer for a network-triggered Service Request (buffered downlink data) now
+    carries the session's PDUSessionResourceSetupRequestTransfer, as an `application/vnd.3gpp.ngap`
+    part that `ngapData` references. It includes the UPF N3 tunnel, every QoS flow and the
+    Session-AMBR (TS 23.502 §4.2.3.3 step 3a, TS 29.518 §6.1.6.2.27). It also carries the paged
+    flow's `5qi` and `arp` (§6.1.6.2.18). The non-conformant JSON `ngapData: {qfi}` is gone. With no
+    recorded user plane, no policy binding, or a transfer that fails to encode, no
+    N1N2MessageTransfer is sent: paging a UE for a session that cannot be activated only drains its
+    battery, and an `n2InfoContent` without `ngapData` (M) is malformed. The data stays buffered and
+    the error names the session (#1162 → PR #1202).
+  - smfd discovers the NSACF per S-NSSAI. NRF discovery carries the session's `snssais`
+    (TS 29.510 §6.2.3.2.3.1), and the instance taken is one whose `sNssais` or `perPlmnSnssaiList`
+    serves it. A profile with neither serves any slice (§6.1.6.2.2). The discovery cache is keyed by
+    the S-NSSAI too. Before, the first NSACF was used for every slice (TS 23.501 §5.15.11).
+    `NSACF_URI` still names one NSACF for all slices (#1164 → PR #1206, PR #1242, PR #1288).
+  - smfd sends a PDU session's NSACF DECREASE to the NSACF that admitted it, recorded on its policy
+    binding (and in the durable snapshot), instead of re-discovering one: with two NSACFs for a
+    slice and the NRF's order changed, the count leaked on the first. The NSACF discovery also
+    honours the `nnsacf-nsac` service's own `sNssais` / `perPlmnSnssaiList` (TS 29.510 §6.1.6.2.3),
+    reads a `perPlmnSnssaiList` for the serving PLMN only, skips an instance whose endpoint cannot
+    be read (and reaches an FQDN-only one by its FQDN) rather than giving up, and an SM Context
+    Create whose S-NSSAI SD is not 6 hex digits (TS 29.571 §5.4.4.2) is answered 400
+    INVALID_MSG_FORMAT (#1164). That answer is an SmContextCreateError carrying the N1 PDU SESSION
+    ESTABLISHMENT REJECT (5GSM cause `#31`) when the request carried an N1 SM message
+    (TS 29.502 §5.2.2.2.1), so the UE is answered at once rather than running out T3580. A DECREASE
+    that has to resolve its NSACF again (no NSACF recorded) resolves it for the serving PLMN the
+    session was admitted in, which the policy binding now records (#1164).
+  - smfd ignores the Recovery Time Stamp in a PFCP Association Setup Response, and keeps a UPF's
+    Recovery Time Stamp in memory only (TS 23.007 §19A; TS 29.244 Table 7.4.4.2-1 NOTE). A new
+    association starts with no stored stamp, and its first Heartbeat stamp is the baseline. Whether
+    a UPF that re-associates still holds the SMF's sessions is answered by session retention: no
+    PSREI in the response releases them (#718 → PR #809). Before, a changed stamp at Association
+    Setup was taken as a restart, and the stamp was persisted as `upfRecoveryTimeStamps` in the
+    durable snapshot to seed that check after an SMF restart. A snapshot's `upfRecoveryTimeStamps`
+    is now ignored on load and dropped at the next write. The stored stamp is forgotten when the
+    association goes down. A session request answered with cause 72 "No established PFCP
+    Association" (a UPF that restarted after the Association Setup) tears the association down and
+    releases that UPF's sessions, so it is set up again (#966). Only the association the request was
+    sent on: a late cause 72 answering a request sent before a re-association leaves the association
+    set up since, and its sessions, in place. The association is the one the request left on, read
+    as each transmission is sent (#966).
+  - smfd takes its durable snapshot through a poisoned lock: the maps and the IPv4 pool are read as
+    the panicking writer left them, and the poison is logged. Before, a poisoned map was written as
+    empty over the last good snapshot, and the next restart restored nothing (#1178 → PR #1211,
+    PR #1236, PR #1273, PR #1279). The poison is then cleared, so the map's writers (which skip a
+    poisoned lock) and the IPv4 pool's allocation resume, and it is logged once per poisoning rather
+    than at every write. That holds with the durable state off too (the default, where no snapshot
+    is taken): every `persist()` heals a poisoned context map, and the IPv4 pool uses its bitmap
+    through a poison and clears it at every allocation and release (#1178). Every lock of the SMF
+    context, and the global context's own, is now taken through a poison and cleared at its next
+    use, so a reader or writer that skipped a poisoned lock no longer waits for anything else to
+    heal it (#1178).
+  - smfd answers its own SM Context Create and Update errors as SmContextCreateError /
+    SmContextUpdateError (TS 29.502 Tables 6.1.3.2.3.1-3, 6.1.3.3.4.2.2-2): the ProblemDetails is
+    under `error`, at `application/json`. A failed activation adds `upCnxState: DEACTIVATED`, and a
+    failed handover preparation adds `hoState: NONE` with a Handover Preparation Unsuccessful
+    Transfer. N1/N2 SM information that is missing is 400 MANDATORY_IE_MISSING, and present but
+    erroneous 403 N1_SM_ERROR / N2_SM_ERROR. A UDM that cannot be reached is 500 SYSTEM_FAILURE, or
+    504 PEER_NOT_RESPONDING when it did not answer. Causes now come from the TS 29.502 / 29.500
+    tables: SSC_NOT_SUPPORTED, PDUTYPE_NOT_SUPPORTED, 500 INSUFFICIENT_RESOURCES_SLICE (an NSACF
+    refusal), SUBSCRIPTION_DENIED (a PCF refusal) and PEER_NOT_RESPONDING (no PCF answer). A
+    third-party AMF that read a top-level `cause` must read `error.cause` (#1097 → PR #1144). The
+    UE's PDU SESSION ESTABLISHMENT REJECT for an NSACF refusal carries 5GSM `#69` "insufficient
+    resources for specific slice" (TS 24.501 §4.6.3.1, §6.2.8); it was #67, the S-NSSAI+DNN cause.
+  - Indirect data forwarding for an intra-5GS N2 handover (TS 23.502 §4.9.1.3.2; #982 → PR #1174)
+  - PDU session establishment counters; shared families on smfd/upfd (TS 29.502 §5.2.2.2; #1368 →
+    PR #1377)
+  - QOS_MON event exposure through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
+    (TS 29.508 §4.2.2.2; #1390 → PR #1468)
+  - Provision N6 delay measurement over N4 association and consume N6DR reports (TS 29.244 §5.33.8;
+    #1502 → PR #1503)
+  - The PCF's QoS monitoring policy at the PSA, with GTPUPM and IE 271 (TS 29.244 §8.2.167; #2208 →
+    PR #2220)
+  - Insert a configured I-UPF on N9, with the PSA buffering idle sessions (TS 23.502 §4.3.5.4; #2208
+    → PR #2243)
+  - Correct 5QI 82-85 against TS 23.501 and remove the duplicate table (TS 23.501; PR #132)
+  - Report SE_AMBR_CH so a subscription change reaches a live session (TS 29.519 §5.6.2; #310 →
+    PR #375)
+  - A PGW-U restart deletes each EPC PDN connection toward its SGW (TS 23.007 §16; #687 → PR #695)
+  - A UPF-restart reactivation release terminates the SM Policy Association (TS 23.502 §4.3.4.2;
+    #719 → PR #817)
+  - EPS-to-5GS PREPARED race and leaked forwarding/step-6 rules (TS 29.502 §5.2.2.3.4.4; #750, #751
+    → PR #894)
+  - Startup state-file guard not held across an await (#884 → PR #904)
+  - Every release path does the full cleanup, once (TS 23.502 §4.3.4.2; #853, #854 → PR #912)
+  - A UPF restart seen on N4 is answered first; its releases run off the receive task
+    (TS 29.244 §6.2.2; #721 → PR #928)
+  - A hostname UPF's durable Recovery Time Stamp is keyed by its name (TS 23.527 §4.2; #722 →
+    PR #930)
+  - Bounded shutdown fan-out of 5GSM cause `#39`, compose stop_grace_period, §6.2.8 cites, 12 s
+    timing (TS 29.244 §6.2.8; #933 → PR #941)
+  - N4 admits PFCP only from this SMF's UPFs (TS 23.007 §19; #971 → PR #974)
+  - A restored session keeps its UPF in a pool: the session→UPF identity is durable (#1031 →
+    PR #1059)
+  - Every release counts the session out at the NSACF (#959 → PR #1072)
+  - Orphan address-keyed recovery stamps are pruned after the boot seed, and an EPC session no
+    longer leaks (#1090 → PR #1091)
+  - The 5GSM tick never waits on the AMF; bounded fan-outs; PCF 429 retried; policy DELETEs drained
+    at shutdown (TS 29.500 §5.2.7.2; #874 → PR #1145)
+  - The PDU Session Resource Setup Request Transfer carries the Session-AMBR and every QoS flow
+    (TS 38.413 §9.3.4.1; #992 → PR #1147)
+  - Coalesced durable writes, indexed durable-SEID check, one-pass session scope, NSACF nfId and
+    discovery reuse (TS 23.502 §4.2.11.2; #1075 → PR #1150)
+  - HANDOVER_RES_ALLOC_FAIL is answered with the step 4b SmContextUpdateError
+    (TS 29.502 §5.2.2.3.4.2; #1203 → PR #1252)
+  - One lock order for the dedicated-bearer allocators (PR #1309)
+  - Refused PFCP Association Setup retried after 1/2/4/8 s, not a fixed 10 s (#1341 → PR #1343)
+  - Per-peer association backoff (#1341 → PR #1349)
+  - An SM policy UpdateNotify is applied as a delta, not a replacement from config defaults
+    (TS 29.512 §4.2.3.2; #1387 → PR #1401)
+  - A PCF-changed Session-AMBR / 5QI is sent to the UE and the NG-RAN (N1N2MessageTransfer)
+    (TS 23.502 §4.3.3.2; #1385, #1408 → PR #1406)
+  - T3591 resends the N2 Modify Request Transfer; an ARP-only policy change is signalled
+    (TS 23.502 §4.3.3.2; #1409 → PR #1431)
+  - QoS Monitoring T3591 retransmissions take a #874 fan-out slot; a NotSent request keeps a due one
+    (TS 24.501 §6.3.2.5 a); #874, #1486 → PR #1489)
+  - Refuse Node Reports from a UPF with no established association; count, never store, their N6
+    delay reports (TS 29.244 §8.2.1; #1505 → PR #1510)
+  - Refuse Session Reports from a UPF with no established association (cause 72) (TS 29.244 §5.8.3;
+    #1509 → PR #1561)
+  - T3592 resends the N2 PDU_RES_REL_CMD the release command went out with (TS 23.502 §4.3.4.2;
+    #1430 → PR #1564)
+  - An Npcf_SMPolicyControl_Update answer is merged as a delta, not parsed from config defaults
+    (TS 29.512 §4.2.6.1; #1399 → PR #1565)
+  - A non-GBR EPS bearer carries no MBR or GBR, so none is left on the PGW-U (TS 23.401 §4.7.3;
+    #1538 → PR #1567)
+  - A Session Report Response carries the UPF's SEID, not the SMF's own (TS 29.244 §7.2.2.4.1; #1559
+    → PR #1595)
+  - A PDU Session Release carries the N2 Resource Release only for an active UP connection
+    (TS 23.502 §4.3.4.2; #1563 → PR #1599)
+  - The RES_MO_RE leg applies the merged default 5QI/ARP and keeps SmfSess.session_ambr
+    (TS 29.512 §4.2.4.17; #1573 → PR #1600)
+  - Record UP connection ACTIVATING, and DEACTIVATED on a failed activation (TS 29.502 §5.2.2.3.2.2;
+    #1606 → PR #1618)
+  - A create is ACTIVATING, and a late ACTIVATING removes the old AN tunnel (TS 29.502 §5.2.2.2;
+    #1629 → PR #1635)
+  - Outbound service requests carry the NRF-issued OAuth2 token (TS 33.501 §13.4.1.1.2; #1648 →
+    PR #1669)
+  - SM policy and SDM notification URIs carry a per-binding token (TS 33.501 §13.4.1; #1518 →
+    PR #1694)
+  - Network-triggered ACTIVATING, re-paging rule and n1n2FailureTxfNotifURI; upfd backlog report
+    (TS 23.502 §4.2.3.3; #1631 → PR #1702)
+  - Each EASDF DNS context reports to its own tokened URI (TS 33.501 §13.4.1; #1518 → PR #1713)
+  - An SM policy notification is admitted only from the association's PCF or its set
+    (TS 29.512 §5.6.2.2; #1518 → PR #1717)
+  - A paging in progress is re-sent to a new AMF (TS 23.502 §4.2.3.3; #1705 → PR #1746)
+  - A temporarily rejected paging transfer waits for the next AMF message (TS 23.502 §4.2.3.3; #1706
+    → PR #1762)
+  - An unreachable UE is not paged until the AMF reports it reachable (TS 23.502 §4.2.3.3; #1707 →
+    PR #1773)
+  - A CreateSMContext dropped by its AMF leaves nothing behind (TS 29.502 §5.2.2.2.1; #1874 →
+    PR #1890)
+  - SM contexts are bound to the serving AMF; smContextRef is unguessable (#1860, #1891 → PR #1899)
+  - Release-side cleanups that fail are reconciled until delivered (TS 23.502 §4.2.11.4; #1875 →
+    PR #1900)
+  - The S-NSSAI SD is matched in either case, with no fallback to another slice (TS 29.571 §5.4.4.2;
+    #1878 → PR #1906)
+  - A cancelled UpdateSMContext undoes its AMF change; amfd pins servingNfId to its token identity
+    (#1931 → PR #2003)
+  - A blackholed peer cannot starve the parked cleanups behind it (#1961 → PR #2010)
+  - An AMF change needs a caller verified as an AMF (#2078 → PR #2090)
+  - An S5/S8-C TEID finds its session under a boot epoch; shuffle-order test fixes
+    (TS 29.274 §5.5.2; #2161, #2164 → PR #2176)
+  - I-UPF failure handling: loss/restart, path failure, Session Reports, deletion retry
+    (TS 23.527 §4.3.4; #2225 → PR #2268)
+  - An I-UPF deletion resend pass sends only under the association it started under (#2277 →
+    PR #2283)
+  - No session or bearer copy held across an await is written back whole (#2291 → PR #2292)
+  - Decide the SMF's session model, and wire the EPS procedures that make it real (#223 → PR #384)
+  - A failed assertion no longer leaks the test teardown hold; QER rates and the step-2b hoState are
+    asserted (TS 29.274 §8.7; PR #1262)
+  - Cite TS 29.512 §4.2.2.5 / §4.2.3.5 / §4.2.4.4 for the PCF's Session-AMBR authority, not
+    TS 23.503 §6.1.3.2 (TS 29.512 §4.2.2.5, TS 23.503 §6.1.3.2; #1542 → PR #1568)
+  - Tests:
+    - Give the N4 path a UPF stand-in so the post-establishment tail is reachable (#289 → PR #296)
+    - Tests that reach the PFCP teardown hold both test locks (#723, #761, #775 → PR #762)
+    - Every process-wide context wipe holds the ambient test lock (#779 → PR #879)
+    - EPS-to-5GS E2E test waits for its asynchronous N4 effects (#791 → PR #900)
+    - The hostname-stamp test waits for the detached 5GSM cause `#39` fan-out (#1006 → PR #1003)
+    - Test locks know their holder; releasing the ambient lock checks for leaked UEs, sessions and
+      bindings (#979, #1092 → PR #1200)
+    - Concurrent stamp detectors start each round from a baseline (TS 23.007 §19; #1229, #1235 →
+      PR #1239)
+    - The shutdown-flush test proves its path on a paused clock (#1381 → PR #1382)
+    - Order the #1390 DELETE/new-subscription SRR interleaving deterministically (#1390, #1997 →
+      PR #2024)
+    - N2 SM transfer oracles are hand-derived X.691 goldens (#417 → PR #2193)
+    - A released session's S5/S8-C TEID leaves the index and can be reused (#2184 → PR #2206)
+    - The per-flow delay through an I-UPF, end to end in process (TS 38.415 §5.5.2.2; #2208 →
+      PR #2249)
+    - Every test that sets a process-global restores it; the I-UPF tests wait for the UPF's state
+      (#2270 → PR #2285)
+- **pcfd**
+  - pcfd's `resourceUri`, in AM and UE PolicyUpdates (notifications and Update responses) and in SM
+    policy notifications, is now the complete resource URI `{apiRoot}/<apiName>/...`
+    (TS 29.501 §4.4.1), with the configured FQDN as host when there is one. Before, it was the bare
+    path. The TS 29.507 / 29.512 / 29.525 notes let a consumer use either the complete URI or its
+    apiSpecificResourceUriPart (#1277 → PR #1291, PR #1300).
+  - pcfd now acts on a change of the UE's policy data at the UDR (the policy-data notification it
+    already subscribes to) for the UE's AM and UE policy associations, not only its SM sessions
+    (TS 29.513 §5.1.2.2, §5.6.2.2.2). A changed AM policy is pushed to the AMF with
+    Npcf_AMPolicyControl_UpdateNotify, `POST {notificationUri}/update`, whose PolicyUpdate carries
+    only the changed `rfsp`/`servAreaRes` (TS 29.507 §4.2.4.2, §4.2.3.3). `ueAmbr` is not sent: this
+    PCF does not negotiate UE-AMBR_Authorization. A changed URSP is delivered to the UE as a new
+    MANAGE UE POLICY COMMAND over N1N2. Nothing is sent when nothing changed, or when the UDR read
+    fails. Before, nothing in pcfd sent a PCF-initiated AM or UE policy change. A new UE policy
+    delivery now stops the T3501 loop of the one it replaces, so the old command is not
+    retransmitted. A UE policy association whose request names no serving PLMN (`servingPlmn` or
+    `guami`) gets no MANAGE UE POLICY COMMAND, where it used to get a section for the test PLMN
+    001-01 (#1261 → PR #1271).
+  - Persist policy associations, sessions and app sessions (#192 → PR #200)
+  - /metrics for the remaining six NFs (TS 29.509 §5.2; #1334 → PR #1367)
+  - VPLMN-QoS-Control, bound the decision by vplmnQos (TS 29.512 §4.2.2.5; #1541 → PR #1585)
+  - pcf.policy.udr_required decides a create with no UDR known and the NRF silent
+    (TS 29.512 §4.2.2.2; #1639 → PR #1718)
+  - The authorised QoS monitoring policy (qosMonDecs / refQosMon) from an AF's QOS_MONITORING
+    subscription (TS 29.512 §4.2.3.25.1; #2221 → PR #2263)
+  - A poisoned index turned every removal into a silent no-op (#338 → PR #343)
+  - One poison semantics for the whole context — lookups, adds, the load gauge, and the snapshot
+    (#344 → PR #351)
+  - SM policy delete terminates the AF app sessions (TS 29.514 §4.2.5.3; #767 → PR #814)
+  - Terminate AF sessions only after removing them; no index leak; UE removal terminates (#767 →
+    PR #878)
+  - A UE's SM-policy context goes with its last session (#892 → PR #944)
+  - A colliding SM Policy Create follows the origination timestamp (TS 29.512 §4.2.7; #975 →
+    PR #980)
+  - UpdateNotify and SM-policy GET read the session's real subscriber (TS 29.512 §5.6.2.5; #1383 →
+    PR #1396)
+  - The SE_AMBR_CH arm re-evaluates from the stored decision on a DB error (TS 29.512 §4.2.6.1;
+    #1403 → PR #1405)
+  - Open the subscriber store at startup, so SM policy reads the provisioned Session-AMBR
+    (TS 29.512 §4.2.2; #1457 → PR #1461)
+  - Retry the UDR policy-data subscription until it succeeds, and keep it alive (TS 29.519 §5.2.10;
+    #1458 → PR #1467)
+  - Publish the self instance and NRF URI before *_sbi_open returns (TS 29.510 §5.2.2.2.1; #1479 →
+    PR #1483)
+  - Gate AM ueAmbr and UE_AMBR_CH on UE-AMBR_Authorization (TS 29.507 §4.2.2.2; #1524 → PR #1579)
+  - Identify the P-CSCF restoration session per TS 29.514 §4.2.2.27 (TS 29.514 §4.2.2.27; #1527 →
+    PR #1582)
+  - A UDR 5xx during a policy create is an outage, not "not provisioned" (#1597 → PR #1607)
+  - Negotiate a SupportedFeatures longer than 64 bits (TS 29.571 §5.2.2; #1596 → PR #1608)
+  - Answer servAreaRes/rfsp only when the AMF sent them (TS 29.507 §4.2.2.2; #1580 → PR #1609)
+  - Bind an AF session by every attribute it names, incl. ipDomain (TS 29.514 §4.2.2.2; #1583 →
+    PR #1612)
+  - A discovered UDR that gives no answer is an outage at create (#1613 → PR #1621)
+  - A 404 evicts the remembered UDR only when it says the NF instance is gone; the lookup-error path
+    is tested (TS 29.510 §5.2.2.9; #1653 → PR #1668)
+  - Policy-data and UE-policy callbacks carry per-object tokens, admitted on them
+    (TS 29.519 §5.2.10; #1518 → PR #1715)
+  - A BSF binding that lands after its policy went is deregistered, and failed deregistrations are
+    retried (#1877 → PR #1976)
+  - Policy associations and app sessions are managed only by their creator (#1937 → PR #1988)
+  - P-CSCF restoration is asked only by the session's SMF or an AF that owns an app session on it
+    (TS 29.514 §4.2.2.27; #1991 → PR #1996)
+  - Ownerless restored records lapse; a relocating AMF takes over its association; the guard covers
+    every pcfd manage route (TS 29.507 §4.2.3.2; #1992 → PR #2013)
+  - P-CSCF restoration answers a non-owner as for no session (TS 29.514 §4.2.2.27; #2016 → PR #2027)
+  - No empty maps in the removal notification; a modify replaces the pre-upgrade AF rule at the SMF
+    (TS 29.512 §4.2.6.1; #2269 → PR #2278)
+  - Delete the unreachable C-port FSM and handlers that re-took the PCF context lock (#655 →
+    PR #783)
+  - policy_data_subscription waits for pcfd's SBI listener, respawns on a lost bind (#1497 →
+    PR #1520)
+  - An AM policy with no subscribed UE-AMBR carries none, not an invented 1 Gbps
+    (TS 29.507 §4.2.2.2; #1460 → PR #1526)
+  - P-CSCF restoration carries pcscfRestIndication; smfd releases the session for reactivation
+    (TS 29.512 §4.2.3.18; #1398 → PR #1528)
+  - One pcf.policy.session_ambr_cap on Create, UpdateNotify and SE_AMBR_CH (#1402 → PR #1543)
+  - Tests:
+    - Observe the three notification producers arriving, closing the #90/#96/#98 verification
+      ceilings (#90 → PR #251)
+    - Bound the BSF-binding waits by a budget, not an iteration count (#370 → PR #373)
+    - Isolate the delivery kill switch and the shared SBI client cache (#529, #541 → PR #561)
+    - BSF wire tests declare the Dev SBI profile instead of inheriting it (#594 → PR #620)
+- **udmd**
+  - Subscribe at the serving AMF for LOSS_OF_CONNECTIVITY (TS 23.502 §4.15.3.2.3; #1440 → PR #1449)
+  - Advertise and call Nudm_SDM at v2 per TS 29.503 (TS 29.503; PR #129)
+  - The AMF's dereg-notify token never reaches a log line (#1026 → PR #1035)
+  - udm_sbi_close clears the NF cache before it returns (#898 → PR #1117)
+  - Deliver Nudm_EE reports by subscribed eventType (TS 29.503 §5.5.2.2; #1438 → PR #1445)
+  - Namf_MT and Nausf SoR/UPU carry the NRF-issued token (#1659 → PR #1745)
+  - A provisioned am-data change reaches the AMF's SDM subscription (TS 23.502 §4.5.1; #1775 →
+    PR #1798)
+  - Nudm_UEAU (KAUSF) is served to the AUSF only (TS 29.503 §5.4.2.2.2; #1866 → PR #1887)
+  - A state write appends only the records it changed (#1896 → PR #1925)
+  - A reconcile a restart overtook writes nothing; a delivery that ends without an answer is resent
+    (PR #1941)
+  - An EE unsubscribe the consumer drops still releases the AMF subscription, and a failed AMF
+    unsubscribe is retried (#1877 → PR #1954)
+  - Dead AMFs ahead do not delay a healthy parked unsubscribe (#1987 → PR #2028)
+  - A UECM registration the UDR does not take is not answered 2xx (#2100 → PR #2107)
+  - A UECM deregistration the UDR does not take is not answered 204 (TS 29.503 §6.2.7; #2109 →
+    PR #2124)
+  - An EE subscription lapses at its granted reportingOptions.expiry (TS 29.503 §5.5.2.2.2; #2125 →
+    PR #2144)
+  - The AMF leg lapses with its EE subscription, a shortened grant is reported, a lapsed DELETE is
+    404, the sweep is per AMF (#2149 → PR #2155)
+  - The AMF leg follows the AMF's grant and is renewed, a leg is always bounded, the grant
+    convention is pinned (#2156 → PR #2182)
+  - A reconcile spawned before a restart keeps nothing after it (PR #2296)
+  - Fix CI test flake — guard context-mutating tests, poison-proof CONTEXT_GUARD (PR #32)
+  - Tests:
+    - The anyUE EE test is isolated from concurrent UECM tests (TS 29.503 §5.5.2.2; #1357 →
+      PR #1362)
+    - The Namf_MT gate test clears the stale AMFs other tests cache (#1771 → PR #1802)
+    - Deregistration: the 503 cause, and a refused deregistration notifies nobody
+      (TS 29.503 §5.3.2.4.2; #2129 → PR #2142)
+    - The backoff test counts accepted attempts; the EAC test holds the context lock (#2196 →
+      PR #2217)
+    - The 1836-migration test owns its consumer and state directory, and names who removed a queue
+      (#2211 → PR #2229)
+    - The parallel leg-renewal test reads overlap from held AMFs, not a 300 ms window (#2235 →
+      PR #2246)
+    - Document and pin the manual-only test backoff clock (PR #2258)
+- **udrd**
+  - Align Nudr_DataRepository on v2 per TS 29.504 (TS 29.504; PR #130)
+  - Report PATCH failures and persist the AuthEvent (#86 → PR #141)
+  - A subscriber-store outage is 500 SYSTEM_FAILURE, not 404 (#1534 → PR #1592)
+  - A DataChangeNotify never carries authentication key material (TS 29.505 §5.4.2.6; #1797 →
+    PR #1812)
+  - Monitored resource URIs cover a change by whole segments only (#1814 → PR #1842)
+  - Every subscription belongs to its creator; unguessable IDs (#1861 → PR #1903)
+  - Only the UDM writes its context data and authentication status (TS 29.505 §5.2.6.1; #2079 →
+    PR #2108)
+  - Only the NEF reads or writes the Ranging/SL UE ID mappings (TS 29.519 §6.2.26; #2303 → PR #2306)
+  - Tests:
+    - test_varueid_routing enables the dbi test store it relies on, under the lock declared beside
+      it (#1686 → PR #1772)
+- **ausfd**
+  - Route Nausf Deregister, clear the stale KAUSF, and serve the auth context as HAL
+    (TS 33.501 §6.14.1; #82 → PR #178)
+  - Unguessable restart-unique authCtxId, bound to the creating AMF (TS 33.501 §13.4.1.2; #1872 →
+    PR #1905)
+  - No stale authCtxId revival; one identity rule; Deregister bound (TS 33.501 §13.4.1.2; #1907 →
+    PR #1919)
+  - Pure-SCP exemption, DELETE spares a re-authentication, no anonymous Deregister
+    (TS 33.501 §6.14.1; #1928 → PR #1946)
+  - Deregister admits a UDM via the SCP on the nausf-auth:ue-authentications resource scope (#1918 →
+    PR #1962)
+  - Authenticate is the AMF's; resource-scoped tokens are pinned to their evaluated producers (#1964
+    → PR #1981)
+  - Admit a roaming authentication relayed by the home SEPP, no wider than a SEPP relays
+    (TS 33.501 §13.4.1.2; #1948 → PR #2054)
+  - Delete the unreachable C-port UE FSM that re-took the AUSF context lock (#654 → PR #776)
+  - Adopt the shared verified_nf_type (#2126 → PR #2141)
+- **nrfd**
+  - Stop minting AMF-audience OAuth2 tokens for unrecognised NF types (TS 33.501 §13.4.1; PR #131)
+  - Identity-based producer selection, OPc derivation, and a test race (TS 33.501 §6.1; #67 →
+    PR #139)
+  - Map producerNsiList and producerNfSetId to the right NFProfile members (TS 29.510 §6.3.5.2.4;
+    #64 → PR #183)
+  - Repair main after the 11-PR merge — the offset assertion and a doc naming deleted functions
+    (PR #254)
+  - Access-token endpoint fails closed with no authorizing producer (TS 33.501 §13.4.1.1.2; #1391,
+    #1404 → PR #1393)
+  - Bind NFRegister/NFUpdate/NFDeregister to the caller's verified identity (TS 33.501 §5.9.2.2;
+    #1611 → PR #1620)
+  - The nrfd-06 OAuth2 gate checks the token's scope and audience (TS 29.500 §6.7.3; #1634 →
+    PR #1644)
+  - One registry entry per NF, however its UUID is cased (TS 29.510 §5.2.2.2.2; #1633 → PR #1652)
+  - The token endpoint and registrant binding compare NF Instance IDs as the registry keys them
+    (TS 29.510 §5.2.2.2.2; #1633 → PR #1657)
+  - An unproven token sub is canonical; case-variant trust-store entries with different keys are
+    trusted neither (PR #1678)
+  - No access token for a targetNfType outside the TS 29.510 NFType enum (TS 29.510; #1753 →
+    PR #1786)
+  - NF Set IDs compare case-insensitively, and nrf.nf_set_allowlist binds a registrant's sets
+    (TS 23.003 §28.12; #1719 → PR #1803)
+  - The unregistered-NF bootstrap token names this NRF's instance as aud (TS 33.501 §13.4.1.1.2;
+    #1750 → PR #1807)
+  - Dropping the restored self entry notifies NF_DEREGISTERED (TS 29.510 §5.2.2.6.1; #1821 →
+    PR #1829)
+  - Bind subscriptions to the consumer that created them (#1809 → PR #1831)
+  - Production refuses http nfStatusNotificationUris; nwdafd's callback follows its listener (#1869
+    → PR #1897)
+  - Grant a resource scope only when every candidate producer allows it (#1828 → PR #1922)
+  - Under production, NF management needs the NF type from the caller's own certificate (#1917 →
+    PR #1935)
+  - Verified callers are required wherever the NRF can verify them, not only under production
+    (#1917, #1926 → PR #1949)
+  - Discovery evaluates the supiRanges/gpsiRanges pattern form (TS 29.510 §6.1.6.2.9; #1879 →
+    PR #1957)
+  - The bootstrap token needs a verified nfType where types are required; a declared terminator
+    binds subscriptions (#1952 → PR #1978)
+  - A trusted XFCC Cert= proves the forwarded registrant's NF types; the NF-type rule reads its
+    policy (#1979 → PR #1990)
+  - XFCC terminator matched on any URI SAN; no NF types without XFCC (#2000 → PR #2009)
+  - XFCC terminator entries match case-insensitively only UUID to UUID; entries must be unique
+    (#2012 → PR #2032)
+  - A GUAMI is listed only within one AMF Set; refuse SEPP-relayed AMF relocation
+    (TS 23.003 §2.10.1; #2035 → PR #2044)
+  - Tests:
+    - The 1821/1822 NFStatusNotify restore tests set the dev profile themselves (#2227 → PR #2232)
+- **nssfd**
+  - Derive the Allowed NSSAI from the subscribed S-NSSAIs in the request (TS 29.531; PR #1499)
+  - NS Selection Get no longer writes request values into the shared NSI (TS 29.501 §4.2.2 c); #1500
+    → PR #1512)
+  - A present requestedNssai with no valid S-NSSAI is OPTIONAL_IE_INCORRECT (TS 23.501 §5.15.5.2.1;
+    #1515 → PR #1517)
+  - The H-NSSF NSSelection query carries the NRF-issued token (#1660 → PR #1777)
+  - Bind nssai-availability DELETE to its NF; one caller rule (#1937 → PR #1955)
+  - Tests:
+    - Drive a subscription-confirmed PDU-session selection to its 200 (#1501 → PR #1516)
+- **nsacfd**
+  - The admin quota routes move off the SBI to a loopback admin listener (#1864 → PR #1912)
+  - slices/local-configs/update needs nnsacf-nsac:local-configs-update and an NSACF caller (#1892 →
+    PR #1934)
+  - Tests:
+    - The create handler refuses an unreadable expiry (PR #965)
+- **bsfd**
+  - Nbsf_Management wire conformance — all six defects (#97 → PR #142)
+  - Three binding-persistence failures were logged below the level operators run at (PR #196)
+  - PCF bindings are updated and deregistered only by their PCF (TS 29.521 §5.2.2.4; #1937 →
+    PR #1959)
+  - Bindings keep their deadline across a restart; Nbsf_Management subscriptions are bounded and
+    expire (#2084 → PR #2105)
+  - A PATCH clearing a binding's expiry keeps a deadline; a past suggested subscription expiry is
+    refused (#2106 → PR #2116)
+  - Decide the durability question — memory-only, stated and guarded (PR #252)
+- **nefd**
+  - Persist monitoring subscriptions and triggering transactions (TS 29.122 §5.3; #192 → PR #197)
+  - Nnef_UEId UE ID mapping retrieval; lmfd resolves applicationLayerID through the NEF
+    (TS 23.502 §5.2.6.27.3; #2271 → PR #2300)
+  - Forward each producer report under its own event type (TS 29.518 §6.2.6.2.5; #1439 → PR #1441)
+  - T8 lossOfConnectReason is the TS 29.522 §4.4.2 integer (TS 29.522 §4.4.2; #1444 → PR #1602)
+  - Forward only a REACHABLE AMF report as T8 UE_REACHABILITY (#1443 → PR #1603)
+  - The producer callback carries a per-subscription token, admitted on it from a verified notifier
+    (TS 33.501 §13.4.1; #1518 → PR #1724)
+  - Southbound UDM/AMF/BSF requests carry the NRF-issued token (TS 29.500 §6.10.7; #1661 → PR #1763)
+  - The ueid and ran_congestion bearer gates answer as the shared gate does (TS 29.500 §6.7.3; #1780
+    → PR #1839)
+  - A monitoring subscription create or delete the AF drops leaves no producer subscription behind
+    (#1877 → PR #1947)
+  - A blackholed producer cannot starve other parked unsubscribes (#1877 → PR #1972)
+  - An owed southbound unsubscribe survives a restart (#2086 → PR #2101)
+  - Southbound subscriptions ask for an expiry and are refreshed, so an unrecorded one lapses (#2102
+    → PR #2128)
+  - The caller identity is the shared verified identity (TS 33.501 §13.3.1; #2132 → PR #2159)
+  - The UCMF discovers the NEF but gets no NEF service token; behavioural startup tests
+    (TS 29.510 §6.1.6.2.3; #2160 → PR #2174)
+  - Device triggering bound to the verified SCS/AS, every TS 29.122 verb, stub stated (TS 29.122;
+    #2276 → PR #2279)
+  - Device triggering: standard causes, the Priority enum, ownerless transactions denied (#2276 →
+    PR #2284)
+  - Tests:
+    - The subscription API tag survives a restart; the old-udmd fallback fires only on a path
+      refusal (#2163 → PR #2169)
+    - The API-tag restart test holds the NEF state lock (#2267 → PR #2273)
+  - The #1877 abandoned-create test polls exactly once, so it no longer races (#2329 → PR #2334).
+- **nwdafd**
+  - Advertise nwdafInfo.mlAnalyticsList for the MTLF role (#1570 → PR #1577)
+  - AllowedNfTypes per TS 29.520 §4.3.1.3.2, configurable (TS 29.520 §4.3.1.3.2; #1412 → PR #1416)
+  - Log each AnalyticsInfo answer with its event, status and cells (#1494 → PR #1554)
+  - An AnLF logs its role, not a false 'no exportable form' WARN (TS 29.520 §4.5.1.2; #1493 →
+    PR #1556)
+  - A 404 from an ML-provision notifUri ends the subscription (TS 29.500 §6.2.3; #1474 → PR #1557)
+  - MLModelProvision provisions NF_LOAD only; other events are failEventReports (#1452 → PR #1558)
+  - Bound the per-SUPI UE mobility history, least recently reported evicted (#1428 → PR #1560)
+  - Per-service allowedNfTypes; EventsSubscription admits the CEF and the UPF (#1415 → PR #1562)
+  - An EventsSubscription Notify answered 404 ends the subscription (TS 29.500 §6.2.3; #1571 →
+    PR #1576)
+  - MLModelMonitor registrations and subscriptions are managed only by their owner (#1937 →
+    PR #2047)
+  - MLModelMonitor retransmitted creates are answered from the TS 29.500 idempotency-key (TS 29.500;
+    #2048 → PR #2059)
+  - Only the NRF, on a correlated callback, feeds NF_LOAD under production (TS 33.501 §13.4.1; #2081
+    → PR #2091)
+  - One NFStatusNotify callback token per subscription; an SCP presenting it is accepted (#2093 →
+    PR #2119)
+  - TokenBook: the relay rule for a mixed certificate, no tokenless subscribe, the lapse check
+    pinned (#2131 → PR #2147)
+  - Only an NRF-only certificate acts as the NRF for NFStatusNotify (#2153 → PR #2171)
+  - The router takes its SBI profile explicitly; runtime backstop for the NFStatusNotify sender
+    check (#2215 → PR #2238)
+  - Every check in the router runs under the passed SBI profile (#2239 → PR #2244)
+  - Tests:
+    - The tokenised-route forged-token test passes alone (#2121 → PR #2140)
+  - `predict_mobility` breaks a tie between candidate cells by the most recent transition, so the
+    predicted cell no longer depends on HashMap order (#2328 → PR #2333, PR #2344).
+- **lmfd**
+  - lmfd reads an NRPPa E-UTRA AoA (`valueAngleOfArrival-EUTRA`, 0..719) per TS 36.133 Table
+    10.2.1-1: 0.5 degree bins, counter-clockwise from North (TS 36.214 §5.2.7). It is turned into
+    the AoA solver's clockwise bearing, at the bin midpoint. Before, it took the report value as the
+    angle, which was both twice too large and the wrong way round (#1269 → PR #1304).
+  - lmfd reads the LPP NR PRS-RSRP of a Multi-RTT or DL-TDOA measurement (`nr-DL-PRS-RSRP-Result`)
+    as `v − 157` dBm, the lower edge of TS 38.133 Table 10.1.24.3.1-1. It read `v − 140`, the E-UTRA
+    RSRP offset, which put every PRS-RSRP 16-17 dB too high (#1278 → PR #1294).
+  - lmfd decodes the NR E-CID quantities of an NRPPa E-CID report into physical values, so NR E-CID
+    against a real NR gNB gives a fix where it gave 500 `POSITIONING_FAILED`. NR-TADV is the round
+    trip of TS 38.133 §13.5.1 Table 13.5.1-1, used as the E-CID timing term (bin midpoint). The
+    serving cell's SS/CSI-RSRP and RSRQ rank the cell (§10.1.6.1, §10.1.11.1), a GCS AoA NR becomes
+    a bearing (§13.4.1), and the UE Rx-Tx (§10.1.25.3.1, k = 5) is decoded but ranges nothing (#859
+    → PR #1134, PR #1268).
+  - lmfd decodes NR-RSTD, UE Rx-Tx and gNB Rx-Tx reports (LPP and NRPPa) to the bin midpoint of
+    TS 38.133 Tables 10.1.23.3.1-x, 10.1.25.3.1-x and 13.2.1-x. Before, it took the upper edge, a
+    bias of half a reporting step (8 ns, about 2.4 m, at k = 5). NR SS/CSI-RSRP reads as the bin's
+    lower edge, `v − 157` dBm (Table 10.1.6.1-1), where it read the upper edge (#1270 → PR #1286).
+  - NR Multi-RTT gNB half — NRPPa TRP Information, Positioning Information/Activation, Measurement
+    (TS 38.305 §8.10.3.2; #807 → PR #903)
+  - Ask the UE for its LPP capabilities before positioning it (TS 37.355 §5.1.1; #906 → PR #989)
+  - Send NR DL-PRS assistance data before a Multi-RTT/DL-TDOA request (TS 38.305 §8.10.3.2; #911 →
+    PR #990)
+  - Generated SLPP codec from TS 38.355 V19.2.0 (TS 38.355; #557 → PR #2251)
+  - SLPP sidelink positioning replaces the EPDU ranging payload (TS 24.501 §9.11.3.40; #557 →
+    PR #2254)
+  - NR E-CID for NR access, ueRxTxReq for E-UTRA E-CID, ECID vs NR_ECID (TS 38.133 §10.1.6.1; #715 →
+    PR #834)
+  - Decode the E-CID timing term from its own report mapping (TS 36.133 §10.3.1; #832 → PR #865)
+  - Session bounds and reaper, early E-UTRA solve, transaction fallback, E-CID flavour by capability
+    (#824 → PR #907)
+  - The OAuth2 tests take the process-state test lock (CI flake) (PR #1029)
+  - A late ProvideCapabilities is still filed, and per-UE capabilities are one cache entry per SUPI
+    (#998 → PR #1030)
+  - The AMF notify callbacks carry a per-subscription token, admitted on it alone
+    (TS 33.501 §13.4.1; #1518 → PR #1736)
+  - An AMF subscription created for a request that went away is still recorded (TS 29.518 §5.2.2.6;
+    #1877 → PR #1993)
+  - An LDR is replaced and cancelled only by its verified owner (TS 29.572 §5.2.2.5; #2077 →
+    PR #2094)
+  - Failed AMF unsubscribes are retried, Location ids recorded, shutdown unsubscribes (#2085 →
+    PR #2098)
+  - Location ids are validated; parked unsubscribes are sent at shutdown; the backoff prune is
+    tested (#2104 → PR #2111)
+  - DetermineLocation admits only a verified AMF; production refusal and scheme tests (#2214 →
+    PR #2233)
+  - An SL-RTT applicationLayerID is the one the 5GC maps to the UE (TS 23.502 §4.15.6.7; #2260 →
+    PR #2265)
+  - lmfd names its nfId in the LPP/SLPP N1 container; a declaration no longer captures an anonymous
+    correlation (#2256 → PR #2280)
+  - Tests:
+    - An E-CID fallback session gets no DL-PRS assistance data (TS 38.305 §8.10.3.2; #1013 →
+      PR #1131)
+    - A test's context init clears the DL-PRS IDs (#1784 → PR #1840)
+    - Six order-dependent tests set their own SBI profile and start from a clean fix cache (#1884 →
+      PR #1914)
+    - The 17 order-masked tests pass alone; shuffle-order fixes (#2157, #2180, #2191 → PR #2190)
+    - Outcome tests of the AMF unsubscribe reconciler no longer race a 500 ms pass (#2230 →
+      PR #2240)
+    - Multi-type certificate and GMLC-token refusal tests (#2237 → PR #2250)
+- **ucmfd**
+  - No wire-reachable panic under the state lock, and recover a poisoned one (#725 → PR #785)
+  - Capacity limits, indexed lookups and write-behind snapshot (#786 → PR #843)
+  - Refuse at counter tops, a poison-recovery metric, and a category-0 golden (#725, #726 → PR #857)
+  - Unsubscribe only by the subscriber; unguessable subscription IDs (#1862 → PR #1910)
+  - Nucmf_Provisioning is the NEF's and the AF's, and a provisioning is managed by its creator only
+    (#1916 → PR #1938)
+  - A restored ownerless subscription lapses within 24 h (#1937 → PR #1975)
+  - Cache the trusted-AF NEF NRF lookup, fail closed; document allowedNfTypes (#1998, #2025 →
+    PR #2020)
+  - The snapshot shares dictionary entries (Arc) instead of copying them under the lock (PR #939)
+  - Tests:
+    - X.691 golden bytes for the RRC transcoding and paging derivation (#726 → PR #794)
+- **mbsmfd**
+  - Namf_MBSBroadcast ContextCreate carries the NRF-issued token (#1662 → PR #1757)
+  - An MBS session release deletes the AMF broadcast MBS contexts it created (#1758 → PR #1800)
+  - ContextCreate and ContextDelete run one at a time per (AMF, TMGI) (#1854 → PR #1883)
+  - TMGIs and MBS sessions belong to the consumer that allocated or created them
+    (TS 29.532 §5.2.2.3; #1863 → PR #1943)
+  - A dropped ContextDelete leaves no notify token behind (#1930 → PR #1984)
+  - A parked ContextDelete keeps its context's notify tokens until the context ends
+    (TS 29.518 §5.6.2.4; #1985 → PR #2014)
+  - The token cap never reclaims a parked context's token; held check atomic with the record (#2015
+    → PR #2045)
+  - Debug member join/leave and activate are the session creator's only (TS 23.247 §7.2.1.3; #1944 →
+    PR #2057)
+  - A cancelled ContextCreate frees its notify token (#2062 → PR #2067)
+  - A ContextUpdate joins or terminates only the calling NF's nfcInstanceId (#2060 → PR #2070)
+  - An aborted create parks its unrecorded AMF context (#2068 → PR #2074)
+  - Aborted release retries park their undelivered deletes (#2075 → PR #2083)
+  - ReleasedInd drop is one critical section; the fast-retry test records during the held delete
+    (#2274 → PR #2281)
+  - Tests:
+    - The cancelled-pass re-park test asserts on its own record (#2175 → PR #2212)
+    - No release-retry task outlives its test's lock; the #1817 tests assert per record (#1817,
+      #2236 → PR #2245)
+    - The #2015 cap tests run at small caps; the mint-race test fits its guard (#2015, #2266 →
+      PR #2272)
+- **eesd**
+  - The EES registers as an AF and presents an NRF token to the SMF (TS 23.558 §6.2; #1529 →
+    PR #1581)
+  - Compare respTime (s) with maxRespTime (ms) in common units (TS 24.558 §5.2.2.2; #1384 →
+    PR #1397)
+  - EASServiceKPI uses the spec keys avail, avlStrg, connBand (#1388 → PR #1400)
+  - The per-route OAuth2 gate honours registered callback exemptions (TS 33.501 §13.4.1; #1525 →
+    PR #1552)
+  - EndPoint carries no port member; the EES registers its uri (#1540 → PR #1578)
+  - The EEC context relocation pull carries an NRF-issued token (TS 29.558 §10.2; #1664 → PR #1751)
+  - Collections list only the caller's records; ECS registrations bound to their EES (#1937 →
+    PR #2049)
+  - ECS routes require a verified caller, by mTLS or a scoped token (#2050 → PR #2053)
+  - The ECS reads the SBI profile once per request; refusal tests pin their rule (#2162 → PR #2173)
+  - Tests:
+    - Pin the certificate-decides rule, the renewal floor and the stale-timer guard; document [EES]
+      NFTypes (#2226 → PR #2242)
+- **easdfd**
+  - The SBI listener follows NEXTGCORE_SBI_PROFILE, so production serves mTLS and OAuth2
+    (TS 33.501 §13.1.0; #1677 → PR #1790)
+- **dccfd**
+  - The producer notificationURI carries a per-subscription token, admitted only from that producer
+    (TS 33.501 §13.4.1; #1518 → PR #1747)
+  - Coordination's producer subscriptions carry the NRF-issued token (TS 29.501 §4.4.1; #1663 →
+    PR #1761)
+  - A consumer subscribe cancelled mid-POST no longer leaks the producer subscription (#1755 →
+    PR #1794)
+  - A consumer subscribe cancelled before it answers is rolled back (#1808 → PR #1813)
+  - Tests:
+    - Isolate two tests from process-global state left by siblings (PR #430)
+    - The data-management tests select the Dev SBI profile themselves (#1785 → PR #1801)
+- **tsctsf**
+  - Npcf_PolicyAuthorization carries the NRF-issued token (TS 29.500 §6.10.7; #1658 → PR #1742)
+  - A failed or cancelled Npcf_PolicyAuthorization Create/Delete no longer orphans the PCF app
+    session (#1754 → PR #1793)
+  - Reconcile deletes that outlived their retry budget (#1817 → PR #1823)
+  - Configs, ASTI and QoS/TSC sessions are managed by their creator (#1937 → PR #1969)
+  - Serve admin/capability-change only on a loopback admin listener (#1971 → PR #1980)
+- **pind**
+  - Refuse --trust-caller-supi-header under the production profile (#1849 → PR #1886)
+  - Restart-unique IDs; heartbeat and relay bound to the PIN path and the caller (#1873 → PR #1950)
+  - An element's host is its authenticated registrant; verified token subject; random ID seed;
+    guarded element GET (TS 23.542 §8.4; #1953 → PR #1967)
+  - Consumer-Info wording after #2118: a test name and features.html (TS 29.500 §5.2.3.3.7; #2122 →
+    PR #2143)
+- **shared crates**
+  - Shared NF metrics families and the AMF /metrics endpoint (#1334 → PR #1359)
+  - Request-derived labels bounded, lock-free SBI recording, and the NRF /metrics endpoint (#1334 →
+    PR #1364)
+  - Make --kill fail loudly instead of exiting 0 without signalling anything (PR #180)
+  - A corrupt NF state snapshot no longer destroys itself, in one shared store (#66 → PR #190)
+  - Correct all four Paging IE ids (TS 38.413 §9.3.1; #69 → PR #340)
+  - build_ng_setup_failure and build_initial_ue_message no longer drop input fields
+    (TS 38.413 §9.2.6.3; #445 → PR #450)
+  - A syntactically incorrect optional IE is absent, not a message failure (TS 24.501 §7.7.1; #630 →
+    PR #764)
+  - Every NF honours RUST_LOG the same way; a test keeps it so (#691 → PR #788)
+  - Hex and percent decoders never panic on hostile input (#765 → PR #801)
+  - Opaque and unknown optional IEs are framed by their own length (#784 → PR #829)
+  - UPDS decoders follow TS 24.501 D.8.6 for unknown and repeated IEs (TS 24.501; #763 → PR #835)
+  - EPS decoders ignore an unknown optional IE and keep walking (TS 24.301 §7.6.1; #810 → PR #895)
+  - Every NF reads its config's logger.level -- RUST_LOG > --log-level > logger.level > info (#691 →
+    PR #1022)
+  - No NF logs a consumer's callback URI whole; the scanner enforces it (#1018 → PR #1047)
+  - GlobalNgEnbId keeps its ngENB-ID length; ng-eNB targets match (PLMN, kind, value)
+    (TS 38.413 §9.3.1.8; #876 → PR #1130)
+  - EPS TAU Request, Detach Request, BRM Request and CS Service Notification read their optional IEs
+    (#931 → PR #1173)
+  - A Bit Rate past 4000000000000 is sent as 4000000000000 (TS 38.413 §9.3.1.4; #1163 → PR #1192)
+  - Validate ueId type prefixes against the supported set (PR #1498)
+  - A subscriber slice stored without an sd reads back as "no SD" (TS 23.003 §28.4.2; #1514 →
+    PR #1533)
+  - Bound every subscriber-store server selection at 1 s unless the URI sets one (#1462 → PR #1537)
+  - A stored S-NSSAI SD must be exactly 6 hex digits (#1547 → PR #1584)
+  - One shared reconciler backoff; pruned; cap and clear tested; eviction takes the oldest (#1994,
+    #2029 → PR #2042)
+  - A configured listener that cannot be bound is fatal at start-up under production (#2056 →
+    PR #2063)
+  - N26 is the documented exception to fatal-on-bind; the listener guard checks each call site
+    (TS 23.501 §5.17.2.3; #2073 → PR #2088)
+  - Concurrent persists never tear and publish in snapshot order; lapse DELETEs are bounded (#2148,
+    #2151 → PR #2165)
+  - Stale temporaries are swept at load; concurrent persists group-commit; a cross-process tear test
+    (#2170 → PR #2181)
+  - Tests:
+    - Pin the #829 TV arms and UPDS first-instance / CR handling; UPDS docs (PR #890)
+    - Eviction-proof log watches for the sbi log tests (#1360 → PR #1363)
+    - The log-redaction guard reads a let initialiser to its real end (#1927 → PR #1965)
+    - Log-redaction guard reads struct-literal, block and if-expression initialisers (#1966 →
+      PR #2011)
+    - The group-commit result map drains after concurrent persists with panicking leaders (#2188 →
+      PR #2198)
+
+#### User plane (upfd, GTP-U, PFCP)
+- **upfd**
+  - GTP-U path QoS monitoring (GPQM): Echo probes, RTT/2, Node Report (off by default)
+    (TS 29.244 §5.24.5.2; #1389 → PR #1417)
+  - N6 delay measurement (UN6DM): STAMP Session-Sender, Node Report N6DR (off by default)
+    (TS 29.244 §5.33.8; #1389 → PR #1429)
+  - Per QoS flow per UE QoS monitoring (QFQM), off by default (TS 29.244 §5.24.4.3; #1389 →
+    PR #1451)
+  - N9 I-UPF role, Transport Delay Reporting (IE 271) and GTPUPM per-flow delay
+    (TS 29.244 §5.24.5.3; #1450 → PR #2197)
+  - Scope PFCP peer-failure teardown to the peer that failed (TS 29.244 §6.2.6; PR #134)
+  - Carry the QER's reflective-QoS and paging-policy markings onto the downlink header
+    (TS 23.501 §5.7.5; #81 → PR #225)
+  - Apply a Session Modification's rule operations instead of accepting them (#306 → PR #315)
+  - Report data-plane stats on the TUN path (#581 → PR #589)
+  - Periodic URR harvest no longer self-deadlocks (TS 29.244 §5.2.2.2.1; #724, #771 → PR #780)
+  - McastContext lock-order inversion (#770 → PR #790)
+  - Every usage report takes its usage and adjusts (not re-grants) quotas/thresholds
+    (TS 29.244 §5.2.2.3.1; #819, #821 → PR #842)
+  - A DL-tunnel modification updates the live session in place (#822 → PR #849)
+  - The GTP-U Recovery value is ignored, not read as a restart (TS 29.281 §8.2; PR #873)
+  - DL-tunnel move under the FAR lock; IPv6 gNB (#883 → PR #886)
+  - Accept only Echo Responses that answer our Echo Requests (TS 29.281 §7.2.1; #887 → PR #896)
+  - Periodic reports on the period schedule, empty periods reported, 1 s harvest
+    (TS 29.244 §5.2.2.2.1; #772 → PR #951)
+  - Time thresholds and quotas on measured time, evaluated on the harvest tick (TS 29.244 §5.2.2.2;
+    #820 → PR #952)
+  - Usage Reports carry Start/End Time, Duration Measurement and first/last packet times (#818 →
+    PR #953)
+  - Report N3 path failure and recovery in a PFCP Node Report (TS 29.244 §7.4.5.1; #935 → PR #958)
+  - Downlink to an IPv6 gNB -- IPv6 OHC address and IPv6 GTP-U socket (#918 → PR #960)
+  - A quota/threshold re-base cannot lose a concurrent packet (#902 → PR #962)
+  - Accept PFCP session messages only from the associated CP function (security) (TS 29.244 §5.8.3;
+    PR #968)
+  - N3 over IPv6 in both directions (local F-TEID, Error Indication peer, outer Traffic Class)
+    (TS 29.244 §8.2.3; #985 → PR #1125)
+  - A rule creation/modification failure names the rule in a Failed Rule ID (#1154 → PR #1227)
+  - Every data-plane drop names its reason (#1345 → PR #1351)
+  - Drop lines keep UE addresses at debug (#1345 → PR #1355)
+  - A new session is published only with the rules its Establishment created (TS 29.244 §5.2.1;
+    #1348 → PR #1358)
+  - Read the PFCP QER MBR/GBR in kbit/s, as the policer takes it (TS 29.244 §8.2.8; #1475 →
+    PR #1476)
+  - A refused path Node Report is not delivered; re-report the path state (TS 29.244 §6.2.9.2; #1513
+    → PR #1531)
+  - An Update QER changes only the IEs it carries; a short MBR/GBR is refused (#1478 → PR #1535)
+  - A malformed Create PDR, FAR or URR rejects the Session Establishment (TS 29.244 §7.6.8; #1532 →
+    PR #1586)
+  - A missing rule ID is cause 66/67 with the ID, not 69 (#1598 → PR #1610)
+  - A too-short PDR, FAR or URR ID refuses the request, not rule 0 (TS 29.244 §8.2.36; #1605 →
+    PR #1615)
+  - A short Precedence, FAR ID, URR ID or QER ID in a PDR is Mandatory IE incorrect
+    (TS 29.244 §8.2.11; #1616 → PR #1656)
+  - An Update PDR changes only what it carries, and a null FAR/URR/QER ID removes it
+    (TS 29.244 §5.6.3; #1673 → PR #1675)
+  - Every QER a PDR lists is enforced, and a null FAR ID in an Update PDR is refused (#1672 →
+    PR #1685)
+  - An Update PDR's new F-TEID, CHOOSE or UE IP moves the tunnel map and UE-IP binding (#1682 →
+    PR #1729)
+  - A rejected Session Modification takes no usage and writes no rule ID (TS 29.244 §6.3.3; #1741 →
+    PR #1792)
+  - TEIDs chosen for a rejected request go back to a real pool (TS 29.244 §6.3.3; #1815 → PR #1825)
+  - QAURR beside a Query URR is rejected and applies nothing (#1816 → PR #1826)
+  - A Query URR Reference is echoed in the usage reports its query triggers (TS 29.244 §5.2.2.3.1;
+    #1835 → PR #1841)
+  - An SMF-named F-TEID is reserved in the TEID pool, and a collision is refused (TS 29.244 §5.5.3;
+    #1834 → PR #1843)
+  - A retransmitted PFCP request gets its original response (#1851 → PR #1859)
+  - A removed URR's final report answers a query that covers it (TS 29.244 §5.2.2.3.1; #1852 →
+    PR #1923)
+  - Every PFCP response goes through reply(); the dup cache's queue is bounded (#1898 → PR #1929)
+  - A usage report's bytes and packets are one measurement; the harvest-race test forces its
+    interleaving (TS 29.244 §5.2.2.3.1; #1902 → PR #1956)
+  - An unknown TEID gets an Error Indication whatever its inner source (TS 29.281 §7.3.1; #2234 →
+    PR #2257)
+  - A GTPUPM period's round trip is its DL plus its UL; the I-UPF tests leave no process state
+    behind when they fail (TS 29.244 §5.24.5.4; #2270 → PR #2282)
+  - Answer a PFCP Session Establishment, Modification or Deletion once the change is in effect in
+    the data plane (#2287 → PR #2289)
+  - Queue an answer before its event is sent, and hold no report behind a Deletion's (#2301 →
+    PR #2302)
+  - A Session Deletion Response's final usage includes what the session forwarded while the deletion
+    was applied (TS 29.244 §6.3.4.3; #2304 → PR #2305)
+  - Drop upfd's self dev-dependency so `--features nextgcore-upfd/<feature>` applies, and fail CI
+    when a profile build leaves a feature off (#2308 → PR #2310)
+  - Honour the explicit Query URR IE, not only the QAURR flag (PR #428)
+  - A library target, so a UPF runs in-process in other crates' tests (#2208 → PR #2231)
+  - Tests:
+    - The session-visibility test waits for its reader instead of hoping it runs (#1373 → PR #1376)
+    - The reader thread is always joined; the forwarding target binds a free address (#1373 →
+      PR #1379)
+    - Deterministic pacing for the #1475 Session-AMBR test (#1475, #1487 → PR #1488)
+- **gtp**
+  - Command sequence numbers set the MSB (TS 29.274 §7.6; #727 → PR #792)
+  - A lower SGW Recovery value is discarded, not a restart (TS 23.007 §18; #728 → PR #798)
+  - S11 sequence numbers clear of legacy Command numbers; smfd counter bounded (TS 29.274 §7.6;
+    PR #872)
+  - One TS 29.274 Table 8.4-1 cause table in nextgcore-gtp; sgwcd and smfd wrong cause values fixed
+    (TS 29.274; #1024, #1037 → PR #1038)
+  - One GTPv1 cause table (TS 29.060 §7.7.1) in nextgcore-gtp; smfd's wrong copy removed
+    (TS 29.060 §7.7.1; #1053 → PR #1055)
+  - Paging-dependent bearer Requests get their own N3; MME/SGW/PGW windows nest at 50/54/60 s
+    (TS 29.274 §7.6; #1228 → PR #1243)
+- **pfcp**
+  - Typed codecs for QoS-monitoring (242-248), GTP-U path (238-241, 271) and N6-delay (354-358) IEs,
+    minimal-length UP Function Features (#1386 → PR #1411)
+  - Complete the Cause table and stop failing whole messages on unknown values (TS 29.244 §8.2.1;
+    PR #128)
+  - Model Update/Remove QER and URR on a Session Modification (#304 → PR #305)
+  - Give 5GS-TSN a wire, and correct 65 IE numbers (#321 → PR #327)
+  - Path recovery Node Report uses the Path Recovery Report IE 187 (#957 → PR #969)
+
+#### SBI and security
+- Production SBI security profile on by default for the core NFs, outbound calls follow it (PR #188,
+  PR #189); fail closed when an OAuth2 token cannot be obtained (PR #181); UDR audience binding
+  (PR #182).
+- nrfd: authenticated token requester (PR #185), persisted ES256 signing key (PR #184), x5c in the
+  CCA bound to the NF Instance ID (PR #395); identity from a verified TLS peer certificate
+  (PR #195).
+- One NFProfile per startup (PR #394), deregister on shutdown and a validityPeriod-bounded discovery
+  cache (PR #244), re-register on a 404 heartbeat (PR #437), evict a cached profile on transport
+  failure (PR #438), redial a dead pooled connection (PR #565), resend to a peer restarted at a new
+  address (PR #670), route SM Context Update/Release to the SMF holding the context (PR #679).
+- §6.4.2.2 overload abatement by default (PR #383); OAuth2 overlay shows the secure posture
+  (PR #391).
+- Hybrid X25519MLKEM768 TLS under the `pqc-tls` feature (PR #30).
+- webui no longer returns subscriber keys, authenticates `/api`, and has no default admin (PR #179);
+  SQN stored as BSON Int64 (PR #137).
+- **Breaking:** udrd serves the AuthenticationSubscription resource
+  (`.../authentication-data/authentication-subscription`: K, OPc/TOPc, SQN) only to a token that
+  also carries its TS 29.505 resource scope. GET needs
+  `nudr-dr:subscription-data:authentication-subscription:read`; PATCH and the provisioning PUT need
+  `...:modify`. Anything else is refused `403 insufficient_scope` before anything is read (#1811 →
+  PR #1824, TS 33.501 §13.4.1). udrd registers `allowedOperationsPerNfType` on `nudr-dr` that grants
+  the two scopes to the UDM only, and nrfd grants resource scopes per TS 29.510 Table 6.1.6.2.3-1
+  NOTE 11. Upgrade impact:
+  - Upgrade nrfd and udmd with or before udrd. An older NRF drops the resource scope, and an older
+    udmd does not request it. Either way udrd refuses the UDM's GET with 403, so 5G AKA fails and
+    registrations stop.
+  - The provisioning PUT, with OAuth2 on, needs a token carrying `:modify`. The NRF grants that only
+    to a UDM.
+  - A UDM reached through an SCP in Model D without attestation loses AKA (403). With no
+    `3gpp-Sbi-Client-Credentials` from the consumer, the SCP's token is SCP-attested, and the UDR
+    grants the SCP `nudr-dr` only. No shipped stack routes UDM to UDR through the SCP: udmd sends
+    Nudr directly. The SCP's `trust_requester_identity` (code-only, off) would assert the consumer's
+    identity unattested. That lets any SCP client claim to be a UDM and obtain a K-read token, so
+    leave it off.
+  - A UDR registered with a custom `allowedOperationsPerNfType` must list every NF type it serves
+    with its scopes. A type left out is barred from `nudr-dr` entirely.
+- **Breaking:** nrfd refuses NFRegister / NFUpdate / NFDeregister from a caller with no verified
+  client certificate identity (`urn:uuid:` URI SAN, TS 33.310 §6.1.3c.3), plaintext included:
+  `400 INVALID_CLIENT`, nothing stored (#1617 → PR #1655, PR #1690, PR #1696, PR #1710, PR #1740,
+  PR #1752, PR #1778, PR #1787, PR #1799, PR #1827). There is no opt-out. Every shipped stack
+  (compose, Kind, EKS overlays, Helm) already presents NF certificates; a cleartext NRF now serves
+  discovery and tokens only, and WARNs at startup. The d445a scenario's probe consumers register
+  from a `probe` sidecar on the nrf pod with their own certificates (rows `probe-af`,
+  `probe-nwdaf`). An NRF that does not register itself drops its own entry restored from the state
+  file. Tests that run a real nrfd use `nextgcore_sbi::test_support::DevPki`.
+- The compose stacks run NF -> NRF over TLS (#1617). Each stack's NRF serves TLS on its one SBI
+  listener and asks every client for a certificate (`client_auth: optional`). A new one-shot
+  `sbi-tls` service issues the dev PKI (`certs/generate-dev-certs.sh`) into a volume only it mounts,
+  then gives each NRF client its own volume with its certificate and its key, `0400` and owned by
+  that container's user. Every NRF client dials `https://` with `NEXTGCORE_NRF_TLS_CA` /
+  `_CLIENT_CERT` / `_CLIENT_KEY` and pins the nfInstanceId its certificate names, the nextgsim AFs
+  of the demo stacks included (new `nf-identities.txt` rows). No NF bind-mounts `docker/rust/certs/`
+  any more, and the inert `TLS_CERT` / `TLS_KEY` / `TLS_CA` variables are gone. `nextgcore-core` now
+  ships `openssl`. A client still dialling `http://` the NRF fails at the TLS handshake: point it at
+  `https://` and give it the CA.
+- The Kubernetes deployments run NF -> NRF over TLS too (#1617): the Kind manifests (`k8s/`), every
+  EKS profile with an NRF, and the demo overlays. The NRF's `nrf.yaml` serves TLS with
+  `client_auth: optional`. `k8s/deploy.sh` and `deploy-eks.sh` run the new `k8s/nf-tls-secrets.sh`,
+  which issues the Secrets for each NRF client and the NRF (its certificate, key and the CA
+  certificate; never the CA key) under names versioned by their CA (`nf-tls-<name>-<version>`),
+  keeps them on a re-run while they are current, and never modifies a version in use, so a failed or
+  interrupted re-issue leaves the stack on its CA. Each NRF client mounts only its own Secret
+  (`0440`, pod `fsGroup`), dials `https://`, sets `NEXTGCORE_NRF_TLS_CA` / `_CLIENT_CERT` /
+  `_CLIENT_KEY` and `NEXTGCORE_NRF_TLS_SERVER_NAME=nrf` (the URIs name the cluster FQDN; `nrf.crt`
+  names `DNS:nrf`), and pins the nfInstanceId its certificate names; the NRF pins its own. New
+  `nf-identities.txt` row `gnb-exporter` (the d441a gNB congestion exporter). The demo scripts that
+  curl the NRF use `https://nrf:7777` with `--cacert`. `deploy-eks.sh`'s data-plane UPF swap now
+  keeps the volumes a sidecar mounts. `check-nf-identities.py --k8s` (CI `manifests`) checks every
+  rendered kustomization. A client still dialling `http://` the NRF fails at the TLS handshake.
+- The Helm chart runs NF -> NRF over TLS (#1617). Its NRF serves TLS with `client_auth: optional`;
+  every NF dials `https://<release>-nrf...` and mounts Secret
+  `nf-tls-<nf>-<global.nrfTls.secretVersion>` (`0440`, pod `fsGroup`) with `NEXTGCORE_NRF_TLS_*` and
+  server name `global.nrfTls.serverName` (default `nrf`). Every NF, the NRF included, now pins a
+  derived `nfInstanceId` (the AMF's is unchanged for the same `global.siteId`), overridable per NF
+  with `<nf>.nfInstanceId`, and the rendered ConfigMap `<release>-nf-identities` lists each NF's ID
+  and type. The new `deploy/helm/nf-tls-secrets.sh` issues the dev Secrets for those IDs and prints
+  the version; production PKIs issue each NF a certificate naming its `urn:uuid` (also required for
+  `global.sbiProfile=production` with OAuth2, #1667 → PR #1749). `k8s/nf-tls-secrets.sh` gains
+  `--ids` (another identity table) and `--prune <namespace> <version>`, which deletes superseded
+  Secret versions unless something still mounts them. **Breaking for Helm users:** the render fails
+  with an empty `global.siteId` unless every `nfInstanceId` is pinned (the `lookup` fallback to the
+  kube-system UID is gone: it was empty under `helm template`, so certificates would name IDs the
+  install does not pin; to keep an AMF ID derived that way, pin `amf.nfInstanceId`);
+  `global.sbi.scheme` other than `https` fails the render; a pinned `<nf>.nfInstanceId`,
+  `amf.nfInstanceId` included (which used to accept any string), must be a lower-case UUID version 4
+  (TS 29.571 §5.3.2); the NRF and every NRF client refuse `replicas > 1`, and the clients roll out
+  with strategy Recreate. `check-nf-identities.py --helm` (CI `manifests`) checks the renders and
+  refusals.
+- The image HEALTHCHECK works (#1617). `Dockerfile.core` probed
+  `curl -sf http://localhost:7777/health`, an HTTP/1.1 request the h2-only SBI server never answers,
+  so a plain `docker run` of any NF image reported unhealthy, and the NRF now serves only TLS. The
+  new `/usr/local/bin/nf-healthcheck` asks for `/health` over HTTP/2: h2c first, then TLS verified
+  against `/etc/nextgcore/certs/ca.crt` as `nrf` for the NRF (`NF_HEALTH_TLS_NAME` / `_TLS_CA` /
+  `NF_HEALTH_ADDR` / `_PORT` for others); it never skips verification. The compose stacks and the
+  Kubernetes probes keep their own checks.
+- The Kubernetes e2e checks NF -> NRF over TLS (#1617): `k8s/e2e-test.sh` and
+  `deploy/eks/e2e-internet.sh` (every profile with an NRF, so every `k8s/demo-check.sh` run) run the
+  new `k8s/nrf-tls-gate.sh`: each core NF type REGISTERED at the NRF and
+  `nrf_nf_management_unverified_total` 0 at registration and after heartbeats, read inside the NRF
+  pod. `check-nf-identities.py --helm` renders NOTES.txt offline (no kube context is ever
+  contacted), and CI pins helm v3.17.0.
+- **sbi**
+  - One shared bounded per-peer sweep; nefd, udmd and lmfd passes migrated (#2186 → PR #2216)
+  - Percent-encode SBI query parameters, so structured discovery factors survive Uri::parse (#101 →
+    PR #201)
+  - Decode query params, react to overload, drain on stop, keep repeated headers (#65 → PR #272)
+  - Serve a pre-bound listener so no test port is unbound before use (#313 → PR #319)
+  - Preserve the request authority beside the path, not inside it (TS 29.500 §6.10.7; #259 →
+    PR #382)
+  - A peer's DateTime never panics the RFC 3339 parser (#881 → PR #856)
+  - A request cut off mid-body is never dispatched as a complete one (#867 → PR #1017)
+  - Log HTTP/2 connection ends with the peer and a level (#1338 → PR #1339)
+  - Test the TLS probe path, back off on accept errors (#1338 → PR #1342)
+  - Retry a failed initial NFRegister with bounded backoff (TS 29.510 §5.2.2.2.1; #1482 → PR #1574)
+  - bound_listener and down_port never reissue a port within the process (#1640 → PR #1646)
+  - Every NF installs its outbound OAuth2 client under the production profile (#1665 → PR #1732)
+  - Peripheral NF peer clients follow the SBI profile (#1666 → PR #1735)
+  - A producer's 401 invalid_token evicts the cached OAuth2 token and resends once (#1676 →
+    PR #1767)
+  - publish_cca_public_jwk writes the trust-store entry atomically (#1684 → PR #1768)
+  - Each OAuth2 bearer refusal gets its own status and challenge (TS 29.500 §6.7.3; #1766 →
+    PR #1779)
+  - NfType::Mbsmf is "MB_SMF" on the wire, as TS 29.510 spells it (TS 29.510; #1680 → PR #1781)
+  - The token fetch, the JWKS fetch and the shared clients read answers with a bound
+    (TS 29.510 §6.3.5.2.2; #1681 → PR #1788)
+  - Every NF advertises the scheme its SBI listener serves in its NFProfile (TS 29.510 §6.1.6.2.3;
+    #1791 → PR #1805)
+  - Every NF's SBI listener follows NEXTGCORE_SBI_PROFILE (#1795 → PR #1845)
+  - The token-failure log redacts the request URI (#1867 → PR #1904)
+  - Redirect and alternate targets pass a target check before any dial (#1915 → PR #1921)
+  - Subscriptions are managed only by the consumer that created them, in every NF (#1865, #1909 →
+    PR #1936)
+  - Redirect targets unmap IPv4-mapped IPv6 and refuse unbracketed IPv6 (#1932 → PR #1977)
+  - An encoded `/` inside a path segment is accepted again; empty and dot segments stay refused
+    (#1939 → PR #1989)
+  - A persistent invalid_token backs off the evict-and-resend (#1986 → PR #2019)
+  - The invalid_token backoff is keyed by the refusing producer instance (#2023 → PR #2030)
+  - Bound the per-instance invalid_token backoff, key it by nfinst, ignore a mismatching Producer-Id
+    (TS 29.500 §5.2.3.2; #2031 → PR #2043)
+  - An untyped certificate is no identity under production; ausfd freezes unbound contexts (#2065 →
+    PR #2089)
+  - A certificate naming a relay type plus another NF type is the consumer's; udrd on the shared
+    verified_nf_type (TS 33.310 §6.1.3c); #2113, #2138 → PR #2123)
+  - The verified-NF-type cache keys on the NRF URI; type isolation pinned (#2120 → PR #2134)
+  - Only the NRF, or an SCP with the subscription's token, may deliver NFStatusNotify (#2172 →
+    PR #2177)
+  - One NEF profile for nefd and nrfd's tests; the startup path pinned to start_serving (#2178 →
+    PR #2189)
+  - NF-type gates on the shared verified-NF-type rule; untyped certificates are logged (#2082 →
+    PR #2195)
+  - One NF type per certificate; eesd on the shared rule (TS 33.310 §6.1.3; #2210 → PR #2218)
+  - The serial multi-peer reconcilers run on the shared sweep (#2223 → PR #2255)
+  - CI diagnoses the next failure after the simulator fix (PR #411; confirms
+    NextgCoreLab/nextgsim#197)
+  - Admit token-less notifications on registered callback routes (TS 33.501 §13.4.1; #1421 →
+    PR #1519)
+  - One verified-NF-type rule, cached, on a shared NRF client (#2097, #2099 → PR #2117)
+  - Tests:
+    - Assert stop()'s drain ordering instead of a wall-clock bound (#326 → PR #334)
+    - Tests that dial a dead port use one no bind(:0) can be handed (#1316 → PR #1320)
+    - A changed NRF URI asks the new NRF, end to end; nf_type_key's comment gives the real reason
+      (#2139 → PR #2166)
+    - The NFStatusNotify guard checks per route and catches renamed receivers; amfd SCP token cases
+      (#2179 → PR #2187)
+- **scpd**
+  - Mint the delegated Model D token for the consumer, not the SCP (TS 33.501 §13.4.1.3.2; #101 →
+    PR #212)
+  - Production forwarding is https-only with the SCP's own client certificate (TS 33.501 §13.4.1.2;
+    #1868 → PR #1889)
+  - Caller-identity headers are the SCP's own (#2080 → PR #2095)
+  - 3gpp-Sbi-Consumer-Info is forwarded and never an identity; the NRF allowlist exemption is
+    key-path scoped (TS 29.500 §5.2.3.3.7; #2103 → PR #2118)
+  - Tests:
+    - Drive the circuit breaker by an explicit clock, not a 200 ms window (#1392 → PR #1604)
+- **seppd**
+  - Refuse the N32 lab flags under the production profile (TS 33.501 §13.2.2.2; #1848 → PR #1881)
+  - N32-f forwards only to https targets inside this PLMN, with TLS material; one test lock
+    (TS 23.003 §28.2; #1870 → PR #1901)
+  - N32-c claims bound to the peer certificate's FQDN; bounded n32f-error, PRINS kid state and
+    exporter secrets (TS 33.310 §6.1.4a); #2076, #2087 → PR #2092)
+  - Replacement prune tested, secret after node allocation, no context-existence oracle (#2096 →
+    PR #2110)
+  - A foreign n32f-terminate takes the unknown context's path, not just its answer (#2112 →
+    PR #2135)
+  - Tests:
+    - The foreign n32f-terminate test compares headers and every log line, with and without a
+      certificate (#2137 → PR #2146)
+- **crypt**
+  - Tests:
+    - Pin milenage_opc argument order to the TS 35.208 vector (TS 35.208; PR #144)
+
+#### Deployment
+- **Operational change:** smfd registers with the NRF as `UNDISCOVERABLE`. It turns `REGISTERED`
+  only once the N4 association its new sessions use is up, and goes back to `UNDISCOVERABLE` while
+  that association is down (TS 29.510 Table 6.1.6.3.7-1, §5.2.2.3.2). A restarted SMF is no longer
+  discovered before it has a UPF.
+  - amfd re-selects an SMF on a 504 UPF_NOT_RESPONDING within the #796 window, instead of answering
+    5GSM `#26`.
+  - upfd holds a Setup from an address its host-named PFCP allowlist does not list, while the names
+    are re-resolved off the receive task, and judges it against the fresh answer. Still fail-closed
+    (#1112 → PR #1115).
+- smfd answers PFCP Node Reports and acts on user plane path failure and recovery; a path still down
+  after `SMF_UP_PATH_FAILURE_HOLD_SECS` (default 120 s) releases its sessions with 5GSM cause `#39`
+  (#994 → PR #1028).
+- **Operational change:** smfd, sgwcd, upfd, sgwud and mbsmfd refuse to start when the local clock
+  reads before 2020-01-01, because their PFCP Recovery Time Stamp, now NTP-era seconds per
+  TS 29.244 §8.2.65 (#995 → PR #1004), would be wrong. On RTC-less hosts, start them after
+  `time-sync.target`, give the pod an NTP-wait init container, or rely on the restart policy
+  (PR #1040). See the configuration overview, "A set clock is required". 0.2.0 does not read a 0.1.x
+  peer's Unix-seconds stamp: upgrade the user plane, then the control plane, in one window. See
+  "Upgrade notes" above (#1033).
+- EKS overlay for the matched-pair E2E on a shared cluster (PR #127), image tags by git SHA
+  (PR #146, PR #431), rollout reporting (PR #439).
+- `deploy/eks` script interface `PROFILE=5g|epc|6g` (PR #656), `e2e-internet.sh` UE-to-internet
+  check (PR #660), re-runs keep live MongoDB storage and UPF data-plane modes (PR #663), 5G peers
+  addressed by Service name with the pinned-peer restarts dropped (PR #681).
+- k8s base advertises pod IPs and seeds idempotently (PR #135); the Helm chart renders a working 5GC
+  control plane (PR #136); SBI-profile opt-out fixed in k8s/Helm (PR #432).
+- Docker: UDR durable state on by default (PR #194), PGW-C/PGW-U deployed for S5/S8 (PR #385),
+  pinned builder toolchain (PR #138), scoped build-context ignore (PR #140).
+- udmd's durable state file (#1836 → PR #1855) gets a volume on Kubernetes (#1885 → PR #1920). The
+  Helm chart's `udm.durableState` (off by default) mounts a ReadWriteOnce claim, or an emptyDir, at
+  `/var/lib/nextgcore` and sets `NEXTGCORE_UDM_STATE_FILE`; the kustomize components
+  `k8s/components/udm-durable-state[-emptydir]` do the same for `k8s/`, and
+  `UDM_DURABLE_STATE=pvc|emptydir` for `deploy-eks.sh` (gp3; `auto` keeps the live mode). One writer
+  per file: one `Recreate` replica, and the chart refuses `udm.replicas > 1` or a ReadWriteMany
+  claim with durable state on. An emptyDir survives a container restart, not a pod reschedule. CI
+  renders every mode offline and checks the volume, mount and env appear only when enabled.
+- The `docker/webui` image runs on Node 22 LTS (was the end-of-life Node 19) as the `node` user, and
+  no longer downloads the docker-compose-wait binary at build time. Order its start after MongoDB
+  with compose `depends_on` health conditions (#420 → PR #1301).
+- A configuration file that does not parse now fails startup with the parse error, where it was
+  ignored and the daemon fell back to its defaults (loopback binds among them). Affects amfd, nrfd,
+  ausfd, bsfd, nssfd, pcfd, udmd, udrd, smfd, dccfd, eesd, lmfd, mbsmfd, nsacfd, nwdafd and pind. A
+  missing file is still no configuration (#1312 → PR #1317).
+- dccfd, eesd, lmfd, mbsmfd, nsacfd, nwdafd and pind bind `<nf>.sbi.server[0]` from their YAML when
+  `--sbi-addr` / `--sbi-port` are not given; the flags still win (#1312).
+- **ausfd, bsfd, nssfd, pcfd, udmd and udrd: `--sbi-addr` / `--sbi-port` now beat
+  `<nf>.sbi.server[0]`**, which used to override them; the order is the flags, then the YAML, then
+  `127.0.0.1` (#1312). No shipped deployment passes the flags, so none changes its bind.
+- The SBI host registered with the NRF and put in callback URIs is set apart from the bind (#1312):
+  `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `<nf>.sbi.server[0].advertise`, else the
+  bind address when it is not a wildcard. A wildcard is never advertised: an NF that binds `0.0.0.0`
+  or `::` with nothing to advertise does not register with the NRF, and logs why. pcfd then also
+  publishes no self identity, so it builds no callback URI, absolute resourceUri or BSF PcfBinding
+  endpoint on the wildcard (each is skipped). Applies to ausfd, bsfd, nssfd, pcfd, udmd, udrd,
+  dccfd, lmfd, mbsmfd, nsacfd and nwdafd, and to eesd's ECS registration. The k8s manifests, the EKS
+  profiles (which build on them) and the Helm chart set `NEXTGCORE_SBI_ADVERTISE` to the pod IP for
+  the first six.
+- Every NF's NFProfile puts its advertised host where its type belongs (TS 29.510 §6.1.6.2.2, #1324
+  → PR #1328, PR #1375): an IPv4 literal in `ipv4Addresses`, an IPv6 literal (unbracketed) in
+  `ipv6Addresses`, an FQDN as `fqdn`, and each NFService `ipEndPoints` entry as `ipv4Address`,
+  `ipv6Address`, or port only for an FQDN. Before, an IPv6 or FQDN advertise host went into
+  `ipv4Addresses` and gave the NRF an invalid profile. One helper, `nextgcore_sbi::nf_addressing`,
+  serves amfd, ausfd, bsfd, dccfd, easdfd, lmfd, mbsmfd, nefd, nrfd, nsacfd, nssfd, nwdafd, pcfd,
+  smfd, tsctsf, ucmfd, udmd, udrd and upfd, and their self NF instances. IPv4 profiles are
+  unchanged. The consumers read a peer's address the same way: an endpoint's `ipv4Address` or
+  `ipv6Address`, else the service's or the NF's `fqdn`, `ipv4Addresses` or `ipv6Addresses`. Before,
+  almost all of them read only IPv4, so an IPv6 or FQDN peer could not be resolved (amfd, ausfd,
+  dccfd, lmfd, mbsmfd, nssfd, pcfd, smfd, tsctsf, udmd, and `NfInstance::endpoint_for`). upfd's N3
+  `interfaceUpfInfoList` entry carries `ipv4EndpointAddresses`, `ipv6EndpointAddresses` or
+  `endpointFqdn` by type, and pcfd's PcfBinding `pcfIpEndPoints` uses `ipv6Address` for an IPv6 host
+  and `pcfFqdn` for an FQDN.
+- **amfd, smfd, nefd and ucmfd refuse to start on a wildcard SBI bind with nothing to advertise**,
+  where they put `0.0.0.0` (amfd, nefd, ucmfd), `127.0.0.1` or `::` (smfd) in the callback URIs,
+  `Location` / resource URIs and NFProfiles they hand peers (#1322 → PR #1323, PR #1332). The
+  advertised host is `NEXTGCORE_SBI_ADVERTISE` (and `--sbi-advertise` for nefd and ucmfd), else
+  `<nf>.sbi.server[0].advertise` (amfd, smfd), else the bind when it is not a wildcard.
+  `SMF_SBI_ADVERTISE_URI` and nefd's `--notify-base` still win, and are refused when they name no
+  host or a wildcard. amfd's callback URIs now follow `amf.sbi.server[0]` too; they used
+  `AMF_SBI_ADDR` or `127.0.0.1` even when the YAML set the bind. easdfd and tsctsf take
+  `--sbi-advertise` and skip NRF registration rather than register a wildcard. pcfd no longer sends
+  a BSF PcfBinding when it has no advertised host (logged once). The k8s, EKS and Helm manifests set
+  `NEXTGCORE_SBI_ADVERTISE` to the pod IP for amf and smf as well. No shipped deployment binds these
+  NFs to a wildcard with nothing to advertise.
+- The inert `metrics.server` blocks are gone from the shipped configs and both ConfigMaps: no daemon
+  read them. The metrics listeners are set by environment variables, listed in
+  `docs-book/src/observability.md` (#1312).
+- The shipped-config parse tests also parse each NF config as the Helm chart renders it; CI installs
+  helm for them (#1312 → PR #1321).
+- An IPv6 SBI address goes in square brackets in every URI a daemon builds from it
+  (RFC 3986 §3.2.2): pcfd's apiRoot and callback URIs; the apiRoot or self/callback base of amfd,
+  ausfd, lmfd, nefd, nrfd, nwdafd, smfd, ucmfd, udmd and udrd; seppd's N32f forward URI; and the SBI
+  client's and SCP's base URI and connect address. Before, an IPv6 address gave
+  `http://fd00::1:7777/...`, which is not a valid URI. The shared helper
+  `nextgcore_sbi::uri_encode::uri_authority` does the bracketing (#1277 → PR #1300). The URIs its
+  first change missed, and the bind-address parse, are covered by the listen-address entry below
+  (#1298 → PR #1306).
+- Every daemon's listen addresses accept an IPv6 address, bracketed or not:
+  - the SBI bind of amfd, ausfd, bsfd, dccfd, easdfd, eesd, lmfd, mbsmfd, nefd, nrfd, nsacfd, nssfd,
+    nwdafd, pcfd, pind, smfd, tsctsf, ucmfd, udmd and udrd;
+  - smfd's PFCP bind, easdfd's DNS/UDP bind, amfd's N26 bind and the metrics servers. Before,
+    `format!("{addr}:{port}")` made `fd00::1:7777`, which is not a socket address, and the daemon
+    failed at startup. Something that is not an IP literal is still refused at startup with an error
+    naming the value, and never replaced by a wildcard. The defaults are unchanged. The remaining
+    unbracketed URIs are bracketed as well: nwdafd's NRF callback, seppd's N32f client URI and local
+    apiRoot, and scpd's forward target URI and its client, OAuth2-client and circuit-breaker keys.
+    An IPv6 producer behind the SCP is now reached (#1298 → PR #1306).
+- **eks**
+  - PROFILE=epc on EKS (nextg-epc), kernel SCTP S1, internet e2e and restart recovery (PR #711)
+  - PROFILE=6g, the 6G feature build in nextg-6g, with a feature smoke (#1325 → PR #1333)
+  - Binaries check before STS, per-profile build hint; amf-probes comment (#716, #717 → PR #777)
+  - e2e-internet.sh finds the UE's uesimtun* interface (#1326 → PR #1327)
+  - A 6g build hint, a reused capture container, and an NES probe (#1325 → PR #1340)
+  - Re-check not-Ready replacements before failing the deploy (#1353 → PR #1354)
+  - Correct the README against main and document PROFILE=epc operations (PR #712)
+- **k8s**
+  - Stop seeding the admin/1423 WebUI account (#692 → PR #698)
+  - EKS release fixes: no conflict markers in the UPF manifest (and a CI job that refuses them), the
+    gNB/UE image build context, and the Grafana admin Secret (#1098, #1099, #1100 → PR #1104)
+  - Every Service is ClusterIP; CI fails on any published port (#1365 → PR #1366)
+  - deploy.sh stops on a failed Secret lookup instead of taking it for absent (PR #1380)
+  - Every netcat wait probe sets a 2 s connect timeout with `-w 2` (#1506 → PR #1572)
+  - Rollout waits fail fast on a crash-looping pod (#1651 → PR #1671)
+- **deploy**
+  - The exposure check scans List items and ephemeralContainers (#1365 → PR #1370)
+  - helm and k8s provision the AMF in nrf.nf_set_allowlist (TS 23.003 §2.10.1; #2052 → PR #2064)
+  - Quote and validate the chart's PLMN, refuse a numeric MCC/MNC (#2069 → PR #2114)
+  - An empty or non-string global.sbiProfile fails the render, not dev (#2069 → PR #2130)
+  - A null sbiProfile renders dev; every dev alias is render-tested (#2136 → PR #2150)
+- **docker**
+  - Start eesd without the removed --nrf-uri, so the ees container comes up (#694 → PR #707)
+  - Certificate identities for nextgsim's SBI round-trip client (PR #2294)
+  - Host publishes are loopback by default, the RAN by NEXTGCORE_RAN_PUBLISH_ADDR (PR #976)
+- **webui**
+  - --insecure-dev is refused under the production SBI profile (#1871 → PR #1908)
+  - WEBUI_INSECURE_DEV is honoured only under the dev SBI profile (TS 33.117 §4.2.5.1; #1913 →
+    PR #1968)
+  - Mongoose debug logging is dev-profile only and redacts key material (#1970 → PR #1982)
+  - Mongoose debug redactor gaps (#1983 → PR #2004)
+  - Debug-redactor leftovers: toJSON, guard subdirectories and variable keys, create-admin DEBUG
+    (#2006 → PR #2018)
+  - The debug redactor redacts an account's password hash and salt (#2021 → PR #2026)
+- **monitoring**
+  - A MongoDB exporter, and MongoDbDown back on a real series (#1369 → PR #1378)
+
+#### CI and release
+- Cross-repo E2E runs nightly (PR #378); a nightly gate on the 0.2.0 UE flows (PR #651).
+- Each E2E run records the (nextgcore, nextgsim) commit pair it validated (PR #425); a release is
+  cut by promoting an E2E-validated pair (PR #426).
+- A failed NF image build fails `docker-build` (PR #424); every cargo feature compiles and CI checks
+  all features (PR #466); EPC bring-up asserted on real readiness (PR #381).
+- Releases publish their container images to Docker Hub (#420). On a version tag, `release.yml`
+  pushes every image in `docker/release-images.json` as `<namespace>/<image>:<version>`, then moves
+  `latest` once every versioned push has succeeded. The images are `nextgcore-core`, one
+  `nextgcore-<nf>` per daemon (28) and `nextgcore-webui`. nextgsim publishes its gNB, UE, eNB and
+  LTE UE images the same way. Publishing needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
+  repository secrets, and is skipped with a notice without them. A CI check fails when a daemon,
+  Dockerfile or deployed image is missing from the list. See `docs/ci-and-release.md`, "Docker Hub
+  images".
+- **ci**
+  - Every queried series is exported, promtool-checked; all scrape targets up (#1334 → PR #1371)
+  - Assert the gNB TEID value, not a log sentence PR #222 renamed (PR #433)
+  - Two e2e-test.sh assertions that could never pass, so ./e2e.sh exits 0 again (#697 → PR #706)
+  - The series check takes names only from exposition code (#1334 → PR #1372)
+  - The series check reads only metric-name positions (#1334 → PR #1374)
+  - The #403 Service Request step asserts what TS 29.518 owes a same-cell return (TS 29.518; #403,
+    #1734 → PR #1738)
+  - Swap headroom for the jobs that run the release builder (PR #2295)
+  - Clear warn-level lints outside amfd/smfd (PR #625)
+  - Serial smfd step keeps workspace features; explain a test-lock abort (PR #793)
+  - Workspace clean on all targets; CI gates on -D warnings (#643 → PR #915)
+  - Lint and test the kernel-sctp build; box NgapTransport's userspace variant (PR #1094)
+  - Test and lint the 6G / research features; fix http3 test lint (PR #1108)
+  - Acceptance leg, GTP-U path and N6 delay under tc netem (nightly) (TS 29.281 §7.2.2; #1389 →
+    PR #1432)
+  - Least-privilege CI token, every action SHA-pinned, mdBook refuses a missing chapter (#2185 →
+    PR #2192)
+  - Bump docker/login-action from 4.7.0 to 4.8.0 (PR #2199)
+  - Bump actions/configure-pages from 5.0.0 to 6.0.0 (PR #2200)
+  - Bump azure/setup-helm from 4.3.1 to 5.1.0 (PR #2201)
+  - Bump actions/download-artifact from 4.3.0 to 8.0.2 (PR #2202)
+  - Bump actions/checkout from 4.4.0 to 7.0.1 (PR #2203)
+  - Bump actions/upload-artifact from 4.6.2 to 7.0.2 (PR #2204)
+  - Bump azure/setup-kubectl from 4.0.1 to 5.2.0 (PR #2205)
+  - Real-binary smfd + I-UPF/PSA upfd per-flow delay run (#2222 → PR #2264)
+  - Nightly per-flow delay run: a validated RUN_ID, cleanup by label, a stale sweep (PR #2275)
+  - Nightly per-flow delay run: a renewed lease, CLEAN_UNSTAMPED spares live runs, lease errors told
+    apart (PR #2286)
+  - Bump actions/deploy-pages from 4.0.5 to 5.0.1 (PR #2293)
+  - With the simulator fix, the UE reaches CM-IDLE; the #403 E2E now stops at the resume (#403 →
+    PR #412; confirms NextgCoreLab/nextgsim#199)
+  - With the simulator fix, the UE sends a real RRCResumeRequest1; the #403 E2E now stops at the
+    resume not completing (#403 → PR #413; confirms NextgCoreLab/nextgsim#201)
+  - The SERVICE REQUEST fire point is proven, and the #403 coverage is now a blocking check (#403 →
+    PR #414)
+  - Tests:
+    - The SERVICE REQUEST Namf fire-point assertion (#403 → PR #404; blocked on
+      NextgCoreLab/nextgsim#197)
+    - Network-rereg notifies the deregCallbackUri the AMF registered (#947 → PR #950)
+    - Surface a lost PDU session where it happens, and keep the evidence (PR #2297)
+- **docs**
+  - Updates to README.md (PR #121)
+  - WEBUI_BIND_ADDR for the docker/webui image; derive check reads one-line variants and key
+    newtypes (PR #1016)
+  - Build the mdBook in pages.yml with mdBook 0.5.4; docs/book is no longer committed (#2168 →
+    PR #2183)
+  - A first draft of this changelog section (PR #690)
+  - Align nextgcore docs with main before 0.2.0 (PR #696)
+  - global.siteId first for the AMF id salt; CI checks the replicas>1 refusal (#753 → PR #860)
+  - Owner binding coverage, NF-set limit and SCP fail-closed rule (#1937 → PR #2061)
+  - Rebuild the committed book from docs-book; pin.md's token-sub wording (#2145 → PR #2167)
+- **tests**
+  - Tests:
+    - One shared ephemeral-port helper instead of 21 hand-rolled copies (PR #143)
+    - Shared NfSpawn waits for the bind and respawns on a lost port (#1521 → PR #1575)
+    - Tests for six unguarded behaviours (upfd TSC gate, amfd and dccfd test locks, nrfd restore
+      strip, dccfd claim reuse, udmd AMF cache), each revert-verified (#1822 → PR #1838)
+
+#### Fuzzing
+- `src/fuzz` builds as its own workspace and every target drives the real decoders, including the
+  generated NGAP/S1AP/NRPPa/LPP codecs (PR #599).
+
+#### SCTP
+- The patched pure-Rust `sctp-proto` lives in `src/vendor/sctp-proto` and the userspace backend
+  carries the PPID verbatim (PR #468); the kernel backend reassembles partial deliveries until
+  `MSG_EOR` (PR #517), pins its structs against libc's ABI (PR #429, PR #442); the dead userspace
+  client was removed and the kernel client kept (PR #441). Diameter over kernel SCTP behind a
+  default-off feature (PR #151).
+- The userspace server reads every readable inbound stream (TS 38.412 §7; #864 → PR #1116)
+- Rate-limit out-of-the-blue answers; §8.4 rules inspect every chunk (#1142 → PR #1246)
+- The kernel SCTP notification types are `<linux/sctp.h>`'s, so close and restart notifications are
+  recognised (#1297 → PR #1303)
+- Tests:
+  - The flood test reads each ABORT as it comes (#1142 → PR #1259)
+
+#### 6G research prototypes (feature-gated, off by default)
+- HTTP/3 SBI transport spike (PR #28), ISAC sensing pipeline (PR #29), NTN timing advance (PR #31),
+  compute-aware UPF selection (PR #34), per-NF energy metrics (PR #36), intent-driven policy loop
+  (PR #38), network-state snapshot (PR #39), NWDAF inference with an ONNX subset (PR #40), slice-SLA
+  observe loop (PR #41).
+
+#### Removed
+- Hand-written codecs: E1AP/F1AP/XnAP modules in `nextgcore-asn1c` (PR #459), the hand-written LPP
+  codec and its UPER engine (PR #563), the hand-written NRPPa codec (PR #527), the hand-written S1AP
+  oracle (PR #560).
+- Dead code that read as working: the udmd state-machine SBI half (PR #262) and a second Nudm
+  implementation (PR #243), bsfd/nwdafd registries (PR #245), upfd rule and session models (PR #336,
+  PR #342), seppd security modules (PR #271).
+
+#### Fixed (test isolation)
+- Process-global test locks declared beside their globals and fixtures in per-process temp dirs
+  (PR #314, PR #367, PR #369, PR #567, PR #568, PR #604, PR #610, PR #615, PR #642, PR #674).
+
+</details>
 
 ### Validation
-- _To be filled from the release run (`cargo test --workspace`, clippy, fmt, nightly E2E pair)._
+- Validated by the nextgcore CI run named as `validated_run_id` in the GitHub release's Provenance
+  table. The release contains the commit pair that run validated; commits merged after it were not
+  through that run.
 
 ## [0.1.0] — 2026-07-02
 
