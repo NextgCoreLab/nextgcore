@@ -1690,3 +1690,139 @@ async fn a_panicking_i_upf_test_leaves_no_process_state_behind_2270() {
         "no I-UPF is left configured"
     );
 }
+
+/// #2314 through upfd's own matcher (`find_pdr`): a downlink PDR as a PCC rule's
+/// is put (TS 23.501 §5.7.1.5: the rule's precedence and SDF filter, its own QER)
+/// takes the packets its filter matches, and the session's match-all PDR 2 takes
+/// the rest. The rule is pcfd's, for an AF media component (`media_components_to_pcc`:
+/// precedence 100 + medCompN, 101); the session is this SMF's (CreateSMContext, no
+/// PCF) at a real upfd PSA; the PDR goes in by this SMF's N4 builder in a Session
+/// Modification (#2315 is what will add it from the PCF's decision).
+///
+/// REVERT-VERIFIED: with PDR 2 at 100 again, the AF flow's packet is PDR 2's:
+/// `left: Some([1])`, `right: Some([7])`.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314() {
+    use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+    let _seeded = crate::context::SeededState::track();
+    let _restore = ProcessStateRestore;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    std::env::remove_var("PCF_URI");
+    iupf::set(None);
+    let psa = upf(37).await;
+    let smf_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client = Arc::new(pfcp_path::PfcpClient::new(
+        smf_sock.clone(),
+        psa.pfcp,
+        [127, 0, 0, 1],
+    ));
+    let listener = spawn_pfcp_listener(smf_sock, vec![client.clone()]);
+    pfcp_path::set_global_pool(vec![client.clone()]);
+    client.associate().await.expect("the PSA associates");
+
+    let psi = 14u8;
+    let n1_msg = n1(
+        psi,
+        1,
+        gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST,
+        &[0x91, 0x00],
+    );
+    let resp =
+        handle_sm_context_create(&create_request("imsi-001010000023140", psi, &n1_msg)).await;
+    assert_eq!(resp.status, 201, "created");
+    let root: serde_json::Value =
+        serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+    let reference = root["smContextRef"].as_str().unwrap().to_string();
+    let b = lookup_policy_binding(&reference).unwrap();
+    let smf_seid = smf_n4_seid_for(&reference);
+    let upf_seid = lookup_upf_seid(&reference).unwrap();
+    wait_until(|| psa.dp.sessions.find_by_seid(upf_seid).is_some()).await;
+    let session = psa.dp.sessions.find_by_seid(upf_seid).unwrap();
+
+    // pcfd's AF rule for media component 1, the flows from 192.0.2.1.
+    let mut pcf_sess = nextgcore_pcfd::context::PcfSess::new(1, 1, psi);
+    pcf_sess.sm_policy_id = "pol-2314".to_string();
+    let asc = nextgcore_pcfd::npcf_handler::AscReqData {
+        med_components: vec![af_component_2313(1, "192.0.2.1", "10 Mbps")],
+        ..Default::default()
+    };
+    let rule = nextgcore_pcfd::npcf_handler::media_components_to_pcc(&asc, &pcf_sess, 1).remove(0);
+    assert_eq!(rule.precedence, 101, "pcfd's first AF rule");
+    let params = n4_build::SessionModificationParams {
+        create_qers: vec![n4_build::QerParams {
+            qer_id: 7,
+            mbr: Some((1_000_000, 10_000_000)),
+            qfi: Some(b.qfi),
+            ..Default::default()
+        }],
+        create_pdrs: vec![n4_build::PdrParams {
+            pdr_id: 7,
+            precedence: rule.precedence,
+            source_interface: 1, // Core
+            ue_ip_address: Some((Some(b.ue_ip), None, false)),
+            sdf_filters: rule
+                .flow_infos
+                .iter()
+                .map(|f| f.flow_description.clone())
+                .collect(),
+            far_id: Some(2),
+            qer_id: Some(7),
+            urr_ids: vec![SESSION_URR_ID],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    pfcp_modify_with(smf_seid, upf_seid, &params)
+        .await
+        .expect("the PSA accepts the PCC rule's PDR");
+    // upfd answers a modification before it applies it.
+    wait_until(|| session.pdrs.read().unwrap().iter().any(|p| p.pdr_id == 7)).await;
+    let match_all_qers = session
+        .pdrs
+        .read()
+        .unwrap()
+        .iter()
+        .find(|p| p.pdr_id == 2)
+        .map(|p| p.qer_ids.to_vec())
+        .expect("PDR 2");
+
+    let qers_for = |server: [u8; 4]| {
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&server);
+        pkt[16..20].copy_from_slice(&b.ue_ip);
+        pkt[20..22].copy_from_slice(&5004u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&40000u16.to_be_bytes());
+        let tuple = PacketTuple::from_ipv4_packet(&pkt).expect("an IPv4 packet");
+        session
+            .match_pdr_with_packet(SRC_INTF_CORE, Some(&tuple), None)
+            .map(|(_, qers, _, _)| qers.to_vec())
+    };
+    assert_eq!(
+        qers_for([192, 0, 2, 1]),
+        Some(vec![7]),
+        "the AF flow's packet is the PCC rule's PDR's"
+    );
+    assert_ne!(match_all_qers, vec![7]);
+    assert_eq!(
+        qers_for([192, 0, 2, 2]),
+        Some(match_all_qers),
+        "any other packet is the match-all PDR 2's"
+    );
+
+    pfcp_session_delete(smf_seid, upf_seid)
+        .await
+        .expect("the PSA session is deleted");
+    listener.abort();
+    cancel_gsm_timer_for_test(&reference);
+    forget_seeded_session(&reference);
+    pfcp_path::clear_global_upf_for_test();
+}

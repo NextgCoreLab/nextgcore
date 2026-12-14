@@ -3577,7 +3577,8 @@ async fn pfcp_session_establish(
     // Create PDR 1 (Uplink): UE -> UPF -> DN
     let ul_pdr = PdrParams {
         pdr_id: 1,
-        precedence: 100,
+        // #2314: behind every PCC rule's PDR.
+        precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 0,                            // Access
         f_teid: Some((0, None, None)),                  // teid=0: UPF allocates
         ue_ip_address: Some((Some(ue_ip), None, true)), // source
@@ -3609,7 +3610,7 @@ async fn pfcp_session_establish(
     // Create PDR 2 (Downlink): DN -> UPF -> UE (initially buffered, FAR updated after gNB responds)
     let dl_pdr = PdrParams {
         pdr_id: 2,
-        precedence: 100,
+        precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 1, // Core (TS 29.244 8.2.24)
         ue_ip_address: Some((Some(ue_ip), None, false)), // destination
         far_id: Some(2),
@@ -7369,7 +7370,8 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     let xr = (82..=85).contains(&binding.five_qi);
     let ul_pdr = n4_build::PdrParams {
         pdr_id: 1,
-        precedence: 100,
+        // #2314: as at establishment.
+        precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 0,
         f_teid: Some((0, None, None)),
         ue_ip_address: Some((Some(binding.ue_ip), None, true)),
@@ -21214,6 +21216,37 @@ mod tests {
         assert_eq!(&f_seid[9..13], &[10, 1, 2, 3]);
     }
 
+    /// #2314: the session's match-all PDRs (UL PDR 1, DL PDR 2) go out at the
+    /// largest precedence, behind any PDR a PCC rule installs at the rule's
+    /// precedence (TS 23.501 §5.7.1.5, §5.7.1.9): pcfd's AF rules ask for
+    /// 100 + medCompN, its own default rule for 255, and a PCF with
+    /// "ExtendedPrecedenceRange" for more.
+    ///
+    /// REVERT-VERIFIED: with PDR 1 and PDR 2 at 100 again, this fails with
+    /// `left: [(1, 100), (2, 100)]`.
+    #[tokio::test]
+    async fn the_session_s_match_all_pdrs_are_behind_every_pcc_rule_2314() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let upf = pfcp_path::stand_in::associated_upf().await;
+        upf.clear_seen();
+        let qos = SessionQos {
+            qfi: 9,
+            ambr_ul_bps: 100_000_000,
+            ambr_dl_bps: 100_000_000,
+            xr_flow: None,
+        };
+        pfcp_session_establish(0x2314, [10, 45, 23, 14], "internet", 1, &qos)
+            .await
+            .expect("the stand-in UPF must accept the establishment");
+
+        let bodies = upf.establishment_bodies();
+        assert_eq!(bodies.len(), 1);
+        let pdrs = n4_build::create_pdr_precedences(&bodies[0]);
+        assert_eq!(pdrs, vec![(1, u32::MAX), (2, u32::MAX)]);
+        assert_eq!(n4_build::MATCH_ALL_PDR_PRECEDENCE, u32::MAX);
+    }
+
     /// #80 criterion 1: the LIVE establishment path provisions a Create URR, and both
     /// the UL and DL PDRs carry its URR ID.
     ///
@@ -33966,6 +33999,13 @@ mod tests {
                 && !mods[1].windows(4).any(|w| w == remove),
             "then Create PDR 1 alone: {:02x?}",
             mods[1]
+        );
+        // #2314: the recovered PDR 1 is the match-all it was at establishment,
+        // behind every PCC rule's PDR.
+        assert_eq!(
+            n4_build::create_pdr_precedences(&mods[1]),
+            vec![(1, n4_build::MATCH_ALL_PDR_PRECEDENCE)],
+            "the recovered PDR 1's precedence"
         );
     }
 

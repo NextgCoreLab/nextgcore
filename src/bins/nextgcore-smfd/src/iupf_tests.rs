@@ -189,6 +189,14 @@ async fn the_i_upf_gets_n3_uplink_toward_the_psa_and_an_n9_downlink_2208() {
         .filter(|(t, _)| *t == pfcp_ie::CREATE_FAR)
         .collect();
     assert_eq!((pdrs.len(), fars.len()), (2, 2));
+    // #2314: each relays its whole tunnel, behind any PDR a PCC rule adds.
+    assert_eq!(
+        crate::n4_build::create_pdr_precedences(&body),
+        vec![
+            (1, crate::n4_build::MATCH_ALL_PDR_PRECEDENCE),
+            (2, crate::n4_build::MATCH_ALL_PDR_PRECEDENCE)
+        ]
+    );
     let pdi = |p: &[u8]| -> Vec<(u16, Vec<u8>)> {
         top(tlvs(p).into_iter().find(|(t, _)| *t == 2).unwrap().1)
     };
