@@ -58,8 +58,9 @@
 #      failing while namespaces are readable -> exit 2 with someone else's
 #      namespace kept
 #  10. the 128-bit hex scrub, checked on its result with whatever sed the host
-#      has (no dialect-specific syntax, #2327): a 32-hex token and two adjacent
-#      ones become [REDACTED-HEX128], a 40-hex SHA and 33 hex digits are left
+#      has (no dialect-specific syntax, #2327): a 32-hex token, two adjacent
+#      ones and one at the start of a line (#2346) become [REDACTED-HEX128],
+#      and the run still passes; a 40-hex SHA and 33 hex digits are left
 #      alone (and are not a leak); scrapes= is digits only (BSD wc pads)
 #  11. bytes, not characters (#2327), in C.UTF-8: a line with an invalid byte
 #      before a token and a key -> both redacted in deploy.log and the pod log,
@@ -86,6 +87,8 @@ echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
 # SHA and 33 hex digits it must leave alone (#2327). deploy.log is scrubbed
 # once (pod logs twice: at capture, then with every artefact).
 echo "sm context ref 0123456789abcdef0123456789ABCDEF, udr subscription 00112233445566778899aabbccddeeff/ffeeddccbbaa99887766554433221100, image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0"
+# One at the start of a line: the boundary's ^ branch (#2346).
+echo "0123456789abcdef0123456789abcdef is the first field"
 # FAKE_DEPLOY_NS: the deploy creates the namespace. FAKE_API_DOWN=teardown:
 # the API stops answering namespace calls once the deploy is done.
 if [[ -n "${FAKE_DEPLOY_NS:-}" ]]; then touch "${FAKE_NS}"; fi
@@ -470,6 +473,8 @@ rm -rf "${T}/out/off/off"
 YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "scrub: each 32-hex token redacted, two adjacent ones included" \
   '[[ ${rc} == 0 ]] && grep -qF "sm context ref [REDACTED-HEX128], udr subscription [REDACTED-HEX128]/[REDACTED-HEX128], " "${L}/deploy.log" && grep -qF "udr subscription [REDACTED-HEX128]/[REDACTED-HEX128]" "${L}/logs/amf-1_amf.log" && ! grep -rqE "(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)" "${L}/"'
+check "scrub: a 32-hex token at the start of a line redacted, and the run passes" \
+  '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX128] is the first field" "${L}/deploy.log"'
 check "scrub: a 40-hex SHA and 33 hex digits are left as they are" \
   'grep -qF "image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0" "${L}/deploy.log"'
 check "scrapes=: digits only, no padding" 'grep -qE " scrapes=1$" "${L}/verdict.txt"'
