@@ -321,10 +321,12 @@ it comes from the session's own SMF (#2312):
   endpoint check can: the discovery cache still names the instance at an IP that
   another SMF has taken, before the NRF reports the move.
 - **A session without one:** its endpoint must be the configured `SMF_SBI_ADDR`
-  target (the one-SMF topology without an NRF). It must not be one that several
-  discovered SMFs shared when the session was created, nor one that several
-  discovered SMFs serve now. The second check covers a session restored from a
-  store record written before #2309, which records no sharing.
+  target (the one-SMF topology without an NRF, when its SMF names no producer at
+  Create: since #2330 a session records the instance its CreateSMContext answer
+  names, NRF or not). It must not be one that several discovered SMFs shared when
+  the session was created, nor one that several discovered SMFs serve now. The
+  second check covers a session restored from a store record written before
+  #2309, which records no sharing.
 
 A 404 releases nothing in these cases:
 
@@ -341,11 +343,31 @@ Upgrade smfd before amfd, or both together. An amfd with #2312 does not trust a
 So until smfd is upgraded, a session its SMF lost is kept as a failed
 re-activation instead of being released.
 
-The producer check assumes each SMF's instance ID is unique per network, as TS
-29.510 requires: a 404 from another SMF that carries the same ID is trusted.
-The shipped manifests and compose files all pin one ID
-(`NEXTGCORE_SMF_INSTANCE_ID`), so give each stack that shares a pod network its
-own (nextgcore#2331).
+The producer check assumes each SMF's instance ID is unique in the network, as
+TS 29.510 requires, and kept across restarts (#2331):
+
+- **Unique:** a 404 from another SMF that carries the same ID is trusted. Every
+  namespace of a cluster shares the pod network and reuses the others' pod IPs,
+  so each runs its SMF under its own ID. deploy-eks.sh pins the profile's
+  `PROFILE_SMF_INSTANCE_ID` (6g, demo) in the render, and issues the SMF's
+  certificate (`urn:uuid:<id>`) for it; PROFILE=5g (`nextg-system`) keeps the
+  base manifests' ID, the `smf` row of `docker/rust/certs/nf-identities.txt`.
+  Set `SMF_INSTANCE_ID=<uuid v4>` for a second cluster on the same network. The
+  first deploy after a change of ID issues a new nf-tls CA version, as any change
+  of a certificate's identity does. The Helm chart derives each release's ID from
+  `global.siteId`, the namespace and the release. Each compose stack runs its SMF
+  under its own ID too (`SBI_TLS_IDS`, `docker/rust/certs/README.md`).
+- **Kept across restarts:** a restarted smfd without durable state releases its
+  predecessor's sessions only under the same, pinned ID. Without a pin smfd
+  generates a new ID at each start, a new instance: its 404s name that ID, and the
+  sessions are kept as failed re-activations. This holds in a one-SMF deployment
+  without an NRF too, since its sessions record the instance their
+  CreateSMContext answer names (#2330).
+
+smfd refuses to start when its pinned ID (`NEXTGCORE_SMF_INSTANCE_ID`, or
+`NEXTGCORE_NF_INSTANCE_ID`) is not a UUID version 4 (TS 29.571 §5.3.2), and
+names the variable: it would otherwise register and answer under a
+`3gpp-Sbi-Producer-Id` that TS 29.500 §5.2.3.2.8 does not allow.
 
 The amf, gnb and upf Services are **headless** (`patches/headless-services.yaml`)
 so the names resolve to pod IPs: that is what lets a moved pod be noticed, and

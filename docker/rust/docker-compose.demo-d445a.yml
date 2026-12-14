@@ -77,6 +77,8 @@ services:
     healthcheck:
       disable: true
     environment:
+      # This stack's own SMF instance ID, which its smf service pins (#2331).
+      SBI_TLS_IDS: "smf=6b1d7e3c-d445-4000-8000-0000000005f0"
       # nextgsim sidecars that drop to their own uid read their key as it.
       SBI_TLS_OWNERS: "fl-af=65534"
     volumes:
@@ -332,8 +334,9 @@ services:
       SMF_SHUTDOWN_BUDGET_SECS: "43"
       UDM_SBI_ADDR: 172.23.0.12
       UDM_SBI_PORT: "7777"
-      # Pinned to the URN of certs/smf.crt (certs/nf-identities.txt, #1617).
-      NEXTGCORE_SMF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000005f0
+      # This stack's own SMF instance ID (#2331), not the smf row's: sbi-tls
+      # issues certs/smf.crt for it (SBI_TLS_IDS), and no other stack uses it.
+      NEXTGCORE_SMF_INSTANCE_ID: 6b1d7e3c-d445-4000-8000-0000000005f0
       NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/smf.crt
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/smf.key
     command: ["-c", "/etc/nextgcore/smf.yaml"]

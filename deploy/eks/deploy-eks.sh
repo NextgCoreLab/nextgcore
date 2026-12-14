@@ -212,7 +212,7 @@ fi
 # --- render ----------------------------------------------------------------
 
 RENDERED="$(mktemp -t nextg-eks-XXXXXX.yaml)"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
 
 log "rendering kustomize overlay..."
 RENDER_SRC="${PROFILE_RENDER_DIR:-${PROFILE_DIR}}"
@@ -481,7 +481,7 @@ if [[ "${ENABLE_DATAPLANE}" == "true" && -n "${PROFILE_DATAPLANE_DEPLOYMENT}" ]]
   # `cmd | python3 - <<PY` overrides the piped stdin (shellcheck SC2259), so
   # the transform would read the script instead of the manifests.
   SWAP_PY="$(mktemp -t nextg-upf-swap-XXXXXX.py)"
-  trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${SWAP_PY}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
+  trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${SWAP_PY}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
   cat > "${SWAP_PY}" <<'PY'
 import sys, yaml
 patch = yaml.safe_load(open(sys.argv[1]))
@@ -554,13 +554,35 @@ if missed:
     sys.exit('image rewrite missed: ' + ', '.join(missed))
 PY
 
+# --- the SMF's nfInstanceId (#2331) ---------------------------------------
+
+# An AMF releases a PDU session when its SMF answers 404 CONTEXT_NOT_FOUND
+# naming itself as the session's SMF instance (3gpp-Sbi-Producer-Id, #2312).
+# The namespaces of a cluster share one pod network and reuse each other's pod
+# IPs, so each namespace's SMF runs under its own ID, kept across restarts: the
+# profile's PROFILE_SMF_INSTANCE_ID, or the base manifests' (the smf row of
+# nf-identities.txt) for PROFILE=5g. SMF_INSTANCE_ID overrides either, for a
+# second cluster on the same network. The SMF's certificate must name it, so the
+# nf-tls Secrets are issued from a table whose smf row carries it.
+NF_IDS_TABLE="${CORE_DIR}/docker/rust/certs/nf-identities.txt"
+SMF_INSTANCE_ID="${SMF_INSTANCE_ID:-${PROFILE_SMF_INSTANCE_ID}}"
+if [[ -n "${SMF_INSTANCE_ID}" ]]; then
+  log "the SMF of ${NAMESPACE} runs as nfInstanceId ${SMF_INSTANCE_ID}"
+  python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" table "${NF_IDS_TABLE}" "${SMF_INSTANCE_ID}" \
+    > "${RENDERED}.ids" || die "SMF_INSTANCE_ID=${SMF_INSTANCE_ID} refused"
+  NF_IDS_TABLE="${RENDERED}.ids"
+  python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" manifest "${RENDERED}" "${SMF_INSTANCE_ID}" \
+    > "${RENDERED}.tmp" || die "could not pin the SMF's nfInstanceId"
+  mv "${RENDERED}.tmp" "${RENDERED}"
+fi
+
 if [[ "${DRY_RUN}" == "true" ]]; then
   # Validated locally in Python, not with `kubectl apply --dry-run=client`:
   # that still needs REST mappings from the API server, so it cannot run
   # without credentials and would defeat the point of a dry run.
   # #1617: every nf-tls-<name> Secret the render mounts names a row of
   # docker/rust/certs/nf-identities.txt (no cluster access).
-  "${CORE_DIR}/k8s/nf-tls-secrets.sh" --dry-run "${NAMESPACE}" "${RENDERED}" \
+  "${CORE_DIR}/k8s/nf-tls-secrets.sh" --ids "${NF_IDS_TABLE}" --dry-run "${NAMESPACE}" "${RENDERED}" \
     || die "the render mounts an nf-tls Secret with no certificate identity"
   log "validating rendered manifests offline..."
   python3 - "${RENDERED}" <<'PY' || die "validation failed"
@@ -729,7 +751,7 @@ fi
 # (nf-tls-<name>-<version>); the render is pointed at the version in force and
 # stamped with it, so a new CA moves the NRF and its clients together, and a
 # failed or interrupted issue leaves the running pods' Secrets untouched.
-NF_TLS_CA="$("${CORE_DIR}/k8s/nf-tls-secrets.sh" "${NAMESPACE}" "${RENDERED}")" \
+NF_TLS_CA="$("${CORE_DIR}/k8s/nf-tls-secrets.sh" --ids "${NF_IDS_TABLE}" "${NAMESPACE}" "${RENDERED}")" \
   || die "could not create the nf-tls Secrets"
 if [[ -n "${NF_TLS_CA}" ]]; then
   log "nf-tls Secrets current (CA version ${NF_TLS_CA}); pointing the pod templates at them"
@@ -858,7 +880,7 @@ profile_rollout
 # (IMAGE_TAG=latest) moving underneath an unchanged spec -- hence that warning.
 log "verifying running pods match the deployed images..."
 PODS_JSON="${RENDERED}.pods.json"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
 
 # #1353: "replacements not Ready" (exit 2) can be a pod in a designed restart rather
 # than a failing rollout -- PROFILE=epc's epc-peers-check.sh liveness restarts a pod

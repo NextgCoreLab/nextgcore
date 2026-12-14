@@ -20,13 +20,56 @@
 # A directory under /tls with no row in the table fails the run, so a typo in
 # a compose file stops the stack instead of starting an NF without its
 # certificate.
+#
+# SBI_TLS_IDS="name=nfInstanceId name=nfInstanceId ..." gives this stack its own
+# ID for those rows (#2331): the certificate names it instead of the row's, and
+# the NF's compose service pins the same value. An NF instance ID is unique in
+# the network (TS 29.510), and an AMF releases a PDU session on its SMF's word
+# (#2312), so each stack runs its SMF under its own ID. A name with no row, or
+# an ID that is not a lower-case UUID version 4, fails the run.
 set -euo pipefail
 
 SRC="${SBI_TLS_SRC:-/opt/sbi-tls}"
 PKI="${SBI_TLS_PKI:-/pki}"
 OUT="${SBI_TLS_OUT:-/tls}"
 
-bash "$SRC/generate-dev-certs.sh" --out "$PKI" >/dev/null
+# The identity table with SBI_TLS_IDS applied, on stdout.
+stack_table() {
+    local entry name line
+    local -A own=()
+    for entry in ${SBI_TLS_IDS:-}; do
+        name="${entry%%=*}"
+        if [[ "$entry" != *=* || -z "$name" || -z "${entry#*=}" ]]; then
+            echo "sbi-tls: SBI_TLS_IDS entry '$entry' is not <row>=<nfInstanceId>" >&2
+            exit 1
+        fi
+        own[$name]="${entry#*=}"
+    done
+    while IFS= read -r line; do
+        read -r -a f <<<"$line"
+        if [[ ${#f[@]} -ge 3 && "${f[0]}" != \#* && -n "${own[${f[0]}]:-}" ]]; then
+            printf '%s %s %s %s\n' "${f[0]}" "${f[1]}" "${own[${f[0]}]}" "${f[3]:-}"
+            unset "own[${f[0]}]"
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$SRC/nf-identities.txt"
+    for name in "${!own[@]}"; do
+        echo "sbi-tls: SBI_TLS_IDS names $name, which has no row in nf-identities.txt" >&2
+        exit 1
+    done
+}
+
+TABLE="$SRC/nf-identities.txt"
+if [[ -n "${SBI_TLS_IDS:-}" ]]; then
+    TABLE="$(mktemp)"
+    trap 'rm -f "$TABLE"' EXIT
+    stack_table > "$TABLE"
+    echo "sbi-tls: this stack's own nfInstanceIds: $SBI_TLS_IDS"
+fi
+
+# generate-dev-certs.sh refuses an ID that is not a lower-case UUID version 4.
+bash "$SRC/generate-dev-certs.sh" --ids "$TABLE" --out "$PKI" >/dev/null
 
 default_owner="$(id -u nextgcore):$(id -g nextgcore)"
 owner_of() {

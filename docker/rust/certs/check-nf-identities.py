@@ -11,7 +11,12 @@ compose files in step:
 1. In every docker/rust/docker-compose*.yml, a service named after a table row
    that sets NEXTGCORE_NF_INSTANCE_ID or NEXTGCORE_<TYPE>_INSTANCE_ID must set
    it to that row's nfInstanceId, and a per-type variable must be the one for
-   the row's nfType.
+   the row's nfType. A stack's sbi-tls may give rows the stack's own ID
+   (SBI_TLS_IDS="row=id ...", #2331); its services then pin, and its
+   certificates name, that ID (rules 1 and 3), which must be a lower-case UUID
+   version 4 and no other row's. No two stacks (docker-compose.yml and each
+   file with a project name) run their SMF under one ID: an AMF releases a PDU
+   session on its SMF's word (3gpp-Sbi-Producer-Id, #2312).
 2. docker-compose.yml (the default stack) must pin every table row it runs,
    except the NFs that never register (SCP, SEPP).
 3. A service that mounts a certificate volume tls-<name> (the stack's NRF
@@ -345,15 +350,46 @@ def plaintext_nrf_uris(fname, text):
     return errors
 
 
+def stack_table(table, fname, services):
+    """#2331: (`table` with the stack's own IDs, errors). A stack's sbi-tls may
+    give rows their own nfInstanceId (SBI_TLS_IDS="row=id ...", which
+    compose-tls-init.sh issues the certificates for); each must name a row, be a
+    lower-case UUID version 4, and not be another row's ID."""
+    init = services.get(INIT) if isinstance(services.get(INIT), dict) else {}
+    own, errors = dict(table), []
+    rows_by_id = {nf_id.lower(): row for row, (_, nf_id) in table.items()}
+    for entry in environment(init).get('SBI_TLS_IDS', '').split():
+        row, sep, nf_id = entry.partition('=')
+        where = '%s: %s SBI_TLS_IDS %s' % (fname, INIT, entry)
+        if not sep or row not in table:
+            errors.append('%s names no row of certs/nf-identities.txt' % where)
+        elif not UUID4.match(nf_id):
+            errors.append('%s is not a lower-case UUID version 4 (TS 29.571 §5.3.2)' % where)
+        elif rows_by_id.get(nf_id, row) != row:
+            errors.append('%s is row %s\'s nfInstanceId' % (where, rows_by_id[nf_id]))
+        else:
+            own[row] = (table[row][0], nf_id)
+    return own, errors
+
+
+def standalone(fname, doc):
+    """A stack of its own: the default one, or a file with a project name (the
+    demo stacks). The others are overlays of the default stack."""
+    return fname == DEFAULT_STACK or bool((doc or {}).get('name'))
+
+
 def check(table, stacks, read_file=lambda path: None):
     """stacks: {file name: parsed compose document}. Returns error strings."""
     errors = []
+    smf_stacks = {}
     for fname, doc in sorted(stacks.items()):
         services = (doc or {}).get('services') or {}
+        own, errs = stack_table(table, fname, services)
+        errors += errs
         for name, service in services.items():
-            if name not in table or not isinstance(service, dict):
+            if name not in own or not isinstance(service, dict):
                 continue
-            nf_type, want = table[name]
+            nf_type, want = own[name]
             env = environment(service)
             pins = {k: v for k, v in env.items() if k == ANY_VAR or PIN_VAR.match(k)}
             for var, value in sorted(pins.items()):
@@ -362,13 +398,21 @@ def check(table, stacks, read_file=lambda path: None):
                                   % (fname, name, var, nf_type, type_env_var(nf_type)))
                 elif value.strip().lower() != want:
                     errors.append('%s: service %s pins %s=%s, but certs/%s.crt names '
-                                  'urn:uuid:%s (certs/nf-identities.txt)'
-                                  % (fname, name, var, value, name, want))
+                                  'urn:uuid:%s (certs/nf-identities.txt, or the stack\'s '
+                                  'SBI_TLS_IDS)' % (fname, name, var, value, name, want))
             if fname == DEFAULT_STACK and not pins and nf_type not in NOT_REGISTERING:
                 errors.append('%s: service %s does not pin its nfInstanceId; set %s: %s '
                               '(the ID certs/%s.crt names)'
                               % (fname, name, type_env_var(nf_type), want, name))
-        errors += check_certificates(table, fname, services, read_file)
+            if pins and nf_type == 'SMF' and standalone(fname, doc):
+                smf_stacks.setdefault(want, []).append(fname)
+        errors += check_certificates(own, fname, services, read_file)
+    # #2331: an AMF releases a PDU session on its SMF's word (the
+    # 3gpp-Sbi-Producer-Id, #2312), so no two stacks run an SMF under one ID.
+    for nf_id, fnames in sorted(smf_stacks.items()):
+        if len(fnames) > 1:
+            errors.append('%s all run their SMF as %s; give each stack its own '
+                          '(SBI_TLS_IDS, #2331)' % (', '.join(fnames), nf_id))
     return errors
 
 
@@ -943,6 +987,38 @@ def self_test():
     assert duplicate_ids(table3) == []
     errs = duplicate_ids(dict(table3, twin=('NEF', table3['eec'][1].upper())))
     assert len(errs) == 1 and 'rows eec, twin' in errs[0], errs
+    # #2331: a stack's own IDs (its sbi-tls's SBI_TLS_IDS) are what its NFs pin and
+    # its certificates name, and no two stacks run an SMF under one ID.
+    t31 = {'smf': ('SMF', '6b1d7e3c-0000-4000-8000-0000000005f0'),
+           'amf': ('AMF', '6b1d7e3c-0000-4000-8000-000000000af0')}
+    own_id = '6b1d7e3c-0456-4000-8000-0000000005f0'
+    base_smf = {'environment': {'NEXTGCORE_SMF_INSTANCE_ID': t31['smf'][1]}}
+    base = {'services': {'smf': base_smf, 'amf': {'environment': {
+        'NEXTGCORE_AMF_INSTANCE_ID': t31['amf'][1]}}}}
+
+    def demo(spec, pin, name='nextg-demo-x'):
+        return {'name': name, 'services': {
+            INIT: {'environment': {'SBI_TLS_IDS': spec}},
+            'smf': {'environment': {'NEXTGCORE_SMF_INSTANCE_ID': pin}}}}
+    ok31 = {DEFAULT_STACK: base, 'docker-compose.demo-x.yml': demo('smf=' + own_id, own_id)}
+    assert check(t31, ok31) == [], check(t31, ok31)
+    for spec, pin, needle in (
+            ('smf=' + own_id, t31['smf'][1], 'certs/smf.crt names urn:uuid:' + own_id),
+            ('', t31['smf'][1], 'run their SMF as ' + t31['smf'][1]),
+            ('smfx=' + own_id, own_id, 'smfx=%s names no row' % own_id),
+            ('smf', own_id, 'SBI_TLS_IDS smf names no row'),
+            ('smf=' + own_id.upper(), own_id, 'not a lower-case UUID version 4'),
+            ('smf=' + t31['amf'][1], t31['amf'][1], "is row amf's nfInstanceId")):
+        errs = check(t31, {DEFAULT_STACK: base, 'docker-compose.demo-x.yml': demo(spec, pin)})
+        assert any(needle in e for e in errs), (spec, pin, errs)
+    # Two demo stacks under one ID collide too; an overlay of the default stack,
+    # which runs the default stack's SMF, does not.
+    errs = check(t31, {'a.yml': demo('smf=' + own_id, own_id, 'a'),
+                       'b.yml': demo('smf=' + own_id, own_id, 'b')})
+    assert errs == ['a.yml, b.yml all run their SMF as %s; give each stack its own '
+                    '(SBI_TLS_IDS, #2331)' % own_id], errs
+    assert check(t31, {DEFAULT_STACK: base,
+                       'docker-compose.overlay.yml': {'services': {'smf': base_smf}}}) == []
     # Rule 5: an http:// NRF URI, in a block or a setting, is refused.
     bad = {
         'nrf:\n  - uri: http://nrf:7777\n': ':2:',

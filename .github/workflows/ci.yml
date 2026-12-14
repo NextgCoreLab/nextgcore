@@ -884,6 +884,9 @@ jobs:
           # workload's current revision (fixture rules, then the wait itself
           # against a stub kubectl, PROFILE=5g end to end).
           (cd deploy/eks/lib && python3 -m unittest -v test_crashloop)
+          # #2331: each namespace's SMF runs under its own nfInstanceId, pinned in
+          # the render and named by its certificate (lib/smf_instance_id.py).
+          (cd deploy/eks/lib && python3 -m unittest -v test_smf_instance_id)
           deploy/eks/lib/test-rollout-wait.sh
           # k8s/demo-check.sh against a fake cluster: the private kubeconfig is
           # removed on every exit path, every artefact is scrubbed, and a

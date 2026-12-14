@@ -98,6 +98,16 @@ uid `SBI_TLS_OWNERS` names for a nextgsim sidecar that drops to its own). Each
 NF mounts only its own volume, read-only, at `/etc/nextgcore/certs`, so no NF
 container can read another NF's key.
 
+A stack can give a row its own nfInstanceId: `SBI_TLS_IDS="<row>=<id> ..."` on
+its `sbi-tls` service issues that row's certificate for `<id>`, and the NF's
+service pins the same value (#2331). An AMF releases a PDU session on its SMF's
+word (the `3gpp-Sbi-Producer-Id`, #2312), so no two stacks run their SMF under
+one ID: `docker-compose.yml` (and its overlays) uses the `smf` row's,
+`docker-compose.demo-n2ho.yml` `6b1d7e3c-0456-...`, `docker-compose.demo-d443a.yml`
+`6b1d7e3c-d443-...` and `docker-compose.demo-d445a.yml` `6b1d7e3c-d445-...`
+(each `-4000-8000-0000000005f0`). `check-nf-identities.py` refuses a pin that is
+not the stack's ID for its row, and two stacks with one SMF ID.
+
 The Kubernetes deployments (`k8s/deploy.sh`, `deploy/eks/deploy-eks.sh`) do
 the same with Secrets: [`k8s/nf-tls-secrets.sh`](../../../k8s/nf-tls-secrets.sh)
 issues the PKI into a private temporary directory, deleted on exit (the CA key
@@ -109,7 +119,9 @@ image's non-root user reads it; root-run nextgsim sidecars that drop to their
 own uid get it `0400` and hand the key to that uid. `nf-tls-ca` holds `ca.crt`
 only, for a client that only discovers. A re-run keeps the newest complete,
 current version (each certificate chains, matches its key, names its row and is
-valid 30 more days). Otherwise it creates a whole new version beside the old
+valid 30 more days; `--ids <table>` names other IDs, as for the Helm chart's
+derived ones and the SMF of each EKS profile's namespace, #2331). Otherwise it
+creates a whole new version beside the old
 one, which it never modifies: a failed or interrupted issue leaves the running
 pods on their CA, and its partial version is never used. The deploy scripts
 point the manifests at the version in force (`--stamp`: `secretName` and the
