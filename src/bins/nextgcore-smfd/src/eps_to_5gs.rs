@@ -1301,6 +1301,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         arp_priority_level: default_bearer.qos.arp_priority_level,
                         ambr_ul_bps: sess.session_ambr.uplink,
                         ambr_dl_bps: sess.session_ambr.downlink,
+                        // No SM policy association, so no PCF PCC rule (#2313).
+                        pcc_decisions: crate::policy::PccDecisions::default(),
                         sm_context_status_uri: sess.sm_context_status_uri.clone(),
                         serving_amf: None,
                         serving_amf_writer: 0,

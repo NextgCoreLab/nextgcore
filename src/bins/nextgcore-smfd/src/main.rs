@@ -6294,6 +6294,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     arp_priority_level: decision.arp_priority_level,
                     ambr_ul_bps: decision.sess_ambr_ul_bps,
                     ambr_dl_bps: decision.sess_ambr_dl_bps,
+                    // #2313: the create answer's rules, onto which notifies merge.
+                    pcc_decisions: decision.pcc_decisions.clone(),
                     sm_context_status_uri: sm_context_status_uri.clone(),
                     serving_amf: None,
                     serving_amf_writer: 0,
@@ -8254,6 +8256,8 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                             b.ambr_dl_bps = ambr_dl;
                             b.five_qi = decision.def_five_qi;
                             b.arp_priority_level = decision.arp_priority_level;
+                            // #2313: merged onto the binding's, or the binding's own.
+                            b.pcc_decisions = decision.pcc_decisions.clone();
                         }
                     }
                     ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
@@ -13340,8 +13344,9 @@ pub(crate) async fn report_qos_monitoring_to_pcf(r: &str, report: serde_json::Va
     }
 }
 
-/// The session-rule decision `binding` enforces, onto which a PCF delta (an
-/// UpdateNotify, #1387, or an Update response, #1399; TS 29.512 §4.2.6.1) is merged.
+/// The decision `binding` enforces, onto which a PCF delta (an UpdateNotify, #1387,
+/// or an Update response, #1399; TS 29.512 §4.2.6.1) is merged: its session-rule
+/// members and, since #2313, its PCC rules with the decisions they reference.
 fn enforced_policy_decision(binding: &context::PolicyBinding) -> policy::PolicyDecision {
     policy::PolicyDecision {
         sm_policy_id: binding.sm_policy_id.clone().unwrap_or_default(),
@@ -13349,6 +13354,8 @@ fn enforced_policy_decision(binding: &context::PolicyBinding) -> policy::PolicyD
         sess_ambr_dl_bps: binding.ambr_dl_bps,
         def_five_qi: binding.five_qi,
         arp_priority_level: binding.arp_priority_level,
+        pcc_rules: binding.pcc_decisions.rules(binding.five_qi),
+        pcc_decisions: binding.pcc_decisions.clone(),
         ..policy::PolicyDecision::config_default()
     }
 }
@@ -13460,6 +13467,8 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
                 b.ambr_dl_bps = dec.sess_ambr_dl_bps;
                 b.five_qi = dec.def_five_qi;
                 b.arp_priority_level = dec.arp_priority_level;
+                // #2313: the merged PCC rules, so the next notify merges onto them.
+                b.pcc_decisions = dec.pcc_decisions.clone();
             }
         }
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
@@ -13733,6 +13742,9 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // value the session enforces, read under the lock, so an UpdateNotify applied while
     // the update was in flight is the base. Before, it was parsed from the config
     // default, and an answer with no `sessRules` reset the Session-AMBR and 5QI.
+    // #2313: only then does `decision` carry the session's PCC rules; without an
+    // answer it is the subscription's, which has none, and must not replace them.
+    let pcf_answered = answer.is_some();
     if let Some(json) = answer {
         let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| binding.clone());
         decision = policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json);
@@ -13775,6 +13787,9 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                 b.ambr_ul_bps = decision.sess_ambr_ul_bps;
                 b.ambr_dl_bps = decision.sess_ambr_dl_bps;
                 b.five_qi = decision.def_five_qi;
+                if pcf_answered {
+                    b.pcc_decisions = decision.pcc_decisions.clone();
+                }
             }
         }
         // The session carries the AMBR the Retrieve and the EPS-interworking encoders
@@ -19465,6 +19480,7 @@ mod tests {
                         arp_priority_level: 8,
                         ambr_ul_bps: 100_000_000,
                         ambr_dl_bps: 100_000_000,
+                        pcc_decisions: policy::PccDecisions::default(),
                         // No AMF callback URI: nothing to notify, and no
                         // N1N2MessageTransfer is attempted.
                         sm_context_status_uri: None,
@@ -35414,6 +35430,401 @@ mod tests {
 
         listener.abort();
         upf_task.abort();
+    }
+
+    /// The PCC rules the binding holds, `(id, precedence, MBR DL)` in id order (#2313).
+    fn held_pcc_rules_2313(sm_context_ref: &str) -> Vec<(String, u32, Option<u64>)> {
+        let b = lookup_policy_binding(sm_context_ref).expect("binding");
+        b.pcc_decisions
+            .rules(b.five_qi)
+            .into_iter()
+            .map(|r| (r.id, r.precedence, r.mbr_dl_bps))
+            .collect()
+    }
+
+    /// pcfd's AF media component for flows from `server`, at `mbr_dl` downlink.
+    fn af_component_2313(
+        n: u32,
+        server: &str,
+        mbr_dl: &str,
+    ) -> nextgcore_pcfd::npcf_handler::MediaComponent {
+        use nextgcore_pcfd::npcf_handler::{MediaComponent, MediaSubComponent, MediaType};
+        MediaComponent {
+            med_comp_n: n,
+            med_type: MediaType::Video,
+            mar_bw_dl: Some(mbr_dl.to_string()),
+            mar_bw_ul: Some("1 Mbps".to_string()),
+            qos_ref: Some("9".to_string()),
+            med_sub_comps: vec![MediaSubComponent {
+                f_num: 1,
+                f_descs: vec![format!("permit out ip from {server} to assigned")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// #2313 through the real SBI router and a stub UPF, every decision built by
+    /// pcfd's own builders (a dev-dependency), so the producer's shapes are the ones
+    /// merged: the create's default rule (`build_sm_policy_decision`), two AF rules
+    /// (`media_components_to_pcc`, `build_af_sm_policy_notification`), pcfd's
+    /// re-evaluation notify restating only the subscription rules, a modified AF
+    /// rule, and the removal of one (`build_af_removal_notification`). After each,
+    /// the binding holds the rule set TS 29.512 §4.2.6.1 gives, and the N4 message
+    /// the notify sends is decoded: the Session-AMBR QER update, and no PDR (PCC
+    /// rules are enforced on N4 by #2315, behind its knob).
+    ///
+    /// REVERT-VERIFIED: with `enforced_policy_decision` holding no PCC rule again,
+    /// step 1 forgets the create's default rule, which the AF notify omits; with
+    /// `continue` on a null entry again, step 4 still holds the removed rule; with
+    /// each entry of the decision pushed again (the code before #2313), the binding
+    /// holds no rule at all.
+    #[tokio::test]
+    async fn the_pcc_rules_of_a_session_follow_pcfd_s_decisions_2313() {
+        use nextgcore_pcfd::npcf_handler::{
+            build_af_removal_notification, build_af_sm_policy_notification,
+            media_components_to_pcc, AscReqData,
+        };
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+        smf_context_init(64, 256, 512);
+        let (upf, seen, upf_task) = modification_recording_upf_1387().await;
+        let (_client, listener) = client_behind_the_real_listener(upf).await;
+        let sm_context_ref = seed_notified_session_1387("imsi-001010000002313", 23, 0x2313);
+
+        // The create answer pcfd builds for a subscription with no PCC rule: its
+        // default rule, held on the binding as the establishment holds it.
+        let subscription = |ambr_dl: u64| nextgcore_pcfd::nudr_handler::SessionData {
+            qos_index: 6,
+            arp_priority_level: 8,
+            arp_preempt_cap: false,
+            arp_preempt_vuln: true,
+            ambr_uplink: 30_000_000,
+            ambr_downlink: ambr_dl,
+            pcc_rules: Vec::new(),
+        };
+        let decision_of = |ambr_dl: u64| {
+            let parts = nextgcore_pcfd::sm_policy_build::build_sm_policy_decision(
+                "pol-1387",
+                &subscription(ambr_dl),
+            );
+            serde_json::json!({
+                "sessRules": parts.sess_rules,
+                "pccRules": parts.pcc_rules,
+                "qosDecs": parts.qos_decs,
+                "chgDecs": parts.chg_decs,
+                "traffContDecs": parts.traff_cont_decs,
+            })
+        };
+        let created = policy::parse_sm_policy_decision("pol-1387", &decision_of(70_000_000));
+        if let Ok(ctx) = smf_self().read() {
+            if let Ok(mut bindings) = ctx.policy_bindings.write() {
+                bindings
+                    .get_mut(&sm_context_ref)
+                    .expect("binding")
+                    .pcc_decisions = created.pcc_decisions;
+            }
+        }
+        let default_rule = "PccRule-default-pol-1387".to_string();
+
+        let notify = |body: serde_json::Value| {
+            let reference = sm_context_ref.clone();
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().clear();
+                let request = SbiRequest::post(sm_policy_notify_path(&reference, "update"))
+                    .with_body(body.to_string(), "application/json");
+                assert_eq!(smf_sbi_request_handler(request).await.status, 204);
+                let bodies = seen.lock().unwrap().clone();
+                assert_eq!(bodies.len(), 1, "one Session Modification");
+                assert!(
+                    pfcp_path::find_ie(&bodies[0], n4_build::pfcp_ie::CREATE_PDR).is_none()
+                        && pfcp_path::find_ie(&bodies[0], n4_build::pfcp_ie::REMOVE_PDR).is_none(),
+                    "#2313 alone puts no PCC rule on N4"
+                );
+                updated_qer_mbr_1387(&bodies[0]).expect("Update QER with an MBR")
+            }
+        };
+
+        // 1. An AF installs two media components: two AF rules beside the default.
+        let mut pcf_sess = nextgcore_pcfd::context::PcfSess::new(1, 1, 23);
+        pcf_sess.sm_policy_id = "pol-1387".to_string();
+        let mut asc = AscReqData {
+            med_components: vec![
+                af_component_2313(1, "10.45.0.1", "10 Mbps"),
+                af_component_2313(2, "10.45.0.2", "20 Mbps"),
+            ],
+            ..Default::default()
+        };
+        pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
+        let (a, b) = (
+            pcf_sess.af_pcc_rules[0].pcc_rule_id.clone(),
+            pcf_sess.af_pcc_rules[1].pcc_rule_id.clone(),
+        );
+        notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        // pcfd's default rule references its default QosData, whose MBR is the
+        // Session-AMBR (`build_sm_policy_decision`).
+        assert_eq!(
+            held_pcc_rules_2313(&sm_context_ref),
+            vec![
+                (a.clone(), 101, Some(10_000_000)),
+                (b.clone(), 102, Some(20_000_000)),
+                (default_rule.clone(), 255, Some(70_000_000)),
+            ]
+        );
+
+        // 2. pcfd's re-evaluation (a subscription change) restates its own rules
+        // only, with a new AMBR: the AF rules it omits stay in force.
+        let qer = notify(serde_json::json!({
+            "resourceUri": "http://pcf/npcf-smpolicycontrol/v1/sm-policies/pol-1387",
+            "smPolicyDecision": decision_of(90_000_000),
+        }))
+        .await;
+        assert_eq!(
+            qer,
+            (30_000_000, 90_000_000),
+            "the new Session-AMBR on the QER"
+        );
+        assert_eq!(
+            held_pcc_rules_2313(&sm_context_ref),
+            vec![
+                (a.clone(), 101, Some(10_000_000)),
+                (b.clone(), 102, Some(20_000_000)),
+                (default_rule.clone(), 255, Some(90_000_000)),
+            ],
+            "rules a delta omits remain (TS 29.512 §4.2.6.1); the restated one changed"
+        );
+
+        // 3. The AF lowers component 1 to 5 Mbps; pcfd restates both AF rules.
+        asc.med_components[0] = af_component_2313(1, "10.45.0.1", "5 Mbps");
+        pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
+        notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        assert_eq!(
+            held_pcc_rules_2313(&sm_context_ref),
+            vec![
+                (a.clone(), 101, Some(5_000_000)),
+                (b.clone(), 102, Some(20_000_000)),
+                (default_rule.clone(), 255, Some(90_000_000)),
+            ],
+            "the modified rule is held once, with its new MBR"
+        );
+
+        // 4. The AF drops component 2: pcfd's removal notification nulls its rule.
+        let removed = vec![pcf_sess.af_pcc_rules.remove(1)];
+        notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+        assert_eq!(
+            held_pcc_rules_2313(&sm_context_ref),
+            vec![
+                (a, 101, Some(5_000_000)),
+                (default_rule, 255, Some(90_000_000)),
+            ],
+            "the null entry removed the rule"
+        );
+
+        listener.abort();
+        upf_task.abort();
+    }
+
+    /// #2313 review MAJOR 2: an `UpdateSMContext` (`RES_MO_RE`) whose PCF answer
+    /// modifies one rule and removes another writes the merged `pcc_decisions` back to
+    /// the binding, so a later `UpdateNotify` that names neither keeps the modification
+    /// and does not resurrect the removed rule.
+    ///
+    /// REVERT-VERIFIED: without `b.pcc_decisions = decision.pcc_decisions.clone()` on
+    /// `handle_sm_context_update_inner`, `R1` stays 10 Mbps and `R2` returns after the
+    /// notify.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_sm_context_pcf_answer_writes_back_its_pcc_rule_delta_2313() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        smf_context_init(64, 256, 512);
+
+        let r = seed_authorised_1399("imsi-001010000002314", 24, "pol-2313u");
+        let mut initial = policy::PccDecisions::default();
+        initial.apply(&serde_json::json!({
+            "pccRules": {
+                "R1": {
+                    "pccRuleId": "R1",
+                    "precedence": 101,
+                    "flowInfos": [{ "flowDescription": "permit out ip from 192.0.2.1 to assigned", "flowDirection": "DOWNLINK" }],
+                    "refQosData": ["Q1"]
+                },
+                "R2": {
+                    "pccRuleId": "R2",
+                    "precedence": 102,
+                    "flowInfos": [{ "flowDescription": "permit out ip from 192.0.2.2 to assigned", "flowDirection": "DOWNLINK" }],
+                    "refQosData": ["Q2"]
+                }
+            },
+            "qosDecs": {
+                "Q1": { "qosId": "Q1", "5qi": 9, "maxbrDl": "10 Mbps" },
+                "Q2": { "qosId": "Q2", "5qi": 9, "maxbrDl": "20 Mbps" }
+            }
+        }));
+        if let Ok(ctx) = smf_self().read() {
+            if let Ok(mut bindings) = ctx.policy_bindings.write() {
+                bindings.get_mut(&r).expect("binding").pcc_decisions = initial;
+            }
+        }
+
+        let (pcf, gate, _seen) = spawn_gated_pcf_1399(Some(serde_json::json!({
+            "pccRules": {
+                "R1": { "refQosData": ["Q1"] },
+                "R2": null
+            },
+            "qosDecs": {
+                "Q1": { "qosId": "Q1", "maxbrDl": "5 Mbps" }
+            }
+        })))
+        .await;
+        let answer_loop = tokio::spawn({
+            let g = gate.clone();
+            async move {
+                loop {
+                    g.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            }
+        });
+        let resp = handle_sm_context_update(&r, &ue_modification_1399(&r, 24)).await;
+        answer_loop.abort();
+        std::env::remove_var("PCF_URI");
+        pcf.stop().await.ok();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            held_pcc_rules_2313(&r),
+            vec![("R1".to_string(), 101, Some(5_000_000))],
+            "UpdateSMContext wrote back the modified R1 and removed R2"
+        );
+
+        let notify_resp = handle_sm_policy_notify(&r, &notify_60_65_1399(&r)).await;
+        assert_eq!(notify_resp.status, 204);
+        assert_eq!(
+            held_pcc_rules_2313(&r),
+            vec![("R1".to_string(), 101, Some(5_000_000))],
+            "a notify naming neither keeps R1 at 5 Mbps and does not resurrect R2"
+        );
+    }
+
+    /// #2313 review MAJOR 2: an SDM notification without a PCF answer (either a PCF 5xx
+    /// or a session with no `sm_policy_id`) preserves the binding's `pcc_decisions` (`if
+    /// pcf_answered`), while a 200 PCF answer merges and writes back its PCC rule delta.
+    ///
+    /// REVERT-VERIFIED: making the SDM `b.pcc_decisions` write-back unconditional wipes
+    /// `R1` on the `!pcf_answered` leg.
+    #[tokio::test]
+    async fn an_sdm_notification_keeps_pcc_rules_without_a_pcf_answer_and_merges_with_one_2313() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udm_srv, _seen) = spawn_recording_udm(sm_data_with("40 Mbps", "80 Mbps", 6)).await;
+        udm::set_for_test(true);
+        smf_context_init(64, 256, 512);
+
+        let mut initial = policy::PccDecisions::default();
+        initial.apply(&serde_json::json!({
+            "pccRules": {
+                "R1": {
+                    "pccRuleId": "R1",
+                    "precedence": 101,
+                    "flowInfos": [{ "flowDescription": "permit out ip from 192.0.2.1 to assigned", "flowDirection": "DOWNLINK" }],
+                    "refQosData": ["Q1"]
+                },
+                "R2": {
+                    "pccRuleId": "R2",
+                    "precedence": 102,
+                    "flowInfos": [{ "flowDescription": "permit out ip from 192.0.2.2 to assigned", "flowDirection": "DOWNLINK" }],
+                    "refQosData": ["Q2"]
+                }
+            },
+            "qosDecs": {
+                "Q1": { "qosId": "Q1", "5qi": 9, "maxbrDl": "10 Mbps" },
+                "Q2": { "qosId": "Q2", "5qi": 9, "maxbrDl": "20 Mbps" }
+            }
+        }));
+        let seed_with_rules = |supi: &str, psi: u8, pol: Option<&str>| {
+            let r = seed_authorised_1399(supi, psi, pol.unwrap_or("pol-none"));
+            if let Ok(ctx) = smf_self().read() {
+                if let Ok(mut bindings) = ctx.policy_bindings.write() {
+                    let b = bindings.get_mut(&r).expect("binding");
+                    if pol.is_none() {
+                        b.sm_policy_id = None;
+                    }
+                    b.pcc_decisions = initial.clone();
+                }
+            }
+            r
+        };
+
+        // 1. PCF answers 503: PCC rules unchanged.
+        let (pcf_err, _) = spawn_recording_pcf(Err(503)).await;
+        let supi_err = "imsi-001010000002315";
+        let r_err = seed_with_rules(supi_err, 25, Some("pol-2313-err"));
+        assert_eq!(
+            smf_sbi_request_handler(sdm_notify(&r_err, supi_err))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            held_pcc_rules_2313(&r_err),
+            vec![
+                ("R1".to_string(), 101, Some(10_000_000)),
+                ("R2".to_string(), 102, Some(20_000_000)),
+            ]
+        );
+        pcf_err.stop().await.ok();
+
+        // 2. No PCF association (`pcf_answered == false` reaches the write-back): the
+        // `if pcf_answered` guard keeps the held rules instead of replacing them with
+        // the subscription-only decision.
+        let supi_no_pcf = "imsi-001010000002316";
+        let r_no_pcf = seed_with_rules(supi_no_pcf, 26, None);
+        assert_eq!(
+            smf_sbi_request_handler(sdm_notify(&r_no_pcf, supi_no_pcf))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            held_pcc_rules_2313(&r_no_pcf),
+            vec![
+                ("R1".to_string(), 101, Some(10_000_000)),
+                ("R2".to_string(), 102, Some(20_000_000)),
+            ],
+            "if pcf_answered prevents subscription-only decision from clearing held rules"
+        );
+
+        // 3. PCF answers 200 with a rule delta: merged onto the held rules and written back.
+        let (pcf_ok, _) = spawn_recording_pcf_with(Ok(serde_json::json!({
+            "pccRules": { "R1": { "refQosData": ["Q1"] }, "R2": null },
+            "qosDecs": { "Q1": { "qosId": "Q1", "maxbrDl": "5 Mbps" } }
+        })))
+        .await;
+        let supi_ok = "imsi-001010000002317";
+        let r_ok = seed_with_rules(supi_ok, 27, Some("pol-2313-ok"));
+        assert_eq!(
+            smf_sbi_request_handler(sdm_notify(&r_ok, supi_ok))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            held_pcc_rules_2313(&r_ok),
+            vec![("R1".to_string(), 101, Some(5_000_000))],
+            "SDM PCF answer merges and writes back PCC rules"
+        );
+
+        std::env::remove_var("PCF_URI");
+        udm::set_for_test(false);
+        std::env::remove_var("UDM_SBI_ADDR");
+        std::env::remove_var("UDM_SBI_PORT");
+        pcf_ok.stop().await.ok();
+        udm_srv.stop().await.ok();
     }
 
     // ---- #1385: a PCF-changed Session-AMBR / 5QI reaches the UE and the NG-RAN ----

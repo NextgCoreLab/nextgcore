@@ -1735,6 +1735,10 @@ pub struct PolicyBinding {
     /// Authorized session AMBR (bps)
     pub ambr_ul_bps: u64,
     pub ambr_dl_bps: u64,
+    /// #2313: the PCF's PCC rules in force and the decisions they reference, merged
+    /// decision by decision (TS 29.512 §4.2.6.1), so the next delta is merged onto
+    /// them. Empty for a session with no PCF, and in a snapshot written before.
+    pub pcc_decisions: crate::policy::PccDecisions,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2017,6 +2021,8 @@ impl PolicyBinding {
             arp_priority_level: 8,
             ambr_ul_bps: 0,
             ambr_dl_bps: 0,
+            // #2313: written before it existed, when no PCC rule was held anyway.
+            pcc_decisions: crate::policy::PccDecisions::default(),
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,

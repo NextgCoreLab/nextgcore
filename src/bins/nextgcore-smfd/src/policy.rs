@@ -93,6 +93,159 @@ pub struct PccRule {
     pub has_charging: bool,
 }
 
+/// The PCC-rule part of the PCF's decisions for one session, as the PCF wrote it
+/// (#2313): the `pccRules` map and the decision maps a PCC rule references, each
+/// entry merged decision by decision.
+///
+/// TS 29.512 §4.2.6.1: the create answer carries "a full description of all policy
+/// decision(s)"; an UpdateNotify or an Update answer carries only "the changes ...
+/// with respect to the last provided policy decision(s)". In a map attribute:
+/// - a new id adds an entry "with the complete content";
+/// - an existing id modifies its entry with what changed (bullets 1 to 6: an
+///   attribute left out keeps its value, `null` deletes it, an array is replaced);
+/// - `null` as the value deletes the entry;
+/// - an unmodified entry is not provided at all.
+///
+/// And a PCC rule's `qosDecs` entry is provided only "if it has not been previously
+/// provided" (§4.2.6.2.1), so a rule is resolved against the QoS decisions held, not
+/// those of one decision. The rules a session enforces are therefore this state,
+/// never one decision on its own. Before #2313 a `null` entry was skipped, a
+/// modified rule was pushed a second time, and the binding held no rules at all, so
+/// each notify started from none.
+///
+/// Held on the session's policy binding and persisted with it (#191), so a later
+/// decision, also after a restart, merges onto what is in force.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PccDecisions {
+    /// `pccRules`, by PCC rule id.
+    pub pcc_rules: serde_json::Map<String, serde_json::Value>,
+    /// `qosDecs`, by QoS decision id (a rule's `refQosData`).
+    pub qos_decs: serde_json::Map<String, serde_json::Value>,
+    /// `traffContDecs`, by traffic control decision id (a rule's `refTcData`).
+    pub traff_cont_decs: serde_json::Map<String, serde_json::Value>,
+    /// `chgDecs`, by charging decision id (a rule's `refChgData`).
+    pub chg_decs: serde_json::Map<String, serde_json::Value>,
+}
+
+impl PccDecisions {
+    /// Merge the members decision `json` carries onto this state (TS 29.512
+    /// §4.2.6.1); a member it leaves out leaves its map as it is.
+    pub fn apply(&mut self, json: &serde_json::Value) {
+        for (name, map) in [
+            ("pccRules", &mut self.pcc_rules),
+            ("qosDecs", &mut self.qos_decs),
+            ("traffContDecs", &mut self.traff_cont_decs),
+            ("chgDecs", &mut self.chg_decs),
+        ] {
+            match json.get(name) {
+                // Bullet 5: the attribute itself is deleted (`pccRules` and `chgDecs`
+                // are nullable), so every entry goes.
+                Some(serde_json::Value::Null) => map.clear(),
+                Some(serde_json::Value::Object(delta)) => {
+                    for (id, entry) in delta {
+                        if entry.is_null() {
+                            map.remove(id);
+                        } else {
+                            merge_patch(
+                                map.entry(id.clone()).or_insert(serde_json::Value::Null),
+                                entry,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The PCC rules in force, each resolved against the decisions it references,
+    /// in rule-id order whatever order the decisions named them in. `def_five_qi` is
+    /// the 5QI of a rule whose QoS decision is not held.
+    pub fn rules(&self, def_five_qi: u8) -> Vec<PccRule> {
+        let mut rules: Vec<PccRule> = self
+            .pcc_rules
+            .iter()
+            .map(|(id, rule)| self.resolve(id, rule, def_five_qi))
+            .collect();
+        rules.sort_by(|a, b| a.id.cmp(&b.id));
+        rules
+    }
+
+    fn resolve(&self, id: &str, rule: &serde_json::Value, def_five_qi: u8) -> PccRule {
+        let first_ref = |member: &str| {
+            rule.get(member)
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+        };
+        let mut r = PccRule {
+            id: id.to_string(),
+            precedence: rule
+                .get("precedence")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(255) as u32,
+            five_qi: def_five_qi,
+            flow_enabled: true,
+            ..Default::default()
+        };
+        for fi in rule
+            .get("flowInfos")
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
+        {
+            if let Some(d) = fi.get("flowDescription").and_then(|v| v.as_str()) {
+                r.flow_descriptions.push(d.to_string());
+            }
+        }
+        if let Some(q) = first_ref("refQosData").and_then(|q| self.qos_decs.get(q)) {
+            if let Some(v) = q.get("5qi").and_then(|v| v.as_u64()) {
+                r.five_qi = v as u8;
+            }
+            let rate = |member: &str| {
+                q.get(member)
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_bitrate)
+            };
+            r.mbr_ul_bps = rate("maxbrUl");
+            r.mbr_dl_bps = rate("maxbrDl");
+            r.gbr_ul_bps = rate("gbrUl");
+            r.gbr_dl_bps = rate("gbrDl");
+        }
+        if let Some(tc) = first_ref("refTcData").and_then(|t| self.traff_cont_decs.get(t)) {
+            r.flow_enabled = tc
+                .get("flowStatus")
+                .and_then(|v| v.as_str())
+                .map(|s| s != "DISABLED" && s != "REMOVED")
+                .unwrap_or(true);
+        }
+        r.has_charging = first_ref("refChgData").is_some_and(|c| self.chg_decs.contains_key(c));
+        r
+    }
+}
+
+/// RFC 7396 merge patch of `patch` onto `target`: an object is merged member by
+/// member, a `null` member deletes, anything else replaces. It is TS 29.512
+/// §4.2.6.1's bullets 1 to 6 for one map entry.
+pub(crate) fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    let serde_json::Value::Object(p) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = serde_json::Value::Object(Default::default());
+    }
+    let t = target.as_object_mut().expect("an object");
+    for (k, v) in p {
+        if v.is_null() {
+            t.remove(k);
+        } else {
+            merge_patch(t.entry(k.clone()).or_insert(serde_json::Value::Null), v);
+        }
+    }
+}
+
 /// Parsed SM policy decision applied to N1 (NAS) and N4 (PFCP QER/PDR)
 #[derive(Debug, Clone)]
 pub struct PolicyDecision {
@@ -101,7 +254,11 @@ pub struct PolicyDecision {
     pub sess_ambr_dl_bps: u64,
     pub def_five_qi: u8,
     pub arp_priority_level: u8,
+    /// The PCC rules in force: [`PccDecisions::rules`] of `pcc_decisions`, plus the
+    /// SMF's own XR rule ([`PolicyDecision::ensure_xr_for_dnn`]).
     pub pcc_rules: Vec<PccRule>,
+    /// #2313: the PCF's PCC-rule decisions in force for the session, merged.
+    pub pcc_decisions: PccDecisions,
     pub triggers: Vec<String>,
     /// True when this decision is the documented config-default fallback
     /// (no PCF configured), not an authorized PCF decision.
@@ -357,6 +514,7 @@ impl PolicyDecision {
             def_five_qi: 9,
             arp_priority_level: 8,
             pcc_rules: Vec::new(),
+            pcc_decisions: PccDecisions::default(),
             triggers: Vec::new(),
             is_config_default: true,
             // No PCF means no TSC authorisation. There is deliberately no local
@@ -1575,11 +1733,12 @@ pub fn parse_sm_policy_decision(sm_policy_id: &str, json: &serde_json::Value) ->
 /// rules (an AF or TSC decision) reset the live Session-AMBR and default 5QI to the
 /// config defaults.
 ///
-/// Only the SESSION-RULE members (Session-AMBR, default 5QI, ARP) are merged: they are
-/// the members a session holds between notifies (on its policy binding). PCC rules and
-/// the TSC containers are taken from the notify as they stand -- the binding stores
-/// neither, so there is nothing to merge them onto; the TSC containers are acted on
-/// only when the notify carries some, which makes "as they stand" the delta.
+/// The SESSION-RULE members (Session-AMBR, default 5QI, ARP) and, since #2313, the PCC
+/// rules with the decisions they reference ([`PccDecisions`]) are merged: they are
+/// the members a session holds between notifies (on its policy binding). The TSC
+/// containers are taken from the notify as they stand -- the binding does not store
+/// them, so there is nothing to merge them onto; they are acted on only when the
+/// notify carries some, which makes "as they stand" the delta.
 ///
 /// A `null` session rule is removed, never read as one. With no replacement in the
 /// same notify, the session keeps enforcing the values it has: a PDU session always
@@ -1634,89 +1793,24 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
         }
     }
 
-    // QoS decisions referenced by PCC rules
-    let qos_decs = json.get("qosDecs").and_then(|v| v.as_object());
-    // Traffic-control decisions (traffContDecs) referenced by PCC rules
-    let tc_decs = json.get("traffContDecs").and_then(|v| v.as_object());
-    let chg_decs = json.get("chgDecs").and_then(|v| v.as_object());
-
-    if let Some(pcc) = json.get("pccRules").and_then(|v| v.as_object()) {
-        for (id, rule) in pcc {
-            if rule.is_null() {
-                continue; // rule removal entry
-            }
-            let mut r = PccRule {
-                id: id.clone(),
-                precedence: rule
-                    .get("precedence")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(255) as u32,
-                five_qi: dec.def_five_qi,
-                flow_enabled: true,
-                ..Default::default()
-            };
-            for fi in rule
-                .get("flowInfos")
-                .and_then(|v| v.as_array())
-                .map(|a| a.as_slice())
-                .unwrap_or(&[])
-            {
-                if let Some(d) = fi.get("flowDescription").and_then(|v| v.as_str()) {
-                    r.flow_descriptions.push(d.to_string());
-                }
-            }
-            if let Some(qref) = rule
-                .get("refQosData")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-            {
-                if let Some(q) = qos_decs.and_then(|m| m.get(qref)) {
-                    if let Some(v) = q.get("5qi").and_then(|v| v.as_u64()) {
-                        r.five_qi = v as u8;
-                    }
-                    r.mbr_ul_bps = q
-                        .get("maxbrUl")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_bitrate);
-                    r.mbr_dl_bps = q
-                        .get("maxbrDl")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_bitrate);
-                    r.gbr_ul_bps = q
-                        .get("gbrUl")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_bitrate);
-                    r.gbr_dl_bps = q
-                        .get("gbrDl")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_bitrate);
-                }
-            }
-            if let Some(tref) = rule
-                .get("refTcData")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-            {
-                if let Some(tc) = tc_decs.and_then(|m| m.get(tref)) {
-                    r.flow_enabled = tc
-                        .get("flowStatus")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s != "DISABLED" && s != "REMOVED")
-                        .unwrap_or(true);
-                }
-            }
-            r.has_charging = rule
-                .get("refChgData")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(|cref| chg_decs.map(|m| m.contains_key(cref)).unwrap_or(false))
-                .unwrap_or(false);
-            dec.pcc_rules.push(r);
-        }
-    }
+    // #2313: the PCC rules and the decisions they reference, merged by id onto what
+    // the session holds (TS 29.512 §4.2.6.1), then resolved. Re-derived whole, so a
+    // rule is in the set once, a removed one is gone and an omitted one stays. The
+    // SMF's own rules (the XR rule of `ensure_xr_for_dnn`) are not the PCF's to
+    // remove: they stay, unless the PCF now names the same id, whose rule replaces it.
+    let own: Vec<PccRule> = dec
+        .pcc_rules
+        .iter()
+        .filter(|r| !dec.pcc_decisions.pcc_rules.contains_key(&r.id))
+        .cloned()
+        .collect();
+    dec.pcc_decisions.apply(json);
+    let mut rules = dec.pcc_decisions.rules(dec.def_five_qi);
+    rules.extend(
+        own.into_iter()
+            .filter(|r| !dec.pcc_decisions.pcc_rules.contains_key(&r.id)),
+    );
+    dec.pcc_rules = rules;
 
     if let Some(triggers) = json.get("policyCtrlReqTriggers").and_then(|v| v.as_array()) {
         dec.triggers = triggers
@@ -3871,6 +3965,286 @@ mod tests {
             enforced(&merge_sm_policy_decision(current, &replaced)),
             (1_000_000, 2_000_000, 6, 4)
         );
+    }
+
+    // ---- #2313: the pccRules delta is merged by id ----
+
+    /// A PCC rule shaped as pcfd's `AfPccRule::to_json` writes one (#2313).
+    fn af_rule_2313(id: &str, precedence: u32, desc: &str, qos_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "pccRuleId": id,
+            "precedence": precedence,
+            "flowInfos": [{
+                "flowDescription": desc,
+                "flowDirection": "DOWNLINK",
+                "packFiltId": format!("pf-{id}-0-0"),
+            }],
+            "refQosData": [qos_id],
+            "flowStatus": "ENABLED",
+        })
+    }
+
+    /// The QosData pcfd's `QosData::to_json` writes for it.
+    fn af_qos_2313(qos_id: &str, maxbr_dl: &str) -> serde_json::Value {
+        serde_json::json!({ "qosId": qos_id, "5qi": 9, "maxbrUl": "1 Mbps", "maxbrDl": maxbr_dl })
+    }
+
+    /// A create answer carrying rules A (precedence 101) and B (102), 10 and 20 Mbps.
+    fn created_2313() -> PolicyDecision {
+        parse_sm_policy_decision(
+            "pol-2313",
+            &serde_json::json!({
+                "pccRules": {
+                    "A": af_rule_2313("A", 101, "permit out ip from 10.45.0.1 to assigned", "qA"),
+                    "B": af_rule_2313("B", 102, "permit out ip from 10.45.0.2 to assigned", "qB"),
+                },
+                "qosDecs": {
+                    "qA": af_qos_2313("qA", "10 Mbps"),
+                    "qB": af_qos_2313("qB", "20 Mbps"),
+                },
+            }),
+        )
+    }
+
+    fn ids_2313(d: &PolicyDecision) -> Vec<&str> {
+        d.pcc_rules.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    fn rule_2313<'a>(d: &'a PolicyDecision, id: &str) -> &'a PccRule {
+        d.pcc_rules
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("rule {id} in {:?}", ids_2313(d)))
+    }
+
+    /// #2313: a `null` entry removes the rule (TS 29.512 §4.2.6.1, §4.2.6.2.1: "for
+    /// deactivating or removing a PCC rule, the map entry value shall be set to
+    /// NULL").
+    ///
+    /// REVERT-VERIFIED: with `continue` for a null entry again, `left: ["A", "B"]`.
+    #[test]
+    fn a_null_pcc_rule_entry_removes_the_rule_2313() {
+        let dec = created_2313();
+        assert_eq!(ids_2313(&dec), ["A", "B"]);
+        let dec = merge_sm_policy_decision(
+            dec,
+            &serde_json::json!({ "pccRules": { "A": null }, "qosDecs": { "qA": null } }),
+        );
+        assert_eq!(ids_2313(&dec), ["B"], "the removed rule is gone");
+        assert!(!dec.pcc_decisions.qos_decs.contains_key("qA"));
+        // `pccRules: null` (the attribute is nullable): every rule goes.
+        let dec = merge_sm_policy_decision(dec, &serde_json::json!({ "pccRules": null }));
+        assert!(dec.pcc_rules.is_empty(), "{:?}", ids_2313(&dec));
+    }
+
+    /// #2313: an existing id modifies its rule, once, and what the modification
+    /// leaves out keeps its value (TS 29.512 §4.2.6.1 bullets 1-6); a modified QoS
+    /// decision changes the rule that references it although the rule is not
+    /// restated.
+    ///
+    /// REVERT-VERIFIED: with each entry of the decision pushed again (the code before
+    /// #2313), "no duplicate of A" fails `left: ["A", "B", "A"]`; with a whole-entry
+    /// replace in place of the merge patch, `A` loses its flow description.
+    #[test]
+    fn a_modified_pcc_rule_is_held_once_and_keeps_what_it_omits_2313() {
+        let dec = merge_sm_policy_decision(
+            created_2313(),
+            &serde_json::json!({ "pccRules": { "A": { "pccRuleId": "A", "precedence": 90 } } }),
+        );
+        assert_eq!(ids_2313(&dec), ["A", "B"], "no duplicate of A");
+        let a = rule_2313(&dec, "A");
+        assert_eq!(a.precedence, 90, "the modified attribute");
+        assert_eq!(
+            a.flow_descriptions,
+            ["permit out ip from 10.45.0.1 to assigned"],
+            "flowInfos, not restated, remain"
+        );
+        assert_eq!(
+            a.mbr_dl_bps,
+            Some(10_000_000),
+            "refQosData, not restated, remains"
+        );
+
+        // Only the QoS decision changes: the rule it is referenced from follows.
+        let dec = merge_sm_policy_decision(
+            dec,
+            &serde_json::json!({ "qosDecs": { "qA": { "qosId": "qA", "maxbrDl": "5 Mbps" } } }),
+        );
+        let a = rule_2313(&dec, "A");
+        assert_eq!(
+            (a.mbr_ul_bps, a.mbr_dl_bps),
+            (Some(1_000_000), Some(5_000_000))
+        );
+        assert_eq!(
+            a.five_qi, 9,
+            "the QoS decision's 5QI, not restated, remains"
+        );
+
+        // A restated array replaces the old one whole (bullet 3).
+        let dec = merge_sm_policy_decision(
+            dec,
+            &serde_json::json!({ "pccRules": { "A": { "flowInfos": [
+                { "flowDescription": "permit out 17 from 10.45.0.9 to assigned" },
+            ]}}}),
+        );
+        assert_eq!(
+            rule_2313(&dec, "A").flow_descriptions,
+            ["permit out 17 from 10.45.0.9 to assigned"]
+        );
+        assert_eq!(dec.pcc_rules.len(), 2);
+    }
+
+    /// #2313, the issue's addendum: a new id is inserted, and a rule a later
+    /// decision omits stays in force ("for an unmodified entry of the map, no entry
+    /// needs to be provided"): notify 1 installs A and B, notify 2 modifies only A,
+    /// and B remains; a notify with no `pccRules` at all keeps both.
+    ///
+    /// REVERT-VERIFIED: with the merge starting from no PCC rule again (as
+    /// `enforced_policy_decision` did), "new ids inserted" fails `left: ["A", "B"]`:
+    /// the create's rule `D`, which notify 1 omits, is forgotten.
+    #[test]
+    fn a_new_rule_is_inserted_and_an_omitted_one_stays_2313() {
+        let created = parse_sm_policy_decision(
+            "pol-2313",
+            &serde_json::json!({
+                "pccRules": { "D": af_rule_2313("D", 255, "permit out ip from any to assigned", "qD") },
+                "qosDecs": { "qD": { "qosId": "qD", "5qi": 9 } },
+            }),
+        );
+        let n1 = merge_sm_policy_decision(
+            created,
+            &serde_json::json!({
+                "pccRules": {
+                    "A": af_rule_2313("A", 101, "permit out ip from 10.45.0.1 to assigned", "qA"),
+                    "B": af_rule_2313("B", 102, "permit out ip from 10.45.0.2 to assigned", "qB"),
+                },
+                "qosDecs": {
+                    "qA": af_qos_2313("qA", "10 Mbps"),
+                    "qB": af_qos_2313("qB", "20 Mbps"),
+                },
+            }),
+        );
+        assert_eq!(ids_2313(&n1), ["A", "B", "D"], "new ids inserted");
+        let n2 = merge_sm_policy_decision(
+            n1,
+            &serde_json::json!({ "pccRules": { "A": { "precedence": 99 } } }),
+        );
+        assert_eq!(ids_2313(&n2), ["A", "B", "D"]);
+        assert_eq!(
+            rule_2313(&n2, "B").mbr_dl_bps,
+            Some(20_000_000),
+            "B as it was"
+        );
+        let n3 = merge_sm_policy_decision(
+            n2,
+            &serde_json::json!({ "sessRules": { "s": { "authSessAmbr": {
+                "uplink": "50 Mbps", "downlink": "60 Mbps" } } } }),
+        );
+        assert_eq!(
+            ids_2313(&n3),
+            ["A", "B", "D"],
+            "a sessRules-only notify keeps them"
+        );
+        assert_eq!(rule_2313(&n3, "A").precedence, 99);
+    }
+
+    /// #2313: the rule set does not depend on the order the decisions list their
+    /// entries in, nor on the order two independent deltas arrive in.
+    ///
+    /// REVERT-VERIFIED: without the sort by id the first assertion fails (`left:
+    /// [A, B]`, `right: [B, A]`): this build's `serde_json::Map` keeps insertion
+    /// order (`preserve_order` is on through the dependency graph).
+    #[test]
+    fn the_merged_rule_set_does_not_depend_on_order_2313() {
+        let one = r#"{"pccRules":{"A":{"precedence":1,"refQosData":["q"]},"B":{"precedence":2}},
+                      "qosDecs":{"q":{"qosId":"q","5qi":7,"maxbrDl":"3 Mbps"}}}"#;
+        let other = r#"{"qosDecs":{"q":{"maxbrDl":"3 Mbps","5qi":7,"qosId":"q"}},
+                        "pccRules":{"B":{"precedence":2},"A":{"refQosData":["q"],"precedence":1}}}"#;
+        let parse = |s: &str| {
+            parse_sm_policy_decision("p", &serde_json::from_str(s).expect("json")).pcc_rules
+        };
+        let ordered = |rules: Vec<PccRule>| {
+            rules
+                .into_iter()
+                .map(|r| (r.id, r.precedence, r.five_qi, r.mbr_dl_bps))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ordered(parse(one)), ordered(parse(other)));
+
+        let d1 = serde_json::json!({ "pccRules": { "A": null, "C": { "precedence": 3 } } });
+        let d2 = serde_json::json!({ "pccRules": { "B": { "precedence": 20 } } });
+        let base = || parse_sm_policy_decision("p", &serde_json::from_str(one).expect("json"));
+        let ab = merge_sm_policy_decision(merge_sm_policy_decision(base(), &d1), &d2);
+        let ba = merge_sm_policy_decision(merge_sm_policy_decision(base(), &d2), &d1);
+        assert_eq!(ordered(ab.pcc_rules.clone()), ordered(ba.pcc_rules));
+        assert_eq!(ids_2313(&ab), ["B", "C"]);
+    }
+
+    /// #2313: the SMF's own XR rule (`ensure_xr_for_dnn`) is held once, whether or
+    /// not the PCF names the same id, and stays across a decision that does not;
+    /// the XR binding consumer (`decision_to_session_policy`) sees each rule once.
+    ///
+    /// REVERT-VERIFIED: with the SMF's rule kept beside the PCF's of the same id,
+    /// `left: ["A", "xr-default-82", "xr-default-82"]`.
+    #[test]
+    fn the_xr_rule_is_held_once_2313() {
+        let mut dec = created_2313();
+        dec.ensure_xr_for_dnn("xr");
+        assert_eq!(ids_2313(&dec), ["A", "B", "xr-default-82"]);
+        // A decision that does not name it: the SMF's rule stays.
+        let dec = merge_sm_policy_decision(dec, &serde_json::json!({ "pccRules": { "B": null } }));
+        assert_eq!(ids_2313(&dec), ["A", "xr-default-82"]);
+        // The PCF names it: its rule replaces the SMF's, once.
+        let dec = merge_sm_policy_decision(
+            dec,
+            &serde_json::json!({
+                "pccRules": { "xr-default-82": { "precedence": 10, "refQosData": ["qx"],
+                    "flowInfos": [{ "flowDescription": "permit out ip from any to assigned" }] } },
+                "qosDecs": { "qx": { "qosId": "qx", "5qi": 82, "maxbrDl": "40 Mbps",
+                    "gbrDl": "20 Mbps" } },
+            }),
+        );
+        assert_eq!(ids_2313(&dec), ["A", "xr-default-82"]);
+        assert_eq!(
+            rule_2313(&dec, "xr-default-82").mbr_dl_bps,
+            Some(40_000_000)
+        );
+        let sp = crate::decision_to_session_policy(&dec);
+        let mut seen: Vec<&str> = sp
+            .pcc_rules
+            .iter()
+            .filter_map(|r| r.id.as_deref())
+            .collect();
+        let n = seen.len();
+        seen.dedup();
+        assert_eq!((n, seen), (2, vec!["A", "xr-default-82"]));
+    }
+
+    /// #2313: the binding's PCC rules survive the durable snapshot (#191), and a
+    /// binding written before #2313 (no `pcc_decisions`) loads with none.
+    ///
+    /// REVERT-VERIFIED: with the member `#[serde(skip)]`, the round trip loses them.
+    #[test]
+    fn a_binding_keeps_its_pcc_rules_across_a_snapshot_2313() {
+        let mut b = crate::context::PolicyBinding::snapshot_default();
+        b.pcc_decisions = created_2313().pcc_decisions;
+        let json = serde_json::to_value(&b).expect("serialise");
+        let back: crate::context::PolicyBinding =
+            serde_json::from_value(json.clone()).expect("deserialise");
+        assert_eq!(back.pcc_decisions, b.pcc_decisions);
+        assert_eq!(
+            back.pcc_decisions
+                .rules(9)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        let mut old = json;
+        old.as_object_mut().expect("object").remove("pcc_decisions");
+        let back: crate::context::PolicyBinding =
+            serde_json::from_value(old).expect("a pre-#2313 binding loads");
+        assert_eq!(back.pcc_decisions, PccDecisions::default());
     }
 }
 
