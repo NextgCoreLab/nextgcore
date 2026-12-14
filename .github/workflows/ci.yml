@@ -1928,9 +1928,21 @@ jobs:
                  tail -80 /tmp/ue.log; exit 1; }
           # CM-IDLE is the state the fire point's precondition is about (TS 24.501
           # §5.6.1): `start_service_request` only runs when the UE is registered AND
-          # idle. Exact `info!` from nextgsim-ue/src/main.rs's RrcConnectionRelease arm.
-          grep -F 'RRC connection released' /tmp/ue.log \
-            || { echo "::error::the UE's NAS was never told the RRC connection was gone, \
+          # idle. Exact `info!` for a suspend in nextgsim-ue/src/main.rs (the
+          # NasMessage::RrcConnectionSuspended case). Since nextgsim #632 a suspend
+          # logs "RRC connection suspended", not "RRC connection released" (a real
+          # release still logs that), and calls `on_rrc_connection_suspended()`:
+          # the NAS signalling connection is released, so the UE goes CM-IDLE, and
+          # the secure exchange is kept for the resume (TS 24.501 §5.3.1.4). Polled
+          # rather than read once: the UE's NAS loop logs it, a different task from
+          # the RRC line the loop above waited for (#2352).
+          for _ in $(seq 1 30); do
+            docker compose logs ue > /tmp/ue.log 2>&1 || true
+            if grep -qF 'RRC connection suspended' /tmp/ue.log; then break; fi
+            sleep 2
+          done
+          grep -F 'RRC connection suspended' /tmp/ue.log \
+            || { echo "::error::the UE's NAS was never told the RRC connection was suspended, \
                  so it is still CM-CONNECTED and will not start a Service Request"; \
                  tail -80 /tmp/ue.log; exit 1; }
           echo "the UE is CM-IDLE (RRC_INACTIVE); originating uplink data on its TUN"
