@@ -633,6 +633,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Every image the repo defines is published
         run: docker/check-release-images.sh
+      # #2350: release.yml releases the tip of the dispatched branch, so its
+      # manifest step must refuse unless that tip IS the validated commit. An
+      # ancestry check passed a branch that had moved on. This runs the step's
+      # own shell, taken from release.yml, against throwaway repositories.
+      - name: release.yml releases only the validated commit
+        run: .github/test-release-validated-commit.sh
 
   manifests:
     # #1098: the #968 squash committed git conflict markers into

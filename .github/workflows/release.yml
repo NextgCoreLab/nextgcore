@@ -27,7 +27,7 @@ on:
         required: true
         type: string
       validated_run_id:
-        description: "CI run id whose validated-pair.json authorises this release (from a green nightly)."
+        description: "CI run id whose validated-pair.json authorises this release (from a green nightly). The dispatched branch must be at the commit it validated."
         required: true
         type: string
       paired_version:
@@ -59,11 +59,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Full history: the notes are generated from `git log <prev-tag>..<sha>`,
-      # and the ancestry check needs the graph. A shallow clone has neither.
+      # and a refusal names the commits past the validated sha. A shallow clone
+      # has neither. No `ref:`, so HEAD is the commit the dispatched branch was
+      # at when the run was triggered (a re-run of the same run keeps it): the
+      # commit the bump goes on, and the one the pair step compares (#2350).
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # A second tag on one pair is not a release. Checked before anything is
+      # written, so a re-dispatch of an already-released pair stops early rather
+      # than failing halfway through with a tag created and no Release published.
+      # FIRST, before the manifest is read (#2350): once a release has pushed its
+      # tag, the branch is at that release's bump commit, and the pair step would
+      # refuse it too, for a reason that says less than this one.
+      - name: Refuse to re-release an existing tag
+        run: |
+          set -euo pipefail
+          tag='${{ inputs.version }}'
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "::error::tag ${tag} already exists. A release is not re-runnable;"
+            echo "choose a new version or delete the tag deliberately."
+            echo "If the run that pushed it failed before it finished, see"
+            echo "docs/ci-and-release.md, \"If a release run fails after its push\"."
+            exit 1
+          fi
+          echo "tag ${tag} is free."
 
       # The manifest is the AUTHORISATION. Without it this workflow has no
       # evidence the commit it is about to tag was ever tested against a
@@ -88,7 +110,10 @@ jobs:
             echo "did not validate a pair. Refusing to release."
             exit 1
           fi
-          cat "$f"
+          # #2350: shown through jq, not cat. A file that does not parse stops the
+          # step here without being printed, and what is printed is JSON, with
+          # every string quoted.
+          jq . "$f"
           core=$(jq -re '.nextgcore_sha' "$f")
           sim=$(jq -re '.nextgsim_sha' "$f")
           run_url=$(jq -re '.run_url' "$f")
@@ -100,32 +125,78 @@ jobs:
               exit 1
             fi
           done
-          # The validated sha may have been reverted or force-pushed out since the
-          # nightly ran. Tagging a commit no longer on the branch would publish a
-          # release of code that is not in the history.
-          if ! git merge-base --is-ancestor "$core" HEAD; then
-            echo "::error::validated nextgcore sha ${core} is NOT an ancestor of ${{ github.ref_name }}."
-            echo "It may have been reverted or force-pushed away. Refusing to release it."
+          # #2350: the three fields are used below and handed to the later steps.
+          # Only the forms ci.yml's record-validated-pair writes get that far: a
+          # full commit sha (40 lowercase hex characters, so never a ref or an
+          # abbreviation) and the URL of a run in this repository. A refusal does
+          # not print the value.
+          for v in "$core" "$sim"; do
+            case "$v" in *[!0123456789abcdef]*) v= ;; esac
+            if [ "${#v}" -ne 40 ]; then
+              echo "::error::manifest: a sha is not 40 lowercase hex characters; refusing."
+              exit 1
+            fi
+          done
+          runs="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/"
+          id=${run_url#"$runs"}
+          case "$id" in *[!0123456789]*) id= ;; esac
+          if [ -z "$id" ] || [ "$run_url" != "${runs}${id}" ]; then
+            echo "::error::manifest: run_url is not ${runs}<run id>; refusing."
+            exit 1
+          fi
+          # #2350: what this workflow releases is HEAD, the commit the dispatched
+          # branch was at when the run was triggered: the bump is committed on it
+          # and the tag goes on that commit. So HEAD must BE the validated sha. An
+          # ancestor is not enough: every commit after it would be tagged without
+          # having been through the E2E, and without a line in the notes, which
+          # stop at the validated sha. The same test refuses a sha that was
+          # reverted or force-pushed away.
+          # .github/test-release-validated-commit.sh runs this step in CI.
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$core" ]; then
+            # The one commit past the validated sha may be this workflow's own:
+            # the version bump of an earlier run, which pushed it and then failed
+            # before it pushed the tag. No CI run finishes that release, so this
+            # case must not get the advice further down.
+            bump=no
+            case "$(git log -1 --format=%s HEAD)" in
+              "chore(release): nextgcore "*)
+                if [ "$(git rev-list --parents -n 1 HEAD)" = "${head} ${core}" ] \
+                  && [ "$(git diff --name-only "$core" HEAD)" = src/Cargo.toml ] \
+                  && [ -z "$(git tag --points-at HEAD)" ]; then
+                  bump=yes
+                fi ;;
+            esac
+            if [ "$bump" = yes ]; then
+              echo "::error::${{ github.ref_name }} is at ${head}, the version-bump commit an earlier run of this workflow pushed on top of the validated commit ${core}. It has no tag: that release was not finished. A new ci.yml run does not finish it; this step's log says what to do."
+              git log -1 --oneline HEAD
+              echo "This commit changes only src/Cargo.toml, its parent is the validated commit and no"
+              echo "tag points at it: an earlier run pushed it and failed before it pushed the tag."
+              echo "Validating this commit and dispatching again would not finish that release:"
+              echo "the version is already in src/Cargo.toml, so the run would have nothing to commit."
+              echo "Finish the release by hand, or undo the bump and start again. Both are in"
+              echo "docs/ci-and-release.md, under \"If a release run fails after its push\"."
+              exit 1
+            fi
+            echo "::error::${{ github.ref_name }} is at ${head}, not at ${core}, the nextgcore commit run ${{ inputs.validated_run_id }} validated. Refusing to release a commit the E2E did not run; this step's log says what to do."
+            if git merge-base --is-ancestor "$core" HEAD; then
+              echo "${{ github.ref_name }} has moved past the validated commit. These commits have not been"
+              echo "through that run's E2E, and the release notes would not list them:"
+              git log --oneline "${core}..HEAD"
+            else
+              echo "The validated commit is not in the history of ${{ github.ref_name }}: this is the wrong"
+              echo "branch, or the commit was reverted or force-pushed away."
+            fi
+            echo "What to do: dispatch ci.yml on ${{ github.ref_name }} (on main the nightly runs it too)"
+            echo "and, once it is green, dispatch this workflow again with that run's id, so that"
+            echo "the commit it validated is the tip of ${{ github.ref_name }}. If this run was dispatched"
+            echo "from the wrong branch, dispatch it from the branch whose tip is ${core}."
             exit 1
           fi
           echo "nextgcore_sha=${core}" >> "$GITHUB_OUTPUT"
           echo "nextgsim_sha=${sim}" >> "$GITHUB_OUTPUT"
           echo "run_url=${run_url}" >> "$GITHUB_OUTPUT"
           echo "Validated pair: nextgcore ${core} / nextgsim ${sim}"
-
-      # A second tag on one pair is not a release. Checked before anything is
-      # written, so a re-dispatch of an already-released pair stops early rather
-      # than failing halfway through with a tag created and no Release published.
-      - name: Refuse to re-release an existing tag
-        run: |
-          set -euo pipefail
-          tag='${{ inputs.version }}'
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "::error::tag ${tag} already exists. A release is not re-runnable;"
-            echo "choose a new version or delete the tag deliberately."
-            exit 1
-          fi
-          echo "tag ${tag} is free."
 
       - name: Determine the previous tag
         id: prev
