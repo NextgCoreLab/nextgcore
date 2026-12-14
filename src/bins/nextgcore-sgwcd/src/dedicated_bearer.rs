@@ -384,10 +384,9 @@ pub(crate) fn sweep_held() {
         if holds.list.is_empty() && holds.awaiting_drain.is_empty() {
             return;
         }
-        holds
-            .awaiting_drain
-            .retain(|&id| ctx.sess_find_by_id(id).is_some());
-        holds.take_out(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none())
+        // #2362: under HELD, so an existence check, not a copy of each session.
+        holds.awaiting_drain.retain(|&id| ctx.sess_exists(id));
+        holds.take_out(|h| h.at.elapsed() >= HOLD_MAX || !ctx.sess_exists(h.sess_id))
     };
     refuse_held(gone, gtp_cause::CONTEXT_NOT_FOUND, "was never established");
 }
@@ -1218,5 +1217,39 @@ mod tests {
         assert_eq!(room_for(&list, u64::MAX), Err(HoldFull::Total), "at it");
         // At the total, a session with room of its own is refused all the same.
         assert_eq!(room_for(&list, 1), Err(HoldFull::Total));
+    }
+
+    /// #2362: the sweep keeps the drain mark and the held requests of a session that
+    /// exists, and forgets the mark and refuses the held requests of one that went.
+    /// It now asks whether each exists without copying it; this pins what it decides.
+    #[test]
+    fn the_sweep_keeps_what_belongs_to_a_session_that_exists_and_settles_the_rest() {
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        clear_for_test();
+        // No S11 server: the refusal is only logged, nothing is sent.
+        crate::gtp_path::clear_s11_server_for_test();
+        let ctx = sgwc_self();
+        let ue = ctx.ue_add(b"001012362000002").expect("ue");
+        let kept = ctx.sess_add(ue.id, "internet").expect("kept");
+        let gone = ctx.sess_add(ue.id, "ims").expect("gone");
+        for id in [kept.id, gone.id] {
+            establishment_sent(id);
+            held().list.push(held_for(id));
+        }
+        ctx.sess_remove(gone.id);
+        sweep_held();
+        let (marks, held_for_sessions, taken) = {
+            let holds = held();
+            (
+                holds.awaiting_drain.iter().copied().collect::<Vec<_>>(),
+                holds.list.iter().map(|h| h.sess_id).collect::<Vec<_>>(),
+                holds.taken.len(),
+            )
+        };
+        clear_for_test();
+        ctx.ue_remove(ue.id);
+        assert_eq!(marks, vec![kept.id], "the marks left");
+        assert_eq!(held_for_sessions, vec![kept.id], "the requests left held");
+        assert_eq!(taken, 0, "the refused one is settled");
     }
 }

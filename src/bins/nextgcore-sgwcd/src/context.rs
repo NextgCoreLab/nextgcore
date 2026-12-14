@@ -996,6 +996,14 @@ impl SgwcContext {
         self.sess_list.read().ok()?.get(&id).cloned()
     }
 
+    /// Whether session `id` exists: [`Self::sess_find_by_id`] without the copy, for
+    /// a caller that only asks (#2362).
+    pub fn sess_exists(&self, id: u64) -> bool {
+        self.sess_list
+            .read()
+            .is_ok_and(|list| list.contains_key(&id))
+    }
+
     /// Find session by SEID
     pub fn sess_find_by_seid(&self, seid: u64) -> Option<SgwcSess> {
         // Guard dropped before sess_find_by_id locks the session list (lock order).
