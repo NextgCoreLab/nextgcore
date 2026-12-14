@@ -15,7 +15,16 @@
 #      that drifted (two seed lines).
 #   3. the onnx init container (patches/gnb-d441d-onnx.yaml) adds d440b in
 #      verify and the model path in mode onnx only, and refuses a second run.
-#   4. d441d_shadowing_agrees and d441d_banner pass and fail as they must.
+#   4. d441d_shadowing_agrees and d441d_banner pass and fail as they must. So
+#      does the onnx arm's model pin (nextgcore#2366): d441d_model_pin is the
+#      manifest's sha256, the digest of model/'s .onnx, and refuses a manifest
+#      without one; d441d_model_pinned passes a gNB's log whose every `NWDAF:
+#      model verified` line carries the pin and then golden=ok, and fails, naming
+#      the gNB and the digests, on another digest, one that only starts with the
+#      pin or stops short of it, no sha256, no golden=ok after the pin, a wrong
+#      line after a good one or before it, and no line. The run path reads the
+#      pin before the first episode and makes the check once a seed for
+#      gnb-west and once for gnb-east, in onnx only.
 #   5. the model files are nextgsim's tools/d440b-model ones, byte for byte.
 #   6. nextgsim's scorer self-test (scripts/demo/test_d441d_score.py), the one
 #      scenario.sh scores with.
@@ -166,6 +175,99 @@ d441d_banner "${work}/b.log" onnx >/dev/null && ! d441d_banner "${work}/b.log" l
     && ok "banner: names the mode among the active demos, not another or a prefix" || not_ok "banner"
 fails=0
 
+# The onnx arm's model pin (nextgcore#2366): the digest gnb-west must report.
+pin="$(d441d_model_pin)" && model_digest="$(python3 -I -c 'import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${here}/model/nwdaf-trajectory-cv.onnx")" \
+    && [[ "${#pin}" == 64 && "${pin}" == "${model_digest}" ]] \
+    && ok "model pin: the manifest's sha256, the digest of model/nwdaf-trajectory-cv.onnx" \
+    || not_ok "d441d_model_pin: '${pin:-}' (the model's digest: '${model_digest:-}')"
+other=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855   # another model: the sha256 of no bytes
+# A manifest pins only with 64 lowercase hex digits; the refusal names the file.
+bad=""
+for m in "{\"sha256\": \"${pin:0:60}\"}" "{\"sha256\": \"$(tr a-f A-F <<< "${pin}")\"}" \
+    "{\"sha256\": \"sha256:${pin}\"}" '{"sha256": ""}' '{"sha256": null}' "{\"sha256\": [\"${pin}\"]}" \
+    '{"id": "nwdaf-trajectory-cv"}' "[\"${pin}\"]" '{"sha256": '; do
+    printf '%s\n' "${m}" > "${work}/manifest.json"
+    out="$(d441d_model_pin "${work}/manifest.json" 2>&1)" && rc=0 || rc=$?
+    [[ "${rc}" == 1 && "${out}" == "${work}/manifest.json: no sha256 "*"to pin the model to ("* ]] \
+        || bad+=" ${m} gave rc ${rc}: ${out};"
+done
+out="$(d441d_model_pin "${work}/no-manifest.json" 2>&1)" && rc=0 || rc=$?
+[[ "${rc}" == 1 && "${out}" == "${work}/no-manifest.json: no sha256 to pin the model to (FileNotFoundError"* ]] \
+    || bad+=" a missing file gave rc ${rc}: ${out};"
+printf '{"id": "nwdaf-trajectory-cv", "sha256": "%s"}\n' "${other}" > "${work}/manifest.json"
+[[ "$(d441d_model_pin "${work}/manifest.json" 2>&1)" == "${other}" && -z "${bad}" ]] \
+    && ok "model pin: follows the manifest; refuses a sha256 that is short, uppercase, prefixed, empty, null, a list or missing, a manifest that is not an object or not JSON, and no file" \
+    || not_ok "d441d_model_pin on a stub manifest:${bad:- it did not follow the manifest}"
+
+# gnb-west's line as nextgsim-nwdaf logs it, behind kubelet's stamp (logs
+# --timestamps). verified SHA256 GOLDEN: each a ` key=value` token, or left out.
+verified() {
+    printf '%s' "2026-12-14T10:00:01.000000000Z 2026-12-14T10:00:01.000000Z  INFO nextgsim_nwdaf: NWDAF: model verified id=nwdaf-trajectory-cv version=1.0.0${1:+ sha256=$1} opset=13 inputs=[positions:float32[1, -1, 3]] outputs=[next_position:float32[1, 1, 3]]${2:+ golden=$2} (3 vectors, tolerance 0.00001) path=/opt/nextgsim/models/nwdaf-trajectory-cv.onnx; trajectory predictions use the model"
+}
+west_banner='2026-12-14T10:00:00.000000000Z 2026-12-14T10:00:00.000000Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=verify,d441d-predictive-ho=onnx'
+# pin_check LINE...: d441d_model_pinned for pin_gnb over a log of the LINEs; its
+# output to ${work}/pin.out, its status to pin_rc.
+pin_gnb=gnb-west
+pin_check() {
+    printf '%s\n' "$@" > "${work}/pin.log"
+    d441d_model_pinned "${pin_gnb}" "${work}/pin.log" "${pin}" > "${work}/pin.out" 2>&1 && pin_rc=0 || pin_rc=$?
+}
+# pin_holds WHAT N LINE...: the log passes, counts no failure and says N lines held.
+pin_holds() {
+    local what="$1" want="[d441d] ${pin_gnb} verified the pinned model: sha256=${pin}, golden=ok ($2 line(s))" before="${fails}"
+    shift 2
+    pin_check "$@"
+    [[ "${pin_rc}" == 0 && "${fails}" == "${before}" && "$(cat "${work}/pin.out")" == "${want}" ]] \
+        && ok "model pinned: ${what}" \
+        || { cat "${work}/pin.out" >&2; not_ok "model pinned: ${what} (rc ${pin_rc}; wanted: ${want})"; }
+}
+# pin_fails WHAT WANT LINE...: the log fails, counted once, saying exactly WANT.
+pin_fails() {
+    local what="$1" want="DEMO CHECK FAILED: [${pin_gnb}] $2" before="${fails}"
+    shift 2
+    pin_check "$@"
+    [[ "${pin_rc}" == 1 && "${fails}" == "$((before + 1))" && "$(cat "${work}/pin.out")" == "${want}" ]] \
+        && ok "model pinned: ${what}" \
+        || { cat "${work}/pin.out" >&2; not_ok "model pinned: ${what} (rc ${pin_rc}; wanted: ${want})"; }
+}
+good="$(verified "${pin}" ok)"
+no_sha="$(verified '' ok)"
+no_golden="$(verified "${pin}" skipped)"
+not_pinned="the verified model is not the pinned one: expected sha256=${pin}, reported sha256="
+pin_holds "the pinned sha256, then golden=ok, passes" 1 "${west_banner}" "${good}" "${west_banner}"
+pin_holds "two lines, both pinned, pass" 2 "${good}" "${west_banner}" "${good}"
+pin_fails "another digest fails, naming the expected and the reported one" \
+    "${not_pinned}${other}" "${west_banner}" "$(verified "${other}" ok)"
+pin_fails "a digest that only starts with the pin fails" "${not_pinned}${pin}0" "$(verified "${pin}0" ok)"
+pin_fails "a digest that stops short of the pin fails" "${not_pinned}${pin:0:63}" "$(verified "${pin:0:63}" ok)"
+pin_fails "a line without a sha256 fails" \
+    "'NWDAF: model verified' reports no sha256 (expected sha256=${pin}):${no_sha#*model verified}" "${no_sha}"
+pin_fails "the pin without golden=ok fails" \
+    "'NWDAF: model verified' with the pinned sha256=${pin} but no golden=ok after it:${no_golden#*model verified}" "${no_golden}"
+early="$(verified "${pin}" '')"; early="${early/ id=/ golden=ok id=}"
+pin_fails "golden=ok only before the pin fails" \
+    "'NWDAF: model verified' with the pinned sha256=${pin} but no golden=ok after it:${early#*model verified}" "${early}"
+pin_fails "a second line with another digest fails" \
+    "${not_pinned}${other}" "${good}" "${west_banner}" "$(verified "${other}" ok)"
+pin_fails "another digest first and the pin second fails: every line counts, not the last" \
+    "${not_pinned}${other}" "$(verified "${other}" ok)" "${good}"
+pin_fails "a second line without golden=ok fails" \
+    "'NWDAF: model verified' with the pinned sha256=${pin} but no golden=ok after it:${no_golden#*model verified}" \
+    "${good}" "${no_golden}"
+pin_fails "no line fails, naming the pin; a refusal that carries it is not a verify" \
+    "onnx without 'NWDAF: model verified' (expected sha256=${pin})" "${west_banner}" \
+    "2026-12-14T10:00:01.000000000Z 2026-12-14T10:00:01.000000Z  WARN nextgsim_nwdaf: NWDAF: model refused (sha256 mismatch) id=nwdaf-trajectory-cv version=1.0.0 sha256=${pin} golden=ok"
+# gnb-east is held to the same pin, and named.
+pin_gnb=gnb-east
+pin_holds "gnb-east's pinned line passes, named" 1 "${good}"
+pin_fails "gnb-east with another digest fails, naming gnb-east and both digests" \
+    "${not_pinned}${other}" "$(verified "${other}" ok)"
+pin_fails "gnb-east without a line fails, naming gnb-east and the pin" \
+    "onnx without 'NWDAF: model verified' (expected sha256=${pin})" "${west_banner}"
+pin_gnb=gnb-west
+fails=0
+
 # --- 5. the model is nextgsim's ------------------------------------------------------------
 for f in nwdaf-trajectory-cv.onnx nwdaf-trajectory-cv.manifest.json; do
     cmp -s "${here}/model/${f}" "${sim}/tools/d440b-model/${f}" || not_ok "model/${f} differs from nextgsim's"
@@ -229,6 +331,28 @@ d441d_scorer_ok > "${work}/scorer.out" \
     && [[ "${scorer_missing}" == 1 && "${scorer_none}" == "no scorer at ${work}/none.py"* ]] \
     && ok "d441d_scorer_ok: run before the first episode; takes nextgsim's scorer, refuses a missing one and one without --min-lead-ms" \
     || { cat "${work}/scorer.out" >&2; echo "old: ${scorer_out}; missing: ${scorer_none}" >&2; not_ok "d441d_scorer_ok"; }
+# The model pin (nextgcore#2366): the run path reads it once, in onnx only,
+# before the first episode, and holds each seed's gnb-west.log to it once and
+# then its gnb-east.log once, in onnx only; no line of its own looks for `model
+# verified` (the bare grep that d441d_model_pinned replaced).
+# shellcheck disable=SC2016
+pin_read="$(grep -nxF '    MODEL_PIN="$(d441d_model_pin)" || die "${MODEL_PIN}"' "${here}/scenario.sh" || true)"
+# shellcheck disable=SC2016
+pin_call="$(grep -nxF '        d441d_model_pinned gnb-west "${S}/gnb-west.log" "${MODEL_PIN}" || true' "${here}/scenario.sh" || true)"
+# shellcheck disable=SC2016
+pin_east='        d441d_model_pinned gnb-east "${S}/gnb-east.log" "${MODEL_PIN}" || true'
+above() { sed -n "$(( ${1%%:*} - 1 ))p" "${here}/scenario.sh"; }   # the line before a `N:text` hit
+# shellcheck disable=SC2016
+[[ "$(grep -c . <<< "${pin_read}")" == 1 && "$(grep -c . <<< "${pin_call}")" == 1 ]] \
+    && [[ "${pin_read%%:*}" -gt "${ret_line}" && "${pin_read%%:*}" -lt "${first_seed}" \
+        && "${pin_call%%:*}" -gt "${first_seed}" ]] \
+    && [[ "$(above "${pin_read}")" == 'if [[ "${DEMO_MODE}" == onnx ]]; then' ]] \
+    && [[ "$(above "${pin_call}")" == '    if [[ "${DEMO_MODE}" == onnx ]]; then' ]] \
+    && [[ "$(sed -n "$(( ${pin_call%%:*} + 1 ))p" "${here}/scenario.sh")" == "${pin_east}" ]] \
+    && [[ "$(grep -c '^[^#]*d441d_model_pinned gnb-' "${here}/scenario.sh")" == 2 ]] \
+    && [[ "$(awk -v r="${ret_line}" 'NR > r && !/^[[:space:]]*#/ && /model verified/' "${here}/scenario.sh" | grep -c .)" == 0 ]] \
+    && ok "scenario.sh reads the model pin before the first episode and holds each seed's gnb-west.log and gnb-east.log to it, once each, in onnx only" \
+    || not_ok "scenario.sh's model pin (the read: ${pin_read:-none}; the check: ${pin_call:-none})"
 
 bash -n "${here}/scenario.sh" && ok "scenario.sh parses" || not_ok "scenario.sh parse"
 echo "1..${n}"

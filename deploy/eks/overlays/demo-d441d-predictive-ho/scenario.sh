@@ -16,7 +16,13 @@
 #      timestamps, and score the episode with nextgsim's
 #      scripts/demo/d441d_score.py (the same scorer as the compose job).
 # Each seed also checks the two gNBs logged the same `RLS: seeded log-normal
-# shadowing on:` line with this seed, and gnb-west's banner for the mode.
+# shadowing on:` line with this seed, and gnb-west's banner for the mode. In onnx
+# each seed also needs a `NWDAF: model verified` line from each gNB, and holds
+# every such line to the sha256 of the model this overlay ships (model/, its
+# manifest's), then golden=ok (nextgcore#2366). gnb-west: its predictor decides
+# the handover. gnb-east: it gets the same mode, model, init container and
+# nwdaf_enabled (toggles.yaml, patches/, configs-patch.yaml), so its NWDAF task
+# verifies the model when it starts and a healthy seed always has its line too.
 #
 # Arms (DEMO_MODE, DEMO_VARIANT):
 #   a3 | lsq | onnx    K seeds; pass: every arm chained on all K (lsq/onnx take
@@ -113,6 +119,55 @@ d441d_banner() {
         || { fail "[gnb-west] no 'DEMO MODE ACTIVE: d441d-predictive-ho=$2' banner"; return 1; }
 }
 
+# d441d_model_pin [MANIFEST]: the sha256 the onnx arm holds gnb-west's model to,
+# the manifest's of the model this overlay ships (model/, the d441d-model
+# ConfigMap the gNBs mount). Prints it; prints the reason and returns 1 when the
+# manifest gives no sha256 of 64 lowercase hex digits.
+d441d_model_pin() {
+    python3 -I - "${1:-${here}/model/nwdaf-trajectory-cv.manifest.json}" <<'PY'
+import json, re, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        pin = json.load(f)["sha256"]
+except (OSError, ValueError, KeyError, TypeError) as e:
+    print(f"{path}: no sha256 to pin the model to ({type(e).__name__}: {e})")
+    sys.exit(1)
+if not (isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)):
+    print(f"{path}: no sha256 of 64 lowercase hex digits to pin the model to (read {pin!r})")
+    sys.exit(1)
+print(pin)
+PY
+}
+
+# d441d_model_pinned GNB LOG PIN: GNB (gnb-west or gnb-east) logged `NWDAF: model
+# verified` in LOG, and every such line, whatever its place, carries
+# sha256=PIN, the whole token, and golden=ok after it (nextgcore#2366).
+# The gNB logs the line after checking the model file against the manifest
+# beside it, so the line alone says only that some model matched its own
+# manifest; PIN (d441d_model_pin) ties it to the model this overlay ships. The
+# D440B overlay holds its line to the same digest (its PINNED_SHA256), and
+# nextgsim's scripts/demo/d441d-check.sh holds the compose run to this rule
+# (nextgsim#628). A failure names the digest expected and the one reported.
+d441d_model_pinned() {
+    local lines line said after reported n=0
+    lines="$(grep -aF 'NWDAF: model verified' "$2")" \
+        || { fail "[$1] onnx without 'NWDAF: model verified' (expected sha256=$3)"; return 1; }
+    while IFS= read -r line; do
+        said="${line#*NWDAF: model verified}"
+        after=""; reported=""
+        if [[ "${said}" == *" sha256="* ]]; then after="${said#* sha256=}"; reported="${after%% *}"; fi
+        [[ -n "${reported}" ]] \
+            || { fail "[$1] 'NWDAF: model verified' reports no sha256 (expected sha256=$3):${said}"; return 1; }
+        [[ "${reported}" == "$3" ]] \
+            || { fail "[$1] the verified model is not the pinned one: expected sha256=$3, reported sha256=${reported}"; return 1; }
+        [[ "${after}" == *" golden=ok"* ]] \
+            || { fail "[$1] 'NWDAF: model verified' with the pinned sha256=$3 but no golden=ok after it:${said}"; return 1; }
+        n=$((n + 1))
+    done <<< "${lines}"
+    say "$1 verified the pinned model: sha256=$3, golden=ok (${n} line(s))"
+}
+
 # d441d_table ARM SEEDS MIN ROWS: the arm's table from the episodes' rows, to
 # ${D}/table.md; it passes with MIN of the seeds (SEEDS, space-separated). An lsq
 # or onnx seed counts only when it also leads A3 by more than A3_SLACK_MS, the
@@ -150,6 +205,13 @@ case "${DEMO_MODE}:${VARIANT}" in
     a3: | lsq: | onnx: | off: | lsq:invalid | lsq:conflict | a3:runtime-switch) ;;
     *) echo "unsupported arm mode=${DEMO_MODE} variant=${VARIANT}"; exit 2 ;;
 esac
+# onnx: the digest each gNB must report for its model (nextgcore#2366), read
+# before any episode, as the scorer is checked: a manifest with no usable sha256
+# stops the run here, with the cluster untouched.
+MODEL_PIN=""
+if [[ "${DEMO_MODE}" == onnx ]]; then
+    MODEL_PIN="$(d441d_model_pin)" || die "${MODEL_PIN}"
+fi
 read -r -a SEEDS <<< "${D441D_SEEDS:-1 2 3}"
 case "${DEMO_MODE}:${VARIANT}" in a3: | lsq: | onnx:) ;; *) SEEDS=("${SEEDS[0]}") ;; esac
 N="${#SEEDS[@]}"
@@ -314,7 +376,8 @@ for seed in "${SEEDS[@]}"; do
         d441d_banner "${S}/gnb-west.log" "${DEMO_MODE}" || true
     fi
     if [[ "${DEMO_MODE}" == onnx ]]; then
-        grep -q 'NWDAF: model verified' "${S}/gnb-west.log" || fail "[gnb-west] onnx without 'NWDAF: model verified'"
+        d441d_model_pinned gnb-west "${S}/gnb-west.log" "${MODEL_PIN}" || true
+        d441d_model_pinned gnb-east "${S}/gnb-east.log" "${MODEL_PIN}" || true
     fi
     # bash 4.2 (the cloud desktop) treats "${header[@]}" of an empty array as unbound under set -u.
     header=(); [[ -s "${rows}" ]] || header=(--header)
