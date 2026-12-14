@@ -1739,6 +1739,9 @@ pub struct PolicyBinding {
     /// decision by decision (TS 29.512 §4.2.6.1), so the next delta is merged onto
     /// them. Empty for a session with no PCF, and in a snapshot written before.
     pub pcc_decisions: crate::policy::PccDecisions,
+    /// #2315: the PCF's PCC rules the UPF enforces on this session, as it accepted
+    /// them. Empty with `smf.policy.pcc_sdf_enforcement` off, and in an older snapshot.
+    pub pcc_sdf: Vec<crate::pcc_sdf::SdfRule>,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2023,6 +2026,8 @@ impl PolicyBinding {
             ambr_dl_bps: 0,
             // #2313: written before it existed, when no PCC rule was held anyway.
             pcc_decisions: crate::policy::PccDecisions::default(),
+            // #2315: written before it existed, when the UPF enforced none.
+            pcc_sdf: Vec::new(),
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,

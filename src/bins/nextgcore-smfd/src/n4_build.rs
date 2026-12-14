@@ -1486,6 +1486,10 @@ pub struct PdrParams {
     pub far_id: Option<u32>,
     pub urr_ids: Vec<u32>,
     pub qer_id: Option<u32>,
+    /// #2315: QER IDs after `qer_id`, each enforced too (TS 29.244 Table 7.5.2.2-1
+    /// lets a PDR name several): a PCC rule's PDR is policed by the rule's QER and
+    /// by the Session-AMBR's.
+    pub extra_qer_ids: Vec<u32>,
     pub outer_header_removal: Option<u8>,
     pub f_teid: Option<(u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
     pub ue_ip_address: Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)>,
@@ -1569,6 +1573,9 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     // QER ID
     if let Some(qer_id) = params.qer_id {
         builder.add_qer_id(qer_id);
+    }
+    for qer_id in &params.extra_qer_ids {
+        builder.add_qer_id(*qer_id);
     }
 
     builder.build()

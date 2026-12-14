@@ -75,6 +75,16 @@ pub mod pdu_session_type {
 // Policy decision model (subset of TS 29.512 SmPolicyDecision)
 // ---------------------------------------------------------------------------
 
+/// An Allocation and Retention Priority as TS 29.571 §5.5.4.1 `Arp` gives it, for
+/// QoS flow binding (#2315, TS 23.503 §6.1.3.2.4): equal when all three are.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Arp {
+    pub priority_level: u8,
+    pub preempt_cap: String,
+    pub preempt_vuln: String,
+}
+
 /// A PCC rule extracted from the SmPolicyDecision (TS 29.512 §5.6.2.6)
 #[derive(Debug, Clone, Default)]
 pub struct PccRule {
@@ -254,6 +264,10 @@ pub struct PolicyDecision {
     pub sess_ambr_dl_bps: u64,
     pub def_five_qi: u8,
     pub arp_priority_level: u8,
+    /// #2315: the authorized default ARP whole (`authDefQos.arp`), which a PCC rule's
+    /// QoS decision is compared with to bind it to the default QoS flow. `None` when
+    /// the PCF gave none, or the decision is rebuilt from a binding.
+    pub def_arp: Option<Arp>,
     /// The PCC rules in force: [`PccDecisions::rules`] of `pcc_decisions`, plus the
     /// SMF's own XR rule ([`PolicyDecision::ensure_xr_for_dnn`]).
     pub pcc_rules: Vec<PccRule>,
@@ -513,6 +527,7 @@ impl PolicyDecision {
             sess_ambr_dl_bps: 100_000_000,
             def_five_qi: 9,
             arp_priority_level: 8,
+            def_arp: None,
             pcc_rules: Vec::new(),
             pcc_decisions: PccDecisions::default(),
             triggers: Vec::new(),
@@ -1788,6 +1803,9 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
                     .and_then(|v| v.as_u64())
                 {
                     dec.arp_priority_level = p as u8;
+                }
+                if let Some(arp) = qos.get("arp") {
+                    dec.def_arp = serde_json::from_value(arp.clone()).ok();
                 }
             }
         }
