@@ -42,6 +42,7 @@ pair that passed the nightly E2E together**, not "tag main". `release.yml` is
 | `validated_run_id` | the CI run whose `validated-pair.json` authorises the release (a green nightly) |
 | `paired_version` | the nextgsim version released alongside |
 | `dry_run` | default `true`: validate and print the notes without writing anything |
+| `publish_only` | default `false`: release nothing, and publish the Docker Hub images of the existing tag `version` (#2367). `validated_run_id` and `paired_version` are not read; the form still asks for them. See [If a release run fails after its push](#if-a-release-run-fails-after-its-push) |
 
 The workflow refuses to re-release an existing tag, validates the manifest, generates release
 notes from `git log <previous release>..<validated sha>`, bumps `[workspace.package] version` in
@@ -70,8 +71,9 @@ The same step checks the manifest's fields before it uses them: each sha must be
 hex characters, so a branch name, `HEAD` or an abbreviated sha is refused, and `run_url` must be
 the URL of a run in this repository, as `ci.yml` writes it.
 
-After a non-dry-run release, and on any pushed version tag, the `publish-*` jobs push the
-release's images to Docker Hub; see [Docker Hub images](#docker-hub-images).
+After a non-dry-run release, on any pushed version tag, and on a dispatch with `publish_only`,
+the `publish-*` jobs push the release's images to Docker Hub; see
+[Docker Hub images](#docker-hub-images).
 
 ### Docker Hub images
 
@@ -80,7 +82,11 @@ release's images to Docker Hub; see [Docker Hub images](#docker-hub-images).
 **Trigger: a version tag only.** Publishing runs for:
 - a pushed tag `X.Y.Z` or `X.Y.Z-<pre>`;
 - the tag a dispatched `release.yml` run with `dry_run=false` has just created. That tag is
-  pushed with `GITHUB_TOKEN`, which starts no workflow, so the same run publishes it.
+  pushed with `GITHUB_TOKEN`, which starts no workflow, so the same run publishes it;
+- an existing tag, named as `version` in a dispatch with `publish_only` (#2367). With
+  `dry_run=true` as well, `publish-gate` makes all its checks, writes what it would publish to
+  the summary, and the publish jobs are skipped. With `dry_run=false` it publishes, exactly as a
+  push of that tag would. A tag that does not exist fails the gate's checkout.
 
 Nothing is pushed from a PR, a branch, the nightly or a dry run. The tagged commit must also be on
 `main` (`publish-gate` checks its ancestry and fails otherwise), so only reviewed code is
@@ -99,7 +105,8 @@ Credentials live only in these secrets, never in a file. If either secret is mis
 `publish-gate` job prints a "Docker Hub publish skipped" notice and the publish jobs are
 skipped. The release itself still succeeds. To publish a release made before the secrets
 existed, add them and re-run that run's `Docker Hub publish gate` job. GitHub re-runs its
-dependent jobs with it.
+dependent jobs with it. When that run can no longer be re-run, dispatch `release.yml` with
+`publish_only` instead.
 
 **Which nextgsim tree builds the binaries.** A release tag (`X.Y.Z`) must be on the version-bump
 commit `release.yml` creates. Its message names the paired nextgsim commit, which
@@ -220,13 +227,14 @@ to do. Below, `X.Y.Z` is the version; the commands run in a clone of this reposi
 |-----------------|-------------|--------------------------------------|
 | in the branch push (`main` moved during the run) | nothing | what any dispatch says: it releases if `main` is still at the validated commit |
 | after the branch push, in the tag push | the bump commit on `main` | `Validate the manifest and resolve the pair` refuses: `main` is at "the version-bump commit an earlier run of this workflow pushed" |
-| after the tag push, in `gh release create` | the bump commit and the tag | `Refuse to re-release an existing tag`: "tag X.Y.Z already exists" |
+| after the tag push, in `gh release create` | the bump commit and the tag | `Refuse to re-release an existing tag`: "tag X.Y.Z already exists". A dispatch with `publish_only` publishes the tag's images |
 
 In the last two cases no dispatch finishes the release, and neither does **Re-run** on the
 failed run: a re-run starts again from the commit the run was dispatched on, so it stops at the
 existing tag, or makes a second bump commit that the branch push rejects. A new `ci.yml` run
 does not help either: it would validate the bump commit, and a release of the same version
-from it has nothing left to commit.
+from it has nothing left to commit. A dispatch with `publish_only` publishes the images of an
+existing tag, and nothing else.
 
 **The bump commit is on `main` and has no tag.** There are two ways out, and which one to take
 is the maintainers' decision:
@@ -263,17 +271,22 @@ A release published by a person starts `pages.yml`, unlike one published by the 
 in the Actions tab, and run `pages.yml` by hand if it did not start.
 
 When the workflow itself pushed the tag, the images are still missing: the image jobs of the
-failed run were skipped, and a tag pushed with the workflow's token starts no run. `release.yml`
-publishes the images of an existing tag only when a push of that tag starts it, so the tag has
-to be pushed again by a person. This is the "delete the tag deliberately" of the workflow's
-message; the tag object is the same one, so the tag itself does not change. Do it before
-`gh release create`, so that the release is made on the tag that stays:
+failed run were skipped, and a tag pushed with the workflow's token starts no run. Publish them
+with a dispatch of `release.yml` that names the tag and sets `publish_only` (#2367). The tag is
+not deleted or pushed again. Do it first with `dry_run=true`: `publish-gate` then makes all its
+checks and writes to the job summary what it would publish. Then do it with `dry_run=false`:
 
 ```bash
-git fetch origin tag X.Y.Z
-git push origin :refs/tags/X.Y.Z
-git push origin refs/tags/X.Y.Z
+gh workflow run release.yml -f version=X.Y.Z -f publish_only=true -f dry_run=true \
+  -f validated_run_id=<the failed run's> -f paired_version=<the failed run's>
 ```
+
+The gate checks the tag as it checks a pushed one: its commit must be on `main`, and a release
+tag's commit message must name the paired nextgsim commit, which the bump commit's does. A
+`publish_only` run does not read `validated_run_id` or `paired_version`; the form asks for them
+all the same, so give the failed run's values. Publishing a version again pushes its images
+again, and for an `X.Y.Z` tag moves `latest` to it, so name only the release that is missing
+its images.
 
 > **Honesty in release notes:** keep the validation caveat: spec text, golden vectors, strict
 > peers and the matched-sim E2E, **not** TTCN-certified or third-party-interop tested. 6G/Rel-20

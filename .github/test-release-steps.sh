@@ -21,13 +21,26 @@
 #    7. a release tag created last, on an old commit: not taken
 #    8. no release tag in the history, only a pre-release: refused
 #
+# "Decide whether to publish, and what", publish-gate's step (#2367). A
+# dispatch with publish_only runs it for an existing tag; with dry_run too it
+# makes every check and publishes nothing.
+#
+#    9. a pushed release tag on main: publishing is enabled, with the version,
+#       latest, the revision (and in nextgcore the paired nextgsim commit)
+#   10. the same tag, publish_only with dry_run: every check passes, nothing
+#       is enabled, and the summary says what would be published
+#   11. publish_only with dry_run, a tag that is not on main: refused, as it
+#       is without dry_run
+#   12. publish_only with dry_run, a pre-release tag: nothing enabled, and it
+#       would not move latest
+#
 # Usage: test-release-steps.sh [release.yml]
 #        (default: workflows/release.yml beside this script)
 #        SHOW_OUTPUT=1 prints what the steps printed in every case.
 set -euo pipefail
 
-OWN=nextgcore   # this repository: the notes are of its validated commit
-PEER=nextgsim   # the other half of the pair: only named in the notes
+OWN=nextgcore   # this repository
+PEER=nextgsim   # the other half of the pair: only named, never looked up
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WF="${1:-${HERE}/workflows/release.yml}"
@@ -223,6 +236,95 @@ want_rc 1
 want_out "::error::no release tag"
 want_no_exports
 result "no release tag in the history, only a pre-release: refused, nothing exported"
+
+# publish-gate's step runs in a checkout of the tag, with main's history
+# fetched from origin (actions/checkout, fetch-depth 0). origin is a bare
+# repository here, and main is X, then the bump commit Y that release.yml
+# makes, tagged 9.9.9. Z is on another branch only, and tagged 9.9.10.
+#
+#   X --- Y        main (origin); Y is "chore(release): <own> 9.9.9", tag 9.9.9
+#    \
+#     Z            a branch never merged; tag 9.9.10
+O="${T}/origin.git"
+P="${T}/publish"
+gp() { git -C "$P" "$@"; }
+git -c init.defaultBranch=main init -q --bare "$O"
+git clone -q "$O" "$P" 2> /dev/null
+gp checkout -q -b main
+mkdir -p "${P}/docker"
+# The image list and its check, as the gate reads them. The real check looks
+# at the repository's daemons and Dockerfiles; it has its own CI step.
+printf '{"images": [{"image": "%s-a", "base": true}, {"image": "%s-b"}]}\n' "$OWN" "$OWN" \
+  > "${P}/docker/release-images.json"
+printf '#!/bin/sh\nexit 0\n' > "${P}/docker/check-release-images.sh"
+chmod +x "${P}/docker/check-release-images.sh"
+gp add docker
+tick; gp commit -q -m 'feat: validated by the nightly'
+X="$(gp rev-parse HEAD)"
+tick; gp commit -q --allow-empty -m "chore(release): ${OWN} 9.9.9" \
+  -m "Promotes the commit pair validated by CI run 4242:" \
+  -m "${OWN} ${X}, ${PEER} ${PEER_SHA} (${PEER} 9.9.8)."
+Y="$(gp rev-parse HEAD)"
+tick; gp tag -a -m "${OWN} 9.9.9" 9.9.9 "$Y"
+tick; gp tag 9.9.9-rc.1 "$X"
+gp checkout -q -b elsewhere "$X"
+tick; gp commit -q --allow-empty -m 'feat: never merged'
+tick; gp tag 9.9.10 HEAD
+gp push -q origin main 9.9.9 9.9.9-rc.1 9.9.10 2> /dev/null
+
+step_script 'Decide whether to publish, and what' "${T}/gate.sh"
+echo "# ${WF}: publish-gate's step, what it does with DRY_RUN:"
+grep -n 'DRY_RUN' "${T}/gate.sh" | sed 's/^/#   /' || echo "#   (nothing)"
+
+# run_gate <tag> <dry run: true or false>: the step in a checkout of the tag,
+# with both Docker Hub secrets set. Sets rc; ${T}/out, ${T}/exports,
+# ${T}/summary.
+run_gate() {
+  gp checkout -q --detach "refs/tags/$1"
+  : > "${T}/exports"
+  : > "${T}/summary"
+  rc=0
+  (cd "$P" && GITHUB_OUTPUT="${T}/exports" GITHUB_STEP_SUMMARY="${T}/summary" \
+    VERSION="$1" HAS_USERNAME=true HAS_TOKEN=true DRY_RUN="$2" \
+    "$BASH" --noprofile --norc -eo pipefail "${T}/gate.sh") > "${T}/out" 2>&1 || rc=$?
+}
+want_export() { grep -q -x -F -- "$1" "${T}/exports" || why="${why} no export '$1';"; }
+want_exports_only() {  # want_exports_only <line>: that line and nothing else
+  [ "$(cat "${T}/exports")" = "$1" ] || why="${why} exported $(tr '\n' ' ' < "${T}/exports");"
+}
+want_summary() { grep -q -F -- "$1" "${T}/summary" || why="${why} no '$1' in the summary;"; }
+
+# 9
+run_gate 9.9.9 false
+want_rc 0
+want_export "enabled=true"
+want_export "version=9.9.9"
+want_export "latest=true"
+want_export "revision=${Y}"
+[ "$OWN" != nextgcore ] || want_export "nextgsim_sha=${PEER_SHA}"
+result "a pushed release tag on main: publishing enabled"
+
+# 10
+run_gate 9.9.9 true
+want_rc 0
+want_exports_only "enabled=false"
+want_out "Would publish 2 images as 9.9.9 (latest: true) from ${Y}"
+want_summary "DRY RUN"
+result "publish_only with dry_run: every check passes, nothing is enabled"
+
+# 11
+run_gate 9.9.10 true
+want_rc 1
+want_out "is not on main"
+want_no_exports
+result "publish_only with dry_run, a tag that is not on main: refused"
+
+# 12
+run_gate 9.9.9-rc.1 true
+want_rc 0
+want_exports_only "enabled=false"
+want_out "(latest: false)"
+result "publish_only with dry_run, a pre-release tag: nothing enabled, latest stays"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then

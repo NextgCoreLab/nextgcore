@@ -39,10 +39,20 @@ on:
         required: true
         type: boolean
         default: true
+      # #2367: the way to the images of a release whose run failed after it
+      # pushed the tag. That run's publish jobs were skipped, a new dispatch
+      # stops at the existing tag, and the tag push started nothing.
+      publish_only:
+        description: "Release nothing: publish the Docker Hub images of the EXISTING tag `version`. validated_run_id and paired_version are not read."
+        required: false
+        type: boolean
+        default: false
   # #420: a pushed version tag publishes that tag's images to Docker Hub. The
   # tag `release` creates below is pushed with GITHUB_TOKEN, which starts no
   # workflow (a GitHub Actions rule), so a dispatched release publishes in its
   # own run instead (the publish-* jobs below); the two paths never both fire.
+  # A dispatch with publish_only is the third path: no release, the publish
+  # jobs for a tag that already exists (#2367).
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
@@ -54,8 +64,9 @@ permissions:
 jobs:
   release:
     name: Release nextgcore
-    # A tag push has no release to cut: the tag already exists.
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # A tag push has no release to cut: the tag already exists. Neither has a
+    # dispatch with publish_only (#2367).
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_only }}
     runs-on: ubuntu-latest
     steps:
       # Full history: the notes are generated from `git log <prev-tag>..<sha>`,
@@ -83,6 +94,7 @@ jobs:
             echo "choose a new version or delete the tag deliberately."
             echo "If the run that pushed it failed before it finished, see"
             echo "docs/ci-and-release.md, \"If a release run fails after its push\"."
+            echo "To publish the images of the tag as it is, dispatch with publish_only (#2367)."
             exit 1
           fi
           echo "tag ${tag} is free."
@@ -378,9 +390,11 @@ jobs:
   # built from the VERSION TAG, pushed as <namespace>/<image>:<version>, and
   # :latest moved only after every versioned push succeeded.
   #
-  # WHEN. Only for a version tag: a pushed x.y.z tag, or the tag a non-dry-run
-  # dispatch of `release` above just created. Never from a PR, a branch or the
-  # nightly, so `latest` always means "the last release".
+  # WHEN. Only for a version tag: a pushed x.y.z tag, the tag a non-dry-run
+  # dispatch of `release` above just created, or the existing tag a dispatch
+  # with publish_only names (#2367; with dry_run the gate checks and reports,
+  # and publishes nothing). Never from a PR, a branch or the nightly, so
+  # `latest` always means "the last release".
   #
   # CREDENTIALS. The repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN
   # (a Docker Hub access token with push scope, not a password). The optional
@@ -392,9 +406,12 @@ jobs:
   publish-gate:
     name: Docker Hub publish gate
     needs: release
+    # With publish_only the release job is skipped, and the tag must exist:
+    # the checkout below fails otherwise, before anything is published.
     if: >-
       ${{ !cancelled() && (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && needs.release.result == 'success' && !inputs.dry_run)) }}
+      (github.event_name == 'workflow_dispatch' && (inputs.publish_only ||
+      (needs.release.result == 'success' && !inputs.dry_run)))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -421,6 +438,9 @@ jobs:
           # Whether the secrets are SET, never their values.
           HAS_USERNAME: ${{ secrets.DOCKERHUB_USERNAME != '' }}
           HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          # true only for a publish_only dispatch with dry_run: a release that
+          # gets here was not a dry run, and a tag push has no inputs.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
           if [ "$HAS_USERNAME" != true ] || [ "$HAS_TOKEN" != true ]; then
@@ -460,6 +480,16 @@ jobs:
             fi
             echo "::warning::pre-release ${VERSION} names no nextgsim sha; Dockerfile.builder uses nextgsim main. The published images hold only nextgcore binaries."
             sim=main
+          fi
+          # #2367: a publish_only dispatch with dry_run stops here, after every
+          # check above, and the publish jobs are skipped.
+          if [ "$DRY_RUN" = true ]; then
+            {
+              echo "### DRY RUN: nothing was published"
+              echo "Would publish $(jq '.images | length' docker/release-images.json) images as ${VERSION} (latest: ${latest}) from $(git rev-parse HEAD)."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           {
             echo "enabled=true"
