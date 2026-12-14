@@ -858,6 +858,48 @@ fn integrity_failure_action(msg_type: u8, has_context: bool) -> IntegrityFailure
     }
 }
 
+/// #2340, TS 24.501 §4.4.4.3: whether the AMF processes `plain`, the plain 5GMM message
+/// of a security-protected uplink message whose MAC it cannot verify because it holds no
+/// 5G NAS security context for the UE (an AMF that restarted, a UE still on the context
+/// it had there).
+///
+/// §4.4.4.3 processes no NAS signalling message before the secure exchange of NAS
+/// messages is established, except the ones it names, which the AMF processes "even if
+/// the MAC included in the message fails the integrity check or cannot be verified, as
+/// the 5G NAS security context is not available in the network". Every other message is
+/// discarded. Of the named ones:
+/// - IDENTITY RESPONSE only for a SUCI ("if requested identification parameter is
+///   SUCI"). This AMF requests no other identity before it has a security context: the
+///   IMEISV request follows the security mode control procedure
+///   (`handle_security_mode_complete_nas`).
+/// - REGISTRATION REQUEST is processed as an unprotected one, so the UE is identified
+///   and authenticated before anything else is taken from it.
+/// - SERVICE REQUEST goes to its handler, which answers a UE with no security context
+///   with SERVICE REJECT #9, the clause's answer for one that fails the integrity check.
+/// - DEREGISTRATION REQUEST is not processed: for one that fails the integrity check the
+///   AMF "may ignore the deregistration request" when it does not authenticate the UE
+///   first, and it does not.
+/// - CONTROL PLANE SERVICE REQUEST: this AMF does not handle it, protected or not.
+fn processed_without_security_context(plain: &[u8]) -> bool {
+    match plain.get(2).copied() {
+        Some(message_type::IDENTITY_RESPONSE) => {
+            // 5GS mobile identity, LV-E from octet 4 (TS 24.501 §8.2.22).
+            plain.len() > 5
+                && u16::from_be_bytes([plain[3], plain[4]]) > 0
+                && plain[5] & 0x07 == mobile_identity_type::SUCI
+        }
+        Some(
+            message_type::REGISTRATION_REQUEST
+            | message_type::AUTHENTICATION_RESPONSE
+            | message_type::AUTHENTICATION_FAILURE
+            | message_type::SECURITY_MODE_REJECT
+            | message_type::DEREGISTRATION_ACCEPT_TO_UE
+            | message_type::SERVICE_REQUEST,
+        ) => true,
+        _ => false,
+    }
+}
+
 /// Whether NAS-based 5G-GUTI reallocation (the UE Configuration Update procedure) is
 /// enabled. Off unless `AMF_GUTI_REALLOCATION` is set to a truthy value.
 /// T3513, the paging timer (TS 24.501 §5.6.2.2.1, Table 10.2.2: "network
@@ -4349,8 +4391,12 @@ impl NgapServer {
         }
 
         let sec_hdr = ul_nas.nas_pdu[1];
-        let inner: Vec<u8> = if sec_hdr == security_header::PLAIN_NAS_MESSAGE {
-            ul_nas.nas_pdu.clone()
+        // The plain 5GMM message, and whether it passed the integrity check under the
+        // UE's NAS security context.
+        let (inner, integrity_verified): (Vec<u8>, bool) = if sec_hdr
+            == security_header::PLAIN_NAS_MESSAGE
+        {
+            (ul_nas.nas_pdu.clone(), false)
         } else {
             // Security-protected: decode with the UE's NAS security context
             let Some(mut state) = self.ue_auth_state.remove(ul_nas.amf_ue_ngap_id) else {
@@ -4385,7 +4431,43 @@ impl NgapServer {
                             )
                             .await;
                     }
-                    plain
+                    (plain, true)
+                }
+                // #2340: the UE protected this with a security context the AMF does not
+                // hold (an AMF restart). Its MAC cannot be verified; what TS 24.501
+                // §4.4.4.3 lets through is read from after the security header (§9.1.1)
+                // and processed as unverified, and the rest is discarded. Before, the
+                // decoder handed the whole frame back as the message, and its type was
+                // read from a MAC octet.
+                Err(nas_security::NasSecurityError::NoSecurityContext) => {
+                    let Some(plain) = nas_security::unverified_plain_message(&ul_nas.nas_pdu)
+                    else {
+                        log::warn!(
+                            "Security-protected NAS from UE {} (security header 0x{sec_hdr:02x}) \
+                             and no NAS security context for it: there is no plain message to \
+                             read without one, discarding",
+                            ul_nas.amf_ue_ngap_id
+                        );
+                        return Ok(());
+                    };
+                    if !processed_without_security_context(plain) {
+                        log::warn!(
+                            "Security-protected NAS from UE {} (message type 0x{:02x}) and no \
+                             NAS security context to verify it: discarded, TS 24.501 §4.4.4.3 \
+                             does not process it unverified",
+                            ul_nas.amf_ue_ngap_id,
+                            plain[2]
+                        );
+                        return Ok(());
+                    }
+                    log::info!(
+                        "Security-protected NAS from UE {} (message type 0x{:02x}) with no NAS \
+                         security context: MAC not verifiable, processed as unverified \
+                         (TS 24.501 §4.4.4.3)",
+                        ul_nas.amf_ue_ngap_id,
+                        plain[2]
+                    );
+                    (plain.to_vec(), false)
                 }
                 Err(e) => {
                     log::warn!("NAS security decode failed: {e:?}, discarding");
@@ -4403,15 +4485,15 @@ impl NgapServer {
         match msg_type {
             message_type::REGISTRATION_REQUEST => {
                 // Mobility / periodic registration update over existing connection.
-                // Integrity-protected iff it arrived under a NAS security context
-                // (a plain message has security-header PLAIN_NAS_MESSAGE).
-                let integrity_protected = sec_hdr != security_header::PLAIN_NAS_MESSAGE;
+                // Integrity protected only when it passed the check under the UE's NAS
+                // security context: a plain one, or one no context could verify
+                // (#2340), gets the §4.4.6 cleartext-IE gate.
                 self.handle_registration_request_nas(
                     association_id,
                     ul_nas.amf_ue_ngap_id,
                     ul_nas.ran_ue_ngap_id,
                     &inner,
-                    integrity_protected,
+                    integrity_verified,
                 )
                 .await?;
             }
@@ -24674,6 +24756,8 @@ mod tests {
     mod initial_registration_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    /// #2340: security-protected uplink NAS for a UE with no NAS security context.
+    mod no_security_context_tests;
     mod off_task_smf_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;

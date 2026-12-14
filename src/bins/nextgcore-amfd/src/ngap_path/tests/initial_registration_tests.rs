@@ -54,11 +54,11 @@ async fn confirming_ausf(auth_result: &str, supi: &str) -> (nextgcore_sbi::serve
 }
 
 /// Points the AMF's AUSF calls at `port` while held.
-struct AusfEnvGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+pub(super) struct AusfEnvGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
 
 impl AusfEnvGuard {
     /// Async: the lock is a tokio mutex (#643), held across the test's awaits.
-    async fn acquire(port: u16) -> Self {
+    pub(super) async fn acquire(port: u16) -> Self {
         let guard = crate::test_support::AUSF_ENV_LOCK.lock().await;
         std::env::set_var("AUSF_SBI_ADDR", "127.0.0.1");
         std::env::set_var("AUSF_SBI_PORT", port.to_string());

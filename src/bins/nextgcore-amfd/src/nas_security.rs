@@ -22,6 +22,11 @@ pub enum NasSecurityError {
     MacVerificationFailed,
     /// Unsupported algorithm
     UnsupportedAlgorithm(u8),
+    /// A security-protected message for a UE the AMF holds no 5G NAS security context
+    /// for: its MAC cannot be verified, nor a ciphered message deciphered (#2340). What
+    /// may still be processed is TS 24.501 §4.4.4.3's to say, see
+    /// [`unverified_plain_message`].
+    NoSecurityContext,
 }
 
 // ============================================================================
@@ -77,6 +82,42 @@ impl SecurityHeaderType {
             _ => Self::default(),
         }
     }
+}
+
+/// Whether `header_type` is one of the four security-protected codepoints of TS 24.501
+/// table 9.3.1 (1 to 4). Every other value but 0 (plain) is reserved.
+fn is_protected_header_type(header_type: u8) -> bool {
+    matches!(
+        header_type,
+        security_header::INTEGRITY_PROTECTED
+            | security_header::INTEGRITY_PROTECTED_AND_CIPHERED
+            | security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT
+            | security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT
+    )
+}
+
+/// The plain 5GS NAS message inside an uplink security-protected 5GMM message, read
+/// without verifying its MAC, for a UE the AMF holds no 5G NAS security context for
+/// (#2340).
+///
+/// TS 24.501 §9.1.1: a security protected 5GS NAS message is the extended protocol
+/// discriminator, the security header type, the MAC (octets 3 to 6), the sequence
+/// number (octet 7) and, from octet 8, a plain 5GS NAS message. Without the context that
+/// plain message can be read only when it was not ciphered, i.e. under security header
+/// type 1, "integrity protected". `None` for anything else:
+/// - a ciphered message (types 2 and 4): it cannot be deciphered;
+/// - type 3, which only a SECURITY MODE COMMAND carries (table 9.3.1 NOTE 1), so an
+///   uplink message with it is erroneous;
+/// - a reserved type, or a body that is not a plain 5GMM message (§9.1.1 item 2 e)).
+pub fn unverified_plain_message(message: &[u8]) -> Option<&[u8]> {
+    if message.first() != Some(&0x7E)
+        || message.get(1) != Some(&security_header::INTEGRITY_PROTECTED)
+    {
+        return None;
+    }
+    let plain = message.get(7..)?;
+    (plain.len() >= 3 && plain[0] == 0x7E && plain[1] == security_header::PLAIN_NAS_MESSAGE)
+        .then_some(plain)
 }
 
 /// NAS security header
@@ -258,6 +299,11 @@ fn nas_5gs_security_encode_legacy(
 /// rejected (TS 24.501 §4.4.3.2). The two paths therefore agree on the decode
 /// security policy; they differ only in which crypto/codec implementation backs
 /// the primitive.
+///
+/// #2340: both return the plain 5GS NAS message after the security header (TS 24.501
+/// §9.1.1), never the protected frame; `Err(NoSecurityContext)` for a protected message
+/// when the UE has no security context, and `Err(InvalidHeader)` for a reserved
+/// security header type.
 pub fn nas_5gs_security_decode(
     amf_ue: &mut AmfUe,
     security_header_type: u8,
@@ -292,14 +338,21 @@ fn nas_5gs_security_decode_legacy(
     security_header_type: u8,
     message: &[u8],
 ) -> Result<Vec<u8>, NasSecurityError> {
-    let mut header_type = SecurityHeaderType::from_byte(security_header_type);
-
-    // If no security context, disable all security
-    if !amf_ue.security_context_available {
-        header_type.integrity_protected = false;
-        header_type.new_security_context = false;
-        header_type.ciphered = false;
+    // A plain message has no security header: it is the message.
+    if security_header_type == security_header::PLAIN_NAS_MESSAGE {
+        return Ok(message.to_vec());
     }
+    // #2340: a reserved security header type has no layout to read a message from.
+    if !is_protected_header_type(security_header_type) {
+        return Err(NasSecurityError::InvalidHeader);
+    }
+    // #2340: with no security context the MAC cannot be verified, nor the message
+    // deciphered. This used to switch the protection off and return the frame whole,
+    // security header included, so the caller read the message type from a MAC octet.
+    if !amf_ue.security_context_available {
+        return Err(NasSecurityError::NoSecurityContext);
+    }
+    let mut header_type = SecurityHeaderType::from_byte(security_header_type);
 
     // Reset counters for new security context (clear the replay baseline too).
     if header_type.new_security_context {
@@ -315,14 +368,17 @@ fn nas_5gs_security_decode_legacy(
         header_type.integrity_protected = false;
     }
 
-    // If no security needed, return message as-is
-    if !header_type.ciphered && !header_type.integrity_protected {
-        return Ok(message.to_vec());
-    }
-
     // Need at least 7 bytes for security header
     if message.len() < 7 {
         return Err(NasSecurityError::MessageTooShort);
+    }
+
+    // 5G-IA0 and 5G-EA0 (an unauthenticated emergency registration, TS 33.501
+    // §10.2.2.2): nothing to verify or decipher, and the message is still regarded as
+    // integrity protected (TS 24.501 §4.4.4.1). It is the plain message after the
+    // security header (§9.1.1), not the frame (#2340).
+    if !header_type.ciphered && !header_type.integrity_protected {
+        return Ok(message[7..].to_vec());
     }
 
     // Parse security header
@@ -544,14 +600,17 @@ fn nas_5gs_security_decode_nextgcore(
     use nextgcore_nas::common::types::SecurityAlgorithms;
     use nextgcore_nas::error::NasError;
 
-    let mut header_type = SecurityHeaderType::from_byte(security_header_type);
-
-    // No security context => disable all (mirrors legacy).
-    if !amf_ue.security_context_available {
-        header_type.integrity_protected = false;
-        header_type.new_security_context = false;
-        header_type.ciphered = false;
+    // Plain, reserved, no security context: as the legacy path (#2340).
+    if security_header_type == security_header::PLAIN_NAS_MESSAGE {
+        return Ok(message.to_vec());
     }
+    if !is_protected_header_type(security_header_type) {
+        return Err(NasSecurityError::InvalidHeader);
+    }
+    if !amf_ue.security_context_available {
+        return Err(NasSecurityError::NoSecurityContext);
+    }
+    let mut header_type = SecurityHeaderType::from_byte(security_header_type);
 
     // New security context => zero UL COUNT + clear replay baseline.
     if header_type.new_security_context {
@@ -566,13 +625,14 @@ fn nas_5gs_security_decode_nextgcore(
         header_type.integrity_protected = false;
     }
 
-    // No security needed => passthrough (identical to legacy).
-    if !header_type.ciphered && !header_type.integrity_protected {
-        return Ok(message.to_vec());
-    }
-
     if message.len() < 7 {
         return Err(NasSecurityError::MessageTooShort);
+    }
+
+    // 5G-IA0 and 5G-EA0: the plain message after the security header (identical to
+    // legacy, #2340).
+    if !header_type.ciphered && !header_type.integrity_protected {
+        return Ok(message[7..].to_vec());
     }
 
     // Strip the 2-octet EPD|SHT; nextgcore-nas wants MAC|SQN|payload.
@@ -1244,18 +1304,141 @@ mod tests {
         assert_eq!(ue.dl_count, 1);
     }
 
+    /// #2340: without a security context a protected message is not decoded, on either
+    /// decode path and for each protected header type. It used to come back whole, so
+    /// its message type was read from MAC octet 1 (here 0x43, REGISTRATION COMPLETE).
+    /// A plain message is still the message.
     #[test]
     fn test_nas_5gs_security_decode_no_context() {
-        let mut ue = create_test_ue();
-        ue.security_context_available = false;
-        let message = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x00, 0xaa, 0xbb];
+        let identity_response = [0x7e, 0x00, 0x5c, 0x00, 0x01, 0x01];
+        for canary in [false, true] {
+            for sht in 1..=4u8 {
+                let mut ue = create_test_ue();
+                ue.security_context_available = false;
+                ue.use_nextgcore_nas_security = canary;
+                let mut message = vec![0x7e, sht, 0x43, 0x22, 0x33, 0x44, 0x00];
+                message.extend_from_slice(&identity_response);
 
-        let result =
-            nas_5gs_security_decode(&mut ue, security_header::INTEGRITY_PROTECTED, &message);
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, sht, &message),
+                    Err(NasSecurityError::NoSecurityContext),
+                    "canary={canary} header type {sht}"
+                );
+                assert_eq!(
+                    (ue.ul_count, ue.ul_count_established, ue.mac_failed),
+                    (0, false, false),
+                    "canary={canary} header type {sht}: no state is touched"
+                );
+            }
+            let mut ue = create_test_ue();
+            ue.security_context_available = false;
+            ue.use_nextgcore_nas_security = canary;
+            assert_eq!(
+                nas_5gs_security_decode(
+                    &mut ue,
+                    security_header::PLAIN_NAS_MESSAGE,
+                    &identity_response
+                ),
+                Ok(identity_response.to_vec()),
+                "canary={canary}"
+            );
+        }
+    }
 
-        assert!(result.is_ok());
-        // Without security context, message returned as-is
-        assert_eq!(result.unwrap(), message);
+    /// #2340: under 5G-IA0 and 5G-EA0 (the unauthenticated emergency context) there is
+    /// nothing to verify or decipher, and the decoded message is the plain one after the
+    /// security header (TS 24.501 §9.1.1), not the frame with its all-zero MAC.
+    #[test]
+    fn decode_under_ia0_ea0_returns_the_plain_message_after_the_header() {
+        let smc_complete = [0x7e, 0x00, 0x5e, 0x77, 0x00, 0x01, 0x05];
+        for canary in [false, true] {
+            for sht in [
+                security_header::INTEGRITY_PROTECTED,
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            ] {
+                let mut ue = create_test_ue();
+                ue.selected_int_algorithm = 0;
+                ue.selected_enc_algorithm = 0;
+                ue.use_nextgcore_nas_security = canary;
+                let mut frame = vec![0x7e, sht, 0, 0, 0, 0, 0x00];
+                frame.extend_from_slice(&smc_complete);
+
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, sht, &frame),
+                    Ok(smc_complete.to_vec()),
+                    "canary={canary} header type {sht}"
+                );
+            }
+        }
+    }
+
+    /// #2340: a reserved security header type (TS 24.501 table 9.3.1) has no layout, so
+    /// no message is read out of it, with or without a security context.
+    #[test]
+    fn decode_refuses_a_reserved_security_header_type() {
+        let frame = [0x7e, 0x05, 0x43, 0x22, 0x33, 0x44, 0x00, 0x7e, 0x00, 0x43];
+        for canary in [false, true] {
+            for context in [false, true] {
+                let mut ue = create_test_ue();
+                ue.security_context_available = context;
+                ue.use_nextgcore_nas_security = canary;
+                for sht in [0x05, 0x0f] {
+                    assert_eq!(
+                        nas_5gs_security_decode(&mut ue, sht, &frame),
+                        Err(NasSecurityError::InvalidHeader),
+                        "canary={canary} context={context} header type 0x{sht:02x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2340: what is readable of a protected message without a security context: the
+    /// plain 5GMM message after the 7-octet header of an integrity-protected-only one,
+    /// and nothing else.
+    #[test]
+    fn unverified_plain_message_reads_only_an_unciphered_plain_5gmm_body() {
+        let body = [0x7e, 0x00, 0x5c, 0x00, 0x01, 0x01];
+        let frame = |sht: u8, body: &[u8]| {
+            let mut f = vec![0x7e, sht, 0xa1, 0xb2, 0xc3, 0xd4, 0x03];
+            f.extend_from_slice(body);
+            f
+        };
+        assert_eq!(
+            unverified_plain_message(&frame(security_header::INTEGRITY_PROTECTED, &body)),
+            Some(&body[..])
+        );
+        for sht in [
+            security_header::PLAIN_NAS_MESSAGE,
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            0x05,
+        ] {
+            assert_eq!(
+                unverified_plain_message(&frame(sht, &body)),
+                None,
+                "header type {sht}"
+            );
+        }
+        // A body that is itself protected, not 5GMM, or too short is no plain message.
+        let nested = frame(security_header::INTEGRITY_PROTECTED, &body);
+        for bad in [
+            &nested[..],
+            &[0x2e, 0x01, 0x01, 0xc1][..],
+            &[0x7e, 0x00][..],
+        ] {
+            assert_eq!(
+                unverified_plain_message(&frame(security_header::INTEGRITY_PROTECTED, bad)),
+                None,
+                "{bad:02x?}"
+            );
+        }
+        // Not 5GMM outside, or shorter than the header.
+        let mut sm = frame(security_header::INTEGRITY_PROTECTED, &body);
+        sm[0] = 0x2e;
+        assert_eq!(unverified_plain_message(&sm), None);
+        assert_eq!(unverified_plain_message(&[0x7e, 0x01, 0xa1, 0xb2]), None);
     }
 
     #[test]
