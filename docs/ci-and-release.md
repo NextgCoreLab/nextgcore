@@ -16,7 +16,7 @@ a nightly `schedule` (`cron: "0 4 * * *"`, 04:00 UTC), and manual `workflow_disp
 | **Clippy** | `cargo clippy --workspace`, plus `-p nextgcore-easdfd --features dns-udp --all-targets` | every push/PR (errors gate; warnings are shown) |
 | **Test** | `cargo test --workspace`, plus `cargo test -p nextgcore-easdfd --features dns-udp`. No retry: a red run is a real failure. The job adds swap and disables test debuginfo because the generated RRC codec crates need a lot of rustc memory | every push/PR |
 | **Fuzz targets build** | `src/fuzz` is its own workspace: `cargo fmt -- --check` and `cargo clippy --locked --bins -- -D warnings` there | every push/PR |
-| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350) | every push/PR |
+| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the steps after it, the same way (the release notes start at the previous release, #2364) | every push/PR |
 | **Docker Build** | checks out the sibling `nextgsim`, records the (nextgcore, nextgsim) commit pair, builds `Dockerfile.builder` → binaries → `Dockerfile.core` + per-NF `Dockerfile.nf` images, and fails if any expected image is missing | nightly + dispatch |
 | **Docker E2E** | brings up the 5GC (mongodb, nrf, ausf/udm/udr/pcf/nssf/bsf, amf/smf/upf), registers a real nextgsim UE over N2, asserts the Namf event notifications, drives a CM-IDLE → Service Request cycle and a gNB-initiated UE Context Release, then runs the **0.2.0 UE-flow gate** (`docker/rust/ue-flow-check.sh`): downlink paging of an idle UE, uplink from CM-IDLE, a page after a Service Request, UE-initiated de-registration + re-registration, and UDM `REREGISTRATION_REQUIRED` re-registration, each ending in a 0%-loss ping. A second stage brings up the OAuth2 overlay and asserts authenticated token exchange | nightly + dispatch |
 | **Docker E2E (EPC)** | brings up `docker-compose-epc.yml` (hss, pcrf, sgwc, sgwu, pgwc, pgwu, mme), waits for the Sxa and Sxb PFCP associations, then attaches a real LTE UE through nextgsim's eNB (`docker/rust/epc-attach-check.sh`) and pings through the default bearer with 0% loss. Dedicated bearers, handover, idle mode/paging and IPv6 PDN are not asserted | nightly + dispatch |
@@ -44,9 +44,13 @@ pair that passed the nightly E2E together**, not "tag main". `release.yml` is
 | `dry_run` | default `true`: validate and print the notes without writing anything |
 
 The workflow refuses to re-release an existing tag, validates the manifest, generates release
-notes from `git log <previous-tag>..<validated sha>`, bumps `[workspace.package] version` in
+notes from `git log <previous release>..<validated sha>`, bumps `[workspace.package] version` in
 `src/Cargo.toml`, commits, tags the bump commit, and creates the GitHub release. nextgsim has a
 sibling workflow that tags itself from the same manifest.
+
+The previous release is the highest `X.Y.Z` tag in the history of the validated commit (#2364).
+A pre-release tag such as `0.2.0-rc.1` is not one, and neither is a tag on another branch that
+the validated commit does not contain. With no `X.Y.Z` tag in its history the run stops.
 
 **It releases the validated commit and nothing after it (#2350).** The bump is committed on the
 commit the run checks out: the one the dispatched branch was at when the run was triggered. A
@@ -120,7 +124,8 @@ pre-release (`X.Y.Z-<pre>`) never moves `latest`. The image names replace the lo
 
 **First publish.** A pushed image name is public and cannot be cleanly withdrawn, so prove the
 setup first. Point `DOCKERHUB_NAMESPACE` at a private namespace and push a pre-release tag such
-as `0.2.0-rc.1`. Check the images, then set the variable to the public organisation.
+as `0.2.0-rc.1`. Check the images, then set the variable to the public organisation. The
+rehearsal tag does not shorten the release notes: they start at the previous `X.Y.Z` tag.
 
 No published image carries a credential:
 - The NF images hold only their binary, plus the runtime directories from `Dockerfile.core`.

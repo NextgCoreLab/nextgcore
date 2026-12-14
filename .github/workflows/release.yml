@@ -198,21 +198,31 @@ jobs:
           echo "run_url=${run_url}" >> "$GITHUB_OUTPUT"
           echo "Validated pair: nextgcore ${core} / nextgsim ${sim}"
 
+      # The notes cover the commits since the previous RELEASE (#2364): the
+      # highest X.Y.Z tag in the history of the validated commit.
+      # - Not a pre-release tag. "First publish" in docs/ci-and-release.md has
+      #   the operator push one (0.2.0-rc.1) as a rehearsal; taken as the
+      #   previous tag, it leaves the notes empty when it is on the validated
+      #   commit, and lists only the commits since the rehearsal otherwise.
+      # - Not a tag outside that history, such as a patch release on another
+      #   branch: the notes would say "Changes since" a release this one does
+      #   not contain.
       - name: Determine the previous tag
         id: prev
         run: |
           set -euo pipefail
-          # Most recent tag by creation date, which is what "since the last
-          # release" means. `--sort=-creatordate` rather than version sort: a
-          # version sort would pick 0.10.0 over 0.9.0 correctly but mis-order any
-          # tag that is not strictly semver, and this repo's history has both.
-          prev=$(git tag --list --sort=-creatordate | head -n 1 || true)
+          core='${{ steps.pair.outputs.nextgcore_sha }}'
+          # Version order, not creation date. With only X.Y.Z tags left there
+          # is nothing a version sort mis-orders (0.10.0 is after 0.9.0), and a
+          # tag created late on an old commit is not taken for the latest.
+          prev=$(git tag --list --merged "$core" --sort=-v:refname \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
           if [ -z "$prev" ]; then
-            echo "::error::no previous tag found; cannot scope release notes."
+            echo "::error::no release tag (X.Y.Z) in the history of ${core}; cannot scope release notes."
             exit 1
           fi
           echo "tag=${prev}" >> "$GITHUB_OUTPUT"
-          echo "previous tag: ${prev}"
+          echo "previous release: ${prev}"
 
       # Grouped by conventional-commit prefix. 158 fix / 50 feat / 15 docs across
       # the 347 commits since 0.1.0, and 144 carry a (#NNN) PR number -- so the

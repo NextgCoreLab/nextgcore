@@ -639,6 +639,11 @@ jobs:
       # own shell, taken from release.yml, against throwaway repositories.
       - name: release.yml releases only the validated commit
         run: .github/test-release-validated-commit.sh
+      # #2364: the release notes start at the previous X.Y.Z tag in the
+      # validated commit's history, not at a pre-release tag. The steps after
+      # the manifest step, run the same way.
+      - name: release.yml's steps after the manifest step
+        run: .github/test-release-steps.sh
 
   manifests:
     # #1098: the #968 squash committed git conflict markers into
