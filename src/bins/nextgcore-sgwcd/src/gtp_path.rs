@@ -8663,6 +8663,75 @@ mod tests {
         );
     }
 
+    /// #2360: a PGW that sends more Create Bearer Requests for a session being
+    /// established than there are EPS bearer identities gets "No resources
+    /// available" for the excess, at once (TS 29.274 §8.4): 15 are held, the 16th is
+    /// refused 73, and a request for another session is still held. Before, every
+    /// request with a new sequence number was held, for up to HOLD_MAX each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_bearer_requests_past_the_session_limit_are_refused_no_resources() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let ctx = sgwc_self();
+        // Two sessions the SGW-U has not established yet: no SEID.
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x66];
+        let ue = ctx.ue_add(&imsi).expect("ue");
+        let a = ctx.sess_add(ue.id, "internet").expect("session a");
+        let b = ctx.sess_add(ue.id, "ims").expect("session b");
+        ctx.sess_modify(a.id, |s| s.pgw_s5c_teid = 0x2366_000A);
+        ctx.sess_modify(b.id, |s| s.pgw_s5c_teid = 0x2366_000B);
+        const LIMIT: u32 = 15;
+        let counted = || {
+            crate::dedicated_bearer::HOLD_REFUSED_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let counted_before = counted();
+        for i in 0..=LIMIT {
+            let cbr = dedicated_cbr(a.sgw_s5c_teid, 0x2366 + i, 0x0BEE_0000 + i);
+            pgw.sock
+                .send_to(&cbr.encode(), server.local_addr())
+                .await
+                .unwrap();
+        }
+        // The S11/S5 thread handles them in order: when the last is answered, the
+        // ones before it are held.
+        let refused = eventually(|| !pgw_create_bearer_answers(&pgw).is_empty()).await;
+        let held_then = crate::dedicated_bearer::held_count();
+        let cbr = dedicated_cbr(b.sgw_s5c_teid, 0x2366 + 0x100, 0x0BEE_0100);
+        pgw.sock
+            .send_to(&cbr.encode(), server.local_addr())
+            .await
+            .unwrap();
+        let b_held = eventually(|| crate::dedicated_bearer::held_count() == held_then + 1).await;
+        let counted_after = counted();
+        let metrics = crate::main_render_metrics_for_test();
+        let answers: Vec<(u32, Option<u32>, u8)> =
+            pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse)
+                .iter()
+                .map(|m| (m.header.sequence_number, m.header.teid, cause_of(m)))
+                .collect();
+        clear_after(&server, &imsi);
+        assert!(refused, "the request past the limit is answered at once");
+        assert_eq!(held_then, LIMIT as usize, "the ones within it are held");
+        assert_eq!(
+            answers,
+            vec![(
+                0x2366 + LIMIT,
+                Some(0x2366_000A),
+                gtp_cause::NO_RESOURCES_AVAILABLE
+            )]
+        );
+        assert!(b_held, "another session's request is still held");
+        assert_eq!(counted_after - counted_before, 1, "the refusal is counted");
+        assert!(
+            metrics.contains("# TYPE sgwc_s5_create_bearer_hold_refused_total counter"),
+            "{metrics}"
+        );
+    }
+
     /// A PGW's Create Bearer Request for one dedicated bearer (TS 29.274 Table 7.2.3-2 on
     /// S5/S8): LBI 5, and a Bearer Context with EBI 0, a TFT, the PGW's S5/S8-U F-TEID
     /// (`pgw_s5u_teid` at 127.0.0.1, instance 1) and a Bearer QoS.

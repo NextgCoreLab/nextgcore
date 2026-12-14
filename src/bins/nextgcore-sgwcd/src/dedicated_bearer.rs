@@ -181,6 +181,100 @@ static HELD: Mutex<Holds> = Mutex::new(Holds {
 /// within the PGW's S5/S8 transaction.
 const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// At most this many Create Bearer Requests are held for one session (#2360): as
+/// many as there are EPS bearer identities (1 to 15, TS 24.301 §9.3.2). Each request
+/// asks for at least one bearer, and the session's default bearer already has an
+/// identity, so a PGW with more requests in flight for one PDN connection is asking
+/// for bearers the UE cannot have.
+const HOLD_PER_SESSION: usize = 15;
+
+/// At most this many are held in all (#2360): a bound of its own, the size of
+/// `ABANDONED_S5C_CAP` (the abandoned Creates, the other list S5/S8 fills). It does
+/// not follow the number of sessions, which nothing bounds (#2376). Each entry holds
+/// a copy of its request, and each hold walks the list to prune expired entries.
+const HOLD_TOTAL: usize = 4096;
+
+/// Create Bearer Requests refused "No resources available" at [`HOLD_PER_SESSION`] or
+/// [`HOLD_TOTAL`] (#2360 review R1, m4).
+pub static HOLD_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// At most one warning per this interval for those refusals, however fast a PGW
+/// sends; the others are logged at debug.
+const HOLD_REFUSED_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+static HOLD_REFUSED_LAST_WARN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a refusal at the limit, at `now`, is logged at warn: the first, then at
+/// most one per [`HOLD_REFUSED_WARN_EVERY`].
+fn warn_hold_refused(now: std::time::Instant) -> bool {
+    let mut last = HOLD_REFUSED_LAST_WARN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    due(&mut last, now, HOLD_REFUSED_WARN_EVERY)
+}
+
+/// Whether `now` is `every` or more after `last`, or there is no `last`; if so, `now`
+/// becomes `last`.
+fn due(
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    every: std::time::Duration,
+) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Prometheus lines for this module's counters.
+pub(crate) fn render_metrics(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(
+        out,
+        "# HELP sgwc_s5_create_bearer_hold_refused_total Create Bearer Requests for a \
+         session being established refused No resources available, past the held limit\n\
+         # TYPE sgwc_s5_create_bearer_hold_refused_total counter\n\
+         sgwc_s5_create_bearer_hold_refused_total {}",
+        HOLD_REFUSED_TOTAL.load(Ordering::Relaxed)
+    );
+}
+
+/// Why a Create Bearer Request cannot be held (#2360).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldFull {
+    /// [`HOLD_PER_SESSION`] are held for its session.
+    Session,
+    /// [`HOLD_TOTAL`] are held.
+    Total,
+}
+
+impl std::fmt::Display for HoldFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HoldFull::Session => write!(
+                f,
+                "{HOLD_PER_SESSION} requests are held for it already, the most it can use"
+            ),
+            HoldFull::Total => write!(
+                f,
+                "{HOLD_TOTAL} requests are held already, the most this SGW-C holds"
+            ),
+        }
+    }
+}
+
+/// Whether `list` has room for another request held for session `sess_id` (#2360).
+fn room_for(list: &[Held], sess_id: u64) -> Result<(), HoldFull> {
+    if list.len() >= HOLD_TOTAL {
+        return Err(HoldFull::Total);
+    }
+    if list.iter().filter(|h| h.sess_id == sess_id).count() >= HOLD_PER_SESSION {
+        return Err(HoldFull::Session);
+    }
+    Ok(())
+}
+
 fn held() -> std::sync::MutexGuard<'static, Holds> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -613,32 +707,37 @@ pub(crate) fn on_pgw_request(
     // the drain done or is found by it.
     let unestablished = sess.sgwu_sxa_seid == 0;
     crate::context::race_point("create_bearer_hold");
-    let (ready, expired) = {
+    let (ready, expired, full) = {
         let mut holds = held();
         let ready = ctx
             .sess_find_by_id(sess.id)
             .filter(|s| s.sgwu_sxa_seid != 0 && !holds.awaiting_drain.contains(&s.id));
         match ready {
-            Some(ready) => (Some(ready), Vec::new()),
+            Some(ready) => (Some(ready), Vec::new(), None),
             // Still being established, or gone: held. If it went, the sweep refuses
             // the request.
             None => {
-                // Logged under the lock, so it precedes the drain's "carried out now".
-                log::info!(
-                    "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is \
-                     still being established; held",
-                    sess.id
-                );
                 let old = holds.take_out(|h| h.at.elapsed() >= HOLD_MAX);
-                holds.list.push(Held {
-                    sess_id: sess.id,
-                    pgw_teid: sess.pgw_s5c_teid,
-                    msg: msg.clone(),
-                    pgw_peer,
-                    command,
-                    at: std::time::Instant::now(),
-                });
-                (None, old)
+                // #2360: within the limits, after what expired is out.
+                let full = room_for(&holds.list, sess.id).err();
+                if full.is_none() {
+                    // Logged under the lock, so it precedes the drain's "carried out
+                    // now".
+                    log::info!(
+                        "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} \
+                         is still being established; held",
+                        sess.id
+                    );
+                    holds.list.push(Held {
+                        sess_id: sess.id,
+                        pgw_teid: sess.pgw_s5c_teid,
+                        msg: msg.clone(),
+                        pgw_peer,
+                        command,
+                        at: std::time::Instant::now(),
+                    });
+                }
+                (None, old, full)
             }
         }
     };
@@ -647,6 +746,29 @@ pub(crate) fn on_pgw_request(
         gtp_cause::CONTEXT_NOT_FOUND,
         "was never established",
     );
+    if let Some(full) = full {
+        // TS 29.274 §8.4: "No resources available", the temporary unavailability of
+        // the resources to process the request (and §12.3.13: a reject rather than a
+        // drop), as when no bearer can be added below. The requests already held are
+        // kept: a flood does not push them out. Counted, and warned of at most once
+        // per HOLD_REFUSED_WARN_EVERY.
+        let total = HOLD_REFUSED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let level = if warn_hold_refused(std::time::Instant::now()) {
+            log::Level::Warn
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
+            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is still \
+             being established, and {full}; refused {} ({total} refused at the limit so \
+             far, sgwc_s5_create_bearer_hold_refused_total)",
+            sess.id,
+            gtp_cause::NO_RESOURCES_AVAILABLE
+        );
+        refuse_now(sess.pgw_s5c_teid, gtp_cause::NO_RESOURCES_AVAILABLE);
+        return;
+    }
     let Some(sess) = ready else {
         return;
     };
@@ -1040,4 +1162,61 @@ pub(crate) fn clear_for_test() {
     holds.list.clear();
     holds.taken.clear();
     holds.awaiting_drain.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held request for session `sess_id`.
+    fn held_for(sess_id: u64) -> Held {
+        Held {
+            sess_id,
+            pgw_teid: 0,
+            msg: Gtp2Message::echo_request(1),
+            pgw_peer: "127.0.0.1:2123".parse().unwrap(),
+            command: None,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// #2360 review R1, m4: a flood past the limit is warned of once per
+    /// [`HOLD_REFUSED_WARN_EVERY`], the first refusal included.
+    #[test]
+    fn the_refusals_at_the_limit_are_warned_of_once_per_interval() {
+        let every = HOLD_REFUSED_WARN_EVERY;
+        let t0 = std::time::Instant::now();
+        let mut last = None;
+        assert!(due(&mut last, t0, every), "the first");
+        assert!(
+            !due(&mut last, t0 + every / 2, every),
+            "within the interval"
+        );
+        assert!(!due(
+            &mut last,
+            t0 + every - std::time::Duration::from_millis(1),
+            every
+        ));
+        assert!(due(&mut last, t0 + every, every), "an interval later");
+        assert_eq!(last, Some(t0 + every));
+    }
+
+    /// #2360: a session's requests are held up to [`HOLD_PER_SESSION`], and all
+    /// requests up to [`HOLD_TOTAL`]; another session's count does not use up a
+    /// session's room.
+    #[test]
+    fn a_hold_is_refused_at_the_session_limit_and_at_the_total_limit() {
+        let mut list: Vec<Held> = (0..HOLD_PER_SESSION - 1).map(|_| held_for(1)).collect();
+        assert_eq!(room_for(&list, 1), Ok(()), "one short of the session limit");
+        list.push(held_for(1));
+        assert_eq!(room_for(&list, 1), Err(HoldFull::Session), "at it");
+        assert_eq!(room_for(&list, 2), Ok(()), "another session");
+
+        let mut list: Vec<Held> = (0..HOLD_TOTAL as u64 - 1).map(held_for).collect();
+        assert_eq!(room_for(&list, u64::MAX), Ok(()), "one short of the total");
+        list.push(held_for(u64::MAX - 1));
+        assert_eq!(room_for(&list, u64::MAX), Err(HoldFull::Total), "at it");
+        // At the total, a session with room of its own is refused all the same.
+        assert_eq!(room_for(&list, 1), Err(HoldFull::Total));
+    }
 }
