@@ -43,7 +43,7 @@ use bytes::Bytes;
 use nextgcore_gtp::v2::header::Gtp2MessageType;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
 
-use crate::context::{sgwc_self, IpAddr as TunnelIp};
+use crate::context::{sgwc_self, IpAddr as TunnelIp, SgwcSess};
 use crate::gtp_path::GtpcServer;
 use crate::pfcp_path::{self, S11Continuation};
 use crate::s11_build::{self, f_teid_interface};
@@ -194,8 +194,9 @@ const HOLD_PER_SESSION: usize = 15;
 /// a copy of its request, and each hold walks the list to prune expired entries.
 const HOLD_TOTAL: usize = 4096;
 
-/// Create Bearer Requests refused "No resources available" at [`HOLD_PER_SESSION`] or
-/// [`HOLD_TOTAL`] (#2360 review R1, m4).
+/// Create Bearer Requests refused at once at [`HOLD_PER_SESSION`] or [`HOLD_TOTAL`]
+/// (#2360 review R1, m4): "No resources available", or "Context not found" for a
+/// session gone meanwhile.
 pub static HOLD_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// At most one warning per this interval for those refusals, however fast a PGW
@@ -233,7 +234,7 @@ pub(crate) fn render_metrics(out: &mut String) {
     let _ = writeln!(
         out,
         "# HELP sgwc_s5_create_bearer_hold_refused_total Create Bearer Requests for a \
-         session being established refused No resources available, past the held limit\n\
+         session being established refused at once, past the held limit\n\
          # TYPE sgwc_s5_create_bearer_hold_refused_total counter\n\
          sgwc_s5_create_bearer_hold_refused_total {}",
         HOLD_REFUSED_TOTAL.load(Ordering::Relaxed)
@@ -261,6 +262,55 @@ impl std::fmt::Display for HoldFull {
                 "{HOLD_TOTAL} requests are held already, the most this SGW-C holds"
             ),
         }
+    }
+}
+
+/// Why a Create Bearer Request is held rather than carried out (#2363): the hold
+/// decision tells these apart, and its log line says which applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldReason {
+    /// The SGW-U has not given the session its SEID yet (#1283).
+    NoSeid,
+    /// The SEID is stored, but the session's Create Session Response has not gone
+    /// out: its drain has not run (#2353).
+    AwaitingDrain,
+    /// The session no longer exists; the sweep refuses the request.
+    Gone,
+}
+
+impl HoldReason {
+    /// The session's state, without what becomes of the request.
+    fn state(self) -> &'static str {
+        match self {
+            HoldReason::NoSeid => "is still being established (no SGW-U SEID yet)",
+            HoldReason::AwaitingDrain => {
+                "is still being established (SGW-U SEID stored, Create Session Response \
+                 not sent yet)"
+            }
+            HoldReason::Gone => "no longer exists",
+        }
+    }
+}
+
+/// The hold's log line: the state, and for a gone session what settles the request.
+impl std::fmt::Display for HoldReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.state())?;
+        if *self == HoldReason::Gone {
+            f.write_str(" (the sweep refuses the request)")?;
+        }
+        Ok(())
+    }
+}
+
+/// The hold decision (#1283, #2353) on `fresh`, the session as it is now: `None` when
+/// the request is carried out now, or why it is held.
+fn hold_reason(fresh: Option<&SgwcSess>, awaiting_drain: &BTreeSet<u64>) -> Option<HoldReason> {
+    match fresh {
+        None => Some(HoldReason::Gone),
+        Some(s) if s.sgwu_sxa_seid == 0 => Some(HoldReason::NoSeid),
+        Some(s) if awaiting_drain.contains(&s.id) => Some(HoldReason::AwaitingDrain),
+        Some(_) => None,
     }
 }
 
@@ -365,6 +415,13 @@ fn refuse_session(sess_id: u64, cause: u8, why: &str) {
     refuse_held(gone, cause, why);
 }
 
+/// Test-only: while set, [`sweep_held`] does nothing, so a test can remove a session
+/// whose requests are held without the S11 loop's sweep (every 20 ms) settling them
+/// first. Cleared by [`clear_for_test`].
+#[cfg(test)]
+pub(crate) static SWEEP_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Settle what nothing else will (#1285 review), from the S11 T3 loop: a held
 /// request whose session is gone (a Delete Session or a detach during the
 /// establishment), or older than [`HOLD_MAX`], is refused 64.
@@ -378,6 +435,10 @@ fn refuse_session(sess_id: u64, cause: u8, why: &str) {
 /// It also forgets the establishment of a session that went without a drain or a
 /// failure (#2353), which keeps `awaiting_drain` bounded by the sessions there are.
 pub(crate) fn sweep_held() {
+    #[cfg(test)]
+    if SWEEP_PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
     let ctx = sgwc_self();
     let gone: Vec<Held> = {
         let mut holds = held();
@@ -708,23 +769,21 @@ pub(crate) fn on_pgw_request(
     crate::context::race_point("create_bearer_hold");
     let (ready, expired, full) = {
         let mut holds = held();
-        let ready = ctx
-            .sess_find_by_id(sess.id)
-            .filter(|s| s.sgwu_sxa_seid != 0 && !holds.awaiting_drain.contains(&s.id));
-        match ready {
-            Some(ready) => (Some(ready), Vec::new(), None),
+        let fresh = ctx.sess_find_by_id(sess.id);
+        match hold_reason(fresh.as_ref(), &holds.awaiting_drain) {
+            None => (fresh, Vec::new(), None),
             // Still being established, or gone: held. If it went, the sweep refuses
             // the request.
-            None => {
+            Some(reason) => {
                 let old = holds.take_out(|h| h.at.elapsed() >= HOLD_MAX);
                 // #2360: within the limits, after what expired is out.
                 let full = room_for(&holds.list, sess.id).err();
                 if full.is_none() {
                     // Logged under the lock, so it precedes the drain's "carried out
-                    // now".
+                    // now". #2363: with the case that applied.
                     log::info!(
                         "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} \
-                         is still being established; held",
+                         {reason}; held",
                         sess.id
                     );
                     holds.list.push(Held {
@@ -736,7 +795,7 @@ pub(crate) fn on_pgw_request(
                         at: std::time::Instant::now(),
                     });
                 }
-                (None, old, full)
+                (None, old, full.map(|full| (reason, full)))
             }
         }
     };
@@ -745,12 +804,19 @@ pub(crate) fn on_pgw_request(
         gtp_cause::CONTEXT_NOT_FOUND,
         "was never established",
     );
-    if let Some(full) = full {
+    if let Some((reason, full)) = full {
         // TS 29.274 §8.4: "No resources available", the temporary unavailability of
         // the resources to process the request (and §12.3.13: a reject rather than a
         // drop), as when no bearer can be added below. The requests already held are
-        // kept: a flood does not push them out. Counted, and warned of at most once
-        // per HOLD_REFUSED_WARN_EVERY.
+        // kept: a flood does not push them out. A session gone meanwhile gets "Context
+        // not found" instead (#2363 review R1, m3): what the sweep gives a request held
+        // for it, and the cause of its refusal; the limit only makes it now. Counted,
+        // and warned of at most once per HOLD_REFUSED_WARN_EVERY.
+        let cause = if reason == HoldReason::Gone {
+            gtp_cause::CONTEXT_NOT_FOUND
+        } else {
+            gtp_cause::NO_RESOURCES_AVAILABLE
+        };
         let total = HOLD_REFUSED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
         let level = if warn_hold_refused(std::time::Instant::now()) {
             log::Level::Warn
@@ -759,13 +825,13 @@ pub(crate) fn on_pgw_request(
         };
         log::log!(
             level,
-            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is still \
-             being established, and {full}; refused {} ({total} refused at the limit so \
-             far, sgwc_s5_create_bearer_hold_refused_total)",
+            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} {}, and \
+             {full}; refused {cause} ({total} refused at the limit so far, \
+             sgwc_s5_create_bearer_hold_refused_total)",
             sess.id,
-            gtp_cause::NO_RESOURCES_AVAILABLE
+            reason.state()
         );
-        refuse_now(sess.pgw_s5c_teid, gtp_cause::NO_RESOURCES_AVAILABLE);
+        refuse_now(sess.pgw_s5c_teid, cause);
         return;
     }
     let Some(sess) = ready else {
@@ -1156,6 +1222,7 @@ pub(crate) fn mme_silent(mme_peer: SocketAddr, s11_seq: u32) {
 /// Drop every pending and held request. Test-only.
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
+    SWEEP_PAUSED.store(false, Ordering::SeqCst);
     with_pending(|p| p.clear());
     let mut holds = held();
     holds.list.clear();
@@ -1217,6 +1284,52 @@ mod tests {
         assert_eq!(room_for(&list, u64::MAX), Err(HoldFull::Total), "at it");
         // At the total, a session with room of its own is refused all the same.
         assert_eq!(room_for(&list, 1), Err(HoldFull::Total));
+    }
+
+    /// #2363: the hold decision's three cases, and the words its log line gives each.
+    /// A session with no SEID is held whether or not it is marked (#2361: nothing else
+    /// held a request for an unmarked one); one with its SEID and no mark is carried
+    /// out.
+    #[test]
+    fn the_hold_decision_names_the_case_that_applied() {
+        let mut sess = SgwcSess::default();
+        sess.id = 7;
+        let marked = BTreeSet::from([7]);
+        let unmarked = BTreeSet::new();
+        assert_eq!(hold_reason(Some(&sess), &marked), Some(HoldReason::NoSeid));
+        assert_eq!(
+            hold_reason(Some(&sess), &unmarked),
+            Some(HoldReason::NoSeid)
+        );
+        sess.sgwu_sxa_seid = 0x5555_0001;
+        assert_eq!(
+            hold_reason(Some(&sess), &marked),
+            Some(HoldReason::AwaitingDrain)
+        );
+        assert_eq!(hold_reason(Some(&sess), &unmarked), None, "carried out");
+        assert_eq!(hold_reason(None, &marked), Some(HoldReason::Gone));
+        assert_eq!(hold_reason(None, &unmarked), Some(HoldReason::Gone));
+
+        let words: Vec<String> = [
+            HoldReason::NoSeid,
+            HoldReason::AwaitingDrain,
+            HoldReason::Gone,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_ne!(words[0], words[1]);
+        assert_ne!(words[1], words[2]);
+        assert_ne!(words[0], words[2]);
+        assert!(
+            !words[2].contains("established"),
+            "a gone session is not said to be being established: {}",
+            words[2]
+        );
+        // The refusal at the limit (#2363 review R1, m3): nothing is left to sweep.
+        assert_eq!(HoldReason::Gone.state(), "no longer exists");
+        assert_eq!(HoldReason::NoSeid.state(), words[0]);
+        assert_eq!(HoldReason::AwaitingDrain.state(), words[1]);
     }
 
     /// #2362: the sweep keeps the drain mark and the held requests of a session that

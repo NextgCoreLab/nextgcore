@@ -8732,6 +8732,72 @@ mod tests {
         );
     }
 
+    /// #2363 review R1, m3: a request whose session goes between its look-up and the
+    /// hold decision, while the session's limit is reached, is refused "Context not
+    /// found" (64) at once: what the sweep would give it, as nothing exists to give
+    /// the bearer to. Before, it was refused 73 with a line saying the sweep would
+    /// refuse it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_past_the_limit_for_a_session_gone_meanwhile_is_refused_context_not_found() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        // The S11 loop's sweep refuses requests held for a removed session: between the
+        // race point and the decision it would make room, and the request be held.
+        crate::dedicated_bearer::SWEEP_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let ctx = sgwc_self();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x70];
+        let ue = ctx.ue_add(&imsi).expect("ue");
+        let a = ctx.sess_add(ue.id, "internet").expect("session");
+        ctx.sess_modify(a.id, |s| s.pgw_s5c_teid = 0x2370_000A);
+        const LIMIT: u32 = 15;
+        for i in 0..LIMIT {
+            let cbr = dedicated_cbr(a.sgw_s5c_teid, 0x2370 + i, 0x0BEE_2370 + i);
+            pgw.sock
+                .send_to(&cbr.encode(), server.local_addr())
+                .await
+                .unwrap();
+        }
+        let full = eventually(|| crate::dedicated_bearer::held_count() == LIMIT as usize).await;
+        let counted = || {
+            crate::dedicated_bearer::HOLD_REFUSED_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let counted_before = counted();
+        // After the request's look-up, before the decision: the session goes.
+        let sess_id = a.id;
+        crate::context::on_race_point("create_bearer_hold", move || {
+            sgwc_self().sess_remove(sess_id);
+        });
+        let last = 0x2370 + LIMIT;
+        let cbr = dedicated_cbr(a.sgw_s5c_teid, last, 0x0BEE_2370 + LIMIT);
+        pgw.sock
+            .send_to(&cbr.encode(), server.local_addr())
+            .await
+            .unwrap();
+        let answered = || {
+            pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse)
+                .iter()
+                .filter(|m| m.header.sequence_number == last)
+                .map(|m| (m.header.teid, cause_of(m)))
+                .collect::<Vec<_>>()
+        };
+        let refused = eventually(|| !answered().is_empty()).await;
+        let (answers, hooks_left, counted_after) =
+            (answered(), crate::context::race_points_pending(), counted());
+        clear_after(&server, &imsi);
+        assert!(full, "the session's limit is reached");
+        assert!(refused, "the request past it is answered at once");
+        assert_eq!(hooks_left, 0, "the race point was reached");
+        assert_eq!(
+            answers,
+            vec![(Some(0x2370_000A), gtp_cause::CONTEXT_NOT_FOUND)]
+        );
+        assert_eq!(counted_after - counted_before, 1, "the refusal is counted");
+    }
+
     /// A PGW's Create Bearer Request for one dedicated bearer (TS 29.274 Table 7.2.3-2 on
     /// S5/S8): LBI 5, and a Bearer Context with EBI 0, a TFT, the PGW's S5/S8-U F-TEID
     /// (`pgw_s5u_teid` at 127.0.0.1, instance 1) and a Bearer QoS.
