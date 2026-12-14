@@ -535,6 +535,15 @@ impl GtpcServer {
         if msg.header.message_type == Gtp2MessageType::CreateSessionResponse as u8 {
             end_create_session(peer, msg.header.sequence_number);
         }
+        #[cfg(test)]
+        if FAIL_NEXT_RESPONSE_TO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|p| *p == peer)
+            .is_some()
+        {
+            return Err("injected send failure (test)".to_string());
+        }
         self.inner
             .socket
             .send_to(&encoded, peer)
@@ -684,6 +693,12 @@ pub(crate) fn set_s11_server(server: GtpcServer) {
         *slot = Some(server);
     }
 }
+
+/// Test-only (#2359): the next response [`GtpcServer::send_response`] sends to this
+/// peer fails after it is cached, as a socket error would.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_RESPONSE_TO: std::sync::Mutex<Option<SocketAddr>> =
+    std::sync::Mutex::new(None);
 
 /// Uninstall it, so a test does not leave a closed socket behind for a sibling.
 #[cfg(test)]
@@ -2960,6 +2975,47 @@ fn abandon_pgw_session(pgw_s5c_teid: u32, lbi: u8, why: &str) {
         return;
     };
     abandon_pgw_session_at(pgw, pgw_s5c_teid, lbi, why);
+}
+
+/// Abandon session `sess_id`, which the PGW anchored and the SGW-U established, when
+/// its Create Session cannot be completed toward the MME (#2359): the Create Session
+/// Response could not be built (the MME is refused), or there is no S11 server to
+/// send it on. As for the #1010 review's abandon above, the PDN connection goes
+/// everywhere: here, at the SGW-U, and at the PGW. Its held Create Bearer Requests
+/// are refused and its drain mark forgotten (`on_session_failed`).
+pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
+    let ctx = sgwc_self();
+    // Read before the removal, which takes the bearers with it. 5 when there is none,
+    // as `created_lbi`.
+    let lbi = ctx
+        .default_bearer_in_sess(sess_id)
+        .map(|b| b.ebi)
+        .unwrap_or(5);
+    // Removed first, so a Create Bearer Request arriving from now on finds no session
+    // and is refused, rather than carried out on one that is going. The removal is
+    // also the claim: a session someone else removed meanwhile is theirs to clean up.
+    let removed = ctx.sess_remove(sess_id);
+    crate::dedicated_bearer::on_session_failed(sess_id);
+    let Some(sess) = removed else {
+        return;
+    };
+    log::warn!("Session {sess_id} is abandoned: {why}");
+    if sess.sgwu_sxa_seid != 0 {
+        if let Err(e) = pfcp_path::send_session_deletion_for_seid(sess.sgwu_sxa_seid, sess_id) {
+            log::error!(
+                "SGW-U session {:#x} of abandoned session {sess_id} could not be deleted: {e}",
+                sess.sgwu_sxa_seid
+            );
+        }
+    }
+    abandon_pgw_session(sess.pgw_s5c_teid, lbi, why);
+    // #1052 review: a UE whose first PDN connection this was has nothing left.
+    if ctx
+        .ue_find_by_id(sess.sgwc_ue_id)
+        .is_some_and(|ue| ue.sess_ids.is_empty())
+    {
+        ctx.ue_remove(sess.sgwc_ue_id);
+    }
 }
 
 /// [`abandon_pgw_session`] toward the PGW at `pgw`.
@@ -8307,6 +8363,303 @@ mod tests {
             answers,
             vec![(Some(0x2358_005E), gtp_cause::CONTEXT_NOT_FOUND); 2],
             "the refusal, then the same answer again for the retransmission"
+        );
+    }
+
+    /// The state a held-request test leaves: race points, held and pending requests,
+    /// the UE of `imsi`, the PGW peer, and `server` closed.
+    fn clear_after(server: &GtpcServer, imsi: &[u8]) {
+        crate::context::clear_race_points();
+        crate::dedicated_bearer::clear_for_test();
+        let ctx = sgwc_self();
+        if let Some(ue) = ctx.ue_find_by_imsi(imsi) {
+            ctx.ue_remove(ue.id);
+        }
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+    }
+
+    /// The (TEID, cause) of each Create Bearer Response the PGW got.
+    fn pgw_create_bearer_answers(pgw: &StandInPgw) -> Vec<(Option<u32>, u8)> {
+        pgw_got(pgw, Gtp2MessageType::CreateBearerResponse)
+            .iter()
+            .map(|m| (m.header.teid, cause_of(m)))
+            .collect()
+    }
+
+    /// The UP SEIDs the stand-in SGW-U got a Session Deletion Request for.
+    fn sgwu_deleted(sgwu: &StandInSgwu) -> Vec<u64> {
+        sgwu.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(t, _, _)| *t == 54)
+            .filter_map(|(_, seid, _)| *seid)
+            .collect()
+    }
+
+    /// #2359 arm 1: the Create Session Response cannot be built after the SGW-U
+    /// accepted (here: no S11 address for its Sender F-TEID). The MME is refused
+    /// "System failure", so the PDN connection has no use: the request held for it is
+    /// refused 64 at once (it waited for HOLD_MAX, 10 s), its drain mark is
+    /// forgotten, and the session goes here, at the SGW-U and at the PGW (#1010
+    /// review's abandon). Before, all of it stayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_response_that_cannot_be_built_abandons_the_session() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x60];
+        let (sess, _cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x2360, 0x2361).await;
+        sgwc_self().set_s11_address(None);
+        release.send(()).unwrap();
+        let csrsp = recv_s11(&mme).await.map(|m| cause_of(&m));
+        let refused = eventually(|| !pgw_create_bearer_answers(&pgw).is_empty()).await;
+        let deleted = eventually(|| {
+            !sgwu_deleted(&sgwu).is_empty() && !pgw.deletes.lock().unwrap().is_empty()
+        })
+        .await;
+        let (at_pgw, at_sgwu, pgw_deletes) = (
+            pgw_create_bearer_answers(&pgw),
+            sgwu_deleted(&sgwu),
+            pgw.deletes.lock().unwrap().clone(),
+        );
+        let state = (
+            crate::dedicated_bearer::awaiting_drain_count(),
+            crate::dedicated_bearer::held_count(),
+            crate::dedicated_bearer::taken_count(),
+            crate::dedicated_bearer::pending_count(),
+        );
+        let ctx = sgwc_self();
+        let (sess_left, ue_left) = (
+            ctx.sess_find_by_id(sess.id).is_some(),
+            ctx.ue_find_by_imsi(&imsi).is_some(),
+        );
+        sgwc_self().set_s11_address(Some(Ipv4Addr::new(10, 99, 0, 2)));
+        clear_after(&server, &imsi);
+        assert_eq!(csrsp, Some(gtp_cause::SYSTEM_FAILURE), "the MME is refused");
+        assert!(
+            refused,
+            "the held request is refused at once, not at HOLD_MAX"
+        );
+        assert_eq!(
+            at_pgw,
+            vec![(Some(sess.pgw_s5c_teid), gtp_cause::CONTEXT_NOT_FOUND)]
+        );
+        assert!(deleted, "deleted at the SGW-U and at the PGW");
+        assert_eq!(at_sgwu, vec![sess.sgwu_sxa_seid]);
+        assert_eq!(pgw_deletes, vec![(Some(sess.pgw_s5c_teid), Some(5), true)]);
+        assert_eq!(state, (0, 0, 0, 0), "(marks, held, taken, pending)");
+        assert_eq!((sess_left, ue_left), (false, false), "gone here too");
+    }
+
+    /// #2359 arm 2: no S11 server to send the Create Session Response on. Nothing
+    /// can be answered, but nothing is left either: the drain mark is forgotten, the
+    /// held request settled, and the session goes here and at the SGW-U (the PGW
+    /// cannot be told without the S5/S8 socket). Before, the arm returned and left
+    /// the mark until the session went and the request until HOLD_MAX.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_with_no_s11_server_to_answer_on_abandons_the_session() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x62];
+        let (sess, _cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x2362, 0x2363).await;
+        crate::gtp_path::clear_s11_server_for_test();
+        release.send(()).unwrap();
+        let ctx = sgwc_self();
+        let settled = eventually(|| {
+            crate::dedicated_bearer::awaiting_drain_count() == 0
+                && crate::dedicated_bearer::held_count() == 0
+                && crate::dedicated_bearer::taken_count() == 0
+                && ctx.sess_find_by_id(sess.id).is_none()
+                && !sgwu_deleted(&sgwu).is_empty()
+        })
+        .await;
+        let state = (
+            crate::dedicated_bearer::awaiting_drain_count(),
+            crate::dedicated_bearer::held_count(),
+            ctx.sess_find_by_id(sess.id).is_some(),
+            sgwu_deleted(&sgwu),
+        );
+        clear_after(&server, &imsi);
+        assert!(
+            settled,
+            "(marks, held, session left, SGW-U deletions) = {state:?}"
+        );
+        assert_eq!(state.3, vec![sess.sgwu_sxa_seid]);
+    }
+
+    /// #2359 arm 3: the Create Session Response is built but its send fails. It is
+    /// cached first, so the MME's retransmission still gets it and the session stays.
+    /// But a held request relayed now could reach the MME before it (#1283), so it is
+    /// refused "System failure", as a failed relay of one is. Before, the drain ran
+    /// anyway and relayed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_response_that_cannot_be_sent_refuses_what_is_held() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x64];
+        let (sess, _cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x2364, 0x2365).await;
+        *FAIL_NEXT_RESPONSE_TO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(mme.local_addr().unwrap());
+        release.send(()).unwrap();
+        let refused = eventually(|| !pgw_create_bearer_answers(&pgw).is_empty()).await;
+        let at_pgw = pgw_create_bearer_answers(&pgw);
+        let state = (
+            crate::dedicated_bearer::awaiting_drain_count(),
+            crate::dedicated_bearer::held_count(),
+            crate::dedicated_bearer::taken_count(),
+            crate::dedicated_bearer::pending_count(),
+        );
+        let first_at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        // The MME's T3 expires: its retransmission is answered from the cache.
+        mme.send_to(&csr(0x2364, &imsi).encode(), server.local_addr())
+            .unwrap();
+        let retransmission_answered = recv_s11(&mme).await.map(|m| {
+            let cause = m
+                .get_ie(Gtp2IeType::Cause as u8, 0)
+                .and_then(|ie| ie.value.first().copied());
+            (m.header.message_type, cause)
+        });
+        let then_at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let sess_kept = sgwc_self().sess_find_by_id(sess.id).is_some();
+        *FAIL_NEXT_RESPONSE_TO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        clear_after(&server, &imsi);
+        assert!(refused, "the held request is refused at once");
+        assert_eq!(
+            at_pgw,
+            vec![(Some(sess.pgw_s5c_teid), gtp_cause::SYSTEM_FAILURE)]
+        );
+        assert_eq!(state, (0, 0, 0, 0), "(marks, held, taken, pending)");
+        assert_eq!(first_at_mme, None, "nothing reached the MME");
+        assert_eq!(
+            retransmission_answered,
+            Some((
+                Gtp2MessageType::CreateSessionResponse as u8,
+                Some(gtp_cause::REQUEST_ACCEPTED)
+            )),
+            "the cached Create Session Response"
+        );
+        assert_eq!(then_at_mme, None, "no Create Bearer Request");
+        assert!(sess_kept, "the session stays");
+    }
+
+    /// #2359 arm 3 in #2358's window (review R1, MAJOR 1): the PGW's retransmission of
+    /// the held request misses the response cache, and before it reaches `in_flight`
+    /// the Create Session Response's send fails: the original is refused 72 (cached)
+    /// and the drain mark cleared. The retransmission then misses HELD and PENDING. It
+    /// must get the cached 72 again, not be carried out: that gave the PGW two answers
+    /// to one request (TS 29.274 §7.6), and the MME a Create Bearer Request before any
+    /// Create Session Response (#1283).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_that_misses_the_cache_while_arm_3_refuses_its_original_gets_the_72() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x6E];
+        let (sess, cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x236E, 0x236F).await;
+        *FAIL_NEXT_RESPONSE_TO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(mme.local_addr().unwrap());
+        // Between the retransmission's two looks: the establishment goes on, its
+        // response's send fails, and arm 3 refuses the original and clears the mark.
+        crate::context::on_race_point("create_bearer_cache_looked", move || {
+            let _ = release.send(());
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while (crate::dedicated_bearer::held_count() != 0
+                || crate::dedicated_bearer::taken_count() != 0
+                || crate::dedicated_bearer::awaiting_drain_count() != 0)
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        let handled =
+            tokio::task::spawn_blocking(move || pgw_sends_then_echo(&sock, &seen, to, &cbr))
+                .await
+                .unwrap();
+        eventually(|| pgw_create_bearer_answers(&pgw).len() >= 2).await;
+        let at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let answers = pgw_create_bearer_answers(&pgw);
+        let state = (
+            crate::context::race_points_pending(),
+            crate::dedicated_bearer::held_count(),
+            crate::dedicated_bearer::pending_count(),
+            sgwu_installs(&sgwu),
+        );
+        *FAIL_NEXT_RESPONSE_TO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        clear_after(&server, &imsi);
+        assert!(handled, "the retransmission was handled");
+        assert_eq!(
+            state,
+            (0, 0, 0, 0),
+            "(hooks left, held, pending, SGW-U installs)"
+        );
+        assert_eq!(
+            answers,
+            vec![(Some(sess.pgw_s5c_teid), gtp_cause::SYSTEM_FAILURE); 2],
+            "the 72, then the same answer again for the retransmission"
+        );
+        assert_eq!(
+            at_mme, None,
+            "nothing reaches the MME, which has no Create Session Response"
         );
     }
 

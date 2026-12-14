@@ -150,11 +150,13 @@ struct Holds {
     taken: Vec<(SocketAddr, u32)>,
     /// The sessions whose Sxa establishment for a Create Session has been sent and
     /// not yet drained (#2353): from just before the PFCP request leaves until
-    /// `on_session_established` drains, `on_session_failed` runs, or the session goes
-    /// (the sweep). The SGW-U's SEID is stored before the Create Session Response
-    /// goes to the MME, so a request for one of these sessions is held even when the
-    /// SEID is there; the drain, after that response, carries it out. Bounded by the
-    /// establishments in flight.
+    /// `on_session_established` drains, `on_session_failed` or
+    /// `on_session_unanswered` runs, or the session goes (the sweep). The SGW-U's
+    /// SEID is stored before the Create Session Response goes to the MME, so a
+    /// request for one of these sessions is held even when the SEID is there; the
+    /// drain, after that response, carries it out. Every arm of the establishment's
+    /// answer clears its session's mark (#2359), so in normal running these are the
+    /// establishments in flight; the sweep bounds them by the sessions there are.
     awaiting_drain: BTreeSet<u64>,
 }
 
@@ -195,21 +197,17 @@ pub(crate) fn establishment_not_sent(sess_id: u64) {
     held().awaiting_drain.remove(&sess_id);
 }
 
-/// Session `sess_id`'s Sxa establishment succeeded: its held Create Bearer
-/// Requests are carried out now (#1283).
-pub(crate) fn on_session_established(sess_id: u64) {
+/// Session `sess_id`'s Sxa establishment succeeded and the MME has its Create
+/// Session Response, sent on `server`: its held Create Bearer Requests are carried
+/// out now (#1283), on that same server (#2359: before, the drain looked the server
+/// up again, and with none it dropped what it had taken, unanswered).
+pub(crate) fn on_session_established(server: &GtpcServer, sess_id: u64) {
     let ready: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
         holds.take_out(|h| h.sess_id == sess_id)
     };
     crate::context::race_point("held_drained");
-    let Some(server) = server() else {
-        for h in &ready {
-            settled(h.key());
-        }
-        return;
-    };
     for h in ready {
         log::info!(
             "Create Bearer Request from PGW {} (seq {}): session {sess_id} is established; \
@@ -217,7 +215,7 @@ pub(crate) fn on_session_established(sess_id: u64) {
             h.pgw_peer,
             h.msg.header.sequence_number
         );
-        on_pgw_request(&server, &h.msg, h.pgw_peer, h.command);
+        on_pgw_request(server, &h.msg, h.pgw_peer, h.command);
         // Pending, held again, or answered now (#2358).
         settled(h.key());
     }
@@ -235,12 +233,42 @@ fn settled(key: (SocketAddr, u32)) {
 /// Session `sess_id` failed or went before its establishment completed: its
 /// held Create Bearer Requests are refused "Context not found" (#1283).
 pub(crate) fn on_session_failed(sess_id: u64) {
+    refuse_session(
+        sess_id,
+        gtp_cause::CONTEXT_NOT_FOUND,
+        "was never established",
+    );
+}
+
+/// Session `sess_id` is established, but its Create Session Response could not be
+/// sent to the MME (#2359). The response is cached, so the MME's retransmission of
+/// its request is answered and the session is kept; but nothing tells when the MME
+/// has it, so a held Create Bearer Request relayed now could reach the MME first
+/// (#1283). They are refused "System failure", as a failed S11 relay of one is
+/// (`installed`), and the PGW can activate the bearer again later.
+///
+/// This orders only what is held now: the drain mark is cleared too, so a Create
+/// Bearer Request that arrives later, under a new sequence number, is carried out at
+/// once and can reach the MME before the cached Create Session Response does (on the
+/// MME's retransmission of its request, one T3 later). The #1283 ordering lapses for
+/// that T3 (review R1, m1).
+pub(crate) fn on_session_unanswered(sess_id: u64) {
+    refuse_session(
+        sess_id,
+        gtp_cause::SYSTEM_FAILURE,
+        "is established, but its Create Session Response could not be sent to the MME",
+    );
+}
+
+/// Forget session `sess_id`'s establishment, and refuse its held requests with
+/// `cause`.
+fn refuse_session(sess_id: u64, cause: u8, why: &str) {
     let gone: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
         holds.take_out(|h| h.sess_id == sess_id)
     };
-    refuse_held(gone);
+    refuse_held(gone, cause, why);
 }
 
 /// Settle what nothing else will (#1285 review), from the S11 T3 loop: a held
@@ -267,7 +295,7 @@ pub(crate) fn sweep_held() {
             .retain(|&id| ctx.sess_find_by_id(id).is_some());
         holds.take_out(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none())
     };
-    refuse_held(gone);
+    refuse_held(gone, gtp_cause::CONTEXT_NOT_FOUND, "was never established");
 }
 
 /// Make every held request `by` older. Test-only.
@@ -296,32 +324,39 @@ pub(crate) fn taken_count() -> usize {
     held().taken.len()
 }
 
-/// Refuse requests taken out of `HELD` (`take_out`), and settle each once its answer
-/// is cached (#2358). With no S11 server nothing can be answered; they are settled all
-/// the same.
-fn refuse_held(gone: Vec<Held>) {
+/// Refuse requests taken out of `HELD` (`take_out`) with `cause`, because their
+/// session `why`, and settle each once its answer is cached (#2358). With no S11
+/// server nothing can be answered; they are settled all the same.
+fn refuse_held(gone: Vec<Held>, cause: u8, why: &str) {
     let server = server();
     for h in gone {
         crate::context::race_point("held_refused");
-        if let Some(server) = &server {
-            log::warn!(
-                "Create Bearer Request from PGW {} (seq {}): session {} was never \
-                 established; refused 64",
+        match &server {
+            Some(server) => {
+                log::warn!(
+                    "Create Bearer Request from PGW {} (seq {}): session {} {why}; refused \
+                     {cause}",
+                    h.pgw_peer,
+                    h.msg.header.sequence_number,
+                    h.sess_id
+                );
+                answer_pgw(
+                    server,
+                    h.pgw_peer,
+                    h.msg.header.sequence_number,
+                    h.pgw_teid,
+                    cause,
+                    &[(None, 0, cause)],
+                );
+                fail_command(server, h.command, &h.msg, cause);
+            }
+            None => log::error!(
+                "Create Bearer Request from PGW {} (seq {}): session {} {why}, and with no \
+                 S11 server open it cannot be refused",
                 h.pgw_peer,
                 h.msg.header.sequence_number,
                 h.sess_id
-            );
-            let pgw_teid = h.pgw_teid;
-            let cause = gtp_cause::CONTEXT_NOT_FOUND;
-            answer_pgw(
-                server,
-                h.pgw_peer,
-                h.msg.header.sequence_number,
-                pgw_teid,
-                cause,
-                &[(None, 0, cause)],
-            );
-            fail_command(server, h.command, &h.msg, cause);
+            ),
         }
         settled(h.key());
     }
@@ -607,7 +642,11 @@ pub(crate) fn on_pgw_request(
             }
         }
     };
-    refuse_held(expired);
+    refuse_held(
+        expired,
+        gtp_cause::CONTEXT_NOT_FOUND,
+        "was never established",
+    );
     let Some(sess) = ready else {
         return;
     };

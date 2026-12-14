@@ -582,25 +582,38 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
         );
         return;
     };
-    let Some(server) = gtp_path::s11_server() else {
-        log::error!("S11 server not open: cannot answer the Create Session Request");
-        return;
-    };
     // #2353: after the SEID is stored, before the MME's Create Session Response.
     crate::context::race_point("csr_send");
+    // #2359: every way on from here settles the session's drain mark and what is held
+    // for it, as the refusals above do. Before, no S11 server and a response that
+    // could not be built left both to the sweep and HOLD_MAX, and a failed send
+    // relayed held requests to an MME that may not have the Create Session Response.
+    let Some(server) = gtp_path::s11_server() else {
+        // The MME cannot be answered, so the session is not one it will use.
+        log::error!(
+            "S11 server not open: cannot answer the Create Session Request; session \
+             {sess_id} is abandoned"
+        );
+        gtp_path::abandon_established_session(sess_id, "the S11 server is not open");
+        return;
+    };
     match s11_build::build_create_session_response(&sess, seq, server.restart_counter()) {
-        Ok(response) => {
-            if let Err(e) = server.send_response(peer, &response) {
-                log::error!("Create Session Response to {peer} failed: {e}");
-            } else {
+        Ok(response) => match server.send_response(peer, &response) {
+            Ok(()) => {
                 log::info!(
                     "Create Session Response to {peer} sent after the SGW-U accepted \
                      (up_seid=0x{up_f_seid:x})"
                 );
+                // #1283: a Create Bearer Request the PGW sent meanwhile goes on now.
+                crate::dedicated_bearer::on_session_established(&server, sess_id);
             }
-            // #1283: a Create Bearer Request the PGW sent meanwhile goes on now.
-            crate::dedicated_bearer::on_session_established(sess_id);
-        }
+            Err(e) => {
+                // Cached before the send: the MME's retransmission is answered, and
+                // the session stays. What is held cannot be ordered after it.
+                log::error!("Create Session Response to {peer} failed: {e}");
+                crate::dedicated_bearer::on_session_unanswered(sess_id);
+            }
+        },
         Err(e) => {
             log::error!("Failed to build Create Session Response: {e}");
             answer(
@@ -609,6 +622,12 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
                 teid,
                 seq,
                 gtp_cause::SYSTEM_FAILURE,
+            );
+            // The MME was refused, so the PDN connection the PGW and the SGW-U set up
+            // has no use.
+            gtp_path::abandon_established_session(
+                sess_id,
+                "its Create Session Response could not be built",
             );
         }
     }
