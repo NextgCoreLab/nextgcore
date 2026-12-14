@@ -18,7 +18,7 @@ use super::*;
 
 /// The UE's SUCI (TS 24.501 §9.11.3.4): IMSI format, PLMN 999/70, routing indicator 0,
 /// null protection scheme, MSIN 0000000001.
-const SUCI: [u8; 13] = [
+pub(super) const SUCI: [u8; 13] = [
     0x01, 0x99, 0xF9, 0x07, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
 ];
 
@@ -27,11 +27,11 @@ const SUCI_STRING: &str = "suci-0-999-70-0-0-0-0000000001";
 
 /// An IMEISV (TS 24.501 §9.11.3.4, type 5): an identity this AMF requests only once it
 /// has a security context.
-const IMEISV: [u8; 9] = [0x35, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0x43, 0xF5];
+pub(super) const IMEISV: [u8; 9] = [0x35, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0x43, 0xF5];
 
 /// A plain IDENTITY RESPONSE (TS 24.501 §8.2.22) carrying `identity`, the 5GS mobile
 /// identity (LV-E).
-fn identity_response(identity: &[u8]) -> Vec<u8> {
+pub(super) fn identity_response(identity: &[u8]) -> Vec<u8> {
     let mut nas = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
@@ -46,7 +46,12 @@ fn identity_response(identity: &[u8]) -> Vec<u8> {
 /// the INITIAL UE MESSAGE created its NAS context with no 5G NAS security context
 /// (`handle_initial_ue_message_with`), and the IDENTITY REQUEST is out under T3570.
 /// `canary` selects the nextgcore-nas-backed decoder.
-fn awaiting_identity(server: &mut NgapServer, amf_ue_ngap_id: u64, ran: u32, canary: bool) {
+pub(super) fn awaiting_identity(
+    server: &mut NgapServer,
+    amf_ue_ngap_id: u64,
+    ran: u32,
+    canary: bool,
+) {
     crate::context::amf_context_init(64, 1024, 4096);
     let mut ue = UeNasContext::new(amf_ue_ngap_id, ran, ASSOC, canary);
     ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
