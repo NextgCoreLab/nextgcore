@@ -4305,11 +4305,42 @@ mod tests {
     /// The stand-in answers one request at a time, so a request arriving while
     /// a delayed one is pending is answered after it.
     async fn stand_in_sgwu_scripted(
+        ambient: &crate::pfcp_path::ProcessStateGuard,
+        cause: u8,
+        delay: Duration,
+        script: Vec<(u8, Duration)>,
+        seid_base: u64,
+    ) -> StandInSgwu {
+        stand_in_sgwu_with(ambient, cause, delay, script, seid_base, None).await
+    }
+
+    /// [`stand_in_sgwu_scripted`], accepting at once, that answers its first Session
+    /// Establishment only once the returned gate is sent on or dropped (#2361): the
+    /// test decides when that establishment completes, rather than racing a delay.
+    async fn stand_in_sgwu_gated(
+        ambient: &crate::pfcp_path::ProcessStateGuard,
+        script: Vec<(u8, Duration)>,
+    ) -> (StandInSgwu, tokio::sync::oneshot::Sender<()>) {
+        let (open, gate) = tokio::sync::oneshot::channel();
+        let sgwu = stand_in_sgwu_with(
+            ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+            script,
+            0x5555_0001,
+            Some(gate),
+        )
+        .await;
+        (sgwu, open)
+    }
+
+    async fn stand_in_sgwu_with(
         _ambient: &crate::pfcp_path::ProcessStateGuard,
         cause: u8,
         delay: Duration,
         script: Vec<(u8, Duration)>,
         seid_base: u64,
+        gate: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> StandInSgwu {
         use nextgcore_pfcp::header::PfcpHeader as PHeader;
         use nextgcore_pfcp::message::{
@@ -4338,6 +4369,7 @@ mod tests {
         let up = up.clone();
         tokio::spawn(async move {
             let up = handle;
+            let mut gate = gate;
             let mut script = std::collections::VecDeque::from(script);
             let mut established: u64 = 0;
             let mut buf = vec![0u8; 8192];
@@ -4418,6 +4450,12 @@ mod tests {
                     // Heartbeat: not needed by these tests.
                     _ => continue,
                 };
+                if msg_type == 50 {
+                    if let Some(gate) = gate.take() {
+                        // Sent on, or dropped: either opens it.
+                        let _ = gate.await;
+                    }
+                }
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -7555,48 +7593,24 @@ mod tests {
     }
 
     /// #1283, TS 23.401 §5.4.1 / Annex F: the PGW's Create Bearer Request arrives
-    /// while the session's Sxa establishment is still in flight (the SGW-U holds its
-    /// answer 300 ms). It is held, not sent to SGW-U SEID 0 and refused; once the
-    /// establishment succeeds it is installed and relayed to the MME, after the
-    /// MME's Create Session Response.
+    /// while the session's Sxa establishment is still in flight (the SGW-U answers only
+    /// once the test opens it, #2361). It is held, not sent to SGW-U SEID 0 and
+    /// refused; once the establishment succeeds it is installed and relayed to the
+    /// MME, after the MME's Create Session Response.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_create_bearer_during_the_sxa_establishment_waits_for_it() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
-        let sgwu = stand_in_sgwu(
-            &ambient,
-            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
-            Duration::from_millis(300),
-        )
-        .await;
+        let (sgwu, open) = stand_in_sgwu_gated(&ambient, Vec::new()).await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
         let pgw = with_stand_in_pgw().await;
         let server = test_server(&ambient, 2000, 1);
         set_s11_server(server.clone());
         let mme = client();
         mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x12, 0x83];
-        mme.send_to(&csr(0x1283, &imsi).encode(), server.local_addr())
-            .unwrap();
         // As a PGW activating a bearer at attach: the CBR right after its CSRsp.
-        let ctx = sgwc_self();
-        let mut sess = None;
-        for _ in 0..300 {
-            if pgw
-                .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(Gtp2MessageType::CreateSessionRequest as u8))
-            {
-                sess = ctx
-                    .ue_find_by_imsi(&imsi)
-                    .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next());
-                if sess.is_some() {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let sess = sess.expect("the session");
-        assert_eq!(sess.sgwu_sxa_seid, 0, "still being established");
+        let sess = session_being_established(&server, &mme, &imsi, 0x1283).await;
         pgw.sock
             .send_to(
                 &dedicated_cbr(sess.sgw_s5c_teid, 0x1284, 0x0BEE_F0E1).encode(),
@@ -7604,30 +7618,33 @@ mod tests {
             )
             .await
             .unwrap();
-        let csrsp = recv_s11(&mme).await.expect("the Create Session Response");
-        assert_eq!(cause_of(&csrsp), gtp_cause::REQUEST_ACCEPTED);
-        let cbr = recv_s11(&mme)
+        let held = eventually(|| crate::dedicated_bearer::held_count() == 1).await;
+        let _ = open.send(());
+        let csrsp = recv_s11(&mme)
             .await
-            .expect("then the Create Bearer Request");
+            .map(|m| (m.header.message_type, cause_of(&m)));
+        let then = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let to_seid_0 = sgwu
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(t, seid, _)| *t == 52 && !seid.is_some_and(|s| s != 0));
+        clear_after(&server, &imsi);
+        assert!(held, "held while the establishment is in flight");
         assert_eq!(
-            cbr.header.message_type,
-            Gtp2MessageType::CreateBearerRequest as u8
+            csrsp,
+            Some((
+                Gtp2MessageType::CreateSessionResponse as u8,
+                gtp_cause::REQUEST_ACCEPTED
+            ))
         );
-        assert!(
-            sgwu.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|(t, _, _)| *t == 52)
-                .all(|(_, seid, _)| seid.is_some_and(|s| s != 0)),
-            "no Session Modification to SEID 0"
+        assert_eq!(
+            then,
+            Some(Gtp2MessageType::CreateBearerRequest as u8),
+            "then the Create Bearer Request"
         );
-        crate::dedicated_bearer::clear_for_test();
-        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
-            ctx.ue_remove(ue.id);
-        }
-        sgwc_self().set_pgw_s5c_peer(None);
-        server.close();
+        assert!(!to_seid_0, "no Session Modification to SEID 0");
     }
 
     /// #2353: the interleaving of nightly 48623961822. The PGW's Create Bearer Request
@@ -7640,12 +7657,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_create_bearer_whose_session_is_established_before_it_is_held_goes_on() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
-        let sgwu = stand_in_sgwu(
-            &ambient,
-            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
-            Duration::from_millis(300),
-        )
-        .await;
+        let (sgwu, open) = stand_in_sgwu_gated(&ambient, Vec::new()).await;
         crate::dedicated_bearer::clear_for_test();
         crate::context::clear_race_points();
         let pgw = with_stand_in_pgw().await;
@@ -7654,31 +7666,19 @@ mod tests {
         let mme = client();
         mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x53];
-        mme.send_to(&csr(0x2353, &imsi).encode(), server.local_addr())
-            .unwrap();
-        let ctx = sgwc_self();
-        let mut sess = None;
-        for _ in 0..300 {
-            sess = ctx
-                .ue_find_by_imsi(&imsi)
-                .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next())
-                .filter(|s| s.pgw_s5c_teid != 0);
-            if sess.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let sess = sess.expect("the session");
-        assert_eq!(sess.sgwu_sxa_seid, 0, "still being established");
-        // The establishment's drain signals; the request waits for it between its
-        // look-up (no SEID) and the hold.
+        // #2361: registered before the Create Session Request, and the SGW-U answers
+        // only when the request opens it, so no timing decides the interleaving. The
+        // request, looked up without the SEID, lets the establishment complete, and
+        // waits between its look-up and the hold until the drain has run.
         let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
         crate::context::on_race_point("held_drained", move || {
             let _ = drained_tx.send(());
         });
         crate::context::on_race_point("create_bearer_hold", move || {
+            let _ = open.send(());
             let _ = drained_rx.recv_timeout(Duration::from_secs(5));
         });
+        let sess = session_being_established(&server, &mme, &imsi, 0x2353).await;
         pgw.sock
             .send_to(
                 &dedicated_cbr(sess.sgw_s5c_teid, 0x2354, 0x0BEE_F2E3).encode(),
@@ -7686,58 +7686,48 @@ mod tests {
             )
             .await
             .unwrap();
-        let csrsp = recv_s11(&mme).await.expect("the Create Session Response");
-        assert_eq!(cause_of(&csrsp), gtp_cause::REQUEST_ACCEPTED);
-        let cbr = recv_s11(&mme)
+        let csrsp = recv_s11(&mme)
             .await
-            .expect("then the Create Bearer Request, not a hold until HOLD_MAX");
-        assert_eq!(
-            cbr.header.message_type,
-            Gtp2MessageType::CreateBearerRequest as u8
-        );
-        assert_eq!(
+            .map(|m| (m.header.message_type, cause_of(&m)));
+        let then = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let state = (
             crate::context::race_points_pending(),
-            0,
-            "both interleaving points were reached"
-        );
-        assert_eq!(
             crate::dedicated_bearer::awaiting_drain_count(),
-            0,
-            "the drain cleared the establishment's mark"
-        );
-        assert_eq!(
             crate::dedicated_bearer::held_count(),
-            0,
-            "nothing left held"
+            crate::dedicated_bearer::pending_count(),
+        );
+        let pgw_refused = pgw
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(Gtp2MessageType::CreateBearerResponse as u8));
+        let to_seid_0 = sgwu
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(t, seid, _)| *t == 52 && !seid.is_some_and(|s| s != 0));
+        clear_after(&server, &imsi);
+        assert_eq!(
+            csrsp,
+            Some((
+                Gtp2MessageType::CreateSessionResponse as u8,
+                gtp_cause::REQUEST_ACCEPTED
+            ))
         );
         assert_eq!(
-            crate::dedicated_bearer::pending_count(),
-            1,
-            "carried out once: one request awaits the MME"
+            then,
+            Some(Gtp2MessageType::CreateBearerRequest as u8),
+            "then the Create Bearer Request, not a hold until HOLD_MAX"
         );
-        assert!(
-            !pgw.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(Gtp2MessageType::CreateBearerResponse as u8)),
-            "the PGW is not refused"
+        assert_eq!(
+            state,
+            (0, 0, 0, 1),
+            "(race points left, marks, held, pending): both points reached, the drain \
+             cleared the mark, nothing held, carried out once"
         );
-        assert!(
-            sgwu.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|(t, _, _)| *t == 52)
-                .all(|(_, seid, _)| seid.is_some_and(|s| s != 0)),
-            "no Session Modification to SEID 0"
-        );
-        crate::context::clear_race_points();
-        crate::dedicated_bearer::clear_for_test();
-        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
-            ctx.ue_remove(ue.id);
-        }
-        sgwc_self().set_pgw_s5c_peer(None);
-        server.close();
+        assert!(!pgw_refused, "the PGW is not refused");
+        assert!(!to_seid_0, "no Session Modification to SEID 0");
     }
 
     /// #2353: the session goes between the request's look-up (no SEID) and the hold
@@ -7746,12 +7736,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_create_bearer_whose_session_goes_before_it_is_held_is_refused() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
-        let _sgwu = stand_in_sgwu(
-            &ambient,
-            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
-            Duration::from_millis(300),
-        )
-        .await;
+        let (_sgwu, open) = stand_in_sgwu_gated(&ambient, Vec::new()).await;
         crate::dedicated_bearer::clear_for_test();
         crate::context::clear_race_points();
         let pgw = with_stand_in_pgw().await;
@@ -7759,22 +7744,9 @@ mod tests {
         set_s11_server(server.clone());
         let mme = client();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x55];
-        mme.send_to(&csr(0x2355, &imsi).encode(), server.local_addr())
-            .unwrap();
-        let ctx = sgwc_self();
-        let mut sess = None;
-        for _ in 0..300 {
-            sess = ctx
-                .ue_find_by_imsi(&imsi)
-                .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next())
-                .filter(|s| s.pgw_s5c_teid != 0);
-            if sess.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let sess = sess.expect("the session");
-        assert_eq!(sess.sgwu_sxa_seid, 0, "still being established");
+        let sess = session_being_established(&server, &mme, &imsi, 0x2355).await;
+        // #2361: the SGW-U answers only once `open` goes, so the session is still
+        // without its SEID when the request arrives, however late that is.
         let sess_id = sess.id;
         crate::context::on_race_point("create_bearer_hold", move || {
             sgwc_self().sess_remove(sess_id);
@@ -7786,32 +7758,35 @@ mod tests {
             )
             .await
             .unwrap();
-        let at_pgw = pgw_wait(&pgw, Gtp2MessageType::CreateBearerResponse, 1).await;
-        assert_eq!(cause_of(&at_pgw[0]), gtp_cause::CONTEXT_NOT_FOUND);
-        assert_eq!(at_pgw[0].header.teid, Some(sess.pgw_s5c_teid));
-        assert_eq!(crate::context::race_points_pending(), 0);
-        assert_eq!(
+        let at_pgw: Vec<(u8, Option<u32>)> =
+            pgw_wait(&pgw, Gtp2MessageType::CreateBearerResponse, 1)
+                .await
+                .iter()
+                .map(|m| (cause_of(m), m.header.teid))
+                .collect();
+        let state = (
+            crate::context::race_points_pending(),
             crate::dedicated_bearer::awaiting_drain_count(),
-            0,
-            "the sweep forgot the gone session's establishment"
-        );
-        assert_eq!(crate::dedicated_bearer::held_count(), 0);
-        assert_eq!(
+            crate::dedicated_bearer::held_count(),
             crate::dedicated_bearer::pending_count(),
-            0,
-            "not carried out"
         );
-        crate::context::clear_race_points();
-        crate::dedicated_bearer::clear_for_test();
-        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
-            ctx.ue_remove(ue.id);
-        }
-        sgwc_self().set_pgw_s5c_peer(None);
-        server.close();
+        clear_after(&server, &imsi);
+        drop(open);
+        assert_eq!(
+            at_pgw,
+            vec![(gtp_cause::CONTEXT_NOT_FOUND, Some(sess.pgw_s5c_teid))]
+        );
+        assert_eq!(
+            state,
+            (0, 0, 0, 0),
+            "(race points left, marks, held, pending): the sweep forgot the gone \
+             session's establishment, and nothing was carried out"
+        );
     }
 
     /// CSR from the MME for `imsi`; returns the session once the PGW has answered and
-    /// before the SGW-U has (its establishment answer must be delayed).
+    /// before the SGW-U has (its establishment answer must be held back:
+    /// [`stand_in_sgwu_gated`]).
     async fn session_being_established(
         server: &GtpcServer,
         mme: &UdpSocket,
@@ -7862,17 +7837,15 @@ mod tests {
 
     /// #2353 review (reviewer-r2's probe): the request's decision lands after the SEID
     /// is stored but before the Create Session Response is sent, and the establishment
-    /// task then stalls 1 s (a descheduled thread); the SGW-U answers the Session
-    /// Modification at once. #1283: the MME must still get the Create Session Response
-    /// before the Create Bearer Request. Deciding on "SEID stored" (0ba0dacc) put the
-    /// Create Bearer Request first.
+    /// task then stalls (a descheduled thread) until the request is decided; the SGW-U
+    /// answers the Session Modification at once. #1283: the MME must still get the
+    /// Create Session Response before the Create Bearer Request. Deciding on "SEID
+    /// stored" (0ba0dacc) put the Create Bearer Request first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_create_bearer_decided_between_the_seid_and_the_csr_waits_for_the_csr() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
-        let _sgwu = stand_in_sgwu_scripted(
+        let (_sgwu, open) = stand_in_sgwu_gated(
             &ambient,
-            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
-            Duration::from_millis(300),
             vec![
                 (
                     crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
@@ -7880,7 +7853,6 @@ mod tests {
                 );
                 4
             ],
-            0x5555_0001,
         )
         .await;
         crate::dedicated_bearer::clear_for_test();
@@ -7891,15 +7863,24 @@ mod tests {
         let mme = client();
         mme.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x57];
-        let sess = session_being_established(&server, &mme, &imsi, 0x2357).await;
+        // #2361: registered before the Create Session Request. The request, looked up
+        // without the SEID, lets the establishment complete, and is decided after the
+        // SEID is stored. The establishment waits there, before the Create Session
+        // Response, until the request is decided (held), or 2 s: carried out on the
+        // SEID alone, the request would reach the MME first.
         let (stored_tx, stored_rx) = std::sync::mpsc::channel::<()>();
         crate::context::on_race_point("csr_send", move || {
             let _ = stored_tx.send(());
-            std::thread::sleep(Duration::from_millis(1000));
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while crate::dedicated_bearer::held_count() == 0 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         });
         crate::context::on_race_point("create_bearer_hold", move || {
+            let _ = open.send(());
             let _ = stored_rx.recv_timeout(Duration::from_secs(5));
         });
+        let sess = session_being_established(&server, &mme, &imsi, 0x2357).await;
         pgw.sock
             .send_to(
                 &dedicated_cbr(sess.sgw_s5c_teid, 0x2358, 0x0BEE_F2E7).encode(),
@@ -7930,7 +7911,7 @@ mod tests {
         let _sgwu = stand_in_sgwu_scripted(
             &ambient,
             crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
-            Duration::from_millis(300),
+            Duration::ZERO,
             vec![
                 (
                     crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
@@ -7949,7 +7930,8 @@ mod tests {
         let mme = client();
         mme.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x59];
-        let sess = session_being_established(&server, &mme, &imsi, 0x2359).await;
+        // #2361: registered before the Create Session Request, so the establishment
+        // stops there however late this test looks.
         let (stored_tx, stored_rx) = std::sync::mpsc::channel::<()>();
         crate::context::on_race_point("csr_send", move || {
             let _ = stored_tx.send(());
@@ -7958,29 +7940,32 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
+        mme.send_to(&csr(0x2359, &imsi).encode(), server.local_addr())
+            .unwrap();
         let stored =
             tokio::task::spawn_blocking(move || stored_rx.recv_timeout(Duration::from_secs(5)))
                 .await
                 .unwrap();
+        let ctx = sgwc_self();
+        let sess = ctx
+            .ue_find_by_imsi(&imsi)
+            .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next());
+        let seid = sess.as_ref().map(|s| s.sgwu_sxa_seid);
+        if let Some(sess) = &sess {
+            pgw.sock
+                .send_to(
+                    &dedicated_cbr(sess.sgw_s5c_teid, 0x235A, 0x0BEE_F2E9).encode(),
+                    server.local_addr(),
+                )
+                .await
+                .unwrap();
+        }
+        let order = first_two_at_the_mme_then_clear(&mme, &server, &imsi).await;
         assert!(
             stored.is_ok(),
             "the establishment reached the Create Session Response"
         );
-        assert_ne!(
-            sgwc_self()
-                .sess_find_by_id(sess.id)
-                .map(|s| s.sgwu_sxa_seid),
-            Some(0),
-            "the SEID is stored"
-        );
-        pgw.sock
-            .send_to(
-                &dedicated_cbr(sess.sgw_s5c_teid, 0x235A, 0x0BEE_F2E9).encode(),
-                server.local_addr(),
-            )
-            .await
-            .unwrap();
-        let order = first_two_at_the_mme_then_clear(&mme, &server, &imsi).await;
+        assert!(seid.is_some_and(|s| s != 0), "the SEID is stored: {seid:?}");
         assert_eq!(
             order,
             (
@@ -7989,6 +7974,112 @@ mod tests {
             ),
             "the MME got (first, second) = {order:?}"
         );
+    }
+
+    /// #2361 item 1 (the #2357 review's probe 2): a session with no SGW-U SEID and no
+    /// establishment mark: the PGW's Create Bearer Request overtook its own Create
+    /// Session Response on S5/S8-C, or an establishment failed and left the session.
+    /// The request is held, not carried out toward SEID 0. In the tests above the
+    /// session is also marked, so the mark alone explained the hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_bearer_for_a_session_without_seid_or_mark_is_held() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let server = test_server(&ambient, 30_000, 1);
+        set_s11_server(server.clone());
+        let ctx = sgwc_self();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x68];
+        let ue = ctx.ue_add(&imsi).expect("ue");
+        let sess = ctx.sess_add(ue.id, "internet").expect("sess");
+        let unmarked = (
+            sess.sgwu_sxa_seid,
+            crate::dedicated_bearer::awaiting_drain_count(),
+        );
+        let pgw = client();
+        sgwc_self().set_pgw_s5c_peer(Some(pgw.local_addr().unwrap()));
+        pgw.send_to(
+            &dedicated_cbr(sess.sgw_s5c_teid, 0x2368, 0x0C77_0001).encode(),
+            server.local_addr(),
+        )
+        .unwrap();
+        let held = eventually(|| crate::dedicated_bearer::held_count() == 1).await;
+        pgw.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let answered = recv_s11(&pgw)
+            .await
+            .map(|m| (m.header.message_type, cause_of(&m)));
+        let pending = crate::dedicated_bearer::pending_count();
+        clear_after(&server, &imsi);
+        assert_eq!(unmarked, (0, 0), "(SEID, marks): neither");
+        assert!(held, "held");
+        assert_eq!(answered, None, "not answered while held");
+        assert_eq!(pending, 0, "not carried out");
+    }
+
+    /// #2361 item 2 (the #2357 review's probe 3): after an SGW-U restart a session is
+    /// established again (`S11Continuation::Restoration`), and no drain follows. That
+    /// establishment must not mark the session as awaiting a drain: a later Create
+    /// Bearer Request is carried out, not held until HOLD_MAX refuses it 64.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_bearer_after_a_restoration_is_carried_out() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 30_000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x6A];
+        mme.send_to(&csr(0x236A, &imsi).encode(), server.local_addr())
+            .unwrap();
+        let csrsp = recv_s11(&mme).await.map(|m| cause_of(&m));
+        let ctx = sgwc_self();
+        let sess = ctx
+            .ue_find_by_imsi(&imsi)
+            .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next())
+            .expect("the session");
+        let drained = eventually(|| crate::dedicated_bearer::awaiting_drain_count() == 0).await;
+        let seid_before = ctx.sess_find_by_id(sess.id).map_or(0, |s| s.sgwu_sxa_seid);
+        // As after the SGW-U restarted and the association was set up again.
+        let sent = crate::pfcp_path::sxa_node()
+            .expect("the Sxa node")
+            .restore_sessions();
+        let restored = eventually(|| {
+            ctx.sess_find_by_id(sess.id)
+                .is_some_and(|s| s.sgwu_sxa_seid != seid_before)
+        })
+        .await;
+        let marked = crate::dedicated_bearer::awaiting_drain_count();
+        pgw.sock
+            .send_to(
+                &dedicated_cbr(sess.sgw_s5c_teid, 0x236B, 0x0C77_0002).encode(),
+                server.local_addr(),
+            )
+            .await
+            .unwrap();
+        let at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let held = crate::dedicated_bearer::held_count();
+        clear_after(&server, &imsi);
+        assert_eq!(csrsp, Some(gtp_cause::REQUEST_ACCEPTED));
+        assert!(drained, "the Create Session's own mark went with its drain");
+        assert_ne!(seid_before, 0);
+        assert!(sent >= 1, "the session was sent for restoration");
+        assert!(restored, "the restoration was answered");
+        assert_eq!(marked, 0, "a restoration does not await a drain");
+        assert_eq!(
+            at_mme,
+            Some(Gtp2MessageType::CreateBearerRequest as u8),
+            "the Create Bearer Request is carried out"
+        );
+        assert_eq!(held, 0, "not held");
     }
 
     /// Stop the next Create Session's establishment at `csr_send`: its SGW-U SEID is
