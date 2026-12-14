@@ -1407,7 +1407,18 @@ pub fn send_session_establishment_request(
         sess.sgwc_sxa_seid,
         gtp_xact_id
     );
-    enqueue(&msg, sess.id, continuation)
+    // #2353: a Create Session's Create Bearer Requests wait for the drain that follows
+    // the MME's Create Session Response, even once the SEID is stored. Marked before
+    // the request can be answered.
+    let create_session = matches!(continuation, S11Continuation::CreateSession { .. });
+    if create_session {
+        crate::dedicated_bearer::establishment_sent(sess.id);
+    }
+    let sent = enqueue(&msg, sess.id, continuation);
+    if create_session && sent.is_err() {
+        crate::dedicated_bearer::establishment_not_sent(sess.id);
+    }
+    sent
 }
 
 /// Send Session Modification Request to SGW-U
