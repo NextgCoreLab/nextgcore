@@ -1119,12 +1119,14 @@ pub struct SmContextCreateResponse {
     /// later Update/Release for this context must go to it.
     pub smf_authority: Option<String>,
     /// #2309: that SMF's NF instance ID, the "SMF ID" the AMF stores with the
-    /// session (TS 23.502 §4.3.2.2.1 step 2), when the discovery cache holds
-    /// exactly one SMF at `smf_authority`. `None` for an SMF reached through
-    /// `SMF_SBI_ADDR`, which no profile describes.
+    /// session (TS 23.502 §4.3.2.2.1 step 2). #2330: the one the 201's
+    /// `3gpp-Sbi-Producer-Id` names. For an SMF that names none, the one SMF the
+    /// discovery cache holds at `smf_authority`, and `None` for an SMF reached
+    /// through `SMF_SBI_ADDR`, which no profile describes ([`sm_context_creator`]).
     pub smf_instance_id: Option<String>,
-    /// #2309 (R1 M1 on #2311): two or more discovered SMFs were at
-    /// `smf_authority`, so which one holds the context is unknown.
+    /// #2309 (R1 M1 on #2311): the 201 named no producer, and two or more
+    /// discovered SMFs were at `smf_authority`, so which one holds the context is
+    /// unknown.
     pub smf_shared: bool,
 }
 
@@ -1294,11 +1296,26 @@ pub(crate) fn smf_moves_since(after: u64) -> (u64, Vec<(String, (String, u16))>)
 
 /// #2309: the Nsmf_PDUSession endpoint of the cached SMF instance `id`.
 async fn cached_smf_endpoint(id: &str) -> Option<(String, u16)> {
-    global_context()
-        .get_nf_instance(id)
-        .await
-        .filter(|i| i.nf_type == nextgcore_sbi::types::NfType::Smf)?
+    cached_smf(id)
+        .await?
         .endpoint_for(nextgcore_sbi::types::SbiServiceType::NsmfPdusession)
+}
+
+/// The cached SMF instance `id`. #2330: an NF instance ID is a UUID (TS 29.571
+/// `NfInstanceId`), which compares without regard to case (RFC 9562 §4). A session
+/// recorded under its 201's producer has the ID lowercased
+/// (`producer_nf_instance_id`), while the NRF may list the instance in upper case.
+async fn cached_smf(id: &str) -> Option<NfInstance> {
+    let smf = nextgcore_sbi::types::NfType::Smf;
+    let ctx = global_context();
+    match ctx.get_nf_instance(id).await {
+        Some(i) => Some(i).filter(|i| i.nf_type == smf),
+        None => ctx
+            .find_nf_instances_by_type(smf)
+            .await
+            .into_iter()
+            .find(|i| i.id.eq_ignore_ascii_case(id)),
+    }
 }
 
 /// #2309: the cached SMFs whose Nsmf_PDUSession endpoint is an address.
@@ -1722,15 +1739,11 @@ pub async fn call_smf_create_sm_context(
         .authority
         .clone()
         .or_else(|| Some(format!("{smf_host}:{smf_port}")));
-    let at = match smf_authority.as_deref().and_then(split_authority) {
-        Some((host, port)) => smfs_at(&host, port).await,
-        None => SmfsAt::None,
-    };
-    let smf_shared = at == SmfsAt::Several;
-    let smf_instance_id = match at {
-        SmfsAt::One(id) => Some(id),
-        SmfsAt::None | SmfsAt::Several => None,
-    };
+    let (smf_instance_id, smf_shared) = sm_context_creator(
+        response.http.producer_nf_instance_id(),
+        smf_authority.as_deref(),
+    )
+    .await;
     Ok(SmContextCreateResponse {
         n1_sm_msg,
         n2_sm_info,
@@ -1739,6 +1752,53 @@ pub async fn call_smf_create_sm_context(
         smf_instance_id,
         smf_shared,
     })
+}
+
+/// #2330: the SMF instance that created an SM context, recorded as the session's "SMF
+/// ID" (TS 23.502 §4.3.2.2.1 step 2), and whether the context's endpoint is shared.
+/// `producer` is the `nfinst` of the 201's `3gpp-Sbi-Producer-Id` (TS 29.500
+/// §5.2.3.2.8); `authority` is where the 201 came from.
+///
+/// The producer names the instance that answered (an SCP that selected it adds the
+/// header, §6.10.3.4), so it is the session's instance even where the discovery cache
+/// names another at `authority`: a stale entry, or one the NRF changed while the
+/// create was in flight. Before #2330 the cache alone decided, read after the 201,
+/// so that other instance was recorded, and its 404s decided the session's release
+/// (#2312). An ID the cache lists is recorded as the cache spells it.
+///
+/// A 201 without a producer (an smfd from before #2312, another vendor's SMF) falls
+/// back to the cache, as before: the one SMF it has at `authority` (#2309), none for
+/// an address no profile names (`SMF_SBI_ADDR`), and none, shared, for an address
+/// several SMFs serve (R1 M1 on #2311).
+async fn sm_context_creator(
+    producer: Option<String>,
+    authority: Option<&str>,
+) -> (Option<String>, bool) {
+    let at = match authority.and_then(split_authority) {
+        Some((host, port)) => smfs_at(&host, port).await,
+        None => SmfsAt::None,
+    };
+    let Some(producer) = producer else {
+        return match at {
+            SmfsAt::One(id) => (Some(id), false),
+            SmfsAt::None => (None, false),
+            SmfsAt::Several => (None, true),
+        };
+    };
+    if let SmfsAt::One(cached) = &at {
+        if !cached.eq_ignore_ascii_case(&producer) {
+            log::info!(
+                "SM context created at {}: the answer names SMF instance {producer}, where \
+                 the discovery cache has {cached}; the session is recorded under {producer}",
+                authority.unwrap_or_default()
+            );
+        }
+    }
+    let instance = match cached_smf(&producer).await {
+        Some(smf) => smf.id,
+        None => producer,
+    };
+    (Some(instance), false)
 }
 
 /// The `cause` of an error answer's ProblemDetails (TS 29.571 §5.2.4.1), at the top
@@ -9119,5 +9179,95 @@ mod tests_session_smf_2309 {
             );
         }
         server.stop().await.expect("stop");
+    }
+
+    /// #2330: the session's SMF instance at Create. The 201's producer is recorded
+    /// whatever the discovery cache has at the address it came from, spelled as the
+    /// cache spells it when the cache lists it anywhere. A 201 without one leaves it
+    /// to the cache at that address, as before: one SMF, none, or several (shared).
+    ///
+    /// REVERT-VERIFIED: taking the cache's SMF over the producer fails at "another
+    /// instance than the cache has there"; recording the producer lowercased, as the
+    /// parser gives it, fails at "an instance the cache lists elsewhere"; keeping
+    /// `shared` for a named producer fails at "an address several SMFs serve";
+    /// ignoring the cache without a producer fails at "no producer, one SMF there".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sessions_smf_is_the_201s_producer_else_the_cached_one_2330() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&[
+            "smf-2330-cached",
+            "SMF-2330-Listed",
+            "smf-2330-twin-a",
+            "smf-2330-twin-b",
+        ]);
+        cache_smf("smf-2330-cached", "127.0.0.30", 23_300).await;
+        cache_smf("SMF-2330-Listed", "127.0.0.31", 23_301).await;
+        cache_smf("smf-2330-twin-a", "127.0.0.32", 23_302).await;
+        cache_smf("smf-2330-twin-b", "127.0.0.32", 23_302).await;
+        let creator = |producer: Option<&str>, authority: &'static str| {
+            let producer = producer.map(str::to_string);
+            async move { sm_context_creator(producer, Some(authority)).await }
+        };
+        let named = |id: &str| (Some(id.to_string()), false);
+
+        assert_eq!(
+            creator(Some("smf-2330-other"), "127.0.0.30:23300").await,
+            named("smf-2330-other"),
+            "another instance than the cache has there"
+        );
+        assert_eq!(
+            creator(Some("smf-2330-cached"), "127.0.0.30:23300").await,
+            named("smf-2330-cached"),
+            "the instance the cache has there"
+        );
+        assert_eq!(
+            creator(Some("smf-2330-listed"), "127.0.0.30:23300").await,
+            named("SMF-2330-Listed"),
+            "an instance the cache lists elsewhere, as the cache spells it"
+        );
+        assert_eq!(
+            creator(Some("smf-2330-other"), "127.0.0.32:23302").await,
+            named("smf-2330-other"),
+            "an address several SMFs serve"
+        );
+        assert_eq!(
+            creator(Some("smf-2330-other"), "127.0.0.33:23303").await,
+            named("smf-2330-other"),
+            "an address no profile names"
+        );
+        assert_eq!(
+            creator(None, "127.0.0.30:23300").await,
+            named("smf-2330-cached"),
+            "no producer, one SMF there"
+        );
+        assert_eq!(
+            creator(None, "127.0.0.32:23302").await,
+            (None, true),
+            "no producer, several SMFs there"
+        );
+        assert_eq!(
+            creator(None, "127.0.0.33:23303").await,
+            (None, false),
+            "no producer, no SMF there"
+        );
+    }
+
+    /// #2330: a session recorded under its 201's producer has the instance ID in
+    /// lower case (`producer_nf_instance_id`), and the NRF may list it in upper case.
+    /// The session's exchanges still follow the instance to its cached endpoint.
+    ///
+    /// REVERT-VERIFIED: with the exact lookup alone, this fails at "an ID the NRF
+    /// lists in upper case" (the recorded endpoint, unverified).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_smf_instance_is_followed_whatever_the_case_of_its_id_2330() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["SMF-2330-UPPER"]);
+        cache_smf("SMF-2330-UPPER", "127.0.0.34", 23_304).await;
+        let at = session_smf(Some("smf-2330-upper")).dial_checked().await;
+        assert_eq!(
+            (at.host.as_str(), at.port, at.verified),
+            ("127.0.0.34", 23_304, true),
+            "an ID the NRF lists in upper case"
+        );
     }
 }

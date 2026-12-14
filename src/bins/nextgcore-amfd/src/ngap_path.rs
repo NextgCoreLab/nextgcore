@@ -12763,7 +12763,8 @@ impl NgapServer {
         self.sm_context_refs
             .insert((amf_ue_ngap_id, psi), resp.sm_context_ref.clone());
         // #669: and WHICH SMF holds it; #2309: by its NF instance ID too, so a
-        // re-created SMF pod at a new IP is still found.
+        // re-created SMF pod at a new IP is still found; #2330: the instance the
+        // 201 names as its producer.
         match resp.smf_authority.as_deref().and_then(split_authority) {
             Some(endpoint) => {
                 self.sm_context_smfs.insert(
