@@ -50,8 +50,9 @@
 #        each before any deploy, kubeconfig removed,
 #        someone else's namespace kept;
 #      - any other value: exit 2
-#   9. teardown (#2326): the namespace present then gone -> teardown=ok; absent
-#      -> teardown=ok, no delete; the API unreachable before the delete or
+#   9. teardown (#2326): the namespace present then gone -> teardown=ok;
+#      KEEP=true -> teardown=kept, the namespace left up and no delete (#2345);
+#      absent -> teardown=ok, no delete; the API unreachable before the delete or
 #      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the API
 #      unreachable at the pre-check -> exit 2 before any deploy; cluster-info
 #      failing while namespaces are readable -> exit 2 with someone else's
@@ -423,6 +424,12 @@ rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, namespace present then gone: deleted, teardown=ok" \
   '[[ ${rc} == 0 && ! -e ${T}/ns ]] && grep -qx "teardown=ok" "${L}/verdict.txt" && grep -q "teardown: namespace nextg-demo gone" "${L}/run.log"'
+# KEEP=true: teardown's early return is all that keeps the namespace (#2345).
+rm -rf "${T}/out/off/off"
+KEEP=true YES=true FAKE_DEPLOY_NS=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, KEEP=true: exit 0, teardown=kept, the namespace left up and not deleted" \
+  '[[ ${rc} == 0 && -e ${T}/ns ]] && grep -qx "teardown=kept" "${L}/verdict.txt" && grep -q "KEEP=true: namespace nextg-demo left up" "${L}/run.log" && ! grep -q "teardown: deleting" "${L}/run.log"'
+rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, namespace absent: nothing to delete, teardown=ok" \
