@@ -89,14 +89,28 @@ fn take(join: u64) -> Option<PendingCreateBearer> {
 /// Whether the PGW's Create Bearer Request (`pgw_peer`, `pgw_seq`) is still being
 /// served. A retransmission of it is then discarded (TS 29.274 §7.6): this node's own
 /// legs retransmit on their own.
+///
+/// #2358: HELD is looked at before PENDING. A held request goes from HELD's `list` to
+/// its `taken` record in one critical section, and leaves `taken` only once it is in
+/// PENDING, held again, or answered. So a request this look misses in HELD is already
+/// in PENDING when PENDING is looked at, or its answer is in the S11 response cache;
+/// the other order could miss it in both, and carry a retransmission out a second
+/// time. The caller looked at the cache before this; on a miss here it looks at the
+/// cache again (`gtp_path::handle_datagram`), since an answer cached between the two
+/// is in neither HELD nor PENDING.
 pub(crate) fn in_flight(pgw_peer: SocketAddr, pgw_seq: u32) -> bool {
+    let key = (pgw_peer, pgw_seq);
+    {
+        let holds = held();
+        if holds.list.iter().any(|h| h.key() == key) || holds.taken.contains(&key) {
+            return true;
+        }
+    }
+    crate::context::race_point("create_bearer_in_flight");
     with_pending(|p| {
         p.values()
             .any(|r| r.pgw_peer == pgw_peer && r.pgw_seq == pgw_seq)
-    }) || held()
-        .list
-        .iter()
-        .any(|h| h.pgw_peer == pgw_peer && h.msg.header.sequence_number == pgw_seq)
+    })
 }
 
 /// A Create Bearer Request for a session whose Sxa establishment is still in
@@ -115,10 +129,25 @@ struct Held {
     at: std::time::Instant,
 }
 
+impl Held {
+    /// The request's identity on S5/S8-C: the PGW and its sequence number.
+    fn key(&self) -> (SocketAddr, u32) {
+        (self.pgw_peer, self.msg.header.sequence_number)
+    }
+}
+
 /// What `HELD` guards. One lock, so that a request's hold decision and an
 /// establishment's drain are one critical section each (#2353).
 struct Holds {
     list: Vec<Held>,
+    /// #2358: the requests taken out of `list` (by the drain, a refusal, or the
+    /// HOLD_MAX pruning) whose next place does not hold them yet: PENDING, `list`
+    /// again, or their answer in the S11 response cache. Recorded in the critical
+    /// section that takes them, and removed by [`settled`] once that place holds
+    /// them. Without it a request was in neither HELD nor PENDING while the drain
+    /// carried it out, and a retransmission arriving then was carried out a second
+    /// time. Bounded by `list`: only what was taken from it.
+    taken: Vec<(SocketAddr, u32)>,
     /// The sessions whose Sxa establishment for a Create Session has been sent and
     /// not yet drained (#2353): from just before the PFCP request leaves until
     /// `on_session_established` drains, `on_session_failed` runs, or the session goes
@@ -129,8 +158,20 @@ struct Holds {
     awaiting_drain: BTreeSet<u64>,
 }
 
+impl Holds {
+    /// Take the held requests `which` selects out of `list`, and record each in
+    /// `taken` in the same critical section (#2358).
+    fn take_out(&mut self, which: impl Fn(&Held) -> bool) -> Vec<Held> {
+        let (out, kept): (Vec<_>, Vec<_>) = self.list.drain(..).partition(which);
+        self.list = kept;
+        self.taken.extend(out.iter().map(Held::key));
+        out
+    }
+}
+
 static HELD: Mutex<Holds> = Mutex::new(Holds {
     list: Vec::new(),
+    taken: Vec::new(),
     awaiting_drain: BTreeSet::new(),
 });
 
@@ -160,13 +201,13 @@ pub(crate) fn on_session_established(sess_id: u64) {
     let ready: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
-        let (ready, kept): (Vec<_>, Vec<_>) =
-            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
-        holds.list = kept;
-        ready
+        holds.take_out(|h| h.sess_id == sess_id)
     };
     crate::context::race_point("held_drained");
     let Some(server) = server() else {
+        for h in &ready {
+            settled(h.key());
+        }
         return;
     };
     for h in ready {
@@ -177,6 +218,17 @@ pub(crate) fn on_session_established(sess_id: u64) {
             h.msg.header.sequence_number
         );
         on_pgw_request(&server, &h.msg, h.pgw_peer, h.command);
+        // Pending, held again, or answered now (#2358).
+        settled(h.key());
+    }
+}
+
+/// The request `key`, taken out of `HELD`'s list, is now held by its next place:
+/// PENDING, the list again, or the response cache (#2358).
+fn settled(key: (SocketAddr, u32)) {
+    let mut holds = held();
+    if let Some(i) = holds.taken.iter().position(|k| *k == key) {
+        holds.taken.swap_remove(i);
     }
 }
 
@@ -186,10 +238,7 @@ pub(crate) fn on_session_failed(sess_id: u64) {
     let gone: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
-        let (gone, kept): (Vec<_>, Vec<_>) =
-            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
-        holds.list = kept;
-        gone
+        holds.take_out(|h| h.sess_id == sess_id)
     };
     refuse_held(gone);
 }
@@ -216,12 +265,7 @@ pub(crate) fn sweep_held() {
         holds
             .awaiting_drain
             .retain(|&id| ctx.sess_find_by_id(id).is_some());
-        let (gone, kept): (Vec<_>, Vec<_>) = holds
-            .list
-            .drain(..)
-            .partition(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none());
-        holds.list = kept;
-        gone
+        holds.take_out(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none())
     };
     refuse_held(gone);
 }
@@ -246,29 +290,40 @@ pub(crate) fn awaiting_drain_count() -> usize {
     held().awaiting_drain.len()
 }
 
+/// The number of requests taken out of the held list and not settled yet (tests).
+#[cfg(test)]
+pub(crate) fn taken_count() -> usize {
+    held().taken.len()
+}
+
+/// Refuse requests taken out of `HELD` (`take_out`), and settle each once its answer
+/// is cached (#2358). With no S11 server nothing can be answered; they are settled all
+/// the same.
 fn refuse_held(gone: Vec<Held>) {
-    let Some(server) = server() else {
-        return;
-    };
+    let server = server();
     for h in gone {
-        log::warn!(
-            "Create Bearer Request from PGW {} (seq {}): session {} was never established; \
-             refused 64",
-            h.pgw_peer,
-            h.msg.header.sequence_number,
-            h.sess_id
-        );
-        let pgw_teid = h.pgw_teid;
-        let cause = gtp_cause::CONTEXT_NOT_FOUND;
-        answer_pgw(
-            &server,
-            h.pgw_peer,
-            h.msg.header.sequence_number,
-            pgw_teid,
-            cause,
-            &[(None, 0, cause)],
-        );
-        fail_command(&server, h.command, &h.msg, cause);
+        crate::context::race_point("held_refused");
+        if let Some(server) = &server {
+            log::warn!(
+                "Create Bearer Request from PGW {} (seq {}): session {} was never \
+                 established; refused 64",
+                h.pgw_peer,
+                h.msg.header.sequence_number,
+                h.sess_id
+            );
+            let pgw_teid = h.pgw_teid;
+            let cause = gtp_cause::CONTEXT_NOT_FOUND;
+            answer_pgw(
+                server,
+                h.pgw_peer,
+                h.msg.header.sequence_number,
+                pgw_teid,
+                cause,
+                &[(None, 0, cause)],
+            );
+            fail_command(server, h.command, &h.msg, cause);
+        }
+        settled(h.key());
     }
 }
 
@@ -539,11 +594,7 @@ pub(crate) fn on_pgw_request(
                      still being established; held",
                     sess.id
                 );
-                let (old, kept): (Vec<_>, Vec<_>) = holds
-                    .list
-                    .drain(..)
-                    .partition(|h| h.at.elapsed() >= HOLD_MAX);
-                holds.list = kept;
+                let old = holds.take_out(|h| h.at.elapsed() >= HOLD_MAX);
                 holds.list.push(Held {
                     sess_id: sess.id,
                     pgw_teid: sess.pgw_s5c_teid,
@@ -948,5 +999,6 @@ pub(crate) fn clear_for_test() {
     with_pending(|p| p.clear());
     let mut holds = held();
     holds.list.clear();
+    holds.taken.clear();
     holds.awaiting_drain.clear();
 }

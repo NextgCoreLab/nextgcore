@@ -1027,6 +1027,11 @@ fn handle_datagram(inner: &Arc<GtpcInner>, data: &[u8], peer: SocketAddr) {
             return;
         }
     }
+    // #2358: for the tests, between this cache look and `in_flight`'s, where a held
+    // request's refusal on another thread can be cached and settled.
+    if msg_type == T::CreateBearerRequest as u8 {
+        crate::context::race_point("create_bearer_cache_looked");
+    }
 
     match msg_type {
         t if t == T::EchoRequest as u8 => {
@@ -1194,6 +1199,27 @@ fn handle_datagram(inner: &Arc<GtpcInner>, data: &[u8], peer: SocketAddr) {
                      awaiting the MME's answer, discarded"
                 );
                 return;
+            }
+            // #2358: a held Create Bearer Request refused on another thread (the
+            // sweep, the failure hooks) goes from HELD's `taken` to the response cache,
+            // and is settled only once its answer is cached. The cache was looked at
+            // above, before `in_flight`; a refusal cached and settled between the two
+            // looks is in neither, so look at the cache again. A miss in HELD then
+            // means the answer is cached already (TS 29.274 §7.6: one reply).
+            if msg_type == T::CreateBearerRequest as u8 {
+                let cached = inner
+                    .xact
+                    .lock()
+                    .ok()
+                    .and_then(|x| x.lookup_cached_response(peer, seq));
+                if let Some(encoded) = cached {
+                    log::debug!(
+                        "PGW {peer} retransmitted Create Bearer Request seq={seq}: answered \
+                         meanwhile, resending the cached response"
+                    );
+                    let _ = inner.socket.send_to(&encoded, peer);
+                    return;
+                }
             }
             let relay = server.close_command_relay(peer, seq, msg_type);
             // #607: a Create Bearer Request sets up the bearer here and at the SGW-U
@@ -7906,6 +7932,381 @@ mod tests {
                 Gtp2MessageType::CreateBearerRequest as u8
             ),
             "the MME got (first, second) = {order:?}"
+        );
+    }
+
+    /// Stop the next Create Session's establishment at `csr_send`: its SGW-U SEID is
+    /// stored and its drain has not run, so a Create Bearer Request for it is held.
+    /// Returns (`reached`, `release`): `reached` signals when the establishment stops
+    /// there; a send on `release`, or dropping it, lets it go on.
+    fn stop_at_csr_send() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::context::on_race_point("csr_send", move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        (reached_rx, release_tx)
+    }
+
+    /// Wait (bounded) for a signal from a race-point hook.
+    async fn signalled(rx: std::sync::mpsc::Receiver<()>) -> bool {
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)).is_ok())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The MME's Create Session Request for `imsi`, whose establishment is then
+    /// stopped at `csr_send` (registered first, so no window), and the PGW's Create
+    /// Bearer Request at `cbr_seq` for that session, held. Returns the session, the
+    /// request as sent (a retransmission is the same datagram), and `release`.
+    async fn a_create_bearer_held_at_csr_send(
+        server: &GtpcServer,
+        mme: &UdpSocket,
+        pgw: &StandInPgw,
+        imsi: &[u8],
+        csr_seq: u32,
+        cbr_seq: u32,
+    ) -> (
+        crate::context::SgwcSess,
+        Vec<u8>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached, release) = stop_at_csr_send();
+        mme.send_to(&csr(csr_seq, imsi).encode(), server.local_addr())
+            .unwrap();
+        assert!(
+            signalled(reached).await,
+            "the establishment reached the Create Session Response"
+        );
+        let ctx = sgwc_self();
+        let sess = ctx
+            .ue_find_by_imsi(imsi)
+            .and_then(|ue| ctx.sess_list_for_ue(ue.id).into_iter().next())
+            .expect("the session");
+        assert_ne!(sess.sgwu_sxa_seid, 0, "the SEID is stored");
+        let cbr = dedicated_cbr(sess.sgw_s5c_teid, cbr_seq, 0x0BEE_F358).encode();
+        pgw.sock.send_to(&cbr, server.local_addr()).await.unwrap();
+        assert!(
+            eventually(|| crate::dedicated_bearer::held_count() == 1).await,
+            "the Create Bearer Request is held until the drain"
+        );
+        (sess, cbr.to_vec(), release)
+    }
+
+    /// From a race-point hook (which cannot await): send `datagram` from the stand-in
+    /// PGW's socket, then an Echo Request, and wait for the Echo Response. The S11
+    /// receive thread handles datagrams one at a time in order, so `datagram` has been
+    /// handled completely when this returns true.
+    fn pgw_sends_then_echo(
+        sock: &tokio::net::UdpSocket,
+        seen: &std::sync::Mutex<Vec<u8>>,
+        to: SocketAddr,
+        datagram: &[u8],
+    ) -> bool {
+        let echoes = || {
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|t| **t == Gtp2MessageType::EchoResponse as u8)
+                .count()
+        };
+        let before = echoes();
+        if sock.try_send_to(datagram, to).is_err()
+            || sock
+                .try_send_to(&Gtp2Message::echo_request(0x2358).encode(), to)
+                .is_err()
+        {
+            return false;
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while echoes() == before && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        echoes() > before
+    }
+
+    /// The Session Modification Requests the stand-in SGW-U received that install
+    /// rules (Create PDR), one per Create Bearer Request carried out.
+    fn sgwu_installs(sgwu: &StandInSgwu) -> usize {
+        sgwu.requests(52)
+            .iter()
+            .filter(|body| {
+                let mut b = Bytes::copy_from_slice(body);
+                nextgcore_pfcp::message::SessionModificationRequest::decode(&mut b)
+                    .is_ok_and(|m| !m.create_pdrs.is_empty())
+            })
+            .count()
+    }
+
+    /// #2358: the drain takes the held request out of HELD, and before it is in
+    /// PENDING the PGW's retransmission of it arrives (TS 29.274 §7.6). The
+    /// retransmission must be discarded: "a single GTP message with an expected reply
+    /// shall be answered with a single GTP reply". Before, the request was in neither
+    /// place there, so the retransmission was carried out a second time: two Create
+    /// Bearer Requests to the MME, two sets of rules at the SGW-U.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_that_lands_while_its_held_original_is_drained_is_discarded() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x58];
+        let (_sess, cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x2358, 0x2359).await;
+        // The drain carries the original out through `on_pgw_request`, whose
+        // `create_bearer_hold` is the last point before it is in PENDING (its own
+        // first pass is over). There: the retransmission, handled completely, then
+        // what PENDING holds.
+        let pending_then = std::sync::Arc::new(std::sync::Mutex::new(None::<(bool, usize)>));
+        let record = pending_then.clone();
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        crate::context::on_race_point("create_bearer_hold", move || {
+            let handled = pgw_sends_then_echo(&sock, &seen, to, &cbr);
+            *record.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((handled, crate::dedicated_bearer::pending_count()));
+        });
+        release.send(()).unwrap();
+        let csrsp = recv_s11(&mme).await.expect("the Create Session Response");
+        assert_eq!(cause_of(&csrsp), gtp_cause::REQUEST_ACCEPTED);
+        let at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        // A retransmission carried out reaches the MME while the hook still waits.
+        let recorded = pending_then.clone();
+        eventually(move || recorded.lock().unwrap_or_else(|e| e.into_inner()).is_some()).await;
+        let pending_then = *pending_then.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, installs) = (
+            crate::dedicated_bearer::pending_count(),
+            sgwu_installs(&sgwu),
+        );
+        crate::context::clear_race_points();
+        crate::dedicated_bearer::clear_for_test();
+        let ctx = sgwc_self();
+        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
+            ctx.ue_remove(ue.id);
+        }
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+        assert_eq!(
+            at_mme,
+            Some(Gtp2MessageType::CreateBearerRequest as u8),
+            "the original is carried out after the Create Session Response"
+        );
+        assert_eq!(
+            pending_then,
+            Some((true, 0)),
+            "(the retransmission was handled, requests in PENDING) at the drain"
+        );
+        assert_eq!(pending, 1, "carried out once");
+        assert_eq!(installs, 1, "one set of rules at the SGW-U");
+    }
+
+    /// #2358: `in_flight` looks at HELD before PENDING. The hook stops the
+    /// retransmission's look-up after its first look, and carries the original out
+    /// of HELD into PENDING meanwhile. Looking at PENDING first, the retransmission
+    /// missed the original in both and was carried out too. Looking at HELD first,
+    /// it finds the original held there, and the second look (with the hook) is
+    /// never reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_looked_up_while_its_original_goes_to_pending_is_discarded() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x5A];
+        let (_sess, cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x235A, 0x235B).await;
+        let release_in_hook = release.clone();
+        crate::context::on_race_point("create_bearer_in_flight", move || {
+            let _ = release_in_hook.send(());
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while (crate::dedicated_bearer::pending_count() == 0
+                || crate::dedicated_bearer::taken_count() != 0)
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        let handled =
+            tokio::task::spawn_blocking(move || pgw_sends_then_echo(&sock, &seen, to, &cbr))
+                .await
+                .unwrap();
+        crate::context::clear_race_points();
+        let _ = release.send(());
+        let csrsp = recv_s11(&mme).await.expect("the Create Session Response");
+        assert_eq!(cause_of(&csrsp), gtp_cause::REQUEST_ACCEPTED);
+        let at_mme = recv_s11(&mme).await.map(|m| m.header.message_type);
+        let (pending, installs) = (
+            crate::dedicated_bearer::pending_count(),
+            sgwu_installs(&sgwu),
+        );
+        crate::dedicated_bearer::clear_for_test();
+        let ctx = sgwc_self();
+        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
+            ctx.ue_remove(ue.id);
+        }
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+        assert!(handled, "the retransmission was handled");
+        assert_eq!(at_mme, Some(Gtp2MessageType::CreateBearerRequest as u8));
+        assert_eq!(pending, 1, "carried out once");
+        assert_eq!(installs, 1, "one set of rules at the SGW-U");
+    }
+
+    /// #2358: the held request outlives HOLD_MAX, the sweep takes it out of HELD to
+    /// refuse it, and the PGW's retransmission arrives before the refusal is sent.
+    /// The retransmission must be discarded, not held again (and refused a second
+    /// time, 10 s later).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_that_lands_while_its_held_original_is_refused_is_discarded() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x5C];
+        let (sess, cbr, release) =
+            a_create_bearer_held_at_csr_send(&server, &mme, &pgw, &imsi, 0x235C, 0x235D).await;
+        let held_then = std::sync::Arc::new(std::sync::Mutex::new(None::<(bool, usize)>));
+        let record = held_then.clone();
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        crate::context::on_race_point("held_refused", move || {
+            let handled = pgw_sends_then_echo(&sock, &seen, to, &cbr);
+            *record.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((handled, crate::dedicated_bearer::held_count()));
+        });
+        // Past HOLD_MAX (10 s): the next sweep refuses it.
+        crate::dedicated_bearer::age_held_for_test(Duration::from_secs(11));
+        let at_pgw = pgw_wait(&pgw, Gtp2MessageType::CreateBearerResponse, 1).await;
+        let held_then = *held_then.lock().unwrap_or_else(|e| e.into_inner());
+        let (held, taken) = (
+            crate::dedicated_bearer::held_count(),
+            crate::dedicated_bearer::taken_count(),
+        );
+        // The establishment goes on, and is over before the state is cleared.
+        drop(release);
+        let csrsp = recv_s11(&mme).await.map(|m| m.header.message_type);
+        crate::context::clear_race_points();
+        crate::dedicated_bearer::clear_for_test();
+        let ctx = sgwc_self();
+        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
+            ctx.ue_remove(ue.id);
+        }
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+        assert_eq!(cause_of(&at_pgw[0]), gtp_cause::CONTEXT_NOT_FOUND);
+        assert_eq!(at_pgw[0].header.teid, Some(sess.pgw_s5c_teid));
+        assert_eq!(
+            held_then,
+            Some((true, 0)),
+            "(the retransmission was handled, requests held) at the refusal"
+        );
+        assert_eq!((held, taken), (0, 0), "nothing held, nothing left taken");
+        assert_eq!(
+            csrsp,
+            Some(Gtp2MessageType::CreateSessionResponse as u8),
+            "the establishment went on"
+        );
+    }
+
+    /// #2358 (review R1, MAJOR 1): the PGW's retransmission misses the response cache,
+    /// and before it reaches `in_flight` the sweep, on its own thread, refuses the held
+    /// original at HOLD_MAX to the end: taken, answered 64 (cached), settled. The
+    /// retransmission then misses HELD and PENDING too. It must get the cached answer
+    /// again, not be held again and refused a second time 10 s later. The session has
+    /// no SEID, so its Create Bearer Request is held (#1283) until the sweep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_that_misses_the_cache_while_its_original_is_refused_gets_its_answer()
+    {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let ctx = sgwc_self();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x5E];
+        let ue = ctx.ue_add(&imsi).expect("ue");
+        let sess = ctx.sess_add(ue.id, "internet").expect("sess");
+        ctx.sess_modify(sess.id, |s| s.pgw_s5c_teid = 0x2358_005E);
+        let cbr = dedicated_cbr(sess.sgw_s5c_teid, 0x235E, 0x0BEE_235E)
+            .encode()
+            .to_vec();
+        pgw.sock.send_to(&cbr, server.local_addr()).await.unwrap();
+        let held_first = eventually(|| crate::dedicated_bearer::held_count() == 1).await;
+        // Between the retransmission's two looks: the original, aged past HOLD_MAX,
+        // refused by the sweep and settled.
+        crate::context::on_race_point("create_bearer_cache_looked", move || {
+            crate::dedicated_bearer::age_held_for_test(Duration::from_secs(11));
+            crate::dedicated_bearer::sweep_held();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while (crate::dedicated_bearer::held_count() != 0
+                || crate::dedicated_bearer::taken_count() != 0)
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        let handled =
+            tokio::task::spawn_blocking(move || pgw_sends_then_echo(&sock, &seen, to, &cbr))
+                .await
+                .unwrap();
+        eventually(|| pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse).len() >= 2).await;
+        let answers: Vec<(Option<u32>, u8)> = pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse)
+            .iter()
+            .map(|m| (m.header.teid, cause_of(m)))
+            .collect();
+        let (hooks_left, held) = (
+            crate::context::race_points_pending(),
+            crate::dedicated_bearer::held_count(),
+        );
+        crate::context::clear_race_points();
+        crate::dedicated_bearer::clear_for_test();
+        if let Some(ue) = ctx.ue_find_by_imsi(&imsi) {
+            ctx.ue_remove(ue.id);
+        }
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+        assert!(held_first, "the Create Bearer Request is held (no SEID)");
+        assert!(handled, "the retransmission was handled");
+        assert_eq!(hooks_left, 0, "the race point was reached");
+        assert_eq!(
+            held, 0,
+            "the retransmission of a refused request is not held again"
+        );
+        assert_eq!(
+            answers,
+            vec![(Some(0x2358_005E), gtp_cause::CONTEXT_NOT_FOUND); 2],
+            "the refusal, then the same answer again for the retransmission"
         );
     }
 
