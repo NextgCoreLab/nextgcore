@@ -170,22 +170,43 @@ jobs:
             # the version bump of an earlier run, which pushed it and then failed
             # before it pushed the tag. No CI run finishes that release, so this
             # case must not get the advice further down.
+            # #2372: it is recognised by what it changes, not only by its
+            # subject and the file it touches. Its whole diff must be the one
+            # line the bump step edits: one hunk, at the validated commit's
+            # [workspace.package] version line, one `version = "..."` line out
+            # and one in. A commit with the bump's subject that changes anything
+            # else (a dependency, say) is a person's, no CI run validated it,
+            # and it gets the ordinary refusal.
             bump=no
             case "$(git log -1 --format=%s HEAD)" in
               "chore(release): nextgcore "*)
+                at=$(git show "${core}:src/Cargo.toml" | awk '
+                  /^\[workspace\.package\]/ { p = 1 }
+                  p && !n && /^version = / { n = NR }
+                  END { print n }') || at=
+                hunks=$(git diff -U0 --no-color --no-ext-diff "$core" HEAD -- src/Cargo.toml | awk '
+                  /^@@ / { body = 1; print $1, $2, $3, $4; next }
+                  body && /^[-+]version = "[^"]*"$/ { print substr($0, 1, 1) "version"; next }
+                  body { print "other" }') || hunks=
                 if [ "$(git rev-list --parents -n 1 HEAD)" = "${head} ${core}" ] \
                   && [ "$(git diff --name-only "$core" HEAD)" = src/Cargo.toml ] \
+                  && [ -n "$at" ] \
+                  && [ "$hunks" = "$(printf '@@ -%s +%s @@\n-version\n+version' "$at" "$at")" ] \
                   && [ -z "$(git tag --points-at HEAD)" ]; then
                   bump=yes
                 fi ;;
             esac
             if [ "$bump" = yes ]; then
+              bumped=$(git show HEAD:src/Cargo.toml | sed -n "${at}p")
+              bumped=${bumped#'version = "'}
+              bumped=${bumped%'"'}
               echo "::error::${{ github.ref_name }} is at ${head}, the version-bump commit an earlier run of this workflow pushed on top of the validated commit ${core}. It has no tag: that release was not finished. A new ci.yml run does not finish it; this step's log says what to do."
               git log -1 --oneline HEAD
-              echo "This commit changes only src/Cargo.toml, its parent is the validated commit and no"
-              echo "tag points at it: an earlier run pushed it and failed before it pushed the tag."
-              echo "Validating this commit and dispatching again would not finish that release:"
-              echo "the version is already in src/Cargo.toml, so the run would have nothing to commit."
+              echo "This commit changes only the version in src/Cargo.toml, to ${bumped}. Its parent is"
+              echo "the validated commit and no tag points at it: an earlier run pushed it and failed"
+              echo "before it pushed the tag. Validating this commit and dispatching again would not"
+              echo "finish that release: a run for ${bumped} would have nothing to commit, and a run for"
+              echo "another version would release on top of this bump and leave ${bumped} untagged."
               echo "Finish the release by hand, or undo the bump and start again. Both are in"
               echo "docs/ci-and-release.md, under \"If a release run fails after its push\"."
               exit 1

@@ -25,8 +25,13 @@
 #       validated commit, or changes another file too): the ordinary refusal
 #   17. the manifest names a tag object that points at HEAD: refused, the
 #       manifest must name the commit itself
-#   18 on. a field of the manifest is not of the form ci.yml writes (a full
+#   18-52. a field of the manifest is not of the form ci.yml writes (a full
 #       lowercase sha, the URL of a nextgcore run): refused, whichever field
+#   53. run_url is the run id alone: refused (#2372)
+#   54-56. a commit with the bump's subject, on the validated commit, untagged,
+#       changing only the version file, but more of it than the version line:
+#       a person's commit, so the ordinary refusal, not the unfinished-release
+#       one (#2372)
 #
 # Every refusal must also export nothing, so that no later step has a pair.
 # The later steps get the exports through ${{ steps.pair.outputs.* }}, which
@@ -75,10 +80,13 @@ grep -n 'HEAD' "${T}/step.sh" | sed 's/^/#   /' || echo "#   (none)"
 # A repository as actions/checkout leaves it with fetch-depth 0: every commit
 # is present, and `main` is at the commit the run was dispatched on.
 #
-#   A --- B --- C      B is the commit the manifest names
-#    \    |\           C changes only ${BUMP_FILE}, as a version bump does
-#     D   E G          E is release.yml's bump on B; G has its subject, but
-#                      changes another file too
+#   A --- B --- C          B is the commit the manifest names; C changes only
+#    \    |                the version in ${BUMP_FILE}, as a version bump does
+#     D   +-- E            release.yml's bump on B
+#         +-- G H I K      each with the bump's subject, on B: G changes another
+#                          file too; H adds a dependency with the version; I
+#                          adds one and keeps the version; K changes another
+#                          `version = ` line (#2372)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
@@ -86,28 +94,52 @@ R="${T}/repo"
 g() { git -C "$R" "$@"; }
 git -c init.defaultBranch=main init -q "$R"
 mkdir -p "$(dirname "${R}/${BUMP_FILE}")"
-echo 'version = "0.1.0"' > "${R}/${BUMP_FILE}"
+# cargo_toml <version> [<tokio's version> [<a dependency to add>]]: the
+# workspace manifest as release.yml's bump step finds it, the version in
+# [workspace.package], and another `version = ` line further down.
+cargo_toml() {
+  {
+    printf '[workspace]\nmembers = ["crates/*"]\n\n'
+    printf '[workspace.package]\nversion = "%s"\nedition = "2021"\n\n' "$1"
+    printf '[workspace.dependencies]\nserde = "1"\n'
+    [ -z "${3:-}" ] || printf '%s\n' "$3"
+    printf '\n[workspace.dependencies.tokio]\nversion = "%s"\n' "${2:-1}"
+  } > "${R}/${BUMP_FILE}"
+}
+cargo_toml 0.1.0
 echo 'code' > "${R}/other.txt"
 g add "$BUMP_FILE" other.txt
 g commit -q -m 'feat: the previous release'
 A="$(g rev-parse HEAD)"
 g commit -q --allow-empty -m 'feat: validated by the nightly'
 B="$(g rev-parse HEAD)"
-echo 'version = "0.1.1"' > "${R}/${BUMP_FILE}"
+cargo_toml 0.1.1
 g commit -q -a -m 'fix: merged after the nightly'
 C="$(g rev-parse HEAD)"
 g checkout -q -b side "$A"
 g commit -q --allow-empty -m 'feat: on another branch'
 D="$(g rev-parse HEAD)"
 g checkout -q -b bump "$B"
-echo 'version = "9.9.9"' > "${R}/${BUMP_FILE}"
+cargo_toml 9.9.9
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 E="$(g rev-parse HEAD)"
 g checkout -q -b not-the-bump "$B"
-echo 'version = "9.9.9"' > "${R}/${BUMP_FILE}"
+cargo_toml 9.9.9
 echo 'more code' > "${R}/other.txt"
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 G="$(g rev-parse HEAD)"
+g checkout -q -b with-a-dependency "$B"
+cargo_toml 9.9.9 1 'left-pad = "1"'
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+H="$(g rev-parse HEAD)"
+g checkout -q -b only-a-dependency "$B"
+cargo_toml 0.1.0 1 'left-pad = "1"'
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+I="$(g rev-parse HEAD)"
+g checkout -q -b another-version-line "$B"
+cargo_toml 0.1.0 2
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+K="$(g rev-parse HEAD)"
 ABSENT=0123456789abcdef0123456789abcdef01234567
 PEER_SHA=89abcdef0123456789abcdef0123456789abcdef
 # ci.yml writes the manifest in nextgcore, so its run_url is a nextgcore run.
@@ -272,6 +304,7 @@ run_step "$E"
 want_rc 1
 want_out "::error::main is at ${E}, the version-bump commit"
 want_out "chore(release): ${OWN} 9.9.9"
+want_out "a run for 9.9.9 would have nothing to commit"
 want_out "docs/ci-and-release.md"
 want_no_out "What to do: dispatch"
 want_no_exports
@@ -366,7 +399,24 @@ not_a_run_url() {  # not_a_run_url <what the value is> <the value>
   not_a_run_url 'on another host' "https://example.invalid/NextgCoreLab/nextgcore/actions/runs/4242"
   not_a_run_url 'a run URL without the id' "${RUN_URL%4242}"
   not_a_run_url 'a run URL with a path after the id' "${RUN_URL}/attempts/2"
+  not_a_run_url 'the run id alone' 4242
 }
+
+# 54 on. The bump's subject, parent, file and no tag, but more than the
+# version changed: a person's commit, which no CI run validated.
+not_only_the_version() {  # not_only_the_version <commit> <what it changes>
+  manifest "$B" "$PEER_SHA"
+  run_step "$1"
+  want_rc 1
+  want_out "::error::main is at $1, not at ${B}"
+  want_out "What to do: dispatch"
+  want_no_out "the version-bump commit"
+  want_no_exports
+  result "a commit with the bump's subject that $2: the ordinary refusal"
+}
+not_only_the_version "$H" "adds a dependency as well as the version"
+not_only_the_version "$I" "adds a dependency and keeps the version"
+not_only_the_version "$K" "changes another version line"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then

@@ -63,7 +63,11 @@ validated commit plus the version bump. nextgsim's workflow applies the same rul
 commit. To release a `main` that has moved, dispatch `ci.yml` on it again and use the new run's
 id. There is one exception: when the only commit past the validated one is the bump an earlier
 release run pushed before it failed, the step says so, and a new `ci.yml` run is not the way
-out; see [If a release run fails after its push](#if-a-release-run-fails-after-its-push). A
+out; see [If a release run fails after its push](#if-a-release-run-fails-after-its-push). The
+step knows that bump by what it changes (#2372): its subject is `chore(release): nextgcore
+...`, its parent is the validated commit, no tag points at it, and its whole diff is the
+`[workspace.package]` version line of `src/Cargo.toml`. A commit that changes anything more,
+whatever its subject, gets the ordinary refusal. A
 commit that lands on the branch while the release runs makes its push fail (it is no longer a
 fast-forward), before the tag is pushed.
 
@@ -245,10 +249,14 @@ is the maintainers' decision:
   ```bash
   git fetch origin
   git log -1 --format='%H %s' origin/main      # chore(release): nextgcore X.Y.Z
-  git diff --stat origin/main~1 origin/main    # src/Cargo.toml only
+  git diff origin/main~1 origin/main           # only the version line of src/Cargo.toml
   git tag -a X.Y.Z -m "nextgcore X.Y.Z (paired with nextgsim <paired_version>)" origin/main
   git push origin refs/tags/X.Y.Z
   ```
+
+  Read the whole diff, not only the file name. A commit that changes anything else in
+  `src/Cargo.toml`, a dependency for example, is not the workflow's bump: its tag would release
+  a change no CI run validated.
 
   A tag pushed by a person starts `release.yml` on that tag, and that run publishes the images
   ([Docker Hub images](#docker-hub-images)). Its gate accepts the tag
@@ -258,6 +266,11 @@ is the maintainers' decision:
   a green `ci.yml` run on the new tip, and release with that run's id. Nothing is tagged by
   hand; the price is one more CI run, and a bump and its revert in the history and in the
   release notes.
+
+If a commit has landed on `main` on top of the untagged bump, the step no longer recognises the
+bump and gives the ordinary advice (#2372). Following it does not finish the release: a run for
+the same version stops at "nothing added to commit". `main` is no longer at the bump commit, so
+take the second way out: revert the bump, then a new `ci.yml` run.
 
 **The tag is there, the GitHub release is not.** Create the release with the notes the failed
 run generated. Its `Generate release notes` step printed them in its log, after the line
