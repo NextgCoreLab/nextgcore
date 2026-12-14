@@ -8452,3 +8452,237 @@ async fn an_existing_emergency_session_request_follows_its_smf_instance_2309() {
         "no SMF is selected afresh"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #2330: a session's SMF instance is the one its CreateSMContext's 201 names as its
+// producer (TS 29.500 §5.2.3.2.8), not the one the discovery cache has at the
+// address that answered.
+// ---------------------------------------------------------------------------
+
+/// The SMF instance a #2330 stand-in names in its answers; `None` names none.
+type Producer2330 = Arc<std::sync::Mutex<Option<&'static str>>>;
+
+/// A stand-in SMF that creates every SM context (201, `smContextRef`
+/// `lost-2330-<psi>`) and answers everything else 404 CONTEXT_NOT_FOUND, as an SMF
+/// that lost its contexts does. Each answer names the instance `producer` holds when
+/// it is sent. With `cached_meanwhile`, it first caches that SMF instance at its own
+/// address, before its 201: an NRF notification landing while the create is in
+/// flight. Returns the server, its port and the requests it saw. Keep the server
+/// alive.
+async fn create_then_lose_smf_2330(
+    producer: Producer2330,
+    cached_meanwhile: Option<&'static str>,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Vec<SmfCall>>>,
+) {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let seen: Arc<std::sync::Mutex<Vec<SmfCall>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let port = addr.port();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SReq| {
+            let sink = Arc::clone(&sink);
+            let producer = Arc::clone(&producer);
+            async move {
+                let uri = req.header.uri.clone();
+                let body: serde_json::Value = req
+                    .http
+                    .content
+                    .as_deref()
+                    .and_then(|c| serde_json::from_str(c).ok())
+                    .unwrap_or_default();
+                sink.lock().expect("sink").push((uri.clone(), body.clone()));
+                let mut response = if uri.ends_with("/nsmf-pdusession/v1/sm-contexts") {
+                    if let Some(id) = cached_meanwhile {
+                        cache_smf_instance(id, port).await;
+                    }
+                    let psi = body["pduSessionId"].as_u64().unwrap_or_default();
+                    let sm_ref = format!("lost-2330-{psi}");
+                    let created = serde_json::json!({
+                        "smContextRef": sm_ref,
+                        "n1SmMsg": base64::engine::general_purpose::STANDARD
+                            .encode([0x2E, psi as u8, 0x01, 0xC2]),
+                        "n2SmInfo": base64::engine::general_purpose::STANDARD
+                            .encode(transfer_for(&sm_ref)),
+                    });
+                    SResp::with_status(201).with_body(created.to_string(), "application/json")
+                } else {
+                    // TS 29.502 §6.1.3.3.4.2.2: an SmContextUpdateError.
+                    let error = serde_json::json!({
+                        "error": { "status": 404, "cause": "CONTEXT_NOT_FOUND" },
+                    });
+                    SResp::with_status(404).with_body(error.to_string(), "application/json")
+                };
+                if let Some(id) = *producer.lock().expect("producer") {
+                    response.http.set_producer_nf_instance_id(id);
+                }
+                response
+            }
+        })
+        .await
+        .expect("stand-in SMF starts");
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (server, port, seen)
+}
+
+/// PSI 5 recorded at the #2330 stand-in on `port`, under the instance that created it.
+fn created_by_creator_2330(port: u16) -> SessionSmf {
+    SessionSmf {
+        endpoint: ("127.0.0.1".to_string(), port),
+        instance: Some("smf-2330-creator".to_string()),
+        shared: false,
+    }
+}
+
+/// Establish `ue`'s PSI 5 through a CreateSMContext, and return the SMF the AMF
+/// recorded for it.
+async fn establish_psi_5_2330(server: &mut NgapServer, ue: u64, ran: u32) -> Option<SessionSmf> {
+    ue_ready_for_sessions(server, ue, ran);
+    request_psi_5(server, ue, ran).await;
+    assert!(
+        sets_up(&take_sent_ngap(server), 5),
+        "UE {ue}: PSI 5 is set up"
+    );
+    server.sm_context_smfs.get(&(ue, 5)).cloned()
+}
+
+/// `ue` goes idle: the AN release sends PSI 5's DEACTIVATED (TS 23.502 §4.2.6 step
+/// 5), which the #2330 stand-in answers 404 CONTEXT_NOT_FOUND, naming `producer`.
+async fn an_release_answered_by_2330(
+    server: &mut NgapServer,
+    ue: u64,
+    producer: &Producer2330,
+    named: &'static str,
+    calls: &Arc<std::sync::Mutex<Vec<SmfCall>>>,
+) {
+    *producer.lock().expect("producer") = Some(named);
+    server.deactivate_up_connections(ue).await;
+    drive_sbi(server).await;
+    let deactivated = calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|(uri, body)| {
+            uri.ends_with("/sm-contexts/lost-2330-5/modify") && body["upCnxState"] == "DEACTIVATED"
+        })
+        .count();
+    assert!(
+        deactivated > 0,
+        "UE {ue}: PSI 5 is deactivated at the stand-in"
+    );
+}
+
+/// **#2330**, a stale discovery cache at Create. The cache names SMF instance
+/// `smf-2330-cached` at the stand-in's address, so each UE's PSI 5 CreateSMContext
+/// goes there, but another instance answers: the 201 names `smf-2330-creator` as its
+/// producer. Then each UE goes idle, and the stand-in answers the DEACTIVATED with
+/// 404 CONTEXT_NOT_FOUND. For UE 1 the 404 names the cached instance, which is not
+/// the session's SMF, so PSI 5 is kept. For UE 2 it names the creator, the session's
+/// SMF, which lost the context, so PSI 5 is released.
+///
+/// Before #2330 the session was recorded under the cached instance, so the two 404s
+/// were judged the other way round.
+///
+/// REVERT-VERIFIED: recording the cache's SMF at Create, as before, fails at "a 404
+/// naming the cached instance keeps PSI 5"; so does recording the producer only
+/// where the cache has no SMF at the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_recorded_under_the_smf_instance_its_201_names_2330() {
+    let producer: Producer2330 = Arc::new(std::sync::Mutex::new(Some("smf-2330-creator")));
+    let (_smf, port, calls) = create_then_lose_smf_2330(Arc::clone(&producer), None).await;
+    // The configured SMF_SBI_ADDR target is elsewhere: the cached profile sends the
+    // creates to the stand-in.
+    let _env = super::SmfEnvGuard::acquire(OLD_SMF_POD.1).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2330-cached"],
+        held_down: ("127.0.0.1", port),
+    };
+    cache_smf_instance("smf-2330-cached", port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue1, ue2) = ((7_233_001u64, 131u32), (7_233_002u64, 132u32));
+    let recorded = vec![
+        establish_psi_5_2330(&mut server, ue1.0, ue1.1).await,
+        establish_psi_5_2330(&mut server, ue2.0, ue2.1).await,
+    ];
+    let creates = calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|(uri, _)| uri.ends_with("/sm-contexts"))
+        .count();
+    assert_eq!(creates, 2, "both creates reach the stand-in");
+
+    an_release_answered_by_2330(&mut server, ue1.0, &producer, "smf-2330-cached", &calls).await;
+    assert!(
+        holds_session(&server, ue1.0, 5),
+        "a 404 naming the cached instance keeps PSI 5"
+    );
+    an_release_answered_by_2330(&mut server, ue2.0, &producer, "smf-2330-creator", &calls).await;
+    assert!(
+        !holds_session(&server, ue2.0, 5),
+        "a 404 naming the creator releases PSI 5"
+    );
+    assert_eq!(
+        recorded,
+        vec![Some(created_by_creator_2330(port)); 2],
+        "each session is recorded under the SMF that created it"
+    );
+    for ue in [ue1.0, ue2.0] {
+        server.forget_ue(ue);
+        forget_sessions(ue);
+    }
+}
+
+/// **#2330**, the cache changing while the create is in flight. Nothing is cached
+/// when PSI 5's CreateSMContext goes out, so it goes to the configured
+/// `SMF_SBI_ADDR` target, the stand-in. Before the stand-in answers, SMF instance
+/// `smf-2330-meanwhile` is cached at its address (an NRF notification racing the
+/// create), and its 201 names `smf-2330-creator`. The session is recorded under the
+/// creator, so when the UE goes idle, a 404 CONTEXT_NOT_FOUND naming the instance
+/// cached meanwhile releases nothing.
+///
+/// Before #2330 the cache was read after the 201, so the session was recorded under
+/// the instance cached meanwhile, and that 404 released it.
+///
+/// REVERT-VERIFIED: recording the cache's SMF at Create, as before, fails at "a 404
+/// naming the instance cached meanwhile keeps PSI 5".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_smf_cached_while_the_create_is_in_flight_is_not_the_sessions_2330() {
+    let producer: Producer2330 = Arc::new(std::sync::Mutex::new(Some("smf-2330-creator")));
+    let (_smf, port, calls) =
+        create_then_lose_smf_2330(Arc::clone(&producer), Some("smf-2330-meanwhile")).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2330-meanwhile"],
+        held_down: ("127.0.0.1", port),
+    };
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_233_003u64, 133u32);
+    let recorded = establish_psi_5_2330(&mut server, ue, ran).await;
+
+    an_release_answered_by_2330(&mut server, ue, &producer, "smf-2330-meanwhile", &calls).await;
+    assert!(
+        holds_session(&server, ue, 5),
+        "a 404 naming the instance cached meanwhile keeps PSI 5"
+    );
+    assert_eq!(
+        recorded,
+        Some(created_by_creator_2330(port)),
+        "the session is recorded under the SMF that created it"
+    );
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}

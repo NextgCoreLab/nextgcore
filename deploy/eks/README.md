@@ -310,7 +310,9 @@ alone. A re-created SMF pod registers under the same pinned `nfInstanceId`
 already dropped its cached profile, so nothing was cached at the old IP, the #664
 resend found nothing, and every exchange for the session waited out a connect
 timeout to the dead pod. amfd now follows the instance ID, never another
-instance.
+instance. The instance is the one the CreateSMContext answer names in its
+`3gpp-Sbi-Producer-Id` (#2330). For an SMF that names none, it is the one SMF the
+discovery cache lists at the address that created the context.
 
 A 404 CONTEXT_NOT_FOUND releases the session (see "SMF durable state") only when
 it comes from the session's own SMF (#2312):
