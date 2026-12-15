@@ -477,7 +477,9 @@ fn refuse_session(sess_id: u64, cause: u8, why: &str) {
 
 /// Test-only: while set, [`sweep_held`] does nothing, so a test can remove a session
 /// whose requests are held without the S11 loop's sweep (every 20 ms) settling them
-/// first. Cleared by [`clear_for_test`].
+/// first. Set only under `pfcp_path::ProcessStateGuard`, and cleared by
+/// [`clear_for_test`] and by that guard's drop (#2411), so a test that panics with it
+/// set does not leave the sweep paused.
 #[cfg(test)]
 pub(crate) static SWEEP_PAUSED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1321,6 +1323,24 @@ mod tests {
             command: None,
             at: std::time::Instant::now(),
         }
+    }
+
+    /// #2411: a test that panics with the sweep paused, holding the process-state
+    /// guard, does not leave it paused: the guard's drop clears it.
+    #[test]
+    fn a_test_that_panics_with_the_sweep_paused_leaves_it_running() {
+        let paused_then_panicked = std::thread::spawn(|| {
+            let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+            SWEEP_PAUSED.store(true, Ordering::SeqCst);
+            panic!("a test failing between the pause and its cleanup");
+        })
+        .join();
+        assert!(paused_then_panicked.is_err(), "the thread panicked");
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        assert!(
+            !SWEEP_PAUSED.load(Ordering::SeqCst),
+            "the guard's drop resumed the sweep"
+        );
     }
 
     /// #2360 review R1, m4: a flood past the limit is warned of once per

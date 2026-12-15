@@ -314,6 +314,9 @@ impl Drop for ProcessStateGuard {
         // answer goes through the process-global one). Cleared here rather than under a
         // second lock: one agreement about both, so there is no lock order to get wrong.
         crate::gtp_path::clear_s11_server_for_test();
+        // #2411: a test that paused the held-request sweep and then panicked before
+        // its own cleanup would leave it paused for every later test in the process.
+        crate::dedicated_bearer::SWEEP_PAUSED.store(false, Ordering::SeqCst);
     }
 }
 
