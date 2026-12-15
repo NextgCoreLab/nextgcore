@@ -1080,6 +1080,7 @@ impl EesContext {
             status: Some(AcrStatus::Determined),
             acr_params: None,
             transferred_cntx_ids: None,
+            held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
         };
         let key = acr_ue_key(req.ue_id.as_deref(), Some(&req.requestor_id));
         if let Ok(mut states) = self.acr_states.write() {
@@ -1092,6 +1093,21 @@ impl EesContext {
             t_eas_id
         );
         Ok(state)
+    }
+
+    /// The `cntxId`s of the EEC contexts this EES holds for `ue` (`None` for
+    /// no UE or none held): an S-EES's live contexts for the UE, recorded as
+    /// `AcrState::held_cntx_ids`.
+    fn ue_cntx_ids(&self, ue: Option<&str>) -> Option<Vec<String>> {
+        let ue = ue?;
+        let ctxs = self.eec_contexts.read().ok()?;
+        let mut ids: Vec<String> = ctxs
+            .values()
+            .filter(|c| c.ue_id.as_deref() == Some(ue))
+            .map(|c| c.cntx_id.clone())
+            .collect();
+        ids.sort();
+        (!ids.is_empty()).then_some(ids)
     }
 
     /// ACR Initiate (TS 24.558 §6.5.5.2.3) — transition the relocation to
@@ -1109,6 +1125,7 @@ impl EesContext {
             status: Some(AcrStatus::Initiated),
             acr_params: None,
             transferred_cntx_ids: None,
+            held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
         };
         if let Ok(mut states) = self.acr_states.write() {
             if let Some(prev) = states.get(&key) {
@@ -1140,6 +1157,7 @@ impl EesContext {
             status: Some(AcrStatus::Completed),
             acr_params: None,
             transferred_cntx_ids: None,
+            held_cntx_ids: self.ue_cntx_ids(Some(req.ue_id.as_str())),
         };
         if let Ok(mut states) = self.acr_states.write() {
             states.insert(key, state.clone());
@@ -1175,6 +1193,7 @@ impl EesContext {
             status: Some(AcrStatus::Initiated),
             acr_params: None,
             transferred_cntx_ids: None,
+            held_cntx_ids: self.ue_cntx_ids(Some(ue_id)),
         };
         let key = acr_ue_key(Some(ue_id), None);
         if let Ok(mut states) = self.acr_states.write() {
@@ -1190,25 +1209,32 @@ impl EesContext {
     ///
     /// The ACR is identified as step 2 says, by `info.ueId` and
     /// `info.easEndPoint`, the endpoint of "the other EAS involved in the
-    /// ACT":
-    /// 1. an ACR this EES holds for the UE whose S-EAS or T-EAS endpoint is
-    ///    `easEndPoint` (one still in progress preferred);
-    /// 2. failing that (R1 M1), an EEC context transferred to this EES for
-    ///    the UE and tied to the report by the ACR parameters received for its
-    ///    EEC (R3-M1) or by a session with the EAS at `easEndPoint` (R2-M1: a
-    ///    context with neither is no evidence, see `acr_as_target`): this EES
-    ///    is then the ACR's T-EES, a different server
-    ///    from the S-EES that holds the ACR, and the reporter is the T-EAS.
-    ///    The ACR is recorded here (S-EAS endpoint `easEndPoint`, T-EAS the
-    ///    reporter's registered endpoint, the transferred `cntxId`s), so a
-    ///    repeated report finds it by rule 1.
+    /// ACT". Two rules, tried in this order (R4 sweep):
+    /// - T-EES: an EEC context transferred to this EES for the UE, that no
+    ///   ACR has claimed, tied to the report by evidence: the ACR parameters
+    ///   received for its EEC (R3-M1), or a session with the EAS at
+    ///   `easEndPoint` (R2-M1: a context with neither is no evidence, see
+    ///   `acr_as_target`). This EES is then the ACR's T-EES, a different
+    ///   server from the S-EES that holds the ACR, and the reporter is the
+    ///   T-EAS. It is a new ACR, recorded here (S-EAS endpoint `easEndPoint`,
+    ///   T-EAS the reporter's registered endpoint, the transferred `cntxId`s,
+    ///   which it now claims) beside any other ACR of the same identity
+    ///   (R4-M1).
+    /// - Held: an ACR this EES holds for the UE whose S-EAS or T-EAS endpoint
+    ///   is `easEndPoint` (one still in progress preferred).
+    ///
+    /// The T-EES rule goes first because an ACR of the same identity that this
+    /// EES holds may be a finished one or a stale one (ping-pong: B->A
+    /// initiated here and reported only at A, then A->B again). It cannot take
+    /// a report on an ACR this EES runs as S-EES: the contexts held then are
+    /// claimed (`AcrState::held_cntx_ids`). A retransmission finds no
+    /// unclaimed context, because its context was removed or claimed, and
+    /// falls to the held rule.
     ///
     /// The first terminal result is applied (`first` true). A later report for
     /// an ACR already COMPLETED or FAILED (the other EAS reporting too, a
     /// retransmission, or a conflicting result) changes nothing and is not
-    /// notified again (R1 m3): the first terminal result stands. R4-M1: unless
-    /// rule 2 ties the report to a transferred context no ACR has claimed;
-    /// that is a new ACR of the same identity, recorded beside the old one.
+    /// notified again (R1 m3): the first terminal result stands.
     ///
     /// A failure with cause `ACR_CANCELLATION` removes "the transferred EEC
     /// context" (step 2) only where there is one: the contexts recorded as
@@ -1235,34 +1261,22 @@ impl EesContext {
                 .max_by_key(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::in_progress))
                 .map(|(k, _)| k.clone())
         };
-        let terminal = |states: &HashMap<String, AcrState>, key: &str| {
-            states
-                .get(key)
-                .and_then(|st| st.status.as_ref())
-                .is_some_and(AcrStatus::is_terminal)
-        };
-        let known_in_progress = self
-            .acr_states
-            .read()
-            .ok()
-            .and_then(|s| find(&s).filter(|k| !terminal(&s, k)));
-        // R4-M1: an ACR found only with its result already in may be an
-        // earlier ACR of the same identity (same UE and EASes). A transferred
-        // context rule 2 ties to the report, one no ACR has claimed, makes it
-        // a new ACR. A retransmission finds none: its context was removed
+        // Rule 2 first (R4 sweep): a transferred context no ACR has claimed,
+        // tied to the report by evidence, is a new ACR at this EES as T-EES,
+        // whatever ACR of the same identity rule 1 would find: a finished one
+        // (R4-M1, a second ACR of the same identity) or a stale one still in
+        // progress (ping-pong: B->A initiated here and reported only at A,
+        // then A->B again). It cannot hijack a report on an ACR this EES runs
+        // as S-EES: the contexts it held then are claimed (`held_cntx_ids`).
+        // A retransmission finds no such context: it was removed
         // (cancellation) or is claimed (otherwise).
-        let recorded = match known_in_progress {
-            Some(_) => None,
-            None => self.acr_as_target(eas_id, info),
-        };
+        let recorded = self.acr_as_target(eas_id, info);
         let (state, first) = {
             let mut states = self.acr_states.write().ok()?;
-            let found = find(&states);
-            let key = match (found, recorded) {
-                (Some(key), _) if !terminal(&states, &key) => key,
+            let key = match (recorded, find(&states)) {
                 // R3-M1: complete the record the ACR parameters made, if it
                 // is still unclaimed, rather than mint a second one.
-                (_, Some((Some(params_key), state)))
+                (Some((Some(params_key), state)), _)
                     if states.get(&params_key).is_some_and(|st| st.ue_id.is_none()) =>
                 {
                     let st = states.get_mut(&params_key)?;
@@ -1273,7 +1287,7 @@ impl EesContext {
                     st.status.get_or_insert(AcrStatus::Initiated);
                     params_key
                 }
-                (_, Some((_, state))) => {
+                (Some((_, state)), _) => {
                     // The UE's key may hold another ACR (one this EES ran as
                     // S-EES, or an earlier one of the same identity): keep it,
                     // with its claim on its context, and key this one apart.
@@ -1286,7 +1300,9 @@ impl EesContext {
                     states.insert(key.clone(), state);
                     key
                 }
-                (Some(key), None) => key,
+                // Rule 1: an ACR this EES holds (in progress preferred); a
+                // finished one makes the report a repeat.
+                (None, Some(key)) => key,
                 (None, None) => return None,
             };
             let st = states.get_mut(&key)?;
@@ -1371,7 +1387,8 @@ impl EesContext {
             let states = self.acr_states.read().ok()?;
             let claimed = states
                 .values()
-                .filter_map(|st| st.transferred_cntx_ids.as_ref())
+                .flat_map(|st| [&st.transferred_cntx_ids, &st.held_cntx_ids])
+                .flatten()
                 .flatten()
                 .cloned()
                 .collect();
@@ -1460,6 +1477,7 @@ impl EesContext {
                 status: Some(AcrStatus::Initiated),
                 acr_params: None,
                 transferred_cntx_ids: Some(cntx_ids),
+                held_cntx_ids: None,
             },
         ))
     }

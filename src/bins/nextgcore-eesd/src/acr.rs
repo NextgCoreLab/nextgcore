@@ -432,6 +432,14 @@ pub struct AcrState {
     /// or initiated the ACR (its S-EES, or both ends when the EES does not
     /// change): no context was transferred to it, so it has none to remove.
     pub transferred_cntx_ids: Option<Vec<String>>,
+    /// The `cntxId`s of the UE's EEC contexts this EES held when it ran this
+    /// ACR as its S-EES (determine, initiate, declare or EEL-managed ACR).
+    /// They are the UE's live contexts, the source of this ACR, so they
+    /// cannot be the transferred context of an ACR reported later (R4 sweep:
+    /// a retransmitted S-EAS report in a ping-pong A->B->A would otherwise
+    /// tie the context from A->B and, on cancellation, delete it). They
+    /// count as claimed and are never removed by a cancellation.
+    pub held_cntx_ids: Option<Vec<String>>,
 }
 
 /// Error outcomes from ACR context operations.

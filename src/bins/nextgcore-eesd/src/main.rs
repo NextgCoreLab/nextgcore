@@ -8650,6 +8650,138 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
+    /// #2319, the ACR case sweep after R4: ping-pong A->B->A->B, seen at B.
+    /// - A->B: c1 arrives at B (its session at A's EAS); its ACT result was
+    ///   reported at A, so no ACR at B claims c1.
+    /// - B->A: B initiates it (S-EES). The S-EAS at B reports it cancelled,
+    ///   naming A's EAS: applied once, c1 kept (it is the UE's live context).
+    ///   Its retransmission must stay a silent 204 with c1 kept. c1 has a
+    ///   session with the reported EAS and no ACR had claimed it, so without
+    ///   the S-EES's record of the contexts it held, the retransmission was
+    ///   taken for a new ACR, notified and c1 deleted.
+    /// - A->B again: c3 arrives, the T-EAS at B reports it cancelled, naming
+    ///   A's EAS: a new ACR, notified, c3 removed, c1 still kept.
+    ///
+    /// REVERT-VERIFIED: with `held_cntx_ids` left out of the claimed set, the
+    /// T-EES rule (tried first) takes even the first B->A report for a new
+    /// ACR on c1, deletes it, and the "B->A: the live context stays"
+    /// assertion fails.
+    #[test]
+    fn a_ping_pong_retransmission_keeps_the_s_ees_live_context_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        const UE: &str = "msisdn-2319-pingpong";
+        const CB: &str = "http://act-2319-pingpong/";
+        let held = |cntx: &str| ees_self().read().unwrap().eec_context_pull(cntx).is_some();
+        // B's EAS, which is the S-EAS of B->A and the T-EAS of A->B.
+        register_eas_at(&sk, &format!("eas.{UE}"), "b.2319-pingpong", "V2X");
+        let req = SbiRequest::post("/eees-eel-acr/v1/subscriptions")
+            .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EEL_ACR))
+            .with_body(
+                format!(r#"{{"easId":"eas.{UE}","notificationUri":"{CB}"}}"#),
+                "application/json",
+            );
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+        let acts = || -> Vec<String> {
+            n.drain()
+                .into_iter()
+                .filter(|q| q.callback_uri.starts_with(CB))
+                .map(|q| {
+                    serde_json::from_value::<acr::ACTStatusNotif>(q.body)
+                        .unwrap()
+                        .act_status
+                })
+                .collect()
+        };
+        let at_a = r#","sessCntxs":{"sessCntxs":[{"easId":"eas.a",
+            "endPt":{"fqdn":"a.2319-pingpong"}}]}"#;
+        let cancel = || {
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"eas.{UE}","actResultInfo":{{"actResult":"FAILED",
+                        "actFailureCause":"ACR_CANCELLATION","ueId":"{UE}",
+                        "easEndPoint":{{"fqdn":"a.2319-pingpong"}}}}}}"#
+                ),
+            )
+            .status
+        };
+
+        push_context_as(&sk, UE, "c1-pingpong", at_a); // A->B
+        initiate_acr(&sk, UE, "b.2319-pingpong", "a.2319-pingpong"); // B->A
+        let _ = acts();
+        assert_eq!(cancel(), 204, "B->A");
+        assert_eq!(acts(), vec!["FAILED".to_string()], "B->A notified once");
+        assert!(held("c1-pingpong"), "B->A: the live context stays");
+        assert_eq!(cancel(), 204, "B->A retransmitted");
+        assert!(acts().is_empty(), "the retransmission is silent");
+        assert!(held("c1-pingpong"), "and keeps the live context");
+
+        push_context_as(&sk, UE, "c3-pingpong", at_a); // A->B again
+        assert_eq!(cancel(), 204, "A->B again");
+        assert_eq!(acts(), vec!["FAILED".to_string()], "a new ACR, notified");
+        assert!(!held("c3-pingpong"), "its transferred context removed");
+        assert!(held("c1-pingpong"), "c1 still kept");
+
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, the ACR case sweep after R4: ping-pong with a stale ACR, at B.
+    /// B initiated B->A (S-EES), whose result was reported only at A, so B's
+    /// record stays INITIATED. The UE comes back A->B: c3 arrives (session at
+    /// A's EAS), and the T-EAS at B reports it cancelled, naming A's EAS. That
+    /// is the new ACR: 204, c3 removed, the live context c1 kept, and the
+    /// stale B->A record left as it was.
+    ///
+    /// REVERT-VERIFIED: with the held rule tried first (in-progress record
+    /// preferred, as before the sweep), the result lands on the stale B->A
+    /// record, c3 is kept and the `held("c3...")` assertion fails.
+    #[test]
+    fn a_stale_acr_of_the_same_identity_does_not_take_a_new_acrs_report_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const UE: &str = "msisdn-2319-stale";
+        let held = |cntx: &str| ees_self().read().unwrap().eec_context_pull(cntx).is_some();
+        register_eas_at(&sk, &format!("eas.{UE}"), "b.2319-stale", "V2X");
+        let at_a = r#","sessCntxs":{"sessCntxs":[{"easId":"eas.a",
+            "endPt":{"fqdn":"a.2319-stale"}}]}"#;
+        push_context_as(&sk, UE, "c1-stale", at_a); // A->B
+        initiate_acr(&sk, UE, "b.2319-stale", "a.2319-stale"); // B->A, never reported here
+        push_context_as(&sk, UE, "c3-stale", at_a); // A->B again
+        let resp = acr_status_update(
+            &sk,
+            &format!(
+                r#"{{"easId":"eas.{UE}","actResultInfo":{{"actResult":"FAILED",
+                    "actFailureCause":"ACR_CANCELLATION","ueId":"{UE}",
+                    "easEndPoint":{{"fqdn":"a.2319-stale"}}}}}}"#
+            ),
+        );
+        assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+        assert!(
+            !held("c3-stale"),
+            "the new ACR's transferred context removed"
+        );
+        assert!(held("c1-stale"), "the live context kept");
+        assert_eq!(
+            acr_status_of(UE),
+            Some(acr::AcrStatus::Initiated),
+            "the stale B->A record untouched"
+        );
+        auth::clear_auth_jwks();
+    }
+
     /// #2319, R1 M2: the EES that holds the ACR (its S-EES, or both ends) has
     /// no context transferred for it. A context it holds for the UE (from an
     /// earlier relocation to it) is the UE's live one, and a cancellation
