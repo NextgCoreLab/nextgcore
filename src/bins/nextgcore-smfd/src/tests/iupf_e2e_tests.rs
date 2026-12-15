@@ -1828,8 +1828,8 @@ async fn a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314(
 }
 
 /// #2315 through upfd's own matcher: with `smf.policy.pcc_sdf_enforcement` on, the
-/// PCF's create answer (pcfd's own, its AF rule's QoS decision given the session's
-/// ARP) makes this SMF put the AF rule's DL PDR in the PFCP Session Establishment.
+/// PCF's create answer (pcfd's own, its AF rule's QoS decision with the session's
+/// ARP, #2384) makes this SMF put the AF rule's DL PDR in the PFCP Session Establishment.
 /// A real upfd accepts it: the AF flow's packet is policed by the rule's QER and
 /// the Session-AMBR's, any other packet by PDR 2's alone.
 ///

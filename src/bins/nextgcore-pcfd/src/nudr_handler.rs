@@ -196,15 +196,7 @@ pub fn pcf_get_session_data(
         Err(e) => {
             log::warn!("[{supi}] Failed to query session data from DB: {e}, using defaults");
             // Fallback to default values when DB is unavailable
-            Some(SessionData {
-                qos_index: 9,
-                arp_priority_level: 8,
-                arp_preempt_cap: false,
-                arp_preempt_vuln: true,
-                ambr_uplink: 100000000,
-                ambr_downlink: 100000000,
-                pcc_rules: vec![],
-            })
+            Some(SessionData::local_default())
         }
     }
 }
@@ -219,6 +211,24 @@ pub struct SessionData {
     pub ambr_uplink: u64,
     pub ambr_downlink: u64,
     pub pcc_rules: Vec<PccRule>,
+}
+
+impl SessionData {
+    /// The local default a session's first decision is built from when there is no
+    /// session data (5QI 9, ARP 8 not pre-empting and pre-emptable, 100/100 Mbps):
+    /// the create's fallback, and what [`crate::npcf_handler::authorised_default_arp`]
+    /// reads when nothing is stored.
+    pub fn local_default() -> Self {
+        SessionData {
+            qos_index: 9,
+            arp_priority_level: 8,
+            arp_preempt_cap: false,
+            arp_preempt_vuln: true,
+            ambr_uplink: 100_000_000,
+            ambr_downlink: 100_000_000,
+            pcc_rules: vec![],
+        }
+    }
 }
 
 /// PCC Rule

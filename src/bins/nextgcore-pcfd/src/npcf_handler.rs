@@ -324,6 +324,17 @@ pub struct FlowInfo {
     pub pack_filt_id: String,
 }
 
+/// TS 29.571 `Arp`: the priority level (1..15) and the pre-emption capability and
+/// vulnerability, as `sm_policy_build::arp_json` writes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QosArp {
+    pub priority_level: u8,
+    /// MAY_PREEMPT when true.
+    pub preempt_cap: bool,
+    /// PREEMPTABLE when true.
+    pub preempt_vuln: bool,
+}
+
 /// QoS decision derived from an AF media component
 /// (TS 29.512 §5.6.2.8 QosData). Always emits the mandatory `qosId` (pcfd-01).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -334,6 +345,11 @@ pub struct QosData {
     pub maxbr_dl: Option<String>,
     pub gbr_ul: Option<String>,
     pub gbr_dl: Option<String>,
+    /// #2384: TS 29.512 Table 5.6.2.8-1, `arp` "shall be included" when the QoS data
+    /// is initially provisioned. `None` only in a rule restored from a snapshot
+    /// written before it was kept.
+    #[serde(default)]
+    pub arp: Option<QosArp>,
 }
 
 impl QosData {
@@ -357,6 +373,16 @@ impl QosData {
         }
         if let Some(ref v) = self.gbr_dl {
             obj.insert("gbrDl".to_string(), serde_json::Value::String(v.clone()));
+        }
+        if let Some(arp) = self.arp {
+            obj.insert(
+                "arp".to_string(),
+                crate::sm_policy_build::arp_json(
+                    arp.priority_level,
+                    arp.preempt_cap,
+                    arp.preempt_vuln,
+                ),
+            );
         }
         serde_json::Value::Object(obj)
     }
@@ -454,6 +480,9 @@ pub fn is_legacy_af_pcc_rule_id(id: &str) -> bool {
 /// went to both AFs.
 pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) -> Vec<AfPccRule> {
     let mut rules = Vec::with_capacity(req.med_components.len());
+    // #2384: no AF request member asks for another ARP here, so each rule has the
+    // session's authorized default one.
+    let arp = authorised_default_arp(sess);
 
     for mc in &req.med_components {
         let rule_key = format!("af-{}-{app_id}-{}", sess.psi, mc.med_comp_n);
@@ -491,6 +520,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
             } else {
                 None
             },
+            arp: Some(arp),
         };
 
         rules.push(AfPccRule {
@@ -505,6 +535,79 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
     }
 
     rules
+}
+
+/// #2384: the ARP of `sess`'s authorized default QoS, the `authDefQos.arp` of the
+/// decision the SMF holds: [`crate::sbi_path::decision_session_data`] on the session
+/// data that decision was built from (`PcfSess::authorised_session_data`, which
+/// the create and each UpdateNotify store), or on the create's local default when
+/// none is stored.
+///
+/// An AF rule with this ARP and the default 5QI binds to the default QoS flow (TS
+/// 23.503 §6.1.3.2.4); without an ARP it binds to no flow, and the SMF cannot
+/// enforce it.
+pub fn authorised_default_arp(sess: &PcfSess) -> QosArp {
+    let sd = sess
+        .authorised_session_data
+        .clone()
+        .unwrap_or_else(crate::nudr_handler::SessionData::local_default);
+    qos_arp_of(&crate::sbi_path::decision_session_data(sess, &sd))
+}
+
+/// #2384 review m8: `sd`'s ARP as an AF rule's QosData carries it (the
+/// `authDefQos.arp` a decision built from `sd` gives).
+pub fn qos_arp_of(sd: &crate::nudr_handler::SessionData) -> QosArp {
+    QosArp {
+        priority_level: sd.arp_priority_level,
+        preempt_cap: sd.arp_preempt_cap,
+        preempt_vuln: sd.arp_preempt_vuln,
+    }
+}
+
+/// #2384 review m8: a TS 29.571 `Arp` as [`crate::sm_policy_build::arp_json`]
+/// writes it; `None` when it is not one.
+pub fn qos_arp_from_json(arp: &serde_json::Value) -> Option<QosArp> {
+    Some(QosArp {
+        priority_level: u8::try_from(arp.get("priorityLevel")?.as_u64()?).ok()?,
+        preempt_cap: match arp.get("preemptCap")?.as_str()? {
+            "MAY_PREEMPT" => true,
+            "NOT_PREEMPT" => false,
+            _ => return None,
+        },
+        preempt_vuln: match arp.get("preemptVuln")?.as_str()? {
+            "PREEMPTABLE" => true,
+            "NOT_PREEMPTABLE" => false,
+            _ => return None,
+        },
+    })
+}
+
+/// #2384 review m8: `rules`, the AF rules a session holds, with `arp`, the
+/// authorized default ARP of the decision about to be sent, and the `qosDecs`
+/// entries of those whose ARP it changes.
+///
+/// An AF rule binds to the default QoS flow by the default 5QI and ARP (TS 23.503
+/// §6.1.3.2.4), so a decision that changes the default ARP and leaves the AF rules'
+/// QosData at the ARP of the AF session's creation makes them bind to no flow at the
+/// SMF. The changed QosData go in the same decision (TS 29.512 §4.2.6.1: a modified
+/// map entry is sent, an unmodified one is not).
+pub fn af_rules_with_default_arp(
+    rules: &[AfPccRule],
+    arp: QosArp,
+) -> (Vec<AfPccRule>, serde_json::Map<String, serde_json::Value>) {
+    let mut changed = serde_json::Map::new();
+    let rules = rules
+        .iter()
+        .cloned()
+        .map(|mut rule| {
+            if rule.qos_data.arp != Some(arp) {
+                rule.qos_data.arp = Some(arp);
+                changed.insert(rule.qos_data.qos_id.clone(), rule.qos_data.to_json());
+            }
+            rule
+        })
+        .collect();
+    (rules, changed)
 }
 
 /// Assemble the (`pccRules`, `qosDecs`) decision maps from a set of AF PCC
@@ -673,6 +776,107 @@ mod tests {
         assert!(d.get("pccRules").is_none(), "{d}");
         assert!(d.get("qosDecs").is_none(), "{d}");
         assert_eq!(d["qosMonDecs"], serde_json::json!({ "qm-1": null }));
+    }
+
+    /// #2384: the QosData of an AF rule carries the session's authorized default ARP
+    /// (TS 29.512 Table 5.6.2.8-1: `arp` at initial provisioning), the one the
+    /// decision's `authDefQos` gives: from the stored session data; bounded by the
+    /// VPLMN's ARP when there is one; the create's local default when nothing is
+    /// stored. Before, it had no `arp`, so the rule bound to no QoS flow (TS 23.503
+    /// §6.1.3.2.4) and the SMF could not enforce it.
+    #[test]
+    fn an_af_rule_s_qos_data_carries_the_session_s_authorised_default_arp_2384() {
+        let req = AscReqData {
+            med_components: vec![MediaComponent {
+                med_comp_n: 1,
+                med_type: MediaType::Application,
+                mar_bw_dl: Some("10 Mbps".to_string()),
+                med_sub_comps: vec![MediaSubComponent {
+                    f_num: 1,
+                    flow_usage: FlowUsage::NoInfo,
+                    f_descs: vec!["permit out ip from 192.0.2.1 to assigned".to_string()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sd = crate::nudr_handler::SessionData {
+            qos_index: 9,
+            arp_priority_level: 3,
+            arp_preempt_cap: true,
+            arp_preempt_vuln: false,
+            ambr_uplink: 30_000_000,
+            ambr_downlink: 70_000_000,
+            pcc_rules: Vec::new(),
+        };
+        // The AF rule's `arp`, and the `authDefQos.arp` of the decision built for
+        // the same session from the same session data.
+        let both = |sess: &PcfSess, sd: &crate::nudr_handler::SessionData| {
+            let rule = media_components_to_pcc(&req, sess, 7).remove(0);
+            let parts = crate::sm_policy_build::build_sm_policy_decision(
+                "p-2384",
+                &crate::sbi_path::decision_session_data(sess, sd),
+            );
+            (
+                rule.qos_data.to_json()["arp"].clone(),
+                parts.sess_rules["SessRule-p-2384"]["authDefQos"]["arp"].clone(),
+                rule.qos_data.arp,
+            )
+        };
+
+        let mut sess = PcfSess::new(1, 1, 5);
+        sess.authorised_session_data = Some(sd.clone());
+        let (af, def, arp) = both(&sess, &sd);
+        assert_eq!(
+            af,
+            serde_json::json!({
+                "priorityLevel": 3,
+                "preemptCap": "MAY_PREEMPT",
+                "preemptVuln": "NOT_PREEMPTABLE",
+            })
+        );
+        assert_eq!(af, def, "the authorized default ARP");
+        assert_eq!(
+            arp,
+            Some(QosArp {
+                priority_level: 3,
+                preempt_cap: true,
+                preempt_vuln: false
+            })
+        );
+
+        // #1541: the VPLMN's bound applies to the default ARP, so to the AF rule's.
+        sess.vplmn_qos = Some(crate::vplmn_qos::VplmnQosBound {
+            arp: Some((5, false, true)),
+            ..Default::default()
+        });
+        let (af, def, _) = both(&sess, &sd);
+        assert_eq!(af["priorityLevel"], 5, "{af}");
+        assert_eq!(af, def, "the bounded default ARP");
+
+        // Nothing stored: the create's local default (ARP 8, NOT_PREEMPT, PREEMPTABLE).
+        let bare = PcfSess::new(2, 1, 6);
+        let local = crate::nudr_handler::SessionData::local_default();
+        let (af, def, _) = both(&bare, &local);
+        assert_eq!(af["priorityLevel"], 8, "{af}");
+        assert_eq!(af, def, "the local default's ARP");
+    }
+
+    /// #2384: a QosData kept on a session by a snapshot written before `arp` was
+    /// kept still loads, and is sent without one, as it was.
+    #[test]
+    fn a_qos_data_from_an_older_snapshot_loads_without_an_arp_2384() {
+        let old: QosData = serde_json::from_value(serde_json::json!({
+            "qos_id": "QosData-af-5-7-1",
+            "five_qi": 9,
+            "maxbr_ul": null,
+            "maxbr_dl": "10 Mbps",
+            "gbr_ul": null,
+            "gbr_dl": null,
+        }))
+        .expect("an older snapshot's QosData");
+        assert_eq!(old.arp, None);
+        assert!(old.to_json().get("arp").is_none());
     }
 
     /// pcfd-02: TS 29.514 §4.2.2.2 — an AscReqData with one audio media

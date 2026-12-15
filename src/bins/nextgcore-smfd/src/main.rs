@@ -35997,10 +35997,10 @@ mod tests {
     /// 30/70 Mbps; its default rule only, `build_sm_policy_decision`), and the AF
     /// rule pcfd builds for one media component, flows from 192.0.2.1 at 10 Mbps
     /// downlink (`media_components_to_pcc`, precedence 101), as a PCF sends it in
-    /// the create answer when the AF came first. `af_arp`: the AF rule's QoS
-    /// decision carries the session's ARP, as TS 29.512 Table 5.6.2.8-1 asks and
-    /// pcfd does not yet do (the C484-pcf fix); without it the rule does not bind
-    /// to the default flow by 5QI and ARP.
+    /// the create answer when the AF came first. Since #2384 pcfd's AF QoS decision
+    /// carries the session's authorized default ARP (TS 29.512 Table 5.6.2.8-1), so
+    /// the rule binds to the default flow by 5QI and ARP. `af_arp: false` removes
+    /// it, as pcfd sent the rule before #2384.
     fn pcfd_create_answer_2315(af_arp: bool) -> (serde_json::Value, String) {
         use nextgcore_pcfd::npcf_handler::{
             build_af_sm_policy_notification, media_components_to_pcc, AscReqData,
@@ -36018,6 +36018,8 @@ mod tests {
             nextgcore_pcfd::sm_policy_build::build_sm_policy_decision("pol-2315", &subscription);
         let mut pcf_sess = nextgcore_pcfd::context::PcfSess::new(1, 1, 5);
         pcf_sess.sm_policy_id = "pol-2315".to_string();
+        // As pcfd's create stores it (#1383): what the decision was built from.
+        pcf_sess.authorised_session_data = Some(subscription.clone());
         let asc = AscReqData {
             med_components: vec![af_component_2313(1, "192.0.2.1", "10 Mbps")],
             ..Default::default()
@@ -36039,12 +36041,12 @@ mod tests {
         }
         for (id, qos) in af["qosDecs"].as_object().expect("AF QoS decisions") {
             answer["qosDecs"][id] = qos.clone();
-            assert!(
-                qos.get("arp").is_none(),
-                "pcfd's AF QoS decision has no ARP"
-            );
-            if af_arp {
-                answer["qosDecs"][id]["arp"] = arp.clone();
+            assert_eq!(qos["arp"], arp, "#2384: pcfd's AF QoS decision has the ARP");
+            if !af_arp {
+                answer["qosDecs"][id]
+                    .as_object_mut()
+                    .expect("a QoS decision")
+                    .remove("arp");
             }
         }
         (answer, af_id)
@@ -36270,14 +36272,14 @@ mod tests {
         forget_seeded_session(&reference);
     }
 
-    /// #2315: pcfd's AF rule as pcfd builds it today, its QoS decision without an
-    /// ARP, does not bind to the default QoS flow (TS 23.503 §6.1.3.2.4: 5QI and
-    /// ARP), so it is not enforced, even with the knob on (WARN "needs a dedicated
-    /// QoS flow").
+    /// #2315: an AF rule whose QoS decision has no ARP (pcfd's, as pcfd sent it
+    /// before #2384) does not bind to the default QoS flow (TS 23.503 §6.1.3.2.4:
+    /// 5QI and ARP), so it is not enforced, even with the knob on (WARN "needs a
+    /// dedicated QoS flow").
     ///
     /// REVERT-VERIFIED: see the spec note's table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pcfd_s_af_rule_without_an_arp_is_not_enforced_2315() {
+    async fn an_af_rule_without_an_arp_is_not_enforced_2315() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _ambient = crate::context::AmbientRestore::new(&_state);
         let _seeded = crate::context::SeededState::track();
