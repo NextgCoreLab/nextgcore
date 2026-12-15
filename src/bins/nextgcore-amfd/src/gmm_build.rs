@@ -1009,7 +1009,9 @@ pub fn build_security_mode_command(amf_ue: &AmfUe) -> Option<Vec<u8>> {
             replayed_ue_security_capabilities: replayed,
             imeisv_request: Some(1),
             selected_eps_nas_security_algorithms: None,
-            additional_5g_security_information: Some(1),
+            // TS 24.501 §9.11.3.12 Table 9.11.3.12.1: bit 2 = RINMR (0x02),
+            // bit 1 = HDP (0x01, kept clear: amfd never requests horizontal K'AMF derivation).
+            additional_5g_security_information: Some(nextgcore_msg::ADDITIONAL_5G_SECURITY_RINMR),
             eap_message: None,
             abba: None,
             replayed_s1_ue_security_capabilities: None,
@@ -1695,11 +1697,11 @@ mod tests {
             eea: 0,
             eia: 0,
         };
-        // EPD|SHT|SEC MODE CMD(0x5d) | sel-algs | ngksi | UE-cap LV(02 f0 f0) | IMEISV(0xE1) | add-5g(36 01 01)
+        // EPD|SHT|SEC MODE CMD(0x5d) | sel-algs | ngksi | UE-cap LV(02 f0 f0) | IMEISV(0xE1) | add-5g(36 01 02 = RINMR, HDP clear)
         assert_eq!(
             build_security_mode_command(&ue),
             Some(vec![
-                0x7e, 0x00, 0x5d, 0x12, 0x01, 0x02, 0xf0, 0xf0, 0xe1, 0x36, 0x01, 0x01
+                0x7e, 0x00, 0x5d, 0x12, 0x01, 0x02, 0xf0, 0xf0, 0xe1, 0x36, 0x01, 0x02
             ])
         );
 
@@ -1709,8 +1711,35 @@ mod tests {
         assert_eq!(
             build_security_mode_command(&ue),
             Some(vec![
-                0x7e, 0x00, 0x5d, 0x12, 0x01, 0x04, 0xf0, 0xf0, 0x0c, 0x0c, 0xe1, 0x36, 0x01, 0x01
+                0x7e, 0x00, 0x5d, 0x12, 0x01, 0x04, 0xf0, 0xf0, 0x0c, 0x0c, 0xe1, 0x36, 0x01, 0x02
             ])
+        );
+    }
+
+    #[test]
+    fn security_mode_command_requests_rinmr_with_hdp_clear_2404() {
+        use nextgcore_nas::fiveg::message::{
+            parse_5gmm_message, FiveGmmMessage, ADDITIONAL_5G_SECURITY_HDP,
+            ADDITIONAL_5G_SECURITY_RINMR,
+        };
+        let ue = create_test_amf_ue();
+        let bytes = build_security_mode_command(&ue).expect("SMC");
+        let parsed = parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(&bytes)).unwrap();
+        let FiveGmmMessage::SecurityModeCommand(smc) = parsed else {
+            panic!("expected SecurityModeCommand, got {parsed:?}");
+        };
+        let info = smc
+            .additional_5g_security_information
+            .expect("Additional 5G security information IE must be present");
+        assert_eq!(
+            info & ADDITIONAL_5G_SECURITY_HDP,
+            0,
+            "HDP (bit 1, 0x01) must be clear (#2404); got {info:#04x}"
+        );
+        assert_ne!(
+            info & ADDITIONAL_5G_SECURITY_RINMR,
+            0,
+            "RINMR (bit 2, 0x02) must be set (#2404); got {info:#04x}"
         );
     }
 

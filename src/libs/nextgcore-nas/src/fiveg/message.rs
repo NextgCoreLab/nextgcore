@@ -1297,6 +1297,13 @@ impl IdentityResponse {
     }
 }
 
+/// Additional 5G security information (TS 24.501 §9.11.3.12, Table 9.11.3.12.1):
+/// octet 3 bit 1 — Horizontal derivation parameter (HDP): `K_AMF` derivation is required.
+pub const ADDITIONAL_5G_SECURITY_HDP: u8 = 0x01;
+/// Additional 5G security information (TS 24.501 §9.11.3.12, Table 9.11.3.12.1):
+/// octet 3 bit 2 — Retransmission of initial NAS message requested (RINMR).
+pub const ADDITIONAL_5G_SECURITY_RINMR: u8 = 0x02;
+
 /// Security Mode Command message
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SecurityModeCommand {
@@ -3770,5 +3777,13 @@ mod tlv_e_skip_tests {
         for iei in [0x40u8, 0x50, 0x2E, 0x2B, 0x80, 0xC0] {
             assert!(!is_tlv_e_iei(iei), "0x{iei:02x} is not TLV-E");
         }
+    }
+
+    #[test]
+    fn test_additional_5g_security_info_bit_constants() {
+        // TS 24.501 §9.11.3.12 Table 9.11.3.12.1: octet 3 bit 1 = HDP (0x01), bit 2 = RINMR (0x02).
+        assert_eq!(ADDITIONAL_5G_SECURITY_HDP, 0x01);
+        assert_eq!(ADDITIONAL_5G_SECURITY_RINMR, 0x02);
+        assert_eq!(ADDITIONAL_5G_SECURITY_HDP & ADDITIONAL_5G_SECURITY_RINMR, 0);
     }
 }
