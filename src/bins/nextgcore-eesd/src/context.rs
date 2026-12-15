@@ -1181,8 +1181,9 @@ impl EesContext {
     /// 1. an ACR this EES holds for the UE whose S-EAS or T-EAS endpoint is
     ///    `easEndPoint` (one still in progress preferred);
     /// 2. failing that (R1 M1), an EEC context transferred to this EES for
-    ///    the UE, whose session contexts, if it lists any, include an EAS at
-    ///    `easEndPoint`: this EES is then the ACR's T-EES, a different server
+    ///    the UE, whose session contexts include an EAS at `easEndPoint`
+    ///    (R2-M1: a context listing none is no evidence, see
+    ///    `acr_as_target`): this EES is then the ACR's T-EES, a different server
     ///    from the S-EES that holds the ACR, and the reporter is the T-EAS.
     ///    The ACR is recorded here (S-EAS endpoint `easEndPoint`, T-EAS the
     ///    reporter's registered endpoint, the transferred `cntxId`s), so a
@@ -1286,21 +1287,41 @@ impl EesContext {
     }
 
     /// R1 M1: the ACR an ACT result reports on, as this EES's record of it as
-    /// T-EES, when an EEC context was transferred here for `info.ueId` and
-    /// (if it lists session contexts) involves the EAS at `info.easEndPoint`.
+    /// T-EES, when an EEC context was transferred here for `info.ueId` whose
+    /// session contexts name the EAS at `info.easEndPoint`. That session is
+    /// the AC's session with the S-EAS, so the reported "other EAS" is the
+    /// S-EAS of the transfer that brought the context, and this EES its T-EES.
     /// `None` when there is no such context.
+    ///
+    /// R2-M1: only that positive evidence counts. A context listing no session
+    /// says nothing about which relocation brought it: it may be the live
+    /// context an S-EES received in an earlier relocation, and the report one
+    /// about a later ACR it ran (and replaced) itself. Such a report is
+    /// answered 404 and writes and removes nothing. The pushed `tgtEas` is no
+    /// better evidence: it names the reporter as the T-EAS of that earlier
+    /// transfer, which the S-EAS of the next ACR also is. A context already
+    /// recorded as transferred for another ACR is not taken again.
     fn acr_as_target(&self, eas_id: &str, info: &crate::acr::ACTResultInfo) -> Option<AcrState> {
+        let claimed: Vec<String> = self
+            .acr_states
+            .read()
+            .ok()?
+            .values()
+            .filter_map(|st| st.transferred_cntx_ids.as_ref())
+            .flatten()
+            .cloned()
+            .collect();
         let (eec_id, cntx_ids) = {
             let ctxs = self.eec_contexts.read().ok()?;
             let mut hits: Vec<&EECContext> = ctxs
                 .values()
                 .filter(|c| c.ue_id.as_deref() == Some(info.ue_id.as_str()))
+                .filter(|c| !claimed.contains(&c.cntx_id))
                 .filter(|c| {
-                    c.sess_cntxs.as_ref().is_none_or(|s| {
-                        s.sess_cntxs.is_empty()
-                            || s.sess_cntxs
-                                .iter()
-                                .any(|sc| sc.end_pt.shares_address(&info.eas_end_point))
+                    c.sess_cntxs.as_ref().is_some_and(|s| {
+                        s.sess_cntxs
+                            .iter()
+                            .any(|sc| sc.end_pt.shares_address(&info.eas_end_point))
                     })
                 })
                 .collect();

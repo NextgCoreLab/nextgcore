@@ -8303,10 +8303,21 @@ mod tests {
     /// Push an EEC context for `ue` to this EES (it becomes the T-EES of the
     /// UE's ACR), its session at the S-EAS `s_fqdn`.
     fn push_context(sk: &SigningKey, ue: &str, s_fqdn: &str) {
+        push_context_json(
+            sk,
+            ue,
+            &format!(
+                r#","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{ue}",
+                    "endPt":{{"fqdn":"{s_fqdn}"}}}}]}}"#
+            ),
+        );
+    }
+
+    /// Push an EEC context `cntx-<ue>` for `ue`, with `extra` members.
+    fn push_context_json(sk: &SigningKey, ue: &str, extra: &str) {
         let push = format!(
-            r#"{{"eesId":"ees-src","eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}",
-                "ueId":"{ue}","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{ue}",
-                "endPt":{{"fqdn":"{s_fqdn}"}}}}]}}}}}}"#
+            r#"{{"eesId":"ees-src","tgtEas":{{"fqdn":"t.{ue}"}},
+                "eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}","ueId":"{ue}"{extra}}}}}"#
         );
         let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
             .with_header("Authorization", reloc_bearer(sk, "k1"))
@@ -8380,6 +8391,74 @@ mod tests {
         );
         assert_eq!(resp.status, 404);
         assert!(context_held(UE));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, R2-M1: a context is taken as transferred for the reported ACR
+    /// only on positive evidence, a session with the reported other EAS.
+    /// - The reviewer's case: S-EES B holds the UE's context from an earlier
+    ///   A->B relocation, with no session listed (and B's EAS as `tgtEas`).
+    ///   B runs ACR #1 B->C, replaced by ACR #2 B->D. The S-EAS reports #1
+    ///   cancelled, naming C: 404, the context stays, no ACR is recorded.
+    /// - A context listing sessions at X and Y, taken by the ACR reported
+    ///   naming X, is not taken again by a report naming Y.
+    ///
+    /// REVERT-VERIFIED: with a context listing no session accepted again
+    /// (`is_none_or`), the replaced-ACR report is answered 204 and the 404
+    /// assertion fails; with the already-claimed filter removed, the report
+    /// naming Y is answered 204 and its 404 assertion fails.
+    #[test]
+    fn only_a_session_with_the_reported_eas_ties_a_context_to_the_acr_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let keys = || ees_self().read().unwrap().acr_state_keys();
+
+        const UE: &str = "msisdn-2319-replaced";
+        register_eas_at(&sk, &format!("eas.{UE}"), &format!("t.{UE}"), "V2X");
+        push_context_json(&sk, UE, "");
+        initiate_acr(&sk, UE, &format!("t.{UE}"), "c.2319-replaced");
+        initiate_acr(&sk, UE, &format!("t.{UE}"), "d.2319-replaced");
+        let before = keys();
+        let resp = acr_status_update(
+            &sk,
+            &format!(
+                r#"{{"easId":"eas.{UE}","actResultInfo":{{"actResult":"FAILED",
+                    "actFailureCause":"ACR_CANCELLATION","ueId":"{UE}",
+                    "easEndPoint":{{"fqdn":"c.2319-replaced"}}}}}}"#
+            ),
+        );
+        assert_eq!(resp.status, 404, "{:?}", resp.http.content);
+        assert!(context_held(UE), "B's live context stays");
+        assert_eq!(keys(), before, "no ACR recorded");
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
+
+        const UE2: &str = "msisdn-2319-two-sessions";
+        register_eas_at(&sk, &format!("eas.{UE2}"), &format!("t.{UE2}"), "V2X");
+        push_context_json(
+            &sk,
+            UE2,
+            r#","sessCntxs":{"sessCntxs":[
+                {"easId":"eas.x","endPt":{"fqdn":"x.2319-two"}},
+                {"easId":"eas.y","endPt":{"fqdn":"y.2319-two"}}]}"#,
+        );
+        let report = |other: &str| {
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"eas.{UE2}","actResultInfo":{{"actResult":"SUCCESSFUL",
+                        "ueId":"{UE2}","easEndPoint":{{"fqdn":"{other}.2319-two"}}}}}}"#
+                ),
+            )
+            .status
+        };
+        assert_eq!(report("x"), 204);
+        let before = keys();
+        assert_eq!(report("y"), 404, "the context is the ACR-x's already");
+        assert_eq!(keys(), before);
         auth::clear_auth_jwks();
     }
 
