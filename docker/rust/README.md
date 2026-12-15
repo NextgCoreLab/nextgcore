@@ -167,6 +167,13 @@ flags.
 | `docker-compose.kernel-sctp.yml` | Overlay: native kernel-SCTP N2 (`./e2e.sh --overlay kernel-sctp`) |
 | `docker-compose.features.yml` | Overlay: Rel-17/18 feature harness (`./e2e.sh --overlay features`) |
 | `docker-compose.demo-n2ho.yml` | **Standalone** (never `-f` with the base): two-gNB N2 handover stack, no published ports (nextgsim#456; run by nextgsim's nightly `demo-n2ho` job). `DEMO_N2HO_NET=<a.b.c>` moves it to its own /24, configs and certificates included, so it runs beside the base stack or another copy (#2337) |
+| `docker-compose.demo-d443a.yml` | **Standalone**: D443A edge budget stack (nextgsim#471), no published ports. `DEMO_D443A_NET=<a.b.c>` and `DEMO_D443A_DN_NET=<a.b.c>` move its core and dn networks, configs and certificates included (#2337) |
+| `docker-compose.demo-d445a.yml` | **Standalone**: D445A federated learning stack (nextgsim#480), no published ports. `DEMO_D445A_NET=<a.b.c>` and `DEMO_D445A_FL_NET=<a.b.c>` move its core and fl-dn networks, configs and certificates included (#2337) |
+
+Each demo stack's `configs` service renders the configs its services read onto
+its /24s (`compose-render-configs.sh`); `check-demo-nets.sh` (CI) models two
+copies of each at once and fails on a shared name, subnet or tag, or a default
+/24 address left in a model, a rendered config or a bind-mounted file.
 
 ### Starting a subset
 

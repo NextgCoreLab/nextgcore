@@ -24,7 +24,10 @@ compose files in step:
    - <name> is a table row, and the stack's sbi-tls service fills that volume
      (mounts it at /tls/<name>) and the service waits for it;
    - every UUID the service configures (its environment, its command, the
-     host files it bind-mounts) is that row's nfInstanceId, and there is one:
+     host files it bind-mounts, and each file its entrypoint or command names
+     in a volume the stack's `configs` service renders, read from that file's
+     source, as are the files those name; #2337) is that row's nfInstanceId,
+     and there is one:
      whatever pins its ID, the certificate names the same. The one exception
      is a PEER TARGET (nextgsim#580/#596): the producer instance an NF asks
      the NRF for a token for (TS 29.510 targetNfInstanceId), under the key
@@ -188,17 +191,90 @@ def interpolate(text):
     return INTERP.sub(lambda m: m.group(1) or '', text)
 
 
-def configured_text(service, read_file):
-    """The environment values, the command and the bind-mounted host files."""
+def as_list(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else [str(v) for v in value]
+
+
+# #2337: a demo stack's one-shot `configs` service (compose-render-configs.sh)
+# copies host files into named volumes, moved onto the stack's /24s; its
+# services mount those volumes instead of the files.
+CONFIGS = 'configs'
+CONTAINER_PATH = re.compile(r'/etc/[A-Za-z0-9_.@/-]*[A-Za-z0-9_@-]')
+
+
+def rendered_source(services, volume, rel, read_file):
+    """The host file the configs service copies to `rel` in `volume`, or None.
+    Its command is NET [FROM=TO ...] then groups DEST [mkdir:DIR ...] SOURCE ...
+    split by --; a file SOURCE lands at DEST/<its name>, a directory's contents
+    under DEST, a later SOURCE over an earlier one."""
+    init = services.get(CONFIGS) if isinstance(services, dict) else None
+    if not isinstance(init, dict):
+        return None
+    binds = [(t.rstrip('/'), interpolate(s)) for s, t in mounts(init)
+             if interpolate(s).startswith(('.', '/'))]
+    dests = [t for s, t in mounts(init) if s == volume]
+    if not dests:
+        return None
+    args = [interpolate(a) for a in as_list(init.get('command'))]
+    while args and not args[0].startswith('/'):
+        args.pop(0)
+    groups, cur = [], []
+    for a in args + ['--']:
+        if a == '--':
+            if cur:
+                groups.append(cur)
+            cur = []
+        else:
+            cur.append(a)
+    for group in groups:
+        if group[0] not in dests:
+            continue
+        for item in reversed(group[1:]):
+            if item.startswith('mkdir:'):
+                continue
+            host = next((h + item[len(t):] for t, h in binds
+                         if item == t or item.startswith(t + '/')), None)
+            if host is None:
+                continue
+            if os.path.basename(item) == rel and read_file(host) is not None:
+                return host
+            if read_file(host + '/' + rel) is not None:
+                return host + '/' + rel
+    return None
+
+
+def configured_text(service, read_file, services=None):
+    """The environment values, the command, the bind-mounted host files, and
+    the rendered files the entrypoint or command names (and those name)."""
     parts = list(environment(service).values())
-    cmd = service.get('command') or []
-    parts += [cmd] if isinstance(cmd, str) else [str(c) for c in cmd]
+    parts += as_list(service.get('command'))
     for source, _ in mounts(service):
         source = interpolate(source)
         if source.startswith(('.', '/')):
             text = read_file(source)
             if text is not None:
                 parts.append(text)
+    if services:
+        volumes = [(interpolate(s), t.rstrip('/')) for s, t in mounts(service)
+                   if not interpolate(s).startswith(('.', '/'))]
+        todo = CONTAINER_PATH.findall(
+            '\n'.join(as_list(service.get('entrypoint')) + as_list(service.get('command'))))
+        seen = set()
+        while todo:
+            path = todo.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for volume, target in volumes:
+                if not path.startswith(target + '/'):
+                    continue
+                host = rendered_source(services, volume, path[len(target) + 1:], read_file)
+                text = read_file(host) if host else None
+                if text is not None:
+                    parts.append(text)
+                    todo += CONTAINER_PATH.findall(text)
     return '\n'.join(parts)
 
 
@@ -305,7 +381,7 @@ def check_certificates(table, fname, services, read_file):
                               % (where, INIT, row, row))
             if INIT not in depends_on(service):
                 errors.append('%s does not depend on %s' % (where, INIT))
-            text = configured_text(service, read_file)
+            text = configured_text(service, read_file, services)
             errors += check_peer_targets(where, table, text)
             ids = {u.lower() for u in UUID.findall(without_peer_targets(text))}
             if not ids:
@@ -941,6 +1017,32 @@ def self_test():
     for service, change, needle in cases3:
         errs = broken(service, change)
         assert any(needle in e for e in errs), (service, change, errs)
+    # #2337: a file a rendered volume holds is read from its source, when the
+    # entrypoint names it, or a file so read does; other files there are not.
+    rfiles = {'./configs/d/ue-entry.sh': 'sed x /etc/d/ue.yaml.in\n',
+              './configs/d/ue.yaml.in': 'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\n',
+              './configs/d/other.yaml': 'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000005f0\n',
+              './configs/e.sh': 'nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471ec\n'}
+    render = {'image': 'nrf', 'command': ['${N:-172.23.0}', '10.60.0=${D:-10.60.0}', '/out/d',
+                                          'mkdir:certs', '/src/d', '--', '/out/e', '/src/e.sh'],
+              'volumes': ['./configs/d:/src/d:ro', './configs/e.sh:/src/e.sh:ro',
+                          'configs-d:/out/d', 'configs-e:/out/e']}
+    ue_r = dict(eec, entrypoint=['sh', '/etc/d/ue-entry.sh'],
+                volumes=['configs-d:/etc/d:ro', 'tls-eec:/etc/nextgcore/certs:ro'])
+    okr = {other: {'services': {INIT: good_init, CONFIGS: render, 'ue': ue_r}}}
+    assert check(table3, okr, rfiles.get) == [], check(table3, okr, rfiles.get)
+    ue_e = dict(ue_r, entrypoint=['sh', '/etc/e/e.sh'], volumes=['configs-e:/etc/e:ro',
+                                                                 'tls-eec:/etc/nextgcore/certs:ro'])
+    oke = {other: {'services': {INIT: good_init, CONFIGS: render, 'ue': ue_e}}}
+    assert check(table3, oke, rfiles.get) == [], check(table3, oke, rfiles.get)
+    for change, needle in (
+            ({'entrypoint': ['sh', '/etc/d/other.yaml']}, 'configures 6b1d7e3c-0000-4000-8000-0000000005f0'),
+            ({'entrypoint': ['sh', '/etc/d/none.sh']}, 'pins no nfInstanceId'),
+            ({'volumes': ['configs-x:/etc/d:ro', 'tls-eec:/etc/nextgcore/certs:ro']},
+             'pins no nfInstanceId')):
+        doc = {other: {'services': {INIT: good_init, CONFIGS: render, 'ue': dict(ue_r, **change)}}}
+        errs = check(table3, doc, rfiles.get)
+        assert any(needle in e for e in errs), (change, errs)
     # nextgsim#580/#596: a peer target (the EES an EAS/EEC asks a token for) is
     # exempt where it is so named and is a row; anywhere else, or unknown, not.
     ees_id = '6b1d7e3c-0000-4000-8000-00000000471e'

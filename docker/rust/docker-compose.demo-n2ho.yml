@@ -30,8 +30,9 @@
 # same addresses (SBI_TLS_NET). Unset, every rendered file is its source byte
 # for byte. Docker refuses two networks on one /24 ("Pool overlaps with other
 # one on this address space"), so a stack that runs beside docker-compose.yml,
-# the d443a or d445a stack (all on 172.23.0.0/24) or another copy of itself
-# takes its own DEMO_N2HO_NET:
+# the d443a or d445a stack (each on 172.23.0.0/24 unless moved:
+# DEMO_D443A_NET, DEMO_D445A_NET) or another copy of itself takes its own
+# DEMO_N2HO_NET:
 #
 #   DEMO_N2HO_NET=10.77.3 NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> \
 #     docker compose -p n2ho-a -f docker-compose.demo-n2ho.yml up -d
