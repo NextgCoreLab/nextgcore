@@ -2025,8 +2025,10 @@ async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
 /// description (`2001:db8::1`) is excluded before N4, so a real upfd never installs
 /// a PDR whose empty IPv4 filter would take every IPv4 packet (`[1]`, not `[0x200, 1]`).
 ///
-/// REVERT-VERIFIED: without the `r.ipv6_src || r.ipv6_dst` exclusion in
-/// `pcc_sdf::judge`, upfd matches the IPv4 packet with `[0x200, 1]`.
+/// REVERT-VERIFIED before #2419: without the `r.ipv6_src || r.ipv6_dst` exclusion in
+/// `pcc_sdf::judge`, upfd matched the IPv4 packet with `[0x200, 1]`. Since #2419 upfd
+/// matches an IPv6 filter against IPv6 packets only, so this test pins the end result
+/// and the exclusion is pinned by `an_ipv6_flow_description_is_not_enforced_2315`.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {
@@ -2091,6 +2093,142 @@ async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {
     );
 
     pfcp_session_delete(smf_seid, upf_seid)
+        .await
+        .expect("the PSA session is deleted");
+    listener.abort();
+    cancel_gsm_timer_for_test(&reference);
+    forget_seeded_session(&reference);
+    pfcp_path::clear_global_upf_for_test();
+}
+
+/// #2315, the second slice, through upfd's own matcher: with the knob on, a session
+/// established on pcfd's create answer (its default rule only, nothing enforced)
+/// gets pcfd's AF rule from the UpdateNotify that installs it: a real upfd polices
+/// the AF flow's packet by the rule's QER and the Session-AMBR's. pcfd's removal
+/// notification takes it away again: the packet is PDR 2's.
+///
+/// REVERT-VERIFIED: see the spec note's table.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
+    if !has_net(39, "pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315") {
+        return;
+    }
+    use nextgcore_pcfd::npcf_handler::{
+        build_af_removal_notification, build_af_sm_policy_notification, media_components_to_pcc,
+        AscReqData,
+    };
+    use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+    let _seeded = crate::context::SeededState::track();
+    let _restore = ProcessStateRestore;
+    let _sdf = pcc_sdf::EnforcementForTest::on();
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    iupf::set(None);
+    let psa = upf(39).await;
+    let smf_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client = Arc::new(pfcp_path::PfcpClient::new(
+        smf_sock.clone(),
+        psa.pfcp,
+        [127, 0, 0, 1],
+    ));
+    let listener = spawn_pfcp_listener(smf_sock, vec![client.clone()]);
+    pfcp_path::set_global_pool(vec![client.clone()]);
+    client.associate().await.expect("the PSA associates");
+
+    let (answer, mut pcf_sess) = pcfd_session_2315(14);
+    let pcf = stub_pcf_2315(answer).await;
+    let reference = created_2315("imsi-001010000023157", 14).await;
+    std::env::remove_var("PCF_URI");
+    pcf.stop().await.ok();
+    let b = lookup_policy_binding(&reference).unwrap();
+    assert!(
+        b.pcc_sdf.is_empty(),
+        "nothing to enforce at the establishment"
+    );
+    let upf_seid = lookup_upf_seid(&reference).unwrap();
+    wait_until(|| psa.dp.sessions.find_by_seid(upf_seid).is_some()).await;
+    let session = psa.dp.sessions.find_by_seid(upf_seid).unwrap();
+    let notify = |body: serde_json::Value| {
+        let reference = reference.clone();
+        async move {
+            let request = SbiRequest::post(format!(
+                "/nsmf-callback/v1/{reference}/sm-policy-notify/t/update"
+            ))
+            .with_body(body.to_string(), "application/json");
+            assert_eq!(
+                handle_sm_policy_notify(&reference, &request).await.status,
+                204
+            );
+        }
+    };
+    let qers_for = |server: [u8; 4]| {
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&server);
+        pkt[16..20].copy_from_slice(&b.ue_ip);
+        pkt[20..22].copy_from_slice(&5004u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&40000u16.to_be_bytes());
+        let tuple = PacketTuple::from_ipv4_packet(&pkt).expect("an IPv4 packet");
+        session
+            .match_pdr_with_packet(SRC_INTF_CORE, Some(&tuple), None)
+            .map(|(_, qers, _, _)| qers.to_vec())
+    };
+    assert_eq!(qers_for([192, 0, 2, 1]), Some(vec![1]), "PDR 2's before");
+
+    // The AF installs a media component: pcfd notifies its rule.
+    let asc = AscReqData {
+        med_components: vec![af_component_2313(1, "192.0.2.1", "10 Mbps")],
+        ..Default::default()
+    };
+    pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
+    notify(build_af_sm_policy_notification(&pcf_sess)).await;
+    assert_eq!(
+        lookup_policy_binding(&reference)
+            .unwrap()
+            .pcc_sdf
+            .iter()
+            .map(|r| r.rule_id.clone())
+            .collect::<Vec<_>>(),
+        vec![pcf_sess.af_pcc_rules[0].pcc_rule_id.clone()],
+        "the AF rule is enforced"
+    );
+    wait_until(|| qers_for([192, 0, 2, 1]) == Some(vec![0x200, 1])).await;
+    assert_eq!(
+        session.qers.read().unwrap().get(&0x200).map(|q| (
+            q.ul_mbr,
+            q.dl_mbr,
+            q.ul_gate_open && q.dl_gate_open
+        )),
+        Some((1_000, 10_000, true)),
+        "the rule's QER: its MBR (kbit/s), gates open"
+    );
+    assert_eq!(
+        qers_for([192, 0, 2, 2]),
+        Some(vec![1]),
+        "any other packet is PDR 2's"
+    );
+
+    // The AF drops it: pcfd's removal notification nulls the rule.
+    let removed = std::mem::take(&mut pcf_sess.af_pcc_rules);
+    notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+    assert!(lookup_policy_binding(&reference)
+        .unwrap()
+        .pcc_sdf
+        .is_empty());
+    wait_until(|| qers_for([192, 0, 2, 1]) == Some(vec![1])).await;
+    assert!(
+        session.qers.read().unwrap().get(&0x200).is_none(),
+        "the rule's QER is removed"
+    );
+
+    pfcp_session_delete(smf_n4_seid_for(&reference), upf_seid)
         .await
         .expect("the PSA session is deleted");
     listener.abort();

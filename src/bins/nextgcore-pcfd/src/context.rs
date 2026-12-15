@@ -608,6 +608,11 @@ pub struct PcfSess {
     /// session that never had one is notified as before.
     #[serde(default)]
     pub qos_mon_provisioned: bool,
+    /// #2315: the PCC rules as last sent to the SMF, and those it reported it does
+    /// not enforce (TS 29.512 §4.2.4.15), held back while unchanged
+    /// ([`crate::rule_status`]). `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub rule_status: crate::rule_status::RuleStatus,
     /// #2221: the `policyCtrlReqTriggers` of the create answer. A decision that
     /// carries the list replaces the SMF's (TS 29.512 §4.2.6.2.1), so adding
     /// QOS_MONITORING has to restate these.
@@ -770,6 +775,7 @@ impl PcfSess {
             af_pcc_rules: Vec::new(),
             af_qos_mon: Vec::new(),
             qos_mon_provisioned: false,
+            rule_status: Default::default(),
             policy_triggers: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,

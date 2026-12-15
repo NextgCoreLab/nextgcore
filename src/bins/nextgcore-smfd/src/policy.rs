@@ -169,6 +169,68 @@ impl PccDecisions {
         }
     }
 
+    /// #2315 review R2 m3: the rules `ids`, whose new decision the UPF did not take,
+    /// put back as `before` held them (TS 29.512 §4.2.4.15, §4.2.3.16): a rule new to
+    /// `before` is dropped, since it was not installed and is reported INACTIVE; a
+    /// rule `before` held gets its entry back, since the SMF "shall retain the
+    /// existing PCC rule as active without any modification". The QoS, traffic
+    /// control and charging decisions those rules referenced in `before` are put
+    /// back too, unless a rule not in `ids` references the same decision id now: that
+    /// rule's decision was taken and stays.
+    pub fn keep_rules_as_before(&mut self, before: &PccDecisions, ids: &[String]) {
+        fn refs(rule: &serde_json::Value, member: &str) -> Vec<String> {
+            rule.get(member)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            match before.pcc_rules.get(id) {
+                Some(rule) => {
+                    self.pcc_rules.insert(id.clone(), rule.clone());
+                }
+                None => {
+                    self.pcc_rules.remove(id);
+                }
+            }
+        }
+        for member in ["refQosData", "refTcData", "refChgData"] {
+            let restore: std::collections::BTreeSet<String> = ids
+                .iter()
+                .filter_map(|id| before.pcc_rules.get(id))
+                .flat_map(|rule| refs(rule, member))
+                .collect();
+            let taken: std::collections::BTreeSet<String> = self
+                .pcc_rules
+                .iter()
+                .filter(|(id, _)| !ids.contains(*id))
+                .flat_map(|(_, rule)| refs(rule, member))
+                .collect();
+            let (now, then) = match member {
+                "refQosData" => (&mut self.qos_decs, &before.qos_decs),
+                "refTcData" => (&mut self.traff_cont_decs, &before.traff_cont_decs),
+                _ => (&mut self.chg_decs, &before.chg_decs),
+            };
+            for dec_id in restore.difference(&taken) {
+                match then.get(dec_id) {
+                    Some(dec) => {
+                        now.insert(dec_id.clone(), dec.clone());
+                    }
+                    None => {
+                        now.remove(dec_id);
+                    }
+                }
+            }
+        }
+    }
+
     /// The PCC rules in force, each resolved against the decisions it references,
     /// in rule-id order whatever order the decisions named them in. `def_five_qi` is
     /// the 5QI of a rule whose QoS decision is not held.
@@ -1652,6 +1714,20 @@ pub async fn sm_policy_update_qos_mon_reports(
     post_sm_policy_update(pcf, sm_policy_id, &body).await
 }
 
+/// Npcf_SMPolicyControl_Update reporting PCC rule enforcement failures (#2315,
+/// TS 29.512 §4.2.3.16 / §4.2.4.2): `ruleReports` carrying `pccRuleIds`,
+/// `ruleStatus` (`INACTIVE` or `ACTIVE`), and `failureCode` (`NF_MAL` / `RES_LIM`).
+pub async fn sm_policy_update_rule_reports(
+    pcf: &PcfEndpoint,
+    sm_policy_id: &str,
+    reports: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, PolicyError> {
+    let body = serde_json::json!({
+        "ruleReports": reports,
+    });
+    post_sm_policy_update(pcf, sm_policy_id, &body).await
+}
+
 /// POST an `SmPolicyUpdateContextData` and return the answer's decision.
 async fn post_sm_policy_update(
     pcf: &PcfEndpoint,
@@ -1804,8 +1880,18 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
                 {
                     dec.arp_priority_level = p as u8;
                 }
+                // #2315 review R2 m4: a merge patch onto the ARP held (TS 29.512
+                // §4.2.6.1 bullet 2), so a delta naming only `priorityLevel` keeps the
+                // pre-emption members; deserialized whole, it failed and dropped the ARP,
+                // and every rule bound by 5QI and ARP with it. A `null` removes it.
                 if let Some(arp) = qos.get("arp") {
-                    dec.def_arp = serde_json::from_value(arp.clone()).ok();
+                    let mut merged = dec
+                        .def_arp
+                        .as_ref()
+                        .and_then(|held| serde_json::to_value(held).ok())
+                        .unwrap_or(serde_json::Value::Null);
+                    merge_patch(&mut merged, arp);
+                    dec.def_arp = serde_json::from_value(merged).ok();
                 }
             }
         }
@@ -4263,6 +4349,111 @@ mod tests {
         let back: crate::context::PolicyBinding =
             serde_json::from_value(old).expect("a pre-#2313 binding loads");
         assert_eq!(back.pcc_decisions, PccDecisions::default());
+    }
+
+    // ---- #2315 review R2: the rules the UPF did not take, and a partial ARP ----
+
+    /// #2315 review R2 m3 (TS 29.512 §4.2.4.15): after a failed modification the
+    /// rules the UPF did not take are held as before the decision. Here the decision
+    /// lowers A's MBR (qA), adds C (qC), and removes B, and the UPF takes none of it:
+    /// A is back at 10 Mbps, C is gone, B stays removed (a removal never fails). D
+    /// shares qA with A in the decision and was not in the failure, so qA, the
+    /// decision D took, stays: D's decision is not undone by A's failure.
+    ///
+    /// REVERT-VERIFIED: with the body of `keep_rules_as_before` emptied, "A as it
+    /// was" fails (`left: Some(5000000) right: Some(10000000)`).
+    #[test]
+    fn the_rules_the_upf_did_not_take_are_held_as_before_2315() {
+        let before = created_2313().pcc_decisions;
+        let decision = serde_json::json!({
+            "pccRules": {
+                "B": null,
+                "C": af_rule_2313("C", 103, "permit out ip from 10.45.0.3 to assigned", "qC"),
+            },
+            "qosDecs": {
+                "qA": af_qos_2313("qA", "5 Mbps"),
+                "qC": af_qos_2313("qC", "30 Mbps"),
+            },
+        });
+        let merged = merge_sm_policy_decision(created_2313(), &decision);
+        assert_eq!(ids_2313(&merged), ["A", "C"]);
+        assert_eq!(rule_2313(&merged, "A").mbr_dl_bps, Some(5_000_000));
+
+        let mut held = merged.pcc_decisions.clone();
+        held.keep_rules_as_before(&before, &["C".to_string(), "A".to_string()]);
+        let rules = held.rules(9);
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["A"], "C not installed, B removed");
+        assert_eq!(rules[0].mbr_dl_bps, Some(10_000_000), "A as it was");
+        assert_eq!(held.pcc_rules["A"], before.pcc_rules["A"]);
+        assert_eq!(held.qos_decs["qA"], before.qos_decs["qA"]);
+
+        // D took qA's change and is not in the failure: qA stays as decided.
+        let mut with_d = merged.pcc_decisions.clone();
+        with_d.pcc_rules.insert(
+            "D".into(),
+            af_rule_2313("D", 104, "permit out ip from 10.45.0.4 to assigned", "qA"),
+        );
+        with_d.keep_rules_as_before(&before, &["A".to_string()]);
+        assert_eq!(with_d.qos_decs["qA"], af_qos_2313("qA", "5 Mbps"));
+        assert_eq!(with_d.pcc_rules["A"], before.pcc_rules["A"]);
+
+        // Nothing failed: nothing changes.
+        let mut untouched = merged.pcc_decisions.clone();
+        untouched.keep_rules_as_before(&before, &[]);
+        assert_eq!(untouched, merged.pcc_decisions);
+    }
+
+    /// #2315 review R2 m4: a delta naming only `authDefQos.arp.priorityLevel` is a
+    /// merge patch onto the ARP held (TS 29.512 §4.2.6.1 bullet 2): the level changes
+    /// and the pre-emption members stay. A whole ARP replaces it; `arp: null` removes
+    /// it; with none held, a partial ARP gives none (it is not an ARP).
+    ///
+    /// REVERT-VERIFIED: with `serde_json::from_value(arp.clone())` again, "the
+    /// pre-emption members stay" fails (`left: None`).
+    #[test]
+    fn a_partial_default_arp_in_a_delta_is_merged_onto_the_one_held_2315() {
+        let session = |arp: serde_json::Value| serde_json::json!({ "sessRules": { "S": { "authDefQos": { "5qi": 9, "arp": arp } } } });
+        let created = parse_sm_policy_decision(
+            "pol-2315",
+            &session(serde_json::json!({
+                "priorityLevel": 8, "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE",
+            })),
+        );
+        let arp = |level: u8, cap: &str, vuln: &str| Arp {
+            priority_level: level,
+            preempt_cap: cap.into(),
+            preempt_vuln: vuln.into(),
+        };
+        assert_eq!(created.def_arp, Some(arp(8, "NOT_PREEMPT", "PREEMPTABLE")));
+
+        let dec = merge_sm_policy_decision(
+            created.clone(),
+            &session(serde_json::json!({ "priorityLevel": 3 })),
+        );
+        assert_eq!(
+            dec.def_arp,
+            Some(arp(3, "NOT_PREEMPT", "PREEMPTABLE")),
+            "the pre-emption members stay"
+        );
+        assert_eq!(dec.arp_priority_level, 3);
+
+        let dec = merge_sm_policy_decision(
+            dec,
+            &session(serde_json::json!({
+                "priorityLevel": 2, "preemptCap": "MAY_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE",
+            })),
+        );
+        assert_eq!(dec.def_arp, Some(arp(2, "MAY_PREEMPT", "NOT_PREEMPTABLE")));
+
+        let dec = merge_sm_policy_decision(dec, &session(serde_json::Value::Null));
+        assert_eq!(dec.def_arp, None, "removed");
+
+        let fresh = parse_sm_policy_decision(
+            "pol-2315",
+            &session(serde_json::json!({ "priorityLevel": 3 })),
+        );
+        assert_eq!(fresh.def_arp, None, "no ARP held to merge onto");
     }
 }
 

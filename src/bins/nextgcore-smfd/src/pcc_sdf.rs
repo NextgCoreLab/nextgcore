@@ -23,26 +23,139 @@
 //! BIDIRECTIONAL, UNSPECIFIED or none), a DL PDR at the rule's precedence, Source
 //! Interface Core, the description as received (TS 29.244 §5.2.1A.2A), toward FAR 2,
 //! through the rule's own QER (its MBR) and the flow's QER (the Session-AMBR),
-//! counted by the session's URR. One PDR per description, because upfd reads one SDF
-//! Filter per PDI. A match-all description is the default flow's whole downlink,
+//! counted by the session's URR. One PDR per description: upfd reads every SDF Filter
+//! of a PDI since #2419, but a PDR of its own keeps each description's replacement or
+//! refusal to that PDR. A match-all description is the default flow's whole downlink,
 //! which PDR 2 already is, so it gets no PDR of its own.
 //!
-//! Not in this slice:
-//! - the UL PDRs. They need PDR 1's F-TEID (a shared CHOOSE ID at the establishment),
-//!   and upfd does not swap source and destination for Source Interface Access as
-//!   §5.2.1A.2A asks, so an uplink filter would not match there. A rule with an
-//!   uplink part is WARNed;
-//! - the rules of an UpdateNotify: the diff against what is installed, the PFCP
-//!   failure path and its retry.
+//! The second slice: UpdateNotify / UpdateSMContext / SDM rule diff and failure
+//! handling. The rules of the merged decision (#2313) are planned again and diffed
+//! against those the UPF enforces (`binding.pcc_sdf`, [`update`]), and the difference
+//! goes in one PFCP Session Modification: a new rule's QER and DL PDRs created, a
+//! changed MBR an Update QER, changed flow descriptions or precedence new DL PDRs for
+//! the old ones, a rule gone its PDRs and QER removed.
+//!
+//! Failure handling (#2315, TS 29.512 §4.2.3.2, §4.2.3.16, §4.2.4.15):
+//! - on a PFCP Session Modification reject or timeout, the installed state
+//!   (`binding.pcc_sdf`) stays unchanged. Each affected rule is WARNed with `ref` and
+//!   `SEID`, and `smf_pcc_sdf_rule_failures_total` increments. The rules the UPF did
+//!   not take are held as they were before the decision: a new rule not at all
+//!   (`INACTIVE`), a modified one unmodified (`ACTIVE`); a removed rule stays removed,
+//!   and the next modification removes it at the UPF ("the removal of a PCC rule
+//!   shall never fail"). The `ruleReports` (`NF_MAL` or `RES_LIM`; no removed rule)
+//!   go in a `200 OK` with an array of one `PartialSuccessReport` (`PCC_RULE_EVENT`)
+//!   on `UpdateNotify`, or in an `Npcf_SMPolicyControl_Update` on `UpdateSMContext`
+//!   and `SDM`, whose answer (§4.2.4.2) is applied as an UpdateNotify is;
+//! - on a PFCP Session Establishment rejected with cause 73 (Rule creation or
+//!   modification failure) or 75 (No resources available) while carrying SDF rules,
+//!   the establishment is retried once without them, so the PDU session establishes
+//!   with `pcc_sdf` empty; `smf_pcc_sdf_rule_failures_total` increments, and the
+//!   rules are reported `INACTIVE` in an `Npcf_SMPolicyControl_Update`. Another cause
+//!   says nothing about the rules and fails the establishment as before.
+//!
+//! The Npcf_SMPolicyControl_Update reports are sent off the request path, so the
+//! AMF's answer does not wait on the PCF.
+//!
+//! A rule this SMF does not enforce ([`plan`]'s `not_enforced`, each with a TS 29.512
+//! `FailureCode`: `NO_QOS_FLOW_BOUND` for one that needs a QoS flow of its own,
+//! `MISS_FLOW_INFO`, `UNKNOWN_REF_ID`, `INCOR_FLOW_INFO`, `RES_LIM` past 16 rules,
+//! `NF_MAL` otherwise) is reported too (#2315 review R2 m6, §4.2.4.15), at the
+//! establishment and on every decision after it: a new one `INACTIVE` and not held; a
+//! rule held before whose new decision is not enforced is kept as it was and reported
+//! `ACTIVE` when that is still enforced, else ("can no longer be enforced") `INACTIVE`
+//! and no longer held. With the knob off, or on a session whose default flow QER is
+//! not known (moved from EPS, where a bearer may carry the rule), nothing is reported.
+//!
+//! A modification that timed out may have been applied: the PDR and QER IDs it was to
+//! create are held as unconfirmed ([`Unconfirmed`], R2 m7), given to no rule, and
+//! removed with the next modification.
+//!
+//! Not in these slices:
+//! - the UL PDRs. They need PDR 1's F-TEID (a shared CHOOSE ID at the establishment).
+//!   upfd swaps an Access PDR's flow description as §5.2.1A.2A asks since #2419, so
+//!   that is what is left. A rule with an uplink part is WARNed;
+//! - rules that need a dedicated QoS flow (another 5QI or ARP, QNC/Priority
+//!   Level/Averaging Window/MDBV): QoS flow set-up over N1 and N2. Today WARNed, not
+//!   enforced;
+//! - a session rebuilt at another UPF, or moved from EPS, gets no SDF rule (on a UPF
+//!   restart, this SMF releases the affected sessions).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
 
-use crate::n4_build::{PdrParams, QerParams};
+use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// `smf_pcc_sdf_rule_failures_total{op,reason}`: PCC rule SDF enforcement
+/// failures at the UPF (`op` is `establish` or `modify`; `reason` is `rejected`,
+/// `timeout` or `other`).
+pub static RULE_FAILURES: nextgcore_metrics::nf::CounterFamily =
+    nextgcore_metrics::nf::CounterFamily::new(
+        "smf_pcc_sdf_rule_failures_total",
+        "PCC rule SDF enforcement failures at the UPF",
+        &["op", "reason"],
+    );
+
+/// Render PCC SDF metrics for `/metrics`.
+pub(crate) fn render_metrics(out: &mut String) {
+    RULE_FAILURES.render(out);
+}
+
+/// Classify a PFCP error for `RULE_FAILURES` (`reason` label) and TS 29.512
+/// `RuleReport.failureCode` (`RES_LIM` for PFCP cause 75 No Resources Available,
+/// `NF_MAL` otherwise).
+pub(crate) fn classify_pfcp_failure(err: &anyhow::Error) -> (&'static str, &'static str) {
+    match err.downcast_ref::<crate::pfcp_path::PfcpRequestError>() {
+        Some(crate::pfcp_path::PfcpRequestError::Timeout { .. }) => ("timeout", "NF_MAL"),
+        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause }) => {
+            let code = if *cause == 75 { "RES_LIM" } else { "NF_MAL" };
+            ("rejected", code)
+        }
+        _ => ("other", "NF_MAL"),
+    }
+}
+
+/// Whether a failed PFCP Session Establishment may have failed for its PCC rules'
+/// PDRs and QERs, so a retry without them can succeed (#2315 review R2 m5): a
+/// rejection with cause 73 (Rule creation/modification Failure) or 75 (No resources
+/// available), TS 29.244 Table 8.2.1-1. Not a timeout, a lost association (72) or
+/// congestion (74), which would fail the retry too and say nothing of the rules.
+pub(crate) fn rules_may_be_the_cause(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<crate::pfcp_path::PfcpRequestError>(),
+        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause: 73 | 75 })
+    )
+}
+
+/// Build TS 29.512 §4.2.3.16 `RuleReport` entries for `inactive_ids` (new rules
+/// that failed to install) and `active_ids` (installed rules whose modification
+/// failed, which stay active as they were).
+pub(crate) fn build_rule_reports(
+    inactive_ids: &[String],
+    active_ids: &[String],
+    failure_code: &str,
+) -> Vec<Value> {
+    let mut reports = Vec::new();
+    if !inactive_ids.is_empty() {
+        reports.push(serde_json::json!({
+            "pccRuleIds": inactive_ids,
+            "ruleStatus": "INACTIVE",
+            "failureCode": failure_code,
+        }));
+    }
+    if !active_ids.is_empty() {
+        reports.push(serde_json::json!({
+            "pccRuleIds": active_ids,
+            "ruleStatus": "ACTIVE",
+            "failureCode": failure_code,
+        }));
+    }
+    reports
+}
 
 /// `smf.policy.pcc_sdf_enforcement`.
 pub(crate) fn set_enabled(on: bool) {
@@ -105,20 +218,52 @@ pub struct SdfRule {
     pub mbr_dl_bps: u64,
 }
 
+/// A PCC rule of the decision this SMF does not enforce, and the TS 29.512
+/// `FailureCode` it is reported with (#2315 review R2 m6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotEnforcedRule {
+    pub rule_id: String,
+    pub failure_code: &'static str,
+}
+
+/// What [`plan`] gives: the rules the UPF is to enforce, and those it is not.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Plan {
+    pub rules: Vec<SdfRule>,
+    pub not_enforced: Vec<NotEnforcedRule>,
+}
+
+impl Plan {
+    /// The ids of [`Plan::not_enforced`].
+    pub(crate) fn not_enforced_ids(&self) -> Vec<String> {
+        self.not_enforced
+            .iter()
+            .map(|n| n.rule_id.clone())
+            .collect()
+    }
+}
+
 /// The PCC rules of `decisions` the UPF is to enforce on the default flow, in
-/// rule-id order, their PDR and QER IDs allocated. Each rule not enforced is logged
-/// with why.
-pub(crate) fn plan(
-    decisions: &PccDecisions,
-    flow: &DefaultFlow,
-    sm_context_ref: &str,
-) -> Vec<SdfRule> {
+/// rule-id order, their PDR and QER IDs allocated, and those it is not, each logged
+/// with why. A rule with nothing for the UPF beyond what the default flow has (no
+/// downlink MBR, or a match-all downlink within the Session-AMBR) is neither: the
+/// default flow enforces it.
+pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref: &str) -> Plan {
     let mut ids: Vec<&String> = decisions.pcc_rules.keys().collect();
     ids.sort();
     let mut out: Vec<SdfRule> = Vec::new();
+    let mut not_enforced: Vec<NotEnforcedRule> = Vec::new();
+    let mut refuse = |id: &String, failure_code: &'static str| {
+        not_enforced.push(NotEnforcedRule {
+            rule_id: id.clone(),
+            failure_code,
+        })
+    };
     let mut next_pdr = SDF_ID_BASE;
     for id in ids {
         let Some(rule) = decisions.pcc_rules.get(id).and_then(Value::as_object) else {
+            log::warn!("PCC rule {id} on ref={sm_context_ref} not enforced: not an object");
+            refuse(id, "NF_MAL");
             continue;
         };
         let (precedence, (mbr_ul_bps, mbr_dl_bps), dl_flows, uplink) =
@@ -133,16 +278,21 @@ pub(crate) fn plan(
                     log::debug!("PCC rule {id} on ref={sm_context_ref}: nothing to enforce: {why}");
                     continue;
                 }
-                Verdict::NotEnforced(why) => {
-                    log::warn!("PCC rule {id} on ref={sm_context_ref} not enforced: {why}");
+                Verdict::NotEnforced(failure_code, why) => {
+                    log::warn!(
+                        "PCC rule {id} on ref={sm_context_ref} not enforced ({failure_code}): \
+                         {why}"
+                    );
+                    refuse(id, failure_code);
                     continue;
                 }
             };
         if out.len() == MAX_RULES {
             log::warn!(
-                "PCC rule {id} on ref={sm_context_ref} not enforced: {MAX_RULES} rules are \
-                 already enforced on the session"
+                "PCC rule {id} on ref={sm_context_ref} not enforced (RES_LIM): {MAX_RULES} \
+                 rules are already enforced on the session"
             );
+            refuse(id, "RES_LIM");
             continue;
         }
         if uplink {
@@ -171,7 +321,43 @@ pub(crate) fn plan(
         });
         next_pdr += count;
     }
-    out
+    Plan {
+        rules: out,
+        not_enforced,
+    }
+}
+
+/// TS 29.512 `RuleReport` entries for rules this SMF does not enforce (#2315 review
+/// R2 m6, §4.2.3.16, §4.2.4.15): `inactive`, INACTIVE (a new rule not installed, or
+/// one that "can no longer be enforced"), and `retained`, ACTIVE (a modification not
+/// taken, the rule "retained as active without any modification"), one report per
+/// status and failure code, in the order given.
+pub(crate) fn not_enforced_reports(
+    inactive: &[NotEnforcedRule],
+    retained: &[NotEnforcedRule],
+) -> Vec<Value> {
+    let mut reports: Vec<Value> = Vec::new();
+    for (status, rules) in [("INACTIVE", inactive), ("ACTIVE", retained)] {
+        let mut codes: Vec<&'static str> = Vec::new();
+        for r in rules {
+            if !codes.contains(&r.failure_code) {
+                codes.push(r.failure_code);
+            }
+        }
+        for code in codes {
+            let ids: Vec<&str> = rules
+                .iter()
+                .filter(|r| r.failure_code == code)
+                .map(|r| r.rule_id.as_str())
+                .collect();
+            reports.push(serde_json::json!({
+                "pccRuleIds": ids,
+                "ruleStatus": status,
+                "failureCode": code,
+            }));
+        }
+    }
+    reports
 }
 
 /// The Create QERs of `rules`: each rule's MBR, packets marked with `qfi`, gates
@@ -220,6 +406,262 @@ pub(crate) fn create_pdrs(
         .collect()
 }
 
+/// The default QoS flow's QER and QFI at the UPF, which each enforced rule's PDRs
+/// and QER name: QER 1 and the session's QFI, or an XR flow's QER 2 and QFI. Held on
+/// the policy binding from the establishment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRefs {
+    pub qer_id: u32,
+    pub qfi: u8,
+}
+
+/// What the UPF is to change so that it enforces the rules [`plan`] gave for a new
+/// decision, and the rules it enforces once it has ([`update`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SdfUpdate {
+    /// The rules enforced once the UPF accepted the change, in rule-id order, with
+    /// the PDR and QER IDs they have at the UPF.
+    pub rules: Vec<SdfRule>,
+    /// The rules whose QER is created: those not enforced before.
+    pub create_qers: Vec<SdfRule>,
+    /// The rules whose QER is updated: their MBR changed.
+    pub update_qers: Vec<SdfRule>,
+    /// The rules whose DL PDRs are created: those not enforced before, and those
+    /// whose precedence or flow descriptions changed.
+    pub create_pdrs: Vec<SdfRule>,
+    /// The DL PDRs of the rules gone, and the old ones of the rules whose
+    /// precedence or flow descriptions changed.
+    pub remove_pdr_ids: Vec<u16>,
+    /// The QERs of the rules gone.
+    pub remove_qer_ids: Vec<u32>,
+    /// The ids of the rules gone.
+    pub removed: Vec<String>,
+}
+
+impl SdfUpdate {
+    /// Nothing to change at the UPF.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.create_qers.is_empty()
+            && self.update_qers.is_empty()
+            && self.create_pdrs.is_empty()
+            && self.remove_pdr_ids.is_empty()
+            && self.remove_qer_ids.is_empty()
+    }
+
+    /// The Session Modification that makes the change: the PDRs toward FAR 2 and
+    /// `ue_ip`, through the flow's QER, counted by `urr_id`, as at the establishment.
+    pub(crate) fn modification(
+        &self,
+        ue_ip: [u8; 4],
+        flow: FlowRefs,
+        urr_id: u32,
+    ) -> SessionModificationParams {
+        SessionModificationParams {
+            create_pdrs: create_pdrs(&self.create_pdrs, ue_ip, flow.qer_id, urr_id),
+            remove_pdr_ids: self.remove_pdr_ids.clone(),
+            create_qers: create_qers(&self.create_qers, flow.qfi),
+            update_qers: create_qers(&self.update_qers, flow.qfi),
+            remove_qer_ids: self.remove_qer_ids.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The rules the UPF was to install (not enforced before: a Create QER), and those
+    /// it was to modify (enforced, with a changed MBR, flow or precedence), each once
+    /// and in rule-id order. Not the removed ones: a removal never fails (TS 29.512
+    /// §4.2.3.16, §4.2.4.15).
+    fn not_installed_and_not_modified(&self) -> (Vec<String>, Vec<String>) {
+        let not_installed: Vec<String> =
+            self.create_qers.iter().map(|r| r.rule_id.clone()).collect();
+        let not_modified: BTreeSet<String> = self
+            .update_qers
+            .iter()
+            .chain(&self.create_pdrs)
+            .map(|r| r.rule_id.clone())
+            .filter(|id| !not_installed.contains(id))
+            .collect();
+        (not_installed, not_modified.into_iter().collect())
+    }
+
+    /// The rules whose new decision the UPF did not take when the modification
+    /// failed: those it was to install and those it was to modify. The SMF holds
+    /// them as they were before the decision (TS 29.512 §4.2.4.15: a new rule is
+    /// INACTIVE, a modified one is retained "as active without any modification";
+    /// [`crate::policy::PccDecisions::keep_rules_as_before`]).
+    pub(crate) fn failed_rule_ids(&self) -> Vec<String> {
+        let (mut ids, not_modified) = self.not_installed_and_not_modified();
+        ids.extend(not_modified);
+        ids
+    }
+
+    /// Log a WARN per affected rule (`ref` and `SEID`) and return TS 29.512
+    /// `RuleReport` objects when the UPF refuses or drops the modification:
+    /// `INACTIVE` for the rules it was to install, `ACTIVE` for those it was to
+    /// modify, which stay as they were (§4.2.3.16, §4.2.4.15).
+    ///
+    /// A removal is not reported (#2315 review R2 m2): "the removal of a PCC rule
+    /// shall never fail" (§4.2.3.16, §4.2.4.15), so it is not reported ACTIVE. The
+    /// SMF keeps the removal: the rule stays in `binding.pcc_sdf` and out of the
+    /// held decision, so the next modification removes it at the UPF.
+    pub(crate) fn on_failure(
+        &self,
+        sm_context_ref: &str,
+        upf_seid: u64,
+        err: &anyhow::Error,
+    ) -> Vec<Value> {
+        let (not_installed, not_modified) = self.not_installed_and_not_modified();
+        for id in &not_installed {
+            log::warn!(
+                "PCF PCC rule {id} not installed on ref={sm_context_ref} (SEID={upf_seid:#x}): \
+                 {err}"
+            );
+        }
+        for id in &not_modified {
+            log::warn!(
+                "PCF PCC rule {id} not modified on ref={sm_context_ref} (SEID={upf_seid:#x}), \
+                 kept as it was: {err}"
+            );
+        }
+        for id in &self.removed {
+            log::warn!(
+                "PCF PCC rule {id} not yet removed at the UPF on ref={sm_context_ref} \
+                 (SEID={upf_seid:#x}), removed with the next modification: {err}"
+            );
+        }
+        let (_, failure_code) = classify_pfcp_failure(err);
+        build_rule_reports(&not_installed, &not_modified, failure_code)
+    }
+}
+
+/// #2315 review R2 m7: the PDR and QER IDs a Session Modification that timed out was
+/// to create. The UPF may have applied it (its answer lost after the N1
+/// retransmissions) or not, so they are neither held as installed nor given to
+/// another rule: the next modification removes them ([`update`]). A UPF that never
+/// created them takes the removal as done; the retry of a timed-out removal (the
+/// installed state is the one before it) relies on the same (upfd: a Remove names a
+/// well-formed rule ID, whether held or not).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unconfirmed {
+    pub pdr_ids: Vec<u16>,
+    pub qer_ids: Vec<u32>,
+}
+
+impl Unconfirmed {
+    /// These, and the IDs `update` was to create, each once and in order.
+    pub(crate) fn and_created_by(&self, update: &SdfUpdate) -> Self {
+        let pdr_ids: BTreeSet<u16> = self
+            .pdr_ids
+            .iter()
+            .copied()
+            .chain(
+                update
+                    .create_pdrs
+                    .iter()
+                    .flat_map(|r| r.dl_pdr_ids.iter().copied()),
+            )
+            .collect();
+        let qer_ids: BTreeSet<u32> = self
+            .qer_ids
+            .iter()
+            .copied()
+            .chain(update.create_qers.iter().map(|r| r.qer_id))
+            .collect();
+        Self {
+            pdr_ids: pdr_ids.into_iter().collect(),
+            qer_ids: qer_ids.into_iter().collect(),
+        }
+    }
+}
+
+/// The rules of `planned` ([`plan`] for a new decision) against those `installed` at
+/// the UPF, matched by PCC rule id:
+/// - a rule installed keeps its QER; an Update QER when its MBR changed;
+/// - it keeps its DL PDRs while its precedence and flow descriptions are the same;
+///   otherwise they are removed and new ones created (one Update PDR could not change
+///   their number);
+/// - a rule not installed gets a QER and DL PDRs;
+/// - a rule installed and not planned has its PDRs and QER removed;
+/// - the `unconfirmed` IDs (R2 m7) are removed.
+///
+/// A new PDR or QER takes the lowest ID from [`SDF_ID_BASE`] no rule installed holds
+/// and no `unconfirmed` one is,
+/// so a Create never reuses an ID a Remove of the same message frees, and the IDs stay
+/// below `SDF_ID_BASE` + 2 x [`MAX_RULES`] x [`MAX_FLOWS_PER_RULE`] however many
+/// notifies a session sees. With nothing installed the IDs are [`plan`]'s own.
+pub(crate) fn update(
+    installed: &[SdfRule],
+    unconfirmed: &Unconfirmed,
+    planned: Vec<SdfRule>,
+) -> SdfUpdate {
+    let mut pdrs_taken: BTreeSet<u16> = installed
+        .iter()
+        .flat_map(|r| r.dl_pdr_ids.iter().copied())
+        .chain(unconfirmed.pdr_ids.iter().copied())
+        .collect();
+    let mut qers_taken: BTreeSet<u32> = installed
+        .iter()
+        .map(|r| r.qer_id)
+        .chain(unconfirmed.qer_ids.iter().copied())
+        .collect();
+    let mut out = SdfUpdate::default();
+    for mut rule in planned {
+        let old = installed.iter().find(|r| r.rule_id == rule.rule_id);
+        rule.qer_id = match old {
+            Some(o) => o.qer_id,
+            None => take_lowest(&mut qers_taken, u32::from(SDF_ID_BASE)),
+        };
+        match old.filter(|o| o.precedence == rule.precedence && o.dl_flows == rule.dl_flows) {
+            Some(o) => rule.dl_pdr_ids = o.dl_pdr_ids.clone(),
+            None => {
+                if let Some(o) = old {
+                    out.remove_pdr_ids.extend(&o.dl_pdr_ids);
+                }
+                rule.dl_pdr_ids = rule
+                    .dl_flows
+                    .iter()
+                    .map(|_| take_lowest(&mut pdrs_taken, SDF_ID_BASE))
+                    .collect();
+                out.create_pdrs.push(rule.clone());
+            }
+        }
+        match old {
+            None => out.create_qers.push(rule.clone()),
+            Some(o) if (o.mbr_ul_bps, o.mbr_dl_bps) != (rule.mbr_ul_bps, rule.mbr_dl_bps) => {
+                out.update_qers.push(rule.clone())
+            }
+            Some(_) => {}
+        }
+        out.rules.push(rule);
+    }
+    for gone in installed
+        .iter()
+        .filter(|o| !out.rules.iter().any(|r| r.rule_id == o.rule_id))
+    {
+        out.remove_pdr_ids.extend(&gone.dl_pdr_ids);
+        out.remove_qer_ids.push(gone.qer_id);
+        out.removed.push(gone.rule_id.clone());
+    }
+    out.remove_pdr_ids.extend(&unconfirmed.pdr_ids);
+    out.remove_qer_ids.extend(&unconfirmed.qer_ids);
+    out
+}
+
+/// The lowest ID from `base` that `taken` does not hold, then held. `taken` is
+/// finite, so the search ends.
+fn take_lowest<T: Ord + Copy + std::ops::AddAssign + From<u8>>(
+    taken: &mut BTreeSet<T>,
+    base: T,
+) -> T {
+    let mut id = base;
+    while taken.contains(&id) {
+        id += T::from(1);
+    }
+    taken.insert(id);
+    id
+}
+
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Enforce {
@@ -230,8 +672,9 @@ enum Verdict {
     },
     /// Nothing for the UPF beyond what the default flow has.
     Nothing(String),
-    /// The PCF asks for something this SMF does not enforce.
-    NotEnforced(String),
+    /// The PCF asks for something this SMF does not enforce, with the TS 29.512
+    /// `FailureCode` the rule is reported with (#2315 review R2 m6).
+    NotEnforced(&'static str, String),
 }
 
 /// The first id of a rule's reference list (`refQosData`, `refTcData`).
@@ -252,13 +695,16 @@ fn judge(
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
     else {
-        return NotEnforced("no precedence".into());
+        return NotEnforced("NF_MAL", "no precedence".into());
     };
     let Some(qos_id) = first_ref(rule, "refQosData") else {
-        return NotEnforced("no QoS decision (refQosData)".into());
+        return NotEnforced("NO_QOS_FLOW_BOUND", "no QoS decision (refQosData)".into());
     };
     let Some(qos) = decisions.qos_decs.get(qos_id).and_then(Value::as_object) else {
-        return NotEnforced(format!("its QoS decision {qos_id} is not held"));
+        return NotEnforced(
+            "UNKNOWN_REF_ID",
+            format!("its QoS decision {qos_id} is not held"),
+        );
     };
     // A rule without a traffic control decision is enabled (TS 29.512 §4.2.6.2.4).
     if let Some(tc_id) = first_ref(rule, "refTcData") {
@@ -269,11 +715,14 @@ fn judge(
             .and_then(Value::as_str)
             .unwrap_or("ENABLED");
         if !matches!(status, "ENABLED" | "ENABLED-DOWNLINK") {
-            return NotEnforced(format!("flowStatus {status}"));
+            return NotEnforced("NF_MAL", format!("flowStatus {status}"));
         }
     }
     if let Err(why) = binds_to_default_flow(qos, flow) {
-        return NotEnforced(format!("needs a dedicated QoS flow: {why}"));
+        return NotEnforced(
+            "NO_QOS_FLOW_BOUND",
+            format!("needs a dedicated QoS flow: {why}"),
+        );
     }
     let rate = |member: &str| {
         qos.get(member)
@@ -289,7 +738,7 @@ fn judge(
         .and_then(Value::as_array)
         .filter(|f| !f.is_empty())
     else {
-        return NotEnforced("no flow information (flowInfos)".into());
+        return NotEnforced("MISS_FLOW_INFO", "no flow information (flowInfos)".into());
     };
     let mut dl_flows = Vec::new();
     let mut uplink = false;
@@ -309,12 +758,12 @@ fn judge(
         };
         match nextgcore_ipfw::compile_rule(desc) {
             Ok(r) if is_match_all(&r) => match_all = true,
-            // #2315 review MAJOR 1: upfd's PacketTuple::matches_rule compares IPv4 only,
-            // so an IPv6 filter would match every IPv4 packet at the UPF, and this
-            // session serves IPv4 only.
+            // #2315 review MAJOR 1: this session serves IPv4 only, so an IPv6 filter
+            // matches none of its traffic. (Before #2419, upfd compared IPv4 only and
+            // an IPv6 filter matched every IPv4 packet; it now matches IPv6 only.)
             Ok(r) if r.ipv6_src || r.ipv6_dst => log::warn!(
                 "PCC rule {rule_id} on ref={sm_context_ref}: flow description {desc:?} not \
-                 enforced: an IPv6 filter is not matched at the UPF yet"
+                 enforced: an IPv6 filter, and this session serves IPv4 only"
             ),
             Ok(_) if dl_flows.len() < MAX_FLOWS_PER_RULE => dl_flows.push(desc.to_string()),
             Ok(_) => log::warn!(
@@ -330,17 +779,26 @@ fn judge(
     }
     if dl_flows.is_empty() {
         return if match_all && mbr_dl < flow.ambr_dl_bps {
-            NotEnforced(format!(
-                "its downlink is the default flow's whole downlink (PDR 2), and its MBR DL \
+            NotEnforced(
+                "INCOR_FLOW_INFO",
+                format!(
+                    "its downlink is the default flow's whole downlink (PDR 2), and its MBR DL \
                  {mbr_dl} bps is below the Session-AMBR's {} bps",
-                flow.ambr_dl_bps
-            ))
+                    flow.ambr_dl_bps
+                ),
+            )
         } else if match_all {
             Nothing("its downlink is the default flow's whole downlink (PDR 2)".into())
         } else if uplink {
-            NotEnforced("no downlink flow (uplink SDF PDRs are not installed yet)".into())
+            NotEnforced(
+                "INCOR_FLOW_INFO",
+                "no downlink flow (uplink SDF PDRs are not installed yet)".into(),
+            )
         } else {
-            NotEnforced("no downlink flow description it can enforce".into())
+            NotEnforced(
+                "INCOR_FLOW_INFO",
+                "no downlink flow description it can enforce".into(),
+            )
         };
     }
     Enforce {
@@ -486,7 +944,7 @@ mod tests {
             (json!({ "qnc": true }), "qnc given"),
         ] {
             match verdict(qos.clone(), &dl) {
-                Verdict::NotEnforced(w) => assert!(
+                Verdict::NotEnforced(_, w) => assert!(
                     w.starts_with("needs a dedicated QoS flow") && w.contains(why),
                     "{qos}: {w}"
                 ),
@@ -522,7 +980,7 @@ mod tests {
         let rule = d.pcc_rules["A"].as_object().unwrap();
         assert!(matches!(
             judge("A", "ref", rule, &d, &flow),
-            Verdict::NotEnforced(w) if w.contains("authorized default ARP")
+            Verdict::NotEnforced(_, w) if w.contains("authorized default ARP")
         ));
         let mut d = d.clone();
         d.apply(&json!({ "qosDecs": { "q-A": { "defQosFlowIndication": true } } }));
@@ -565,7 +1023,7 @@ mod tests {
         );
         assert!(matches!(
             verdict(json!({}), &[(up, "UPLINK")]),
-            Verdict::NotEnforced(w) if w.contains("uplink SDF PDRs are not installed")
+            Verdict::NotEnforced(_, w) if w.contains("uplink SDF PDRs are not installed")
         ));
     }
 
@@ -581,7 +1039,7 @@ mod tests {
         ));
         assert!(matches!(
             verdict(json!({ "maxbrDl": "5 Mbps" }), &[(any, "BIDIRECTIONAL")]),
-            Verdict::NotEnforced(w) if w.contains("below the Session-AMBR")
+            Verdict::NotEnforced(_, w) if w.contains("below the Session-AMBR")
         ));
         assert_eq!(
             verdict(json!({}), &[(any, "DOWNLINK"), (AF, "DOWNLINK")]),
@@ -599,7 +1057,7 @@ mod tests {
         ));
         assert!(matches!(
             verdict(json!({}), &[("permit out ip from 300.1.1.1 to assigned", "DOWNLINK")]),
-            Verdict::NotEnforced(w) if w.contains("no downlink flow description")
+            Verdict::NotEnforced(_, w) if w.contains("no downlink flow description")
         ));
         for (status, on) in [
             ("DISABLED", false),
@@ -625,7 +1083,7 @@ mod tests {
         let v6 = "permit out ip from 2001:db8::1 to assigned";
         assert!(matches!(
             verdict(json!({}), &[(v6, "DOWNLINK")]),
-            Verdict::NotEnforced(w) if w.contains("no downlink flow description")
+            Verdict::NotEnforced(_, w) if w.contains("no downlink flow description")
         ));
         assert_eq!(
             verdict(json!({}), &[(v6, "DOWNLINK"), (AF, "DOWNLINK")]),
@@ -642,7 +1100,7 @@ mod tests {
             .collect();
         let flows: Vec<(&str, &str)> = descs.iter().map(|s| (s.as_str(), "DOWNLINK")).collect();
         let d = decisions(&[("A", 101, &flows, json!({}))]);
-        let planned = with_flow(|f| plan(&d, f, "ref"));
+        let planned = with_flow(|f| plan(&d, f, "ref")).rules;
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].dl_flows.len(), MAX_FLOWS_PER_RULE);
         assert_eq!(planned[0].dl_pdr_ids.len(), MAX_FLOWS_PER_RULE);
@@ -651,7 +1109,12 @@ mod tests {
 
     /// The plan: the rules in rule-id order, PDR IDs from 0x200 one per flow, a QER
     /// each from 0x200, MBR UL the Session-AMBR's when the rule gives none; rules not
-    /// enforced take no ID; past 16 rules, none more.
+    /// enforced take no ID; past 16 rules, none more. Each rule not enforced is
+    /// listed with its failure code (#2315 review R2 m6): C needs a dedicated QoS flow
+    /// (NO_QOS_FLOW_BOUND), r16-r19 are past 16 (RES_LIM).
+    ///
+    /// REVERT-VERIFIED (m6): without `refuse` in the NotEnforced arm, or in the
+    /// MAX_RULES arm, the `not_enforced` assertions fail.
     #[test]
     fn the_plan_allocates_ids_in_rule_order_and_stops_at_sixteen_rules_2315() {
         let b = "permit out 17 from 192.0.2.2 to assigned";
@@ -660,7 +1123,15 @@ mod tests {
             ("A", 101, &[(AF, "DOWNLINK"), (b, "DOWNLINK")], json!({})),
             ("C", 103, &[(AF, "DOWNLINK")], json!({ "5qi": 7 })),
         ]);
-        let planned = with_flow(|f| plan(&d, f, "ref"));
+        let plan_ = with_flow(|f| plan(&d, f, "ref"));
+        assert_eq!(
+            plan_.not_enforced,
+            vec![NotEnforcedRule {
+                rule_id: "C".into(),
+                failure_code: "NO_QOS_FLOW_BOUND",
+            }]
+        );
+        let planned = plan_.rules;
         assert_eq!(
             planned,
             vec![
@@ -689,10 +1160,88 @@ mod tests {
             .iter()
             .map(|id| (id.as_str(), 101, &[(AF, "DOWNLINK")][..], json!({})))
             .collect();
-        let planned = with_flow(|f| plan(&decisions(&many), f, "ref"));
+        let plan_ = with_flow(|f| plan(&decisions(&many), f, "ref"));
+        assert_eq!(
+            plan_.not_enforced_ids(),
+            ["r16", "r17", "r18", "r19"],
+            "past 16"
+        );
+        assert!(plan_
+            .not_enforced
+            .iter()
+            .all(|n| n.failure_code == "RES_LIM"));
+        let planned = plan_.rules;
         assert_eq!(planned.len(), MAX_RULES);
         assert_eq!(planned.last().unwrap().rule_id, "r15");
         assert_eq!(planned.last().unwrap().qer_id, 0x20f);
+    }
+
+    /// #2315 review R2 m6 (TS 29.512 §4.2.4.15, FailureCode in §5.6.3.9): each rule
+    /// not enforced, with the code it is reported with: no flow information
+    /// MISS_FLOW_INFO, a QoS decision not held UNKNOWN_REF_ID, traffic not enabled
+    /// NF_MAL, an uplink-only rule INCOR_FLOW_INFO, another 5QI NO_QOS_FLOW_BOUND. A
+    /// rule the default flow enforces (no downlink MBR) is not listed. The reports:
+    /// one per status and code.
+    ///
+    /// REVERT-VERIFIED: with every `NotEnforced` arm giving NF_MAL, the code
+    /// assertion fails; without `refuse` in the NotEnforced arm, the list is empty.
+    #[test]
+    fn each_rule_not_enforced_is_listed_with_its_failure_code_2315() {
+        let mut d = decisions(&[
+            ("A", 101, &[(AF, "DOWNLINK")], json!({ "5qi": 7 })),
+            ("B", 102, &[(AF, "UPLINK")], json!({})),
+            ("C", 103, &[(AF, "DOWNLINK")], json!({})),
+            ("D", 104, &[(AF, "DOWNLINK")], json!({})),
+            ("E", 105, &[], json!({})),
+            ("F", 106, &[(AF, "DOWNLINK")], json!({ "maxbrDl": null })),
+        ]);
+        d.apply(&json!({
+            "pccRules": {
+                "C": { "refQosData": ["q-none"] },
+                "D": { "refTcData": ["tc-D"] },
+            },
+            "traffContDecs": { "tc-D": { "tcId": "tc-D", "flowStatus": "DISABLED" } },
+        }));
+        let p = with_flow(|f| plan(&d, f, "ref"));
+        assert!(p.rules.is_empty(), "{:?}", p.rules);
+        let got: Vec<(&str, &str)> = p
+            .not_enforced
+            .iter()
+            .map(|n| (n.rule_id.as_str(), n.failure_code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A", "NO_QOS_FLOW_BOUND"),
+                ("B", "INCOR_FLOW_INFO"),
+                ("C", "UNKNOWN_REF_ID"),
+                ("D", "NF_MAL"),
+                ("E", "MISS_FLOW_INFO"),
+            ]
+        );
+        let n = |id: &str, code: &'static str| NotEnforcedRule {
+            rule_id: id.into(),
+            failure_code: code,
+        };
+        assert_eq!(
+            not_enforced_reports(
+                &[
+                    n("A", "NO_QOS_FLOW_BOUND"),
+                    n("E", "MISS_FLOW_INFO"),
+                    n("G", "NO_QOS_FLOW_BOUND")
+                ],
+                &[n("H", "NO_QOS_FLOW_BOUND")],
+            ),
+            vec![
+                json!({ "pccRuleIds": ["A", "G"], "ruleStatus": "INACTIVE",
+                        "failureCode": "NO_QOS_FLOW_BOUND" }),
+                json!({ "pccRuleIds": ["E"], "ruleStatus": "INACTIVE",
+                        "failureCode": "MISS_FLOW_INFO" }),
+                json!({ "pccRuleIds": ["H"], "ruleStatus": "ACTIVE",
+                        "failureCode": "NO_QOS_FLOW_BOUND" }),
+            ]
+        );
+        assert!(not_enforced_reports(&[], &[]).is_empty());
     }
 
     /// The N4 rules of a plan: the QER with the rule's MBR and the flow's QFI, and a
@@ -751,5 +1300,273 @@ mod tests {
                 )
             );
         }
+    }
+
+    // ---- the second slice: an UpdateNotify's rules against those installed ----
+
+    const B: &str = "permit out 17 from 192.0.2.2 to assigned";
+    const C: &str = "permit out 6 from 192.0.2.3 to assigned 443";
+
+    /// A planned or installed rule: `id` at `precedence` over `flows`, MBR UL/DL
+    /// `mbr` Mbps, with `pdrs` and `qer` (what [`update`] overwrites in a plan).
+    fn rule(
+        id: &str,
+        precedence: u32,
+        flows: &[&str],
+        mbr: (u64, u64),
+        pdrs: &[u16],
+        qer: u32,
+    ) -> SdfRule {
+        SdfRule {
+            rule_id: id.into(),
+            precedence,
+            dl_pdr_ids: pdrs.to_vec(),
+            dl_flows: flows.iter().map(|f| f.to_string()).collect(),
+            qer_id: qer,
+            mbr_ul_bps: mbr.0 * 1_000_000,
+            mbr_dl_bps: mbr.1 * 1_000_000,
+        }
+    }
+
+    /// With nothing installed (the establishment's case), every planned rule is
+    /// created with the IDs [`plan`] gave it.
+    #[test]
+    fn with_nothing_installed_each_planned_rule_is_created_with_the_plan_s_ids_2315() {
+        let d = decisions(&[
+            ("B", 102, &[(B, "DOWNLINK")], json!({ "maxbrUl": "2 Mbps" })),
+            ("A", 101, &[(AF, "DOWNLINK"), (B, "DOWNLINK")], json!({})),
+        ]);
+        let planned = with_flow(|f| plan(&d, f, "ref")).rules;
+        let u = update(&[], &Unconfirmed::default(), planned.clone());
+        assert_eq!(u.rules, planned);
+        assert_eq!(u.create_qers, planned);
+        assert_eq!(u.create_pdrs, planned);
+        assert!(u.update_qers.is_empty() && u.remove_pdr_ids.is_empty());
+        assert!(u.remove_qer_ids.is_empty() && u.removed.is_empty());
+        assert!(!u.is_empty());
+    }
+
+    /// The same rules again: nothing to change, the IDs installed kept, even when the
+    /// plan numbered them otherwise.
+    #[test]
+    fn the_rules_installed_planned_again_change_nothing_2315() {
+        let installed = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x203], 0x205),
+            rule("B", 102, &[B, C], (1, 20), &[0x200, 0x207], 0x200),
+        ];
+        let planned = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
+            rule("B", 102, &[B, C], (1, 20), &[0x201, 0x202], 0x201),
+        ];
+        let u = update(&installed, &Unconfirmed::default(), planned);
+        assert!(u.is_empty(), "{u:?}");
+        assert_eq!(u.rules, installed);
+    }
+
+    /// Each kind of change, in one decision: A's MBR changes (an Update QER, its PDR
+    /// kept), B's flows change (its PDRs replaced under new IDs, its QER kept), C's
+    /// precedence changes (the same), D is gone (its PDRs and QER removed), E is new
+    /// (a QER and a PDR). New IDs are the lowest no installed rule holds, so none is
+    /// one a Remove of the same message frees.
+    #[test]
+    fn a_changed_mbr_flow_or_precedence_a_gone_rule_and_a_new_one_2315() {
+        let installed = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
+            rule("B", 102, &[B], (1, 20), &[0x201], 0x201),
+            rule("C", 103, &[C], (1, 30), &[0x202], 0x202),
+            rule("D", 104, &[AF, B], (1, 40), &[0x203, 0x204], 0x203),
+        ];
+        let planned = vec![
+            rule("A", 101, &[AF], (1, 5), &[], 0),
+            rule("B", 102, &[B, C], (1, 20), &[], 0),
+            rule("C", 110, &[C], (1, 30), &[], 0),
+            rule("E", 105, &[AF], (2, 50), &[], 0),
+        ];
+        let u = update(&installed, &Unconfirmed::default(), planned);
+        let after = vec![
+            rule("A", 101, &[AF], (1, 5), &[0x200], 0x200),
+            rule("B", 102, &[B, C], (1, 20), &[0x205, 0x206], 0x201),
+            rule("C", 110, &[C], (1, 30), &[0x207], 0x202),
+            rule("E", 105, &[AF], (2, 50), &[0x208], 0x204),
+        ];
+        assert_eq!(u.rules, after);
+        assert_eq!(u.update_qers, vec![after[0].clone()]);
+        assert_eq!(u.create_pdrs, after[1..].to_vec());
+        assert_eq!(u.create_qers, vec![after[3].clone()]);
+        assert_eq!(u.remove_pdr_ids, vec![0x201, 0x202, 0x203, 0x204]);
+        assert_eq!(u.remove_qer_ids, vec![0x203]);
+        assert_eq!(u.removed, vec!["D".to_string()]);
+    }
+
+    /// The IDs a removal freed are taken again by a later decision, so they stay
+    /// bounded whatever the number of notifies: a rule replaced by another a
+    /// thousand times never takes an ID above 0x201.
+    #[test]
+    fn the_ids_a_removal_freed_are_taken_again_by_a_later_decision_2315() {
+        let mut installed = vec![rule("A", 101, &[AF], (1, 10), &[0x200], 0x200)];
+        for n in 0..1000 {
+            let id = format!("R{}", n % 2);
+            let u = update(
+                &installed,
+                &Unconfirmed::default(),
+                vec![rule(&id, 101, &[AF], (1, 10), &[], 0)],
+            );
+            assert_eq!(u.removed.len(), 1, "{n}");
+            assert!(
+                u.rules[0].dl_pdr_ids[0] <= 0x201 && u.rules[0].qer_id <= 0x201,
+                "{n}: {u:?}"
+            );
+            installed = u.rules;
+        }
+        let u = update(&installed, &Unconfirmed::default(), Vec::new());
+        assert_eq!(u.rules, Vec::new());
+        assert_eq!(u.removed.len(), 1);
+    }
+
+    /// #2315 review R2 m7: the IDs a timed-out modification was to create are given
+    /// to no new rule and removed with the next modification; `and_created_by` adds a
+    /// failed update's creations to them.
+    ///
+    /// REVERT-VERIFIED: without the unconfirmed PDR IDs in the taken set, B takes PDR
+    /// 0x201; without their removal, `remove_pdr_ids` is empty.
+    #[test]
+    fn unconfirmed_ids_are_not_reused_and_are_removed_next_2315() {
+        let installed = vec![rule("A", 101, &[AF], (1, 10), &[0x200], 0x200)];
+        let unconfirmed = Unconfirmed {
+            pdr_ids: vec![0x201],
+            qer_ids: vec![0x201],
+        };
+        let u = update(
+            &installed,
+            &unconfirmed,
+            vec![
+                rule("A", 101, &[AF], (1, 10), &[], 0),
+                rule("B", 102, &[B], (1, 20), &[], 0),
+            ],
+        );
+        assert_eq!(u.create_qers.len(), 1);
+        assert_eq!(
+            (u.create_qers[0].qer_id, u.create_pdrs[0].dl_pdr_ids.clone()),
+            (0x202, vec![0x202]),
+            "past the unconfirmed IDs"
+        );
+        assert_eq!(u.remove_pdr_ids, vec![0x201]);
+        assert_eq!(u.remove_qer_ids, vec![0x201]);
+        assert!(u.removed.is_empty(), "no rule removed");
+        assert_eq!(
+            unconfirmed.and_created_by(&u),
+            Unconfirmed {
+                pdr_ids: vec![0x201, 0x202],
+                qer_ids: vec![0x201, 0x202],
+            }
+        );
+        let nothing = update(
+            &installed,
+            &Unconfirmed::default(),
+            vec![installed[0].clone()],
+        );
+        assert!(nothing.is_empty());
+        let only_cleanup = update(&installed, &unconfirmed, vec![installed[0].clone()]);
+        assert!(
+            !only_cleanup.is_empty(),
+            "the removal alone is a modification"
+        );
+    }
+
+    /// The Session Modification of an update: Create QERs and Update QERs at the
+    /// flow's QFI, Create PDRs through the flow's QER, and the Removes.
+    #[test]
+    fn an_update_becomes_one_session_modification_2315() {
+        let installed = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
+            rule("D", 104, &[B], (1, 40), &[0x201], 0x201),
+        ];
+        let u = update(
+            &installed,
+            &Unconfirmed::default(),
+            vec![
+                rule("A", 101, &[AF], (1, 5), &[], 0),
+                rule("E", 105, &[C], (2, 50), &[], 0),
+            ],
+        );
+        let m = u.modification([10, 45, 0, 7], FlowRefs { qer_id: 2, qfi: 9 }, 1);
+        let qers = |q: &[QerParams]| -> Vec<(u32, Option<(u64, u64)>, Option<u8>)> {
+            q.iter().map(|q| (q.qer_id, q.mbr, q.qfi)).collect()
+        };
+        assert_eq!(
+            qers(&m.create_qers),
+            vec![(0x202, Some((2_000_000, 50_000_000)), Some(9))]
+        );
+        assert_eq!(
+            qers(&m.update_qers),
+            vec![(0x200, Some((1_000_000, 5_000_000)), Some(9))]
+        );
+        assert_eq!(m.remove_qer_ids, vec![0x201]);
+        assert_eq!(m.remove_pdr_ids, vec![0x201]);
+        assert_eq!(
+            m.create_pdrs
+                .iter()
+                .map(|p| (
+                    p.pdr_id,
+                    p.precedence,
+                    p.sdf_filters.clone(),
+                    p.qer_id,
+                    p.extra_qer_ids.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(0x202, 105, vec![C.to_string()], Some(0x202), vec![2])]
+        );
+        assert!(m.update_pdrs.is_empty() && m.replace_pdrs.is_empty() && m.create_fars.is_empty());
+    }
+
+    /// #2315: a failed modification reports new installs as `INACTIVE` and modified
+    /// rules as `ACTIVE` (TS 29.512 §4.2.3.16), mapping PFCP cause 75 to `RES_LIM`
+    /// and other errors to `NF_MAL`; a removed rule is not reported (R2 m2: "the
+    /// removal of a PCC rule shall never fail").
+    #[test]
+    fn failed_modification_builds_inactive_and_active_rule_reports_2315() {
+        let installed = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
+            rule("D", 104, &[B], (1, 40), &[0x201], 0x201),
+        ];
+        let u = update(
+            &installed,
+            &Unconfirmed::default(),
+            vec![
+                rule("A", 101, &[AF], (1, 5), &[], 0),
+                rule("E", 105, &[C], (2, 50), &[], 0),
+            ],
+        );
+        let res_lim =
+            anyhow::Error::new(crate::pfcp_path::PfcpRequestError::Rejected { cause: 75 });
+        // #2315 review R2 m2: D, removed, is in no report (a removal never fails).
+        assert_eq!(
+            u.on_failure("ref-1", 0x10, &res_lim),
+            vec![
+                json!({
+                    "pccRuleIds": ["E"],
+                    "ruleStatus": "INACTIVE",
+                    "failureCode": "RES_LIM",
+                }),
+                json!({
+                    "pccRuleIds": ["A"],
+                    "ruleStatus": "ACTIVE",
+                    "failureCode": "RES_LIM",
+                }),
+            ]
+        );
+        // m3: the rules held as before are those reported, not D.
+        assert_eq!(u.failed_rule_ids(), vec!["E".to_string(), "A".to_string()]);
+        // A rule removed alone: nothing to report.
+        let only_removed = update(&installed[..1], &Unconfirmed::default(), Vec::new());
+        assert_eq!(only_removed.removed, vec!["A".to_string()]);
+        assert!(only_removed.on_failure("ref-1", 0x10, &res_lim).is_empty());
+        assert!(only_removed.failed_rule_ids().is_empty());
+        let timeout =
+            anyhow::Error::new(crate::pfcp_path::PfcpRequestError::Timeout { attempts: 3 });
+        assert_eq!(
+            u.on_failure("ref-1", 0x10, &timeout)[0]["failureCode"],
+            "NF_MAL"
+        );
     }
 }

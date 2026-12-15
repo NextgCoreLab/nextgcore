@@ -223,6 +223,48 @@ pub fn build_sm_policy_decision(
     }
 }
 
+/// #2315: the default match-all rule's QosData (`QosDec-<sm_policy_id>`), restated
+/// for `sess_rules`, a session rule re-authorised as a delta.
+///
+/// [`build_sm_policy_decision`] derives that QosData from the session rule. Its
+/// `maxbrUl` and `maxbrDl` are the Session-AMBR, and its `5qi` and `arp` are the
+/// authorized default QoS. A decision is a delta (TS 29.512 §4.2.6.1), so one that
+/// changes only the session rule leaves the SMF holding that rule at the old values.
+/// After a raised Session-AMBR, that is a match-all rule whose MBR is below the
+/// Session-AMBR, which the SMF cannot police apart from the default flow; it reports
+/// the rule INACTIVE (§4.2.4.15).
+///
+/// Returns the members `sess_rules` changes, as a merge patch of that QosData, or
+/// `None` when it changes none of them. For a session holding the default rule only:
+/// the caller checks.
+pub fn default_rule_qos_delta(
+    sm_policy_id: &str,
+    sess_rules: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    let rule = sess_rules.get(format!("SessRule-{sm_policy_id}"))?;
+    let qos_id = format!("QosDec-{sm_policy_id}");
+    let mut q = serde_json::Map::new();
+    if let Some(ambr) = rule.get("authSessAmbr") {
+        for (dir, member) in [("uplink", "maxbrUl"), ("downlink", "maxbrDl")] {
+            if let Some(v) = ambr.get(dir) {
+                q.insert(member.to_string(), v.clone());
+            }
+        }
+    }
+    if let Some(def) = rule.get("authDefQos") {
+        for member in ["5qi", "arp"] {
+            if let Some(v) = def.get(member) {
+                q.insert(member.to_string(), v.clone());
+            }
+        }
+    }
+    if q.is_empty() {
+        return None;
+    }
+    q.insert("qosId".to_string(), serde_json::json!(qos_id));
+    Some((qos_id, serde_json::Value::Object(q)))
+}
+
 /// Build the TS 29.512 Arp (Allocation/Retention Priority) JSON object shared by
 /// `authDefQos` and provisioned `QosData` (pcfd-07). The preemption booleans map
 /// to the spec enum strings.
