@@ -16,12 +16,14 @@
 #   3. capture the ordered log chain, a /metrics scrape of every NF, the pod
 #      events and the pod/image list into /tmp/eks-val/demos/<key>/<mode>/<UTC>/
 #      (and the `latest` link beside it);
-#   4. print PASS or FAIL from the assertions below;
+#   4. print PASS or FAIL from the assertions below, or VOID if the host slept
+#      during the run (see "Host sleep" below);
 #   5. delete the namespace, on success AND on failure (KEEP=true keeps it).
 #      verdict.txt records teardown=ok, incomplete (still there after 600 s)
 #      or unknown (the API did not answer, so it may still be there); the
 #      last two FAIL the run. Only a namespace this run went on to create is
-#      ever deleted.
+#      ever deleted. verdict.txt ends with teardown= and then its one
+#      VERDICT: line, written once the teardown is known.
 #
 # Assertions every run makes, on top of the e2e and the scenario:
 #   off      no process logged "DEMO MODE ACTIVE", no "[demo:" line, and no scrape
@@ -84,10 +86,29 @@
 #
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
-# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit hex keys
-# (byte by byte, whatever the locale); one left in any artefact FAILs the run.
+# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit and
+# 256-bit hex keys (byte by byte, whatever the locale); one left in any artefact
+# FAILs the run. A 64-hex value labelled sha256: or sha256= (an image digest, a
+# model's hash) is a hash, not a key, and is kept.
 #
-# Exit: 0 PASS, 1 FAIL, 2 usage or environment error.
+# Host sleep (nextgcore#2336). A host that sleeps freezes the cluster for that
+# long (kind's nodes, in Docker Desktop's VM on macOS), and the run then fails,
+# or passes, for reasons that are not the demo's. So once the checks are done,
+# before the teardown, the script reads how long the host has been asleep since
+# the deploy started: the growth of the difference between a kernel clock that
+# runs during sleep and one that does not (Linux CLOCK_BOOTTIME and
+# CLOCK_MONOTONIC, macOS CLOCK_MONOTONIC_RAW and CLOCK_UPTIME_RAW), read with
+# python3. Not `pmset -g log`: its "<n> secs" is missing on some macOS Sleep
+# entries, and its Sleep type also logs "Entering DarkWake state", in which
+# the host runs. verdict.txt records host_sleep_s=<seconds>, or
+# host_sleep_s=unknown (<why>) when python3 cannot read the clocks, which
+# changes nothing. If the host slept (host_sleep_s, rounded to whole seconds,
+# is 1 or more), the verdict is VERDICT: VOID (environment: host slept <n> s
+# during the run), the checks' FAIL: lines are kept, and the run exits 3; a
+# teardown that did not finish still FAILs it. The window starts after the
+# confirmation prompt, so a host left asleep at the prompt does not count.
+#
+# Exit: 0 PASS, 1 FAIL, 2 usage or environment error, 3 VOID (the host slept).
 set -uo pipefail
 # Artefacts hold subscriber identities (IMSIs in NF logs): owner-only.
 umask 077
@@ -130,19 +151,62 @@ ln -sfn "${STAMP}" "${OUT_ROOT}/${KEY}/${ARM}/latest"
 
 log()  { printf '\033[0;32m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log"; }
 fail_env() { printf '\033[0;31m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log" >&2; exit 2; }
-# Bearer tokens, JWTs and 128-bit hex keys out of a text stream: every log and
-# artefact, and kubectl's error text before it goes into run.log.
+# Bearer tokens, JWTs and 128-bit and 256-bit hex keys out of a text stream:
+# every log and artefact, and kubectl's error text before it goes into run.log.
 scrub() {
-  # 128-bit hex: explicit non-word boundaries, since BSD sed has no \b (#2327).
+  # Hex keys: explicit non-word boundaries, since BSD sed has no \b (#2327).
   # [^0-9A-Za-z_] is GNU's \W, so this matches where \b...\b did. Twice: one
   # pass consumes the boundary between two adjacent keys and skips the second.
+  # 128-bit keys are 32 hex; 256-bit ones (KAUSF, KSEAF, KAMF, KgNB) are 64,
+  # and a run of 64 has no boundary at 32, so each length has its own arm
+  # (#2347).
+  # A labelled SHA-256, sha256:<64 hex> (an image digest) or sha256=<64 hex>
+  # (a model's, as nwdafd and the gNB log it), is a hash and the record of
+  # what ran: kept. BSD sed has no lookbehind, so after the token arms the
+  # label gets \001_ after it, which no hex arm crosses (_ is a word
+  # character), and loses it again at the end. Not before the token arms: a
+  # "Bearer sha256:<hex>" token is redacted like any other.
   # LC_ALL=C: in a UTF-8 locale BSD sed stops at the first invalid byte
   # ("illegal byte sequence"), so a pod log was cut short there and an
   # artefact kept unscrubbed (#2327).
-  local hex='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX128]\2/g'
+  local hex32='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX128]\2/g'
+  local hex64='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX256]\2/g'
+  local hold=$'\001_'
   LC_ALL=C sed -E -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
                   -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED-JWT]/g' \
-                  -e "${hex}" -e "${hex}"
+                  -e 's/(sha256[:=])([0-9a-fA-F]{64}([^0-9A-Za-z_]|$))/\1'"${hold}"'\2/g' \
+                  -e "${hex32}" -e "${hex32}" -e "${hex64}" -e "${hex64}" \
+                  -e 's/(sha256[:=])'"${hold}"'/\1/g'
+}
+
+# Host sleep (#2336; the header says why). Seconds this host has spent asleep
+# since boot, from two kernel clocks that differ by exactly that: Linux
+# CLOCK_BOOTTIME - CLOCK_MONOTONIC, macOS CLOCK_MONOTONIC_RAW - CLOCK_UPTIME_RAW.
+# The clock that stops in sleep is read first, so a host that never slept
+# prints 0.000, not -0.000. Empty when python3 cannot read them.
+asleep_s() {
+  python3 -I -c 'import time
+c = time.clock_gettime
+if hasattr(time, "CLOCK_BOOTTIME"):
+    a = c(time.CLOCK_MONOTONIC); s = c(time.CLOCK_BOOTTIME) - a
+else:
+    a = c(time.CLOCK_UPTIME_RAW); s = c(time.CLOCK_MONOTONIC_RAW) - a
+print("%.3f" % max(s, 0.0))' 2>/dev/null
+}
+# Sets HOST_SLEEP_S (whole seconds asleep since ASLEEP0, read before the
+# deploy; or "unknown (<why>)"), HOST_SLEPT (yes|no) and HOST_SLEEP_HOW.
+host_sleep() {
+  local s1 num_re='^[0-9]+([.][0-9]+)?$'
+  HOST_SLEPT=no
+  s1="$(asleep_s)"
+  if [[ "${ASLEEP0}" =~ ${num_re} && "${s1}" =~ ${num_re} ]]; then
+    HOST_SLEEP_S="$(awk -v a="${ASLEEP0}" -v b="${s1}" 'BEGIN { printf "%d\n", b - a + 0.5 }')"
+    HOST_SLEEP_HOW="asleep since boot: ${ASLEEP0} s at the start, ${s1} s at the end"
+    if [[ "${HOST_SLEEP_S}" != 0 ]]; then HOST_SLEPT=yes; fi
+  else
+    HOST_SLEEP_S="unknown (python3 could not read the kernel clocks)"
+    HOST_SLEEP_HOW="python3 could not read the kernel clocks"
+  fi
 }
 
 # A private kubeconfig holding only KUBE_CONTEXT, so deploy-eks.sh (which uses
@@ -252,6 +316,7 @@ fi
 
 # --- 1. deploy ---------------------------------------------------------------
 TORN_DOWN=false   # deploy-eks.sh creates the namespace: from here on it is ours
+ASLEEP0="$(asleep_s)"   # and host sleep from here on voids the run (#2336)
 log "deploying (deploy-eks.sh PROFILE=demo, log: deploy.log)"
 if ! echo y | env PROFILE=demo DEMO_OVERLAY="${OVERLAY}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" \
     ENABLE_DATAPLANE="${ENABLE_DATAPLANE:-true}" EPHEMERAL_STORAGE="${EPHEMERAL_STORAGE:-true}" \
@@ -326,11 +391,17 @@ done < <(find "${OUT}" -type f -print0)
 
 # --- 4. verdict ----------------------------------------------------------------
 FAILS=()
-# A 128-bit hex key, with the scrub's own boundaries, is a leak too (#2327).
-LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)'
-if leaks="$(grep -rlE "${LEAK_RE}" "${OUT}" 2>/dev/null)" && [[ -n "${leaks}" ]]; then
-  FAILS+=("credential pattern left in: ${leaks//$'\n'/ }")
-fi
+# A 128-bit or 256-bit hex key, with the scrub's own boundaries, is a leak too
+# (#2327, #2347). A labelled SHA-256, which the scrub keeps, is taken out of
+# each file first, since grep has no lookbehind either. grep -c reads to the
+# end, so it never stops sed early (a SIGPIPE pipefail would report).
+LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)|(^|[^0-9A-Za-z_])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)'
+leaks=""
+while IFS= read -r -d '' f; do
+  n="$(sed -E 's/(sha256[:=])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1\2/g' "${f}" 2>/dev/null | grep -cE "${LEAK_RE}")"
+  [[ "${n:-0}" == 0 ]] || leaks+="${leaks:+ }${f}"
+done < <(find "${OUT}" -type f -print0)
+[[ -z "${leaks}" ]] || FAILS+=("credential pattern left in: ${leaks}")
 [[ "${DEPLOY_OK}" == true ]] || FAILS+=("deploy")
 # KIND_SKIP_INTERNET_TCP=true: is the curl https the e2e's only failure, with
 # no HTTP response? The rule is mechanical (the #467 plan's §8), so no ping,
@@ -389,6 +460,12 @@ else
     || FAILS+=("no nextg_demo_enabled{demo=${DEMO_KEY},mode=${DEMO_MODE}} series")
 fi
 
+# The checks are done: did the host sleep since the run started (#2336)?
+host_sleep
+if [[ "${HOST_SLEPT}" == yes ]]; then
+  log "the host slept ${HOST_SLEEP_S} s during the run (${HOST_SLEEP_HOW}): the result is VOID"
+fi
+
 # The image of the first pod of a Deployment, from images.txt ("<pod>\t<image> ").
 image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); print i[1]; exit }' "${OUT}/images.txt"; }
 {
@@ -420,13 +497,29 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
     echo "internet_tcp_raw=${INET_RAW:-none (no curl line in e2e-internet.log; e2e_rc=${E2E_RC})}"
     echo "e2e_internet_tcp_only=${INET_ONLY} e2e_other_fail_lines=${INET_OTHER}"
   fi
-  if [[ ${#FAILS[@]} -eq 0 ]]; then echo "VERDICT: PASS"; else printf 'FAIL: %s\n' "${FAILS[@]}"; echo "VERDICT: FAIL"; fi
+  echo "host_sleep_s=${HOST_SLEEP_S}"
+  if [[ ${#FAILS[@]} -gt 0 ]]; then printf 'FAIL: %s\n' "${FAILS[@]}"; fi
 } >"${OUT}/verdict.txt"
+# Teardown runs after the artefact scrub and the leak check, so its kubectl
+# output reaches run.log scrubbed at the source. The VERDICT line waits for it:
+# one line, matching the exit code. A teardown that did not finish FAILs the
+# run even when every check passed; before, a second VERDICT line said so
+# under the first (#2348). A host that slept makes the checks' result VOID,
+# PASS or FAIL alike (#2336), but not a teardown failure: that namespace may
+# still be up, and it needs a person either way.
 teardown
-echo "teardown=${TEARDOWN}" >>"${OUT}/verdict.txt"
 if [[ "${TEARDOWN}" == incomplete || "${TEARDOWN}" == unknown ]]; then
   FAILS+=("teardown ${TEARDOWN}")
-  echo "VERDICT: FAIL (teardown ${TEARDOWN})" >>"${OUT}/verdict.txt"
+  verdict="VERDICT: FAIL (teardown ${TEARDOWN})"; rc=1
+elif [[ "${HOST_SLEPT}" == yes ]]; then
+  verdict="VERDICT: VOID (environment: host slept ${HOST_SLEEP_S} s during the run)"; rc=3
+elif [[ ${#FAILS[@]} -eq 0 ]]; then
+  verdict="VERDICT: PASS"; rc=0
+else
+  verdict="VERDICT: FAIL"; rc=1
 fi
+printf 'teardown=%s\n%s\n' "${TEARDOWN}" "${verdict}" >>"${OUT}/verdict.txt"
 tee -a "${OUT}/run.log" <"${OUT}/verdict.txt"
-[[ ${#FAILS[@]} -eq 0 ]]
+# Not a bare `exit "${rc}"`: shellcheck would then take on_exit, the EXIT trap,
+# for code that never runs (SC2317, SC2329).
+[[ "${rc}" == 0 ]] || exit "${rc}"

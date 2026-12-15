@@ -44,10 +44,24 @@ go to `<key>/<mode>+<variant>/`.
    demo's `scenario.sh`, if it has one;
 3. captures the logs, `/metrics`, events and images into
    `/tmp/eks-val/demos/<key>/<mode>/<UTC>/`;
-4. prints PASS or FAIL;
+4. prints PASS or FAIL, or VOID when the host slept during the run;
 5. deletes the namespace.
 
 Read its header for the knobs (`KUBE_CONTEXT`, `KEEP`, image tags).
+
+**Host sleep (#2336).** A host that sleeps freezes the cluster (kind's nodes,
+inside Docker Desktop's VM on a Mac) for as long as it sleeps, and the run then
+fails with a reason that looks like the demo's ("no PDU session"). Before the
+teardown the script reads, with python3, how long the host has been asleep
+since the run started: how far a kernel clock that runs during sleep has moved
+ahead of one that stops (macOS `CLOCK_MONOTONIC_RAW` and `CLOCK_UPTIME_RAW`,
+Linux `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`).
+- `verdict.txt` records `host_sleep_s=<seconds>`, or `host_sleep_s=unknown (...)`
+  when python3 cannot read the clocks, which changes nothing.
+- When the host slept, the verdict is
+  `VERDICT: VOID (environment: host slept <n> s during the run)` and the run
+  exits 3, whether the checks passed or failed. Their `FAIL:` lines stay.
+- A teardown that did not finish still fails the run.
 
 **Docker Desktop kind (#2325).** Docker Desktop delivers inbound internet TCP
 to a kind node with bad checksums, so the base e2e's `curl https` fails there

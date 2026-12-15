@@ -2,8 +2,8 @@
 # Self-test of k8s/demo-check.sh against a fake cluster (nextgcore#1395).
 #
 # Copies demo-check.sh into a throwaway tree whose deploy-eks.sh, e2e-internet.sh
-# and kubectl are stubs, then checks the paths a real cluster run cannot easily
-# force:
+# and kubectl are stubs (and python3, for the host-sleep check), then checks
+# the paths a real cluster run cannot easily force:
 #   1. aborted at the prompt          -> exit 2, private kubeconfig removed
 #   2. namespace already exists       -> exit 2, kubeconfig removed, namespace kept
 #   3. a run whose deploy/e2e logs and pod log carry a Bearer token and a JWT
@@ -50,23 +50,42 @@
 #        each before any deploy, kubeconfig removed,
 #        someone else's namespace kept;
 #      - any other value: exit 2
-#   9. teardown (#2326): the namespace present then gone -> teardown=ok; absent
-#      -> teardown=ok, no delete; the API unreachable before the delete or
-#      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the API
+#   9. teardown (#2326): the namespace present then gone -> teardown=ok;
+#      KEEP=true -> teardown=kept, the namespace left up and no delete (#2345);
+#      absent -> teardown=ok, no delete; the API unreachable before the delete or
+#      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the
+#      namespace still there after the delete -> teardown=incomplete and
+#      VERDICT: FAIL; verdict.txt has one VERDICT line, matching the exit code,
+#      after a PASS, a FAIL and each teardown failure (#2348); the API
 #      unreachable at the pre-check -> exit 2 before any deploy; cluster-info
 #      failing while namespaces are readable -> exit 2 with someone else's
 #      namespace kept
 #  10. the 128-bit hex scrub, checked on its result with whatever sed the host
-#      has (no dialect-specific syntax, #2327): a 32-hex token and two adjacent
-#      ones become [REDACTED-HEX128], a 40-hex SHA and 33 hex digits are left
-#      alone (and are not a leak); scrapes= is digits only (BSD wc pads)
+#      has (no dialect-specific syntax, #2327): a 32-hex token, two adjacent
+#      ones and one at the start of a line (#2346) become [REDACTED-HEX128],
+#      and the run still passes; a 40-hex SHA and 33 hex digits are left
+#      alone (and are not a leak); 64-hex keys, at the start of a line, two
+#      adjacent and at the end, become [REDACTED-HEX256], 65 hex digits and
+#      sha256:/sha256= SHA-256 values are kept (and are not a leak), a short
+#      sha256: value and a Bearer token that looks like a digest are not,
+#      and no hold marker is left (#2347); scrapes= is digits only (BSD wc pads)
 #  11. bytes, not characters (#2327), in C.UTF-8: a line with an invalid byte
 #      before a token and a key -> both redacted in deploy.log and the pod log,
 #      the lines after it and log-chain.txt kept, VERDICT: PASS; an artefact
 #      the scrub cannot rewrite, holding only a hex key after an invalid byte
-#      -> VERDICT: FAIL naming it; kubectl's error text carrying a token (the
-#      namespace probe at the pre-check and in teardown, the delete) -> scrubbed
-#      in run.log, which teardown writes after the artefact scrub
+#      (32 hex, or 64, #2347) -> VERDICT: FAIL naming it; kubectl's error
+#      text carrying a token (the namespace probe at the pre-check and in
+#      teardown, the delete) -> scrubbed in run.log, which teardown writes
+#      after the artefact scrub
+#  12. host sleep (#2336), the python3 stub giving demo-check.sh the seconds
+#      asleep since boot: unchanged -> host_sleep_s=0, PASS; up 482.4 s at
+#      the end -> exit 3, host_sleep_s=482 and one VERDICT: VOID line, after
+#      a PASS and after a FAIL (its FAIL: line kept); up 0.4 s -> 0, PASS;
+#      a teardown that did not finish -> still VERDICT: FAIL (teardown ...),
+#      exit 1; python3 failing, or printing no number at the start or the
+#      end -> host_sleep_s=unknown (...), PASS. Then demo-check.sh's own
+#      reading, with the host's python3 if it has one: a number, the same a
+#      second later
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
 # Exit 0 when all hold.
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
@@ -85,6 +104,15 @@ echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
 # SHA and 33 hex digits it must leave alone (#2327). deploy.log is scrubbed
 # once (pod logs twice: at capture, then with every artefact).
 echo "sm context ref 0123456789abcdef0123456789ABCDEF, udr subscription 00112233445566778899aabbccddeeff/ffeeddccbbaa99887766554433221100, image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0"
+# One at the start of a line: the boundary's ^ branch (#2346).
+echo "0123456789abcdef0123456789abcdef is the first field"
+# 256-bit keys (64 hex) the scrub must catch, at the start of a line, two
+# adjacent and one at the end; 65 hex digits it must leave alone; labelled
+# SHA-256 values it keeps, but not a short one, nor a Bearer token that looks
+# like one (#2347).
+echo "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff is a kausf"
+echo "kamf=ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff, odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb 0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+echo "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:0123456789abcdef0123456789abcdef, Bearer sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 # FAKE_DEPLOY_NS: the deploy creates the namespace. FAKE_API_DOWN=teardown:
 # the API stops answering namespace calls once the deploy is done.
 if [[ -n "${FAKE_DEPLOY_NS:-}" ]]; then touch "${FAKE_NS}"; fi
@@ -156,9 +184,13 @@ case "$*" in
     fi ;;
   "delete namespace"*)
     # FAKE_API_DOWN=after-delete: the delete times out with the namespace still
-    # there, and the API stops answering.
+    # there, and the API stops answering. FAKE_NS_STUCK: it times out and the
+    # API still answers, with the namespace there (#2348).
     if [[ "${FAKE_API_DOWN:-}" == after-delete ]]; then
       touch "${FAKE_NS}.down"; echo "error: timed out waiting for the condition on namespaces/nextg-demo${tok}" >&2; exit 1
+    fi
+    if [[ -n "${FAKE_NS_STUCK:-}" ]]; then
+      echo "error: timed out waiting for the condition on namespaces/nextg-demo" >&2; exit 1
     fi
     rm -f "${FAKE_NS}" ;;
   *"get nodes"*)
@@ -197,7 +229,19 @@ case "$*" in
     fi ;;
 esac
 EOF
-chmod +x "${T}/bin/kubectl" "${T}"/deploy/eks/*.sh "${T}/k8s/demo-check.sh"
+# python3, as demo-check.sh asks it for the seconds the host has spent asleep
+# since boot (#2336): FAKE_ASLEEP "<at the start> <at the end>", one value per
+# call, the last again after that; unset, 4313.120 every time; "fail", it fails.
+cat > "${T}/bin/python3" <<'EOF'
+#!/bin/bash
+[[ "$*" == *CLOCK_MONOTONIC* && "${FAKE_ASLEEP:-}" != fail ]] || exit 1
+read -r -a v <<< "${FAKE_ASLEEP:-4313.120}"
+n=0; if [[ -f "${FAKE_NS}.clock" ]]; then n="$(cat "${FAKE_NS}.clock")"; fi
+echo $((n + 1)) > "${FAKE_NS}.clock"
+if [[ ${n} -ge ${#v[@]} ]]; then n=$((${#v[@]} - 1)); fi
+echo "${v[n]}"
+EOF
+chmod +x "${T}/bin/kubectl" "${T}/bin/python3" "${T}"/deploy/eks/*.sh "${T}/k8s/demo-check.sh"
 
 # demo-check.sh's private kubeconfig comes from `mktemp -t`: under TMPDIR with
 # GNU mktemp, in the per-user temp dir on macOS (which ignores TMPDIR). The
@@ -212,10 +256,12 @@ cleanup() {   # also any kubeconfig a broken demo-check.sh left behind
   rm -rf -- "${T}"
 }
 trap cleanup EXIT
-run() { rm -f "${T}/ns.down"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
+run() { rm -f "${T}/ns.down" "${T}/ns.clock"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
 kcfgs() { grep -lF "${MARK}" "${KDIR}"/nextg-demo-kcfg-* 2>/dev/null | wc -l | tr -d ' '; }
 bad=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
+# verdict.txt's VERDICT lines: exactly one, <its text> (#2348).
+one_verdict() { [[ "$(grep '^VERDICT:' "${L}/verdict.txt")" == "$1" ]]; }
 
 echo n | run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "aborted: exit 2" '[[ ${rc} == 2 ]]'
@@ -237,6 +283,8 @@ check "scrubbed run: the deployed images are recorded" \
   'grep -qx "core_image=reg/nextg/amf:core-tag sim_image=reg/nextg/gnb:sim-tag" "${L}/verdict.txt"'
 check "scrubbed run: no ue_image= without a ue pod" '! grep -q "^ue_image=" "${L}/verdict.txt"'
 check "scrubbed run: VERDICT: PASS, teardown=ok" 'grep -q "VERDICT: PASS" "${L}/verdict.txt" && grep -q "teardown=ok" "${L}/verdict.txt"'
+check "scrubbed run: one VERDICT line, PASS, the last line, after teardown=" \
+  'one_verdict "VERDICT: PASS" && [[ "$(tail -n 1 "${L}/verdict.txt")" == "VERDICT: PASS" && "$(tail -n 2 "${L}/verdict.txt" | head -n 1)" == teardown=ok ]]'
 check "scrubbed run: no token or JWT in any artefact" \
   '! grep -rqE "Bearer [A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\." "${L}/"'
 perm() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }   # GNU, then BSD
@@ -249,9 +297,18 @@ cat > "${T}/deploy/eks/overlays/demo-k1/scenario.sh" <<'EOF'
 echo "scenario mode=${DEMO_MODE} variant=${DEMO_VARIANT}" > "${OUT}/scenario-env.txt"
 # FAKE_UNSCRUBBABLE: an artefact the scrub cannot rewrite (a 254-byte name
 # leaves no room for the .scrub suffix under NAME_MAX 255, for root too),
-# holding only a 128-bit hex key after an invalid UTF-8 byte (#2327).
+# holding only a 128-bit hex key after an invalid UTF-8 byte (#2327), or with
+# FAKE_UNSCRUBBABLE=hex256 a 256-bit one and then >64 KiB of other lines: a
+# leak check that stopped reading at the match would SIGPIPE the producer
+# and, under pipefail, miss the key (#2347).
 if [[ -n "${FAKE_UNSCRUBBABLE:-}" ]]; then
-  printf 'key \377 0123456789abcdef0123456789abcdef\n' > "${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
+  f="${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
+  key=0123456789abcdef0123456789abcdef
+  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then key="${key}${key}"; fi
+  printf 'key \377 %s\n' "${key}" > "${f}"
+  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then
+    for i in $(seq 1 4000); do echo "line ${i} of the rest of the artefact, no key in it"; done >> "${f}"
+  fi
 fi
 exit "${FAKE_SCEN_RC:-0}"
 EOF
@@ -284,6 +341,7 @@ check "demo on without a banner: FAIL naming it" \
   '[[ ${rc} == 1 ]] && grep -qx "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt"'
 check "demo on without the series: FAIL naming it" \
   '[[ ${rc} == 1 ]] && grep -qx "FAIL: no nextg_demo_enabled{demo=k1,mode=on} series" "${L}/verdict.txt"'
+check "demo on without a banner or the series: one VERDICT line, FAIL" 'one_verdict "VERDICT: FAIL"'
 YES=true FAKE_DEMO=k1=other run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?
 check "demo on with another mode's banner and series: FAIL" \
   '[[ ${rc} == 1 ]] && grep -q "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt" && grep -q "FAIL: no nextg_demo_enabled{demo=k1,mode=on} series" "${L}/verdict.txt"'
@@ -423,6 +481,12 @@ rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, namespace present then gone: deleted, teardown=ok" \
   '[[ ${rc} == 0 && ! -e ${T}/ns ]] && grep -qx "teardown=ok" "${L}/verdict.txt" && grep -q "teardown: namespace nextg-demo gone" "${L}/run.log"'
+# KEEP=true: teardown's early return is all that keeps the namespace (#2345).
+rm -rf "${T}/out/off/off"
+KEEP=true YES=true FAKE_DEPLOY_NS=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, KEEP=true: exit 0, teardown=kept, the namespace left up and not deleted" \
+  '[[ ${rc} == 0 && -e ${T}/ns ]] && grep -qx "teardown=kept" "${L}/verdict.txt" && grep -q "KEEP=true: namespace nextg-demo left up" "${L}/run.log" && ! grep -q "teardown: deleting" "${L}/run.log"'
+rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, namespace absent: nothing to delete, teardown=ok" \
@@ -432,11 +496,19 @@ YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown run "${T}/k8s/demo-check.sh" of
 check "teardown, API unreachable before the delete: teardown=unknown, FAIL, kubectl's error logged" \
   '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: cannot tell whether namespace nextg-demo exists, nothing deleted (Unable to connect to the server: " "${L}/run.log"'
 check "teardown, API unreachable before the delete: no delete sent" '[[ -f ${T}/ns ]] && ! grep -q "teardown: deleting" "${L}/run.log"'
+check "teardown, API unreachable before the delete: one VERDICT line, the teardown FAIL, no PASS above it" \
+  'one_verdict "VERDICT: FAIL (teardown unknown)"'
 rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, API unreachable after the delete: teardown=unknown, FAIL, not \"gone\"" \
   '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: delete sent, but the API did not answer afterwards (Unable to connect to the server: " "${L}/run.log" && ! grep -q "namespace nextg-demo gone" "${L}/run.log"'
+check "teardown, API unreachable after the delete: one VERDICT line, the teardown FAIL" 'one_verdict "VERDICT: FAIL (teardown unknown)"'
+rm -f "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_NS_STUCK=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, the namespace still there after the delete: teardown=incomplete, exit 1, one VERDICT line, the teardown FAIL" \
+  '[[ ${rc} == 1 && -f ${T}/ns ]] && grep -qx "teardown=incomplete" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (teardown incomplete)" && grep -q "teardown: namespace nextg-demo still present after 600 s" "${L}/run.log"'
 rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete FAKE_ERR_TOKEN=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
@@ -463,8 +535,14 @@ rm -rf "${T}/out/off/off"
 YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "scrub: each 32-hex token redacted, two adjacent ones included" \
   '[[ ${rc} == 0 ]] && grep -qF "sm context ref [REDACTED-HEX128], udr subscription [REDACTED-HEX128]/[REDACTED-HEX128], " "${L}/deploy.log" && grep -qF "udr subscription [REDACTED-HEX128]/[REDACTED-HEX128]" "${L}/logs/amf-1_amf.log" && ! grep -rqE "(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)" "${L}/"'
+check "scrub: a 32-hex token at the start of a line redacted, and the run passes" \
+  '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX128] is the first field" "${L}/deploy.log"'
 check "scrub: a 40-hex SHA and 33 hex digits are left as they are" \
   'grep -qF "image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0" "${L}/deploy.log"'
+check "scrub: 64-hex keys redacted, at the start of a line, two adjacent and at the end; 65 hex digits kept" \
+  '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX256] is a kausf" "${L}/deploy.log" && grep -qxF "kamf=[REDACTED-HEX256]/[REDACTED-HEX256], odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb [REDACTED-HEX256]" "${L}/deploy.log"'
+check "scrub: sha256: and sha256= SHA-256 values kept and not a leak; a short one and a Bearer token redacted; no hold marker left" \
+  '[[ ${rc} == 0 ]] && grep -qxF "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:[REDACTED-HEX128], Bearer [REDACTED]:[REDACTED-HEX256]" "${L}/deploy.log" && ! LC_ALL=C grep -rq "$(printf "\001")" "${L}/"'
 check "scrapes=: digits only, no padding" 'grep -qE " scrapes=1$" "${L}/verdict.txt"'
 check "leak check: a 40-hex SHA and 33 hex digits are not a leak" \
   '[[ ${rc} == 0 ]] && ! grep -q "credential pattern" "${L}/verdict.txt"'
@@ -492,6 +570,53 @@ YES=true FAKE_UNSCRUBBABLE=1 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off 
 L="${T}/out/k1/off/latest"
 check "leak check: a hex key the scrub could not reach FAILs the run, naming its file" \
   '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+rm -rf "${T}/out/k1/off"
+YES=true FAKE_UNSCRUBBABLE=hex256 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+check "leak check: a 64-hex key the scrub could not reach FAILs the run, naming its file (#2347)" \
+  '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+
+# Host sleep (#2336). Every run so far read 4313.120 s asleep at the start and
+# the end.
+L="${T}/out/off/off/latest"
+rm -rf "${T}/out/off/off"
+YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: asleep time unchanged: host_sleep_s=0, PASS" \
+  '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=0" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_ASLEEP='4313.120 4795.500' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: asleep 482.4 s more at the end: exit 3, host_sleep_s=482, one VERDICT: VOID line, after teardown=ok" \
+  '[[ ${rc} == 3 ]] && grep -qx "host_sleep_s=482" "${L}/verdict.txt" && one_verdict "VERDICT: VOID (environment: host slept 482 s during the run)" && grep -qx "teardown=ok" "${L}/verdict.txt"'
+check "host sleep: run.log says so, with the two readings" \
+  'grep -qF "the host slept 482 s during the run (asleep since boot: 4313.120 s at the start, 4795.500 s at the end): the result is VOID" "${L}/run.log"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_E2E=curl FAKE_ASLEEP='100.000 700.000' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep in a run whose e2e failed: exit 3, VOID, the FAIL: line kept" \
+  '[[ ${rc} == 3 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && one_verdict "VERDICT: VOID (environment: host slept 600 s during the run)"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_ASLEEP='100.000 100.400' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: 0.4 s rounds to 0: host_sleep_s=0, PASS" \
+  '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=0" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown FAKE_ASLEEP='0.000 60.000' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep and a teardown that did not finish: exit 1, the teardown FAIL is the one VERDICT line" \
+  '[[ ${rc} == 1 ]] && grep -qx "host_sleep_s=60" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (teardown unknown)"'
+rm -f "${T}/ns"
+for a in fail 'nan 60.000' '0.000 -' '0.000 -1.000'; do
+  rm -rf "${T}/out/off/off"
+  YES=true FAKE_ASLEEP="${a}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  check "host sleep: python3 giving \"${a}\": host_sleep_s=unknown (...), PASS" \
+    '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=unknown (python3 could not read the kernel clocks)" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+done
+# demo-check.sh's own reading, on this host's clocks: macOS CLOCK_MONOTONIC_RAW
+# and CLOCK_UPTIME_RAW, Linux CLOCK_BOOTTIME and CLOCK_MONOTONIC.
+if command -v python3 >/dev/null 2>&1; then
+  eval "$(awk '/^asleep_s\(\) \{/ { p = 1 } p { print } p && /^}/ { exit }' "${T}/k8s/demo-check.sh")"
+  a1="$(asleep_s)"; sleep 1; a2="$(asleep_s)"
+  check "host sleep: this host's python3 reads the clocks: ${a1:-nothing}, then ${a2:-nothing} a second later" \
+    '[[ "${a1}" =~ ^[0-9]+[.][0-9]{3}$ && "${a2}" =~ ^[0-9]+[.][0-9]{3}$ ]] && awk -v a="${a1}" -v b="${a2}" "BEGIN { exit !(b - a < 0.5 && a - b < 0.5) }"'
+else
+  echo "skip host sleep: no python3 on this host to read the clocks with"
+fi
 
 # GNU and BSD sed both take -i with an attached suffix.
 sed -i.orig 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh" \
