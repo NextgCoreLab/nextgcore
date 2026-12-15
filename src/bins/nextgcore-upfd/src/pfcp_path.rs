@@ -17306,6 +17306,146 @@ mod tests {
         );
     }
 
+    /// **#2396: an IPv6-only session's uplink source is checked.** Installing
+    /// IPv6-only sessions in the data plane let their uplink flow; the source
+    /// check (TS 23.501 §5.6.1 in the IPv4 check) covered IPv4 only. G-PDUs on
+    /// the session's TEID through `handle_uplink_packet`: a source in the UE's
+    /// prefix 2001:db8:7:1::/64 (any interface identifier), link-local or
+    /// unspecified is forwarded; one in another prefix, an IPv4 packet, a
+    /// truncated IPv6 header and another version are dropped as spoofed. After
+    /// an Update PDR moves the UE to 2001:db8:7:9::/64, the old prefix is refused
+    /// and the new one forwarded.
+    #[tokio::test]
+    async fn an_ipv6_sessions_uplink_from_outside_its_prefix_is_dropped_2396() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        let access_pdi = |ue: &str| {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
+            pdi.add_f_teid(&crate::n4_build::FTeid {
+                teid: 0x5398,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                ipv6: None,
+                choose: false,
+                choose_id: None,
+            });
+            let mut ue_ip = vec![0x01]; // V6, S/D = source
+            ue_ip.extend_from_slice(&ue.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip);
+            pdi.build()
+        };
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(1);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
+        pdr.add_tlv(pfcp_ie::PDI, &access_pdi("2001:db8:7:1::1"));
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            2,
+            0x2398,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let upf_seid = *server.sessions.read().await.keys().next().unwrap();
+
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("/dev/null");
+        let tun_fd = std::os::unix::io::AsRawFd::as_raw_fd(&sink);
+        let gnb: SocketAddr = "127.0.0.4:2152".parse().unwrap();
+        // (forwarded, dropped as spoofed) for one inner packet.
+        let send = |inner: Vec<u8>| {
+            let dp = &dp;
+            async move {
+                let mut g = vec![0x30, 0xFF];
+                g.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+                g.extend_from_slice(&0x5398u32.to_be_bytes());
+                g.extend_from_slice(&inner);
+                let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+                let spoofed = crate::data_plane::DropReason::Spoofed;
+                let before = (
+                    session
+                        .ul_packets
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    dp.stats.drops(spoofed),
+                );
+                dp.handle_uplink_packet(&g, gnb, tun_fd).await;
+                (
+                    session
+                        .ul_packets
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        - before.0,
+                    dp.stats.drops(spoofed) - before.1,
+                )
+            }
+        };
+        let from = |src: &str| ipv6_packet_2396(17, &[], src, 40000, "2001:db8:ff::9", 5000);
+        const FORWARDED: (u64, u64) = (1, 0);
+        const SPOOFED: (u64, u64) = (0, 1);
+        for (what, pkt, want) in [
+            ("the UE's address", from("2001:db8:7:1::1"), FORWARDED),
+            (
+                "another interface identifier",
+                from("2001:db8:7:1::beef"),
+                FORWARDED,
+            ),
+            (
+                "link-local (a Router Solicitation)",
+                from("fe80::1"),
+                FORWARDED,
+            ),
+            ("unspecified", from("::"), FORWARDED),
+            ("another prefix", from("2001:db8:7:2::1"), SPOOFED),
+            (
+                "a global address elsewhere",
+                from("2001:db8:ff::66"),
+                SPOOFED,
+            ),
+            (
+                "IPv4, the session has no IPv4 address",
+                ipv4_packet_2392(17, [10, 45, 0, 42], 40000, [198, 51, 100, 1], 5000),
+                SPOOFED,
+            ),
+            (
+                "a truncated IPv6 header",
+                from("2001:db8:7:1::1")[..39].to_vec(),
+                SPOOFED,
+            ),
+            ("IP version 5", vec![0x50; 48], SPOOFED),
+        ] {
+            assert_eq!(send(pkt).await, want, "{what}");
+        }
+
+        let mut update = crate::n4_build::PfcpMessageBuilder::new();
+        update.add_pdr_id(1);
+        update.add_tlv(pfcp_ie::PDI, &access_pdi("2001:db8:7:9::1"));
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            3,
+            &[(pfcp_ie::UPDATE_PDR, update.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(send(from("2001:db8:7:9::5")).await, FORWARDED, "new prefix");
+        assert_eq!(send(from("2001:db8:7:1::1")).await, SPOOFED, "old prefix");
+    }
+
     /// **#2396: an IPv6 PDU session's downlink, end to end.** An establishment
     /// for a UE with the IPv6 prefix 2001:db8:1:2::/64 and no IPv4 address (UE IP
     /// Address IE, TS 29.244 §8.2.62): Core PDR 0x60 with the SDF filter "permit

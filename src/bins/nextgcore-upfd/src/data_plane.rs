@@ -2662,6 +2662,37 @@ impl UeIpv6Prefix {
     }
 }
 
+/// #2396: why an uplink packet of a session with the UE IPv6 prefix `prefix`
+/// is not the UE's, or `None` when it may be. An IPv6 source
+/// must be in the prefix, link-local (fe80::/10) or unspecified; an IPv4 packet
+/// is the IPv4 check's when the session has an IPv4 address, and refused when it
+/// has none; anything else is refused.
+fn ipv6_session_source_refusal(
+    ip_payload: &[u8],
+    prefix: UeIpv6Prefix,
+    ue_ipv4: Option<Ipv4Addr>,
+) -> Option<String> {
+    match ip_payload.first().map(|b| b >> 4) {
+        Some(IP_VERSION_6) => {
+            if ip_payload.len() < 40 {
+                return Some(format!(
+                    "a {}B IPv6 packet, no full header",
+                    ip_payload.len()
+                ));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip_payload[8..24]);
+            let src = Ipv6Addr::from(octets);
+            let link_local = src.segments()[0] & 0xffc0 == 0xfe80;
+            (!(prefix.contains(src) || link_local || src.is_unspecified()))
+                .then(|| format!("inner source {src} outside the UE prefix"))
+        }
+        Some(IP_VERSION_4) if ue_ipv4.is_some() => None,
+        Some(IP_VERSION_4) => Some("an IPv4 packet on a session with no UE IPv4 address".into()),
+        version => Some(format!("IP version {version:?}, neither IPv4 nor IPv6")),
+    }
+}
+
 /// Session entry for data plane forwarding
 #[derive(Debug)]
 pub struct DataPlaneSession {
@@ -5075,8 +5106,9 @@ impl DataPlane {
         // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the inner source IP of
         // a G-PDU received on a tunnel MUST equal the UE IP allocated to that
         // PDU session. A mismatch is a spoofed/misrouted packet and is dropped.
-        // (Only enforced when the session has an allocated UE IPv4; IPv6 / no
-        // address sessions fall through unchanged.)
+        // (Enforced here when the session has an allocated UE IPv4; the UE IPv6
+        // prefix is checked below, #2396; a session with neither, an I-UPF's,
+        // falls through unchanged.)
         // A downlink packet from the PSA (#1450) is addressed TO the UE.
         if let Some(ue_ip) = session.ue_ipv4().filter(|_| !downlink) {
             if ip_payload.len() >= 20 && (ip_payload[0] >> 4) == IP_VERSION_4 {
@@ -5100,6 +5132,29 @@ impl DataPlane {
                     });
                     return;
                 }
+            }
+        }
+        // #2396: the same for a session with a UE IPv6 prefix, as an IPv6-only
+        // session now is in the data plane. The Access PDR's UE IP Address (S/D =
+        // source) names the prefix the UE's packets come from, and only the
+        // prefix part is matched (TS 29.244 §8.2.62): the UE picks its own
+        // interface identifier (TS 23.501 §5.8.2.2.3). A link-local or
+        // unspecified source is the UE's own Router/Neighbor Solicitation to the
+        // SMF on the PDU session's link (§5.8.2.2.3, RFC 4861), not routable past
+        // it. An IPv4 packet on a session with no IPv4 address, a truncated IPv6
+        // header and any other version are no packet of this UE either.
+        if let Some(prefix) = session.ue_ipv6().filter(|_| !downlink) {
+            if let Some(why) = ipv6_session_source_refusal(ip_payload, prefix, session.ue_ipv4()) {
+                log::warn!(
+                    "UL source spoofing on TEID 0x{:x}: {why} (UE prefix {}/{}) — dropped",
+                    header.teid,
+                    prefix.prefix,
+                    prefix.len
+                );
+                self.stats.record_drop(DropReason::Spoofed, || {
+                    format!("UL TEID 0x{:x} from {from}: {why}", header.teid)
+                });
+                return;
             }
         }
 
@@ -7233,6 +7288,29 @@ mod tests {
             "B's old one is A's /48"
         );
 
+        // A dual-stack session is found by either family.
+        let c = DataPlaneSession::new_empty(
+            0xC,
+            0xC,
+            Some(Ipv4Addr::new(10, 45, 0, 7)),
+            0xC1,
+            0xC1,
+            gnb,
+            None,
+            None,
+        );
+        *c.ue_ipv6.write().unwrap() = Some(UeIpv6Prefix::new(ip("2001:db8:c::"), 64));
+        mgr.add_session(c);
+        assert_eq!(found("2001:db8:c::9"), Some(0xC));
+        assert_eq!(
+            mgr.find_by_ue_ip(Ipv4Addr::new(10, 45, 0, 7))
+                .map(|s| s.upf_seid),
+            Some(0xC)
+        );
+        assert!(mgr.remove_session_by_seid(0xC));
+        assert_eq!(found("2001:db8:c::9"), None);
+        assert!(mgr.find_by_ue_ip(Ipv4Addr::new(10, 45, 0, 7)).is_none());
+
         assert!(mgr.remove_session_by_seid(0xB));
         assert_eq!(
             found("2001:db8:9:9::5"),
@@ -7461,6 +7539,199 @@ mod tests {
         );
         assert_eq!(ports(&v4(0x44, [0, 0])), None, "IHL 4");
         assert_eq!(ports(&v4(0x40, [0, 0])), None, "IHL 0");
+    }
+
+    /// #2396: which uplink packets of a session with a UE IPv6 prefix are refused
+    /// as not the UE's: an IPv6 source outside the prefix, an IPv4 packet when
+    /// the session has no IPv4 address, a truncated IPv6 header, another version.
+    #[test]
+    fn an_ipv6_sessions_uplink_source_is_checked_against_its_prefix_2396() {
+        let prefix = UeIpv6Prefix::new("2001:db8:7:1::1".parse().unwrap(), 64);
+        let v6 = |src: &str| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+            p.extend_from_slice(&src.parse::<Ipv6Addr>().unwrap().octets());
+            p.extend_from_slice(&"2001:db8:ff::9".parse::<Ipv6Addr>().unwrap().octets());
+            p
+        };
+        let mut v4 = vec![0x45; 20];
+        v4[12..16].copy_from_slice(&[10, 45, 0, 42]);
+        let refused = |p: &[u8], ue_ipv4: Option<Ipv4Addr>| {
+            ipv6_session_source_refusal(p, prefix, ue_ipv4).is_some()
+        };
+        let ue4 = Some(Ipv4Addr::new(10, 45, 0, 42));
+        for (src, want) in [
+            ("2001:db8:7:1::1", false),
+            ("2001:db8:7:1:a:b:c:d", false),
+            ("fe80::1", false),
+            ("febf::1", false),
+            ("::", false),
+            ("2001:db8:7:2::1", true),
+            ("fec0::1", true),
+            ("::1", true),
+            ("ff02::2", true),
+        ] {
+            assert_eq!(refused(&v6(src), None), want, "IPv6 from {src}");
+        }
+        assert!(refused(&v6("2001:db8:7:1::1")[..39], None), "39 octets");
+        assert!(refused(&[0x60], None), "one octet");
+        assert!(refused(&v4, None), "IPv4 on an IPv6-only session");
+        assert!(
+            !refused(&v4, ue4),
+            "IPv4 on an IPv4v6 session: the IPv4 check's"
+        );
+        assert!(refused(&[0x50; 40], ue4), "version 5");
+        assert!(refused(&[], ue4), "empty");
+    }
+
+    /// Abuse cases for the wire-reachable readers this PR touches (#2392-#2396):
+    /// every truncation of crafted packets (extension headers, fragments, short
+    /// IHL), random packets, random and truncated Flow Descriptions, and
+    /// truncated or random SDF Filter / UE IP Address IE values. None may panic;
+    /// whatever reads as a 5-tuple is matched against compiled IPv4 and IPv6
+    /// rules and checked as an IPv6 session's uplink. Deterministic (xorshift).
+    #[test]
+    fn malformed_packets_descriptions_and_ies_never_panic_2396() {
+        let mut state = 0x2396_2392_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let v6 = |next_header: u8, ext: &[u8]| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, next_header, 64];
+            p.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+            p.extend_from_slice(&[
+                0x20, 0x01, 0x0d, 0xb8, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+            ]);
+            p.extend_from_slice(ext);
+            p.extend_from_slice(&[0x13, 0x88, 0x9c, 0x40, 0, 8, 0, 0]);
+            p
+        };
+        let mut v4 = vec![0x45, 0, 0, 28, 0, 0, 0x20, 0, 64, 17, 0, 0];
+        v4.extend_from_slice(&[
+            10, 45, 0, 42, 198, 51, 100, 1, 0x13, 0x88, 0x9c, 0x40, 0, 8, 0, 0,
+        ]);
+        let seeds: Vec<Vec<u8>> = vec![
+            v4.clone(),
+            [&[0x4F][..], &v4[1..]].concat(),
+            [&[0x41][..], &v4[1..]].concat(),
+            v6(17, &[]),
+            v6(0, &[17, 0, 1, 4, 0, 0, 0, 0]),
+            v6(60, &[44, 0, 1, 4, 0, 0, 0, 0, 6, 0, 0, 1, 0, 0, 0, 1]),
+            v6(44, &[60, 0, 0, 8, 0, 0, 0, 1, 17, 0xff, 0, 0]),
+            v6(43, &[51, 0xff, 0, 0, 0, 0, 0, 0]),
+            v6(51, &[17, 0xff, 0, 0, 0, 0, 0, 0]),
+            v6(0, &[0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0]),
+        ];
+        let rules: Vec<nextgcore_ipfw::IpfwRule> = [
+            "permit out 17 from 198.51.100.1 5000 to assigned",
+            "permit out ip from 2001:db8::/32 to assigned",
+            "permit out 6 from 2001:db8::/32 1-65535 to 10.45.0.0/16",
+        ]
+        .iter()
+        .filter_map(|d| nextgcore_ipfw::compile_rule(d).ok())
+        .collect();
+        let prefix = UeIpv6Prefix::new("2001:db8:7:1::".parse().unwrap(), 64);
+        let exercise = |pkt: &[u8]| {
+            let tuple = PacketTuple::from_ip_packet(pkt);
+            let _ = describe_tuple(tuple.as_ref());
+            if let Some(t) = &tuple {
+                for r in &rules {
+                    let _ = t.matches_rule(r);
+                }
+            }
+            let _ = ipv6_session_source_refusal(pkt, prefix, None);
+            let _ = describe_ipv6(pkt);
+        };
+        for seed in &seeds {
+            for len in 0..=seed.len() {
+                exercise(&seed[..len]);
+            }
+        }
+        for _ in 0..20_000 {
+            let seed = &seeds[(next() % seeds.len() as u64) as usize];
+            let mut pkt = seed.clone();
+            for _ in 0..(next() % 6) {
+                let at = (next() % pkt.len() as u64) as usize;
+                pkt[at] = next() as u8;
+            }
+            pkt.truncate((next() % (pkt.len() as u64 + 1)) as usize);
+            exercise(&pkt);
+            let random: Vec<u8> = (0..next() % 80).map(|_| next() as u8).collect();
+            exercise(&random);
+        }
+
+        let words = [
+            "permit",
+            "deny",
+            "out",
+            "in",
+            "17",
+            "6",
+            "ip",
+            "256",
+            "from",
+            "to",
+            "assigned",
+            "any",
+            "2001:db8::/32",
+            "2001:db8::/129",
+            "10.0.0.0/8",
+            "10.0.0.0/33",
+            "5000",
+            "0",
+            "0-0",
+            "1-2",
+            "2-1",
+            "65535",
+            "65536",
+            "5000,6000",
+            "-",
+            "/",
+            "::",
+            "!",
+            "frag",
+            "",
+        ];
+        let valid = "permit out 17 from 2001:db8::/32 5000-5010 to assigned 40000";
+        for len in 0..=valid.len() {
+            let _ = nextgcore_ipfw::compile_rule(&valid[..len]);
+        }
+        for _ in 0..20_000 {
+            let n = next() % 12;
+            let d: Vec<&str> = (0..n)
+                .map(|_| words[(next() % words.len() as u64) as usize])
+                .collect();
+            let _ = nextgcore_ipfw::compile_rule(&d.join(" "));
+        }
+
+        let mut sdf = vec![0x01 | 0x02 | 0x04 | 0x08 | 0x10, 0];
+        sdf.extend_from_slice(&(valid.len() as u16).to_be_bytes());
+        sdf.extend_from_slice(valid.as_bytes());
+        sdf.extend_from_slice(&[0xb8, 0xfc, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 7]);
+        let ue_ip = [
+            &[0x01 | 0x02 | 0x08][..],
+            &[10, 45, 0, 42],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[4],
+        ]
+        .concat();
+        for len in 0..=sdf.len() {
+            let _ = crate::n4_build::ParsedSdfFilter::parse(&sdf[..len]);
+        }
+        for len in 0..=ue_ip.len() {
+            let _ = crate::n4_build::ParsedUeIpAddr::parse(&ue_ip[..len]);
+        }
+        for _ in 0..20_000 {
+            let random: Vec<u8> = (0..next() % 48).map(|_| next() as u8).collect();
+            let _ = crate::n4_build::ParsedSdfFilter::parse(&random);
+            if let Ok(ue) = crate::n4_build::ParsedUeIpAddr::parse(&random) {
+                if let Some(p) = UeIpv6Prefix::of(&ue) {
+                    let _ = p.contains(Ipv6Addr::LOCALHOST);
+                }
+            }
+        }
     }
 
     // -- matches_rule tests --
