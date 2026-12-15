@@ -38,7 +38,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
 
-use crate::context::SgwcContext;
+use crate::context::{PoolLimits, SgwcContext};
 use crate::pfcp_path::PFCP_PORT;
 
 // ============================================================================
@@ -88,8 +88,21 @@ struct SgwcSection {
     pfcp: Option<PfcpYaml>,
 }
 
+/// `global.max`: the Open5GS-style pool sizes. Only `ue` is read (#2418 review R1).
+#[derive(Debug, Default, Deserialize)]
+struct MaxYaml {
+    ue: Option<usize>,
+}
+
+/// `global`: settings outside the `sgwc` section.
+#[derive(Debug, Default, Deserialize)]
+struct GlobalYaml {
+    max: Option<MaxYaml>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct SgwcYaml {
+    global: Option<GlobalYaml>,
     sgwc: Option<SgwcSection>,
 }
 
@@ -121,6 +134,9 @@ pub struct SgwcConfig {
     pub sgwu_peers: Vec<SocketAddr>,
     /// The S11/S5-C address from `sgwc.gtpc.server[0].address` (#482).
     pub gtpc_server_ip: Option<Ipv4Addr>,
+    /// The UE limit from `global.max.ue` (#2418 review R1); the session, bearer and
+    /// tunnel limits follow it. `None` (absent or 0) leaves [`PoolLimits::DEFAULT`].
+    pub max_ue: Option<usize>,
 }
 
 impl SgwcConfig {
@@ -138,6 +154,12 @@ impl SgwcConfig {
     /// shape `mmed` uses for a multi-entry `mme.gtpc.client.sgwc`.
     pub fn sgwu_peer(&self) -> Option<SocketAddr> {
         self.sgwu_peers.first().copied()
+    }
+
+    /// The context's pool limits (#2376): [`PoolLimits::DEFAULT`], or those for
+    /// `global.max.ue` when it is set.
+    pub fn pool_limits(&self) -> PoolLimits {
+        self.max_ue.map_or(PoolLimits::DEFAULT, PoolLimits::for_ues)
     }
 }
 
@@ -167,14 +189,47 @@ pub fn load_config(path: &str) -> SgwcConfig {
         }
     };
 
+    let max_ue = resolve_max_ue(yaml.global);
     let Some(sgwc) = yaml.sgwc else {
         log::warn!("Config '{path}' has no 'sgwc' section. Using defaults.");
-        return SgwcConfig::default();
+        return SgwcConfig {
+            max_ue,
+            ..SgwcConfig::default()
+        };
     };
 
-    let config = resolve(sgwc);
+    let config = SgwcConfig {
+        max_ue,
+        ..resolve(sgwc)
+    };
     log::info!("Configuration loaded from {path}");
     config
+}
+
+/// `global.max.ue`, the UE limit (#2418 review R1). 0 is not a limit of no UEs: it
+/// is taken as unset, with a warning, and the default stays.
+fn resolve_max_ue(global: Option<GlobalYaml>) -> Option<usize> {
+    match global.and_then(|g| g.max).and_then(|m| m.ue) {
+        Some(0) => {
+            log::warn!(
+                "global.max.ue is 0; the default limit of {} UEs is kept",
+                PoolLimits::DEFAULT.ue
+            );
+            None
+        }
+        Some(ue) => {
+            let limits = PoolLimits::for_ues(ue);
+            log::info!(
+                "Context limits from global.max.ue: {} UEs, {} sessions, {} bearers, {} tunnels",
+                limits.ue,
+                limits.sess,
+                limits.bearer,
+                limits.tunnel
+            );
+            Some(ue)
+        }
+        None => None,
+    }
 }
 
 fn resolve(sgwc: SgwcSection) -> SgwcConfig {
@@ -365,6 +420,44 @@ mod tests {
     fn the_shipped_config_resolves_the_gtpc_address() {
         let config = load_config(SHIPPED_CONFIG);
         assert_eq!(config.gtpc_server_ip, Some(Ipv4Addr::new(172, 24, 0, 3)));
+    }
+
+    /// #2418 review R1: `global.max.ue` sets the UE limit, and the others follow it as
+    /// the default's do. Absent or 0 leaves the default. Read even without an `sgwc:`
+    /// section, since it is outside it.
+    #[test]
+    fn global_max_ue_sets_the_pool_limits() {
+        assert_eq!(load_config(SHIPPED_CONFIG).max_ue, Some(1024));
+        let file = write_temp(
+            "max-ue-8192",
+            "global:\n  max:\n    ue: 8192\nsgwc:\n  pfcp:\n    server:\n      - address: 10.0.0.1\n",
+        );
+        let config = load_config(file.to_str().unwrap());
+        assert_eq!(config.max_ue, Some(8192));
+        assert_eq!(
+            config.pool_limits(),
+            PoolLimits {
+                ue: 8192,
+                sess: 32768,
+                bearer: 131072,
+                tunnel: 262144
+            }
+        );
+        assert_eq!(config.pfcp_node_ip, Some(Ipv4Addr::new(10, 0, 0, 1)));
+
+        let file = write_temp("max-ue-only", "global:\n  max:\n    ue: 16\n");
+        assert_eq!(load_config(file.to_str().unwrap()).max_ue, Some(16));
+
+        for (name, content) in [
+            ("max-ue-zero", "global:\n  max:\n    ue: 0\nsgwc: {}\n"),
+            ("max-ue-absent", "global:\n  max:\n    peer: 64\nsgwc: {}\n"),
+            ("no-global", "sgwc: {}\n"),
+        ] {
+            let file = write_temp(name, content);
+            let config = load_config(file.to_str().unwrap());
+            assert_eq!(config.max_ue, None, "{name}");
+            assert_eq!(config.pool_limits(), PoolLimits::DEFAULT, "{name}");
+        }
     }
 
     /// An explicit `ip:port` and an explicit `port:` key both work, so a deployment can

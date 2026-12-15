@@ -12,7 +12,7 @@ use clap::Parser;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use nextgcore_sgwcd::context::{sgwc_self, PoolLimits, SgwcContext};
+use nextgcore_sgwcd::context::{sgwc_self, SgwcContext};
 use nextgcore_sgwcd::event::{SgwcEvent, SgwcEventId};
 use nextgcore_sgwcd::sm::SgwcFsm;
 use nextgcore_sgwcd::timer::SgwcTimerId;
@@ -63,9 +63,10 @@ pub struct SgwcApp {
 
 /// Set the context's pool limits at startup (#2376), on the context the process
 /// shares. This used `Arc::try_unwrap`, which always failed (the `OnceLock` keeps a
-/// reference, and so does the caller), so the limits were never set.
-fn init_context(ctx: &Arc<SgwcContext>) {
-    ctx.init(PoolLimits::DEFAULT);
+/// reference, and so does the caller), so the limits were never set. They are
+/// `global.max.ue`'s when the config file sets it, else the default (#2418 review R1).
+fn init_context(ctx: &Arc<SgwcContext>, file_config: &config::SgwcConfig) {
+    ctx.init(file_config.pool_limits());
 }
 
 impl SgwcApp {
@@ -102,7 +103,7 @@ impl SgwcApp {
         // node advertising the loopback default for its whole life.
         let file_config = config::load_config(config_path);
         config::apply(&ctx, &file_config);
-        init_context(&ctx);
+        init_context(&ctx, &file_config);
         log::debug!("SGWC context initialized");
 
         // Initialize SGWC state machine with entry event
@@ -357,6 +358,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextgcore_sgwcd::context::PoolLimits;
 
     #[test]
     fn test_sgwc_app_creation() {
@@ -388,7 +390,7 @@ mod tests {
     fn startup_sets_the_limits_on_the_shared_context() {
         let ctx = Arc::new(SgwcContext::new());
         let shared = ctx.clone();
-        init_context(&ctx);
+        init_context(&ctx, &config::SgwcConfig::default());
         assert_eq!(shared.limits(), PoolLimits::DEFAULT);
         assert!(shared.is_initialized());
 
@@ -403,6 +405,32 @@ mod tests {
             "the session past the limit is refused"
         );
         assert_eq!(shared.sess_count(), PoolLimits::DEFAULT.sess);
+    }
+
+    /// #2418 review R1: `global.max.ue` from the config file reaches the shared
+    /// context's limits through the startup path.
+    #[test]
+    fn startup_takes_the_limits_from_global_max_ue() {
+        let path = std::env::temp_dir().join(format!("{}-sgwc-max-ue", std::process::id()));
+        std::fs::write(&path, "global:\n  max:\n    ue: 4\nsgwc: {}\n").unwrap();
+        let file_config = config::load_config(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        let ctx = Arc::new(SgwcContext::new());
+        let shared = ctx.clone();
+        init_context(&ctx, &file_config);
+        assert_eq!(shared.limits(), PoolLimits::for_ues(4));
+        for n in 0..4u8 {
+            assert!(shared
+                .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x24, n])
+                .is_some());
+        }
+        assert!(
+            shared
+                .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x24, 0x18])
+                .is_none(),
+            "the fifth UE is past global.max.ue"
+        );
     }
 
     #[test]

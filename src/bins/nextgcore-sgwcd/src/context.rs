@@ -453,12 +453,21 @@ pub struct PoolLimits {
 impl PoolLimits {
     /// What the daemon sets at startup: 1024 UEs, four sessions per UE, four bearers
     /// per session, and the two tunnels (S1-U, S5/S8-U) of each bearer.
-    pub const DEFAULT: PoolLimits = PoolLimits {
-        ue: 1024,
-        sess: 4096,
-        bearer: 16384,
-        tunnel: 32768,
-    };
+    pub const DEFAULT: PoolLimits = PoolLimits::for_ues(1024);
+
+    /// The limits for `ue` UEs, the others derived as [`PoolLimits::DEFAULT`]'s are:
+    /// four sessions per UE, four bearers per session, two tunnels per bearer. Used
+    /// for `global.max.ue` (#2418 review R1). Saturates rather than overflowing.
+    pub const fn for_ues(ue: usize) -> PoolLimits {
+        let sess = ue.saturating_mul(4);
+        let bearer = sess.saturating_mul(4);
+        PoolLimits {
+            ue,
+            sess,
+            bearer,
+            tunnel: bearer.saturating_mul(2),
+        }
+    }
 }
 
 /// SGWC Context - main context structure for SGWC

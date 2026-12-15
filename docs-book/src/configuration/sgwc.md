@@ -44,9 +44,10 @@ Parsed by `src/bins/nextgcore-sgwcd/src/config.rs`. Every field is optional; a m
 |---|---|---|---|
 | `sgwc.pfcp.server[0].address` | string | none | Address this SGW-C presents on Sxa: its PFCP Node ID when `SGWC_PFCP_NODE_IP` is unset (#387). Loopback is the last resort, with a warning. |
 | `sgwc.pfcp.client.sgwu[0].address` / `.port` | string / u16 | `127.0.0.1` / `8805` | The SGW-U this SGW-C associates with and provisions over Sxa. `SGWC_SGWU_ADDR` overrides it. |
+| `global.max.ue` | integer | `1024` | UE limit of the SGW-C's context (#2376); the PDN connection (session), bearer and tunnel limits are 4, 16 and 32 times it (4096, 16384, 32768 by default). Read even without an `sgwc:` section; `0` keeps the default, with a warning. |
 | `sgwc.gtpc.server[0].address` | string | none | Advertised S11/S5-C control-plane address when the S11 socket is bound to a wildcard (the default) and `SGWC_S11_ADVERTISE` is unset (#482). It is **not** used as the GTP-U address; set `SGWC_GTPU_ADVERTISE` to the SGW-U's address. |
 
-Not read: `logger.*` (use `-l/--log-level`) and `global.max.*`.
+Not read: `logger.*` (use `-l/--log-level`) and `global.max.*` other than `global.max.ue`.
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 
@@ -141,7 +142,8 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry traces. |
 
 - **Context limits** (#2376): the SGW-C holds at most 1024 UEs, 4096 PDN connections
-  (sessions), 16384 bearers and 32768 tunnels, set at startup and not configurable. A Create
+  (sessions), 16384 bearers and 32768 tunnels by default, set at startup from
+  `global.max.ue` (see above). A Create
   Session Request past one of them is refused with No resources available (73), and the UE
   context it would have added is not kept. A Create Bearer Request past the bearer or tunnel
   limit is refused 73 too.
