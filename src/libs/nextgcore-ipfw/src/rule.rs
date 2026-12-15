@@ -67,6 +67,64 @@ pub fn compile_rule(flow_description: &str) -> IpfwResult<IpfwRule> {
     Ok(rule)
 }
 
+/// The most rules one flow description with port lists compiles to
+/// ([`compile_rules`]).
+pub const MAX_RULES_PER_FLOW_DESCRIPTION: usize = 64;
+
+/// Compile a flow description whose source or destination ports may be a LIST
+/// into the IPFW rules it stands for: a packet matches it when it matches any.
+///
+/// TS 29.212 §5.4.2 encodes the Flow-Description as an IPFilterRule complying
+/// with IETF RFC 6733, whose `ports` are a comma-separated list of ports and
+/// port ranges (§4.3.1). An [`IpfwRule`] holds one port range per direction, so
+/// "permit out 17 from 198.51.100.1 5000,6000-7000 to assigned" compiles to two
+/// rules, one per range, and a list on both sides to every pair. More than
+/// [`MAX_RULES_PER_FLOW_DESCRIPTION`] is an error, never a partial set. A
+/// description with no list is [`compile_rule`]'s one rule.
+pub fn compile_rules(flow_description: &str) -> IpfwResult<Vec<IpfwRule>> {
+    let tokens: Vec<&str> = flow_description.split_whitespace().collect();
+    // The port token of a side: the one after its address, before "to" or the end.
+    let to_idx = tokens
+        .iter()
+        .skip(4)
+        .position(|&t| t == "to")
+        .map(|i| i + 4);
+    let src_port = to_idx.filter(|&to| to == 6).map(|_| 5);
+    let dst_port = to_idx.filter(|&to| tokens.len() == to + 3).map(|to| to + 2);
+    let ports_of = |idx: Option<usize>| -> Vec<&str> {
+        match idx {
+            Some(i) => tokens[i].split(',').collect(),
+            None => vec![""],
+        }
+    };
+    let (srcs, dsts) = (ports_of(src_port), ports_of(dst_port));
+    if srcs.len() * dsts.len() > MAX_RULES_PER_FLOW_DESCRIPTION {
+        return Err(IpfwError::InvalidPort(format!(
+            "{} port combinations, more than {MAX_RULES_PER_FLOW_DESCRIPTION}",
+            srcs.len() * dsts.len()
+        )));
+    }
+    let mut rules = Vec::with_capacity(srcs.len() * dsts.len());
+    for src in &srcs {
+        for dst in &dsts {
+            let mut one = tokens.clone();
+            if let Some(i) = src_port {
+                one[i] = src;
+            }
+            if let Some(i) = dst_port {
+                one[i] = dst;
+            }
+            // An empty list entry ("5000,,6000", "5000,") is an empty port
+            // token, which `compile_rule` refuses.
+            if one.contains(&"") {
+                return Err(IpfwError::InvalidPort(flow_description.to_string()));
+            }
+            rules.push(compile_rule(&one.join(" "))?);
+        }
+    }
+    Ok(rules)
+}
+
 /// Parse protocol string
 fn parse_protocol(proto: &str) -> IpfwResult<u8> {
     match proto.to_lowercase().as_str() {
@@ -367,7 +425,7 @@ mod tests {
             "permit out 6 from 198.51.100.1 to assigned established",
             "permit out 6 from 198.51.100.1 5000 to assigned 6000 setup",
             "permit out 17 from 198.51.100.1 5000 frag to assigned",
-            // A port list: §5.4.2 allows a port or a port range.
+            // A port list is several rules: `compile_rules`, not this one rule.
             "permit out 17 from 198.51.100.1 5000,5002 to assigned",
             // No address after "to".
             "permit out 17 from 198.51.100.1 to",
@@ -379,6 +437,87 @@ mod tests {
         ] {
             assert!(compile_rule(fd).is_err(), "{fd}");
         }
+    }
+
+    /// #2394 follow-up: an RFC 6733 port list compiles to one rule per port or
+    /// range, on either side and on both (every pair); each rule is exactly one
+    /// of them, so together they match the list and nothing more.
+    #[test]
+    fn a_port_list_compiles_to_one_rule_per_entry_2394() {
+        let ports = |fd: &str| -> Vec<((u16, u16), (u16, u16))> {
+            compile_rules(fd)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        (r.port.src.low, r.port.src.high),
+                        (r.port.dst.low, r.port.dst.high),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            ports("permit out 17 from 198.51.100.1 5000,6000-7000 to assigned"),
+            vec![((5000, 5000), (0, 0)), ((6000, 7000), (0, 0))]
+        );
+        assert_eq!(
+            ports("permit out 6 from any to 10.45.0.1 80,443"),
+            vec![((0, 0), (80, 80)), ((0, 0), (443, 443))]
+        );
+        assert_eq!(
+            ports("permit out 17 from 198.51.100.1 1,2 to assigned 3,4-5"),
+            vec![
+                ((1, 1), (3, 3)),
+                ((1, 1), (4, 5)),
+                ((2, 2), (3, 3)),
+                ((2, 2), (4, 5))
+            ]
+        );
+        // Everything but the ports is the description's, in every rule.
+        let rules = compile_rules("permit out 17 from 198.51.100.0/24 1,2 to assigned").unwrap();
+        let single = compile_rule("permit out 17 from 198.51.100.0/24 1 to assigned").unwrap();
+        assert_eq!(
+            (rules[0].proto, rules[0].ip.src.addr, rules[0].ip.src.mask),
+            (single.proto, single.ip.src.addr, single.ip.src.mask)
+        );
+        assert_eq!(
+            (rules[1].proto, rules[1].ip.src.addr, rules[1].ip.src.mask),
+            (single.proto, single.ip.src.addr, single.ip.src.mask)
+        );
+        // No list: compile_rule's one rule.
+        assert_eq!(
+            ports("permit out 17 from any 5000 to assigned 6000").len(),
+            1
+        );
+        assert_eq!(ports("permit out ip from any to assigned").len(), 1);
+    }
+
+    /// A malformed list entry, or more combinations than the cap, is an error,
+    /// never a partial set of rules.
+    #[test]
+    fn a_malformed_or_oversized_port_list_does_not_compile_2394() {
+        for fd in [
+            "permit out 17 from 198.51.100.1 5000,,6000 to assigned",
+            "permit out 17 from 198.51.100.1 5000, to assigned",
+            "permit out 17 from 198.51.100.1 ,5000 to assigned",
+            "permit out 17 from 198.51.100.1 5000,x to assigned",
+            "permit out 17 from 198.51.100.1 5000,7000-6000 to assigned",
+            "permit out 17 from 198.51.100.1 5000,6000 to assigned established",
+            "permit out 17 to assigned from 198.51.100.1 5000,6000",
+        ] {
+            assert!(compile_rules(fd).is_err(), "{fd}");
+        }
+        let many = (1..=9).map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+        let fd = format!("permit out 17 from any {many} to assigned {many}");
+        assert!(compile_rules(&fd).is_err(), "81 rules");
+        let fd = format!(
+            "permit out 17 from any 1,2,3,4,5,6,7,8 to assigned {}",
+            "1,2,3,4,5,6,7,8"
+        );
+        assert_eq!(
+            compile_rules(&fd).unwrap().len(),
+            MAX_RULES_PER_FLOW_DESCRIPTION
+        );
     }
 
     /// The forms TS 29.212 §5.4.2 allows still compile.
