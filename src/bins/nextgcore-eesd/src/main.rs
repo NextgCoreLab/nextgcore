@@ -3530,7 +3530,8 @@ async fn handle_eec_context_push(request: &SbiRequest) -> SbiResponse {
     let stored = ees_self().read().ok().and_then(|c| {
         let mut all = vec![push.eec_cntx.clone()];
         all.extend(extras.iter().cloned());
-        for cntx in all {
+        for mut cntx in all {
+            cntx.pushed_tgt_eas = push.tgt_eas.clone();
             c.eec_context_push(cntx)?;
         }
         Some(())
@@ -5943,7 +5944,9 @@ mod tests {
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
 
-        // #2319: an ACT result reports on an ACR the EES holds, so make one.
+        // #2319: an ACT result reports on an ACR the EES holds, so make one;
+        // its reporter is an EAS registered here (R5-M3).
+        register_eas_at(&sk, "upd-s.example.com", "upd-s.example.com", "V2X");
         let init = r#"{"requestorId":"eec-upd","tEasEndpoint":{"fqdn":"upd-t.example.com"},
             "easNotifInd":true,"ueId":"msisdn-upd"}"#;
         let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
@@ -7528,6 +7531,7 @@ mod tests {
         let _ = n.drain();
 
         // #2319: the ACR the ACT results report on (UE + T-EAS endpoint).
+        register_eas_at(&sk, EAS, "s.act-notify", "V2X"); // the reporter (R5-M3)
         let init = r#"{"requestorId":"eec-act-notify","tEasEndpoint":{"fqdn":"t.act-notify"},
             "easNotifInd":true,"ueId":"msisdn-act-notify"}"#;
         let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
@@ -8256,6 +8260,7 @@ mod tests {
         const EAS: &str = "eas.msisdn-2319-ok";
         const CB: &str = "http://eec-2319-ok/";
 
+        register_eas_at(&sk, EAS, "s.2319-ok", "V2X"); // the S-EAS, the reporter
         initiate_acr(&sk, UE, "s.2319-ok", "t.2319-ok");
         assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
         for (who, ue) in [("mine", UE), ("other", "msisdn-2319-someone-else")] {
@@ -8321,8 +8326,17 @@ mod tests {
     /// Push an EEC context `cntx` for `ue` (EEC `eec-<ue>`), with `extra`
     /// members.
     fn push_context_as(sk: &SigningKey, ue: &str, cntx: &str, extra: &str) {
+        push_context_full(sk, ue, cntx, None, extra);
+    }
+
+    /// Push an EEC context `cntx` for `ue` (EEC `eec-<ue>`), naming the T-EAS
+    /// `tgt` (`tgtEas`) if given, with `extra` members.
+    fn push_context_full(sk: &SigningKey, ue: &str, cntx: &str, tgt: Option<&str>, extra: &str) {
+        let tgt = tgt
+            .map(|t| format!(r#""tgtEas":{{"fqdn":"{t}"}},"#))
+            .unwrap_or_default();
         let push = format!(
-            r#"{{"eesId":"ees-src","tgtEas":{{"fqdn":"t.{ue}"}},
+            r#"{{"eesId":"ees-src",{tgt}
                 "eecCntx":{{"eecId":"eec-{ue}","cntxId":"{cntx}","ueId":"{ue}"{extra}}}}}"#
         );
         let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
@@ -8403,7 +8417,7 @@ mod tests {
     /// #2319, R2-M1: a context is taken as transferred for the reported ACR
     /// only on positive evidence, a session with the reported other EAS.
     /// - The reviewer's case: S-EES B holds the UE's context from an earlier
-    ///   A->B relocation, with no session listed (and B's EAS as `tgtEas`).
+    ///   A->B relocation, with no session listed.
     ///   B runs ACR #1 B->C, replaced by ACR #2 B->D. The S-EAS reports #1
     ///   cancelled, naming C: 404, the context stays, no ACR is recorded.
     /// - A context listing sessions at X and Y, taken by the ACR reported
@@ -8449,9 +8463,11 @@ mod tests {
         push_context_json(
             &sk,
             UE2,
-            r#","sessCntxs":{"sessCntxs":[
-                {"easId":"eas.x","endPt":{"fqdn":"x.2319-two"}},
-                {"easId":"eas.y","endPt":{"fqdn":"y.2319-two"}}]}"#,
+            &format!(
+                r#","sessCntxs":{{"sessCntxs":[
+                    {{"easId":"eas.{UE2}","endPt":{{"fqdn":"x.2319-two"}}}},
+                    {{"easId":"eas.{UE2}","endPt":{{"fqdn":"y.2319-two"}}}}]}}"#
+            ),
         );
         let report = |other: &str| {
             acr_status_update(
@@ -8704,8 +8720,10 @@ mod tests {
                 })
                 .collect()
         };
-        let at_a = r#","sessCntxs":{"sessCntxs":[{"easId":"eas.a",
-            "endPt":{"fqdn":"a.2319-pingpong"}}]}"#;
+        let at_a = &format!(
+            r#","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{UE}",
+                "endPt":{{"fqdn":"a.2319-pingpong"}}}}]}}"#
+        );
         let cancel = || {
             acr_status_update(
                 &sk,
@@ -8759,8 +8777,10 @@ mod tests {
         const UE: &str = "msisdn-2319-stale";
         let held = |cntx: &str| ees_self().read().unwrap().eec_context_pull(cntx).is_some();
         register_eas_at(&sk, &format!("eas.{UE}"), "b.2319-stale", "V2X");
-        let at_a = r#","sessCntxs":{"sessCntxs":[{"easId":"eas.a",
-            "endPt":{"fqdn":"a.2319-stale"}}]}"#;
+        let at_a = &format!(
+            r#","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{UE}",
+                "endPt":{{"fqdn":"a.2319-stale"}}}}]}}"#
+        );
         push_context_as(&sk, UE, "c1-stale", at_a); // A->B
         initiate_acr(&sk, UE, "b.2319-stale", "a.2319-stale"); // B->A, never reported here
         push_context_as(&sk, UE, "c3-stale", at_a); // A->B again
@@ -8967,6 +8987,98 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
+    /// #2319, R5-M3: only an EAS of the ACR may report its ACT result. It is
+    /// "the EAS involved" other than the one it names (TS 23.558 §8.8.3.8 step
+    /// 2), registered here. Anything else is answered 404 and changes nothing.
+    /// - X1, S-EES: an EAS of another application, registered here, reports
+    ///   the ACR cancelled. 404, the ACR still in progress; its S-EAS's report
+    ///   still applies.
+    /// - X2, T-EES: an EAS of another application reports the transferred
+    ///   context's ACR cancelled. 404, the context kept. (A session is with
+    ///   the reporter's application: same EAS ID, TS 23.558 §7.2.4.)
+    /// - X3, T-EES: the push named the T-EAS (`tgtEas`); an EAS of the same
+    ///   application elsewhere reports. 404, the context kept; a context
+    ///   pushed for that EAS is its to report.
+    ///
+    /// REVERT-VERIFIED: with the rule-1 reporter check dropped, X1's report
+    /// fails the ACR and its 404 assertion fails; with the session's EAS ID
+    /// not compared, X2's report removes the context and its 404 assertion
+    /// fails; with `tgtEas` ignored, X3's report is applied and its 404
+    /// assertion fails.
+    #[test]
+    fn an_eas_outside_the_acr_cannot_report_on_it_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let report = |eas: &str, ue: &str, other: &str, result: &str| {
+            let r = if result == "CANCEL" {
+                r#""actResult":"FAILED","actFailureCause":"ACR_CANCELLATION""#
+            } else {
+                r#""actResult":"SUCCESSFUL""#
+            };
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"{eas}","actResultInfo":{{{r},"ueId":"{ue}",
+                        "easEndPoint":{{"fqdn":"{other}"}}}}}}"#
+                ),
+            )
+            .status
+        };
+        let held = |c: &str| ees_self().read().unwrap().eec_context_pull(c).is_some();
+        let session_at = |eas: &str, at: &str| {
+            format!(
+                r#","sessCntxs":{{"sessCntxs":[{{"easId":"{eas}","endPt":{{"fqdn":"{at}"}}}}]}}"#
+            )
+        };
+
+        const X1: &str = "msisdn-2319-x1";
+        register_eas_at(&sk, "app.x1", "a.x1", "V2X");
+        register_eas_at(&sk, "other.x1", "z.x1", "V2X");
+        initiate_acr(&sk, X1, "a.x1", "b.x1");
+        assert_eq!(report("other.x1", X1, "b.x1", "CANCEL"), 404, "X1");
+        assert_eq!(acr_status_of(X1), Some(acr::AcrStatus::Initiated));
+        assert_eq!(report("app.x1", X1, "b.x1", "OK"), 204, "X1, its S-EAS");
+        assert_eq!(acr_status_of(X1), Some(acr::AcrStatus::Completed));
+
+        const X2: &str = "msisdn-2319-x2";
+        register_eas_at(&sk, "app.x2", "b.x2", "V2X");
+        register_eas_at(&sk, "other.x2", "z.x2", "V2X");
+        push_context_as(&sk, X2, "c-x2", &session_at("app.x2", "a.x2"));
+        let keys = ees_self().read().unwrap().acr_state_keys();
+        assert_eq!(report("other.x2", X2, "a.x2", "CANCEL"), 404, "X2");
+        assert!(held("c-x2"), "X2: the context kept");
+        assert_eq!(ees_self().read().unwrap().acr_state_keys(), keys);
+
+        const X3: &str = "msisdn-2319-x3";
+        register_eas_at(&sk, "app.x3", "b2.x3", "V2X");
+        push_context_full(
+            &sk,
+            X3,
+            "c1-x3",
+            Some("b.x3"),
+            &session_at("app.x3", "a.x3"),
+        );
+        assert_eq!(report("app.x3", X3, "a.x3", "CANCEL"), 404, "X3");
+        assert!(held("c1-x3"), "X3: the context kept");
+        push_context_full(
+            &sk,
+            X3,
+            "c2-x3",
+            Some("b2.x3"),
+            &session_at("app.x3", "a.x3"),
+        );
+        assert_eq!(report("app.x3", X3, "a.x3", "CANCEL"), 204, "X3, its T-EAS");
+        assert!(
+            !held("c2-x3") && held("c1-x3"),
+            "X3: only its context removed"
+        );
+        auth::clear_auth_jwks();
+    }
+
     /// #2319, R1 M2: the EES that holds the ACR (its S-EES, or both ends) has
     /// no context transferred for it. A context it holds for the UE (from an
     /// earlier relocation to it) is the UE's live one, and a cancellation
@@ -8990,6 +9102,9 @@ mod tests {
             ("msisdn-2319-sees-t", "s"),
         ] {
             push_context(&sk, ue, &format!("a.{ue}")); // the UE moved here before
+                                                       // Both EASes registered here (R5-M3: the reporter is one of them).
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("s.{ue}"), "V2X");
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("t.{ue}"), "V2X");
             initiate_acr(&sk, ue, &format!("s.{ue}"), &format!("t.{ue}"));
             let resp = acr_status_update(
                 &sk,
@@ -9028,6 +9143,9 @@ mod tests {
         const UE: &str = "msisdn-2319-once";
         const EAS: &str = "eas.msisdn-2319-once";
         const CB: &str = "http://eec-2319-once/";
+        // Both EASes registered here, both report (R5-M3).
+        register_eas_at(&sk, EAS, "s.2319-once", "V2X");
+        register_eas_at(&sk, EAS, "t.2319-once", "V2X");
         initiate_acr(&sk, UE, "s.2319-once", "t.2319-once");
         create_acrevents_ok(
             &sk,

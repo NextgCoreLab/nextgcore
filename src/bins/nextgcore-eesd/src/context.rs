@@ -1291,10 +1291,35 @@ impl EesContext {
         info: &crate::acr::ACTResultInfo,
         status: AcrStatus,
     ) -> Option<AcrStatusUpdated> {
+        // R5-M3: the reporter is "the EAS involved in the ACT" other than the
+        // one it names (§8.8.3.8 step 2), an EAS registered here.
+        let reporter_at: Vec<crate::types::EndPoint> = self
+            .registrations
+            .read()
+            .ok()?
+            .values()
+            .map(|r| &r.eas_prof)
+            .filter(|p| p.eas_id == eas_id)
+            .map(|p| p.end_pt.clone())
+            .collect();
+        let reporter_is_other_end = |st: &AcrState| {
+            let named = |e: &Option<crate::types::EndPoint>| {
+                e.as_ref()
+                    .is_some_and(|e| e.shares_address(&info.eas_end_point))
+            };
+            // An end the record does not know cannot be checked: the reporter
+            // then only has to be an EAS registered here.
+            let reporter = |e: &Option<crate::types::EndPoint>| match e {
+                Some(e) => reporter_at.iter().any(|r| r.shares_address(e)),
+                None => !reporter_at.is_empty(),
+            };
+            (named(&st.s_eas_endpoint) && reporter(&st.t_eas_endpoint))
+                || (named(&st.t_eas_endpoint) && reporter(&st.s_eas_endpoint))
+        };
         let find = |states: &HashMap<String, AcrState>| {
             states
                 .iter()
-                .filter(|(_, st)| acr_involves(st, info))
+                .filter(|(_, st)| acr_involves(st, info) && reporter_is_other_end(st))
                 .max_by_key(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::in_progress))
                 .map(|(k, _)| k.clone())
         };
@@ -1307,7 +1332,7 @@ impl EesContext {
         // as S-EES: the contexts it held then are claimed (`held_cntx_ids`).
         // A retransmission finds no such context: it was removed
         // (cancellation) or is claimed (otherwise).
-        let recorded = self.acr_as_target(eas_id, info);
+        let recorded = self.acr_as_target(eas_id, info, &reporter_at);
         let (state, first, in_use) = {
             let mut states = self.acr_states.write().ok()?;
             let key = match (recorded, find(&states)) {
@@ -1433,16 +1458,8 @@ impl EesContext {
         &self,
         eas_id: &str,
         info: &crate::acr::ACTResultInfo,
+        reporter_at: &[crate::types::EndPoint],
     ) -> Option<(Option<String>, AcrState)> {
-        let reporter_at: Vec<crate::types::EndPoint> = self
-            .registrations
-            .read()
-            .ok()?
-            .values()
-            .map(|r| &r.eas_prof)
-            .filter(|p| p.eas_id == eas_id)
-            .map(|p| p.end_pt.clone())
-            .collect();
         let (claimed, params): (Vec<String>, Vec<(String, AcrState)>) = {
             let states = self.acr_states.read().ok()?;
             // R5-M2: a claim holds against reports on an ACR of the claiming
@@ -1502,16 +1519,25 @@ impl EesContext {
                 return Some((Some(key), state));
             }
         }
-        // b. A session with the reported other EAS.
+        // b. A session with the reported other EAS. R5-M3: of the reporter's
+        // application ("All EAS instances (e.g. of SA6Video application) will
+        // share the same EASID", TS 23.558 §7.2.4, and an ACR moves the AC
+        // between EASes of one application), and, when the push named the T-EAS
+        // (`tgtEas`), from that EAS.
         let (eec_id, cntx_ids) = {
             let mut hits: Vec<&EECContext> = ctxs
                 .values()
                 .filter(unclaimed_of_ue)
                 .filter(|c| {
+                    c.pushed_tgt_eas
+                        .as_ref()
+                        .is_none_or(|t| reporter_at.iter().any(|r| r.shares_address(t)))
+                })
+                .filter(|c| {
                     c.sess_cntxs.as_ref().is_some_and(|s| {
-                        s.sess_cntxs
-                            .iter()
-                            .any(|sc| sc.end_pt.shares_address(&info.eas_end_point))
+                        s.sess_cntxs.iter().any(|sc| {
+                            sc.eas_id == eas_id && sc.end_pt.shares_address(&info.eas_end_point)
+                        })
                     })
                 })
                 .collect();
