@@ -2850,14 +2850,14 @@ impl PfcpServer {
         // alone is given the Flow Description another PDR of the request defines
         // with that ID; an ID none defines is refused likewise.
         let mut bid_sdf_filters = crate::session_apply::BidSdfFilters::default();
-        let unknown_sdf_filter_id = bid_sdf_filters
+        let bid_refusal = bid_sdf_filters
             .apply(&[], create_pdrs.iter_mut().map(|p| (p.pdr_id, &mut p.pdi)))
             .err();
-        if let Some(rule) = unknown_sdf_filter_id
-            .map(|pdr_id| {
+        if let Some(rule) = bid_refusal
+            .map(|(pdr_id, why)| {
                 log::warn!(
-                    "PDR {pdr_id} from {src_addr}: names an SDF Filter ID no PDR of the \
-                     request defines (TS 29.244 §5.2.1A.3); the request is refused"
+                    "PDR {pdr_id} from {src_addr}: {why} (TS 29.244 §5.2.1A.3); the \
+                     request is refused"
                 );
                 crate::n4_build::FailedRule::Pdr(pdr_id)
             })
@@ -3814,10 +3814,10 @@ impl PfcpServer {
                             ),
                     ) {
                         Ok(refiltered) => refiltered_pdrs = refiltered,
-                        Err(pdr_id) => {
+                        Err((pdr_id, why)) => {
                             log::warn!(
-                                "PDR {pdr_id} on SEID {upf_seid:#x}: names an SDF Filter ID \
-                                 the session does not define (TS 29.244 §5.2.1A.3); refused"
+                                "PDR {pdr_id} on SEID {upf_seid:#x}: {why} (TS 29.244 \
+                                 §5.2.1A.3); refused"
                             );
                             note_first_rule_failure(
                                 &mut failure,
@@ -16183,13 +16183,121 @@ mod tests {
             .contains(&0x32));
     }
 
+    /// **TS 29.244 §5.2.1A.3, a redefinition reaches the PDR that defined the
+    /// filter first.** PDR 0x30 (downlink) defines SDF Filter ID 7 itself; a later
+    /// modification has PDR 0x31 (uplink) define ID 7 anew. "The UP function shall
+    /// apply any modification of a bidirectional SDF Filter to all PDRs of the
+    /// PFCP/N4 session making use of this SDF Filter": PDR 0x30 moves to the new
+    /// definition too. Before (PR review), a PDR that carried its own definition
+    /// kept it, so the one filter had two definitions in one session.
+    #[tokio::test]
+    async fn a_pdr_with_its_own_definition_follows_a_redefinition_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let at = |port: u16| format!("permit out 17 from 198.51.100.1 {port} to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x30, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x30, 50, 1, &[bid_filter_2392(7, Some(&at(5000)))], 0x30),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let dl = |port| ipv4_packet_2392(17, remote, port, ue, 40000);
+        let ul = |port| ipv4_packet_2392(17, ue, 40000, remote, port);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &dl(5000)), Some(0x30));
+
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            11,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x31, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x31, 50, 0, &[bid_filter_2392(7, Some(&at(6000)))], 0x31),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(6000)),
+            Some(0x31),
+            "uplink, new"
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(6000)),
+            Some(0x30),
+            "PDR 0x30 follows the redefinition"
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(5000)),
+            None,
+            "and no longer applies its own first definition"
+        );
+    }
+
+    /// **TS 29.244 §5.2.1A.3, one ID defined twice in one message.** Two PDRs of
+    /// one modification giving SDF Filter ID 8 different Flow Descriptions ask for
+    /// one filter with two definitions: refused with "Rule creation/modification
+    /// Failure" naming the second, nothing applied. The same definition twice is
+    /// one filter, and accepted.
+    #[tokio::test]
+    async fn one_sdf_filter_id_defined_two_ways_in_a_message_is_refused_2392() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let at_5000 = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let at_6000 = "permit out 17 from 198.51.100.1 6000 to assigned";
+        let message = |second: &str| {
+            vec![
+                (pfcp_ie::CREATE_FAR, far_body(0x32, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x32, 50, 1, &[bid_filter_2392(8, Some(at_5000))], 0x32),
+                ),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x33, 50, 0, &[bid_filter_2392(8, Some(second))], 0x32),
+                ),
+            ]
+        };
+        let resp = modify_2392(&smf, addr, upf_seid, 10, &message(at_6000)).await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            (
+                PfcpCause::RuleCreationModificationFailure as u8,
+                Some(crate::n4_build::FailedRule::Pdr(0x33).encode_value())
+            )
+        );
+        let rules = server.sessions.read().await[&upf_seid].rules.clone();
+        assert!(!rules.pdr_ids.contains(&0x32) && !rules.far_ids.contains(&0x32));
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+
+        let resp = modify_2392(&smf, addr, upf_seid, 11, &message(at_5000)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let packet = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, [10, 45, 0, 42], 40000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &packet), Some(0x32));
+    }
+
     /// **TS 29.244 §5.2.1A.3, an unknown SDF Filter ID.** A PDR naming an SDF Filter
     /// ID the session (or the request) does not define is refused with "Rule
     /// creation/modification Failure" naming the PDR, and nothing is applied
     /// (§6.3.2.3, §6.3.3.3). An ID defined by an establishment is the session's
     /// for later modifications; one no PDR names any more is forgotten.
     #[tokio::test]
-    async fn an_unknown_sdf_filter_id_is_refused_2392() {
+    async fn an_bid_refusal_is_refused_2392() {
         let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
         let rule_failure = |pdr: u16| {
             (

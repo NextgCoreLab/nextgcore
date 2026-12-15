@@ -61,23 +61,30 @@ impl BidSdfFilters {
     /// given the Flow Description of that ID, so the PDI then compiles as any
     /// other ([`sdf_rules_of`]). Definitions are read from every PDI of the
     /// message first, so one PDR may name a filter another PDR of the same
-    /// message defines. Returns the compiled SDF filters of every other PDR of
-    /// the session that names a filter the message redefined, to be applied with
-    /// the message; or the first PDR naming an ID the session has no definition
-    /// for, which the request is refused for. Call it on a copy and keep the copy
-    /// only if the request is accepted.
+    /// message defines. Every bidirectional SDF filter with an ID is applied as
+    /// that ID's definition, the one a PDR carried itself included: a later
+    /// redefinition by another PDR moves it too ("shall apply any modification of
+    /// a bidirectional SDF Filter to all PDRs ... making use of this SDF Filter").
+    /// Returns the compiled SDF filters of every other PDR of the session that
+    /// names a filter the message redefined, to be applied with the message; or
+    /// the first PDR the request is refused for, and why: it names an ID the
+    /// session has no definition for, or it defines an ID another PDR of the same
+    /// message defines differently (one filter with two definitions at once).
+    /// Call it on a copy and keep the copy only if the request is accepted.
     pub(crate) fn apply<'a>(
         &mut self,
         removed: &[u16],
         pdis: impl IntoIterator<Item = (u16, &'a mut crate::n4_build::ParsedPdi)>,
-    ) -> Result<Vec<(u16, CompiledSdfFilters)>, u16> {
+    ) -> Result<Vec<(u16, CompiledSdfFilters)>, (u16, &'static str)> {
         use crate::n4_build::ParsedSdfFilter;
         let mut pdis: Vec<(u16, &mut crate::n4_build::ParsedPdi)> = pdis.into_iter().collect();
         for id in removed {
             self.users.remove(id);
         }
         let mut redefined = std::collections::HashSet::new();
-        for (_, pdi) in &pdis {
+        let mut defined_here: std::collections::HashMap<u32, &String> =
+            std::collections::HashMap::new();
+        for (pdr_id, pdi) in &pdis {
             for f in &pdi.sdf_filters {
                 let (true, Some(id), Some(fd)) = (
                     f.flags & ParsedSdfFilter::BID != 0,
@@ -86,6 +93,13 @@ impl BidSdfFilters {
                 ) else {
                     continue;
                 };
+                if defined_here.insert(id, fd).is_some_and(|other| other != fd) {
+                    return Err((
+                        *pdr_id,
+                        "defines an SDF Filter ID another PDR of the message defines \
+                         differently",
+                    ));
+                }
                 if self
                     .defs
                     .insert(id, fd.clone())
@@ -98,7 +112,10 @@ impl BidSdfFilters {
         for (pdr_id, pdi) in pdis.iter_mut() {
             let sent = std::mem::take(&mut pdi.sdf_filters);
             if sent.iter().any(|f| f.flags & ParsedSdfFilter::BID != 0) {
-                pdi.sdf_filters = self.resolved(&sent).ok_or(*pdr_id)?;
+                pdi.sdf_filters = self.resolved(&sent).ok_or((
+                    *pdr_id,
+                    "names an SDF Filter ID the session does not define",
+                ))?;
                 self.users.insert(*pdr_id, (pdi.source_interface, sent));
             } else {
                 pdi.sdf_filters = sent;
@@ -139,9 +156,10 @@ impl BidSdfFilters {
         Ok(refiltered)
     }
 
-    /// `sent` with each bidirectional SDF filter that names an ID alone given
-    /// that ID's Flow Description; `None` when an ID is unknown, or BID is set
-    /// with neither a Flow Description nor an ID.
+    /// `sent` with each bidirectional SDF filter that has an ID given that ID's
+    /// current Flow Description, whether it carried one or named the ID alone;
+    /// `None` when an ID is unknown, or BID is set with neither a Flow
+    /// Description nor an ID.
     fn resolved(
         &self,
         sent: &[crate::n4_build::ParsedSdfFilter],
@@ -149,7 +167,9 @@ impl BidSdfFilters {
         use crate::n4_build::ParsedSdfFilter;
         sent.iter()
             .map(|f| {
-                if f.flags & ParsedSdfFilter::BID == 0 || f.flow_description.is_some() {
+                if f.flags & ParsedSdfFilter::BID == 0
+                    || (f.sdf_filter_id.is_none() && f.flow_description.is_some())
+                {
                     return Some(f.clone());
                 }
                 let fd = self.defs.get(&f.sdf_filter_id?)?;
