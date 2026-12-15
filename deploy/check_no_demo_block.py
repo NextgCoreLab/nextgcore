@@ -58,6 +58,10 @@ REF_ALLOW = [
     'k8s/demo-check-selftest.sh',
     # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
     'deploy/eks/lib/check-profile-features.sh',
+    # #2337: model and render the demo compose stacks on moved /24s to check
+    # them (CI only); they ship nothing.
+    'docker/rust/check-demo-nets.sh',
+    'docker/rust/test-compose-render-configs.sh',
 ]
 
 # `demo:` as a YAML mapping key (optionally quoted) at the start of a line, or
