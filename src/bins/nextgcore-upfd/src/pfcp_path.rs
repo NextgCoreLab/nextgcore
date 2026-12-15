@@ -16325,7 +16325,7 @@ mod tests {
     /// (§6.3.2.3, §6.3.3.3). An ID defined by an establishment is the session's
     /// for later modifications; one no PDR names any more is forgotten.
     #[tokio::test]
-    async fn an_bid_refusal_is_refused_2392() {
+    async fn an_unknown_sdf_filter_id_is_refused_2392() {
         let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
         let rule_failure = |pdr: u16| {
             (
