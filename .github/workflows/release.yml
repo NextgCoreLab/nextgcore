@@ -39,10 +39,20 @@ on:
         required: true
         type: boolean
         default: true
+      # #2367: the way to the images of a release whose run failed after it
+      # pushed the tag. That run's publish jobs were skipped, a new dispatch
+      # stops at the existing tag, and the tag push started nothing.
+      publish_only:
+        description: "Release nothing: publish the Docker Hub images of the EXISTING tag `version`. validated_run_id and paired_version are not read."
+        required: false
+        type: boolean
+        default: false
   # #420: a pushed version tag publishes that tag's images to Docker Hub. The
   # tag `release` creates below is pushed with GITHUB_TOKEN, which starts no
   # workflow (a GitHub Actions rule), so a dispatched release publishes in its
   # own run instead (the publish-* jobs below); the two paths never both fire.
+  # A dispatch with publish_only is the third path: no release, the publish
+  # jobs for a tag that already exists (#2367).
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
@@ -54,8 +64,9 @@ permissions:
 jobs:
   release:
     name: Release nextgcore
-    # A tag push has no release to cut: the tag already exists.
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # A tag push has no release to cut: the tag already exists. Neither has a
+    # dispatch with publish_only (#2367).
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_only }}
     runs-on: ubuntu-latest
     steps:
       # Full history: the notes are generated from `git log <prev-tag>..<sha>`,
@@ -83,6 +94,7 @@ jobs:
             echo "choose a new version or delete the tag deliberately."
             echo "If the run that pushed it failed before it finished, see"
             echo "docs/ci-and-release.md, \"If a release run fails after its push\"."
+            echo "To publish the images of the tag as it is, dispatch with publish_only (#2367)."
             exit 1
           fi
           echo "tag ${tag} is free."
@@ -158,22 +170,43 @@ jobs:
             # the version bump of an earlier run, which pushed it and then failed
             # before it pushed the tag. No CI run finishes that release, so this
             # case must not get the advice further down.
+            # #2372: it is recognised by what it changes, not only by its
+            # subject and the file it touches. Its whole diff must be the one
+            # line the bump step edits: one hunk, at the validated commit's
+            # [workspace.package] version line, one `version = "..."` line out
+            # and one in. A commit with the bump's subject that changes anything
+            # else (a dependency, say) is a person's, no CI run validated it,
+            # and it gets the ordinary refusal.
             bump=no
             case "$(git log -1 --format=%s HEAD)" in
               "chore(release): nextgcore "*)
+                at=$(git show "${core}:src/Cargo.toml" | awk '
+                  /^\[workspace\.package\]/ { p = 1 }
+                  p && !n && /^version = / { n = NR }
+                  END { print n }') || at=
+                hunks=$(git diff -U0 --no-color --no-ext-diff "$core" HEAD -- src/Cargo.toml | awk '
+                  /^@@ / { body = 1; print $1, $2, $3, $4; next }
+                  body && /^[-+]version = "[^"]*"$/ { print substr($0, 1, 1) "version"; next }
+                  body { print "other" }') || hunks=
                 if [ "$(git rev-list --parents -n 1 HEAD)" = "${head} ${core}" ] \
                   && [ "$(git diff --name-only "$core" HEAD)" = src/Cargo.toml ] \
+                  && [ -n "$at" ] \
+                  && [ "$hunks" = "$(printf '@@ -%s +%s @@\n-version\n+version' "$at" "$at")" ] \
                   && [ -z "$(git tag --points-at HEAD)" ]; then
                   bump=yes
                 fi ;;
             esac
             if [ "$bump" = yes ]; then
+              bumped=$(git show HEAD:src/Cargo.toml | sed -n "${at}p")
+              bumped=${bumped#'version = "'}
+              bumped=${bumped%'"'}
               echo "::error::${{ github.ref_name }} is at ${head}, the version-bump commit an earlier run of this workflow pushed on top of the validated commit ${core}. It has no tag: that release was not finished. A new ci.yml run does not finish it; this step's log says what to do."
               git log -1 --oneline HEAD
-              echo "This commit changes only src/Cargo.toml, its parent is the validated commit and no"
-              echo "tag points at it: an earlier run pushed it and failed before it pushed the tag."
-              echo "Validating this commit and dispatching again would not finish that release:"
-              echo "the version is already in src/Cargo.toml, so the run would have nothing to commit."
+              echo "This commit changes only the version in src/Cargo.toml, to ${bumped}. Its parent is"
+              echo "the validated commit and no tag points at it: an earlier run pushed it and failed"
+              echo "before it pushed the tag. Validating this commit and dispatching again would not"
+              echo "finish that release: a run for ${bumped} would have nothing to commit, and a run for"
+              echo "another version would release on top of this bump and leave ${bumped} untagged."
               echo "Finish the release by hand, or undo the bump and start again. Both are in"
               echo "docs/ci-and-release.md, under \"If a release run fails after its push\"."
               exit 1
@@ -198,21 +231,31 @@ jobs:
           echo "run_url=${run_url}" >> "$GITHUB_OUTPUT"
           echo "Validated pair: nextgcore ${core} / nextgsim ${sim}"
 
+      # The notes cover the commits since the previous RELEASE (#2364): the
+      # highest X.Y.Z tag in the history of the validated commit.
+      # - Not a pre-release tag. "First publish" in docs/ci-and-release.md has
+      #   the operator push one (0.2.0-rc.1) as a rehearsal; taken as the
+      #   previous tag, it leaves the notes empty when it is on the validated
+      #   commit, and lists only the commits since the rehearsal otherwise.
+      # - Not a tag outside that history, such as a patch release on another
+      #   branch: the notes would say "Changes since" a release this one does
+      #   not contain.
       - name: Determine the previous tag
         id: prev
         run: |
           set -euo pipefail
-          # Most recent tag by creation date, which is what "since the last
-          # release" means. `--sort=-creatordate` rather than version sort: a
-          # version sort would pick 0.10.0 over 0.9.0 correctly but mis-order any
-          # tag that is not strictly semver, and this repo's history has both.
-          prev=$(git tag --list --sort=-creatordate | head -n 1 || true)
+          core='${{ steps.pair.outputs.nextgcore_sha }}'
+          # Version order, not creation date. With only X.Y.Z tags left there
+          # is nothing a version sort mis-orders (0.10.0 is after 0.9.0), and a
+          # tag created late on an old commit is not taken for the latest.
+          prev=$(git tag --list --merged "$core" --sort=-v:refname \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
           if [ -z "$prev" ]; then
-            echo "::error::no previous tag found; cannot scope release notes."
+            echo "::error::no release tag (X.Y.Z) in the history of ${core}; cannot scope release notes."
             exit 1
           fi
           echo "tag=${prev}" >> "$GITHUB_OUTPUT"
-          echo "previous tag: ${prev}"
+          echo "previous release: ${prev}"
 
       # Grouped by conventional-commit prefix. 158 fix / 50 feat / 15 docs across
       # the 347 commits since 0.1.0, and 144 carry a (#NNN) PR number -- so the
@@ -368,9 +411,11 @@ jobs:
   # built from the VERSION TAG, pushed as <namespace>/<image>:<version>, and
   # :latest moved only after every versioned push succeeded.
   #
-  # WHEN. Only for a version tag: a pushed x.y.z tag, or the tag a non-dry-run
-  # dispatch of `release` above just created. Never from a PR, a branch or the
-  # nightly, so `latest` always means "the last release".
+  # WHEN. Only for a version tag: a pushed x.y.z tag, the tag a non-dry-run
+  # dispatch of `release` above just created, or the existing tag a dispatch
+  # with publish_only names (#2367; with dry_run the gate checks and reports,
+  # and publishes nothing). Never from a PR, a branch or the nightly, so
+  # `latest` always means "the last release".
   #
   # CREDENTIALS. The repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN
   # (a Docker Hub access token with push scope, not a password). The optional
@@ -382,9 +427,12 @@ jobs:
   publish-gate:
     name: Docker Hub publish gate
     needs: release
+    # With publish_only the release job is skipped, and the tag must exist:
+    # the checkout below fails otherwise, before anything is published.
     if: >-
       ${{ !cancelled() && (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && needs.release.result == 'success' && !inputs.dry_run)) }}
+      (github.event_name == 'workflow_dispatch' && (inputs.publish_only ||
+      (needs.release.result == 'success' && !inputs.dry_run)))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -411,6 +459,9 @@ jobs:
           # Whether the secrets are SET, never their values.
           HAS_USERNAME: ${{ secrets.DOCKERHUB_USERNAME != '' }}
           HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          # true only for a publish_only dispatch with dry_run: a release that
+          # gets here was not a dry run, and a tag push has no inputs.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
           if [ "$HAS_USERNAME" != true ] || [ "$HAS_TOKEN" != true ]; then
@@ -450,6 +501,16 @@ jobs:
             fi
             echo "::warning::pre-release ${VERSION} names no nextgsim sha; Dockerfile.builder uses nextgsim main. The published images hold only nextgcore binaries."
             sim=main
+          fi
+          # #2367: a publish_only dispatch with dry_run stops here, after every
+          # check above, and the publish jobs are skipped.
+          if [ "$DRY_RUN" = true ]; then
+            {
+              echo "### DRY RUN: nothing was published"
+              echo "Would publish $(jq '.images | length' docker/release-images.json) images as ${VERSION} (latest: ${latest}) from $(git rev-parse HEAD)."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           {
             echo "enabled=true"
