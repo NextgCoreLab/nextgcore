@@ -42,6 +42,10 @@
 #   ENABLE_DATAPLANE   default true (the e2e needs the data-plane UPF)
 #   EPHEMERAL_STORAGE  default true (devtest1 has no EBS CSI StorageClass)
 #   CORE_IMAGE_TAG / SIM_IMAGE_TAG / UE_IMAGE_TAG / IMAGE_TAG   passed to deploy-eks.sh
+#   REGISTRY / REPO_PREFIX   passed to deploy-eks.sh. On kind, the registry the
+#                      nodes pull from (localhost:5002, say): a REGISTRY that is
+#                      not ECR needs no aws CLI or AWS credentials (#2343,
+#                      deploy/eks/overlays/README.md)
 #   DEMO_VARIANT       optional [a-z0-9-]+: a scenario arm that is not a mode
 #                      (for example a fault injected by the scenario). Passed to
 #                      scenario.sh, recorded in verdict.txt, and the artefacts go

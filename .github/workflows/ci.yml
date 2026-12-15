@@ -893,6 +893,9 @@ jobs:
           # the render and named by its certificate (lib/smf_instance_id.py).
           (cd deploy/eks/lib && python3 -m unittest -v test_smf_instance_id)
           deploy/eks/lib/test-rollout-wait.sh
+          # #2343: deploy-eks.sh asks aws for nothing unless the registry is
+          # ECR, so a kind deploy needs no aws CLI or AWS credentials.
+          deploy/eks/lib/test-deploy-preflight.sh
           # k8s/demo-check.sh against a fake cluster: the private kubeconfig is
           # removed on every exit path, every artefact is scrubbed, and a
           # surviving token fails the run.

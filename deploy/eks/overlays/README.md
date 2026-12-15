@@ -49,6 +49,28 @@ go to `<key>/<mode>+<variant>/`.
 
 Read its header for the knobs (`KUBE_CONTEXT`, `KEEP`, image tags).
 
+**Local kind: the registry (#2343).** `deploy-eks.sh` points every image at
+`${REGISTRY}/${REPO_PREFIX}/<name>:<tag>` (`REPO_PREFIX` defaults to `nextg`)
+with `imagePullPolicy: Always`, so the kind nodes must pull from a registry;
+`kind load docker-image` is not enough.
+- With `REGISTRY` set to anything other than an ECR host (`*.amazonaws.com`),
+  `deploy-eks.sh` needs no aws CLI and no AWS credentials. Unset, it defaults
+  to the AWS account's ECR registry and asks aws for the account.
+- kind's [local registry recipe](https://kind.sigs.k8s.io/docs/user/local-registry/)
+  sets one up: a `registry:2` container on `127.0.0.1:5002`, joined to the
+  `kind` network, and the containerd registry config on each node that sends
+  `localhost:5002` to it. The cluster must be created with that recipe's
+  `containerdConfigPatches`, which `k8s/kind-config.yaml` does not carry.
+- `build-and-push.sh` pushes to ECR only. For kind, tag and push the images
+  yourself, as `localhost:5002/nextg/<name>:<tag>`, at the tags
+  `deploy-eks.sh` derives (`lib/image-tag.sh`) or the ones you pass
+  (`CORE_IMAGE_TAG`, `SIM_IMAGE_TAG`).
+
+```bash
+REGISTRY=localhost:5002 KUBE_CONTEXT=kind-<name> KIND_SKIP_INTERNET_TCP=true \
+  k8s/demo-check.sh <key> <mode>
+```
+
 **Host sleep (#2336).** A host that sleeps freezes the cluster (kind's nodes,
 inside Docker Desktop's VM on a Mac) for as long as it sleeps, and the run then
 fails with a reason that looks like the demo's ("no PDU session"). Before the

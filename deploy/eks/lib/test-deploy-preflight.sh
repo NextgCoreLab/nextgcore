@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Self-test of deploy-eks.sh's preflight (#2343): only an ECR registry needs the
+# aws CLI and AWS credentials. Runs a copy of deploy/eks up to its confirmation
+# prompt, answers no, and reads what it asked aws for. The kubectl stub has a
+# kind context and no live objects; the aws stub logs every call and answers
+# sts get-caller-identity (STUB_AWS_FAIL: it fails, as with expired
+# credentials).
+#
+#   REGISTRY=localhost:5002 (local kind)  aws never runs; the prompt shows
+#                                         localhost:5002/nextg; exit 0 (aborted)
+#   REGISTRY=localhost:5002, aws failing  the same: its credentials do not matter
+#   REGISTRY unset                        aws sts get-caller-identity runs; the
+#                                         prompt shows the account's ECR registry
+#   REGISTRY unset, aws failing           exit 1, "AWS credentials invalid"
+#   REGISTRY=<an ECR host>                aws runs (the credentials check), and
+#                                         the prompt shows that registry
+#   REGISTRY unset, no aws on PATH        exit 1, naming the default registry
+#                                         and the REGISTRY setting for kind
+# Needs bash (3.2 or later) and python3 (lib/live_modes.py), no cluster.
+# shellcheck disable=SC2016,SC2034  # check() evals its single-quoted conditions
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EKS="$(cd "${HERE}/.." && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "${T}"' EXIT
+mkdir -p "${T}/core/deploy" "${T}/nextgsim" "${T}/bin" "${T}/noaws"
+cp -R "${EKS}" "${T}/core/deploy/eks"
+
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "config current-context") echo "kind-nextg" ;;
+  *) echo 'Error from server (NotFound): not found' >&2; exit 1 ;;
+esac
+STUB
+cat >"${T}/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_AWS_LOG}"
+[[ -z "${STUB_AWS_FAIL:-}" ]] || { echo 'ExpiredToken' >&2; exit 254; }
+[[ "$*" == "sts get-caller-identity --query Account --output text" ]] && echo 123456789012
+STUB
+cp "${T}/bin/kubectl" "${T}/noaws/kubectl"
+chmod +x "${T}/bin/kubectl" "${T}/bin/aws" "${T}/noaws/kubectl"
+
+bad=0
+check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; sed 's/^/     | /' "${T}/out"; bad=1; fi; }
+# run <bin dir> [VAR=value ...]: deploy-eks.sh up to its prompt, answered "n".
+run() {
+  local bin="$1"; shift
+  : >"${T}/aws.log"
+  echo n | env -u REGISTRY -u AWS_REGION -u AWS_DEFAULT_REGION -u DRY_RUN \
+    PATH="${bin}:${PATH}" STUB_AWS_LOG="${T}/aws.log" IMAGE_TAG=t1 PROFILE=5g "$@" \
+    "${BASH}" "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
+  rc=$?
+}
+
+run "${T}/bin" REGISTRY=localhost:5002
+check "kind registry: aws never runs" '[[ ! -s ${T}/aws.log ]]'
+check "kind registry: the prompt names localhost:5002, then aborts (exit 0)" \
+  '[[ ${rc} == 0 ]] && grep -q "registry       : localhost:5002/nextg$" "${T}/out" && grep -qx "aborted." "${T}/out"'
+run "${T}/bin" REGISTRY=localhost:5002 STUB_AWS_FAIL=1
+check "kind registry, AWS credentials expired: aws never runs, exit 0" \
+  '[[ ${rc} == 0 && ! -s ${T}/aws.log ]] && grep -qx "aborted." "${T}/out"'
+
+run "${T}/bin"
+check "no REGISTRY: aws names the account, the prompt its ECR registry" \
+  '[[ ${rc} == 0 ]] && grep -qx "sts get-caller-identity --query Account --output text" "${T}/aws.log" && grep -q "registry       : 123456789012.dkr.ecr.us-west-2.amazonaws.com/nextg$" "${T}/out"'
+run "${T}/bin" STUB_AWS_FAIL=1
+check "no REGISTRY, AWS credentials expired: exit 1 before the prompt" \
+  '[[ ${rc} == 1 ]] && grep -q "AWS credentials invalid or expired" "${T}/out" && ! grep -q "registry       :" "${T}/out"'
+run "${T}/bin" REGISTRY=210987654321.dkr.ecr.eu-west-1.amazonaws.com
+check "an ECR REGISTRY: aws checks the credentials, the prompt keeps that registry" \
+  '[[ ${rc} == 0 ]] && grep -q "^sts get-caller-identity" "${T}/aws.log" && grep -q "registry       : 210987654321.dkr.ecr.eu-west-1.amazonaws.com/nextg$" "${T}/out"'
+# A PATH holding no aws at all: the stub's directory only, plus the system's.
+run_noaws() {
+  echo n | env -u REGISTRY -u DRY_RUN PATH="${T}/noaws:/usr/bin:/bin" IMAGE_TAG=t1 PROFILE=5g \
+    "$@" bash "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
+  rc=$?
+}
+if PATH="/usr/bin:/bin" command -v python3 >/dev/null && ! PATH="/usr/bin:/bin" command -v aws >/dev/null; then
+  run_noaws
+  check "no REGISTRY and no aws: exit 1, naming the default registry and REGISTRY for kind" \
+    '[[ ${rc} == 1 ]] && grep -q "aws not found. It is needed for the default ECR registry; on kind, set REGISTRY" "${T}/out"'
+  run_noaws REGISTRY=localhost:5002
+  check "kind registry and no aws: exit 0 at the prompt" \
+    '[[ ${rc} == 0 ]] && grep -qx "aborted." "${T}/out"'
+else
+  echo "skip no-aws cases: /usr/bin:/bin has aws, or no python3"
+fi
+
+[[ ${bad} == 0 ]] && echo "deploy-eks preflight self-test ok"
+exit "${bad}"
