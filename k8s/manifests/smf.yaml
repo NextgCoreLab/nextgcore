@@ -146,6 +146,9 @@ spec:
             - name: NEXTGCORE_NRF_TLS_SERVER_NAME
               value: nrf
             # Pinned to the urn:uuid of smf.crt (docker/rust/certs/nf-identities.txt).
+            # Unique in the pod network and kept across restarts (#2331): this is
+            # nextg-system's; deploy-eks.sh gives another namespace's SMF its own
+            # (PROFILE_SMF_INSTANCE_ID) and issues its smf.crt for it.
             - name: NEXTGCORE_SMF_INSTANCE_ID
               value: "6b1d7e3c-0000-4000-8000-0000000005f0"
             - name: NEXTGCORE_SBI_PROFILE

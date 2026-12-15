@@ -7980,6 +7980,72 @@ async fn a_404_naming_the_sessions_own_smf_instance_releases_it_2312() {
     forget_sessions(ue);
 }
 
+/// **#2331**, the issue's fallback case under its decision (option 2): each
+/// stack's SMF has its own instance ID, kept across restarts, and the #2312 rule
+/// is unchanged. PSI 1's SMF instance is listed nowhere, so each ACTIVATING falls
+/// back to the recorded endpoint, unverified, and the SMF answering there decides:
+/// - another stack's SMF, which took the address, names its own ID: PSI 1 is kept,
+///   since the session may still live at its own SMF;
+/// - the session's own SMF, restarted without its state under its pinned ID:
+///   PSI 1 is released, and the Accept reports it inactive;
+/// - the session's own SMF, restarted without a pinned ID, is a new instance under
+///   a generated ID: PSI 1 is kept as a failed re-activation, which is why a
+///   lost session is released only with a pinned ID.
+///
+/// REVERT-VERIFIED: requiring a verified endpoint as well (option 1), the pinned
+/// restart's 404 keeps PSI 1; trusting the 404 whatever its producer, the other
+/// stack's releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_404_releases_only_for_the_sessions_own_stable_smf_id_2331() {
+    const OWN: &str = "6b1d7e3c-2331-4000-8000-0000000005f0";
+    const OTHER_STACK: &str = "6b1d7e3c-2331-4000-8000-0000000105f0";
+    const REGENERATED: &str = "9f0c2d4e-2331-4b6a-9d1e-3a7c5b2e8f40";
+    let mut stand_ins = Vec::new();
+    for producer in [OTHER_STACK, OWN, REGENERATED] {
+        stand_ins.push(activating_smf_as(Some(producer)).await);
+    }
+    let _env = super::SmfEnvGuard::acquire(OLD_SMF_POD.1).await;
+    let mut server = capturing_ngap_server().await;
+    let kept_octets = PSI1_KEPT.to_vec();
+    let released_octets = vec![
+        0x7E, 0x00, 0x4E, 0x50, 0x02, 0x00, 0x00, 0x26, 0x02, 0x02, 0x00,
+    ];
+    for (i, (what, released)) in [
+        ("another stack's SMF", false),
+        ("its own SMF under its pinned ID", true),
+        ("its own SMF under a generated ID", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, port, calls) = &stand_ins[i];
+        let (ue, ran) = (7_233_101u64 + i as u64, 2331 + i as u32);
+        let smf = SessionSmf {
+            endpoint: ("127.0.0.1".to_string(), *port),
+            instance: Some(OWN.to_string()),
+            shared: false,
+        };
+        ue_with_psi1_at(&mut server, ue, ran, &format!("gone-2331-{i}"), *port, smf);
+
+        let sent = connected_service_request(&mut server, ue, ran, Some(1 << 1)).await;
+
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            1,
+            "{what}: the fallback was dialled"
+        );
+        let want = if released {
+            &released_octets
+        } else {
+            &kept_octets
+        };
+        assert_eq!(&standalone_accept_plain(&sent, ue), want, "{what}");
+        assert_eq!(holds_session(&server, ue, 1), !released, "{what}");
+        server.forget_ue(ue);
+        forget_sessions(ue);
+    }
+}
+
 /// **#2312, R1's n1 on #2311.** PSI 1 has no recorded SMF instance and is not
 /// shared: what a session restored from a store record written before #2309 looks
 /// like (its old pod IP, `smf_shared` defaulted). The configured `SMF_SBI_ADDR`

@@ -49,6 +49,10 @@ nextg_load_profile() {
   PROFILE_HNET_SECRET=false
   PROFILE_DATAPLANE_DEPLOYMENT=""
   PROFILE_DATAPLANE_PATCH=""
+  # #2331: the SMF's nfInstanceId in this profile's namespace (lib/smf_instance_id.py).
+  # Empty keeps the base manifests' (the smf row of nf-identities.txt), which only
+  # one namespace of a cluster may use: every namespace shares the pod network.
+  PROFILE_SMF_INSTANCE_ID=""
   # shellcheck disable=SC2317  # defaults, overridden by profile.env
   profile_rollout() { :; }
   # shellcheck disable=SC2317

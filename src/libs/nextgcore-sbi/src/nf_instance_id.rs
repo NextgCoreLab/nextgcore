@@ -41,7 +41,8 @@
 //!
 //! The resolved value is a bare UUID, not the `"amf-<uuid>"` form some daemons
 //! used: TS 29.571 types `NfInstanceId` as a UUID, and a prefixed string is not
-//! one.
+//! one. A pinned value is taken as it is; a daemon that refuses to start on one
+//! that is not a UUID checks it with [`checked_nf_instance_id`] (#2331).
 
 use crate::types::NfType;
 use std::sync::OnceLock;
@@ -175,6 +176,62 @@ pub fn is_resolved() -> bool {
     NF_INSTANCE_ID.get().is_some()
 }
 
+/// #2331: whether `id` is an `NfInstanceId` (TS 29.571 §5.3.2): a UUID version 4
+/// in the string form of RFC 9562 §4, 8-4-4-4-12 hexadecimal digits, the 13th
+/// digit `4` (the version, §4.2) and the 17th one of `8`, `9`, `a`, `b` (the
+/// variant, §4.1). The digits may be in either case: RFC 9562 §4 reads them case
+/// insensitively. The `nfinst` of a `3gpp-Sbi-Producer-Id` (TS 29.500 §5.2.3.2.8)
+/// is this ID, so a value that is not one breaks that header's syntax.
+pub fn is_nf_instance_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+        && b[14] == b'4'
+        && matches!(b[19].to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b')
+}
+
+/// #2331: this NF's [`nf_instance_id`], or why it cannot be its ID: a pinned value
+/// that is not an `NfInstanceId` ([`is_nf_instance_id`]). The error names the
+/// source that pinned it. A generated ID is always one.
+///
+/// Peers key this NF by its ID (the NRF registry, a CCA, the
+/// `3gpp-Sbi-Producer-Id` an AMF trusts a lost context on), so a daemon calls
+/// this at startup, before anything else reads the ID, and refuses to start on
+/// an error.
+pub fn checked_nf_instance_id(nf_type: NfType) -> Result<&'static str, String> {
+    let id = nf_instance_id(nf_type);
+    match refusal(id, nf_type, non_empty_env) {
+        None => Ok(id),
+        Some(why) => Err(why),
+    }
+}
+
+/// [`checked_nf_instance_id`]'s verdict on `id`: `None` for an `NfInstanceId`,
+/// else why not, naming the first source in [`nf_instance_id`]'s precedence that
+/// holds `id`. `env` reads one variable. A value no variable holds was seeded.
+fn refusal(id: &str, nf_type: NfType, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if is_nf_instance_id(id) {
+        return None;
+    }
+    let source = std::iter::once(ANY_NF_INSTANCE_ID_ENV.to_string())
+        .chain(std::iter::once(type_env_var(nf_type)))
+        .chain(legacy_type_env_var(nf_type).map(str::to_string))
+        .find(|var| env(var).as_deref() == Some(id))
+        .unwrap_or_else(|| "--nf-instance-id".to_string());
+    Some(format!(
+        "nfInstanceId {id:?}, pinned by {source}, is not a UUID version 4 (TS 29.571 \
+         §5.3.2 NfInstanceId, RFC 9562 §4): the {} would register under it at the NRF \
+         and name itself by it in every 3gpp-Sbi-Producer-Id (TS 29.500 §5.2.3.2.8). \
+         Set {source} to a UUID version 4, for example {}, unique in the network and \
+         kept across restarts",
+        nf_type.to_str(),
+        uuid::Uuid::new_v4()
+    ))
+}
+
 fn non_empty_env(key: &str) -> Option<String> {
     let raw = std::env::var(key).ok()?;
     let trimmed = raw.trim();
@@ -240,6 +297,160 @@ mod tests {
         );
         assert_eq!(legacy_type_env_var(NfType::Smf), None);
         assert_eq!(per_type_pin(NfType::Smf, env(&[])), None);
+    }
+
+    /// #2331: an `NfInstanceId` is a UUID version 4 in RFC 9562's string form, in
+    /// either case. The shipped pins and a generated ID are; a name, another
+    /// version or variant, the nil UUID and RFC 9562's other spellings are not.
+    ///
+    /// REVERT-VERIFIED: without the version check "version 1" fails, without the
+    /// variant check "variant 110" fails, and checking hex digits case-sensitively
+    /// fails "upper case".
+    #[test]
+    fn an_nf_instance_id_is_a_uuid_version_4_2331() {
+        let generated = uuid::Uuid::new_v4().to_string();
+        for (id, what) in [
+            (
+                "6b1d7e3c-0000-4000-8000-0000000005f0",
+                "the base stack's SMF",
+            ),
+            (
+                "6b1d7e3c-0456-4000-8000-0000000005f0",
+                "the n2ho stack's SMF",
+            ),
+            ("54804518-4191-46B3-955C-AC631F953ED8", "upper case"),
+            ("54804518-4191-46b3-a55c-ac631f953ed8", "variant 10, a"),
+            ("54804518-4191-46b3-955c-ac631f953ed8", "variant 10, 9"),
+            ("54804518-4191-46b3-b55c-ac631f953ed8", "variant 10, b"),
+            (generated.as_str(), "generated"),
+        ] {
+            assert!(is_nf_instance_id(id), "{what}: {id}");
+        }
+        for (id, what) in [
+            ("", "empty"),
+            ("smf-1", "a name"),
+            (
+                "amf-6b1d7e3c-0000-4000-8000-000000000af0",
+                "the old prefixed form",
+            ),
+            ("6b1d7e3c000040008000000000005f00", "no hyphens"),
+            ("{6b1d7e3c-0000-4000-8000-0000000005f0}", "braced"),
+            ("urn:uuid:6b1d7e3c-0000-4000-8000-0000000005f0", "a URN"),
+            ("6b1d7e3c-0000-1000-8000-0000000005f0", "version 1"),
+            ("6b1d7e3c-0000-7000-8000-0000000005f0", "version 7"),
+            ("6b1d7e3c-0000-4000-c000-0000000005f0", "variant 110"),
+            ("6b1d7e3c-0000-4000-7000-0000000005f0", "variant 0"),
+            ("00000000-0000-0000-0000-000000000000", "nil"),
+            ("6b1d7e3c-0000-4000-8000-00000000g5f0", "not hex"),
+            (
+                "6b1d7e3c0-000-4000-8000-0000000005f0",
+                "a hyphen out of place",
+            ),
+            ("6b1d7e3c-0000-4000-8000-0000000005f00", "37 characters"),
+            ("6b1d7e3c-0000-4000-8000-0000000005f", "35 characters"),
+            ("6b1d7e3c-0000-4000-8000-00000000é5f", "not ASCII"),
+        ] {
+            assert!(!is_nf_instance_id(id), "{what}: {id}");
+        }
+    }
+
+    /// #2331: a pinned ID that is not an `NfInstanceId` is refused, naming what
+    /// pinned it in [`nf_instance_id`]'s precedence; a valid one is not, whatever
+    /// pinned it.
+    ///
+    /// REVERT-VERIFIED: looking at the per-type variable before
+    /// `NEXTGCORE_NF_INSTANCE_ID`, "both set to one value" fails; naming the first
+    /// variable set rather than the one holding the ID, "seeded over set
+    /// variables" fails.
+    #[test]
+    fn a_pin_that_is_not_a_uuid_is_refused_naming_its_source_2331() {
+        let env = |set: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                set.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let why = refusal(
+            "smf-1",
+            NfType::Smf,
+            env(&[("NEXTGCORE_SMF_INSTANCE_ID", "smf-1")]),
+        )
+        .expect("refused");
+        assert!(
+            why.starts_with(
+                "nfInstanceId \"smf-1\", pinned by NEXTGCORE_SMF_INSTANCE_ID, is not a UUID \
+                 version 4 (TS 29.571 §5.3.2 NfInstanceId"
+            ),
+            "{why}"
+        );
+        assert!(why.contains("the SMF would register"), "{why}");
+        assert!(why.contains("Set NEXTGCORE_SMF_INSTANCE_ID to"), "{why}");
+        let both = env(&[
+            ("NEXTGCORE_NF_INSTANCE_ID", "any"),
+            ("NEXTGCORE_SMF_INSTANCE_ID", "smf"),
+        ]);
+        assert!(
+            refusal("any", NfType::Smf, both)
+                .expect("refused")
+                .contains("pinned by NEXTGCORE_NF_INSTANCE_ID,"),
+            "both set"
+        );
+        // The resolver reads NEXTGCORE_NF_INSTANCE_ID first, so that is the one in
+        // effect when both hold the value.
+        let same = env(&[
+            ("NEXTGCORE_NF_INSTANCE_ID", "smf-1"),
+            ("NEXTGCORE_SMF_INSTANCE_ID", "smf-1"),
+        ]);
+        assert!(
+            refusal("smf-1", NfType::Smf, same)
+                .expect("refused")
+                .contains("pinned by NEXTGCORE_NF_INSTANCE_ID,"),
+            "both set to one value"
+        );
+        assert!(
+            refusal(
+                "old",
+                NfType::Mbsmf,
+                env(&[("NEXTGCORE_MBSMF_INSTANCE_ID", "old")])
+            )
+            .expect("refused")
+            .contains("pinned by NEXTGCORE_MBSMF_INSTANCE_ID,"),
+            "the legacy name"
+        );
+        assert!(
+            refusal("seeded", NfType::Nrf, env(&[]))
+                .expect("refused")
+                .contains("pinned by --nf-instance-id,"),
+            "seeded"
+        );
+        // A seed wins over both variables, so a value neither holds was seeded.
+        let set = env(&[
+            ("NEXTGCORE_NF_INSTANCE_ID", "any"),
+            ("NEXTGCORE_NRF_INSTANCE_ID", "nrf"),
+        ]);
+        assert!(
+            refusal("seeded", NfType::Nrf, set)
+                .expect("refused")
+                .contains("pinned by --nf-instance-id,"),
+            "seeded over set variables"
+        );
+        let valid = env(&[(
+            "NEXTGCORE_SMF_INSTANCE_ID",
+            "6b1d7e3c-0000-4000-8000-0000000005f0",
+        )]);
+        assert_eq!(
+            refusal("6b1d7e3c-0000-4000-8000-0000000005f0", NfType::Smf, valid),
+            None
+        );
+        assert_eq!(
+            refusal(
+                "54804518-4191-46B3-955C-AC631F953ED8",
+                NfType::Amf,
+                env(&[])
+            ),
+            None
+        );
     }
 
     /// An empty pin must fall through rather than register this NF under "".

@@ -1083,6 +1083,19 @@ async fn main() -> Result<()> {
     .init();
     // #1004 review: an unset clock makes a wrong PFCP Recovery Time Stamp.
     nextgcore_pfcp::recovery_time::check_local_clock().map_err(|e| anyhow::anyhow!(e))?;
+    // #2331: an AMF releases a PDU session on a 404 CONTEXT_NOT_FOUND whose
+    // 3gpp-Sbi-Producer-Id names the session's SMF instance (#2312), so this ID
+    // must be an NfInstanceId, unique in the network and kept across restarts.
+    // Resolved here, before anything else reads it: a pin
+    // (NEXTGCORE_SMF_INSTANCE_ID or NEXTGCORE_NF_INSTANCE_ID; smfd has no flag and
+    // no config key for it) that is not a UUID version 4 stops the start.
+    let nf_instance_id =
+        nextgcore_sbi::nf_instance_id::checked_nf_instance_id(nextgcore_sbi::types::NfType::Smf)
+            .map_err(|why| {
+                log::error!("{why}");
+                anyhow::anyhow!(why)
+            })?;
+    log::info!("SMF nfInstanceId {nf_instance_id}");
     // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
     let _otel = nextgcore_metrics::otel::init_otel(
         nextgcore_metrics::otel::OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(
