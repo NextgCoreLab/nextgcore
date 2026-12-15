@@ -4427,11 +4427,12 @@ async fn an_initiated_modification(sm_context_ref: &str, n2_bytes: &[u8]) -> Sbi
 const DC_TUNNEL_FAR_BASE: u32 = 0x70;
 
 /// The session's dedicated flows with a downlink PDR of their own (`0x30 + EBI`, #583):
-/// `(QFI, downlink filters)`, the default flow (`default_qfi`) excluded.
-fn dedicated_dl_flows(sess: &context::SmfSess, default_qfi: Option<u8>) -> Vec<(u8, Vec<String>)> {
+/// `(QFI, downlink filters)`. #2395: those the EPS→5GS execution installed
+/// (`dedicated_dl_ebis`), which are the PDRs the UPF holds; the default flow is not one.
+fn dedicated_dl_flows(sess: &context::SmfSess) -> Vec<(u8, Vec<String>)> {
     eps_to_5gs::session_bearers(sess)
         .iter()
-        .filter(|b| Some(b.ebi) != default_qfi)
+        .filter(|b| sess.dedicated_dl_ebis.contains(&b.ebi))
         .filter_map(|b| {
             let f = eps_to_5gs::downlink_filters(b);
             (!f.is_empty()).then_some((b.ebi, f))
@@ -4442,7 +4443,11 @@ fn dedicated_dl_flows(sess: &context::SmfSess, default_qfi: Option<u8>) -> Vec<(
 /// #619 review: a split PDU session (#582) collapses onto FAR 2 when its downlink moves as
 /// one tunnel -- a path switch, an N2 handover's execution, or a re-activation. Each
 /// additional tunnel's FAR (`dc_tunnel_fars`) is removed and every dedicated flow's DL PDR
-/// re-created on FAR 2, in the same modification as the Update FAR 2.
+/// moved onto FAR 2 by an Update PDR, in the same modification as the Update FAR 2.
+/// #2395: an Update, not a Remove and a Create of the same PDR id: TS 29.244 §6.3.3.2,
+/// *"The CP function shall not include multiple updates in a PFCP Modification Request
+/// message, e.g. Create PDR, Update PDR and Remove PDR, for the same rule identified by
+/// the Rule ID"*.
 ///
 /// The SMF has to say so: upfd keeps a FAR created with a tunnel of its own where it
 /// points when the session's tunnel moves (a dedicated EPS bearer's S5/S8-U tunnel needs
@@ -4451,21 +4456,13 @@ fn split_collapse(sess: &context::SmfSess, params: &mut n4_build::SessionModific
     if sess.dc_tunnel_fars.is_empty() {
         return;
     }
-    let default_qfi = sess
-        .sm_context_ref
-        .as_deref()
-        .and_then(lookup_policy_binding)
-        .map(|b| b.qfi);
     let ue_ip = sess.ipv4_addr.map(|a| a.octets());
     params
         .remove_far_ids
         .extend(sess.dc_tunnel_fars.iter().copied());
-    for (ebi, filters) in dedicated_dl_flows(sess, default_qfi) {
+    for (ebi, filters) in dedicated_dl_flows(sess) {
         params
-            .remove_pdr_ids
-            .push(eps_to_5gs::dedicated_dl_pdr_id(ebi));
-        params
-            .create_pdrs
+            .replace_pdrs
             .push(eps_to_5gs::dedicated_dl_pdr(ebi, &filters, ue_ip, 2));
     }
 }
@@ -4476,9 +4473,13 @@ fn split_collapse(sess: &context::SmfSess, params: &mut n4_build::SessionModific
 ///
 /// At the UPF, in ONE modification:
 /// - FAR 2 (the default flow's) is pointed at whichever tunnel carries the default QFI;
-/// - each other tunnel that carries a flow gets a FAR of its own (`0x70 + n`), replacing
-///   the ones the previous indication created;
-/// - each dedicated flow's DL PDR (`0x30 + EBI`, #583) is re-created on its tunnel's FAR.
+/// - each other tunnel that carries a flow gets a FAR of its own (`0x70 + n`): created,
+///   or updated when the previous indication created it; the previous indication's
+///   others are removed;
+/// - each dedicated flow's DL PDR (`0x30 + EBI`, #583) is updated onto its tunnel's FAR.
+///
+/// #2395: never a Remove and a Create of one rule id in the message (TS 29.244
+/// §6.3.3.2), which a repeated indication sent for FAR `0x71` and for every PDR.
 ///
 /// The Confirm Transfer confirms every flow it placed, gives one `(UL, DL)` Additional
 /// NG-U UP TNL pair per additional tunnel (the session's one N3 uplink, which the UPF
@@ -4520,10 +4521,8 @@ async fn split_pdu_session_modification(
     // The session's flows at the UPF: the default one (PDR 2 / FAR 2) and each dedicated
     // flow with a downlink PDR of its own.
     let default_qfi = lookup_policy_binding(sm_context_ref).map(|b| b.qfi);
-    let dedicated: Vec<(u8, Vec<String>)> = sess
-        .as_ref()
-        .map(|s| dedicated_dl_flows(s, default_qfi))
-        .unwrap_or_default();
+    let dedicated: Vec<(u8, Vec<String>)> =
+        sess.as_ref().map(dedicated_dl_flows).unwrap_or_default();
 
     let mut default_tunnel = None;
     let mut placed: Vec<(u8, usize)> = Vec::new(); // (dedicated QFI, tunnel index)
@@ -4563,27 +4562,37 @@ async fn split_pdu_session_modification(
 
     let ue_ip = sess.as_ref().and_then(|s| s.ipv4_addr).map(|a| a.octets());
     let ohc = |i: usize| Some((0x0100u16, tunnels[i].0, Some(tunnels[i].1), None));
+    let ohc_of = |far: u32| ohc((far - DC_TUNNEL_FAR_BASE) as usize);
+    let old_fars: Vec<u32> = sess
+        .as_ref()
+        .map(|s| s.dc_tunnel_fars.clone())
+        .unwrap_or_default();
+    let mut update_fars_activate = vec![(2, 0, ohc(default_tunnel), false)];
+    update_fars_activate.extend(
+        new_fars
+            .iter()
+            .filter(|f| old_fars.contains(f))
+            .map(|&far| (far, 0, ohc_of(far), false)),
+    );
     let params = n4_build::SessionModificationParams {
-        update_fars_activate: vec![(2, 0, ohc(default_tunnel), false)],
-        remove_far_ids: sess
-            .as_ref()
-            .map(|s| s.dc_tunnel_fars.clone())
-            .unwrap_or_default(),
+        update_fars_activate,
+        remove_far_ids: old_fars
+            .iter()
+            .copied()
+            .filter(|f| !new_fars.contains(f))
+            .collect(),
         create_fars: new_fars
             .iter()
+            .filter(|f| !old_fars.contains(f))
             .map(|&far| n4_build::FarParams {
                 far_id: far,
                 apply_action: n4_build::apply_action::FORW,
                 destination_interface: Some(0),
-                outer_header_creation: ohc((far - DC_TUNNEL_FAR_BASE) as usize),
+                outer_header_creation: ohc_of(far),
                 network_instance: None,
             })
             .collect(),
-        remove_pdr_ids: dedicated
-            .iter()
-            .map(|(e, _)| eps_to_5gs::dedicated_dl_pdr_id(*e))
-            .collect(),
-        create_pdrs: dedicated
+        replace_pdrs: dedicated
             .iter()
             .map(|(e, filters)| {
                 let far = placed
@@ -7363,8 +7372,14 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     let binding = lookup_policy_binding(sm_context_ref)?;
     let upf_seid = lookup_upf_seid(sm_context_ref)?;
     let smf_seid = smf_n4_seid_for(sm_context_ref);
-    // As at establishment (`pfcp_session_establish`): an XR 5QI's flow uses QER 2.
-    let xr = (82..=85).contains(&binding.five_qi);
+    // #2395: QER 1, the Session-AMBR QER every establishment creates, with its QFI.
+    // Whether this session's establishment also created QER 2 (an XR flow,
+    // `SessionQos::xr_flow`, decided from the policy then) is recorded nowhere, and the
+    // binding's 5QI is no guide: it follows later policy updates, and an XR flow can
+    // come from a PCC rule. A PDR naming a QER the UPF does not hold is refused (TS
+    // 29.244 §6.3.3.3), so naming QER 2 on a guess could leave the session with no
+    // uplink at all; an XR session recovered here is policed at its Session-AMBR on
+    // the uplink instead.
     let ul_pdr = n4_build::PdrParams {
         pdr_id: 1,
         precedence: 100,
@@ -7373,12 +7388,8 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
         ue_ip_address: Some((Some(binding.ue_ip), None, true)),
         outer_header_removal: Some(0),
         far_id: Some(1),
-        qer_id: Some(if xr { 2 } else { 1 }),
-        qfi: Some(if xr {
-            binding.five_qi & 0x3F
-        } else {
-            binding.qfi
-        }),
+        qer_id: Some(1),
+        qfi: Some(binding.qfi),
         urr_ids: vec![SESSION_URR_ID],
         ..Default::default()
     };
@@ -13959,8 +13970,9 @@ mod tests {
 
     use super::*;
     // #2208: the in-process end to end with two real UPFs (upfd's library),
-    // in `src/tests/iupf_e2e_tests.rs`.
-    mod iupf_e2e_tests;
+    // in `src/tests/iupf_e2e_tests.rs`. #2395: its in-process UPF (`upf`) also
+    // serves `eps_to_5gs`'s tests.
+    pub(crate) mod iupf_e2e_tests;
 
     /// #718 (revising #677): a graceful shutdown keeps the PFCP association only
     /// when durable state hands the sessions on. Without it the next incarnation
@@ -33983,6 +33995,52 @@ mod tests {
             "recorded: {recovered:?}"
         );
         assert_eq!(paged, 1, "paged");
+    }
+
+    /// #2395: the recovered PDR 1 names QER 1, the Session-AMBR QER every establishment
+    /// creates, and its QFI, whatever the binding's 5QI says. It named QER 2 when the
+    /// binding's 5QI was an XR one (82-85), but QER 2 exists only when the
+    /// establishment's policy gave an XR flow, and the binding's 5QI follows later policy
+    /// updates: a session moved to an XR 5QI after it was established had its PDR 1
+    /// re-created naming a QER the UPF never held, which the UPF refuses (TS 29.244
+    /// §6.3.3.3), leaving the session with no uplink.
+    #[tokio::test]
+    async fn a_recovered_uplink_pdr_names_the_session_qer_2395() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let upf = pfcp_path::stand_in::associated_upf().await;
+        let (amf, port, _pages) = counting_amf().await;
+        const REF: &str = "91239";
+        restore_without_endpoint(REF, "imsi-001010000091239", upf.upf_seid, port);
+        // The policy moved the session to an XR 5QI after its establishment.
+        if let Ok(ctx) = smf_self().read() {
+            if let Ok(mut m) = ctx.policy_bindings.write() {
+                m.get_mut(REF).expect("restored").five_qi = 82;
+            }
+        }
+        upf.clear_seen();
+        let smf_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        handle_pfcp_session_report(
+            &smf_sock,
+            &dldr_report_packet(context::derive_cp_n4_seid(REF), 1),
+            upf.client.peer(),
+        )
+        .await;
+        let mods = upf.modification_bodies();
+        amf.stop().await.expect("stop");
+        assert_recovery_mods(&mods);
+        let qer = |id: u8| [0x00, 0x6D, 0x00, 0x04, 0, 0, 0, id];
+        let qfi_1 = [0x00, 0x7C, 0x00, 0x01, 1];
+        assert!(
+            mods[1].windows(8).any(|w| w == qer(1)) && !mods[1].windows(8).any(|w| w == qer(2)),
+            "PDR 1 names QER 1, not QER 2: {:02x?}",
+            mods[1]
+        );
+        assert!(
+            mods[1].windows(5).any(|w| w == qfi_1),
+            "with the session's QFI 1: {:02x?}",
+            mods[1]
+        );
     }
 
     /// #1230 review 2: recovery is single-flight. A paging and an ACTIVATING for the
