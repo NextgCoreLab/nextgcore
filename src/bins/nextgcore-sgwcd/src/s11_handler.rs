@@ -523,15 +523,28 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
         return HandlerResult::Error(gtp_cause::MANDATORY_IE_MISSING);
     }
 
-    let ctx = sgwc_self();
+    allocate_forwarding_tunnels(&sgwc_self(), sgwc_ue, &requested)
+}
+
+/// Allocate the forwarding tunnels a CIDFT Request asks for, in `ctx`.
+///
+/// #2418 review R1, MINOR 2: a tunnel past the tunnel limit (#2376) refuses the whole
+/// request with "No resources available" (TS 29.274 Table 8.4-1), and the tunnels it
+/// already added go. It was skipped: the request was accepted without that
+/// endpoint, or refused 72 when none was added.
+fn allocate_forwarding_tunnels(
+    ctx: &crate::context::SgwcContext,
+    sgwc_ue: &SgwcUe,
+    requested: &[IndirectForwardingRequest],
+) -> HandlerResult {
     let Some(gtpu_addr) = ctx.gtpu_address() else {
         log::error!("No SGW-U GTP-U address configured: cannot allocate forwarding tunnels");
         return HandlerResult::Error(gtp_cause::SYSTEM_FAILURE);
     };
 
-    let mut allocated = 0usize;
-    for req in &requested {
-        let Some(bearer_id) = find_bearer_by_ebi(&ctx, sgwc_ue, req.ebi) else {
+    let mut allocated: Vec<u64> = Vec::new();
+    for req in requested {
+        let Some(bearer_id) = find_bearer_by_ebi(ctx, sgwc_ue, req.ebi) else {
             log::warn!(
                 "CIDFT Request names EBI {} which this UE does not have; skipped",
                 req.ebi
@@ -560,8 +573,16 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
                 continue;
             }
             let Some(mut tunnel) = ctx.tunnel_add(bearer_id, interface_type) else {
-                log::error!("Failed to allocate a forwarding tunnel for EBI {}", req.ebi);
-                continue;
+                log::error!(
+                    "No room for a forwarding tunnel for EBI {}: the CIDFT Request is refused \
+                     and its {} tunnel(s) removed",
+                    req.ebi,
+                    allocated.len()
+                );
+                for id in allocated {
+                    ctx.tunnel_remove(id);
+                }
+                return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
             };
             tunnel.local_teid = ctx.next_gtpu_teid();
             tunnel.local_addr = Some(gtpu_addr);
@@ -584,16 +605,19 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
                 t.remote_teid = fresh.remote_teid;
                 t.remote_ip = fresh.remote_ip;
             });
-            allocated += 1;
+            allocated.push(tunnel.id);
         }
     }
 
-    if allocated == 0 {
+    if allocated.is_empty() {
         log::error!("CIDFT Request allocated no forwarding tunnels: rejecting");
         return HandlerResult::Error(gtp_cause::SYSTEM_FAILURE);
     }
 
-    log::info!("Allocated {allocated} indirect data-forwarding tunnel(s)");
+    log::info!(
+        "Allocated {} indirect data-forwarding tunnel(s)",
+        allocated.len()
+    );
     HandlerResult::SendPfcp
 }
 
@@ -1095,6 +1119,54 @@ mod tests {
     /// A CIDFT Request with no Bearer Context is malformed (§7.2.18 makes them
     /// mandatory), so it is REJECTED rather than accepted -- which is what the old
     /// body-ignoring handler did to every request, including this one.
+    /// #2418 review R1, MINOR 2: a CIDFT Request whose second forwarding tunnel is past
+    /// the tunnel limit is refused 73, and the first one goes again. Before, the
+    /// request was accepted with the DL endpoint only.
+    #[test]
+    fn cidft_request_past_the_tunnel_limit_is_refused_no_resources_and_adds_nothing() {
+        let ctx = crate::context::SgwcContext::new();
+        // The default bearer's two tunnels and one forwarding tunnel.
+        ctx.init(crate::context::PoolLimits {
+            ue: 0,
+            sess: 0,
+            bearer: 0,
+            tunnel: 3,
+        });
+        ctx.set_gtpu_address(Some(Ipv4Addr::new(10, 11, 0, 8)));
+        let ue = ctx
+            .ue_add(&[0x48, 0x00, 0x00, 0x00, 0x00, 0x24, 0x18])
+            .unwrap();
+        let sess = ctx.sess_add(ue.id, "internet").unwrap();
+        let bearer = ctx.bearer_add(sess.id).unwrap();
+        {
+            let mut bearer = ctx.bearer_find_by_id(bearer.id).unwrap();
+            bearer.ebi = 5;
+            ctx.bearer_update(&bearer);
+        }
+        let ue = ctx.ue_find_by_id(ue.id).unwrap();
+        let tunnels = ctx.bearer_find_by_id(bearer.id).unwrap().tunnel_ids;
+
+        let requested = parse_indirect_forwarding_request(&cidft_request(5, 0xDDDD, 0xEEEE));
+        assert_eq!(requested.len(), 1);
+        let result = allocate_forwarding_tunnels(&ctx, &ue, &requested);
+        assert!(
+            matches!(
+                result,
+                HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE)
+            ),
+            "refused 73, got {result:?}"
+        );
+        assert_eq!(
+            ctx.bearer_find_by_id(bearer.id).unwrap().tunnel_ids,
+            tunnels,
+            "the forwarding tunnel added first is removed"
+        );
+        assert!(
+            ctx.tunnel_add(bearer.id, 23).is_some(),
+            "its room is free again"
+        );
+    }
+
     #[test]
     fn cidft_request_without_bearer_contexts_is_rejected() {
         use nextgcore_gtp::v2::header::{Gtp2Header, Gtp2MessageType};

@@ -146,7 +146,8 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   `global.max.ue` (see above). A Create
   Session Request past one of them is refused with No resources available (73), and the UE
   context it would have added is not kept. A Create Bearer Request past the bearer or tunnel
-  limit is refused 73 too.
+  limit is refused 73 too, and so is a Create Indirect Data Forwarding Tunnel Request past the
+  tunnel limit, with none of its tunnels kept.
 - **No advertised GTP-U address means total session rejection.** If the S11 socket is bound to a wildcard and neither `SGWC_S11_ADVERTISE` nor `SGWC_GTPU_ADVERTISE` is set, every Create Session Request is rejected with `NO_RESOURCES_AVAILABLE`.
 - **Rejection semantics on S11** (per TS 29.274 tables cited in `s11_parse.rs` comments): a missing mandatory IE triggers a response with cause `MANDATORY_IE_MISSING` plus the offending IE type; an unknown header TEID gets `CONTEXT_NOT_FOUND`; Bearer Resource, Modify Bearer and Delete Bearer Commands are relayed to the PGW over S5/S8 (#606).
 - **GTPv2-C reliability defaults** come from `Gtp2XactConfig::default()` in `libs/nextgcore-gtp/src/v2/xact.rs`: T3-RESPONSE 3 s, N3-REQUESTS 3, responses cached for 12 s so retransmitted requests are answered identically without creating duplicate sessions. N3 exhaustion marks the peer path `Failed` (TS 29.274 §7.6 per code comment); a changed peer Recovery counter logs a stale-contexts warning and resets the path to `Idle` (TS 23.007 §18 per code comment).
