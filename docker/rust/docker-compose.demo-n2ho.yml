@@ -23,15 +23,34 @@
 #
 # The addresses are the base stack's (the 5GC configs under configs/5gc/ and
 # nextgsim's config/ name them), so this stack and docker-compose.yml cannot run
-# at the same time on one host: their networks share 172.23.0.0/24.
+# at the same time on one host: their networks share 172.23.0.0/24. Nor can two
+# copies of this stack, or this one and the d443a or d445a stack, which use the
+# same subnet: Docker refuses a second network on 172.23.0.0/24 ("Pool overlaps
+# with other one on this address space"). The subnet is not a variable because
+# every NF binds and dials those addresses from its mounted config
+# (configs/5gc/*.yaml, nextgsim's gnb*.yaml), so a moved subnet would need
+# those configs moved with it (#2337).
 #
 # Prerequisites: the nextgcore-rust/* and nextgsim-{gnb,ue} images (./build.sh),
 # and the nextgsim checkout beside this repo (NEXTGSIM_DIR overrides it).
+# NEXTGCORE_TAG / NEXTGSIM_TAG pick the image tags (default latest, as the
+# d443a and d445a stacks), NEXTGCORE_IMAGE_PREFIX / NEXTGSIM_IMAGE_PREFIX the
+# names, so a stack built from one checkout runs that checkout's images (for
+# example NEXTGCORE_TAG=$(git rev-parse --short HEAD)) and not another's
+# :latest (#2337).
+#
+# The project name below is a default: `-p <name>` or COMPOSE_PROJECT_NAME
+# overrides it (in that order), and gives the stack its own containers,
+# network and volumes. Pass one per checkout; a second `up` under the same
+# name replaces the first stack. nextgsim's demo scripts pass DEMO_PROJECT as
+# `-p`.
 #
 # Usage:
 #   docker compose -f docker-compose.demo-n2ho.yml up -d
 #   docker compose -f docker-compose.demo-n2ho.yml logs -f amf gnb-west gnb-east
 #   docker compose -f docker-compose.demo-n2ho.yml down -v
+#   NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> \
+#     docker compose -p <name> -f docker-compose.demo-n2ho.yml up -d
 
 name: nextg-demo-n2ho
 
@@ -66,7 +85,7 @@ services:
   # user). Every NRF client depends on it. No network.
   # ==========================================================================
   sbi-tls:
-    image: nextgcore-rust/nrf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
     user: root
     restart: "no"
     network_mode: none
@@ -109,7 +128,7 @@ services:
       start_period: 10s
 
   nrf:
-    image: nextgcore-rust/nrf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -129,7 +148,7 @@ services:
         condition: service_healthy
 
   ausf:
-    image: nextgcore-rust/ausf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/ausf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -155,7 +174,7 @@ services:
         condition: service_healthy
 
   udm:
-    image: nextgcore-rust/udm:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/udm:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -180,7 +199,7 @@ services:
         condition: service_healthy
 
   udr:
-    image: nextgcore-rust/udr:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/udr:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -204,7 +223,7 @@ services:
         condition: service_healthy
 
   pcf:
-    image: nextgcore-rust/pcf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/pcf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -230,7 +249,7 @@ services:
         condition: service_healthy
 
   nssf:
-    image: nextgcore-rust/nssf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nssf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -252,7 +271,7 @@ services:
         condition: service_healthy
 
   bsf:
-    image: nextgcore-rust/bsf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/bsf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -274,7 +293,7 @@ services:
         condition: service_healthy
 
   amf:
-    image: nextgcore-rust/amf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/amf:${NEXTGCORE_TAG:-latest}
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
@@ -315,7 +334,7 @@ services:
         condition: service_healthy
 
   smf:
-    image: nextgcore-rust/smf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/smf:${NEXTGCORE_TAG:-latest}
     stop_grace_period: 45s
     <<: [*common, *nf-healthcheck]
     environment:
@@ -349,7 +368,7 @@ services:
         condition: service_healthy
 
   upf:
-    image: nextgcore-rust/upf:latest
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/upf:${NEXTGCORE_TAG:-latest}
     <<: *common
     privileged: true
     user: root
@@ -381,7 +400,7 @@ services:
 
   # Source gNB: nextgsim config/gnb.yaml (NCI 0x010, gNB ID 1, 172.23.0.100).
   gnb-west:
-    image: nextgsim-gnb:latest
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
     <<: *common
     environment:
       RUST_LOG: info
@@ -406,7 +425,7 @@ services:
   # Target gNB: nextgsim config/gnb-n2ho-target.yaml (NCI 0x020, gNB ID 2,
   # 172.23.0.102), 120 m east of west.
   gnb-east:
-    image: nextgsim-gnb:latest
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
     <<: *common
     environment:
       RUST_LOG: info
@@ -430,7 +449,7 @@ services:
 
   # The UE: nextgsim config/ue-n2ho.yaml, hearing both gNBs and walking west -> east.
   ue:
-    image: nextgsim-ue:latest
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
     <<: *common
     environment:
       RUST_LOG: info
