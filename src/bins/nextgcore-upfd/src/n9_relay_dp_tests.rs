@@ -56,7 +56,7 @@ fn pdr(pdr_id: u16, source_interface: u8, far_id: u32) -> DataPlanePdr {
         qer_ids: Default::default(),
         urr_ids: Vec::new(),
         outer_header_removal: Some(0),
-        sdf_rule: None,
+        sdf_rules: None,
         qfi: None,
     }
 }

@@ -31,16 +31,21 @@ fn note_source_types<'a>(
 /// rule is how the SDF-filter compilation (or the QFI, or the precedence) ends up
 /// present on one path and missing on the other.
 fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plane::DataPlanePdr {
-    // Compile SDF filter's flow description into an IpfwRule
-    let sdf_rule = p.pdi.sdf_flow_description.as_ref().and_then(|desc| {
-        match nextgcore_ipfw::compile_rule(desc) {
+    // #2392: every SDF Filter's flow description, compiled into an IpfwRule.
+    let compiled: Vec<nextgcore_ipfw::IpfwRule> = p
+        .pdi
+        .sdf_filters
+        .iter()
+        .filter_map(|f| f.flow_description.as_deref())
+        .filter_map(|desc| match nextgcore_ipfw::compile_rule(desc) {
             Ok(rule) => Some(rule),
             Err(e) => {
                 log::warn!("Failed to compile SDF filter '{desc}': {e}");
                 None
             }
-        }
-    });
+        })
+        .collect();
+    let sdf_rules = (!compiled.is_empty()).then_some(compiled);
     data_plane::DataPlanePdr {
         pdr_id: p.pdr_id,
         precedence: p.precedence,
@@ -49,7 +54,7 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
         qer_ids: p.qer_ids.clone().into(),
         urr_ids: p.urr_ids.clone(),
         outer_header_removal: p.outer_header_removal,
-        sdf_rule,
+        sdf_rules,
         qfi: p.pdi.qfi,
     }
 }
@@ -83,7 +88,7 @@ fn apply_update_pdr(pdr: &mut data_plane::DataPlanePdr, u: &crate::n4_build::Par
         };
         let fresh = data_plane_pdr_from_parsed(&parsed);
         pdr.source_interface = fresh.source_interface;
-        pdr.sdf_rule = fresh.sdf_rule;
+        pdr.sdf_rules = fresh.sdf_rules;
         pdr.qfi = fresh.qfi;
     }
     if let Some(ohr) = u.outer_header_removal {

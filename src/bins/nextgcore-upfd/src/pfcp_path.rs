@@ -2989,7 +2989,7 @@ impl PfcpServer {
         // such PDR the last OHC stands, as before.
         if let Some((teid, addr)) = parsed_pdrs
             .iter()
-            .filter(|p| p.pdi.source_interface == 1 && p.pdi.sdf_flow_description.is_none())
+            .filter(|p| p.pdi.source_interface == 1 && p.pdi.sdf_filters.is_empty())
             .filter_map(|p| p.far_id)
             .find_map(|id| {
                 parsed_fars
@@ -15381,6 +15381,153 @@ mod tests {
             senders,
             vec!["reply", "resend_cached", "send_request"],
             "a PFCP send outside the three helpers: route a response through reply()"
+        );
+    }
+
+    // ================================================================
+    // #2392-#2396: the SDF filters of a PDI, on real PFCP bytes and real packets
+    // ================================================================
+
+    /// An SDF Filter IE value carrying the Flow Description `fd` (TS 29.244 §8.2.5:
+    /// FD, a spare octet, the 2-octet length, the description).
+    fn sdf_filter_2392(fd: &str) -> Vec<u8> {
+        let mut v = vec![0x01, 0x00];
+        v.extend_from_slice(&(fd.len() as u16).to_be_bytes());
+        v.extend_from_slice(fd.as_bytes());
+        v
+    }
+
+    /// A Create PDR body: PDR `pdr_id` at `precedence` on `source_interface`
+    /// (Access on `pdr_body`'s F-TEID 0x1234, as smfd's UL SDF PDRs share PDR 1's),
+    /// UE 10.45.0.42, one SDF Filter IE per entry of `filters`, toward FAR `far_id`.
+    fn sdf_pdr_2392(
+        pdr_id: u16,
+        precedence: u32,
+        source_interface: u8,
+        filters: &[Vec<u8>],
+        far_id: u32,
+    ) -> Vec<u8> {
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, source_interface);
+        if source_interface == crate::data_plane::SRC_INTF_ACCESS {
+            pdi.add_f_teid(&crate::n4_build::FTeid {
+                teid: 0x1234,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                ipv6: None,
+                choose: false,
+                choose_id: None,
+            });
+        }
+        pdi.add_ue_ip_address(
+            &crate::n4_build::UeIpAddress {
+                ipv4: Some(Ipv4Addr::new(10, 45, 0, 42)),
+                ipv6: None,
+                ipv6_prefix_len: 0,
+            },
+            source_interface == crate::data_plane::SRC_INTF_ACCESS,
+        );
+        for f in filters {
+            pdi.add_tlv(pfcp_ie::SDF_FILTER, f);
+        }
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_pdr_id(pdr_id);
+        b.add_u32(pfcp_ie::PRECEDENCE, precedence);
+        b.add_tlv(pfcp_ie::PDI, &pdi.build());
+        b.add_u32(pfcp_ie::FAR_ID, far_id);
+        b.build()
+    }
+
+    /// A Session Modification of `upf_seid` carrying the `(IE type, body)` pairs.
+    async fn modify_2392(
+        smf: &UdpSocket,
+        addr: SocketAddr,
+        upf_seid: u64,
+        seq: u32,
+        ies: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        for (t, body) in ies {
+            b.add_tlv(*t, body);
+        }
+        exchange(smf, addr, &encode_pfcp(52, Some(upf_seid), seq, &b.build())).await
+    }
+
+    /// A real IPv4 packet, protocol `proto` (6 or 17), `src`:`sport` to `dst`:`dport`.
+    fn ipv4_packet_2392(proto: u8, src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
+        let mut ip = vec![0u8; 40];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        let csum = crate::data_plane::ipv4_header_checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        ip[20..22].copy_from_slice(&sport.to_be_bytes());
+        ip[22..24].copy_from_slice(&dport.to_be_bytes());
+        ip
+    }
+
+    /// The FAR of the PDR a downlink `packet` matches in the data plane's session
+    /// `upf_seid`, by the downlink path's own match (`handle_downlink_packet`).
+    fn dl_far_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u32> {
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(packet);
+        session
+            .match_pdr_with_packet(crate::data_plane::SRC_INTF_CORE, tuple.as_ref(), None)
+            .and_then(|(far_id, ..)| far_id)
+    }
+
+    /// **#2392.** A PDR with several SDF Filters matches a packet matching any of
+    /// them (TS 29.244 Table 7.5.2.2-2 NOTE 4), here the second: a dedicated bearer's
+    /// downlink PDR carries one filter per TFT component (smfd `downlink_rules`).
+    /// Before, only the first filter was read and such a packet fell through to the
+    /// session's default downlink, escaping the PDR's FAR, QER and URR.
+    #[tokio::test]
+    async fn a_packet_matching_the_second_sdf_filter_matches_the_pdr_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filters = [
+            sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned"),
+            sdf_filter_2392("permit out 6 from 203.0.113.9 443 to assigned"),
+        ];
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x20, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x21, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x20, 50, 1, &filters, 0x20),
+                ),
+                // The session's default downlink, below it.
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x21)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let second = ipv4_packet_2392(6, [203, 0, 113, 9], 443, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &second),
+            Some(0x20),
+            "a packet matching the second filter takes the PDR's FAR"
+        );
+        let first = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &first),
+            Some(0x20),
+            "and the first"
+        );
+        let neither = ipv4_packet_2392(6, [198, 51, 100, 1], 5000, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &neither),
+            Some(0x21),
+            "a packet matching neither takes the default downlink"
         );
     }
 }

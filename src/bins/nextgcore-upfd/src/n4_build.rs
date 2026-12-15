@@ -1551,8 +1551,9 @@ pub struct ParsedPdi {
     pub network_instance: Option<String>,
     pub ue_ip_address: Option<ParsedUeIpAddr>,
     pub qfi: Option<u8>,
-    /// Flow description from the first SDF Filter IE (3GPP TS 29.212 IPFilterRule)
-    pub sdf_flow_description: Option<String>,
+    /// #2392: every SDF Filter IE of the PDI, in order. A packet matches the PDI
+    /// if it matches any of them (TS 29.244 Table 7.5.2.2-2 NOTE 4).
+    pub sdf_filters: Vec<ParsedSdfFilter>,
     /// #2208: the Source Interface Type (3GPP Interface Type IE 160, TS 29.244
     /// §8.2.118, Table 7.5.2.2-2), its 6-bit value: 11-14 N3, 15/21/23 N9.
     pub source_interface_type: Option<u8>,
@@ -1599,23 +1600,45 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         }
     }
 
-    // SDF Filter - extract flow description string
-    // SDF Filter IE format: Flags (2 bytes) + Flow Description Length (2 bytes) + Flow Description
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::SDF_FILTER) {
-        if ie.value.len() >= 4 {
-            let flags = ie.value[0];
-            // Bit 0 (FD) = Flow Description present
-            if flags & 0x01 != 0 {
-                let fd_len = u16::from_be_bytes([ie.value[2], ie.value[3]]) as usize;
-                if ie.value.len() >= 4 + fd_len {
-                    pdi.sdf_flow_description =
-                        Some(String::from_utf8_lossy(&ie.value[4..4 + fd_len]).to_string());
-                }
-            }
-        }
-    }
+    // #2392: every SDF Filter, not the first one only (Table 7.5.2.2-2 NOTE 4).
+    pdi.sdf_filters = ParsedIe::find_all_ies(&ies, pfcp_ie::SDF_FILTER)
+        .iter()
+        .map(|ie| ParsedSdfFilter::parse(&ie.value))
+        .collect();
 
     Ok(pdi)
+}
+
+/// One SDF Filter IE of a PDI (TS 29.244 §8.2.5), as received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSdfFilter {
+    /// Octet 5: FD, TTC, SPI, FL, BID and SMMII (bits 1 to 6).
+    pub flags: u8,
+    /// The Flow Description (TS 29.212 §5.4.2 IPFilterRule), when FD is set and
+    /// the IE holds all of it.
+    pub flow_description: Option<String>,
+}
+
+impl ParsedSdfFilter {
+    /// FD (§8.2.5, octet 5 bit 1): a Flow Description is present.
+    pub const FD: u8 = 0x01;
+
+    /// The value of an SDF Filter IE: octet 5 holds the flags, octet 6 is spare,
+    /// then with FD a 2-octet length and the Flow Description.
+    pub fn parse(value: &[u8]) -> Self {
+        let flags = value.first().copied().unwrap_or(0);
+        let flow_description = (flags & Self::FD != 0)
+            .then(|| {
+                let len = usize::from(u16::from_be_bytes([*value.get(2)?, *value.get(3)?]));
+                let fd = value.get(4..4 + len)?;
+                Some(String::from_utf8_lossy(fd).into_owned())
+            })
+            .flatten();
+        Self {
+            flags,
+            flow_description,
+        }
+    }
 }
 
 /// Parse Create FAR IE
@@ -3110,8 +3133,8 @@ mod tests {
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 0);
         assert_eq!(
-            pdi.sdf_flow_description.as_deref(),
-            Some("permit out ip from any to any")
+            flow_descriptions(&pdi),
+            vec![Some("permit out ip from any to any")]
         );
     }
 
@@ -3132,7 +3155,12 @@ mod tests {
 
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 1);
-        assert!(pdi.sdf_flow_description.is_none());
+        assert_eq!(
+            pdi.sdf_filters.len(),
+            1,
+            "the filter is kept, with no description"
+        );
+        assert_eq!(flow_descriptions(&pdi), vec![None]);
     }
 
     #[test]
@@ -3149,7 +3177,8 @@ mod tests {
         pdi_data.extend_from_slice(&[0x01, 0x00]); // flags only, no length
 
         let pdi = parse_pdi(&pdi_data).unwrap();
-        assert!(pdi.sdf_flow_description.is_none()); // graceful: not enough bytes
+        // graceful: not enough bytes for the description it announces
+        assert_eq!(flow_descriptions(&pdi), vec![None]);
     }
 
     #[test]
@@ -3157,7 +3186,7 @@ mod tests {
         let flow = "permit out 17 from 10.0.0.1 to 10.0.0.2 80";
         let pdi_data = build_pdi_ie_with_sdf(0, flow);
         let pdi = parse_pdi(&pdi_data).unwrap();
-        assert_eq!(pdi.sdf_flow_description.as_deref(), Some(flow));
+        assert_eq!(flow_descriptions(&pdi), vec![Some(flow)]);
     }
 
     #[test]
@@ -3170,7 +3199,32 @@ mod tests {
 
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 0);
-        assert!(pdi.sdf_flow_description.is_none());
+        assert!(pdi.sdf_filters.is_empty());
+    }
+
+    /// The Flow Description of each SDF Filter of `pdi`, in order.
+    fn flow_descriptions(pdi: &ParsedPdi) -> Vec<Option<&str>> {
+        pdi.sdf_filters
+            .iter()
+            .map(|f| f.flow_description.as_deref())
+            .collect()
+    }
+
+    /// **#2392.** A PDI with several SDF Filter IEs keeps every one, in order
+    /// (TS 29.244 Table 7.5.2.2-2 NOTE 4: the PDI matches a packet matching any).
+    /// Before, only the first was read.
+    #[test]
+    fn every_sdf_filter_of_a_pdi_is_read_2392() {
+        let first = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let second = "permit out 6 from 203.0.113.9 443 to assigned";
+        let mut pdi_data = build_pdi_ie_with_sdf(1, first);
+        let sdf_value = build_sdf_filter_ie_value(second);
+        pdi_data.extend_from_slice(&pfcp_ie::SDF_FILTER.to_be_bytes());
+        pdi_data.extend_from_slice(&(sdf_value.len() as u16).to_be_bytes());
+        pdi_data.extend_from_slice(&sdf_value);
+
+        let pdi = parse_pdi(&pdi_data).unwrap();
+        assert_eq!(flow_descriptions(&pdi), vec![Some(first), Some(second)]);
     }
 
     // -- Uplink F-TEID allocation round-trip (CH / teid==0 request) --

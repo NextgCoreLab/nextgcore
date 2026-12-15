@@ -913,8 +913,10 @@ pub struct DataPlanePdr {
     pub qer_ids: Arc<[u32]>,
     pub urr_ids: Vec<u32>,
     pub outer_header_removal: Option<u8>,
-    /// Compiled SDF filter rule for 5-tuple matching (None = match all)
-    pub sdf_rule: Option<nextgcore_ipfw::IpfwRule>,
+    /// The PDI's compiled SDF filters for 5-tuple matching: `None` when it has
+    /// none (every packet matches), else a packet matches when it matches any of
+    /// them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4).
+    pub sdf_rules: Option<Vec<nextgcore_ipfw::IpfwRule>>,
     /// QFI from the PDI (TS 29.244 8.2.89) — when set, an uplink G-PDU must
     /// carry the same QFI in its PDU Session Container to match this PDR
     pub qfi: Option<u8>,
@@ -3374,11 +3376,12 @@ impl DataPlaneSession {
                     continue;
                 }
             }
-            // SDF filter matching: if rule present, packet must match
-            if let Some(ref rule) = pdr.sdf_rule {
+            // SDF filter matching: with filters, the packet must match one of
+            // them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4)
+            if let Some(rules) = &pdr.sdf_rules {
                 match packet {
                     Some(pkt) => {
-                        if !pkt.matches_rule(rule) {
+                        if !rules.iter().any(|rule| pkt.matches_rule(rule)) {
                             continue;
                         }
                     }
@@ -5493,7 +5496,7 @@ impl DataPlane {
                 qer_ids: Default::default(),
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0), // GTP-U/UDP/IPv4
-                sdf_rule: None,                // match all
+                sdf_rules: None,               // match all
                 qfi: None,
             },
             DataPlanePdr {
@@ -5504,7 +5507,7 @@ impl DataPlane {
                 qer_ids: Default::default(),
                 urr_ids: Vec::new(),
                 outer_header_removal: None,
-                sdf_rule: None, // match all
+                sdf_rules: None, // match all
                 qfi: None,
             },
         ];
@@ -7271,7 +7274,7 @@ mod tests {
             qer_ids: qers.into(),
             urr_ids: Vec::new(),
             outer_header_removal: None,
-            sdf_rule: None,
+            sdf_rules: None,
             qfi: None,
         };
         *session.pdrs.write().unwrap() = vec![
@@ -7351,7 +7354,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
+            sdf_rules: None,
             qfi: None,
         }]);
         let pkt = PacketTuple {
@@ -7378,7 +7381,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: Some(rule),
+            sdf_rules: Some(vec![rule]),
             qfi: None,
         }]);
         let pkt = PacketTuple {
@@ -7406,7 +7409,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: Some(rule),
+                sdf_rules: Some(vec![rule]),
                 qfi: None,
             },
             DataPlanePdr {
@@ -7417,7 +7420,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None, // wildcard
+                sdf_rules: None, // wildcard
                 qfi: None,
             },
         ]);
@@ -7445,7 +7448,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
+                sdf_rules: None,
                 qfi: None,
             },
             DataPlanePdr {
@@ -7456,7 +7459,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
+                sdf_rules: None,
                 qfi: None,
             },
         ]);
@@ -7477,7 +7480,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
+            sdf_rules: None,
             qfi: None,
         }]);
         let result = session.match_pdr_with_packet(SRC_INTF_CORE, None, None);
@@ -7579,7 +7582,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
+            sdf_rules: None,
             qfi: None,
         }]);
         session.fars.write().unwrap().insert(
@@ -7637,7 +7640,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
+            sdf_rules: None,
             qfi: None,
         }]);
         // A Core PDR is invisible to an Access (uplink) lookup.
@@ -7824,7 +7827,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
+                sdf_rules: None,
                 qfi: Some(5),
             },
             DataPlanePdr {
@@ -7835,7 +7838,7 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
+                sdf_rules: None,
                 qfi: None,
             },
         ]);
@@ -7859,7 +7862,7 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: Some(rule),
+            sdf_rules: Some(vec![rule]),
             qfi: None,
         }]);
         // Without packet info an SDF-filtered PDR must NOT match
@@ -8190,7 +8193,7 @@ mod tests {
                 qer_ids: vec![0x55].into(),
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0),
-                sdf_rule: None,
+                sdf_rules: None,
                 qfi: None,
             },
         );
