@@ -15830,7 +15830,7 @@ mod tests {
     /// `upf_seid`, by the downlink path's own match (`handle_downlink_packet`).
     fn dl_far_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u32> {
         let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
-        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(packet);
+        let tuple = crate::data_plane::PacketTuple::from_ip_packet(packet);
         session
             .match_pdr_with_packet(crate::data_plane::SRC_INTF_CORE, tuple.as_ref(), None)
             .and_then(|(far_id, ..)| far_id)
@@ -15840,7 +15840,7 @@ mod tests {
     /// the uplink path's own match (`handle_uplink_packet`).
     fn ul_pdr_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u16> {
         let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
-        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(packet);
+        let tuple = crate::data_plane::PacketTuple::from_ip_packet(packet);
         session
             .match_tunnel_pdr(0x1234, tuple.as_ref(), None)
             .map(|m| m.pdr_id)
@@ -17013,9 +17013,9 @@ mod tests {
         }
     }
 
-    /// **#2396, the reverse.** An IPv4 SDF filter never matches an IPv6 packet:
-    /// upfd reads only IPv4 packets into a 5-tuple, so an IPv6 one is matched by no
-    /// SDF filter and takes the session's PDR without one. Before, an IPv6 packet was
+    /// **#2396, the reverse.** An IPv4 SDF filter never matches an IPv6 packet: the
+    /// IPv6 packet's 5-tuple is an IPv6 one, which no IPv4 rule matches, so it takes
+    /// the session's PDR without an SDF filter. Before, an IPv6 packet was
     /// read as IPv4: its source address octets 8 to 11 became the destination, so
     /// an uplink packet from 2001:db8::c633:6401:0:0 matched the (swapped) filter
     /// "permit out ip from 198.51.100.0/24 to assigned".
@@ -17059,5 +17059,178 @@ mod tests {
             Some(1),
             "the IPv6 packet takes PDR 1, which has no SDF filter"
         );
+    }
+
+    /// A real IPv6 packet, next header `proto` (6 or 17) after the `ext` extension
+    /// header octets (each starting with its own next header), `src`:`sport` to
+    /// `dst`:`dport`.
+    fn ipv6_packet_2396(
+        proto: u8,
+        ext: &[u8],
+        src: &str,
+        sport: u16,
+        dst: &str,
+        dport: u16,
+    ) -> Vec<u8> {
+        let first = if ext.is_empty() { proto } else { 0 };
+        let mut ip = vec![0x60, 0, 0, 0];
+        ip.extend_from_slice(&((ext.len() + 8) as u16).to_be_bytes());
+        ip.extend_from_slice(&[first, 64]);
+        ip.extend_from_slice(&src.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ip.extend_from_slice(&dst.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ip.extend_from_slice(ext);
+        ip.extend_from_slice(&sport.to_be_bytes());
+        ip.extend_from_slice(&dport.to_be_bytes());
+        ip.extend_from_slice(&[0, 8, 0, 0]);
+        ip
+    }
+
+    /// **#2396: IPv6 SDF filters match IPv6 packets.** "Apply every SDF filter of a
+    /// PDI" for an IPv6 PDU session: a downlink PDR's filter "permit out 17 from
+    /// 2001:db8::/32 5000 to assigned" takes the IPv6 packets from that prefix and
+    /// port and no others, and the same filter on an uplink PDR (swapped, §5.2.1A.2A)
+    /// the UE's packets to it, also behind a Hop-by-Hop Options header. An IPv4
+    /// packet from 198.51.100.1:5000 matches neither. Before, upfd read no IPv6
+    /// packet into a 5-tuple, so an IPv6 packet matched no SDF filter at all and
+    /// took the session's PDR without one.
+    #[tokio::test]
+    async fn an_ipv6_sdf_filter_matches_ipv6_packets_in_both_directions_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 2001:db8::/32 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x2D, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x2E, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x2F, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x2D, 50, 1, std::slice::from_ref(&filter), 0x2D),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x2E)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(0x2F, Some(1_000_000), None, None),
+                ),
+                (pfcp_ie::CREATE_PDR, {
+                    let mut pdr = sdf_pdr_2392(0x2F, 50, 0, &[filter], 0x2F);
+                    let mut urr = crate::n4_build::PfcpMessageBuilder::new();
+                    urr.add_u32(pfcp_ie::URR_ID, 0x2F);
+                    pdr.extend_from_slice(&urr.build());
+                    pdr
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = "fd00::42";
+        for (what, pkt, far) in [
+            (
+                "from the prefix and port",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5000, ue, 40000),
+                0x2D,
+            ),
+            (
+                "another prefix",
+                ipv6_packet_2396(17, &[], "2001:db9::9", 5000, ue, 40000),
+                0x2E,
+            ),
+            (
+                "another port",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5001, ue, 40000),
+                0x2E,
+            ),
+            (
+                "TCP",
+                ipv6_packet_2396(6, &[], "2001:db8::9", 5000, ue, 40000),
+                0x2E,
+            ),
+            (
+                "IPv4 from 198.51.100.1:5000",
+                ipv4_packet_2392(17, [198, 51, 100, 1], 5000, [10, 45, 0, 42], 40000),
+                0x2E,
+            ),
+        ] {
+            assert_eq!(
+                dl_far_2392(&dp, upf_seid, &pkt),
+                Some(far),
+                "downlink, {what}"
+            );
+        }
+
+        // A Hop-by-Hop Options header (next header UDP, 8 octets of PadN).
+        let hop_by_hop = [17, 0, 1, 4, 0, 0, 0, 0];
+        for (what, pkt, pdr) in [
+            (
+                "to the prefix and port",
+                ipv6_packet_2396(17, &[], ue, 40000, "2001:db8::9", 5000),
+                0x2F,
+            ),
+            (
+                "behind a Hop-by-Hop Options header",
+                ipv6_packet_2396(17, &hop_by_hop, ue, 40000, "2001:db8::9", 5000),
+                0x2F,
+            ),
+            (
+                "to another prefix",
+                ipv6_packet_2396(17, &[], ue, 40000, "2001:db9::9", 5000),
+                1,
+            ),
+            (
+                "as received (from the prefix)",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5000, ue, 40000),
+                1,
+            ),
+        ] {
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &pkt),
+                Some(pdr),
+                "uplink, {what}"
+            );
+        }
+
+        // The same, as G-PDUs on TEID 0x1234 through the uplink data path: the
+        // packet to the prefix and port is counted by PDR 0x2F's URR, the one to
+        // another prefix is not.
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("/dev/null");
+        let tun_fd = std::os::unix::io::AsRawFd::as_raw_fd(&sink);
+        let gpdu = |inner: &[u8]| {
+            let mut g = vec![0x30, 0xFF];
+            g.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+            g.extend_from_slice(&0x1234u32.to_be_bytes());
+            g.extend_from_slice(inner);
+            g
+        };
+        let counted = || {
+            dp.sessions
+                .find_by_seid(upf_seid)
+                .unwrap()
+                .urrs
+                .read()
+                .unwrap()[&0x2F]
+                .acc_ul_pkts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let gnb: SocketAddr = "127.0.0.4:2152".parse().unwrap();
+        let to_prefix = ipv6_packet_2396(17, &hop_by_hop, ue, 40000, "2001:db8::9", 5000);
+        dp.handle_uplink_packet(&gpdu(&to_prefix), gnb, tun_fd)
+            .await;
+        assert_eq!(
+            counted(),
+            1,
+            "the G-PDU to the prefix and port takes PDR 0x2F"
+        );
+        let elsewhere = ipv6_packet_2396(17, &[], ue, 40000, "2001:db9::9", 5000);
+        dp.handle_uplink_packet(&gpdu(&elsewhere), gnb, tun_fd)
+            .await;
+        assert_eq!(counted(), 1, "the one to another prefix does not");
     }
 }

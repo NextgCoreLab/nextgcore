@@ -3153,7 +3153,25 @@ impl SessionManager {
 /// The 5-tuple of a dropped packet for its log line (#1345), or a placeholder when
 /// the packet carried no parsable IPv4 header.
 fn describe_tuple(tuple: Option<&PacketTuple>) -> String {
+    let v6 = |w: &[u32; 4]| {
+        let mut b = [0u8; 16];
+        for (i, word) in w.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        Ipv6Addr::from(b)
+    };
     match tuple {
+        Some(PacketTuple {
+            ipv6: Some((src, dst)),
+            protocol,
+            src_port,
+            dst_port,
+            ..
+        }) => format!(
+            "proto={protocol} [{}]:{src_port} -> [{}]:{dst_port}",
+            v6(src),
+            v6(dst)
+        ),
         Some(t) => format!(
             "proto={} {}:{} -> {}:{}",
             t.protocol,
@@ -3162,7 +3180,7 @@ fn describe_tuple(tuple: Option<&PacketTuple>) -> String {
             Ipv4Addr::from(t.dst_ip),
             t.dst_port
         ),
-        None => "no IPv4 5-tuple".to_string(),
+        None => "no 5-tuple".to_string(),
     }
 }
 
@@ -3185,11 +3203,15 @@ fn describe_ipv6(pkt: &[u8]) -> Option<String> {
 /// Packet 5-tuple for SDF filter matching
 #[derive(Debug, Clone, Copy)]
 pub struct PacketTuple {
+    /// The IPv4 source and destination; 0 for an IPv6 packet.
     pub src_ip: u32,
     pub dst_ip: u32,
     pub protocol: u8,
     pub src_port: u16,
     pub dst_port: u16,
+    /// An IPv6 packet's source and destination, each as four big-endian words
+    /// (the layout of `nextgcore_ipfw::IpAddrMask`); `None` for IPv4.
+    pub ipv6: Option<([u32; 4], [u32; 4])>,
 }
 
 impl PacketTuple {
@@ -3233,31 +3255,129 @@ impl PacketTuple {
             protocol,
             src_port,
             dst_port,
+            ipv6: None,
+        })
+    }
+
+    /// The 5-tuple of an IPv4 or an IPv6 packet (by its version nibble), `None`
+    /// for anything else.
+    pub fn from_ip_packet(ip_payload: &[u8]) -> Option<Self> {
+        match ip_payload.first().map(|b| b >> 4) {
+            Some(IP_VERSION_4) => Self::from_ipv4_packet(ip_payload),
+            Some(IP_VERSION_6) => Self::from_ipv6_packet(ip_payload),
+            _ => None,
+        }
+    }
+
+    /// The 5-tuple of an IPv6 packet: its addresses, and the protocol and ports
+    /// of the upper-layer header after any Hop-by-Hop, Routing, Destination
+    /// Options, Fragment or AH extension header (RFC 8200 §4, RFC 4302 §2). A
+    /// non-first fragment, or a header chain past the packet's end, has no ports
+    /// (0, as for IPv4 without TCP or UDP). `None` unless an IPv6 packet with
+    /// its fixed header (40 octets).
+    pub fn from_ipv6_packet(ip_payload: &[u8]) -> Option<Self> {
+        if ip_payload.len() < 40 || ip_payload[0] >> 4 != IP_VERSION_6 {
+            return None;
+        }
+        let words = |at: usize| -> [u32; 4] {
+            std::array::from_fn(|i| {
+                let o = at + 4 * i;
+                u32::from_be_bytes([
+                    ip_payload[o],
+                    ip_payload[o + 1],
+                    ip_payload[o + 2],
+                    ip_payload[o + 3],
+                ])
+            })
+        };
+        let (src, dst) = (words(8), words(24));
+        let mut next = ip_payload[6];
+        let mut at = 40;
+        let mut ports_follow = true;
+        loop {
+            let len = match next {
+                // Hop-by-Hop, Routing, Destination Options: (Hdr Ext Len + 1) * 8.
+                0 | 43 | 60 => ip_payload.get(at + 1).map(|l| (usize::from(*l) + 1) * 8),
+                // Fragment: 8 octets; only the first fragment holds the ports.
+                44 => {
+                    let offset = ip_payload
+                        .get(at + 2..at + 4)
+                        .map(|o| u16::from_be_bytes([o[0], o[1]]) >> 3);
+                    if offset != Some(0) {
+                        ports_follow = false;
+                    }
+                    Some(8)
+                }
+                // Authentication Header: (Payload Len + 2) * 4.
+                51 => ip_payload.get(at + 1).map(|l| (usize::from(*l) + 2) * 4),
+                _ => break,
+            };
+            let (Some(len), Some(&following)) = (len, ip_payload.get(at)) else {
+                ports_follow = false;
+                break;
+            };
+            next = following;
+            at += len;
+        }
+        let (src_port, dst_port) = match ip_payload.get(at..at + 4) {
+            Some(p) if ports_follow && (next == 6 || next == 17) => (
+                u16::from_be_bytes([p[0], p[1]]),
+                u16::from_be_bytes([p[2], p[3]]),
+            ),
+            _ => (0, 0),
+        };
+        Some(PacketTuple {
+            src_ip: 0,
+            dst_ip: 0,
+            protocol: next,
+            src_port,
+            dst_port,
+            ipv6: Some((src, dst)),
         })
     }
 
     /// Check if this packet matches an IpfwRule
     fn matches_rule(&self, rule: &nextgcore_ipfw::IpfwRule) -> bool {
-        // #2396: a rule naming an IPv6 address matches IPv6 packets only, and this
-        // is an IPv4 packet. Its IPv4 members are unset, so it used to match every
-        // IPv4 packet of its protocol and ports.
-        if rule.ipv6_src || rule.ipv6_dst {
-            return false;
+        let in_prefix = |addr: &[u32; 4], m: &nextgcore_ipfw::IpAddrMask| {
+            (0..4).all(|i| addr[i] & m.mask[i] == m.addr[i] & m.mask[i])
+        };
+        match &self.ipv6 {
+            None => {
+                // #2396: a rule naming an IPv6 address matches IPv6 packets only,
+                // and this is an IPv4 packet. Its IPv4 members are unset, so it
+                // used to match every IPv4 packet of its protocol and ports.
+                if rule.ipv6_src || rule.ipv6_dst {
+                    return false;
+                }
+                if rule.ipv4_src
+                    && (self.src_ip & rule.ip.src.mask[0])
+                        != (rule.ip.src.addr[0] & rule.ip.src.mask[0])
+                {
+                    return false;
+                }
+                if rule.ipv4_dst
+                    && (self.dst_ip & rule.ip.dst.mask[0])
+                        != (rule.ip.dst.addr[0] & rule.ip.dst.mask[0])
+                {
+                    return false;
+                }
+            }
+            // An IPv6 packet: an IPv4 rule never matches it, an IPv6 one by its
+            // source and destination prefixes.
+            Some((src, dst)) => {
+                if rule.ipv4_src || rule.ipv4_dst {
+                    return false;
+                }
+                if rule.ipv6_src && !in_prefix(src, &rule.ip.src) {
+                    return false;
+                }
+                if rule.ipv6_dst && !in_prefix(dst, &rule.ip.dst) {
+                    return false;
+                }
+            }
         }
         // Check protocol (0 = any)
         if rule.proto != 0 && rule.proto != self.protocol {
-            return false;
-        }
-        // Check source IP (if specified)
-        if rule.ipv4_src
-            && (self.src_ip & rule.ip.src.mask[0]) != (rule.ip.src.addr[0] & rule.ip.src.mask[0])
-        {
-            return false;
-        }
-        // Check destination IP (if specified)
-        if rule.ipv4_dst
-            && (self.dst_ip & rule.ip.dst.mask[0]) != (rule.ip.dst.addr[0] & rule.ip.dst.mask[0])
-        {
             return false;
         }
         // Check source port range (if specified)
@@ -4730,7 +4850,7 @@ impl DataPlane {
 
         // --- PDR matching (uplink: source_interface = Access), on the tunnel the
         // G-PDU arrived on (#583) ---
-        let pkt_tuple = PacketTuple::from_ipv4_packet(ip_payload);
+        let pkt_tuple = PacketTuple::from_ip_packet(ip_payload);
         let pkt_qfi = extract_qfi_from_gtp_header(pkt);
         let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
@@ -5035,7 +5155,7 @@ impl DataPlane {
             self.stats.record_drop(DropReason::Oversize, || {
                 format!(
                     "DL inner packet {payload_len}B > TUN MTU {TUN_MTU}: {}",
-                    describe_tuple(PacketTuple::from_ipv4_packet(pkt).as_ref())
+                    describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                 )
             });
             return;
@@ -5051,11 +5171,7 @@ impl DataPlane {
         // Find session by destination UE IP
         let session = dst_ip.and_then(|ip| self.sessions.find_by_ue_ip(ip));
 
-        let dl_pkt_tuple = if ip_version == IP_VERSION_4 {
-            PacketTuple::from_ipv4_packet(pkt)
-        } else {
-            None
-        };
+        let dl_pkt_tuple = PacketTuple::from_ip_packet(pkt);
 
         let session = match session {
             Some(s) => s,
@@ -5307,7 +5423,7 @@ impl DataPlane {
                 format!(
                     "DL SEID 0x{:x} FAR {fid}, buffer full: {}",
                     session.upf_seid,
-                    describe_tuple(PacketTuple::from_ipv4_packet(pkt).as_ref())
+                    describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                 )
             });
             return;
@@ -7026,6 +7142,47 @@ mod tests {
         assert_eq!(tuple.dst_port, 80);
     }
 
+    /// #2396: an IPv6 packet's 5-tuple: its addresses as four big-endian words,
+    /// the upper-layer protocol and ports after its extension headers; no ports in
+    /// a non-first fragment or past a truncated header chain; `None` for a short
+    /// packet or another version.
+    #[test]
+    fn an_ipv6_packet_is_read_into_a_5_tuple_2396() {
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00::42".parse().unwrap();
+        let packet = |next: u8, ext: &[u8]| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, next, 64];
+            p.extend_from_slice(&src.octets());
+            p.extend_from_slice(&dst.octets());
+            p.extend_from_slice(ext);
+            p.extend_from_slice(&[0x13, 0x88, 0x9c, 0x40]); // 5000 -> 40000
+            p
+        };
+        let t = PacketTuple::from_ip_packet(&packet(17, &[])).unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (17, 5000, 40000));
+        assert_eq!(
+            t.ipv6,
+            Some(([0x2001_0db8, 0, 0, 1], [0xfd00_0000, 0, 0, 0x42]))
+        );
+        // Destination Options (8 octets), then a first Fragment, then TCP.
+        let dest_opts = [44, 0, 1, 4, 0, 0, 0, 0];
+        let first_fragment = [6, 0, 0x00, 0x01, 0, 0, 0, 1];
+        let t =
+            PacketTuple::from_ip_packet(&packet(60, &[&dest_opts[..], &first_fragment].concat()))
+                .unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (6, 5000, 40000));
+        // A non-first fragment (offset 1) holds no ports.
+        let later_fragment = [17, 0, 0x00, 0x08, 0, 0, 0, 1];
+        let t = PacketTuple::from_ip_packet(&packet(44, &later_fragment)).unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (17, 0, 0));
+        // A Hop-by-Hop header claiming more octets than the packet has.
+        let t = PacketTuple::from_ip_packet(&packet(0, &[17, 9])).unwrap();
+        assert_eq!((t.src_port, t.dst_port), (0, 0));
+        assert!(PacketTuple::from_ip_packet(&packet(17, &[])[..39]).is_none());
+        assert!(PacketTuple::from_ipv4_packet(&packet(17, &[])).is_none());
+        assert!(PacketTuple::from_ip_packet(&[0x50; 40]).is_none());
+    }
+
     // -- matches_rule tests --
 
     #[test]
@@ -7036,6 +7193,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.proto = 17; // UDP — mismatch with TCP
@@ -7050,6 +7208,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let rule = nextgcore_ipfw::IpfwRule::default(); // proto=0 = any
         assert!(tuple.matches_rule(&rule));
@@ -7063,6 +7222,7 @@ mod tests {
             protocol: 17,
             src_port: 5000,
             dst_port: 80,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.ipv4_src = true;
@@ -7090,6 +7250,7 @@ mod tests {
             protocol: 17,
             src_port: 5000,
             dst_port: 8080,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         // Port range 80-8080 (inclusive)
@@ -7374,6 +7535,7 @@ mod tests {
             protocol: 6,
             src_port: 1,
             dst_port: 80,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
@@ -7401,6 +7563,7 @@ mod tests {
             protocol: 17,
             src_port: 5060,
             dst_port: 5060,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
@@ -7442,6 +7605,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
