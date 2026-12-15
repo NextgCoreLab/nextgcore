@@ -374,12 +374,13 @@ fn nas_5gs_security_decode_legacy(
     }
 
     // 5G-IA0 and 5G-EA0 (an unauthenticated emergency registration, TS 33.501
-    // §10.2.2.2): nothing to verify or decipher, and the message is still regarded as
-    // integrity protected (TS 24.501 §4.4.4.1). It is the plain message after the
-    // security header (§9.1.1), not the frame (#2340).
-    if !header_type.ciphered && !header_type.integrity_protected {
-        return Ok(message[7..].to_vec());
-    }
+    // §10.2.2.2) take the path below with both flags clear: nothing to verify or
+    // decipher, and the message is still regarded as integrity protected (TS 24.501
+    // §4.4.4.1). Its COUNT is still estimated from the SQN and committed (TS 33.501
+    // §10.2.2.1: "Uplink and downlink NAS COUNT are incremented for NAS message that use
+    // NIA0, as for any other NAS messages"). #2380: this used to return before the
+    // estimate, so the stored uplink COUNT never moved under 5G-IA0, and a K_gNB derived
+    // from it later (Annex A.9, for a SERVICE REQUEST from CM-IDLE) was not the UE's.
 
     // Parse security header
     let header = NasSecurityHeader::decode(message).ok_or(NasSecurityError::InvalidHeader)?;
@@ -403,6 +404,7 @@ fn nas_5gs_security_decode_legacy(
     // established under an active integrity context, a frame whose candidate
     // COUNT does not strictly advance the last accepted COUNT is a replay/old
     // message and is dropped. The bootstrap frame (no baseline yet) is accepted.
+    // "Replay protection is not applicable when 5G-IA0 is used" (§4.4.3.2).
     if header_type.integrity_protected && amf_ue.ul_count_established && candidate <= stored {
         log::warn!(
             "NAS replay/old COUNT rejected: candidate=0x{candidate:06x} \
@@ -444,6 +446,8 @@ fn nas_5gs_security_decode_legacy(
 
     // amfd-04: MAC verified (or integrity not required) — COMMIT the candidate
     // COUNT. Only an integrity-protected frame establishes the replay baseline.
+    // Under 5G-IA0 the COUNT may wrap around and the context continues (§4.4.3.5):
+    // the candidate is taken modulo 2^24 above.
     amf_ue.ul_count = candidate;
     if header_type.integrity_protected {
         amf_ue.ul_count_established = true;
@@ -630,8 +634,13 @@ fn nas_5gs_security_decode_nextgcore(
     }
 
     // 5G-IA0 and 5G-EA0: the plain message after the security header (identical to
-    // legacy, #2340).
+    // legacy, #2340). There is no MAC to verify and no replay protection (TS 24.501
+    // §4.4.3.2), but the COUNT is still estimated from the SQN and committed (TS 33.501
+    // §10.2.2.1), wrapping around at 2^24 with the context kept (§4.4.3.5), as the legacy
+    // path does (#2380). No replay baseline is established: only a verified frame sets it.
     if !header_type.ciphered && !header_type.integrity_protected {
+        let candidate = nas_count_from_u32(amf_ue.ul_count).estimate(message[6]);
+        amf_ue.ul_count = nas_count_to_u32(candidate);
         return Ok(message[7..].to_vec());
     }
 
@@ -982,13 +991,23 @@ pub fn select_integrity_algorithm_with_pqc(
 }
 
 /// Whether NIA0 (null NAS integrity) may be applied to a session with this 5GS
-/// registration type (TS 33.501 §5.2.3 / §10.2.2, #115).
+/// registration type and authentication outcome (TS 33.501 §5.2.3 / §10.2.2, #115, #2380).
 ///
 /// §5.2.3 carries the restriction: "The UE shall implement NIA0 for integrity protection of
 /// NAS and RRC signalling. NIA0 is only allowed for unauthenticated emergency session as
 /// specified in clause 10.2.2." Everything else — initial registration, mobility updating,
 /// periodic updating — must have real NAS integrity protection, so an NIA0 selection there is
 /// refused and the registration rejected.
+///
+/// **Both conditions, since #2380.** The registration type alone let an AUTHENTICATED
+/// emergency registration run under NIA0 when the UE advertised only NIA0 and the operator's
+/// `integrity_order` listed it. §5.2.3 says "unauthenticated emergency session", TS 24.501
+/// §4.4.4.1 a) allows 5G-IA0 only "for an unauthenticated UE for which establishment of
+/// emergency services is allowed", and TS 33.501 §10.2.2.2 NOTE: "In case of
+/// authentication success the AMF will send a NAS SMC selecting algorithms with a non-NULL
+/// integrity algorithm". The unauthenticated case is the one
+/// `ngap_path::continue_unauthenticated_emergency_registration` forces NIA0 and NEA0 for
+/// (§10.2.2.2), with the locally generated K_AMF of TS 24.501 §5.4.2.2.
 ///
 /// **Cite corrected in #361.** #115 and every comment it left cited §6.7.2 for this rule.
 /// §6.7.2 is "NAS security mode command procedure" and says nothing about emergency services
@@ -1000,16 +1019,17 @@ pub fn select_integrity_algorithm_with_pqc(
 /// # Why this is a function and not an inline check
 ///
 /// It is the ONE decision point, called from exactly one place
-/// (`ngap_path::handle_authentication_response_nas`). Inlining it would leave the rule
-/// untestable without standing up an AUSF, an NGAP association and a UE, and duplicating
-/// it into a test would prove only that the copy agrees with itself.
+/// (`ngap_path::handle_authentication_response_nas`). 5G-AKA has just been confirmed there,
+/// so `authenticated` is true and NIA0 is refused whatever the registration type. Inlining
+/// it would leave the rule untestable without standing up an AUSF, an NGAP association and
+/// a UE, and duplicating it into a test would prove only that the copy agrees with itself.
 ///
 /// It is deliberately NOT inside [`select_integrity_algorithm`]: that is a pure function
 /// of the UE and AMF algorithm masks and has no session to consult, and masking NIA0 out
 /// there would report an empty intersection — telling the operator their configuration is
 /// unsupported rather than that this particular request is refused.
-pub fn nia0_permitted(registration_type: u8) -> bool {
-    registration_type == crate::gmm_build::registration_type::EMERGENCY
+pub fn nia0_permitted(registration_type: u8, authenticated: bool) -> bool {
+    registration_type == crate::gmm_build::registration_type::EMERGENCY && !authenticated
 }
 
 /// NAS ciphering enforcement policy (Item 118)
@@ -1367,6 +1387,112 @@ mod tests {
                     nas_5gs_security_decode(&mut ue, sht, &frame),
                     Ok(smc_complete.to_vec()),
                     "canary={canary} header type {sht}"
+                );
+            }
+        }
+    }
+
+    /// #2380: under 5G-IA0 and 5G-EA0 the uplink NAS COUNT still follows the SQN (TS 33.501
+    /// §10.2.2.1: "Uplink and downlink NAS COUNT are incremented for NAS message that use
+    /// NIA0, as for any other NAS messages"), on both decode paths:
+    /// - the SECURITY MODE COMPLETE (new security context) restarts it at its SQN;
+    /// - each later message moves it to its SQN, the overflow counter taking the SQN wrap
+    ///   (TS 24.501 §4.4.3.1);
+    /// - a repeated SQN is still processed, as replay protection does not apply (§4.4.3.2);
+    /// - at 2^24 the COUNT wraps to 0 and the context goes on (§4.4.3.5).
+    ///
+    /// No MAC is checked (the frames carry a non-zero one) and no replay baseline is set.
+    /// Before #2380 every call returned before the COUNT was estimated, so it stayed 0.
+    #[test]
+    fn decode_under_ia0_ea0_advances_the_uplink_count() {
+        let body = [0x7e, 0x00, 0x43];
+        let frame = |sht: u8, sqn: u8| {
+            let mut f = vec![0x7e, sht, 0x5a, 0xc3, 0x0f, 0x04, sqn];
+            f.extend_from_slice(&body);
+            f
+        };
+        let new_ctx =
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+        let protected = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        for canary in [false, true] {
+            let mut ue = create_test_ue();
+            ue.selected_int_algorithm = 0;
+            ue.selected_enc_algorithm = 0;
+            ue.use_nextgcore_nas_security = canary;
+            ue.ul_count = 0x00_0733;
+            for (step, sht, sqn, expected) in [
+                ("SECURITY MODE COMPLETE", new_ctx, 0u8, 0x00_0000u32),
+                ("first message after it", protected, 1, 0x00_0001),
+                ("second", protected, 2, 0x00_0002),
+                ("a repeated SQN", protected, 2, 0x00_0002),
+                ("a skipped SQN", protected, 9, 0x00_0009),
+            ] {
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, sht, &frame(sht, sqn)),
+                    Ok(body.to_vec()),
+                    "canary={canary} {step}"
+                );
+                assert_eq!(ue.ul_count, expected, "canary={canary} {step}");
+                assert!(!ue.ul_count_established, "canary={canary} {step}");
+                assert!(!ue.mac_failed, "canary={canary} {step}");
+            }
+
+            // The SQN wraps: the overflow counter takes it.
+            ue.ul_count = 0x00_12ff;
+            assert_eq!(
+                nas_5gs_security_decode(&mut ue, protected, &frame(protected, 0)),
+                Ok(body.to_vec()),
+                "canary={canary} SQN wrap"
+            );
+            assert_eq!(ue.ul_count, 0x00_1300, "canary={canary} SQN wrap");
+
+            // The 24-bit COUNT wraps around and the message is still processed.
+            ue.ul_count = 0xff_ffff;
+            assert_eq!(
+                nas_5gs_security_decode(&mut ue, protected, &frame(protected, 0)),
+                Ok(body.to_vec()),
+                "canary={canary} COUNT wrap"
+            );
+            assert_eq!(ue.ul_count, 0, "canary={canary} COUNT wrap");
+            assert!(!ue.ul_count_established, "canary={canary} COUNT wrap");
+        }
+    }
+
+    /// #2340 review m3: with no security context a protected message is refused BEFORE
+    /// the 5G-IA0 handling. A UE's algorithms default to 0, so if the IA0 handling came
+    /// first, a protected message from a UE the AMF holds no context for would be taken as
+    /// integrity protected under 5G-IA0 and read without a MAC check.
+    /// `test_nas_5gs_security_decode_no_context` cannot catch that order: its UE has NIA2
+    /// and NEA2.
+    #[test]
+    fn no_security_context_is_refused_before_the_ia0_handling() {
+        let mut frame = vec![0x7e, 0x01, 0x43, 0x22, 0x33, 0x44, 0x05];
+        frame.extend_from_slice(&[0x7e, 0x00, 0x43]);
+        for canary in [false, true] {
+            for sht in 1..=4u8 {
+                let mut ue = create_test_ue();
+                ue.selected_int_algorithm = 0;
+                ue.selected_enc_algorithm = 0;
+                ue.security_context_available = false;
+                ue.use_nextgcore_nas_security = canary;
+                frame[1] = sht;
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, sht, &frame),
+                    Err(NasSecurityError::NoSecurityContext),
+                    "canary={canary} header type {sht}"
+                );
+                assert_eq!(
+                    (ue.ul_count, ue.ul_count_established, ue.mac_failed),
+                    (0, false, false),
+                    "canary={canary} header type {sht}: no state is touched"
+                );
+
+                // The same frame under an IA0 context is read, as the control.
+                ue.security_context_available = true;
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, sht, &frame),
+                    Ok(vec![0x7e, 0x00, 0x43]),
+                    "canary={canary} header type {sht}, IA0 context"
                 );
             }
         }
@@ -2275,34 +2401,45 @@ mod tests {
     /// TS 33.501 §5.2.3: NIA0 is for unauthenticated EMERGENCY sessions and nothing else
     /// ("NIA0 is only allowed for unauthenticated emergency session as specified in clause
     /// 10.2.2"). Cite corrected from §6.7.2 in #361.
+    ///
+    /// #2380: an AUTHENTICATED emergency registration is refused NIA0 too (§10.2.2.2 NOTE,
+    /// TS 24.501 §4.4.4.1 a)). Before, the registration type alone decided.
     #[test]
-    fn nia0_is_permitted_only_for_an_emergency_registration() {
+    fn nia0_is_permitted_only_for_an_unauthenticated_emergency_registration() {
         use crate::gmm_build::registration_type;
 
         assert!(
-            nia0_permitted(registration_type::EMERGENCY),
-            "an emergency registration may run without NAS integrity (§5.2.3)"
+            nia0_permitted(registration_type::EMERGENCY, false),
+            "an unauthenticated emergency registration may run without NAS integrity (§5.2.3)"
         );
-        for (rt, name) in [
-            (registration_type::INITIAL, "initial"),
-            (registration_type::MOBILITY_UPDATING, "mobility updating"),
-            (registration_type::PERIODIC_UPDATING, "periodic updating"),
-        ] {
+        assert!(
+            !nia0_permitted(registration_type::EMERGENCY, true),
+            "an AUTHENTICATED emergency registration must NOT: §10.2.2.2 NOTE, on \
+             authentication success the AMF selects a non-NULL integrity algorithm"
+        );
+        for authenticated in [false, true] {
+            for (rt, name) in [
+                (registration_type::INITIAL, "initial"),
+                (registration_type::MOBILITY_UPDATING, "mobility updating"),
+                (registration_type::PERIODIC_UPDATING, "periodic updating"),
+            ] {
+                assert!(
+                    !nia0_permitted(rt, authenticated),
+                    "a {name} registration (authenticated={authenticated}) must NOT be \
+                     allowed to run with null integrity"
+                );
+            }
+            // An unset or reserved type is refused too: fail-closed is the whole point, and
+            // 0 is what an uninitialised context carries.
             assert!(
-                !nia0_permitted(rt),
-                "a {name} registration must NOT be allowed to run with null integrity"
+                !nia0_permitted(0, authenticated),
+                "an unset registration type must be refused"
+            );
+            assert!(
+                !nia0_permitted(7, authenticated),
+                "a reserved registration type must be refused"
             );
         }
-        // An unset or reserved type is refused too: fail-closed is the whole point, and
-        // 0 is what an uninitialised context carries.
-        assert!(
-            !nia0_permitted(0),
-            "an unset registration type must be refused"
-        );
-        assert!(
-            !nia0_permitted(7),
-            "a reserved registration type must be refused"
-        );
     }
 
     /// The gate must key on the EMERGENCY constant specifically, so renumbering
@@ -2316,9 +2453,13 @@ mod tests {
         );
         for rt in 0u8..=15 {
             assert_eq!(
-                nia0_permitted(rt),
+                nia0_permitted(rt, false),
                 rt == 4,
                 "only registration type 4 (emergency) may permit NIA0"
+            );
+            assert!(
+                !nia0_permitted(rt, true),
+                "no registration type permits NIA0 once authenticated (#2380)"
             );
         }
     }

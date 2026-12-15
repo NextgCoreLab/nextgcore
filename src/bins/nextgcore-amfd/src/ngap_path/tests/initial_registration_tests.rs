@@ -17,7 +17,10 @@ const RES_STAR: [u8; 16] = [0x5A; 16];
 
 /// A stand-in AUSF that answers every 5G-AKA confirmation with `auth_result`
 /// for `supi`. Keep the server alive.
-async fn confirming_ausf(auth_result: &str, supi: &str) -> (nextgcore_sbi::server::SbiServer, u16) {
+pub(super) async fn confirming_ausf(
+    auth_result: &str,
+    supi: &str,
+) -> (nextgcore_sbi::server::SbiServer, u16) {
     use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     let answer = serde_json::json!({
@@ -76,7 +79,7 @@ impl Drop for AusfEnvGuard {
 /// A UE on `ran_ue_ngap_id` that has sent a Registration Request of
 /// `registration_type` and been sent an Authentication Request whose expected
 /// answer is [`RES_STAR`].
-fn authenticating_ue(
+pub(super) fn authenticating_ue(
     server: &mut NgapServer,
     amf_ue_ngap_id: u64,
     ran_ue_ngap_id: u32,
@@ -127,7 +130,7 @@ fn earlier_registration(
 }
 
 /// The AUTHENTICATION RESPONSE carrying [`RES_STAR`] (IEI 0x2D, TLV).
-fn authentication_response() -> Vec<u8> {
+pub(super) fn authentication_response() -> Vec<u8> {
     let mut nas = vec![0x7E, 0x00, message_type::AUTHENTICATION_RESPONSE, 0x2D, 16];
     nas.extend_from_slice(&RES_STAR);
     nas
