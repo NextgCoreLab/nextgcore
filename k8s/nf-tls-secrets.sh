@@ -258,11 +258,16 @@ current() {  # current <version>: every needed Secret of that version is good
     [[ -f "${ca}" ]] || { say "version ${ver}: nf-tls-${n} is absent"; return 1; }
     [[ "$(sha256sum "${ca}" | cut -c1-16)" == "${ver}" ]] \
       || { say "version ${ver}: nf-tls-${n} carries another CA"; return 1; }
+    # The Secret's keys, which are file names here ([-._a-zA-Z0-9]+, so ls is
+    # safe). Not find -printf: BSD find has no -printf, so from macOS every
+    # version looked incomplete and each deploy issued a new CA (#2387).
     if [[ "${n}" == ca ]]; then
-      [[ "$(find "${d}" -mindepth 1 -printf '%f\n')" == ca.crt ]] || { say "version ${ver}: nf-tls-ca holds more than ca.crt"; return 1; }
+      # shellcheck disable=SC2012
+      [[ "$(ls -A "${d}")" == ca.crt ]] || { say "version ${ver}: nf-tls-ca holds more than ca.crt"; return 1; }
       continue
     fi
-    [[ "$(find "${d}" -mindepth 1 -printf '%f\n' | sort | tr '\n' ' ')" == "$(printf '%s\n' ca.crt "${n}.crt" "${n}.key" | sort | tr '\n' ' ')" ]] \
+    # shellcheck disable=SC2012
+    [[ "$(ls -A "${d}" | sort | tr '\n' ' ')" == "$(printf '%s\n' ca.crt "${n}.crt" "${n}.key" | sort | tr '\n' ' ')" ]] \
       || { say "version ${ver}: nf-tls-${n} does not hold exactly ca.crt ${n}.crt ${n}.key"; return 1; }
     id="$(row_id "${n}")"
     openssl verify -CAfile "${ca}" "${d}/${n}.crt" >/dev/null 2>&1 \
