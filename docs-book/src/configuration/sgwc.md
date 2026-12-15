@@ -106,7 +106,22 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   bind is loopback unless `NEXTGCORE_METRICS_BIND` is set (#837). The metrics are:
   - `sgwc_up`, `sgwc_pfcp_associations`, `sgwc_ues`;
   - `sgwc_up_path_failures_total`, `sgwc_up_path_recoveries_total`, `sgwc_up_paths_failed`;
-  - `sgwc_up_path_ues_released_total`, `sgwc_up_path_holds_expired_total`.
+  - `sgwc_up_path_ues_released_total`, `sgwc_up_path_holds_expired_total`;
+  - `sgwc_s5_delete_session_relayed_total` (Delete Session Requests relayed to the PGW) and
+    `sgwc_s5_delete_session_accepted_total` (S5/S8 Delete Session Responses with Request
+    accepted);
+  - `sgwc_s5_abandoned_create_evicted_total`: abandoned S5/S8 Create Session Requests forgotten
+    at the cap, whose late answer is no longer deleted at the PGW;
+  - `sgwc_s5_create_bearer_hold_refused_total`: Create Bearer Requests refused at once at the
+    held limit (see below).
+- **Create Bearer Requests during a Create Session** (#1283, #2353, #2360): a PGW's Create
+  Bearer Request for a PDN connection whose Create Session Response has not gone to the MME yet
+  is held, and carried out once it has. At most 15 are held for one PDN connection (the EPS
+  bearer identities there are) and 4096 in all. A request past either limit is refused at once
+  with No resources available (73), or Context not found (64) if its PDN connection went
+  meanwhile, and counted in `sgwc_s5_create_bearer_hold_refused_total`; the first refusal, then
+  at most one per 10 s, is logged at warn. A held request is refused 64 when its PDN connection
+  goes or after 10 s.
 - **Environment variables** (read in `gtp_path.rs` / `pfcp_path.rs` / `main.rs`):
 
   | Variable | Default | Effect |
