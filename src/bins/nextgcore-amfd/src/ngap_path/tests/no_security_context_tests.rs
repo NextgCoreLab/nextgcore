@@ -373,6 +373,159 @@ async fn a_security_mode_complete_under_ia0_and_ea0_is_handled() {
     }
 }
 
+/// #2340 review m2: the issue's registration goes on past the AUTHENTICATION REQUEST. The
+/// UE's AUTHENTICATION RESPONSE is protected under the lost context too (security header
+/// type 1, a MAC under a key the AMF does not have); §4.4.4.3 c) processes it unverified,
+/// as the MAC "cannot be verified, as the 5G NAS security context is not available",
+/// the AUSF confirms, and the AMF sends the SECURITY MODE COMMAND that takes a new context
+/// into use. On both decode paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authentication_response_protected_under_a_lost_context_reaches_the_smc() {
+    use super::initial_registration_tests::{
+        authenticating_ue, authentication_response, confirming_ausf,
+    };
+    let supi = "imsi-999700000002340";
+    let (_ausf, ausf_port) = confirming_ausf("AUTHENTICATION_SUCCESS", supi).await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+    let protected = ue_protect(&authentication_response(), 5);
+    assert_eq!(protected[1], security_header::INTEGRITY_PROTECTED);
+
+    for (canary, amf_ue_ngap_id, ran) in [(false, 23_400_501u64, 91u32), (true, 23_400_502, 92)] {
+        authenticating_ue(
+            &mut server,
+            amf_ue_ngap_id,
+            ran,
+            crate::gmm_build::registration_type::INITIAL,
+        );
+        server.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            assert!(!s.amf_ue.security_context_available);
+            s.amf_ue.use_nextgcore_nas_security = canary;
+        });
+        server
+            .handle_uplink_nas_transport(
+                ASSOC,
+                &uplink_nas_transport(amf_ue_ngap_id, ran, &protected),
+            )
+            .await
+            .expect("Uplink NAS Transport handled");
+
+        let sent = downlink_nas(&mut server);
+        assert_eq!(sent.len(), 1, "canary={canary}: one answer: {sent:02x?}");
+        assert_eq!(
+            sent[0][1],
+            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            "canary={canary}"
+        );
+        assert_eq!(
+            sent[0].get(7..10),
+            Some(&[0x7E, 0x00, message_type::SECURITY_MODE_COMMAND][..]),
+            "canary={canary}: the SECURITY MODE COMMAND"
+        );
+        let ue = server.ue_auth_state.get(amf_ue_ngap_id).expect("the UE");
+        assert_eq!(ue.amf_ue.supi.as_deref(), Some(supi), "canary={canary}");
+        take_sent_ngap(&mut server);
+        server.forget_ue(amf_ue_ngap_id);
+    }
+}
+
+/// #2340 review m1: a protected SERVICE REQUEST from a REGISTERED UE the AMF holds no
+/// security context for, with a MAC nobody can verify, is answered SERVICE REJECT #9 "UE
+/// identity cannot be derived by the network" (TS 24.501 §5.6.1.5), and the UE is kept.
+///
+/// From CM-IDLE, in an INITIAL UE MESSAGE: the UE is found by its 5G-S-TMSI and stays
+/// where it was, CM-IDLE under its old NGAP ID. Before #2340 the decoder accepted any MAC
+/// as verified here (the fixture's algorithms are 5G-IA0, a UE's defaults), and the UE
+/// moved to the new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_service_request_from_cm_idle_with_no_security_context_is_rejected() {
+    // The CM-IDLE Service Request consumes the process-global paging map.
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let mut server = capturing_ngap_server().await;
+    for (canary, old_id, new_id) in [
+        (false, 23_400_601u64, 23_400_602u64),
+        (true, 23_400_603, 23_400_604),
+    ] {
+        let mut ue = super::idle_registered_ue(old_id);
+        ue.amf_ue.security_context_available = false;
+        ue.amf_ue.use_nextgcore_nas_security = canary;
+        server.ue_auth_state.insert(old_id, ue);
+        server.forced_amf_ue_ngap_id = Some(new_id);
+        let request = super::protected_service_request([0x43, 1, 2, 3], old_id as u32);
+
+        server
+            .handle_initial_ue_message(ASSOC, &super::service_request_initial_ue(request))
+            .await
+            .expect("Initial UE Message handled");
+
+        assert_eq!(
+            downlink_nas(&mut server),
+            vec![vec![
+                0x7E,
+                security_header::PLAIN_NAS_MESSAGE,
+                message_type::SERVICE_REJECT,
+                GmmCause::UeIdentityCannotBeDerivedByTheNetwork as u8,
+            ]],
+            "canary={canary}: SERVICE REJECT #9"
+        );
+        let kept = server
+            .ue_auth_state
+            .get(old_id)
+            .unwrap_or_else(|| panic!("canary={canary}: the UE is kept under its old ID"));
+        assert!(kept.is_cm_idle(), "canary={canary}: still CM-IDLE");
+        assert!(
+            server.ue_auth_state.get(new_id).is_none(),
+            "canary={canary}: nothing moved to the new connection"
+        );
+        server.forced_amf_ue_ngap_id = None;
+        server.ue_auth_state.remove(old_id);
+    }
+}
+
+/// #2340 review m1, the same on the UE's NG connection: a protected SERVICE REQUEST in an
+/// UPLINK NAS TRANSPORT from a registered CM-CONNECTED UE with no security context is
+/// processed unverified (§4.4.4.3, second list, h)) and answered SERVICE REJECT #9. A gate that
+/// discarded it would leave the UE with no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_service_request_on_the_connection_with_no_security_context_is_rejected() {
+    let mut server = capturing_ngap_server().await;
+    for (canary, amf_ue_ngap_id, ran) in [(false, 23_400_701u64, 93u32), (true, 23_400_702, 94)] {
+        crate::context::amf_context_init(64, 1024, 4096);
+        let mut ue = UeNasContext::new(amf_ue_ngap_id, ran, ASSOC, canary);
+        ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
+        ue.registered = true;
+        assert!(!ue.amf_ue.security_context_available);
+        server.ue_auth_state.insert(amf_ue_ngap_id, ue);
+        let request = super::protected_service_request([0x43, 1, 2, 3], amf_ue_ngap_id as u32);
+
+        server
+            .handle_uplink_nas_transport(
+                ASSOC,
+                &uplink_nas_transport(amf_ue_ngap_id, ran, &request),
+            )
+            .await
+            .expect("Uplink NAS Transport handled");
+
+        assert_eq!(
+            downlink_nas(&mut server),
+            vec![vec![
+                0x7E,
+                security_header::PLAIN_NAS_MESSAGE,
+                message_type::SERVICE_REJECT,
+                GmmCause::UeIdentityCannotBeDerivedByTheNetwork as u8,
+            ]],
+            "canary={canary}: SERVICE REJECT #9"
+        );
+        assert!(
+            server.ue_auth_state.contains(amf_ue_ngap_id),
+            "canary={canary}: the UE is kept"
+        );
+        take_sent_ngap(&mut server);
+        server.ue_auth_state.remove(amf_ue_ngap_id);
+    }
+}
+
 /// The §4.4.4.3 mapping over its domain: the messages the clause names, IDENTITY
 /// RESPONSE only with a SUCI, DEREGISTRATION REQUEST ignored, and nothing else.
 #[test]

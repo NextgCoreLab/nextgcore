@@ -4946,8 +4946,9 @@ impl NgapServer {
             );
             // No new "is emergency" flag: `AmfUe.registration_type` is assigned from
             // this same request a few lines below and already carries the answer, which
-            // is how `nas_security::nia0_permitted` reads it. A second field would be a
-            // copy that can disagree with the first.
+            // is how `nas_security::nia0_permitted` reads it (with the authentication
+            // outcome, #2380). A second field would be a copy that can disagree with the
+            // first.
             //
             // Falls through to the normal registration flow deliberately: the
             // authentication, security-mode and Registration Accept steps are the same
@@ -6250,9 +6251,19 @@ impl NgapServer {
         // — worse — silently masking NIA0 out and reporting an empty intersection,
         // which would tell the operator their configuration is unsupported rather than
         // their request is refused.
-        if selected_int == 0 && !nas_security::nia0_permitted(state.amf_ue.registration_type) {
+        //
+        // #2380: 5G-AKA was confirmed above, so this session is AUTHENTICATED whatever its
+        // registration type, and NIA0 is refused here for an emergency registration too
+        // (TS 33.501 §10.2.2.2 NOTE: "In case of authentication success the AMF will send a
+        // NAS SMC selecting algorithms with a non-NULL integrity algorithm"). The one NIA0
+        // session, the unauthenticated emergency one, is set up by
+        // `continue_unauthenticated_emergency_registration` and never reaches this point.
+        let authenticated = true;
+        if selected_int == 0
+            && !nas_security::nia0_permitted(state.amf_ue.registration_type, authenticated)
+        {
             log::error!(
-                "UE {amf_ue_ngap_id}: NIA0 (null integrity) selected for a NON-EMERGENCY \
+                "UE {amf_ue_ngap_id}: NIA0 (null integrity) selected for an AUTHENTICATED \
                  registration (type={}, ue_ia={:#04x}, amf_mask={amf_int_mask:#06x}); \
                  rejecting registration — TS 33.501 §5.2.3 permits NIA0 only for an \
                  unauthenticated emergency session. Remove NIA0 from the AMF's \
@@ -6266,16 +6277,6 @@ impl NgapServer {
             self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
                 .await?;
             return Ok(());
-        }
-        if selected_int == 0 {
-            // Permitted, and worth a record: an emergency session running without NAS
-            // integrity is a deliberate, spec-sanctioned exception, and an operator
-            // reading the logs should be able to tell it from the defect above.
-            log::warn!(
-                "UE {amf_ue_ngap_id}: NIA0 (null integrity) accepted for an EMERGENCY \
-                 registration (TS 33.501 §5.2.3 / §10.2.2) — this session has no NAS \
-                 integrity protection"
-            );
         }
 
         state.amf_ue.selected_int_algorithm = selected_int;
@@ -24753,6 +24754,9 @@ fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> Aborted
 mod tests {
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod handler_tests;
+    /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
+    /// authenticated.
+    mod ia0_emergency_tests;
     mod initial_registration_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
