@@ -931,6 +931,9 @@ pub mod cause {
     /// not one the receiver can act on.
     pub const MANDATORY_IE_INCORRECT: &str = "MANDATORY_IE_INCORRECT";
     pub const INVALID_MSG_FORMAT: &str = "INVALID_MSG_FORMAT";
+    /// TS 29.500 Table 5.2.7.2-1: an optional or conditional IE is present but
+    /// its value is incorrect.
+    pub const OPTIONAL_IE_INCORRECT: &str = "OPTIONAL_IE_INCORRECT";
     pub const MODIFICATION_NOT_ALLOWED: &str = "MODIFICATION_NOT_ALLOWED";
     pub const SUBSCRIPTION_NOT_FOUND: &str = "SUBSCRIPTION_NOT_FOUND";
     pub const INSUFFICIENT_RESOURCES: &str = "INSUFFICIENT_RESOURCES";

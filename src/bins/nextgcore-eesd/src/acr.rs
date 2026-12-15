@@ -375,6 +375,10 @@ pub struct ACTResultInfo {
 /// T-EES then removes the transferred EEC context (TS 23.558 §8.8.3.8 step 2).
 pub const ACT_FAILURE_ACR_CANCELLATION: &str = "ACR_CANCELLATION";
 
+/// `E3SubscsStatus` values (TS 29.558 §8.9.6.3.4; open enumeration).
+pub const E3_SUBSCS_STATUS_SUCCESSFUL: &str = "SUCCESSFUL";
+pub const E3_SUBSCS_STATUS_FAILED: &str = "FAILED";
+
 /// `ACRDataStatus` (TS 29.558 §8.9.6.2.3) — optional response body of
 /// `Eees_ACRStatusUpdate_Request`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

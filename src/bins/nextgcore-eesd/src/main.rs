@@ -2536,8 +2536,10 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
 /// (`POST .../eees-acrstatus-update/v1/request-acrupdate`).
 ///
 /// Parses `ACRUpdateData` (TS 29.558 §8.9.6.2.2; mandatory: `easId`, plus at
-/// least one of `actResultInfo`/`e3SubscIds`/`e3NotificationUri`) and returns
-/// **204 No Content**.
+/// least one of `actResultInfo`/`e3SubscIds`/`e3NotificationUri`). The answer
+/// is **204 No Content**, or, when the request carries `e3SubscIds` or
+/// `e3NotificationUri`, **200** with `ACRDataStatus` saying whether the EDGE-3
+/// subscriptions were updated (`e3SubscsStatus`).
 ///
 /// #2319: an `actResultInfo` carries the UE and the other EAS's endpoint, and
 /// they identify the ACR it reports on (TS 23.558 §8.8.3.8 step 2): that ACR
@@ -2545,7 +2547,9 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
 /// `actResultInfo` without its mandatory `ueId`/`easEndPoint` is refused
 /// (400); one naming no ACR this EES holds is answered 404
 /// `RESOURCE_NOT_FOUND`, with nothing recorded. An update with no ACT result
-/// (`e3SubscIds`/`e3NotificationUri` only) changes no ACR.
+/// (`e3SubscIds`/`e3NotificationUri` only) changes no ACR. The EDGE-3 members
+/// redirect the T-EAS's EDGE-3 subscriptions (TS 23.558 §8.8.3.8 step 2; see
+/// `EesContext::e3_subscriptions_update`); they were accepted and ignored.
 async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
     log::info!("ACR Status Update");
     let value = match parse_json_body(request) {
@@ -2577,15 +2581,70 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         );
     }
-    let Some(info) = req.act_result_info.as_ref() else {
-        // No ACT result: nothing completes or fails an ACR.
-        return SbiResponse::with_status(204);
-    };
-    if info.ue_id.trim().is_empty() || info.eas_end_point.is_empty() {
+    // The EDGE-3 members are conditional, but when present they must be usable
+    // (`e3SubscIds` minItems 1, a `Uri`), checked before anything changes.
+    if let Some(ids) = req.e3_subsc_ids.as_deref() {
+        if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
+            return send_bad_request(
+                "e3SubscIds must list at least one non-empty subscription identifier",
+                Some(cause::OPTIONAL_IE_INCORRECT),
+            );
+        }
+    }
+    if req
+        .e3_notification_uri
+        .as_deref()
+        .is_some_and(|u| u.trim().is_empty())
+    {
         return send_bad_request(
+            "e3NotificationUri is empty",
+            Some(cause::OPTIONAL_IE_INCORRECT),
+        );
+    }
+    if let Some(info) = req.act_result_info.as_ref() {
+        if let Err(resp) = apply_act_result(&req.eas_id, info) {
+            return *resp;
+        }
+    }
+    if req.e3_subsc_ids.is_none() && req.e3_notification_uri.is_none() {
+        return SbiResponse::with_status(204);
+    }
+    // TS 23.558 §8.8.3.8 step 2: the T-EES redirects the EDGE-3 subscriptions
+    // the T-EAS names to its Notification Target Address, and reports whether
+    // that worked in `ACRDataStatus.e3SubscsStatus` (TS 29.558 §5.12.2.2.2
+    // step 2a: 200 with the EES's feedback).
+    let ok = ees_self().read().is_ok_and(|c| {
+        c.e3_subscriptions_update(
+            &req.eas_id,
+            req.e3_subsc_ids.as_deref(),
+            req.e3_notification_uri.as_deref(),
+            &visible_to(request),
+        )
+    });
+    let status = acr::ACRDataStatus {
+        e3_subscs_status: if ok {
+            acr::E3_SUBSCS_STATUS_SUCCESSFUL
+        } else {
+            acr::E3_SUBSCS_STATUS_FAILED
+        }
+        .to_string(),
+        e3_subsc_ids: None,
+    };
+    SbiResponse::with_status(200)
+        .with_json_body(&status)
+        .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// #2319: apply an ACR status update's ACT result: find the ACR it reports on
+/// (TS 23.558 §8.8.3.8 step 2), complete or fail it, and tell its ACT-status
+/// and ACR-events subscribers. `Err` is the response to send instead: 400 for
+/// an unusable `actResultInfo`, 404 `RESOURCE_NOT_FOUND` for no such ACR.
+fn apply_act_result(eas_id: &str, info: &acr::ACTResultInfo) -> Result<(), Box<SbiResponse>> {
+    if info.ue_id.trim().is_empty() || info.eas_end_point.is_empty() {
+        return Err(Box::new(send_bad_request(
             "Mandatory IE actResultInfo.ueId/easEndPoint is empty",
             Some(cause::MANDATORY_IE_MISSING),
-        );
+        )));
     }
     // `ACTResult` is an open enumeration; a value this release does not define
     // says neither that the ACT succeeded nor that it failed.
@@ -2593,10 +2652,10 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
         acr::ACT_RESULT_SUCCESSFUL => (AcrStatus::Completed, acr::ACT_RESULT_SUCCESSFUL),
         acr::ACT_RESULT_FAILED => (AcrStatus::Failed, acr::ACT_RESULT_FAILED),
         other => {
-            return send_bad_request(
+            return Err(Box::new(send_bad_request(
                 &format!("actResultInfo.actResult {other} is neither SUCCESSFUL nor FAILED"),
                 Some(cause::MANDATORY_IE_INCORRECT),
-            );
+            )));
         }
     };
     let ctx = ees_self();
@@ -2604,17 +2663,17 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
         let state = c.acr_status_update(info, status.clone())?;
         // #106: an ACR that reached a terminal ACT outcome is what an
         // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11).
-        c.notify_act_status_subscribers(&req.eas_id, act_status);
+        c.notify_act_status_subscribers(eas_id, act_status);
         Some(state)
     });
     let Some(state) = updated else {
-        return send_not_found(
+        return Err(Box::new(send_not_found(
             &format!(
                 "No ACR for ueId={} involving the EAS at the given easEndPoint",
                 info.ue_id
             ),
             Some(cause::RESOURCE_NOT_FOUND),
-        );
+        )));
     };
     // D5: the ACR's outcome fires ACR_COMPLETE to matching acrevents
     // subscribers. #2319: the update now names the UE, so a subscriber for
@@ -2633,11 +2692,11 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
         acrevents::EVENT_ACR_COMPLETE,
         state.requestor_id.as_deref(),
         Some(info.ue_id.as_str()),
-        Some(req.eas_id.as_str()),
+        Some(eas_id),
         None,
         Some(acr_status),
     );
-    SbiResponse::with_status(204)
+    Ok(())
 }
 
 // ---- D3: eees-cea handler ----------------------------------------------------
@@ -7472,9 +7531,10 @@ mod tests {
         };
 
         // An update carrying no ACT result is in-progress: nothing to report.
+        // (Its EDGE-3 part names no subscription this EES holds: 200, FAILED.)
         assert_eq!(
             status_update(format!(r#"{{"easId":"{EAS}","e3SubscIds":["sub-1"]}}"#)).status,
-            204
+            200
         );
         assert!(
             mine(&n).is_empty(),
@@ -8345,9 +8405,10 @@ mod tests {
         keys_after.sort();
         assert_eq!(keys_before, keys_after, "a 404 writes no record");
 
-        // An update with no ACT result touches no ACR either.
+        // An update with no ACT result touches no ACR either (its EDGE-3 part
+        // names no subscription this EES holds: 200, FAILED).
         let resp = acr_status_update(&sk, r#"{"easId":"eas.2319-none","e3SubscIds":["s-1"]}"#);
-        assert_eq!(resp.status, 204);
+        assert_eq!(resp.status, 200);
         assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
         auth::clear_auth_jwks();
     }
@@ -8402,6 +8463,237 @@ mod tests {
             discover(r#"{"easDiscoveryFilter":{"easChars":[{"easId":"eas-2324.example.com"}]}}"#);
         assert_eq!(bad.status, 400);
 
+        auth::clear_auth_jwks();
+    }
+
+    // ---- #2319: the T-EAS's EDGE-3 subscriptions follow it (TS 23.558
+    // §8.8.3.8 step 2, TS 29.558 Table 8.9.6.2.2-1) -----------------------------
+
+    /// Create one EDGE-3 subscription of each family for `eas` as consumer
+    /// `who`, notifying `cb`; returns (AC info id, ACR mgnt id, ACT status id).
+    fn e3_subscriptions(sk: &SigningKey, who: &str, eas: &str, cb: &str) -> [String; 3] {
+        let create = |path: &str, scope: &str, body: String| -> String {
+            let req = SbiRequest::post(path)
+                .with_header("Authorization", bearer_sub(sk, "k1", scope, who))
+                .with_body(body, "application/json");
+            let resp = block_on(ees_sbi_request_handler(req));
+            assert_eq!(resp.status, 201, "{path}: {:?}", resp.http.content);
+            let loc = resp.http.get_header("location").cloned().unwrap();
+            loc.rsplit('/').next().unwrap().to_string()
+        };
+        [
+            create(
+                APPCLIENTINFO_RESOURCES_PATH,
+                auth::SCOPE_APPCLIENTINFORMATION,
+                format!(r#"{{"easId":"{eas}","notificationDestination":"{cb}/acinfo"}}"#),
+            ),
+            create(
+                ACRMGNTEVENT_SUBSCRIPTIONS_PATH,
+                auth::SCOPE_ACRMGNTEVENT,
+                format!(
+                    r#"{{"easId":"{eas}","eventSubscs":[{{"event":"UP_PATH_CHG","appGrpId":"g"}}],
+                        "notificationDestination":"{cb}/acrmgnt"}}"#
+                ),
+            ),
+            create(
+                "/eees-eel-acr/v1/subscriptions",
+                auth::SCOPE_EEL_ACR,
+                format!(r#"{{"easId":"{eas}","notificationUri":"{cb}/act"}}"#),
+            ),
+        ]
+    }
+
+    /// The notification targets of the three EDGE-3 subscriptions, read from
+    /// the store.
+    fn e3_targets(ids: &[String; 3]) -> [Option<String>; 3] {
+        let ctx = ees_self();
+        let c = ctx.read().unwrap();
+        [
+            c.acinfo_find(&ids[0])
+                .and_then(|s| s.notification_destination),
+            c.acrmgnt_sub_find(&ids[1])
+                .map(|s| s.notification_destination),
+            c.act_status_sub_find(&ids[2]).map(|s| s.notification_uri),
+        ]
+    }
+
+    fn e3_status(resp: &SbiResponse) -> String {
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        let st: acr::ACRDataStatus =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert!(st.e3_subsc_ids.is_none(), "subscription ids are kept");
+        st.e3_subscs_status
+    }
+
+    /// #2319 (EDGE-3 part): the T-EAS names its EDGE-3 subscriptions and its
+    /// new Notification Target Address; the EES redirects all of them and
+    /// answers 200 `e3SubscsStatus: SUCCESSFUL`, and the next notification
+    /// goes to the new address. Without `e3SubscIds` the update covers every
+    /// EDGE-3 subscription of the EAS. Both members used to be accepted and
+    /// ignored (204).
+    ///
+    /// REVERT-VERIFIED: with the `if let Some(uri) = uri` block removed from
+    /// `e3_subscriptions_update` (status still reported, nothing redirected),
+    /// the targets keep the old address and the first `e3_targets` assertion
+    /// fails.
+    #[test]
+    fn an_acr_status_update_redirects_the_eas_edge3_subscriptions_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        const EAS: &str = "eas-e3-2319.example.com";
+        const WHO: &str = "eas-consumer-e3-2319";
+        let ids = e3_subscriptions(&sk, WHO, EAS, "http://s-eas.e3-2319/cb");
+        let update = |body: String| {
+            let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
+                .with_header(
+                    "Authorization",
+                    bearer_sub(&sk, "k1", auth::SCOPE_ACRSTATUS_UPDATE, WHO),
+                )
+                .with_body(body, "application/json");
+            block_on(ees_sbi_request_handler(req))
+        };
+
+        let resp = update(format!(
+            r#"{{"easId":"{EAS}","e3SubscIds":["{}","{}","{}"],
+                "e3NotificationUri":"http://t-eas.e3-2319/cb"}}"#,
+            ids[0], ids[1], ids[2]
+        ));
+        assert_eq!(e3_status(&resp), "SUCCESSFUL");
+        assert_eq!(
+            e3_targets(&ids),
+            [(); 3].map(|_| Some("http://t-eas.e3-2319/cb".to_string()))
+        );
+
+        // The ACT status notification now reaches the T-EAS.
+        let _ = n.drain();
+        assert_eq!(
+            ees_self()
+                .read()
+                .unwrap()
+                .notify_act_status_subscribers(EAS, acr::ACT_RESULT_SUCCESSFUL),
+            1
+        );
+        let sent: Vec<_> = n
+            .drain()
+            .into_iter()
+            .filter(|q| q.kind == "ACTStatusNotif")
+            .map(|q| q.callback_uri)
+            .collect();
+        assert_eq!(sent, vec!["http://t-eas.e3-2319/cb/act-status".to_string()]);
+
+        // No e3SubscIds: every EDGE-3 subscription of the EAS is redirected.
+        let resp = update(format!(
+            r#"{{"easId":"{EAS}","e3NotificationUri":"http://t-eas2.e3-2319/cb"}}"#
+        ));
+        assert_eq!(e3_status(&resp), "SUCCESSFUL");
+        assert_eq!(
+            e3_targets(&ids),
+            [(); 3].map(|_| Some("http://t-eas2.e3-2319/cb".to_string()))
+        );
+
+        // e3SubscIds alone: the EES confirms they are available, changes none.
+        let resp = update(format!(
+            r#"{{"easId":"{EAS}","e3SubscIds":["{}"]}}"#,
+            ids[1]
+        ));
+        assert_eq!(e3_status(&resp), "SUCCESSFUL");
+        assert_eq!(
+            e3_targets(&ids),
+            [(); 3].map(|_| Some("http://t-eas2.e3-2319/cb".to_string()))
+        );
+
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319 (EDGE-3 part): the update is all or nothing, and only for the
+    /// request's own subscriptions. A list naming an unknown subscription,
+    /// another EAS's, or one another consumer created answers 200
+    /// `e3SubscsStatus: FAILED` and redirects none; an EAS with no EDGE-3
+    /// subscription at all fails the same way. An empty `e3SubscIds` or
+    /// `e3NotificationUri` is 400 `OPTIONAL_IE_INCORRECT`.
+    ///
+    /// REVERT-VERIFIED: with the `may_touch` owner check dropped from
+    /// `e3_subscriptions_update` (easId alone admits), the other consumer's
+    /// update succeeds and its FAILED assertion fails.
+    #[test]
+    fn an_edge3_update_for_subscriptions_not_the_callers_fails_and_changes_nothing_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const EAS: &str = "eas-e3f-2319.example.com";
+        const OTHER_EAS: &str = "eas-e3f-other-2319.example.com";
+        const WHO: &str = "eas-consumer-e3f-2319";
+        const OLD: &str = "http://s-eas.e3f-2319/cb";
+        let ids = e3_subscriptions(&sk, WHO, EAS, OLD);
+        let theirs = e3_subscriptions(&sk, WHO, OTHER_EAS, OLD);
+        let unchanged = [
+            Some(format!("{OLD}/acinfo")),
+            Some(format!("{OLD}/acrmgnt")),
+            Some(format!("{OLD}/act")),
+        ];
+        let update = |who: &str, body: String| {
+            let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
+                .with_header(
+                    "Authorization",
+                    bearer_sub(&sk, "k1", auth::SCOPE_ACRSTATUS_UPDATE, who),
+                )
+                .with_body(body, "application/json");
+            block_on(ees_sbi_request_handler(req))
+        };
+        let redirect = |list: &str| {
+            format!(
+                r#"{{"easId":"{EAS}","e3SubscIds":[{list}],"e3NotificationUri":"http://t.e3f-2319/cb"}}"#
+            )
+        };
+
+        for list in [
+            format!(r#""{}","no-such-subscription""#, ids[0]),
+            format!(r#""{}","{}""#, ids[1], theirs[1]),
+        ] {
+            assert_eq!(e3_status(&update(WHO, redirect(&list))), "FAILED", "{list}");
+            assert_eq!(e3_targets(&ids), unchanged, "{list}");
+            assert_eq!(e3_targets(&theirs), unchanged, "{list}");
+        }
+        // Another consumer, the same easId: not its subscriptions.
+        let all = format!(r#""{}","{}","{}""#, ids[0], ids[1], ids[2]);
+        assert_eq!(
+            e3_status(&update("eas-consumer-intruder-2319", redirect(&all))),
+            "FAILED"
+        );
+        assert_eq!(e3_targets(&ids), unchanged);
+        // An EAS with no EDGE-3 subscription here.
+        let resp = update(
+            WHO,
+            r#"{"easId":"eas-e3f-none-2319","e3NotificationUri":"http://t.e3f-2319/cb"}"#.into(),
+        );
+        assert_eq!(e3_status(&resp), "FAILED");
+
+        for body in [
+            format!(r#"{{"easId":"{EAS}","e3SubscIds":[]}}"#),
+            format!(r#"{{"easId":"{EAS}","e3SubscIds":[""]}}"#),
+            format!(r#"{{"easId":"{EAS}","e3NotificationUri":" "}}"#),
+        ] {
+            let resp = update(WHO, body.clone());
+            assert_eq!(resp.status, 400, "{body}");
+            assert!(resp
+                .http
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("OPTIONAL_IE_INCORRECT"));
+        }
+        assert_eq!(e3_targets(&ids), unchanged);
         auth::clear_auth_jwks();
     }
 }

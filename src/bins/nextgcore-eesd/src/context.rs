@@ -1218,6 +1218,103 @@ impl EesContext {
         Some(updated)
     }
 
+    /// ACR status update, EDGE-3 part (TS 23.558 §8.8.3.8 steps 1-2, TS 29.558
+    /// Table 8.9.6.2.2-1): the T-EAS names the EDGE-3 subscriptions it wants
+    /// to update (`e3SubscIds`) and/or the Notification Target Address
+    /// (`e3NotificationUri`) where it now wants their notifications; "if the
+    /// EDGE-3 subscriptions are available in the T-EES ..., the T-EES updates
+    /// the Notification Target Address if provided".
+    ///
+    /// The EDGE-3 subscriptions this EES holds are the ones an EAS creates on
+    /// it: AC information (`eees-appclientinformation`), ACR management event
+    /// (`eees-acrmgntevent`) and ACT status (`eees-eel-acr`). A subscription is
+    /// available to the request when its `easId` is the request's and
+    /// `may_touch` admits its owner (#1865: the same consumer that created it).
+    /// With `ids`, every listed subscription must be available; without, the
+    /// update covers every available subscription of the EAS, and there must
+    /// be one. The update is all or nothing: returns `true` ("SUCCESSFUL")
+    /// when every target was available (and, with `uri`, redirected), `false`
+    /// ("FAILED") with nothing changed otherwise. Subscription IDs are kept,
+    /// so the answer carries no updated `e3SubscIds`.
+    pub fn e3_subscriptions_update(
+        &self,
+        eas_id: &str,
+        ids: Option<&[String]>,
+        uri: Option<&str>,
+        may_touch: &dyn Fn(Option<&str>) -> bool,
+    ) -> bool {
+        let owners = self.owners.read().map(|o| o.clone()).unwrap_or_default();
+        let (Ok(mut ac), Ok(mut mgnt), Ok(mut act)) = (
+            self.app_client_infos.write(),
+            self.acr_mgnt_subscriptions.write(),
+            self.act_status_subscriptions.write(),
+        ) else {
+            return false;
+        };
+        let available = |kind: Owned, id: &str, sub_eas: &str| {
+            sub_eas == eas_id && may_touch(owners.get(&(kind, id.to_string())).map(String::as_str))
+        };
+        let mut targets: Vec<(Owned, String)> = Vec::new();
+        targets.extend(
+            ac.iter()
+                .filter(|(id, s)| available(Owned::AcInfoSubscription, id, &s.eas_id))
+                .map(|(id, _)| (Owned::AcInfoSubscription, id.clone())),
+        );
+        targets.extend(
+            mgnt.iter()
+                .filter(|(id, s)| available(Owned::AcrMgntSubscription, id, &s.eas_id))
+                .map(|(id, _)| (Owned::AcrMgntSubscription, id.clone())),
+        );
+        targets.extend(
+            act.iter()
+                .filter(|(id, s)| available(Owned::ActStatusSubscription, id, &s.eas_id))
+                .map(|(id, _)| (Owned::ActStatusSubscription, id.clone())),
+        );
+        if let Some(ids) = ids {
+            if !ids
+                .iter()
+                .all(|want| targets.iter().any(|(_, id)| id == want))
+            {
+                log::info!(
+                    "ACR status update: EDGE-3 subscription(s) {ids:?} not all available for easId={eas_id}"
+                );
+                return false;
+            }
+            targets.retain(|(_, id)| ids.contains(id));
+        }
+        if targets.is_empty() {
+            log::info!("ACR status update: no EDGE-3 subscription available for easId={eas_id}");
+            return false;
+        }
+        if let Some(uri) = uri {
+            for (kind, id) in &targets {
+                match kind {
+                    Owned::AcInfoSubscription => {
+                        if let Some(s) = ac.get_mut(id) {
+                            s.notification_destination = Some(uri.to_string());
+                        }
+                    }
+                    Owned::AcrMgntSubscription => {
+                        if let Some(s) = mgnt.get_mut(id) {
+                            s.notification_destination = uri.to_string();
+                        }
+                    }
+                    Owned::ActStatusSubscription => {
+                        if let Some(s) = act.get_mut(id) {
+                            s.notification_uri = uri.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            log::info!(
+                "ACR status update: {} EDGE-3 subscription(s) of easId={eas_id} now notify {uri}",
+                targets.len()
+            );
+        }
+        true
+    }
+
     /// The `acr_states` keys (test-only inspector: #2319 asserts that a status
     /// update writes no record of its own).
     #[cfg(test)]
