@@ -379,6 +379,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             upf_seid,
             smf_seid,
             ue_ipv4,
+            ue_ipv6,
             ul_teid,
             dl_teid,
             gnb_addr,
@@ -401,7 +402,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         && fp.outer_header_creation.is_some()
                 })
             });
-            if ue_ipv4.is_some() || iupf {
+            // #2396: an IPv6 PDU session is a session too; it used to be left out
+            // of the data plane, with no PDR, FAR or URR installed.
+            if ue_ipv4.is_some() || ue_ipv6.is_some() || iupf {
                 let gnb_socket = if let Some(addr) = gnb_addr {
                     SocketAddr::new(IpAddr::V4(addr), GTPU_PORT)
                 } else {
@@ -508,6 +511,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     upf_seid,
                     smf_seid,
                     ue_ipv4,
+                    ue_ipv6,
                     ul_teid,
                     dl_teid,
                     gnb_socket,
@@ -862,6 +866,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         if let Some(ip) = crate::pfcp_path::update_pdr_ue_ipv4(pdi) {
                             data_plane.sessions.rebind_ue_ip(&session, ip);
                         }
+                        if let Some(p) = crate::pfcp_path::pdi_ue_ipv6(pdi) {
+                            data_plane.sessions.rebind_ue_ipv6(&session, p);
+                        }
                     }
                 }
 
@@ -1105,6 +1112,7 @@ mod tests {
             upf_seid: seid,
             smf_seid: seid | 0x1_0000,
             ue_ipv4: Some(ue),
+            ue_ipv6: None,
             ul_teid: 0x100 + seid as u32,
             dl_teid: 0,
             gnb_addr: None,
@@ -1144,6 +1152,7 @@ mod tests {
             upf_seid: seid,
             smf_seid: seid | 0x1_0000,
             ue_ipv4: None,
+            ue_ipv6: None,
             ul_teid: 0x1450a,
             dl_teid: 0x4002,
             gnb_addr: Some(Ipv4Addr::new(10, 9, 0, 2)),
@@ -1448,6 +1457,7 @@ mod tests {
                 upf_seid,
                 smf_seid,
                 ue_ipv4,
+                ue_ipv6: None,
                 ul_teid,
                 dl_teid,
                 gnb_addr,
@@ -1488,6 +1498,7 @@ mod tests {
                 upf_seid: seid,
                 smf_seid: 0x1918,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 9, 18)),
+                ue_ipv6: None,
                 ul_teid: 0x100,
                 dl_teid: 0x200,
                 gnb_addr: None,
@@ -1577,6 +1588,7 @@ mod tests {
                 upf_seid: seid,
                 smf_seid: 0x1629,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 16, 29)),
+                ue_ipv6: None,
                 ul_teid: 0x1629,
                 dl_teid: 0,
                 gnb_addr: None,
@@ -1690,6 +1702,7 @@ mod tests {
                 upf_seid: seid,
                 smf_seid: 0x1631_0000,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 16, 31)),
+                ue_ipv6: None,
                 ul_teid: 0x1631,
                 dl_teid: 0,
                 gnb_addr: None,
@@ -1795,6 +1808,7 @@ mod tests {
                 upf_seid: seid,
                 smf_seid: 0x1818,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 8, 18)),
+                ue_ipv6: None,
                 ul_teid: 0x100,
                 dl_teid: 0x200,
                 gnb_addr: None,

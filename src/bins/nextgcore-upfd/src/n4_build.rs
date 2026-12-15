@@ -1221,6 +1221,10 @@ impl ParsedFTeid {
 pub struct ParsedUeIpAddr {
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
+    /// The UE's IPv6 prefix length (TS 29.244 §8.2.62): 64 less the IPv6 Prefix
+    /// Delegation Bits when IPv6D is set, the IPv6 Prefix Length when IP6PL is,
+    /// otherwise the default /64. A field of 0 ("determined by the local
+    /// configuration") is the default /64 too. 0 with no IPv6 address.
     pub ipv6_prefix_len: u8,
     pub source: bool,      // SD=0: source (uplink)
     pub destination: bool, // SD=1: destination (downlink)
@@ -1237,6 +1241,7 @@ impl ParsedUeIpAddr {
         let v4 = (flags & 0x02) != 0;
         let sd = (flags & 0x04) != 0; // Source/Destination
         let ipv6d = (flags & 0x08) != 0; // IPv6 prefix delegated
+        let ip6pl = (flags & 0x40) != 0; // IPv6 Prefix Length present
 
         let mut cursor = &data[1..];
 
@@ -1263,12 +1268,27 @@ impl ParsedUeIpAddr {
             None
         };
 
-        let ipv6_prefix_len = if ipv6d && !cursor.is_empty() {
-            cursor[0]
-        } else if v6 {
-            64 // default prefix length
-        } else {
+        // #2396: octet r (IPv6D) is the number of bits delegated relative to the
+        // default /64, so a /60 is "4"; octet s (IP6PL, only without IPv6D) is the
+        // prefix length itself. Octet r used to be taken for the length.
+        let ipv6_prefix_len = if !v6 {
             0
+        } else if ipv6d {
+            match cursor.first() {
+                None => return Err("UE IP Address: IPv6D set, no Prefix Delegation Bits"),
+                Some(0) => 64,
+                Some(&bits) if bits <= 64 => 64 - bits,
+                Some(_) => return Err("UE IP Address: more than 64 Prefix Delegation Bits"),
+            }
+        } else if ip6pl {
+            match cursor.first() {
+                None => return Err("UE IP Address: IP6PL set, no IPv6 Prefix Length"),
+                Some(0) => 64,
+                Some(&len) if len <= 128 => len,
+                Some(_) => return Err("UE IP Address: IPv6 Prefix Length above 128"),
+            }
+        } else {
+            64
         };
 
         Ok(Self {
@@ -3393,6 +3413,44 @@ mod tests {
         // Bit1 (0x01) = V4 (was previously asserting the swapped 0x02 bug).
         assert_ne!(flags & 0x01, 0, "response F-TEID must carry IPv4 (V4=Bit1)");
         assert_eq!(&fteid_val[5..9], &upf_n3.octets());
+    }
+
+    /// **#2396: the UE's IPv6 prefix length, TS 29.244 §8.2.62.** Octet r (IPv6D)
+    /// is the bits delegated relative to /64 ("if /60 IPv6 prefix is used, the
+    /// value shall be set to 4"), octet s (IP6PL) the length itself, and neither
+    /// means /64; a field of 0 is left to the local configuration, /64 here. Octet
+    /// r used to be taken for the length, so a /60 read as a /4.
+    #[test]
+    fn the_ue_ipv6_prefix_length_is_read_as_8_2_62_defines_it_2396() {
+        let v6 = |flags: u8, tail: &[u8]| {
+            let mut v = vec![flags];
+            v.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]);
+            v.extend_from_slice(tail);
+            ParsedUeIpAddr::parse(&v).map(|u| u.ipv6_prefix_len)
+        };
+        assert_eq!(v6(0x01, &[]), Ok(64), "V6 alone: /64");
+        assert_eq!(v6(0x01 | 0x08, &[4]), Ok(60), "IPv6D, 4 bits: /60");
+        assert_eq!(v6(0x01 | 0x08, &[8]), Ok(56), "IPv6D, 8 bits: /56");
+        assert_eq!(
+            v6(0x01 | 0x08, &[0]),
+            Ok(64),
+            "IPv6D, 0: local configuration"
+        );
+        assert!(v6(0x01 | 0x08, &[65]).is_err(), "IPv6D, more than 64 bits");
+        assert!(v6(0x01 | 0x08, &[]).is_err(), "IPv6D with no octet r");
+        assert_eq!(v6(0x01 | 0x40, &[72]), Ok(72), "IP6PL 72: /72");
+        assert_eq!(v6(0x01 | 0x40, &[128]), Ok(128), "IP6PL 128: one address");
+        assert_eq!(
+            v6(0x01 | 0x40, &[0]),
+            Ok(64),
+            "IP6PL 0: local configuration"
+        );
+        assert!(v6(0x01 | 0x40, &[129]).is_err(), "IP6PL above 128");
+        assert_eq!(
+            ParsedUeIpAddr::parse(&[0x02, 10, 45, 0, 2]).map(|u| u.ipv6_prefix_len),
+            Ok(0),
+            "no IPv6 address"
+        );
     }
 
     /// upfd-03: TS 29.244 §8.2.62 Fig 8.2.62-1 — octet-5 Bit7 (0x40) = IP6PL

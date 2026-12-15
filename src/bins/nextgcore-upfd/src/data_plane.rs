@@ -2617,6 +2617,51 @@ pub struct EstablishedRules {
     pub bars: HashMap<u8, DataPlaneBar>,
 }
 
+/// A UE's IPv6 prefix, as the UE IP Address IE of a PDI names it (TS 29.244
+/// §8.2.62): "When using UE IP address IE in a PDI to match packets, the UP
+/// function shall only use the IPv6 prefix part and ignore the interface
+/// identifier part." `prefix` holds the prefix bits only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UeIpv6Prefix {
+    pub prefix: Ipv6Addr,
+    pub len: u8,
+}
+
+impl UeIpv6Prefix {
+    /// The prefix of `addr` that is `len` bits long.
+    pub fn new(addr: Ipv6Addr, len: u8) -> Self {
+        let len = len.min(128);
+        Self {
+            prefix: Ipv6Addr::from(Self::masked(u128::from(addr), len)),
+            len,
+        }
+    }
+
+    /// The IPv6 prefix a UE IP Address IE names: its IPv6 address cut to its
+    /// prefix length. `None` with no IPv6 address, or the unspecified one.
+    pub fn of(ue: &crate::n4_build::ParsedUeIpAddr) -> Option<Self> {
+        let addr = ue.ipv6.filter(|a| !a.is_unspecified())?;
+        Some(Self::new(addr, ue.ipv6_prefix_len))
+    }
+
+    fn masked(bits: u128, len: u8) -> u128 {
+        match len {
+            0 => 0,
+            l => bits & (u128::MAX << (128 - u32::from(l.min(128)))),
+        }
+    }
+
+    /// Whether `addr` is in this prefix.
+    pub fn contains(&self, addr: Ipv6Addr) -> bool {
+        Self::masked(u128::from(addr), self.len) == u128::from(self.prefix)
+    }
+
+    /// Whether one of the two prefixes holds the other.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.prefix) || other.contains(self.prefix)
+    }
+}
+
 /// Session entry for data plane forwarding
 #[derive(Debug)]
 pub struct DataPlaneSession {
@@ -2628,6 +2673,10 @@ pub struct DataPlaneSession {
     /// and only ever written by [`SessionManager::rebind_ue_ip`], under the UE-IP
     /// index's lock, so the index and the session never disagree.
     ue_ipv4: RwLock<Option<Ipv4Addr>>,
+    /// #2396: the UE's IPv6 prefix, the downlink lookup key of an IPv6 packet.
+    /// Written only by [`SessionManager::add_session`] and
+    /// [`SessionManager::rebind_ue_ipv6`], under the IPv6 index's lock.
+    ue_ipv6: RwLock<Option<UeIpv6Prefix>>,
     /// Uplink TEID (UPF receives on this TEID)
     pub ul_teid: u32,
     /// The downlink tunnel -- (DL TEID the UPF sends with, gNB/eNB address) -- as ONE
@@ -2700,6 +2749,11 @@ impl DataPlaneSession {
         *self.ue_ipv4.read().unwrap()
     }
 
+    /// The session's UE IPv6 prefix (#2396), copied out of its lock.
+    pub fn ue_ipv6(&self) -> Option<UeIpv6Prefix> {
+        *self.ue_ipv6.read().unwrap()
+    }
+
     /// The downlink tunnel `(DL TEID, gNB address)`, copied out of its lock.
     pub fn dl_tunnel(&self) -> (u32, SocketAddr) {
         *self.dl_tunnel.read().unwrap()
@@ -2737,6 +2791,7 @@ impl DataPlaneSession {
             upf_seid,
             smf_seid,
             ue_ipv4: RwLock::new(ue_ipv4),
+            ue_ipv6: RwLock::new(None),
             ul_teid,
             dl_tunnel: RwLock::new((dl_teid, gnb_addr)),
             pdu_session_id,
@@ -2831,6 +2886,11 @@ pub struct SessionManager {
     ul_teid_map: RwLock<HashMap<u32, Arc<DataPlaneSession>>>,
     /// UE IP -> Session mapping
     ue_ip_map: RwLock<HashMap<Ipv4Addr, Arc<DataPlaneSession>>>,
+    /// #2396: UE IPv6 prefix -> session, by prefix length and then the prefix
+    /// bits. A downlink IPv6 packet's session is the longest prefix holding its
+    /// destination; sessions use one or a few prefix lengths, so a lookup is a
+    /// hash probe per length in use.
+    ue_ipv6_map: RwLock<std::collections::BTreeMap<u8, HashMap<u128, Arc<DataPlaneSession>>>>,
     /// #583: F-TEIDs a session holds beyond its establishment `ul_teid` -- PDRs a Session
     /// Modification created on their own tunnel (an N3 uplink added at an EPS→5GS handover,
     /// an indirect-forwarding tunnel). Keyed to the SEID rather than the session `Arc`,
@@ -2848,6 +2908,7 @@ impl SessionManager {
             seid_map: RwLock::new(HashMap::new()),
             ul_teid_map: RwLock::new(HashMap::new()),
             ue_ip_map: RwLock::new(HashMap::new()),
+            ue_ipv6_map: RwLock::new(Default::default()),
             extra_ul_teids: RwLock::new(HashMap::new()),
             next_teid: AtomicU64::new(1),
             next_seid: AtomicU64::new(1),
@@ -2884,6 +2945,14 @@ impl SessionManager {
         if let Some(ip) = session.ue_ipv4() {
             let mut ip_map = self.ue_ip_map.write().unwrap();
             ip_map.insert(ip, session.clone());
+        }
+        if let Some(p) = session.ue_ipv6() {
+            self.ue_ipv6_map
+                .write()
+                .unwrap()
+                .entry(p.len)
+                .or_default()
+                .insert(u128::from(p.prefix), session.clone());
         }
 
         log::info!(
@@ -3046,6 +3115,70 @@ impl SessionManager {
         map.get(&ip).cloned()
     }
 
+    /// #2396: the session whose UE IPv6 prefix holds `ip`, the longest when
+    /// prefixes nest (TS 29.244 §8.2.62: only the prefix part is matched).
+    pub fn find_by_ue_ipv6(&self, ip: Ipv6Addr) -> Option<Arc<DataPlaneSession>> {
+        let map = self.ue_ipv6_map.read().unwrap();
+        map.iter().rev().find_map(|(len, by_prefix)| {
+            by_prefix
+                .get(&u128::from(UeIpv6Prefix::new(ip, *len).prefix))
+                .cloned()
+        })
+    }
+
+    /// #2396: move `session`'s UE IPv6 prefix to `p`, as an Update PDR's PDI names
+    /// it, in one critical section over the IPv6 index ([`Self::rebind_ue_ip`]'s
+    /// counterpart). Returns `false`, changing nothing, when `p` is another
+    /// session's prefix; the PFCP layer refuses that Update PDR first.
+    pub fn rebind_ue_ipv6(&self, session: &Arc<DataPlaneSession>, p: UeIpv6Prefix) -> bool {
+        let seid = session.upf_seid;
+        let mut map = self.ue_ipv6_map.write().unwrap();
+        let key = u128::from(p.prefix);
+        if map
+            .get(&p.len)
+            .and_then(|m| m.get(&key))
+            .is_some_and(|s| s.upf_seid != seid)
+        {
+            log::error!(
+                "Update PDR on SEID {seid:#x}: UE IPv6 prefix {}/{} is another session's; \
+                 the session keeps its prefix",
+                p.prefix,
+                p.len
+            );
+            return false;
+        }
+        let old = session.ue_ipv6.write().unwrap().replace(p);
+        if let Some(old) = old.filter(|old| *old != p) {
+            Self::forget_ipv6(&mut map, old, seid);
+            log::info!(
+                "SEID {seid:#x}: UE IPv6 prefix {}/{} -> {}/{}",
+                old.prefix,
+                old.len,
+                p.prefix,
+                p.len
+            );
+        }
+        map.entry(p.len).or_default().insert(key, session.clone());
+        true
+    }
+
+    /// Drop `p` from the IPv6 index while it is `seid`'s.
+    fn forget_ipv6(
+        map: &mut std::collections::BTreeMap<u8, HashMap<u128, Arc<DataPlaneSession>>>,
+        p: UeIpv6Prefix,
+        seid: u64,
+    ) {
+        if let Some(by_prefix) = map.get_mut(&p.len) {
+            let key = u128::from(p.prefix);
+            if by_prefix.get(&key).is_some_and(|s| s.upf_seid == seid) {
+                by_prefix.remove(&key);
+            }
+            if by_prefix.is_empty() {
+                map.remove(&p.len);
+            }
+        }
+    }
+
     /// Update session downlink info (called when gNB provides DL TEID)
     pub fn update_session_dl(&self, seid: u64, dl_teid: u32, gnb_addr: SocketAddr) -> bool {
         if let Some(_session) = self.find_by_seid(seid) {
@@ -3087,6 +3220,9 @@ impl SessionManager {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
                 ip_map.remove(&ip);
             }
+            if let Some(p) = sess.ue_ipv6() {
+                Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, seid);
+            }
 
             log::info!("Session removed: SEID={seid:#x}");
             true
@@ -3114,6 +3250,9 @@ impl SessionManager {
             if let Some(ip) = sess.ue_ipv4() {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
                 ip_map.remove(&ip);
+            }
+            if let Some(p) = sess.ue_ipv6() {
+                Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, sess.upf_seid);
             }
         }
     }
@@ -3943,8 +4082,8 @@ pub enum DropReason {
     NoPdrMatch,
     /// TUN-side IPv4 packet for a destination that is no session's UE address.
     NoSession,
-    /// TUN-side IPv6 packet: the downlink session lookup is IPv4-only, so this is
-    /// typically the kernel's own RS/ND/MLD traffic on the TUN.
+    /// TUN-side IPv6 packet for a destination in no session's UE IPv6 prefix
+    /// (#2396), typically the kernel's own RS/ND/MLD traffic on the TUN.
     DlIpv6,
     /// TUN-side packet that is neither a full IPv4 header nor IPv6.
     DlUnparsable,
@@ -5140,7 +5279,7 @@ impl DataPlane {
     }
 
     /// Handle downlink packet (from TUN, to gNB via GTP-U)
-    async fn handle_downlink_packet(&self, pkt: &[u8], gtpu: &TokioUdpSocket) {
+    pub(crate) async fn handle_downlink_packet(&self, pkt: &[u8], gtpu: &TokioUdpSocket) {
         if pkt.is_empty() {
             return;
         }
@@ -5167,9 +5306,24 @@ impl DataPlane {
             }
             _ => None,
         };
+        // #2396: an IPv6 packet's session is the one whose UE IPv6 prefix holds the
+        // destination (TS 29.244 §8.2.62). Before, only IPv4 was looked up, so no
+        // IPv6 packet reached a session and every downlink IPv6 SDF filter was dead.
+        let dst_ipv6 = match ip_version {
+            IP_VERSION_6 if pkt.len() >= 40 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&pkt[24..40]);
+                Some(Ipv6Addr::from(octets))
+            }
+            _ => None,
+        };
 
         // Find session by destination UE IP
-        let session = dst_ip.and_then(|ip| self.sessions.find_by_ue_ip(ip));
+        let session = match (dst_ip, dst_ipv6) {
+            (Some(ip), _) => self.sessions.find_by_ue_ip(ip),
+            (None, Some(ip)) => self.sessions.find_by_ue_ipv6(ip),
+            (None, None) => None,
+        };
 
         let dl_pkt_tuple = PacketTuple::from_ip_packet(pkt);
 
@@ -5177,8 +5331,8 @@ impl DataPlane {
             Some(s) => s,
             None => {
                 // No PFCP session for this destination — discard. #1345: told apart
-                // by what the TUN handed us, because an IPv6 packet (the kernel's own
-                // RS/ND/MLD on the TUN) is not a missing session.
+                // by what the TUN handed us, because an IPv6 packet in no UE prefix
+                // (the kernel's own RS/ND/MLD on the TUN) is not a missing session.
                 match (ip_version, dst_ip) {
                     (IP_VERSION_4, Some(_)) => {
                         self.stats.record_drop(DropReason::NoSession, || {
@@ -5699,6 +5853,7 @@ impl DataPlane {
         upf_seid: u64,
         smf_seid: u64,
         ue_ip: Option<Ipv4Addr>,
+        ue_ipv6: Option<UeIpv6Prefix>,
         ul_teid: u32,
         dl_teid: u32,
         gnb_addr: SocketAddr,
@@ -5708,6 +5863,7 @@ impl DataPlane {
         let session = DataPlaneSession::new_empty(
             upf_seid, smf_seid, ue_ip, ul_teid, dl_teid, gnb_addr, None, qfi,
         );
+        *session.ue_ipv6.write().unwrap_or_else(|e| e.into_inner()) = ue_ipv6;
         let EstablishedRules {
             mut pdrs,
             fars,
@@ -7016,6 +7172,60 @@ mod tests {
             0xABCDEF01
         );
         assert_eq!(u16::from_be_bytes([header[8], header[9]]), 1234);
+    }
+
+    /// **#2396: the downlink lookup by UE IPv6 prefix.** Only the prefix part is
+    /// matched (TS 29.244 §8.2.62), the longest prefix wins where two nest, a
+    /// removed session's prefix routes nothing, and a rebind moves the key but
+    /// never onto another session's prefix.
+    #[test]
+    fn a_downlink_ipv6_destination_finds_the_session_of_its_prefix_2396() {
+        let mgr = SessionManager::new();
+        let ip = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let gnb: SocketAddr = "127.0.0.1:2152".parse().unwrap();
+        let add = |seid: u64, teid: u32, p: Option<UeIpv6Prefix>| {
+            let s = DataPlaneSession::new_empty(seid, seid, None, teid, teid, gnb, None, None);
+            *s.ue_ipv6.write().unwrap() = p;
+            mgr.add_session(s)
+        };
+        let a = add(0xA, 0xA1, Some(UeIpv6Prefix::new(ip("2001:db8:1::77"), 48)));
+        let b = add(
+            0xB,
+            0xB1,
+            Some(UeIpv6Prefix::new(ip("2001:db8:1:2::1"), 64)),
+        );
+        let found = |addr: &str| mgr.find_by_ue_ipv6(ip(addr)).map(|s| s.upf_seid);
+        assert_eq!(
+            a.ue_ipv6().map(|p| p.prefix),
+            Some(ip("2001:db8:1::")),
+            "the interface identifier is not part of the key"
+        );
+        assert_eq!(found("2001:db8:1:2::abcd"), Some(0xB), "the longer prefix");
+        assert_eq!(found("2001:db8:1:3::1"), Some(0xA));
+        assert_eq!(found("2001:db8:2::1"), None);
+        assert_eq!(found("fe80::1"), None, "link-local, the kernel's own");
+
+        assert!(
+            !mgr.rebind_ue_ipv6(&a, UeIpv6Prefix::new(ip("2001:db8:1:2::"), 64)),
+            "B's prefix"
+        );
+        assert_eq!(found("2001:db8:1:2::abcd"), Some(0xB));
+        assert!(mgr.rebind_ue_ipv6(&b, UeIpv6Prefix::new(ip("2001:db8:9:9::"), 64)));
+        assert_eq!(found("2001:db8:9:9::5"), Some(0xB), "B's new prefix");
+        assert_eq!(
+            found("2001:db8:1:2::abcd"),
+            Some(0xA),
+            "B's old one is A's /48"
+        );
+
+        assert!(mgr.remove_session_by_seid(0xB));
+        assert_eq!(
+            found("2001:db8:9:9::5"),
+            None,
+            "a removed session routes nothing"
+        );
+        assert!(mgr.remove_session_by_seid(0xA));
+        assert_eq!(found("2001:db8:1:3::1"), None);
     }
 
     #[test]

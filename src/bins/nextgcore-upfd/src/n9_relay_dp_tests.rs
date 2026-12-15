@@ -95,6 +95,7 @@ async fn i_upf_with_ue(ue: Option<Ipv4Addr>) -> Rig {
         SEID,
         0x11450,
         ue,
+        None,
         UL_TEID,
         DL_TEID,
         SocketAddr::new(IpAddr::V4(gnb_ip), GTPU_PORT),

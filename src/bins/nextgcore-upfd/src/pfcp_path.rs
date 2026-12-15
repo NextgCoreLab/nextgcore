@@ -560,6 +560,8 @@ pub enum PfcpSessionEvent {
         smf_seid: u64,
         /// UE IPv4 address assigned
         ue_ipv4: Option<Ipv4Addr>,
+        /// #2396: the UE's IPv6 prefix, the downlink lookup key of IPv6 packets
+        ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
         /// Uplink TEID (UPF receives from gNB)
         ul_teid: u32,
         /// Downlink TEID (UPF sends to gNB)
@@ -1325,6 +1327,8 @@ pub struct PfcpSessionInfo {
     pub cp_f_seid_ipv4: Option<Ipv4Addr>,
     pub cp_f_seid_ipv6: Option<std::net::Ipv6Addr>,
     pub ue_ipv4: Option<Ipv4Addr>,
+    /// #2396: the UE's IPv6 prefix (TS 29.244 §8.2.62).
+    pub ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
     pub ul_teid: u32,
     pub dl_teid: u32,
     pub gnb_addr: Option<Ipv4Addr>,
@@ -1367,6 +1371,16 @@ pub(crate) fn update_pdr_ue_ipv4(pdi: &crate::n4_build::ParsedPdi) -> Option<Ipv
         .as_ref()
         .and_then(|ue| ue.ipv4)
         .filter(|ip| !ip.is_unspecified())
+}
+
+/// #2396: the UE IPv6 prefix a PDI names ([`update_pdr_ue_ipv4`]'s counterpart),
+/// an establishment's or the one an Update PDR moves the session to.
+pub(crate) fn pdi_ue_ipv6(
+    pdi: &crate::n4_build::ParsedPdi,
+) -> Option<crate::data_plane::UeIpv6Prefix> {
+    pdi.ue_ip_address
+        .as_ref()
+        .and_then(crate::data_plane::UeIpv6Prefix::of)
 }
 
 /// The FARs a Session Modification creates with a tunnel of their own (#619): each
@@ -2916,6 +2930,7 @@ impl PfcpServer {
 
         // Parse Create PDRs
         let mut ue_ipv4: Option<Ipv4Addr> = None;
+        let mut ue_ipv6: Option<crate::data_plane::UeIpv6Prefix> = None;
         let mut ul_teid: u32 = 0;
         let mut created_pdrs = Vec::new();
         let mut parsed_pdrs = Vec::new();
@@ -3067,6 +3082,10 @@ impl PfcpServer {
                     log::debug!("UE IPv4: {addr}");
                 }
             }
+            if let Some(p) = pdi_ue_ipv6(&pdr.pdi) {
+                ue_ipv6 = Some(p);
+                log::debug!("UE IPv6 prefix: {}/{}", p.prefix, p.len);
+            }
 
             created_pdrs.push(CreatedPdr {
                 pdr_id: pdr.pdr_id,
@@ -3201,6 +3220,7 @@ impl PfcpServer {
             cp_f_seid_ipv4,
             cp_f_seid_ipv6,
             ue_ipv4,
+            ue_ipv6,
             ul_teid,
             dl_teid,
             gnb_addr,
@@ -3238,6 +3258,7 @@ impl PfcpServer {
             upf_seid,
             smf_seid,
             ue_ipv4,
+            ue_ipv6,
             ul_teid,
             dl_teid,
             gnb_addr,
@@ -3765,12 +3786,15 @@ impl PfcpServer {
                     let pdi = u.pdi.as_ref()?;
                     let teid = pdi.local_f_teid.as_ref().map(|f| f.teid);
                     let ue_ip = update_pdr_ue_ipv4(pdi);
+                    let ue_ipv6 = pdi_ue_ipv6(pdi);
                     sessions
                         .iter()
                         .filter(|(seid, _)| **seid != upf_seid)
                         .any(|(_, other)| {
                             teid.is_some_and(|t| other.rules.pdr_teids.values().any(|v| *v == t))
                                 || (ue_ip.is_some() && other.ue_ipv4 == ue_ip)
+                                || ue_ipv6
+                                    .is_some_and(|p| other.ue_ipv6.is_some_and(|o| o.overlaps(&p)))
                         })
                         .then_some(u.pdr_id)
                 })
@@ -4157,6 +4181,9 @@ impl PfcpServer {
                         for u in &updated_pdrs {
                             if let Some(ip) = u.pdi.as_ref().and_then(update_pdr_ue_ipv4) {
                                 session.ue_ipv4 = Some(ip);
+                            }
+                            if let Some(p) = u.pdi.as_ref().and_then(pdi_ue_ipv6) {
+                                session.ue_ipv6 = Some(p);
                             }
                         }
                     }
@@ -14681,6 +14708,7 @@ mod tests {
                 cp_f_seid_ipv4: None,
                 cp_f_seid_ipv6: None,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 7)),
+                ue_ipv6: None,
                 ul_teid: 0x100,
                 dl_teid: 0x200,
                 gnb_addr: Some(Ipv4Addr::new(127, 0, 0, 1)),
@@ -17191,6 +17219,253 @@ mod tests {
         ip.extend_from_slice(&dport.to_be_bytes());
         ip.extend_from_slice(&[0, 8, 0, 0]);
         ip
+    }
+
+    /// **#2396: an IPv6 PDU session's downlink, end to end.** An establishment
+    /// for a UE with the IPv6 prefix 2001:db8:1:2::/64 and no IPv4 address (UE IP
+    /// Address IE, TS 29.244 §8.2.62): Core PDR 0x60 with the SDF filter "permit
+    /// out 17 from 2001:db8:ff::/48 5000 to assigned" on FAR 0x60 (TEID 0x600),
+    /// Core PDR 0x61 without one on FAR 0x61 (TEID 0x610). IPv6 packets from the
+    /// TUN go through `handle_downlink_packet` and come out at the gNB as G-PDUs:
+    /// to any address of the prefix, from the filter's prefix and port, on TEID
+    /// 0x600; from another port on 0x610; to another prefix nowhere. An Update PDR
+    /// moving the UE to 2001:db8:1:9::/64 moves the lookup with it; another
+    /// session's Update PDR may not take that prefix or one holding it (refused,
+    /// as #1682 refuses another session's UE IPv4 address); the deletion takes
+    /// it away. Before, the downlink lookup was IPv4-only and an
+    /// IPv6-only session was not installed in the data plane at all, so no IPv6
+    /// packet reached a session and every downlink IPv6 SDF filter was dead.
+    #[tokio::test]
+    async fn an_ipv6_session_downlink_is_found_by_its_prefix_and_filtered_2396() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        let gnb = tokio::net::UdpSocket::bind("127.0.23.96:2152")
+            .await
+            .unwrap();
+        let gtpu = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // UE IP Address, V6 (0x01), S/D = destination (0x04) on a Core PDR; with
+        // IP6PL (0x40) and the length when it is not the default /64.
+        let ue_ip_len = |source_interface: u8, ue: &str, len: u8| {
+            let sd = if source_interface == 1 { 0x04 } else { 0 };
+            let mut v = vec![0x01 | sd | if len == 64 { 0 } else { 0x40 }];
+            v.extend_from_slice(&ue.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            if len != 64 {
+                v.push(len);
+            }
+            v
+        };
+        let ue_ip = |source_interface: u8, ue: &str| ue_ip_len(source_interface, ue, 64);
+        let pdr_of = |id: u16, src: u8, teid: u32, ue: &str| {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, src);
+            if src == 0 {
+                pdi.add_f_teid(&crate::n4_build::FTeid {
+                    teid,
+                    ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                    ipv6: None,
+                    choose: false,
+                    choose_id: None,
+                });
+            }
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip(src, ue));
+            (id, pdi)
+        };
+        let pdr = |id: u16, prec: u32, src: u8, filter: Option<&str>, far: u32| {
+            let (id, mut pdi) = pdr_of(id, src, 0x5396, "2001:db8:1:2::1");
+            if let Some(f) = filter {
+                pdi.add_tlv(pfcp_ie::SDF_FILTER, &sdf_filter_2392(f));
+            }
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_pdr_id(id);
+            b.add_u32(pfcp_ie::PRECEDENCE, prec);
+            b.add_tlv(pfcp_ie::PDI, &pdi.build());
+            b.add_u32(pfcp_ie::FAR_ID, far);
+            b.build()
+        };
+        let dl_far = |id: u32, teid: u32| {
+            let mut ohc = vec![0x01, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&[127, 0, 23, 96]);
+            let mut fp = crate::n4_build::PfcpMessageBuilder::new();
+            fp.add_u8(pfcp_ie::DESTINATION_INTERFACE, 0); // Access
+            fp.add_tlv(pfcp_ie::OUTER_HEADER_CREATION, &ohc);
+            let mut far = crate::n4_build::PfcpMessageBuilder::new();
+            far.add_u32(pfcp_ie::FAR_ID, id);
+            far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x02, 0x00]);
+            far.add_tlv(pfcp_ie::FORWARDING_PARAMETERS, &fp.build());
+            far.build()
+        };
+        let resp = establish_2394(
+            &smf,
+            addr,
+            2,
+            0x2396,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr(1, 100, 0, None, 1)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    pdr(
+                        0x60,
+                        50,
+                        1,
+                        Some("permit out 17 from 2001:db8:ff::/48 5000 to assigned"),
+                        0x60,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(0x61, 200, 1, None, 0x61)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_FAR, dl_far(0x60, 0x600)),
+                (pfcp_ie::CREATE_FAR, dl_far(0x61, 0x610)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let upf_seid = *server.sessions.read().await.keys().next().unwrap();
+        assert!(
+            dp.sessions.find_by_seid(upf_seid).is_some(),
+            "an IPv6-only session is installed in the data plane"
+        );
+
+        // The TEID of the G-PDU `pkt` comes out on at the gNB, or None.
+        let downlink = |pkt: Vec<u8>| {
+            let (dp, gnb, gtpu) = (&dp, &gnb, &gtpu);
+            async move {
+                dp.handle_downlink_packet(&pkt, gtpu).await;
+                let mut buf = [0u8; 2048];
+                let got = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    gnb.recv_from(&mut buf),
+                )
+                .await
+                .ok()
+                .map(|r| r.unwrap().0)?;
+                assert!(
+                    buf[..got].ends_with(&pkt),
+                    "the inner packet, carried intact"
+                );
+                Some(u32::from_be_bytes(buf[4..8].try_into().unwrap()))
+            }
+        };
+        let from =
+            |sport: u16, ue: &str| ipv6_packet_2396(17, &[], "2001:db8:ff::9", sport, ue, 40000);
+        assert_eq!(
+            downlink(from(5000, "2001:db8:1:2::abcd")).await,
+            Some(0x600),
+            "any address of the UE's prefix, the filter's flow: PDR 0x60"
+        );
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:2::abcd")).await,
+            Some(0x610),
+            "another port: PDR 0x61"
+        );
+        let unrouted = dp.stats.drops(crate::data_plane::DropReason::DlIpv6);
+        assert_eq!(
+            downlink(from(5000, "2001:db8:1:3::1")).await,
+            None,
+            "another prefix"
+        );
+        assert_eq!(
+            dp.stats.drops(crate::data_plane::DropReason::DlIpv6),
+            unrouted + 1
+        );
+
+        // An Update PDR moves the UE to 2001:db8:1:9::/64.
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 1);
+        pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip(1, "2001:db8:1:9::1"));
+        let mut update = crate::n4_build::PfcpMessageBuilder::new();
+        update.add_pdr_id(0x61);
+        update.add_tlv(pfcp_ie::PDI, &pdi.build());
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            3,
+            &[(pfcp_ie::UPDATE_PDR, update.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(downlink(from(5001, "2001:db8:1:9::5")).await, Some(0x610));
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:2::abcd")).await,
+            None,
+            "the old prefix routes nothing"
+        );
+
+        // A second session, on 2001:db8:1:5::/64, may not take the first one's
+        // prefix, nor a /48 holding it: that would take its downlink.
+        let (_, b_pdi) = pdr_of(1, 0, 0x5397, "2001:db8:1:5::1");
+        let mut b_pdr = crate::n4_build::PfcpMessageBuilder::new();
+        b_pdr.add_pdr_id(1);
+        b_pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
+        b_pdr.add_tlv(pfcp_ie::PDI, &b_pdi.build());
+        b_pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            4,
+            0x2397,
+            &[
+                (pfcp_ie::CREATE_PDR, b_pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let b_seid = *server
+            .sessions
+            .read()
+            .await
+            .keys()
+            .find(|k| **k != upf_seid)
+            .unwrap();
+        for (seq, what, ue, len) in [
+            (5, "the first session's /64", "2001:db8:1:9::7", 64),
+            (6, "a /48 holding it", "2001:db8:1::", 48),
+        ] {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip_len(0, ue, len));
+            let mut update = crate::n4_build::PfcpMessageBuilder::new();
+            update.add_pdr_id(1);
+            update.add_tlv(pfcp_ie::PDI, &pdi.build());
+            let resp = modify_2392(
+                &smf,
+                addr,
+                b_seid,
+                seq,
+                &[(pfcp_ie::UPDATE_PDR, update.build())],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(1).encode_value())
+                ),
+                "{what}: refused"
+            );
+            assert!(rx.try_recv().is_err(), "{what}: nothing applied");
+        }
+        assert_eq!(downlink(from(5001, "2001:db8:1:9::5")).await, Some(0x610));
+
+        let resp = exchange(&smf, addr, &encode_pfcp(54, Some(upf_seid), 7, &[])).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:9::5")).await,
+            None,
+            "a deleted session routes nothing"
+        );
     }
 
     /// **#2396: IPv6 SDF filters match IPv6 packets.** "Apply every SDF filter of a
