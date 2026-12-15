@@ -2691,13 +2691,8 @@ impl PfcpServer {
             log::warn!("Session Establishment from {src_addr} without PFCP association");
             let resp_payload =
                 build_failure_response(PfcpCause::NoEstablishedPfcpAssociation, None);
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                header.seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2723,13 +2718,8 @@ impl PfcpServer {
             );
             let resp_payload =
                 build_failure_response(PfcpCause::MandatoryIeMissing, Some(offending));
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                header.seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2748,13 +2738,8 @@ impl PfcpServer {
                 log::warn!("Malformed CP F-SEID from {src_addr}: {e}");
                 let resp_payload =
                     build_failure_response(PfcpCause::MandatoryIeIncorrect, Some(pfcp_ie::F_SEID));
-                let response = self.build_response(
-                    pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                    header.seid,
-                    header.sequence_number,
-                    &resp_payload,
-                    true,
-                );
+                let response =
+                    self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
                 self.reply(&response, src_addr)
                     .await
                     .map_err(|e| format!("Send error: {e}"))?;
@@ -2800,13 +2785,8 @@ impl PfcpServer {
                             Some(pfcp_ie::CREATE_QER),
                         ),
                     };
-                    let response = self.build_response(
-                        pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                        smf_seid,
-                        header.sequence_number,
-                        &resp_payload,
-                        true,
-                    );
+                    let response =
+                        self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
                     self.reply(&response, src_addr)
                         .await
                         .map_err(|e| format!("Send error: {e}"))?;
@@ -2851,13 +2831,8 @@ impl PfcpServer {
         if let Some(failure) = malformed {
             log::warn!("Session Establishment from {src_addr}: {failure:?} — rejecting");
             let resp_payload = failure.response_body();
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                smf_seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2894,13 +2869,8 @@ impl PfcpServer {
             })
         {
             let resp_payload = crate::n4_build::build_rule_failure_response(rule);
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                smf_seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2931,13 +2901,8 @@ impl PfcpServer {
                 let resp_payload = crate::n4_build::build_rule_failure_response(
                     crate::n4_build::FailedRule::Pdr(p.pdr_id),
                 );
-                let response = self.build_response(
-                    pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                    smf_seid,
-                    header.sequence_number,
-                    &resp_payload,
-                    true,
-                );
+                let response =
+                    self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
                 self.reply(&response, src_addr)
                     .await
                     .map_err(|e| format!("Send error: {e}"))?;
@@ -3012,12 +2977,10 @@ impl PfcpServer {
                         let resp_payload = crate::n4_build::build_rule_failure_response(
                             crate::n4_build::FailedRule::Pdr(pdr.pdr_id),
                         );
-                        let response = self.build_response(
-                            pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                        let response = self.establishment_refusal(
                             smf_seid,
                             header.sequence_number,
                             &resp_payload,
-                            true,
                         );
                         self.reply(&response, src_addr)
                             .await
@@ -3059,12 +3022,10 @@ impl PfcpServer {
                             let resp_payload = crate::n4_build::build_rule_failure_response(
                                 crate::n4_build::FailedRule::Pdr(pdr.pdr_id),
                             );
-                            let response = self.build_response(
-                                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                            let response = self.establishment_refusal(
                                 smf_seid,
                                 header.sequence_number,
                                 &resp_payload,
-                                true,
                             );
                             self.reply(&response, src_addr)
                                 .await
@@ -5947,6 +5908,25 @@ impl PfcpServer {
     }
 
     /// Build PFCP response message
+    /// A Session Establishment Response refusing the request: the Node ID, which
+    /// Table 7.5.3.1-1 makes mandatory in every one ("M"), then `body` (the Cause
+    /// and its Offending IE or Failed Rule ID). Every refusal goes through here,
+    /// so none leaves the Node ID out; the accepted response is
+    /// [`build_session_establishment_response`]'s.
+    fn establishment_refusal(&self, seid: u64, seq: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = crate::n4_build::PfcpMessageBuilder::new();
+        payload.add_node_id(&self.local_node_id);
+        let mut payload = payload.build();
+        payload.extend_from_slice(body);
+        self.build_response(
+            pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+            seid,
+            seq,
+            &payload,
+            true,
+        )
+    }
+
     fn build_response(
         &self,
         msg_type: u8,
@@ -16243,6 +16223,7 @@ mod tests {
             (response_cause(&resp), failed_rule_id(&resp)),
             rule_failure(0x24)
         );
+        assert_eq!(node_id_of(&resp), Some(own_node_id(&server)), "the Node ID");
         assert_eq!(server.sessions.read().await.len(), 1, "no session created");
         assert!(rx.try_recv().is_err(), "nothing for the data plane");
 
@@ -16370,6 +16351,156 @@ mod tests {
         );
     }
 
+    /// The Node ID IE value of a PFCP response, if it carries one.
+    fn node_id_of(resp: &[u8]) -> Option<Vec<u8>> {
+        let (_, body) = ParsedPfcpHeader::parse(resp).ok()?;
+        ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::NODE_ID).map(|ie| ie.value.to_vec())
+    }
+
+    /// The Node ID IE value `server` answers with (TS 29.244 §8.2.38).
+    fn own_node_id(server: &PfcpServer) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&server.local_node_id);
+        ParsedIe::find_ie(&ParsedIe::parse_all(&b.build()), pfcp_ie::NODE_ID)
+            .expect("a Node ID")
+            .value
+            .to_vec()
+    }
+
+    /// **PR review R1, MINOR 3.** Every Session Establishment Response carries the
+    /// Node ID, a refusal too: Table 7.5.3.1-1 makes it mandatory ("M") with no
+    /// condition. Refusals for a missing mandatory IE, a malformed CP F-SEID, a
+    /// Create PDR with no PDR ID, an SDF filter that cannot be applied (#2394) and a
+    /// PDR naming an undefined rule (#2395) each carry the UP function's Node ID;
+    /// before, none did.
+    #[tokio::test]
+    async fn every_establishment_refusal_carries_the_node_id() {
+        let (server, smf, addr, _rx, _dp, _upf_seid) = established_session().await;
+        let node_id = own_node_id(&server);
+        let mut no_f_seid = crate::n4_build::PfcpMessageBuilder::new();
+        no_f_seid.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        let resp = exchange(
+            &smf,
+            addr,
+            &encode_pfcp(50, Some(0), 40, &no_f_seid.build()),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::MandatoryIeMissing as u8);
+        assert_eq!(
+            node_id_of(&resp),
+            Some(node_id.clone()),
+            "a missing CP F-SEID"
+        );
+
+        let mut bad_f_seid = crate::n4_build::PfcpMessageBuilder::new();
+        bad_f_seid.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        bad_f_seid.add_tlv(pfcp_ie::F_SEID, &[0x02, 0, 0]);
+        bad_f_seid.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body_on(1, 100, 1, 1, 1, 0x2397));
+        bad_f_seid.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        let resp = exchange(
+            &smf,
+            addr,
+            &encode_pfcp(50, Some(0), 41, &bad_f_seid.build()),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::MandatoryIeIncorrect as u8);
+        assert_eq!(
+            node_id_of(&resp),
+            Some(node_id.clone()),
+            "a malformed CP F-SEID"
+        );
+
+        let rules = |pdr: Vec<u8>| {
+            vec![
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2397)),
+                (pfcp_ie::CREATE_PDR, pdr),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+        };
+        let mut no_pdr_id = crate::n4_build::PfcpMessageBuilder::new();
+        no_pdr_id.add_u32(pfcp_ie::PRECEDENCE, 50);
+        for (n, (what, pdr, cause)) in [
+            (
+                "a Create PDR with no PDR ID",
+                no_pdr_id.build(),
+                PfcpCause::MandatoryIeMissing,
+            ),
+            (
+                "an SDF filter that cannot be applied (#2394)",
+                sdf_pdr_2392(
+                    0x24,
+                    50,
+                    1,
+                    &[sdf_filter_2392(
+                        "permit out 17 frm 198.51.100.1 to assigned",
+                    )],
+                    1,
+                ),
+                PfcpCause::RuleCreationModificationFailure,
+            ),
+            (
+                "an undefined QER (#2395)",
+                referencing_pdr_2395(0x200, 1, 0x200, 1),
+                PfcpCause::RuleCreationModificationFailure,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = establish_2394(
+                &smf,
+                addr,
+                42 + n as u32,
+                0x2397_0000 + n as u64,
+                &rules(pdr),
+            )
+            .await;
+            assert_eq!(response_cause(&resp), cause as u8, "{what}");
+            assert_eq!(node_id_of(&resp), Some(node_id.clone()), "{what}");
+        }
+        let resp = establish_2394(
+            &smf,
+            addr,
+            50,
+            0x2397_1000,
+            &rules(sdf_pdr_2392(0x24, 50, 1, &[], 1)),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(node_id_of(&resp), Some(node_id), "and the accepted one");
+    }
+
+    /// Source guard for the above: a Session Establishment Response is built in two
+    /// places only, the accepted one's and `establishment_refusal`'s, so a new
+    /// refusal cannot send one without the Node ID.
+    #[test]
+    fn establishment_responses_are_built_in_two_places() {
+        let src = include_str!("pfcp_path.rs");
+        let production = &src[..src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the tests module")];
+        let built = production.matches("self.build_response(\n").count();
+        assert!(built > 2, "the guard reads the source it means to");
+        let establishment = production
+            .split("self.build_response(")
+            .skip(1)
+            .filter(|call| {
+                call.trim_start()
+                    .starts_with("pfcp_type::SESSION_ESTABLISHMENT_RESPONSE")
+            })
+            .count();
+        assert_eq!(
+            establishment, 2,
+            "a Session Establishment Response built outside establishment_refusal: \
+             a refusal must carry the Node ID (TS 29.244 Table 7.5.3.1-1)"
+        );
+    }
+
     /// A Session Establishment from CP SEID `cp_seid` carrying the `(IE type, body)`
     /// pairs after its Node ID and CP F-SEID; returns the response.
     async fn establish_2394(
@@ -16470,6 +16601,11 @@ mod tests {
                     Some(crate::n4_build::FailedRule::Pdr(0x24).encode_value())
                 ),
                 "{what}"
+            );
+            assert_eq!(
+                node_id_of(&resp),
+                Some(own_node_id(&server)),
+                "{what}: the Node ID (Table 7.5.3.1-1)"
             );
             assert_eq!(
                 server.sessions.read().await.len(),
@@ -16638,6 +16774,11 @@ mod tests {
                     Some(crate::n4_build::FailedRule::Pdr(0x200).encode_value())
                 ),
                 "{what}"
+            );
+            assert_eq!(
+                node_id_of(&resp),
+                Some(own_node_id(&server)),
+                "{what}: the Node ID (Table 7.5.3.1-1)"
             );
             assert_eq!(server.sessions.read().await.len(), 1, "{what}: no session");
             assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
