@@ -16421,6 +16421,10 @@ mod tests {
                 "an IPv4 and an IPv6 address (a rule matching nothing)",
                 sdf_filter_2392("permit out 17 from 2001:db8::1 to 10.45.0.42"),
             ),
+            (
+                "port 0 (it was read as any port)",
+                sdf_filter_2392("permit out 17 from 198.51.100.1 0 to assigned"),
+            ),
             ("no Flow Description (FD clear)", vec![0x00, 0x00]),
             ("a Flow Description past the IE's end", truncated),
             ("a ToS Traffic Class to match", with_ttc),

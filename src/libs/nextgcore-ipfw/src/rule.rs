@@ -199,6 +199,12 @@ fn parse_port(port_str: &str, rule: &mut IpfwRule, is_src: bool) -> IpfwResult<(
             .map_err(|_| IpfwError::InvalidPort(port_str.to_string()))?;
         PortRange::single(port)
     };
+    // Port 0 (or "0-0") is no port a packet is sent to or from, and a range
+    // ending at 0 is how `PortRange` says "any port" (`is_empty`): read as such,
+    // the rule matched every port.
+    if port_range.high == 0 {
+        return Err(IpfwError::InvalidPort(port_str.to_string()));
+    }
 
     if is_src {
         rule.port.src = port_range;
@@ -380,6 +386,9 @@ mod tests {
             "permit out 17 from 198.51.100.1 5000,5002 to assigned",
             // No address after "to".
             "permit out 17 from 198.51.100.1 to",
+            // Port 0, alone or as "0-0", on either side: it was read as any port.
+            "permit out 17 from 198.51.100.1 0 to assigned",
+            "permit out 17 from 198.51.100.1 to assigned 0-0",
             // IPv4 on one side, IPv6 on the other: a rule matching nothing.
             "permit out 17 from 10.0.0.1 to 2001:db8::1",
             "permit out 17 from 2001:db8::/64 to 10.45.0.1 5000",
@@ -405,6 +414,9 @@ mod tests {
         ] {
             assert!(compile_rule(fd).is_ok(), "{fd}");
         }
+        // A range from 0 is a range: it is not "any port".
+        let r = compile_rule("permit out 17 from 198.51.100.1 0-1023 to assigned").unwrap();
+        assert_eq!((r.port.src.low, r.port.src.high), (0, 1023));
         // One family with "any" or "assigned" on the other side.
         assert!(compile_rule("permit out 17 from 2001:db8::1 to assigned").is_ok());
         assert!(compile_rule("permit out 17 from any to 2001:db8::1").is_ok());
