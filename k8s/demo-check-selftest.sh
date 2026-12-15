@@ -311,14 +311,33 @@ echo "scenario mode=${DEMO_MODE} variant=${DEMO_VARIANT}" > "${OUT}/scenario-env
 # FAKE_UNSCRUBBABLE=hex256 a 256-bit one and then >64 KiB of other lines: a
 # leak check that stopped reading at the match would SIGPIPE the producer
 # and, under pipefail, miss the key (#2347).
+# FAKE_UNSCRUBBABLE=nul: the same file holding only a 256-bit key after a NUL
+# on its line (BSD awk ends a line at a NUL).
 if [[ -n "${FAKE_UNSCRUBBABLE:-}" ]]; then
   f="${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
   key=0123456789abcdef0123456789abcdef
-  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then key="${key}${key}"; fi
-  printf 'key \377 %s\n' "${key}" > "${f}"
+  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 || "${FAKE_UNSCRUBBABLE}" == nul ]]; then key="${key}${key}"; fi
+  if [[ "${FAKE_UNSCRUBBABLE}" == nul ]]; then
+    printf 'x\000 tail %s\n' "${key}" > "${f}"
+  else
+    printf 'key \377 %s\n' "${key}" > "${f}"
+  fi
   if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then
     for i in $(seq 1 4000); do echo "line ${i} of the rest of the artefact, no key in it"; done >> "${f}"
   fi
+fi
+# FAKE_BINARY=<dir>: a binary artefact (a pcap header, then every byte value
+# 20 times: NULs, \001 to \004, no final newline) and a text one with a model
+# hash and its URL copy and no final newline, each also copied to <dir>: the
+# scrub leaves both byte for byte (#2415).
+if [[ -n "${FAKE_BINARY:-}" ]]; then
+  mkdir -p "${OUT}/scenario"
+  { printf '\324\303\262\241\002\000\004\000'
+    for _ in $(seq 1 20); do for i in $(seq 0 255); do printf "\\$(printf %03o "${i}")"; done; done
+  } > "${OUT}/scenario/fl-dn.pcap"
+  S=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  printf 'model sha256=%s from http://models/%s' "${S}" "${S}" > "${OUT}/scenario/no-newline.txt"
+  cp "${OUT}/scenario/fl-dn.pcap" "${OUT}/scenario/no-newline.txt" "${FAKE_BINARY}/"
 fi
 exit "${FAKE_SCEN_RC:-0}"
 EOF
@@ -588,6 +607,20 @@ rm -rf "${T}/out/k1/off"
 YES=true FAKE_UNSCRUBBABLE=hex256 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
 check "leak check: a 64-hex key the scrub could not reach FAILs the run, naming its file (#2347)" \
   '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+
+# A key after a NUL is a key: the leak check reads the whole line on every awk.
+rm -rf "${T}/out/k1/off"
+YES=true FAKE_UNSCRUBBABLE=nul LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+check "leak check: a 64-hex key after a NUL FAILs the run, naming its file" \
+  '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+# Binary artefacts and ones with no final newline come out of the scrub byte for
+# byte (a saved pcap, #2415).
+rm -rf "${T}/out/k1/off" "${T}/bin-copy"; mkdir -p "${T}/bin-copy"
+YES=true FAKE_BINARY="${T}/bin-copy" LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+check "a binary artefact (NULs, every byte value, no final newline): byte for byte, PASS" \
+  '[[ ${rc} == 0 && -s "${T}/bin-copy/fl-dn.pcap" ]] && cmp -s "${T}/bin-copy/fl-dn.pcap" "${L}/scenario/fl-dn.pcap" && one_verdict "VERDICT: PASS"'
+check "a text artefact with no final newline: byte for byte, its model hash and URL copy kept" \
+  '[[ -s "${T}/bin-copy/no-newline.txt" ]] && cmp -s "${T}/bin-copy/no-newline.txt" "${L}/scenario/no-newline.txt"'
 
 # Host sleep (#2336). Every run so far read 4313.120 s asleep at the start and
 # the end.

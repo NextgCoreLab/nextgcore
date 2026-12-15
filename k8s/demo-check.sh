@@ -200,18 +200,27 @@ scrub() {
 # deletes it, for the leak check. Bounded as the hex arms: no [0-9A-Za-z_] on
 # either side. POSIX awk, bytes (LC_ALL=C), no interval expressions (older
 # mawk has none).
+# Byte for byte otherwise, binary artefacts too (a saved pcap): BSD awk ends a
+# line at its first NUL, so NUL goes through awk as \003# (and \003 as \003!,
+# \004 as \003%), two non-word bytes, so a key after it is still bounded and
+# still seen; and awk ends its last line with a newline, so a sentinel line
+# appended before it tells whether the input had one.
 hash_copies() {
-  LC_ALL=C awk -v mode="$1" -v hold="${2:-}" '
+  local e=$'\003' f=$'\004'
+  { LC_ALL=C sed -e "s/${e}/${e}!/g" -e "s/${f}/${e}%/g" | LC_ALL=C tr '\000' '\004' \
+      | LC_ALL=C sed "s/${f}/${e}#/g"
+    printf '\n\003END'; } \
+  | LC_ALL=C awk -v mode="$1" -v hold="${2:-}" '
     function word(c) { return c != "" && c ~ /[0-9A-Za-z_]/ }
     function hex64(v) { return length(v) == 64 && v !~ /[^0-9a-fA-F]/ }
-    {
-      line = $0; rest = line; nh = 0; split("", h)
+    function copies(line,    rest, i, c, v, nh, h, out, s, pre, run) {
+      rest = line; nh = 0; split("", h)
       while ((i = index(rest, "sha256")) > 0) {
         c = substr(rest, i + 6, 1); v = substr(rest, i + 7, 64)
         if ((c == ":" || c == "=") && hex64(v) && !word(substr(rest, i + 71, 1))) { h[tolower(v)] = 1; nh++ }
         rest = substr(rest, i + 6)
       }
-      if (nh == 0) { print; next }
+      if (nh == 0) return line
       out = ""; s = line
       while (match(s, /[0-9a-fA-F]+/)) {
         pre = substr(s, 1, RSTART - 1); run = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
@@ -220,8 +229,15 @@ hash_copies() {
           run = (mode == "mark") ? hold run : ""
         out = out run
       }
-      print out s
-    }'
+      return out s
+    }
+    # Each line but the sentinel, the last, newline-separated: the line before
+    # the sentinel is empty exactly when the input ended in a newline.
+    NR > 1 { printf "%s%s", (NR > 2 ? "\n" : ""), copies(prev) }
+    { prev = $0 }
+    END { if (prev != "\003END") printf "%s", prev }' \
+  | LC_ALL=C sed "s/${e}#/${f}/g" | LC_ALL=C tr '\004' '\000' \
+  | LC_ALL=C sed -e "s/${e}%/${f}/g" -e "s/${e}!/${e}/g"
 }
 
 # Host sleep (#2336; the header says why). Seconds this host has spent asleep
