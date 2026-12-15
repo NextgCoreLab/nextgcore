@@ -17221,6 +17221,91 @@ mod tests {
         ip
     }
 
+    /// **R2 MINOR 5 (#2396): fragments and short headers against SDF filters.**
+    /// PDR 0x40 takes "permit out 17 from 198.51.100.1 5000 to assigned" and PDR
+    /// 0x41 "permit out 17 from 2001:db8::/32 to assigned"; PDR 2 takes the rest.
+    /// An IPv4 first fragment from port 5000 is PDR 0x40's; a later fragment
+    /// whose payload starts with the same octets is not (it has no ports), nor is
+    /// a packet with IHL 4, whose "ports" were read from its destination address.
+    /// A later IPv6 fragment whose Fragment header names Destination Options is
+    /// not PDR 0x41's: its payload, read as a header naming UDP, made it one.
+    #[tokio::test]
+    async fn fragments_and_short_headers_match_no_sdf_filter_by_port_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x40, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x41, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x42, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x40,
+                        50,
+                        1,
+                        &[sdf_filter_2392(
+                            "permit out 17 from 198.51.100.1 5000 to assigned",
+                        )],
+                        0x40,
+                    ),
+                ),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x41,
+                        50,
+                        1,
+                        &[sdf_filter_2392(
+                            "permit out 17 from 2001:db8::/32 to assigned",
+                        )],
+                        0x41,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x42)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let v4 = |b0: u8, frag: [u8; 2], dst: [u8; 4]| {
+            let mut p = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, dst, 40000);
+            p[0] = b0;
+            p[6..8].copy_from_slice(&frag);
+            p
+        };
+        let ue = [10, 45, 0, 42];
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x45, [0x20, 0], ue)),
+            Some(0x40)
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x45, [0x00, 0x01], ue)),
+            Some(0x42),
+            "a later fragment has no ports"
+        );
+        // IHL 4: the "ports" at octet 16 are the destination 19.136.0.1, read as
+        // 5000 -> 1.
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x44, [0, 0], [0x13, 0x88, 0, 1])),
+            Some(0x42),
+            "IHL 4 is no header"
+        );
+
+        let later_fragment = [60, 0, 0x00, 0x08, 0, 0, 0, 1, 17, 0, 1, 4, 0, 0, 0, 0];
+        let mut v6 = ipv6_packet_2396(44, &later_fragment, "2001:db8::9", 5000, "fd00::42", 40000);
+        v6[6] = 44;
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v6),
+            Some(0x42),
+            "a later IPv6 fragment is not walked into"
+        );
+    }
+
     /// **#2396: an IPv6 PDU session's downlink, end to end.** An establishment
     /// for a UE with the IPv6 prefix 2001:db8:1:2::/64 and no IPv4 address (UE IP
     /// Address IE, TS 29.244 §8.2.62): Core PDR 0x60 with the SDF filter "permit

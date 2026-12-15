@@ -3364,6 +3364,14 @@ impl PacketTuple {
             return None;
         }
         let ihl = ((ip_payload[0] & 0x0F) as usize) * 4;
+        // R2 MINOR 5: an IHL below 5 is no IPv4 header (RFC 791); its "ports"
+        // were read from inside the IP header (the destination address).
+        if ihl < 20 {
+            return None;
+        }
+        // Only the first fragment (Fragment Offset 0) holds the transport
+        // header; a later one's first octets are payload, not ports.
+        let first_fragment = u16::from_be_bytes([ip_payload[6], ip_payload[7]]) & 0x1FFF == 0;
         let protocol = ip_payload[9];
         let src_ip = u32::from_be_bytes([
             ip_payload[12],
@@ -3380,7 +3388,7 @@ impl PacketTuple {
 
         // Extract ports for TCP (6) and UDP (17)
         let (src_port, dst_port) =
-            if (protocol == 6 || protocol == 17) && ip_payload.len() >= ihl + 4 {
+            if (protocol == 6 || protocol == 17) && first_fragment && ip_payload.len() >= ihl + 4 {
                 let sp = u16::from_be_bytes([ip_payload[ihl], ip_payload[ihl + 1]]);
                 let dp = u16::from_be_bytes([ip_payload[ihl + 2], ip_payload[ihl + 3]]);
                 (sp, dp)
@@ -3438,12 +3446,19 @@ impl PacketTuple {
                 // Hop-by-Hop, Routing, Destination Options: (Hdr Ext Len + 1) * 8.
                 0 | 43 | 60 => ip_payload.get(at + 1).map(|l| (usize::from(*l) + 1) * 8),
                 // Fragment: 8 octets; only the first fragment holds the ports.
+                // R2 MINOR 5: a later fragment's octets after it are payload, not
+                // headers, so the walk stops there with the Fragment header's Next
+                // Header as the protocol; it used to read the payload as headers.
                 44 => {
                     let offset = ip_payload
                         .get(at + 2..at + 4)
                         .map(|o| u16::from_be_bytes([o[0], o[1]]) >> 3);
                     if offset != Some(0) {
                         ports_follow = false;
+                        if let Some(&following) = ip_payload.get(at) {
+                            next = following;
+                        }
+                        break;
                     }
                     Some(8)
                 }
@@ -7391,6 +7406,61 @@ mod tests {
         assert!(PacketTuple::from_ip_packet(&packet(17, &[])[..39]).is_none());
         assert!(PacketTuple::from_ipv4_packet(&packet(17, &[])).is_none());
         assert!(PacketTuple::from_ip_packet(&[0x50; 40]).is_none());
+    }
+
+    /// R2 MINOR 5 (#2396): fragments and short headers. A non-first IPv6
+    /// fragment ends the header walk at its Fragment header, whose Next Header is
+    /// the protocol, with no ports; the payload after it used to be walked as
+    /// headers. A non-first IPv4 fragment (offset != 0) has no ports; a first one
+    /// with More Fragments set has. An IPv4 header with IHL < 5 is no header:
+    /// its ports used to be read from its own destination address.
+    #[test]
+    fn fragments_and_short_headers_give_no_ports_2396() {
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 44, 64];
+        v6.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6.extend_from_slice(&"fd00::42".parse::<Ipv6Addr>().unwrap().octets());
+        // Fragment, Next Header Destination Options, offset 1; then payload that
+        // reads as a Destination Options header naming UDP, then "ports".
+        v6.extend_from_slice(&[60, 0, 0x00, 0x08, 0, 0, 0, 1]);
+        v6.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0, 0x13, 0x88, 0x9c, 0x40]);
+        let t = PacketTuple::from_ip_packet(&v6).unwrap();
+        assert_eq!(
+            (t.protocol, t.src_port, t.dst_port),
+            (60, 0, 0),
+            "the Fragment header's Next Header, no ports"
+        );
+
+        let v4 = |b0: u8, frag: [u8; 2]| {
+            let mut p = vec![0u8; 28];
+            p[0] = b0;
+            p[2..4].copy_from_slice(&28u16.to_be_bytes());
+            p[6..8].copy_from_slice(&frag);
+            p[8] = 64;
+            p[9] = 17;
+            p[12..16].copy_from_slice(&[198, 51, 100, 1]);
+            p[16..20].copy_from_slice(&[10, 45, 0, 42]);
+            p[20..24].copy_from_slice(&[0x13, 0x88, 0x9c, 0x40]);
+            p
+        };
+        let ports = |p: &[u8]| PacketTuple::from_ip_packet(p).map(|t| (t.src_port, t.dst_port));
+        assert_eq!(
+            ports(&v4(0x45, [0, 0])),
+            Some((5000, 40000)),
+            "unfragmented"
+        );
+        assert_eq!(
+            ports(&v4(0x45, [0x20, 0x00])),
+            Some((5000, 40000)),
+            "first fragment (MF, offset 0)"
+        );
+        assert_eq!(ports(&v4(0x45, [0x00, 0x01])), Some((0, 0)), "offset 1");
+        assert_eq!(
+            ports(&v4(0x45, [0x3F, 0xFF])),
+            Some((0, 0)),
+            "offset 0x1FFF, MF"
+        );
+        assert_eq!(ports(&v4(0x44, [0, 0])), None, "IHL 4");
+        assert_eq!(ports(&v4(0x40, [0, 0])), None, "IHL 0");
     }
 
     // -- matches_rule tests --
