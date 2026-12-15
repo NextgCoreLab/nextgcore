@@ -16193,4 +16193,101 @@ mod tests {
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
     }
+
+    /// **#2396.** An SDF filter naming only IPv6 addresses never matches an IPv4
+    /// packet: such a downlink packet takes the session's default downlink. Before,
+    /// the filter's IPv6 members were never compared and its IPv4 members are
+    /// unset, so "permit out ip from 2001:db8::1 to assigned" matched every IPv4
+    /// packet (the review of #2315 saw 192.0.2.2 take the rule's QER).
+    #[tokio::test]
+    async fn an_ipv6_sdf_filter_matches_no_ipv4_packet_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x26, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x27, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x26,
+                        50,
+                        1,
+                        &[
+                            sdf_filter_2392("permit out ip from 2001:db8::1 to assigned"),
+                            sdf_filter_2392("permit out 17 from 2001:db8::/32 5000 to assigned"),
+                        ],
+                        0x26,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x27)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        for (what, pkt) in [
+            ("UDP", ipv4_packet_2392(17, [192, 0, 2, 2], 5000, ue, 40000)),
+            ("TCP", ipv4_packet_2392(6, [192, 0, 2, 2], 443, ue, 40000)),
+        ] {
+            assert_eq!(
+                dl_far_2392(&dp, upf_seid, &pkt),
+                Some(0x27),
+                "{what} from 192.0.2.2: the default downlink, not the IPv6 rule's"
+            );
+        }
+    }
+
+    /// **#2396, the reverse.** An IPv4 SDF filter never matches an IPv6 packet:
+    /// upfd reads only IPv4 packets into a 5-tuple, so an IPv6 one is matched by no
+    /// SDF filter and takes the session's PDR without one. Before, an IPv6 packet was
+    /// read as IPv4: its source address octets 8 to 11 became the destination, so
+    /// an uplink packet from 2001:db8::c633:6401:0:0 matched the (swapped) filter
+    /// "permit out ip from 198.51.100.0/24 to assigned".
+    #[tokio::test]
+    async fn an_ipv4_sdf_filter_matches_no_ipv6_packet_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out ip from 198.51.100.0/24 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x28, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x28, 50, 0, &[filter], 0x28),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let v4 = ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 7], 53);
+        assert_eq!(ul_pdr_2392(&dp, upf_seid, &v4), Some(0x28), "IPv4 matches");
+
+        // IPv6/UDP 2001:db8::c633:6401:0:0 -> 2001:db8::53, real header bytes.
+        let src: std::net::Ipv6Addr = "2001:db8::c633:6401:0:0".parse().unwrap();
+        let dst: std::net::Ipv6Addr = "2001:db8::53".parse().unwrap();
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 8, 17, 64];
+        v6.extend_from_slice(&src.octets());
+        v6.extend_from_slice(&dst.octets());
+        v6.extend_from_slice(&40000u16.to_be_bytes());
+        v6.extend_from_slice(&53u16.to_be_bytes());
+        v6.extend_from_slice(&8u16.to_be_bytes());
+        v6.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &v6),
+            Some(1),
+            "the IPv6 packet takes PDR 1, which has no SDF filter"
+        );
+    }
 }

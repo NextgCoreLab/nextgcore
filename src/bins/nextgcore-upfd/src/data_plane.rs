@@ -3193,8 +3193,12 @@ pub struct PacketTuple {
 
 impl PacketTuple {
     /// Extract 5-tuple from an IPv4 packet payload (starting at IP header)
+    ///
+    /// `None` for anything but an IPv4 packet (#2396): an IPv6 packet read as
+    /// IPv4 gives a tuple out of its address bytes, which an IPv4 SDF filter
+    /// could then match.
     pub fn from_ipv4_packet(ip_payload: &[u8]) -> Option<Self> {
-        if ip_payload.len() < 20 {
+        if ip_payload.len() < 20 || ip_payload[0] >> 4 != IP_VERSION_4 {
             return None;
         }
         let ihl = ((ip_payload[0] & 0x0F) as usize) * 4;
@@ -3233,6 +3237,12 @@ impl PacketTuple {
 
     /// Check if this packet matches an IpfwRule
     fn matches_rule(&self, rule: &nextgcore_ipfw::IpfwRule) -> bool {
+        // #2396: a rule naming an IPv6 address matches IPv6 packets only, and this
+        // is an IPv4 packet. Its IPv4 members are unset, so it used to match every
+        // IPv4 packet of its protocol and ports.
+        if rule.ipv6_src || rule.ipv6_dst {
+            return false;
+        }
         // Check protocol (0 = any)
         if rule.proto != 0 && rule.proto != self.protocol {
             return false;
