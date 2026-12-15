@@ -6,8 +6,8 @@
 //! the consumer `easId` separately for discovery.
 
 use crate::acr::{
-    acr_ue_key, ACTStatusNotif, ACTStatusSubsc, AcrContextError, AcrDecReq, AcrDetermReq,
-    AcrInitReq, AcrState, AcrStatus, ACT_STATUS_CALLBACK_SUFFIX,
+    acr_params_key, acr_ue_key, ACTStatusNotif, ACTStatusSubsc, AcrContextError, AcrDecReq,
+    AcrDetermReq, AcrInitReq, AcrState, AcrStatus, ACT_STATUS_CALLBACK_SUFFIX,
 };
 use crate::acrevents::{
     ACRCompleteEventInfo, ACREventsSubscription, ACRInfoNotification, TargetInfo,
@@ -1278,7 +1278,11 @@ impl EesContext {
     ///
     /// A failure with cause `ACR_CANCELLATION` removes "the transferred EEC
     /// context" (step 2) only where there is one: the contexts recorded as
-    /// transferred for this ACR (R1 M2). The EES that holds the ACR as its
+    /// transferred for this ACR (R1 M2), less any another ACR still relies on
+    /// (R5-M2: an EEC context is per EEC, and two ACs of the EEC may relocate
+    /// with it; one AC's cancellation must not take it from the other's
+    /// completed or on-going ACR). A context whose other ACR has not been
+    /// reported yet is not known to be relied on, and is removed. The EES that holds the ACR as its
     /// S-EES (or as both ends) received none for it, and any context it holds
     /// for the UE is the UE's live one, so it removes nothing.
     pub fn acr_status_update(
@@ -1304,7 +1308,7 @@ impl EesContext {
         // A retransmission finds no such context: it was removed
         // (cancellation) or is claimed (otherwise).
         let recorded = self.acr_as_target(eas_id, info);
-        let (state, first) = {
+        let (state, first, in_use) = {
             let mut states = self.acr_states.write().ok()?;
             let key = match (recorded, find(&states)) {
                 // R3-M1: complete the record the ACR parameters made, if it
@@ -1343,7 +1347,24 @@ impl EesContext {
             if first {
                 st.status = Some(status.clone());
             }
-            (st.clone(), first)
+            let st = st.clone();
+            // R5-M2: contexts another ACR still relies on (in progress or
+            // completed, as T-EES or S-EES), which a cancellation of this
+            // one must leave in place.
+            let in_use: Vec<String> = states
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .filter(|(_, o)| {
+                    o.status
+                        .as_ref()
+                        .is_some_and(|s| s.in_progress() || *s == AcrStatus::Completed)
+                })
+                .flat_map(|(_, o)| [&o.transferred_cntx_ids, &o.held_cntx_ids])
+                .flatten()
+                .flatten()
+                .cloned()
+                .collect();
+            (st, first, in_use)
         };
         if !first {
             log::info!(
@@ -1366,9 +1387,15 @@ impl EesContext {
                 state.transferred_cntx_ids.as_deref(),
                 self.eec_contexts.write(),
             ) {
-                let removed = ids.iter().filter(|id| ctxs.remove(*id).is_some()).count();
+                let removed = ids
+                    .iter()
+                    .filter(|id| !in_use.contains(id))
+                    .filter(|id| ctxs.remove(*id).is_some())
+                    .count();
                 log::info!(
-                    "ACR cancelled: removed {removed} transferred EEC context(s) for ueId={}",
+                    "ACR cancelled: removed {removed} of {} transferred EEC context(s) for \
+                     ueId={} (the rest another ACR still relies on)",
+                    ids.len(),
                     info.ue_id
                 );
             }
@@ -1626,6 +1653,15 @@ impl EesContext {
             .unwrap_or_default()
     }
 
+    /// The ACR state the ACR parameters for `eec_id`'s AC `ac_id` made.
+    pub fn acr_params_find(&self, eec_id: &str, ac_id: &str) -> Option<AcrState> {
+        self.acr_states
+            .read()
+            .ok()?
+            .get(&acr_params_key(eec_id, ac_id))
+            .cloned()
+    }
+
     /// Look up the current ACR state for a UE (or requestor) identity.
     pub fn acr_find(&self, ue_id: Option<&str>, requestor_id: Option<&str>) -> Option<AcrState> {
         let key = acr_ue_key(ue_id, requestor_id);
@@ -1634,15 +1670,16 @@ impl EesContext {
 
     /// D4 (`eees-acr-param` `POST /send-acrparamsinfo`): merge the pushed
     /// `ACRParamsInfo` (source/target AS endpoints + `acrParams`) into the
-    /// `eecId`-keyed ACR state (created if absent). Keyed the same way
-    /// [`acr_find`](Self::acr_find)`(None, Some(eecId))` reads it back.
+    /// ACR state of its EEC and AC (created if absent; R5-M2: keyed by
+    /// `eecId` and `acId`, [`acr_params_key`]), which
+    /// [`acr_params_find`](Self::acr_params_find) reads back.
     ///
     /// R4-M1: parameters for an ACR whose record already has its result are a
     /// new ACR of the same EEC. The finished record is kept under a key of its
     /// own (with its claim on the context transferred for it) and a fresh one
     /// started. Parameters for an ACR still in progress update it.
     pub fn acr_store_params(&self, info: &ACRParamsInfo) {
-        let key = acr_ue_key(None, Some(&info.eec_id));
+        let key = acr_params_key(&info.eec_id, &info.ac_id);
         if let Ok(mut states) = self.acr_states.write() {
             let finished = states
                 .get(&key)

@@ -6648,7 +6648,7 @@ mod tests {
             let state = ees_self()
                 .read()
                 .unwrap()
-                .acr_find(None, Some("eec-param-1"))
+                .acr_params_find("eec-param-1", "ac1")
                 .expect("ACR state populated by send-acrparamsinfo");
             assert_eq!(
                 state.t_eas_endpoint.and_then(|e| e.fqdn).as_deref(),
@@ -8525,7 +8525,7 @@ mod tests {
             let st = ees_self()
                 .read()
                 .unwrap()
-                .acr_find(None, Some(&format!("eec-{ue}")))
+                .acr_params_find(&format!("eec-{ue}"), "ac1")
                 .unwrap();
             if tied {
                 assert_eq!(resp.status, 204, "{ue}: {:?}", resp.http.content);
@@ -8881,6 +8881,89 @@ mod tests {
             }
         }
         notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, R5-M2: two ACs of one EEC relocate at once, two ACRs (the ACID
+    /// is part of the ACR identity, TS 23.558 §8.8.2.4 step 2), at a T-EES
+    /// that holds the one EEC context.
+    /// - Sessions: the context lists the AC sessions at a1 (app1) and a2
+    ///   (app2). app1's OK and app2's report are both applied. app2's
+    ///   cancellation leaves the context, which app1's completed ACR relies
+    ///   on.
+    /// - Parameters: ac1 (a1->b1) and ac2 (a2->b2) for the same eecId keep two
+    ///   records; both ACs' OKs are applied to their own.
+    ///
+    /// REVERT-VERIFIED: with the parameters keyed by eecId alone, ac2's
+    /// overwrite ac1's and app1's OK is answered 404 (its 204 assertion
+    /// fails); with the cancellation ignoring other ACRs' reliance, app2's
+    /// cancellation removes the context and the "kept" assertion fails.
+    #[test]
+    fn two_acs_of_one_eec_relocate_as_two_acrs_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let report = |app: &str, ue: &str, other: &str, result: &str| {
+            let r = if result == "CANCEL" {
+                r#""actResult":"FAILED","actFailureCause":"ACR_CANCELLATION""#
+            } else {
+                r#""actResult":"SUCCESSFUL""#
+            };
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"{app}.{ue}","actResultInfo":{{{r},"ueId":"{ue}",
+                        "easEndPoint":{{"fqdn":"{other}.{ue}"}}}}}}"#
+                ),
+            )
+            .status
+        };
+        let held = |c: &str| ees_self().read().unwrap().eec_context_pull(c).is_some();
+
+        const U6: &str = "msisdn-2319-two-acs";
+        register_eas_at(&sk, &format!("app1.{U6}"), &format!("b1.{U6}"), "V2X");
+        register_eas_at(&sk, &format!("app2.{U6}"), &format!("b2.{U6}"), "V2X");
+        push_context_json(
+            &sk,
+            U6,
+            &format!(
+                r#","sessCntxs":{{"sessCntxs":[
+                    {{"easId":"app1.{U6}","endPt":{{"fqdn":"a1.{U6}"}}}},
+                    {{"easId":"app2.{U6}","endPt":{{"fqdn":"a2.{U6}"}}}}]}}"#
+            ),
+        );
+        assert_eq!(report("app1", U6, "a1", "OK"), 204, "app1");
+        assert_eq!(report("app2", U6, "a2", "CANCEL"), 204, "app2, another ACR");
+        assert!(held(&format!("cntx-{U6}")), "kept: app1's ACR relies on it");
+
+        const U7: &str = "msisdn-2319-two-acs-params";
+        register_eas_at(&sk, &format!("app1.{U7}"), &format!("b1.{U7}"), "V2X");
+        register_eas_at(&sk, &format!("app2.{U7}"), &format!("b2.{U7}"), "V2X");
+        for (ac, a, b) in [("ac1", "a1", "b1"), ("ac2", "a2", "b2")] {
+            let params = format!(
+                r#"{{"requestorId":"ees-src","eecId":"eec-{U7}","acId":"{ac}",
+                    "sAsEndPoint":{{"fqdn":"{a}.{U7}"}},"tAsEndPoint":{{"fqdn":"{b}.{U7}"}},
+                    "acrParams":{{"predictExpTime":"2030-01-01T00:00:00Z"}}}}"#
+            );
+            let req = SbiRequest::post("/eees-acr-param/v1/send-acrparamsinfo")
+                .with_header("Authorization", bearer(&sk, "k1", "eees-acr-param"))
+                .with_body(params, "application/json");
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+        }
+        push_context_json(&sk, U7, "");
+        assert_eq!(report("app1", U7, "a1", "OK"), 204, "ac1");
+        assert_eq!(report("app2", U7, "a2", "OK"), 204, "ac2");
+        for ac in ["ac1", "ac2"] {
+            let st = ees_self()
+                .read()
+                .unwrap()
+                .acr_params_find(&format!("eec-{U7}"), ac)
+                .unwrap();
+            assert_eq!(st.status, Some(acr::AcrStatus::Completed), "{ac}");
+        }
         auth::clear_auth_jwks();
     }
 

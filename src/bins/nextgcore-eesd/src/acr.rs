@@ -453,6 +453,14 @@ pub enum AcrContextError {
     Internal,
 }
 
+/// R5-M2: the `acr_states` key of the record ACR parameters
+/// (`send-acrparamsinfo`) make at a T-EES. An ACR's identity includes its ACID
+/// (TS 23.558 §8.8.2.4 step 2; `ACRParamsInfo.acId` is mandatory), so two ACs
+/// of one EEC relocating at once keep two records.
+pub fn acr_params_key(eec_id: &str, ac_id: &str) -> String {
+    format!("req:{eec_id}#ac:{ac_id}")
+}
+
 /// Build the `acr_states` map key for a UE-scoped ACR record: the GPSI when
 /// present, otherwise the requestor identity.
 pub fn acr_ue_key(ue_id: Option<&str>, requestor_id: Option<&str>) -> String {
