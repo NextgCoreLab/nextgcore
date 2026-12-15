@@ -2207,6 +2207,10 @@ impl AmfContext {
         }
 
         for (_, record) in self.ue_store.snapshot() {
+            // #2370 review R2 B1: a provisional copy is not the UE (yet).
+            if record.is_provisional() {
+                continue;
+            }
             let ue = record.amf_ue();
 
             // 1. The native 5G-GUTI, mapped forward into the EPS space.
@@ -2259,7 +2263,7 @@ impl AmfContext {
             .snapshot()
             .into_iter()
             .map(|(_, ue)| ue)
-            .find(|ue| ue.amf_ue().next_guti == *guti)
+            .find(|ue| !ue.is_provisional() && ue.amf_ue().next_guti == *guti)
             .map(|ue| ue.amf_ue().clone())
     }
 
@@ -3639,7 +3643,7 @@ impl AmfContext {
             .ue_store
             .snapshot()
             .into_iter()
-            .find(|(_, ue)| ue.amf_ue().gpsi.as_deref() == Some(gpsi))
+            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().gpsi.as_deref() == Some(gpsi))
         {
             return Some(ue.amf_ue().clone());
         }
@@ -3657,7 +3661,7 @@ impl AmfContext {
             .ue_store
             .snapshot()
             .into_iter()
-            .find(|(_, ue)| ue.amf_ue().pei.as_deref() == Some(pei))
+            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
         {
             return Some(ue.amf_ue().clone());
         }
@@ -4794,6 +4798,11 @@ pub struct PolicyAssociation {
     /// association created before #1518, whose URI carries no token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_token: Option<String>,
+    /// #2370 review R2 M2: the PCF (host, port) the association was created at, where
+    /// it is ended when a new one replaces it. `None` for an association created before
+    /// this was recorded: the PCF selected now is taken to hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcf: Option<(String, u16)>,
 }
 
 /// Debug without the callback token (#1625 review): a `{:?}` in a log line must
@@ -4804,6 +4813,7 @@ impl std::fmt::Debug for PolicyAssociation {
             .field("resource_uri", &self.resource_uri)
             .field("id", &self.id)
             .field("notify_token", &redacted(&self.notify_token))
+            .field("pcf", &self.pcf)
             .finish()
     }
 }

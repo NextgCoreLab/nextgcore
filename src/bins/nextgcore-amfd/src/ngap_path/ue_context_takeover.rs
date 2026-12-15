@@ -75,6 +75,8 @@ pub(crate) struct TakeoverUecmAnswer {
 pub(crate) struct SdmResubscription {
     pub(crate) id: String,
     pub(crate) notify_token: String,
+    /// #2370 review R2 M2: the UDM (host, port) that holds it.
+    pub(crate) udm: (String, u16),
 }
 
 /// Which of a UE's policy associations a re-issued `notificationUri` is for (#1642).
@@ -181,7 +183,11 @@ impl NgapServer {
         let held = if served.is_empty() {
             self.ue_auth_state.snapshot().into_iter().any(|(_, st)| {
                 let g = &st.amf_ue.current_guti;
-                st.registered && g.amf_set_id == set && g.amf_pointer == pointer && g.tmsi == tmsi
+                st.registered
+                    && !st.is_provisional()
+                    && g.amf_set_id == set
+                    && g.amf_pointer == pointer
+                    && g.tmsi == tmsi
             })
         } else {
             served
@@ -792,6 +798,7 @@ impl NgapServer {
                 // old subscription's URI is refused from now on.
                 if let Some(sub) = &answer.sdm_subscription {
                     s.sdm_subscription_id = Some(sub.id.clone());
+                    s.sdm_subscription_udm = Some(sub.udm.clone());
                     s.amf_ue.sdm_notify_token = Some(sub.notify_token.clone());
                 }
             });
@@ -994,6 +1001,7 @@ async fn takeover_sdm_resubscribe(
     Some(SdmResubscription {
         id: new,
         notify_token,
+        udm: (udm_host.to_string(), udm_port),
     })
 }
 
