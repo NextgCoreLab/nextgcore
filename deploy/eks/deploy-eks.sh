@@ -128,19 +128,18 @@ fi
 command -v kubectl >/dev/null || die "kubectl not found"
 
 if [[ "${DRY_RUN}" != "true" ]]; then
-  # AWS only for an ECR registry (#2343): the default one, which the account ID
-  # names, or a REGISTRY on amazonaws.com, where the check also catches expired
-  # credentials before an EKS deploy. Any other REGISTRY (local kind pulling
-  # from localhost:5002, say) needs no aws CLI and no AWS credentials.
-  case "${REGISTRY:-}" in
-    ''|*.amazonaws.com|*.amazonaws.com:*|*.amazonaws.com/*|*.amazonaws.com.cn|*.amazonaws.com.cn[:/]*)
-      command -v aws >/dev/null \
-        || die "aws not found. It is needed for ${REGISTRY:-the default ECR registry}; on kind, set REGISTRY to the registry the nodes pull from (deploy/eks/overlays/README.md)"
-      ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" \
-        || die "AWS credentials invalid or expired. Refresh them and retry."
-      REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
-      ;;
-  esac
+  # AWS only for an ECR registry (#2343, nextg_registry_is_ecr in
+  # lib/image-tag.sh): the default one, which the account ID names, or a
+  # REGISTRY on amazonaws.com, where the check also catches expired credentials
+  # before an EKS deploy. Any other REGISTRY (local kind pulling from
+  # localhost:5002, say) needs no aws CLI and no AWS credentials.
+  if nextg_registry_is_ecr "${REGISTRY:-}"; then
+    command -v aws >/dev/null \
+      || die "aws not found. It is needed for ${REGISTRY:-the default ECR registry}; on kind, set REGISTRY to the registry the nodes pull from (deploy/eks/overlays/README.md)"
+    ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" \
+      || die "AWS credentials invalid or expired. Refresh them and retry."
+    REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
+  fi
 
   CTX="$(kubectl config current-context 2>/dev/null || true)"
   [[ -n "${CTX}" ]] || die "no kubectl context set. Run: aws eks update-kubeconfig ..."

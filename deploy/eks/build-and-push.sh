@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Build the NextG workload images (12 for PROFILE=5g, 9 for epc) and push them to ECR.
+# Build the NextG workload images (12 for PROFILE=5g, 9 for epc) and push them
+# to a registry: the account's ECR by default, or any REGISTRY (#2343). Only an
+# ECR registry (nextg_registry_is_ecr, lib/image-tag.sh) needs the aws CLI and
+# AWS credentials, for the docker login, its repositories and its tag lookups;
+# any other, kind's local registry at localhost:5002 say, is pushed to and read
+# with docker alone (`docker login <host>` first if it needs a login).
 #
 # Replaces the `kind load docker-image` step in nextgcore/k8s/deploy.sh, which
 # has no equivalent on EKS - without a registry every pod lands in
@@ -20,8 +25,9 @@
 # Usage:
 #   ./build-and-push.sh                        # infer registry from STS
 #   REGISTRY=<acct>.dkr.ecr.<region>.amazonaws.com ./build-and-push.sh
+#   REGISTRY=localhost:5002 ./build-and-push.sh   # kind's local registry: no aws
 #   REPO_PREFIX=nextg IMAGE_TAG=v1 ./build-and-push.sh
-#   FORCE_PUSH=true ./build-and-push.sh        # re-push tags already in ECR
+#   FORCE_PUSH=true ./build-and-push.sh        # re-push tags already pushed
 #   PROFILE=epc ./build-and-push.sh            # another profile's images (default 5g)
 #   CORE_BIN_DIR=/path/to/bins ./build-and-push.sh  # core binaries from elsewhere
 #
@@ -127,28 +133,38 @@ fi
 
 # --- preflight -------------------------------------------------------------
 
-for c in aws docker; do
-  command -v "$c" >/dev/null || die "$c not found"
-done
+command -v docker >/dev/null || die "docker not found"
 
-log "verifying AWS credentials..."
-if ! ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"; then
-  die "AWS credentials invalid or expired. Refresh them and retry."
+ECR=false
+if nextg_registry_is_ecr "${REGISTRY:-}"; then
+  ECR=true
+  command -v aws >/dev/null \
+    || die "aws not found. It is needed for ${REGISTRY:-the default ECR registry}; for kind, set REGISTRY to the registry the nodes pull from (deploy/eks/overlays/README.md)"
+  log "verifying AWS credentials..."
+  if ! ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"; then
+    die "AWS credentials invalid or expired. Refresh them and retry."
+  fi
+  REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
 fi
 
-REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
 [[ "${PROFILE_NAME}" == 5g ]] || log "profile:  ${PROFILE_NAME} (cargo features: ${PROFILE_CARGO_FEATURES:-none})"
 log "registry: ${REGISTRY}"
 log "prefix:   ${REPO_PREFIX}    core tag: ${CORE_TAG}    gnb/ue tag: ${SIM_TAG}"
 
 # --- ECR login + repos -----------------------------------------------------
 
-log "authenticating docker to ECR..."
-aws ecr get-login-password --region "${REGION}" \
-  | docker login --username AWS --password-stdin "${REGISTRY}" >/dev/null \
-  || die "ECR login failed"
+if [[ "${ECR}" == true ]]; then
+  log "authenticating docker to ECR..."
+  aws ecr get-login-password --region "${REGION}" \
+    | docker login --username AWS --password-stdin "${REGISTRY}" >/dev/null \
+    || die "ECR login failed"
+else
+  log "${REGISTRY} is not ECR: no AWS; docker pushes with its own login for it"
+fi
 
+# ECR repositories exist before a push; any other registry makes them on push.
 ensure_repo() {
+  [[ "${ECR}" == true ]] || return 0
   local name="${REPO_PREFIX}/$1"
   if ! aws ecr describe-repositories --repository-names "${name}" \
         --region "${REGION}" >/dev/null 2>&1; then
@@ -159,22 +175,34 @@ ensure_repo() {
   fi
 }
 
-# A clean SHA tag names one commit, so once it is in ECR it must not move
+# A clean SHA tag names one commit, so once it is pushed it must not move
 # (#436). The repos are MUTABLE and image builds are not byte-reproducible, so
 # re-running this script used to re-push every tag with a NEW digest. A pod whose
 # spec did not change (gnb/ue when only the core moved) then kept running the
 # previous digest under the same tag -- a move the deploy's spec-based verifier
 # cannot see, so the only defence is not to move the tag.
 # Skip an image whose tag already exists, unless the tag is one that is MEANT to
-# move: a -dirty tree, `latest`, or FORCE_PUSH=true.
+# move: a -dirty tree, `latest`, or FORCE_PUSH=true. Any other registry is asked
+# the same with `docker manifest inspect`, so a kind registry's tags do not move
+# either. A registry on this host is plain HTTP (kind's registry:2 is), which
+# the docker daemon allows for loopback but the CLI's manifest command only
+# with --insecure: without it, it reports "no such manifest" for every tag.
 PUSHED=0
 SKIPPED=0
 already_pushed() {
   local repo="${REPO_PREFIX}/$1" tag="$2"
   [[ "${tag}" != *-dirty && "${tag}" != latest && "${FORCE_PUSH:-false}" != true ]] \
     || return 1
-  aws ecr describe-images --repository-name "${repo}" --image-ids imageTag="${tag}" \
-    --region "${REGION}" >/dev/null 2>&1
+  if [[ "${ECR}" == true ]]; then
+    aws ecr describe-images --repository-name "${repo}" --image-ids imageTag="${tag}" \
+      --region "${REGION}" >/dev/null 2>&1
+    return
+  fi
+  case "${REGISTRY}" in
+    localhost|localhost:*|127.*|'[::1]'|'[::1]':*)
+      docker manifest inspect --insecure "${REGISTRY}/${repo}:${tag}" >/dev/null 2>&1 ;;
+    *) docker manifest inspect "${REGISTRY}/${repo}:${tag}" >/dev/null 2>&1 ;;
+  esac
 }
 
 # --- base image ------------------------------------------------------------
@@ -197,7 +225,7 @@ for entry in "${CORE_NFS[@]}"; do
 
   ensure_repo "${nf}"
   if already_pushed "${nf}" "${CORE_TAG}"; then
-    log "${nf}:${CORE_TAG} is already in ECR; not re-pushing (FORCE_PUSH=true to override)"
+    log "${nf}:${CORE_TAG} is already in ${REGISTRY}; not re-pushing (FORCE_PUSH=true to override)"
     SKIPPED=$((SKIPPED + 1))
     continue
   fi
@@ -236,7 +264,7 @@ for entry in "${PROFILE_SIM_IMAGES[@]}"; do
 
   ensure_repo "${node}"
   if already_pushed "${node}" "${SIM_TAG}"; then
-    log "${node}:${SIM_TAG} is already in ECR; not re-pushing (FORCE_PUSH=true to override)"
+    log "${node}:${SIM_TAG} is already in ${REGISTRY}; not re-pushing (FORCE_PUSH=true to override)"
     SKIPPED=$((SKIPPED + 1))
     continue
   fi
@@ -259,7 +287,7 @@ done
 
 cat <<EOF
 
-All ${NUM_IMAGES} images are in ECR: ${PUSHED} pushed, ${SKIPPED} already present.
+All ${NUM_IMAGES} images are in ${REGISTRY}: ${PUSHED} pushed, ${SKIPPED} already present.
 
   registry:      ${REGISTRY}
   prefix:        ${REPO_PREFIX}
@@ -267,8 +295,8 @@ All ${NUM_IMAGES} images are in ECR: ${PUSHED} pushed, ${SKIPPED} already presen
   gnb/ue tag:    ${SIM_TAG}
 
 Next (deploy-eks.sh derives the SAME tags from the same two repos, so it needs
-no tag argument -- commit either repo in between and it will fail fast on a
-missing ECR tag rather than deploying a stale image):
+no tag argument -- commit either repo in between and its pods will fail to
+pull a missing tag rather than run a stale image):
 
   $([[ "${PROFILE_NAME}" == 5g ]] || printf 'PROFILE=%s ' "${PROFILE_NAME}")REGISTRY=${REGISTRY} REPO_PREFIX=${REPO_PREFIX} ./deploy-eks.sh
 EOF

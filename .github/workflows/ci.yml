@@ -919,6 +919,9 @@ jobs:
           # #2343: deploy-eks.sh asks aws for nothing unless the registry is
           # ECR, so a kind deploy needs no aws CLI or AWS credentials.
           deploy/eks/lib/test-deploy-preflight.sh
+          # #2343: build-and-push.sh pushes to any REGISTRY with docker alone;
+          # aws only for ECR (stub docker and aws, no registry).
+          deploy/eks/lib/test-build-and-push.sh
           # k8s/demo-check.sh against a fake cluster: the private kubeconfig is
           # removed on every exit path, every artefact is scrubbed, and a
           # surviving token fails the run.

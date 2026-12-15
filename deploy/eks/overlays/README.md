@@ -54,19 +54,23 @@ Read its header for the knobs (`KUBE_CONTEXT`, `KEEP`, image tags).
 with `imagePullPolicy: Always`, so the kind nodes must pull from a registry;
 `kind load docker-image` is not enough.
 - With `REGISTRY` set to anything other than an ECR host (`*.amazonaws.com`),
-  `deploy-eks.sh` needs no aws CLI and no AWS credentials. Unset, it defaults
-  to the AWS account's ECR registry and asks aws for the account.
+  `deploy-eks.sh` and `build-and-push.sh` need no aws CLI and no AWS
+  credentials. Unset, they default to the AWS account's ECR registry and ask
+  aws for the account.
 - kind's [local registry recipe](https://kind.sigs.k8s.io/docs/user/local-registry/)
   sets one up: a `registry:2` container on `127.0.0.1:5002`, joined to the
   `kind` network, and the containerd registry config on each node that sends
   `localhost:5002` to it. The cluster must be created with that recipe's
   `containerdConfigPatches`, which `k8s/kind-config.yaml` does not carry.
-- `build-and-push.sh` pushes to ECR only. For kind, tag and push the images
-  yourself, as `localhost:5002/nextg/<name>:<tag>`, at the tags
-  `deploy-eks.sh` derives (`lib/image-tag.sh`) or the ones you pass
-  (`CORE_IMAGE_TAG`, `SIM_IMAGE_TAG`).
+- `REGISTRY=localhost:5002 ./build-and-push.sh` builds the profile's images
+  and pushes them there with docker alone, at the tags `deploy-eks.sh` derives
+  (`lib/image-tag.sh`). As for ECR, a tag already in the registry is not
+  pushed again (`docker manifest inspect`, `--insecure` for a registry on this
+  host, which is plain HTTP); `FORCE_PUSH=true` pushes it. A registry that
+  needs a login takes `docker login <host>` first.
 
 ```bash
+REGISTRY=localhost:5002 deploy/eks/build-and-push.sh
 REGISTRY=localhost:5002 KUBE_CONTEXT=kind-<name> KIND_SKIP_INTERNET_TCP=true \
   k8s/demo-check.sh <key> <mode>
 ```

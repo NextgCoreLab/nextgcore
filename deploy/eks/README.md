@@ -34,7 +34,7 @@ deploy/eks/
 ├── e2e-internet.sh           UE -> internet check, PROFILE=5g|epc|6g
 ├── lib/image-tag.sh          git-SHA image tag, shared by both scripts
 ├── lib/profile.sh            PROFILE loader, shared by both scripts
-├── build-and-push.sh         build the profile's images (12 for 5g and 6g, 9 for epc), push to ECR
+├── build-and-push.sh         build the profile's images (12 for 5g and 6g, 9 for epc), push to ECR or REGISTRY
 ├── deploy-eks.sh             apply the overlay in dependency order
 └── README.md
 ```
