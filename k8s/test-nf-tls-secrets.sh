@@ -8,7 +8,8 @@
 #   2. a re-run writes nothing and prints the same version (idempotent)
 #      2b. the same with a find that has no -printf (BSD find, macOS; #2387)
 #      2c. a Secret holding a key beyond ca.crt, <row>.crt and <row>.key is
-#          not kept
+#          not kept: extra.txt, and a dot-named one (a Secret key may start
+#          with a dot; `ls` without -A would not list it)
 #   3. a rejected request (an unknown row) writes nothing
 #   4. a failure on the Nth write of a re-issue leaves the version in use
 #      untouched; the next run issues a complete new version, never the partial one
@@ -136,21 +137,23 @@ reset_writes
 ok "with a find that has no -printf (BSD), a re-run still writes nothing and keeps ${V1}"
 
 # 2c. a Secret holding one key too many is not complete (on a copy of the store)
-cp -R "${FAKE_STORE}" "${T}/store2"
-python3 - "${T}/store2/nf-tls-amf-${V1}" <<'PY'
+for extra in extra.txt .extra; do
+  cp -R "${FAKE_STORE}" "${T}/store2"
+  python3 - "${T}/store2/nf-tls-amf-${V1}" "${extra}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
-s['data']['extra.txt'] = 'eA=='
+s['data'][sys.argv[2]] = 'eA=='
 json.dump(s, open(sys.argv[1], 'w'))
 PY
-reset_writes
-V2C="$(FAKE_STORE="${T}/store2" run "${T}/base.yaml" | tail -1)"
-[[ -n "${V2C}" && "${V2C}" != "${V1}" ]] || fail "2c: a Secret with an extra key kept ${V1}"
-grep -q "nf-tls-amf does not hold exactly ca.crt amf.crt amf.key" "${T}/err" \
-  || fail "2c: the reason is not the extra key: $(cat "${T}/err")"
-rm -rf "${T}/store2"
-reset_writes
-ok "a Secret with a key beyond ca.crt, <row>.crt and <row>.key is not kept (${V2C} issued)"
+  reset_writes
+  V2C="$(FAKE_STORE="${T}/store2" run "${T}/base.yaml" | tail -1)"
+  [[ -n "${V2C}" && "${V2C}" != "${V1}" ]] || fail "2c: a Secret with an extra key ${extra} kept ${V1}"
+  grep -q "nf-tls-amf does not hold exactly ca.crt amf.crt amf.key" "${T}/err" \
+    || fail "2c: the reason is not the extra key ${extra}: $(cat "${T}/err")"
+  rm -rf "${T}/store2"
+  reset_writes
+  ok "a Secret with a key ${extra} beyond ca.crt, <row>.crt and <row>.key is not kept (${V2C} issued)"
+done
 
 # 3. rejected
 manifest "${T}/bogus.yaml" no-such-row
