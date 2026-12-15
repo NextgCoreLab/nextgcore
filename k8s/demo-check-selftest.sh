@@ -68,7 +68,10 @@
 #      adjacent and at the end, become [REDACTED-HEX256], 65 hex digits and
 #      sha256:/sha256= SHA-256 values are kept (and are not a leak), a short
 #      sha256: value and a Bearer token that looks like a digest are not,
-#      and no hold marker is left (#2347); scrapes= is digits only (BSD wc pads)
+#      and no hold marker is left (#2347); a labelled hash's copy at the end
+#      of a URL path on its line is kept (the D441E AnLF's model URL), another
+#      64-hex value there and an unlabelled copy are not (#2415); scrapes= is
+#      digits only (BSD wc pads)
 #  11. bytes, not characters (#2327), in C.UTF-8: a line with an invalid byte
 #      before a token and a key -> both redacted in deploy.log and the pod log,
 #      the lines after it and log-chain.txt kept, VERDICT: PASS; an artefact
@@ -82,7 +85,8 @@
 #      the end -> exit 3, host_sleep_s=482 and one VERDICT: VOID line, after
 #      a PASS and after a FAIL (its FAIL: line kept); up 0.4 s -> 0, PASS;
 #      a teardown that did not finish -> still VERDICT: FAIL (teardown ...),
-#      exit 1; python3 failing, or printing no number at the start or the
+#      exit 1; a credential pattern left in an artefact -> VERDICT: FAIL
+#      (credential pattern ...), exit 1, not VOID (#2415); python3 failing, or printing no number at the start or the
 #      end -> host_sleep_s=unknown (...), PASS. Then demo-check.sh's own
 #      reading, with the host's python3 if it has one: a number, the same a
 #      second later
@@ -113,6 +117,12 @@ echo "0123456789abcdef0123456789abcdef is the first field"
 echo "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff is a kausf"
 echo "kamf=ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff, odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb 0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
 echo "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:0123456789abcdef0123456789abcdef, Bearer sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+# The D441E AnLF's line: a model URL ending in the labelled hash keeps it, so
+# chain.py's S3 passes on the saved log; another 64-hex value at the end of a
+# URL, and the hash without its label on the line, are keys (#2415).
+echo "anlf model v1 verified sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 from http://nwdaf-mtlf:8080/models/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+echo "anlf url http://nwdaf-mtlf:8080/models/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+echo "anlf unlabelled http://nwdaf-mtlf:8080/models/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 # FAKE_DEPLOY_NS: the deploy creates the namespace. FAKE_API_DOWN=teardown:
 # the API stops answering namespace calls once the deploy is done.
 if [[ -n "${FAKE_DEPLOY_NS:-}" ]]; then touch "${FAKE_NS}"; fi
@@ -543,6 +553,10 @@ check "scrub: 64-hex keys redacted, at the start of a line, two adjacent and at 
   '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX256] is a kausf" "${L}/deploy.log" && grep -qxF "kamf=[REDACTED-HEX256]/[REDACTED-HEX256], odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb [REDACTED-HEX256]" "${L}/deploy.log"'
 check "scrub: sha256: and sha256= SHA-256 values kept and not a leak; a short one and a Bearer token redacted; no hold marker left" \
   '[[ ${rc} == 0 ]] && grep -qxF "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:[REDACTED-HEX128], Bearer [REDACTED]:[REDACTED-HEX256]" "${L}/deploy.log" && ! LC_ALL=C grep -rq "$(printf "\001")" "${L}/"'
+check "scrub: a labelled hash at the end of a URL path on its line kept, so chain.py S3 holds (#2415)" \
+  '[[ ${rc} == 0 ]] && grep -qxF "anlf model v1 verified sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 from http://nwdaf-mtlf:8080/models/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" "${L}/deploy.log" && ! grep -q "credential pattern" "${L}/verdict.txt"'
+check "scrub: another 64-hex value at the end of a URL, and the hash with no label on its line, redacted (#2415)" \
+  'grep -qxF "anlf url http://nwdaf-mtlf:8080/models/[REDACTED-HEX256] sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" "${L}/deploy.log" && grep -qxF "anlf unlabelled http://nwdaf-mtlf:8080/models/[REDACTED-HEX256]" "${L}/deploy.log"'
 check "scrapes=: digits only, no padding" 'grep -qE " scrapes=1$" "${L}/verdict.txt"'
 check "leak check: a 40-hex SHA and 33 hex digits are not a leak" \
   '[[ ${rc} == 0 ]] && ! grep -q "credential pattern" "${L}/verdict.txt"'
@@ -601,6 +615,14 @@ YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown FAKE_ASLEEP='0.000 60.000' run 
 check "host sleep and a teardown that did not finish: exit 1, the teardown FAIL is the one VERDICT line" \
   '[[ ${rc} == 1 ]] && grep -qx "host_sleep_s=60" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (teardown unknown)"'
 rm -f "${T}/ns"
+# A key left in an artefact is not the environment's doing: the run FAILs,
+# exit 1, though the host slept, and does not say VOID (#2415).
+rm -rf "${T}/out/k1/off"
+YES=true FAKE_UNSCRUBBABLE=1 FAKE_ASLEEP='0.000 60.000' LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+L="${T}/out/k1/off/latest"
+check "host sleep and a credential pattern left in an artefact: exit 1, one VERDICT line, the leak FAIL, not VOID" \
+  '[[ ${rc} == 1 ]] && grep -qx "host_sleep_s=60" "${L}/verdict.txt" && grep -qE "^FAIL: credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (credential pattern left in an artefact)"'
+L="${T}/out/off/off/latest"
 for a in fail 'nan 60.000' '0.000 -' '0.000 -1.000'; do
   rm -rf "${T}/out/off/off"
   YES=true FAKE_ASLEEP="${a}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?

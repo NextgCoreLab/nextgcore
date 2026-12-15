@@ -83,7 +83,9 @@ Linux `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`).
 - When the host slept, the verdict is
   `VERDICT: VOID (environment: host slept <n> s during the run)` and the run
   exits 3, whether the checks passed or failed. Their `FAIL:` lines stay.
-- A teardown that did not finish still fails the run.
+- A teardown that did not finish still fails the run, and so does a credential
+  pattern left in an artefact (`VERDICT: FAIL (credential pattern left in an
+  artefact)`, exit 1, #2415): the artefacts are on disk whatever the host did.
 
 **Docker Desktop kind (#2325).** Docker Desktop delivers inbound internet TCP
 to a kind node with bad checksums, so the base e2e's `curl https` fails there

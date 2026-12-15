@@ -92,8 +92,12 @@
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
 # Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit and
 # 256-bit hex keys (byte by byte, whatever the locale); one left in any artefact
-# FAILs the run. A 64-hex value labelled sha256: or sha256= (an image digest, a
-# model's hash) is a hash, not a key, and is kept.
+# FAILs the run, even one whose host slept (a key on disk is not the
+# environment's doing, #2415). A 64-hex value labelled sha256: or sha256= (an
+# image digest, a model's hash) is a hash, not a key, and is kept, and so is
+# the same value at the end of a URL path on its line (/<hash>, the D441E
+# AnLF's "model v1 verified sha256=<h> from <url>/<h>", which
+# docker/rust/configs/demo-d441e/chain.py re-checks from a saved log, #2415).
 #
 # Host sleep (nextgcore#2336). A host that sleeps freezes the cluster for that
 # long (kind's nodes, in Docker Desktop's VM on macOS), and the run then fails,
@@ -109,7 +113,8 @@
 # changes nothing. If the host slept (host_sleep_s, rounded to whole seconds,
 # is 1 or more), the verdict is VERDICT: VOID (environment: host slept <n> s
 # during the run), the checks' FAIL: lines are kept, and the run exits 3; a
-# teardown that did not finish still FAILs it. The window starts after the
+# teardown that did not finish, or a credential pattern left in an artefact,
+# still FAILs it (exit 1, #2415). The window starts after the
 # confirmation prompt, so a host left asleep at the prompt does not count.
 #
 # Exit: 0 PASS, 1 FAIL, 2 usage or environment error, 3 VOID (the host slept).
@@ -170,6 +175,10 @@ scrub() {
   # label gets \001_ after it, which no hex arm crosses (_ is a word
   # character), and loses it again at the end. Not before the token arms: a
   # "Bearer sha256:<hex>" token is redacted like any other.
+  # The same hash at the end of a URL path on its line, /<hash>, is kept too
+  # (#2415): hash_copies marks it with the hold, after the token arms, and the
+  # hold is taken off again before a 64-hex value. Only after a /: a
+  # "Bearer sha256:<hex>" whose hex is also a labelled hash stays redacted.
   # LC_ALL=C: in a UTF-8 locale BSD sed stops at the first invalid byte
   # ("illegal byte sequence"), so a pod log was cut short there and an
   # artefact kept unscrubbed (#2327).
@@ -178,9 +187,41 @@ scrub() {
   local hold=$'\001_'
   LC_ALL=C sed -E -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
                   -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED-JWT]/g' \
-                  -e 's/(sha256[:=])([0-9a-fA-F]{64}([^0-9A-Za-z_]|$))/\1'"${hold}"'\2/g' \
-                  -e "${hex32}" -e "${hex32}" -e "${hex64}" -e "${hex64}" \
-                  -e 's/(sha256[:=])'"${hold}"'/\1/g'
+    | hash_copies mark "${hold}" \
+    | LC_ALL=C sed -E -e 's/(sha256[:=])([0-9a-fA-F]{64}([^0-9A-Za-z_]|$))/\1'"${hold}"'\2/g' \
+                      -e "${hex32}" -e "${hex32}" -e "${hex64}" -e "${hex64}" \
+                      -e 's/(sha256[:=])'"${hold}"'/\1/g' \
+                      -e 's/'"${hold}"'([0-9a-fA-F]{64})/\1/g'
+}
+# hash_copies mark <hold> | hash_copies drop: on each line, a bounded 64-hex
+# value right after a / that equals (any case) a value labelled sha256: or
+# sha256= on the same line is a copy of that hash, a URL ending in it (#2415).
+# mark puts <hold> before each copy, so no hex arm of scrub() matches it; drop
+# deletes it, for the leak check. Bounded as the hex arms: no [0-9A-Za-z_] on
+# either side. POSIX awk, bytes (LC_ALL=C), no interval expressions (older
+# mawk has none).
+hash_copies() {
+  LC_ALL=C awk -v mode="$1" -v hold="${2:-}" '
+    function word(c) { return c != "" && c ~ /[0-9A-Za-z_]/ }
+    function hex64(v) { return length(v) == 64 && v !~ /[^0-9a-fA-F]/ }
+    {
+      line = $0; rest = line; nh = 0; split("", h)
+      while ((i = index(rest, "sha256")) > 0) {
+        c = substr(rest, i + 6, 1); v = substr(rest, i + 7, 64)
+        if ((c == ":" || c == "=") && hex64(v) && !word(substr(rest, i + 71, 1))) { h[tolower(v)] = 1; nh++ }
+        rest = substr(rest, i + 6)
+      }
+      if (nh == 0) { print; next }
+      out = ""; s = line
+      while (match(s, /[0-9a-fA-F]+/)) {
+        pre = substr(s, 1, RSTART - 1); run = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+        out = out pre
+        if (substr(out, length(out), 1) == "/" && hex64(run) && !word(substr(s, 1, 1)) && (tolower(run) in h))
+          run = (mode == "mark") ? hold run : ""
+        out = out run
+      }
+      print out s
+    }'
 }
 
 # Host sleep (#2336; the header says why). Seconds this host has spent asleep
@@ -396,13 +437,14 @@ done < <(find "${OUT}" -type f -print0)
 # --- 4. verdict ----------------------------------------------------------------
 FAILS=()
 # A 128-bit or 256-bit hex key, with the scrub's own boundaries, is a leak too
-# (#2327, #2347). A labelled SHA-256, which the scrub keeps, is taken out of
-# each file first, since grep has no lookbehind either. grep -c reads to the
-# end, so it never stops sed early (a SIGPIPE pipefail would report).
+# (#2327, #2347). A labelled SHA-256, which the scrub keeps, and its copy at
+# the end of a URL path on the same line (#2415) are taken out of each file
+# first, since grep has no lookbehind either. grep -c reads to the end, so it
+# never stops sed early (a SIGPIPE pipefail would report).
 LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)|(^|[^0-9A-Za-z_])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)'
 leaks=""
 while IFS= read -r -d '' f; do
-  n="$(sed -E 's/(sha256[:=])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1\2/g' "${f}" 2>/dev/null | grep -cE "${LEAK_RE}")"
+  n="$(hash_copies drop 2>/dev/null <"${f}" | sed -E 's/(sha256[:=])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1\2/g' | grep -cE "${LEAK_RE}")"
   [[ "${n:-0}" == 0 ]] || leaks+="${leaks:+ }${f}"
 done < <(find "${OUT}" -type f -print0)
 [[ -z "${leaks}" ]] || FAILS+=("credential pattern left in: ${leaks}")
@@ -510,11 +552,16 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
 # run even when every check passed; before, a second VERDICT line said so
 # under the first (#2348). A host that slept makes the checks' result VOID,
 # PASS or FAIL alike (#2336), but not a teardown failure: that namespace may
-# still be up, and it needs a person either way.
+# still be up, and it needs a person either way. Nor a credential pattern left
+# in an artefact (#2415): the artefacts are on disk and may be shared whatever
+# the host did, and a wrapper that reruns on exit 3 would discard the run
+# without anyone seeing the leak.
 teardown
 if [[ "${TEARDOWN}" == incomplete || "${TEARDOWN}" == unknown ]]; then
   FAILS+=("teardown ${TEARDOWN}")
   verdict="VERDICT: FAIL (teardown ${TEARDOWN})"; rc=1
+elif [[ -n "${leaks}" ]]; then
+  verdict="VERDICT: FAIL (credential pattern left in an artefact)"; rc=1
 elif [[ "${HOST_SLEPT}" == yes ]]; then
   verdict="VERDICT: VOID (environment: host slept ${HOST_SLEEP_S} s during the run)"; rc=3
 elif [[ ${#FAILS[@]} -eq 0 ]]; then
