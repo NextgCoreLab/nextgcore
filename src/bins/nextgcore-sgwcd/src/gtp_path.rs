@@ -2312,6 +2312,14 @@ fn dispatch_s5c_create_session_response(msg: &Gtp2Message, peer: SocketAddr) {
              session has no PDN address and cannot be completed"
         );
         crate::sxa_response::fail_with_cause(continuation, gtp_cause::MANDATORY_IE_MISSING);
+        // #2378: the MME was refused, so nobody will delete what the PGW anchored or
+        // the local session: both go now. The PGW's TEID is not on the session yet.
+        abandon_pgw_session(
+            pgw_c.as_ref().map(|ft| ft.teid).unwrap_or(0),
+            created_lbi(msg),
+            "its Create Session Response carried no PAA",
+        );
+        abandon_established_session(sess_id, "the PGW's answer carried no PAA");
         return;
     }
 
@@ -2359,6 +2367,10 @@ fn dispatch_s5c_create_session_response(msg: &Gtp2Message, peer: SocketAddr) {
             // The PGW refused, so there is no anchor and no user plane to provision. The
             // MME gets the PGW's own cause rather than a local guess.
             crate::sxa_response::fail_with_cause(continuation, cause);
+            // #2378: and the local session (and a UE it was the first of) goes: the MME
+            // was refused, so nothing would delete it. No PGW TEID is stored, so
+            // nothing is sent to the PGW.
+            abandon_established_session(sess_id, &format!("the PGW refused it (cause {cause})"));
             return;
         }
         other => log::debug!("S5/S8 Create Session Response handled: {other:?}"),
@@ -2977,12 +2989,14 @@ fn abandon_pgw_session(pgw_s5c_teid: u32, lbi: u8, why: &str) {
     abandon_pgw_session_at(pgw, pgw_s5c_teid, lbi, why);
 }
 
-/// Abandon session `sess_id`, which the PGW anchored and the SGW-U established, when
-/// its Create Session cannot be completed toward the MME (#2359): the Create Session
-/// Response could not be built (the MME is refused), or there is no S11 server to
-/// send it on. As for the #1010 review's abandon above, the PDN connection goes
-/// everywhere: here, at the SGW-U, and at the PGW. Its held Create Bearer Requests
-/// are refused and its drain mark forgotten (`on_session_failed`).
+/// Abandon session `sess_id` when its Create Session cannot be completed toward the
+/// MME (#2359): the Create Session Response could not be built (the MME is refused),
+/// or there is no S11 server to send it on; and (#2378) the SGW-U refused the
+/// establishment or never answered it, or the PGW refused the session or answered it
+/// without a PAA. As for the #1010 review's abandon above, the PDN connection goes
+/// everywhere: here, at the SGW-U (when it has a SEID), and at the PGW (when its TEID
+/// is stored). Its held Create Bearer Requests are refused and its drain mark
+/// forgotten (`on_session_failed`).
 pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
     let ctx = sgwc_self();
     // Read before the removal, which takes the bearers with it. 5 when there is none,
@@ -5865,14 +5879,157 @@ mod tests {
         server.close();
     }
 
+    /// #2378: send the MME's Create Session Request for `imsi`, and return what a
+    /// failed one leaves: the cause the MME gets, the (TEID, LBI) of each Delete
+    /// Session Request the PGW gets (waiting for `pgw_deletes` of them), and whether
+    /// the UE is gone here. The answer goes before the abandon, so the UE is waited for.
+    async fn a_failed_create_session(
+        server: &GtpcServer,
+        pgw: &StandInPgw,
+        imsi: &[u8],
+        seq: u32,
+        pgw_deletes: usize,
+    ) -> (u8, Vec<(Option<u32>, Option<u8>)>, bool) {
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        mme.send_to(&csr(seq, imsi).encode(), server.local_addr())
+            .unwrap();
+        let rsp = recv_s11(&mme).await.expect("the MME is answered");
+        assert_eq!(
+            rsp.header.message_type,
+            Gtp2MessageType::CreateSessionResponse as u8
+        );
+        let ue_gone = eventually(|| sgwc_self().ue_find_by_imsi(imsi).is_none()).await;
+        if pgw_deletes == 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let deletes = eventually(|| pgw.deletes.lock().unwrap().len() >= pgw_deletes).await;
+        assert!(
+            deletes,
+            "the PGW got {pgw_deletes} Delete Session Request(s)"
+        );
+        let deletes = pgw
+            .deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(teid, lbi, _)| (*teid, *lbi))
+            .collect();
+        (cause_of(&rsp), deletes, ue_gone)
+    }
+
+    /// #2378: an SGW-U that refuses a Create Session's establishment gets the MME a
+    /// refusal, and the PDN connection is abandoned: the PGW, which anchored it and
+    /// holds the UE's address, gets a Delete Session Request, and the session and its
+    /// UE go here. Before, both stayed, and nothing would delete them: the MME was
+    /// refused, so it never sends a Delete Session (as in #2359's arms 1 and 2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_the_sgwu_refuses_is_abandoned_at_the_pgw_and_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::NO_RESOURCES_AVAILABLE,
+            Duration::ZERO,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x81];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2378, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::NO_RESOURCES_AVAILABLE);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2378: the same when the SGW-U never answers the establishment (PFCP T1 x N1
+    /// runs out): the MME gets "Remote peer not responding", the PGW a Delete Session
+    /// Request, and the session and its UE go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_whose_establishment_pfcp_gives_up_on_is_abandoned() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        // The gate is held until the end: the establishment is never answered.
+        let (_sgwu, gate) = stand_in_sgwu_gated(&ambient, Vec::new()).await;
+        crate::pfcp_path::sxa_node()
+            .expect("the Sxa node")
+            .set_t1_for_test(Duration::from_millis(100));
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x82];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2382, 1).await;
+        drop(gate);
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::REMOTE_PEER_NOT_RESPONDING);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2378, same path: a PGW that refuses the session anchors nothing, so it gets no
+    /// Delete Session; but the local session and its UE, added for the request, go.
+    /// Before, they stayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_the_pgw_refuses_leaves_nothing_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        pgw.create_cause.store(
+            gtp_cause::MISSING_OR_UNKNOWN_APN,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x83];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2383, 0).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::MISSING_OR_UNKNOWN_APN, "the PGW's cause");
+        assert_eq!(deletes, vec![], "nothing anchored at the PGW");
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2378, same path: a PGW that accepts without a PAA anchored the session, so it
+    /// gets a Delete Session Request at the TEID its answer gave; the local session
+    /// and its UE go. Before, the MME was refused and both stayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_accepted_without_a_paa_is_abandoned_at_the_pgw_and_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        pgw.omit_paa
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x84];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2384, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::MANDATORY_IE_MISSING);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
     /// #54 criterion 3: Delete Session gates the local removal AND the cause on the PFCP
     /// deletion result. A refusal keeps the session, so a retry can still reach it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_refused_deletion_keeps_the_session_and_says_so() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
-        let _sgwu = stand_in_sgwu(
+        let sgwu = stand_in_sgwu(
             &ambient,
-            crate::sxa_handler::pfcp_cause::SYSTEM_FAILURE,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
             Duration::ZERO,
         )
         .await;
@@ -5886,11 +6043,13 @@ mod tests {
         let sock = client();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x56];
 
-        // Establish first. The stand-in refuses everything, so this create is refused too;
-        // the session context still exists, which is what the delete needs.
-        sock.send_to(&csr(0x5403, &imsi).encode(), server.local_addr())
-            .unwrap();
-        let _ = recv_s11(&sock).await;
+        // Establish first, then have the SGW-U refuse the deletion. (#2378: a refused
+        // establishment no longer leaves a session to delete.)
+        let _ = created_session(&server, &sock, &imsi, 0x5403).await;
+        sgwu.deletion_cause.store(
+            crate::sxa_handler::pfcp_cause::SYSTEM_FAILURE,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let ctx = sgwc_self();
         let ue = ctx.ue_find_by_imsi(&imsi).expect("ue");
         let sess_id = ue.sess_ids[0];

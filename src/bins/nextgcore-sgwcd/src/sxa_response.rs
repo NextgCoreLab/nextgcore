@@ -557,14 +557,13 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
             "Create Session Response to {peer} carries cause={cause}: the SGW-U refused the \
              user plane (pfcp_cause={pfcp_cause})"
         );
-        // #1283: nothing held for this session can be carried out.
-        crate::dedicated_bearer::on_session_failed(sess_id);
-        answer(
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            teid,
-            seq,
+        // #2378: the PDN connection goes everywhere, and (#1283) nothing held for
+        // this session can be carried out.
+        create_session_failed(
+            sess_id,
+            (peer, seq, teid),
             cause,
+            &format!("the SGW-U refused its establishment (PFCP cause {pfcp_cause})"),
         );
         return;
     }
@@ -631,6 +630,34 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
             );
         }
     }
+}
+
+/// A Create Session's Sxa establishment failed (#2378): the SGW-U refused it, or PFCP
+/// gave up on it. The MME, at `(peer, seq, teid)`, is refused with `cause`, so it
+/// keeps nothing of the PDN connection and will never send a Delete Session for it.
+/// The SGW-C is the only node left to clean it up, as in #2359's arms 1 and 2: the
+/// PDN connection is abandoned here, at the PGW (which anchored it and holds the UE's
+/// address), and at the SGW-U if it has a SEID; its held Create Bearer Requests are
+/// refused 64 (`gtp_path::abandon_established_session`).
+///
+/// After a give-up the SGW-U's SEID is unknown, because its answer never came. A
+/// session it did establish cannot be named in a Session Deletion Request (TS 29.244
+/// §6.3.4.2: "with the F-SEID identifying the PFCP session") and stays there until
+/// the association goes.
+pub(crate) fn create_session_failed(
+    sess_id: u64,
+    (peer, seq, teid): (std::net::SocketAddr, u32, u32),
+    cause: u8,
+    why: &str,
+) {
+    answer(
+        peer,
+        Gtp2MessageType::CreateSessionResponse,
+        teid,
+        seq,
+        cause,
+    );
+    gtp_path::abandon_established_session(sess_id, why);
 }
 
 fn deletion_response(sess_id: u64, continuation: S11Continuation, body: &[u8]) {

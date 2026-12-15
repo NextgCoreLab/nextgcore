@@ -959,13 +959,28 @@ impl SxaNode {
                                 // The MME is waiting: a transaction that never completes
                                 // must not leave the procedure hanging until its own
                                 // GTP-C timer fires (TS 29.274 §7.6).
-                                // #1285 review: a Create Bearer Request held for this
-                                // establishment cannot be carried out either.
-                                if matches!(req.continuation, S11Continuation::CreateSession { .. })
-                                {
-                                    crate::dedicated_bearer::on_session_failed(req.sess_id);
+                                // #2378: a Create Session's establishment the SGW-U
+                                // never answered abandons the PDN connection, as a
+                                // refused one does; its held Create Bearer Requests
+                                // are refused with it (#1285 review).
+                                match req.continuation {
+                                    S11Continuation::CreateSession { peer, seq, teid } => {
+                                        log::error!(
+                                            "Create Session Response to {peer} carries a \
+                                             failure: the SGW-U never answered ({e})"
+                                        );
+                                        crate::sxa_response::create_session_failed(
+                                            req.sess_id,
+                                            (peer, seq, teid),
+                                            crate::s11_handler::gtp_cause::REMOTE_PEER_NOT_RESPONDING,
+                                            &format!(
+                                                "the SGW-U never answered its establishment \
+                                                 ({e})"
+                                            ),
+                                        );
+                                    }
+                                    other => crate::sxa_response::fail(other, &e.to_string()),
                                 }
-                                crate::sxa_response::fail(req.continuation, &e.to_string());
                             }
                         }
                     });
