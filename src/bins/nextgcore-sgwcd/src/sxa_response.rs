@@ -50,11 +50,13 @@ fn response_to(request_type: u8) -> Option<u8> {
 /// A PFCP response landed for the request of type `request_type`, a transaction that
 /// was gating an S11 procedure.
 ///
-/// #2379: a response of another type than the request's (matched to it by sequence
-/// number only) does not answer it. It fails the procedure as a refusal does, rather
-/// than being logged and its continuation dropped: for a Create Session that left the
-/// MME unanswered and the session at SEID 0, its Create Bearer Requests held until
-/// HOLD_MAX.
+/// #2379: a response of another type than the request's does not answer it. The
+/// transaction discards one (TS 29.244 §7.6.5, `pfcp_path::on_datagram`), so the
+/// request is retransmitted and, if never answered right, given up on. What still
+/// reaches here (a Version Not Supported Response, which answers any request) fails
+/// the procedure as a refusal does, rather than being logged and its continuation
+/// dropped: for a Create Session that left the MME unanswered and the session at
+/// SEID 0, its Create Bearer Requests held until HOLD_MAX.
 pub fn dispatch(
     sess_id: u64,
     continuation: S11Continuation,

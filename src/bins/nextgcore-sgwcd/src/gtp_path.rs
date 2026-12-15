@@ -4269,10 +4269,12 @@ mod tests {
         /// retransmission (same number, TS 29.244 §7.6) is not counted twice
         /// (#1158).
         seqs: std::sync::Arc<std::sync::Mutex<Vec<(u8, u32)>>>,
-        /// When non-zero, the message type a Session Establishment Request is
-        /// answered with, with a Session Modification Response's body (#2379: an
-        /// SGW-U answering with the wrong message).
-        establishment_answer_type: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        /// How many Session Establishment Requests (retransmissions included) are
+        /// answered with the wrong message (#2379); `u32::MAX` for all of them.
+        wrong_establishment_answers: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        /// That message's type: a Session Modification Response (53, the default),
+        /// or a Version Not Supported Response (11), which answers any request.
+        wrong_establishment_type: std::sync::Arc<std::sync::atomic::AtomicU8>,
     }
 
     impl StandInSgwu {
@@ -4409,8 +4411,10 @@ mod tests {
 
         let deletion_cause = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let deletion_override = deletion_cause.clone();
-        let establishment_answer_type = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let answer_type = establishment_answer_type.clone();
+        let wrong_establishment_answers = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let wrong_answers = wrong_establishment_answers.clone();
+        let wrong_establishment_type = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(53));
+        let wrong_type = wrong_establishment_type.clone();
         let seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let numbered = seqs.clone();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4473,12 +4477,26 @@ mod tests {
                 };
                 let pfcp_cause = PfcpCause::from_wire(cause);
                 let mut body = bytes::BytesMut::new();
-                let wrong_type = answer_type.load(std::sync::atomic::Ordering::SeqCst);
+                let wrong = msg_type == 50
+                    && wrong_answers
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |n| match n {
+                                0 => None,
+                                u32::MAX => Some(n),
+                                n => Some(n - 1),
+                            },
+                        )
+                        .is_ok();
                 let resp_type = match msg_type {
-                    50 if wrong_type != 0 => {
-                        SessionModificationResponse::new(pfcp_cause).encode(&mut body);
-                        wrong_type
-                    }
+                    50 if wrong => match wrong_type.load(std::sync::atomic::Ordering::SeqCst) {
+                        53 => {
+                            SessionModificationResponse::new(pfcp_cause).encode(&mut body);
+                            53u8
+                        }
+                        other => other,
+                    },
                     50 => {
                         let mut rsp = SessionEstablishmentResponse::new(pfcp_cause);
                         rsp.node_id = Some(NodeId::new_ipv4([127, 0, 0, 9]));
@@ -4557,7 +4575,8 @@ mod tests {
             sgwc_addr: node.local_addr(),
             deletion_cause,
             seqs,
-            establishment_answer_type,
+            wrong_establishment_answers,
+            wrong_establishment_type,
         }
     }
 
@@ -6158,14 +6177,30 @@ mod tests {
         assert!(ue_gone, "the session and its UE go here");
     }
 
-    /// #2379: an SGW-U that answers a Create Session's Session Establishment Request
-    /// with another message (here a Session Modification Response, matched to it by
-    /// sequence number only) fails the Create Session as a refusal does: the MME gets
-    /// "System failure", the PGW a Delete Session Request, and the session goes.
-    /// Before, the response was logged and its continuation dropped: the MME got no
-    /// answer and the session stayed at SEID 0.
+    /// The Session Establishment Requests the stand-in SGW-U received, retransmissions
+    /// included: (count, distinct sequence numbers).
+    fn establishments(sgwu: &StandInSgwu) -> (usize, usize) {
+        let seqs = sgwu.seqs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut numbers: Vec<u32> = seqs
+            .iter()
+            .filter(|(t, _)| *t == 50)
+            .map(|(_, n)| *n)
+            .collect();
+        let count = numbers.len();
+        numbers.sort_unstable();
+        numbers.dedup();
+        (count, numbers.len())
+    }
+
+    /// #2379, #2418 review R1 MAJOR 3: an SGW-U that answers a Session Establishment
+    /// Request with another message (here a Session Modification Response with its
+    /// sequence number) has not answered it. TS 29.244 §7.6.5: the unexpected response
+    /// is discarded and the request stays outstanding, so the T1 retransmission gets
+    /// the real answer and the Create Session is accepted. Before #2379 the wrong
+    /// response was logged and the continuation dropped (the MME got no answer);
+    /// before R1 it failed the Create Session at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_establishment_answered_with_another_message_fails_the_create_session() {
+    async fn an_establishment_answered_once_with_another_message_is_retransmitted_and_accepted() {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
         let sgwu = stand_in_sgwu(
             &ambient,
@@ -6173,18 +6208,104 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        sgwu.establishment_answer_type.store(
-            crate::pfcp_path::pfcp_msg_type::SESSION_MODIFICATION_RESPONSE,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        sgwu.wrong_establishment_answers
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        crate::pfcp_path::sxa_node()
+            .expect("the Sxa node")
+            .set_t1_for_test(Duration::from_millis(100));
         let pgw = with_stand_in_pgw().await;
         let server = test_server(&ambient, 1000, 1);
         set_s11_server(server.clone());
+        let mme = client();
+        mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x91];
-        let (cause, deletes, ue_gone) =
-            a_failed_create_session(&server, &pgw, &imsi, 0x2379, 1).await;
+        mme.send_to(&csr(0x2379, &imsi).encode(), server.local_addr())
+            .unwrap();
+        let rsp = recv_s11(&mme).await.expect("the MME is answered");
+        let established = sgwc_self()
+            .ue_find_by_imsi(&imsi)
+            .and_then(|ue| ue.sess_ids.first().copied())
+            .and_then(|id| sgwc_self().sess_find_by_id(id))
+            .map(|s| s.sgwu_sxa_seid);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deletes = pgw.deletes.lock().unwrap().len();
         clear_after(&server, &imsi);
-        assert_eq!(sgwu.received(50), 1, "one establishment");
+        assert_eq!(cause_of(&rsp), gtp_cause::REQUEST_ACCEPTED);
+        assert_eq!(
+            establishments(&sgwu),
+            (2, 1),
+            "the establishment and its T1 retransmission, one sequence number"
+        );
+        assert!(
+            established.is_some_and(|seid| seid != 0),
+            "the session is established at the SGW-U's SEID: {established:?}"
+        );
+        assert_eq!(deletes, 0, "nothing deleted at the PGW");
+    }
+
+    /// The same SGW-U answering every attempt with the wrong message: the request is
+    /// unanswered after N1 retransmissions, and the Create Session fails as a give-up
+    /// does (#2378): "Remote peer not responding" to the MME, the PDN connection
+    /// abandoned at the PGW and here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_establishment_always_answered_with_another_message_is_given_up_on() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        sgwu.wrong_establishment_answers
+            .store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        crate::pfcp_path::sxa_node()
+            .expect("the Sxa node")
+            .set_t1_for_test(Duration::from_millis(100));
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x93];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2393, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(
+            establishments(&sgwu),
+            (crate::pfcp_path::N1 as usize + 1, 1),
+            "N1 + 1 attempts, one sequence number"
+        );
+        assert_eq!(cause, gtp_cause::REMOTE_PEER_NOT_RESPONDING);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2379: a Version Not Supported Response answers any request (TS 29.244
+    /// §7.2.2.1), so it completes the establishment; it is not a Session Establishment
+    /// Response, so the Create Session fails as a refusal does: "System failure" to
+    /// the MME, the PDN connection abandoned at the PGW and here. Before #2379 the
+    /// continuation was dropped and the MME never answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_establishment_answered_version_not_supported_fails_the_create_session() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        sgwu.wrong_establishment_type.store(
+            crate::pfcp_path::pfcp_msg_type::VERSION_NOT_SUPPORTED_RESPONSE,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        sgwu.wrong_establishment_answers
+            .store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x94];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2394, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(establishments(&sgwu), (1, 1), "answered at once");
         assert_eq!(cause, gtp_cause::SYSTEM_FAILURE);
         assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
         assert!(ue_gone, "the session and its UE go here");
