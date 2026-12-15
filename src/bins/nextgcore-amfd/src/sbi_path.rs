@@ -5584,6 +5584,18 @@ pub struct EpsHandoverCreated {
     pub allocated_ebi_arps: Vec<(u8, crate::context::EbiArp)>,
     /// The EBI↔QFI mapping, when the SMF returned one.
     pub ebi_qfi: Vec<(u8, u8)>,
+    /// #2375: the SMF that answered, as `host:port`: the one dialled, or the one the
+    /// client resent to (#669). The session's later exchanges go there, as for a
+    /// Create's [`SmContextCreateResponse::smf_authority`]. Set by
+    /// [`call_smf_create_sm_context_eps_handover`], not by the parser.
+    pub smf_authority: Option<String>,
+    /// #2375: the SMF ID step 7 has the AMF store with the PDU session (TS 23.502
+    /// §4.11.1.2.2.2): the instance the 201's `3gpp-Sbi-Producer-Id` names, else the
+    /// one the discovery cache has at `smf_authority` ([`sm_context_creator`], #2330).
+    pub smf_instance_id: Option<String>,
+    /// #2375: the 201 named no producer, and several cached SMFs are at
+    /// `smf_authority` ([`SmContextCreateResponse::smf_shared`]).
+    pub smf_shared: bool,
 }
 
 /// Parse an `SmContextCreatedData` answering an EPS→5GS create.
@@ -5665,6 +5677,7 @@ pub fn parse_eps_handover_created(response: &SbiResponse) -> Result<EpsHandoverC
         allocated_ebis,
         allocated_ebi_arps,
         ebi_qfi,
+        ..Default::default()
     })
 }
 
@@ -5685,7 +5698,20 @@ pub async fn call_smf_create_sm_context_eps_handover(
             response.status
         ));
     }
-    parse_eps_handover_created(&response)
+    let mut created = parse_eps_handover_created(&response)?;
+    // #2375: and which SMF holds the context, as `call_smf_create_sm_context` finds it
+    // for a Create (#669, #2309, #2330).
+    let authority = response
+        .header
+        .authority
+        .clone()
+        .unwrap_or_else(|| format!("{smf_host}:{smf_port}"));
+    let (instance, shared) =
+        sm_context_creator(response.http.producer_nf_instance_id(), Some(&authority)).await;
+    created.smf_authority = Some(authority);
+    created.smf_instance_id = instance;
+    created.smf_shared = shared;
+    Ok(created)
 }
 
 /// `Nsmf_PDUSession_UpdateSMContext` driving the handover state machine of an EPS→5GS
