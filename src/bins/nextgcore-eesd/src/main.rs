@@ -1402,7 +1402,7 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
 
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
     let ctx = ees_self();
-    let discovered_eas = ctx
+    let discovered_eas: Vec<types::DiscoveredEas> = ctx
         .read()
         .map(|c| {
             c.eas_discover_filter(req.eas_discovery_filter.as_ref())
@@ -1412,6 +1412,15 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
         })
         .unwrap_or_default();
 
+    // #2324: a request processed without a client-side error that finds no
+    // matching EAS is answered "204 No Content" (TS 24.558 §5.3.2.2.2 and
+    // Table 6.3.2.4.4.2.2-2), not 200 with an empty `discoveredEas`, which the
+    // type does not allow either (M, 1..N, Table 6.3.5.2.3-1). This EES returns
+    // no `easInstInfos` (EdgeApp_2), so a miss is always a plain miss.
+    if discovered_eas.is_empty() {
+        log::info!("EAS Discovery: no matching EAS (204)");
+        return SbiResponse::with_status(204);
+    }
     let resp = EasDiscoveryResp {
         discovered_eas,
         supp_feat,
@@ -4548,6 +4557,9 @@ mod tests {
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
 
+        // #2324: a V2X EAS to discover, so the answer is the 200 envelope and
+        // not this test's order-dependent 204.
+        register_eas(&sk, "eas-route-dispatch.example.com", "V2X");
         let body = r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"type":"V2X"}}}"#;
         let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
             .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
@@ -4669,7 +4681,7 @@ mod tests {
     }
 
     /// eesd-05: discovery filter returns only the matching `EASProfile`; a
-    /// non-matching filter returns an empty `discoveredEas`.
+    /// non-matching filter is answered 204 with no body (#2324).
     #[test]
     fn test_eas_discovery_filter_returns_matching_profile() {
         let _g = auth::GLOBAL_STATE_TEST_LOCK
@@ -4699,9 +4711,8 @@ mod tests {
             .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
             .with_body(body, "application/json");
         let resp = block_on(ees_sbi_request_handler(req));
-        let dr: EasDiscoveryResp =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert!(dr.discovered_eas.is_empty());
+        assert_eq!(resp.status, 204);
+        assert!(resp.http.content.as_deref().unwrap_or("").is_empty());
 
         auth::clear_auth_jwks();
     }
@@ -4729,7 +4740,11 @@ mod tests {
                 .with_body(body, "application/json");
             block_on(ees_sbi_request_handler(req))
         };
+        // #2324: a miss is 204 with no body, i.e. nothing found.
         let found = |resp: &SbiResponse| -> Vec<String> {
+            if resp.status == 204 {
+                return Vec::new();
+            }
             let dr: EasDiscoveryResp =
                 serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
             let mut ids: Vec<String> = dr
@@ -8334,6 +8349,59 @@ mod tests {
         let resp = acr_status_update(&sk, r#"{"easId":"eas.2319-none","e3SubscIds":["s-1"]}"#);
         assert_eq!(resp.status, 204);
         assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
+        auth::clear_auth_jwks();
+    }
+
+    // ---- #2324: a discovery miss is 204 No Content (TS 24.558 §5.3.2.2.2) ----
+
+    /// #2324: a valid discovery request that matches no EAS is answered 204
+    /// with no body; one that matches still gets the 200 `EasDiscoveryResp`
+    /// with a non-empty `discoveredEas`; an invalid one is still 400.
+    ///
+    /// REVERT-VERIFIED: with the `is_empty` 204 branch removed from
+    /// `handle_eas_discover`, the miss is answered 200 with
+    /// `{"discoveredEas":[]}` and the 204 assertion fails.
+    #[test]
+    fn a_discovery_miss_is_204_with_no_body_2324() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let discover = |body: &str| -> SbiResponse {
+            let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+                .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EASDISCOVERY))
+                .with_body(body, "application/json");
+            block_on(ees_sbi_request_handler(req))
+        };
+        register_eas(&sk, "eas-2324.example.com", "V2X");
+
+        let miss = discover(
+            r#"{"requestorId":"eec-2324","easDiscoveryFilter":{"easChars":[{"easId":"eas-2324-none.example.com"}]}}"#,
+        );
+        assert_eq!(miss.status, 204);
+        assert!(
+            miss.http.content.as_deref().unwrap_or("").is_empty(),
+            "204 carries no body: {:?}",
+            miss.http.content
+        );
+
+        let hit = discover(
+            r#"{"requestorId":"eec-2324","suppFeat":"1","easDiscoveryFilter":{"easChars":[{"easId":"eas-2324.example.com"}]}}"#,
+        );
+        assert_eq!(hit.status, 200);
+        let dr: EasDiscoveryResp =
+            serde_json::from_str(hit.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(dr.discovered_eas.len(), 1);
+        assert_eq!(dr.discovered_eas[0].eas.eas_id, "eas-2324.example.com");
+        assert_eq!(dr.supp_feat.as_deref(), Some("1"));
+
+        // No requestorId: a client-side error, still 400.
+        let bad =
+            discover(r#"{"easDiscoveryFilter":{"easChars":[{"easId":"eas-2324.example.com"}]}}"#);
+        assert_eq!(bad.status, 400);
+
         auth::clear_auth_jwks();
     }
 }

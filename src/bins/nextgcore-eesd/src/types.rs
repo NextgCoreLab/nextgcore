@@ -513,7 +513,8 @@ pub fn service_area_overlap(a: &ServiceArea, b: &ServiceArea) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EasDiscoveryResp {
-    /// Discovered EAS entries (mandatory; empty when nothing matches).
+    /// Discovered EAS entries (mandatory, 1..N: when nothing matches there is
+    /// no body at all, the EES answers 204, #2324).
     pub discovered_eas: Vec<DiscoveredEas>,
     /// Negotiated supported features (echoed, eesd-11).
     #[serde(skip_serializing_if = "Option::is_none")]
