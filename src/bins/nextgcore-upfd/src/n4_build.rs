@@ -1622,6 +1622,11 @@ pub struct ParsedSdfFilter {
 impl ParsedSdfFilter {
     /// FD (§8.2.5, octet 5 bit 1): a Flow Description is present.
     pub const FD: u8 = 0x01;
+    /// TTC, SPI, FL and SMMII (bits 2, 3, 4 and 6): further fields a packet is to
+    /// match (ToS Traffic Class, Security Parameter Index, Flow Label, (S)RTP
+    /// multiplexed media), none of which upfd matches on (#2394). BID (bit 5)
+    /// only names the filter.
+    pub const UNMATCHED_FIELDS: u8 = 0x02 | 0x04 | 0x08 | 0x20;
 
     /// The value of an SDF Filter IE: octet 5 holds the flags, octet 6 is spare,
     /// then with FD a 2-octet length and the Flow Description.

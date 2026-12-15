@@ -24,6 +24,56 @@ fn note_source_types<'a>(
     }
 }
 
+/// The compiled SDF filters of `pdi`: `None` when it has none, else one rule per
+/// SDF Filter IE (#2392), or why one of them cannot be applied (#2394).
+///
+/// A packet matches the PDI when it matches any of them (TS 29.244 Table
+/// 7.5.2.2-2 NOTE 4). #2393: a flow description is written for the downlink,
+/// "from" the remote end "to" the UE (TS 29.212 §5.4.2); for an uplink PDR
+/// (Source Interface ACCESS) the UP function swaps its source and destination
+/// address and port, and CORE, SGi-LAN and CP-function use it as is (TS 29.244
+/// §5.2.1A.2A).
+///
+/// #2394: a filter this UP function cannot apply as the CP function meant it is
+/// an error, not a filter left out: left out, the PDR would match more traffic
+/// than its rule, and with no filter left, every packet on its interface. That
+/// is a Flow Description that does not compile, an SDF Filter with none (FD
+/// clear, or its length past the IE's end, §8.2.5), and one that also asks to
+/// match a ToS Traffic Class, Security Parameter Index, Flow Label or (S)RTP
+/// multiplexed media, which this UP function does not look at. The PFCP server
+/// refuses such a PDR with "Rule creation/modification Failure" (§6.3.2.3,
+/// §6.3.3.3) before it is applied.
+pub(crate) fn sdf_rules_of(
+    pdi: &crate::n4_build::ParsedPdi,
+) -> Result<Option<Vec<nextgcore_ipfw::IpfwRule>>, String> {
+    use crate::n4_build::ParsedSdfFilter;
+    if pdi.sdf_filters.is_empty() {
+        return Ok(None);
+    }
+    let uplink = pdi.source_interface == data_plane::SRC_INTF_ACCESS;
+    let mut rules = Vec::with_capacity(pdi.sdf_filters.len());
+    for f in &pdi.sdf_filters {
+        let unmatched = f.flags & ParsedSdfFilter::UNMATCHED_FIELDS;
+        if unmatched != 0 {
+            return Err(format!(
+                "an SDF Filter asks to match fields this UP function does not (flags \
+                 {:#04x}: TTC, SPI, FL or SMMII)",
+                f.flags
+            ));
+        }
+        let Some(desc) = f.flow_description.as_deref() else {
+            return Err(format!(
+                "an SDF Filter carries no Flow Description (flags {:#04x})",
+                f.flags
+            ));
+        };
+        let rule = nextgcore_ipfw::compile_rule(desc)
+            .map_err(|e| format!("SDF filter '{desc}' does not compile: {e}"))?;
+        rules.push(if uplink { rule.copy_and_swap() } else { rule });
+    }
+    Ok(Some(rules))
+}
+
 /// Build a data-plane PDR from a wire-parsed Create/Update PDR.
 ///
 /// Extracted by #306 so the establishment path and the modification path install
@@ -31,27 +81,13 @@ fn note_source_types<'a>(
 /// rule is how the SDF-filter compilation (or the QFI, or the precedence) ends up
 /// present on one path and missing on the other.
 fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plane::DataPlanePdr {
-    // #2392: every SDF Filter's flow description, compiled into an IpfwRule.
-    // #2393: a flow description is written for the downlink, "from" the remote
-    // end "to" the UE (TS 29.212 §5.4.2); for an uplink PDR (Source Interface
-    // ACCESS) the UP function swaps its source and destination address and port.
-    // CORE, SGi-LAN and CP-function use it as is (TS 29.244 §5.2.1A.2A).
-    let uplink = p.pdi.source_interface == data_plane::SRC_INTF_ACCESS;
-    let compiled: Vec<nextgcore_ipfw::IpfwRule> = p
-        .pdi
-        .sdf_filters
-        .iter()
-        .filter_map(|f| f.flow_description.as_deref())
-        .filter_map(|desc| match nextgcore_ipfw::compile_rule(desc) {
-            Ok(rule) if uplink => Some(rule.copy_and_swap()),
-            Ok(rule) => Some(rule),
-            Err(e) => {
-                log::warn!("Failed to compile SDF filter '{desc}': {e}");
-                None
-            }
-        })
-        .collect();
-    let sdf_rules = (!compiled.is_empty()).then_some(compiled);
+    // #2394: the PFCP server refused a PDR whose filters fail here before
+    // answering, so this does not happen; were it to, the PDR matches no packet
+    // rather than every one.
+    let sdf_rules = sdf_rules_of(&p.pdi).unwrap_or_else(|e| {
+        log::error!("PDR {}: {e}; it matches no packet", p.pdr_id);
+        Some(Vec::new())
+    });
     data_plane::DataPlanePdr {
         pdr_id: p.pdr_id,
         precedence: p.precedence,

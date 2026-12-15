@@ -1122,6 +1122,21 @@ fn note_first_rule_failure(slot: &mut Option<N4Failure>, rule: crate::n4_build::
     }
 }
 
+/// #2394: the first PDR of `pdrs` (`(PDR ID, its PDI if the IE carries one)`)
+/// whose SDF filters this UP function cannot apply
+/// ([`crate::session_apply::sdf_rules_of`]), as the Failed Rule ID of a "Rule
+/// creation/modification Failure" (TS 29.244 §6.3.2.3, §6.3.3.3).
+fn first_unappliable_pdr<'a>(
+    pdrs: impl IntoIterator<Item = (u16, Option<&'a crate::n4_build::ParsedPdi>)>,
+    from: SocketAddr,
+) -> Option<crate::n4_build::FailedRule> {
+    pdrs.into_iter().find_map(|(pdr_id, pdi)| {
+        let e = crate::session_apply::sdf_rules_of(pdi?).err()?;
+        log::warn!("PDR {pdr_id} from {from}: {e}; the request is refused");
+        Some(crate::n4_build::FailedRule::Pdr(pdr_id))
+    })
+}
+
 /// Why a Session Modification is refused: a missing or faulty IE (its Cause and
 /// Offending IE), or a rule it could not create or modify (Failed Rule ID, #1154).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2787,6 +2802,30 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2394: a Create PDR whose SDF filter this UP function cannot apply refuses
+        // the establishment with "Rule creation/modification Failure" and its PDR
+        // ID, before anything is allocated: "discard all the received rules and not
+        // create any PFCP session context" (TS 29.244 §6.3.2.3). It used to be
+        // installed with the filter left out, matching every packet on its
+        // interface.
+        if let Some(rule) = first_unappliable_pdr(
+            create_pdrs.iter().map(|p| (p.pdr_id, Some(&p.pdi))),
+            src_addr,
+        ) {
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response = self.build_response(
+                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                smf_seid,
+                header.sequence_number,
+                &resp_payload,
+                true,
+            );
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
         // Allocate UPF SEID
         let upf_seid = self.alloc_seid();
         log::debug!("Allocated UPF SEID: {upf_seid:#x}");
@@ -3352,6 +3391,17 @@ impl PfcpServer {
             crate::n4_build::parse_update_pdr,
             &mut failure,
         );
+        // #2394: a Create or Update PDR whose SDF filter this UP function cannot
+        // apply refuses the modification, which then changes nothing (§6.3.3.3).
+        if let Some(rule) = first_unappliable_pdr(
+            created_pdrs
+                .iter()
+                .map(|p| (p.pdr_id, Some(&p.pdi)))
+                .chain(updated_pdrs.iter().map(|u| (u.pdr_id, u.pdi.as_ref()))),
+            src_addr,
+        ) {
+            note_first_rule_failure(&mut failure, rule);
+        }
         // #1450: Transport Delay Reporting is acted on only with GPQM (§5.24.5).
         if !self.gpqm() {
             for p in created_pdrs.iter_mut() {
@@ -15628,5 +15678,189 @@ mod tests {
         assert_eq!(dl_far_2392(&dp, upf_seid, &from_remote), Some(0x23));
         let swapped = ipv4_packet_2392(17, ue, 40000, remote, 5000);
         assert_eq!(dl_far_2392(&dp, upf_seid, &swapped), None, "not swapped");
+    }
+
+    /// A Session Establishment from CP SEID `cp_seid` carrying the `(IE type, body)`
+    /// pairs after its Node ID and CP F-SEID; returns the response.
+    async fn establish_2394(
+        smf: &UdpSocket,
+        addr: SocketAddr,
+        seq: u32,
+        cp_seid: u64,
+        ies: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_f_seid(&crate::n4_build::FSeid {
+            seid: cp_seid,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+            ipv6: None,
+        });
+        for (t, body) in ies {
+            b.add_tlv(*t, body);
+        }
+        exchange(smf, addr, &encode_pfcp(50, Some(0), seq, &b.build())).await
+    }
+
+    /// SDF Filter IE values this UP function cannot apply (#2394), each with what
+    /// is wrong with it.
+    fn unappliable_filters_2394() -> Vec<(&'static str, Vec<u8>)> {
+        let mut truncated = sdf_filter_2392("permit out 17 from 198.51.100.1 to assigned");
+        truncated.truncate(truncated.len() - 3);
+        let mut with_ttc = sdf_filter_2392("permit out 17 from 198.51.100.1 to assigned");
+        with_ttc[0] |= 0x02; // TTC
+        with_ttc.extend_from_slice(&[0xb8, 0xfc]); // ToS Traffic Class
+        vec![
+            (
+                "a Flow Description that does not compile",
+                sdf_filter_2392("permit out 17 frm 198.51.100.1 to assigned"),
+            ),
+            ("no Flow Description (FD clear)", vec![0x00, 0x00]),
+            ("a Flow Description past the IE's end", truncated),
+            ("a ToS Traffic Class to match", with_ttc),
+        ]
+    }
+
+    /// **#2394.** An establishment with a Create PDR whose SDF filter cannot be
+    /// applied is refused with "Rule creation/modification Failure" naming the PDR
+    /// (TS 29.244 §6.3.2.3: "discard all the received rules and not create any
+    /// PFCP session context"): no session, nothing for the data plane, its TEID
+    /// free. Before, the PDR was installed with the filter left out and matched
+    /// every downlink packet of the session at its precedence.
+    #[tokio::test]
+    async fn an_establishment_with_an_unappliable_sdf_filter_is_refused_2394() {
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let good = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        for (n, (what, bad)) in unappliable_filters_2394().into_iter().enumerate() {
+            let seq = 20 + n as u32;
+            let resp = establish_2394(
+                &smf,
+                addr,
+                seq,
+                0x2394_0000 + n as u64,
+                &[
+                    (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2394)),
+                    (
+                        pfcp_ie::CREATE_PDR,
+                        sdf_pdr_2392(0x24, 50, 1, &[good.clone(), bad], 1),
+                    ),
+                    (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                    (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                    (
+                        pfcp_ie::CREATE_URR,
+                        urr_body(1, Some(1_000_000), None, None),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x24).encode_value())
+                ),
+                "{what}"
+            );
+            assert_eq!(
+                server.sessions.read().await.len(),
+                1,
+                "{what}: no session created, the fixture's only"
+            );
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+        }
+        // Its TEID went back: the same establishment with good filters takes it.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            40,
+            0x2394_1000,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2394)),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(0x24, 50, 1, &[good], 1)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2394.** A modification creating, or updating with a new PDI, a PDR whose
+    /// SDF filter cannot be applied is refused naming the PDR, and changes
+    /// nothing (§6.3.3.3): the session's rules and its data plane are as before.
+    #[tokio::test]
+    async fn a_modification_with_an_unappliable_sdf_filter_changes_nothing_2394() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let ue = [10, 45, 0, 42];
+        let to_remote = ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 1], 5000);
+        let mut seq = 20;
+        for (what, bad) in unappliable_filters_2394() {
+            // A Create PDR (with the FAR it uses, which must not be created either).
+            seq += 1;
+            let resp = modify_2392(
+                &smf,
+                addr,
+                upf_seid,
+                seq,
+                &[
+                    (pfcp_ie::CREATE_FAR, far_body(0x25, 0x02)),
+                    (
+                        pfcp_ie::CREATE_PDR,
+                        sdf_pdr_2392(0x25, 50, 1, std::slice::from_ref(&bad), 0x25),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x25).encode_value())
+                ),
+                "Create PDR, {what}"
+            );
+            // An Update PDR replacing PDR 1's PDI with one carrying the filter.
+            let mut update = crate::n4_build::PfcpMessageBuilder::new();
+            let created = sdf_pdr_2392(1, 100, 0, &[bad], 1);
+            let ies = ParsedIe::parse_all(&created);
+            update.add_pdr_id(1);
+            update.add_tlv(
+                pfcp_ie::PDI,
+                &ParsedIe::find_ie(&ies, pfcp_ie::PDI).unwrap().value,
+            );
+            seq += 1;
+            let resp = modify_2392(
+                &smf,
+                addr,
+                upf_seid,
+                seq,
+                &[(pfcp_ie::UPDATE_PDR, update.build())],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(1).encode_value())
+                ),
+                "Update PDR, {what}"
+            );
+
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x25), "{what}: PDR not created");
+            assert!(!rules.far_ids.contains(&0x25), "{what}: nor its FAR");
+            drop(sessions);
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &to_remote),
+                Some(1),
+                "{what}: PDR 1 unchanged, still matching the UE's uplink"
+            );
+        }
     }
 }
