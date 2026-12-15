@@ -16031,6 +16031,14 @@ mod tests {
                 "a Flow Description that does not compile",
                 sdf_filter_2392("permit out 17 frm 198.51.100.1 to assigned"),
             ),
+            (
+                "'to' before 'from' (compiling it panicked)",
+                sdf_filter_2392("permit out 17 to assigned from 198.51.100.1"),
+            ),
+            (
+                "an option (TS 29.212 §5.4.2: none), which was ignored",
+                sdf_filter_2392("permit out 6 from 198.51.100.1 to assigned established"),
+            ),
             ("no Flow Description (FD clear)", vec![0x00, 0x00]),
             ("a Flow Description past the IE's end", truncated),
             ("a ToS Traffic Class to match", with_ttc),

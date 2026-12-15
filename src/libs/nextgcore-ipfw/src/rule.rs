@@ -41,19 +41,20 @@ pub fn compile_rule(flow_description: &str) -> IpfwResult<IpfwRule> {
         return Err(IpfwError::InvalidSyntax("Missing protocol".to_string()));
     }
 
-    // Find "from" keyword
-    let from_idx = tokens.iter().position(|&t| t == "from");
-    if from_idx.is_none() {
+    // "from" right after the protocol, then "to" after the source: a description
+    // with "to" first used to panic slicing the source tokens (#2394).
+    let from_idx = 3;
+    if tokens.get(from_idx) != Some(&"from") {
         return Err(IpfwError::MissingKeyword("from".to_string()));
     }
-    let from_idx = from_idx.expect("value expected");
-
-    // Find "to" keyword
-    let to_idx = tokens.iter().position(|&t| t == "to");
-    if to_idx.is_none() {
+    let Some(to_idx) = tokens
+        .iter()
+        .skip(from_idx + 1)
+        .position(|&t| t == "to")
+        .map(|i| i + from_idx + 1)
+    else {
         return Err(IpfwError::MissingKeyword("to".to_string()));
-    }
-    let to_idx = to_idx.expect("value expected");
+    };
 
     // Parse source address and port
     let src_tokens: Vec<&str> = tokens[from_idx + 1..to_idx].to_vec();
@@ -104,6 +105,16 @@ fn parse_address_port(tokens: &[&str], rule: &mut IpfwRule, is_src: bool) -> Ipf
         parse_port(tokens[1], rule, is_src)?;
     }
 
+    // TS 29.212 §5.4.2: an address and an optional port or port range, and "No
+    // 'options' shall be used". Anything more was ignored, so the rule matched
+    // more than the description says (#2394).
+    if let Some(extra) = tokens.get(2) {
+        return Err(IpfwError::InvalidSyntax(format!(
+            "unexpected '{extra}' after the {} port (TS 29.212 §5.4.2: no options)",
+            if is_src { "source" } else { "destination" }
+        )));
+    }
+
     Ok(())
 }
 
@@ -122,6 +133,9 @@ fn parse_address(addr_str: &str, rule: &mut IpfwRule, is_src: bool) -> IpfwResul
     // Try IPv4 first
     if let Ok(ipv4) = Ipv4Addr::from_str(addr_part) {
         let prefix = prefix_len.unwrap_or(32);
+        if prefix > 32 {
+            return Err(IpfwError::InvalidAddress(addr_str.to_string()));
+        }
         let addr_mask = IpAddrMask::from_ipv4(ipv4, prefix);
 
         if is_src {
@@ -137,6 +151,9 @@ fn parse_address(addr_str: &str, rule: &mut IpfwRule, is_src: bool) -> IpfwResul
     // Try IPv6
     if let Ok(ipv6) = Ipv6Addr::from_str(addr_part) {
         let prefix = prefix_len.unwrap_or(128);
+        if prefix > 128 {
+            return Err(IpfwError::InvalidAddress(addr_str.to_string()));
+        }
         let addr_mask = IpAddrMask::from_ipv6(ipv6, prefix);
 
         if is_src {
@@ -162,6 +179,9 @@ fn parse_port(port_str: &str, rule: &mut IpfwRule, is_src: bool) -> IpfwResult<(
         let high: u16 = port_str[idx + 1..]
             .parse()
             .map_err(|_| IpfwError::InvalidPort(port_str.to_string()))?;
+        if low > high {
+            return Err(IpfwError::InvalidPort(port_str.to_string()));
+        }
         PortRange::range(low, high)
     } else {
         // Single port
@@ -331,6 +351,51 @@ mod tests {
         // /0 mask
         let mask = [0x00, 0x00, 0x00, 0x00];
         assert_eq!(contigmask(&mask, 32), 0);
+    }
+
+    /// #2394: TS 29.212 §5.4.2 grammar. A description outside it is an error, never a
+    /// rule matching more than it says, nor a panic.
+    #[test]
+    fn a_description_outside_ts_29_212_does_not_compile_2394() {
+        for fd in [
+            // "to" before "from": slicing the source tokens panicked.
+            "permit out 17 to assigned from 198.51.100.1",
+            "permit out 17 to assigned 5000 from 198.51.100.1",
+            // A token between the protocol and "from".
+            "permit out 17 x from 198.51.100.1 to assigned",
+            // Options (§5.4.2: "No 'options' shall be used"), on either side.
+            "permit out 6 from 198.51.100.1 to assigned established",
+            "permit out 6 from 198.51.100.1 5000 to assigned 6000 setup",
+            "permit out 17 from 198.51.100.1 5000 frag to assigned",
+            // A port list: §5.4.2 allows a port or a port range.
+            "permit out 17 from 198.51.100.1 5000,5002 to assigned",
+            // No address after "to".
+            "permit out 17 from 198.51.100.1 to",
+            // A prefix longer than the address, an empty port range: they were read
+            // as a /32 and as a range matching no port.
+            "permit out 17 from 198.51.100.1/33 to assigned",
+            "permit out 17 from 2001:db8::/129 to assigned",
+            "permit out 17 from 198.51.100.1 6000-5000 to assigned",
+        ] {
+            assert!(compile_rule(fd).is_err(), "{fd}");
+        }
+    }
+
+    /// The forms TS 29.212 §5.4.2 allows still compile.
+    #[test]
+    fn a_ts_29_212_description_compiles_2394() {
+        for fd in [
+            "permit out ip from any to assigned",
+            "permit out 17 from 198.51.100.1 to assigned",
+            "permit out 17 from 198.51.100.0/24 5000 to assigned",
+            "permit out 6 from 2001:db8::1 443 to assigned 1024-65535",
+            "permit out 17 from any 5000-5010 to 10.45.0.1 6000",
+        ] {
+            assert!(compile_rule(fd).is_ok(), "{fd}");
+        }
+        let r = compile_rule("permit out 17 from 198.51.100.1 5000 to assigned 6000-6010").unwrap();
+        assert_eq!((r.port.src.low, r.port.src.high), (5000, 5000));
+        assert_eq!((r.port.dst.low, r.port.dst.high), (6000, 6010));
     }
 
     #[test]
