@@ -34,6 +34,9 @@
 # nwdaf-mtlf / nwdaf-anlf, the URNs of their --nf-instance-id pins). The
 # one-shot sbi-tls service issues them into one volume per NF.
 #
+# The NRF image is D441E_NRF_IMAGE, else nextgcore-rust/nrf at NEXTGCORE_TAG
+# (default latest), as the other demo stacks (#2337).
+#
 # Usage (images and config dir as check.sh sets them):
 #   D441E_NWDAF_IMAGE=... D441E_NRF_IMAGE=... \
 #     docker compose -f docker-compose.demo-d441e.yml up -d
@@ -64,7 +67,7 @@ services:
   # it mounts, and gives each NRF client its own volume tls-<name> (ca.crt,
   # <name>.crt, <name>.key 0400 owned by the NF's user). No network.
   sbi-tls:
-    image: ${D441E_NRF_IMAGE:-nextgcore-rust/nrf:latest}
+    image: ${D441E_NRF_IMAGE:-${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}}
     user: root
     restart: "no"
     network_mode: none
@@ -80,7 +83,7 @@ services:
       - tls-nwdaf-anlf:/tls/nwdaf-anlf
 
   nrf:
-    image: ${D441E_NRF_IMAGE:-nextgcore-rust/nrf:latest}
+    image: ${D441E_NRF_IMAGE:-${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}}
     restart: "no"
     environment:
       RUST_LOG: info

@@ -25,47 +25,108 @@
 # ID for those rows (#2331): the certificate names it instead of the row's, and
 # the NF's compose service pins the same value. An NF instance ID is unique in
 # the network (TS 29.510), and an AMF releases a PDU session on its SMF's word
-# (#2312), so each stack runs its SMF under its own ID. A name with no row, or
-# an ID that is not a lower-case UUID version 4, fails the run.
+# (#2312), so each stack runs its SMF under its own ID. A name with no row, a
+# name given twice, an ID another row of the table holds (or two names given
+# one ID), or an ID that is not a lower-case UUID version 4, fails the run,
+# before anything is issued (#2412 m1).
+#
+# SBI_TLS_NET=<a.b.c> moves the table's 172.23.0.0/24 addresses (the IP SANs
+# of the base stack's NFs) to a.b.c.0/24, for a stack whose network is not
+# 172.23.0.0/24 (docker-compose.demo-n2ho.yml's DEMO_N2HO_NET, #2337). Unset or
+# 172.23.0, the table is used as it is. Not three octets: the run fails.
+#
+# compose-tls-init.sh --print-table prints the identity table with
+# SBI_TLS_IDS and SBI_TLS_NET applied, or the refusal, and exits; it issues
+# nothing (test-compose-tls-init.sh). Runs under bash 3.2 too.
 set -euo pipefail
 
 SRC="${SBI_TLS_SRC:-/opt/sbi-tls}"
 PKI="${SBI_TLS_PKI:-/pki}"
 OUT="${SBI_TLS_OUT:-/tls}"
 
-# The identity table with SBI_TLS_IDS applied, on stdout.
+# own_id <row>: the nfInstanceId SBI_TLS_IDS gives <row>, or nothing.
+own_id() {
+    local entry
+    for entry in ${SBI_TLS_IDS:-}; do
+        if [[ "${entry%%=*}" == "$1" ]]; then
+            printf '%s' "${entry#*=}"
+            return
+        fi
+    done
+}
+
+# The identity table with SBI_TLS_IDS applied, on stdout. Exits 1 on an entry
+# that is malformed, names a row twice or names no row, and on an ID two rows
+# would hold: an NF instance ID is unique in the network (TS 29.510), and a
+# second certificate naming it would let that NF act as the first (#2412 m1).
+# No associative arrays, so bash 3.2 runs it too.
 stack_table() {
-    local entry name line
-    local -A own=()
+    local entry name line id lid held addrs seen=" " used=" " ids=" "
+    local net="${SBI_TLS_NET:-172.23.0}" octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    if ! [[ "$net" =~ ^$octet\.$octet\.$octet$ ]]; then
+        echo "sbi-tls: SBI_TLS_NET '$net' is not the first three octets of a /24 (a.b.c)" >&2
+        exit 1
+    fi
     for entry in ${SBI_TLS_IDS:-}; do
         name="${entry%%=*}"
-        if [[ "$entry" != *=* || -z "$name" || -z "${entry#*=}" ]]; then
+        if [[ "$entry" != *=* || -z "$name" || -z "${entry#*=}" || "$name" == *" "* ]]; then
             echo "sbi-tls: SBI_TLS_IDS entry '$entry' is not <row>=<nfInstanceId>" >&2
             exit 1
         fi
-        own[$name]="${entry#*=}"
+        if [[ "$seen" == *" $name "* ]]; then
+            echo "sbi-tls: SBI_TLS_IDS names $name twice" >&2
+            exit 1
+        fi
+        seen="$seen$name "
     done
     while IFS= read -r line; do
         read -r -a f <<<"$line"
-        if [[ ${#f[@]} -ge 3 && "${f[0]}" != \#* && -n "${own[${f[0]}]:-}" ]]; then
-            printf '%s %s %s %s\n' "${f[0]}" "${f[1]}" "${own[${f[0]}]}" "${f[3]:-}"
-            unset "own[${f[0]}]"
+        if [[ ${#f[@]} -ge 3 && "${f[0]}" != \#* ]]; then
+            id="$(own_id "${f[0]}")"
+            addrs="${f[3]:-}"
+            if [[ "$net" != 172.23.0 && ",$addrs" == *,172.23.0.* ]]; then
+                addrs="$(printf '%s' ",$addrs" | sed "s/,172\.23\.0\./,$net./g")"
+                addrs="${addrs#,}"
+            fi
+            if [[ -n "$id" || "$addrs" != "${f[3]:-}" ]]; then
+                [[ -n "$id" ]] && used="$used${f[0]} " || id="${f[2]}"
+                printf '%s %s %s %s\n' "${f[0]}" "${f[1]}" "$id" "$addrs"
+            else
+                id="${f[2]}"
+                printf '%s\n' "$line"
+            fi
+            # ids: " <lower-case id>=<row> ..." for every row so far.
+            lid="$(printf '%s' "$id" | tr 'A-F' 'a-f')"
+            if [[ "$ids" == *" $lid="* ]]; then
+                held="${ids#* "$lid="}"
+                echo "sbi-tls: rows ${held%% *} and ${f[0]} would both name urn:uuid:$id (with SBI_TLS_IDS=\"$SBI_TLS_IDS\"); an NF instance ID is unique in the network (TS 29.510), so give each row its own" >&2
+                exit 1
+            fi
+            ids="$ids$lid=${f[0]} "
         else
             printf '%s\n' "$line"
         fi
     done < "$SRC/nf-identities.txt"
-    for name in "${!own[@]}"; do
-        echo "sbi-tls: SBI_TLS_IDS names $name, which has no row in nf-identities.txt" >&2
-        exit 1
+    for name in $seen; do
+        if [[ "$used" != *" $name "* ]]; then
+            echo "sbi-tls: SBI_TLS_IDS names $name, which has no row in nf-identities.txt" >&2
+            exit 1
+        fi
     done
 }
 
+if [[ "${1:-}" == --print-table ]]; then
+    stack_table
+    exit 0
+fi
+
 TABLE="$SRC/nf-identities.txt"
-if [[ -n "${SBI_TLS_IDS:-}" ]]; then
+if [[ -n "${SBI_TLS_IDS:-}" || -n "${SBI_TLS_NET:-}" ]]; then
     TABLE="$(mktemp)"
     trap 'rm -f "$TABLE"' EXIT
     stack_table > "$TABLE"
-    echo "sbi-tls: this stack's own nfInstanceIds: $SBI_TLS_IDS"
+    [[ -z "${SBI_TLS_IDS:-}" ]] || echo "sbi-tls: this stack's own nfInstanceIds: $SBI_TLS_IDS"
+    [[ "${SBI_TLS_NET:-172.23.0}" == 172.23.0 ]] || echo "sbi-tls: addresses on $SBI_TLS_NET.0/24 instead of 172.23.0.0/24"
 fi
 
 # generate-dev-certs.sh refuses an ID that is not a lower-case UUID version 4.

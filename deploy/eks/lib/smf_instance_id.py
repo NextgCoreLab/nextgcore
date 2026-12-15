@@ -11,8 +11,16 @@ profile that deploys into another namespace names its own
 identity table k8s/nf-tls-secrets.sh issues the SMF's certificate from (its URI
 SAN urn:uuid:<id> must be the ID the SMF registers under, TS 33.310 §6.1.3c.3).
 
+An ID another namespace's SMF already runs under is refused too (#2412 m2):
+deploy-eks.sh passes each one as WHO=ID (lib/profile.sh nextg_smf_ids_taken),
+so SMF_INSTANCE_ID set on PROFILE=6g or demo to the smf row's ID (nextg-system's
+SMF) or to the other profile's ID does not bring back the collision.
+
 Usage:
-  smf_instance_id.py table TABLE ID       TABLE with the smf row's ID set to ID
+  smf_instance_id.py table TABLE ID [WHO=ID ...]
+                                           TABLE with the smf row's ID set to ID;
+                                           refused if ID is one of the WHO=IDs
+  smf_instance_id.py row TABLE             the smf row's ID
   smf_instance_id.py manifest RENDERED ID  RENDERED with the smf Deployment's
                                            NEXTGCORE_SMF_INSTANCE_ID set to ID
 Each prints the result, or exits non-zero with the reason.
@@ -35,9 +43,24 @@ def check_id(nf_id):
         raise Refused('%s is not a lower-case UUID version 4 (TS 29.571 §5.3.2)' % nf_id)
 
 
-def table(text, nf_id):
-    """`text` (an identity table) with the smf row's nfInstanceId set to `nf_id`."""
+def row_id(text):
+    """The smf row's nfInstanceId in `text` (an identity table)."""
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] == ROW:
+            return fields[2]
+    raise Refused('the identity table has no %s row' % ROW)
+
+
+def table(text, nf_id, taken=()):
+    """`text` (an identity table) with the smf row's nfInstanceId set to `nf_id`.
+    `taken`: (who, id) pairs, the IDs other namespaces' SMFs run under."""
     check_id(nf_id)
+    for who, other in taken:
+        if other.lower() == nf_id:
+            raise Refused('%s is the SMF instance ID of %s: an NF instance ID is unique in '
+                          'the network (TS 29.510), and namespaces share one pod network'
+                          % (nf_id, who))
     out, found = [], False
     for line in text.splitlines(keepends=True):
         fields = line.split()
@@ -78,13 +101,23 @@ def manifest(docs, nf_id):
 
 
 def main(argv):
-    if len(argv) != 4 or argv[1] not in ('table', 'manifest'):
+    if len(argv) == 3 and argv[1] == 'row':
+        try:
+            with open(argv[2]) as f:
+                print(row_id(f.read()))
+        except Refused as e:
+            sys.exit('smf_instance_id: %s' % e)
+        return
+    if len(argv) < 4 or argv[1] not in ('table', 'manifest') \
+            or (argv[1] == 'manifest' and len(argv) != 4) \
+            or any('=' not in a for a in argv[4:]):
         sys.exit(__doc__)
-    what, path, nf_id = argv[1:]
+    what, path, nf_id = argv[1:4]
+    taken = [tuple(a.rsplit('=', 1)) for a in argv[4:]]
     try:
         if what == 'table':
             with open(path) as f:
-                sys.stdout.write(table(f.read(), nf_id))
+                sys.stdout.write(table(f.read(), nf_id, taken))
         else:
             import yaml
             with open(path) as f:

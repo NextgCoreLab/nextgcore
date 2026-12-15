@@ -1,5 +1,6 @@
 # One EAS sidecar of the D443A compose stack (nextgsim#471); eas-entry.sh fills
-# @EAS@ @IP@ @MR@ @AVL@ @ID@ @MODE@. Listeners on the dn address only.
+# @EAS@ @IP@ @MR@ @AVL@ @ID@ @MODE@ and @CORE@ (core's /24, a.b.c: EAS_CORE_NET,
+# #2337). Listeners on the dn address only.
 eas_id: "@EAS@"
 address: "@IP@"
 stamp_port: 8620
@@ -8,13 +9,13 @@ max_resp_time_ms: @MR@
 avl_comp: @AVL@
 check_interval_s: 2
 ees:
-  api_root: "http://172.23.0.31:7777"
+  api_root: "http://@CORE@.31:7777"
   # The EES stand-in's nfInstanceId (ees-entry.sh): the eees-easregistration
   # token is requested for it (targetNfInstanceId, nextgsim#596). The EES is no
   # TS 29.510 NF type, and the NRF mints no token for the type "EES" (#1753).
   nf_instance_id: "6b1d7e3c-0000-4000-8000-00000000471e"
   oauth2:
-    nrf: "https://172.23.0.10:7777"
+    nrf: "https://@CORE@.10:7777"
     nf_instance_id: "@ID@"
     cca_key_file: "/tmp/@EAS@.cca.key"
     public_jwk_dir: "/var/lib/d443a/cca"

@@ -23,6 +23,8 @@
 #   VERIFY_WAIT=90 ./deploy-eks.sh               # how long not-Ready replacements are
 #                                                #   re-checked before failing (#1353)
 #   PROFILE=epc ./deploy-eks.sh                  # another profile (default 5g)
+#   REGISTRY=localhost:5002 ./deploy-eks.sh      # a registry that is not ECR (local
+#                                                #   kind): no aws CLI or credentials (#2343)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,10 +128,18 @@ fi
 command -v kubectl >/dev/null || die "kubectl not found"
 
 if [[ "${DRY_RUN}" != "true" ]]; then
-  command -v aws >/dev/null || die "aws not found"
-  ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" \
-    || die "AWS credentials invalid or expired. Refresh them and retry."
-  REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
+  # AWS only for an ECR registry (#2343, nextg_registry_is_ecr in
+  # lib/image-tag.sh): the default one, which the account ID names, or a
+  # REGISTRY on amazonaws.com, where the check also catches expired credentials
+  # before an EKS deploy. Any other REGISTRY (local kind pulling from
+  # localhost:5002, say) needs no aws CLI and no AWS credentials.
+  if nextg_registry_is_ecr "${REGISTRY:-}"; then
+    command -v aws >/dev/null \
+      || die "aws not found. It is needed for ${REGISTRY:-the default ECR registry}; on kind, set REGISTRY to the registry the nodes pull from (deploy/eks/overlays/README.md)"
+    ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" \
+      || die "AWS credentials invalid or expired. Refresh them and retry."
+    REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
+  fi
 
   CTX="$(kubectl config current-context 2>/dev/null || true)"
   [[ -n "${CTX}" ]] || die "no kubectl context set. Run: aws eks update-kubeconfig ..."
@@ -568,7 +578,18 @@ NF_IDS_TABLE="${CORE_DIR}/docker/rust/certs/nf-identities.txt"
 SMF_INSTANCE_ID="${SMF_INSTANCE_ID:-${PROFILE_SMF_INSTANCE_ID}}"
 if [[ -n "${SMF_INSTANCE_ID}" ]]; then
   log "the SMF of ${NAMESPACE} runs as nfInstanceId ${SMF_INSTANCE_ID}"
+  # Not an ID another profile's namespace runs its SMF under (#2412 m2): the
+  # smf row's (nextg-system) on 6g or demo, or another profile's own.
+  SMF_ROW_ID="$(python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" row "${NF_IDS_TABLE}")" \
+    || die "cannot read the smf row of ${NF_IDS_TABLE}"
+  SMF_TAKEN="$(nextg_smf_ids_taken "${PROFILE_NAME}" "${SMF_ROW_ID}")" \
+    || die "cannot read the other profiles' SMF instance IDs"
+  SMF_TAKEN_ARGS=()
+  while IFS= read -r t; do
+    [[ -z "${t}" ]] || SMF_TAKEN_ARGS+=("${t}")
+  done <<<"${SMF_TAKEN}"
   python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" table "${NF_IDS_TABLE}" "${SMF_INSTANCE_ID}" \
+    ${SMF_TAKEN_ARGS[@]+"${SMF_TAKEN_ARGS[@]}"} \
     > "${RENDERED}.ids" || die "SMF_INSTANCE_ID=${SMF_INSTANCE_ID} refused"
   NF_IDS_TABLE="${RENDERED}.ids"
   python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" manifest "${RENDERED}" "${SMF_INSTANCE_ID}" \

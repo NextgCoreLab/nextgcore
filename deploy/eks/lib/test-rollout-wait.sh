@@ -128,7 +128,9 @@ POLL=0 STUB_ROLLOUT_SECS=1 wait_on "$(pods_json new "" 0 true)"
 [[ ${rc} == 0 ]] && grep -q "NEXTG_ROLLOUT_POLL must be a positive number of seconds, not '0'; using 5" "${T}/out" \
   && ok "NEXTG_ROLLOUT_POLL=0 is warned about and 5 s used" || nok "poll 0: rc ${rc}: $(cat "${T}/out")"
 
-# TERM during a wait: the background rollout wait must not outlive it.
+# TERM during a wait: the background rollout wait must not outlive it, and the
+# signal is delivered again to the waiting (sub)shell itself, which exits by it:
+# on bash 3.2 too, where BASHPID is unset.
 printf '%s\n' "$(pods_json new "" 0 true)" >"${T}/pods.json"
 : >"${T}/log"; : >"${T}/log.pids"
 (

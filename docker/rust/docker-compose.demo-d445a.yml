@@ -6,11 +6,26 @@
 # STANDALONE, NOT AN OVERLAY (the docker-compose.demo-n2ho.yml rule): the base
 # file publishes host ports, and compose merges `ports:` lists. This file
 # publishes nothing, and both networks are `internal` (no route off the host).
-# It shares the base stack's 172.23.0.0/24, so the two cannot run at once.
 #
-#   network  subnet          who
-#   core     172.23.0.0/24   the 5GC, nefd .31, the AF's T8 listener .60, gNB .100, UEs .101-.105
-#   fl-dn    10.46.0.0/24    the UPF's N6 leg .2, the AF's FL listener .10
+#   network  subnet                   who
+#   core     <core>.0/24 (172.23.0)   the 5GC, nefd .31, the AF's T8 listener .60, gNB .100, UEs .101-.105
+#   fl-dn    <fl>.0/24 (10.46.0)      the UPF's N6 leg .2, the AF's FL listener .10
+#
+# THE NETWORKS (#2337, the docker-compose.demo-n2ho.yml rule). <core> is
+# DEMO_D445A_NET and <fl> DEMO_D445A_FL_NET, each the first three octets of a
+# /24 (defaults above: core is the base stack's). Every address below is on
+# them, the `configs` service renders the configs the NFs, nefd, the AF, the
+# gNB and the UEs read onto them, and sbi-tls issues the certificates for them
+# (SBI_TLS_NET). Unset, every rendered file is its source byte for byte. Docker
+# refuses two networks on one /24, so a stack that runs beside
+# docker-compose.yml, the n2ho or d443a stack, or another copy of itself, takes
+# its own:
+#
+#   DEMO_D445A_NET=10.77.7 DEMO_D445A_FL_NET=10.78.7 NEXTGCORE_TAG=<tag> \
+#     NEXTGSIM_TAG=<tag> docker compose -p d445a-a -f docker-compose.demo-d445a.yml up -d
+#
+# The project name below is a default: `-p <name>` or COMPOSE_PROJECT_NAME
+# overrides it, and gives the stack its own containers, networks and volumes.
 #
 # The UE's FL socket rides its PDU session (uesimtun0) to the UPF, which routes
 # it onto fl-dn WITHOUT source NAT (UPF_NAT_EXCLUDE=10.46.0.0/24), so the AF sees
@@ -81,6 +96,8 @@ services:
       SBI_TLS_IDS: "smf=6b1d7e3c-d445-4000-8000-0000000005f0"
       # nextgsim sidecars that drop to their own uid read their key as it.
       SBI_TLS_OWNERS: "fl-af=65534"
+      # The NFs' certificate addresses on this stack's core /24 (#2337).
+      SBI_TLS_NET: ${DEMO_D445A_NET:-172.23.0}
     volumes:
       - ./certs:/opt/sbi-tls:ro
       - sbi_pki:/pki
@@ -96,6 +113,56 @@ services:
       - tls-nef:/tls/nef
       - tls-fl-af:/tls/fl-af
 
+  # ==========================================================================
+  # The configs the NFs, nefd, the AF, the gNB and the UEs read, on this
+  # stack's /24s (#2337): a one-shot service that copies them into configs-5gc
+  # (configs/5gc's NF configs and this demo's nrf.yaml and nef.yaml),
+  # configs-d445a (configs/demo-d445a) and configs-nextgsim (nextgsim's
+  # config/), with each 172.23.0.x moved to DEMO_D445A_NET.x and each 10.46.0.x
+  # to DEMO_D445A_FL_NET.x (compose-render-configs.sh). Unset, the copies are
+  # the files themselves, byte for byte. No network.
+  # ==========================================================================
+  configs:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["bash", "/opt/render/compose-render-configs.sh"]
+    command:
+      - ${DEMO_D445A_NET:-172.23.0}
+      - 10.46.0=${DEMO_D445A_FL_NET:-10.46.0}
+      - /out/5gc
+      - mkdir:certs
+      - mkdir:hnet
+      - mkdir:cca-trusted
+      - /src/d445a/nrf.yaml
+      - /src/5gc/ausf.yaml
+      - /src/5gc/udm.yaml
+      - /src/5gc/udr.yaml
+      - /src/5gc/pcf.yaml
+      - /src/5gc/nssf.yaml
+      - /src/5gc/bsf.yaml
+      - /src/5gc/amf.yaml
+      - /src/5gc/smf.yaml
+      - /src/5gc/upf.yaml
+      - /src/d445a/nef.yaml
+      - --
+      - /out/d445a
+      - /src/d445a
+      - --
+      - /out/nextgsim
+      - /src/nextgsim
+    healthcheck:
+      disable: true
+    volumes:
+      - ./compose-render-configs.sh:/opt/render/compose-render-configs.sh:ro
+      - ./configs/5gc:/src/5gc:ro
+      - ./configs/demo-d445a:/src/d445a:ro
+      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/src/nextgsim:ro
+      - configs-5gc:/out/5gc
+      - configs-d445a:/out/d445a
+      - configs-nextgsim:/out/nextgsim
+
   mongodb:
     image: mongo:6.0
     <<: *common
@@ -107,7 +174,7 @@ services:
       - ./configs/demo-d445a/mongo-d445a.js:/docker-entrypoint-initdb.d/mongo-z-d445a.js:ro
     networks:
       core:
-        ipv4_address: 172.23.0.2
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.2
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -124,13 +191,15 @@ services:
       NEXTGCORE_NRF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000000f0
     command: ["-c", "/etc/nextgcore/nrf.yaml", "--sbi-addr", "0.0.0.0"]
     volumes:
-      - ./configs/demo-d445a/nrf.yaml:/etc/nextgcore/nrf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - d445a_cca:/etc/nextgcore/cca-trusted:ro
       - tls-nrf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.10
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.10
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       mongodb:
@@ -141,7 +210,7 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
       # Pinned to the URN of certs/ausf.crt (certs/nf-identities.txt, #1617).
       NEXTGCORE_AUSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-00000000a05f
@@ -149,12 +218,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/ausf.key
     command: ["-c", "/etc/nextgcore/ausf.yaml"]
     volumes:
-      - ./configs/5gc/ausf.yaml:/etc/nextgcore/ausf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-ausf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.11
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.11
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -167,7 +238,7 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UDR_SBI_ADDR: 172.23.0.20
+      UDR_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.20
       UDR_SBI_PORT: "7777"
       # Pinned to the URN of certs/udm.crt (certs/nf-identities.txt, #1617).
       NEXTGCORE_UDM_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000d10
@@ -175,13 +246,15 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udm.key
     command: ["-c", "/etc/nextgcore/udm.yaml"]
     volumes:
-      - ./configs/5gc/udm.yaml:/etc/nextgcore/udm.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - ./configs/5gc/hnet:/etc/nextgcore/hnet:ro
       - tls-udm:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.12
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.12
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -198,12 +271,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udr.key
     command: ["-c", "/etc/nextgcore/udr.yaml"]
     volumes:
-      - ./configs/5gc/udr.yaml:/etc/nextgcore/udr.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-udr:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.20
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.20
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -222,12 +297,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/pcf.key
     command: ["-c", "/etc/nextgcore/pcf.yaml"]
     volumes:
-      - ./configs/5gc/pcf.yaml:/etc/nextgcore/pcf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-pcf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.13
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.13
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -248,12 +325,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/nssf.key
     command: ["-c", "/etc/nextgcore/nssf.yaml"]
     volumes:
-      - ./configs/5gc/nssf.yaml:/etc/nextgcore/nssf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-nssf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.14
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.14
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -270,12 +349,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/bsf.key
     command: ["-c", "/etc/nextgcore/bsf.yaml"]
     volumes:
-      - ./configs/5gc/bsf.yaml:/etc/nextgcore/bsf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-bsf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.15
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.15
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -288,27 +369,29 @@ services:
       <<: *common-env
       RUST_LOG: info
       NEXTGCORE_AMF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000af0
-      AMF_SBI_ADDR: 172.23.0.5
+      AMF_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.5
       AMF_SBI_PORT: "7777"
-      SMF_SBI_ADDR: 172.23.0.4
+      SMF_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.4
       SMF_SBI_PORT: "7777"
-      AUSF_SBI_ADDR: 172.23.0.11
+      AUSF_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.11
       AUSF_SBI_PORT: "7777"
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
-      PCF_SBI_ADDR: 172.23.0.13
+      PCF_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.13
       PCF_SBI_PORT: "7777"
       NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/amf.crt
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/amf.key
     # Every container interface, inside the private network only: no publish.
     command: ["-c", "/etc/nextgcore/amf.yaml", "--ngap-addr", "0.0.0.0:38412"]
     volumes:
-      - ./configs/5gc/amf.yaml:/etc/nextgcore/amf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-amf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.5
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.5
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -328,11 +411,11 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UPF_PFCP_ADDR: 172.23.0.7
+      UPF_PFCP_ADDR: ${DEMO_D445A_NET:-172.23.0}.7
       UPF_PFCP_PORT: "8805"
-      SMF_PFCP_ADDR: 172.23.0.4
+      SMF_PFCP_ADDR: ${DEMO_D445A_NET:-172.23.0}.4
       SMF_SHUTDOWN_BUDGET_SECS: "43"
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_D445A_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
       # This stack's own SMF instance ID (#2331), not the smf row's: sbi-tls
       # issues certs/smf.crt for it (SBI_TLS_IDS), and no other stack uses it.
@@ -341,12 +424,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/smf.key
     command: ["-c", "/etc/nextgcore/smf.yaml"]
     volumes:
-      - ./configs/5gc/smf.yaml:/etc/nextgcore/smf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-smf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.4
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.4
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -373,16 +458,16 @@ services:
       RUST_LOG: info
       # #1455: no source NAT toward fl-dn (the AF must see the UE's address), and
       # upf_session_{ul,dl}_bytes_total{seid,ue_ipv4} on /metrics.
-      UPF_NAT_EXCLUDE: 10.46.0.0/24
+      UPF_NAT_EXCLUDE: ${DEMO_D445A_FL_NET:-10.46.0}.0/24
       UPF_SESSION_METRICS: seid-ue-ip
-    command: ["-c", "/etc/nextgcore/upf.yaml", "--pfcp-addr", "172.23.0.7", "--gtpu-addr", "172.23.0.7", "--tun-ip", "10.45.0.1", "--tun-prefix", "16", "--pfcp-allowed-peers", "172.23.0.4"]
+    command: ["-c", "/etc/nextgcore/upf.yaml", "--pfcp-addr", "${DEMO_D445A_NET:-172.23.0}.7", "--gtpu-addr", "${DEMO_D445A_NET:-172.23.0}.7", "--tun-ip", "10.45.0.1", "--tun-prefix", "16", "--pfcp-allowed-peers", "${DEMO_D445A_NET:-172.23.0}.4"]
     volumes:
-      - ./configs/5gc/upf.yaml:/etc/nextgcore/upf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
     networks:
       core:
-        ipv4_address: 172.23.0.7
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.7
       fl-dn:
-        ipv4_address: 10.46.0.2
+        ipv4_address: ${DEMO_D445A_FL_NET:-10.46.0}.2
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -390,6 +475,8 @@ services:
       retries: 3
       start_period: 5s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       smf:
         condition: service_healthy
 
@@ -399,7 +486,7 @@ services:
     environment:
       <<: *common-env
       D445A_MODE: ${D445A_MODE:-t8-exclusion}
-      NEXTGCORE_SBI_ADVERTISE: 172.23.0.31
+      NEXTGCORE_SBI_ADVERTISE: ${DEMO_D445A_NET:-172.23.0}.31
       NEF_METRICS_PORT: "9090"
       # Pinned to the URN of certs/nef.crt (certs/nf-identities.txt, #1617).
       NEXTGCORE_NEF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000ef0
@@ -408,16 +495,16 @@ services:
     entrypoint: ["sh", "-c"]
     command:
       - >-
-        sed "s/@MODE@/$$D445A_MODE/" /etc/nextgcore/nef.yaml.in >/tmp/nef.yaml &&
+        sed "s/@MODE@/$$D445A_MODE/" /etc/nextgcore/nef.yaml >/tmp/nef.yaml &&
         exec nf-binary -c /tmp/nef.yaml --sbi-addr 0.0.0.0 --sbi-port 7777
-        --nrf-uri https://172.23.0.10:7777 --udm-uri http://172.23.0.12:7777
-        --bsf-uri http://172.23.0.15:7777
+        --nrf-uri https://${DEMO_D445A_NET:-172.23.0}.10:7777 --udm-uri http://${DEMO_D445A_NET:-172.23.0}.12:7777
+        --bsf-uri http://${DEMO_D445A_NET:-172.23.0}.15:7777
     volumes:
-      - ./configs/demo-d445a/nef.yaml:/etc/nextgcore/nef.yaml.in:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-nef:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.31
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.31
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -425,6 +512,8 @@ services:
       retries: 3
       start_period: 5s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -458,20 +547,20 @@ services:
     entrypoint: ["sh", "-c"]
     command:
       - >-
-        ip route replace 10.45.0.0/16 via 10.46.0.2 &&
-        sed "s/@MODE@/$$D445A_MODE/" /etc/nextgsim/af.yaml.in >/tmp/af.yaml &&
+        ip route replace 10.45.0.0/16 via ${DEMO_D445A_FL_NET:-10.46.0}.2 &&
+        sed "s/@MODE@/$$D445A_MODE/" /etc/d445a/af.yaml >/tmp/af.yaml &&
         mkdir -p /var/lib/d445a/cca && chown -R 65534:65534 /var/lib/d445a &&
         exec setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all
         --bounding-set=-all --no-new-privs nr-fl-server -c /tmp/af.yaml
     volumes:
-      - ./configs/demo-d445a/af.yaml:/etc/nextgsim/af.yaml.in:ro
+      - configs-d445a:/etc/d445a:ro
       - d445a_cca:/var/lib/d445a/cca
       - tls-fl-af:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.60
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.60
       fl-dn:
-        ipv4_address: 10.46.0.10
+        ipv4_address: ${DEMO_D445A_FL_NET:-10.46.0}.10
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -479,6 +568,8 @@ services:
       retries: 3
       start_period: 5s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nef:
@@ -494,10 +585,10 @@ services:
       RUST_LOG: info
     command: ["-c", "/etc/nextgsim/gnb.yaml"]
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+      - configs-nextgsim:/etc/nextgsim:ro
     networks:
       core:
-        ipv4_address: 172.23.0.100
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.100
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -505,6 +596,8 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       amf:
         condition: service_healthy
       upf:
@@ -524,11 +617,11 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
-      - ./configs/demo-d445a/ue-entry.sh:/etc/d445a/ue-entry.sh:ro
+      - configs-nextgsim:/etc/nextgsim:ro
+      - configs-d445a:/etc/d445a:ro
     networks:
       core:
-        ipv4_address: 172.23.0.101
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.101
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -536,6 +629,8 @@ services:
       retries: 3
       start_period: 15s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       gnb:
         condition: service_healthy
       fl-af:
@@ -548,7 +643,7 @@ services:
       FL_MEMBER: "2"
     networks:
       core:
-        ipv4_address: 172.23.0.102
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.102
 
   ue3:
     <<: *ue
@@ -557,7 +652,7 @@ services:
       FL_MEMBER: "3"
     networks:
       core:
-        ipv4_address: 172.23.0.103
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.103
 
   ue4:
     <<: *ue
@@ -567,7 +662,7 @@ services:
       FL_MEMBER: "4"
     networks:
       core:
-        ipv4_address: 172.23.0.104
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.104
 
   ue5:
     <<: *ue
@@ -577,7 +672,7 @@ services:
       FL_MEMBER: "5"
     networks:
       core:
-        ipv4_address: 172.23.0.105
+        ipv4_address: ${DEMO_D445A_NET:-172.23.0}.105
 
 networks:
   core:
@@ -585,22 +680,26 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 172.23.0.0/24
-          gateway: 172.23.0.1
+        - subnet: ${DEMO_D445A_NET:-172.23.0}.0/24
+          gateway: ${DEMO_D445A_NET:-172.23.0}.1
   # The FL data network (N6): the UPF and the AF only. No route off the host.
   fl-dn:
     driver: bridge
     internal: true
     ipam:
       config:
-        - subnet: 10.46.0.0/24
-          gateway: 10.46.0.1
+        - subnet: ${DEMO_D445A_FL_NET:-10.46.0}.0/24
+          gateway: ${DEMO_D445A_FL_NET:-10.46.0}.1
 
 volumes:
   # #1617: the dev SBI PKI. sbi_pki holds the CA key and is mounted by the
   # sbi-tls service only; each tls-<name> holds one NF's certificate and key
   # and is mounted by that NF only (certs/compose-tls-init.sh).
   sbi_pki:
+  # #2337: this stack's configs, rendered on its /24s by the configs service.
+  configs-5gc:
+  configs-d445a:
+  configs-nextgsim:
   tls-nrf:
   tls-ausf:
   tls-udm:

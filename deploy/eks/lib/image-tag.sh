@@ -72,3 +72,15 @@ nextg_image_tag() {
 
   printf '%s%s\n' "${sha}" "${dirty}"
 }
+
+# nextg_registry_is_ecr REGISTRY: true for an ECR registry, the one both
+# scripts use with no REGISTRY (the account's, which aws names) or one on
+# amazonaws.com[.cn]. Only these need the aws CLI and AWS credentials; any other
+# (local kind pulling from localhost:5002, say) is pushed to and read with
+# docker alone (#2343).
+nextg_registry_is_ecr() {
+  case "${1:-}" in
+    ''|*.amazonaws.com|*.amazonaws.com:*|*.amazonaws.com/*|*.amazonaws.com.cn|*.amazonaws.com.cn[:/]*) return 0 ;;
+  esac
+  return 1
+}
