@@ -1000,7 +1000,7 @@ def self_test():
         return {'name': name, 'services': {
             INIT: {'environment': {'SBI_TLS_IDS': spec}},
             'smf': {'environment': {'NEXTGCORE_SMF_INSTANCE_ID': pin}}}}
-    ok31 = {DEFAULT_STACK: base, 'docker-compose.demo-x.yml': demo('smf=' + own_id, own_id)}
+    ok31 = {DEFAULT_STACK: base, 'docker-compose.stack-x.yml': demo('smf=' + own_id, own_id)}
     assert check(t31, ok31) == [], check(t31, ok31)
     for spec, pin, needle in (
             ('smf=' + own_id, t31['smf'][1], 'certs/smf.crt names urn:uuid:' + own_id),
@@ -1009,7 +1009,7 @@ def self_test():
             ('smf', own_id, 'SBI_TLS_IDS smf names no row'),
             ('smf=' + own_id.upper(), own_id, 'not a lower-case UUID version 4'),
             ('smf=' + t31['amf'][1], t31['amf'][1], "is row amf's nfInstanceId")):
-        errs = check(t31, {DEFAULT_STACK: base, 'docker-compose.demo-x.yml': demo(spec, pin)})
+        errs = check(t31, {DEFAULT_STACK: base, 'docker-compose.stack-x.yml': demo(spec, pin)})
         assert any(needle in e for e in errs), (spec, pin, errs)
     # Two demo stacks under one ID collide too; an overlay of the default stack,
     # which runs the default stack's SMF, does not.
