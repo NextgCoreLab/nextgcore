@@ -1137,6 +1137,42 @@ fn first_unappliable_pdr<'a>(
     })
 }
 
+/// #2395: whether the PDR `(PDR ID, FAR ID, QER IDs, URR IDs)` (the IDs a Create
+/// PDR or an Update PDR carries) names a FAR, QER or URR the session would not
+/// hold; `far`, `qer` and `urr` tell which it would. Logged when it does.
+fn dangling_reference(
+    (pdr_id, far_id, qer_ids, urr_ids): (u16, Option<u32>, Option<&Vec<u32>>, Option<&Vec<u32>>),
+    far: impl Fn(u32) -> bool,
+    qer: impl Fn(u32) -> bool,
+    urr: impl Fn(u32) -> bool,
+    from: SocketAddr,
+) -> bool {
+    let missing = far_id
+        .filter(|id| !far(*id))
+        .map(|id| ("FAR", id))
+        .or_else(|| {
+            qer_ids
+                .into_iter()
+                .flatten()
+                .find(|id| !qer(**id))
+                .map(|id| ("QER", *id))
+        })
+        .or_else(|| {
+            urr_ids
+                .into_iter()
+                .flatten()
+                .find(|id| !urr(**id))
+                .map(|id| ("URR", *id))
+        });
+    if let Some((kind, id)) = missing {
+        log::warn!(
+            "PDR {pdr_id} from {from} names {kind} {id}, which the session does not hold; \
+             the request is refused"
+        );
+    }
+    missing.is_some()
+}
+
 /// Why a Session Modification is refused: a missing or faulty IE (its Cause and
 /// Offending IE), or a rule it could not create or modify (Failed Rule ID, #1154).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2826,6 +2862,44 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2395: and so does a Create PDR naming a FAR, QER or URR that no Create
+        // FAR, QER or URR of the request defines: the rule could not be applied as
+        // the CP function asked (TS 29.244 §6.3.2.3). Such a PDR used to run without
+        // it, for a QER unpoliced (`check_qer_gates` skips a QER it does not hold).
+        {
+            let far_ids: std::collections::HashSet<u32> =
+                create_fars.iter().map(|f| f.far_id).collect();
+            let qer_ids: std::collections::HashSet<u32> =
+                parsed_qers.iter().map(|q| q.qer_id).collect();
+            let urr_ids: std::collections::HashSet<u32> =
+                create_urrs.iter().map(|u| u.urr_id).collect();
+            let dangling = create_pdrs.iter().find(|p| {
+                dangling_reference(
+                    (p.pdr_id, p.far_id, Some(&p.qer_ids), Some(&p.urr_ids)),
+                    |id| far_ids.contains(&id),
+                    |id| qer_ids.contains(&id),
+                    |id| urr_ids.contains(&id),
+                    src_addr,
+                )
+            });
+            if let Some(p) = dangling {
+                let resp_payload = crate::n4_build::build_rule_failure_response(
+                    crate::n4_build::FailedRule::Pdr(p.pdr_id),
+                );
+                let response = self.build_response(
+                    pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                    smf_seid,
+                    header.sequence_number,
+                    &resp_payload,
+                    true,
+                );
+                self.reply(&response, src_addr)
+                    .await
+                    .map_err(|e| format!("Send error: {e}"))?;
+                return Ok(());
+            }
+        }
+
         // Allocate UPF SEID
         let upf_seid = self.alloc_seid();
         log::debug!("Allocated UPF SEID: {upf_seid:#x}");
@@ -3805,6 +3879,56 @@ impl PfcpServer {
                             note_first_rule_failure(
                                 &mut failure,
                                 crate::n4_build::FailedRule::Pdr(p.pdr_id),
+                            );
+                        }
+                    }
+                    // #2395: every FAR, QER and URR a Create PDR or an Update PDR
+                    // names must be one the session holds once the message is
+                    // applied (§6.3.3.3); a PDR naming one it would not is refused
+                    // as a rule it cannot apply, and nothing is written.
+                    let refs =
+                        created_pdrs
+                            .iter()
+                            .map(|p| (p.pdr_id, p.far_id, Some(&p.qer_ids), Some(&p.urr_ids)))
+                            .chain(updated_pdrs.iter().map(|u| {
+                                (u.pdr_id, u.far_id, u.qer_ids.as_ref(), u.urr_ids.as_ref())
+                            }));
+                    let created_far_ids: Vec<u32> = created_fars.iter().map(|c| c.far_id).collect();
+                    let created_qer_ids: Vec<u32> = created_qers.iter().map(|c| c.qer_id).collect();
+                    let created_urr_ids: Vec<u32> = created_urrs.iter().map(|c| c.urr_id).collect();
+                    let rules = &session.rules;
+                    for r in refs {
+                        if dangling_reference(
+                            r,
+                            |id| {
+                                held_after(
+                                    &rules.far_ids,
+                                    &removed_far_ids,
+                                    created_far_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            |id| {
+                                held_after(
+                                    &rules.qer_ids,
+                                    &removed_qer_ids,
+                                    created_qer_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            |id| {
+                                held_after(
+                                    &rules.urr_ids,
+                                    &removed_urr_ids,
+                                    created_urr_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            src_addr,
+                        ) {
+                            note_first_rule_failure(
+                                &mut failure,
+                                crate::n4_build::FailedRule::Pdr(r.0),
                             );
                         }
                     }
@@ -8899,6 +9023,8 @@ mod tests {
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
         b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        // #2395: the URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let mut body = b.build();
         if dedicated_first {
             body.extend(downlink_rule(0x81, 0x81, Some(DEDICATED)));
@@ -9688,7 +9814,11 @@ mod tests {
             0x1605_ffff,
             &pdr,
             &far,
-            &[(pfcp_ie::CREATE_URR, urr.clone())],
+            // #2395: with the QER PDR 1 names.
+            &[
+                (pfcp_ie::CREATE_URR, urr.clone()),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+            ],
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -9787,7 +9917,11 @@ mod tests {
         let (server, smf, addr, _rx) = spawn_test_server().await;
         let pdr = pdr_body(1, 100, 1, 1, 1);
         let far = far_body(1, 0x02);
-        let urr = vec![(pfcp_ie::CREATE_URR, urr_body(1, None, Some(10), None))];
+        // #2395: the URR and QER PDR 1 names.
+        let urr = vec![
+            (pfcp_ie::CREATE_URR, urr_body(1, None, Some(10), None)),
+            (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+        ];
         let cases = short_pdr_references_1616(&pdr);
         assert_eq!(cases.len(), 24);
         for (seid, (name, _, short_pdr)) in (0x1616_0000u64..).zip(cases) {
@@ -10139,6 +10273,12 @@ mod tests {
                 .to_vec()
         };
         assert_eq!(qers(&dp), vec![1]);
+        // #2395: QER 2, for PDR 1 to name.
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(2, 5));
+        let resp = exchange(&smf, addr, &encode_pfcp(52, Some(upf_seid), 30, &b.build())).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
         let mut seq = 30u32;
         for (ids, want) in [
             (vec![Some(1u32), Some(2)], vec![1, 2]),
@@ -12397,6 +12537,9 @@ mod tests {
         });
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(
             response_cause(&resp),
@@ -12710,6 +12853,9 @@ mod tests {
             &pdr_body_on(1, 100, 1, 1, 1, 0x2000 + cp_seid as u32),
         );
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let resp = exchange(smf, upf, &encode_pfcp(50, Some(0), 50, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         let after = server.sessions.read().await;
@@ -14886,6 +15032,8 @@ mod tests {
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
         b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        // #2395: the URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         b.add_tlv(pfcp_ie::CREATE_SRR, &srr_body(2, &[5, 7]));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -14967,6 +15115,9 @@ mod tests {
         });
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         b.add_tlv(pfcp_ie::CREATE_SRR, &srr_body(2, &[5]));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -15862,5 +16013,184 @@ mod tests {
                 "{what}: PDR 1 unchanged, still matching the UE's uplink"
             );
         }
+    }
+
+    /// A Create PDR body: Core PDR `pdr_id` at precedence 101 toward the UE, on an
+    /// SDF filter, naming FAR `far_id`, QER `qer_id` and URR `urr_id` (#2395, the
+    /// shape of smfd's PCC rule PDR 0x200).
+    fn referencing_pdr_2395(pdr_id: u16, far_id: u32, qer_id: u32, urr_id: u32) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        for ie in ParsedIe::parse_all(&sdf_pdr_2392(
+            pdr_id,
+            101,
+            1,
+            &[sdf_filter_2392(
+                "permit out 17 from 198.51.100.1 5000 to assigned",
+            )],
+            far_id,
+        )) {
+            b.add_tlv(ie.ie_type, &ie.value);
+        }
+        b.add_u32(pfcp_ie::QER_ID, qer_id);
+        b.add_u32(pfcp_ie::URR_ID, urr_id);
+        b.build()
+    }
+
+    /// **#2395.** An establishment whose Create PDR names a QER (or FAR, or URR)
+    /// that no Create QER (FAR, URR) of the request defines is refused with "Rule
+    /// creation/modification Failure" naming the PDR, and creates no session
+    /// (TS 29.244 §6.3.2.3). Before, the PDR was installed and ran unpoliced:
+    /// `check_qer_gates` skips a QER ID the session does not hold.
+    #[tokio::test]
+    async fn an_establishment_naming_an_undefined_rule_is_refused_2395() {
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let base = |pdr: Vec<u8>| {
+            vec![
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2395)),
+                (pfcp_ie::CREATE_PDR, pdr),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+        };
+        for (n, (what, pdr)) in [
+            ("an undefined QER", referencing_pdr_2395(0x200, 1, 0x200, 1)),
+            ("an undefined FAR", referencing_pdr_2395(0x200, 0x200, 1, 1)),
+            ("an undefined URR", referencing_pdr_2395(0x200, 1, 1, 0x200)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = establish_2394(
+                &smf,
+                addr,
+                20 + n as u32,
+                0x2395_0000 + n as u64,
+                &base(pdr),
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x200).encode_value())
+                ),
+                "{what}"
+            );
+            assert_eq!(server.sessions.read().await.len(), 1, "{what}: no session");
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+        }
+        // With its Create QER the same request is accepted, and its TEID was free.
+        let mut ies = base(referencing_pdr_2395(0x200, 1, 0x200, 1));
+        ies.push((pfcp_ie::CREATE_QER, qer_body(0x200, 5)));
+        let resp = establish_2394(&smf, addr, 30, 0x2395_1000, &ies).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2395.** In a modification, a Create PDR or an Update PDR must name rules
+    /// the session holds once the message is applied: held before and not removed
+    /// by it, or created by it (§6.3.3.3). One naming another is refused naming the
+    /// PDR, and nothing of the message is applied.
+    #[tokio::test]
+    async fn a_modification_naming_an_undefined_rule_changes_nothing_2395() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let update_qer = |qer_id: u32| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_pdr_id(1);
+            b.add_u32(pfcp_ie::QER_ID, qer_id);
+            b.build()
+        };
+        let refused: [(&str, Vec<(u16, Vec<u8>)>, u16); 5] = [
+            (
+                "a Create PDR naming a QER the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 0x200, 1),
+                )],
+                0x200,
+            ),
+            (
+                "a Create PDR naming a FAR the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 0x200, 1, 1),
+                )],
+                0x200,
+            ),
+            (
+                "a Create PDR naming a URR the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 1, 0x200),
+                )],
+                0x200,
+            ),
+            (
+                "an Update PDR naming a QER the session does not hold",
+                vec![(pfcp_ie::UPDATE_PDR, update_qer(0x200))],
+                1,
+            ),
+            (
+                "a Create PDR naming a QER the same message removes",
+                vec![
+                    (pfcp_ie::REMOVE_QER, remove_body_u32(pfcp_ie::QER_ID, 1)),
+                    (pfcp_ie::CREATE_PDR, referencing_pdr_2395(0x200, 1, 1, 1)),
+                ],
+                0x200,
+            ),
+        ];
+        let mut seq = 20;
+        for (what, ies, pdr_id) in refused {
+            seq += 1;
+            let resp = modify_2392(&smf, addr, upf_seid, seq, &ies).await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(pdr_id).encode_value())
+                ),
+                "{what}"
+            );
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x200), "{what}: PDR not created");
+            assert!(rules.qer_ids.contains(&1), "{what}: QER 1 not removed");
+            drop(sessions);
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+            let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+            let pdrs = session.pdrs.read().unwrap();
+            assert_eq!(pdrs.len(), 1, "{what}: the data plane holds PDR 1 only");
+            assert_eq!(&pdrs[0].qer_ids[..], &[1], "{what}: PDR 1 unchanged");
+        }
+        // The same Create PDR with its Create QER in the message is accepted, and so
+        // is an Update PDR naming that QER afterwards.
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            40,
+            &[
+                (pfcp_ie::CREATE_QER, qer_body(0x200, 5)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 0x200, 1),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            41,
+            &[(pfcp_ie::UPDATE_PDR, update_qer(0x200))],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
     }
 }
