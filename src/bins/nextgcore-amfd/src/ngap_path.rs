@@ -829,13 +829,35 @@ fn select_ngksi(ue_ksi: u8) -> u8 {
     (ue_ksi + 1) % NO_KEY_AVAILABLE
 }
 
+/// What the AMF found checking a REGISTRATION REQUEST from 5GMM-IDLE
+/// ([`NgapServer::open_idle_registration_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleRegistrationCheck {
+    /// Its MAC checked under the context holding its 5G-GUTI.
+    Verified,
+    /// A context holds its 5G-GUTI, and the MAC failed under it (TS 24.501 §4.4.4.3).
+    IntegrityFailed,
+    /// Nothing to check it under, or no REGISTRATION REQUEST in its container.
+    Unverified,
+}
+
 /// What TS 24.501 §4.4.4.3 says to do with a message whose integrity check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntegrityFailureAction {
-    /// Re-run authentication; nothing from the message is applied.
+    /// Re-run authentication, keeping the UE's context to restore if it fails.
     Reauthenticate,
     /// Answer SERVICE REJECT with 5GMM cause #9.
     ServiceReject,
+    /// #2370 review m5: a SERVICE REQUEST from a UE with an emergency PDU session.
+    /// Secure the connection (authentication, then security mode control with RINMR),
+    /// then serve the request with every non-emergency PDU session released locally.
+    SecureEmergencyServiceRequest,
+    /// #2370 review M1: process it, unverified, through the ordinary dispatch. The
+    /// common-procedure answers of the second list (IDENTITY RESPONSE for a SUCI,
+    /// AUTHENTICATION RESPONSE, AUTHENTICATION FAILURE, SECURITY MODE REJECT,
+    /// DEREGISTRATION ACCEPT), which a UE "can send ... protected with a 5G NAS security
+    /// context that is no longer available in the network" (NOTE 3).
+    ProcessUnverified,
     /// Discard, which is the rule for everything §4.4.4.3 does not except.
     Discard,
 }
@@ -847,13 +869,47 @@ enum IntegrityFailureAction {
 /// message through a server. `has_context` distinguishes the two cases the spec does --
 /// the exceptions apply to a message arriving on an EXISTING security context; without
 /// one there is nothing to have failed against and nothing to re-authenticate.
-fn integrity_failure_action(msg_type: u8, has_context: bool) -> IntegrityFailureAction {
-    if !has_context {
+/// `secure_exchange` gates the second list on "until the secure exchange of NAS messages
+/// has been established" (TS 24.501 §4.4.4.3): once established on the connection, every
+/// message that fails the integrity check is discarded.
+///
+/// `plain` is the unverified plain 5GMM message; its type, and for an IDENTITY RESPONSE
+/// the identity it carries, select the action. The second list is the first list
+/// ([`processed_before_secure_exchange`]) plus SERVICE REQUEST and CONTROL PLANE SERVICE
+/// REQUEST, and of it:
+/// - REGISTRATION REQUEST: authenticate, then security mode control with RINMR. The
+///   emergency cases defer to §5.5.1.2.3 / §5.5.1.3.3, where skipping the authentication
+///   is an AMF configuration ("may"); this AMF does not skip it, so they authenticate too.
+/// - SERVICE REQUEST: SERVICE REJECT #9 when the UE "has only non-emergency PDU sessions
+///   established". With an emergency PDU session (`emergency_session`), the AMF "may skip
+///   the authentication procedure ... and proceed directly to the execution of the
+///   security mode control procedure", with RINMR, and after the service request
+///   procedure releases every non-emergency PDU session locally. This AMF does not skip
+///   the authentication, as for a registration: the UE's MAC failed against the
+///   context, so a new one is made and taken into use.
+/// - DEREGISTRATION REQUEST: ignored. The clause lets the AMF "ignore the deregistration
+///   request and remain in state 5GMM-REGISTERED" when it "does not initiate an
+///   authentication procedure", and this AMF does not authenticate a deregistration.
+/// - IDENTITY RESPONSE (SUCI), AUTHENTICATION RESPONSE, AUTHENTICATION FAILURE, SECURITY
+///   MODE REJECT, DEREGISTRATION ACCEPT: processed, as the #2340 no-context path does.
+/// - CONTROL PLANE SERVICE REQUEST: this AMF does not handle it, protected or not.
+fn integrity_failure_action(
+    plain: &[u8],
+    has_context: bool,
+    secure_exchange: bool,
+    emergency_session: bool,
+) -> IntegrityFailureAction {
+    if !has_context || secure_exchange {
         return IntegrityFailureAction::Discard;
     }
-    match msg_type {
-        message_type::REGISTRATION_REQUEST => IntegrityFailureAction::Reauthenticate,
-        message_type::SERVICE_REQUEST => IntegrityFailureAction::ServiceReject,
+    match plain.get(2).copied() {
+        Some(message_type::REGISTRATION_REQUEST) => IntegrityFailureAction::Reauthenticate,
+        Some(message_type::SERVICE_REQUEST) if emergency_session => {
+            IntegrityFailureAction::SecureEmergencyServiceRequest
+        }
+        Some(message_type::SERVICE_REQUEST) => IntegrityFailureAction::ServiceReject,
+        Some(message_type::DEREGISTRATION_REQUEST_FROM_UE) => IntegrityFailureAction::Discard,
+        _ if processed_before_secure_exchange(plain) => IntegrityFailureAction::ProcessUnverified,
         _ => IntegrityFailureAction::Discard,
     }
 }
@@ -1317,6 +1373,42 @@ pub struct UeNasContext {
     /// message processed. Not persisted: a context restored from the store has no
     /// connection.
     secure_exchange: bool,
+    /// #2370 review M1 / m3: the context as it was when a REGISTRATION REQUEST that
+    /// failed the integrity check started a re-authentication (TS 24.501 §4.4.4.3), held
+    /// until the authentication succeeds. "If authentication procedure is not successful
+    /// the AMF shall maintain, if any, the 5GMM-context and 5G NAS security context
+    /// unchanged" (§4.4.4.3, also §5.4.1.3.5): an aborted procedure
+    /// ([`NgapServer::abort_release_ue`]) or a released connection puts it back instead
+    /// of ending the UE context. Only for a registered context, the one there is to keep.
+    reauth_rollback: Option<Box<ReauthRollback>>,
+    /// #2370 review m5: a SERVICE REQUEST from a UE with an emergency PDU session failed
+    /// the integrity check, and the AMF is securing the connection before serving it
+    /// (TS 24.501 §4.4.4.3): authentication, then security mode control with RINMR. Taken
+    /// by the SECURITY MODE COMPLETE, whose NAS message container holds the request again
+    /// ([`NgapServer::resume_emergency_service_request`]).
+    emergency_service_request: Option<EmergencyServiceRequest>,
+}
+
+/// A SERVICE REQUEST waiting for the security mode control its integrity check failure
+/// started ([`UeNasContext::emergency_service_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EmergencyServiceRequest {
+    /// The emergency PDU session: kept, while every other is released locally.
+    emergency_psi: u8,
+    /// `Some(id)` when the request came from 5GMM-IDLE in an Initial UE Message, with the
+    /// AMF-UE-NGAP-ID the context was held under: it is then served as one from CM-IDLE
+    /// is, with an INITIAL CONTEXT SETUP. `None` on the UE's NG connection.
+    idle_old_id: Option<u64>,
+}
+
+/// The context [`UeNasContext::reauth_rollback`] keeps through a §4.4.4.3
+/// re-authentication.
+#[derive(Clone)]
+struct ReauthRollback {
+    context: UeNasContext,
+    /// Whether the UE had an emergency context (`NgapServer::emergency`) before: one an
+    /// EMERGENCY registration request created on the way is released with the rollback.
+    had_emergency_context: bool,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -1352,6 +1444,8 @@ impl std::fmt::Debug for UeNasContext {
         d.field("registration_accept_sent", &self.registration_accept_sent);
         d.field("ue_policy_container", &self.ue_policy_container);
         d.field("secure_exchange", &self.secure_exchange);
+        d.field("reauth_rollback", &self.reauth_rollback.is_some());
+        d.field("emergency_service_request", &self.emergency_service_request);
         d.finish()
     }
 }
@@ -1530,6 +1624,8 @@ impl UeNasContext {
             guti_reallocation_owed: false,
             location_evaluated: None,
             secure_exchange: false,
+            reauth_rollback: None,
+            emergency_service_request: None,
         }
     }
 
@@ -1786,7 +1882,8 @@ pub struct NgapServer {
     /// of the process-global configuration other tests change.
     #[cfg(test)]
     served_guami_override: Option<Vec<ue_context_store::ServedGuami>>,
-    /// Test seam (#686 PR 2): the UDM a takeover registers with.
+    /// Test seam (#686 PR 2): the UDM a takeover, or a registration (#2370), registers
+    /// with.
     #[cfg(test)]
     udm_override: Option<(String, u16)>,
     /// Test seam (#1210): the PCF a takeover re-points the policy associations at.
@@ -4104,8 +4201,25 @@ impl NgapServer {
 
         match msg_type {
             message_type::REGISTRATION_REQUEST => {
-                let (registration_request, integrity_protected) =
-                    idle_registration.unwrap_or_else(|| (nas.clone(), false));
+                let (registration_request, check) = idle_registration
+                    .unwrap_or_else(|| (nas.clone(), IdleRegistrationCheck::Unverified));
+                if check == IdleRegistrationCheck::IntegrityFailed {
+                    // #2370: TS 24.501 §4.4.4.3 on the UE's own context, which
+                    // `open_idle_registration_request` moved to this id.
+                    self.note_establishment_cause(
+                        amf_ue_ngap_id,
+                        initial_ue.rrc_establishment_cause,
+                    );
+                    return self
+                        .reauthenticate_after_integrity_failure(
+                            association_id,
+                            amf_ue_ngap_id,
+                            initial_ue.ran_ue_ngap_id,
+                            &registration_request,
+                        )
+                        .await;
+                }
+                let integrity_protected = check == IdleRegistrationCheck::Verified;
                 // A verified request already moved the UE's own context to this id.
                 if !integrity_protected {
                     let mut state = UeNasContext::new(
@@ -4489,36 +4603,67 @@ impl NgapServer {
             };
             let decoded =
                 nas_security::nas_5gs_security_decode(&mut state.amf_ue, sec_hdr, &ul_nas.nas_pdu);
-            let mac_failed = state.amf_ue.mac_failed;
-            state.amf_ue.mac_failed = false;
+            let mac_failed = std::mem::take(&mut state.amf_ue.mac_failed);
+            // #2370 review m2: both decoders set `mac_failed` only on their way to
+            // `Err(MacVerificationFailed)`, so a decoded message always passed the check.
+            debug_assert!(
+                !(decoded.is_ok() && mac_failed),
+                "a NAS decoder returned Ok with mac_failed set"
+            );
             // #2373: the first uplink that passes the integrity check under the UE's
             // context establishes the secure exchange for this connection
             // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
-            if decoded.is_ok() && !mac_failed {
+            if decoded.is_ok() {
                 state.secure_exchange = true;
             }
+            let secure_exchange = state.secure_exchange;
+            // #2370: both decoders return Err(MacVerificationFailed) on MAC mismatch or
+            // replayed/old COUNT without producing plaintext. Until the secure exchange
+            // is established on this connection, recover the unverified plain 5GMM body
+            // so `handle_integrity_check_failure` can apply TS 24.501 §4.4.4.3's second
+            // list; once `secure_exchange` is true, every integrity failure is discarded.
+            let unverified_on_mac_fail = if matches!(
+                decoded,
+                Err(nas_security::NasSecurityError::MacVerificationFailed)
+            ) && !secure_exchange
+            {
+                nas_security::unverified_plain_on_mac_failure(
+                    &state.amf_ue,
+                    sec_hdr,
+                    &ul_nas.nas_pdu,
+                )
+            } else {
+                None
+            };
             self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
             match decoded {
-                Ok(plain) => {
-                    if mac_failed {
-                        // TS 24.501 §4.4.4.3: a message that fails the integrity check is
-                        // discarded, EXCEPT for the named cases. The old comment here
-                        // claimed those exceptions were "handled before security
-                        // establishment" -- but this discard runs AFTER the security
-                        // context has been resolved, so a MAC-failed mobility
-                        // REGISTRATION REQUEST or SERVICE REQUEST on an existing context
-                        // reached it and was dropped, which is the one thing §4.4.4.3
-                        // says must not happen to them.
-                        return self
-                            .handle_integrity_check_failure(
-                                association_id,
-                                &ul_nas,
-                                &plain,
-                                sec_hdr,
-                            )
-                            .await;
+                Ok(plain) => (plain, true),
+                Err(nas_security::NasSecurityError::MacVerificationFailed) => {
+                    if secure_exchange {
+                        log::warn!(
+                            "NAS integrity check failed for UE {} (security header 0x{sec_hdr:02x}) \
+                             after the secure exchange of NAS messages was established: discarded \
+                             (TS 24.501 §4.4.4.3)",
+                            ul_nas.amf_ue_ngap_id
+                        );
+                        return Ok(());
                     }
-                    (plain, true)
+                    let Some(plain) = unverified_on_mac_fail else {
+                        log::warn!(
+                            "NAS integrity check failed for UE {} (security header 0x{sec_hdr:02x}), \
+                             no plain 5GMM message to inspect: discarding",
+                            ul_nas.amf_ue_ngap_id
+                        );
+                        return Ok(());
+                    };
+                    match self
+                        .handle_integrity_check_failure(association_id, &ul_nas, &plain, sec_hdr)
+                        .await?
+                    {
+                        // §4.4.4.3 second list b) to e) and g): processed unverified.
+                        Some(plain) => (plain, false),
+                        None => return Ok(()),
+                    }
                 }
                 // #2340: the UE protected this with a security context the AMF does not
                 // hold (an AMF restart). Its MAC cannot be verified; what TS 24.501
@@ -5043,23 +5188,34 @@ impl NgapServer {
             // emergency DNN / P-CSCF are available for the session that follows.
         }
 
-        // Periodic registration updating with live security context: refresh
+        // Periodic registration updating with live security context: refresh when
+        // integrity-verified; if unverified (e.g. MAC failure before secure exchange,
+        // TS 24.501 §4.4.4.3) fall through to re-authenticate rather than accepting under
+        // the failed context or rejecting #9.
         if req.registration_type == crate::gmm_build::registration_type::PERIODIC_UPDATING {
-            if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
-                if state.amf_ue.security_context_available && state.registered {
-                    log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
-                    self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
-                        .await?;
-                    return Ok(());
-                }
+            let has_live_context = self
+                .ue_auth_state
+                .get(amf_ue_ngap_id)
+                .is_some_and(|s| s.amf_ue.security_context_available && s.registered);
+            if has_live_context && integrity_protected {
+                log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
+                self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+                    .await?;
+                return Ok(());
             }
-            // No context: the UE identity cannot be derived (TS 24.501 5.5.1.3.5)
-            let reject = gmm_build::build_registration_reject(
-                GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+            if !has_live_context {
+                // No context: the UE identity cannot be derived (TS 24.501 5.5.1.3.5)
+                let reject = gmm_build::build_registration_reject(
+                    GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+                );
+                self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
+                    .await?;
+                return Ok(());
+            }
+            log::info!(
+                "Periodic Registration Update from UE {amf_ue_ngap_id} did not pass integrity \
+                 check: re-authenticating (TS 24.501 §4.4.4.3)"
             );
-            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
-                .await?;
-            return Ok(());
         }
 
         let Some(mut state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
@@ -5105,10 +5261,15 @@ impl NgapServer {
         // baseline. `None` clears it for the same reason.
         state.ue_policy_container = req.ue_policy_container().map(|c| c.to_vec());
         // Store the UE security capability EXACTLY as received so the
-        // Security Mode Command replays it (TS 33.501 Section 6.7.2)
+        // Security Mode Command replays it (TS 33.501 Section 6.7.2). A periodic
+        // update may omit this IE (TS 24.501 §8.2.6), so keep an existing context's
+        // stored capability rather than overwriting it with null-only algorithms.
         if let Some(cap) = req.sec_cap {
             state.amf_ue.ue_security_capability = cap;
-        } else {
+        } else if !state.amf_ue.security_context_available
+            || (state.amf_ue.ue_security_capability.ia == 0
+                && state.amf_ue.ue_security_capability.ea == 0)
+        {
             log::warn!(
                 "Registration Request without UE security capability IE; \
                  assuming null algorithms only (no capability fabrication)"
@@ -5793,10 +5954,12 @@ impl NgapServer {
         let Some((suci, snn)) = self.ue_auth_state.get(amf_ue_ngap_id).map(|state| {
             // Serving network name from the serving PLMN (TS 24.501 / TS 33.501
             // 6.1.1.4), augmented with the NID when this is an SNPN (Annex I.3.2, #115).
-            (
-                state.suci.clone(),
-                serving_network_name_for_ue(&state.amf_ue),
-            )
+            let suci = if state.suci.is_empty() {
+                state.amf_ue.supi.clone().unwrap_or_default()
+            } else {
+                state.suci.clone()
+            };
+            (suci, serving_network_name_for_ue(&state.amf_ue))
         }) else {
             return Ok(());
         };
@@ -5992,6 +6155,10 @@ impl NgapServer {
         }
 
         state.amf_ue.unauthenticated_emergency = true;
+        // §4.4.4.3 keeps the context unchanged on a failed authentication only for a
+        // registration that is not for emergency services; an emergency one goes on
+        // unauthenticated (§5.5.1.2.3), so there is no context left to put back.
+        state.reauth_rollback = None;
 
         // §6.7.3.6 / §10.2.2.2: NIA0 + NEA0, forced.
         state.amf_ue.selected_int_algorithm = 0;
@@ -6211,6 +6378,9 @@ impl NgapServer {
             return Ok(());
         }
         crate::metrics::observe_authentication_success();
+        // §4.4.4.3: the re-authentication succeeded, so the context it kept to restore
+        // on failure is no longer the one to keep.
+        state.reauth_rollback = None;
 
         // #361: 5G-AKA has succeeded, so an emergency registration held for this UE is an
         // AUTHENTICATED one -- promoted here rather than guessed at the Registration Request,
@@ -6640,6 +6810,33 @@ impl NgapServer {
     ) -> Result<()> {
         log::info!("Security Mode Complete from UE {amf_ue_ngap_id}");
 
+        // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
+        // the UE has since sent a REGISTRATION REQUEST, whose own security mode control
+        // this completes: the request in the container says which.
+        if let Some(Some(pending)) = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.emergency_service_request.take())
+        {
+            let registration = extract_nas_message_container(nas)
+                .is_some_and(|m| m.get(2) == Some(&message_type::REGISTRATION_REQUEST));
+            if !registration {
+                return self
+                    .resume_emergency_service_request(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        nas,
+                        pending,
+                    )
+                    .await;
+            }
+            log::info!(
+                "UE {amf_ue_ngap_id}: a REGISTRATION REQUEST superseded the SERVICE REQUEST \
+                 of emergency PDU session {}; the registration goes on",
+                pending.emergency_psi
+            );
+        }
+
         // Anti-bidding-down check (TS 24.501 Section 4.4.2.4 / TS 33.501
         // Section 6.7.2): the UE replays its complete initial RegistrationRequest
         // inside the (now integrity-protected) NAS message container of the
@@ -6960,10 +7157,14 @@ impl NgapServer {
         });
         let (guami_mcc, guami_mnc) = plmn_mcc_mnc_strings(&guami_plmn);
 
-        let (udm_host, udm_port) =
-            crate::sbi_path::resolve_nf_endpoint_async(crate::sbi_path::SbiServiceType::NudmUecm)
-                .await
-                .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
+        let (udm_host, udm_port) = match self.pinned_udm() {
+            Some(udm) => udm,
+            None => crate::sbi_path::resolve_nf_endpoint_async(
+                crate::sbi_path::SbiServiceType::NudmUecm,
+            )
+            .await
+            .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
+        };
 
         // 1) Nudm_UECM_Registration (amf-3gpp-access), under this AMF's pinnable
         // nfInstanceId and a fresh deregCallbackUri token (#753).
@@ -7000,8 +7201,19 @@ impl NgapServer {
                 return Ok(());
             }
         };
+        // #2370 review: a UE registering again (a re-registration, or the registration
+        // that follows a message failing the integrity check) holds its previous
+        // registration's SDM subscription. The new one replaces it, and the old one is
+        // ended at the UDM once the new one is in place, so no change goes unnotified.
+        let previous_sdm_subscription = state.sdm_subscription_id.clone();
         match subscribe_to_udm_sdm(&mut state, &udm_host, udm_port, &supi).await {
-            Ok(()) => {}
+            Ok(()) => {
+                let replaced = previous_sdm_subscription
+                    .filter(|old| state.sdm_subscription_id.as_ref() != Some(old));
+                if let Some(old) = replaced {
+                    end_replaced_sdm_subscription(&udm_host, udm_port, &supi, &old).await;
+                }
+            }
             Err(e) => {
                 log::error!("[{supi}] Nudm_SDM_Subscribe failed: {e}");
                 let reject = gmm_build::build_registration_reject(gmm_cause_from_sbi_error(&e));
@@ -7022,6 +7234,9 @@ impl NgapServer {
         .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
         // #1518: the association's own token for its notificationUri.
         let am_policy_token = crate::sbi_path::new_callback_token();
+        // #2370 review: as for the SDM subscription above, a UE registering again holds
+        // its previous registration's AM policy association; the new one replaces it.
+        let previous_am_policy = state.policy_association_id.clone();
         match crate::sbi_path::call_pcf_am_policy_create(
             &pcf_host,
             pcf_port,
@@ -7033,9 +7248,13 @@ impl NgapServer {
         .await
         {
             Ok(assoc) => {
+                let replaced = previous_am_policy.filter(|old| *old != assoc);
                 state.policy_association_id = Some(assoc.clone());
                 state.amf_ue.policy_association.id = Some(assoc);
                 state.amf_ue.policy_association.notify_token = Some(am_policy_token);
+                if let Some(old) = replaced {
+                    end_replaced_am_policy_association(&pcf_host, pcf_port, &supi, &old).await;
+                }
             }
             Err(e) => {
                 log::error!("[{supi}] Npcf_AMPolicyControl_Create failed: {e}");
@@ -8214,6 +8433,16 @@ impl NgapServer {
         let Some(supi) = state.amf_ue.supi.clone() else {
             return UePolicyCreate::Skipped("no SUPI");
         };
+        // #2370 review, TS 23.502 §4.16.11.1: a UE policy association is established at
+        // an initial registration, an AMF relocation with a PCF change, an EPS to 5GS
+        // move without one, or when the UDM's indicator turns to "enabled". This runs at
+        // every Registration Accept, periodic and mobility updates included, so a UE
+        // that holds one keeps it; each Accept used to create another and overwrite the
+        // id, and the PCF kept the old ones. One the PCF terminated is forgotten
+        // (`forget_ue_policy_association`), so the next Accept creates it again.
+        if state.ue_policy_association_id.is_some() {
+            return UePolicyCreate::Skipped("UE policy association already held");
+        }
         let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&state.amf_ue.nr_tai.plmn_id);
         let ue_policy_container = state.ue_policy_container.clone();
 
@@ -8309,6 +8538,10 @@ impl NgapServer {
     /// arrives under a fresh id (#518, #609).
     fn rekey_ue_sessions(&mut self, old_id: u64, new_id: u64) {
         self.sbi_offload.rekey_ue(old_id, new_id);
+        // #2370 review m5: the emergency context, and with it which session is the
+        // emergency PDU session, follows the UE. Left under the old ID, a UE back from
+        // CM-IDLE had none.
+        self.emergency.rekey(old_id, new_id);
         // #1087: downlinks held for the paged UE follow it to its new connection.
         for held in &mut self.held_positioning {
             if held.amf_ue_ngap_id == old_id {
@@ -8477,15 +8710,21 @@ impl NgapServer {
     /// NAS message container. The AMF finds the context by the cleartext 5G-GUTI,
     /// checks the MAC under it, and deciphers the container.
     ///
-    /// Returns the message to process and whether it was verified:
-    /// - `(full request, true)`: the MAC checked. The stored context has been moved to
-    ///   `amf_ue_ngap_id`, with this N2 connection's identifiers and location, and
+    /// Returns the message to process and what the check found:
+    /// - `(full request, Verified)`: the MAC checked. The stored context has been moved
+    ///   to `amf_ue_ngap_id`, with this N2 connection's identifiers and location, and
     ///   leaves CM-IDLE.
-    /// - `(cleartext request without the container, false)`: no context holds the
-    ///   5G-GUTI, or the MAC failed, or the container is not a REGISTRATION REQUEST.
-    ///   §4.4.6: the AMF then treats the message as if it carried no NAS message
-    ///   container, so it is processed as an unprotected initial request, which
-    ///   identifies or authenticates the UE (§5.5.1.3.4).
+    /// - `(cleartext request without the container, IntegrityFailed)` (#2370): the
+    ///   context holding the 5G-GUTI was found but the MAC failed. TS 24.501 §4.4.4.3
+    ///   has the AMF process the request and authenticate the UE, on that context, so it
+    ///   is moved here as above, except that this connection has no secure exchange, no
+    ///   page is marked answered (§5.6.2.2.1 takes an integrity-checked message for
+    ///   that) and a taken-over UE's peers are not yet told.
+    /// - `(cleartext request without the container, Unverified)`: no context holds the
+    ///   5G-GUTI, or the container is not a REGISTRATION REQUEST. §4.4.6: the AMF then
+    ///   treats the message as if it carried no NAS message container, so it is
+    ///   processed as an unprotected initial request, which identifies or authenticates
+    ///   the UE (§5.5.1.3.4).
     fn open_idle_registration_request(
         &mut self,
         association_id: u64,
@@ -8493,7 +8732,7 @@ impl NgapServer {
         initial_ue: &crate::ngap_asn1::InitialUeMessageData,
         nas: &[u8],
         cleartext: &[u8],
-    ) -> (Vec<u8>, bool) {
+    ) -> (Vec<u8>, IdleRegistrationCheck) {
         let container = registration_request_container(cleartext);
         let unverified = || {
             let stripped = match &container {
@@ -8504,7 +8743,7 @@ impl NgapServer {
                 }
                 None => cleartext.to_vec(),
             };
-            (stripped, false)
+            (stripped, IdleRegistrationCheck::Unverified)
         };
 
         let guti = parse_registration_request_pdu(cleartext)
@@ -8531,9 +8770,12 @@ impl NgapServer {
         if decoded.is_err() || mac_failed {
             log::warn!(
                 "Registration Request from CM-IDLE (UE {old_id}): integrity check failed; \
-                 processed as unprotected (TS 24.501 §4.4.6)"
+                 the UE is authenticated on its context as {amf_ue_ngap_id} \
+                 (TS 24.501 §4.4.4.3, §4.4.6)"
             );
-            return unverified();
+            self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
+            let (stripped, _) = unverified();
+            return (stripped, IdleRegistrationCheck::IntegrityFailed);
         }
 
         let full = match &container {
@@ -8567,36 +8809,9 @@ impl NgapServer {
             "Registration Request from CM-IDLE: UE {old_id} resumes as {amf_ue_ngap_id} \
              (integrity verified, TS 24.501 §4.4.6)"
         );
-        self.ue_auth_state.remove(old_id);
-        state.seed_location_baseline();
-        state.ran_ue_ngap_id = initial_ue.ran_ue_ngap_id;
-        // #648: the AmfUe's own id is the key its sessions and store entry live under;
-        // it moves with them, or a SUPI lookup returns the old id and misses both.
-        state.amf_ue.id = amf_ue_ngap_id;
-        state.association_id = association_id;
-        state.reachability = None;
-        // #1593: whether this connection is a CM-IDLE -> CM-CONNECTED transition.
-        state.left_cm_idle = state.cm_idle;
-        state.cm_idle = false;
-        // #1641 review (m3): connected, so no longer past its mobile reachable timer.
-        state.mobile_reachable_expired = false;
-        // #759: a new NG connection, with no UE context at the gNB yet. A session
-        // re-activated by this registration has to ride an Initial Context Setup.
-        state.initial_context_setup_request_sent = false;
-        state.initial_context_setup_response_received = false;
         // #2373: the MAC of this connection's initial NAS message checked under the
         // current context, which the AMF answers protected (TS 24.501 §4.4.2.5).
         state.secure_exchange = true;
-        state.amf_ue.nr_tai = crate::context::Tai5gs {
-            plmn_id: initial_ue.plmn_id.clone(),
-            tac: initial_ue.tac,
-        };
-        state.amf_ue.nr_cgi = crate::context::NrCgi {
-            plmn_id: initial_ue.plmn_id.clone(),
-            cell_id: initial_ue.nr_cell_identity,
-        };
-        // nextgsim#488: the InitialUEMessage's ULI was acquired now.
-        state.amf_ue.stamp_location_now();
         // #1102, TS 24.501 §5.6.2.2.1: a verified REGISTRATION REQUEST answers a page
         // as a SERVICE REQUEST does, so PAGING stops here. Unanswered, the page kept
         // going out for the old connection until it was abandoned, and its requester
@@ -8625,14 +8840,55 @@ impl NgapServer {
                 p.pdu_session_id
             );
         }
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
+        self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
         // #686 PR 2: a taken-over UE's peers learn of this AMF before the update goes on.
         self.complete_takeover(
             amf_ue_ngap_id,
             ue_context_takeover::TakeoverVia::Registration,
         );
-        (full, true)
+        (full, IdleRegistrationCheck::Verified)
+    }
+
+    /// Move the context of a UE back from 5GMM-IDLE, held as `old_id`, onto the new N2
+    /// connection `amf_ue_ngap_id` its REGISTRATION REQUEST arrived on: this
+    /// connection's identifiers and location, out of CM-IDLE, its sessions rekeyed.
+    fn move_idle_context(
+        &mut self,
+        old_id: u64,
+        mut state: UeNasContext,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        initial_ue: &crate::ngap_asn1::InitialUeMessageData,
+    ) {
+        self.ue_auth_state.remove(old_id);
+        state.seed_location_baseline();
+        state.ran_ue_ngap_id = initial_ue.ran_ue_ngap_id;
+        // #648: the AmfUe's own id is the key its sessions and store entry live under;
+        // it moves with them, or a SUPI lookup returns the old id and misses both.
+        state.amf_ue.id = amf_ue_ngap_id;
+        state.association_id = association_id;
+        state.reachability = None;
+        // #1593: whether this connection is a CM-IDLE -> CM-CONNECTED transition.
+        state.left_cm_idle = state.cm_idle;
+        state.cm_idle = false;
+        // #1641 review (m3): connected, so no longer past its mobile reachable timer.
+        state.mobile_reachable_expired = false;
+        // #759: a new NG connection, with no UE context at the gNB yet. A session
+        // re-activated by this registration has to ride an Initial Context Setup.
+        state.initial_context_setup_request_sent = false;
+        state.initial_context_setup_response_received = false;
+        state.amf_ue.nr_tai = crate::context::Tai5gs {
+            plmn_id: initial_ue.plmn_id.clone(),
+            tac: initial_ue.tac,
+        };
+        state.amf_ue.nr_cgi = crate::context::NrCgi {
+            plmn_id: initial_ue.plmn_id.clone(),
+            cell_id: initial_ue.nr_cell_identity,
+        };
+        // nextgsim#488: the InitialUEMessage's ULI was acquired now.
+        state.amf_ue.stamp_location_now();
+        self.ue_auth_state.insert(amf_ue_ngap_id, state);
+        self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
     }
 
     /// Handle Service Request (TS 24.501 Section 5.6.1)
@@ -8694,6 +8950,41 @@ impl NgapServer {
         let mac_failed = std::mem::take(&mut state.amf_ue.mac_failed);
         let decoded_sr = match decoded {
             Ok(plain) if !mac_failed => plain,
+            Err(nas_security::NasSecurityError::MacVerificationFailed) => {
+                // #2370 review m5, TS 24.501 §4.4.4.3: #9 is for a UE with "only
+                // non-emergency PDU sessions established". One with an emergency PDU
+                // session is secured and served: its context moves to this connection,
+                // as a REGISTRATION REQUEST's that fails its check does, for the
+                // authentication and the security mode control to run on.
+                if let Some(emergency_psi) = self.emergency_pdu_session(old_id) {
+                    self.move_idle_context(
+                        old_id,
+                        state,
+                        association_id,
+                        amf_ue_ngap_id,
+                        initial_ue,
+                    );
+                    return self
+                        .secure_emergency_service_request(
+                            association_id,
+                            amf_ue_ngap_id,
+                            ran_ue_ngap_id,
+                            EmergencyServiceRequest {
+                                emergency_psi,
+                                idle_old_id: Some(old_id),
+                            },
+                        )
+                        .await;
+                }
+                return self
+                    .reject_idle_service_request(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        "integrity check failed",
+                    )
+                    .await;
+            }
             _ => {
                 return self
                     .reject_idle_service_request(
@@ -8757,7 +9048,41 @@ impl NgapServer {
         };
         // nextgsim#488: the InitialUEMessage's ULI was acquired now.
         state.amf_ue.stamp_location_now();
+        self.serve_idle_service_request(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            old_id,
+            state,
+            sr_ies,
+            None,
+        )
+        .await
+    }
 
+    /// The rest of a Service Request from CM-IDLE, once its context is on this
+    /// connection (`state`, removed from the store, which this puts it back in) and its
+    /// session IEs are known: the page, the sessions, K_gNB, and the INITIAL CONTEXT
+    /// SETUP that carries the Service Accept.
+    ///
+    /// #2370 review m5: `emergency_psi` is the emergency PDU session of a request that
+    /// failed the integrity check and was served after security mode control
+    /// ([`Self::resume_emergency_service_request`]). Only that session is set up from a
+    /// page; `sr_ies` already release every other one. Its context and sessions moved to
+    /// this connection when the request arrived, so the move below finds nothing left
+    /// under `old_id`; and K_gNB comes from the uplink NAS COUNT of the SECURITY MODE
+    /// COMPLETE, the most recent one (TS 33.501 §6.8.1.2.2).
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_idle_service_request(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        old_id: u64,
+        mut state: UeNasContext,
+        sr_ies: ServiceRequestSessionIes,
+        emergency_psi: Option<u8>,
+    ) -> Result<()> {
         // Answering a page stops T3513 and hands over what was waiting.
         let paging = {
             let g = &state.amf_ue.current_guti;
@@ -8784,6 +9109,7 @@ impl NgapServer {
                     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
                     guard
                         .sess_find_by_psi(p.amf_ue_ngap_id, psi)
+                        .or_else(|| guard.sess_find_by_psi(amf_ue_ngap_id, psi))
                         .map(|s| s.s_nssai)
                 };
                 match s_nssai {
@@ -8797,6 +9123,11 @@ impl NgapServer {
                     ),
                 }
             }
+        }
+
+        // m5: a page for a non-emergency session sets nothing up; the session goes.
+        if let Some(keep) = emergency_psi {
+            sessions.retain(|s| s.pdu_session_id == keep);
         }
 
         // The UE's PDU sessions are keyed by its AMF-UE-NGAP-ID; move them to the
@@ -9463,6 +9794,20 @@ impl NgapServer {
         // #922: the ACTIVATINGs run off the NGAP task, and the rest of the procedure
         // (`finish_connected_service_request`) runs when the last one is answered.
         let ies = self.connected_service_request_ies(amf_ue_ngap_id, nas, sec_hdr);
+        self.serve_connected_service_request(association_id, amf_ue_ngap_id, ran_ue_ngap_id, ies)
+            .await
+    }
+
+    /// The sessions and the Service Accept of a Service Request on the UE's NG
+    /// connection, from its session IEs (`handle_service_request_nas`; #2370 review m5,
+    /// [`Self::resume_emergency_service_request`]).
+    async fn serve_connected_service_request(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        ies: ServiceRequestSessionIes,
+    ) -> Result<()> {
         let UpdatePlan {
             outcome,
             activate,
@@ -10322,51 +10667,62 @@ impl NgapServer {
     ///   diverged from the AMF's (a lost SMC, a restarted AMF, a rolled-over COUNT) can
     ///   only ever produce a failing MAC, so discarding leaves it unable to register at
     ///   all — it retries, fails the same check, and is stuck until it powers off. The
-    ///   message is NOT trusted: nothing from it is applied, it triggers a fresh
-    ///   authentication, and the UE must pass that before anything is accepted.
+    ///   message is NOT trusted: it triggers a fresh authentication, and the UE must pass
+    ///   that before anything is accepted. A registered context is kept
+    ///   ([`UeNasContext::reauth_rollback`]) and put back if the authentication fails.
     /// - **SERVICE REQUEST**: answer SERVICE REJECT with 5GMM cause #9 ("UE identity
     ///   cannot be derived by the network"), which tells the UE to register again rather
     ///   than keep asking for service on a context the network cannot verify. Sent as a
     ///   PLAIN message: there is no usable security context to protect it with, which is
     ///   the whole reason we are here.
+    ///   #2370 review m5: not from a UE with an emergency PDU session, which is
+    ///   authenticated and secured with RINMR, and then served
+    ///   ([`Self::secure_emergency_service_request`]).
+    /// - **IDENTITY RESPONSE (SUCI), AUTHENTICATION RESPONSE, AUTHENTICATION FAILURE,
+    ///   SECURITY MODE REJECT, DEREGISTRATION ACCEPT** (#2370 review M1): returned to the
+    ///   caller to be processed unverified. These answer the common procedures the
+    ///   re-authentication runs, and a UE on a context the AMF no longer matches protects
+    ///   them with that context too (NOTE 3); discarding them left the re-authentication
+    ///   unable to complete. Nothing is trusted from them that the procedure does not
+    ///   check: the AUSF checks the RES*.
     /// - **anything else**: discarded, as before. A protected DEREGISTRATION REQUEST or
     ///   UL NAS TRANSPORT with a bad MAC is either corruption or an attacker, and acting
     ///   on it is what integrity protection exists to prevent.
+    ///
+    /// Returns the message the caller is to process unverified, if any.
     async fn handle_integrity_check_failure(
         &mut self,
         association_id: u64,
         ul_nas: &crate::ngap_asn1::UplinkNasTransportData,
         plain: &[u8],
         sec_hdr: u8,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<u8>>> {
         let amf_ue_ngap_id = ul_nas.amf_ue_ngap_id;
         let ran_ue_ngap_id = ul_nas.ran_ue_ngap_id;
-        // The decoded plaintext is only used to learn WHICH message it is; nothing in it
-        // is applied to the UE context.
         let msg_type = plain.get(2).copied().unwrap_or(0);
-        let has_context = self
+        let (has_context, secure_exchange) = self
             .ue_auth_state
             .get(amf_ue_ngap_id)
-            .is_some_and(|s| s.amf_ue.security_context_available);
+            .map(|s| (s.amf_ue.security_context_available, s.secure_exchange))
+            .unwrap_or((false, false));
+        let emergency_psi = self.emergency_pdu_session(amf_ue_ngap_id);
 
-        match integrity_failure_action(msg_type, has_context) {
+        match integrity_failure_action(plain, has_context, secure_exchange, emergency_psi.is_some())
+        {
             IntegrityFailureAction::Reauthenticate => {
                 log::warn!(
                     "MAC verification failed for a REGISTRATION REQUEST from UE \
                      {amf_ue_ngap_id} on an existing security context: re-authenticating \
                      (TS 24.501 §4.4.4.3) rather than discarding"
                 );
-                // integrity_protected = false: the request did NOT verify, so the
-                // handler must treat its contents as cleartext and demand
-                // authentication, exactly as it would for a first registration.
-                self.handle_registration_request_nas(
+                self.reauthenticate_after_integrity_failure(
                     association_id,
                     amf_ue_ngap_id,
                     ran_ue_ngap_id,
                     plain,
-                    false,
                 )
-                .await
+                .await?;
+                Ok(None)
             }
             IntegrityFailureAction::ServiceReject => {
                 log::warn!(
@@ -10376,7 +10732,31 @@ impl NgapServer {
                 let reject = Self::integrity_failure_service_reject();
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                     .await?;
-                Ok(())
+                Ok(None)
+            }
+            IntegrityFailureAction::SecureEmergencyServiceRequest => {
+                let Some(emergency_psi) = emergency_psi else {
+                    return Ok(None);
+                };
+                self.secure_emergency_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    EmergencyServiceRequest {
+                        emergency_psi,
+                        idle_old_id: None,
+                    },
+                )
+                .await?;
+                Ok(None)
+            }
+            IntegrityFailureAction::ProcessUnverified => {
+                log::info!(
+                    "MAC verification failed for UE {amf_ue_ngap_id} (message type \
+                     0x{msg_type:02x}, security header 0x{sec_hdr:02x}) before the secure \
+                     exchange of NAS messages: processed unverified (TS 24.501 §4.4.4.3)"
+                );
+                Ok(Some(plain.to_vec()))
             }
             IntegrityFailureAction::Discard => {
                 log::warn!(
@@ -10384,9 +10764,257 @@ impl NgapServer {
                      (message type 0x{msg_type:02x}, security header 0x{sec_hdr:02x}), \
                      discarding: TS 24.501 §4.4.4.3 lists no exception for it"
                 );
-                Ok(())
+                Ok(None)
             }
         }
+    }
+
+    /// TS 24.501 §4.4.4.3: authenticate the UE whose REGISTRATION REQUEST `plain`
+    /// failed the integrity check on its current 5G NAS security context, then (once the
+    /// authentication succeeds) run the security mode control procedure with RINMR, so
+    /// the UE sends the whole request again under the new context.
+    ///
+    /// The request is processed as an unprotected one (`integrity_protected = false`),
+    /// which takes no non-cleartext IE from it (§4.4.6). Its cleartext IEs drive the
+    /// procedure (the registration type, the ngKSI the new one must differ from, the
+    /// 5G-GUTI or SUCI the UE is identified by, the UE security capability the SMC
+    /// replays); the IEs the UE sends again in the SECURITY MODE COMPLETE are taken from
+    /// there, verified. Writing them is not the problem; keeping them is: a registered
+    /// context is snapshotted first ([`UeNasContext::reauth_rollback`]), and if the
+    /// authentication does not succeed the snapshot is put back, as the clause requires,
+    /// which also undoes what the request wrote (the registration type, ngKSI, S1 mode,
+    /// RACS bit and UE radio capability ID, UE policy container, UE security capability,
+    /// old 5G-GUTI, follow-on request) and what `start_authentication` wrote (RAND, AUTN,
+    /// HXRES*, ABBA, the new ngKSI).
+    async fn reauthenticate_after_integrity_failure(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        plain: &[u8],
+    ) -> Result<()> {
+        self.keep_context_for_reauthentication(amf_ue_ngap_id);
+        // TS 24.501 §4.4.6: when a protected initial REGISTRATION REQUEST fails
+        // integrity verification, treat it as carrying no NAS message container so
+        // the cleartext IEs trigger re-authentication rather than #95.
+        let stripped;
+        let req_plain = if let Some((span, _)) = registration_request_container(plain) {
+            stripped = {
+                let mut bytes = plain.to_vec();
+                bytes.drain(span);
+                bytes
+            };
+            stripped.as_slice()
+        } else {
+            plain
+        };
+        // integrity_protected = false: the request did NOT verify, so the handler must
+        // treat its contents as cleartext and demand authentication, exactly as it would
+        // for a first registration.
+        self.handle_registration_request_nas(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            req_plain,
+            false,
+        )
+        .await?;
+        // A request the handler refused without starting a procedure (a malformed or
+        // congestion reject, which does not release the connection) leaves nothing to
+        // wait for: the context it may have written to is put back now.
+        self.restore_unless_securing(amf_ue_ngap_id);
+        Ok(())
+    }
+
+    /// Snapshot a registered context before a §4.4.4.3 re-authentication
+    /// ([`UeNasContext::reauth_rollback`]). A second failing request while the first
+    /// re-authentication runs keeps the snapshot from before the first.
+    fn keep_context_for_reauthentication(&mut self, amf_ue_ngap_id: u64) {
+        let had_emergency_context = self.emergency.emergency_context(amf_ue_ngap_id).is_some();
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if s.registered && s.reauth_rollback.is_none() {
+                s.reauth_rollback = Some(Box::new(ReauthRollback {
+                    context: s.clone(),
+                    had_emergency_context,
+                }));
+            }
+        });
+    }
+
+    /// Put the snapshot back when nothing is left running that would take it
+    /// (an authentication or security mode control, T3560, or an identification, T3570).
+    fn restore_unless_securing(&mut self, amf_ue_ngap_id: u64) {
+        let pending = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.reauth_rollback.is_some()
+                    && !matches!(
+                        s.retx,
+                        Some(NasRetx {
+                            timer: NasProcTimer::T3560 | NasProcTimer::T3570,
+                            ..
+                        })
+                    )
+            })
+            .unwrap_or(false);
+        if pending {
+            self.restore_reauth_rollback(amf_ue_ngap_id);
+        }
+    }
+
+    /// #2370 review m5: the UE's emergency PDU session, if it has one: the session
+    /// recorded against its emergency context (#356), and still held.
+    fn emergency_pdu_session(&self, amf_ue_ngap_id: u64) -> Option<u8> {
+        let psi = self
+            .emergency
+            .emergency_context(amf_ue_ngap_id)?
+            .pdu_session_id?;
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .sess_find_by_psi(amf_ue_ngap_id, psi)
+            .is_some()
+            .then_some(psi)
+    }
+
+    /// #2370 review m5, TS 24.501 §4.4.4.3: a SERVICE REQUEST that failed the integrity
+    /// check, from a UE with an emergency PDU session. The AMF "may skip the
+    /// authentication procedure" and go to the security mode control; this one
+    /// authenticates, as it does for a REGISTRATION REQUEST, because the UE's MAC failed
+    /// against the context the AMF holds, and a security mode control on that context
+    /// would fail the same way at the UE. The SECURITY MODE COMMAND carries RINMR (#2404),
+    /// so the SECURITY MODE COMPLETE brings the request back integrity protected
+    /// ([`Self::resume_emergency_service_request`]).
+    ///
+    /// The context is kept as for a re-authenticated registration
+    /// ([`UeNasContext::reauth_rollback`]): an authentication that fails leaves it, its
+    /// sessions and the emergency one among them, as they were (§4.4.4.3 keeps the
+    /// context unchanged for the SERVICE REJECT case too).
+    async fn secure_emergency_service_request(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        pending: EmergencyServiceRequest,
+    ) -> Result<()> {
+        log::warn!(
+            "MAC verification failed for a SERVICE REQUEST from UE {amf_ue_ngap_id}, which \
+             has emergency PDU session {}: authenticating, then security mode control with \
+             RINMR (TS 24.501 §4.4.4.3)",
+            pending.emergency_psi
+        );
+        self.keep_context_for_reauthentication(amf_ue_ngap_id);
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.emergency_service_request = Some(pending);
+        });
+        self.start_authentication(association_id, amf_ue_ngap_id, ran_ue_ngap_id, None)
+            .await?;
+        self.restore_unless_securing(amf_ue_ngap_id);
+        Ok(())
+    }
+
+    /// #2370 review m5: the SECURITY MODE COMPLETE of [`Self::secure_emergency_service_request`].
+    /// RINMR had the UE put "the entire unciphered ... SERVICE REQUEST message" in its NAS
+    /// message container (TS 24.501 §5.4.2.3), so the request's session IEs are read from
+    /// it, now integrity protected. It is then served as the Service Request it is, from
+    /// CM-IDLE or on the UE's NG connection, after "a local release of all non-emergency
+    /// PDU sessions. The emergency PDU session shall not be released" (§4.4.4.3):
+    /// [`emergency_only_session_ies`]. Without a SERVICE REQUEST in the container it is
+    /// served with no session IEs of the UE's own.
+    async fn resume_emergency_service_request(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        nas: &[u8],
+        pending: EmergencyServiceRequest,
+    ) -> Result<()> {
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if matches!(
+                s.retx,
+                Some(NasRetx {
+                    timer: NasProcTimer::T3560,
+                    ..
+                })
+            ) {
+                s.retx = None;
+            }
+        });
+        let replayed = extract_nas_message_container(nas).filter(|m| {
+            m.len() >= 3
+                && m[0] == 0x7E
+                && m[1] == security_header::PLAIN_NAS_MESSAGE
+                && m[2] == message_type::SERVICE_REQUEST
+        });
+        let ies = match &replayed {
+            Some(sr) => service_request_session_ies(sr, &|_: &mut Vec<u8>| {}),
+            None => {
+                log::warn!(
+                    "Security Mode Complete from UE {amf_ue_ngap_id} carries no SERVICE \
+                     REQUEST in its NAS message container; served with no session IEs"
+                );
+                ServiceRequestSessionIes::default()
+            }
+        };
+        let ies = emergency_only_session_ies(ies, pending.emergency_psi);
+        log::info!(
+            "UE {amf_ue_ngap_id}: the SERVICE REQUEST is served after security mode control; \
+             every PDU session but emergency PDU session {} is released locally (TS 24.501 \
+             §4.4.4.3)",
+            pending.emergency_psi
+        );
+        match pending.idle_old_id {
+            Some(old_id) => {
+                let Some(state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
+                    return Ok(());
+                };
+                self.serve_idle_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    old_id,
+                    state,
+                    ies,
+                    Some(pending.emergency_psi),
+                )
+                .await
+            }
+            None => {
+                self.serve_connected_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    ies,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Put back the context a §4.4.4.3 re-authentication kept
+    /// ([`UeNasContext::reauth_rollback`]), if it kept one. Returns whether it did.
+    fn restore_reauth_rollback(&mut self, amf_ue_ngap_id: u64) -> bool {
+        let Some(rollback) = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.reauth_rollback.take())
+            .flatten()
+        else {
+            return false;
+        };
+        let ReauthRollback {
+            context,
+            had_emergency_context,
+        } = *rollback;
+        if !had_emergency_context {
+            self.emergency.release_emergency(amf_ue_ngap_id);
+        }
+        self.ue_auth_state.insert(amf_ue_ngap_id, context);
+        log::info!(
+            "UE {amf_ue_ngap_id}: the re-authentication after an integrity check failure did \
+             not succeed; its 5GMM context and 5G NAS security context are kept unchanged \
+             (TS 24.501 §4.4.4.3)"
+        );
+        true
     }
 
     /// The SERVICE REJECT the §4.4.4.3 exception sends: 5GMM cause #9, plain, because the
@@ -15322,6 +15950,21 @@ impl NgapServer {
         // reachable timer. The check and the idle marking share one store access, so
         // nothing can move the UE between them.
         if let Some(id) = amf_ue_ngap_id {
+            // #2370 review M1: a connection released while a §4.4.4.3 re-authentication
+            // is still running ends that authentication unsuccessfully, so the context it
+            // kept is put back first (TS 24.501 §4.4.4.3).
+            let same_leg = self
+                .ue_auth_state
+                .with_mut(id, |s| {
+                    s.association_id == association_id
+                        && ran_ue_ngap_id.is_none_or(|ran| ran == s.ran_ue_ngap_id)
+                })
+                .unwrap_or(false);
+            if same_leg {
+                self.restore_reauth_rollback(id);
+            }
+        }
+        if let Some(id) = amf_ue_ngap_id {
             let leg = self.ue_auth_state.with_mut(id, |s| {
                 let serving = (s.association_id, s.ran_ue_ngap_id);
                 // The RAN UE NGAP ID is mandatory but criticality ignore (§9.2.2.6):
@@ -16312,6 +16955,12 @@ impl NgapServer {
     /// the UE still holds is released at its SMF first (TS 23.502 §4.2.2.3.2: a
     /// UE context the AMF deletes has its PDU sessions released), off the NGAP
     /// task ([`Self::offload_release_held_sessions`]).
+    ///
+    /// #2370 review M1: a procedure aborted during a §4.4.4.3 re-authentication of a
+    /// registered UE ends the N1 NAS signalling connection only. The 5GMM context and 5G
+    /// NAS security context the UE had are put back unchanged
+    /// ([`UeNasContext::reauth_rollback`]), its PDU sessions are not released, and the
+    /// UE Context Release Command takes it to CM-IDLE as a normal release does.
     async fn abort_release_ue(
         &mut self,
         association_id: u64,
@@ -16319,6 +16968,27 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         nas_cause: u8,
     ) -> Result<()> {
+        if self.restore_reauth_rollback(amf_ue_ngap_id) {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.retx = None);
+            let Some(cmd) = crate::ngap_asn1::build_ue_context_release_command_asn1(
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                ngap_handler::cause_group::NAS,
+                nas_cause as i64,
+            ) else {
+                return Ok(());
+            };
+            // Noted first: a Release Complete that never comes, or a command that cannot
+            // be sent, is completed locally and still takes the UE to CM-IDLE (#923).
+            self.note_release_command(association_id, amf_ue_ngap_id, ran_ue_ngap_id);
+            self.send_to_association(association_id, &cmd).await?;
+            log::info!(
+                "UE Context Release Command sent (UE {amf_ue_ngap_id}, NAS cause {nas_cause}); \
+                 the UE context is kept"
+            );
+            return Ok(());
+        }
         self.offload_release_held_sessions(amf_ue_ngap_id);
         self.release_ue(association_id, amf_ue_ngap_id, ran_ue_ngap_id, nas_cause)
             .await
@@ -22773,6 +23443,28 @@ async fn subscribe_to_udm_sdm(
     Ok(())
 }
 
+/// #2370 review: end the SDM subscription `old` that a registration's new one replaced
+/// (Nudm_SDM_Unsubscribe, TS 29.503 §5.2.2.4.2). Its notifications would carry a token
+/// the UE no longer holds, and the UDM would keep it for as long as this AMF serves the
+/// UE. A failure is logged: the registration has its new subscription either way.
+async fn end_replaced_sdm_subscription(udm_host: &str, udm_port: u16, supi: &str, old: &str) {
+    if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm_host, udm_port, supi, old).await {
+        log::warn!("[{supi}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}");
+    }
+}
+
+/// #2370 review: delete the AM policy association `old` that a registration's new one
+/// replaced (Npcf_AMPolicyControl_Delete, TS 29.507 §4.2.4; TS 23.502 §4.16.3.2). The
+/// PCF would otherwise keep it, and its policy decisions, for a UE that no longer has it.
+/// A failure is logged: the registration has its new association either way.
+async fn end_replaced_am_policy_association(pcf_host: &str, pcf_port: u16, supi: &str, old: &str) {
+    if let Err(e) = crate::sbi_path::call_pcf_am_policy_delete(pcf_host, pcf_port, old).await {
+        log::warn!(
+            "[{supi}] Npcf_AMPolicyControl_Delete({old}) of the replaced association failed: {e}"
+        );
+    }
+}
+
 /// [`amf_instance_id`], for the UECM wire test in `sbi_path`.
 #[cfg(test)]
 pub(crate) fn amf_instance_id_for_tests() -> String {
@@ -23486,6 +24178,27 @@ pub(crate) struct ServiceRequestSessionPlan {
 
 /// Decide the plan from the PSIs the AMF holds, the request's IEs, and the PSIs
 /// the page already carries (which need no second activation).
+/// #2370 review m5, TS 24.501 §4.4.4.3: after a SERVICE REQUEST that failed the
+/// integrity check from a UE with an emergency PDU session, "the network shall perform a
+/// local release of all non-emergency PDU sessions. The emergency PDU session shall not
+/// be released." Put as the request's own session IEs, so the Service Request's plan
+/// ([`plan_service_request_sessions`]) does it:
+/// - the PDU session status keeps the emergency session at most: every other held
+///   session is released, at its SMF too, and the Accept's PDU session status has the UE
+///   release them locally as well (§5.6.1.4.1). An emergency session the UE itself
+///   reports inactive is not kept;
+/// - the Uplink data status asks for the emergency session's user plane at most.
+fn emergency_only_session_ies(
+    ies: ServiceRequestSessionIes,
+    emergency_psi: u8,
+) -> ServiceRequestSessionIes {
+    let keep = 1u16 << emergency_psi;
+    ServiceRequestSessionIes {
+        uplink_data_status: ies.uplink_data_status.map(|u| u & keep),
+        pdu_session_status: Some(ies.pdu_session_status.map_or(keep, |p| p & keep)),
+    }
+}
+
 pub(crate) fn plan_service_request_sessions(
     held: &[u8],
     ies: ServiceRequestSessionIes,
@@ -24889,6 +25602,9 @@ mod tests {
     /// authenticated.
     mod ia0_emergency_tests;
     mod initial_registration_tests;
+    /// #2370: TS 24.501 §4.4.4.3 integrity-failure recovery before `secure_exchange` and
+    /// unconditional discard once `secure_exchange` is established.
+    mod integrity_failure_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
@@ -29439,10 +30155,14 @@ mod tests {
         ngap.ue_auth_state.remove(new_id);
     }
 
-    /// #609: a request whose MAC does not verify does not resume anything
-    /// (TS 24.501 §4.4.6, TS 33.501 §6.4.6). The stored context stays where it is, and
-    /// the request is processed as an unprotected one under the new id, without its
-    /// container and without the stored identity.
+    /// #609: a request whose MAC does not verify is not resumed as verified
+    /// (TS 24.501 §4.4.6, TS 33.501 §6.4.6): no uplink NAS COUNT is committed for it and
+    /// the connection has no secure exchange. #2370: it is not processed as a stranger's
+    /// either. TS 24.501 §4.4.4.3 and TS 33.501 §6.4.6 step 2 ("if the integrity check
+    /// fails, then the AMF shall initiate an authentication procedure") authenticate the
+    /// UE on the context that holds its 5G-GUTI, so that context moves to the new id, as
+    /// a verified request's does, and stays registered whatever the authentication's
+    /// outcome (here the AUSF may or may not answer).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registration_from_cm_idle_failing_its_mac_resumes_nothing() {
         crate::context::amf_context_init(64, 1024, 4096);
@@ -29462,17 +30182,24 @@ mod tests {
             .handle_initial_ue_message(1, &service_request_initial_ue(nas))
             .await;
 
+        assert!(
+            !ngap.ue_auth_state.contains(old_id),
+            "the UE is authenticated on its own context, not a fresh one"
+        );
         let kept = ngap
             .ue_auth_state
-            .get(old_id)
-            .expect("the stored context stays");
-        assert!(kept.cm_idle, "still CM-IDLE");
-        assert_eq!(kept.amf_ue.ul_count, 4, "and no COUNT was committed for it");
+            .get(new_id)
+            .expect("the stored context moved to the new id");
+        assert!(kept.registered, "and stays registered");
+        assert_eq!(
+            kept.amf_ue.supi,
+            Some(format!("imsi-0010100006{:05}", old_id % 100_000)),
+            "the stored identity"
+        );
+        assert_eq!(kept.amf_ue.ul_count, 4, "no COUNT was committed for it");
         assert!(
-            ngap.ue_auth_state
-                .get(new_id)
-                .is_none_or(|s| s.amf_ue.supi.is_none()),
-            "the unverified request takes nothing from the stored context"
+            !kept.secure_exchange,
+            "nothing was verified on this connection"
         );
         ngap.ue_auth_state.remove(old_id);
         ngap.ue_auth_state.remove(new_id);
@@ -43416,9 +44143,14 @@ mod tests {
         // §5.6.1.5).
         assert_eq!(reject, vec![0x7E, 0x00, 0x4D, 0x09], "{reject:02x?}");
 
-        // And the handler reaches that branch for this message type.
+        // And the handler reaches that branch for this message type (before secure exchange).
         assert_eq!(
-            integrity_failure_action(message_type::SERVICE_REQUEST, true),
+            integrity_failure_action(
+                &[0x7E, 0x00, message_type::SERVICE_REQUEST],
+                true,
+                false,
+                false
+            ),
             IntegrityFailureAction::ServiceReject
         );
         let ul_nas = crate::ngap_asn1::UplinkNasTransportData {
@@ -43448,42 +44180,103 @@ mod tests {
         );
     }
 
-    /// Criterion 3, the mapping itself, over its whole domain: the two exceptions and
-    /// nothing else, and neither of them without a security context.
+    /// Criterion 3, the mapping itself, over its whole domain: TS 24.501 §4.4.4.3's
+    /// second list and nothing else, only before `secure_exchange`, and none of it
+    /// without a security context (#2370 review M1 widened it from the two names).
     #[test]
-    fn the_integrity_failure_exceptions_are_exactly_the_two_ts_24_501_names() {
+    fn the_integrity_failure_exceptions_are_exactly_the_ts_24_501_second_list() {
+        let msg = |t: u8| vec![0x7E, 0x00, t];
+        // IDENTITY RESPONSE carrying a SUCI (b)) and carrying an IMEISV (not b)).
+        let mut id_suci = vec![0x7E, 0x00, message_type::IDENTITY_RESPONSE, 0x00, 0x02];
+        id_suci.extend_from_slice(&[0x01, 0x99]);
+        let mut id_imeisv = vec![0x7E, 0x00, message_type::IDENTITY_RESPONSE, 0x00, 0x09];
+        id_imeisv.extend_from_slice(&[0x05; 9]);
+        assert!(identity_response_names_suci(&id_suci));
+        assert!(!identity_response_names_suci(&id_imeisv));
+        let action = |plain: &[u8]| integrity_failure_action(plain, true, false, false);
         assert_eq!(
-            integrity_failure_action(message_type::REGISTRATION_REQUEST, true),
+            action(&msg(message_type::REGISTRATION_REQUEST)),
             IntegrityFailureAction::Reauthenticate
         );
         assert_eq!(
-            integrity_failure_action(message_type::SERVICE_REQUEST, true),
+            action(&msg(message_type::SERVICE_REQUEST)),
             IntegrityFailureAction::ServiceReject
         );
-        // Every other protected type, including the ones a careless reading would add.
-        for msg_type in [
-            message_type::UL_NAS_TRANSPORT,
-            message_type::DEREGISTRATION_REQUEST_FROM_UE,
-            message_type::SECURITY_MODE_COMPLETE,
-            message_type::REGISTRATION_COMPLETE,
-            message_type::CONFIGURATION_UPDATE_COMPLETE,
-            message_type::GMM_STATUS,
+        // m5: a UE with an emergency PDU session is secured and served instead; no other
+        // message type's action depends on it.
+        assert_eq!(
+            integrity_failure_action(&msg(message_type::SERVICE_REQUEST), true, false, true),
+            IntegrityFailureAction::SecureEmergencyServiceRequest
+        );
+        assert_eq!(
+            integrity_failure_action(&msg(message_type::REGISTRATION_REQUEST), true, false, true),
+            IntegrityFailureAction::Reauthenticate
+        );
+        assert_eq!(
+            integrity_failure_action(&msg(message_type::UL_NAS_TRANSPORT), true, false, true),
+            IntegrityFailureAction::Discard
+        );
+        // b) to e) and g): processed unverified.
+        for plain in [
+            id_suci.clone(),
+            msg(message_type::AUTHENTICATION_RESPONSE),
+            msg(message_type::AUTHENTICATION_FAILURE),
+            msg(message_type::SECURITY_MODE_REJECT),
+            msg(message_type::DEREGISTRATION_ACCEPT_TO_UE),
         ] {
             assert_eq!(
-                integrity_failure_action(msg_type, true),
-                IntegrityFailureAction::Discard,
-                "0x{msg_type:02x} has no §4.4.4.3 exception"
+                action(&plain),
+                IntegrityFailureAction::ProcessUnverified,
+                "0x{:02x} is on §4.4.4.3's second list",
+                plain[2]
             );
         }
-        // Without a security context there is nothing the check could have failed
-        // against, so even the excepted types are discarded.
-        for msg_type in [
-            message_type::REGISTRATION_REQUEST,
-            message_type::SERVICE_REQUEST,
+        // f) DEREGISTRATION REQUEST is ignored ("may ignore" when the AMF does not
+        // authenticate first), and every type not on the list is discarded, including
+        // the ones a careless reading would add.
+        for plain in [
+            msg(message_type::DEREGISTRATION_REQUEST_FROM_UE),
+            id_imeisv.clone(),
+            msg(message_type::UL_NAS_TRANSPORT),
+            msg(message_type::SECURITY_MODE_COMPLETE),
+            msg(message_type::REGISTRATION_COMPLETE),
+            msg(message_type::CONFIGURATION_UPDATE_COMPLETE),
+            msg(message_type::GMM_STATUS),
         ] {
             assert_eq!(
-                integrity_failure_action(msg_type, false),
-                IntegrityFailureAction::Discard
+                action(&plain),
+                IntegrityFailureAction::Discard,
+                "0x{:02x} has no §4.4.4.3 exception",
+                plain[2]
+            );
+        }
+        // Once the secure exchange of NAS messages is established (#2373 review / #2370),
+        // every message type -- including the exceptions -- is discarded; and without a
+        // security context there is nothing the check could have failed against.
+        for plain in [
+            msg(message_type::REGISTRATION_REQUEST),
+            msg(message_type::SERVICE_REQUEST),
+            msg(message_type::AUTHENTICATION_RESPONSE),
+            msg(message_type::AUTHENTICATION_FAILURE),
+            msg(message_type::SECURITY_MODE_REJECT),
+            msg(message_type::DEREGISTRATION_ACCEPT_TO_UE),
+            id_suci.clone(),
+            msg(message_type::UL_NAS_TRANSPORT),
+            msg(message_type::DEREGISTRATION_REQUEST_FROM_UE),
+        ] {
+            for emergency in [false, true] {
+                assert_eq!(
+                    integrity_failure_action(&plain, true, true, emergency),
+                    IntegrityFailureAction::Discard,
+                    "0x{:02x} must be discarded once secure_exchange is established",
+                    plain[2]
+                );
+            }
+            assert_eq!(
+                integrity_failure_action(&plain, false, false, true),
+                IntegrityFailureAction::Discard,
+                "0x{:02x} must be discarded without a security context",
+                plain[2]
             );
         }
     }
@@ -43509,11 +44302,13 @@ mod tests {
             user_location_info: Some(test_user_location(0x000001, 1)),
         };
         let plain = [0x7E, 0x00, message_type::UL_NAS_TRANSPORT, 0x00];
-        ngap.handle_integrity_check_failure(1, &ul_nas, &plain, 0x02)
+        let processed = ngap
+            .handle_integrity_check_failure(1, &ul_nas, &plain, 0x02)
             .await
             .expect("discarding is not an error");
+        assert_eq!(processed, None, "nothing is handed back to be processed");
         assert_eq!(
-            integrity_failure_action(message_type::UL_NAS_TRANSPORT, true),
+            integrity_failure_action(&plain, true, false, false),
             IntegrityFailureAction::Discard,
             "a MAC-failed UL NAS TRANSPORT must be discarded, not answered"
         );

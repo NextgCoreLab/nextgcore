@@ -376,7 +376,7 @@ impl NgapServer {
         }
 
         // The UDM: this AMF is the serving AMF now (TS 29.503 §5.3.2.2.2).
-        let udm = self.udm_for_takeover();
+        let udm = self.pinned_udm();
         let token = crate::sbi_path::new_dereg_callback_token();
         let (uecm_supi, uecm_instance, uecm_mcc, uecm_mnc, uecm_amf_id) = (
             supi.clone(),
@@ -811,9 +811,9 @@ impl NgapServer {
         None
     }
 
-    /// The UDM a takeover registers with: `None` resolves it as registration does. Tests
+    /// The UDM a takeover or a registration registers with: `None` resolves it. Tests
     /// pin a stand-in with `udm_override` (the resolution reads process-global state).
-    fn udm_for_takeover(&self) -> Option<(String, u16)> {
+    pub(super) fn pinned_udm(&self) -> Option<(String, u16)> {
         #[cfg(test)]
         if let Some(udm) = &self.udm_override {
             return Some(udm.clone());

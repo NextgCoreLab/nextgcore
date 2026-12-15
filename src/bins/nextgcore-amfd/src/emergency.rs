@@ -429,6 +429,23 @@ impl EmergencyHandler {
         self.active_contexts.remove(&amf_ue_ngap_id).is_some()
     }
 
+    /// Move the emergency context recorded for `old_id` to `new_id`, the AMF-UE-NGAP-ID
+    /// the UE's context moved to (a return from CM-IDLE on a new NG connection). Nothing
+    /// is recorded for `old_id`: nothing changes, and a context under `new_id` stays.
+    /// Returns whether one moved.
+    pub fn rekey(&mut self, old_id: u64, new_id: u64) -> bool {
+        if old_id == new_id {
+            return false;
+        }
+        match self.active_contexts.remove(&old_id) {
+            Some(ctx) => {
+                self.active_contexts.insert(new_id, ctx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The emergency context recorded for `amf_ue_ngap_id`, if any.
     ///
     /// Companion to [`Self::active_count`]: without it the stored context is
@@ -735,5 +752,32 @@ mod tests {
             "the high UE's context must survive the low UE's release"
         );
         assert_eq!(handler.active_count(), 0);
+    }
+
+    /// #2370 review m5: a UE back from CM-IDLE on a new AMF-UE-NGAP-ID keeps its emergency
+    /// context, and with it which PDU session is the emergency one. A rekey for a UE with
+    /// none, or onto itself, changes nothing.
+    #[test]
+    fn rekey_moves_the_emergency_context_to_the_new_id() {
+        let mut handler = EmergencyHandler::new();
+        handler.handle_emergency_registration(10, true);
+        assert!(handler.assign_emergency_pdu_session(10, 5));
+        handler.handle_emergency_registration(30, false);
+
+        assert!(handler.rekey(10, 20));
+        assert!(handler.emergency_context(10).is_none());
+        assert_eq!(
+            handler.emergency_context(20).and_then(|c| c.pdu_session_id),
+            Some(5)
+        );
+        assert!(!handler.rekey(10, 30), "nothing under 10 any more");
+        assert!(
+            handler
+                .emergency_context(30)
+                .is_some_and(|c| c.pdu_session_id.is_none()),
+            "and a context already under the new id is not overwritten"
+        );
+        assert!(!handler.rekey(20, 20));
+        assert_eq!(handler.active_count(), 2);
     }
 }
