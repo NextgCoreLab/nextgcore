@@ -72,18 +72,70 @@ struct PendingCreateBearer {
     answer: Option<(u8, Vec<(u64, u8, u8)>)>,
 }
 
-/// The requests being served, by join id. A process-global, like `sgwc_self()`, whose
-/// tests it shares the serialisation of (`pfcp_path::process_state_test_guard`).
-static PENDING: Mutex<Option<HashMap<u64, PendingCreateBearer>>> = Mutex::new(None);
-static NEXT_JOIN: AtomicU64 = AtomicU64::new(1);
-
-fn with_pending<R>(f: impl FnOnce(&mut HashMap<u64, PendingCreateBearer>) -> R) -> R {
-    let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
+/// What `PENDING` guards: the requests being served, by join id, and the keys of
+/// those taken out of it whose answer is not cached yet.
+#[derive(Default)]
+struct Pending {
+    requests: HashMap<u64, PendingCreateBearer>,
+    /// #2377: the (PGW, sequence number) of each request [`take`] removed from
+    /// `requests` and whose answer to the PGW is not in the S11 response cache yet:
+    /// recorded in the critical section that takes it, and removed when its
+    /// [`Leaving`] is dropped, after the answer is sent (`send_response` caches it
+    /// before the socket send). Without it a request was in neither PENDING nor the
+    /// cache between the take and the answer, and a retransmission arriving then was
+    /// carried out a second time, as #2358 found for HELD. Bounded by `requests`:
+    /// only what was taken from it, while it is being answered.
+    leaving: Vec<(SocketAddr, u32)>,
 }
 
-fn take(join: u64) -> Option<PendingCreateBearer> {
-    with_pending(|p| p.remove(&join))
+/// The requests being served. A process-global, like `sgwc_self()`, whose tests it
+/// shares the serialisation of (`pfcp_path::process_state_test_guard`).
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static NEXT_JOIN: AtomicU64 = AtomicU64::new(1);
+
+fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn with_pending<R>(f: impl FnOnce(&mut HashMap<u64, PendingCreateBearer>) -> R) -> R {
+    f(&mut pending().get_or_insert_with(Pending::default).requests)
+}
+
+/// A request [`take`] removed from PENDING. Its key stays visible to [`in_flight`]
+/// until this is dropped; every exit holds it until the PGW is answered (#2377).
+struct Leaving(PendingCreateBearer);
+
+impl std::ops::Deref for Leaving {
+    type Target = PendingCreateBearer;
+    fn deref(&self) -> &PendingCreateBearer {
+        &self.0
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let key = (self.0.pgw_peer, self.0.pgw_seq);
+        if let Some(p) = pending().as_mut() {
+            if let Some(i) = p.leaving.iter().position(|k| *k == key) {
+                p.leaving.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// Take request `join` out of PENDING, and record its key as leaving in the same
+/// critical section (#2377). The caller holds the result until the PGW is answered.
+fn take(join: u64) -> Option<Leaving> {
+    let taken = {
+        let mut guard = pending();
+        let p = guard.get_or_insert_with(Pending::default);
+        let r = p.requests.remove(&join)?;
+        p.leaving.push((r.pgw_peer, r.pgw_seq));
+        Leaving(r)
+    };
+    // #2377: for the tests, between the take and the answer.
+    crate::context::race_point("create_bearer_taken");
+    Some(taken)
 }
 
 /// Whether the PGW's Create Bearer Request (`pgw_peer`, `pgw_seq`) is still being
@@ -98,6 +150,9 @@ fn take(join: u64) -> Option<PendingCreateBearer> {
 /// time. The caller looked at the cache before this; on a miss here it looks at the
 /// cache again (`gtp_path::handle_datagram`), since an answer cached between the two
 /// is in neither HELD nor PENDING.
+///
+/// #2377: PENDING's exits are kept the same way. A request taken out of PENDING keeps
+/// its key in `leaving` until its answer is cached, so missed here, it is cached.
 pub(crate) fn in_flight(pgw_peer: SocketAddr, pgw_seq: u32) -> bool {
     let key = (pgw_peer, pgw_seq);
     {
@@ -107,9 +162,13 @@ pub(crate) fn in_flight(pgw_peer: SocketAddr, pgw_seq: u32) -> bool {
         }
     }
     crate::context::race_point("create_bearer_in_flight");
-    with_pending(|p| {
-        p.values()
-            .any(|r| r.pgw_peer == pgw_peer && r.pgw_seq == pgw_seq)
+    // #2377: or taken out of PENDING with its answer not cached yet. One critical
+    // section, so a request leaving PENDING is found in one or the other.
+    pending().as_ref().is_some_and(|p| {
+        p.leaving.contains(&key)
+            || p.requests
+                .values()
+                .any(|r| r.pgw_peer == pgw_peer && r.pgw_seq == pgw_seq)
     })
 }
 
@@ -190,8 +249,9 @@ const HOLD_PER_SESSION: usize = 15;
 
 /// At most this many are held in all (#2360): a bound of its own, the size of
 /// `ABANDONED_S5C_CAP` (the abandoned Creates, the other list S5/S8 fills). It does
-/// not follow the number of sessions, which nothing bounds (#2376). Each entry holds
-/// a copy of its request, and each hold walks the list to prune expired entries.
+/// not follow the session limit (set at startup since #2376, from `global.max.ue`),
+/// though the two are equal by default. Each entry holds a copy of its request, and each
+/// hold walks the list to prune expired entries.
 const HOLD_TOTAL: usize = 4096;
 
 /// Create Bearer Requests refused at once at [`HOLD_PER_SESSION`] or [`HOLD_TOTAL`]
@@ -417,7 +477,9 @@ fn refuse_session(sess_id: u64, cause: u8, why: &str) {
 
 /// Test-only: while set, [`sweep_held`] does nothing, so a test can remove a session
 /// whose requests are held without the S11 loop's sweep (every 20 ms) settling them
-/// first. Cleared by [`clear_for_test`].
+/// first. Set only under `pfcp_path::ProcessStateGuard`, and cleared by
+/// [`clear_for_test`] and by that guard's drop (#2411), so a test that panics with it
+/// set does not leave the sweep paused.
 #[cfg(test)]
 pub(crate) static SWEEP_PAUSED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -526,6 +588,12 @@ pub(crate) fn owns_answer(mme_peer: SocketAddr, s11_seq: u32) -> bool {
 #[cfg(test)]
 pub(crate) fn pending_count() -> usize {
     with_pending(|p| p.len())
+}
+
+/// The number of requests taken out of PENDING and not answered yet (tests).
+#[cfg(test)]
+pub(crate) fn leaving_count() -> usize {
+    pending().as_ref().map_or(0, |p| p.leaving.len())
 }
 
 /// A Bearer Context of the PGW's request, as far as this node needs it.
@@ -929,7 +997,7 @@ pub(crate) fn on_pgw_request(
         S11Continuation::CreateBearer { join },
     ) {
         log::error!("Create Bearer Request: the SGW-U rules were not sent: {e}");
-        take(join);
+        let _leaving = take(join);
         remove_bearers_locally(&bearer_ids);
         refuse(server, &pending, gtp_cause::NO_RESOURCES_AVAILABLE);
     }
@@ -946,7 +1014,12 @@ fn remove_bearers_locally(bearer_ids: &[u64]) {
 /// `None` when accepted). On acceptance the request goes on to the MME.
 pub(crate) fn installed(join: u64, refused: Option<u8>) {
     let Some(server) = server() else {
+        // #2377: taken all the same, so the request does not stay in PENDING (where
+        // it would discard every retransmission) with its bearers installed.
         log::error!("S11 server not open: Create Bearer {join} cannot continue");
+        if let Some(p) = take(join) {
+            remove_bearers(p.sess_id, &p.bearer_ids);
+        }
         return;
     };
     let Some(mut p) = with_pending(|m| m.get(&join).cloned()) else {
@@ -958,7 +1031,7 @@ pub(crate) fn installed(join: u64, refused: Option<u8>) {
              {cause}); refused",
             p.pgw_peer
         );
-        take(join);
+        let _leaving = take(join);
         remove_bearers(p.sess_id, &p.bearer_ids);
         refuse(&server, &p, cause);
         return;
@@ -973,7 +1046,7 @@ pub(crate) fn installed(join: u64, refused: Option<u8>) {
         .or(ue.as_ref().and_then(|u| u.mme_addr));
     let (Some(ue), Some(mme_peer)) = (ue, mme) else {
         log::warn!("Create Bearer Request: no MME is recorded for the UE; refused");
-        take(join);
+        let _leaving = take(join);
         remove_bearers(p.sess_id, &p.bearer_ids);
         refuse(&server, &p, gtp_cause::CONTEXT_NOT_FOUND);
         return;
@@ -1025,7 +1098,7 @@ pub(crate) fn installed(join: u64, refused: Option<u8>) {
     );
     if let Err(e) = server.send_request(mme_peer, &relayed, p.sess_id) {
         log::error!("Create Bearer Request relay to MME {mme_peer} failed: {e}");
-        take(join);
+        let _leaving = take(join);
         remove_bearers(p.sess_id, &p.bearer_ids);
         refuse(&server, &p, gtp_cause::SYSTEM_FAILURE);
     }
@@ -1131,7 +1204,7 @@ pub(crate) fn on_mme_answer(server: &GtpcServer, msg: &Gtp2Message, mme_peer: So
         (false, false) => gtp_cause::REQUEST_ACCEPTED_PARTIALLY,
     };
     if accepted.is_empty() {
-        take(join);
+        let _leaving = take(join);
         let bearers: Vec<(Option<u64>, u8, u8)> = outcomes
             .iter()
             .map(|&(id, e, c)| (Some(id), e, c))
@@ -1163,10 +1236,13 @@ pub(crate) fn on_mme_answer(server: &GtpcServer, msg: &Gtp2Message, mme_peer: So
 
 /// Step 4: the SGW-U answered the downlink switch (`refused` as for [`installed`]).
 pub(crate) fn answered_by_sgwu(join: u64, refused: Option<u8>) {
-    let Some(server) = server() else {
+    // #2377: taken before the server is looked up, so with none the request does not
+    // stay in PENDING.
+    let Some(p) = take(join) else {
         return;
     };
-    let Some(p) = take(join) else {
+    let Some(server) = server() else {
+        log::error!("S11 server not open: the PGW's Create Bearer Request cannot be answered");
         return;
     };
     let Some((mut cause, mut outcomes)) = p.answer.clone() else {
@@ -1223,7 +1299,10 @@ pub(crate) fn mme_silent(mme_peer: SocketAddr, s11_seq: u32) {
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
     SWEEP_PAUSED.store(false, Ordering::SeqCst);
-    with_pending(|p| p.clear());
+    if let Some(p) = pending().as_mut() {
+        p.requests.clear();
+        p.leaving.clear();
+    }
     let mut holds = held();
     holds.list.clear();
     holds.taken.clear();
@@ -1244,6 +1323,24 @@ mod tests {
             command: None,
             at: std::time::Instant::now(),
         }
+    }
+
+    /// #2411: a test that panics with the sweep paused, holding the process-state
+    /// guard, does not leave it paused: the guard's drop clears it.
+    #[test]
+    fn a_test_that_panics_with_the_sweep_paused_leaves_it_running() {
+        let paused_then_panicked = std::thread::spawn(|| {
+            let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+            SWEEP_PAUSED.store(true, Ordering::SeqCst);
+            panic!("a test failing between the pause and its cleanup");
+        })
+        .join();
+        assert!(paused_then_panicked.is_err(), "the thread panicked");
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        assert!(
+            !SWEEP_PAUSED.load(Ordering::SeqCst),
+            "the guard's drop resumed the sweep"
+        );
     }
 
     /// #2360 review R1, m4: a flood past the limit is warned of once per

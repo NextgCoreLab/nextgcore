@@ -44,7 +44,7 @@ const SEQ_MASK: u32 = 0x00FF_FFFF;
 /// two retransmissions is the same budget sgwud uses, so the two ends of one interface
 /// do not disagree about how long a message may take.
 const T1: std::time::Duration = std::time::Duration::from_secs(3);
-const N1: u32 = 2;
+pub(crate) const N1: u32 = 2;
 
 /// How often an SGW-C with no association to its SGW-U tries the Association Setup
 /// again (#1001), each attempt with T1/N1 (TS 29.244 §6.2.6.1). The same 10 s smfd
@@ -80,6 +80,26 @@ pub mod pfcp_msg_type {
     pub const SESSION_DELETION_RESPONSE: u8 = 55;
     pub const SESSION_REPORT_REQUEST: u8 = 56;
     pub const SESSION_REPORT_RESPONSE: u8 = 57;
+}
+
+/// The response type that answers request `request_type` (TS 29.244 Table 7.3-1),
+/// or `None` for a type this node never sends as a request.
+fn response_type_of(request_type: u8) -> Option<u8> {
+    match request_type {
+        // Heartbeat, PFD Management, Association Setup/Update/Release, Node Report,
+        // Session Set Deletion, and the four session requests: each answered by the
+        // type after it.
+        1 | 3 | 5 | 7 | 9 | 12 | 14 | 50 | 52 | 54 | 56 => Some(request_type + 1),
+        _ => None,
+    }
+}
+
+/// Whether a response of `resp_type` answers a request that expects `expected`
+/// (#2418 review R1, MAJOR 3). A Version Not Supported Response answers any request
+/// (TS 29.244 §7.2.2.1); any other type is an unexpected response.
+fn answers(expected: Option<u8>, resp_type: u8) -> bool {
+    expected.is_none_or(|t| t == resp_type)
+        || resp_type == pfcp_msg_type::VERSION_NOT_SUPPORTED_RESPONSE
 }
 
 /// Response message types, which complete a pending transaction rather than being
@@ -314,6 +334,12 @@ impl Drop for ProcessStateGuard {
         // answer goes through the process-global one). Cleared here rather than under a
         // second lock: one agreement about both, so there is no lock order to get wrong.
         crate::gtp_path::clear_s11_server_for_test();
+        // #2411: a test that paused the held-request sweep and then panicked before
+        // its own cleanup would leave it paused for every later test in the process.
+        crate::dedicated_bearer::SWEEP_PAUSED.store(false, Ordering::SeqCst);
+        // Likewise a race-point hook a failing test registered and never reached
+        // would run in a later test's path.
+        crate::context::clear_race_points();
     }
 }
 
@@ -375,7 +401,9 @@ pub struct SxaNode {
     /// Our Recovery Time Stamp, reported in every Association Setup and Heartbeat.
     pub recovery_time_stamp: u32,
     seq: AtomicU32,
-    pending: Mutex<HashMap<u32, oneshot::Sender<(u8, Vec<u8>)>>>,
+    /// Outstanding requests by sequence number, with the response type each expects
+    /// (#2418 review R1, MAJOR 3: a response of another type is discarded).
+    pending: Mutex<HashMap<u32, (Option<u8>, oneshot::Sender<(u8, Vec<u8>)>)>>,
     peers: RwLock<HashMap<SocketAddr, SxaPeer>>,
     /// Associated peers, readable synchronously (the S11 dispatch cannot await).
     associated_peers: AtomicUsize,
@@ -521,7 +549,10 @@ impl SxaNode {
         loop {
             attempt += 1;
             let (tx, rx) = oneshot::channel();
-            self.pending.lock().await.insert(seq, tx);
+            self.pending
+                .lock()
+                .await
+                .insert(seq, (response_type_of(msg_type), tx));
 
             if let Err(e) = self.send(msg_type, seid, seq, body, to).await {
                 self.pending.lock().await.remove(&seq);
@@ -947,6 +978,7 @@ impl SxaNode {
                                 crate::sxa_response::dispatch(
                                     req.sess_id,
                                     req.continuation,
+                                    msg_type,
                                     resp_type,
                                     &body,
                                 );
@@ -959,13 +991,28 @@ impl SxaNode {
                                 // The MME is waiting: a transaction that never completes
                                 // must not leave the procedure hanging until its own
                                 // GTP-C timer fires (TS 29.274 §7.6).
-                                // #1285 review: a Create Bearer Request held for this
-                                // establishment cannot be carried out either.
-                                if matches!(req.continuation, S11Continuation::CreateSession { .. })
-                                {
-                                    crate::dedicated_bearer::on_session_failed(req.sess_id);
+                                // #2378: a Create Session's establishment the SGW-U
+                                // never answered abandons the PDN connection, as a
+                                // refused one does; its held Create Bearer Requests
+                                // are refused with it (#1285 review).
+                                match req.continuation {
+                                    S11Continuation::CreateSession { peer, seq, teid } => {
+                                        log::error!(
+                                            "Create Session Response to {peer} carries a \
+                                             failure: the SGW-U never answered ({e})"
+                                        );
+                                        crate::sxa_response::create_session_failed(
+                                            req.sess_id,
+                                            (peer, seq, teid),
+                                            crate::s11_handler::gtp_cause::REMOTE_PEER_NOT_RESPONDING,
+                                            &format!(
+                                                "the SGW-U never answered its establishment \
+                                                 ({e})"
+                                            ),
+                                        );
+                                    }
+                                    other => crate::sxa_response::fail(other, &e.to_string()),
                                 }
-                                crate::sxa_response::fail(req.continuation, &e.to_string());
                             }
                         }
                     });
@@ -1023,8 +1070,27 @@ impl SxaNode {
         );
 
         if is_response_type(msg_type) {
-            if let Some(tx) = self.pending.lock().await.remove(&header.sequence_number) {
-                let _ = tx.send((msg_type, body));
+            let mut pending = self.pending.lock().await;
+            let expected = pending.get(&header.sequence_number).map(|(t, _)| *t);
+            if let Some(expected) = expected {
+                if answers(expected, msg_type) {
+                    if let Some((_, tx)) = pending.remove(&header.sequence_number) {
+                        let _ = tx.send((msg_type, body));
+                    }
+                } else {
+                    // TS 29.244 §7.6.5: "If a PFCP entity receives an unexpected
+                    // response message, for example a message for which there is no
+                    // corresponding outstanding request, it shall discard the message
+                    // and may log an error." The request stays outstanding: its T1
+                    // retransmission can still get the real answer, and N1 still
+                    // bounds it (#2418 review R1, MAJOR 3).
+                    log::error!(
+                        "PFCP response type={msg_type} seq={} from {from} does not answer the \
+                         outstanding request (expects type {}); discarded",
+                        header.sequence_number,
+                        expected.unwrap_or(0)
+                    );
+                }
             } else {
                 log::debug!(
                     "PFCP response type={msg_type} seq={} with no pending transaction",

@@ -2,7 +2,7 @@
 //!
 //! Port of src/sgwc/s11-handler.c - Handlers for GTPv2-C messages from MME
 
-use crate::context::{gtp_interface, sgwc_self, SgwcSess, SgwcUe};
+use crate::context::{gtp_interface, sgwc_self, SgwcContext, SgwcSess, SgwcUe};
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2IeType, Gtp2Message};
 use std::net::Ipv4Addr;
 
@@ -76,6 +76,24 @@ pub fn handle_create_session_request(
     mme_s11_teid: u32,
     ebi: u8,
 ) -> HandlerResult {
+    create_session_in(&sgwc_self(), sgwc_ue, imsi, apn, mme_s11_teid, ebi)
+}
+
+/// [`handle_create_session_request`] on `ctx` (#2376: so its pool limits can be tested
+/// on a context of the test's own).
+///
+/// A context that cannot be added because a pool limit is reached is refused "No
+/// resources available" (TS 29.274 §8.4, Table 8.4-1: the temporary unavailability of
+/// the resources to process the request). A UE this request added is removed again
+/// when its session or bearer cannot be added, so a refusal leaves nothing behind.
+fn create_session_in(
+    ctx: &SgwcContext,
+    sgwc_ue: Option<&SgwcUe>,
+    imsi: &[u8],
+    apn: &str,
+    mme_s11_teid: u32,
+    ebi: u8,
+) -> HandlerResult {
     log::info!("Create Session Request");
 
     // Check SGWC-UE Context
@@ -83,38 +101,37 @@ pub fn handle_create_session_request(
         Some(ue) => ue,
         None => {
             // Create new UE context
-            let ctx = sgwc_self();
-            match ctx.ue_add(imsi) {
-                Some(_) => {
+            let added = match ctx.ue_add(imsi) {
+                Some(ue) => {
                     log::info!("Created new SGWC UE context");
+                    ue
                 }
                 None => {
-                    log::error!("Failed to create SGWC UE context");
-                    return HandlerResult::Error(gtp_cause::CONTEXT_NOT_FOUND);
+                    // The context counted and logged it (#2418 review R1, MINOR 3).
+                    log::debug!("Failed to create SGWC UE context");
+                    return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
                 }
+            };
+            // Update MME S11 TEID, in place (#2288).
+            ctx.ue_modify(added.id, |u| u.mme_s11_teid = mme_s11_teid);
+            log::info!(
+                "    MME_S11_TEID[{}] SGW_S11_TEID[{}]",
+                mme_s11_teid,
+                added.sgw_s11_teid
+            );
+            let result = create_session_continue(ctx, imsi, apn, ebi);
+            if matches!(result, HandlerResult::Error(_))
+                && ctx
+                    .ue_find_by_id(added.id)
+                    .is_some_and(|ue| ue.sess_ids.is_empty())
+            {
+                ctx.ue_remove(added.id);
             }
-            // Re-fetch the UE
-            match ctx.ue_find_by_imsi(imsi) {
-                Some(mut ue) => {
-                    // Update MME S11 TEID, in place (#2288).
-                    ue.mme_s11_teid = mme_s11_teid;
-                    ctx.ue_modify(ue.id, |u| u.mme_s11_teid = mme_s11_teid);
-                    log::info!(
-                        "    MME_S11_TEID[{}] SGW_S11_TEID[{}]",
-                        ue.mme_s11_teid,
-                        ue.sgw_s11_teid
-                    );
-                }
-                None => {
-                    return HandlerResult::Error(gtp_cause::CONTEXT_NOT_FOUND);
-                }
-            }
-            return handle_create_session_continue(imsi, apn, ebi);
+            return result;
         }
     };
 
     // UE exists, update MME TEID
-    let ctx = sgwc_self();
     let mut ue = sgwc_ue.clone();
     ue.mme_s11_teid = mme_s11_teid;
     ctx.ue_modify(ue.id, |u| u.mme_s11_teid = mme_s11_teid);
@@ -126,12 +143,10 @@ pub fn handle_create_session_request(
         ue.sgw_s11_teid
     );
 
-    handle_create_session_continue(imsi, apn, ebi)
+    create_session_continue(ctx, imsi, apn, ebi)
 }
 
-fn handle_create_session_continue(imsi: &[u8], apn: &str, ebi: u8) -> HandlerResult {
-    let ctx = sgwc_self();
-
+fn create_session_continue(ctx: &SgwcContext, imsi: &[u8], apn: &str, ebi: u8) -> HandlerResult {
     let ue = match ctx.ue_find_by_imsi(imsi) {
         Some(ue) => ue,
         None => return HandlerResult::Error(gtp_cause::CONTEXT_NOT_FOUND),
@@ -146,7 +161,7 @@ fn handle_create_session_continue(imsi: &[u8], apn: &str, ebi: u8) -> HandlerRes
     let sess = match ctx.sess_add(ue.id, apn) {
         Some(s) => s,
         None => {
-            log::error!("Failed to add session");
+            log::debug!("Failed to add session");
             return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
         }
     };
@@ -159,7 +174,7 @@ fn handle_create_session_continue(imsi: &[u8], apn: &str, ebi: u8) -> HandlerRes
             b
         }
         None => {
-            log::error!("Failed to add bearer");
+            log::debug!("Failed to add bearer");
             ctx.sess_remove(sess.id);
             return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
         }
@@ -509,15 +524,28 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
         return HandlerResult::Error(gtp_cause::MANDATORY_IE_MISSING);
     }
 
-    let ctx = sgwc_self();
+    allocate_forwarding_tunnels(&sgwc_self(), sgwc_ue, &requested)
+}
+
+/// Allocate the forwarding tunnels a CIDFT Request asks for, in `ctx`.
+///
+/// #2418 review R1, MINOR 2: a tunnel past the tunnel limit (#2376) refuses the whole
+/// request with "No resources available" (TS 29.274 Table 8.4-1), and the tunnels it
+/// already added go. It was skipped: the request was accepted without that
+/// endpoint, or refused 72 when none was added.
+fn allocate_forwarding_tunnels(
+    ctx: &crate::context::SgwcContext,
+    sgwc_ue: &SgwcUe,
+    requested: &[IndirectForwardingRequest],
+) -> HandlerResult {
     let Some(gtpu_addr) = ctx.gtpu_address() else {
         log::error!("No SGW-U GTP-U address configured: cannot allocate forwarding tunnels");
         return HandlerResult::Error(gtp_cause::SYSTEM_FAILURE);
     };
 
-    let mut allocated = 0usize;
-    for req in &requested {
-        let Some(bearer_id) = find_bearer_by_ebi(&ctx, sgwc_ue, req.ebi) else {
+    let mut allocated: Vec<u64> = Vec::new();
+    for req in requested {
+        let Some(bearer_id) = find_bearer_by_ebi(ctx, sgwc_ue, req.ebi) else {
             log::warn!(
                 "CIDFT Request names EBI {} which this UE does not have; skipped",
                 req.ebi
@@ -546,8 +574,16 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
                 continue;
             }
             let Some(mut tunnel) = ctx.tunnel_add(bearer_id, interface_type) else {
-                log::error!("Failed to allocate a forwarding tunnel for EBI {}", req.ebi);
-                continue;
+                log::error!(
+                    "No room for a forwarding tunnel for EBI {}: the CIDFT Request is refused \
+                     and its {} tunnel(s) removed",
+                    req.ebi,
+                    allocated.len()
+                );
+                for id in allocated {
+                    ctx.tunnel_remove(id);
+                }
+                return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
             };
             tunnel.local_teid = ctx.next_gtpu_teid();
             tunnel.local_addr = Some(gtpu_addr);
@@ -570,16 +606,19 @@ pub fn handle_create_indirect_data_forwarding_tunnel_request(
                 t.remote_teid = fresh.remote_teid;
                 t.remote_ip = fresh.remote_ip;
             });
-            allocated += 1;
+            allocated.push(tunnel.id);
         }
     }
 
-    if allocated == 0 {
+    if allocated.is_empty() {
         log::error!("CIDFT Request allocated no forwarding tunnels: rejecting");
         return HandlerResult::Error(gtp_cause::SYSTEM_FAILURE);
     }
 
-    log::info!("Allocated {allocated} indirect data-forwarding tunnel(s)");
+    log::info!(
+        "Allocated {} indirect data-forwarding tunnel(s)",
+        allocated.len()
+    );
     HandlerResult::SendPfcp
 }
 
@@ -778,6 +817,82 @@ mod tests {
         let result = handle_create_session_request(None, 1, &[], &imsi, "internet", 12345, 5);
         // Should create UE and session, return SendPfcp
         matches!(result, HandlerResult::SendPfcp);
+    }
+
+    /// #2376: past the UE limit, a Create Session Request is refused "No resources
+    /// available" (TS 29.274 §8.4), not "Context not found", and adds nothing.
+    #[test]
+    fn a_create_session_past_the_ue_limit_is_refused_no_resources() {
+        use crate::context::PoolLimits;
+        let ctx = SgwcContext::new();
+        ctx.init(PoolLimits {
+            ue: 1,
+            sess: 0,
+            bearer: 0,
+            tunnel: 0,
+        });
+        let a = [0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x01];
+        let b = [0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x02];
+        let first = create_session_in(&ctx, None, &a, "internet", 0xA1, 5);
+        assert!(matches!(first, HandlerResult::SendPfcp), "{first:?}");
+        let past = create_session_in(&ctx, None, &b, "internet", 0xB1, 5);
+        assert!(
+            matches!(
+                past,
+                HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE)
+            ),
+            "{past:?}"
+        );
+        assert_eq!((ctx.ue_count(), ctx.sess_count()), (1, 1));
+        assert!(ctx.ue_find_by_imsi(&b).is_none());
+    }
+
+    /// #2376: past the session limit, a Create Session Request is refused "No
+    /// resources available"; a UE it added for the request goes again, and a UE that
+    /// has a PDN connection already stays.
+    #[test]
+    fn a_create_session_past_the_session_limit_leaves_no_ue_behind() {
+        use crate::context::PoolLimits;
+        let ctx = SgwcContext::new();
+        ctx.init(PoolLimits {
+            ue: 3,
+            sess: 2,
+            bearer: 0,
+            tunnel: 0,
+        });
+        let a = [0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x11];
+        let b = [0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x12];
+        let c = [0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x13];
+        for imsi in [&a, &b] {
+            let r = create_session_in(&ctx, None, imsi, "internet", 0xA1, 5);
+            assert!(matches!(r, HandlerResult::SendPfcp), "{r:?}");
+        }
+        let new_ue = create_session_in(&ctx, None, &c, "internet", 0xC1, 5);
+        assert!(
+            matches!(
+                new_ue,
+                HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE)
+            ),
+            "{new_ue:?}"
+        );
+        assert!(
+            ctx.ue_find_by_imsi(&c).is_none(),
+            "the UE the refused request added is removed"
+        );
+        let ue_a = ctx.ue_find_by_imsi(&a).expect("a");
+        let second_pdn = create_session_in(&ctx, Some(&ue_a), &a, "ims", 0xA2, 6);
+        assert!(
+            matches!(
+                second_pdn,
+                HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE)
+            ),
+            "{second_pdn:?}"
+        );
+        assert!(
+            ctx.ue_find_by_imsi(&a).is_some(),
+            "a UE with a session stays"
+        );
+        assert_eq!((ctx.ue_count(), ctx.sess_count()), (2, 2));
     }
 
     #[test]
@@ -999,6 +1114,54 @@ mod tests {
         assert_ne!(
             ul_ft.teid, dl_ft.teid,
             "the two directions must have distinct endpoints"
+        );
+    }
+
+    /// #2418 review R1, MINOR 2: a CIDFT Request whose second forwarding tunnel is past
+    /// the tunnel limit is refused 73, and the first one goes again. Before, the
+    /// request was accepted with the DL endpoint only.
+    #[test]
+    fn cidft_request_past_the_tunnel_limit_is_refused_no_resources_and_adds_nothing() {
+        let ctx = crate::context::SgwcContext::new();
+        // The default bearer's two tunnels and one forwarding tunnel.
+        ctx.init(crate::context::PoolLimits {
+            ue: 0,
+            sess: 0,
+            bearer: 0,
+            tunnel: 3,
+        });
+        ctx.set_gtpu_address(Some(Ipv4Addr::new(10, 11, 0, 8)));
+        let ue = ctx
+            .ue_add(&[0x48, 0x00, 0x00, 0x00, 0x00, 0x24, 0x18])
+            .unwrap();
+        let sess = ctx.sess_add(ue.id, "internet").unwrap();
+        let bearer = ctx.bearer_add(sess.id).unwrap();
+        {
+            let mut bearer = ctx.bearer_find_by_id(bearer.id).unwrap();
+            bearer.ebi = 5;
+            ctx.bearer_update(&bearer);
+        }
+        let ue = ctx.ue_find_by_id(ue.id).unwrap();
+        let tunnels = ctx.bearer_find_by_id(bearer.id).unwrap().tunnel_ids;
+
+        let requested = parse_indirect_forwarding_request(&cidft_request(5, 0xDDDD, 0xEEEE));
+        assert_eq!(requested.len(), 1);
+        let result = allocate_forwarding_tunnels(&ctx, &ue, &requested);
+        assert!(
+            matches!(
+                result,
+                HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE)
+            ),
+            "refused 73, got {result:?}"
+        );
+        assert_eq!(
+            ctx.bearer_find_by_id(bearer.id).unwrap().tunnel_ids,
+            tunnels,
+            "the forwarding tunnel added first is removed"
+        );
+        assert!(
+            ctx.tunnel_add(bearer.id, 23).is_some(),
+            "its room is free again"
         );
     }
 

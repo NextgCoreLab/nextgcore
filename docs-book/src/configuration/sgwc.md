@@ -44,9 +44,10 @@ Parsed by `src/bins/nextgcore-sgwcd/src/config.rs`. Every field is optional; a m
 |---|---|---|---|
 | `sgwc.pfcp.server[0].address` | string | none | Address this SGW-C presents on Sxa: its PFCP Node ID when `SGWC_PFCP_NODE_IP` is unset (#387). Loopback is the last resort, with a warning. |
 | `sgwc.pfcp.client.sgwu[0].address` / `.port` | string / u16 | `127.0.0.1` / `8805` | The SGW-U this SGW-C associates with and provisions over Sxa. `SGWC_SGWU_ADDR` overrides it. |
+| `global.max.ue` | integer | `1024` | UE limit of the SGW-C's context (#2376); the PDN connection (session), bearer and tunnel limits are 4, 16 and 32 times it (4096, 16384, 32768 by default). Read even without an `sgwc:` section; `0` keeps the default, with a warning. |
 | `sgwc.gtpc.server[0].address` | string | none | Advertised S11/S5-C control-plane address when the S11 socket is bound to a wildcard (the default) and `SGWC_S11_ADVERTISE` is unset (#482). It is **not** used as the GTP-U address; set `SGWC_GTPU_ADVERTISE` to the SGW-U's address. |
 
-Not read: `logger.*` (use `-l/--log-level`) and `global.max.*`.
+Not read: `logger.*` (use `-l/--log-level`) and `global.max.*` other than `global.max.ue`.
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 
@@ -106,7 +107,24 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   bind is loopback unless `NEXTGCORE_METRICS_BIND` is set (#837). The metrics are:
   - `sgwc_up`, `sgwc_pfcp_associations`, `sgwc_ues`;
   - `sgwc_up_path_failures_total`, `sgwc_up_path_recoveries_total`, `sgwc_up_paths_failed`;
-  - `sgwc_up_path_ues_released_total`, `sgwc_up_path_holds_expired_total`.
+  - `sgwc_up_path_ues_released_total`, `sgwc_up_path_holds_expired_total`;
+  - `sgwc_s5_delete_session_relayed_total` (Delete Session Requests relayed to the PGW) and
+    `sgwc_s5_delete_session_accepted_total` (S5/S8 Delete Session Responses with Request
+    accepted);
+  - `sgwc_s5_abandoned_create_evicted_total`: abandoned S5/S8 Create Session Requests forgotten
+    at the cap, whose late answer is no longer deleted at the PGW;
+  - `sgwc_s5_create_bearer_hold_refused_total`: Create Bearer Requests refused at once at the
+    held limit (see below);
+  - `sgwc_pool_limit_refused_total{pool="ue"|"session"|"bearer"|"tunnel"}`: adds refused at the
+    context limits (see below).
+- **Create Bearer Requests during a Create Session** (#1283, #2353, #2360): a PGW's Create
+  Bearer Request for a PDN connection whose Create Session Response has not gone to the MME yet
+  is held, and carried out once it has. At most 15 are held for one PDN connection (the EPS
+  bearer identities there are) and 4096 in all. A request past either limit is refused at once
+  with No resources available (73), or Context not found (64) if its PDN connection went
+  meanwhile, and counted in `sgwc_s5_create_bearer_hold_refused_total`; the first refusal, then
+  at most one per 10 s, is logged at warn. A held request is refused 64 when its PDN connection
+  goes or after 10 s.
 - **Environment variables** (read in `gtp_path.rs` / `pfcp_path.rs` / `main.rs`):
 
   | Variable | Default | Effect |
@@ -125,6 +143,15 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   | `SGWC_RESTART_DELETE_CONTEXTS` | off | `1`/`true`/`yes` deletes contexts when a peer's restart is detected. Off by default because a misfiring heuristic would drop live sessions (#53). |
   | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry traces. |
 
+- **Context limits** (#2376): the SGW-C holds at most 1024 UEs, 4096 PDN connections
+  (sessions), 16384 bearers and 32768 tunnels by default, set at startup from
+  `global.max.ue` (see above). A Create
+  Session Request past one of them is refused with No resources available (73), and the UE
+  context it would have added is not kept. A Create Bearer Request past the bearer or tunnel
+  limit is refused 73 too, and so is a Create Indirect Data Forwarding Tunnel Request past the
+  tunnel limit, with none of its tunnels kept. Each refusal is counted in
+  `sgwc_pool_limit_refused_total` by pool, and logged at warn the first time, then at most once
+  per 10 s per pool.
 - **No advertised GTP-U address means total session rejection.** If the S11 socket is bound to a wildcard and neither `SGWC_S11_ADVERTISE` nor `SGWC_GTPU_ADVERTISE` is set, every Create Session Request is rejected with `NO_RESOURCES_AVAILABLE`.
 - **Rejection semantics on S11** (per TS 29.274 tables cited in `s11_parse.rs` comments): a missing mandatory IE triggers a response with cause `MANDATORY_IE_MISSING` plus the offending IE type; an unknown header TEID gets `CONTEXT_NOT_FOUND`; Bearer Resource, Modify Bearer and Delete Bearer Commands are relayed to the PGW over S5/S8 (#606).
 - **GTPv2-C reliability defaults** come from `Gtp2XactConfig::default()` in `libs/nextgcore-gtp/src/v2/xact.rs`: T3-RESPONSE 3 s, N3-REQUESTS 3, responses cached for 12 s so retransmitted requests are answered identically without creating duplicate sessions. N3 exhaustion marks the peer path `Failed` (TS 29.274 §7.6 per code comment); a changed peer Recovery counter logs a stale-contexts warning and resets the path to `Idle` (TS 23.007 §18 per code comment).

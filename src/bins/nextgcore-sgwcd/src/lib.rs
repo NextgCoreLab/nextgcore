@@ -45,6 +45,7 @@ pub fn render_metrics() -> String {
     up_path::render_metrics(&mut out);
     gtp_path::render_s5_delete_metrics(&mut out);
     dedicated_bearer::render_metrics(&mut out);
+    sgwc_self().render_limit_metrics(&mut out);
     out
 }
 
