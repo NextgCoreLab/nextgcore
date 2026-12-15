@@ -32,12 +32,18 @@ fn note_source_types<'a>(
 /// present on one path and missing on the other.
 fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plane::DataPlanePdr {
     // #2392: every SDF Filter's flow description, compiled into an IpfwRule.
+    // #2393: a flow description is written for the downlink, "from" the remote
+    // end "to" the UE (TS 29.212 §5.4.2); for an uplink PDR (Source Interface
+    // ACCESS) the UP function swaps its source and destination address and port.
+    // CORE, SGi-LAN and CP-function use it as is (TS 29.244 §5.2.1A.2A).
+    let uplink = p.pdi.source_interface == data_plane::SRC_INTF_ACCESS;
     let compiled: Vec<nextgcore_ipfw::IpfwRule> = p
         .pdi
         .sdf_filters
         .iter()
         .filter_map(|f| f.flow_description.as_deref())
         .filter_map(|desc| match nextgcore_ipfw::compile_rule(desc) {
+            Ok(rule) if uplink => Some(rule.copy_and_swap()),
             Ok(rule) => Some(rule),
             Err(e) => {
                 log::warn!("Failed to compile SDF filter '{desc}': {e}");

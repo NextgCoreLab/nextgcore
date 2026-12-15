@@ -15478,6 +15478,16 @@ mod tests {
             .and_then(|(far_id, ..)| far_id)
     }
 
+    /// The PDR an uplink `packet` on TEID 0x1234 matches in session `upf_seid`, by
+    /// the uplink path's own match (`handle_uplink_packet`).
+    fn ul_pdr_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u16> {
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(packet);
+        session
+            .match_tunnel_pdr(0x1234, tuple.as_ref(), None)
+            .map(|m| m.pdr_id)
+    }
+
     /// **#2392.** A PDR with several SDF Filters matches a packet matching any of
     /// them (TS 29.244 Table 7.5.2.2-2 NOTE 4), here the second: a dedicated bearer's
     /// downlink PDR carries one filter per TFT component (smfd `downlink_rules`).
@@ -15529,5 +15539,94 @@ mod tests {
             Some(0x21),
             "a packet matching neither takes the default downlink"
         );
+    }
+
+    /// **#2393.** An uplink PDR's SDF filter is swapped (TS 29.244 §5.2.1A.2A): the
+    /// flow description "permit out 17 from 198.51.100.1 5000 to assigned" is the
+    /// downlink form (TS 29.212 §5.4.2), so on an ACCESS PDR it matches the UE's
+    /// packets TO 198.51.100.1:5000, and nothing else. Before, it was compared as
+    /// received and matched only packets FROM 198.51.100.1:5000, which a UE does
+    /// not send: the uplink SDF PDR never matched its traffic.
+    #[tokio::test]
+    async fn an_uplink_sdf_filter_is_swapped_2393() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x22, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x22, 50, 0, &[filter], 0x22),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let to_remote = ipv4_packet_2392(17, ue, 40000, remote, 5000);
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &to_remote),
+            Some(0x22),
+            "the UE's packet to 198.51.100.1:5000 matches the uplink SDF PDR"
+        );
+        for (what, pkt) in [
+            (
+                "another port",
+                ipv4_packet_2392(17, ue, 40000, remote, 5001),
+            ),
+            (
+                "another host",
+                ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 2], 5000),
+            ),
+            ("TCP", ipv4_packet_2392(6, ue, 40000, remote, 5000)),
+            (
+                "the filter as received (from the remote end)",
+                ipv4_packet_2392(17, remote, 5000, ue, 40000),
+            ),
+        ] {
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &pkt),
+                Some(1),
+                "{what}: the session's default uplink PDR 1"
+            );
+        }
+    }
+
+    /// **#2393.** A downlink (CORE) PDR's filter is applied as is (§5.2.1A.2A): the
+    /// same flow description matches packets from 198.51.100.1:5000 to the UE.
+    #[tokio::test]
+    async fn a_downlink_sdf_filter_is_applied_as_is_2393() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x23, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x23, 50, 1, &[filter], 0x23),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let from_remote = ipv4_packet_2392(17, remote, 5000, ue, 40000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &from_remote), Some(0x23));
+        let swapped = ipv4_packet_2392(17, ue, 40000, remote, 5000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &swapped), None, "not swapped");
     }
 }
