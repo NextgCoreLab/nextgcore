@@ -7851,14 +7851,14 @@ mod tests {
         rig.patch(&id, r#"{"easProf":{"provId":"prov-2317"}}"#);
         assert!(rig.notifs(CB).is_empty());
 
-        // PUT moves it out: reported, with the profile it now has.
+        // PUT moves it out: reported with the profile it now has, marked
+        // DISABLED as a removal is (unavailable to this subscriber).
         rig.put(&id, &prof("AR"));
         let got = rig.notifs(CB);
         assert_eq!(got.len(), 1, "PUT out of the filter: {got:?}");
-        assert_eq!(
-            got[0].1.discovered_eas[0].eas.eas_type.as_deref(),
-            Some("AR")
-        );
+        let gone = &got[0].1.discovered_eas[0].eas;
+        assert_eq!(gone.eas_type.as_deref(), Some("AR"));
+        assert_eq!(gone.status_val.as_deref(), Some("DISABLED"));
 
         // Back in, then the EAS reports itself disabled: a status change.
         rig.put(&id, &prof("V2X"));
@@ -9020,6 +9020,54 @@ mod tests {
                 .contains("OPTIONAL_IE_INCORRECT"));
         }
         auth::clear_auth_jwks();
+    }
+
+    /// #2317 (R1 m6): a DYNAMIC_INFO subscription with no `easDynInfoFilter`
+    /// monitors every EAS for every flag (the labelled interpretation): a
+    /// registration and a removal reach it as status changes (the removal
+    /// `DISABLED`), a change of a flagged member reaches it, and a change of a
+    /// member no flag covers does not.
+    ///
+    /// REVERT-VERIFIED: with the no-filter default reduced to `easStatus`
+    /// only, the KPI change notifies nobody and its assertion fails.
+    #[test]
+    fn a_dynamic_info_subscription_without_a_filter_monitors_every_eas_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const CB: &str = "http://eec-2317-dyn-all/cb";
+        assert_eq!(
+            rig.subscribe(&format!(
+                r#"{{"eecId":"eec-2317-dyn-all","easEventType":"EAS_DYNAMIC_INFO_CHANGE",
+                    "notificationDestination":"{CB}"}}"#
+            ))
+            .status,
+            201
+        );
+        let one = |what: &str| -> types::EasProfile {
+            let got = rig.notifs(CB);
+            assert_eq!(got.len(), 1, "{what}: {got:?}");
+            assert_eq!(got[0].1.event_type, "EAS_DYNAMIC_INFO_CHANGE");
+            got[0].1.discovered_eas[0].eas.clone()
+        };
+        let a = rig
+            .register(r#"{"easProf":{"easId":"eas-2317-dyn-all-a","endPt":{"fqdn":"a.dyn-all"}}}"#);
+        assert_eq!(one("register a").eas_id, "eas-2317-dyn-all-a");
+        let b = rig
+            .register(r#"{"easProf":{"easId":"eas-2317-dyn-all-b","endPt":{"fqdn":"b.dyn-all"}}}"#);
+        assert_eq!(one("register b").eas_id, "eas-2317-dyn-all-b");
+
+        rig.patch(&a, r#"{"easProf":{"svcKpi":{"avail":80}}}"#);
+        assert_eq!(one("svcKpi").svc_kpi.and_then(|k| k.avail), Some(80));
+        rig.patch(&b, r#"{"easProf":{"easFeats":["f"]}}"#);
+        assert_eq!(one("easFeats").eas_feats, Some(vec!["f".to_string()]));
+        // provId is no dynamic-information member.
+        rig.patch(&a, r#"{"easProf":{"provId":"p"}}"#);
+        assert!(rig.notifs(CB).is_empty());
+
+        rig.delete(&b);
+        assert_eq!(one("deregister b").status_val.as_deref(), Some("DISABLED"));
     }
 }
 

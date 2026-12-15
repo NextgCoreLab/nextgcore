@@ -328,7 +328,7 @@ impl EndPoint {
     }
 }
 
-/// `EASServiceKPI` (TS 29.558 §8.1.5.x) — a representative subset.
+/// `EASServiceKPI` (TS 29.558 §8.1.5.x) — every member of the schema.
 ///
 /// The members below whose key `rename_all` would not derive correctly carry an
 /// explicit `rename` to their key in `TS29558_Eees_EASRegistration.yaml`
@@ -1273,8 +1273,11 @@ impl EasDiscoverySubscription {
     /// - a registration the filter selects;
     /// - a removal (deregistration, expiry) of an EAS the filter selected,
     ///   reported [`as_disabled`](EasProfile::as_disabled);
-    /// - an update that moves the EAS into or out of the filter, or changes
-    ///   the status of an EAS the filter selects before and after.
+    /// - an update that moves the EAS into the filter (the new profile), or
+    ///   out of it (the new profile [`as_disabled`](EasProfile::as_disabled):
+    ///   unavailable to this subscriber, reported as a removal is, the same
+    ///   interpretation), or changes the status of an EAS the filter selects
+    ///   before and after.
     ///
     /// `EAS_DYNAMIC_INFO_CHANGE` — a monitored EAS changes a member a
     /// `dynInfoFilter` entry flags. Registration and removal of a monitored
@@ -1290,7 +1293,8 @@ impl EasDiscoverySubscription {
                 EasChange::Removed(p) => self.filter_matches(p).then(|| p.as_disabled()),
                 EasChange::Updated { old, new } => {
                     match (self.filter_matches(old), self.filter_matches(new)) {
-                        (false, true) | (true, false) => Some(new.clone()),
+                        (false, true) => Some(new.clone()),
+                        (true, false) => Some(new.as_disabled()),
                         (true, true) if old.status_differs(new) => Some(new.clone()),
                         _ => None,
                     }
@@ -1722,6 +1726,64 @@ mod tests {
             filter.validate().is_err(),
             "an entry with no member of its own"
         );
+    }
+
+    /// #2319 (R1 m6): `shares_address` — the ACR lookup and the
+    /// `dynInfoFilter.easEndPoint` narrowing rest on it — matches on an equal
+    /// `uri`, an equal `fqdn`, or a shared IPv4 or IPv6 address, and on
+    /// nothing else.
+    #[test]
+    fn shares_address_compares_each_address_form_2319() {
+        use serde_json::json;
+        let ep = |j: serde_json::Value| -> EndPoint { serde_json::from_value(j).unwrap() };
+        let cases = [
+            (
+                json!({"uri":"https://e:8443/a"}),
+                json!({"uri":"https://e:8443/a"}),
+                true,
+            ),
+            (
+                json!({"uri":"https://e:8443/a"}),
+                json!({"uri":"https://e:8443/b"}),
+                false,
+            ),
+            (
+                json!({"fqdn":"e.example"}),
+                json!({"fqdn":"e.example","ipv4Addrs":["192.0.2.1"]}),
+                true,
+            ),
+            (
+                json!({"ipv4Addrs":["192.0.2.1","192.0.2.2"]}),
+                json!({"ipv4Addrs":["192.0.2.2"]}),
+                true,
+            ),
+            (
+                json!({"ipv4Addrs":["192.0.2.1"]}),
+                json!({"ipv4Addrs":["192.0.2.3"]}),
+                false,
+            ),
+            (
+                json!({"ipv6Addrs":["2001:db8::1"]}),
+                json!({"ipv6Addrs":["2001:db8::9","2001:db8::1"]}),
+                true,
+            ),
+            (
+                json!({"ipv6Addrs":["2001:db8::1"]}),
+                json!({"ipv4Addrs":["192.0.2.1"]}),
+                false,
+            ),
+            (
+                json!({"fqdn":"e.example"}),
+                json!({"uri":"https://e.example"}),
+                false,
+            ),
+            (json!({}), json!({}), false),
+        ];
+        for (a, b, want) in cases {
+            let (a, b) = (ep(a), ep(b));
+            assert_eq!(a.shares_address(&b), want, "{a:?} / {b:?}");
+            assert_eq!(b.shares_address(&a), want, "symmetric: {b:?} / {a:?}");
+        }
     }
 
     /// eesd-05: service-area overlap (shared TAI) gates discovery.
