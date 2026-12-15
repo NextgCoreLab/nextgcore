@@ -12941,21 +12941,12 @@ impl NgapServer {
         // #669: and WHICH SMF holds it; #2309: by its NF instance ID too, so a
         // re-created SMF pod at a new IP is still found; #2330: the instance the
         // 201 names as its producer.
-        match resp.smf_authority.as_deref().and_then(split_authority) {
-            Some(endpoint) => {
-                self.sm_context_smfs.insert(
-                    (amf_ue_ngap_id, psi),
-                    SessionSmf {
-                        endpoint,
-                        instance: resp.smf_instance_id.clone(),
-                        shared: resp.smf_shared,
-                    },
-                );
-            }
-            None => {
-                self.sm_context_smfs.remove(&(amf_ue_ngap_id, psi));
-            }
-        }
+        self.record_session_smf(
+            (amf_ue_ngap_id, psi),
+            resp.smf_authority.as_deref(),
+            resp.smf_instance_id.clone(),
+            resp.smf_shared,
+        );
         // #540: also the AmfSess the Namf N1N2MessageTransfer handler
         // and the Service Request's re-activation look the session up
         // in. Before this only `sm_context_refs` was written, so every
@@ -19223,6 +19214,8 @@ impl NgapServer {
             );
             self.sm_context_refs
                 .remove(&(amf_ue_ngap_id, sess.created.pdu_session_id));
+            self.sm_context_smfs
+                .remove(&(amf_ue_ngap_id, sess.created.pdu_session_id));
         }
         self.ue_auth_state.remove(amf_ue_ngap_id);
         {
@@ -19428,6 +19421,14 @@ impl NgapServer {
             self.sm_context_refs.insert(
                 (amf_ue_ngap_id, sess.created.pdu_session_id),
                 sess.created.sm_context_ref.clone(),
+            );
+            // #2375: and the SMF+PGW-C that holds it, or every later exchange for the
+            // session went to SMF_SBI_ADDR, and with several SMFs to the wrong one.
+            self.record_session_smf(
+                (amf_ue_ngap_id, sess.created.pdu_session_id),
+                sess.created.smf_authority.as_deref(),
+                sess.created.smf_instance_id.clone(),
+                sess.created.smf_shared,
             );
             let used = request
                 .sessions
@@ -19692,6 +19693,7 @@ impl NgapServer {
                 .retain(|s| s.created.pdu_session_id != psi);
         }
         self.sm_context_refs.remove(&(amf_ue_ngap_id, psi));
+        self.sm_context_smfs.remove(&(amf_ue_ngap_id, psi));
         let _ = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             state
                 .amf_ue
@@ -19856,6 +19858,7 @@ impl NgapServer {
                     None
                 });
             self.sm_context_refs.remove(&(amf_ue_ngap_id, psi));
+            self.sm_context_smfs.remove(&(amf_ue_ngap_id, psi));
         }
         // The mapped security context is deleted with the UE.
         self.ue_auth_state.remove(amf_ue_ngap_id);
@@ -20790,6 +20793,40 @@ impl NgapServer {
             GmmCause::UeIdentityCannotBeDerivedByTheNetwork as u8,
         )
         .await
+    }
+
+    /// Record the SMF that holds the SM context of `key` (#669): `authority`, where the
+    /// context's 201 came from, and `instance`, the SMF instance that created it (#2309,
+    /// #2330). Every later exchange for the session goes there ([`Self::smf_target_for`]).
+    /// With no usable authority nothing is recorded, and the exchanges go to
+    /// `SMF_SBI_ADDR`.
+    ///
+    /// For a session a CreateSMContext established ([`Self::apply_sm_context_created`]),
+    /// and, since #2375, for one an EPS→5GS handover over N26 moved, whose SMF+PGW-C was
+    /// found by its PGW (TS 23.502 §4.11.1.2.2.2 step 7: "The initial AMF stores an
+    /// association of the PDU Session ID, S-NSSAI and the SMF ID").
+    fn record_session_smf(
+        &mut self,
+        key: (u64, u8),
+        authority: Option<&str>,
+        instance: Option<String>,
+        shared: bool,
+    ) {
+        match authority.and_then(split_authority) {
+            Some(endpoint) => {
+                self.sm_context_smfs.insert(
+                    key,
+                    SessionSmf {
+                        endpoint,
+                        instance,
+                        shared,
+                    },
+                );
+            }
+            None => {
+                self.sm_context_smfs.remove(&key);
+            }
+        }
     }
 
     /// Handle PDU Session Resource Setup Response from gNB
@@ -49844,6 +49881,8 @@ mod eps_to_5gs_tests {
                 sm_context_ref: sm_ref.to_string(),
                 pdu_session_id: psi,
                 allocated_ebis: vec![psi],
+                // #2375: the SMF that answered the create.
+                smf_authority: Some(format!("127.0.0.1:{port}")),
                 ..Default::default()
             },
         }
@@ -49867,6 +49906,12 @@ mod eps_to_5gs_tests {
                 ngap.sm_context_refs.insert(
                     (ue, sess.created.pdu_session_id),
                     sess.created.sm_context_ref.clone(),
+                );
+                ngap.record_session_smf(
+                    (ue, sess.created.pdu_session_id),
+                    sess.created.smf_authority.as_deref(),
+                    sess.created.smf_instance_id.clone(),
+                    sess.created.smf_shared,
                 );
                 if let Some(mut amf_sess) = guard.sess_add(ue, sess.created.pdu_session_id) {
                     amf_sess.sm_context_ref = Some(sess.created.sm_context_ref.clone());
@@ -49996,6 +50041,12 @@ mod eps_to_5gs_tests {
         );
         assert!(ngap.sm_context_refs.contains_key(&(UE, 5)));
         assert!(!ngap.sm_context_refs.contains_key(&(UE, 6)));
+        // #2375: and its SMF, which the session that moved keeps.
+        assert!(ngap.sm_context_smfs.contains_key(&(UE, 5)));
+        assert!(
+            !ngap.sm_context_smfs.contains_key(&(UE, 6)),
+            "the AMF forgets the SMF of the session that did not move"
+        );
         assert_eq!(
             psis_held(UE),
             vec![5],
@@ -50016,6 +50067,7 @@ mod eps_to_5gs_tests {
             "no COMPLETED for a session the MME did not hand over"
         );
         ngap.sm_context_refs.retain(|(ue, _), _| *ue != UE);
+        ngap.sm_context_smfs.retain(|(ue, _), _| *ue != UE);
         let ctx = crate::context::amf_self();
         let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
         for sess in guard.sess_list_for_ue(UE) {
@@ -50076,6 +50128,8 @@ mod eps_to_5gs_tests {
         );
         assert!(!ngap.eps_ho_in_flight.contains_key(&UE));
         assert!(psis_held(UE).is_empty());
+        // #2375: nor the SMF of the session it abandoned.
+        assert!(!ngap.sm_context_smfs.contains_key(&(UE, 6)));
     }
 
     /// A stand-in NRF that knows one SMF, declaring `declared_pgw` as its PGW-C FQDN.
@@ -50799,6 +50853,289 @@ mod eps_to_5gs_tests {
         restore_guami(previous_guami);
     }
 
+    /// What a #2375 stand-in SMF saw: `(URI, JSON body)` of each request.
+    type Seen2375 = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A stand-in SMF for #2375 that names itself `producer` in every answer
+    /// (`3gpp-Sbi-Producer-Id`, TS 29.500 §5.2.3.2.8), as smfd does since #2312.
+    ///
+    /// It creates the EPS→5GS SM context as [`start_smf`] does (PDU session 5,
+    /// reference `2375`). Then, unless `lost`, it answers each hoState step (PREPARED
+    /// with EBI 5 set up), a DEACTIVATED, and a release. A `lost` one answers everything
+    /// but the create with 404 CONTEXT_NOT_FOUND, as an SMF that holds no such context.
+    async fn start_smf_2375(producer: &'static str, lost: bool) -> (SbiServer, u16, Seen2375) {
+        let seen: Seen2375 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let port = addr.port();
+        let server = SbiServer::on_listener(
+            SbiServerConfig::new(format!("127.0.0.1:{port}").parse().unwrap()),
+            listener,
+        );
+        server
+            .start(move |req: SbiRequest| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let uri = req.header.uri.clone();
+                    let body: serde_json::Value = req
+                        .http
+                        .content
+                        .as_deref()
+                        .and_then(|b| serde_json::from_str(b).ok())
+                        .unwrap_or_default();
+                    sink.lock().unwrap().push((uri.clone(), body.clone()));
+                    let mut response = if uri.ends_with("/sm-contexts") {
+                        SbiResponse::with_status(201)
+                            .with_header(
+                                "location",
+                                "http://127.0.0.1/nsmf-pdusession/v1/sm-contexts/2375",
+                            )
+                            .with_body(
+                                serde_json::json!({
+                                    "pduSessionId": 5,
+                                    "sNssai": { "sst": 1, "sd": "000001" },
+                                    "hoState": "PREPARING",
+                                    "n2SmInfo": { "contentId": "n2SmInfo" },
+                                    "n2SmInfoType": "PDU_RES_SETUP_REQ",
+                                    "allocatedEbiList": [{ "epsBearerId": 5,
+                                        "arp": { "priorityLevel": 8, "preemptCap": "NOT_PREEMPT",
+                                                 "preemptVuln": "NOT_PREEMPTABLE" } }],
+                                })
+                                .to_string(),
+                                "application/json",
+                            )
+                            .with_part(SbiPart::with_content(
+                                "n2SmInfo",
+                                "application/vnd.3gpp.ngap",
+                                bytes::Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+                            ))
+                    } else if lost {
+                        // TS 29.502 §6.1.3.3.4.2.2: an SmContextUpdateError.
+                        let error = serde_json::json!({
+                            "error": { "status": 404, "cause": "CONTEXT_NOT_FOUND" },
+                        });
+                        SbiResponse::with_status(404)
+                            .with_body(error.to_string(), "application/json")
+                    } else if uri.ends_with("/release") {
+                        SbiResponse::with_status(204)
+                    } else if let Some(ho_state) = body["hoState"].as_str() {
+                        let mut answer = serde_json::json!({ "hoState": ho_state });
+                        if ho_state == "PREPARED" {
+                            answer["epsBearerSetup"] = serde_json::json!([eps_bearer_setup(5)]);
+                        }
+                        SbiResponse::with_status(200)
+                            .with_body(answer.to_string(), "application/json")
+                    } else {
+                        SbiResponse::with_status(200).with_body(
+                            serde_json::json!({ "upCnxState": body["upCnxState"] }).to_string(),
+                            "application/json",
+                        )
+                    };
+                    response.http.set_producer_nf_instance_id(producer);
+                    response
+                }
+            })
+            .await
+            .expect("SMF stand-in");
+        (server, port, seen)
+    }
+
+    /// Whether the #2375 stand-in saw a request to `/sm-contexts/2375<path>` whose body
+    /// has `key` = `value`, or any such request when `key` is empty.
+    fn saw_2375(seen: &Seen2375, path: &str, key: &str, value: &str) -> bool {
+        let target = format!("/sm-contexts/2375{path}");
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(uri, body)| uri.ends_with(&target) && (key.is_empty() || body[key] == value))
+    }
+
+    /// Waits up to 5 s for the #2375 stand-in to have seen such a request.
+    async fn await_2375(seen: &Seen2375, path: &str, key: &str, value: &str) -> bool {
+        for _ in 0..500 {
+            if saw_2375(seen, path, key, value) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// `SMF_SBI_ADDR`/`SMF_SBI_PORT` naming the stand-in on `port`, removed on drop.
+    /// Hold `nf_cache_test_lock` and then `SMF_ENV_LOCK` (#1711) while it lives.
+    struct SmfSbiAddr2375;
+
+    impl SmfSbiAddr2375 {
+        fn set(port: u16) -> Self {
+            std::env::set_var("SMF_SBI_ADDR", "127.0.0.1");
+            std::env::set_var("SMF_SBI_PORT", port.to_string());
+            Self
+        }
+    }
+
+    impl Drop for SmfSbiAddr2375 {
+        fn drop(&mut self) {
+            std::env::remove_var("SMF_SBI_ADDR");
+            std::env::remove_var("SMF_SBI_PORT");
+        }
+    }
+
+    /// **#2375**: a PDU session moved from EPS over N26 is exchanged with the SMF+PGW-C
+    /// that holds it, not with `SMF_SBI_ADDR`. TS 23.502 §4.11.1.2.2.2 step 7: "The
+    /// initial AMF stores an association of the PDU Session ID, S-NSSAI and the SMF ID."
+    ///
+    /// Two SMFs. `SMF_SBI_ADDR` names the default one, which holds no context for the UE
+    /// and answers 404 CONTEXT_NOT_FOUND. The NRF resolves the PDN connection's PGW-C to
+    /// the other, `smf-2375-pgw`, which creates the SM context and names itself in its
+    /// 201. The handover runs through the target gNB's acknowledge and notify. Then the
+    /// UE goes idle, whose DEACTIVATED (TS 23.502 §4.2.6 step 5) must reach the PGW's
+    /// SMF, and the AMF releases the session (ReleaseSMContext), which must as well.
+    ///
+    /// Before #2375 only the SM context reference was recorded, so both went to the
+    /// default SMF. Its 404, from the configured target for a session with no SMF
+    /// instance, released the live session (#2312).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // CONTEXT_GUARD is held across the awaits on purpose: the AMF context, the NRF
+    // override, the SMF_SBI_ADDR environment and the preparation queue are
+    // process-global.
+    async fn a_session_handed_over_from_eps_is_exchanged_with_its_pgw_smf_2375() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _cache = crate::sbi_path::nf_cache_test_lock().lock().await;
+        let _env = crate::test_support::SMF_ENV_LOCK.lock().await;
+        crate::test_support::init_context();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _ = crate::n26_path::drain_eps_to_5gs_preparations();
+        let previous_guami = serve_guami_999_70();
+
+        let (_default, default_port, default_seen) = start_smf_2375("smf-2375-default", true).await;
+        let (_pgw, pgw_port, pgw_seen) = start_smf_2375("smf-2375-pgw", false).await;
+        let _smf_sbi_addr = SmfSbiAddr2375::set(default_port);
+        let (_nrf, nrf_port, _nrf_rx) = start_nrf(pgw_port, PGW_FQDN).await;
+        crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
+            "http://127.0.0.1:{nrf_port}"
+        )));
+        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
+            .await
+            .expect("N26 socket");
+        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        mme.send_to(
+            &forward_relocation_request([127, 0, 0, 1]),
+            n26.local_addr(),
+        )
+        .await
+        .unwrap();
+        let prep = drained_preparation().await;
+
+        // Steps 9-14 and the execution, as in the end-to-end test above.
+        let mut ngap = NgapServer::new(
+            "127.0.0.1:0".parse().unwrap(),
+            SctpBackend::Userspace,
+            mpsc::channel(64).0,
+        )
+        .await
+        .unwrap();
+        const ASSOC: u64 = 0x2375;
+        let mut session = GnbSession::new(ASSOC, ASSOC, "127.0.0.1:38412".parse().unwrap());
+        session.gnb.gnb_id = GNB_ID;
+        session.gnb.gnb_id_len = 22;
+        session.gnb.gnb_id_presence = true;
+        session.gnb.plmn_id = PlmnId::new("999", "70");
+        ngap.sessions.write().await.insert(ASSOC, session);
+        let (ue, _, _) = ngap
+            .prepare_eps_to_5gs_handover_request(prep)
+            .await
+            .expect("the HandoverRequest is prepared");
+        let ack = crate::gnb_pdus::handover_request_acknowledge(
+            &crate::ngap_types::HandoverRequestAcknowledge {
+                amf_ue_ngap_id: ue,
+                ran_ue_ngap_id: 78,
+                admitted_list: vec![crate::ngap_types::PduSessionResourceAdmittedItemHoAck {
+                    pdu_session_id: 5,
+                    transfer: vec![0x00, 0x03, 0xE0, 0x0A],
+                }],
+                failed_list: None,
+                target_to_source_container: vec![0xC0, 0xFE],
+            },
+        );
+        ngap.handle_handover_request_acknowledge(ASSOC, &ack)
+            .await
+            .unwrap();
+        settle_eps(&mut ngap).await;
+        let response = recv_gtp(&mme).await;
+        assert_eq!(
+            response.header.message_type, 134,
+            "Forward Relocation Response"
+        );
+        let cause =
+            Gtp2CauseIe::decode(&response.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value)
+                .unwrap();
+        assert_eq!(cause.cause, 16, "Request accepted");
+        let notify = crate::gnb_pdus::handover_notify(&crate::ngap_types::HandoverNotify {
+            amf_ue_ngap_id: ue,
+            ran_ue_ngap_id: 78,
+            user_location_info: crate::ngap_types::UserLocationInformation::Nr {
+                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                nr_cell_identity: 0x1A2001,
+                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                tai_tac: [0, 0, 1],
+            },
+        });
+        ngap.handle_handover_notify(ASSOC, &notify).await.unwrap();
+        assert_eq!(
+            recv_gtp(&mme).await.header.message_type,
+            135,
+            "Forward Relocation Complete Notification"
+        );
+        assert!(
+            await_2375(&pgw_seen, "/modify", "hoState", "COMPLETED").await,
+            "the PGW's SMF is told COMPLETED"
+        );
+
+        // The UE goes idle: the AN release's DEACTIVATED.
+        ngap.deactivate_up_connections(ue).await;
+        settle_eps(&mut ngap).await;
+        assert!(
+            ngap.sm_context_refs.contains_key(&(ue, 5)) && psis_held(ue) == vec![5],
+            "the session is kept: no 404 from SMF_SBI_ADDR's SMF releases it"
+        );
+        assert!(
+            await_2375(&pgw_seen, "/modify", "upCnxState", "DEACTIVATED").await,
+            "the DEACTIVATED reaches the PGW's SMF"
+        );
+
+        // The AMF releases the session.
+        ngap.release_all_pdu_sessions(ue).await;
+        settle_eps(&mut ngap).await;
+        assert!(
+            await_2375(&pgw_seen, "/release", "", "").await,
+            "the ReleaseSMContext reaches the PGW's SMF"
+        );
+        assert_eq!(
+            *default_seen.lock().unwrap(),
+            Vec::new(),
+            "SMF_SBI_ADDR's SMF is never asked about the session"
+        );
+        assert_eq!(
+            ngap.sm_context_smfs.get(&(ue, 5)),
+            Some(&SessionSmf {
+                endpoint: ("127.0.0.1".to_string(), pgw_port),
+                instance: Some("smf-2375-pgw".to_string()),
+                shared: false,
+            }),
+            "the session's SMF: where it was created, and the instance its 201 names"
+        );
+
+        crate::sbi_path::set_pgw_discovery_nrf_for_test(None);
+        ngap.forget_ue(ue);
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        for sess in guard.sess_list_for_ue(ue) {
+            guard.sess_remove(sess.id);
+        }
+        drop(guard);
+        restore_guami(previous_guami);
+    }
+
     /// Step 3's rule: a PDN connection whose SMF cannot be identified is not moved, and a
     /// request that moves nothing is refused to the MME rather than accepted empty.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -51128,6 +51465,8 @@ mod eps_to_5gs_tests {
         let previous_guami = serve_guami_999_70();
         let (n26, mme, mut ngap, amf_ue_ngap_id, mut smf_rx, _smf, _nrf) =
             prepared_handover().await;
+        // #2375: the session's SMF is recorded with it.
+        assert!(ngap.sm_context_smfs.contains_key(&(amf_ue_ngap_id, 5)));
 
         let ack = crate::gnb_pdus::handover_request_acknowledge(
             &crate::ngap_types::HandoverRequestAcknowledge {
@@ -51206,6 +51545,8 @@ mod eps_to_5gs_tests {
         assert!(ngap.eps_ho_in_flight.is_empty());
         assert!(ngap.ue_auth_state.get(amf_ue_ngap_id).is_none());
         assert!(!ngap.sm_context_refs.contains_key(&(amf_ue_ngap_id, 5)));
+        // #2375: nor the SMF recorded for it.
+        assert!(!ngap.sm_context_smfs.contains_key(&(amf_ue_ngap_id, 5)));
         assert!(crate::context::amf_self()
             .read()
             .unwrap()
