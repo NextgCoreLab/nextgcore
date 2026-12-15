@@ -43,7 +43,7 @@ use bytes::Bytes;
 use nextgcore_gtp::v2::header::Gtp2MessageType;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
 
-use crate::context::{sgwc_self, IpAddr as TunnelIp};
+use crate::context::{sgwc_self, IpAddr as TunnelIp, SgwcSess};
 use crate::gtp_path::GtpcServer;
 use crate::pfcp_path::{self, S11Continuation};
 use crate::s11_build::{self, f_teid_interface};
@@ -89,14 +89,28 @@ fn take(join: u64) -> Option<PendingCreateBearer> {
 /// Whether the PGW's Create Bearer Request (`pgw_peer`, `pgw_seq`) is still being
 /// served. A retransmission of it is then discarded (TS 29.274 §7.6): this node's own
 /// legs retransmit on their own.
+///
+/// #2358: HELD is looked at before PENDING. A held request goes from HELD's `list` to
+/// its `taken` record in one critical section, and leaves `taken` only once it is in
+/// PENDING, held again, or answered. So a request this look misses in HELD is already
+/// in PENDING when PENDING is looked at, or its answer is in the S11 response cache;
+/// the other order could miss it in both, and carry a retransmission out a second
+/// time. The caller looked at the cache before this; on a miss here it looks at the
+/// cache again (`gtp_path::handle_datagram`), since an answer cached between the two
+/// is in neither HELD nor PENDING.
 pub(crate) fn in_flight(pgw_peer: SocketAddr, pgw_seq: u32) -> bool {
+    let key = (pgw_peer, pgw_seq);
+    {
+        let holds = held();
+        if holds.list.iter().any(|h| h.key() == key) || holds.taken.contains(&key) {
+            return true;
+        }
+    }
+    crate::context::race_point("create_bearer_in_flight");
     with_pending(|p| {
         p.values()
             .any(|r| r.pgw_peer == pgw_peer && r.pgw_seq == pgw_seq)
-    }) || held()
-        .list
-        .iter()
-        .any(|h| h.pgw_peer == pgw_peer && h.msg.header.sequence_number == pgw_seq)
+    })
 }
 
 /// A Create Bearer Request for a session whose Sxa establishment is still in
@@ -115,28 +129,201 @@ struct Held {
     at: std::time::Instant,
 }
 
+impl Held {
+    /// The request's identity on S5/S8-C: the PGW and its sequence number.
+    fn key(&self) -> (SocketAddr, u32) {
+        (self.pgw_peer, self.msg.header.sequence_number)
+    }
+}
+
 /// What `HELD` guards. One lock, so that a request's hold decision and an
 /// establishment's drain are one critical section each (#2353).
 struct Holds {
     list: Vec<Held>,
+    /// #2358: the requests taken out of `list` (by the drain, a refusal, or the
+    /// HOLD_MAX pruning) whose next place does not hold them yet: PENDING, `list`
+    /// again, or their answer in the S11 response cache. Recorded in the critical
+    /// section that takes them, and removed by [`settled`] once that place holds
+    /// them. Without it a request was in neither HELD nor PENDING while the drain
+    /// carried it out, and a retransmission arriving then was carried out a second
+    /// time. Bounded by `list`: only what was taken from it.
+    taken: Vec<(SocketAddr, u32)>,
     /// The sessions whose Sxa establishment for a Create Session has been sent and
     /// not yet drained (#2353): from just before the PFCP request leaves until
-    /// `on_session_established` drains, `on_session_failed` runs, or the session goes
-    /// (the sweep). The SGW-U's SEID is stored before the Create Session Response
-    /// goes to the MME, so a request for one of these sessions is held even when the
-    /// SEID is there; the drain, after that response, carries it out. Bounded by the
-    /// establishments in flight.
+    /// `on_session_established` drains, `on_session_failed` or
+    /// `on_session_unanswered` runs, or the session goes (the sweep). The SGW-U's
+    /// SEID is stored before the Create Session Response goes to the MME, so a
+    /// request for one of these sessions is held even when the SEID is there; the
+    /// drain, after that response, carries it out. Every arm of the establishment's
+    /// answer clears its session's mark (#2359), so in normal running these are the
+    /// establishments in flight; the sweep bounds them by the sessions there are.
     awaiting_drain: BTreeSet<u64>,
+}
+
+impl Holds {
+    /// Take the held requests `which` selects out of `list`, and record each in
+    /// `taken` in the same critical section (#2358).
+    fn take_out(&mut self, which: impl Fn(&Held) -> bool) -> Vec<Held> {
+        let (out, kept): (Vec<_>, Vec<_>) = self.list.drain(..).partition(which);
+        self.list = kept;
+        self.taken.extend(out.iter().map(Held::key));
+        out
+    }
 }
 
 static HELD: Mutex<Holds> = Mutex::new(Holds {
     list: Vec::new(),
+    taken: Vec::new(),
     awaiting_drain: BTreeSet::new(),
 });
 
 /// How long a held request may wait for its session's establishment: well
 /// within the PGW's S5/S8 transaction.
 const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// At most this many Create Bearer Requests are held for one session (#2360): as
+/// many as there are EPS bearer identities (1 to 15, TS 24.301 §9.3.2). Each request
+/// asks for at least one bearer, and the session's default bearer already has an
+/// identity, so a PGW with more requests in flight for one PDN connection is asking
+/// for bearers the UE cannot have.
+const HOLD_PER_SESSION: usize = 15;
+
+/// At most this many are held in all (#2360): a bound of its own, the size of
+/// `ABANDONED_S5C_CAP` (the abandoned Creates, the other list S5/S8 fills). It does
+/// not follow the number of sessions, which nothing bounds (#2376). Each entry holds
+/// a copy of its request, and each hold walks the list to prune expired entries.
+const HOLD_TOTAL: usize = 4096;
+
+/// Create Bearer Requests refused at once at [`HOLD_PER_SESSION`] or [`HOLD_TOTAL`]
+/// (#2360 review R1, m4): "No resources available", or "Context not found" for a
+/// session gone meanwhile.
+pub static HOLD_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// At most one warning per this interval for those refusals, however fast a PGW
+/// sends; the others are logged at debug.
+const HOLD_REFUSED_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+static HOLD_REFUSED_LAST_WARN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a refusal at the limit, at `now`, is logged at warn: the first, then at
+/// most one per [`HOLD_REFUSED_WARN_EVERY`].
+fn warn_hold_refused(now: std::time::Instant) -> bool {
+    let mut last = HOLD_REFUSED_LAST_WARN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    due(&mut last, now, HOLD_REFUSED_WARN_EVERY)
+}
+
+/// Whether `now` is `every` or more after `last`, or there is no `last`; if so, `now`
+/// becomes `last`.
+fn due(
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    every: std::time::Duration,
+) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Prometheus lines for this module's counters.
+pub(crate) fn render_metrics(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(
+        out,
+        "# HELP sgwc_s5_create_bearer_hold_refused_total Create Bearer Requests for a \
+         session being established refused at once, past the held limit\n\
+         # TYPE sgwc_s5_create_bearer_hold_refused_total counter\n\
+         sgwc_s5_create_bearer_hold_refused_total {}",
+        HOLD_REFUSED_TOTAL.load(Ordering::Relaxed)
+    );
+}
+
+/// Why a Create Bearer Request cannot be held (#2360).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldFull {
+    /// [`HOLD_PER_SESSION`] are held for its session.
+    Session,
+    /// [`HOLD_TOTAL`] are held.
+    Total,
+}
+
+impl std::fmt::Display for HoldFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HoldFull::Session => write!(
+                f,
+                "{HOLD_PER_SESSION} requests are held for it already, the most it can use"
+            ),
+            HoldFull::Total => write!(
+                f,
+                "{HOLD_TOTAL} requests are held already, the most this SGW-C holds"
+            ),
+        }
+    }
+}
+
+/// Why a Create Bearer Request is held rather than carried out (#2363): the hold
+/// decision tells these apart, and its log line says which applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldReason {
+    /// The SGW-U has not given the session its SEID yet (#1283).
+    NoSeid,
+    /// The SEID is stored, but the session's Create Session Response has not gone
+    /// out: its drain has not run (#2353).
+    AwaitingDrain,
+    /// The session no longer exists; the sweep refuses the request.
+    Gone,
+}
+
+impl HoldReason {
+    /// The session's state, without what becomes of the request.
+    fn state(self) -> &'static str {
+        match self {
+            HoldReason::NoSeid => "is still being established (no SGW-U SEID yet)",
+            HoldReason::AwaitingDrain => {
+                "is still being established (SGW-U SEID stored, Create Session Response \
+                 not sent yet)"
+            }
+            HoldReason::Gone => "no longer exists",
+        }
+    }
+}
+
+/// The hold's log line: the state, and for a gone session what settles the request.
+impl std::fmt::Display for HoldReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.state())?;
+        if *self == HoldReason::Gone {
+            f.write_str(" (the sweep refuses the request)")?;
+        }
+        Ok(())
+    }
+}
+
+/// The hold decision (#1283, #2353) on `fresh`, the session as it is now: `None` when
+/// the request is carried out now, or why it is held.
+fn hold_reason(fresh: Option<&SgwcSess>, awaiting_drain: &BTreeSet<u64>) -> Option<HoldReason> {
+    match fresh {
+        None => Some(HoldReason::Gone),
+        Some(s) if s.sgwu_sxa_seid == 0 => Some(HoldReason::NoSeid),
+        Some(s) if awaiting_drain.contains(&s.id) => Some(HoldReason::AwaitingDrain),
+        Some(_) => None,
+    }
+}
+
+/// Whether `list` has room for another request held for session `sess_id` (#2360).
+fn room_for(list: &[Held], sess_id: u64) -> Result<(), HoldFull> {
+    if list.len() >= HOLD_TOTAL {
+        return Err(HoldFull::Total);
+    }
+    if list.iter().filter(|h| h.sess_id == sess_id).count() >= HOLD_PER_SESSION {
+        return Err(HoldFull::Session);
+    }
+    Ok(())
+}
 
 fn held() -> std::sync::MutexGuard<'static, Holds> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
@@ -154,21 +341,17 @@ pub(crate) fn establishment_not_sent(sess_id: u64) {
     held().awaiting_drain.remove(&sess_id);
 }
 
-/// Session `sess_id`'s Sxa establishment succeeded: its held Create Bearer
-/// Requests are carried out now (#1283).
-pub(crate) fn on_session_established(sess_id: u64) {
+/// Session `sess_id`'s Sxa establishment succeeded and the MME has its Create
+/// Session Response, sent on `server`: its held Create Bearer Requests are carried
+/// out now (#1283), on that same server (#2359: before, the drain looked the server
+/// up again, and with none it dropped what it had taken, unanswered).
+pub(crate) fn on_session_established(server: &GtpcServer, sess_id: u64) {
     let ready: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
-        let (ready, kept): (Vec<_>, Vec<_>) =
-            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
-        holds.list = kept;
-        ready
+        holds.take_out(|h| h.sess_id == sess_id)
     };
     crate::context::race_point("held_drained");
-    let Some(server) = server() else {
-        return;
-    };
     for h in ready {
         log::info!(
             "Create Bearer Request from PGW {} (seq {}): session {sess_id} is established; \
@@ -176,23 +359,68 @@ pub(crate) fn on_session_established(sess_id: u64) {
             h.pgw_peer,
             h.msg.header.sequence_number
         );
-        on_pgw_request(&server, &h.msg, h.pgw_peer, h.command);
+        on_pgw_request(server, &h.msg, h.pgw_peer, h.command);
+        // Pending, held again, or answered now (#2358).
+        settled(h.key());
+    }
+}
+
+/// The request `key`, taken out of `HELD`'s list, is now held by its next place:
+/// PENDING, the list again, or the response cache (#2358).
+fn settled(key: (SocketAddr, u32)) {
+    let mut holds = held();
+    if let Some(i) = holds.taken.iter().position(|k| *k == key) {
+        holds.taken.swap_remove(i);
     }
 }
 
 /// Session `sess_id` failed or went before its establishment completed: its
 /// held Create Bearer Requests are refused "Context not found" (#1283).
 pub(crate) fn on_session_failed(sess_id: u64) {
+    refuse_session(
+        sess_id,
+        gtp_cause::CONTEXT_NOT_FOUND,
+        "was never established",
+    );
+}
+
+/// Session `sess_id` is established, but its Create Session Response could not be
+/// sent to the MME (#2359). The response is cached, so the MME's retransmission of
+/// its request is answered and the session is kept; but nothing tells when the MME
+/// has it, so a held Create Bearer Request relayed now could reach the MME first
+/// (#1283). They are refused "System failure", as a failed S11 relay of one is
+/// (`installed`), and the PGW can activate the bearer again later.
+///
+/// This orders only what is held now: the drain mark is cleared too, so a Create
+/// Bearer Request that arrives later, under a new sequence number, is carried out at
+/// once and can reach the MME before the cached Create Session Response does (on the
+/// MME's retransmission of its request, one T3 later). The #1283 ordering lapses for
+/// that T3 (review R1, m1).
+pub(crate) fn on_session_unanswered(sess_id: u64) {
+    refuse_session(
+        sess_id,
+        gtp_cause::SYSTEM_FAILURE,
+        "is established, but its Create Session Response could not be sent to the MME",
+    );
+}
+
+/// Forget session `sess_id`'s establishment, and refuse its held requests with
+/// `cause`.
+fn refuse_session(sess_id: u64, cause: u8, why: &str) {
     let gone: Vec<Held> = {
         let mut holds = held();
         holds.awaiting_drain.remove(&sess_id);
-        let (gone, kept): (Vec<_>, Vec<_>) =
-            holds.list.drain(..).partition(|h| h.sess_id == sess_id);
-        holds.list = kept;
-        gone
+        holds.take_out(|h| h.sess_id == sess_id)
     };
-    refuse_held(gone);
+    refuse_held(gone, cause, why);
 }
+
+/// Test-only: while set, [`sweep_held`] does nothing, so a test can remove a session
+/// whose requests are held without the S11 loop's sweep (every 20 ms) settling them
+/// first. Cleared by [`clear_for_test`].
+#[cfg(test)]
+pub(crate) static SWEEP_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Settle what nothing else will (#1285 review), from the S11 T3 loop: a held
 /// request whose session is gone (a Delete Session or a detach during the
@@ -207,23 +435,21 @@ pub(crate) fn on_session_failed(sess_id: u64) {
 /// It also forgets the establishment of a session that went without a drain or a
 /// failure (#2353), which keeps `awaiting_drain` bounded by the sessions there are.
 pub(crate) fn sweep_held() {
+    #[cfg(test)]
+    if SWEEP_PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
     let ctx = sgwc_self();
     let gone: Vec<Held> = {
         let mut holds = held();
         if holds.list.is_empty() && holds.awaiting_drain.is_empty() {
             return;
         }
-        holds
-            .awaiting_drain
-            .retain(|&id| ctx.sess_find_by_id(id).is_some());
-        let (gone, kept): (Vec<_>, Vec<_>) = holds
-            .list
-            .drain(..)
-            .partition(|h| h.at.elapsed() >= HOLD_MAX || ctx.sess_find_by_id(h.sess_id).is_none());
-        holds.list = kept;
-        gone
+        // #2362: under HELD, so an existence check, not a copy of each session.
+        holds.awaiting_drain.retain(|&id| ctx.sess_exists(id));
+        holds.take_out(|h| h.at.elapsed() >= HOLD_MAX || !ctx.sess_exists(h.sess_id))
     };
-    refuse_held(gone);
+    refuse_held(gone, gtp_cause::CONTEXT_NOT_FOUND, "was never established");
 }
 
 /// Make every held request `by` older. Test-only.
@@ -246,29 +472,47 @@ pub(crate) fn awaiting_drain_count() -> usize {
     held().awaiting_drain.len()
 }
 
-fn refuse_held(gone: Vec<Held>) {
-    let Some(server) = server() else {
-        return;
-    };
+/// The number of requests taken out of the held list and not settled yet (tests).
+#[cfg(test)]
+pub(crate) fn taken_count() -> usize {
+    held().taken.len()
+}
+
+/// Refuse requests taken out of `HELD` (`take_out`) with `cause`, because their
+/// session `why`, and settle each once its answer is cached (#2358). With no S11
+/// server nothing can be answered; they are settled all the same.
+fn refuse_held(gone: Vec<Held>, cause: u8, why: &str) {
+    let server = server();
     for h in gone {
-        log::warn!(
-            "Create Bearer Request from PGW {} (seq {}): session {} was never established; \
-             refused 64",
-            h.pgw_peer,
-            h.msg.header.sequence_number,
-            h.sess_id
-        );
-        let pgw_teid = h.pgw_teid;
-        let cause = gtp_cause::CONTEXT_NOT_FOUND;
-        answer_pgw(
-            &server,
-            h.pgw_peer,
-            h.msg.header.sequence_number,
-            pgw_teid,
-            cause,
-            &[(None, 0, cause)],
-        );
-        fail_command(&server, h.command, &h.msg, cause);
+        crate::context::race_point("held_refused");
+        match &server {
+            Some(server) => {
+                log::warn!(
+                    "Create Bearer Request from PGW {} (seq {}): session {} {why}; refused \
+                     {cause}",
+                    h.pgw_peer,
+                    h.msg.header.sequence_number,
+                    h.sess_id
+                );
+                answer_pgw(
+                    server,
+                    h.pgw_peer,
+                    h.msg.header.sequence_number,
+                    h.pgw_teid,
+                    cause,
+                    &[(None, 0, cause)],
+                );
+                fail_command(server, h.command, &h.msg, cause);
+            }
+            None => log::error!(
+                "Create Bearer Request from PGW {} (seq {}): session {} {why}, and with no \
+                 S11 server open it cannot be refused",
+                h.pgw_peer,
+                h.msg.header.sequence_number,
+                h.sess_id
+            ),
+        }
+        settled(h.key());
     }
 }
 
@@ -523,40 +767,73 @@ pub(crate) fn on_pgw_request(
     // the drain done or is found by it.
     let unestablished = sess.sgwu_sxa_seid == 0;
     crate::context::race_point("create_bearer_hold");
-    let (ready, expired) = {
+    let (ready, expired, full) = {
         let mut holds = held();
-        let ready = ctx
-            .sess_find_by_id(sess.id)
-            .filter(|s| s.sgwu_sxa_seid != 0 && !holds.awaiting_drain.contains(&s.id));
-        match ready {
-            Some(ready) => (Some(ready), Vec::new()),
+        let fresh = ctx.sess_find_by_id(sess.id);
+        match hold_reason(fresh.as_ref(), &holds.awaiting_drain) {
+            None => (fresh, Vec::new(), None),
             // Still being established, or gone: held. If it went, the sweep refuses
             // the request.
-            None => {
-                // Logged under the lock, so it precedes the drain's "carried out now".
-                log::info!(
-                    "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} is \
-                     still being established; held",
-                    sess.id
-                );
-                let (old, kept): (Vec<_>, Vec<_>) = holds
-                    .list
-                    .drain(..)
-                    .partition(|h| h.at.elapsed() >= HOLD_MAX);
-                holds.list = kept;
-                holds.list.push(Held {
-                    sess_id: sess.id,
-                    pgw_teid: sess.pgw_s5c_teid,
-                    msg: msg.clone(),
-                    pgw_peer,
-                    command,
-                    at: std::time::Instant::now(),
-                });
-                (None, old)
+            Some(reason) => {
+                let old = holds.take_out(|h| h.at.elapsed() >= HOLD_MAX);
+                // #2360: within the limits, after what expired is out.
+                let full = room_for(&holds.list, sess.id).err();
+                if full.is_none() {
+                    // Logged under the lock, so it precedes the drain's "carried out
+                    // now". #2363: with the case that applied.
+                    log::info!(
+                        "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} \
+                         {reason}; held",
+                        sess.id
+                    );
+                    holds.list.push(Held {
+                        sess_id: sess.id,
+                        pgw_teid: sess.pgw_s5c_teid,
+                        msg: msg.clone(),
+                        pgw_peer,
+                        command,
+                        at: std::time::Instant::now(),
+                    });
+                }
+                (None, old, full.map(|full| (reason, full)))
             }
         }
     };
-    refuse_held(expired);
+    refuse_held(
+        expired,
+        gtp_cause::CONTEXT_NOT_FOUND,
+        "was never established",
+    );
+    if let Some((reason, full)) = full {
+        // TS 29.274 §8.4: "No resources available", the temporary unavailability of
+        // the resources to process the request (and §12.3.13: a reject rather than a
+        // drop), as when no bearer can be added below. The requests already held are
+        // kept: a flood does not push them out. A session gone meanwhile gets "Context
+        // not found" instead (#2363 review R1, m3): what the sweep gives a request held
+        // for it, and the cause of its refusal; the limit only makes it now. Counted,
+        // and warned of at most once per HOLD_REFUSED_WARN_EVERY.
+        let cause = if reason == HoldReason::Gone {
+            gtp_cause::CONTEXT_NOT_FOUND
+        } else {
+            gtp_cause::NO_RESOURCES_AVAILABLE
+        };
+        let total = HOLD_REFUSED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let level = if warn_hold_refused(std::time::Instant::now()) {
+            log::Level::Warn
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
+            "Create Bearer Request from {pgw_peer} (seq {pgw_seq}): session {} {}, and \
+             {full}; refused {cause} ({total} refused at the limit so far, \
+             sgwc_s5_create_bearer_hold_refused_total)",
+            sess.id,
+            reason.state()
+        );
+        refuse_now(sess.pgw_s5c_teid, cause);
+        return;
+    }
     let Some(sess) = ready else {
         return;
     };
@@ -945,8 +1222,147 @@ pub(crate) fn mme_silent(mme_peer: SocketAddr, s11_seq: u32) {
 /// Drop every pending and held request. Test-only.
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
+    SWEEP_PAUSED.store(false, Ordering::SeqCst);
     with_pending(|p| p.clear());
     let mut holds = held();
     holds.list.clear();
+    holds.taken.clear();
     holds.awaiting_drain.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held request for session `sess_id`.
+    fn held_for(sess_id: u64) -> Held {
+        Held {
+            sess_id,
+            pgw_teid: 0,
+            msg: Gtp2Message::echo_request(1),
+            pgw_peer: "127.0.0.1:2123".parse().unwrap(),
+            command: None,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// #2360 review R1, m4: a flood past the limit is warned of once per
+    /// [`HOLD_REFUSED_WARN_EVERY`], the first refusal included.
+    #[test]
+    fn the_refusals_at_the_limit_are_warned_of_once_per_interval() {
+        let every = HOLD_REFUSED_WARN_EVERY;
+        let t0 = std::time::Instant::now();
+        let mut last = None;
+        assert!(due(&mut last, t0, every), "the first");
+        assert!(
+            !due(&mut last, t0 + every / 2, every),
+            "within the interval"
+        );
+        assert!(!due(
+            &mut last,
+            t0 + every - std::time::Duration::from_millis(1),
+            every
+        ));
+        assert!(due(&mut last, t0 + every, every), "an interval later");
+        assert_eq!(last, Some(t0 + every));
+    }
+
+    /// #2360: a session's requests are held up to [`HOLD_PER_SESSION`], and all
+    /// requests up to [`HOLD_TOTAL`]; another session's count does not use up a
+    /// session's room.
+    #[test]
+    fn a_hold_is_refused_at_the_session_limit_and_at_the_total_limit() {
+        let mut list: Vec<Held> = (0..HOLD_PER_SESSION - 1).map(|_| held_for(1)).collect();
+        assert_eq!(room_for(&list, 1), Ok(()), "one short of the session limit");
+        list.push(held_for(1));
+        assert_eq!(room_for(&list, 1), Err(HoldFull::Session), "at it");
+        assert_eq!(room_for(&list, 2), Ok(()), "another session");
+
+        let mut list: Vec<Held> = (0..HOLD_TOTAL as u64 - 1).map(held_for).collect();
+        assert_eq!(room_for(&list, u64::MAX), Ok(()), "one short of the total");
+        list.push(held_for(u64::MAX - 1));
+        assert_eq!(room_for(&list, u64::MAX), Err(HoldFull::Total), "at it");
+        // At the total, a session with room of its own is refused all the same.
+        assert_eq!(room_for(&list, 1), Err(HoldFull::Total));
+    }
+
+    /// #2363: the hold decision's three cases, and the words its log line gives each.
+    /// A session with no SEID is held whether or not it is marked (#2361: nothing else
+    /// held a request for an unmarked one); one with its SEID and no mark is carried
+    /// out.
+    #[test]
+    fn the_hold_decision_names_the_case_that_applied() {
+        let mut sess = SgwcSess::default();
+        sess.id = 7;
+        let marked = BTreeSet::from([7]);
+        let unmarked = BTreeSet::new();
+        assert_eq!(hold_reason(Some(&sess), &marked), Some(HoldReason::NoSeid));
+        assert_eq!(
+            hold_reason(Some(&sess), &unmarked),
+            Some(HoldReason::NoSeid)
+        );
+        sess.sgwu_sxa_seid = 0x5555_0001;
+        assert_eq!(
+            hold_reason(Some(&sess), &marked),
+            Some(HoldReason::AwaitingDrain)
+        );
+        assert_eq!(hold_reason(Some(&sess), &unmarked), None, "carried out");
+        assert_eq!(hold_reason(None, &marked), Some(HoldReason::Gone));
+        assert_eq!(hold_reason(None, &unmarked), Some(HoldReason::Gone));
+
+        let words: Vec<String> = [
+            HoldReason::NoSeid,
+            HoldReason::AwaitingDrain,
+            HoldReason::Gone,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_ne!(words[0], words[1]);
+        assert_ne!(words[1], words[2]);
+        assert_ne!(words[0], words[2]);
+        assert!(
+            !words[2].contains("established"),
+            "a gone session is not said to be being established: {}",
+            words[2]
+        );
+        // The refusal at the limit (#2363 review R1, m3): nothing is left to sweep.
+        assert_eq!(HoldReason::Gone.state(), "no longer exists");
+        assert_eq!(HoldReason::NoSeid.state(), words[0]);
+        assert_eq!(HoldReason::AwaitingDrain.state(), words[1]);
+    }
+
+    /// #2362: the sweep keeps the drain mark and the held requests of a session that
+    /// exists, and forgets the mark and refuses the held requests of one that went.
+    /// It now asks whether each exists without copying it; this pins what it decides.
+    #[test]
+    fn the_sweep_keeps_what_belongs_to_a_session_that_exists_and_settles_the_rest() {
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        clear_for_test();
+        // No S11 server: the refusal is only logged, nothing is sent.
+        crate::gtp_path::clear_s11_server_for_test();
+        let ctx = sgwc_self();
+        let ue = ctx.ue_add(b"001012362000002").expect("ue");
+        let kept = ctx.sess_add(ue.id, "internet").expect("kept");
+        let gone = ctx.sess_add(ue.id, "ims").expect("gone");
+        for id in [kept.id, gone.id] {
+            establishment_sent(id);
+            held().list.push(held_for(id));
+        }
+        ctx.sess_remove(gone.id);
+        sweep_held();
+        let (marks, held_for_sessions, taken) = {
+            let holds = held();
+            (
+                holds.awaiting_drain.iter().copied().collect::<Vec<_>>(),
+                holds.list.iter().map(|h| h.sess_id).collect::<Vec<_>>(),
+                holds.taken.len(),
+            )
+        };
+        clear_for_test();
+        ctx.ue_remove(ue.id);
+        assert_eq!(marks, vec![kept.id], "the marks left");
+        assert_eq!(held_for_sessions, vec![kept.id], "the requests left held");
+        assert_eq!(taken, 0, "the refused one is settled");
+    }
 }
