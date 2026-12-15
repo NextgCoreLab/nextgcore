@@ -867,11 +867,9 @@ fn integrity_failure_action(msg_type: u8, has_context: bool) -> IntegrityFailure
 /// messages is established, except the ones it names, which the AMF processes "even if
 /// the MAC included in the message fails the integrity check or cannot be verified, as
 /// the 5G NAS security context is not available in the network". Every other message is
-/// discarded. Of the named ones:
-/// - IDENTITY RESPONSE only for a SUCI ("if requested identification parameter is
-///   SUCI"). This AMF requests no other identity before it has a security context: the
-///   IMEISV request follows the security mode control procedure
-///   (`handle_security_mode_complete_nas`).
+/// discarded. The named ones are the clause's first list
+/// ([`processed_before_secure_exchange`], #2373) and SERVICE REQUEST; of them:
+/// - IDENTITY RESPONSE only for a SUCI ([`identity_response_names_suci`]).
 /// - REGISTRATION REQUEST is processed as an unprotected one, so the UE is identified
 ///   and authenticated before anything else is taken from it.
 /// - SERVICE REQUEST goes to its handler, which answers a UE with no security context
@@ -882,22 +880,51 @@ fn integrity_failure_action(msg_type: u8, has_context: bool) -> IntegrityFailure
 /// - CONTROL PLANE SERVICE REQUEST: this AMF does not handle it, protected or not.
 fn processed_without_security_context(plain: &[u8]) -> bool {
     match plain.get(2).copied() {
-        Some(message_type::IDENTITY_RESPONSE) => {
-            // 5GS mobile identity, LV-E from octet 4 (TS 24.501 §8.2.22).
-            plain.len() > 5
-                && u16::from_be_bytes([plain[3], plain[4]]) > 0
-                && plain[5] & 0x07 == mobile_identity_type::SUCI
-        }
+        Some(message_type::SERVICE_REQUEST) => true,
+        Some(message_type::DEREGISTRATION_REQUEST_FROM_UE) => false,
+        _ => processed_before_secure_exchange(plain),
+    }
+}
+
+/// #2373, TS 24.501 §4.4.4.3, first list: whether the AMF processes `plain`, a 5GMM
+/// message the UE sent without integrity protection (security header type 0), before
+/// the secure exchange of NAS messages is established for the NAS signalling connection
+/// ([`UeNasContext::secure_exchange`]). "Except the messages listed below, no NAS
+/// signalling messages shall be processed by the receiving 5GMM entity in the AMF or
+/// forwarded to the 5GSM entity, unless the secure exchange of NAS messages has been
+/// established": REGISTRATION REQUEST, IDENTITY RESPONSE if the requested
+/// identification parameter is SUCI, AUTHENTICATION RESPONSE, AUTHENTICATION FAILURE,
+/// SECURITY MODE REJECT, DEREGISTRATION REQUEST and DEREGISTRATION ACCEPT. NOTE 1 and
+/// NOTE 2 give why each can come before security is activated.
+///
+/// Once the secure exchange is established, none is: "If any NAS signalling message is
+/// received, as not integrity protected even though the secure exchange of NAS
+/// messages has been established, then the NAS shall discard this message."
+fn processed_before_secure_exchange(plain: &[u8]) -> bool {
+    match plain.get(2).copied() {
+        Some(message_type::IDENTITY_RESPONSE) => identity_response_names_suci(plain),
         Some(
             message_type::REGISTRATION_REQUEST
             | message_type::AUTHENTICATION_RESPONSE
             | message_type::AUTHENTICATION_FAILURE
             | message_type::SECURITY_MODE_REJECT
-            | message_type::DEREGISTRATION_ACCEPT_TO_UE
-            | message_type::SERVICE_REQUEST,
+            | message_type::DEREGISTRATION_REQUEST_FROM_UE
+            | message_type::DEREGISTRATION_ACCEPT_TO_UE,
         ) => true,
         _ => false,
     }
+}
+
+/// Whether the IDENTITY RESPONSE `plain` carries a SUCI. §4.4.4.3 b) lets one through
+/// "if requested identification parameter is SUCI"; this AMF requests no other identity
+/// before it has a security context (the IMEISV request follows the security mode
+/// control procedure, `handle_security_mode_complete_nas`), so the identity the
+/// response carries stands for the one requested.
+fn identity_response_names_suci(plain: &[u8]) -> bool {
+    // 5GS mobile identity, LV-E from octet 4 (TS 24.501 §8.2.22).
+    plain.len() > 5
+        && u16::from_be_bytes([plain[3], plain[4]]) > 0
+        && plain[5] & 0x07 == mobile_identity_type::SUCI
 }
 
 /// Whether NAS-based 5G-GUTI reallocation (the UE Configuration Update procedure) is
@@ -1266,6 +1293,30 @@ pub struct UeNasContext {
     /// against ([`NgapServer::report_location_change`]). `None` until the first:
     /// a location the AMF had no earlier one for is a change in every dimension.
     location_evaluated: Option<(crate::context::Tai5gs, crate::context::NrCgi, u64)>,
+    /// #2373: the secure exchange of NAS messages is established for the UE's NAS
+    /// signalling connection (TS 24.501 §4.4.2.5), so no plain 5GMM message is
+    /// processed from it any more (§4.4.4.3, last paragraph).
+    ///
+    /// Set by the first uplink message on the connection that passes the integrity
+    /// check under the UE's 5G NAS security context: the SECURITY MODE COMPLETE that
+    /// completes the security mode control procedure (§4.4.2.5, first paragraph;
+    /// §5.4.2.4: "From this time onward the AMF shall integrity protect and encipher
+    /// all signalling messages"), or, for a UE back from 5GMM-IDLE with its current
+    /// context, the initial NAS message whose MAC the AMF verifies before answering it
+    /// protected (§4.4.2.5, last paragraphs, a)).
+    ///
+    /// A context put on a new NAS signalling connection gets it from that connection's
+    /// initial NAS message: set by a verified SERVICE REQUEST or REGISTRATION REQUEST
+    /// from 5GMM-IDLE, and absent from a fresh context. A verified DEREGISTRATION
+    /// REQUEST from 5GMM-IDLE leaves it as it was, as the procedure releases the
+    /// connection. An intra-AMF N2 handover keeps it ("shall be continued after N1 mode
+    /// to N1 mode handover"); a context received by an inter-AMF handover starts
+    /// without it, until its first verified uplink. Not cleared at release: §4.4.2.5
+    /// ends the secure exchange with the connection, but a released connection carries
+    /// no NAS, so an Uplink NAS Transport still naming its NGAP IDs gets no plain
+    /// message processed. Not persisted: a context restored from the store has no
+    /// connection.
+    secure_exchange: bool,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -1300,6 +1351,7 @@ impl std::fmt::Debug for UeNasContext {
         );
         d.field("registration_accept_sent", &self.registration_accept_sent);
         d.field("ue_policy_container", &self.ue_policy_container);
+        d.field("secure_exchange", &self.secure_exchange);
         d.finish()
     }
 }
@@ -1477,6 +1529,7 @@ impl UeNasContext {
             peers_stale: false,
             guti_reallocation_owed: false,
             location_evaluated: None,
+            secure_exchange: false,
         }
     }
 
@@ -4396,6 +4449,34 @@ impl NgapServer {
         let (inner, integrity_verified): (Vec<u8>, bool) = if sec_hdr
             == security_header::PLAIN_NAS_MESSAGE
         {
+            // #2373, TS 24.501 §4.4.4.3: a message sent without integrity protection is
+            // processed only before the secure exchange of NAS messages is established
+            // for the connection, and then only if the clause lists it. Before, every
+            // plain 5GMM message reached its handler: a plain REGISTRATION COMPLETE
+            // marked a UE registered with no authentication or security mode control.
+            let established = self
+                .ue_auth_state
+                .with_mut(ul_nas.amf_ue_ngap_id, |s| s.secure_exchange)
+                .unwrap_or(false);
+            let message_type = ul_nas.nas_pdu[2];
+            if established {
+                log::warn!(
+                    "Plain NAS message (type 0x{message_type:02x}) from UE {} after the \
+                     secure exchange of NAS messages was established: discarded \
+                     (TS 24.501 §4.4.4.3)",
+                    ul_nas.amf_ue_ngap_id
+                );
+                return Ok(());
+            }
+            if !processed_before_secure_exchange(&ul_nas.nas_pdu) {
+                log::warn!(
+                    "Plain NAS message (type 0x{message_type:02x}) from UE {} before the \
+                     secure exchange of NAS messages: discarded, TS 24.501 §4.4.4.3 does \
+                     not process it without integrity protection",
+                    ul_nas.amf_ue_ngap_id
+                );
+                return Ok(());
+            }
             (ul_nas.nas_pdu.clone(), false)
         } else {
             // Security-protected: decode with the UE's NAS security context
@@ -4410,6 +4491,12 @@ impl NgapServer {
                 nas_security::nas_5gs_security_decode(&mut state.amf_ue, sec_hdr, &ul_nas.nas_pdu);
             let mac_failed = state.amf_ue.mac_failed;
             state.amf_ue.mac_failed = false;
+            // #2373: the first uplink that passes the integrity check under the UE's
+            // context establishes the secure exchange for this connection
+            // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
+            if decoded.is_ok() && !mac_failed {
+                state.secure_exchange = true;
+            }
             self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
             match decoded {
                 Ok(plain) => {
@@ -8496,6 +8583,9 @@ impl NgapServer {
         // re-activated by this registration has to ride an Initial Context Setup.
         state.initial_context_setup_request_sent = false;
         state.initial_context_setup_response_received = false;
+        // #2373: the MAC of this connection's initial NAS message checked under the
+        // current context, which the AMF answers protected (TS 24.501 §4.4.2.5).
+        state.secure_exchange = true;
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -8653,6 +8743,9 @@ impl NgapServer {
         state.cm_idle = false;
         // #1641 review (m3): connected, so no longer past its mobile reachable timer.
         state.mobile_reachable_expired = false;
+        // #2373: verified under the current context and answered protected
+        // (TS 24.501 §4.4.2.5): the secure exchange holds on this connection.
+        state.secure_exchange = true;
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -24760,6 +24853,8 @@ mod tests {
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
     mod off_task_smf_tests;
+    /// #2373: a plain 5GMM message on an existing NAS signalling connection.
+    mod plain_5gmm_gate_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;
     mod racs_handler_tests;
@@ -43478,11 +43573,11 @@ mod tests {
         crate::context::amf_context_init(64, 1024, 4096);
         let mut ngap = test_ngap_server().await;
         let amf_ue_ngap_id = 7_200_015u64;
-        let mut ue_ctx = UeNasContext::new(amf_ue_ngap_id, 72, 1, false);
-        ue_ctx.registered = true;
-        ue_ctx.amf_ue.current_guti.tmsi = 0x4444_4444;
-        ue_ctx.amf_ue.next_guti.tmsi = 0x5555_5555;
-        ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
+        handler_tests::secured_registered_ue(&mut ngap, amf_ue_ngap_id, 72);
+        ngap.ue_auth_state.with_mut(amf_ue_ngap_id, |ue_ctx| {
+            ue_ctx.amf_ue.current_guti.tmsi = 0x4444_4444;
+            ue_ctx.amf_ue.next_guti.tmsi = 0x5555_5555;
+        });
         ngap.arm_retx(amf_ue_ngap_id, NasProcTimer::T3555, vec![0x00, 0x2E]);
         assert!(
             ngap.ue_auth_state
@@ -43491,19 +43586,24 @@ mod tests {
             "precondition: T3555 is pending"
         );
 
-        // A plain CONFIGURATION UPDATE COMPLETE (0x55), APER-encoded as a real Uplink NAS
+        // A CONFIGURATION UPDATE COMPLETE (0x55), APER-encoded as a real Uplink NAS
         // Transport and fed through the LIVE dispatch — not by calling an inner handler.
         // That is the point: before #72 the type had no arm, so the message reached the
         // `other =>` catch-all, and only the full path can show that it no longer does.
+        // Integrity protected, as the UE sends it: TS 24.501 §4.4.4.3 has a plain one
+        // discarded (#2373).
         let ul_pdu =
             crate::gnb_pdus::uplink_nas_transport(&crate::ngap_types::UplinkNasTransport {
                 amf_ue_ngap_id,
                 ran_ue_ngap_id: 72,
-                nas_pdu: vec![
-                    0x7E,
-                    security_header::PLAIN_NAS_MESSAGE,
-                    message_type::CONFIGURATION_UPDATE_COMPLETE,
-                ],
+                nas_pdu: handler_tests::ue_protect(
+                    &[
+                        0x7E,
+                        security_header::PLAIN_NAS_MESSAGE,
+                        message_type::CONFIGURATION_UPDATE_COMPLETE,
+                    ],
+                    0,
+                ),
                 user_location_info: crate::ngap_types::UserLocationInformation::Nr {
                     nr_cgi_plmn: [0x00, 0xF1, 0x10],
                     nr_cell_identity: 1,
