@@ -321,6 +321,7 @@ mod tests {
                         ac_ids: None,
                         svc_area: None,
                         svc_kpi: None,
+                        ..Default::default()
                     },
                     vendor_specific: None,
                 }),

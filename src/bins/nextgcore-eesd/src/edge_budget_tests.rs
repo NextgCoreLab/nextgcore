@@ -27,6 +27,7 @@ fn eas(id: &str, ip: &str, max_resp_ms: Option<u32>, avl_comp: Option<u32>) -> E
             avl_comp,
             ..Default::default()
         }),
+        ..Default::default()
     }
 }
 

@@ -755,6 +755,7 @@ mod tests {
         let mut ctx = EesContext::new();
         ctx.init(64);
         ctx.disc_sub_create(EasDiscoverySubscription {
+            eas_event_type: EAS_AVAILABILITY_CHANGE.into(),
             notification_destination: Some(format!("http://127.0.0.1:{port}/disc-cb")),
             ..Default::default()
         })
@@ -773,13 +774,14 @@ mod tests {
             ac_ids: None,
             svc_area: None,
             svc_kpi: None,
+            ..Default::default()
         };
 
         // The main.rs pattern: hold a read guard on the context and notify.
         // Bounded by a timeout: a deadlock (or a blocking enqueue) trips it.
         let matched = tokio::time::timeout(Duration::from_secs(3), async {
             let guard = ctx_lock.read().unwrap();
-            guard.notify_discovery_subscribers(&prof)
+            guard.notify_discovery_subscribers(&crate::types::EasChange::Registered(&prof))
         })
         .await
         .expect("notify while holding a context read lock must not deadlock");

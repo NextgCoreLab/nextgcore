@@ -36,7 +36,7 @@ pub struct EasRegistration {
 }
 
 /// TS 29.558 §8.1.5.2.3 `EASProfile`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EasProfile {
     /// EAS application identifier (URI/FQDN). Mandatory, consumer-provided,
@@ -62,6 +62,55 @@ pub struct EasProfile {
     /// Service KPIs (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svc_kpi: Option<EasServiceKpi>,
+    // #2317: the members below are what an `EasDynamicInfoFilterData` flag
+    // watches (TS 24.558 Table 6.3.5.2.10-1). They were dropped on
+    // registration, so a change in them could never be noticed, let alone
+    // notified. Nested types from other specs stay passthrough JSON.
+    /// `scheds` — the availability schedule (`easSchedule` flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheds: Option<Vec<serde_json::Value>>,
+    /// `easFeats` — service features (`easFeature` flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_feats: Option<Vec<String>>,
+    /// `svcContSupp` — supported ACR scenarios (`svcCont` flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_cont_supp: Option<Vec<String>>,
+    /// `svcContSuppExt1` — bundled-ACR ability (`svcCont` flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_cont_supp_ext1: Option<Vec<serde_json::Value>>,
+    /// `status` — free-text EAS status (`easStatus` flag); never together
+    /// with `statusVal` (yaml `not: required: [status, statusVal]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// `statusVal` — the `EASStatus` enumeration (`ENABLED`, `DISABLED`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_val: Option<String>,
+}
+
+/// `EASStatus` value reported for an EAS that is no longer available.
+pub const EAS_STATUS_DISABLED: &str = "DISABLED";
+
+impl EasProfile {
+    /// #2317: this profile as reported to a discovery subscriber once the EAS
+    /// has gone (deregistered or expired): `statusVal` `DISABLED`, and no
+    /// free-text `status` (the two are mutually exclusive).
+    ///
+    /// An interpretation: TS 23.558 makes EAS Status optional (§8.2.4) and does
+    /// not say how a removal is reported, but `EasDiscoveryNotification` must
+    /// carry at least one `DiscoveredEas` (yaml `minItems: 1`), so the removed
+    /// profile is sent, marked so it cannot be mistaken for an available EAS.
+    pub fn as_disabled(&self) -> EasProfile {
+        let mut p = self.clone();
+        p.status = None;
+        p.status_val = Some(EAS_STATUS_DISABLED.to_string());
+        p
+    }
+
+    /// Whether the EAS status (`status`/`statusVal`) differs between `self`
+    /// and `other`.
+    fn status_differs(&self, other: &EasProfile) -> bool {
+        self.status != other.status || self.status_val != other.status_val
+    }
 }
 
 /// Common `EndPoint` type (TS 29.558). One of `uri`/`fqdn`/`ipv4Addrs`/
@@ -91,6 +140,26 @@ impl EndPoint {
             && self.fqdn.is_none()
             && self.ipv4_addrs.as_ref().is_none_or(|v| v.is_empty())
             && self.ipv6_addrs.as_ref().is_none_or(|v| v.is_empty())
+    }
+
+    /// Whether `self` and `other` name the same server: an equal `uri`, an
+    /// equal `fqdn`, or a shared IPv4/IPv6 address.
+    ///
+    /// Field-for-field equality would be too strict: an `EndPoint` may list
+    /// any of its address forms (`TS29558_Eees_EASRegistration.yaml:506-530`),
+    /// so one peer can name a server by FQDN and another by the same FQDN plus
+    /// its addresses.
+    pub fn shares_address(&self, other: &EndPoint) -> bool {
+        fn same(a: &Option<String>, b: &Option<String>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a == b)
+        }
+        fn overlap(a: &Option<Vec<String>>, b: &Option<Vec<String>>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a.iter().any(|x| b.contains(x)))
+        }
+        same(&self.uri, &other.uri)
+            || same(&self.fqdn, &other.fqdn)
+            || overlap(&self.ipv4_addrs, &other.ipv4_addrs)
+            || overlap(&self.ipv6_addrs, &other.ipv6_addrs)
     }
 }
 
@@ -437,13 +506,113 @@ impl DiscoveredEas {
     }
 }
 
-/// TS 24.558 `EASDiscEventIDs` value: an EAS became available (a fresh
-/// registration matching the subscription filter). The only discovery event
-/// this EES emits today (`TS24558_Eees_EASDiscovery.yaml:664-679`).
+/// TS 24.558 `EASDiscEventIDs` value: an EAS selected by the subscription's
+/// `easDiscoveryFilter` became available or unavailable
+/// (`TS24558_Eees_EASDiscovery.yaml:664-679`).
 pub const EAS_AVAILABILITY_CHANGE: &str = "EAS_AVAILABILITY_CHANGE";
-/// TS 24.558 `EASDiscEventIDs` value: an EAS's dynamic information changed
-/// (`TS24558_Eees_EASDiscovery.yaml:664-679`; modelled for completeness).
+/// TS 24.558 `EASDiscEventIDs` value: a member of a monitored EAS's profile
+/// that the subscription's `easDynInfoFilter` flags changed
+/// (`TS24558_Eees_EASDiscovery.yaml:664-679`).
 pub const EAS_DYNAMIC_INFO_CHANGE: &str = "EAS_DYNAMIC_INFO_CHANGE";
+
+/// #2317: whether `event` is an `EASDiscEventIDs` value this EES can notify.
+///
+/// The type is an open enumeration, but its catch-all string "is not used to
+/// encode content defined in the present version of this API": a
+/// subscription to any other value could never be notified, so it is refused
+/// rather than stored as a subscription that silently never fires.
+pub fn is_known_disc_event(event: &str) -> bool {
+    event == EAS_AVAILABILITY_CHANGE || event == EAS_DYNAMIC_INFO_CHANGE
+}
+
+/// #2317: a change to the registered EAS set — the triggers of TS 23.558
+/// §8.5.2.3.3 step 1 that this EES observes.
+#[derive(Debug, Clone, Copy)]
+pub enum EasChange<'a> {
+    /// A new EAS registration.
+    Registered(&'a EasProfile),
+    /// An EAS registration replaced (PUT) or merge-patched (PATCH).
+    Updated {
+        old: &'a EasProfile,
+        new: &'a EasProfile,
+    },
+    /// An EAS registration deleted or expired.
+    Removed(&'a EasProfile),
+}
+
+/// TS 24.558 `EasDynamicInfoFilter` (Table 6.3.5.2.9-1,
+/// `TS24558_Eees_EASDiscovery.yaml:603-613`). `dynInfoFilter` is mandatory,
+/// `minItems: 1`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EasDynamicInfoFilter {
+    pub dyn_info_filter: Vec<EasDynamicInfoFilterData>,
+}
+
+/// TS 24.558 `EasDynamicInfoFilterData` (Table 6.3.5.2.10-1,
+/// `TS24558_Eees_EASDiscovery.yaml:615-654`): the EAS to monitor and a flag
+/// per member whose change the EEC wants notified. Every flag defaults to
+/// `false` when omitted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EasDynamicInfoFilterData {
+    /// The application identifier of the monitored EAS. Named `eecId` on the
+    /// wire: the table NOTE keeps the OpenAPI name for backward compatibility
+    /// "although it indicates the application identifier of the EAS".
+    pub eec_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_status: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_ac_ids: Option<bool>,
+    /// EAS description. No `EASProfile` member carries a description
+    /// (`TS29558_Eees_EASRegistration.yaml` EASProfile), so a change to it
+    /// cannot be observed and this flag never fires on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_desc: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_pt: Option<bool>,
+    /// Restricts monitoring to the EAS reachable at this endpoint (TS 23.558
+    /// Table 8.5.3.4-2: "If no EAS endpoint is provided, all EASs registered in
+    /// the EES will be monitored").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_end_point: Option<EndPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_feature: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_schedule: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_area: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_kpi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_cont: Option<bool>,
+}
+
+impl EasDynamicInfoFilterData {
+    /// Whether this entry monitors the EAS whose profile is `eas`.
+    fn monitors(&self, eas: &EasProfile) -> bool {
+        self.eec_id == eas.eas_id
+            && self
+                .eas_end_point
+                .as_ref()
+                .is_none_or(|ep| ep.shares_address(&eas.end_pt))
+    }
+
+    /// Whether a flagged member differs between `old` and `new`.
+    fn flagged_change(&self, old: &EasProfile, new: &EasProfile) -> bool {
+        let on = |f: Option<bool>| f.unwrap_or(false);
+        (on(self.eas_status) && old.status_differs(new))
+            || (on(self.eas_ac_ids) && old.ac_ids != new.ac_ids)
+            || (on(self.eas_pt) && old.end_pt != new.end_pt)
+            || (on(self.eas_feature) && old.eas_feats != new.eas_feats)
+            || (on(self.eas_schedule) && old.scheds != new.scheds)
+            || (on(self.svc_area) && old.svc_area != new.svc_area)
+            || (on(self.svc_kpi) && old.svc_kpi != new.svc_kpi)
+            || (on(self.svc_cont)
+                && (old.svc_cont_supp != new.svc_cont_supp
+                    || old.svc_cont_supp_ext1 != new.svc_cont_supp_ext1))
+    }
+}
 
 /// TS 24.558 `EasDiscoveryNotification`
 /// (`TS24558_Eees_EASDiscovery.yaml:475-513`) — the callback body the EES POSTs
@@ -492,12 +661,18 @@ pub struct EasDiscoverySubscription {
         skip_serializing_if = "Option::is_none"
     )]
     pub notification_destination: Option<String>,
-    /// `easDynInfoFilter` (optional, passthrough) — dropped before #105.
+    /// `easDynInfoFilter` (optional) — dropped before #105, then stored as
+    /// passthrough JSON that nothing read (#2317). It selects what an
+    /// `EAS_DYNAMIC_INFO_CHANGE` subscription is notified about.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub eas_dyn_info_filter: Option<serde_json::Value>,
-    /// `easSvcContinuity` (optional) — dropped before #105.
+    pub eas_dyn_info_filter: Option<EasDynamicInfoFilter>,
+    /// `easSvcContinuity` — an array of `ACRScenario` (yaml:432-437). #2317:
+    /// it was a `bool`, so a conformant body carrying the array was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub eas_svc_continuity: Option<bool>,
+    pub eas_svc_continuity: Option<Vec<String>>,
+    /// `ueId` (optional GPSI, yaml:424-425) — dropped before #2317.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ue_id: Option<String>,
     /// `websockNotifConfig` (optional, passthrough) — dropped before #105.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub websock_notif_config: Option<serde_json::Value>,
@@ -530,9 +705,9 @@ pub struct EasDiscoverySubscriptionPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_event_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub eas_dyn_info_filter: Option<serde_json::Value>,
+    pub eas_dyn_info_filter: Option<EasDynamicInfoFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub eas_svc_continuity: Option<bool>,
+    pub eas_svc_continuity: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp_time: Option<String>,
 }
@@ -553,8 +728,8 @@ impl EasDiscoverySubscription {
         if let Some(v) = &patch.eas_dyn_info_filter {
             self.eas_dyn_info_filter = Some(v.clone());
         }
-        if let Some(v) = patch.eas_svc_continuity {
-            self.eas_svc_continuity = Some(v);
+        if let Some(v) = &patch.eas_svc_continuity {
+            self.eas_svc_continuity = Some(v.clone());
         }
         if let Some(v) = &patch.exp_time {
             self.exp_time = Some(v.clone());
@@ -566,6 +741,120 @@ impl EasDiscoverySubscription {
         self.eas_discovery_filter
             .as_ref()
             .is_none_or(|f| f.matches(eas))
+    }
+
+    /// #2317: the subscription members the stored resource must satisfy
+    /// beyond what serde enforces — `eecId` and `easEventType` non-empty
+    /// (yaml:471-473), `easEventType` one this EES can notify, and a
+    /// `dynInfoFilter` with at least one entry, each naming its EAS
+    /// (`minItems: 1`, `required: [eecId]`). `Err` is the 400 `(cause,
+    /// detail)`.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        let missing = |d: &str| Err((cause::MANDATORY_IE_MISSING, d.to_string()));
+        if self.eec_id.trim().is_empty() {
+            return missing("Mandatory IE eecId is missing or empty");
+        }
+        if self.eas_event_type.trim().is_empty() {
+            return missing("Mandatory IE easEventType is missing or empty");
+        }
+        if !is_known_disc_event(&self.eas_event_type) {
+            return Err((
+                cause::MANDATORY_IE_INCORRECT,
+                format!(
+                    "easEventType {} is not an EASDiscEventIDs value this EES notifies \
+                     ({EAS_AVAILABILITY_CHANGE} or {EAS_DYNAMIC_INFO_CHANGE})",
+                    self.eas_event_type
+                ),
+            ));
+        }
+        if let Some(f) = &self.eas_dyn_info_filter {
+            if f.dyn_info_filter.is_empty() {
+                return missing("easDynInfoFilter.dynInfoFilter is empty (minItems 1)");
+            }
+            if f.dyn_info_filter.iter().any(|d| d.eec_id.trim().is_empty()) {
+                return missing("easDynInfoFilter.dynInfoFilter[].eecId is empty");
+            }
+        }
+        Ok(())
+    }
+
+    /// #2317: the profile to report to this subscription for `change`, or
+    /// `None` when the change is not an event it subscribed to. The event
+    /// type decides (TS 23.558 Table 8.5.3.4-1: the discovery filters apply to
+    /// "EAS availability change", the dynamic information filters to "EAS
+    /// dynamic information change").
+    ///
+    /// `EAS_AVAILABILITY_CHANGE` — an EAS within the `easDiscoveryFilter`
+    /// becomes available or unavailable:
+    /// - a registration the filter selects;
+    /// - a removal (deregistration, expiry) of an EAS the filter selected,
+    ///   reported [`as_disabled`](EasProfile::as_disabled);
+    /// - an update that moves the EAS into or out of the filter, or changes
+    ///   the status of an EAS the filter selects before and after.
+    ///
+    /// `EAS_DYNAMIC_INFO_CHANGE` — a monitored EAS changes a member a
+    /// `dynInfoFilter` entry flags. Registration and removal of a monitored
+    /// EAS count as a status change (an interpretation: the EAS goes from
+    /// absent to enabled, or to disabled), so they reach an entry that sets
+    /// `easStatus`. With no `easDynInfoFilter` every registered EAS is
+    /// monitored for every flag, as Table 8.5.3.4-2 has it for an absent
+    /// endpoint.
+    pub fn notification_profile(&self, change: &EasChange<'_>) -> Option<EasProfile> {
+        match self.eas_event_type.as_str() {
+            EAS_AVAILABILITY_CHANGE => match *change {
+                EasChange::Registered(p) => self.filter_matches(p).then(|| p.clone()),
+                EasChange::Removed(p) => self.filter_matches(p).then(|| p.as_disabled()),
+                EasChange::Updated { old, new } => {
+                    match (self.filter_matches(old), self.filter_matches(new)) {
+                        (false, true) | (true, false) => Some(new.clone()),
+                        (true, true) if old.status_differs(new) => Some(new.clone()),
+                        _ => None,
+                    }
+                }
+            },
+            EAS_DYNAMIC_INFO_CHANGE => {
+                let all = [EasDynamicInfoFilterData {
+                    eas_status: Some(true),
+                    eas_ac_ids: Some(true),
+                    eas_pt: Some(true),
+                    eas_feature: Some(true),
+                    eas_schedule: Some(true),
+                    svc_area: Some(true),
+                    svc_kpi: Some(true),
+                    svc_cont: Some(true),
+                    ..Default::default()
+                }];
+                let entries: &[EasDynamicInfoFilterData] = match &self.eas_dyn_info_filter {
+                    Some(f) => &f.dyn_info_filter,
+                    None => &all,
+                };
+                // With no filter, `all` names no EAS: it monitors every one.
+                let monitors = |d: &EasDynamicInfoFilterData, p: &EasProfile| match &self
+                    .eas_dyn_info_filter
+                {
+                    Some(_) => d.monitors(p),
+                    None => true,
+                };
+                let status = |d: &EasDynamicInfoFilterData| d.eas_status.unwrap_or(false);
+                match *change {
+                    EasChange::Registered(p) => entries
+                        .iter()
+                        .any(|d| monitors(d, p) && status(d))
+                        .then(|| p.clone()),
+                    EasChange::Removed(p) => entries
+                        .iter()
+                        .any(|d| monitors(d, p) && status(d))
+                        .then(|| p.as_disabled()),
+                    EasChange::Updated { old, new } => entries
+                        .iter()
+                        .any(|d| {
+                            (monitors(d, old) || monitors(d, new)) && d.flagged_change(old, new)
+                        })
+                        .then(|| new.clone()),
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -593,6 +882,9 @@ pub fn negotiate_supp_feat(requested: Option<&str>) -> Option<String> {
 /// Valid 3GPP `cause` values (TS 29.500 §5.2.7 / TS 29.571) for ProblemDetails.
 pub mod cause {
     pub const MANDATORY_IE_MISSING: &str = "MANDATORY_IE_MISSING";
+    /// TS 29.500 Table 5.2.7.2-1: a mandatory IE is present but its value is
+    /// not one the receiver can act on.
+    pub const MANDATORY_IE_INCORRECT: &str = "MANDATORY_IE_INCORRECT";
     pub const INVALID_MSG_FORMAT: &str = "INVALID_MSG_FORMAT";
     pub const MODIFICATION_NOT_ALLOWED: &str = "MODIFICATION_NOT_ALLOWED";
     pub const SUBSCRIPTION_NOT_FOUND: &str = "SUBSCRIPTION_NOT_FOUND";
@@ -804,6 +1096,7 @@ mod tests {
                     avail: Some(99),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             exp_time: None,
             supp_feat: Some("1".into()),
@@ -876,6 +1169,7 @@ mod tests {
             ac_ids: Some(vec!["ac1".into(), "ac2".into()]),
             svc_area: None,
             svc_kpi: None,
+            ..Default::default()
         }
     }
 

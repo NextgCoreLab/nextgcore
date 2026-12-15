@@ -22,8 +22,8 @@ use crate::services::{
     ACINFO_PATCHABLE_FIELDS, ACRMGNT_PATCHABLE_FIELDS,
 };
 use crate::types::{
-    apply_merge_patch, is_expired, DiscoveredEas, EasDiscoveryFilter, EasDiscoveryNotification,
-    EasDiscoverySubscription, EasProfile, EasRegistration, EAS_AVAILABILITY_CHANGE,
+    apply_merge_patch, is_expired, DiscoveredEas, EasChange, EasDiscoveryFilter,
+    EasDiscoveryNotification, EasDiscoverySubscription, EasProfile, EasRegistration,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,6 +176,15 @@ pub enum UpdateError {
     Invalid,
     /// Internal lock/serialization failure → 500.
     Internal,
+}
+
+/// #2317: a replaced EAS registration (PUT or PATCH) — the stored
+/// registration before and after, so discovery subscribers can be notified of
+/// what changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EasReplaced {
+    pub previous: EasRegistration,
+    pub current: EasRegistration,
 }
 
 /// EES Context - main context structure.
@@ -558,7 +567,7 @@ impl EesContext {
         &self,
         registration_id: &str,
         mut reg: EasRegistration,
-    ) -> Result<EasRegistration, UpdateError> {
+    ) -> Result<EasReplaced, UpdateError> {
         let mut regs = self
             .registrations
             .write()
@@ -568,9 +577,12 @@ impl EesContext {
             return Err(UpdateError::IdImmutable);
         }
         reg.registration_id = Some(registration_id.to_string());
-        regs.insert(registration_id.to_string(), reg.clone());
+        let previous = regs.insert(registration_id.to_string(), reg.clone());
         log::info!("EAS registration replaced: registrationId={registration_id}");
-        Ok(reg)
+        Ok(EasReplaced {
+            previous: previous.ok_or(UpdateError::Internal)?,
+            current: reg,
+        })
     }
 
     /// eesd-04: RFC 7396 merge-patch an EAS registration
@@ -580,7 +592,7 @@ impl EesContext {
         &self,
         registration_id: &str,
         patch: &serde_json::Value,
-    ) -> Result<EasRegistration, UpdateError> {
+    ) -> Result<EasReplaced, UpdateError> {
         let mut regs = self
             .registrations
             .write()
@@ -600,9 +612,12 @@ impl EesContext {
             return Err(UpdateError::Invalid);
         }
         updated.registration_id = Some(registration_id.to_string());
-        regs.insert(registration_id.to_string(), updated.clone());
+        let previous = regs.insert(registration_id.to_string(), updated.clone());
         log::info!("EAS registration merge-patched: registrationId={registration_id}");
-        Ok(updated)
+        Ok(EasReplaced {
+            previous: previous.ok_or(UpdateError::Internal)?,
+            current: updated,
+        })
     }
 
     // ---- #105: per-AC-Profile EAS matching (TS 24.558 §5.2.2.2 step 1) -------
@@ -829,48 +844,64 @@ impl EesContext {
         Ok(sub)
     }
 
-    /// eesd-05 (D6): build an `EasDiscoveryNotification`
+    /// eesd-05 (D6), #2317: build an `EasDiscoveryNotification`
     /// (`TS24558_Eees_EASDiscovery.yaml:475-513`) for every discovery
-    /// subscription whose filter selects `changed`, and enqueue each for real
+    /// subscription that `change` is an event of, and enqueue each for real
     /// delivery via the shared notifier (D6) to the subscriber's
-    /// `notificationUri`. Returns the number of matched subscriptions (kept for
+    /// `notificationDestination`. Returns the number enqueued (kept for
     /// testability).
+    ///
+    /// Each subscription's own `easEventType` decides whether, and with which
+    /// profile, it is notified ([`EasDiscoverySubscription::notification_profile`]),
+    /// and the notification reports that event type. #2317: this used to
+    /// report `EAS_AVAILABILITY_CHANGE` to every subscriber whose filter
+    /// matched, whatever it subscribed to, and only registration called it.
+    /// A subscription past its `expTime` is not notified (TS 24.558 §5.3.2.3:
+    /// it "will automatically expire").
     ///
     /// Collect-then-enqueue: the `(uri, body)` pairs are built UNDER the
     /// `disc_subscriptions` read lock and enqueued only AFTER it is released —
     /// the documented NF-context AB-BA rule (the notifier is never invoked while
-    /// holding an `EesContext` lock). The reported `eventType` is
-    /// `EAS_AVAILABILITY_CHANGE` (a fresh EAS matching the filter became
-    /// available); the notifier POST expects a 204 from the subscriber.
-    pub fn notify_discovery_subscribers(&self, changed: &EasProfile) -> usize {
-        let mut pending: Vec<(String, serde_json::Value)> = Vec::new();
+    /// holding an `EesContext` lock). The notifier POST expects a 204 from the
+    /// subscriber.
+    pub fn notify_discovery_subscribers(&self, change: &EasChange<'_>) -> usize {
+        let now = crate::types::now_epoch();
+        // (uri, subscriptionId, eventType, body)
+        let mut pending: Vec<(String, String, String, serde_json::Value)> = Vec::new();
         {
             let subs = match self.disc_subscriptions.read() {
                 Ok(s) => s,
                 Err(_) => return 0,
             };
             for (id, sub) in subs.iter() {
-                if !sub.filter_matches(changed) {
+                if is_expired(sub.exp_time.as_deref(), now) {
                     continue;
                 }
+                // #105: `notificationDestination` is OPTIONAL, so a subscription may
+                // carry no callback at all. Skipping it is right -- there is nowhere
+                // to POST -- and it must not be an empty-string URI, which would be
+                // a delivery attempt to nowhere.
+                let Some(uri) = sub.notification_destination.clone() else {
+                    continue;
+                };
+                let Some(profile) = sub.notification_profile(change) else {
+                    continue;
+                };
                 let notif = EasDiscoveryNotification {
                     sub_id: id.clone(),
-                    event_type: EAS_AVAILABILITY_CHANGE.to_string(),
-                    discovered_eas: vec![DiscoveredEas::of(changed.clone())],
+                    event_type: sub.eas_event_type.clone(),
+                    discovered_eas: vec![DiscoveredEas::of(profile)],
                 };
                 if let Ok(body) = serde_json::to_value(&notif) {
-                    // #105: `notificationDestination` is OPTIONAL, so a subscription may carry
-                    // no callback at all. Skipping it is right -- there is nowhere to
-                    // POST -- and it must not be an empty-string URI, which would be a
-                    // delivery attempt to nowhere.
-                    if let Some(uri) = sub.notification_destination.clone() {
-                        pending.push((uri, body));
-                    }
+                    pending.push((uri, notif.sub_id, notif.event_type, body));
                 }
             }
         }
         let matched = pending.len();
-        for (uri, body) in pending {
+        for (uri, sub_id, event, body) in pending {
+            log::info!(
+                "EasDiscoveryNotification({event}) enqueued: subscriptionId={sub_id} uri={uri}"
+            );
             crate::notifier::enqueue(uri, body, "EasDiscoveryNotification");
         }
         matched
@@ -880,8 +911,14 @@ impl EesContext {
 
     /// Drop EAS and EEC registrations whose `expTime` is at/before `now_epoch`.
     /// Absent `expTime` ⇒ never expires. Returns the number removed.
+    ///
+    /// #2317: an expired EAS registration is a removal like a deregistration,
+    /// so discovery subscribers are notified of it — after the registration
+    /// locks are released (collect-then-enqueue). Expired discovery
+    /// subscriptions are dropped too.
     pub fn sweep_expired(&self, now_epoch: i64) -> usize {
         let mut removed = 0;
+        let mut gone: Vec<EasProfile> = Vec::new();
 
         if let (Ok(mut regs), Ok(mut index)) =
             (self.registrations.write(), self.eas_id_index.write())
@@ -900,6 +937,8 @@ impl EesContext {
                             index.remove(&r.eas_prof.eas_id);
                         }
                     }
+                    log::info!("EAS registration expired: registrationId={id}");
+                    gone.push(r.eas_prof);
                     removed += 1;
                 }
             }
@@ -916,6 +955,24 @@ impl EesContext {
                 self.forget_owner(Owned::EecRegistration, &id);
                 removed += 1;
             }
+        }
+
+        // #2317: expired discovery subscriptions (`expTime`, TS 24.558 §5.3.2.3).
+        if let Ok(mut subs) = self.disc_subscriptions.write() {
+            let expired: Vec<String> = subs
+                .iter()
+                .filter(|(_, s)| is_expired(s.exp_time.as_deref(), now_epoch))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in expired {
+                subs.remove(&id);
+                self.forget_owner(Owned::DiscoverySubscription, &id);
+                removed += 1;
+            }
+        }
+
+        for p in &gone {
+            self.notify_discovery_subscribers(&EasChange::Removed(p));
         }
 
         // D5: sweep expired ACR-events subscriptions (`eees-acrevents`).
@@ -1854,6 +1911,7 @@ mod tests {
                 ac_ids: None,
                 svc_area: None,
                 svc_kpi: None,
+                ..Default::default()
             },
             exp_time: None,
             supp_feat: None,
@@ -1954,7 +2012,7 @@ mod tests {
         // Replace svc/type, keep easId → 200-equivalent Ok.
         let mut replacement = make_reg("eas1.example.com", "AR");
         replacement.exp_time = Some("2030-01-01T00:00:00Z".into());
-        let updated = ctx.eas_update(&reg_id, replacement).unwrap();
+        let updated = ctx.eas_update(&reg_id, replacement).unwrap().current;
         assert_eq!(updated.registration_id.as_deref(), Some(reg_id.as_str()));
         assert_eq!(updated.eas_prof.eas_type.as_deref(), Some("AR"));
         assert_eq!(updated.exp_time.as_deref(), Some("2030-01-01T00:00:00Z"));
@@ -1984,7 +2042,7 @@ mod tests {
         let reg_id = stored.registration_id.unwrap();
 
         let patch = serde_json::json!({"easProf": {"type": "AR"}});
-        let updated = ctx.eas_modify(&reg_id, &patch).unwrap();
+        let updated = ctx.eas_modify(&reg_id, &patch).unwrap().current;
         assert_eq!(updated.eas_prof.eas_type.as_deref(), Some("AR"));
         assert_eq!(updated.eas_prof.eas_id, "eas1.example.com"); // untouched
 
@@ -2061,6 +2119,7 @@ mod tests {
         ctx.eas_register(make_reg("eas1.example.com", "V2X"));
 
         let sub = EasDiscoverySubscription {
+            eas_event_type: crate::types::EAS_AVAILABILITY_CHANGE.into(),
             notification_destination: Some("http://eec/callback".into()),
             eas_discovery_filter: Some(EasDiscoveryFilter {
                 eas_chars: vec![crate::types::EasCharacteristics {
@@ -2077,7 +2136,10 @@ mod tests {
 
         // The V2X EAS matches the V2X-filtered subscription.
         let v2x = make_reg("eas1.example.com", "V2X");
-        assert_eq!(ctx.notify_discovery_subscribers(&v2x.eas_prof), 1);
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Registered(&v2x.eas_prof)),
+            1
+        );
 
         // Exactly one spec-shaped EasDiscoveryNotification was enqueued.
         let queued = n.drain();
@@ -2093,7 +2155,10 @@ mod tests {
 
         // A non-matching EAS fires nothing.
         let ar = make_reg("eas9.example.com", "AR");
-        assert_eq!(ctx.notify_discovery_subscribers(&ar.eas_prof), 0);
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Registered(&ar.eas_prof)),
+            0
+        );
         assert!(n.drain().is_empty());
 
         assert!(ctx.disc_sub_delete(&sub_id).is_some());

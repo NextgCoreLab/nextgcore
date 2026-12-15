@@ -1180,8 +1180,9 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
             stored.registration_id.as_deref().unwrap_or_default(),
             owner,
         );
-        // eesd-05: notify any discovery subscriptions selecting the new EAS.
-        context.notify_discovery_subscribers(&stored.eas_prof);
+        // eesd-05, #2317: notify the discovery subscriptions this registration
+        // is an event of.
+        context.notify_discovery_subscribers(&types::EasChange::Registered(&stored.eas_prof));
         Some(stored)
     });
 
@@ -1242,16 +1243,28 @@ async fn handle_eas_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
     let ctx = ees_self();
-    let result = ctx
-        .read()
-        .map_err(|_| UpdateError::Internal)
-        .and_then(|c| c.eas_update(registration_id, reg));
+    let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
+        let r = c.eas_update(registration_id, reg)?;
+        notify_eas_replaced(&c, &r);
+        Ok(r.current)
+    });
     match result {
         Ok(updated) => SbiResponse::with_status(200)
             .with_json_body(&updated)
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
         Err(e) => update_error_response(e, &format!("EAS registration {registration_id}")),
     }
+}
+
+/// #2317: an EAS registration update (PUT or PATCH) is a trigger of TS 23.558
+/// §8.5.2.3.3 step 1 like a new registration: an EAS may move into or out of a
+/// subscription's filter, or change what an `EAS_DYNAMIC_INFO_CHANGE`
+/// subscription watches. Only registration notified before.
+fn notify_eas_replaced(c: &EesContext, r: &context::EasReplaced) {
+    c.notify_discovery_subscribers(&types::EasChange::Updated {
+        old: &r.previous.eas_prof,
+        new: &r.current.eas_prof,
+    });
 }
 
 /// eesd-04: handle EAS Registration merge (`ModifyIndEASRegistration`, PATCH,
@@ -1273,10 +1286,11 @@ async fn handle_eas_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
         Err(resp) => return *resp,
     };
     let ctx = ees_self();
-    let result = ctx
-        .read()
-        .map_err(|_| UpdateError::Internal)
-        .and_then(|c| c.eas_modify(registration_id, &patch));
+    let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
+        let r = c.eas_modify(registration_id, &patch)?;
+        notify_eas_replaced(&c, &r);
+        Ok(r.current)
+    });
     match result {
         Ok(updated) => SbiResponse::with_status(200)
             .with_json_body(&updated)
@@ -1340,10 +1354,13 @@ async fn handle_eas_deregister(registration_id: &str, request: &SbiRequest) -> S
     log::info!("EAS Deregister: {registration_id}");
 
     let ctx = ees_self();
-    let removed = ctx
-        .read()
-        .ok()
-        .and_then(|c| c.eas_deregister(registration_id));
+    let removed = ctx.read().ok().and_then(|c| {
+        let removed = c.eas_deregister(registration_id)?;
+        // #2317: an EAS leaving is an availability change its subscribers
+        // were never told of.
+        c.notify_discovery_subscribers(&types::EasChange::Removed(&removed.eas_prof));
+        Some(removed)
+    });
 
     match removed {
         Some(_) => SbiResponse::with_status(204),
@@ -1455,18 +1472,10 @@ async fn handle_disc_sub_create(request: &SbiRequest) -> SbiResponse {
     // #105: the mandatory set is `eecId` + `easEventType`
     // (`TS24558_Eees_EASDiscovery.yaml:471-473`), NOT `notificationUri` -- which is
     // optional and is spelled `notificationDestination`. Requiring the wrong member
-    // rejected every conformant subscription body.
-    if sub.eec_id.trim().is_empty() {
-        return send_bad_request(
-            "Mandatory IE eecId is missing or empty",
-            Some(cause::MANDATORY_IE_MISSING),
-        );
-    }
-    if sub.eas_event_type.trim().is_empty() {
-        return send_bad_request(
-            "Mandatory IE easEventType is missing or empty",
-            Some(cause::MANDATORY_IE_MISSING),
-        );
+    // rejected every conformant subscription body. #2317: and `easEventType` is
+    // one this EES notifies.
+    if let Err((c, detail)) = sub.validate() {
+        return send_bad_request(&detail, Some(c));
     }
     sub.supp_feat = types::negotiate_supp_feat(sub.supp_feat.as_deref());
 
@@ -1558,18 +1567,10 @@ async fn handle_disc_sub_update(subscription_id: &str, request: &SbiRequest) -> 
     // #105: the mandatory set is `eecId` + `easEventType`
     // (`TS24558_Eees_EASDiscovery.yaml:471-473`), NOT `notificationUri` -- which is
     // optional and is spelled `notificationDestination`. Requiring the wrong member
-    // rejected every conformant subscription body.
-    if sub.eec_id.trim().is_empty() {
-        return send_bad_request(
-            "Mandatory IE eecId is missing or empty",
-            Some(cause::MANDATORY_IE_MISSING),
-        );
-    }
-    if sub.eas_event_type.trim().is_empty() {
-        return send_bad_request(
-            "Mandatory IE easEventType is missing or empty",
-            Some(cause::MANDATORY_IE_MISSING),
-        );
+    // rejected every conformant subscription body. #2317: and `easEventType` is
+    // one this EES notifies.
+    if let Err((c, detail)) = sub.validate() {
+        return send_bad_request(&detail, Some(c));
     }
     sub.supp_feat = types::negotiate_supp_feat(sub.supp_feat.as_deref());
 
@@ -1635,6 +1636,11 @@ async fn handle_disc_sub_patch(subscription_id: &str, request: &SbiRequest) -> S
     };
     let mut updated = existing;
     updated.apply_patch(&patch);
+    // #2317: a patched `easEventType`/`easDynInfoFilter` meets the same rules as
+    // a created one.
+    if let Err((c, detail)) = updated.validate() {
+        return send_bad_request(&detail, Some(c));
+    }
     let result = ctx
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -3648,7 +3654,7 @@ mod tests {
             (
                 EASDISC_SUBSCRIPTIONS_PATH,
                 auth::SCOPE_EASDISCOVERY,
-                r#"{"eecId":"eec-SUB","easEventType":"EAS_AVAILABLE","notificationDestination":"http://eec/SUB"}"#,
+                r#"{"eecId":"eec-SUB","easEventType":"EAS_AVAILABILITY_CHANGE","notificationDestination":"http://eec/SUB"}"#,
             ),
             (
                 EECREG_REGISTRATIONS_PATH,
@@ -3730,7 +3736,7 @@ mod tests {
         const OTHER: &str = "eec-other-1865";
 
         let eas = r#"{"easProf":{"easId":"eas-1865.example.com","endPt":{"fqdn":"eas-1865.example.com"}}}"#;
-        let disc = r#"{"eecId":"eec-1865","easEventType":"EAS_AVAILABLE","notificationDestination":"http://eec/cb"}"#;
+        let disc = r#"{"eecId":"eec-1865","easEventType":"EAS_AVAILABILITY_CHANGE","notificationDestination":"http://eec/cb"}"#;
         let eec =
             r#"{"eecId":"eec-1865.example.com","ueId":"gpsi-1865","acProfs":[{"acId":"ac1"}]}"#;
         let act = r#"{"easId":"eas1.example.com","notificationUri":"http://eas/cb"}"#;
@@ -4795,7 +4801,7 @@ mod tests {
         // ARRAY here too.
         let body = r#"{
             "eecId":"eec-sub-1",
-            "easEventType":"EAS_AVAILABLE",
+            "easEventType":"EAS_AVAILABILITY_CHANGE",
             "notificationDestination":"http://eec/cb",
             "easDiscoveryFilter":{"easChars":[{"easType":"V2X"}]}
         }"#;
@@ -7508,6 +7514,412 @@ mod tests {
 
         notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
         auth::clear_auth_jwks();
+    }
+
+    // ---- #2317: EAS discovery notifications honour easEventType and every
+    // registration trigger (TS 23.558 §8.5.2.3.3, TS 24.558 §5.3.2.3) ---------
+
+    /// One #2317 test's view of the EES: the router, a queue notifier, and
+    /// helpers that drive the EAS registration and discovery subscription APIs
+    /// with real JSON bodies.
+    struct DiscRig {
+        sk: SigningKey,
+        n: std::sync::Arc<notifier::QueueNotifier>,
+    }
+
+    impl DiscRig {
+        fn new() -> Self {
+            ees_context_init(512);
+            let sk = signing_key();
+            auth::set_auth_jwks(jwks_for(&sk, "k1"));
+            let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+            notifier::set_notifier(n.clone());
+            let _ = notifier::Notifier::drain(&*n);
+            DiscRig { sk, n }
+        }
+
+        fn send(&self, req: SbiRequest, scope: &str) -> SbiResponse {
+            let req = req.with_header("Authorization", bearer(&self.sk, "k1", scope));
+            block_on(ees_sbi_request_handler(req))
+        }
+
+        /// POST a discovery subscription; returns the response.
+        fn subscribe(&self, body: &str) -> SbiResponse {
+            self.send(
+                SbiRequest::post("/eees-easdiscovery/v1/subscriptions")
+                    .with_body(body, "application/json"),
+                auth::SCOPE_EASDISCOVERY,
+            )
+        }
+
+        /// POST an `EASRegistration`; returns its `registrationId`.
+        fn register(&self, body: &str) -> String {
+            let resp = self.send(
+                SbiRequest::post("/eees-easregistration/v1/registrations")
+                    .with_body(body, "application/json"),
+                auth::SCOPE_EASREGISTRATION,
+            );
+            assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+            let loc = resp.http.get_header("location").cloned().unwrap();
+            loc.rsplit('/').next().unwrap().to_string()
+        }
+
+        fn put(&self, id: &str, body: &str) {
+            let resp = self.send(
+                SbiRequest::put(format!("/eees-easregistration/v1/registrations/{id}"))
+                    .with_body(body, "application/json"),
+                auth::SCOPE_EASREGISTRATION,
+            );
+            assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        }
+
+        fn patch(&self, id: &str, body: &str) {
+            let resp = self.send(
+                SbiRequest::patch(format!("/eees-easregistration/v1/registrations/{id}"))
+                    .with_body(body, "application/merge-patch+json"),
+                auth::SCOPE_EASREGISTRATION,
+            );
+            assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        }
+
+        fn delete(&self, id: &str) {
+            let resp = self.send(
+                SbiRequest::delete(format!("/eees-easregistration/v1/registrations/{id}")),
+                auth::SCOPE_EASREGISTRATION,
+            );
+            assert_eq!(resp.status, 204);
+        }
+
+        /// The discovery notifications queued for callbacks under `cb`, drained.
+        fn notifs(&self, cb: &str) -> Vec<(String, types::EasDiscoveryNotification)> {
+            notifier::Notifier::drain(&*self.n)
+                .into_iter()
+                .filter(|q| q.kind == "EasDiscoveryNotification" && q.callback_uri.starts_with(cb))
+                .map(|q| (q.callback_uri, serde_json::from_value(q.body).unwrap()))
+                .collect()
+        }
+    }
+
+    impl Drop for DiscRig {
+        fn drop(&mut self) {
+            notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+            auth::clear_auth_jwks();
+        }
+    }
+
+    /// #2317: each subscription is notified of the event type it subscribed to,
+    /// and the notification reports that type. An `EAS_DYNAMIC_INFO_CHANGE`
+    /// subscriber watching the endpoint hears of the endpoint move and nothing
+    /// else; the `EAS_AVAILABILITY_CHANGE` subscriber hears of the registration
+    /// and the deregistration, the latter as `statusVal` `DISABLED`.
+    ///
+    /// REVERT-VERIFIED: with `notify_discovery_subscribers` reporting
+    /// `EAS_AVAILABILITY_CHANGE` to every subscriber whose filter matches (the
+    /// old body), the registration also reaches the dynamic-info subscriber and
+    /// the first assertion fails.
+    #[test]
+    fn a_discovery_notification_honours_the_subscribed_event_type_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const EAS: &str = "eas-2317-evt.example.com";
+        const CB: &str = "http://eec-2317-evt/";
+
+        let avail = rig.subscribe(&format!(
+            r#"{{"eecId":"eec-2317-evt","easEventType":"EAS_AVAILABILITY_CHANGE",
+                "notificationDestination":"{CB}avail",
+                "easDiscoveryFilter":{{"easChars":[{{"easId":"{EAS}"}}]}}}}"#
+        ));
+        assert_eq!(avail.status, 201);
+        let dynamic = rig.subscribe(&format!(
+            r#"{{"eecId":"eec-2317-evt","easEventType":"EAS_DYNAMIC_INFO_CHANGE",
+                "notificationDestination":"{CB}dyn",
+                "easDynInfoFilter":{{"dynInfoFilter":[{{"eecId":"{EAS}","easPt":true}}]}}}}"#
+        ));
+        assert_eq!(dynamic.status, 201);
+
+        // Registration: an availability event, not a dynamic-info one.
+        let id = rig.register(&format!(
+            r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"a.{EAS}"}}}}}}"#
+        ));
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, format!("{CB}avail"));
+        assert_eq!(got[0].1.event_type, "EAS_AVAILABILITY_CHANGE");
+        assert_eq!(got[0].1.discovered_eas[0].eas.eas_id, EAS);
+
+        // The endpoint moves: a dynamic-info event (easPt), not an availability one.
+        rig.put(
+            &id,
+            &format!(r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"b.{EAS}"}}}}}}"#),
+        );
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, format!("{CB}dyn"));
+        assert_eq!(got[0].1.event_type, "EAS_DYNAMIC_INFO_CHANGE");
+        let eas = &got[0].1.discovered_eas[0].eas;
+        assert_eq!(
+            eas.end_pt.fqdn.as_deref(),
+            Some(format!("b.{EAS}").as_str())
+        );
+
+        // Deregistration: the EAS leaves; only the availability subscriber hears it.
+        rig.delete(&id);
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, format!("{CB}avail"));
+        assert_eq!(got[0].1.event_type, "EAS_AVAILABILITY_CHANGE");
+        let eas = &got[0].1.discovered_eas[0].eas;
+        assert_eq!(eas.status_val.as_deref(), Some("DISABLED"));
+    }
+
+    /// #2317: an availability subscription hears of every trigger that moves an
+    /// EAS into or out of its filter — PATCH, PUT, DELETE and the `expTime`
+    /// sweep — not only of a new registration.
+    ///
+    /// REVERT-VERIFIED: with the `notify_eas_replaced` call removed from
+    /// `handle_eas_modify`, the PATCH that moves the EAS into the filter
+    /// notifies nobody and the first post-PATCH assertion fails.
+    #[test]
+    fn an_availability_subscription_hears_update_modify_deregister_and_expiry_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const EAS: &str = "eas-2317-trig.example.com";
+        const CB: &str = "http://eec-2317-trig/cb";
+        assert_eq!(
+            rig.subscribe(&format!(
+                r#"{{"eecId":"eec-2317-trig","easEventType":"EAS_AVAILABILITY_CHANGE",
+                    "notificationDestination":"{CB}",
+                    "easDiscoveryFilter":{{"easChars":[{{"easId":"{EAS}","easType":"V2X"}}]}}}}"#
+            ))
+            .status,
+            201
+        );
+        let prof = |t: &str| {
+            format!(r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"{EAS}"}},"type":"{t}"}}}}"#)
+        };
+
+        // Outside the filter: nothing.
+        let id = rig.register(&prof("AR"));
+        assert!(rig.notifs(CB).is_empty());
+
+        // PATCH moves it in.
+        rig.patch(&id, r#"{"easProf":{"type":"V2X"}}"#);
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "PATCH into the filter: {got:?}");
+        assert_eq!(
+            got[0].1.discovered_eas[0].eas.eas_type.as_deref(),
+            Some("V2X")
+        );
+
+        // A change that keeps it in the filter and its status alone: nothing.
+        rig.patch(&id, r#"{"easProf":{"provId":"prov-2317"}}"#);
+        assert!(rig.notifs(CB).is_empty());
+
+        // PUT moves it out: reported, with the profile it now has.
+        rig.put(&id, &prof("AR"));
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "PUT out of the filter: {got:?}");
+        assert_eq!(
+            got[0].1.discovered_eas[0].eas.eas_type.as_deref(),
+            Some("AR")
+        );
+
+        // Back in, then the EAS reports itself disabled: a status change.
+        rig.put(&id, &prof("V2X"));
+        assert_eq!(rig.notifs(CB).len(), 1);
+        rig.patch(&id, r#"{"easProf":{"statusVal":"DISABLED"}}"#);
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "a status change: {got:?}");
+        assert_eq!(
+            got[0].1.discovered_eas[0].eas.status_val.as_deref(),
+            Some("DISABLED")
+        );
+
+        // DELETE.
+        rig.delete(&id);
+        assert_eq!(rig.notifs(CB).len(), 1, "deregistration");
+
+        // Expiry: a registration whose expTime has passed is swept and reported.
+        let expiring = format!(
+            r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"{EAS}"}},"type":"V2X"}},
+                "expTime":"2000-01-01T00:00:00Z"}}"#
+        );
+        let _ = rig.register(&expiring);
+        assert_eq!(rig.notifs(CB).len(), 1, "the registration itself");
+        let swept = ees_self().read().unwrap().sweep_expired(types::now_epoch());
+        assert!(swept >= 1);
+        let got = rig.notifs(CB);
+        assert_eq!(got.len(), 1, "expiry: {got:?}");
+        assert_eq!(
+            got[0].1.discovered_eas[0].eas.status_val.as_deref(),
+            Some("DISABLED")
+        );
+    }
+
+    /// #2317: a dynamic-info subscription is notified only of a change to a
+    /// member one of its `dynInfoFilter` entries flags, and only for the EAS
+    /// (and endpoint) the entry names. With `easStatus` set, the EAS's
+    /// registration and removal reach it too.
+    ///
+    /// REVERT-VERIFIED: with `flagged_change` returning `true` for any entry
+    /// (the filter unread, as before), the `provId` change notifies the
+    /// `svcKpi`-only subscriber and the first `is_empty` assertion fails.
+    #[test]
+    fn a_dynamic_info_subscription_hears_only_flagged_changes_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const EAS: &str = "eas-2317-dyn.example.com";
+        const CB: &str = "http://eec-2317-dyn/";
+        let sub = |name: &str, entry: &str| {
+            let resp = rig.subscribe(&format!(
+                r#"{{"eecId":"eec-2317-dyn","easEventType":"EAS_DYNAMIC_INFO_CHANGE",
+                    "notificationDestination":"{CB}{name}",
+                    "easDynInfoFilter":{{"dynInfoFilter":[{entry}]}}}}"#
+            ));
+            assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        };
+        sub("kpi", &format!(r#"{{"eecId":"{EAS}","svcKpi":true}}"#));
+        sub(
+            "status",
+            &format!(r#"{{"eecId":"{EAS}","easStatus":true}}"#),
+        );
+        // Watches KPIs too, but only of the instance at another endpoint.
+        sub(
+            "elsewhere",
+            &format!(r#"{{"eecId":"{EAS}","svcKpi":true,"easEndPoint":{{"fqdn":"x.{EAS}"}}}}"#),
+        );
+        let only = |got: Vec<(String, types::EasDiscoveryNotification)>, name: &str| {
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0].0, format!("{CB}{name}"));
+            assert_eq!(got[0].1.event_type, "EAS_DYNAMIC_INFO_CHANGE");
+        };
+
+        let id = rig.register(&format!(
+            r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"a.{EAS}"}},"svcKpi":{{"avail":90}}}}}}"#
+        ));
+        only(rig.notifs(CB), "status");
+
+        // An unflagged member changes: nobody.
+        rig.patch(&id, r#"{"easProf":{"provId":"prov-2317"}}"#);
+        assert!(rig.notifs(CB).is_empty());
+
+        // The KPIs change: the KPI watcher of THIS endpoint only.
+        rig.patch(&id, r#"{"easProf":{"svcKpi":{"avail":99}}}"#);
+        only(rig.notifs(CB), "kpi");
+
+        // The status changes: the status watcher only.
+        rig.patch(&id, r#"{"easProf":{"statusVal":"OVERLOAD_WARNING"}}"#);
+        only(rig.notifs(CB), "status");
+
+        // Another EAS changes its KPIs: none of these watch it.
+        let other = rig
+            .register(r#"{"easProf":{"easId":"eas-2317-other.example.com","endPt":{"fqdn":"o"}}}"#);
+        rig.patch(&other, r#"{"easProf":{"svcKpi":{"avail":1}}}"#);
+        assert!(rig.notifs(CB).is_empty());
+
+        rig.delete(&id);
+        let got = rig.notifs(CB);
+        only(got.clone(), "status");
+        assert_eq!(
+            got[0].1.discovered_eas[0].eas.status_val.as_deref(),
+            Some("DISABLED")
+        );
+    }
+
+    /// #2317: a subscription this EES could never notify is refused, not
+    /// stored: an `easEventType` outside `EASDiscEventIDs`, or an
+    /// `easDynInfoFilter` with no entry. A conformant `easSvcContinuity` (an
+    /// array of `ACRScenario`) is accepted — it was a `bool` and refused.
+    ///
+    /// REVERT-VERIFIED: with the `is_known_disc_event` check removed from
+    /// `validate`, the `EAS_AVAILABLE` subscription is created (201) and the
+    /// first assertion fails.
+    #[test]
+    fn a_discovery_subscription_that_could_never_fire_is_refused_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        let cause_of = |resp: &SbiResponse| -> String {
+            let v: serde_json::Value =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            v["cause"].as_str().unwrap_or_default().to_string()
+        };
+
+        let resp = rig.subscribe(r#"{"eecId":"eec-2317-bad","easEventType":"EAS_AVAILABLE"}"#);
+        assert_eq!(resp.status, 400);
+        assert_eq!(cause_of(&resp), "MANDATORY_IE_INCORRECT");
+
+        let resp = rig.subscribe(
+            r#"{"eecId":"eec-2317-bad","easEventType":"EAS_DYNAMIC_INFO_CHANGE",
+                "easDynInfoFilter":{"dynInfoFilter":[]}}"#,
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(cause_of(&resp), "MANDATORY_IE_MISSING");
+
+        let resp = rig.subscribe(
+            r#"{"eecId":"eec-2317-ok","easEventType":"EAS_AVAILABILITY_CHANGE",
+                "ueId":"msisdn-2317","easSvcContinuity":["EEC_INITIATED"]}"#,
+        );
+        assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        let created: EasDiscoverySubscription =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            created.eas_svc_continuity,
+            Some(vec!["EEC_INITIATED".to_string()])
+        );
+        assert_eq!(created.ue_id.as_deref(), Some("msisdn-2317"));
+
+        // A PATCH to an unknown event type is refused the same way.
+        let id = resp
+            .http
+            .get_header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let resp = rig.send(
+            SbiRequest::patch(format!("/eees-easdiscovery/v1/subscriptions/{id}")).with_body(
+                r#"{"easEventType":"EAS_GONE"}"#,
+                "application/merge-patch+json",
+            ),
+            auth::SCOPE_EASDISCOVERY,
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(cause_of(&resp), "MANDATORY_IE_INCORRECT");
+    }
+
+    /// #2317: a subscription past its `expTime` is not notified (TS 24.558
+    /// §5.3.2.3: it "will automatically expire").
+    ///
+    /// REVERT-VERIFIED: with the `is_expired` skip removed from
+    /// `notify_discovery_subscribers`, the registration notifies the expired
+    /// subscription and the assertion fails.
+    #[test]
+    fn an_expired_discovery_subscription_is_not_notified_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const CB: &str = "http://eec-2317-exp/cb";
+        assert_eq!(
+            rig.subscribe(&format!(
+                r#"{{"eecId":"eec-2317-exp","easEventType":"EAS_AVAILABILITY_CHANGE",
+                    "notificationDestination":"{CB}","expTime":"2000-01-01T00:00:00Z"}}"#
+            ))
+            .status,
+            201
+        );
+        let _ = rig
+            .register(r#"{"easProf":{"easId":"eas-2317-exp.example.com","endPt":{"fqdn":"e"}}}"#);
+        assert!(rig.notifs(CB).is_empty());
     }
 }
 
