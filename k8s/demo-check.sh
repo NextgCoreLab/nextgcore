@@ -84,8 +84,10 @@
 #
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
-# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit hex keys
-# (byte by byte, whatever the locale); one left in any artefact FAILs the run.
+# Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit and
+# 256-bit hex keys (byte by byte, whatever the locale); one left in any artefact
+# FAILs the run. A 64-hex value labelled sha256: or sha256= (an image digest, a
+# model's hash) is a hash, not a key, and is kept.
 #
 # Exit: 0 PASS, 1 FAIL, 2 usage or environment error.
 set -uo pipefail
@@ -130,19 +132,32 @@ ln -sfn "${STAMP}" "${OUT_ROOT}/${KEY}/${ARM}/latest"
 
 log()  { printf '\033[0;32m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log"; }
 fail_env() { printf '\033[0;31m[demo-check]\033[0m %s\n' "$*" | tee -a "${OUT}/run.log" >&2; exit 2; }
-# Bearer tokens, JWTs and 128-bit hex keys out of a text stream: every log and
-# artefact, and kubectl's error text before it goes into run.log.
+# Bearer tokens, JWTs and 128-bit and 256-bit hex keys out of a text stream:
+# every log and artefact, and kubectl's error text before it goes into run.log.
 scrub() {
-  # 128-bit hex: explicit non-word boundaries, since BSD sed has no \b (#2327).
+  # Hex keys: explicit non-word boundaries, since BSD sed has no \b (#2327).
   # [^0-9A-Za-z_] is GNU's \W, so this matches where \b...\b did. Twice: one
   # pass consumes the boundary between two adjacent keys and skips the second.
+  # 128-bit keys are 32 hex; 256-bit ones (KAUSF, KSEAF, KAMF, KgNB) are 64,
+  # and a run of 64 has no boundary at 32, so each length has its own arm
+  # (#2347).
+  # A labelled SHA-256, sha256:<64 hex> (an image digest) or sha256=<64 hex>
+  # (a model's, as nwdafd and the gNB log it), is a hash and the record of
+  # what ran: kept. BSD sed has no lookbehind, so after the token arms the
+  # label gets \001_ after it, which no hex arm crosses (_ is a word
+  # character), and loses it again at the end. Not before the token arms: a
+  # "Bearer sha256:<hex>" token is redacted like any other.
   # LC_ALL=C: in a UTF-8 locale BSD sed stops at the first invalid byte
   # ("illegal byte sequence"), so a pod log was cut short there and an
   # artefact kept unscrubbed (#2327).
-  local hex='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX128]\2/g'
+  local hex32='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX128]\2/g'
+  local hex64='s/(^|[^0-9A-Za-z_])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1[REDACTED-HEX256]\2/g'
+  local hold=$'\001_'
   LC_ALL=C sed -E -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
                   -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED-JWT]/g' \
-                  -e "${hex}" -e "${hex}"
+                  -e 's/(sha256[:=])([0-9a-fA-F]{64}([^0-9A-Za-z_]|$))/\1'"${hold}"'\2/g' \
+                  -e "${hex32}" -e "${hex32}" -e "${hex64}" -e "${hex64}" \
+                  -e 's/(sha256[:=])'"${hold}"'/\1/g'
 }
 
 # A private kubeconfig holding only KUBE_CONTEXT, so deploy-eks.sh (which uses
@@ -326,11 +341,17 @@ done < <(find "${OUT}" -type f -print0)
 
 # --- 4. verdict ----------------------------------------------------------------
 FAILS=()
-# A 128-bit hex key, with the scrub's own boundaries, is a leak too (#2327).
-LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)'
-if leaks="$(grep -rlE "${LEAK_RE}" "${OUT}" 2>/dev/null)" && [[ -n "${leaks}" ]]; then
-  FAILS+=("credential pattern left in: ${leaks//$'\n'/ }")
-fi
+# A 128-bit or 256-bit hex key, with the scrub's own boundaries, is a leak too
+# (#2327, #2347). A labelled SHA-256, which the scrub keeps, is taken out of
+# each file first, since grep has no lookbehind either. grep -c reads to the
+# end, so it never stops sed early (a SIGPIPE pipefail would report).
+LEAK_RE='Bearer [A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(^|[^0-9A-Za-z_])[0-9a-fA-F]{32}([^0-9A-Za-z_]|$)|(^|[^0-9A-Za-z_])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)'
+leaks=""
+while IFS= read -r -d '' f; do
+  n="$(sed -E 's/(sha256[:=])[0-9a-fA-F]{64}([^0-9A-Za-z_]|$)/\1\2/g' "${f}" 2>/dev/null | grep -cE "${LEAK_RE}")"
+  [[ "${n:-0}" == 0 ]] || leaks+="${leaks:+ }${f}"
+done < <(find "${OUT}" -type f -print0)
+[[ -z "${leaks}" ]] || FAILS+=("credential pattern left in: ${leaks}")
 [[ "${DEPLOY_OK}" == true ]] || FAILS+=("deploy")
 # KIND_SKIP_INTERNET_TCP=true: is the curl https the e2e's only failure, with
 # no HTTP response? The rule is mechanical (the #467 plan's §8), so no ping,

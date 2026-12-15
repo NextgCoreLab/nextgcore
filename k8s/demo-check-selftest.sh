@@ -61,12 +61,17 @@
 #      has (no dialect-specific syntax, #2327): a 32-hex token, two adjacent
 #      ones and one at the start of a line (#2346) become [REDACTED-HEX128],
 #      and the run still passes; a 40-hex SHA and 33 hex digits are left
-#      alone (and are not a leak); scrapes= is digits only (BSD wc pads)
+#      alone (and are not a leak); 64-hex keys, at the start of a line, two
+#      adjacent and at the end, become [REDACTED-HEX256], 65 hex digits and
+#      sha256:/sha256= SHA-256 values are kept (and are not a leak), a short
+#      sha256: value and a Bearer token that looks like a digest are not,
+#      and no hold marker is left (#2347); scrapes= is digits only (BSD wc pads)
 #  11. bytes, not characters (#2327), in C.UTF-8: a line with an invalid byte
 #      before a token and a key -> both redacted in deploy.log and the pod log,
 #      the lines after it and log-chain.txt kept, VERDICT: PASS; an artefact
 #      the scrub cannot rewrite, holding only a hex key after an invalid byte
-#      -> VERDICT: FAIL naming it; kubectl's error text carrying a token (the
+#      (32 hex, or 64, #2347) -> VERDICT: FAIL naming it; kubectl's error
+#      text carrying a token (the
 #      namespace probe at the pre-check and in teardown, the delete) -> scrubbed
 #      in run.log, which teardown writes after the artefact scrub
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
@@ -89,6 +94,13 @@ echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
 echo "sm context ref 0123456789abcdef0123456789ABCDEF, udr subscription 00112233445566778899aabbccddeeff/ffeeddccbbaa99887766554433221100, image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0"
 # One at the start of a line: the boundary's ^ branch (#2346).
 echo "0123456789abcdef0123456789abcdef is the first field"
+# 256-bit keys (64 hex) the scrub must catch, at the start of a line, two
+# adjacent and one at the end; 65 hex digits it must leave alone; labelled
+# SHA-256 values it keeps, but not a short one, nor a Bearer token that looks
+# like one (#2347).
+echo "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff is a kausf"
+echo "kamf=ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff, odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb 0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+echo "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:0123456789abcdef0123456789abcdef, Bearer sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 # FAKE_DEPLOY_NS: the deploy creates the namespace. FAKE_API_DOWN=teardown:
 # the API stops answering namespace calls once the deploy is done.
 if [[ -n "${FAKE_DEPLOY_NS:-}" ]]; then touch "${FAKE_NS}"; fi
@@ -253,9 +265,18 @@ cat > "${T}/deploy/eks/overlays/demo-k1/scenario.sh" <<'EOF'
 echo "scenario mode=${DEMO_MODE} variant=${DEMO_VARIANT}" > "${OUT}/scenario-env.txt"
 # FAKE_UNSCRUBBABLE: an artefact the scrub cannot rewrite (a 254-byte name
 # leaves no room for the .scrub suffix under NAME_MAX 255, for root too),
-# holding only a 128-bit hex key after an invalid UTF-8 byte (#2327).
+# holding only a 128-bit hex key after an invalid UTF-8 byte (#2327), or with
+# FAKE_UNSCRUBBABLE=hex256 a 256-bit one and then >64 KiB of other lines: a
+# leak check that stopped reading at the match would SIGPIPE the producer
+# and, under pipefail, miss the key (#2347).
 if [[ -n "${FAKE_UNSCRUBBABLE:-}" ]]; then
-  printf 'key \377 0123456789abcdef0123456789abcdef\n' > "${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
+  f="${OUT}/$(printf '%250s' '' | tr ' ' k).txt"
+  key=0123456789abcdef0123456789abcdef
+  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then key="${key}${key}"; fi
+  printf 'key \377 %s\n' "${key}" > "${f}"
+  if [[ "${FAKE_UNSCRUBBABLE}" == hex256 ]]; then
+    for i in $(seq 1 4000); do echo "line ${i} of the rest of the artefact, no key in it"; done >> "${f}"
+  fi
 fi
 exit "${FAKE_SCEN_RC:-0}"
 EOF
@@ -477,6 +498,10 @@ check "scrub: a 32-hex token at the start of a line redacted, and the run passes
   '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX128] is the first field" "${L}/deploy.log"'
 check "scrub: a 40-hex SHA and 33 hex digits are left as they are" \
   'grep -qF "image sha 0123456789abcdef0123456789abcdef01234567, odd 0123456789abcdef0123456789abcdef0" "${L}/deploy.log"'
+check "scrub: 64-hex keys redacted, at the start of a line, two adjacent and at the end; 65 hex digits kept" \
+  '[[ ${rc} == 0 ]] && grep -qxF "[REDACTED-HEX256] is a kausf" "${L}/deploy.log" && grep -qxF "kamf=[REDACTED-HEX256]/[REDACTED-HEX256], odd 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0, kgnb [REDACTED-HEX256]" "${L}/deploy.log"'
+check "scrub: sha256: and sha256= SHA-256 values kept and not a leak; a short one and a Bearer token redacted; no hold marker left" \
+  '[[ ${rc} == 0 ]] && grep -qxF "image reg/nextg/amf@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, model sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 golden=ok, short sha256:[REDACTED-HEX128], Bearer [REDACTED]:[REDACTED-HEX256]" "${L}/deploy.log" && ! LC_ALL=C grep -rq "$(printf "\001")" "${L}/"'
 check "scrapes=: digits only, no padding" 'grep -qE " scrapes=1$" "${L}/verdict.txt"'
 check "leak check: a 40-hex SHA and 33 hex digits are not a leak" \
   '[[ ${rc} == 0 ]] && ! grep -q "credential pattern" "${L}/verdict.txt"'
@@ -503,6 +528,10 @@ rm -rf "${T}/out/k1/off"
 YES=true FAKE_UNSCRUBBABLE=1 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
 L="${T}/out/k1/off/latest"
 check "leak check: a hex key the scrub could not reach FAILs the run, naming its file" \
+  '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+rm -rf "${T}/out/k1/off"
+YES=true FAKE_UNSCRUBBABLE=hex256 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
+check "leak check: a 64-hex key the scrub could not reach FAILs the run, naming its file (#2347)" \
   '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
 
 # GNU and BSD sed both take -i with an attached suffix.
