@@ -2,8 +2,8 @@
 # Self-test of k8s/demo-check.sh against a fake cluster (nextgcore#1395).
 #
 # Copies demo-check.sh into a throwaway tree whose deploy-eks.sh, e2e-internet.sh
-# and kubectl are stubs, then checks the paths a real cluster run cannot easily
-# force:
+# and kubectl are stubs (and python3, for the host-sleep check), then checks
+# the paths a real cluster run cannot easily force:
 #   1. aborted at the prompt          -> exit 2, private kubeconfig removed
 #   2. namespace already exists       -> exit 2, kubeconfig removed, namespace kept
 #   3. a run whose deploy/e2e logs and pod log carry a Bearer token and a JWT
@@ -74,9 +74,18 @@
 #      the lines after it and log-chain.txt kept, VERDICT: PASS; an artefact
 #      the scrub cannot rewrite, holding only a hex key after an invalid byte
 #      (32 hex, or 64, #2347) -> VERDICT: FAIL naming it; kubectl's error
-#      text carrying a token (the
-#      namespace probe at the pre-check and in teardown, the delete) -> scrubbed
-#      in run.log, which teardown writes after the artefact scrub
+#      text carrying a token (the namespace probe at the pre-check and in
+#      teardown, the delete) -> scrubbed in run.log, which teardown writes
+#      after the artefact scrub
+#  12. host sleep (#2336), the python3 stub giving demo-check.sh the seconds
+#      asleep since boot: unchanged -> host_sleep_s=0, PASS; up 482.4 s at
+#      the end -> exit 3, host_sleep_s=482 and one VERDICT: VOID line, after
+#      a PASS and after a FAIL (its FAIL: line kept); up 0.4 s -> 0, PASS;
+#      a teardown that did not finish -> still VERDICT: FAIL (teardown ...),
+#      exit 1; python3 failing, or printing no number at the start or the
+#      end -> host_sleep_s=unknown (...), PASS. Then demo-check.sh's own
+#      reading, with the host's python3 if it has one: a number, the same a
+#      second later
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
 # Exit 0 when all hold.
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
@@ -220,7 +229,19 @@ case "$*" in
     fi ;;
 esac
 EOF
-chmod +x "${T}/bin/kubectl" "${T}"/deploy/eks/*.sh "${T}/k8s/demo-check.sh"
+# python3, as demo-check.sh asks it for the seconds the host has spent asleep
+# since boot (#2336): FAKE_ASLEEP "<at the start> <at the end>", one value per
+# call, the last again after that; unset, 4313.120 every time; "fail", it fails.
+cat > "${T}/bin/python3" <<'EOF'
+#!/bin/bash
+[[ "$*" == *CLOCK_MONOTONIC* && "${FAKE_ASLEEP:-}" != fail ]] || exit 1
+read -r -a v <<< "${FAKE_ASLEEP:-4313.120}"
+n=0; if [[ -f "${FAKE_NS}.clock" ]]; then n="$(cat "${FAKE_NS}.clock")"; fi
+echo $((n + 1)) > "${FAKE_NS}.clock"
+if [[ ${n} -ge ${#v[@]} ]]; then n=$((${#v[@]} - 1)); fi
+echo "${v[n]}"
+EOF
+chmod +x "${T}/bin/kubectl" "${T}/bin/python3" "${T}"/deploy/eks/*.sh "${T}/k8s/demo-check.sh"
 
 # demo-check.sh's private kubeconfig comes from `mktemp -t`: under TMPDIR with
 # GNU mktemp, in the per-user temp dir on macOS (which ignores TMPDIR). The
@@ -235,7 +256,7 @@ cleanup() {   # also any kubeconfig a broken demo-check.sh left behind
   rm -rf -- "${T}"
 }
 trap cleanup EXIT
-run() { rm -f "${T}/ns.down"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
+run() { rm -f "${T}/ns.down" "${T}/ns.clock"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" "$@"; }
 kcfgs() { grep -lF "${MARK}" "${KDIR}"/nextg-demo-kcfg-* 2>/dev/null | wc -l | tr -d ' '; }
 bad=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
@@ -553,6 +574,49 @@ rm -rf "${T}/out/k1/off"
 YES=true FAKE_UNSCRUBBABLE=hex256 LC_ALL=C.UTF-8 run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
 check "leak check: a 64-hex key the scrub could not reach FAILs the run, naming its file (#2347)" \
   '[[ ${rc} == 1 ]] && grep -qE "credential pattern left in: [^ ]*/k{250}\.txt$" "${L}/verdict.txt"'
+
+# Host sleep (#2336). Every run so far read 4313.120 s asleep at the start and
+# the end.
+L="${T}/out/off/off/latest"
+rm -rf "${T}/out/off/off"
+YES=true run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: asleep time unchanged: host_sleep_s=0, PASS" \
+  '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=0" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_ASLEEP='4313.120 4795.500' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: asleep 482.4 s more at the end: exit 3, host_sleep_s=482, one VERDICT: VOID line, after teardown=ok" \
+  '[[ ${rc} == 3 ]] && grep -qx "host_sleep_s=482" "${L}/verdict.txt" && one_verdict "VERDICT: VOID (environment: host slept 482 s during the run)" && grep -qx "teardown=ok" "${L}/verdict.txt"'
+check "host sleep: run.log says so, with the two readings" \
+  'grep -qF "the host slept 482 s during the run (asleep since boot: 4313.120 s at the start, 4795.500 s at the end): the result is VOID" "${L}/run.log"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_E2E=curl FAKE_ASLEEP='100.000 700.000' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep in a run whose e2e failed: exit 3, VOID, the FAIL: line kept" \
+  '[[ ${rc} == 3 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && one_verdict "VERDICT: VOID (environment: host slept 600 s during the run)"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_ASLEEP='100.000 100.400' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep: 0.4 s rounds to 0: host_sleep_s=0, PASS" \
+  '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=0" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown FAKE_ASLEEP='0.000 60.000' run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "host sleep and a teardown that did not finish: exit 1, the teardown FAIL is the one VERDICT line" \
+  '[[ ${rc} == 1 ]] && grep -qx "host_sleep_s=60" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (teardown unknown)"'
+rm -f "${T}/ns"
+for a in fail 'nan 60.000' '0.000 -' '0.000 -1.000'; do
+  rm -rf "${T}/out/off/off"
+  YES=true FAKE_ASLEEP="${a}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+  check "host sleep: python3 giving \"${a}\": host_sleep_s=unknown (...), PASS" \
+    '[[ ${rc} == 0 ]] && grep -qx "host_sleep_s=unknown (python3 could not read the kernel clocks)" "${L}/verdict.txt" && one_verdict "VERDICT: PASS"'
+done
+# demo-check.sh's own reading, on this host's clocks: macOS CLOCK_MONOTONIC_RAW
+# and CLOCK_UPTIME_RAW, Linux CLOCK_BOOTTIME and CLOCK_MONOTONIC.
+if command -v python3 >/dev/null 2>&1; then
+  eval "$(awk '/^asleep_s\(\) \{/ { p = 1 } p { print } p && /^}/ { exit }' "${T}/k8s/demo-check.sh")"
+  a1="$(asleep_s)"; sleep 1; a2="$(asleep_s)"
+  check "host sleep: this host's python3 reads the clocks: ${a1:-nothing}, then ${a2:-nothing} a second later" \
+    '[[ "${a1}" =~ ^[0-9]+[.][0-9]{3}$ && "${a2}" =~ ^[0-9]+[.][0-9]{3}$ ]] && awk -v a="${a1}" -v b="${a2}" "BEGIN { exit !(b - a < 0.5 && a - b < 0.5) }"'
+else
+  echo "skip host sleep: no python3 on this host to read the clocks with"
+fi
 
 # GNU and BSD sed both take -i with an attached suffix.
 sed -i.orig 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh" \

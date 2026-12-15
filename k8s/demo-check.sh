@@ -16,7 +16,8 @@
 #   3. capture the ordered log chain, a /metrics scrape of every NF, the pod
 #      events and the pod/image list into /tmp/eks-val/demos/<key>/<mode>/<UTC>/
 #      (and the `latest` link beside it);
-#   4. print PASS or FAIL from the assertions below;
+#   4. print PASS or FAIL from the assertions below, or VOID if the host slept
+#      during the run (see "Host sleep" below);
 #   5. delete the namespace, on success AND on failure (KEEP=true keeps it).
 #      verdict.txt records teardown=ok, incomplete (still there after 600 s)
 #      or unknown (the API did not answer, so it may still be there); the
@@ -90,7 +91,24 @@
 # FAILs the run. A 64-hex value labelled sha256: or sha256= (an image digest, a
 # model's hash) is a hash, not a key, and is kept.
 #
-# Exit: 0 PASS, 1 FAIL, 2 usage or environment error.
+# Host sleep (nextgcore#2336). A host that sleeps freezes the cluster for that
+# long (kind's nodes, in Docker Desktop's VM on macOS), and the run then fails,
+# or passes, for reasons that are not the demo's. So once the checks are done,
+# before the teardown, the script reads how long the host has been asleep since
+# the deploy started: the growth of the difference between a kernel clock that
+# runs during sleep and one that does not (Linux CLOCK_BOOTTIME and
+# CLOCK_MONOTONIC, macOS CLOCK_MONOTONIC_RAW and CLOCK_UPTIME_RAW), read with
+# python3. Not `pmset -g log`: its "<n> secs" is missing on some macOS Sleep
+# entries, and its Sleep type also logs "Entering DarkWake state", in which
+# the host runs. verdict.txt records host_sleep_s=<seconds>, or
+# host_sleep_s=unknown (<why>) when python3 cannot read the clocks, which
+# changes nothing. If the host slept (host_sleep_s, rounded to whole seconds,
+# is 1 or more), the verdict is VERDICT: VOID (environment: host slept <n> s
+# during the run), the checks' FAIL: lines are kept, and the run exits 3; a
+# teardown that did not finish still FAILs it. The window starts after the
+# confirmation prompt, so a host left asleep at the prompt does not count.
+#
+# Exit: 0 PASS, 1 FAIL, 2 usage or environment error, 3 VOID (the host slept).
 set -uo pipefail
 # Artefacts hold subscriber identities (IMSIs in NF logs): owner-only.
 umask 077
@@ -159,6 +177,36 @@ scrub() {
                   -e 's/(sha256[:=])([0-9a-fA-F]{64}([^0-9A-Za-z_]|$))/\1'"${hold}"'\2/g' \
                   -e "${hex32}" -e "${hex32}" -e "${hex64}" -e "${hex64}" \
                   -e 's/(sha256[:=])'"${hold}"'/\1/g'
+}
+
+# Host sleep (#2336; the header says why). Seconds this host has spent asleep
+# since boot, from two kernel clocks that differ by exactly that: Linux
+# CLOCK_BOOTTIME - CLOCK_MONOTONIC, macOS CLOCK_MONOTONIC_RAW - CLOCK_UPTIME_RAW.
+# The clock that stops in sleep is read first, so a host that never slept
+# prints 0.000, not -0.000. Empty when python3 cannot read them.
+asleep_s() {
+  python3 -I -c 'import time
+c = time.clock_gettime
+if hasattr(time, "CLOCK_BOOTTIME"):
+    a = c(time.CLOCK_MONOTONIC); s = c(time.CLOCK_BOOTTIME) - a
+else:
+    a = c(time.CLOCK_UPTIME_RAW); s = c(time.CLOCK_MONOTONIC_RAW) - a
+print("%.3f" % max(s, 0.0))' 2>/dev/null
+}
+# Sets HOST_SLEEP_S (whole seconds asleep since ASLEEP0, read before the
+# deploy; or "unknown (<why>)"), HOST_SLEPT (yes|no) and HOST_SLEEP_HOW.
+host_sleep() {
+  local s1 num_re='^[0-9]+([.][0-9]+)?$'
+  HOST_SLEPT=no
+  s1="$(asleep_s)"
+  if [[ "${ASLEEP0}" =~ ${num_re} && "${s1}" =~ ${num_re} ]]; then
+    HOST_SLEEP_S="$(awk -v a="${ASLEEP0}" -v b="${s1}" 'BEGIN { printf "%d\n", b - a + 0.5 }')"
+    HOST_SLEEP_HOW="asleep since boot: ${ASLEEP0} s at the start, ${s1} s at the end"
+    if [[ "${HOST_SLEEP_S}" != 0 ]]; then HOST_SLEPT=yes; fi
+  else
+    HOST_SLEEP_S="unknown (python3 could not read the kernel clocks)"
+    HOST_SLEEP_HOW="python3 could not read the kernel clocks"
+  fi
 }
 
 # A private kubeconfig holding only KUBE_CONTEXT, so deploy-eks.sh (which uses
@@ -268,6 +316,7 @@ fi
 
 # --- 1. deploy ---------------------------------------------------------------
 TORN_DOWN=false   # deploy-eks.sh creates the namespace: from here on it is ours
+ASLEEP0="$(asleep_s)"   # and host sleep from here on voids the run (#2336)
 log "deploying (deploy-eks.sh PROFILE=demo, log: deploy.log)"
 if ! echo y | env PROFILE=demo DEMO_OVERLAY="${OVERLAY}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" \
     ENABLE_DATAPLANE="${ENABLE_DATAPLANE:-true}" EPHEMERAL_STORAGE="${EPHEMERAL_STORAGE:-true}" \
@@ -411,6 +460,12 @@ else
     || FAILS+=("no nextg_demo_enabled{demo=${DEMO_KEY},mode=${DEMO_MODE}} series")
 fi
 
+# The checks are done: did the host sleep since the run started (#2336)?
+host_sleep
+if [[ "${HOST_SLEPT}" == yes ]]; then
+  log "the host slept ${HOST_SLEEP_S} s during the run (${HOST_SLEEP_HOW}): the result is VOID"
+fi
+
 # The image of the first pod of a Deployment, from images.txt ("<pod>\t<image> ").
 image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); print i[1]; exit }' "${OUT}/images.txt"; }
 {
@@ -442,22 +497,29 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
     echo "internet_tcp_raw=${INET_RAW:-none (no curl line in e2e-internet.log; e2e_rc=${E2E_RC})}"
     echo "e2e_internet_tcp_only=${INET_ONLY} e2e_other_fail_lines=${INET_OTHER}"
   fi
+  echo "host_sleep_s=${HOST_SLEEP_S}"
   if [[ ${#FAILS[@]} -gt 0 ]]; then printf 'FAIL: %s\n' "${FAILS[@]}"; fi
 } >"${OUT}/verdict.txt"
 # Teardown runs after the artefact scrub and the leak check, so its kubectl
 # output reaches run.log scrubbed at the source. The VERDICT line waits for it:
 # one line, matching the exit code. A teardown that did not finish FAILs the
 # run even when every check passed; before, a second VERDICT line said so
-# under the first (#2348).
+# under the first (#2348). A host that slept makes the checks' result VOID,
+# PASS or FAIL alike (#2336), but not a teardown failure: that namespace may
+# still be up, and it needs a person either way.
 teardown
 if [[ "${TEARDOWN}" == incomplete || "${TEARDOWN}" == unknown ]]; then
   FAILS+=("teardown ${TEARDOWN}")
-  verdict="VERDICT: FAIL (teardown ${TEARDOWN})"
+  verdict="VERDICT: FAIL (teardown ${TEARDOWN})"; rc=1
+elif [[ "${HOST_SLEPT}" == yes ]]; then
+  verdict="VERDICT: VOID (environment: host slept ${HOST_SLEEP_S} s during the run)"; rc=3
 elif [[ ${#FAILS[@]} -eq 0 ]]; then
-  verdict="VERDICT: PASS"
+  verdict="VERDICT: PASS"; rc=0
 else
-  verdict="VERDICT: FAIL"
+  verdict="VERDICT: FAIL"; rc=1
 fi
 printf 'teardown=%s\n%s\n' "${TEARDOWN}" "${verdict}" >>"${OUT}/verdict.txt"
 tee -a "${OUT}/run.log" <"${OUT}/verdict.txt"
-[[ ${#FAILS[@]} -eq 0 ]]
+# Not a bare `exit "${rc}"`: shellcheck would then take on_exit, the EXIT trap,
+# for code that never runs (SC2317, SC2329).
+[[ "${rc}" == 0 ]] || exit "${rc}"
