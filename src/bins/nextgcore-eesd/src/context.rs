@@ -174,6 +174,10 @@ pub enum UpdateError {
     IdImmutable,
     /// Result failed re-validation (e.g. missing mandatory IE) → 400.
     Invalid,
+    /// R2-m2: the result is present but breaks its schema's constraints (the
+    /// reason given) → 400 `MANDATORY_IE_INCORRECT`, as a POST or PUT of the
+    /// same body gets.
+    Incorrect(String),
     /// Internal lock/serialization failure → 500.
     Internal,
 }
@@ -617,12 +621,13 @@ impl EesContext {
         if updated.eas_prof.eas_id != old_eas_id {
             return Err(UpdateError::IdImmutable);
         }
-        if updated.eas_prof.eas_id.trim().is_empty()
-            || updated.eas_prof.end_pt.is_empty()
-            || updated.eas_prof.validate().is_err()
-        {
+        if updated.eas_prof.eas_id.trim().is_empty() || updated.eas_prof.end_pt.is_empty() {
             return Err(UpdateError::Invalid);
         }
+        updated
+            .eas_prof
+            .validate()
+            .map_err(UpdateError::Incorrect)?;
         updated.registration_id = Some(registration_id.to_string());
         let previous = regs.insert(registration_id.to_string(), updated.clone());
         log::info!("EAS registration merge-patched: registrationId={registration_id}");

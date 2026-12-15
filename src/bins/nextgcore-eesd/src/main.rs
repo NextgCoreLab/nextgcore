@@ -1089,6 +1089,7 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
             "Update failed validation",
             Some(cause::MANDATORY_IE_MISSING),
         ),
+        UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -8982,9 +8983,18 @@ mod tests {
     /// `svcContSupp`, an `EASBundleInfo` needs `bdlId` or `easIdsList`, and a
     /// schedule's day and times must be valid.
     ///
+    /// The ProblemDetails `cause` of an error response.
+    fn problem_cause(resp: &SbiResponse) -> String {
+        let v: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap();
+        v["cause"].as_str().unwrap_or_default().to_string()
+    }
+
     /// REVERT-VERIFIED: with the `status`/`statusVal` check removed from
     /// `EasProfile::validate`, the registration carrying both is accepted and
-    /// its 400 assertion fails.
+    /// its 400 assertion fails. With a PATCH's broken profile mapped back to
+    /// `UpdateError::Invalid` (R2-m2), the PATCH cause assertion fails
+    /// (MANDATORY_IE_MISSING).
     #[test]
     fn an_eas_profile_breaking_its_schema_is_refused_2317() {
         let _g = auth::GLOBAL_STATE_TEST_LOCK
@@ -9052,17 +9062,17 @@ mod tests {
             format!(r#"{{"easProf":{{{BASE},"status":"up","statusVal":"ENABLED"}}}}"#),
         );
         assert_eq!(put.status, 400);
-        // Adding statusVal by merge-patch while status stays: refused; with
-        // status removed (null) in the same patch: accepted.
-        assert_eq!(
-            send(
-                "PATCH",
-                &loc,
-                r#"{"easProf":{"statusVal":"ENABLED"}}"#.into()
-            )
-            .status,
-            400
+        assert_eq!(problem_cause(&put), "MANDATORY_IE_INCORRECT");
+        // Adding statusVal by merge-patch while status stays: refused, with
+        // the same cause as a PUT (R2-m2); with status removed (null) in the
+        // same patch: accepted.
+        let patch = send(
+            "PATCH",
+            &loc,
+            r#"{"easProf":{"statusVal":"ENABLED"}}"#.into(),
         );
+        assert_eq!(patch.status, 400);
+        assert_eq!(problem_cause(&patch), "MANDATORY_IE_INCORRECT");
         assert_eq!(
             send(
                 "PATCH",
