@@ -53,7 +53,10 @@
 #   9. teardown (#2326): the namespace present then gone -> teardown=ok;
 #      KEEP=true -> teardown=kept, the namespace left up and no delete (#2345);
 #      absent -> teardown=ok, no delete; the API unreachable before the delete or
-#      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the API
+#      after it -> teardown=unknown and VERDICT: FAIL, never "gone"; the
+#      namespace still there after the delete -> teardown=incomplete and
+#      VERDICT: FAIL; verdict.txt has one VERDICT line, matching the exit code,
+#      after a PASS, a FAIL and each teardown failure (#2348); the API
 #      unreachable at the pre-check -> exit 2 before any deploy; cluster-info
 #      failing while namespaces are readable -> exit 2 with someone else's
 #      namespace kept
@@ -172,9 +175,13 @@ case "$*" in
     fi ;;
   "delete namespace"*)
     # FAKE_API_DOWN=after-delete: the delete times out with the namespace still
-    # there, and the API stops answering.
+    # there, and the API stops answering. FAKE_NS_STUCK: it times out and the
+    # API still answers, with the namespace there (#2348).
     if [[ "${FAKE_API_DOWN:-}" == after-delete ]]; then
       touch "${FAKE_NS}.down"; echo "error: timed out waiting for the condition on namespaces/nextg-demo${tok}" >&2; exit 1
+    fi
+    if [[ -n "${FAKE_NS_STUCK:-}" ]]; then
+      echo "error: timed out waiting for the condition on namespaces/nextg-demo" >&2; exit 1
     fi
     rm -f "${FAKE_NS}" ;;
   *"get nodes"*)
@@ -232,6 +239,8 @@ run() { rm -f "${T}/ns.down"; PATH="${T}/bin:${PATH}" FAKE_NS="${T}/ns" FAKE_MAR
 kcfgs() { grep -lF "${MARK}" "${KDIR}"/nextg-demo-kcfg-* 2>/dev/null | wc -l | tr -d ' '; }
 bad=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; bad=1; fi; }
+# verdict.txt's VERDICT lines: exactly one, <its text> (#2348).
+one_verdict() { [[ "$(grep '^VERDICT:' "${L}/verdict.txt")" == "$1" ]]; }
 
 echo n | run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "aborted: exit 2" '[[ ${rc} == 2 ]]'
@@ -253,6 +262,8 @@ check "scrubbed run: the deployed images are recorded" \
   'grep -qx "core_image=reg/nextg/amf:core-tag sim_image=reg/nextg/gnb:sim-tag" "${L}/verdict.txt"'
 check "scrubbed run: no ue_image= without a ue pod" '! grep -q "^ue_image=" "${L}/verdict.txt"'
 check "scrubbed run: VERDICT: PASS, teardown=ok" 'grep -q "VERDICT: PASS" "${L}/verdict.txt" && grep -q "teardown=ok" "${L}/verdict.txt"'
+check "scrubbed run: one VERDICT line, PASS, the last line, after teardown=" \
+  'one_verdict "VERDICT: PASS" && [[ "$(tail -n 1 "${L}/verdict.txt")" == "VERDICT: PASS" && "$(tail -n 2 "${L}/verdict.txt" | head -n 1)" == teardown=ok ]]'
 check "scrubbed run: no token or JWT in any artefact" \
   '! grep -rqE "Bearer [A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\." "${L}/"'
 perm() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }   # GNU, then BSD
@@ -309,6 +320,7 @@ check "demo on without a banner: FAIL naming it" \
   '[[ ${rc} == 1 ]] && grep -qx "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt"'
 check "demo on without the series: FAIL naming it" \
   '[[ ${rc} == 1 ]] && grep -qx "FAIL: no nextg_demo_enabled{demo=k1,mode=on} series" "${L}/verdict.txt"'
+check "demo on without a banner or the series: one VERDICT line, FAIL" 'one_verdict "VERDICT: FAIL"'
 YES=true FAKE_DEMO=k1=other run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?
 check "demo on with another mode's banner and series: FAIL" \
   '[[ ${rc} == 1 ]] && grep -q "FAIL: no DEMO MODE ACTIVE banner for k1=on" "${L}/verdict.txt" && grep -q "FAIL: no nextg_demo_enabled{demo=k1,mode=on} series" "${L}/verdict.txt"'
@@ -463,11 +475,19 @@ YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=teardown run "${T}/k8s/demo-check.sh" of
 check "teardown, API unreachable before the delete: teardown=unknown, FAIL, kubectl's error logged" \
   '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: cannot tell whether namespace nextg-demo exists, nothing deleted (Unable to connect to the server: " "${L}/run.log"'
 check "teardown, API unreachable before the delete: no delete sent" '[[ -f ${T}/ns ]] && ! grep -q "teardown: deleting" "${L}/run.log"'
+check "teardown, API unreachable before the delete: one VERDICT line, the teardown FAIL, no PASS above it" \
+  'one_verdict "VERDICT: FAIL (teardown unknown)"'
 rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "teardown, API unreachable after the delete: teardown=unknown, FAIL, not \"gone\"" \
   '[[ ${rc} == 1 ]] && grep -qx "teardown=unknown" "${L}/verdict.txt" && grep -qx "VERDICT: FAIL (teardown unknown)" "${L}/verdict.txt" && grep -q "teardown: delete sent, but the API did not answer afterwards (Unable to connect to the server: " "${L}/run.log" && ! grep -q "namespace nextg-demo gone" "${L}/run.log"'
+check "teardown, API unreachable after the delete: one VERDICT line, the teardown FAIL" 'one_verdict "VERDICT: FAIL (teardown unknown)"'
+rm -f "${T}/ns"
+rm -rf "${T}/out/off/off"
+YES=true FAKE_DEPLOY_NS=1 FAKE_NS_STUCK=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "teardown, the namespace still there after the delete: teardown=incomplete, exit 1, one VERDICT line, the teardown FAIL" \
+  '[[ ${rc} == 1 && -f ${T}/ns ]] && grep -qx "teardown=incomplete" "${L}/verdict.txt" && one_verdict "VERDICT: FAIL (teardown incomplete)" && grep -q "teardown: namespace nextg-demo still present after 600 s" "${L}/run.log"'
 rm -f "${T}/ns"
 rm -rf "${T}/out/off/off"
 YES=true FAKE_DEPLOY_NS=1 FAKE_API_DOWN=after-delete FAKE_ERR_TOKEN=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?

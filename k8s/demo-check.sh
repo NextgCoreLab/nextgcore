@@ -21,7 +21,8 @@
 #      verdict.txt records teardown=ok, incomplete (still there after 600 s)
 #      or unknown (the API did not answer, so it may still be there); the
 #      last two FAIL the run. Only a namespace this run went on to create is
-#      ever deleted.
+#      ever deleted. verdict.txt ends with teardown= and then its one
+#      VERDICT: line, written once the teardown is known.
 #
 # Assertions every run makes, on top of the e2e and the scenario:
 #   off      no process logged "DEMO MODE ACTIVE", no "[demo:" line, and no scrape
@@ -441,13 +442,22 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
     echo "internet_tcp_raw=${INET_RAW:-none (no curl line in e2e-internet.log; e2e_rc=${E2E_RC})}"
     echo "e2e_internet_tcp_only=${INET_ONLY} e2e_other_fail_lines=${INET_OTHER}"
   fi
-  if [[ ${#FAILS[@]} -eq 0 ]]; then echo "VERDICT: PASS"; else printf 'FAIL: %s\n' "${FAILS[@]}"; echo "VERDICT: FAIL"; fi
+  if [[ ${#FAILS[@]} -gt 0 ]]; then printf 'FAIL: %s\n' "${FAILS[@]}"; fi
 } >"${OUT}/verdict.txt"
+# Teardown runs after the artefact scrub and the leak check, so its kubectl
+# output reaches run.log scrubbed at the source. The VERDICT line waits for it:
+# one line, matching the exit code. A teardown that did not finish FAILs the
+# run even when every check passed; before, a second VERDICT line said so
+# under the first (#2348).
 teardown
-echo "teardown=${TEARDOWN}" >>"${OUT}/verdict.txt"
 if [[ "${TEARDOWN}" == incomplete || "${TEARDOWN}" == unknown ]]; then
   FAILS+=("teardown ${TEARDOWN}")
-  echo "VERDICT: FAIL (teardown ${TEARDOWN})" >>"${OUT}/verdict.txt"
+  verdict="VERDICT: FAIL (teardown ${TEARDOWN})"
+elif [[ ${#FAILS[@]} -eq 0 ]]; then
+  verdict="VERDICT: PASS"
+else
+  verdict="VERDICT: FAIL"
 fi
+printf 'teardown=%s\n%s\n' "${TEARDOWN}" "${verdict}" >>"${OUT}/verdict.txt"
 tee -a "${OUT}/run.log" <"${OUT}/verdict.txt"
 [[ ${#FAILS[@]} -eq 0 ]]
