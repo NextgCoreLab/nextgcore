@@ -64,6 +64,15 @@ pub fn compile_rule(flow_description: &str) -> IpfwResult<IpfwRule> {
     let dst_tokens: Vec<&str> = tokens[to_idx + 1..].to_vec();
     parse_address_port(&dst_tokens, &mut rule, false)?;
 
+    // An IPv4 address on one side and an IPv6 one on the other describe no
+    // packet: the rule would match nothing, and a PDR installed with it would
+    // silently carry no traffic.
+    if (rule.ipv4_src || rule.ipv4_dst) && (rule.ipv6_src || rule.ipv6_dst) {
+        return Err(IpfwError::InvalidAddress(format!(
+            "an IPv4 and an IPv6 address in one flow description: {flow_description}"
+        )));
+    }
+
     Ok(rule)
 }
 
@@ -371,6 +380,9 @@ mod tests {
             "permit out 17 from 198.51.100.1 5000,5002 to assigned",
             // No address after "to".
             "permit out 17 from 198.51.100.1 to",
+            // IPv4 on one side, IPv6 on the other: a rule matching nothing.
+            "permit out 17 from 10.0.0.1 to 2001:db8::1",
+            "permit out 17 from 2001:db8::/64 to 10.45.0.1 5000",
             // A prefix longer than the address, an empty port range: they were read
             // as a /32 and as a range matching no port.
             "permit out 17 from 198.51.100.1/33 to assigned",
@@ -393,6 +405,10 @@ mod tests {
         ] {
             assert!(compile_rule(fd).is_ok(), "{fd}");
         }
+        // One family with "any" or "assigned" on the other side.
+        assert!(compile_rule("permit out 17 from 2001:db8::1 to assigned").is_ok());
+        assert!(compile_rule("permit out 17 from any to 2001:db8::1").is_ok());
+        assert!(compile_rule("permit out 17 from 2001:db8::1 to 2001:db8::2").is_ok());
         let r = compile_rule("permit out 17 from 198.51.100.1 5000 to assigned 6000-6010").unwrap();
         assert_eq!((r.port.src.low, r.port.src.high), (5000, 5000));
         assert_eq!((r.port.dst.low, r.port.dst.high), (6000, 6010));
