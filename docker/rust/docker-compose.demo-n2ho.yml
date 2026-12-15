@@ -13,23 +13,33 @@
 # them apart, and share the TAC, so the handover is intra-AMF and intra-TA:
 #
 #   service   config (nextgsim/config/)  NCI    gNB ID  PCI  TAC  address
-#   gnb-west  gnb.yaml                   0x010  1       16   1    172.23.0.100
-#   gnb-east  gnb-n2ho-target.yaml       0x020  2       32   1    172.23.0.102
+#   gnb-west  gnb.yaml                   0x010  1       16   1    <net>.100
+#   gnb-east  gnb-n2ho-target.yaml       0x020  2       32   1    <net>.102
 #
 # The UE (ue-n2ho.yaml) hears both, starts 35 m from west, and 20 s after start
 # walks east (`sim_movement`); past x 62 east's cell beats west's by the A3
 # margin and west starts the N2 handover (TS 23.502 §4.9.1.3): Handover Required
 # -> Handover Request / Acknowledge -> Handover Command -> Handover Notify.
 #
-# The addresses are the base stack's (the 5GC configs under configs/5gc/ and
-# nextgsim's config/ name them), so this stack and docker-compose.yml cannot run
-# at the same time on one host: their networks share 172.23.0.0/24. Nor can two
-# copies of this stack, or this one and the d443a or d445a stack, which use the
-# same subnet: Docker refuses a second network on 172.23.0.0/24 ("Pool overlaps
-# with other one on this address space"). The subnet is not a variable because
-# every NF binds and dials those addresses from its mounted config
-# (configs/5gc/*.yaml, nextgsim's gnb*.yaml), so a moved subnet would need
-# those configs moved with it (#2337).
+# THE NETWORK (#2337). <net> is DEMO_N2HO_NET, the first three octets of the
+# stack's /24 (default 172.23.0, the base stack's). Every address below is
+# <net>.<host>, and the `configs` service renders what the NFs, gNBs and UE read
+# onto it: configs/5gc's NF configs into the configs-5gc volume and nextgsim's
+# config/ into configs-nextgsim, each 172.23.0.x moved to <net>.x
+# (compose-render-configs.sh). sbi-tls issues the NFs' certificates for the
+# same addresses (SBI_TLS_NET). Unset, every rendered file is its source byte
+# for byte. Docker refuses two networks on one /24 ("Pool overlaps with other
+# one on this address space"), so a stack that runs beside docker-compose.yml,
+# the d443a or d445a stack (all on 172.23.0.0/24) or another copy of itself
+# takes its own DEMO_N2HO_NET:
+#
+#   DEMO_N2HO_NET=10.77.3 NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> \
+#     docker compose -p n2ho-a -f docker-compose.demo-n2ho.yml up -d
+#
+# An override file that adds a service with a static address gives it as
+# ${DEMO_N2HO_NET:-172.23.0}.<host>, and mounts configs-nextgsim (not
+# nextgsim's config/ itself) for a config that names an address. One that
+# replaces an NF's `command:` still reads /etc/nextgcore/<nf>.yaml, rendered.
 #
 # Prerequisites: the nextgcore-rust/* and nextgsim-{gnb,ue} images (./build.sh),
 # and the nextgsim checkout beside this repo (NEXTGSIM_DIR overrides it).
@@ -49,7 +59,7 @@
 #   docker compose -f docker-compose.demo-n2ho.yml up -d
 #   docker compose -f docker-compose.demo-n2ho.yml logs -f amf gnb-west gnb-east
 #   docker compose -f docker-compose.demo-n2ho.yml down -v
-#   NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> \
+#   DEMO_N2HO_NET=<a.b.c> NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> \
 #     docker compose -p <name> -f docker-compose.demo-n2ho.yml up -d
 
 name: nextg-demo-n2ho
@@ -96,6 +106,8 @@ services:
     environment:
       # This stack's own SMF instance ID, which its smf service pins (#2331).
       SBI_TLS_IDS: "smf=6b1d7e3c-0456-4000-8000-0000000005f0"
+      # The NFs' IP SANs on this stack's /24 (#2337).
+      SBI_TLS_NET: ${DEMO_N2HO_NET:-172.23.0}
     volumes:
       - ./certs:/opt/sbi-tls:ro
       - sbi_pki:/pki
@@ -109,6 +121,50 @@ services:
       - tls-amf:/tls/amf
       - tls-smf:/tls/smf
 
+  # ==========================================================================
+  # The configs every NF, gNB and UE below reads, on this stack's /24 (#2337):
+  # a one-shot service that copies configs/5gc's NF configs into configs-5gc
+  # and nextgsim's config/ into configs-nextgsim, with each 172.23.0.x address
+  # moved to DEMO_N2HO_NET.x (compose-render-configs.sh). The NFs mount
+  # configs-5gc at /etc/nextgcore, so each still reads
+  # /etc/nextgcore/<nf>.yaml; the gNBs and the UE mount configs-nextgsim at
+  # /etc/nextgsim. Unset, the copies are the files themselves, byte for byte.
+  # No network.
+  # ==========================================================================
+  configs:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["bash", "/opt/render/compose-render-configs.sh"]
+    command:
+      - ${DEMO_N2HO_NET:-172.23.0}
+      - /out/5gc
+      - mkdir:certs
+      - mkdir:hnet
+      - mkdir:cca-public
+      - /src/5gc/nrf.yaml
+      - /src/5gc/ausf.yaml
+      - /src/5gc/udm.yaml
+      - /src/5gc/udr.yaml
+      - /src/5gc/pcf.yaml
+      - /src/5gc/nssf.yaml
+      - /src/5gc/bsf.yaml
+      - /src/5gc/amf.yaml
+      - /src/5gc/smf.yaml
+      - /src/5gc/upf.yaml
+      - --
+      - /out/nextgsim
+      - /src/nextgsim
+    healthcheck:
+      disable: true
+    volumes:
+      - ./compose-render-configs.sh:/opt/render/compose-render-configs.sh:ro
+      - ./configs/5gc:/src/5gc:ro
+      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/src/nextgsim:ro
+      - configs-5gc:/out/5gc
+      - configs-nextgsim:/out/nextgsim
+
   mongodb:
     image: mongo:6.0
     <<: *common
@@ -119,7 +175,7 @@ services:
       - ../../docs/assets/webui/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
     networks:
       core:
-        ipv4_address: 172.23.0.2
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.2
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -136,12 +192,14 @@ services:
       NEXTGCORE_NRF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000000f0
     command: ["-c", "/etc/nextgcore/nrf.yaml", "--sbi-addr", "0.0.0.0"]
     volumes:
-      - ./configs/5gc/nrf.yaml:/etc/nextgcore/nrf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-nrf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.10
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.10
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       mongodb:
@@ -152,7 +210,7 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
       # Pinned to the URN of certs/ausf.crt (certs/nf-identities.txt, #1617).
       NEXTGCORE_AUSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-00000000a05f
@@ -160,12 +218,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/ausf.key
     command: ["-c", "/etc/nextgcore/ausf.yaml"]
     volumes:
-      - ./configs/5gc/ausf.yaml:/etc/nextgcore/ausf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-ausf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.11
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.11
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -178,7 +238,7 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UDR_SBI_ADDR: 172.23.0.20
+      UDR_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.20
       UDR_SBI_PORT: "7777"
       # Pinned to the URN of certs/udm.crt (certs/nf-identities.txt, #1617).
       NEXTGCORE_UDM_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000d10
@@ -186,13 +246,15 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udm.key
     command: ["-c", "/etc/nextgcore/udm.yaml"]
     volumes:
-      - ./configs/5gc/udm.yaml:/etc/nextgcore/udm.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - ./configs/5gc/hnet:/etc/nextgcore/hnet:ro
       - tls-udm:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.12
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.12
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -209,12 +271,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udr.key
     command: ["-c", "/etc/nextgcore/udr.yaml"]
     volumes:
-      - ./configs/5gc/udr.yaml:/etc/nextgcore/udr.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-udr:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.20
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.20
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -233,12 +297,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/pcf.key
     command: ["-c", "/etc/nextgcore/pcf.yaml"]
     volumes:
-      - ./configs/5gc/pcf.yaml:/etc/nextgcore/pcf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-pcf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.13
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.13
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -259,12 +325,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/nssf.key
     command: ["-c", "/etc/nextgcore/nssf.yaml"]
     volumes:
-      - ./configs/5gc/nssf.yaml:/etc/nextgcore/nssf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-nssf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.14
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.14
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -281,12 +349,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/bsf.key
     command: ["-c", "/etc/nextgcore/bsf.yaml"]
     volumes:
-      - ./configs/5gc/bsf.yaml:/etc/nextgcore/bsf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-bsf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.15
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.15
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -299,27 +369,29 @@ services:
       <<: *common-env
       RUST_LOG: info
       NEXTGCORE_AMF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000af0
-      AMF_SBI_ADDR: 172.23.0.5
+      AMF_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.5
       AMF_SBI_PORT: "7777"
-      SMF_SBI_ADDR: 172.23.0.4
+      SMF_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.4
       SMF_SBI_PORT: "7777"
-      AUSF_SBI_ADDR: 172.23.0.11
+      AUSF_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.11
       AUSF_SBI_PORT: "7777"
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
-      PCF_SBI_ADDR: 172.23.0.13
+      PCF_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.13
       PCF_SBI_PORT: "7777"
       NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/amf.crt
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/amf.key
     # Every container interface, inside the private network only: no publish.
     command: ["-c", "/etc/nextgcore/amf.yaml", "--ngap-addr", "0.0.0.0:38412"]
     volumes:
-      - ./configs/5gc/amf.yaml:/etc/nextgcore/amf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-amf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.5
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.5
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -339,11 +411,11 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-      UPF_PFCP_ADDR: 172.23.0.7
+      UPF_PFCP_ADDR: ${DEMO_N2HO_NET:-172.23.0}.7
       UPF_PFCP_PORT: "8805"
-      SMF_PFCP_ADDR: 172.23.0.4
+      SMF_PFCP_ADDR: ${DEMO_N2HO_NET:-172.23.0}.4
       SMF_SHUTDOWN_BUDGET_SECS: "43"
-      UDM_SBI_ADDR: 172.23.0.12
+      UDM_SBI_ADDR: ${DEMO_N2HO_NET:-172.23.0}.12
       UDM_SBI_PORT: "7777"
       # This stack's own SMF instance ID (#2331), not the smf row's: sbi-tls
       # issues certs/smf.crt for it (SBI_TLS_IDS), and no other stack uses it.
@@ -352,12 +424,14 @@ services:
       NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/smf.key
     command: ["-c", "/etc/nextgcore/smf.yaml"]
     volumes:
-      - ./configs/5gc/smf.yaml:/etc/nextgcore/smf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
       - tls-smf:/etc/nextgcore/certs:ro
     networks:
       core:
-        ipv4_address: 172.23.0.4
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.4
     depends_on:
+      configs:
+        condition: service_completed_successfully
       sbi-tls:
         condition: service_completed_successfully
       nrf:
@@ -382,12 +456,12 @@ services:
     environment:
       <<: *common-env
       RUST_LOG: info
-    command: ["-c", "/etc/nextgcore/upf.yaml", "--pfcp-addr", "172.23.0.7", "--gtpu-addr", "172.23.0.7", "--tun-ip", "10.45.0.1", "--tun-prefix", "16", "--pfcp-allowed-peers", "172.23.0.4"]
+    command: ["-c", "/etc/nextgcore/upf.yaml", "--pfcp-addr", "${DEMO_N2HO_NET:-172.23.0}.7", "--gtpu-addr", "${DEMO_N2HO_NET:-172.23.0}.7", "--tun-ip", "10.45.0.1", "--tun-prefix", "16", "--pfcp-allowed-peers", "${DEMO_N2HO_NET:-172.23.0}.4"]
     volumes:
-      - ./configs/5gc/upf.yaml:/etc/nextgcore/upf.yaml:ro
+      - configs-5gc:/etc/nextgcore:ro
     networks:
       core:
-        ipv4_address: 172.23.0.7
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.7
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -395,10 +469,12 @@ services:
       retries: 3
       start_period: 5s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       smf:
         condition: service_healthy
 
-  # Source gNB: nextgsim config/gnb.yaml (NCI 0x010, gNB ID 1, 172.23.0.100).
+  # Source gNB: nextgsim config/gnb.yaml (NCI 0x010, gNB ID 1, <net>.100).
   gnb-west:
     image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
     <<: *common
@@ -406,10 +482,10 @@ services:
       RUST_LOG: info
     command: ["-c", "/etc/nextgsim/gnb.yaml"]
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+      - configs-nextgsim:/etc/nextgsim:ro
     networks:
       core:
-        ipv4_address: 172.23.0.100
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.100
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -417,13 +493,15 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       amf:
         condition: service_healthy
       upf:
         condition: service_healthy
 
   # Target gNB: nextgsim config/gnb-n2ho-target.yaml (NCI 0x020, gNB ID 2,
-  # 172.23.0.102), 120 m east of west.
+  # <net>.102), 120 m east of west.
   gnb-east:
     image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
     <<: *common
@@ -431,10 +509,10 @@ services:
       RUST_LOG: info
     command: ["-c", "/etc/nextgsim/gnb-n2ho-target.yaml"]
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+      - configs-nextgsim:/etc/nextgsim:ro
     networks:
       core:
-        ipv4_address: 172.23.0.102
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.102
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -442,6 +520,8 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       amf:
         condition: service_healthy
       upf:
@@ -459,10 +539,10 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+      - configs-nextgsim:/etc/nextgsim:ro
     networks:
       core:
-        ipv4_address: 172.23.0.101
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.101
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
@@ -470,6 +550,8 @@ services:
       retries: 3
       start_period: 15s
     depends_on:
+      configs:
+        condition: service_completed_successfully
       gnb-west:
         condition: service_healthy
       gnb-east:
@@ -482,14 +564,17 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 172.23.0.0/24
-          gateway: 172.23.0.1
+        - subnet: ${DEMO_N2HO_NET:-172.23.0}.0/24
+          gateway: ${DEMO_N2HO_NET:-172.23.0}.1
 
 volumes:
   # #1617: the dev SBI PKI. sbi_pki holds the CA key and is mounted by the
   # sbi-tls service only; each tls-<name> holds one NF's certificate and key
   # and is mounted by that NF only (certs/compose-tls-init.sh).
   sbi_pki:
+  # #2337: this stack's configs, rendered on its /24 by the configs service.
+  configs-5gc:
+  configs-nextgsim:
   tls-nrf:
   tls-ausf:
   tls-udm:

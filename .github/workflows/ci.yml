@@ -995,6 +995,72 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -gt 0 ] || { echo "::error::no demo compose stack found"; exit 1; }
+      - name: The n2ho demo stack runs on its own /24 (#2337)
+        # docker-compose.demo-n2ho.yml takes DEMO_N2HO_NET (default 172.23.0,
+        # the base stack's /24): its network, every static address, the NFs'
+        # certificate addresses and, through its `configs` service, every config
+        # its NFs, gNBs and UE read. Two copies with their own project names,
+        # /24s and tags share no name, subnet or image tag, and neither model
+        # nor the configs it renders names 172.23.0.x. A planted literal
+        # address runs first, so a check that silently stopped matching fails.
+        working-directory: nextgcore/docker/rust
+        run: |
+          set -euo pipefail
+          bash test-compose-render-configs.sh
+          model() { # <file> <project> <net> <tag> -> the compose model, JSON
+            DEMO_N2HO_NET="$3" NEXTGCORE_TAG="$4" NEXTGSIM_TAG="$4" \
+              docker compose -p "$2" -f "$1" config --format json
+          }
+          planted="$RUNNER_TEMP/n2ho-planted.yml"
+          awk '{ print } /^      UDM_SBI_PORT: "7777"$/ && !p { print "      PLANTED: 172.23.0.9"; p = 1 }' \
+            docker-compose.demo-n2ho.yml > "$planted"
+          model "$planted" n2ho-p 10.77.5 tp | grep -q '172\.23\.0\.9' \
+            || { echo "::error::the check missed a planted 172.23.0.9"; exit 1; }
+          a="$(model docker-compose.demo-n2ho.yml n2ho-a 10.77.3 ta)"
+          b="$(model docker-compose.demo-n2ho.yml n2ho-b 10.77.4 tb)"
+          d="$(env -u DEMO_N2HO_NET docker compose -f docker-compose.demo-n2ho.yml config --format json)"
+          for m in a b; do
+            if printf '%s' "${!m}" | grep -n '172\.23\.' ; then
+              echo "::error::model $m still names 172.23.x with DEMO_N2HO_NET set (above)"; exit 1
+            fi
+          done
+          names() { jq -r '.name, (.networks[].name), (.volumes[].name)' <<<"$1" | sort; }
+          shared="$(comm -12 <(names "$a") <(names "$b"))"
+          [ -z "$shared" ] || { echo "::error::two stacks share these names:"; echo "$shared"; exit 1; }
+          subnets() { jq -r '.networks[].ipam.config[]? | "\(.subnet) \(.gateway)"' <<<"$1"; }
+          [ "$(subnets "$a")" = "10.77.3.0/24 10.77.3.1" ] && [ "$(subnets "$b")" = "10.77.4.0/24 10.77.4.1" ] \
+            && [ "$(subnets "$d")" = "172.23.0.0/24 172.23.0.1" ] \
+            || { echo "::error::subnets: a=$(subnets "$a") b=$(subnets "$b") default=$(subnets "$d")"; exit 1; }
+          off="$(jq -r '.services[] | .networks // {} | .[] | .ipv4_address // empty' <<<"$a" | grep -v '^10\.77\.3\.' || true)"
+          [ -z "$off" ] || { echo "::error::addresses off 10.77.3.0/24 in stack a: $off"; exit 1; }
+          tags() { jq -r '.services[].image // empty' <<<"$1" | grep -E '^(nextgcore-rust/|nextgsim-)' | sed 's/.*://' | sort -u; }
+          [ "$(tags "$a")" = ta ] && [ "$(tags "$b")" = tb ] \
+            || { echo "::error::image tags: a=$(tags "$a" | xargs) b=$(tags "$b" | xargs)"; exit 1; }
+          [ "$(jq -r '.services.nrf.networks.core.ipv4_address' <<<"$d")" = 172.23.0.10 ] \
+            || { echo "::error::unset, nrf is not at 172.23.0.10"; exit 1; }
+          # What stack a's configs service renders: the same arguments, the
+          # mounts mapped to this checkout and temporary volumes.
+          out="$RUNNER_TEMP/n2ho-render"; rm -rf "$out"; mkdir -p "$out/5gc" "$out/nextgsim"
+          mapfile -t args < <(jq -r '.services.configs.command[]' <<<"$a" \
+            | sed -e "s#^/src/5gc#$PWD/configs/5gc#" -e "s#^/src/nextgsim#$PWD/../../../nextgsim/config#" -e "s#^/out/#$out/#")
+          bash compose-render-configs.sh "${args[@]}"
+          if grep -rnE '(^|[^0-9.])172\.23\.0\.' "$out"; then
+            echo "::error::stack a's rendered configs still name 172.23.0.x (above)"; exit 1
+          fi
+          # Every config a service of stack a is started with is in its volume.
+          jq -r '.services | to_entries[] | .key as $s | (.value.command // []) as $c
+                 | range(0; $c | length) | select($c[.] == "-c") | "\($s) \($c[. + 1])"' <<<"$a" \
+            | while read -r svc cfg; do
+                case "$cfg" in
+                  /etc/nextgcore/*) dir=/etc/nextgcore vol=configs-5gc f="$out/5gc/${cfg#/etc/nextgcore/}" ;;
+                  /etc/nextgsim/*) dir=/etc/nextgsim vol=configs-nextgsim f="$out/nextgsim/${cfg#/etc/nextgsim/}" ;;
+                  *) echo "::error::$svc reads $cfg, outside the rendered volumes"; exit 1 ;;
+                esac
+                [ -f "$f" ] || { echo "::error::$svc reads $cfg, which the configs service does not render"; exit 1; }
+                src="$(jq -r --arg s "$svc" --arg t "$dir" '.services[$s].volumes[]? | select(.target == $t) | .source' <<<"$a")"
+                [ "$src" = "$vol" ] || { echo "::error::$svc mounts '$src' at $dir, not the rendered $vol"; exit 1; }
+                echo "$svc: $cfg rendered on 10.77.3.0/24"
+              done
 
   fuzz-build:
     name: Fuzz targets build

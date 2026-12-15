@@ -30,9 +30,14 @@
 # one ID), or an ID that is not a lower-case UUID version 4, fails the run,
 # before anything is issued (#2412 m1).
 #
+# SBI_TLS_NET=<a.b.c> moves the table's 172.23.0.0/24 addresses (the IP SANs
+# of the base stack's NFs) to a.b.c.0/24, for a stack whose network is not
+# 172.23.0.0/24 (docker-compose.demo-n2ho.yml's DEMO_N2HO_NET, #2337). Unset or
+# 172.23.0, the table is used as it is. Not three octets: the run fails.
+#
 # compose-tls-init.sh --print-table prints the identity table with
-# SBI_TLS_IDS applied, or the refusal, and exits; it issues nothing
-# (test-compose-tls-init.sh). Runs under bash 3.2 too.
+# SBI_TLS_IDS and SBI_TLS_NET applied, or the refusal, and exits; it issues
+# nothing (test-compose-tls-init.sh). Runs under bash 3.2 too.
 set -euo pipefail
 
 SRC="${SBI_TLS_SRC:-/opt/sbi-tls}"
@@ -56,7 +61,12 @@ own_id() {
 # second certificate naming it would let that NF act as the first (#2412 m1).
 # No associative arrays, so bash 3.2 runs it too.
 stack_table() {
-    local entry name line id lid held seen=" " used=" " ids=" "
+    local entry name line id lid held addrs seen=" " used=" " ids=" "
+    local net="${SBI_TLS_NET:-172.23.0}" octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    if ! [[ "$net" =~ ^$octet\.$octet\.$octet$ ]]; then
+        echo "sbi-tls: SBI_TLS_NET '$net' is not the first three octets of a /24 (a.b.c)" >&2
+        exit 1
+    fi
     for entry in ${SBI_TLS_IDS:-}; do
         name="${entry%%=*}"
         if [[ "$entry" != *=* || -z "$name" || -z "${entry#*=}" || "$name" == *" "* ]]; then
@@ -73,9 +83,14 @@ stack_table() {
         read -r -a f <<<"$line"
         if [[ ${#f[@]} -ge 3 && "${f[0]}" != \#* ]]; then
             id="$(own_id "${f[0]}")"
-            if [[ -n "$id" ]]; then
-                printf '%s %s %s %s\n' "${f[0]}" "${f[1]}" "$id" "${f[3]:-}"
-                used="$used${f[0]} "
+            addrs="${f[3]:-}"
+            if [[ "$net" != 172.23.0 && ",$addrs" == *,172.23.0.* ]]; then
+                addrs="$(printf '%s' ",$addrs" | sed "s/,172\.23\.0\./,$net./g")"
+                addrs="${addrs#,}"
+            fi
+            if [[ -n "$id" || "$addrs" != "${f[3]:-}" ]]; then
+                [[ -n "$id" ]] && used="$used${f[0]} " || id="${f[2]}"
+                printf '%s %s %s %s\n' "${f[0]}" "${f[1]}" "$id" "$addrs"
             else
                 id="${f[2]}"
                 printf '%s\n' "$line"
@@ -106,11 +121,12 @@ if [[ "${1:-}" == --print-table ]]; then
 fi
 
 TABLE="$SRC/nf-identities.txt"
-if [[ -n "${SBI_TLS_IDS:-}" ]]; then
+if [[ -n "${SBI_TLS_IDS:-}" || -n "${SBI_TLS_NET:-}" ]]; then
     TABLE="$(mktemp)"
     trap 'rm -f "$TABLE"' EXIT
     stack_table > "$TABLE"
-    echo "sbi-tls: this stack's own nfInstanceIds: $SBI_TLS_IDS"
+    [[ -z "${SBI_TLS_IDS:-}" ]] || echo "sbi-tls: this stack's own nfInstanceIds: $SBI_TLS_IDS"
+    [[ "${SBI_TLS_NET:-172.23.0}" == 172.23.0 ]] || echo "sbi-tls: addresses on $SBI_TLS_NET.0/24 instead of 172.23.0.0/24"
 fi
 
 # generate-dev-certs.sh refuses an ID that is not a lower-case UUID version 4.

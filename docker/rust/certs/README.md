@@ -110,6 +110,9 @@ not the stack's ID for its row, and two stacks with one SMF ID. At run time
 `compose-tls-init.sh` refuses, before it issues anything, an `SBI_TLS_IDS` that
 names a row twice or no row, or gives a row an ID another row holds (#2412):
 two certificates naming one `urn:uuid` would let one NF register as the other.
+`SBI_TLS_NET=<a.b.c>` issues the certificates for a stack on another /24: each
+`172.23.0.x` address of the table becomes an IP SAN `a.b.c.x`
+(`docker-compose.demo-n2ho.yml`'s `DEMO_N2HO_NET`, #2337).
 
 The Kubernetes deployments (`k8s/deploy.sh`, `deploy/eks/deploy-eks.sh`) do
 the same with Secrets: [`k8s/nf-tls-secrets.sh`](../../../k8s/nf-tls-secrets.sh)
