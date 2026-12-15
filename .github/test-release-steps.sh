@@ -1,38 +1,59 @@
 #!/usr/bin/env bash
-# Tests of release.yml's steps after the manifest step, the way
+# Tests of release.yml's steps other than the manifest step, the way
 # test-release-validated-commit.sh tests that one: each step's own shell is
-# taken out of the workflow file and run in a throwaway git repository. No
-# network and no GitHub: it needs git and jq only, and runs on every PR
-# (ci.yml `release-images`).
+# taken out of the workflow file and run in a throwaway directory or git
+# repository. No network and no GitHub: `gh` and `docker` are stand-ins that
+# answer from files the cases write. It needs git, jq and zip, and runs on
+# every PR (ci.yml `release-images`).
+#
+# The whole file (nextgcore #2400): no `run:` script reads a ${{ }} expression. GitHub
+# pastes an expression into the script text before bash reads it, so a
+# dispatch input with a quote in it would run as commands. The inputs reach
+# the scripts as environment variables instead.
+#
+# "Check the dispatch and its inputs", the release job's first step. Releases
+# are cut from main only (nextgcore #2365); version and paired_version are X.Y.Z with
+# no leading zeros, validated_run_id is digits (nextgcore #2400). Refused: a dispatch on
+# another branch or on a tag; v0.2.0, 0.2, 0.2.0-rc.1, 0.02.0, a version with
+# a trailing newline, one that breaks out of quotes; a run id or a
+# paired_version of another form. A refusal runs nothing and does not print
+# the value.
+#
+# "Refuse to re-release an existing tag": an existing tag is refused, a new
+# one passes.
+#
+# "Check the validating run" (nextgcore #2365). The run must be a ci.yml run of
+# nextgcore, on main, from the nightly (schedule) or a manual run
+# (workflow_dispatch), finished green; its head_sha is exported. Refused: a
+# push or pull_request run (a fork's main included), a run on another branch
+# or repository, a run of another workflow, a failed or unfinished run, a
+# head_sha that is not a full sha, a run GitHub does not know.
+#
+# nextgsim only, "Fetch the validated-pair manifest from nextgcore": only
+# validated-pair.json is taken out of the artifact; an artifact without it,
+# or no artifact, is refused.
 #
 # "Determine the previous tag", then "Generate release notes" with what it
-# found (#2364). The notes cover the commits since the previous release: the
-# highest X.Y.Z tag in the history of the validated commit.
+# found (nextgcore #2364). The notes cover the commits since the previous release: the
+# highest X.Y.Z tag in the history of the validated commit. Not taken: a
+# pre-release tag on the validated commit or before it, a release tag on
+# another line of history or created late on an old commit, a tag that is not
+# a version, v0.2.0. 0.10.0 is above 0.9.0. Refused: no X.Y.Z tag at all.
 #
-#    1. two release tags in the history: the higher one
-#    2. a pre-release tag (the rehearsal docs/ci-and-release.md describes) on
-#       the validated commit: not taken, the notes list every commit since the
-#       release. Taken, it left the notes empty and stopped the run
-#    3. a pre-release tag one commit back: not taken. Taken, the notes listed
-#       only the commit after it
-#    4. a release tag on another line of history, created last: not taken
-#    5. a tag that is not a version, on the validated commit: not taken
-#    6. 0.9.0 and 0.10.0: 0.10.0, by version and not by text
-#    7. a release tag created last, on an old commit: not taken
-#    8. no release tag in the history, only a pre-release: refused
+# "Decide whether to publish, and what", publish-gate's step. A pushed
+# release tag on its bump commit on main is published, with latest when it is
+# the highest release on main (nextgcore #2399): not for an older release, nor when a
+# higher one is on main (by version order), and a higher tag that is not on
+# main does not count. A dispatch (publish_only) on another branch is refused
+# (nextgcore #2365). A release tag on an ordinary commit, or on another version's bump
+# commit, is refused (nextgsim #679). With dry_run (nextgcore #2367) every
+# check is still made, a failing image-list check and an image list jq
+# cannot read included, and nothing is enabled; an empty DRY_RUN is a dry
+# run.
 #
-# "Decide whether to publish, and what", publish-gate's step (#2367). A
-# dispatch with publish_only runs it for an existing tag; with dry_run too it
-# makes every check and publishes nothing.
-#
-#    9. a pushed release tag on main: publishing is enabled, with the version,
-#       latest, the revision (and in nextgcore the paired nextgsim commit)
-#   10. the same tag, publish_only with dry_run: every check passes, nothing
-#       is enabled, and the summary says what would be published
-#   11. publish_only with dry_run, a tag that is not on main: refused, as it
-#       is without dry_run
-#   12. publish_only with dry_run, a pre-release tag: nothing enabled, and it
-#       would not move latest
+# "Tag every image latest", publish-latest's step: every image moved; when
+# one fails, the error and the summary name the images already moved
+# (nextgsim #679).
 #
 # Usage: test-release-steps.sh [release.yml]
 #        (default: workflows/release.yml beside this script)
@@ -51,8 +72,6 @@ trap 'rm -rf "${T}"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
-R="${T}/repo"
-g() { git -C "$R" "$@"; }
 # Every commit and tag one minute after the one before, so that an order by
 # creation date is the order they are made in below.
 now=1765000000
@@ -63,11 +82,13 @@ tick() {
 
 PEER_SHA=89abcdef0123456789abcdef0123456789abcdef
 RUN_URL="https://github.com/NextgCoreLab/nextgcore/actions/runs/4242"
+# The environment variables the steps read the pair from.
+OWN_SHA_VAR="$(printf '%s' "$OWN" | tr '[:lower:]' '[:upper:]')_SHA"
+PEER_SHA_VAR="$(printf '%s' "$PEER" | tr '[:lower:]' '[:upper:]')_SHA"
 
 # step_script <step name> <file>: the step's `run: |` block, without its ten
-# columns of indentation, and with the ${{ }} expressions the runner would
-# have replaced. ${{ steps.prev.outputs.tag }} is left as @PREV@, for the run
-# to fill in with what the previous step exported.
+# columns of indentation. It must read no ${{ }} expression: the values come
+# from the environment each case sets.
 step_script() {
   awk -v name="      - name: $1" '
     $0 == name { found = 1; next }
@@ -76,25 +97,175 @@ step_script() {
     inrun && /^ *$/ { print ""; next }
     inrun && substr($0, 1, 10) != "          " { exit }
     inrun { print substr($0, 11) }
-  ' "$WF" > "$2.raw"
-  if [ ! -s "$2.raw" ]; then
+  ' "$WF" > "$2"
+  if [ ! -s "$2" ]; then
     echo "not ok - no step named '$1' with a run block in ${WF}"
     exit 1
   fi
   # shellcheck disable=SC2016  # the ${{ }} are the workflow's, not this shell's
-  sed -e 's/\${{ inputs\.validated_run_id }}/4242/g' \
-      -e 's/\${{ inputs\.paired_version }}/9.9.8/g' \
-      -e "s/\\\${{ steps\\.pair\\.outputs\\.${OWN}_sha }}/${E}/g" \
-      -e "s/\\\${{ steps\\.pair\\.outputs\\.${PEER}_sha }}/${PEER_SHA}/g" \
-      -e "s|\\\${{ steps\\.pair\\.outputs\\.run_url }}|${RUN_URL}|g" \
-      -e 's/\${{ steps\.prev\.outputs\.tag }}/@PREV@/g' "$2.raw" > "$2"
-  # shellcheck disable=SC2016
   if grep -n -F '${{' "$2"; then
-    echo "not ok - step '$1' uses an expression this test does not substitute"
+    echo "not ok - step '$1' reads a \${{ }} expression in its script"
     exit 1
   fi
 }
 
+# run_step <dir> <script> [NAME=value ...]: the script as the runner runs a
+# step, in <dir>, with these variables set. Sets rc; ${T}/out is what it
+# printed, ${T}/exports what it wrote to GITHUB_OUTPUT, ${T}/summary to
+# GITHUB_STEP_SUMMARY. The stand-ins in ${T}/bin come first on PATH.
+run_step() {
+  local dir="$1" script="$2"
+  shift 2
+  : > "${T}/exports"
+  : > "${T}/summary"
+  rc=0
+  (cd "$dir" && env PATH="${T}/bin:${PATH}" GITHUB_OUTPUT="${T}/exports" \
+    GITHUB_STEP_SUMMARY="${T}/summary" "$@" \
+    "$BASH" --noprofile --norc -eo pipefail "$script") > "${T}/out" 2>&1 || rc=$?
+}
+
+n=0
+failed=0
+why=""
+want_rc() { [ "$rc" = "$1" ] || why="${why} exit ${rc}, not $1;"; }
+want_failure() { [ "$rc" != 0 ] || why="${why} exit 0;"; }
+want_no_exports() {
+  [ ! -s "${T}/exports" ] || why="${why} exported $(tr '\n' ' ' < "${T}/exports");"
+}
+want_export() { grep -q -x -F -- "$1" "${T}/exports" || why="${why} no export '$1';"; }
+want_exports_only() {  # want_exports_only <line>: that line and nothing else
+  [ "$(cat "${T}/exports")" = "$1" ] || why="${why} exported $(tr '\n' ' ' < "${T}/exports");"
+}
+want_out() { grep -q -F -- "$1" "${T}/out" || why="${why} no '$1' in the output;"; }
+want_no_out() { ! grep -q -F -- "$1" "${T}/out" || why="${why} '$1' in the output;"; }
+want_summary() { grep -q -F -- "$1" "${T}/summary" || why="${why} no '$1' in the summary;"; }
+result() {  # result <what the case shows>
+  n=$((n + 1))
+  if [ -z "$why" ]; then
+    echo "ok ${n} - $1 (exit ${rc})"
+    [ -z "${SHOW_OUTPUT:-}" ] || sed 's/^/    | /' "${T}/out"
+  else
+    failed=$((failed + 1))
+    echo "not ok ${n} - $1:${why}"
+    sed 's/^/    | /' "${T}/out"
+  fi
+  why=""
+}
+
+mkdir -p "${T}/bin" "${T}/gh" "${T}/work"
+# gh api <path> [--jq <filter>]: the file ${T}/gh/<path, / and : as _>, or
+# GitHub's 404 when there is none.
+cat > "${T}/bin/gh" << 'EOF'
+#!/bin/sh
+[ "$1" = api ] || { echo "stand-in gh: only 'gh api' is known" >&2; exit 2; }
+f="${FAKE_GH}/$(printf '%s' "$2" | tr '/:' '__')"
+[ -r "$f" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+if [ "${3:-}" = --jq ]; then jq -r "$4" "$f"; else cat "$f"; fi
+EOF
+chmod +x "${T}/bin/gh"
+gh_file() { printf '%s/%s' "${T}/gh" "$(printf '%s' "$1" | tr '/:' '__')"; }
+
+# --- The whole file ----------------------------------------------------------
+
+# Every `run:` script, block or one line, and the lines in it that read an
+# expression.
+awk '
+  /^ *run: \|$/ { match($0, /^ */); ind = RLENGTH; inrun = 1; next }
+  /^ *run: / && index($0, "${{") { print NR ": " $0; next }
+  inrun && /^ *$/ { next }
+  inrun { match($0, /^ */); if (RLENGTH <= ind) inrun = 0; else if (index($0, "${{")) print NR ": " $0 }
+' "$WF" > "${T}/out"
+rc=0
+[ ! -s "${T}/out" ] || why=" a run script reads an expression (lines below);"
+result "no run script in release.yml reads a \${{ }} expression"
+
+# Two settings no step runs: one run per version at a time (nextgcore #2365), and the
+# release job's token may read the Actions API (the validating run and its
+# artifact). Read from the file: the top-level concurrency block, and the
+# release job's permissions.
+awk '
+  /^concurrency:/ { c = 1; next }
+  c && /^[^ ]/ { c = 0 }
+  c { print "concurrency" $0 }
+  /^  release:/ { r = 1; next }
+  r && /^  [^ ]/ { r = 0 }
+  r && /^    permissions:/ { p = 1; next }
+  r && p && /^    [^ ]/ { p = 0 }
+  r && p { print "release" $0 }
+' "$WF" | tr -s ' ' > "${T}/out"
+rc=0
+# shellcheck disable=SC2016  # the ${{ }} are the workflow's
+want_out 'concurrency group: release-${{ inputs.version || github.ref_name }}'
+want_out "concurrency cancel-in-progress: false"
+want_out "release actions: read"
+want_out "release contents: write"
+result "one run per version at a time, never cancelled; the release job may read the Actions API"
+
+# --- Check the dispatch and its inputs ----------------------------------------
+
+step_script 'Check the dispatch and its inputs' "${T}/dispatch.sh"
+# dispatch <ref> <version> <validated_run_id> <paired_version>
+dispatch() {
+  run_step "${T}/work" "${T}/dispatch.sh" GITHUB_REF="$1" VERSION="$2" RUN_ID="$3" \
+    PAIRED_VERSION="$4"
+}
+want_ran_nothing() {
+  if [ -e "${T}/work/executed" ]; then
+    rm -f "${T}/work/executed"
+    why="${why} a value ran as a command;"
+  fi
+}
+
+dispatch refs/heads/main 0.2.0 4242 0.2.0
+want_rc 0
+result "a dispatch on main with well-formed inputs passes"
+
+dispatch refs/heads/main 10.20.30 49382430773 1.0.0
+want_rc 0
+result "numbers of several digits pass"
+
+dispatch refs/heads/feature 0.2.0 4242 0.2.0
+want_rc 1
+want_out "dispatched on refs/heads/feature"
+want_out "main only"
+result "a dispatch on another branch: refused (nextgcore #2365)"
+
+dispatch refs/tags/0.1.0 0.2.0 4242 0.2.0
+want_rc 1
+want_out "main only"
+result "a dispatch on a tag: refused (nextgcore #2365)"
+
+# shellcheck disable=SC2016  # these are data: nothing here is to be expanded
+{
+  for v in v0.2.0 0.2 0.2.0-rc.1 0.02.0 '0.2.0 ' "0.2.0"$'\n' '' \
+    "0.2.0'; touch executed; '" '0.2.0$(touch executed)'; do
+    dispatch refs/heads/main "$v" 4242 0.2.0
+    want_rc 1
+    want_out "version is not X.Y.Z"
+    want_ran_nothing
+    want_no_out "touch executed"
+    result "version '$(printf '%s' "$v" | tr '\n' '|')': refused, unprinted (nextgcore #2400)"
+  done
+  for id in '' 12a '4242; touch executed' '$(touch executed)' -1; do
+    dispatch refs/heads/main 0.2.0 "$id" 0.2.0
+    want_rc 1
+    want_out "validated_run_id is not a run id"
+    want_ran_nothing
+    result "validated_run_id '${id}': refused (nextgcore #2400)"
+  done
+  for p in 0.2 v0.2.0 "0.2.0\"; touch executed; \""; do
+    dispatch refs/heads/main 0.2.0 4242 "$p"
+    want_rc 1
+    want_out "paired_version is not X.Y.Z"
+    want_ran_nothing
+    result "paired_version '${p}': refused (nextgcore #2400)"
+  done
+}
+
+# --- Refuse to re-release an existing tag -------------------------------------
+
+R="${T}/repo"
+g() { git -C "$R" "$@"; }
 # A repository as actions/checkout leaves it with fetch-depth 0: every commit
 # and every tag is present, and `main` is at the validated commit.
 #
@@ -112,11 +283,6 @@ commit 'feat: merged after the release'; C="$(g rev-parse HEAD)"
 commit 'fix: merged after that'; D="$(g rev-parse HEAD)"
 commit 'docs: validated by the nightly'; E="$(g rev-parse HEAD)"
 
-step_script 'Determine the previous tag' "${T}/prev.sh"
-step_script 'Generate release notes' "${T}/notes.sh"
-echo "# ${WF}: how the previous tag is chosen:"
-grep -n 'git tag' "${T}/prev.sh" | sed 's/^/#   /' || echo "#   (no git tag)"
-
 # tags <name>=<commit>...: exactly these lightweight tags, made in this order.
 tags() {
   local t
@@ -124,52 +290,148 @@ tags() {
   for t in "$@"; do tick; g tag "${t%%=*}" "${t#*=}"; done
 }
 
+step_script 'Refuse to re-release an existing tag' "${T}/refuse.sh"
+tags 0.0.1="$A" 0.1.0="$B"
+run_step "$R" "${T}/refuse.sh" VERSION=0.1.0
+want_rc 1
+want_out "::error::tag 0.1.0 already exists"
+result "a version whose tag exists: refused"
+
+run_step "$R" "${T}/refuse.sh" VERSION=0.2.0
+want_rc 0
+want_out "tag 0.2.0 is free"
+result "a version with no tag yet: passes"
+
+# --- Check the validating run ---------------------------------------------------
+
+step_script 'Check the validating run' "${T}/run.sh"
+RUN_API=repos/NextgCoreLab/nextgcore/actions/runs/4242
+RUN_SHA=0123456789abcdef0123456789abcdef01234567
+# validating_run [<jq filter>]: GitHub's record of run 4242, a green nightly on
+# main unless the filter changes it, then the step.
+validating_run() {
+  jq -n --arg sha "$RUN_SHA" '{
+      id: 4242, name: "CI", path: ".github/workflows/ci.yml", event: "schedule",
+      head_branch: "main", head_sha: $sha, status: "completed",
+      conclusion: "success", head_repository: {full_name: "NextgCoreLab/nextgcore"}
+    }' | jq "${1:-.}" > "$(gh_file "$RUN_API")"
+  run_step "${T}/work" "${T}/run.sh" FAKE_GH="${T}/gh" RUN_ID=4242
+}
+run_refused() {  # run_refused <what the run is> <filter> <reason in the error>
+  validating_run "$2"
+  want_rc 1
+  want_out "::error::nextgcore run 4242 cannot authorise a release"
+  want_out "$3"
+  want_no_exports
+  result "the validating run is $1: refused (nextgcore #2365)"
+}
+
+validating_run
+want_rc 0
+want_exports_only "head_sha=${RUN_SHA}"
+result "a green nightly on main: passes, and hands on its commit"
+
+validating_run '.event = "workflow_dispatch"'
+want_rc 0
+want_exports_only "head_sha=${RUN_SHA}"
+result "a green manual run on main: passes"
+
+run_refused 'a push run' '.event = "push"' "neither the nightly"
+run_refused "a pull request run from a fork's main" \
+  '.event = "pull_request" | .head_repository.full_name = "someone/nextgcore"' "neither the nightly"
+run_refused 'a manual run on another branch' \
+  '.event = "workflow_dispatch" | .head_branch = "feature"' "did not run on nextgcore's main"
+run_refused "a run on main of another repository" \
+  '.head_repository.full_name = "someone/nextgcore"' "did not run on nextgcore's main"
+run_refused 'a run of another workflow' '.path = ".github/workflows/release.yml"' "not a run of ci.yml"
+run_refused 'a failed run' '.conclusion = "failure"' "has not finished green"
+run_refused 'a run still in progress' '.status = "in_progress" | .conclusion = null' \
+  "has not finished green"
+run_refused 'a run with an abbreviated head_sha' '.head_sha = "0123456789ab"' \
+  "not a full commit sha"
+
+rm -f "$(gh_file "$RUN_API")"
+run_step "${T}/work" "${T}/run.sh" FAKE_GH="${T}/gh" RUN_ID=4242
+want_failure
+want_no_exports
+result "a run GitHub does not know: refused"
+
+# --- nextgsim: Fetch the validated-pair manifest from nextgcore -----------------
+
+if [ "$OWN" = nextgsim ]; then
+  command -v zip > /dev/null || { echo "not ok - zip is not installed"; exit 1; }
+  step_script 'Fetch the validated-pair manifest from nextgcore' "${T}/fetch.sh"
+  ZIP_URL=https://api.github.com/repos/NextgCoreLab/nextgcore/actions/artifacts/7/zip
+  # artifact <file>...: run 4242's validated-pair artifact holds these files.
+  artifact() {
+    local d="${T}/artifact" f
+    rm -rf "$d" "${T}/work/manifest"
+    mkdir -p "$d"
+    for f in "$@"; do printf '{"file": "%s"}\n' "$f" > "${d}/${f}"; done
+    (cd "$d" && zip -q -r "${T}/artifact.zip" .)
+    mv "${T}/artifact.zip" "$(gh_file "$ZIP_URL")"
+    jq -n --arg url "$ZIP_URL" \
+      '{artifacts: [{name: "validated-pair", archive_download_url: $url}]}' \
+      > "$(gh_file "${RUN_API}/artifacts")"
+  }
+  fetch() { run_step "${T}/work" "${T}/fetch.sh" FAKE_GH="${T}/gh" RUN_ID=4242; }
+
+  artifact validated-pair.json run.sh
+  fetch
+  want_rc 0
+  [ -s "${T}/work/manifest/validated-pair.json" ] || why="${why} no manifest/validated-pair.json;"
+  [ ! -e "${T}/work/manifest/run.sh" ] || why="${why} manifest/run.sh was extracted too;"
+  result "an artifact with another file in it: validated-pair.json alone is extracted (nextgcore #2365)"
+
+  artifact run.sh
+  fetch
+  want_rc 1
+  want_out "holds no validated-pair.json"
+  [ ! -e "${T}/work/manifest/run.sh" ] || why="${why} manifest/run.sh was extracted;"
+  result "an artifact without validated-pair.json: refused, nothing extracted"
+
+  jq -n '{artifacts: [{name: "something-else", archive_download_url: "x"}]}' \
+    > "$(gh_file "${RUN_API}/artifacts")"
+  fetch
+  want_rc 1
+  want_out "carries no validated-pair artifact"
+  result "a run without a validated-pair artifact: refused"
+fi
+
+# --- Determine the previous tag, Generate release notes -----------------------
+
+step_script 'Determine the previous tag' "${T}/prev.sh"
+step_script 'Generate release notes' "${T}/notes.sh"
+echo "# ${WF}: how the previous tag is chosen:"
+grep -n 'git tag' "${T}/prev.sh" | sed 's/^/#   /' || echo "#   (no git tag)"
+
 # run_steps: the previous-tag step, then, if it passed, the notes step with
 # the tag it exported, the way the runner chains them. Sets rc (the first
 # step's exit), notes_rc (the second's, or "not run") and prev (what the
 # first exported); ${T}/out is what both printed, ${R}/notes.md the notes.
 run_steps() {
-  : > "${T}/exports"
+  local out
   rm -f "${R}/notes.md"
-  rc=0
   notes_rc="not run"
-  (cd "$R" && GITHUB_OUTPUT="${T}/exports" \
-    "$BASH" --noprofile --norc -eo pipefail "${T}/prev.sh") > "${T}/out" 2>&1 || rc=$?
+  run_step "$R" "${T}/prev.sh" "${OWN_SHA_VAR}=${E}"
   prev="$(sed -n 's/^tag=//p' "${T}/exports")"
   [ "$rc" = 0 ] || return 0
-  sed "s/@PREV@/${prev}/g" "${T}/notes.sh" > "${T}/notes-run.sh"
-  notes_rc=0
-  (cd "$R" && GITHUB_OUTPUT=/dev/null \
-    "$BASH" --noprofile --norc -eo pipefail "${T}/notes-run.sh") >> "${T}/out" 2>&1 \
-    || notes_rc=$?
+  out="$(cat "${T}/out")"
+  local first_rc="$rc"
+  run_step "$R" "${T}/notes.sh" PREV_TAG="$prev" "${OWN_SHA_VAR}=${E}" \
+    "${PEER_SHA_VAR}=${PEER_SHA}" VALIDATED_RUN_URL="$RUN_URL" RUN_ID=4242 \
+    PAIRED_VERSION=9.9.8
+  notes_rc="$rc"
+  rc="$first_rc"
+  { printf '%s\n' "$out"; cat "${T}/out"; } > "${T}/out.both"
+  mv "${T}/out.both" "${T}/out"
 }
-
-n=0
-failed=0
-why=""
-want_rc() { [ "$rc" = "$1" ] || why="${why} exit ${rc}, not $1;"; }
 want_notes_rc() {
   [ "$notes_rc" = "$1" ] || why="${why} notes step exit ${notes_rc}, not $1;"
 }
-want_no_exports() {
-  [ ! -s "${T}/exports" ] || why="${why} exported $(tr '\n' ' ' < "${T}/exports");"
-}
 want_prev() { [ "$prev" = "$1" ] || why="${why} previous tag '${prev}', not '$1';"; }
-want_out() { grep -q -F -- "$1" "${T}/out" || why="${why} no '$1' in the output;"; }
 want_notes() {
   grep -q -F -- "$1" "${R}/notes.md" 2> /dev/null || why="${why} no '$1' in notes.md;"
-}
-result() {  # result <what the case shows>
-  n=$((n + 1))
-  if [ -z "$why" ]; then
-    echo "ok ${n} - $1 (exit ${rc})"
-    [ -z "${SHOW_OUTPUT:-}" ] || sed 's/^/    | /' "${T}/out"
-  else
-    failed=$((failed + 1))
-    echo "not ok ${n} - $1:${why}"
-    sed 's/^/    | /' "${T}/out"
-  fi
-  why=""
 }
 
 # The notes of a release whose previous release is 0.1.0: C, D and E.
@@ -180,39 +442,40 @@ since_release() {
   want_notes "## Changes since 0.1.0"
   want_notes "3 commits, grouped by type"
   want_notes "* feat: merged after the release"
+  want_notes "CI run 4242](${RUN_URL}) |"
+  want_notes "| ${PEER} version | \`9.9.8\` |"
 }
 
-# 1
 tags 0.0.1="$A" 0.1.0="$B"
 run_steps
 since_release
 result "two release tags in the history: the higher one, and every commit since it"
 
-# 2
 tags 0.0.1="$A" 0.1.0="$B" 0.2.0-rc.1="$E"
 run_steps
 since_release
 result "a pre-release tag on the validated commit: not the previous release"
 
-# 3
 tags 0.0.1="$A" 0.1.0="$B" 0.2.0-rc.0="$D"
 run_steps
 since_release
 result "a pre-release tag one commit back: not the previous release"
 
-# 4
 tags 0.0.1="$A" 0.1.0="$B" 0.1.1="$F"
 run_steps
 since_release
 result "a release tag on another line of history: not the previous release"
 
-# 5
 tags 0.0.1="$A" 0.1.0="$B" nightly-2026-12-01="$E"
 run_steps
 since_release
 result "a tag that is not a version, on the validated commit: ignored"
 
-# 6
+tags 0.0.1="$A" 0.1.0="$B" v0.2.0="$E"
+run_steps
+since_release
+result "a tag v0.2.0 on the validated commit: not a release tag"
+
 tags 0.9.0="$C" 0.10.0="$D"
 run_steps
 want_rc 0
@@ -221,7 +484,6 @@ want_prev 0.10.0
 want_notes "1 commits, grouped by type"
 result "0.9.0 and 0.10.0: 0.10.0 is the higher version"
 
-# 7
 tags 0.1.0="$B"
 tick
 g tag -a -m 'tagged late' 0.0.2 "$A"
@@ -229,7 +491,6 @@ run_steps
 since_release
 result "a release tag created last, on an old commit: not the previous release"
 
-# 8
 tags 0.2.0-rc.1="$D"
 run_steps
 want_rc 1
@@ -237,14 +498,21 @@ want_out "::error::no release tag"
 want_no_exports
 result "no release tag in the history, only a pre-release: refused, nothing exported"
 
+# --- Decide whether to publish, and what -------------------------------------
+
 # publish-gate's step runs in a checkout of the tag, with main's history
 # fetched from origin (actions/checkout, fetch-depth 0). origin is a bare
-# repository here, and main is X, then the bump commit Y that release.yml
-# makes, tagged 9.9.9. Z is on another branch only, and tagged 9.9.10.
+# repository here:
 #
-#   X --- Y        main (origin); Y is "chore(release): <own> 9.9.9", tag 9.9.9
-#    \
-#     Z            a branch never merged; tag 9.9.10
+#   V --- W --- X --- Y        main (origin)
+#          \
+#           Z                  a branch never merged; tag 9.9.10
+#
+#   V  adds the image list                        tags 9.9.7 (on an ordinary commit)
+#   W  "chore(release): <own> 9.9.8", the bump    tag 9.9.8
+#   X  validated by the nightly                   tag 9.9.9-rc.1
+#   Y  "chore(release): <own> 9.9.9", the bump    tags 9.9.9; 9.9.6 (on another
+#                                                 version's bump)
 O="${T}/origin.git"
 P="${T}/publish"
 gp() { git -C "$P" "$@"; }
@@ -253,78 +521,207 @@ git clone -q "$O" "$P" 2> /dev/null
 gp checkout -q -b main
 mkdir -p "${P}/docker"
 # The image list and its check, as the gate reads them. The real check looks
-# at the repository's daemons and Dockerfiles; it has its own CI step.
+# at the repository's daemons and Dockerfiles; it has its own CI step. Here it
+# fails when a case asks it to.
 printf '{"images": [{"image": "%s-a", "base": true}, {"image": "%s-b"}]}\n' "$OWN" "$OWN" \
   > "${P}/docker/release-images.json"
-printf '#!/bin/sh\nexit 0\n' > "${P}/docker/check-release-images.sh"
+# shellcheck disable=SC2016  # expanded by the stand-in, not here
+printf '#!/bin/sh\nexit "${FAIL_IMAGE_CHECK:-0}"\n' > "${P}/docker/check-release-images.sh"
 chmod +x "${P}/docker/check-release-images.sh"
 gp add docker
-tick; gp commit -q -m 'feat: validated by the nightly'
+tick; gp commit -q -m 'feat: the image list'
+V="$(gp rev-parse HEAD)"
+bump_commit() {  # bump_commit <version>: the commit release.yml's last step makes
+  tick; gp commit -q --allow-empty -m "chore(release): ${OWN} $1" \
+    -m "Promotes the commit pair validated by CI run 4242:" \
+    -m "${OWN} $(gp rev-parse HEAD), ${PEER} ${PEER_SHA} (${PEER} 9.9.8)."
+}
+bump_commit 9.9.8
+W="$(gp rev-parse HEAD)"
+tick; gp commit -q --allow-empty -m 'feat: validated by the nightly'
 X="$(gp rev-parse HEAD)"
-tick; gp commit -q --allow-empty -m "chore(release): ${OWN} 9.9.9" \
-  -m "Promotes the commit pair validated by CI run 4242:" \
-  -m "${OWN} ${X}, ${PEER} ${PEER_SHA} (${PEER} 9.9.8)."
+bump_commit 9.9.9
 Y="$(gp rev-parse HEAD)"
-tick; gp tag -a -m "${OWN} 9.9.9" 9.9.9 "$Y"
+tick; gp tag 9.9.7 "$V"
+tick; gp tag -a -m "${OWN} 9.9.8" 9.9.8 "$W"
 tick; gp tag 9.9.9-rc.1 "$X"
-gp checkout -q -b elsewhere "$X"
+tick; gp tag -a -m "${OWN} 9.9.9" 9.9.9 "$Y"
+tick; gp tag 9.9.6 "$Y"
+gp checkout -q -b elsewhere "$W"
 tick; gp commit -q --allow-empty -m 'feat: never merged'
 tick; gp tag 9.9.10 HEAD
-gp push -q origin main 9.9.9 9.9.9-rc.1 9.9.10 2> /dev/null
+gp push -q origin main 9.9.6 9.9.7 9.9.8 9.9.9 9.9.9-rc.1 9.9.10 2> /dev/null
 
 step_script 'Decide whether to publish, and what' "${T}/gate.sh"
 echo "# ${WF}: publish-gate's step, what it does with DRY_RUN:"
 grep -n 'DRY_RUN' "${T}/gate.sh" | sed 's/^/#   /' || echo "#   (nothing)"
 
-# run_gate <tag> <dry run: true or false>: the step in a checkout of the tag,
-# with both Docker Hub secrets set. Sets rc; ${T}/out, ${T}/exports,
-# ${T}/summary.
-run_gate() {
-  gp checkout -q --detach "refs/tags/$1"
-  : > "${T}/exports"
-  : > "${T}/summary"
-  rc=0
-  (cd "$P" && GITHUB_OUTPUT="${T}/exports" GITHUB_STEP_SUMMARY="${T}/summary" \
-    VERSION="$1" HAS_USERNAME=true HAS_TOKEN=true DRY_RUN="$2" \
-    "$BASH" --noprofile --norc -eo pipefail "${T}/gate.sh") > "${T}/out" 2>&1 || rc=$?
+# gate <tag> <dry run> [<event> [<ref>] [NAME=value ...]]: the step in a
+# checkout of the tag, with both Docker Hub secrets set. The event is a push
+# of the tag unless given; a dispatch is on main unless a ref is given.
+gate() {
+  local tag="$1" dry="$2" event=push ref
+  shift 2
+  case "${1:-}" in push | workflow_dispatch) event="$1"; shift ;; esac
+  case "$event" in
+    push) ref="refs/tags/${tag}" ;;
+    *) ref=refs/heads/main ;;
+  esac
+  case "${1:-}" in refs/*) ref="$1"; shift ;; esac
+  gp checkout -q --detach "refs/tags/${tag}"
+  run_step "$P" "${T}/gate.sh" GITHUB_EVENT_NAME="$event" GITHUB_REF="$ref" \
+    VERSION="$tag" HAS_USERNAME=true HAS_TOKEN=true DRY_RUN="$dry" "$@"
+  gp checkout -q -- .
 }
-want_export() { grep -q -x -F -- "$1" "${T}/exports" || why="${why} no export '$1';"; }
-want_exports_only() {  # want_exports_only <line>: that line and nothing else
-  [ "$(cat "${T}/exports")" = "$1" ] || why="${why} exported $(tr '\n' ' ' < "${T}/exports");"
+want_published() {  # want_published <version> <latest> <revision>
+  want_rc 0
+  want_export "enabled=true"
+  want_export "version=$1"
+  want_export "latest=$2"
+  want_export "revision=$3"
+  [ "$OWN" != nextgcore ] || want_export "nextgsim_sha=${PEER_SHA}"
 }
-want_summary() { grep -q -F -- "$1" "${T}/summary" || why="${why} no '$1' in the summary;"; }
 
-# 9
-run_gate 9.9.9 false
-want_rc 0
-want_export "enabled=true"
-want_export "version=9.9.9"
-want_export "latest=true"
-want_export "revision=${Y}"
-[ "$OWN" != nextgcore ] || want_export "nextgsim_sha=${PEER_SHA}"
-result "a pushed release tag on main: publishing enabled"
+gate 9.9.9 false
+want_published 9.9.9 true "$Y"
+result "a pushed release tag on its bump commit on main: published, latest moves (a higher tag that is not on main does not count)"
 
-# 10
-run_gate 9.9.9 true
+gate 9.9.9 false workflow_dispatch
+want_published 9.9.9 true "$Y"
+result "publish_only on main: published, latest moves"
+
+gate 9.9.9 true workflow_dispatch
 want_rc 0
 want_exports_only "enabled=false"
 want_out "Would publish 2 images as 9.9.9 (latest: true) from ${Y}"
 want_summary "DRY RUN"
 result "publish_only with dry_run: every check passes, nothing is enabled"
 
-# 11
-run_gate 9.9.10 true
+gate 9.9.9 true workflow_dispatch refs/heads/feature
+want_rc 1
+want_out "main only"
+want_no_exports
+result "publish_only with dry_run, dispatched on another branch: refused (nextgcore #2365)"
+
+gate 9.9.9 false workflow_dispatch refs/heads/feature
+want_rc 1
+want_out "main only"
+want_no_exports
+result "publish_only dispatched on another branch: refused (nextgcore #2365)"
+
+gate 9.9.8 false
+want_published 9.9.8 false "$W"
+want_out "9.9.8 is not the highest release on main (9.9.9)"
+result "an older release published again: its versioned images only, latest stays (nextgcore #2399)"
+
+gate 9.9.8 true workflow_dispatch
+want_rc 0
+want_exports_only "enabled=false"
+want_out "(latest: false)"
+result "an older release, publish_only with dry_run: would not move latest (nextgcore #2399)"
+
+tick; gp tag 9.10.0 "$Y"
+gp push -q origin 9.10.0 2> /dev/null
+gate 9.9.9 false
+gp tag -d 9.10.0 > /dev/null
+gp push -q origin :refs/tags/9.10.0 2> /dev/null
+want_published 9.9.9 false "$Y"
+result "9.10.0 on main as well: 9.9.9 does not move latest, by version order (nextgcore #2399)"
+
+gate 9.9.10 true workflow_dispatch
 want_rc 1
 want_out "is not on main"
 want_no_exports
 result "publish_only with dry_run, a tag that is not on main: refused"
 
-# 12
-run_gate 9.9.9-rc.1 true
+gate 9.9.7 false
+want_rc 1
+want_out "is not on the bump commit release.yml makes for it"
+want_no_exports
+result "a release tag on an ordinary commit on main: refused"
+
+gate 9.9.7 true workflow_dispatch
+want_rc 1
+want_out "is not on the bump commit release.yml makes for it"
+want_no_exports
+result "the same with dry_run: refused, as without it"
+
+gate 9.9.6 false
+want_rc 1
+want_out "is not on the bump commit release.yml makes for it"
+want_no_exports
+result "a release tag on another version's bump commit: refused"
+
+gate 9.9.9-rc.1 true workflow_dispatch
 want_rc 0
 want_exports_only "enabled=false"
 want_out "(latest: false)"
 result "publish_only with dry_run, a pre-release tag: nothing enabled, latest stays"
+
+gate 9.9.9 true workflow_dispatch FAIL_IMAGE_CHECK=1
+want_rc 1
+want_no_exports
+want_no_out "Would publish"
+result "publish_only with dry_run, the image-list check fails: refused, as without it"
+
+gate 9.9.9 '' workflow_dispatch
+want_rc 0
+want_exports_only "enabled=false"
+result "an empty DRY_RUN: a dry run, nothing enabled"
+
+# The image list in the tag's tree, made unreadable for one run.
+unreadable_list() {
+  gp checkout -q --detach refs/tags/9.9.9
+  echo 'not json' > "${P}/docker/release-images.json"
+  run_step "$P" "${T}/gate.sh" GITHUB_EVENT_NAME=workflow_dispatch \
+    GITHUB_REF=refs/heads/main VERSION=9.9.9 HAS_USERNAME=true HAS_TOKEN=true DRY_RUN="$1"
+  gp checkout -q -- .
+}
+unreadable_list true
+want_failure
+want_no_exports
+want_no_out "Would publish  images"
+result "publish_only with dry_run, an image list jq cannot read: refused"
+
+unreadable_list false
+want_failure
+want_no_exports
+result "the same without dry_run: refused, nothing enabled"
+
+# --- Tag every image latest ----------------------------------------------------
+
+step_script 'Tag every image latest' "${T}/latest.sh"
+# docker buildx imagetools create -t <new tag> <source>: logged, and failed
+# for the image FAIL_IMAGE names.
+cat > "${T}/bin/docker" << 'EOF'
+#!/bin/sh
+echo "docker $*" >> "${DOCKER_LOG}"
+case "$*" in *"/${FAIL_IMAGE:-none}:"*) echo "ERROR: push failed" >&2; exit 1 ;; esac
+EOF
+chmod +x "${T}/bin/docker"
+move_latest() {  # move_latest <image that fails, or none>
+  : > "${T}/docker.log"
+  run_step "${T}/work" "${T}/latest.sh" NAMESPACE=ns VERSION=9.9.9 \
+    IMAGES="${OWN}-a ${OWN}-b ${OWN}-c" DOCKER_LOG="${T}/docker.log" FAIL_IMAGE="$1"
+}
+
+move_latest none
+want_rc 0
+[ "$(grep -c 'imagetools create' "${T}/docker.log")" = 3 ] || why="${why} not 3 retags;"
+want_summary "Published to Docker Hub as 9.9.9 and latest"
+result "every image's latest moved"
+
+move_latest "${OWN}-b"
+want_rc 1
+want_out "::error title=latest is PARTIAL::${OWN}-b:latest failed. Moved to 9.9.9: ${OWN}-a."
+want_summary "Moved to 9.9.9: ${OWN}-a"
+want_summary "Failed at: ${OWN}-b"
+result "the second image fails: the error and the summary name the image already moved"
+
+move_latest "${OWN}-a"
+want_rc 1
+want_out "Moved to 9.9.9: none."
+result "the first image fails: none moved, it says so"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then

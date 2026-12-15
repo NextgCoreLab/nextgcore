@@ -23,15 +23,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release THIS repo as (e.g. 0.2.0). Independent of nextgsim's."
+        description: "Version to release THIS repo as: X.Y.Z, e.g. 0.2.0. Independent of nextgsim's. Dispatch on main only."
         required: true
         type: string
       validated_run_id:
-        description: "CI run id whose validated-pair.json authorises this release (from a green nightly). The dispatched branch must be at the commit it validated."
+        description: "Id of a green ci.yml run on main (the nightly, or a run dispatched on main) whose validated-pair.json authorises this release. main must be at the commit it validated."
         required: true
         type: string
       paired_version:
-        description: "The nextgsim version released alongside this one, for the recorded mapping."
+        description: "The nextgsim version (X.Y.Z) released alongside this one, for the recorded mapping."
         required: true
         type: string
       dry_run:
@@ -61,6 +61,17 @@ on:
 permissions:
   contents: write
 
+# One run per version at a time (#2365). A publish_only dispatch made while
+# another run is still publishing the same tag waits for it, instead of
+# building and pushing the same image tags a second time. Not cancelled:
+# a release run stopped halfway is what "If a release run fails after its
+# push" in docs/ci-and-release.md is about. GitHub keeps one PENDING run per
+# group, so of several dispatches queued behind a running one only the last
+# runs.
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Release nextgcore
@@ -68,7 +79,48 @@ jobs:
     # dispatch with publish_only (#2367).
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_only }}
     runs-on: ubuntu-latest
+    # actions: read for the validating run, its record and its artifact, which
+    # the steps below read through the API. Without it the job's token has no
+    # access to the Actions API (a job's permissions list replaces the
+    # workflow's).
+    permissions:
+      contents: write
+      actions: read
+    # #2400: the inputs reach the scripts below as environment variables, never
+    # pasted into the script text. GitHub substitutes a ${{ }} expression
+    # before bash reads the script, so a value with a quote in it would end the
+    # quoted string and run the rest as commands. The first step checks the
+    # form of each before anything uses it.
+    env:
+      VERSION: ${{ inputs.version }}
+      RUN_ID: ${{ inputs.validated_run_id }}
+      PAIRED_VERSION: ${{ inputs.paired_version }}
     steps:
+      # #2365: releases are cut from main only, from a pair a ci.yml run on
+      # main validated. #2400: each input has the form it is used in, checked
+      # before anything is read, written or released, in a dry run too.
+      # A refusal does not print the value.
+      # .github/test-release-steps.sh runs this step in CI.
+      - name: Check the dispatch and its inputs
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::release.yml was dispatched on ${GITHUB_REF}. Releases are cut from main only (#2365): dispatch it on main (gh workflow run release.yml --ref main ...)."
+            exit 1
+          fi
+          # X.Y.Z, each number without a leading zero (the semver rule Cargo
+          # applies to the version the bump writes into src/Cargo.toml).
+          xyz='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          bad=""
+          [[ "$VERSION" =~ $xyz ]] || bad="${bad} version is not X.Y.Z (such as 0.2.0; no v, no pre-release suffix);"
+          [[ "$PAIRED_VERSION" =~ $xyz ]] || bad="${bad} paired_version is not X.Y.Z;"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || bad="${bad} validated_run_id is not a run id (digits only);"
+          if [ -n "$bad" ]; then
+            echo "::error::refusing the dispatch:${bad}"
+            exit 1
+          fi
+          echo "dispatched on main: version ${VERSION}, paired_version ${PAIRED_VERSION}, validated_run_id ${RUN_ID}."
+
       # Full history: the notes are generated from `git log <prev-tag>..<sha>`,
       # and a refusal names the commits past the validated sha. A shallow clone
       # has neither. No `ref:`, so HEAD is the commit the dispatched branch was
@@ -88,20 +140,62 @@ jobs:
       - name: Refuse to re-release an existing tag
         run: |
           set -euo pipefail
-          tag='${{ inputs.version }}'
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "::error::tag ${tag} already exists. A release is not re-runnable;"
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "::error::tag ${VERSION} already exists. A release is not re-runnable;"
             echo "choose a new version or delete the tag deliberately."
             echo "If the run that pushed it failed before it finished, see"
             echo "docs/ci-and-release.md, \"If a release run fails after its push\"."
             echo "To publish the images of the tag as it is, dispatch with publish_only (#2367)."
             exit 1
           fi
-          echo "tag ${tag} is free."
+          echo "tag ${VERSION} is free."
+
+      # #2365: the pair must come from a ci.yml run on main: the scheduled
+      # nightly, or a run dispatched on main. Asked of GitHub, not of the
+      # manifest, before the artifact is downloaded: a ci.yml run dispatched on
+      # any branch writes a manifest too, from that branch's copy of ci.yml.
+      # The run must also have finished green: "a green ci.yml run" is what
+      # docs/ci-and-release.md asks for. Its commit goes to the next step,
+      # which checks that the manifest names it.
+      # The same step, word for word, is in nextgsim's release.yml.
+      # .github/test-release-steps.sh runs this step in CI.
+      - name: Check the validating run
+        id: run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/NextgCoreLab/nextgcore/actions/runs/${RUN_ID}")
+          field() { printf '%s\n' "$run" | jq -r "$1"; }
+          # Shown through jq: every string quoted, no line a workflow command.
+          printf '%s\n' "$run" | jq '{path, event, head_branch, head_repository: .head_repository.full_name, head_sha, status, conclusion}'
+          bad=""
+          [ "$(field .path)" = .github/workflows/ci.yml ] || bad="${bad} it is not a run of ci.yml;"
+          case "$(field .event)" in
+            schedule | workflow_dispatch) ;;
+            *) bad="${bad} it is neither the nightly (schedule) nor a manual run (workflow_dispatch);" ;;
+          esac
+          if [ "$(field .head_branch)" != main ] \
+            || [ "$(field .head_repository.full_name)" != NextgCoreLab/nextgcore ]; then
+            bad="${bad} it did not run on nextgcore's main;"
+          fi
+          if [ "$(field .status)" != completed ] || [ "$(field .conclusion)" != success ]; then
+            bad="${bad} it has not finished green;"
+          fi
+          head_sha=$(field .head_sha)
+          case "$head_sha" in *[!0123456789abcdef]*) head_sha= ;; esac
+          [ "${#head_sha}" -eq 40 ] || bad="${bad} its head_sha is not a full commit sha;"
+          if [ -n "$bad" ]; then
+            echo "::error::nextgcore run ${RUN_ID} cannot authorise a release:${bad} A release needs a green ci.yml run on main (nextgcore #2365): the nightly, or gh workflow run ci.yml --ref main."
+            exit 1
+          fi
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          echo "nextgcore run ${RUN_ID}: a green ci.yml run on main, at ${head_sha}."
 
       # The manifest is the AUTHORISATION. Without it this workflow has no
       # evidence the commit it is about to tag was ever tested against a
       # nextgsim commit, which is the entire premise of a paired release.
+      # The artifact of a ci.yml run on main holds validated-pair.json only.
       - name: Download the validated-pair manifest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -112,11 +206,13 @@ jobs:
 
       - name: Validate the manifest and resolve the pair
         id: pair
+        env:
+          RUN_HEAD_SHA: ${{ steps.run.outputs.head_sha }}
         run: |
           set -euo pipefail
           f=manifest/validated-pair.json
           if [ ! -s "$f" ]; then
-            echo "::error::run ${{ inputs.validated_run_id }} carries no validated-pair.json."
+            echo "::error::run ${RUN_ID} carries no validated-pair.json."
             echo "That artifact is written only when docker-build, docker-e2e AND"
             echo "docker-e2e-epc all succeeded (#422), so its absence means this run"
             echo "did not validate a pair. Refusing to release."
@@ -156,13 +252,27 @@ jobs:
             echo "::error::manifest: run_url is not ${runs}<run id>; refusing."
             exit 1
           fi
-          # #2350: what this workflow releases is HEAD, the commit the dispatched
-          # branch was at when the run was triggered: the bump is committed on it
-          # and the tag goes on that commit. So HEAD must BE the validated sha. An
-          # ancestor is not enough: every commit after it would be tagged without
-          # having been through the E2E, and without a line in the notes, which
-          # stop at the validated sha. The same test refuses a sha that was
-          # reverted or force-pushed away.
+          # #2365: the manifest records the branch each repository's commit was
+          # taken from, and each repository's release.yml checks its own: here
+          # nextgcore_ref, which ci.yml writes as the branch it ran on. The
+          # previous step asked GitHub the same of the run itself, and handed
+          # on the commit the run checked out: the manifest must name it.
+          if [ "$(jq -r '.nextgcore_ref // empty' "$f")" != main ]; then
+            echo "::error::manifest: nextgcore_ref is not main; the nextgcore commit was not taken from main (#2365). Refusing."
+            exit 1
+          fi
+          if [ "$core" != "$RUN_HEAD_SHA" ]; then
+            echo "::error::manifest: nextgcore_sha is not the commit run ${RUN_ID} ran on (${RUN_HEAD_SHA}); refusing."
+            exit 1
+          fi
+          # #2350: what this workflow releases is HEAD, the commit main was at
+          # when the run was triggered (#2365: the first step refused any other
+          # branch): the bump is committed on it and the tag goes on that
+          # commit. So HEAD must BE the validated sha. An ancestor is not
+          # enough: every commit after it would be tagged without having been
+          # through the E2E, and without a line in the notes, which stop at the
+          # validated sha. The same test refuses a sha that was reverted or
+          # force-pushed away.
           # .github/test-release-validated-commit.sh runs this step in CI.
           head=$(git rev-parse HEAD)
           if [ "$head" != "$core" ]; then
@@ -200,7 +310,7 @@ jobs:
               bumped=$(git show HEAD:src/Cargo.toml | sed -n "${at}p")
               bumped=${bumped#'version = "'}
               bumped=${bumped%'"'}
-              echo "::error::${{ github.ref_name }} is at ${head}, the version-bump commit an earlier run of this workflow pushed on top of the validated commit ${core}. It has no tag: that release was not finished. A new ci.yml run does not finish it; this step's log says what to do."
+              echo "::error::main is at ${head}, the version-bump commit an earlier run of this workflow pushed on top of the validated commit ${core}. It has no tag: that release was not finished. A new ci.yml run does not finish it; this step's log says what to do."
               git log -1 --oneline HEAD
               echo "This commit changes only the version in src/Cargo.toml, to ${bumped}. Its parent is"
               echo "the validated commit and no tag points at it: an earlier run pushed it and failed"
@@ -211,19 +321,18 @@ jobs:
               echo "docs/ci-and-release.md, under \"If a release run fails after its push\"."
               exit 1
             fi
-            echo "::error::${{ github.ref_name }} is at ${head}, not at ${core}, the nextgcore commit run ${{ inputs.validated_run_id }} validated. Refusing to release a commit the E2E did not run; this step's log says what to do."
+            echo "::error::main is at ${head}, not at ${core}, the nextgcore commit run ${RUN_ID} validated. Refusing to release a commit the E2E did not run; this step's log says what to do."
             if git merge-base --is-ancestor "$core" HEAD; then
-              echo "${{ github.ref_name }} has moved past the validated commit. These commits have not been"
+              echo "main has moved past the validated commit. These commits have not been"
               echo "through that run's E2E, and the release notes would not list them:"
               git log --oneline "${core}..HEAD"
             else
-              echo "The validated commit is not in the history of ${{ github.ref_name }}: this is the wrong"
-              echo "branch, or the commit was reverted or force-pushed away."
+              echo "The validated commit is not in the history of main: it was reverted or"
+              echo "force-pushed away."
             fi
-            echo "What to do: dispatch ci.yml on ${{ github.ref_name }} (on main the nightly runs it too)"
-            echo "and, once it is green, dispatch this workflow again with that run's id, so that"
-            echo "the commit it validated is the tip of ${{ github.ref_name }}. If this run was dispatched"
-            echo "from the wrong branch, dispatch it from the branch whose tip is ${core}."
+            echo "What to do: dispatch ci.yml on main (or wait for the nightly) and, once it is"
+            echo "green, dispatch this workflow again with that run's id, so that the commit it"
+            echo "validated is the tip of main."
             exit 1
           fi
           echo "nextgcore_sha=${core}" >> "$GITHUB_OUTPUT"
@@ -242,9 +351,11 @@ jobs:
       #   not contain.
       - name: Determine the previous tag
         id: prev
+        env:
+          NEXTGCORE_SHA: ${{ steps.pair.outputs.nextgcore_sha }}
         run: |
           set -euo pipefail
-          core='${{ steps.pair.outputs.nextgcore_sha }}'
+          core=$NEXTGCORE_SHA
           # Version order, not creation date. With only X.Y.Z tags left there
           # is nothing a version sort mis-orders (0.10.0 is after 0.9.0), and a
           # tag created late on an old commit is not taken for the latest.
@@ -262,10 +373,15 @@ jobs:
       # grouping is worth doing rather than emitting one flat 347-line list.
       - name: Generate release notes
         id: notes
+        env:
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
+          NEXTGCORE_SHA: ${{ steps.pair.outputs.nextgcore_sha }}
+          NEXTGSIM_SHA: ${{ steps.pair.outputs.nextgsim_sha }}
+          VALIDATED_RUN_URL: ${{ steps.pair.outputs.run_url }}
         run: |
           set -euo pipefail
-          prev='${{ steps.prev.outputs.tag }}'
-          core='${{ steps.pair.outputs.nextgcore_sha }}'
+          prev=$PREV_TAG
+          core=$NEXTGCORE_SHA
           range="${prev}..${core}"
           count=$(git rev-list --count "$range")
           # Counted WITHOUT merges, because that is what the grouped lists below
@@ -287,9 +403,9 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| nextgcore validated commit | \`${core}\` |"
-            echo "| nextgsim paired commit | \`${{ steps.pair.outputs.nextgsim_sha }}\` |"
-            echo "| nextgsim version | \`${{ inputs.paired_version }}\` |"
-            echo "| validated by | [CI run ${{ inputs.validated_run_id }}](${{ steps.pair.outputs.run_url }}) |"
+            echo "| nextgsim paired commit | \`${NEXTGSIM_SHA}\` |"
+            echo "| nextgsim version | \`${PAIRED_VERSION}\` |"
+            echo "| validated by | [CI run ${RUN_ID}](${VALIDATED_RUN_URL}) |"
             echo
             echo "**The tag is on the version-bump commit, which is one commit after the"
             echo "validated sha above.** That bump touches only \`[workspace.package] version\`"
@@ -346,7 +462,7 @@ jobs:
         id: bump
         run: |
           set -euo pipefail
-          version='${{ inputs.version }}'
+          version=$VERSION
           f=src/Cargo.toml
           # Anchored to the [workspace.package] section's `version` line. Both
           # repos declare it there and every member crate inherits with
@@ -371,11 +487,14 @@ jobs:
 
       - name: Dry run — stop before writing anything
         if: ${{ inputs.dry_run }}
+        env:
+          NEXTGCORE_SHA: ${{ steps.pair.outputs.nextgcore_sha }}
+          NEXTGSIM_SHA: ${{ steps.pair.outputs.nextgsim_sha }}
         run: |
           echo "### DRY RUN — nothing was committed, tagged or published" >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo "Would tag **${{ inputs.version }}** on a bump commit atop \`${{ steps.pair.outputs.nextgcore_sha }}\`," >> "$GITHUB_STEP_SUMMARY"
-          echo "paired with nextgsim \`${{ inputs.paired_version }}\` (\`${{ steps.pair.outputs.nextgsim_sha }}\`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Would tag **${VERSION}** on a bump commit atop \`${NEXTGCORE_SHA}\`," >> "$GITHUB_STEP_SUMMARY"
+          echo "paired with nextgsim \`${PAIRED_VERSION}\` (\`${NEXTGSIM_SHA}\`)." >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
           echo "Every validation above passed. Re-dispatch with dry_run=false to release."
@@ -384,19 +503,22 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXTGCORE_SHA: ${{ steps.pair.outputs.nextgcore_sha }}
+          NEXTGSIM_SHA: ${{ steps.pair.outputs.nextgsim_sha }}
         run: |
           set -euo pipefail
-          version='${{ inputs.version }}'
-          core='${{ steps.pair.outputs.nextgcore_sha }}'
+          version=$VERSION
+          core=$NEXTGCORE_SHA
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/Cargo.toml
           git commit -m "chore(release): nextgcore ${version}" \
-            -m "Promotes the commit pair validated by CI run ${{ inputs.validated_run_id }}:" \
-            -m "nextgcore ${core}, nextgsim ${{ steps.pair.outputs.nextgsim_sha }} (nextgsim ${{ inputs.paired_version }})." \
+            -m "Promotes the commit pair validated by CI run ${RUN_ID}:" \
+            -m "nextgcore ${core}, nextgsim ${NEXTGSIM_SHA} (nextgsim ${PAIRED_VERSION})." \
             -m "Spec: specs/paired-release-from-a-validated-pair.md"
-          git tag -a "$version" -m "nextgcore ${version} (paired with nextgsim ${{ inputs.paired_version }})"
-          git push origin HEAD:"${{ github.ref_name }}"
+          git tag -a "$version" -m "nextgcore ${version} (paired with nextgsim ${PAIRED_VERSION})"
+          # main only (#2365): the first step refused a dispatch on any other ref.
+          git push origin HEAD:refs/heads/main
           git push origin "refs/tags/${version}"
           gh release create "$version" \
             --title "nextgcore ${version}" \
@@ -409,13 +531,15 @@ jobs:
   # WHAT. Every image in docker/release-images.json (ci.yml's release-images
   # job fails when a daemon, Dockerfile or deployed image is missing from it),
   # built from the VERSION TAG, pushed as <namespace>/<image>:<version>, and
-  # :latest moved only after every versioned push succeeded.
+  # :latest moved only after every versioned push succeeded, and only for the
+  # highest X.Y.Z release on main (#2399).
   #
   # WHEN. Only for a version tag: a pushed x.y.z tag, the tag a non-dry-run
   # dispatch of `release` above just created, or the existing tag a dispatch
   # with publish_only names (#2367; with dry_run the gate checks and reports,
-  # and publishes nothing). Never from a PR, a branch or the nightly, so
-  # `latest` always means "the last release".
+  # and publishes nothing). A dispatch publishes from main only (#2365).
+  # Never from a PR, a branch or the nightly, so `latest` always means "the
+  # highest release".
   #
   # CREDENTIALS. The repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN
   # (a Docker Hub access token with push scope, not a password). The optional
@@ -461,9 +585,17 @@ jobs:
           HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
           # true only for a publish_only dispatch with dry_run: a release that
           # gets here was not a dry run, and a tag push has no inputs.
+          # GITHUB_EVENT_NAME and GITHUB_REF, read below, are the runner's own.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
+          # #2365: a dispatch (publish_only) publishes from main only, as a
+          # release is cut from main only. A tag push runs the tag's own copy of
+          # this file, and is checked below like any tag.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::release.yml was dispatched on ${GITHUB_REF}. Images are published from main only (#2365): dispatch it on main (gh workflow run release.yml --ref main ...)."
+            exit 1
+          fi
           if [ "$HAS_USERNAME" != true ] || [ "$HAS_TOKEN" != true ]; then
             echo "::notice title=Docker Hub publish skipped::The DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets are not both set, so no image was pushed for ${VERSION}. Add them (docs/ci-and-release.md, \"Docker Hub images\") and re-run this job to publish this tag."
             echo "### Docker Hub publish skipped" >> "$GITHUB_STEP_SUMMARY"
@@ -483,31 +615,56 @@ jobs:
             echo "::error::tag ${VERSION} ($(git rev-parse HEAD)) is not on main; refusing to publish an unreviewed commit."
             exit 1
           fi
-          # A pre-release is published under its version only.
-          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then latest=true; else latest=false; fi
-          docker/check-release-images.sh
           # The nextgsim commit `release` paired this tag with, from its commit
           # message. Dockerfile.builder needs a nextgsim tree to run; no nextgsim
           # code goes into these images (nextgsim publishes its own).
           sim=$(git log -1 --format=%B HEAD | grep -oE 'nextgsim [0-9a-f]{40}' | head -n 1 | cut -d' ' -f2 || true)
-          if [ -z "$sim" ]; then
-            # A release (X.Y.Z) must come from release.yml's bump commit, which
-            # names the paired nextgsim commit. Only a pre-release (a rehearsal
-            # tag) may build against nextgsim main; the images hold only
-            # nextgcore binaries, nextgsim is just the tree Dockerfile.builder needs.
-            if [ "$latest" = true ]; then
-              echo "::error::release tag ${VERSION} is not on a release.yml bump commit (its message names no nextgsim sha), so the paired nextgsim commit is unknown. Cut releases with release.yml; hand-push only pre-release tags."
+          latest=false
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # A release (X.Y.Z) must be on the bump commit release.yml made for
+            # this version: its subject names the version, and its message the
+            # paired nextgsim commit. A tag on any other commit, a release of
+            # another version included, is refused: its tree is not the one
+            # that version's release validated and declared.
+            if [ "$(git log -1 --format=%s HEAD)" != "chore(release): nextgcore ${VERSION}" ] || [ -z "$sim" ]; then
+              echo "::error::release tag ${VERSION} is not on the bump commit release.yml makes for it (subject \"chore(release): nextgcore ${VERSION}\", naming the paired nextgsim commit). Cut releases with release.yml; hand-push only pre-release tags."
               exit 1
             fi
-            echo "::warning::pre-release ${VERSION} names no nextgsim sha; Dockerfile.builder uses nextgsim main. The published images hold only nextgcore binaries."
-            sim=main
+            # #2399: latest is the highest release on main. Publishing an older
+            # release again (a pushed tag, or publish_only) pushes its versioned
+            # images and leaves latest where it is.
+            highest=$(git tag --list --merged FETCH_HEAD --sort=-v:refname \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+            if [ "$VERSION" = "$highest" ]; then
+              latest=true
+            else
+              echo "::notice::${VERSION} is not the highest release on main (${highest}): its images are published under ${VERSION} only, and latest is not moved."
+            fi
+          else
+            # A pre-release is published under its version only. It may be
+            # hand-pushed as a rehearsal and build against nextgsim main; the
+            # images hold only nextgcore binaries, nextgsim is just the tree
+            # Dockerfile.builder needs.
+            if [ -z "$sim" ]; then
+              echo "::warning::pre-release ${VERSION} names no nextgsim sha; Dockerfile.builder uses nextgsim main. The published images hold only nextgcore binaries."
+              sim=main
+            fi
           fi
+          docker/check-release-images.sh
+          # Read before the dry-run stop, so that a list jq cannot read fails a
+          # dry run as well. Each in an assignment of its own: a failure inside
+          # $( ) in an echo's argument does not stop the step.
+          count=$(jq '.images | length' docker/release-images.json)
+          matrix=$(jq -c '[.images[] | select(.base != true)]' docker/release-images.json)
+          images=$(jq -r '[.images[].image] | join(" ")' docker/release-images.json)
+          revision=$(git rev-parse HEAD)
           # #2367: a publish_only dispatch with dry_run stops here, after every
-          # check above, and the publish jobs are skipped.
-          if [ "$DRY_RUN" = true ]; then
+          # check above, and the publish jobs are skipped. Anything but false is
+          # a dry run: an unexpected value publishes nothing.
+          if [ "$DRY_RUN" != false ]; then
             {
               echo "### DRY RUN: nothing was published"
-              echo "Would publish $(jq '.images | length' docker/release-images.json) images as ${VERSION} (latest: ${latest}) from $(git rev-parse HEAD)."
+              echo "Would publish ${count} images as ${VERSION} (latest: ${latest}) from ${revision}."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -517,11 +674,11 @@ jobs:
             echo "version=${VERSION}"
             echo "latest=${latest}"
             echo "nextgsim_sha=${sim}"
-            echo "revision=$(git rev-parse HEAD)"
-            echo "matrix=$(jq -c '[.images[] | select(.base != true)]' docker/release-images.json)"
-            echo "images=$(jq -r '[.images[].image] | join(" ")' docker/release-images.json)"
+            echo "revision=${revision}"
+            echo "matrix=${matrix}"
+            echo "images=${images}"
           } >> "$GITHUB_OUTPUT"
-          echo "Publishing $(jq '.images | length' docker/release-images.json) images as ${VERSION} (latest: ${latest})."
+          echo "Publishing ${count} images as ${VERSION} (latest: ${latest})."
 
   publish-binaries:
     name: Build the release binaries
@@ -701,7 +858,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
   # `latest` moves only after EVERY versioned image pushed (publish-images
-  # succeeds only when all of its legs did), and never for a pre-release.
+  # succeeds only when all of its legs did), never for a pre-release, and never
+  # for a release lower than the highest on main (#2399).
   publish-latest:
     name: Move latest to this release
     needs: [publish-gate, publish-core, publish-images]

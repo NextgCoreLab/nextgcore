@@ -16,11 +16,11 @@ a nightly `schedule` (`cron: "0 4 * * *"`, 04:00 UTC), and manual `workflow_disp
 | **Clippy** | `cargo clippy --workspace`, plus `-p nextgcore-easdfd --features dns-udp --all-targets` | every push/PR (errors gate; warnings are shown) |
 | **Test** | `cargo test --workspace`, plus `cargo test -p nextgcore-easdfd --features dns-udp`. No retry: a red run is a real failure. The job adds swap and disables test debuginfo because the generated RRC codec crates need a lot of rustc memory | every push/PR |
 | **Fuzz targets build** | `src/fuzz` is its own workspace: `cargo fmt -- --check` and `cargo clippy --locked --bins -- -D warnings` there | every push/PR |
-| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the steps after it, the same way (the release notes start at the previous release, #2364) | every push/PR |
+| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the other steps, the same way: the dispatch and input checks and the validating-run check (#2365, #2400), the release notes (#2364), the publish gate and `latest` (#2367, #2399) | every push/PR |
 | **Docker Build** | checks out the sibling `nextgsim`, records the (nextgcore, nextgsim) commit pair, builds `Dockerfile.builder` → binaries → `Dockerfile.core` + per-NF `Dockerfile.nf` images, and fails if any expected image is missing | nightly + dispatch |
 | **Docker E2E** | brings up the 5GC (mongodb, nrf, ausf/udm/udr/pcf/nssf/bsf, amf/smf/upf), registers a real nextgsim UE over N2, asserts the Namf event notifications, drives a CM-IDLE → Service Request cycle and a gNB-initiated UE Context Release, then runs the **0.2.0 UE-flow gate** (`docker/rust/ue-flow-check.sh`): downlink paging of an idle UE, uplink from CM-IDLE, a page after a Service Request, UE-initiated de-registration + re-registration, and UDM `REREGISTRATION_REQUIRED` re-registration, each ending in a 0%-loss ping. A second stage brings up the OAuth2 overlay and asserts authenticated token exchange | nightly + dispatch |
 | **Docker E2E (EPC)** | brings up `docker-compose-epc.yml` (hss, pcrf, sgwc, sgwu, pgwc, pgwu, mme), waits for the Sxa and Sxb PFCP associations, then attaches a real LTE UE through nextgsim's eNB (`docker/rust/epc-attach-check.sh`) and pings through the default bearer with 0% loss. Dedicated bearers, handover, idle mode/paging and IPv6 PDN are not asserted | nightly + dispatch |
-| **Record the validated commit pair** | runs only if Docker Build and both E2E jobs passed; uploads `validated-pair.json` naming the nextgcore and nextgsim commits that passed together | nightly + dispatch |
+| **Record the validated commit pair** | runs only if Docker Build and both E2E jobs passed; uploads `validated-pair.json` naming the nextgcore and nextgsim commits that passed together, and the branch each was taken from (`nextgcore_ref`, `nextgsim_ref`) | nightly + dispatch |
 
 `Test`/`Clippy` depend on `Check`; the Docker E2E jobs depend on `Docker Build`.
 
@@ -38,9 +38,9 @@ pair that passed the nightly E2E together**, not "tag main". `release.yml` is
 
 | Input | Meaning |
 |-------|---------|
-| `version` | the version to release this repo as (e.g. `0.2.0`) |
-| `validated_run_id` | the CI run whose `validated-pair.json` authorises the release (a green nightly) |
-| `paired_version` | the nextgsim version released alongside |
+| `version` | the version to release this repo as: `X.Y.Z`, such as `0.2.0` (no `v`, no pre-release suffix, no leading zeros) |
+| `validated_run_id` | the id of a green `ci.yml` run on `main` whose `validated-pair.json` authorises the release: the nightly, or a run dispatched on `main` |
+| `paired_version` | the nextgsim version released alongside, `X.Y.Z` |
 | `dry_run` | default `true`: validate and print the notes without writing anything |
 | `publish_only` | default `false`: release nothing, and publish the Docker Hub images of the existing tag `version` (#2367). `validated_run_id` and `paired_version` are not read; the form still asks for them. See [If a release run fails after its push](#if-a-release-run-fails-after-its-push) |
 
@@ -49,13 +49,36 @@ notes from `git log <previous release>..<validated sha>`, bumps `[workspace.pack
 `src/Cargo.toml`, commits, tags the bump commit, and creates the GitHub release. nextgsim has a
 sibling workflow that tags itself from the same manifest.
 
+**Releases are cut from `main` only (#2365).** Dispatch `release.yml` on `main`
+(`gh workflow run release.yml --ref main ...`, or "Use workflow from: main" on the Actions page);
+on any other branch or tag the first step refuses, for a release and for `publish_only` alike.
+The pair must come from a `ci.yml` run on `main`: the scheduled nightly, or a run dispatched on
+`main`. The workflow asks GitHub, not the manifest, about that run, before it downloads the
+manifest: it must be a run of `ci.yml`, of event `schedule` or `workflow_dispatch`, on `main` of
+this repository, finished with conclusion `success`. A run dispatched on another branch also writes a
+manifest, and is refused. The manifest records the branch each repository's commit was taken
+from (`nextgcore_ref`, `nextgsim_ref`); each repository's `release.yml` checks its own is
+`main`, and nextgcore's checks that `nextgcore_sha` is the commit the run ran on. A manifest
+written before this rule has no `nextgsim_ref`: release from a newer run. A release from a
+maintenance branch is not supported.
+
+**The inputs are checked before anything else (#2400)**, dry run or not: `version` and
+`paired_version` must be `X.Y.Z` (each number without a leading zero, as Cargo requires of the
+version the bump writes), and `validated_run_id` digits. A refusal does not print the value. The
+inputs reach the scripts as environment variables, never pasted into the script text, so a
+value with a quote or a `$( )` in it is refused rather than run.
+
+One run per version at a time: runs of `release.yml` for the same version (a release, a
+`publish_only` dispatch, a tag push) wait for each other rather than overlap. GitHub keeps one
+waiting run per version; a later dispatch replaces a waiting one.
+
 The previous release is the highest `X.Y.Z` tag in the history of the validated commit (#2364).
 A pre-release tag such as `0.2.0-rc.1` is not one, and neither is a tag on another branch that
 the validated commit does not contain. With no `X.Y.Z` tag in its history the run stops.
 
 **It releases the validated commit and nothing after it (#2350).** The bump is committed on the
-commit the run checks out: the one the dispatched branch was at when the run was triggered. A
-re-run from the Actions page keeps that commit; a new dispatch takes the branch's tip again.
+commit the run checks out: the one `main` was at when the run was triggered. A
+re-run from the Actions page keeps that commit; a new dispatch takes `main`'s tip again.
 That commit must be exactly the nextgcore commit the manifest names. Otherwise the run fails in
 `Validate the manifest and resolve the pair`, dry run or not. When the branch has moved past
 the validated commit, the log lists the commits the E2E never ran. The tag is therefore the
@@ -87,10 +110,12 @@ the `publish-*` jobs push the release's images to Docker Hub; see
 - a pushed tag `X.Y.Z` or `X.Y.Z-<pre>`;
 - the tag a dispatched `release.yml` run with `dry_run=false` has just created. That tag is
   pushed with `GITHUB_TOKEN`, which starts no workflow, so the same run publishes it;
-- an existing tag, named as `version` in a dispatch with `publish_only` (#2367). With
-  `dry_run=true` as well, `publish-gate` makes all its checks, writes what it would publish to
-  the summary, and the publish jobs are skipped. With `dry_run=false` it publishes, exactly as a
-  push of that tag would. A tag that does not exist fails the gate's checkout.
+- an existing tag, named as `version` in a dispatch with `publish_only` (#2367), on `main`
+  (#2365). With `dry_run=true` as well, `publish-gate` makes all its checks, writes what it
+  would publish to the summary, and the publish jobs are skipped. With `dry_run=false` it
+  publishes, after the same checks as a push of that tag. The jobs that run are `main`'s copy of
+  `release.yml`, where a pushed tag runs its own copy. A tag that does not exist fails the gate's
+  checkout.
 
 Nothing is pushed from a PR, a branch, the nightly or a dry run. The tagged commit must also be on
 `main` (`publish-gate` checks its ancestry and fails otherwise), so only reviewed code is
@@ -113,18 +138,21 @@ dependent jobs with it. When that run can no longer be re-run, dispatch `release
 `publish_only` instead.
 
 **Which nextgsim tree builds the binaries.** A release tag (`X.Y.Z`) must be on the version-bump
-commit `release.yml` creates. Its message names the paired nextgsim commit, which
-`Dockerfile.builder` is given. A hand-pushed release tag on any other commit fails the gate. A
-pre-release tag may be hand-pushed, as a rehearsal, and builds against nextgsim `main` with a
-warning. The images hold only nextgcore binaries either way.
+commit `release.yml` creates for that version: its subject is `chore(release): nextgcore X.Y.Z`,
+and its message names the paired nextgsim commit, which `Dockerfile.builder` is given. A
+hand-pushed release tag on any other commit, another version's bump commit included, fails the
+gate. A pre-release tag may be hand-pushed, as a rehearsal, and builds against nextgsim `main`
+with a warning. The images hold only nextgcore binaries either way.
 
 If moving `latest` fails part-way, the job names the images already moved, marks `latest` as
 PARTIAL in the summary, and fails. Re-running the job completes it; the versioned tags are
 already pushed.
 
 **What is pushed.** Each image is `<namespace>/<image>:<version>`, built from the tagged commit.
-After every versioned push has succeeded, `<namespace>/<image>:latest` is moved to it. A
-pre-release (`X.Y.Z-<pre>`) never moves `latest`. The image names replace the local-only
+After every versioned push has succeeded, `<namespace>/<image>:latest` is moved to it, when the
+version is the highest `X.Y.Z` tag on `main` (#2399, by version order: `0.10.0` is above
+`0.9.0`). Publishing an older release again pushes its versioned images and leaves `latest`
+where it is; the gate says so in a notice. A pre-release (`X.Y.Z-<pre>`) never moves `latest`. The image names replace the local-only
 `nextgcore-rust/<nf>` names that compose and Helm use:
 
 | Image | Built from |
@@ -206,15 +234,23 @@ Optionally the data-plane E2E: `cd docker/rust && ./e2e.sh`.
    the CHANGELOG). Do the same in nextgsim. This comes first: `release.yml` releases only the
    commit a CI run validated, so everything the release contains must be on `main` before that
    run.
-2. Get a green `ci.yml` run on that `main`, from the nightly or a manual dispatch; note its run
-   id. Its `validated-pair.json` artifact names the nextgcore and nextgsim commits it validated.
+2. Get a green `ci.yml` run on that `main`, from the nightly or a manual dispatch on `main`
+   (`gh workflow run ci.yml --ref main`); note its run id. A run on any other branch cannot
+   authorise a release (#2365). Its `validated-pair.json` artifact names the nextgcore and nextgsim commits it validated.
    Each repository's `main` must still be at its commit when that repository's `release.yml`
    runs. Each workflow looks at its own branch only, so the bump commit the first release puts
    on its `main` does not stop the second. Merge nothing to either until both releases are cut:
    if a `main` moves, its `release.yml` refuses and you need a new run.
-3. Run `release.yml` with `version`, `validated_run_id`, `paired_version` and `dry_run=true`;
-   read the notes in the job summary. Then dispatch it again with `dry_run=false` to tag and
-   publish (a new dispatch, not **Re-run** on the dry run, which would repeat the dry run).
+3. Run `release.yml` on `main` with `version`, `validated_run_id`, `paired_version` and
+   `dry_run=true`; read the notes in the job summary:
+
+   ```bash
+   gh workflow run release.yml --ref main -f version=X.Y.Z -f validated_run_id=<run id> \
+     -f paired_version=<nextgsim X.Y.Z> -f dry_run=true
+   ```
+
+   Then dispatch it again with `-f dry_run=false` to tag and publish (a new dispatch, not
+   **Re-run** on the dry run, which would repeat the dry run).
    With the Docker Hub secrets set, the same run then pushes the images
    ([Docker Hub images](#docker-hub-images)).
 4. Do the same in nextgsim with the same run id.
@@ -286,20 +322,23 @@ in the Actions tab, and run `pages.yml` by hand if it did not start.
 When the workflow itself pushed the tag, the images are still missing: the image jobs of the
 failed run were skipped, and a tag pushed with the workflow's token starts no run. Publish them
 with a dispatch of `release.yml` that names the tag and sets `publish_only` (#2367). The tag is
-not deleted or pushed again. Do it first with `dry_run=true`: `publish-gate` then makes all its
-checks and writes to the job summary what it would publish. Then do it with `dry_run=false`:
+not deleted or pushed again. First a dry run: with `dry_run=true`, `publish-gate` makes all its
+checks and writes to the job summary what it would publish.
 
 ```bash
-gh workflow run release.yml -f version=X.Y.Z -f publish_only=true -f dry_run=true \
+gh workflow run release.yml --ref main -f version=X.Y.Z -f publish_only=true -f dry_run=true \
   -f validated_run_id=<the failed run's> -f paired_version=<the failed run's>
 ```
 
+Read the summary, then run the same command again with `-f dry_run=false` in place of
+`-f dry_run=true`: that run publishes. Dispatch it on `main` (`--ref main`): on any other branch
+the gate refuses (#2365).
+
 The gate checks the tag as it checks a pushed one: its commit must be on `main`, and a release
-tag's commit message must name the paired nextgsim commit, which the bump commit's does. A
+tag's commit must be its own bump commit, whose message names the paired nextgsim commit. A
 `publish_only` run does not read `validated_run_id` or `paired_version`; the form asks for them
 all the same, so give the failed run's values. Publishing a version again pushes its images
-again, and for an `X.Y.Z` tag moves `latest` to it, so name only the release that is missing
-its images.
+again, and moves `latest` to it only if it is the highest release on `main` (#2399).
 
 > **Honesty in release notes:** keep the validation caveat: spec text, golden vectors, strict
 > peers and the matched-sim E2E, **not** TTCN-certified or third-party-interop tested. 6G/Rel-20

@@ -28,10 +28,17 @@
 #   18-52. a field of the manifest is not of the form ci.yml writes (a full
 #       lowercase sha, the URL of a nextgcore run): refused, whichever field
 #   53. run_url is the run id alone: refused (#2372)
-#   54-56. a commit with the bump's subject, on the validated commit, untagged,
-#       changing only the version file, but more of it than the version line:
-#       a person's commit, so the ordinary refusal, not the unfinished-release
-#       one (#2372)
+#   54-57. a commit with the bump's subject, on the validated commit, untagged,
+#       changing only the version file, but more of it than the version line
+#       (or text after the version on its line): a person's commit, so the
+#       ordinary refusal, not the unfinished-release one (#2372)
+#   58-61. the manifest's ref for this repository is missing or not main:
+#       refused; the other repository's is not this step's to check (#2365)
+#   62. this repository's sha in the manifest is not the commit the validating
+#       run ran on, as the step before reports it: refused (#2365)
+#
+# The fixture's src/Cargo.toml has a `version = ` line above
+# [workspace.package] too, so the bump is known by the line in that section.
 #
 # Every refusal must also export nothing, so that no later step has a pair.
 # The later steps get the exports through ${{ steps.pair.outputs.* }}, which
@@ -54,7 +61,8 @@ WF="${1:-${HERE}/workflows/release.yml}"
 T="$(mktemp -d -t release-pair-test-XXXXXX)"
 trap 'rm -rf "${T}"' EXIT
 
-# The step's `run: |` block, without its ten columns of indentation.
+# The step's `run: |` block, without its ten columns of indentation. It reads
+# its inputs from the environment (#2400), which run_step sets below.
 awk -v name="      - name: ${STEP}" '
   $0 == name { found = 1; next }
   found && !inrun && /^      - / { exit }
@@ -62,16 +70,12 @@ awk -v name="      - name: ${STEP}" '
   inrun && /^ *$/ { print ""; next }
   inrun && substr($0, 1, 10) != "          " { exit }
   inrun { print substr($0, 11) }
-' "$WF" > "${T}/step.raw"
-# The runner replaces ${{ }} expressions before bash sees the script.
-# shellcheck disable=SC2016  # the ${{ }} are the workflow's, not this shell's
-sed -e 's/\${{ inputs\.validated_run_id }}/4242/g' \
-    -e 's/\${{ github\.ref_name }}/main/g' "${T}/step.raw" > "${T}/step.sh"
+' "$WF" > "${T}/step.sh"
 grep -q 'validated-pair\.json' "${T}/step.sh" \
   || { echo "not ok - no step named '${STEP}' with a run block in ${WF}"; exit 1; }
-# shellcheck disable=SC2016
+# shellcheck disable=SC2016  # the ${{ }} are the workflow's, not this shell's
 if grep -n -F '${{' "${T}/step.sh"; then
-  echo "not ok - the step uses an expression this test does not substitute"
+  echo "not ok - the step reads a \${{ }} expression in its script"
   exit 1
 fi
 echo "# ${WF}: the step's lines that read HEAD:"
@@ -83,10 +87,11 @@ grep -n 'HEAD' "${T}/step.sh" | sed 's/^/#   /' || echo "#   (none)"
 #   A --- B --- C          B is the commit the manifest names; C changes only
 #    \    |                the version in ${BUMP_FILE}, as a version bump does
 #     D   +-- E            release.yml's bump on B
-#         +-- G H I K      each with the bump's subject, on B: G changes another
+#         +-- G H I K L    each with the bump's subject, on B: G changes another
 #                          file too; H adds a dependency with the version; I
 #                          adds one and keeps the version; K changes another
-#                          `version = ` line (#2372)
+#                          `version = ` line; L puts a comment after the
+#                          version (#2372)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
@@ -94,13 +99,15 @@ R="${T}/repo"
 g() { git -C "$R" "$@"; }
 git -c init.defaultBranch=main init -q "$R"
 mkdir -p "$(dirname "${R}/${BUMP_FILE}")"
-# cargo_toml <version> [<tokio's version> [<a dependency to add>]]: the
-# workspace manifest as release.yml's bump step finds it, the version in
-# [workspace.package], and another `version = ` line further down.
+# cargo_toml <version> [<tokio's version> [<a dependency to add> [<text after
+# the version>]]]: the workspace manifest as release.yml's bump step finds it,
+# the version in [workspace.package], and other `version = ` lines above and
+# below it.
 cargo_toml() {
   {
     printf '[workspace]\nmembers = ["crates/*"]\n\n'
-    printf '[workspace.package]\nversion = "%s"\nedition = "2021"\n\n' "$1"
+    printf '[workspace.metadata.docs]\nversion = "1"\n\n'
+    printf '[workspace.package]\nversion = "%s"%s\nedition = "2021"\n\n' "$1" "${4:-}"
     printf '[workspace.dependencies]\nserde = "1"\n'
     [ -z "${3:-}" ] || printf '%s\n' "$3"
     printf '\n[workspace.dependencies.tokio]\nversion = "%s"\n' "${2:-1}"
@@ -140,24 +147,43 @@ g checkout -q -b another-version-line "$B"
 cargo_toml 0.1.0 2
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 K="$(g rev-parse HEAD)"
+g checkout -q -b version-and-a-comment "$B"
+cargo_toml 9.9.9 1 '' ' # released'
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+L="$(g rev-parse HEAD)"
 ABSENT=0123456789abcdef0123456789abcdef01234567
 PEER_SHA=89abcdef0123456789abcdef0123456789abcdef
 # ci.yml writes the manifest in nextgcore, so its run_url is a nextgcore run.
 SERVER=https://github.com
 RUN_URL="${SERVER}/NextgCoreLab/nextgcore/actions/runs/4242"
 
-manifest() {  # manifest <this repo's sha> <the peer's sha> [<run_url>]
+# manifest <this repo's sha> <the peer's sha> [<run_url>]: the manifest as
+# ci.yml writes it, both refs main (#2365).
+manifest() {
   mkdir -p "${R}/manifest"
   jq -n --arg o "${OWN}_sha" --arg own "$1" --arg p "${PEER}_sha" --arg peer "$2" \
-    --arg url "${3-$RUN_URL}" '{($o): $own, ($p): $peer, run_url: $url}' \
+    --arg url "${3-$RUN_URL}" \
+    '{($o): $own, ($p): $peer, run_url: $url, nextgcore_ref: "main", nextgsim_ref: "main"}' \
     > "${R}/manifest/validated-pair.json"
 }
-run_step() {  # run_step <the commit main is at>: sets rc; ${T}/out, ${T}/exports
+# with_manifest <jq filter>: the manifest, changed by the filter.
+with_manifest() {
+  jq "$1" "${R}/manifest/validated-pair.json" > "${T}/changed.json"
+  mv "${T}/changed.json" "${R}/manifest/validated-pair.json"
+}
+# run_step <the commit main is at> [<the validating run's commit>]: sets rc;
+# ${T}/out, ${T}/exports. The run's commit, which the step before hands on,
+# is the manifest's nextgcore_sha unless given: the commit ci.yml checked out
+# is the one it records.
+run_step() {
+  local run_sha="${2-}"
+  [ "$#" -ge 2 ] || run_sha="$(jq -r '.nextgcore_sha // empty' \
+    "${R}/manifest/validated-pair.json" 2> /dev/null || true)"
   g checkout -q -B main "$1"
   : > "${T}/exports"
   rc=0
   (cd "$R" && GITHUB_OUTPUT="${T}/exports" GITHUB_SERVER_URL="$SERVER" \
-    GITHUB_REPOSITORY="NextgCoreLab/${OWN}" \
+    GITHUB_REPOSITORY="NextgCoreLab/${OWN}" RUN_ID=4242 RUN_HEAD_SHA="$run_sha" \
     "$BASH" --noprofile --norc -eo pipefail "${T}/step.sh") > "${T}/out" 2>&1 || rc=$?
 }
 
@@ -417,6 +443,48 @@ not_only_the_version() {  # not_only_the_version <commit> <what it changes>
 not_only_the_version "$H" "adds a dependency as well as the version"
 not_only_the_version "$I" "adds a dependency and keeps the version"
 not_only_the_version "$K" "changes another version line"
+not_only_the_version "$L" "puts a comment after the version"
+
+# 58 on. #2365: the manifest records the ref each repository's commit came
+# from, and this repository's must be main.
+manifest "$B" "$PEER_SHA"
+with_manifest "del(.${OWN}_ref)"
+run_step "$B"
+want_rc 1
+want_out "${OWN}_ref is not main"
+want_no_exports
+result "a manifest without ${OWN}_ref (written before #2365): refused"
+
+manifest "$B" "$PEER_SHA"
+with_manifest ".${OWN}_ref = \"feature\""
+run_step "$B"
+want_rc 1
+want_out "${OWN}_ref is not main"
+want_no_exports
+result "${OWN}_ref is another branch: refused"
+
+manifest "$B" "$PEER_SHA"
+with_manifest ".${OWN}_ref = \"refs/heads/main\""
+run_step "$B"
+want_rc 1
+want_out "${OWN}_ref is not main"
+want_no_exports
+result "${OWN}_ref is refs/heads/main, not the branch name ci.yml writes: refused"
+
+manifest "$B" "$PEER_SHA"
+with_manifest ".${PEER}_ref = \"feature\""
+run_step "$B"
+want_rc 0
+want_export "${OWN}_sha=${B}"
+result "${PEER}_ref is another branch: not this repository's half, its release.yml checks it"
+
+# 62
+manifest "$B" "$PEER_SHA"
+run_step "$B" "$ABSENT"
+want_rc 1
+want_out "nextgcore_sha is not the commit run 4242 ran on (${ABSENT})"
+want_no_exports
+result "the manifest's nextgcore_sha is not the commit the validating run ran on: refused"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then

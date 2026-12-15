@@ -1097,6 +1097,12 @@ jobs:
     outputs:
       nextgsim_sha: ${{ steps.resolve-pair.outputs.nextgsim_sha }}
       nextgcore_sha: ${{ steps.resolve-pair.outputs.nextgcore_sha }}
+      nextgsim_ref: ${{ steps.resolve-pair.outputs.nextgsim_ref }}
+    # #2365: the nextgsim branch the pair is taken from, in one place: the
+    # checkout below uses it, and the manifest records it, so that nextgsim's
+    # release.yml can check that its commit came from main.
+    env:
+      NEXTGSIM_REF: main
     steps:
       - name: Checkout nextgcore
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1114,7 +1120,7 @@ jobs:
           #
           # #422 does NOT re-pin it. The fix for an unrecorded pair is to record
           # what `main` resolved to, not to stop tracking `main`.
-          ref: main
+          ref: ${{ env.NEXTGSIM_REF }}
           path: nextgsim
 
       # #422: resolve both shas from the checkouts themselves rather than from the
@@ -1129,6 +1135,7 @@ jobs:
           sim_sha=$(git -C nextgsim rev-parse HEAD)
           echo "nextgcore_sha=${core_sha}" >> "$GITHUB_OUTPUT"
           echo "nextgsim_sha=${sim_sha}" >> "$GITHUB_OUTPUT"
+          echo "nextgsim_ref=${NEXTGSIM_REF}" >> "$GITHUB_OUTPUT"
           echo "### Commit pair under test" >> "$GITHUB_STEP_SUMMARY"
           echo "| repo | commit |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
@@ -2773,6 +2780,12 @@ jobs:
     needs: [docker-build, docker-e2e, docker-e2e-epc]
     steps:
       - name: Write the manifest
+        # #2365: nextgcore_ref is the branch this run ran on and nextgsim_ref
+        # the branch docker-build took nextgsim from. Each repository's
+        # release.yml accepts its own commit only from main; nextgcore's also
+        # asks GitHub that this run was on main.
+        env:
+          NEXTGSIM_REF: ${{ needs.docker-build.outputs.nextgsim_ref }}
         run: |
           set -euo pipefail
           core='${{ needs.docker-build.outputs.nextgcore_sha }}'
@@ -2791,6 +2804,7 @@ jobs:
             "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "event": "${{ github.event_name }}",
             "nextgcore_ref": "${{ github.ref_name }}",
+            "nextgsim_ref": "${NEXTGSIM_REF}",
             "validated_by": ["docker-build", "docker-e2e", "docker-e2e-epc"],
             "scope": {
               "5gc_e2e": "Real UE registration over N2 through nextgsim's gNB, plus a Service Request CM-IDLE cycle with Namf event delivery assertions (#397, #403); downlink-triggered paging, before and after a Service Request from CM-IDLE (#648); a UE-triggered Service Request from CM-IDLE with a 20/20 ping; UE-initiated de-registration and re-registration with a 20/20 ping; UDM REREGISTRATION_REQUIRED re-registration without T3510, with the PDU session re-established and a 20/20 ping (docker/rust/ue-flow-check.sh, #649). Not handover or Xn.",
