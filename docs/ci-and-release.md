@@ -153,7 +153,9 @@ If moving `latest` fails part-way, the job names the images already moved, marks
 PARTIAL in the summary, and fails. Re-running the job completes it; the versioned tags are
 already pushed. The job decides again, when it runs, whether the version is still the highest
 release on `main` (#2399): a re-run after a higher release, or a run that finishes after a
-higher release's, leaves `latest` alone and says so. One move of `latest` runs at a time.
+higher release's, leaves `latest` alone and says so. One move of `latest` runs at a time;
+GitHub keeps only the newest one waiting, so when three releases' moves overlap, the middle
+one is cancelled: re-run it, and it decides again.
 
 **What is pushed.** Each image is `<namespace>/<image>:<version>`, built from the tagged commit:
 the commit the gate checked, by its sha, so a tag moved while the run builds is not followed.

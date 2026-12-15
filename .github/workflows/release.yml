@@ -906,8 +906,8 @@ jobs:
           highest=$(git tag --list --merged FETCH_HEAD --sort=-v:refname \
             | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
           if [ "$VERSION" != "$highest" ]; then
-            echo "::notice title=latest not moved::${VERSION} is no longer the highest release on main (${highest}); latest stays where it is. The images are published as ${VERSION}."
-            echo "### latest not moved: ${highest} is the highest release on main" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=latest not moved::${VERSION} is no longer the highest release on main (${highest:-no release tag on main}); latest stays where it is. The images are published as ${VERSION}."
+            echo "### latest not moved: ${VERSION} is not the highest release on main (${highest:-none})" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           done_list=""

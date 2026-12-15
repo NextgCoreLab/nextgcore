@@ -27,7 +27,8 @@
 # (workflow_dispatch), finished green; its head_sha is exported. Refused: a
 # push or pull_request run (a fork's main included), a run on another branch
 # or repository, a run of another workflow, a failed or unfinished run, a
-# head_sha that is not a full sha, a run GitHub does not know.
+# head_sha that is not a full sha, a run GitHub does not know, an empty or
+# non-JSON answer.
 #
 # nextgsim only, "Fetch the validated-pair manifest from nextgcore": only
 # validated-pair.json is taken out of the artifact; an artifact without it,
@@ -55,7 +56,9 @@
 # the version is still the highest release on main at that moment (nextgcore
 # #2399; the gate's decision is an hour old, or older on a re-run). Every
 # image is moved; when one fails, the error and the summary name the images
-# already moved (nextgsim #679).
+# already moved (nextgsim #679). The version's tag deleted meanwhile: not
+# moved; no release tag on main at all: not moved. main cannot be fetched:
+# fails, nothing moved.
 #
 # Usage: test-release-steps.sh [release.yml]
 #        (default: workflows/release.yml beside this script)
@@ -408,12 +411,21 @@ run_refused 'a run whose head_sha is 41 hex characters' \
   '.head_sha = "0123456789abcdef0123456789abcdef012345678"' "not a full commit sha"
 run_refused 'a run with an abbreviated head_sha' '.head_sha = "0123456789ab"' \
   "not a full commit sha"
+run_refused 'a run whose head_sha is a sha, a newline and a sha' \
+  '.head_sha = "\(.head_sha)\n\(.head_sha)"' "not a full commit sha"
+run_refused 'an empty answer ({}) from GitHub' '{}' "it is not a run of ci.yml;"
 
 rm -f "$(gh_file "$RUN_API")"
 run_step "${T}/work" "${T}/run.sh" FAKE_GH="${T}/gh" RUN_ID=4242
 want_failure
 want_no_exports
 result "a run GitHub does not know: refused"
+
+printf '<html>rate limited</html>\n' > "$(gh_file "$RUN_API")"
+run_step "${T}/work" "${T}/run.sh" FAKE_GH="${T}/gh" RUN_ID=4242
+want_failure
+want_no_exports
+result "an answer from GitHub that is not JSON: refused"
 
 # --- nextgsim: Fetch the validated-pair manifest from nextgcore -----------------
 
@@ -812,6 +824,46 @@ want_rc 0
 want_no_retag
 want_out "9.9.9 is no longer the highest release on main (9.10.0)"
 result "9.10.0 released since the gate ran (or a re-run after it): 9.9.9 does not move latest back"
+
+# The version's own tag deleted since the gate ran: no release on main is
+# this version, so latest is not moved.
+gp tag -d 9.9.9 > /dev/null
+gp push -q origin :refs/tags/9.9.9 2> /dev/null
+: > "${T}/docker.log"
+run_step "$P" "${T}/latest.sh" NAMESPACE=ns VERSION=9.9.9 \
+  IMAGES="${OWN}-a" DOCKER_LOG="${T}/docker.log" FAIL_IMAGE=none
+tick; gp tag -a -m "${OWN} 9.9.9" 9.9.9 "$Y"
+gp push -q origin 9.9.9 2> /dev/null
+want_rc 0
+want_no_retag
+want_out "9.9.9 is no longer the highest release on main (9.9.8)"
+result "the version's tag deleted since the gate ran: latest not moved"
+
+# No release tag on main at all (only a pre-release): not moved.
+Q="${T}/no-release"
+git -c init.defaultBranch=main init -q --bare "${Q}.git"
+git clone -q "${Q}.git" "$Q" 2> /dev/null
+git -C "$Q" checkout -q -b main
+tick; git -C "$Q" commit -q --allow-empty -m 'feat: the first commit'
+git -C "$Q" tag 9.9.9-rc.1
+git -C "$Q" push -q origin main 9.9.9-rc.1 2> /dev/null
+: > "${T}/docker.log"
+run_step "$Q" "${T}/latest.sh" NAMESPACE=ns VERSION=9.9.9 \
+  IMAGES="${OWN}-a" DOCKER_LOG="${T}/docker.log" FAIL_IMAGE=none
+want_rc 0
+want_no_retag
+want_out "9.9.9 is no longer the highest release on main (no release tag on main)"
+result "no release tag on main at all: latest not moved"
+
+# main cannot be fetched: the step fails before any retag.
+git -C "$P" remote set-url origin "${T}/no-such-remote"
+: > "${T}/docker.log"
+run_step "$P" "${T}/latest.sh" NAMESPACE=ns VERSION=9.9.9 \
+  IMAGES="${OWN}-a" DOCKER_LOG="${T}/docker.log" FAIL_IMAGE=none
+git -C "$P" remote set-url origin "$O"
+want_failure
+want_no_retag
+result "main cannot be fetched: fails, nothing retagged"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then
