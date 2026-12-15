@@ -51,14 +51,19 @@ sibling workflow that tags itself from the same manifest.
 
 **Releases are cut from `main` only (#2365).** Dispatch `release.yml` on `main`
 (`gh workflow run release.yml --ref main ...`, or "Use workflow from: main" on the Actions page);
-on any other branch or tag the first step refuses, for a release and for `publish_only` alike.
+on any other branch or tag the release job's first step refuses a release, and the publish
+gate refuses a `publish_only` dispatch. Both checks are in the copy of `release.yml` that the
+dispatched ref carries, so a branch cut before this rule, or one whose copy was edited, is not
+refused: the rule guards against a mistake, it is not access control. What does hold is who may
+dispatch workflows and push, and a tag ruleset (see [Docker Hub images](#docker-hub-images)); a
+ruleset can also forbid a tag named `main`.
 The pair must come from a `ci.yml` run on `main`: the scheduled nightly, or a run dispatched on
 `main`. The workflow asks GitHub, not the manifest, about that run, before it downloads the
 manifest: it must be a run of `ci.yml`, of event `schedule` or `workflow_dispatch`, on `main` of
 this repository, finished with conclusion `success`. A run dispatched on another branch also writes a
 manifest, and is refused. The manifest records the branch each repository's commit was taken
 from (`nextgcore_ref`, `nextgsim_ref`); each repository's `release.yml` checks its own is
-`main`, and nextgcore's checks that `nextgcore_sha` is the commit the run ran on. A manifest
+`main`, and each checks that `nextgcore_sha` is the commit the run ran on. A manifest
 written before this rule has no `nextgsim_ref`: release from a newer run. A release from a
 maintenance branch is not supported.
 
@@ -146,9 +151,12 @@ with a warning. The images hold only nextgcore binaries either way.
 
 If moving `latest` fails part-way, the job names the images already moved, marks `latest` as
 PARTIAL in the summary, and fails. Re-running the job completes it; the versioned tags are
-already pushed.
+already pushed. The job decides again, when it runs, whether the version is still the highest
+release on `main` (#2399): a re-run after a higher release, or a run that finishes after a
+higher release's, leaves `latest` alone and says so. One move of `latest` runs at a time.
 
-**What is pushed.** Each image is `<namespace>/<image>:<version>`, built from the tagged commit.
+**What is pushed.** Each image is `<namespace>/<image>:<version>`, built from the tagged commit:
+the commit the gate checked, by its sha, so a tag moved while the run builds is not followed.
 After every versioned push has succeeded, `<namespace>/<image>:latest` is moved to it, when the
 version is the highest `X.Y.Z` tag on `main` (#2399, by version order: `0.10.0` is above
 `0.9.0`). Publishing an older release again pushes its versioned images and leaves `latest`

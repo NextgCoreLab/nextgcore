@@ -51,9 +51,11 @@
 # cannot read included, and nothing is enabled; an empty DRY_RUN is a dry
 # run.
 #
-# "Tag every image latest", publish-latest's step: every image moved; when
-# one fails, the error and the summary name the images already moved
-# (nextgsim #679).
+# "Tag every image latest", publish-latest's step: latest is moved only when
+# the version is still the highest release on main at that moment (nextgcore
+# #2399; the gate's decision is an hour old, or older on a re-run). Every
+# image is moved; when one fails, the error and the summary name the images
+# already moved (nextgsim #679).
 #
 # Usage: test-release-steps.sh [release.yml]
 #        (default: workflows/release.yml beside this script)
@@ -153,11 +155,14 @@ result() {  # result <what the case shows>
 }
 
 mkdir -p "${T}/bin" "${T}/gh" "${T}/work"
-# gh api <path> [--jq <filter>]: the file ${T}/gh/<path, / and : as _>, or
-# GitHub's 404 when there is none.
+# gh api [--paginate] <path> [--jq <filter>]: the file ${T}/gh/<path, / and :
+# as _>, or GitHub's 404 when there is none. Every answer is one page.
 cat > "${T}/bin/gh" << 'EOF'
 #!/bin/sh
 [ "$1" = api ] || { echo "stand-in gh: only 'gh api' is known" >&2; exit 2; }
+shift
+[ "$1" != --paginate ] || shift
+set -- api "$@"
 f="${FAKE_GH}/$(printf '%s' "$2" | tr '/:' '__')"
 [ -r "$f" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 if [ "${3:-}" = --jq ]; then jq -r "$4" "$f"; else cat "$f"; fi
@@ -167,39 +172,82 @@ gh_file() { printf '%s/%s' "${T}/gh" "$(printf '%s' "$1" | tr '/:' '__')"; }
 
 # --- The whole file ----------------------------------------------------------
 
-# Every `run:` script, block or one line, and the lines in it that read an
-# expression.
-awk '
-  /^ *run: \|$/ { match($0, /^ */); ind = RLENGTH; inrun = 1; next }
-  /^ *run: / && index($0, "${{") { print NR ": " $0; next }
-  inrun && /^ *$/ { next }
-  inrun { match($0, /^ */); if (RLENGTH <= ind) inrun = 0; else if (index($0, "${{")) print NR ": " $0 }
-' "$WF" > "${T}/out"
+# expressions_in_run <file>: the lines of every `run:` script that read an
+# expression: a one-line run, or a block of any YAML block-scalar style
+# (|, >, with a chomping or indentation indicator).
+expressions_in_run() {
+  awk '
+    /^ *(- )?run: *[|>][-+0-9]*$/ { match($0, /^ */); ind = RLENGTH; inrun = 1; next }
+    /^ *(- )?run: / && index($0, "${{") { print NR ": " $0; inrun = 0; next }
+    inrun && /^ *$/ { next }
+    inrun { match($0, /^ */); if (RLENGTH <= ind) inrun = 0; else if (index($0, "${{")) print NR ": " $0 }
+  ' "$1"
+}
+
+# The check itself, on a file with an expression in each kind of run script.
+cat > "${T}/styles.yml" << 'EOF'
+jobs:
+  j:
+    steps:
+      - run: |
+          a='${{ inputs.a }}'
+      - run: |-
+          b='${{ inputs.b }}'
+      - run: >
+          c='${{ inputs.c }}'
+      - run: |+
+          d='${{ inputs.d }}'
+      - run: >2-
+          e='${{ inputs.e }}'
+      - run: echo '${{ inputs.f }}'
+      - name: not a run script
+        if: ${{ inputs.g }}
+        run: |
+          echo "${G}"
+EOF
+expressions_in_run "${T}/styles.yml" > "${T}/out"
+rc=0
+for x in a b c d e f; do
+  grep -q "inputs\.${x} " "${T}/out" || why="${why} the expression in run script ${x} was missed;"
+done
+! grep -q "inputs\.g" "${T}/out" || why="${why} an if: was taken for a run script;"
+result "the expression check finds an expression in a run script of each YAML style"
+
+expressions_in_run "$WF" > "${T}/out"
 rc=0
 [ ! -s "${T}/out" ] || why=" a run script reads an expression (lines below);"
 result "no run script in release.yml reads a \${{ }} expression"
 
-# Two settings no step runs: one run per version at a time (nextgcore #2365), and the
-# release job's token may read the Actions API (the validating run and its
-# artifact). Read from the file: the top-level concurrency block, and the
-# release job's permissions.
+# Settings no step runs, read from the file: one run per version at a time
+# (nextgcore #2365); one move of latest at a time (nextgcore #2399); nothing
+# granted by default, and the release job's token may read the Actions API
+# (the validating run and its artifact); the publish jobs build the commit
+# the gate checked, not whatever the tag names by then.
 awk '
+  /^permissions:/ { print "workflow " $0 }
   /^concurrency:/ { c = 1; next }
   c && /^[^ ]/ { c = 0 }
   c { print "concurrency" $0 }
-  /^  release:/ { r = 1; next }
-  r && /^  [^ ]/ { r = 0 }
-  r && /^    permissions:/ { p = 1; next }
-  r && p && /^    [^ ]/ { p = 0 }
-  r && p { print "release" $0 }
+  /^  [^ ]/ { job = $1 }
+  /^    (permissions|concurrency):/ { p = $1; if ($2 != "") print job " " $0; next }
+  p != "" && /^    [^ ]/ { p = "" }
+  p != "" { print job " " p $0 }
+  /^ *ref: / { print "checkout" $0 }
 ' "$WF" | tr -s ' ' > "${T}/out"
 rc=0
 # shellcheck disable=SC2016  # the ${{ }} are the workflow's
-want_out 'concurrency group: release-${{ inputs.version || github.ref_name }}'
-want_out "concurrency cancel-in-progress: false"
-want_out "release actions: read"
-want_out "release contents: write"
-result "one run per version at a time, never cancelled; the release job may read the Actions API"
+{
+  want_out 'workflow permissions: {}'
+  want_out 'concurrency group: release-${{ inputs.version || github.ref_name }}'
+  want_out "concurrency cancel-in-progress: false"
+  want_out "release: permissions: actions: read"
+  want_out "release: permissions: contents: write"
+  want_out "publish-latest: concurrency: group: release-latest"
+  want_out "publish-latest: concurrency: cancel-in-progress: false"
+  want_out 'checkout ref: ${{ needs.publish-gate.outputs.revision }}'
+  want_no_out 'checkout ref: refs/tags/${{ needs.publish-gate.outputs.version }}'
+}
+result "nothing granted by default; one run per version, one move of latest at a time; the release job may read the Actions API; the publish jobs build the gate's commit"
 
 # --- Check the dispatch and its inputs ----------------------------------------
 
@@ -229,6 +277,11 @@ want_rc 1
 want_out "dispatched on refs/heads/feature"
 want_out "main only"
 result "a dispatch on another branch: refused (nextgcore #2365)"
+
+dispatch refs/heads/maintenance 0.2.0 4242 0.2.0
+want_rc 1
+want_out "main only"
+result "a dispatch on a branch whose name starts with main: refused (nextgcore #2365)"
 
 dispatch refs/tags/0.1.0 0.2.0 4242 0.2.0
 want_rc 1
@@ -347,6 +400,12 @@ run_refused 'a run of another workflow' '.path = ".github/workflows/release.yml"
 run_refused 'a failed run' '.conclusion = "failure"' "has not finished green"
 run_refused 'a run still in progress' '.status = "in_progress" | .conclusion = null' \
   "has not finished green"
+run_refused 'a manual run on a branch whose name starts with main' \
+  '.event = "workflow_dispatch" | .head_branch = "main-old"' "did not run on nextgcore's main"
+run_refused 'a run whose head_sha is in upper case' \
+  '.head_sha = "0123456789ABCDEF0123456789ABCDEF01234567"' "not a full commit sha"
+run_refused 'a run whose head_sha is 41 hex characters' \
+  '.head_sha = "0123456789abcdef0123456789abcdef012345678"' "not a full commit sha"
 run_refused 'a run with an abbreviated head_sha' '.head_sha = "0123456789ab"' \
   "not a full commit sha"
 
@@ -603,6 +662,12 @@ want_out "main only"
 want_no_exports
 result "publish_only with dry_run, dispatched on another branch: refused (nextgcore #2365)"
 
+gate 9.9.9 false workflow_dispatch refs/heads/main-old
+want_rc 1
+want_out "main only"
+want_no_exports
+result "publish_only dispatched on a branch whose name starts with main: refused (nextgcore #2365)"
+
 gate 9.9.9 false workflow_dispatch refs/heads/feature
 want_rc 1
 want_out "main only"
@@ -699,10 +764,16 @@ echo "docker $*" >> "${DOCKER_LOG}"
 case "$*" in *"/${FAIL_IMAGE:-none}:"*) echo "ERROR: push failed" >&2; exit 1 ;; esac
 EOF
 chmod +x "${T}/bin/docker"
-move_latest() {  # move_latest <image that fails, or none>
+# move_latest <image that fails, or none> [<version>]: the step, in the
+# publish fixture's clone (main and every tag), for 9.9.9 unless given.
+move_latest() {
   : > "${T}/docker.log"
-  run_step "${T}/work" "${T}/latest.sh" NAMESPACE=ns VERSION=9.9.9 \
+  gp checkout -q --detach "refs/tags/${2:-9.9.9}"
+  run_step "$P" "${T}/latest.sh" NAMESPACE=ns VERSION="${2:-9.9.9}" \
     IMAGES="${OWN}-a ${OWN}-b ${OWN}-c" DOCKER_LOG="${T}/docker.log" FAIL_IMAGE="$1"
+}
+want_no_retag() {
+  [ ! -s "${T}/docker.log" ] || why="${why} retagged: $(tr '\n' ' ' < "${T}/docker.log");"
 }
 
 move_latest none
@@ -722,6 +793,25 @@ move_latest "${OWN}-a"
 want_rc 1
 want_out "Moved to 9.9.9: none."
 result "the first image fails: none moved, it says so"
+
+# nextgcore #2399 review: the gate's latest=true is an hour old when this job
+# runs, and a re-run reuses it. The step decides again.
+move_latest none 9.9.8
+want_rc 0
+want_no_retag
+want_out "9.9.8 is no longer the highest release on main (9.9.9)"
+want_summary "latest not moved"
+result "latest for a version that is not the highest on main: not moved, it says why"
+
+tick; gp tag 9.10.0 "$Y"
+gp push -q origin 9.10.0 2> /dev/null
+move_latest none
+gp tag -d 9.10.0 > /dev/null
+gp push -q origin :refs/tags/9.10.0 2> /dev/null
+want_rc 0
+want_no_retag
+want_out "9.9.9 is no longer the highest release on main (9.10.0)"
+result "9.10.0 released since the gate ran (or a re-run after it): 9.9.9 does not move latest back"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then
