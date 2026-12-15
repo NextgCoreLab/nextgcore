@@ -33,8 +33,39 @@ pub(crate) static DDN_THROTTLED: std::sync::atomic::AtomicU64 =
 pub(crate) static AFTER_DDN_SENT: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
     std::sync::Mutex::new(None);
 
-/// A PFCP response landed for a transaction that was gating an S11 procedure.
-pub fn dispatch(sess_id: u64, continuation: S11Continuation, resp_type: u8, body: &[u8]) {
+/// The response type that answers PFCP session request `request_type`, if it is one.
+fn response_to(request_type: u8) -> Option<u8> {
+    match request_type {
+        pfcp_msg_type::SESSION_ESTABLISHMENT_REQUEST => {
+            Some(pfcp_msg_type::SESSION_ESTABLISHMENT_RESPONSE)
+        }
+        pfcp_msg_type::SESSION_MODIFICATION_REQUEST => {
+            Some(pfcp_msg_type::SESSION_MODIFICATION_RESPONSE)
+        }
+        pfcp_msg_type::SESSION_DELETION_REQUEST => Some(pfcp_msg_type::SESSION_DELETION_RESPONSE),
+        _ => None,
+    }
+}
+
+/// A PFCP response landed for the request of type `request_type`, a transaction that
+/// was gating an S11 procedure.
+///
+/// #2379: a response of another type than the request's (matched to it by sequence
+/// number only) does not answer it. It fails the procedure as a refusal does, rather
+/// than being logged and its continuation dropped: for a Create Session that left the
+/// MME unanswered and the session at SEID 0, its Create Bearer Requests held until
+/// HOLD_MAX.
+pub fn dispatch(
+    sess_id: u64,
+    continuation: S11Continuation,
+    request_type: u8,
+    resp_type: u8,
+    body: &[u8],
+) {
+    if response_to(request_type) != Some(resp_type) {
+        unexpected_response(sess_id, continuation, request_type, resp_type);
+        return;
+    }
     match resp_type {
         pfcp_msg_type::SESSION_ESTABLISHMENT_RESPONSE => {
             establishment_response(sess_id, continuation, body)
@@ -78,7 +109,34 @@ pub fn dispatch(sess_id: u64, continuation: S11Continuation, resp_type: u8, body
                 _ => {}
             }
         }
-        other => log::warn!("Unexpected PFCP response type {other} for session {sess_id}"),
+        other => unexpected_response(sess_id, continuation, request_type, other),
+    }
+}
+
+/// The SGW-U answered request `request_type` of session `sess_id` with a response of
+/// type `resp_type`, which is not its response (#2379). The procedure fails as if the
+/// SGW-U had refused, with "System failure" (TS 29.274 §8.4: a generic error, as a
+/// response that cannot be decoded gets): a Create Session is refused and its PDN
+/// connection abandoned (#2378), and every other procedure is answered or settled
+/// through [`fail_with_cause`].
+fn unexpected_response(
+    sess_id: u64,
+    continuation: S11Continuation,
+    request_type: u8,
+    resp_type: u8,
+) {
+    log::error!(
+        "PFCP response type {resp_type} for session {sess_id} does not answer its request \
+         (type {request_type}); the procedure fails"
+    );
+    match continuation {
+        S11Continuation::CreateSession { peer, seq, teid } => create_session_failed(
+            sess_id,
+            (peer, seq, teid),
+            gtp_cause::SYSTEM_FAILURE,
+            &format!("the SGW-U answered its establishment with PFCP message type {resp_type}"),
+        ),
+        other => fail_with_cause(other, gtp_cause::SYSTEM_FAILURE),
     }
 }
 
@@ -504,6 +562,23 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
             log::warn!("Malformed Session Establishment Response for session {sess_id}: {e}");
             (sxa_handler::pfcp_cause::SYSTEM_FAILURE, 0)
         }
+    };
+    // #2379, same path: an acceptance whose UP F-SEID (TS 29.244 Table 7.5.3.1-1:
+    // "the unique identifier allocated by the UP function identifying the session")
+    // is SEID 0 names no session; 0 is what a header carries while the peer's SEID is
+    // not known (§7.2.2.4.2). Taken as accepted, the session kept SEID 0, every later
+    // Sxa message for it named none, and its Create Bearer Requests were held until
+    // HOLD_MAX. (An acceptance without the IE fails to decode: handled above.)
+    let accepted_without_seid =
+        pfcp_cause == sxa_handler::pfcp_cause::REQUEST_ACCEPTED && up_f_seid == 0;
+    let pfcp_cause = if accepted_without_seid {
+        log::warn!(
+            "Session Establishment Response for session {sess_id} accepts with UP SEID 0; \
+             taken as a failure"
+        );
+        sxa_handler::pfcp_cause::SYSTEM_FAILURE
+    } else {
+        pfcp_cause
     };
 
     // The session went while the SGW-U was establishing it -- a colliding Create

@@ -4239,6 +4239,10 @@ mod tests {
         /// retransmission (same number, TS 29.244 §7.6) is not counted twice
         /// (#1158).
         seqs: std::sync::Arc<std::sync::Mutex<Vec<(u8, u32)>>>,
+        /// When non-zero, the message type a Session Establishment Request is
+        /// answered with, with a Session Modification Response's body (#2379: an
+        /// SGW-U answering with the wrong message).
+        establishment_answer_type: std::sync::Arc<std::sync::atomic::AtomicU8>,
     }
 
     impl StandInSgwu {
@@ -4375,6 +4379,8 @@ mod tests {
 
         let deletion_cause = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let deletion_override = deletion_cause.clone();
+        let establishment_answer_type = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let answer_type = establishment_answer_type.clone();
         let seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let numbered = seqs.clone();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4437,7 +4443,12 @@ mod tests {
                 };
                 let pfcp_cause = PfcpCause::from_wire(cause);
                 let mut body = bytes::BytesMut::new();
+                let wrong_type = answer_type.load(std::sync::atomic::Ordering::SeqCst);
                 let resp_type = match msg_type {
+                    50 if wrong_type != 0 => {
+                        SessionModificationResponse::new(pfcp_cause).encode(&mut body);
+                        wrong_type
+                    }
                     50 => {
                         let mut rsp = SessionEstablishmentResponse::new(pfcp_cause);
                         rsp.node_id = Some(NodeId::new_ipv4([127, 0, 0, 9]));
@@ -4516,6 +4527,7 @@ mod tests {
             sgwc_addr: node.local_addr(),
             deletion_cause,
             seqs,
+            establishment_answer_type,
         }
     }
 
@@ -6018,6 +6030,66 @@ mod tests {
             a_failed_create_session(&server, &pgw, &imsi, 0x2384, 1).await;
         clear_after(&server, &imsi);
         assert_eq!(cause, gtp_cause::MANDATORY_IE_MISSING);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2379: an SGW-U that answers a Create Session's Session Establishment Request
+    /// with another message (here a Session Modification Response, matched to it by
+    /// sequence number only) fails the Create Session as a refusal does: the MME gets
+    /// "System failure", the PGW a Delete Session Request, and the session goes.
+    /// Before, the response was logged and its continuation dropped: the MME got no
+    /// answer and the session stayed at SEID 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_establishment_answered_with_another_message_fails_the_create_session() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        sgwu.establishment_answer_type.store(
+            crate::pfcp_path::pfcp_msg_type::SESSION_MODIFICATION_RESPONSE,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x91];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2379, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(sgwu.received(50), 1, "one establishment");
+        assert_eq!(cause, gtp_cause::SYSTEM_FAILURE);
+        assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
+        assert!(ue_gone, "the session and its UE go here");
+    }
+
+    /// #2379, same path: an acceptance whose UP F-SEID carries SEID 0 is not taken
+    /// as accepted: 0 names no PFCP session (TS 29.244 §7.2.2.4.2 keeps it for the
+    /// messages sent before the peer's SEID is known). Before, the MME was told
+    /// Request accepted for a session every later Sxa message would address as none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_establishment_accepted_with_up_seid_0_fails_the_create_session() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        // UP SEIDs from 0: the first establishment is accepted with SEID 0.
+        let _sgwu = stand_in_sgwu_scripted(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+            Vec::new(),
+            0,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x92];
+        let (cause, deletes, ue_gone) =
+            a_failed_create_session(&server, &pgw, &imsi, 0x2392, 1).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::SYSTEM_FAILURE);
         assert_eq!(deletes, vec![(Some(0x0BEE_F001), Some(5))]);
         assert!(ue_gone, "the session and its UE go here");
     }

@@ -947,6 +947,7 @@ impl SxaNode {
                                 crate::sxa_response::dispatch(
                                     req.sess_id,
                                     req.continuation,
+                                    msg_type,
                                     resp_type,
                                     &body,
                                 );
