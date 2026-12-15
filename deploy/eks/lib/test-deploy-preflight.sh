@@ -13,7 +13,13 @@
 #                                         prompt shows the account's ECR registry
 #   REGISTRY unset, aws failing           exit 1, "AWS credentials invalid"
 #   REGISTRY=<an ECR host>                aws runs (the credentials check), and
-#                                         the prompt shows that registry
+#                                         the prompt shows that registry; so do
+#                                         <host>:<port>/<path> and an .amazonaws.com.cn
+#                                         host
+#   nextg_registry_is_ecr (lib/image-tag.sh), the rule both scripts use: every
+#                                         arm (.amazonaws.com, :port, /path, .cn,
+#                                         .cn:port, .cn/path, unset) is ECR; kind,
+#                                         remote and look-alike hosts are not
 #   REGISTRY unset, no aws on PATH        exit 1, naming the default registry
 #                                         and the REGISTRY setting for kind
 # Needs bash (3.2 or later) and python3 (lib/live_modes.py), no cluster.
@@ -64,6 +70,26 @@ check "kind registry, AWS credentials expired: aws never runs, exit 0" \
 run "${T}/bin"
 check "no REGISTRY: aws names the account, the prompt its ECR registry" \
   '[[ ${rc} == 0 ]] && grep -qx "sts get-caller-identity --query Account --output text" "${T}/aws.log" && grep -q "registry       : 123456789012.dkr.ecr.us-west-2.amazonaws.com/nextg$" "${T}/out"'
+for r in 210987654321.dkr.ecr.eu-west-1.amazonaws.com:443/team 210987654321.dkr.ecr.cn-north-1.amazonaws.com.cn; do
+  run "${T}/bin" REGISTRY="${r}"
+  check "REGISTRY=${r}: aws checks the credentials, the prompt keeps that registry" \
+    '[[ ${rc} == 0 ]] && grep -q "^sts get-caller-identity" "${T}/aws.log" && grep -qF "registry       : ${r}/nextg" "${T}/out"'
+done
+# The rule itself, arm by arm.
+# shellcheck disable=SC1091  # the copy under test, as run() uses
+is_ecr() { ( source "${EKS}/lib/image-tag.sh" && nextg_registry_is_ecr "$1" ); }
+wrong=""
+for r in '' a.dkr.ecr.us-west-2.amazonaws.com a.dkr.ecr.us-west-2.amazonaws.com:443 \
+         a.dkr.ecr.us-west-2.amazonaws.com/team a.dkr.ecr.cn-north-1.amazonaws.com.cn \
+         a.dkr.ecr.cn-north-1.amazonaws.com.cn:443 a.dkr.ecr.cn-north-1.amazonaws.com.cn/team; do
+  is_ecr "${r}" || wrong+=" '${r}' (ECR)"
+done
+for r in localhost:5002 127.0.0.1:5002 registry.example.org:5000/team amazonaws.com.example.org \
+         myamazonaws.com a.amazonaws.com.cnx a.amazonaws.comx; do
+  is_ecr "${r}" && wrong+=" '${r}' (not ECR)"
+done
+check "nextg_registry_is_ecr: each ECR form (port, path, .cn) yes; kind, remote and look-alikes no" \
+  '[[ -z "${wrong}" ]] || { echo "     | misjudged:${wrong}"; false; }'
 run "${T}/bin" STUB_AWS_FAIL=1
 check "no REGISTRY, AWS credentials expired: exit 1 before the prompt" \
   '[[ ${rc} == 1 ]] && grep -q "AWS credentials invalid or expired" "${T}/out" && ! grep -q "registry       :" "${T}/out"'
@@ -73,7 +99,7 @@ check "an ECR REGISTRY: aws checks the credentials, the prompt keeps that regist
 # A PATH holding no aws at all: the stub's directory only, plus the system's.
 run_noaws() {
   echo n | env -u REGISTRY -u DRY_RUN PATH="${T}/noaws:/usr/bin:/bin" IMAGE_TAG=t1 PROFILE=5g \
-    "$@" bash "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
+    "$@" "${BASH}" "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
   rc=$?
 }
 if PATH="/usr/bin:/bin" command -v python3 >/dev/null && ! PATH="/usr/bin:/bin" command -v aws >/dev/null; then
