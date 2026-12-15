@@ -2341,15 +2341,17 @@ fn dispatch_s5c_create_session_response(msg: &Gtp2Message, peer: SocketAddr) {
             "S5/S8 Create Session Response from {peer} was accepted but carries NO PAA: the \
              session has no PDN address and cannot be completed"
         );
-        crate::sxa_response::fail_with_cause(continuation, gtp_cause::MANDATORY_IE_MISSING);
-        // #2378: the MME was refused, so nobody will delete what the PGW anchored or
-        // the local session: both go now. The PGW's TEID is not on the session yet.
+        // #2378: the MME is refused, so nobody will delete what the PGW anchored or
+        // the local session: both go now, before the answer (#2418 review R1, MINOR
+        // 1: the MME's retry must not find them). The PGW's TEID is not on the
+        // session yet.
         abandon_pgw_session(
             pgw_c.as_ref().map(|ft| ft.teid).unwrap_or(0),
             created_lbi(msg),
             "its Create Session Response carried no PAA",
         );
         abandon_established_session(sess_id, "the PGW's answer carried no PAA");
+        crate::sxa_response::fail_with_cause(continuation, gtp_cause::MANDATORY_IE_MISSING);
         return;
     }
 
@@ -2396,11 +2398,11 @@ fn dispatch_s5c_create_session_response(msg: &Gtp2Message, peer: SocketAddr) {
             );
             // The PGW refused, so there is no anchor and no user plane to provision. The
             // MME gets the PGW's own cause rather than a local guess.
-            crate::sxa_response::fail_with_cause(continuation, cause);
             // #2378: and the local session (and a UE it was the first of) goes: the MME
-            // was refused, so nothing would delete it. No PGW TEID is stored, so
-            // nothing is sent to the PGW.
+            // is refused, so nothing would delete it. No PGW TEID is stored, so nothing
+            // is sent to the PGW. Before the answer (#2418 review R1, MINOR 1).
             abandon_established_session(sess_id, &format!("the PGW refused it (cause {cause})"));
+            crate::sxa_response::fail_with_cause(continuation, cause);
             return;
         }
         other => log::debug!("S5/S8 Create Session Response handled: {other:?}"),
@@ -3028,6 +3030,7 @@ fn abandon_pgw_session(pgw_s5c_teid: u32, lbi: u8, why: &str) {
 /// is stored). Its held Create Bearer Requests are refused and its drain mark
 /// forgotten (`on_session_failed`).
 pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
+    crate::context::race_point("session_abandoning");
     let ctx = sgwc_self();
     // Read before the removal, which takes the bearers with it. 5 when there is none,
     // as `created_lbi`.
@@ -5943,7 +5946,7 @@ mod tests {
     /// #2378: send the MME's Create Session Request for `imsi`, and return what a
     /// failed one leaves: the cause the MME gets, the (TEID, LBI) of each Delete
     /// Session Request the PGW gets (waiting for `pgw_deletes` of them), and whether
-    /// the UE is gone here. The answer goes before the abandon, so the UE is waited for.
+    /// the UE is gone here when the MME is answered.
     async fn a_failed_create_session(
         server: &GtpcServer,
         pgw: &StandInPgw,
@@ -5951,6 +5954,13 @@ mod tests {
         seq: u32,
         pgw_deletes: usize,
     ) -> (u8, Vec<(Option<u32>, Option<u8>)>, bool) {
+        // #2418 review R1, MINOR 1: the abandon is slowed, so an answer sent before
+        // it would find the UE still here; the UE must be gone when the MME is
+        // answered, or its retry could find what is going.
+        crate::context::clear_race_points();
+        crate::context::on_race_point("session_abandoning", || {
+            std::thread::sleep(Duration::from_millis(200));
+        });
         let mme = client();
         mme.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         mme.send_to(&csr(seq, imsi).encode(), server.local_addr())
@@ -5960,7 +5970,12 @@ mod tests {
             rsp.header.message_type,
             Gtp2MessageType::CreateSessionResponse as u8
         );
-        let ue_gone = eventually(|| sgwc_self().ue_find_by_imsi(imsi).is_none()).await;
+        let ue_gone = sgwc_self().ue_find_by_imsi(imsi).is_none();
+        assert_eq!(
+            crate::context::race_points_pending(),
+            0,
+            "the session was abandoned"
+        );
         if pgw_deletes == 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }

@@ -337,6 +337,9 @@ impl Drop for ProcessStateGuard {
         // #2411: a test that paused the held-request sweep and then panicked before
         // its own cleanup would leave it paused for every later test in the process.
         crate::dedicated_bearer::SWEEP_PAUSED.store(false, Ordering::SeqCst);
+        // Likewise a race-point hook a failing test registered and never reached
+        // would run in a later test's path.
+        crate::context::clear_race_points();
     }
 }
 

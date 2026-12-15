@@ -721,12 +721,17 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
 /// session it did establish cannot be named in a Session Deletion Request (TS 29.244
 /// §6.3.4.2: "with the F-SEID identifying the PFCP session") and stays there until
 /// the association goes.
+///
+/// Abandoned BEFORE the MME is answered (#2418 review R1, MINOR 1): this runs on the
+/// PFCP task, and the MME's immediate retry, on the S11 thread, could otherwise find
+/// the UE that is going and be refused 64, or add a session to it as it goes.
 pub(crate) fn create_session_failed(
     sess_id: u64,
     (peer, seq, teid): (std::net::SocketAddr, u32, u32),
     cause: u8,
     why: &str,
 ) {
+    gtp_path::abandon_established_session(sess_id, why);
     answer(
         peer,
         Gtp2MessageType::CreateSessionResponse,
@@ -734,7 +739,6 @@ pub(crate) fn create_session_failed(
         seq,
         cause,
     );
-    gtp_path::abandon_established_session(sess_id, why);
 }
 
 fn deletion_response(sess_id: u64, continuation: S11Continuation, body: &[u8]) {
