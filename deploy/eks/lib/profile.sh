@@ -130,7 +130,7 @@ nextg_profile_sim_names() {
 NEXTG_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 nextg_rollout_wait() {
   local target="$1" timeout="$2" mode="${3:-}" poll="${NEXTG_ROLLOUT_POLL:-5}"
-  local dir pid rc=0 ticks=0 found pod container reason restarts prev_int prev_term
+  local dir pid rc=0 ticks=0 found pod container reason restarts prev_int prev_term self
   if ! [[ "${poll}" =~ ^[1-9][0-9]*$ ]]; then
     warn "NEXTG_ROLLOUT_POLL must be a positive number of seconds, not '${poll}'; using 5"
     poll=5
@@ -140,10 +140,15 @@ nextg_rollout_wait() {
   pid=$!
   prev_int="$(trap -p INT)"
   prev_term="$(trap -p TERM)"
+  # This shell's PID, a subshell's own: BASHPID is bash 4; bash 3.2 (macOS)
+  # leaves it unset, and $$ there names the top-level script. A command
+  # substitution that execs sh makes sh a child of this shell.
+  # shellcheck disable=SC2016  # $PPID is sh's, not ours
+  self="${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
   # On a signal: stop the background wait, restore the caller's traps, then
   # deliver the signal again so it acts as it would have.
-  trap 'kill "${pid}" 2>/dev/null; wait "${pid}" 2>/dev/null; rm -rf "${dir}"; trap - INT TERM; eval "${prev_int}"; eval "${prev_term}"; kill -s INT "${BASHPID}"' INT
-  trap 'kill "${pid}" 2>/dev/null; wait "${pid}" 2>/dev/null; rm -rf "${dir}"; trap - INT TERM; eval "${prev_int}"; eval "${prev_term}"; kill -s TERM "${BASHPID}"' TERM
+  trap 'kill "${pid}" 2>/dev/null; wait "${pid}" 2>/dev/null; rm -rf "${dir}"; trap - INT TERM; eval "${prev_int}"; eval "${prev_term}"; kill -s INT "${self}"' INT
+  trap 'kill "${pid}" 2>/dev/null; wait "${pid}" 2>/dev/null; rm -rf "${dir}"; trap - INT TERM; eval "${prev_int}"; eval "${prev_term}"; kill -s TERM "${self}"' TERM
   while kill -0 "${pid}" 2>/dev/null; do
     sleep 0.2
     ticks=$((ticks + 1))
