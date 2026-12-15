@@ -107,7 +107,8 @@ fn create_session_in(
                     ue
                 }
                 None => {
-                    log::error!("Failed to create SGWC UE context");
+                    // The context counted and logged it (#2418 review R1, MINOR 3).
+                    log::debug!("Failed to create SGWC UE context");
                     return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
                 }
             };
@@ -160,7 +161,7 @@ fn create_session_continue(ctx: &SgwcContext, imsi: &[u8], apn: &str, ebi: u8) -
     let sess = match ctx.sess_add(ue.id, apn) {
         Some(s) => s,
         None => {
-            log::error!("Failed to add session");
+            log::debug!("Failed to add session");
             return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
         }
     };
@@ -173,7 +174,7 @@ fn create_session_continue(ctx: &SgwcContext, imsi: &[u8], apn: &str, ebi: u8) -
             b
         }
         None => {
-            log::error!("Failed to add bearer");
+            log::debug!("Failed to add bearer");
             ctx.sess_remove(sess.id);
             return HandlerResult::Error(gtp_cause::NO_RESOURCES_AVAILABLE);
         }

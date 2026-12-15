@@ -114,7 +114,9 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   - `sgwc_s5_abandoned_create_evicted_total`: abandoned S5/S8 Create Session Requests forgotten
     at the cap, whose late answer is no longer deleted at the PGW;
   - `sgwc_s5_create_bearer_hold_refused_total`: Create Bearer Requests refused at once at the
-    held limit (see below).
+    held limit (see below);
+  - `sgwc_pool_limit_refused_total{pool="ue"|"session"|"bearer"|"tunnel"}`: adds refused at the
+    context limits (see below).
 - **Create Bearer Requests during a Create Session** (#1283, #2353, #2360): a PGW's Create
   Bearer Request for a PDN connection whose Create Session Response has not gone to the MME yet
   is held, and carried out once it has. At most 15 are held for one PDN connection (the EPS
@@ -147,7 +149,9 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   Session Request past one of them is refused with No resources available (73), and the UE
   context it would have added is not kept. A Create Bearer Request past the bearer or tunnel
   limit is refused 73 too, and so is a Create Indirect Data Forwarding Tunnel Request past the
-  tunnel limit, with none of its tunnels kept.
+  tunnel limit, with none of its tunnels kept. Each refusal is counted in
+  `sgwc_pool_limit_refused_total` by pool, and logged at warn the first time, then at most once
+  per 10 s per pool.
 - **No advertised GTP-U address means total session rejection.** If the S11 socket is bound to a wildcard and neither `SGWC_S11_ADVERTISE` nor `SGWC_GTPU_ADVERTISE` is set, every Create Session Request is rejected with `NO_RESOURCES_AVAILABLE`.
 - **Rejection semantics on S11** (per TS 29.274 tables cited in `s11_parse.rs` comments): a missing mandatory IE triggers a response with cause `MANDATORY_IE_MISSING` plus the offending IE type; an unknown header TEID gets `CONTEXT_NOT_FOUND`; Bearer Resource, Modify Bearer and Delete Bearer Commands are relayed to the PGW over S5/S8 (#606).
 - **GTPv2-C reliability defaults** come from `Gtp2XactConfig::default()` in `libs/nextgcore-gtp/src/v2/xact.rs`: T3-RESPONSE 3 s, N3-REQUESTS 3, responses cached for 12 s so retransmitted requests are answered identically without creating duplicate sessions. N3 exhaustion marks the peer path `Failed` (TS 29.274 §7.6 per code comment); a changed peer Recovery counter logs a stale-contexts warning and resets the path to `Idle` (TS 23.007 §18 per code comment).

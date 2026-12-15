@@ -439,6 +439,34 @@ impl Default for SgwcTunnel {
 // SGWC Context (Main)
 // ============================================================================
 
+/// One of the context's pools, for its refusals at the limit (#2418 review R1, MINOR
+/// 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    Ue = 0,
+    Sess = 1,
+    Bearer = 2,
+    Tunnel = 3,
+}
+
+impl Pool {
+    pub const ALL: [Pool; 4] = [Pool::Ue, Pool::Sess, Pool::Bearer, Pool::Tunnel];
+
+    /// The `pool` label of `sgwc_pool_limit_refused_total`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Pool::Ue => "ue",
+            Pool::Sess => "session",
+            Pool::Bearer => "bearer",
+            Pool::Tunnel => "tunnel",
+        }
+    }
+}
+
+/// At most one warning per pool per this interval for refusals at its limit; the
+/// others are logged at debug (as `dedicated_bearer::HOLD_REFUSED_WARN_EVERY`).
+const LIMIT_REFUSED_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The context's pool limits (#2376): how many UEs, sessions, bearers and tunnels it
 /// holds at most. An add past one is refused, and a Create Session Request then gets
 /// "No resources available" (TS 29.274 §8.4, Table 8.4-1). 0 means no limit.
@@ -540,6 +568,10 @@ pub struct SgwcContext {
     max_num_of_bearer: AtomicUsize,
     /// Maximum number of tunnels
     max_num_of_tunnel: AtomicUsize,
+    /// Adds refused at each pool's limit, by [`Pool`] (#2418 review R1, MINOR 3).
+    limit_refused: [AtomicU64; 4],
+    /// When each pool's refusal was last logged at warn.
+    limit_refused_last_warn: std::sync::Mutex<[Option<std::time::Instant>; 4]>,
 
     /// Context initialized flag
     initialized: AtomicBool,
@@ -577,6 +609,8 @@ impl SgwcContext {
             max_num_of_sess: AtomicUsize::new(0),
             max_num_of_bearer: AtomicUsize::new(0),
             max_num_of_tunnel: AtomicUsize::new(0),
+            limit_refused: Default::default(),
+            limit_refused_last_warn: std::sync::Mutex::new([None; 4]),
             initialized: AtomicBool::new(false),
         }
     }
@@ -610,6 +644,64 @@ impl SgwcContext {
             limits.bearer,
             limits.tunnel
         );
+    }
+
+    /// An add refused at `pool`'s limit `max` (#2418 review R1, MINOR 3): counted, and
+    /// logged at warn the first time and then at most once per
+    /// [`LIMIT_REFUSED_WARN_EVERY`] per pool, at debug otherwise. It was an error line
+    /// per refusal, two for a UE, with no count.
+    fn refused_at_limit(&self, pool: Pool, max: usize) {
+        let total = self.limit_refused[pool as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        if self.limit_warning_due(pool, std::time::Instant::now()) {
+            log::warn!(
+                "{} limit [{max}] reached: refused ({total} so far, \
+                 sgwc_pool_limit_refused_total); at most one warning per {} s",
+                pool.label(),
+                LIMIT_REFUSED_WARN_EVERY.as_secs()
+            );
+        } else {
+            log::debug!(
+                "{} limit [{max}] reached: refused ({total} so far)",
+                pool.label()
+            );
+        }
+    }
+
+    /// Whether a refusal at `pool`'s limit, at `now`, is logged at warn; if so, `now`
+    /// is the last warning.
+    fn limit_warning_due(&self, pool: Pool, now: std::time::Instant) -> bool {
+        let mut last = self
+            .limit_refused_last_warn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = &mut last[pool as usize];
+        if last.is_some_and(|at| now.saturating_duration_since(at) < LIMIT_REFUSED_WARN_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// How many adds were refused at `pool`'s limit.
+    pub fn limit_refusals(&self, pool: Pool) -> u64 {
+        self.limit_refused[pool as usize].load(Ordering::Relaxed)
+    }
+
+    /// Prometheus lines for the refusals at the pool limits.
+    pub fn render_limit_metrics(&self, out: &mut String) {
+        use std::fmt::Write;
+        out.push_str(
+            "# HELP sgwc_pool_limit_refused_total UEs, sessions, bearers and tunnels refused \
+             at the context's limits\n# TYPE sgwc_pool_limit_refused_total counter\n",
+        );
+        for pool in Pool::ALL {
+            let _ = writeln!(
+                out,
+                "sgwc_pool_limit_refused_total{{pool=\"{}\"}} {}",
+                pool.label(),
+                self.limit_refusals(pool)
+            );
+        }
     }
 
     /// The pool limits in force: all 0 (no limit) until [`Self::init`].
@@ -798,7 +890,7 @@ impl SgwcContext {
 
         let max = self.max_num_of_ue.load(Ordering::SeqCst);
         if max > 0 && sgwc_ue_list.len() >= max {
-            log::error!("Maximum number of UEs [{max}] reached");
+            self.refused_at_limit(Pool::Ue, max);
             return None;
         }
 
@@ -980,7 +1072,7 @@ impl SgwcContext {
 
         let max = self.max_num_of_sess.load(Ordering::SeqCst);
         if max > 0 && sess_list.len() >= max {
-            log::error!("Maximum number of sessions [{max}] reached");
+            self.refused_at_limit(Pool::Sess, max);
             return None;
         }
 
@@ -1129,7 +1221,7 @@ impl SgwcContext {
             let mut bearer_list = self.bearer_list.write().ok()?;
             let max = self.max_num_of_bearer.load(Ordering::SeqCst);
             if max > 0 && bearer_list.len() >= max {
-                log::error!("Maximum number of bearers [{max}] reached");
+                self.refused_at_limit(Pool::Bearer, max);
                 return None;
             }
             bearer_list.insert(id, bearer.clone());
@@ -1265,7 +1357,7 @@ impl SgwcContext {
             let mut tunnel_list = self.tunnel_list.write().ok()?;
             let max = self.max_num_of_tunnel.load(Ordering::SeqCst);
             if max > 0 && tunnel_list.len() >= max {
-                log::error!("Maximum number of tunnels [{max}] reached");
+                self.refused_at_limit(Pool::Tunnel, max);
                 return None;
             }
             tunnel_list.insert(id, tunnel.clone());
@@ -1688,6 +1780,67 @@ mod tests {
         );
         assert_eq!(ctx.bearer_list.read().unwrap().len(), 1);
         assert_eq!(ctx.tunnel_list.read().unwrap().len(), 2);
+    }
+
+    /// #2418 review R1, MINOR 3: each refusal at a pool's limit is counted under that
+    /// pool and rendered; a warning is due the first time, then at most once per
+    /// interval, per pool.
+    #[test]
+    fn refusals_at_the_limits_are_counted_and_warned_of_at_most_once_per_interval() {
+        let ctx = SgwcContext::new();
+        ctx.init(PoolLimits {
+            ue: 1,
+            sess: 1,
+            bearer: 0,
+            tunnel: 0,
+        });
+        let ue = ctx
+            .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x24, 0x18])
+            .unwrap();
+        for n in 0..3u8 {
+            assert!(ctx
+                .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x24, 0x20 + n])
+                .is_none());
+        }
+        assert!(ctx.sess_add(ue.id, "internet").is_some());
+        assert!(ctx.sess_add(ue.id, "ims").is_none());
+        assert_eq!(ctx.limit_refusals(Pool::Ue), 3);
+        assert_eq!(ctx.limit_refusals(Pool::Sess), 1);
+        assert_eq!(ctx.limit_refusals(Pool::Bearer), 0);
+        let mut out = String::new();
+        ctx.render_limit_metrics(&mut out);
+        assert!(
+            out.contains("sgwc_pool_limit_refused_total{pool=\"ue\"} 3\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("sgwc_pool_limit_refused_total{pool=\"session\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("sgwc_pool_limit_refused_total{pool=\"tunnel\"} 0\n"),
+            "{out}"
+        );
+
+        // The process's metrics carry the shared context's counts.
+        let rendered = crate::main_render_metrics_for_test();
+        for pool in Pool::ALL {
+            let line = format!(
+                "sgwc_pool_limit_refused_total{{pool=\"{}\"}} ",
+                pool.label()
+            );
+            assert!(rendered.contains(&line), "{line} in {rendered}");
+        }
+
+        // The refusals above took the UE and session pools' warnings just now.
+        let now = std::time::Instant::now();
+        assert!(!ctx.limit_warning_due(Pool::Ue, now));
+        assert!(
+            ctx.limit_warning_due(Pool::Bearer, now),
+            "another pool's first"
+        );
+        assert!(!ctx.limit_warning_due(Pool::Bearer, now + std::time::Duration::from_secs(9)));
+        assert!(ctx.limit_warning_due(Pool::Bearer, now + LIMIT_REFUSED_WARN_EVERY));
     }
 
     /// #2376: only the first `init` sets the limits, and `fini` empties the context.
