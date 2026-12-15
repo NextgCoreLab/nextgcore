@@ -1117,9 +1117,6 @@ mod tests {
         );
     }
 
-    /// A CIDFT Request with no Bearer Context is malformed (§7.2.18 makes them
-    /// mandatory), so it is REJECTED rather than accepted -- which is what the old
-    /// body-ignoring handler did to every request, including this one.
     /// #2418 review R1, MINOR 2: a CIDFT Request whose second forwarding tunnel is past
     /// the tunnel limit is refused 73, and the first one goes again. Before, the
     /// request was accepted with the DL endpoint only.
@@ -1168,6 +1165,9 @@ mod tests {
         );
     }
 
+    /// A CIDFT Request with no Bearer Context is malformed (§7.2.18 makes them
+    /// mandatory), so it is REJECTED rather than accepted -- which is what the old
+    /// body-ignoring handler did to every request, including this one.
     #[test]
     fn cidft_request_without_bearer_contexts_is_rejected() {
         use nextgcore_gtp::v2::header::{Gtp2Header, Gtp2MessageType};
