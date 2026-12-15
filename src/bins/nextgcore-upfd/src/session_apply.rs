@@ -163,9 +163,8 @@ impl BidSdfFilters {
     }
 }
 
-/// The compiled SDF filters of `pdi`: `None` when it has none, else the rules of
-/// every SDF Filter IE (#2392; one per IE, or one per port or range of a port
-/// list), or why one of them cannot be applied (#2394).
+/// The compiled SDF filters of `pdi`: `None` when it has none, else one rule per
+/// SDF Filter IE (#2392), or why one of them cannot be applied (#2394).
 ///
 /// A packet matches the PDI when it matches any of them (TS 29.244 Table
 /// 7.5.2.2-2 NOTE 4). #2393: a flow description is written for the downlink,
@@ -207,15 +206,9 @@ pub(crate) fn sdf_rules_of(
                 f.flags
             ));
         };
-        // A port list (RFC 6733 IPFilterRule `ports`, TS 29.212 §5.4.2) is one rule
-        // per port or range, so the filter matches the list exactly.
-        let compiled = nextgcore_ipfw::compile_rules(desc)
+        let rule = nextgcore_ipfw::compile_rule(desc)
             .map_err(|e| format!("SDF filter '{desc}' does not compile: {e}"))?;
-        rules.extend(
-            compiled
-                .into_iter()
-                .map(|rule| if uplink { rule.copy_and_swap() } else { rule }),
-        );
+        rules.push(if uplink { rule.copy_and_swap() } else { rule });
     }
     Ok(Some(rules))
 }

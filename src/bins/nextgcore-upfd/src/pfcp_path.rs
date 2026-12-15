@@ -16059,63 +16059,6 @@ mod tests {
         assert_eq!(pdr_on(7), Some(1), "another QFI takes PDR 1");
     }
 
-    /// **#2394 follow-up: a port list.** A Flow Description whose port is an RFC
-    /// 6733 list of ports and ranges (TS 29.212 §5.4.2's IPFilterRule) is installed
-    /// as that list, downlink as is and uplink swapped: a packet on any listed port
-    /// or in a listed range matches, one between them does not. Before, #2394
-    /// refused it (and before #2394 it was installed matching every packet).
-    #[tokio::test]
-    async fn a_port_list_matches_exactly_its_ports_2394() {
-        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
-        let list = sdf_filter_2392("permit out 17 from 198.51.100.1 5000,6000-6010 to assigned");
-        let resp = modify_2392(
-            &smf,
-            addr,
-            upf_seid,
-            10,
-            &[
-                (pfcp_ie::CREATE_FAR, far_body(0x2B, 0x02)),
-                (pfcp_ie::CREATE_FAR, far_body(0x2C, 0x02)),
-                (
-                    pfcp_ie::CREATE_PDR,
-                    sdf_pdr_2392(0x2B, 50, 1, std::slice::from_ref(&list), 0x2B),
-                ),
-                (
-                    pfcp_ie::CREATE_PDR,
-                    sdf_pdr_2392(0x2C, 50, 0, &[list], 0x2C),
-                ),
-            ],
-        )
-        .await;
-        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        apply_next(&mut rx, &dp).await;
-
-        let ue = [10, 45, 0, 42];
-        let remote = [198, 51, 100, 1];
-        for (port, listed) in [
-            (5000, true),
-            (6000, true),
-            (6005, true),
-            (6010, true),
-            (5001, false),
-            (5500, false),
-            (6011, false),
-        ] {
-            let dl = ipv4_packet_2392(17, remote, port, ue, 40000);
-            assert_eq!(
-                dl_far_2392(&dp, upf_seid, &dl),
-                listed.then_some(0x2B),
-                "downlink from port {port}"
-            );
-            let ul = ipv4_packet_2392(17, ue, 40000, remote, port);
-            assert_eq!(
-                ul_pdr_2392(&dp, upf_seid, &ul),
-                Some(if listed { 0x2C } else { 1 }),
-                "uplink to port {port}"
-            );
-        }
-    }
-
     /// A bidirectional SDF Filter IE value (TS 29.244 §8.2.5, BID): with `fd`, its
     /// definition under SDF Filter ID `id`; without, a reference to it by `id`
     /// alone (§5.2.1A.3).
@@ -16469,6 +16412,10 @@ mod tests {
             (
                 "an option (TS 29.212 §5.4.2: none), which was ignored",
                 sdf_filter_2392("permit out 6 from 198.51.100.1 to assigned established"),
+            ),
+            (
+                "a port list (TS 29.212 §5.4.2: a port number or a port range)",
+                sdf_filter_2392("permit out 17 from 198.51.100.1 5000,6000-6010 to assigned"),
             ),
             ("no Flow Description (FD clear)", vec![0x00, 0x00]),
             ("a Flow Description past the IE's end", truncated),
