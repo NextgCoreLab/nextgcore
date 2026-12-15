@@ -19,7 +19,8 @@
 //! - eesd-04: EAS Registration update — PUT full-replace (reject `easId` change)
 //!   and PATCH RFC 7396 merge (200/204).
 //! - eesd-05: full EAS Discovery (`EasDiscoveryReq`/`Resp`/filter on
-//!   easId/easType/acIds/svcArea) + `/subscriptions` CRUD + notify stub.
+//!   every `EasCharacteristics` member, `acChars`, `appGroupProfile`) +
+//!   `/subscriptions` CRUD + notify.
 //! - eesd-06: EEC Registration API (`eees-eecregistration`, `eec.rs`) with a
 //!   server-minted `registrationId` + `expTime` lifecycle.
 //! - eesd-11: `suppFeat` negotiation (echoed) + valid 3GPP ProblemDetails causes.
@@ -1381,8 +1382,8 @@ async fn handle_eas_deregister(registration_id: &str, request: &SbiRequest) -> S
 /// eesd-05: handle EAS Discovery (`GetEASDiscInfo`).
 ///
 /// Deserializes the spec `EasDiscoveryReq` (mandatory `requestorId`), applies
-/// the `easDiscoveryFilter` (easId/easType/acIds/svcArea), and returns an
-/// `EasDiscoveryResp` carrying full `EASProfile`s as `discoveredEas[].eas` with
+/// the `easDiscoveryFilter` (`easChars`, `acChars`, `appGroupProfile`), and
+/// returns an `EasDiscoveryResp` carrying full `EASProfile`s as `discoveredEas[].eas` with
 /// the negotiated `suppFeat`. No invented `distanceScore`. UE-location filtering
 /// from `locInf`/NEF is DEFERRED (eesd-09).
 async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
@@ -1403,8 +1404,8 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
     };
 
     // #2318: an `acChars` entry must name its AC.
-    if let Some(Err(detail)) = req.eas_discovery_filter.as_ref().map(|f| f.validate()) {
-        return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
+    if let Some(Err((c, detail))) = req.eas_discovery_filter.as_ref().map(|f| f.validate()) {
+        return send_bad_request(&detail, Some(c));
     }
 
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
@@ -4626,7 +4627,8 @@ mod tests {
         // #2324: a V2X EAS to discover, so the answer is the 200 envelope and
         // not this test's order-dependent 204.
         register_eas(&sk, "eas-route-dispatch.example.com", "V2X");
-        let body = r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"type":"V2X"}}}"#;
+        let body =
+            r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"stdEasType":"V2X"}}}"#;
         let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
             .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
             .with_body(body, "application/json");
@@ -4885,7 +4887,7 @@ mod tests {
 
         // All three together, and the filter's own round trip emits the array form.
         let resp = discover(
-            r#"{"easChars":[{"easType":"V2X"}],"acChars":[{"acProf":{"acId":"ac-allowed"}}],
+            r#"{"easChars":[{"stdEasType":"V2X"}],"acChars":[{"acProf":{"acId":"ac-allowed"}}],
                 "appGroupProfile":{"appGrpId":"grp-1","easId":"eas-c1-acl.example.com"}}"#,
         );
         assert_eq!(resp.status, 200);
@@ -4913,7 +4915,7 @@ mod tests {
             "eecId":"eec-sub-1",
             "easEventType":"EAS_AVAILABILITY_CHANGE",
             "notificationDestination":"http://eec/cb",
-            "easDiscoveryFilter":{"easChars":[{"easType":"V2X"}]}
+            "easDiscoveryFilter":{"easChars":[{"stdEasType":"V2X"}]}
         }"#;
         let req = SbiRequest::post("/eees-easdiscovery/v1/subscriptions")
             .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
@@ -4953,7 +4955,7 @@ mod tests {
             "eecId":"eec-patch-1",
             "easEventType":"EAS_AVAILABILITY_CHANGE",
             "notificationDestination":"http://eec/cb-old",
-            "easDiscoveryFilter":{"easChars":[{"easType":"V2X"}]}
+            "easDiscoveryFilter":{"easChars":[{"stdEasType":"V2X"}]}
         }"#;
         let req = SbiRequest::post("/eees-easdiscovery/v1/subscriptions")
             .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
@@ -7823,7 +7825,7 @@ mod tests {
             rig.subscribe(&format!(
                 r#"{{"eecId":"eec-2317-trig","easEventType":"EAS_AVAILABILITY_CHANGE",
                     "notificationDestination":"{CB}",
-                    "easDiscoveryFilter":{{"easChars":[{{"easId":"{EAS}","easType":"V2X"}}]}}}}"#
+                    "easDiscoveryFilter":{{"easChars":[{{"easId":"{EAS}","stdEasType":"V2X"}}]}}}}"#
             ))
             .status,
             201
@@ -8891,6 +8893,132 @@ mod tests {
             .status,
             200
         );
+        auth::clear_auth_jwks();
+    }
+
+    /// #2318: every `EasCharacteristics` member an `EASProfile` member answers
+    /// narrows discovery: `easProvId` (provId), `stdEasType` (type), `easType`
+    /// (flexEasType), `easSyncInd` (easSyncSupp), `easSched` (scheds, the
+    /// whole window), `svcArea` (`LocationArea5G` within the svcArea),
+    /// `easSvcContinuity` (svcContSupp), `svcPermLevel` (permLvl), `svcFeats`
+    /// (easFeats) and `easBundleInfo` (easBdlInfos). Before, only `easId`,
+    /// `easType` (wrongly against the category) and a non-spec `svcArea`
+    /// shape were read; the rest were dropped and matched everything. An
+    /// entry carrying no member, both type members, or a broken window is 400.
+    ///
+    /// REVERT-VERIFIED: with the `svcPermLevel` check removed from
+    /// `EasCharacteristics::matches`, the `TRIAL` filter still finds the full
+    /// profile and its assertion fails.
+    #[test]
+    fn every_eas_characteristic_narrows_discovery_2318() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const FULL: &str = "eas-chars-full-2318.example.com";
+        const FLEX: &str = "eas-chars-flex-2318.example.com";
+        let full = FULL_EAS_PROFILE_2317.replace("eas-full-2317.example.com", FULL);
+        let flex = format!(
+            r#"{{"easId":"{FLEX}","endPt":{{"fqdn":"{FLEX}"}},"flexEasType":"robots-2318"}}"#
+        );
+        for prof in [&full, &flex] {
+            let req = SbiRequest::post(EASREG_REGISTRATIONS_PATH)
+                .with_header(
+                    "Authorization",
+                    bearer(&sk, "k1", auth::SCOPE_EASREGISTRATION),
+                )
+                .with_body(format!(r#"{{"easProf":{prof}}}"#), "application/json");
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+        }
+        let discover = |chars: &str| -> SbiResponse {
+            let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+                .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EASDISCOVERY))
+                .with_body(
+                    format!(
+                        r#"{{"requestorId":"eec-2318","easDiscoveryFilter":{{"easChars":[{chars}]}}}}"#
+                    ),
+                    "application/json",
+                );
+            block_on(ees_sbi_request_handler(req))
+        };
+        // Which of this test's two EASes a filter entry finds.
+        let found = |chars: &str| -> Vec<&'static str> {
+            let resp = discover(chars);
+            if resp.status == 204 {
+                return Vec::new();
+            }
+            assert_eq!(resp.status, 200, "{chars}: {:?}", resp.http.content);
+            let dr: EasDiscoveryResp =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            [FULL, FLEX]
+                .into_iter()
+                .filter(|id| dr.discovered_eas.iter().any(|d| d.eas.eas_id == *id))
+                .collect()
+        };
+        const TAI: &str = r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000001"}"#;
+        let window = |from: &str, to: &str| {
+            format!(r#"{{"easSched":{{"startTime":"{from}","stopTime":"{to}"}}}}"#)
+        };
+        let cases: Vec<(String, Vec<&str>)> = vec![
+            (r#"{"easProvId":"asp-2317"}"#.into(), vec![FULL]),
+            (r#"{"easProvId":"asp-other"}"#.into(), vec![]),
+            (r#"{"stdEasType":"V2X"}"#.into(), vec![FULL]),
+            (r#"{"stdEasType":"UAS"}"#.into(), vec![]),
+            (r#"{"easType":"robots-2318"}"#.into(), vec![FLEX]),
+            (r#"{"easType":"V2X"}"#.into(), vec![]),
+            (r#"{"easSyncInd":true}"#.into(), vec![FULL]),
+            (r#"{"easSyncInd":false,"easId":"eas-chars-flex-2318.example.com"}"#.into(), vec![FLEX]),
+            // Monday 09:00-16:00Z is inside Mon-Fri 08:00Z-18:00+01:00; an EAS
+            // with no schedule is always available.
+            (window("2026-12-14T09:00:00Z", "2026-12-14T16:00:00Z"), vec![FULL, FLEX]),
+            // Starts before 08:00Z, ends after 17:00Z, or falls on a Saturday.
+            (window("2026-12-14T07:00:00Z", "2026-12-14T10:00:00Z"), vec![FLEX]),
+            (window("2026-12-14T16:00:00Z", "2026-12-14T17:30:00Z"), vec![FLEX]),
+            (window("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z"), vec![FLEX]),
+            (format!(r#"{{"svcArea":{{"nwAreaInfo":{{"tais":[{TAI}]}}}}}}"#), vec![FULL]),
+            (
+                r#"{"svcArea":{"geographicAreas":[{"shape":"POINT","point":{"lon":13.4,"lat":52.5}}]}}"#.into(),
+                vec![FULL],
+            ),
+            (
+                r#"{"svcArea":{"nwAreaInfo":{"tais":[{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000009"}]}}}"#.into(),
+                vec![],
+            ),
+            (r#"{"easSvcContinuity":["EEC_INITIATED","EAS_DECIDED"]}"#.into(), vec![FULL]),
+            (r#"{"easSvcContinuity":["EEC_INITIATED","S_EAS_DECIDED"]}"#.into(), vec![]),
+            (r#"{"svcPermLevel":"GOLD"}"#.into(), vec![FULL]),
+            (r#"{"svcPermLevel":"TRIAL"}"#.into(), vec![]),
+            (r#"{"svcFeats":["feat-a"]}"#.into(), vec![FULL]),
+            (r#"{"svcFeats":["feat-a","feat-b"]}"#.into(), vec![]),
+            (r#"{"easBundleInfo":{"bdlType":"DIRECT","bdlId":"bdl-1"}}"#.into(), vec![FULL]),
+            (
+                r#"{"easBundleInfo":{"bdlType":"DIRECT","easIdsList":["eas-b","eas-a"]}}"#.into(),
+                vec![FULL],
+            ),
+            (r#"{"easBundleInfo":{"bdlType":"PROXY","bdlId":"bdl-1"}}"#.into(), vec![]),
+        ];
+        for (chars, want) in &cases {
+            assert_eq!(found(chars), *want, "{chars}");
+        }
+
+        for bad in [
+            "{}",
+            r#"{"stdEasType":"V2X","easType":"robots-2318"}"#,
+            r#"{"easSched":{"startTime":"2026-12-14T10:00:00Z","stopTime":"2026-12-14T09:00:00Z"}}"#,
+            r#"{"svcFeats":[]}"#,
+            r#"{"easBundleInfo":{"bdlType":"DIRECT"}}"#,
+        ] {
+            let resp = discover(bad);
+            assert_eq!(resp.status, 400, "{bad}");
+            assert!(resp
+                .http
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("OPTIONAL_IE_INCORRECT"));
+        }
         auth::clear_auth_jwks();
     }
 }

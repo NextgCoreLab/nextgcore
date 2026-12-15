@@ -2288,7 +2288,7 @@ mod tests {
             notification_destination: Some("http://eec/callback".into()),
             eas_discovery_filter: Some(EasDiscoveryFilter {
                 eas_chars: vec![crate::types::EasCharacteristics {
-                    eas_type: Some("V2X".into()),
+                    std_eas_type: Some("V2X".into()),
                     ..Default::default()
                 }],
                 ..Default::default()

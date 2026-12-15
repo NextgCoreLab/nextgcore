@@ -605,15 +605,23 @@ impl AcCharacteristics {
 
 impl EasDiscoveryFilter {
     /// #2318: what serde cannot enforce — every `acChars[].acProf` names its
-    /// AC (`acId` is mandatory and an empty one identifies nothing). `Err` is
-    /// the 400 detail.
-    pub fn validate(&self) -> Result<(), String> {
+    /// AC (`acId` is mandatory and an empty one identifies nothing), and every
+    /// `easChars` entry is usable ([`EasCharacteristics::validate`]). `Err` is
+    /// the 400 cause and detail.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
         if self
             .ac_chars
             .iter()
             .any(|c| c.ac_prof.ac_id.trim().is_empty())
         {
-            return Err("Mandatory IE acChars[].acProf.acId is empty".into());
+            return Err((
+                cause::MANDATORY_IE_MISSING,
+                "Mandatory IE acChars[].acProf.acId is empty".into(),
+            ));
+        }
+        for c in &self.eas_chars {
+            c.validate()
+                .map_err(|d| (cause::OPTIONAL_IE_INCORRECT, format!("easChars: {d}")))?;
         }
         Ok(())
     }
@@ -635,55 +643,287 @@ impl EasDiscoveryFilter {
     }
 }
 
-/// TS 24.558 `EASCharacteristics` — the discovery match criteria.
+/// TS 24.558 `EasCharacteristics` (Table 6.3.5.2.7-1,
+/// `TS24558_Eees_EASDiscovery.yaml`) — the characteristics a required EAS
+/// has (TS 23.558 Table 8.5.3.2-2 "List of EAS characteristics").
+///
+/// #2317/#2318: only `easId`, `easType` and `svcArea` were read, and two of
+/// them wrongly: `easType` (the flexible type) was compared with the EAS
+/// category `type`, with `type` accepted as an alias the schema does not
+/// have, and `svcArea` was read as a `ServiceArea` instead of the
+/// `LocationArea5G` it is. Every member is now read and every one an
+/// `EASProfile` member answers is matched.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EasCharacteristics {
+    /// `easId` — the EAS application identifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_id: Option<String>,
-    /// EAS category/type. Wire field is `easType`; `type` is accepted as an
-    /// alias for compatibility with the matched-stack discovery body.
-    #[serde(
-        rename = "easType",
-        alias = "type",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub eas_type: Option<String>,
-    // #105: `acIds` was here and has NO counterpart in the spec
-    // `EASCharacteristics` (yaml:530-582). AC-side filtering belongs in `acChars`,
-    // which is now modelled -- so this was an invented member doing a real member's
-    // job under the wrong name.
+    /// `appGrpId` — read, not matched: an `EASProfile` has no application
+    /// group (see [`AppGroupProfile::matches`] for why the declared-common-EAS
+    /// store is not consulted either).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub svc_area: Option<ServiceArea>,
+    pub app_grp_id: Option<String>,
+    /// `easSyncInd` — content synchronization between EASs is required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_sync_ind: Option<bool>,
+    /// `easProvId` — the EAS provider (`EASProfile.provId`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_prov_id: Option<String>,
+    /// `stdEasType` — the standardized EAS category (`EASProfile.type`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub std_eas_type: Option<String>,
+    /// `easType` — the flexible EAS type (`EASProfile.flexEasType`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_type: Option<String>,
+    /// `easSched` — when the EAS must be available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_sched: Option<TimeWindow>,
+    /// `svcArea` — where the EAS service must be available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_area: Option<LocationArea5G>,
+    /// `easSvcContinuity` — the ACR scenarios required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_svc_continuity: Option<Vec<String>>,
+    /// `svcPermLevel` — the required service permission level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_perm_level: Option<String>,
+    /// `svcFeats` — the required service features.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_feats: Option<Vec<String>>,
+    /// `easBundleInfo` — the EAS bundle the EAS belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_bundle_info: Option<EasBundleInfo>,
+}
+
+/// TS 29.122 `TimeWindow`: `startTime` and `stopTime` (`DateTime`), both
+/// required.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeWindow {
+    pub start_time: String,
+    pub stop_time: String,
+}
+
+/// TS 29.122 `LocationArea5G`: geographic areas, civic addresses and/or
+/// network area information. Leaves are JSON values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationArea5G {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geographic_areas: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub civic_addresses: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nw_area_info: Option<NetworkAreaInfo>,
+}
+
+/// TS 29.554 `NetworkAreaInfo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkAreaInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecgis: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ncgis: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g_ran_node_ids: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tais: Option<Vec<serde_json::Value>>,
 }
 
 impl EasCharacteristics {
+    /// What serde cannot enforce. `Err` is the 400 detail.
+    pub fn validate(&self) -> Result<(), String> {
+        if *self == EasCharacteristics::default() {
+            // TS 23.558 Table 8.5.3.2-2 NOTE 3.
+            return Err("an entry must carry at least one characteristic".into());
+        }
+        if self.std_eas_type.is_some() && self.eas_type.is_some() {
+            // Table 6.3.5.2.7-1 NOTE 2.
+            return Err("stdEasType and easType are mutually exclusive".into());
+        }
+        if let Some(w) = &self.eas_sched {
+            match (
+                parse_rfc3339_to_epoch(&w.start_time),
+                parse_rfc3339_to_epoch(&w.stop_time),
+            ) {
+                (Some(a), Some(b)) if a <= b => {}
+                _ => return Err("easSched is not a valid TimeWindow".into()),
+            }
+        }
+        if self.svc_feats.as_ref().is_some_and(|f| f.is_empty()) {
+            return Err("svcFeats is empty".into());
+        }
+        if let Some(b) = &self.eas_bundle_info {
+            b.validate()?;
+        }
+        Ok(())
+    }
+
     /// AND-combine each present criterion against `eas`.
     pub fn matches(&self, eas: &EasProfile) -> bool {
-        if let Some(id) = &self.eas_id {
-            if &eas.eas_id != id {
+        let eq = |want: &Option<String>, have: &Option<String>| {
+            want.as_ref().is_none_or(|w| have.as_ref() == Some(w))
+        };
+        if self.eas_id.as_ref().is_some_and(|id| *id != eas.eas_id)
+            || !eq(&self.eas_prov_id, &eas.prov_id)
+            || !eq(&self.std_eas_type, &eas.eas_type)
+            || !eq(&self.eas_type, &eas.flex_eas_type)
+        {
+            return false;
+        }
+        // Synchronization required: the EAS must support it (default false).
+        if self.eas_sync_ind == Some(true) && eas.eas_sync_supp != Some(true) {
+            return false;
+        }
+        if let Some(w) = &self.eas_sched {
+            if !schedule_covers(eas.scheds.as_deref(), w) {
                 return false;
             }
         }
-        if let Some(t) = &self.eas_type {
-            if eas.eas_type.as_deref() != Some(t.as_str()) {
-                return false;
-            }
-        }
-        // #105: the non-spec `acIds` criterion was matched here. AC-side filtering
-        // now lives in the filter's `acChars` (`AcCharacteristics::matches`), which
-        // is the member TS 24.558 actually defines.
         if let Some(area) = &self.svc_area {
-            match &eas.svc_area {
-                Some(eas_area) => {
-                    if !service_area_overlap(area, eas_area) {
-                        return false;
-                    }
-                }
-                None => return false,
+            if !eas
+                .svc_area
+                .as_ref()
+                .is_some_and(|a| location_in_area(area, a))
+            {
+                return false;
+            }
+        }
+        // Every required ACR scenario must be one the EAS supports.
+        if let Some(need) = self.eas_svc_continuity.as_deref() {
+            let have = eas.svc_cont_supp.as_deref().unwrap_or_default();
+            if !need.iter().all(|s| have.contains(s)) {
+                return false;
+            }
+        }
+        if let Some(lvl) = &self.svc_perm_level {
+            if !eas.perm_lvl.as_ref().is_some_and(|l| l.contains(lvl)) {
+                return false;
+            }
+        }
+        if let Some(feats) = &self.svc_feats {
+            let have = eas.eas_feats.as_deref().unwrap_or_default();
+            if !feats.iter().all(|f| have.contains(f)) {
+                return false;
+            }
+        }
+        if let Some(want) = &self.eas_bundle_info {
+            if !eas
+                .eas_bdl_infos
+                .iter()
+                .flatten()
+                .any(|b| bundle_is(b, want))
+            {
+                return false;
             }
         }
         true
+    }
+}
+
+/// Whether the EAS bundle `have` is the one `want` describes: the same type,
+/// the same `bdlId` when `want` names one, and the same EASIDs (as a set) when
+/// `want` lists them.
+fn bundle_is(have: &EasBundleInfo, want: &EasBundleInfo) -> bool {
+    let same_set = |a: &[String], b: &[String]| {
+        a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+    };
+    have.bdl_type == want.bdl_type
+        && want
+            .bdl_id
+            .as_ref()
+            .is_none_or(|id| have.bdl_id.as_ref() == Some(id))
+        && want.eas_ids_list.as_deref().is_none_or(|ids| {
+            have.eas_ids_list
+                .as_deref()
+                .is_some_and(|h| same_set(h, ids))
+        })
+}
+
+/// Whether the required location `want` (`LocationArea5G`) is within the
+/// EAS's service area: a shared cell (ECGI/NCGI) or TAI with its topological
+/// area, or a shared geographic area or civic address with its geographical
+/// area. Leaves are compared as JSON values, as everywhere in this model.
+fn location_in_area(want: &LocationArea5G, area: &ServiceArea) -> bool {
+    let top = match (&want.nw_area_info, &area.top_serv_ar) {
+        (Some(n), Some(t)) => {
+            lists_overlap(&n.tais, &t.tais)
+                || lists_overlap(&n.ncgis, &t.ncgis)
+                || lists_overlap(&n.ecgis, &t.ecgis)
+        }
+        _ => false,
+    };
+    let geo = area.geo_serv_ar.as_ref().is_some_and(|g| {
+        lists_overlap(&want.geographic_areas, &g.geo_ars)
+            || lists_overlap(&want.civic_addresses, &g.civic_addrs)
+    });
+    top || geo
+}
+
+/// Whether an EAS with availability schedule `scheds` is available for the
+/// whole of `window` ("Required availability schedule of the EAS", TS 23.558
+/// Table 8.5.3.2-2). An EAS with no schedule is always available. The
+/// schedule repeats weekly, so a window longer than a week is checked over
+/// its first week.
+pub(crate) fn schedule_covers(
+    scheds: Option<&[ScheduledCommunicationTime]>,
+    window: &TimeWindow,
+) -> bool {
+    const DAY: i64 = 86_400;
+    let Some(scheds) = scheds.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let (Some(start), Some(stop)) = (
+        parse_rfc3339_to_epoch(&window.start_time),
+        parse_rfc3339_to_epoch(&window.stop_time),
+    ) else {
+        return false;
+    };
+    let stop = stop.min(start + 7 * DAY);
+    // Every availability interval that can touch the window.
+    let mut avail: Vec<(i64, i64)> = Vec::new();
+    for day in (start.div_euclid(DAY) - 1)..=(stop.div_euclid(DAY) + 1) {
+        // 1970-01-01 (day 0) was a Thursday; DayOfWeek 1 is Monday.
+        let weekday = ((day + 3).rem_euclid(7) + 1) as u8;
+        for s in scheds {
+            if s.days_of_week
+                .as_ref()
+                .is_some_and(|d| !d.contains(&weekday))
+            {
+                continue;
+            }
+            let from = s
+                .time_of_day_start
+                .as_deref()
+                .map_or(Some(0), parse_time_of_day);
+            let to = s
+                .time_of_day_end
+                .as_deref()
+                .map_or(Some(DAY), parse_time_of_day);
+            let (Some(from), Some(mut to)) = (from, to) else {
+                continue;
+            };
+            if to <= from {
+                to += DAY; // the slot runs past midnight
+            }
+            avail.push((day * DAY + from, day * DAY + to));
+        }
+    }
+    avail.sort_unstable();
+    // Extend the covered span from the window's start until a gap.
+    let mut covered = start;
+    for (a, b) in avail {
+        if a > covered {
+            break;
+        }
+        covered = covered.max(b);
+    }
+    if start == stop {
+        covered > start
+    } else {
+        covered >= stop
     }
 }
 
@@ -1009,7 +1249,7 @@ impl EasDiscoverySubscription {
             ));
         }
         if let Some(f) = &self.eas_discovery_filter {
-            f.validate().map_err(|d| (cause::MANDATORY_IE_MISSING, d))?;
+            f.validate()?;
         }
         if let Some(f) = &self.eas_dyn_info_filter {
             if f.dyn_info_filter.is_empty() {
@@ -1421,10 +1661,11 @@ mod tests {
     }
 
     /// eesd-05: a `EasDiscoveryReq` deserializes and the filter matches by
-    /// easId / easType / acIds.
+    /// easId / stdEasType / acIds.
     #[test]
     fn test_discovery_filter_matches() {
-        let body = r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"easType":"V2X"}}}"#;
+        let body =
+            r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"stdEasType":"V2X"}}}"#;
         let req: EasDiscoveryReq = serde_json::from_str(body).unwrap();
         assert_eq!(req.requestor_id, "eec-1");
         let filter = req.eas_discovery_filter.unwrap();
@@ -1453,15 +1694,34 @@ mod tests {
         assert!(!not_permitted.matches(&profile("eas1", "V2X")));
     }
 
-    /// eesd-05: the legacy `type` alias still deserializes into `easType`.
+    /// #2318: `easType` is the flexible type and `stdEasType` the category;
+    /// `type` is no `EasCharacteristics` member (the alias that read it into
+    /// `easType` is gone). A single object still deserialises into the list.
     #[test]
-    fn test_discovery_filter_type_alias() {
-        let body = r#"{"easChars":{"type":"AR"}}"#;
-        let filter: EasDiscoveryFilter = serde_json::from_str(body).unwrap();
-        // #105: `easChars` is a Vec now, and a SINGLE object still deserialises into
-        // it -- which is what keeps the matched-simulator body working.
+    fn test_discovery_filter_eas_type_members() {
+        let filter: EasDiscoveryFilter =
+            serde_json::from_str(r#"{"easChars":{"stdEasType":"V2X"}}"#).unwrap();
         assert_eq!(filter.eas_chars.len(), 1);
-        assert_eq!(filter.eas_chars[0].eas_type.as_deref(), Some("AR"));
+        assert_eq!(filter.eas_chars[0].std_eas_type.as_deref(), Some("V2X"));
+        let filter: EasDiscoveryFilter =
+            serde_json::from_str(r#"{"easChars":{"easType":"robots"}}"#).unwrap();
+        assert_eq!(filter.eas_chars[0].eas_type.as_deref(), Some("robots"));
+        let flex = EasProfile {
+            eas_id: "e".into(),
+            flex_eas_type: Some("robots".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&flex));
+        assert!(
+            !filter.matches(&profile("e", "robots")),
+            "easType is not the category"
+        );
+        let filter: EasDiscoveryFilter =
+            serde_json::from_str(r#"{"easChars":{"type":"V2X"}}"#).unwrap();
+        assert!(
+            filter.validate().is_err(),
+            "an entry with no member of its own"
+        );
     }
 
     /// eesd-05: service-area overlap (shared TAI) gates discovery.
