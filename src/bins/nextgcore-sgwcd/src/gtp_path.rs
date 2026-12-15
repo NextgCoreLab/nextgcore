@@ -1838,13 +1838,12 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         .bearer_find_by_ue_ebi(ue.id, parsed.bearer.ebi)
         .and_then(|b| ctx.sess_find_by_id(b.sess_id))
     else {
-        send_cause_response(
+        refuse_create_session(
             server,
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            ue.mme_s11_teid,
-            seq,
+            (peer, seq, ue.mme_s11_teid),
             gtp_cause::CONTEXT_NOT_FOUND,
+            (ue.id, None),
+            "its session went before it was relayed",
         );
         return;
     };
@@ -1886,13 +1885,12 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         s.uli = sess.uli.clone();
     });
     if applied.is_none() {
-        send_cause_response(
+        refuse_create_session(
             server,
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            ue.mme_s11_teid,
-            seq,
+            (peer, seq, ue.mme_s11_teid),
             gtp_cause::CONTEXT_NOT_FOUND,
+            (ue.id, None),
+            "its session went before it was relayed",
         );
         return;
     }
@@ -1900,13 +1898,12 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     // Bearer QoS + user-plane endpoint allocation
     let Some(gtpu_addr) = ctx.gtpu_address() else {
         log::error!("No GTP-U address configured; cannot allocate user-plane endpoints");
-        send_cause_response(
+        refuse_create_session(
             server,
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            ue.mme_s11_teid,
-            seq,
+            (peer, seq, ue.mme_s11_teid),
             gtp_cause::NO_RESOURCES_AVAILABLE,
+            (ue.id, Some(sess.id)),
+            "no GTP-U address is configured",
         );
         return;
     };
@@ -1998,13 +1995,12 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
             "Create Session Request from {peer}: no PGW S5/S8 peer configured, so this session \
              cannot be anchored; refusing rather than answering from local state"
         );
-        send_cause_response(
+        refuse_create_session(
             server,
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            ue.mme_s11_teid,
-            seq,
+            (peer, seq, ue.mme_s11_teid),
             gtp_cause::REMOTE_PEER_NOT_RESPONDING,
+            (ue.id, Some(sess.id)),
+            "no PGW S5/S8 peer is configured",
         );
         return;
     };
@@ -2014,13 +2010,12 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         Ok(msg) => msg,
         Err(e) => {
             log::error!("Create Session Request: cannot build the S5/S8 leg: {e}");
-            send_cause_response(
+            refuse_create_session(
                 server,
-                peer,
-                Gtp2MessageType::CreateSessionResponse,
-                ue.mme_s11_teid,
-                seq,
+                (peer, seq, ue.mme_s11_teid),
                 gtp_cause::SYSTEM_FAILURE,
+                (ue.id, Some(sess.id)),
+                "its S5/S8 Create Session Request could not be built",
             );
             return;
         }
@@ -2033,15 +2028,50 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     if let Err(e) = server.send_request(pgw_peer, &msg, sess.id) {
         log::error!("S5/S8 Create Session Request to {pgw_peer} failed: {e}");
         take_pending_s5c(s5c_seq);
-        send_cause_response(
+        refuse_create_session(
             server,
-            peer,
-            Gtp2MessageType::CreateSessionResponse,
-            ue.mme_s11_teid,
-            seq,
+            (peer, seq, ue.mme_s11_teid),
             gtp_cause::REMOTE_PEER_NOT_RESPONDING,
+            (ue.id, Some(sess.id)),
+            "its S5/S8 Create Session Request could not be sent",
         );
     }
+}
+
+/// Refuse a Create Session Request with `cause`, after its handler added the UE
+/// (`ue_id`) and, if `sess_id`, the session (#2418 review R1, MAJOR 2: the same leak
+/// as #2378). The MME was refused, so it sends no Delete Session for them, and
+/// nothing else would remove them; they counted against the pool limits (#2376).
+/// Nothing has reached the PGW or the SGW-U yet, so only local state goes: the
+/// session, and the UE if it has no other. Removed BEFORE the answer, so the MME's
+/// retry cannot find what is going (as `sxa_response::create_session_failed`).
+fn refuse_create_session(
+    server: &GtpcServer,
+    (peer, seq, mme_s11_teid): (SocketAddr, u32, u32),
+    cause: u8,
+    (ue_id, sess_id): (u64, Option<u64>),
+    why: &str,
+) {
+    match sess_id {
+        Some(sess_id) => abandon_established_session(sess_id, why),
+        None => {
+            let ctx = sgwc_self();
+            if ctx
+                .ue_find_by_id(ue_id)
+                .is_some_and(|ue| ue.sess_ids.is_empty())
+            {
+                ctx.ue_remove(ue_id);
+            }
+        }
+    }
+    send_cause_response(
+        server,
+        peer,
+        Gtp2MessageType::CreateSessionResponse,
+        mme_s11_teid,
+        seq,
+        cause,
+    );
 }
 
 /// What an S5/S8 Create Session Response has to continue (#52).
@@ -5928,6 +5958,100 @@ mod tests {
             .map(|(teid, lbi, _)| (*teid, *lbi))
             .collect();
         (cause_of(&rsp), deletes, ue_gone)
+    }
+
+    /// #2418 review R1, MAJOR 2: send the MME's Create Session Request for `imsi` to a
+    /// server whose request is refused before anything goes to the PGW; return the
+    /// cause, whether the UE is still here, and the change in the session count.
+    async fn a_create_session_refused_before_the_pgw(
+        server: &GtpcServer,
+        imsi: &[u8],
+        seq: u32,
+    ) -> (u8, bool, isize) {
+        let sock = client();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let sessions_before = sgwc_self().sess_count() as isize;
+        sock.send_to(&csr(seq, imsi).encode(), server.local_addr())
+            .unwrap();
+        let rsp = recv_s11(&sock).await.expect("the MME is answered");
+        assert_eq!(
+            rsp.header.message_type,
+            Gtp2MessageType::CreateSessionResponse as u8
+        );
+        let ue_left = sgwc_self().ue_find_by_imsi(imsi).is_some();
+        let sessions = sgwc_self().sess_count() as isize - sessions_before;
+        (cause_of(&rsp), ue_left, sessions)
+    }
+
+    /// #2418 review R1, MAJOR 2: a Create Session refused for want of a PGW leaves
+    /// neither its session nor its UE. Before, both stayed, counted against the limits,
+    /// and nothing removed them (the reviewer's probe P1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_refused_for_no_pgw_leaves_nothing_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        sgwc_self().set_pgw_s5c_peer(None);
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x99, 0x53];
+        let (cause, ue_left, sessions) =
+            a_create_session_refused_before_the_pgw(&server, &imsi, 0x9953).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::REMOTE_PEER_NOT_RESPONDING);
+        assert!(!ue_left, "the UE added for the refused request is gone");
+        assert_eq!(sessions, 0, "no session is left");
+    }
+
+    /// The same for a Create Session refused for want of a GTP-U address (73).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_refused_for_no_gtpu_address_leaves_nothing_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        let _pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        sgwc_self().set_gtpu_address(None);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x99, 0x54];
+        let (cause, ue_left, sessions) =
+            a_create_session_refused_before_the_pgw(&server, &imsi, 0x9954).await;
+        clear_after(&server, &imsi);
+        assert_eq!(cause, gtp_cause::NO_RESOURCES_AVAILABLE);
+        assert!(!ue_left, "the UE added for the refused request is gone");
+        assert_eq!(sessions, 0, "no session is left");
+    }
+
+    /// The same for a Create Session whose S5/S8 request cannot be sent (100): an
+    /// IPv6 PGW address on this IPv4 socket fails the send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_session_whose_s5_request_cannot_be_sent_leaves_nothing_here() {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        sgwc_self().set_pgw_s5c_peer(Some("[::1]:2123".parse().unwrap()));
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x99, 0x55];
+        let (cause, ue_left, sessions) =
+            a_create_session_refused_before_the_pgw(&server, &imsi, 0x9955).await;
+        clear_after(&server, &imsi);
+        sgwc_self().set_pgw_s5c_peer(None);
+        assert_eq!(cause, gtp_cause::REMOTE_PEER_NOT_RESPONDING);
+        assert!(!ue_left, "the UE added for the refused request is gone");
+        assert_eq!(sessions, 0, "no session is left");
     }
 
     /// #2378: an SGW-U that refuses a Create Session's establishment gets the MME a
