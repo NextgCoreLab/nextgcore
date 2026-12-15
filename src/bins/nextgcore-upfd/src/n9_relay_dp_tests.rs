@@ -57,7 +57,7 @@ fn pdr(pdr_id: u16, source_interface: u8, far_id: u32) -> DataPlanePdr {
         urr_ids: Vec::new(),
         outer_header_removal: Some(0),
         sdf_rules: None,
-        qfi: None,
+        qfis: Vec::new(),
     }
 }
 
@@ -526,7 +526,7 @@ async fn an_n9_g_pdu_its_core_pdr_misses_is_dropped_not_reflected_to_the_psa() {
     let session = r.dp.sessions.find_by_seid(SEID).unwrap();
     for p in session.pdrs.write().unwrap().iter_mut() {
         if p.pdr_id == 2 {
-            p.qfi = Some(5);
+            p.qfis = vec![5];
         }
     }
     let dl = PduSessionContainer::dl(QFI);

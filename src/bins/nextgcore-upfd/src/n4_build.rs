@@ -1550,7 +1550,10 @@ pub struct ParsedPdi {
     pub local_f_teid: Option<ParsedFTeid>,
     pub network_instance: Option<String>,
     pub ue_ip_address: Option<ParsedUeIpAddr>,
-    pub qfi: Option<u8>,
+    /// Every QFI IE of the PDI, in order: "Several IEs with the same IE type may be
+    /// present to provision a list of QFIs" (TS 29.244 Table 7.5.2.2-2). A packet
+    /// carrying any of them matches; none means any QFI.
+    pub qfis: Vec<u8>,
     /// #2392: every SDF Filter IE of the PDI, in order. A packet matches the PDI
     /// if it matches any of them (TS 29.244 Table 7.5.2.2-2 NOTE 4).
     pub sdf_filters: Vec<ParsedSdfFilter>,
@@ -1593,12 +1596,12 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         pdi.ue_ip_address = Some(ParsedUeIpAddr::parse(&ie.value)?);
     }
 
-    // QFI
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::QFI) {
-        if !ie.value.is_empty() {
-            pdi.qfi = Some(ie.value[0]);
-        }
-    }
+    // Every QFI, not the first one only (Table 7.5.2.2-2: a list of QFIs). The QFI
+    // is the low 6 bits of the octet (§8.2.89).
+    pdi.qfis = ParsedIe::find_all_ies(&ies, pfcp_ie::QFI)
+        .iter()
+        .filter_map(|ie| ie.value.first().map(|q| q & 0x3F))
+        .collect();
 
     // #2392: every SDF Filter, not the first one only (Table 7.5.2.2-2 NOTE 4).
     pdi.sdf_filters = ParsedIe::find_all_ies(&ies, pfcp_ie::SDF_FILTER)
@@ -3230,6 +3233,19 @@ mod tests {
 
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(flow_descriptions(&pdi), vec![Some(first), Some(second)]);
+    }
+
+    /// Every QFI IE of a PDI is read, in order, its low 6 bits (TS 29.244 Table
+    /// 7.5.2.2-2: a list of QFIs; §8.2.89). Before, only the first was read.
+    #[test]
+    fn every_qfi_of_a_pdi_is_read_2392() {
+        let mut pdi_data = build_pdi_ie_with_sdf(1, "permit out ip from any to assigned");
+        for q in [5u8, 0xC6] {
+            pdi_data.extend_from_slice(&pfcp_ie::QFI.to_be_bytes());
+            pdi_data.extend_from_slice(&1u16.to_be_bytes());
+            pdi_data.push(q);
+        }
+        assert_eq!(parse_pdi(&pdi_data).unwrap().qfis, vec![5, 6]);
     }
 
     // -- Uplink F-TEID allocation round-trip (CH / teid==0 request) --

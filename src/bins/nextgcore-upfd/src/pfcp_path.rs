@@ -15945,6 +15945,57 @@ mod tests {
         assert_eq!(dl_far_2392(&dp, upf_seid, &swapped), None, "not swapped");
     }
 
+    /// **#2392's class, for the QFI.** A PDI carrying several QFI IEs provisions a list
+    /// of QFIs (TS 29.244 Table 7.5.2.2-2: "Several IEs with the same IE type may be
+    /// present to provision a list of QFIs"), and an uplink G-PDU carrying any of them
+    /// matches the PDR. Before, only the first QFI was read, so a packet on the second
+    /// fell through to the session's other uplink PDR, its QER and URR.
+    #[tokio::test]
+    async fn a_packet_on_the_second_qfi_of_a_pdi_matches_the_pdr_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(
+            pfcp_ie::SOURCE_INTERFACE,
+            crate::data_plane::SRC_INTF_ACCESS,
+        );
+        pdi.add_f_teid(&crate::n4_build::FTeid {
+            teid: 0x1234,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+            ipv6: None,
+            choose: false,
+            choose_id: None,
+        });
+        pdi.add_u8(pfcp_ie::QFI, 5);
+        pdi.add_u8(pfcp_ie::QFI, 6);
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(0x40);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 50);
+        pdr.add_tlv(pfcp_ie::PDI, &pdi.build());
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            30,
+            &[(pfcp_ie::CREATE_PDR, pdr.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let packet = ipv4_packet_2392(17, [10, 45, 0, 42], 40000, [198, 51, 100, 1], 5000);
+        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(&packet);
+        let pdr_on = |qfi: u8| {
+            session
+                .match_tunnel_pdr(0x1234, tuple.as_ref(), Some(qfi))
+                .map(|m| m.pdr_id)
+        };
+        assert_eq!(pdr_on(5), Some(0x40), "the first QFI");
+        assert_eq!(pdr_on(6), Some(0x40), "the second QFI");
+        assert_eq!(pdr_on(7), Some(1), "another QFI takes PDR 1");
+    }
+
     /// A Session Establishment from CP SEID `cp_seid` carrying the `(IE type, body)`
     /// pairs after its Node ID and CP F-SEID; returns the response.
     async fn establish_2394(

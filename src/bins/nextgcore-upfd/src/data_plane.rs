@@ -917,9 +917,10 @@ pub struct DataPlanePdr {
     /// none (every packet matches), else a packet matches when it matches any of
     /// them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4).
     pub sdf_rules: Option<Vec<nextgcore_ipfw::IpfwRule>>,
-    /// QFI from the PDI (TS 29.244 8.2.89) — when set, an uplink G-PDU must
-    /// carry the same QFI in its PDU Session Container to match this PDR
-    pub qfi: Option<u8>,
+    /// The PDI's QFIs (TS 29.244 8.2.89, Table 7.5.2.2-2: a list) — when there
+    /// are any, an uplink G-PDU carrying a QFI in its PDU Session Container must
+    /// carry one of them to match this PDR
+    pub qfis: Vec<u8>,
 }
 
 /// The PDR a packet matched (#1450): see [`DataPlaneSession::match_tunnel_pdr`].
@@ -3381,8 +3382,8 @@ impl DataPlaneSession {
             }
             // QFI matching (TS 29.244 7.5.2.2): a PDI with a QFI only matches
             // packets carrying the same QFI
-            if let (Some(pdr_qfi), Some(qfi)) = (pdr.qfi, pkt_qfi) {
-                if pdr_qfi != qfi {
+            if let Some(qfi) = pkt_qfi {
+                if !pdr.qfis.is_empty() && !pdr.qfis.contains(&qfi) {
                     continue;
                 }
             }
@@ -5507,7 +5508,7 @@ impl DataPlane {
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0), // GTP-U/UDP/IPv4
                 sdf_rules: None,               // match all
-                qfi: None,
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -5518,7 +5519,7 @@ impl DataPlane {
                 urr_ids: Vec::new(),
                 outer_header_removal: None,
                 sdf_rules: None, // match all
-                qfi: None,
+                qfis: Vec::new(),
             },
         ];
         pdrs.sort_by_key(|p| p.precedence);
@@ -7285,7 +7286,7 @@ mod tests {
             urr_ids: Vec::new(),
             outer_header_removal: None,
             sdf_rules: None,
-            qfi: None,
+            qfis: Vec::new(),
         };
         *session.pdrs.write().unwrap() = vec![
             pdr(1, &[1, 2]),
@@ -7365,7 +7366,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: None,
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -7392,7 +7393,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: Some(vec![rule]),
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -7420,7 +7421,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: Some(vec![rule]),
-                qfi: None,
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -7431,7 +7432,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: None, // wildcard
-                qfi: None,
+                qfis: Vec::new(),
             },
         ]);
         // TCP packet — doesn't match UDP SDF rule, falls through to wildcard
@@ -7459,7 +7460,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: None,
-                qfi: None,
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 1,
@@ -7470,7 +7471,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: None,
-                qfi: None,
+                qfis: Vec::new(),
             },
         ]);
         // Should match pdr_id=2 first (it's at index 0) even though higher precedence number
@@ -7491,7 +7492,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: None,
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         let result = session.match_pdr_with_packet(SRC_INTF_CORE, None, None);
         assert!(result.is_none());
@@ -7593,7 +7594,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: None,
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         session.fars.write().unwrap().insert(
             2,
@@ -7651,7 +7652,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: None,
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         // A Core PDR is invisible to an Access (uplink) lookup.
         assert!(session
@@ -7838,7 +7839,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: None,
-                qfi: Some(5),
+                qfis: vec![5],
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -7849,7 +7850,7 @@ mod tests {
                 urr_ids: vec![],
                 outer_header_removal: None,
                 sdf_rules: None,
-                qfi: None,
+                qfis: Vec::new(),
             },
         ]);
         // Packet with QFI 9 must skip the QFI=5 PDR and hit the wildcard
@@ -7873,7 +7874,7 @@ mod tests {
             urr_ids: vec![],
             outer_header_removal: None,
             sdf_rules: Some(vec![rule]),
-            qfi: None,
+            qfis: Vec::new(),
         }]);
         // Without packet info an SDF-filtered PDR must NOT match
         assert!(session
@@ -8204,7 +8205,7 @@ mod tests {
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0),
                 sdf_rules: None,
-                qfi: None,
+                qfis: Vec::new(),
             },
         );
         session.pdr_teids.write().unwrap().insert(0x55, 0x833);

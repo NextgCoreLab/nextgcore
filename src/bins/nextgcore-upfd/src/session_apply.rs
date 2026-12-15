@@ -97,7 +97,7 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
         urr_ids: p.urr_ids.clone(),
         outer_header_removal: p.outer_header_removal,
         sdf_rules,
-        qfi: p.pdi.qfi,
+        qfis: p.pdi.qfis.clone(),
     }
 }
 
@@ -131,7 +131,7 @@ fn apply_update_pdr(pdr: &mut data_plane::DataPlanePdr, u: &crate::n4_build::Par
         let fresh = data_plane_pdr_from_parsed(&parsed);
         pdr.source_interface = fresh.source_interface;
         pdr.sdf_rules = fresh.sdf_rules;
-        pdr.qfi = fresh.qfi;
+        pdr.qfis = fresh.qfis;
     }
     if let Some(ohr) = u.outer_header_removal {
         pdr.outer_header_removal = ohr;
