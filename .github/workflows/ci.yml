@@ -970,26 +970,29 @@ jobs:
         # Every nextgcore and nextgsim image of a demo stack takes its tag from
         # NEXTGCORE_TAG / NEXTGSIM_TAG, so a stack built from one checkout runs
         # that checkout's images, not whatever another one last tagged :latest.
-        # Rendered with both set; a planted :latest image runs first, so a
+        # Rendered with both set to ci-pinned: any other tag (:latest, one
+        # written into the file) or none fails. Planted images run first, so a
         # check that silently stopped matching fails.
         working-directory: nextgcore/docker/rust
         run: |
           set -euo pipefail
-          latest() { # <compose file> -> each nextgcore/nextgsim image left at :latest
+          latest() { # <compose file> -> each nextgcore/nextgsim image not at :ci-pinned
             local m
             m="$(NEXTGCORE_TAG=ci-pinned NEXTGSIM_TAG=ci-pinned docker compose -f "$1" config --format json)" || return 1
             printf '%s' "$m" | jq -r '.services[].image // empty' \
-              | { grep -E '^(nextgcore-rust/|nextgsim-)[^:/]*:latest$' || true; }
+              | { grep -E '^(nextgcore-rust/|nextgsim-)' || true; } | { grep -vE ':ci-pinned$' || true; }
           }
-          planted="$RUNNER_TEMP/planted-latest.yml"
-          printf 'services:\n  x:\n    image: nextgcore-rust/amf:latest\n' > "$planted"
-          [ -n "$(latest "$planted")" ] || { echo "::error::the check missed a planted :latest image"; exit 1; }
+          for img in nextgcore-rust/amf:latest nextgcore-rust/amf nextgsim-ue:rb-slot4; do
+            planted="$RUNNER_TEMP/planted-tag.yml"
+            printf 'services:\n  x:\n    image: %s\n  y:\n    image: nextgsim-gnb:${NEXTGSIM_TAG}\n' "$img" > "$planted"
+            [ "$(latest "$planted")" = "$img" ] || { echo "::error::the check missed a planted $img"; exit 1; }
+          done
           n=0
           for f in docker-compose.demo*.yml; do
             [ -e "$f" ] || continue
             hits="$(latest "$f")" || { echo "::error::docker compose config failed on $f"; exit 1; }
             if [ -n "$hits" ]; then
-              echo "::error::$f runs these at :latest whatever NEXTGCORE_TAG / NEXTGSIM_TAG say:"; echo "$hits"; exit 1
+              echo "::error::$f runs these at a tag NEXTGCORE_TAG / NEXTGSIM_TAG do not set:"; echo "$hits"; exit 1
             fi
             echo "$f: every nextgcore and nextgsim image takes NEXTGCORE_TAG / NEXTGSIM_TAG"
             n=$((n + 1))
