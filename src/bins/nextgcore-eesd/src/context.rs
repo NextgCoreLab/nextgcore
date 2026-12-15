@@ -608,7 +608,10 @@ impl EesContext {
         if updated.eas_prof.eas_id != old_eas_id {
             return Err(UpdateError::IdImmutable);
         }
-        if updated.eas_prof.eas_id.trim().is_empty() || updated.eas_prof.end_pt.is_empty() {
+        if updated.eas_prof.eas_id.trim().is_empty()
+            || updated.eas_prof.end_pt.is_empty()
+            || updated.eas_prof.validate().is_err()
+        {
             return Err(UpdateError::Invalid);
         }
         updated.registration_id = Some(registration_id.to_string());

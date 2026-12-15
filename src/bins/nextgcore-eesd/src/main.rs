@@ -1168,6 +1168,10 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         );
     }
+    // #2317: the schema's own constraints on the profile.
+    if let Err(why) = reg.eas_prof.validate() {
+        return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
+    }
 
     // eesd-11: negotiate suppFeat (echoed in the 201 body).
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
@@ -1239,6 +1243,9 @@ async fn handle_eas_update(registration_id: &str, request: &SbiRequest) -> SbiRe
             "Mandatory IE easProf.easId/endPt missing",
             Some(cause::MANDATORY_IE_MISSING),
         );
+    }
+    if let Err(why) = reg.eas_prof.validate() {
+        return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
     }
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
@@ -8694,6 +8701,196 @@ mod tests {
                 .contains("OPTIONAL_IE_INCORRECT"));
         }
         assert_eq!(e3_targets(&ids), unchanged);
+        auth::clear_auth_jwks();
+    }
+
+    // ---- #2317: EASProfile carries every member of its schema ----------------
+
+    /// Every `EASProfile` member of `TS29558_Eees_EASRegistration.yaml`, in
+    /// the spec's shapes (a hand-written body, not one built from our types).
+    const FULL_EAS_PROFILE_2317: &str = r#"{
+        "easId":"eas-full-2317.example.com",
+        "endPt":{"fqdn":"eas-full-2317.example.com","ipv4Addrs":["198.51.100.17"]},
+        "allowedPlmnId":{"mcc":"001","mnc":"01"},
+        "allowedPlmnIds":[{"mcc":"001","mnc":"01"},{"mcc":"001","mnc":"02","nid":"000007ed9d5"}],
+        "easBdlInfos":[{"bdlType":"DIRECT","bdlId":"bdl-1","easIdsList":["eas-a","eas-b"],
+                        "easBdlReqs":{"coordinatedEasDisc":true},"mainEasId":"eas-a"}],
+        "acIds":["ac-full-2317"],
+        "provId":"asp-2317",
+        "type":"V2X",
+        "scheds":[{"daysOfWeek":[1,2,3,4,5],"timeOfDayStart":"08:00:00","timeOfDayEnd":"18:00:00+01:00"}],
+        "svcArea":{"topServAr":{"tais":[{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000001"}],
+                                "ncgis":[{"plmnId":{"mcc":"001","mnc":"01"},"nrCellId":"000000001"}],
+                                "plmnIds":[{"mcc":"001","mnc":"01"}]},
+                   "geoServAr":{"geoArs":[{"shape":"POINT","point":{"lon":13.4,"lat":52.5}}],
+                                "civicAddrs":[{"country":"DE","A1":"Berlin"}]}},
+        "svcKpi":{"maxReqRate":100,"maxRespTime":10,"avail":99,"avlComp":50,"avlGraComp":5,
+                  "avlMem":1024,"avlStrg":2048,"connBand":"100 Mbps"},
+        "permLvl":["GOLD","SILVER"],
+        "easFeats":["feat-a"],
+        "appLocs":[{"dnai":"dnai-2317","routeProfId":"rp-1"}],
+        "svcContSupp":["EEC_INITIATED","EAS_DECIDED"],
+        "svcContSuppExt1":[{"bdlType":"PROXY","bdlId":"bdl-2"}],
+        "transContSupp":{"transProtocs":["QUIC","TCP_TLS"]},
+        "avlRep":3600,
+        "statusVal":"ENABLED",
+        "genCtxDur":5,
+        "easSyncSupp":true,
+        "assoDevList":[{"devInfo":"joystick-7","devType":"JOY_STICK"}]
+    }"#;
+
+    /// #2317: a registration carrying every `EASProfile` member is stored and
+    /// read back member for member (GET), and discovery returns it whole.
+    /// Before, `allowedPlmnId(s)`, `easBdlInfos`, `permLvl`, `appLocs`,
+    /// `transContSupp`, `avlRep`, `genCtxDur`, `easSyncSupp` and `assoDevList`
+    /// were dropped, and the spec-shaped `svcArea` (`topServAr`/`geoServAr`)
+    /// came back empty.
+    ///
+    /// REVERT-VERIFIED: with `perm_lvl` given `#[serde(skip)]` (dropped as
+    /// before), the GET body lacks `permLvl` and the round-trip assertion
+    /// fails.
+    #[test]
+    fn every_eas_profile_member_round_trips_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let prof: serde_json::Value = serde_json::from_str(FULL_EAS_PROFILE_2317).unwrap();
+        let req = SbiRequest::post(EASREG_REGISTRATIONS_PATH)
+            .with_header(
+                "Authorization",
+                bearer(&sk, "k1", auth::SCOPE_EASREGISTRATION),
+            )
+            .with_body(format!(r#"{{"easProf":{prof}}}"#), "application/json");
+        let resp = block_on(ees_sbi_request_handler(req));
+        assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        let loc = resp.http.get_header("location").cloned().unwrap();
+
+        let req = SbiRequest::get(loc).with_header(
+            "Authorization",
+            bearer(&sk, "k1", auth::SCOPE_EASREGISTRATION),
+        );
+        let resp = block_on(ees_sbi_request_handler(req));
+        assert_eq!(resp.status, 200);
+        let got: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            got["easProf"], prof,
+            "every member is stored and returned as sent"
+        );
+
+        let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+            .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EASDISCOVERY))
+            .with_body(
+                r#"{"requestorId":"eec-2317","easDiscoveryFilter":{"easChars":[{"easId":"eas-full-2317.example.com"}]}}"#,
+                "application/json",
+            );
+        let resp = block_on(ees_sbi_request_handler(req));
+        assert_eq!(resp.status, 200);
+        let found: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(found["discoveredEas"][0]["eas"], prof);
+        auth::clear_auth_jwks();
+    }
+
+    /// #2317: the schema's constraints on an `EASProfile` are enforced on
+    /// create, replace and merge-patch: `type`/`flexEasType` and
+    /// `status`/`statusVal` are mutually exclusive, `svcContSuppExt1` needs
+    /// `svcContSupp`, an `EASBundleInfo` needs `bdlId` or `easIdsList`, and a
+    /// schedule's day and times must be valid.
+    ///
+    /// REVERT-VERIFIED: with the `status`/`statusVal` check removed from
+    /// `EasProfile::validate`, the registration carrying both is accepted and
+    /// its 400 assertion fails.
+    #[test]
+    fn an_eas_profile_breaking_its_schema_is_refused_2317() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let send = |method: &str, path: &str, body: String| -> SbiResponse {
+            let req = match method {
+                "POST" => SbiRequest::post(path),
+                "PUT" => SbiRequest::put(path),
+                _ => SbiRequest::patch(path),
+            };
+            let ct = if method == "PATCH" {
+                "application/merge-patch+json"
+            } else {
+                "application/json"
+            };
+            let req = req
+                .with_header(
+                    "Authorization",
+                    bearer(&sk, "k1", auth::SCOPE_EASREGISTRATION),
+                )
+                .with_body(body, ct);
+            block_on(ees_sbi_request_handler(req))
+        };
+        const BASE: &str = r#""easId":"eas-bad-2317","endPt":{"fqdn":"eas-bad-2317"}"#;
+        for extra in [
+            r#""status":"up","statusVal":"ENABLED""#,
+            r#""type":"V2X","flexEasType":"robots""#,
+            r#""svcContSuppExt1":[{"bdlType":"PROXY","bdlId":"b"}]"#,
+            r#""easBdlInfos":[{"bdlType":"DIRECT"}]"#,
+            r#""scheds":[{"daysOfWeek":[8]}]"#,
+            r#""scheds":[{"timeOfDayStart":"25:00:00"}]"#,
+        ] {
+            let resp = send(
+                "POST",
+                EASREG_REGISTRATIONS_PATH,
+                format!(r#"{{"easProf":{{{BASE},{extra}}}}}"#),
+            );
+            assert_eq!(resp.status, 400, "{extra}");
+            assert!(
+                resp.http
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("MANDATORY_IE_INCORRECT"),
+                "{extra}: {:?}",
+                resp.http.content
+            );
+        }
+
+        let resp = send(
+            "POST",
+            EASREG_REGISTRATIONS_PATH,
+            format!(r#"{{"easProf":{{{BASE},"status":"up"}}}}"#),
+        );
+        assert_eq!(resp.status, 201);
+        let loc = resp.http.get_header("location").cloned().unwrap();
+        // Replace with both: refused.
+        let put = send(
+            "PUT",
+            &loc,
+            format!(r#"{{"easProf":{{{BASE},"status":"up","statusVal":"ENABLED"}}}}"#),
+        );
+        assert_eq!(put.status, 400);
+        // Adding statusVal by merge-patch while status stays: refused; with
+        // status removed (null) in the same patch: accepted.
+        assert_eq!(
+            send(
+                "PATCH",
+                &loc,
+                r#"{"easProf":{"statusVal":"ENABLED"}}"#.into()
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            send(
+                "PATCH",
+                &loc,
+                r#"{"easProf":{"status":null,"statusVal":"ENABLED"}}"#.into()
+            )
+            .status,
+            200
+        );
         auth::clear_auth_jwks();
     }
 }

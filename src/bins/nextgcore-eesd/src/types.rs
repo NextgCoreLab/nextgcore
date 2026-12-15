@@ -4,11 +4,9 @@
 //! replace the bespoke flat JSON shape the EES previously parsed. Field naming
 //! follows `TS29558_Eees_EASRegistration.yaml`.
 //!
-//! Scope note (bounded chunk eesd-02/03): the EAS Registration data model is
-//! implemented here. The full fidelity of `ServiceArea` (TS 29.558
-//! GeographicalServiceArea) and the discovery request/response model
-//! (`EasDiscoveryReq`/`EasDiscoveryResp`, eesd-05) are intentionally DEFERRED;
-//! nested geo/cell structures are carried as passthrough `serde_json::Value`.
+//! `EASProfile` carries every member of its schema (#2317). Leaf types from
+//! other specs (cell and tracking-area identities, geographic areas, PLMN
+//! identities, ...) are carried as `serde_json::Value` and compared as such.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +33,16 @@ pub struct EasRegistration {
     pub registration_id: Option<String>,
 }
 
-/// TS 29.558 §8.1.5.2.3 `EASProfile`.
+/// TS 29.558 §8.1.5.2.3 `EASProfile` (`TS29558_Eees_EASRegistration.yaml`
+/// `EASProfile`): every member of the schema. Required: `easId`, `endPt`;
+/// `type`/`flexEasType` and `status`/`statusVal` are mutually exclusive
+/// ([`EasProfile::validate`]).
+///
+/// #2317/#2318: the profile is what discovery returns and what its filters
+/// and notifications compare, so a member dropped here was invisible to both.
+/// Members whose types come from other specs and that nothing here compares
+/// (`PlmnIdNid`, `RouteToLocation`, `AssociatedDevice`, `EASBdlReqs`) are kept
+/// as JSON values, which round-trips them unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EasProfile {
@@ -44,47 +51,205 @@ pub struct EasProfile {
     pub eas_id: String,
     /// EAS endpoint (mandatory).
     pub end_pt: EndPoint,
-    /// EAS provider identifier (optional).
+    /// `allowedPlmnId` — a PLMN (`PlmnIdNid`) allowed to use the EAS.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prov_id: Option<String>,
-    /// EAS category/type (optional). Wire field name is `type`.
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub eas_type: Option<String>,
-    /// Vendor-specific flexible EAS type (optional).
+    pub allowed_plmn_id: Option<serde_json::Value>,
+    /// `allowedPlmnIds` — the PLMNs (`PlmnIdNid`) allowed to use the EAS.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flex_eas_type: Option<String>,
+    pub allowed_plmn_ids: Option<Vec<serde_json::Value>>,
+    /// `easBdlInfos` — the EAS bundles the EAS belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_bdl_infos: Option<Vec<EasBundleInfo>>,
     /// Application client identifiers served by this EAS (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ac_ids: Option<Vec<String>>,
+    /// EAS provider identifier (optional).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prov_id: Option<String>,
+    /// EAS category (`EASCategory`: `UAS`, `V2X`, `APP_ENABLER`, `OTHER`;
+    /// open). Wire field name is `type`.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub eas_type: Option<String>,
+    /// EAS type with a flexible value set (optional).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flex_eas_type: Option<String>,
+    /// `scheds` — the availability schedule (`ScheduledCommunicationTime`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheds: Option<Vec<ScheduledCommunicationTime>>,
     /// Service area the EAS serves (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svc_area: Option<ServiceArea>,
     /// Service KPIs (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svc_kpi: Option<EasServiceKpi>,
-    // #2317: the members below are what an `EasDynamicInfoFilterData` flag
-    // watches (TS 24.558 Table 6.3.5.2.10-1). They were dropped on
-    // registration, so a change in them could never be noticed, let alone
-    // notified. Nested types from other specs stay passthrough JSON.
-    /// `scheds` — the availability schedule (`easSchedule` flag).
+    /// `permLvl` — the service permission levels the EAS supports
+    /// (`PermissionLevel`: `TRIAL`, `GOLD`, `SILVER`, `OTHER`; open).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scheds: Option<Vec<serde_json::Value>>,
-    /// `easFeats` — service features (`easFeature` flag).
+    pub perm_lvl: Option<Vec<String>>,
+    /// `easFeats` — service features.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_feats: Option<Vec<String>>,
-    /// `svcContSupp` — supported ACR scenarios (`svcCont` flag).
+    /// `appLocs` — DNAIs and N6 traffic information (`RouteToLocation`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_locs: Option<Vec<serde_json::Value>>,
+    /// `svcContSupp` — supported ACR scenarios.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svc_cont_supp: Option<Vec<String>>,
-    /// `svcContSuppExt1` — bundled-ACR ability (`svcCont` flag).
+    /// `svcContSuppExt1` — the bundles for which the EAS handles bundled
+    /// coordinated ACRs; only together with `svcContSupp`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub svc_cont_supp_ext1: Option<Vec<serde_json::Value>>,
-    /// `status` — free-text EAS status (`easStatus` flag); never together
-    /// with `statusVal` (yaml `not: required: [status, statusVal]`).
+    pub svc_cont_supp_ext1: Option<Vec<EasBundleInfo>>,
+    /// `transContSupp` — seamless transport-layer service continuity support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trans_cont_supp: Option<TransContSuppDetails>,
+    /// `avlRep` — the availability reporting period (`DurationSec`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avl_rep: Option<u64>,
+    /// `status` — free-text EAS status; never together with `statusVal`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// `statusVal` — the `EASStatus` enumeration (`ENABLED`, `DISABLED`, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_val: Option<String>,
+    /// `genCtxDur` — the application context generation duration
+    /// (`DurationSec`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gen_ctx_dur: Option<u64>,
+    /// `easSyncSupp` — content synchronization between EASs is supported
+    /// (default `false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_sync_supp: Option<bool>,
+    /// `assoDevList` — devices associated with the UE (`AssociatedDevice`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asso_dev_list: Option<Vec<serde_json::Value>>,
+}
+
+/// `EASBundleInfo` (`TS29558_Eees_EASRegistration.yaml`): `bdlType`
+/// required, and at least one of `bdlId`/`easIdsList`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EasBundleInfo {
+    /// `BdlType` (`DIRECT`, `PROXY`; open).
+    pub bdl_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bdl_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_ids_list: Option<Vec<String>>,
+    /// `EASBdlReqs` (kept as JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_bdl_reqs: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_eas_id: Option<String>,
+}
+
+impl EasBundleInfo {
+    /// The yaml's `anyOf: [required: [bdlId], required: [easIdsList]]`.
+    fn validate(&self) -> Result<(), String> {
+        if self.bdl_type.trim().is_empty() {
+            return Err("EASBundleInfo.bdlType is empty".into());
+        }
+        let has_id = self.bdl_id.as_deref().is_some_and(|i| !i.trim().is_empty());
+        let has_list = self.eas_ids_list.as_ref().is_some_and(|l| !l.is_empty());
+        if !has_id && !has_list {
+            return Err("EASBundleInfo carries neither bdlId nor easIdsList".into());
+        }
+        Ok(())
+    }
+}
+
+/// `TransContSuppDetails` (`TS29558_Eees_EASRegistration.yaml`):
+/// `transProtocs` (`TransportProtocol`: `QUIC`, `TCP`, `TCP_TLS`; open)
+/// required.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TransContSuppDetails {
+    pub trans_protocs: Vec<String>,
+}
+
+/// TS 29.122 `ScheduledCommunicationTime`: the days (`DayOfWeek`, 1 = Monday
+/// .. 7 = Sunday; absent = every day) and the time of day (`TimeOfDay`,
+/// `hh:mm:ss` with an optional UTC offset; absent start = 00:00, absent end
+/// = 24:00) at which the EAS is available.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledCommunicationTime {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_of_week: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day_end: Option<String>,
+}
+
+impl EasProfile {
+    /// The schema constraints serde does not enforce (`EASProfile` `allOf`
+    /// and the `EASBundleInfo` `anyOf`). `Err` is the 400 detail.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.eas_type.is_some() && self.flex_eas_type.is_some() {
+            return Err("easProf.type and easProf.flexEasType are mutually exclusive".into());
+        }
+        if self.status.is_some() && self.status_val.is_some() {
+            return Err("easProf.status and easProf.statusVal are mutually exclusive".into());
+        }
+        if self.svc_cont_supp_ext1.is_some() && self.svc_cont_supp.is_none() {
+            return Err("easProf.svcContSuppExt1 is present without svcContSupp".into());
+        }
+        for b in self
+            .eas_bdl_infos
+            .iter()
+            .chain(self.svc_cont_supp_ext1.iter())
+            .flatten()
+        {
+            b.validate().map_err(|e| format!("easProf: {e}"))?;
+        }
+        for s in self.scheds.iter().flatten() {
+            if s.days_of_week
+                .iter()
+                .flatten()
+                .any(|d| !(1..=7).contains(d))
+                || [&s.time_of_day_start, &s.time_of_day_end]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| parse_time_of_day(t).is_none())
+            {
+                return Err("easProf.scheds carries an invalid DayOfWeek or TimeOfDay".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// TS 29.122 `TimeOfDay` (`hh:mm:ss`, optionally with a `Z` or `±hh:mm`
+/// offset) as seconds after midnight UTC, in `-86400..2*86400`.
+pub(crate) fn parse_time_of_day(t: &str) -> Option<i64> {
+    let (clock, offset) = match t.find(['+', '-', 'Z']) {
+        Some(i) => (&t[..i], &t[i..]),
+        None => (t, ""),
+    };
+    let mut parts = clock.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next().map_or(Some(0.0), |x| x.parse().ok())?;
+    if parts.next().is_some()
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0.0..61.0).contains(&sec)
+    {
+        return None;
+    }
+    let off = match offset {
+        "" | "Z" => 0,
+        o => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            let (oh, om) = o[1..].split_once(':')?;
+            let (oh, om): (i64, i64) = (oh.parse().ok()?, om.parse().ok()?);
+            if !(0..24).contains(&oh) || !(0..60).contains(&om) {
+                return None;
+            }
+            sign * (oh * 3600 + om * 60)
+        }
+    };
+    Some(h * 3600 + m * 60 + sec as i64 - off)
 }
 
 /// `EASStatus` value reported for an EAS that is no longer available.
@@ -202,21 +367,52 @@ pub struct EasServiceKpi {
     pub conn_band: Option<String>,
 }
 
-/// `ServiceArea` (TS 29.558) — simplified subset. The full GeographicalService
-/// Area / Ncgi / Tai models are DEFERRED (eesd-05/13); nested entries are
-/// carried as passthrough JSON values to preserve the wire body losslessly.
+/// TS 29.558 `ServiceArea` (`TS29558_Eecs_EESRegistration.yaml`): a
+/// topological and/or a geographical service area.
+///
+/// #2317: this was a flat `{tais, ncgis, geoArea}` the schema does not have,
+/// so a conformant `svcArea` deserialised to an empty area and was stored as
+/// one. The leaf types (`Ecgi`, `Ncgi`, `Tai`, `PlmnIdNid`, `GeographicArea`,
+/// `CivicAddress`) are kept as JSON values and compared as such.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceArea {
-    /// Tracking Area Identities (passthrough; full `Tai` model deferred).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tais: Option<Vec<serde_json::Value>>,
-    /// NR Cell Global Identities (passthrough; full `Ncgi` model deferred).
+    pub top_serv_ar: Option<TopologicalServiceArea>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo_serv_ar: Option<GeographicalServiceArea>,
+}
+
+/// TS 29.558 `TopologicalServiceArea`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TopologicalServiceArea {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecgis: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ncgis: Option<Vec<serde_json::Value>>,
-    /// Geographic area (passthrough; full `GeographicArea` model deferred).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub geo_area: Option<serde_json::Value>,
+    pub tais: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plmn_ids: Option<Vec<serde_json::Value>>,
+}
+
+/// TS 29.558 `GeographicalServiceArea`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GeographicalServiceArea {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo_ars: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub civic_addrs: Option<Vec<serde_json::Value>>,
+}
+
+/// Whether two optional lists of opaque JSON leaves share an element.
+fn lists_overlap(x: &Option<Vec<serde_json::Value>>, y: &Option<Vec<serde_json::Value>>) -> bool {
+    match (x, y) {
+        (Some(x), Some(y)) => x.iter().any(|e| y.contains(e)),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,22 +687,24 @@ impl EasCharacteristics {
     }
 }
 
-/// Overlap test for two `ServiceArea`s: any shared TAI, any shared NCGI, or an
-/// equal `geoArea`. The nested entries are compared as opaque JSON values
-/// (the full `Tai`/`Ncgi`/`GeographicArea` models are passthrough, eesd-13).
+/// Overlap test for two `ServiceArea`s: a shared cell (ECGI/NCGI) or TAI, or
+/// a shared geographic area or civic address.
 pub fn service_area_overlap(a: &ServiceArea, b: &ServiceArea) -> bool {
-    fn list_overlap(
-        x: &Option<Vec<serde_json::Value>>,
-        y: &Option<Vec<serde_json::Value>>,
-    ) -> bool {
-        match (x, y) {
-            (Some(x), Some(y)) => x.iter().any(|e| y.contains(e)),
-            _ => false,
+    let top = match (&a.top_serv_ar, &b.top_serv_ar) {
+        (Some(x), Some(y)) => {
+            lists_overlap(&x.tais, &y.tais)
+                || lists_overlap(&x.ncgis, &y.ncgis)
+                || lists_overlap(&x.ecgis, &y.ecgis)
         }
-    }
-    list_overlap(&a.tais, &b.tais)
-        || list_overlap(&a.ncgis, &b.ncgis)
-        || (a.geo_area.is_some() && a.geo_area == b.geo_area)
+        _ => false,
+    };
+    let geo = match (&a.geo_serv_ar, &b.geo_serv_ar) {
+        (Some(x), Some(y)) => {
+            lists_overlap(&x.geo_ars, &y.geo_ars) || lists_overlap(&x.civic_addrs, &y.civic_addrs)
+        }
+        _ => false,
+    };
+    top || geo
 }
 
 /// TS 24.558 `EasDiscoveryResp` — body of a successful `GetEASDiscInfo`.
@@ -652,7 +850,8 @@ impl EasDynamicInfoFilterData {
             || (on(self.svc_kpi) && old.svc_kpi != new.svc_kpi)
             || (on(self.svc_cont)
                 && (old.svc_cont_supp != new.svc_cont_supp
-                    || old.svc_cont_supp_ext1 != new.svc_cont_supp_ext1))
+                    || old.svc_cont_supp_ext1 != new.svc_cont_supp_ext1
+                    || old.trans_cont_supp != new.trans_cont_supp))
     }
 }
 
@@ -1268,18 +1467,10 @@ mod tests {
     /// eesd-05: service-area overlap (shared TAI) gates discovery.
     #[test]
     fn test_service_area_overlap() {
-        let a = ServiceArea {
-            tais: Some(vec![serde_json::json!({"tac":"000001"})]),
-            ..Default::default()
+        let area = |tac: &str| -> ServiceArea {
+            serde_json::from_value(serde_json::json!({"topServAr":{"tais":[{"tac":tac}]}})).unwrap()
         };
-        let b = ServiceArea {
-            tais: Some(vec![serde_json::json!({"tac":"000001"})]),
-            ..Default::default()
-        };
-        let c = ServiceArea {
-            tais: Some(vec![serde_json::json!({"tac":"000002"})]),
-            ..Default::default()
-        };
+        let (a, b, c) = (area("000001"), area("000001"), area("000002"));
         assert!(service_area_overlap(&a, &b));
         assert!(!service_area_overlap(&a, &c));
     }
