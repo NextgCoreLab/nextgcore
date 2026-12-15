@@ -7173,6 +7173,28 @@ mod tests {
         m
     }
 
+    /// The (message type, sequence number) of each GTPv2-C message `sock` receives
+    /// until it has been quiet for `ms`.
+    async fn s11_received_until_quiet(sock: &UdpSocket, ms: u64) -> Vec<(u8, u32)> {
+        let sock = sock.try_clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            sock.set_read_timeout(Some(Duration::from_millis(ms)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok((len, _)) = sock.recv_from(&mut buf) {
+                let mut bytes = Bytes::copy_from_slice(&buf[..len]);
+                if let Ok(m) = Gtp2Message::decode(&mut bytes) {
+                    got.push((m.header.message_type, m.header.sequence_number));
+                }
+            }
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            got
+        })
+        .await
+        .unwrap()
+    }
+
     /// Whether `sock` receives a GTPv2-C message within `ms`.
     async fn quiet_for(sock: &UdpSocket, ms: u64) -> bool {
         let sock = sock.try_clone().unwrap();
@@ -9180,6 +9202,137 @@ mod tests {
         ctx.ue_remove(ue.id);
         sgwc_self().set_pgw_s5c_peer(None);
         server.close();
+    }
+
+    /// #2377: the PGW's retransmission lands while a request leaving PENDING is being
+    /// answered, between the take and the answer's caching: on the PFCP path when
+    /// the SGW-U refuses the install (`installed`), or on the S11 retransmission
+    /// thread when the MME never answers (`mme_silent`). Before, the request was then
+    /// in neither PENDING nor the response cache, so the retransmission missed both
+    /// of `handle_datagram`'s cache looks and `in_flight`, and was carried out a second
+    /// time: a second install at the SGW-U and a Create Bearer Request to the MME for
+    /// a request the PGW is told failed (TS 29.274 §7.6: "a single GTP message with an
+    /// expected reply shall be answered with a single GTP reply").
+    async fn a_retransmission_while_pending_is_left(
+        refuse_install: bool,
+        imsi: [u8; 7],
+        csr_seq: u32,
+        cbr_seq: u32,
+    ) {
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        crate::dedicated_bearer::clear_for_test();
+        crate::context::clear_race_points();
+        // The first modification (the install) refused, or accepted; the rest accepted.
+        let script = if refuse_install {
+            vec![(
+                crate::sxa_handler::pfcp_cause::NO_RESOURCES_AVAILABLE,
+                Duration::ZERO,
+            )]
+        } else {
+            Vec::new()
+        };
+        let sgwu = stand_in_sgwu_scripted(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+            script,
+            0x5555_0001,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        // T3 100 ms, N3 1: the silent MME's transaction runs out within a second.
+        let server = test_server(&ambient, 100, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        let _ = created_session(&server, &mme, &imsi, csr_seq).await;
+        let ctx = sgwc_self();
+        let sess = ctx
+            .ue_find_by_imsi(&imsi)
+            .map(|ue| ctx.sess_list_for_ue(ue.id).remove(0))
+            .expect("the session");
+        let cbr = dedicated_cbr(sess.sgw_s5c_teid, cbr_seq, 0x0BEE_2377)
+            .encode()
+            .to_vec();
+        // At the take: the PGW retransmits, and the S11 receive thread handles it
+        // before the answer goes.
+        let (sock, seen, to) = (pgw.sock.clone(), pgw.seen.clone(), server.local_addr());
+        let retransmitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handled = retransmitted.clone();
+        let datagram = cbr.clone();
+        crate::context::on_race_point("create_bearer_taken", move || {
+            handled.store(
+                pgw_sends_then_echo(&sock, &seen, to, &datagram),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+        pgw.sock.send_to(&cbr, server.local_addr()).await.unwrap();
+        let answered =
+            eventually(|| !pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse).is_empty()).await;
+        // What reached the MME, with whatever the retransmission set off given the time
+        // to show: the S11 sequence number of each Create Bearer Request (the
+        // original's T3 retransmission carries the original's).
+        let at_mme = s11_received_until_quiet(&mme, 500).await;
+        let mut relayed: Vec<u32> = at_mme
+            .iter()
+            .filter(|(t, _)| *t == Gtp2MessageType::CreateBearerRequest as u8)
+            .map(|(_, seq)| *seq)
+            .collect();
+        relayed.sort_unstable();
+        relayed.dedup();
+        let answers: Vec<(u32, u8)> = pgw_got(&pgw, Gtp2MessageType::CreateBearerResponse)
+            .iter()
+            .map(|m| (m.header.sequence_number, cause_of(m)))
+            .collect();
+        let state = (
+            crate::context::race_points_pending(),
+            retransmitted.load(std::sync::atomic::Ordering::SeqCst),
+            crate::dedicated_bearer::pending_count(),
+            crate::dedicated_bearer::leaving_count(),
+            sgwu_installs(&sgwu),
+        );
+        clear_after(&server, &imsi);
+        let cause = if refuse_install {
+            gtp_cause::SYSTEM_FAILURE
+        } else {
+            gtp_cause::REMOTE_PEER_NOT_RESPONDING
+        };
+        assert!(answered, "the PGW is answered");
+        assert_eq!(state.0, 0, "the race point was reached");
+        assert!(state.1, "the retransmission was handled at the take");
+        assert_eq!(
+            answers,
+            vec![(cbr_seq, cause)],
+            "one answer, the original's; the retransmission is discarded"
+        );
+        assert_eq!(
+            relayed.len(),
+            usize::from(!refuse_install),
+            "the retransmission is not relayed to the MME: {at_mme:?}"
+        );
+        assert_eq!(state.4, 1, "one install at the SGW-U, not two");
+        assert_eq!((state.2, state.3), (0, 0), "nothing left in PENDING");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_while_a_refused_install_is_answered_is_discarded() {
+        a_retransmission_while_pending_is_left(
+            true,
+            [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x77],
+            0x2377,
+            0x2377,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retransmission_while_a_silent_mme_is_given_up_on_is_discarded() {
+        a_retransmission_while_pending_is_left(
+            false,
+            [0x31, 0x31, 0x31, 0x31, 0x31, 0x23, 0x78],
+            0x2378,
+            0x2378,
+        )
+        .await;
     }
 
     /// [`dedicated_cbr`] with a second Bearer Context, its PGW S5/S8-U F-TEID `second`.
