@@ -1620,6 +1620,10 @@ pub struct ParsedSdfFilter {
     /// The Flow Description (TS 29.212 §5.4.2 IPFilterRule), when FD is set and
     /// the IE holds all of it.
     pub flow_description: Option<String>,
+    /// The SDF Filter ID, when BID is set and the IE holds it: a bidirectional
+    /// SDF filter (§5.2.1A.3), defined once per session with its Flow
+    /// Description and then named by this ID alone.
+    pub sdf_filter_id: Option<u32>,
 }
 
 impl ParsedSdfFilter {
@@ -1630,6 +1634,9 @@ impl ParsedSdfFilter {
     /// multiplexed media), none of which upfd matches on (#2394). BID (bit 5)
     /// only names the filter.
     pub const UNMATCHED_FIELDS: u8 = 0x02 | 0x04 | 0x08 | 0x20;
+    /// BID (§8.2.5, octet 5 bit 5): a bidirectional SDF filter, with an SDF
+    /// Filter ID.
+    pub const BID: u8 = 0x10;
 
     /// The value of an SDF Filter IE: octet 5 holds the flags, octet 6 is spare,
     /// then with FD a 2-octet length and the Flow Description.
@@ -1642,9 +1649,27 @@ impl ParsedSdfFilter {
                 Some(String::from_utf8_lossy(fd).into_owned())
             })
             .flatten();
+        // The SDF Filter ID follows the Flow Description, ToS Traffic Class (2
+        // octets), Security Parameter Index (4) and Flow Label (3) each present
+        // (Figure 8.2.5-1).
+        let sdf_filter_id = (flags & Self::BID != 0)
+            .then(|| {
+                let mut at = 2;
+                if flags & Self::FD != 0 {
+                    at += 2 + usize::from(u16::from_be_bytes([*value.get(2)?, *value.get(3)?]));
+                }
+                at += [(0x02, 2), (0x04, 4), (0x08, 3)]
+                    .iter()
+                    .filter(|(flag, _)| flags & flag != 0)
+                    .map(|(_, len)| len)
+                    .sum::<usize>();
+                Some(u32::from_be_bytes(value.get(at..at + 4)?.try_into().ok()?))
+            })
+            .flatten();
         Self {
             flags,
             flow_description,
+            sdf_filter_id,
         }
     }
 }
@@ -3246,6 +3271,40 @@ mod tests {
             pdi_data.push(q);
         }
         assert_eq!(parse_pdi(&pdi_data).unwrap().qfis, vec![5, 6]);
+    }
+
+    /// The SDF Filter ID of a bidirectional SDF filter (BID), after the fields
+    /// present before it (Figure 8.2.5-1): with a Flow Description, alone, and
+    /// after a ToS Traffic Class and a Flow Label. BID with the ID cut short, and
+    /// no BID, read no ID.
+    #[test]
+    fn the_sdf_filter_id_of_a_bidirectional_filter_is_read_2392() {
+        let fd = b"permit out 17 from 198.51.100.1 to assigned";
+        let mut with_fd = vec![0x11, 0];
+        with_fd.extend_from_slice(&(fd.len() as u16).to_be_bytes());
+        with_fd.extend_from_slice(fd);
+        with_fd.extend_from_slice(&7u32.to_be_bytes());
+        let f = ParsedSdfFilter::parse(&with_fd);
+        assert_eq!(f.sdf_filter_id, Some(7));
+        assert_eq!(
+            f.flow_description.as_deref().map(str::as_bytes),
+            Some(&fd[..])
+        );
+
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x10, 0, 0, 0, 1, 2]).sdf_filter_id,
+            Some(0x102)
+        );
+        let ttc_fl = [0x1A, 0, 0xB8, 0xFC, 0, 0, 1, 0, 0, 0, 9];
+        assert_eq!(ParsedSdfFilter::parse(&ttc_fl).sdf_filter_id, Some(9));
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x10, 0, 0, 0, 1]).sdf_filter_id,
+            None
+        );
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x00, 0, 0, 0, 0, 1]).sdf_filter_id,
+            None
+        );
     }
 
     // -- Uplink F-TEID allocation round-trip (CH / teid==0 request) --

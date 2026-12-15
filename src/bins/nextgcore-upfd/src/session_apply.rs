@@ -24,6 +24,145 @@ fn note_source_types<'a>(
     }
 }
 
+/// The compiled SDF filters of a PDR, as [`sdf_rules_of`] gives them.
+pub(crate) type CompiledSdfFilters = Option<Vec<nextgcore_ipfw::IpfwRule>>;
+
+/// The bidirectional SDF filters of a PFCP session (TS 29.244 §5.2.1A.3), for
+/// the PFCP server's per-session state.
+///
+/// The CP function provisions one the first time with its Flow Description and
+/// an SDF Filter ID (BID, §8.2.5); a PDR of the session "but the opposite
+/// direction" may then name it by that ID alone. "The UP function shall apply
+/// any modification of a bidirectional SDF Filter to all PDRs of the PFCP/N4
+/// session making use of this SDF Filter", and "upon deletion of a PDR making use
+/// of a bidirectional SDF Filter, the UP function shall still apply the SDF Filter
+/// for any other PDR making use of the SDF Filter". A definition is kept while a
+/// PDR of the session names its ID.
+///
+/// The Flow Description is kept as received: it is written for the downlink
+/// (TS 29.212 §5.4.2) whichever PDR carried it, and each PDR naming it has it
+/// swapped or not by its own Source Interface (§5.2.1A.3: "The requirements
+/// specified for provisioning SDF filters in clause 5.2.1A.2A shall also apply").
+#[derive(Debug, Clone, Default)]
+pub struct BidSdfFilters {
+    /// SDF Filter ID to its Flow Description.
+    defs: std::collections::HashMap<u32, String>,
+    /// Each PDR with a bidirectional SDF filter: its Source Interface and its SDF
+    /// filters as the CP function sent them.
+    users: std::collections::HashMap<u16, (u8, Vec<crate::n4_build::ParsedSdfFilter>)>,
+}
+
+impl BidSdfFilters {
+    /// Apply one message to the session's bidirectional SDF filters: the PDRs it
+    /// removes, then the PDIs of the PDRs it creates and of the Update PDRs that
+    /// carry one, in that order (`held_after`'s).
+    ///
+    /// Each SDF filter that names an SDF Filter ID with no Flow Description is
+    /// given the Flow Description of that ID, so the PDI then compiles as any
+    /// other ([`sdf_rules_of`]). Definitions are read from every PDI of the
+    /// message first, so one PDR may name a filter another PDR of the same
+    /// message defines. Returns the compiled SDF filters of every other PDR of
+    /// the session that names a filter the message redefined, to be applied with
+    /// the message; or the first PDR naming an ID the session has no definition
+    /// for, which the request is refused for. Call it on a copy and keep the copy
+    /// only if the request is accepted.
+    pub(crate) fn apply<'a>(
+        &mut self,
+        removed: &[u16],
+        pdis: impl IntoIterator<Item = (u16, &'a mut crate::n4_build::ParsedPdi)>,
+    ) -> Result<Vec<(u16, CompiledSdfFilters)>, u16> {
+        use crate::n4_build::ParsedSdfFilter;
+        let mut pdis: Vec<(u16, &mut crate::n4_build::ParsedPdi)> = pdis.into_iter().collect();
+        for id in removed {
+            self.users.remove(id);
+        }
+        let mut redefined = std::collections::HashSet::new();
+        for (_, pdi) in &pdis {
+            for f in &pdi.sdf_filters {
+                let (true, Some(id), Some(fd)) = (
+                    f.flags & ParsedSdfFilter::BID != 0,
+                    f.sdf_filter_id,
+                    f.flow_description.as_ref(),
+                ) else {
+                    continue;
+                };
+                if self
+                    .defs
+                    .insert(id, fd.clone())
+                    .is_some_and(|old| old != *fd)
+                {
+                    redefined.insert(id);
+                }
+            }
+        }
+        for (pdr_id, pdi) in pdis.iter_mut() {
+            let sent = std::mem::take(&mut pdi.sdf_filters);
+            if sent.iter().any(|f| f.flags & ParsedSdfFilter::BID != 0) {
+                pdi.sdf_filters = self.resolved(&sent).ok_or(*pdr_id)?;
+                self.users.insert(*pdr_id, (pdi.source_interface, sent));
+            } else {
+                pdi.sdf_filters = sent;
+                self.users.remove(pdr_id);
+            }
+        }
+        let in_message: std::collections::HashSet<u16> = pdis.iter().map(|(id, _)| *id).collect();
+        let mut refiltered: Vec<(u16, CompiledSdfFilters)> = self
+            .users
+            .iter()
+            .filter(|(pdr_id, (_, sent))| {
+                !in_message.contains(pdr_id)
+                    && sent
+                        .iter()
+                        .any(|f| f.sdf_filter_id.is_some_and(|id| redefined.contains(&id)))
+            })
+            .map(|(pdr_id, (source_interface, sent))| {
+                let pdi = crate::n4_build::ParsedPdi {
+                    source_interface: *source_interface,
+                    sdf_filters: self.resolved(sent).unwrap_or_default(),
+                    ..Default::default()
+                };
+                // The new definition compiled in the PDR that carried it, and
+                // compiles the same here; were it not to, the PDR matches nothing.
+                (
+                    *pdr_id,
+                    sdf_rules_of(&pdi).unwrap_or_else(|_| Some(Vec::new())),
+                )
+            })
+            .collect();
+        refiltered.sort_by_key(|(pdr_id, _)| *pdr_id);
+        let named: std::collections::HashSet<u32> = self
+            .users
+            .values()
+            .flat_map(|(_, sent)| sent.iter().filter_map(|f| f.sdf_filter_id))
+            .collect();
+        self.defs.retain(|id, _| named.contains(id));
+        Ok(refiltered)
+    }
+
+    /// `sent` with each bidirectional SDF filter that names an ID alone given
+    /// that ID's Flow Description; `None` when an ID is unknown, or BID is set
+    /// with neither a Flow Description nor an ID.
+    fn resolved(
+        &self,
+        sent: &[crate::n4_build::ParsedSdfFilter],
+    ) -> Option<Vec<crate::n4_build::ParsedSdfFilter>> {
+        use crate::n4_build::ParsedSdfFilter;
+        sent.iter()
+            .map(|f| {
+                if f.flags & ParsedSdfFilter::BID == 0 || f.flow_description.is_some() {
+                    return Some(f.clone());
+                }
+                let fd = self.defs.get(&f.sdf_filter_id?)?;
+                Some(ParsedSdfFilter {
+                    flags: f.flags | ParsedSdfFilter::FD,
+                    flow_description: Some(fd.clone()),
+                    sdf_filter_id: f.sdf_filter_id,
+                })
+            })
+            .collect()
+    }
+}
+
 /// The compiled SDF filters of `pdi`: `None` when it has none, else one rule per
 /// SDF Filter IE (#2392), or why one of them cannot be applied (#2394).
 ///
@@ -435,6 +574,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             send_end_marker,
             drop_buffered,
             old_dl_tunnel,
+            refiltered_pdrs,
         } => {
             log::info!("PFCP Session Modified: UPF_SEID={upf_seid:#x}");
 
@@ -701,6 +841,17 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                             .move_pdr_teid(&session, &dp_pdrs, u.pdr_id, teid);
                         if let Some(ip) = crate::pfcp_path::update_pdr_ue_ipv4(pdi) {
                             data_plane.sessions.rebind_ue_ip(&session, ip);
+                        }
+                    }
+                }
+
+                // TS 29.244 §5.2.1A.3: a bidirectional SDF filter this message
+                // redefined, in each other PDR of the session that names it.
+                if !refiltered_pdrs.is_empty() {
+                    let mut dp_pdrs = session.pdrs.write().unwrap();
+                    for (pdr_id, rules) in refiltered_pdrs {
+                        if let Some(stored) = dp_pdrs.iter_mut().find(|e| e.pdr_id == pdr_id) {
+                            stored.sdf_rules = rules;
                         }
                     }
                 }
@@ -1045,6 +1196,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered: false,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, modified).await;
         assert_eq!(dp.with_transport_delay(|m| m.pdr(seid, 1)), None);
@@ -1072,6 +1224,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered: false,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, removal).await;
         assert!(!dp.transport_delay_active(), "gone with its PDR");
@@ -1102,6 +1255,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered: false,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, remove_dl).await;
         assert!(
@@ -1363,6 +1517,7 @@ mod tests {
                 send_end_marker: false,
                 drop_buffered: false,
                 old_dl_tunnel: None,
+                refiltered_pdrs: Vec::new(),
             },
         )
         .await;
@@ -1434,6 +1589,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered: false,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         let first = |n: u8| session.buffer_dl_packet(vec![n], None).1;
 
@@ -1550,6 +1706,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         let mut drain = || {
             let mut out = Vec::new();
@@ -1653,6 +1810,7 @@ mod tests {
             send_end_marker: false,
             drop_buffered: false,
             old_dl_tunnel: None,
+            refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, modify(urr(false, false))).await;
         assert!(
