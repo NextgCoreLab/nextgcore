@@ -26,6 +26,14 @@ def table_ids(text):
             if len(f) >= 3 and not f[0].startswith('#')}
 
 
+def taken(name, row):
+    """nextg_smf_ids_taken <name> <row> (lib/profile.sh) as (who, id) pairs."""
+    out = subprocess.run(
+        ['bash', '-c', 'source "$1/profile.sh" && nextg_smf_ids_taken "$2" "$3"',
+         '_', HERE, name, row], capture_output=True, text=True, check=True).stdout
+    return [tuple(l.rsplit('=', 1)) for l in out.splitlines()]
+
+
 def deployment(name, env, containers=None):
     return {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': name},
             'spec': {'template': {'spec': {'containers': containers or [
@@ -63,6 +71,21 @@ class Table(unittest.TestCase):
         with self.assertRaises(sii.Refused) as e:
             sii.table('amf AMF %s -\n' % OWN.replace('2331', '2332'), OWN)
         self.assertIn('no smf row', str(e.exception))
+
+    def test_an_id_another_namespace_runs_under_is_refused(self):
+        """#2412 m2: an ID in `taken` is refused, naming whose it is; others pass."""
+        text = table_text()
+        other = OWN.replace('2331', '2332')
+        with self.assertRaises(sii.Refused) as e:
+            sii.table(text, OWN, [('PROFILE=x (namespace nextg-x)', other),
+                                  ('PROFILE=y (namespace nextg-y)', OWN.upper())])
+        self.assertIn('is the SMF instance ID of PROFILE=y (namespace nextg-y)', str(e.exception))
+        self.assertEqual(table_ids(sii.table(text, OWN, [('PROFILE=x', other)]))['smf'], OWN)
+
+    def test_row_id(self):
+        self.assertEqual(sii.row_id(table_text()), table_ids(table_text())['smf'])
+        with self.assertRaises(sii.Refused):
+            sii.row_id('amf AMF %s -\n' % OWN)
 
 
 class Manifest(unittest.TestCase):
@@ -112,6 +135,14 @@ class Manifest(unittest.TestCase):
                                 'table', TABLE, 'smf-1'], capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn('smf-1 is not a lower-case UUID version 4', r.stderr)
+            # #2412 m2: WHO=ID arguments, WHO itself holding an =.
+            cli = ['python3', os.path.join(HERE, 'smf_instance_id.py')]
+            r = subprocess.run(cli + ['table', TABLE, OWN, 'PROFILE=6g (namespace nextg-6g)=' + OWN],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('is the SMF instance ID of PROFILE=6g (namespace nextg-6g)', r.stderr)
+            r = subprocess.run(cli + ['row', TABLE], capture_output=True, text=True, check=True)
+            self.assertEqual(r.stdout.strip(), table_ids(table_text())['smf'])
 
 
 class Profiles(unittest.TestCase):
@@ -133,6 +164,24 @@ class Profiles(unittest.TestCase):
         # PROFILE=epc runs its own smfd as the PGW-C, with no NRF and no AMF, and pins
         # no ID: it is generated at each start, so it is never another SMF's.
         self.assertEqual(profile('epc'), ('nextg-epc', ''))
+
+    def test_no_profile_takes_another_namespaces_smf_id(self):
+        """#2412 m2: SMF_INSTANCE_ID on one profile, set to the ID another
+        profile's namespace runs its SMF under, is refused; its own is not."""
+        text = table_text()
+        base = sii.row_id(text)
+        own = {name: profile(name)[1] or base for name in ('5g', '6g', 'demo')}
+        for name in own:
+            pairs = taken(name, base)
+            for other, nf_id in own.items():
+                if other == name:
+                    self.assertEqual(table_ids(sii.table(text, nf_id, pairs))['smf'], nf_id, name)
+                    continue
+                with self.assertRaises(sii.Refused, msg='%s accepted %s\'s %s' % (name, other, nf_id)):
+                    sii.table(text, nf_id, pairs)
+        # 5g pins none: the smf row's ID is its own, the others' are taken.
+        self.assertNotIn(base, [i for _, i in taken('5g', base)])
+        self.assertIn(('PROFILE=6g (namespace nextg-6g)', own['6g']), taken('5g', base))
 
 
 if __name__ == '__main__':

@@ -579,7 +579,18 @@ NF_IDS_TABLE="${CORE_DIR}/docker/rust/certs/nf-identities.txt"
 SMF_INSTANCE_ID="${SMF_INSTANCE_ID:-${PROFILE_SMF_INSTANCE_ID}}"
 if [[ -n "${SMF_INSTANCE_ID}" ]]; then
   log "the SMF of ${NAMESPACE} runs as nfInstanceId ${SMF_INSTANCE_ID}"
+  # Not an ID another profile's namespace runs its SMF under (#2412 m2): the
+  # smf row's (nextg-system) on 6g or demo, or another profile's own.
+  SMF_ROW_ID="$(python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" row "${NF_IDS_TABLE}")" \
+    || die "cannot read the smf row of ${NF_IDS_TABLE}"
+  SMF_TAKEN="$(nextg_smf_ids_taken "${PROFILE_NAME}" "${SMF_ROW_ID}")" \
+    || die "cannot read the other profiles' SMF instance IDs"
+  SMF_TAKEN_ARGS=()
+  while IFS= read -r t; do
+    [[ -z "${t}" ]] || SMF_TAKEN_ARGS+=("${t}")
+  done <<<"${SMF_TAKEN}"
   python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" table "${NF_IDS_TABLE}" "${SMF_INSTANCE_ID}" \
+    ${SMF_TAKEN_ARGS[@]+"${SMF_TAKEN_ARGS[@]}"} \
     > "${RENDERED}.ids" || die "SMF_INSTANCE_ID=${SMF_INSTANCE_ID} refused"
   NF_IDS_TABLE="${RENDERED}.ids"
   python3 "${SCRIPT_DIR}/lib/smf_instance_id.py" manifest "${RENDERED}" "${SMF_INSTANCE_ID}" \

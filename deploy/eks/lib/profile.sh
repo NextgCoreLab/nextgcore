@@ -77,6 +77,32 @@ nextg_load_profile() {
   fi
 }
 
+# nextg_smf_ids_taken <profile> <the smf row's nfInstanceId>
+#   The SMF instance IDs of the other profiles' namespaces, which <profile>'s
+#   SMF must not take (#2331, #2412 m2), one "<who>=<id>" per line for
+#   lib/smf_instance_id.py table: each other profile's PROFILE_SMF_INSTANCE_ID
+#   and, when <profile> pins its own, the smf row's, which a profile that pins
+#   none (5g: nextg-system) runs under. Every profile is loaded in a subshell;
+#   one that does not load fails the call.
+nextg_smf_ids_taken() {
+  local self="$1" row="$2" eks_dir d p out
+  eks_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  out="$(nextg_load_profile "${self}" >/dev/null && printf '%s' "${PROFILE_SMF_INSTANCE_ID}")" || return 1
+  if [[ -n "${out}" ]]; then
+    printf '%s=%s\n' "the smf row of nf-identities.txt (the namespace of a profile that pins none, 5g)" "${row}"
+  fi
+  for d in "${eks_dir}"/profiles/*/; do
+    p="$(basename "${d}")"
+    [[ "${p}" != "${self}" ]] || continue
+    # "<namespace> <id>", the id empty when the profile pins none
+    out="$(nextg_load_profile "${p}" >/dev/null \
+      && printf '%s %s' "${PROFILE_NAMESPACE}" "${PROFILE_SMF_INSTANCE_ID}")" || return 1
+    if [[ -n "${out#* }" ]]; then
+      printf '%s=%s\n' "PROFILE=${p} (namespace ${out%% *})" "${out#* }"
+    fi
+  done
+}
+
 # Space-separated simulator image names of the loaded profile.
 nextg_profile_sim_names() {
   local entry out=()

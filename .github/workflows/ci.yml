@@ -728,6 +728,25 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -gt 0 ] || { echo "no profile rendered"; exit 1; }
+      - name: deploy-eks.sh refuses another namespace's SMF instance ID (#2412 m2)
+        # Every namespace shares the pod network, so SMF_INSTANCE_ID set to the
+        # ID another profile's SMF runs under is refused before anything is
+        # applied: the smf row's (nextg-system) on 6g and demo, 6g's on demo
+        # and 5g. Each profile's own ID still renders (the step above).
+        working-directory: nextgcore/deploy/eks
+        run: |
+          set -uo pipefail
+          row="$(python3 lib/smf_instance_id.py row ../../docker/rust/certs/nf-identities.txt)"
+          six="$(bash -c 'source lib/profile.sh && nextg_load_profile 6g >/dev/null && printf %s "$PROFILE_SMF_INSTANCE_ID"')"
+          for case in "6g $row" "demo $row" "demo $six" "5g $six"; do
+            set -- $case
+            if out="$(DRY_RUN=true PROFILE="$1" SMF_INSTANCE_ID="$2" ./deploy-eks.sh 2>&1)"; then
+              echo "::error::PROFILE=$1 accepted SMF_INSTANCE_ID=$2, another namespace's SMF ID"; exit 1
+            fi
+            grep -q "$2 is the SMF instance ID of " <<<"$out" \
+              || { printf '%s\n' "$out" | tail -5; echo "::error::PROFILE=$1 refused $2 for another reason"; exit 1; }
+            echo "PROFILE=$1 refuses SMF_INSTANCE_ID=$2"
+          done
       - name: udm durable state components (#1885)
         # udmd's state file (#1836) on k8s/: the base is memory-only, and each
         # component adds the volume, the mount and NEXTGCORE_UDM_STATE_FILE
@@ -865,6 +884,10 @@ jobs:
           # Helm wrapper issues the IDs the chart pins, and --prune deletes
           # only unreferenced versions (#1617).
           bash k8s/test-nf-tls-secrets.sh
+          # compose-tls-init.sh (the compose stacks' sbi-tls service) refuses an
+          # SBI_TLS_IDS entry that names a row twice or gives an ID another row
+          # holds, before it issues anything (#2412 m1).
+          bash docker/rust/certs/test-compose-tls-init.sh
           # k8s/nrf-tls-gate.sh (the e2e TLS-registration gate) and the image
           # HEALTHCHECK script, each against a stub (no cluster, no curl run).
           bash k8s/test-nrf-tls-gate.sh

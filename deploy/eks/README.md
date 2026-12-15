@@ -354,11 +354,18 @@ TS 29.510 requires, and kept across restarts (#2331):
   `PROFILE_SMF_INSTANCE_ID` (6g, demo) in the render, and issues the SMF's
   certificate (`urn:uuid:<id>`) for it; PROFILE=5g (`nextg-system`) keeps the
   base manifests' ID, the `smf` row of `docker/rust/certs/nf-identities.txt`.
-  Set `SMF_INSTANCE_ID=<uuid v4>` for a second cluster on the same network. The
-  first deploy after a change of ID issues a new nf-tls CA version, as any change
-  of a certificate's identity does. The Helm chart derives each release's ID from
-  `global.siteId`, the namespace and the release. Each compose stack runs its SMF
-  under its own ID too (`SBI_TLS_IDS`, `docker/rust/certs/README.md`).
+  Set `SMF_INSTANCE_ID=<uuid v4>` for a second cluster on the same network.
+  deploy-eks.sh refuses an ID another profile's namespace runs its SMF under
+  (#2412): the `smf` row's on 6g or demo, and another profile's
+  `PROFILE_SMF_INSTANCE_ID` on any. The first deploy after a change of ID issues
+  a new nf-tls CA version, as any change of a certificate's identity does, so
+  every NF in the namespace restarts once. In a stack that keeps amfd and smfd
+  state across that restart, the PDU sessions alive at the change are then kept
+  as failed re-activations, not released: the AMF recorded the old SMF ID, which
+  never registers again, and the new SMF's 404s name the new one. The Helm
+  chart derives each release's ID from `global.siteId`, the namespace and the
+  release. Each compose stack runs its SMF under its own ID too
+  (`SBI_TLS_IDS`, `docker/rust/certs/README.md`).
 - **Kept across restarts:** a restarted smfd without durable state releases its
   predecessor's sessions only under the same, pinned ID. Without a pin smfd
   generates a new ID at each start, a new instance: its 404s name that ID, and the
