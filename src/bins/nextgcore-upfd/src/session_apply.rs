@@ -459,7 +459,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             // Update FAR rules in the data plane session
             let mut any_far_forwards = false;
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
-                // Removals first, in TS 29.244 §7.5.4's order, so a modification that
+                // Removals first (`pfcp_path::held_after`'s order), so a modification that
                 // removes and re-creates one rule id ends holding the NEW rule
                 // (#306). Every one of these was parsed nowhere before, so the UPF
                 // answered `RequestAccepted` and kept detecting, policing and
@@ -733,8 +733,11 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // #619: which FARs have a tunnel of their own, by the PFCP layer's rule,
                 // so a later move of the session's tunnel leaves them where they point.
                 if !removed_far_ids.is_empty() || !created_fars.is_empty() {
-                    let own =
-                        crate::pfcp_path::own_tunnel_fars_created(&created_pdrs, &created_fars);
+                    let own = crate::pfcp_path::own_tunnel_fars_created(
+                        &created_pdrs,
+                        &updated_pdrs,
+                        &created_fars,
+                    );
                     let mut set = session.own_tunnel_fars.write().unwrap();
                     for id in removed_far_ids
                         .iter()

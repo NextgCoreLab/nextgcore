@@ -585,7 +585,8 @@ pub enum PfcpSessionEvent {
         /// Updated gNB address
         gnb_addr: Option<Ipv4Addr>,
         /// Rule ids to detach, applied BEFORE the creates so a modification that
-        /// removes and re-creates the same id ends with the new rule (§7.5.4).
+        /// removes and re-creates the same id ends with the new rule (see
+        /// `held_after` for the order).
         removed_pdr_ids: Vec<u16>,
         removed_far_ids: Vec<u32>,
         removed_qer_ids: Vec<u32>,
@@ -1360,21 +1361,28 @@ pub(crate) fn update_pdr_ue_ipv4(pdi: &crate::n4_build::ParsedPdi) -> Option<Ipv
 }
 
 /// The FARs a Session Modification creates with a tunnel of their own (#619): each
-/// one a PDR created by the same message uses, and created with an Outer Header
-/// Creation.
+/// one a PDR the same message creates or updates uses, and created with an Outer
+/// Header Creation.
 ///
 /// That is #583's indirect forwarding tunnel (an Access PDR's FAR toward the target
-/// RAN) or a dedicated EPS bearer's S5/S8-U tunnel (a Core PDR's FAR toward the SGW,
-/// TS 23.401 §5.4.1). Neither is the session's downlink tunnel. A FAR created with no
-/// endpoint (FAR 2 buffering until the access side is known) is the session's, and
-/// its first Update sets the session's tunnel. The PFCP layer and the data plane
-/// both apply this one rule, each to its own store.
+/// RAN), a dedicated EPS bearer's S5/S8-U tunnel (a Core PDR's FAR toward the SGW,
+/// TS 23.401 §5.4.1), or a split PDU session's additional NG-U tunnel that an
+/// existing dedicated flow's PDR is moved onto with an Update PDR (#582; smfd updates
+/// that PDR rather than removing and creating it again, TS 29.244 §6.3.3.2). None is
+/// the session's downlink tunnel. A FAR created with no endpoint (FAR 2 buffering
+/// until the access side is known) is the session's, and its first Update sets the
+/// session's tunnel. The PFCP layer and the data plane both apply this one rule,
+/// each to its own store.
 pub(crate) fn own_tunnel_fars_created(
     created_pdrs: &[crate::n4_build::ParsedCreatePdr],
+    updated_pdrs: &[crate::n4_build::ParsedUpdatePdr],
     created_fars: &[crate::n4_build::ParsedCreateFar],
 ) -> std::collections::HashSet<u32> {
-    let used: std::collections::HashSet<u32> =
-        created_pdrs.iter().filter_map(|p| p.far_id).collect();
+    let used: std::collections::HashSet<u32> = created_pdrs
+        .iter()
+        .filter_map(|p| p.far_id)
+        .chain(updated_pdrs.iter().filter_map(|u| u.far_id))
+        .collect();
     created_fars
         .iter()
         .filter(|f| used.contains(&f.far_id))
@@ -1443,8 +1451,14 @@ pub struct SessionRuleIds {
 }
 
 /// #1741: whether a Session Modification leaves `id` held: created by it, or held
-/// before it and not removed by it (TS 29.244 §7.5.4 applies removals, then creates,
-/// then updates). Lets an Update naming no rule be refused before anything is written.
+/// before it and not removed by it. Lets an Update naming no rule be refused before
+/// anything is written.
+///
+/// This UP function applies a message's removals, then its creates, then its
+/// updates. TS 29.244 §7.5.4 sets no order; §6.3.3.2 has the CP function never name
+/// one rule id twice in a message ("shall not include multiple updates ... for the
+/// same rule identified by the Rule ID"), and this order is the only reading that
+/// makes sense of a message that does (#2395).
 fn held_after<T: Copy + Eq + std::hash::Hash>(
     held: &std::collections::HashSet<T>,
     removed: &[T],
@@ -3626,7 +3640,7 @@ impl PfcpServer {
         // The DL tunnel this session forwards on is whatever the LAST Outer Header
         // Creation on the message names, from a Create or an Update alike. Creates
         // are considered first so an Update in the same message wins, which is the
-        // order §7.5.4 applies them in.
+        // order this UP function applies them in (`held_after`).
         //
         // #583: except a FAR created together with an ACCESS-source PDR that uses it --
         // a tunnel relaying toward the access side (indirect data forwarding), whose
@@ -3640,7 +3654,12 @@ impl PfcpServer {
         // `DataPlaneSession::own_tunnel_fars`), so a later Update FAR on it moves that
         // FAR alone, and a move of the session's tunnel leaves it where it points. Which Updates move the session's tunnel therefore
         // depends on the session, and is decided under its lock below.
-        let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &created_fars);
+        //
+        // #2395: a FAR created together with an Update PDR that moves onto it is one
+        // too: smfd moves a split PDU session's dedicated flow onto an additional NG-U
+        // tunnel that way, not by removing and creating its PDR again (TS 29.244
+        // §6.3.3.2: no two operations on one Rule ID in a message).
+        let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &updated_pdrs, &created_fars);
         // #1450: and never a FAR toward the Core: that is an I-UPF's N9 tunnel to the
         // PSA, not a downlink.
         let tunnel_of = |far: &crate::n4_build::ParsedCreateFar| {
@@ -3746,7 +3765,7 @@ impl PfcpServer {
         // unknown SEID (TS 29.244 7.5.5, cause 65)
         //
         // The rule-id bookkeeping is updated in the SAME critical section, in
-        // §7.5.4's application order — remove, then create, then update — so a
+        // this UP function's order — remove, then create, then update (`held_after`) — so a
         // modification that removes and re-creates one id ends holding it, and an
         // Update naming a rule this session does not hold is caught HERE, before a
         // response claiming acceptance has been sent.
@@ -3799,7 +3818,8 @@ impl PfcpServer {
                     // received" (TS 29.244 §6.3.3, 29244-k00.txt:13687-13693), so the
                     // "no such rule" refusals below are judged against the rule set the
                     // message WOULD leave (held, minus its removals, plus its creates, in
-                    // §7.5.4's order), and only an accepted modification then writes it.
+                    // that order, see `held_after`), and only an accepted modification
+                    // then writes it.
                     // #1834: a TEID the CP function names itself in a Create PDR or
                     // an Update PDR must not be one the pool holds for another
                     // session (or for this message's own CHOOSE): that would route
@@ -4071,7 +4091,7 @@ impl PfcpServer {
                             session.rules.srr_ids.insert(r.srr_id);
                         }
                         // #1682: which F-TEID each PDR detects on, and the session's UE IP
-                        // address, in §7.5.4's order (remove, create, update). Committed only
+                        // address, in `held_after`'s order (remove, create, update). Committed only
                         // for a modification that is accepted: a rejected one applies nothing
                         // (below), so recording its keys would refuse a later session the TEID
                         // or address this one never took.
@@ -4757,7 +4777,7 @@ impl PfcpServer {
     }
 
     /// #1389 part 3: apply an establishment's or modification's SRR operations to
-    /// the per QoS flow monitor, in §7.5.4's order (remove, create, update).
+    /// the per QoS flow monitor, in `held_after`'s order (remove, create, update).
     /// Returns the stop reports of the monitoring that ended.
     fn apply_srrs(
         &self,
@@ -8989,6 +9009,100 @@ mod tests {
         );
     }
 
+    /// #2395: a FAR created with a tunnel in the message whose Update PDR moves a
+    /// dedicated flow's downlink onto it is that flow's tunnel, as one created with a
+    /// Create PDR is: smfd splits a PDU session over an additional NG-U tunnel that way
+    /// (#582), since TS 29.244 §6.3.3.2 has it never remove and create one PDR id in a
+    /// message. It does not move the session's downlink tunnel, and a later move of the
+    /// session's tunnel leaves it where it points.
+    #[tokio::test]
+    async fn a_tunnel_an_update_pdr_moves_onto_is_its_own_2395() {
+        const DEFAULT: (u32, [u8; 4]) = (0x0000_0A0A, [127, 58, 3, 1]);
+        const SECONDARY: (u32, [u8; 4]) = (0x0000_B102, [127, 58, 3, 2]);
+        const MOVED: (u32, [u8; 4]) = (0x0000_0C0C, [127, 58, 3, 12]);
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let far = |id: u32| {
+            dp.sessions
+                .find_by_seid(upf_seid)
+                .and_then(|s| s.fars.read().unwrap().get(&id).cloned())
+                .map(|f| (f.ohc_teid, f.ohc_addr.map(|a| a.to_string())))
+        };
+        let at =
+            |t: (u32, [u8; 4])| Some((Some(t.0), Some(std::net::Ipv4Addr::from(t.1).to_string())));
+        let session_tunnel = || async { server.sessions.read().await[&upf_seid].dl_teid };
+        let update_far = |id: u32, ohc: (u32, [u8; 4])| {
+            (pfcp_ie::UPDATE_FAR, forwarding_far(id, Some(ohc), true))
+        };
+        let flow = |far_id: u32| {
+            sdf_pdr_2392(
+                0x36,
+                50,
+                1,
+                &[sdf_filter_2392(
+                    "permit out 17 from 198.51.100.7 5004 to assigned",
+                )],
+                far_id,
+            )
+        };
+        let mut seq = 60;
+        let mut send = |ies: Vec<(u16, Vec<u8>)>| {
+            seq += 1;
+            let s = seq;
+            let smf = &smf;
+            async move { modify_2392(smf, addr, upf_seid, s, &ies).await }
+        };
+
+        // The default downlink (PDR 2, FAR 2 buffering), the session's tunnel set by
+        // Update FAR 2, then the dedicated flow's PDR 0x36 on FAR 2 too: what smfd's
+        // EPS→5GS execution leaves.
+        let resp = send(vec![
+            (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 100, 1, &[], 2)),
+            (pfcp_ie::CREATE_FAR, forwarding_far(2, None, false)),
+        ])
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = send(vec![update_far(2, DEFAULT)]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = send(vec![(pfcp_ie::CREATE_PDR, flow(2))]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(session_tunnel().await, DEFAULT.0);
+
+        // Split: FAR 0x71 toward the secondary node, PDR 0x36 updated onto it.
+        let resp = send(vec![
+            (
+                pfcp_ie::CREATE_FAR,
+                forwarding_far(0x71, Some(SECONDARY), false),
+            ),
+            (pfcp_ie::UPDATE_PDR, flow(0x71)),
+        ])
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            session_tunnel().await,
+            DEFAULT.0,
+            "the secondary tunnel does not move the session's"
+        );
+        assert_eq!(far(0x71), at(SECONDARY));
+        let ue = [10, 45, 0, 42];
+        let packet = ipv4_packet_2392(17, [198, 51, 100, 7], 5004, ue, 7000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &packet), Some(0x71));
+
+        // The session's tunnel moves: FAR 0x71 stays on the secondary node.
+        let resp = send(vec![update_far(2, MOVED)]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), at(MOVED));
+        assert_eq!(
+            far(0x71),
+            at(SECONDARY),
+            "the move must not overwrite the secondary tunnel"
+        );
+    }
+
     /// #619 review: a session ESTABLISHED with a dedicated bearer's downlink already in it
     /// (a restoration, or an SMF that sends the whole rule set at once) keeps that
     /// tunnel's endpoint when the session's tunnel moves, as one a modification created
@@ -12085,7 +12199,7 @@ mod tests {
     }
 
     /// A create and a remove of the SAME id in one message must end holding the NEW
-    /// rule: §7.5.4 applies removals before creates, and getting that order wrong
+    /// rule: removals apply before creates (`held_after`), and getting that order wrong
     /// leaves the session with nothing.
     #[tokio::test]
     async fn a_remove_and_create_of_one_id_ends_with_the_new_rule() {
@@ -16192,6 +16306,76 @@ mod tests {
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2395.** A modification that removes a FAR and a PDR and creates each again
+    /// under the same id, the PDR naming the FAR, is accepted and leaves the NEW rules:
+    /// this UP function applies a message's removals before its creates, so the
+    /// re-created PDR names a FAR the session holds once the message is applied.
+    /// TS 29.244 §7.5.4 sets no order, and §6.3.3.2 has the CP function never send
+    /// this ("shall not include multiple updates ... for the same rule identified by
+    /// the Rule ID"); a CP function that does still gets the only reading that makes
+    /// sense of it, rather than a refusal or a session left on the old tunnel.
+    #[tokio::test]
+    async fn a_rule_removed_and_created_again_in_one_modification_is_the_new_one_2395() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let pdr = |fd: &str| sdf_pdr_2392(0x31, 101, 1, &[sdf_filter_2392(fd)], 0x71);
+        let old_fd = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let new_fd = "permit out 17 from 198.51.100.2 6000 to assigned";
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            50,
+            &[
+                (
+                    pfcp_ie::CREATE_FAR,
+                    forwarding_far(0x71, Some((0xa, [192, 0, 2, 1])), false),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(old_fd)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            51,
+            &[
+                (pfcp_ie::REMOVE_PDR, remove_body_u16(0x31)),
+                (pfcp_ie::REMOVE_FAR, remove_body_u32(pfcp_ie::FAR_ID, 0x71)),
+                (
+                    pfcp_ie::CREATE_FAR,
+                    forwarding_far(0x71, Some((0xb, [192, 0, 2, 2])), false),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(new_fd)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let sessions = server.sessions.read().await;
+        let rules = &sessions[&upf_seid].rules;
+        assert!(rules.pdr_ids.contains(&0x31), "PDR 0x31 held");
+        assert!(rules.far_ids.contains(&0x71), "FAR 0x71 held");
+        drop(sessions);
+        apply_next(&mut rx, &dp).await;
+
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let far = session.fars.read().unwrap().get(&0x71).cloned();
+        assert_eq!(
+            far.map(|f| (f.ohc_teid, f.ohc_addr)),
+            Some((Some(0xb), Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))))),
+            "FAR 0x71 is the re-created one"
+        );
+        drop(session);
+        let ue = [10, 45, 0, 42];
+        let new = ipv4_packet_2392(17, [198, 51, 100, 2], 6000, ue, 7000);
+        let old = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, ue, 7000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &new), Some(0x71), "new filter");
+        assert_eq!(dl_far_2392(&dp, upf_seid, &old), None, "old filter gone");
     }
 
     /// **#2396.** An SDF filter naming only IPv6 addresses never matches an IPv4
