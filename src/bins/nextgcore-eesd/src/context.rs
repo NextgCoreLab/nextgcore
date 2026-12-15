@@ -25,7 +25,7 @@ use crate::types::{
     apply_merge_patch, is_expired, DiscoveredEas, EasChange, EasDiscoveryFilter,
     EasDiscoveryNotification, EasDiscoverySubscription, EasProfile, EasRegistration,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
@@ -207,23 +207,91 @@ fn acr_involves(st: &AcrState, info: &crate::acr::ACTResultInfo) -> bool {
 /// T-EES (it has `transferred_cntx_ids`) is another ACR, and its claim on the
 /// context transferred for it must survive: it is moved to a key of its own
 /// first, never overwritten.
-fn put_s_ees_acr(states: &mut HashMap<String, AcrState>, key: String, state: AcrState) {
-    if let Some(t) = states
+fn put_s_ees_acr(
+    states: &mut HashMap<String, AcrState>,
+    key: String,
+    state: AcrState,
+    live: &HashSet<String>,
+) {
+    if states
         .get(&key)
-        .filter(|st| st.transferred_cntx_ids.is_some())
+        .is_some_and(|st| st.transferred_cntx_ids.is_some())
     {
-        let hint = t
-            .transferred_cntx_ids
-            .as_deref()
-            .and_then(|c| c.first())
-            .cloned();
-        // Computed while `key` is taken, so never `key`.
-        let apart = vacant_acr_key(states, &key, hint);
-        if let Some(t) = states.remove(&key) {
-            states.insert(apart, t);
-        }
+        move_acr_apart(states, &key, live);
     }
     states.insert(key, state);
+}
+
+/// How many finished records of one UE or EEC, moved off its key and with no
+/// context of theirs still held here, are kept (newest first). They only make
+/// a late retransmission of their ACR a silent 204 rather than a 404; without
+/// a bound every relocation would leave one behind for good.
+pub(crate) const ACR_ARCHIVE_KEEP: usize = 4;
+
+/// The EES-wide order in which ACRs got their result ([`AcrState::finished_seq`]).
+static ACR_FINISHED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Make room for one more record moved off `base`. A record that still
+/// claims a context held here (`live`) is never dropped: its claim keeps that
+/// context from being tied to another ACR's report.
+fn prune_acr_archive(states: &mut HashMap<String, AcrState>, base: &str, live: &HashSet<String>) {
+    let mut dead: Vec<(u64, String)> = states
+        .iter()
+        .filter(|(_, st)| st.archived_from.as_deref() == Some(base))
+        .filter(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::is_terminal))
+        .filter(|(_, st)| {
+            [&st.transferred_cntx_ids, &st.held_cntx_ids]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .all(|c| !live.contains(c))
+        })
+        .map(|(k, st)| (st.finished_seq, k.clone()))
+        .collect();
+    if dead.len() < ACR_ARCHIVE_KEEP {
+        return;
+    }
+    dead.sort();
+    for (_, k) in dead.iter().take(dead.len() + 1 - ACR_ARCHIVE_KEEP) {
+        states.remove(k);
+    }
+}
+
+/// Move the record at `base` to a key of its own, never `base`.
+fn move_acr_apart(states: &mut HashMap<String, AcrState>, base: &str, live: &HashSet<String>) {
+    prune_acr_archive(states, base, live);
+    let hint = states
+        .get(base)
+        .and_then(|st| st.transferred_cntx_ids.as_deref())
+        .and_then(|c| c.first())
+        .cloned();
+    // Computed while `base` is taken, so never `base`.
+    let apart = vacant_acr_key(states, base, hint);
+    if let Some(mut st) = states.remove(base) {
+        st.archived_from = Some(base.to_string());
+        states.insert(apart, st);
+    }
+}
+
+/// Insert `state` at `base`, or beside the record there under a key of its own.
+fn insert_acr_apart(
+    states: &mut HashMap<String, AcrState>,
+    base: &str,
+    mut state: AcrState,
+    live: &HashSet<String>,
+) -> String {
+    let hint = state
+        .transferred_cntx_ids
+        .as_deref()
+        .and_then(|c| c.first())
+        .cloned();
+    if states.contains_key(base) {
+        prune_acr_archive(states, base, live);
+        state.archived_from = Some(base.to_string());
+    }
+    let key = vacant_acr_key(states, base, hint);
+    states.insert(key.clone(), state);
+    key
 }
 
 /// A vacant `acr_states` key for another ACR of `base`'s UE or EEC: `base`
@@ -1116,10 +1184,12 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
+            ..Default::default()
         };
         let key = acr_ue_key(req.ue_id.as_deref(), Some(&req.requestor_id));
+        let live = self.live_cntx_ids();
         if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone(), &live);
         }
         log::debug!(
             "ACR determined: requestorId={} ueId={:?} tEasId={:?}",
@@ -1133,6 +1203,19 @@ impl EesContext {
     /// The `cntxId`s of the EEC contexts this EES holds for `ue` (`None` for
     /// no UE or none held): an S-EES's live contexts for the UE, recorded as
     /// `AcrState::held_cntx_ids`.
+    /// The `cntxId`s of every EEC context held here, read before
+    /// `acr_states` is locked (the two locks are never nested). Read through
+    /// a poisoned lock too: an empty set would let pruning drop a record
+    /// whose claim still protects a context.
+    fn live_cntx_ids(&self) -> HashSet<String> {
+        self.eec_contexts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     fn ue_cntx_ids(&self, ue: Option<&str>) -> Option<Vec<String>> {
         let ue = ue?;
         let ctxs = self.eec_contexts.read().ok()?;
@@ -1161,7 +1244,9 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
+            ..Default::default()
         };
+        let live = self.live_cntx_ids();
         if let Ok(mut states) = self.acr_states.write() {
             // The determined T-EAS, from this EES's own record (not from a
             // record it keeps as T-EES of another ACR).
@@ -1171,7 +1256,7 @@ impl EesContext {
             {
                 state.t_eas_id = prev.t_eas_id.clone();
             }
-            put_s_ees_acr(&mut states, key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone(), &live);
         }
         log::debug!(
             "ACR initiated: requestorId={} ueId={:?}",
@@ -1198,9 +1283,11 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(Some(req.ue_id.as_str())),
+            ..Default::default()
         };
+        let live = self.live_cntx_ids();
         if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone(), &live);
         }
         log::info!(
             "ACR completed (stub notify): ueId={} tEasId={}",
@@ -1234,10 +1321,12 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(Some(ue_id)),
+            ..Default::default()
         };
         let key = acr_ue_key(Some(ue_id), None);
+        let live = self.live_cntx_ids();
         if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone(), &live);
         }
         log::debug!("EEL ACR initiated: ueId={ue_id} tEasId={:?}", t_eas_id);
         Ok(state)
@@ -1333,6 +1422,7 @@ impl EesContext {
         // A retransmission finds no such context: it was removed
         // (cancellation) or is claimed (otherwise).
         let recorded = self.acr_as_target(eas_id, info, &reporter_at);
+        let live = self.live_cntx_ids();
         let (state, first, in_use) = {
             let mut states = self.acr_states.write().ok()?;
             let key = match (recorded, find(&states)) {
@@ -1353,14 +1443,8 @@ impl EesContext {
                     // The UE's key may hold another ACR (one this EES ran as
                     // S-EES, or an earlier one of the same identity): keep it,
                     // with its claim on its context, and key this one apart.
-                    let hint = state
-                        .transferred_cntx_ids
-                        .as_deref()
-                        .and_then(|c| c.first())
-                        .cloned();
-                    let key = vacant_acr_key(&states, &acr_ue_key(Some(&info.ue_id), None), hint);
-                    states.insert(key.clone(), state);
-                    key
+                    let base = acr_ue_key(Some(&info.ue_id), None);
+                    insert_acr_apart(&mut states, &base, state, &live)
                 }
                 // Rule 1: an ACR this EES holds (in progress preferred); a
                 // finished one makes the report a repeat.
@@ -1371,6 +1455,8 @@ impl EesContext {
             let first = !st.status.as_ref().is_some_and(AcrStatus::is_terminal);
             if first {
                 st.status = Some(status.clone());
+                st.finished_seq =
+                    ACR_FINISHED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let st = st.clone();
             // R5-M2: contexts another ACR still relies on (in progress or
@@ -1568,6 +1654,7 @@ impl EesContext {
                 acr_params: None,
                 transferred_cntx_ids: Some(cntx_ids),
                 held_cntx_ids: None,
+                ..Default::default()
             },
         ))
     }
@@ -1706,22 +1793,14 @@ impl EesContext {
     /// started. Parameters for an ACR still in progress update it.
     pub fn acr_store_params(&self, info: &ACRParamsInfo) {
         let key = acr_params_key(&info.eec_id, &info.ac_id);
+        let live = self.live_cntx_ids();
         if let Ok(mut states) = self.acr_states.write() {
             let finished = states
                 .get(&key)
                 .and_then(|st| st.status.as_ref())
                 .is_some_and(AcrStatus::is_terminal);
             if finished {
-                // Keyed apart while `key` is still taken, so never `key`.
-                let hint = states
-                    .get(&key)
-                    .and_then(|st| st.transferred_cntx_ids.as_deref())
-                    .and_then(|c| c.first())
-                    .cloned();
-                let archive = vacant_acr_key(&states, &key, hint);
-                if let Some(done) = states.remove(&key) {
-                    states.insert(archive, done);
-                }
+                move_acr_apart(&mut states, &key, &live);
             }
             let state = states.entry(key).or_default();
             state

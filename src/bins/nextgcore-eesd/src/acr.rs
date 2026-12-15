@@ -440,6 +440,13 @@ pub struct AcrState {
     /// tie the context from A->B and, on cancellation, delete it). They
     /// count as claimed and are never removed by a cancellation.
     pub held_cntx_ids: Option<Vec<String>>,
+    /// The key this record was moved off (`ue:<UE>` or the ACR parameters
+    /// key) to make room for another ACR of the same UE or EEC; `None` for a
+    /// record at its own key. Bounds what is kept (`prune_acr_archive`).
+    pub archived_from: Option<String>,
+    /// When the ACR got its result, as an EES-wide sequence number (0 while
+    /// in progress): the oldest finished records are the first pruned.
+    pub finished_seq: u64,
 }
 
 /// Error outcomes from ACR context operations.

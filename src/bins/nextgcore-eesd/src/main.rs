@@ -9079,6 +9079,79 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
+    /// #2319, self-review: the finished ACRs of one UE moved off its key are
+    /// bounded. A UE relocating here over and over (each time with a context
+    /// cancelled away) keeps at most `ACR_ARCHIVE_KEEP` of them, the newest.
+    /// A finished ACR whose context is still held here is never dropped: its
+    /// claim keeps a report on another ACR from tying (and, on cancellation,
+    /// deleting) that context, and its retransmission stays silent.
+    ///
+    /// REVERT-VERIFIED: with no pruning the UE's records grow to 12 and the
+    /// bound assertion fails; with pruning blind to live claims the c-live
+    /// record goes and its "kept" assertion fails.
+    #[test]
+    fn a_ues_finished_acrs_are_bounded_but_live_claims_kept_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const U: &str = "msisdn-2319-bound";
+        let report = |result: &str| {
+            let r = if result == "CANCEL" {
+                r#""actResult":"FAILED","actFailureCause":"ACR_CANCELLATION""#
+            } else {
+                r#""actResult":"SUCCESSFUL""#
+            };
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"app.{U}","actResultInfo":{{{r},"ueId":"{U}",
+                        "easEndPoint":{{"fqdn":"a.{U}"}}}}}}"#
+                ),
+            )
+            .status
+        };
+        let session = format!(
+            r#","sessCntxs":{{"sessCntxs":[{{"easId":"app.{U}","endPt":{{"fqdn":"a.{U}"}}}}]}}"#
+        );
+        let keys = || {
+            ees_self()
+                .read()
+                .unwrap()
+                .acr_state_keys()
+                .into_iter()
+                .filter(|k| k == &format!("ue:{U}") || k.starts_with(&format!("ue:{U}@")))
+                .collect::<Vec<_>>()
+        };
+        register_eas_at(&sk, &format!("app.{U}"), &format!("b.{U}"), "V2X");
+
+        push_context_as(&sk, U, "c0", &session);
+        assert_eq!(report("CANCEL"), 204);
+        push_context_as(&sk, U, "c-live", &session);
+        assert_eq!(report("OK"), 204);
+        for i in 1..=10 {
+            push_context_as(&sk, U, &format!("c{i}"), &session);
+            assert_eq!(report("CANCEL"), 204, "ACR {i}");
+        }
+        let k = keys();
+        assert!(
+            k.len() <= context::ACR_ARCHIVE_KEEP + 2,
+            "bounded: the UE key, c-live's and the newest dead ones: {k:?}"
+        );
+        assert!(k.contains(&format!("ue:{U}@c-live")), "kept: {k:?}");
+        assert!(k.contains(&format!("ue:{U}@c10")), "the newest kept: {k:?}");
+        assert!(ees_self()
+            .read()
+            .unwrap()
+            .eec_context_pull("c-live")
+            .is_some());
+        assert_eq!(report("OK"), 204, "c-live's retransmission");
+        assert_eq!(keys(), k, "silent: nothing new");
+        auth::clear_auth_jwks();
+    }
+
     /// #2319, R1 M2: the EES that holds the ACR (its S-EES, or both ends) has
     /// no context transferred for it. A context it holds for the UE (from an
     /// earlier relocation to it) is the UE's live one, and a cancellation
