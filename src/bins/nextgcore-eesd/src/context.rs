@@ -81,7 +81,7 @@ impl AcProfileMatch {
 /// `"9 Kbps"` above `"100 Mbps"`. Comparing them needs a BitRate parser, which
 /// this tree does not have; a wrong comparison is worse than an absent one
 /// because it refuses EASes that do satisfy the requirement.
-fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpis>) -> bool {
+pub(crate) fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpis>) -> bool {
     let Some(req) = required else {
         return true;
     };

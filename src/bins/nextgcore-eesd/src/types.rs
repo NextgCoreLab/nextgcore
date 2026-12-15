@@ -333,54 +333,95 @@ impl AppGroupProfile {
 /// #105: this is what lets the conformant array shape be accepted WITHOUT rejecting
 /// the single-object body the matched simulator sends. Both are read; only the array
 /// is written.
+///
+/// #2318: the JSON shape decides, not trial and error. An untagged `One(T) |
+/// Many(Vec<T>)` tried `One` first, and serde derives a struct from a JSON
+/// array too (positionally), so `[{"acId":"x"}]` became ONE `AcCharacteristics`
+/// whose `acProf` was that element: the non-conformant flat shape was accepted
+/// in an array. An array is now only ever read as the list it is.
 fn one_or_many<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: serde::de::DeserializeOwned,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany<T> {
-        One(T),
-        Many(Vec<T>),
+    use serde::de::Error;
+    match serde_json::Value::deserialize(de)? {
+        v @ serde_json::Value::Array(_) => serde_json::from_value(v).map_err(D::Error::custom),
+        v => serde_json::from_value(v)
+            .map(|one| vec![one])
+            .map_err(D::Error::custom),
     }
-    Ok(match OneOrMany::<T>::deserialize(de)? {
-        OneOrMany::One(v) => vec![v],
-        OneOrMany::Many(v) => v,
-    })
 }
 
-/// TS 24.558 `ACCharacteristics` — the AC-side discovery criteria (yaml:519).
+/// TS 24.558 `ACCharacteristics` (Table 6.3.5.2.11-1,
+/// `TS24558_Eees_EASDiscovery.yaml:655-662`) — the AC-side discovery
+/// criteria: `{acProf: ACProfile}`, `acProf` mandatory.
 ///
 /// #105: absent entirely before, so a conformant filter naming `acChars` was
-/// rejected. Matching is on `acId` against the EAS profile's permitted AC list.
+/// rejected. #2318: then modelled flat as `{acId?, acType?}`, which is not the
+/// spec shape: a conformant `{"acProf":{"acId":"x"}}` parsed as an entry with
+/// no `acId`, which matched every EAS, so the AC filter was silently ignored.
+/// The flat shape is not accepted (`acProf` is required): no consumer sends it
+/// (nextgsim does not use this filter), and accepting it would keep a body
+/// the spec does not define.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AcCharacteristics {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ac_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ac_type: Option<String>,
+    /// The AC's profile (`ACProfile`, `TS24558_Eees_EECRegistration.yaml:302`;
+    /// `acId` mandatory).
+    pub ac_prof: crate::eec::AcProfile,
 }
 
 impl AcCharacteristics {
-    /// Whether `eas` permits this AC.
+    /// Whether `eas` can serve the AC this entry profiles.
     ///
-    /// An EAS profile with no permitted-AC list matches any `acId`: TS 23.558 makes
-    /// `permLevel`/AC restriction optional, so treating absence as "permits nothing"
-    /// would hide every EAS from a conformant filter.
+    /// - `acProf.acId` against the EAS profile's `acIds`. An EAS profile with
+    ///   no AC list matches any `acId`: TS 23.558 §8.2.4 makes `ACID(s)`
+    ///   optional, so treating absence as "permits nothing" would hide every
+    ///   EAS from a conformant filter.
+    /// - `acProf.eass`, when present: the EAS is one the AC names, and it
+    ///   suffices that entry's `minimumReqSvcKPIs` — the rule TS 24.558
+    ///   §5.2.2.2 step 1 ii) applies to the same `ACProfile` at EEC
+    ///   registration.
+    ///
+    /// `acType` is not matched: an `EASProfile` has no AC type to compare it
+    /// with (its `type` is the EAS category), and inventing a comparison would
+    /// drop EASes the AC can use.
     pub fn matches(&self, eas: &EasProfile) -> bool {
-        let Some(ac_id) = self.ac_id.as_deref() else {
-            return true;
-        };
-        match &eas.ac_ids {
-            Some(ids) if !ids.is_empty() => ids.iter().any(|id| id == ac_id),
+        let prof = &self.ac_prof;
+        let ac_ok = match &eas.ac_ids {
+            Some(ids) if !ids.is_empty() => ids.contains(&prof.ac_id),
             _ => true,
-        }
+        };
+        let eass_ok = prof
+            .eass
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .is_none_or(|wanted| {
+                wanted.iter().any(|d| {
+                    d.eas_id == eas.eas_id
+                        && crate::context::eas_suffices_kpis(eas, d.minimum_req_svc_kpis.as_ref())
+                })
+            });
+        ac_ok && eass_ok
     }
 }
 
 impl EasDiscoveryFilter {
+    /// #2318: what serde cannot enforce — every `acChars[].acProf` names its
+    /// AC (`acId` is mandatory and an empty one identifies nothing). `Err` is
+    /// the 400 detail.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .ac_chars
+            .iter()
+            .any(|c| c.ac_prof.ac_id.trim().is_empty())
+        {
+            return Err("Mandatory IE acChars[].acProf.acId is empty".into());
+        }
+        Ok(())
+    }
+
     /// True when `eas` satisfies this filter.
     ///
     /// `easChars` and `acChars` are each OR-combined internally (any entry may
@@ -766,6 +807,9 @@ impl EasDiscoverySubscription {
                     self.eas_event_type
                 ),
             ));
+        }
+        if let Some(f) = &self.eas_discovery_filter {
+            f.validate().map_err(|d| (cause::MANDATORY_IE_MISSING, d))?;
         }
         if let Some(f) = &self.eas_dyn_info_filter {
             if f.dyn_info_filter.is_empty() {
@@ -1187,19 +1231,20 @@ mod tests {
         // #105: AC-side matching moved from the non-spec `EASCharacteristics.acIds`
         // onto the filter's `acChars`, which is the member TS 24.558 defines
         // (yaml:519). Same behaviour, spec-shaped.
-        let permitted = EasDiscoveryFilter {
-            ac_chars: vec![AcCharacteristics {
-                ac_id: Some("ac2".into()),
+        // #2318: in the spec shape, `{acProf: ACProfile}`.
+        let ac = |id: &str| AcCharacteristics {
+            ac_prof: crate::eec::AcProfile {
+                ac_id: id.into(),
                 ..Default::default()
-            }],
+            },
+        };
+        let permitted = EasDiscoveryFilter {
+            ac_chars: vec![ac("ac2")],
             ..Default::default()
         };
         assert!(permitted.matches(&profile("eas1", "V2X")));
         let not_permitted = EasDiscoveryFilter {
-            ac_chars: vec![AcCharacteristics {
-                ac_id: Some("acX".into()),
-                ..Default::default()
-            }],
+            ac_chars: vec![ac("acX")],
             ..Default::default()
         };
         assert!(!not_permitted.matches(&profile("eas1", "V2X")));

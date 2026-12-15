@@ -1395,6 +1395,11 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
         }
     };
 
+    // #2318: an `acChars` entry must name its AC.
+    if let Some(Err(detail)) = req.eas_discovery_filter.as_ref().map(|f| f.validate()) {
+        return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
+    }
+
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
     let ctx = ees_self();
     let discovered_eas = ctx
@@ -4742,10 +4747,10 @@ mod tests {
         // `acChars` alone as the discriminator: the AC-restricted EAS admits
         // `ac-allowed` and refuses `ac-other`, while the unrestricted ones always
         // match — so the difference between the two results is acChars' doing.
-        let allowed = discover(r#"{"acChars":[{"acId":"ac-allowed"}]}"#);
+        let allowed = discover(r#"{"acChars":[{"acProf":{"acId":"ac-allowed"}}]}"#);
         assert_eq!(allowed.status, 200);
         assert!(found(&allowed).contains(&"eas-c1-acl.example.com".to_string()));
-        let other = discover(r#"{"acChars":[{"acId":"ac-other"}]}"#);
+        let other = discover(r#"{"acChars":[{"acProf":{"acId":"ac-other"}}]}"#);
         assert!(
             !found(&other).contains(&"eas-c1-acl.example.com".to_string()),
             "an EAS whose acIds exclude the requested AC must not be discovered"
@@ -4775,7 +4780,7 @@ mod tests {
 
         // All three together, and the filter's own round trip emits the array form.
         let resp = discover(
-            r#"{"easChars":[{"easType":"V2X"}],"acChars":[{"acId":"ac-allowed"}],
+            r#"{"easChars":[{"easType":"V2X"}],"acChars":[{"acProf":{"acId":"ac-allowed"}}],
                 "appGroupProfile":{"appGrpId":"grp-1","easId":"eas-c1-acl.example.com"}}"#,
         );
         assert_eq!(resp.status, 200);
@@ -7920,6 +7925,109 @@ mod tests {
         let _ = rig
             .register(r#"{"easProf":{"easId":"eas-2317-exp.example.com","endPt":{"fqdn":"e"}}}"#);
         assert!(rig.notifs(CB).is_empty());
+    }
+
+    // ---- #2318: ACCharacteristics is {acProf: ACProfile} (TS 24.558
+    // Table 6.3.5.2.11-1) -------------------------------------------------------
+
+    /// #2318: a conformant `acChars` entry, `{acProf:{acId}}`, narrows discovery
+    /// by the AC; `acProf.eass` narrows it to the EASes the AC names; the flat
+    /// `{acId}` shape and an empty `acId` are refused; an empty filter still
+    /// matches everything.
+    ///
+    /// REVERT-VERIFIED: with `AcCharacteristics::matches` returning `true` (the
+    /// old behaviour for a filter whose `acId` did not parse), `ac-other` finds
+    /// the AC-restricted EAS and the first exclusion assertion fails.
+    #[test]
+    fn a_conformant_ac_filter_narrows_discovery_2318() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const EAS: &str = "eas-2318-acl.example.com";
+
+        let discover = |filter: &str| -> SbiResponse {
+            let body = format!(r#"{{"requestorId":"eec-2318","easDiscoveryFilter":{filter}}}"#);
+            let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+                .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
+                .with_body(body, "application/json");
+            block_on(ees_sbi_request_handler(req))
+        };
+        // A 204 (no match) is an empty result.
+        let found = |resp: &SbiResponse| -> Vec<String> {
+            assert!(resp.status == 200 || resp.status == 204, "{}", resp.status);
+            match resp.http.content.as_deref() {
+                Some(body) if resp.status == 200 => {
+                    let dr: EasDiscoveryResp = serde_json::from_str(body).unwrap();
+                    dr.discovered_eas
+                        .into_iter()
+                        .map(|d| d.eas.eas_id)
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+        let has = |resp: &SbiResponse| found(resp).iter().any(|id| id == EAS);
+
+        let body = format!(
+            r#"{{"easProf":{{"easId":"{EAS}","endPt":{{"fqdn":"{EAS}"}},"acIds":["ac-2318"],
+                "svcKpi":{{"maxRespTime":40}}}}}}"#
+        );
+        let req = SbiRequest::post("/eees-easregistration/v1/registrations")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-easregistration"))
+            .with_body(body, "application/json");
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+
+        // acProf.acId selects.
+        assert!(has(&discover(
+            r#"{"acChars":[{"acProf":{"acId":"ac-2318"}}]}"#
+        )));
+        assert!(
+            !has(&discover(r#"{"acChars":[{"acProf":{"acId":"ac-other"}}]}"#)),
+            "an EAS whose acIds exclude the AC must not be discovered"
+        );
+        // Entries are alternatives.
+        assert!(has(&discover(
+            r#"{"acChars":[{"acProf":{"acId":"ac-other"}},{"acProf":{"acId":"ac-2318"}}]}"#
+        )));
+
+        // acProf.eass: the AC names this EAS (or not), with a KPI it suffices (or not).
+        assert!(has(&discover(&format!(
+            r#"{{"acChars":[{{"acProf":{{"acId":"ac-2318","eass":[{{"easId":"{EAS}"}}]}}}}]}}"#
+        ))));
+        assert!(!has(&discover(
+            r#"{"acChars":[{"acProf":{"acId":"ac-2318","eass":[{"easId":"eas-elsewhere"}]}}]}"#
+        )));
+        assert!(!has(&discover(&format!(
+            r#"{{"acChars":[{{"acProf":{{"acId":"ac-2318","eass":[{{"easId":"{EAS}",
+                "minimumReqSvcKPIs":{{"respTime":0}}}}]}}}}]}}"#
+        ))));
+
+        // The flat shape, and an empty acId, are refused.
+        for bad in [
+            r#"{"acChars":[{"acId":"ac-2318"}]}"#,
+            r#"{"acChars":[{"acProf":{"acId":" "}}]}"#,
+        ] {
+            let resp = discover(bad);
+            assert_eq!(resp.status, 400, "{bad}");
+        }
+
+        // No filter member at all still matches everything.
+        assert!(has(&discover("{}")));
+
+        // The shared type: a discovery subscription with the flat shape is refused too.
+        let req = SbiRequest::post("/eees-easdiscovery/v1/subscriptions")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
+            .with_body(
+                r#"{"eecId":"eec-2318","easEventType":"EAS_AVAILABILITY_CHANGE",
+                    "easDiscoveryFilter":{"acChars":[{"acId":"ac-2318"}]}}"#,
+                "application/json",
+            );
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 400);
+
+        auth::clear_auth_jwks();
     }
 }
 
