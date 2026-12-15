@@ -13,8 +13,13 @@
 #                                file stays
 #   re-render on another NET     a file gone from the source goes from DEST
 #   two groups (--)              both filled
+#   FROM=TO moves (d443a's dn)   configs/demo-d443a with 172.23.0 and 10.60.0
+#                                moved: neither left, each file its source with
+#                                both moved; two /24s swapped are each moved
+#                                once; a move onto itself is none (byte for byte)
 #   refused                      NET not a.b.c; a missing source (DEST kept);
-#                                a missing DEST
+#                                a missing DEST; FROM=TO not a.b.c=d.e.f; a /24
+#                                moved twice; two /24s moved onto one
 # Needs bash (3.2 or later) and coreutils or BSD userland only.
 # shellcheck disable=SC2016,SC2034,SC2329  # check() evals its single-quoted conditions
 set -uo pipefail
@@ -85,6 +90,31 @@ fresh g1; fresh g2
 render 10.77.3 "${T}/g1" "${HERE}/configs/5gc/amf.yaml" -- "${T}/g2" mkdir:certs "${HERE}/configs/5gc/smf.yaml"
 check "two groups: each DEST filled from its own sources" \
   '[[ ${rc} == 0 && -f ${T}/g1/amf.yaml && ! -e ${T}/g1/smf.yaml && -f ${T}/g2/smf.yaml && -d ${T}/g2/certs ]]'
+
+fresh d
+render 10.77.3 10.60.0=10.78.3 "${T}/d" "${HERE}/configs/demo-d443a"
+same=1; for f in "${HERE}"/configs/demo-d443a/*; do
+  sed -e 's/172\.23\.0\./10.77.3./g' -e 's/10\.60\.0\./10.78.3./g' "${f}" | cmp -s - "${T}/d/${f##*/}" || same=0
+done
+check "FROM=TO: configs/demo-d443a on 10.77.3 and 10.78.3, no 172.23.0.x or 10.60.0.x left" \
+  '[[ ${rc} == 0 && -z "$(left "${T}/d")" ]] && ! grep -rqE "(^|[^0-9.])10\.60\.0\." "${T}/d" && grep -q "10.60.0.0/24 -> 10.78.3.0/24" "${T}/out"'
+check "FROM=TO: each file its source with both /24s moved, nothing else" '[[ ${same} == 1 ]]'
+printf 'core 172.23.0.5 dn 10.60.0.7\n' >"${T}/src/edge.yaml"
+fresh e
+render 10.60.0 10.60.0=172.23.0 "${T}/e" "${T}/src/edge.yaml"
+check "two /24s swapped: each address moved once" '[[ ${rc} == 0 && "$(cat "${T}/e/edge.yaml")" == "core 10.60.0.5 dn 172.23.0.7" ]]'
+fresh d
+render 172.23.0 10.60.0=10.60.0 "${T}/d" "${HERE}/configs/demo-d443a"
+check "FROM=TO onto itself with NET=172.23.0: byte for byte, none rewritten" \
+  '[[ ${rc} == 0 ]] && diff -r "${HERE}/configs/demo-d443a" "${T}/d" >/dev/null && grep -q "(0 rewritten)" "${T}/out"'
+render 10.77.3 10.60.0=10.77.3 "${T}/d" "${HERE}/configs/demo-d443a"
+check "two /24s onto one: refused" '[[ ${rc} == 1 ]] && grep -q "would both move to 10.77.3.0/24" "${T}/err"'
+render 10.77.3 172.23.0=10.77.4 "${T}/d" "${HERE}/configs/demo-d443a"
+check "a /24 moved twice: refused" '[[ ${rc} == 1 ]] && grep -q "172.23.0 is moved twice" "${T}/err"'
+for m in 10.60=10.78.3 10.60.0=10.78 10.60.0=; do
+  render 10.77.3 "${m}" "${T}/d" "${HERE}/configs/demo-d443a"
+  check "FROM=TO ${m}: refused" '[[ ${rc} == 1 ]] && grep -qF "'"'"'${m}'"'"' is not FROM=TO" "${T}/err"'
+done
 
 for n in 10.77 10.77.3.0 256.1.1 10.77.3/24; do
   render "${n}" "${T}/g1" "${HERE}/configs/5gc/amf.yaml"
