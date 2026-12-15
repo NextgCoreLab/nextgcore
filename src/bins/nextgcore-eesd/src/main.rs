@@ -2553,8 +2553,10 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
 /// they identify the ACR it reports on (TS 23.558 §8.8.3.8 step 2): that ACR
 /// is completed (`SUCCESSFUL`) or failed (`FAILED`), and its subscribers told.
 /// `actResultInfo` without its mandatory `ueId`/`easEndPoint` is refused
-/// (400); one naming no ACR this EES holds is answered 404
-/// `RESOURCE_NOT_FOUND`, with nothing recorded. An update with no ACT result
+/// (400); one naming no ACR this EES holds, and no EEC context transferred to
+/// it for the UE (R1 M1: a T-EES), is answered 404 `RESOURCE_NOT_FOUND`, with
+/// nothing recorded. A report for an ACR that already has its result is
+/// answered 204 and notified to nobody (R1 m3). An update with no ACT result
 /// (`e3SubscIds`/`e3NotificationUri` only) changes no ACR. The EDGE-3 members
 /// redirect the T-EAS's EDGE-3 subscriptions (TS 23.558 §8.8.3.8 step 2; see
 /// `EesContext::e3_subscriptions_update`); they were accepted and ignored.
@@ -2668,13 +2670,16 @@ fn apply_act_result(eas_id: &str, info: &acr::ACTResultInfo) -> Result<(), Box<S
     };
     let ctx = ees_self();
     let updated = ctx.read().ok().and_then(|c| {
-        let state = c.acr_status_update(info, status.clone())?;
+        let updated = c.acr_status_update(eas_id, info, status.clone())?;
         // #106: an ACR that reached a terminal ACT outcome is what an
-        // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11).
-        c.notify_act_status_subscribers(eas_id, act_status);
-        Some(state)
+        // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11). R1 m3: once, when
+        // it reaches it.
+        if updated.first {
+            c.notify_act_status_subscribers(eas_id, act_status);
+        }
+        Some(updated)
     });
-    let Some(state) = updated else {
+    let Some(context::AcrStatusUpdated { state, first }) = updated else {
         return Err(Box::new(send_not_found(
             &format!(
                 "No ACR for ueId={} involving the EAS at the given easEndPoint",
@@ -2688,12 +2693,31 @@ fn apply_act_result(eas_id: &str, info: &acr::ACTResultInfo) -> Result<(), Box<S
     // another UE is no longer selected by `easId` alone, and the event carries
     // the result (`acrRes`) and the T-EAS endpoint, as `ACRCompleteEventInfo`
     // requires.
+    if !first {
+        // R1 m3: the ACR already has its result; nothing new to report.
+        return Ok(());
+    }
+    // The T-EAS endpoint: the ACR's, or, when the S-EAS reports, the other
+    // EAS it names. A T-EES that could not find the reporting T-EAS's own
+    // registration has none to give, and `tEasEndpoint` is mandatory.
+    let reporter_is_t_eas = state
+        .s_eas_endpoint
+        .as_ref()
+        .is_some_and(|s| s.shares_address(&info.eas_end_point));
+    let t_eas_endpoint = state
+        .t_eas_endpoint
+        .clone()
+        .or_else(|| (!reporter_is_t_eas).then(|| info.eas_end_point.clone()));
+    let Some(t_eas_endpoint) = t_eas_endpoint else {
+        log::info!(
+            "ACR_COMPLETE for ueId={} not emitted: the T-EAS endpoint is unknown here",
+            info.ue_id
+        );
+        return Ok(());
+    };
     let acr_status = ACRCompleteEventInfo {
         acr_res: status == AcrStatus::Completed,
-        t_eas_endpoint: state
-            .t_eas_endpoint
-            .clone()
-            .unwrap_or_else(|| info.eas_end_point.clone()),
+        t_eas_endpoint,
         fail_reason: info.act_failure_cause.clone(),
     };
     emit_acrevents(
@@ -7564,7 +7588,22 @@ mod tests {
         let notif: acr::ACTStatusNotif = serde_json::from_value(acts[0].body.clone()).unwrap();
         assert_eq!(notif.act_status, "SUCCESSFUL");
 
-        // A failed ACT reports FAILED, not SUCCESSFUL.
+        // R1 m3: the ACR has its result; a repeat (or a conflicting later
+        // result) is answered 204 and notified to nobody.
+        assert_eq!(
+            status_update(format!(
+                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"FAILED",{RESULT}}}}}"#
+            ))
+            .status,
+            204
+        );
+        assert!(mine(&n).is_empty(), "the first terminal result stands");
+
+        // A failed ACT of a new ACR reports FAILED, not SUCCESSFUL.
+        let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-appctxtreloc"))
+            .with_body(init, "application/json");
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
         assert_eq!(
             status_update(format!(
                 r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"FAILED",{RESULT}}}}}"#
@@ -8260,16 +8299,42 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
-    /// #2319: the T-EAS reports a failed ACT (naming the S-EAS endpoint, "the
-    /// other EAS involved"); the ACR becomes FAILED. With cause
-    /// `ACR_CANCELLATION` the EEC context transferred for that UE is removed;
-    /// with cause `OTHER` it stays.
+    /// Push an EEC context for `ue` to this EES (it becomes the T-EES of the
+    /// UE's ACR), its session at the S-EAS `s_fqdn`.
+    fn push_context(sk: &SigningKey, ue: &str, s_fqdn: &str) {
+        let push = format!(
+            r#"{{"eesId":"ees-src","eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}",
+                "ueId":"{ue}","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{ue}",
+                "endPt":{{"fqdn":"{s_fqdn}"}}}}]}}}}}}"#
+        );
+        let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
+            .with_header("Authorization", reloc_bearer(sk, "k1"))
+            .with_body(push, "application/json");
+        let resp = block_on(ees_sbi_request_handler(req));
+        assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+    }
+
+    fn context_held(ue: &str) -> bool {
+        ees_self()
+            .read()
+            .unwrap()
+            .eec_context_pull(&format!("cntx-{ue}"))
+            .is_some()
+    }
+
+    /// #2319, R1 M1: a T-EES that is not the S-EES holds no ACR for the UE,
+    /// only the EEC context transferred to it. The T-EAS (registered here)
+    /// reports the ACT result naming the S-EAS endpoint: the ACR is found by
+    /// that context and answered 204. FAILED with `ACR_CANCELLATION` removes
+    /// the transferred context ("the T-EES ... removes the transferred EEC
+    /// context", TS 23.558 §8.8.3.8 step 2); with `OTHER` it stays. A
+    /// retransmission finds the ACR this EES recorded and changes nothing.
     ///
-    /// REVERT-VERIFIED: with the `ACR_CANCELLATION` branch removed from
-    /// `acr_status_update`, the cancelled UE's EEC context is still pullable
-    /// and the assertion fails.
+    /// REVERT-VERIFIED: with the transferred-context lookup (`acr_as_target`)
+    /// disabled, the cancellation is answered 404 and the context stays, and
+    /// the 204 assertion fails.
     #[test]
-    fn a_failed_act_fails_the_acr_and_a_cancellation_drops_the_eec_context_2319() {
+    fn a_t_ees_finds_the_acr_by_its_transferred_context_and_drops_it_on_cancellation_2319() {
         let _g = auth::GLOBAL_STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8277,42 +8342,156 @@ mod tests {
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
 
-        for (ue, cause) in [
-            ("msisdn-2319-cancel", "ACR_CANCELLATION"),
-            ("msisdn-2319-other", "OTHER"),
+        for (ue, cause, kept) in [
+            ("msisdn-2319-tees-cancel", "ACR_CANCELLATION", false),
+            ("msisdn-2319-tees-other", "OTHER", true),
         ] {
-            initiate_acr(&sk, ue, &format!("s.{ue}"), &format!("t.{ue}"));
-            let push = format!(
-                r#"{{"eesId":"ees-src","eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}",
-                    "ueId":"{ue}"}}}}"#
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("t.{ue}"), "V2X");
+            push_context(&sk, ue, &format!("s.{ue}"));
+            assert_eq!(acr_status_of(ue), None, "no ACR here before the report");
+            let report = format!(
+                r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"FAILED",
+                    "actFailureCause":"{cause}","ueId":"{ue}",
+                    "easEndPoint":{{"fqdn":"s.{ue}"}}}}}}"#
             );
-            let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
-                .with_header("Authorization", reloc_bearer(&sk, "k1"))
-                .with_body(push, "application/json");
-            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+            let resp = acr_status_update(&sk, &report);
+            assert_eq!(resp.status, 204, "{cause}: {:?}", resp.http.content);
+            assert_eq!(context_held(ue), kept, "{cause}");
+            let st = ees_self().read().unwrap().acr_find(Some(ue), None).unwrap();
+            assert_eq!(st.status, Some(acr::AcrStatus::Failed));
+            assert_eq!(
+                st.t_eas_endpoint.and_then(|e| e.fqdn),
+                Some(format!("t.{ue}"))
+            );
+            // Retransmitted: the recorded ACR, already FAILED: 204, no change.
+            assert_eq!(acr_status_update(&sk, &report).status, 204);
+        }
+        // A context whose session names another S-EAS is not this ACR's.
+        const UE: &str = "msisdn-2319-tees-elsewhere";
+        push_context(&sk, UE, "s.elsewhere");
+        let resp = acr_status_update(
+            &sk,
+            &format!(
+                r#"{{"easId":"eas.x","actResultInfo":{{"actResult":"FAILED",
+                    "actFailureCause":"ACR_CANCELLATION","ueId":"{UE}",
+                    "easEndPoint":{{"fqdn":"s.not-it"}}}}}}"#
+            ),
+        );
+        assert_eq!(resp.status, 404);
+        assert!(context_held(UE));
+        auth::clear_auth_jwks();
+    }
 
+    /// #2319, R1 M2: the EES that holds the ACR (its S-EES, or both ends) has
+    /// no context transferred for it. A context it holds for the UE (from an
+    /// earlier relocation to it) is the UE's live one, and a cancellation
+    /// reported by either EAS keeps it.
+    ///
+    /// REVERT-VERIFIED: with the clean-up removing every context of the UE
+    /// (the first version), the S-EAS-reported cancellation drops the live
+    /// context and the `context_held` assertion fails.
+    #[test]
+    fn a_cancellation_at_the_ees_holding_the_acr_keeps_the_ues_live_context_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        for (ue, other) in [
+            // The S-EAS reports, naming the T-EAS.
+            ("msisdn-2319-sees-s", "t"),
+            // The T-EAS reports to the same EES (the EES does not change).
+            ("msisdn-2319-sees-t", "s"),
+        ] {
+            push_context(&sk, ue, &format!("a.{ue}")); // the UE moved here before
+            initiate_acr(&sk, ue, &format!("s.{ue}"), &format!("t.{ue}"));
             let resp = acr_status_update(
                 &sk,
                 &format!(
                     r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"FAILED",
-                        "actFailureCause":"{cause}","ueId":"{ue}",
-                        "easEndPoint":{{"fqdn":"s.{ue}"}}}}}}"#
+                        "actFailureCause":"ACR_CANCELLATION","ueId":"{ue}",
+                        "easEndPoint":{{"fqdn":"{other}.{ue}"}}}}}}"#
                 ),
             );
-            assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+            assert_eq!(resp.status, 204);
             assert_eq!(acr_status_of(ue), Some(acr::AcrStatus::Failed));
+            assert!(context_held(ue), "{ue}: the live context stays");
         }
-        let ctx = ees_self();
-        let c = ctx.read().unwrap();
-        assert!(
-            c.eec_context_pull("cntx-msisdn-2319-cancel").is_none(),
-            "a cancelled ACR's transferred EEC context is removed"
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, R1 m3: both EASes of one ACR report its result to the same EES
+    /// (TS 23.558 §8.8.3.8 step 1 allows either): ACR_COMPLETE and the ACT
+    /// status notification go out once. A later conflicting result leaves the
+    /// first standing.
+    ///
+    /// REVERT-VERIFIED: with the `first` guard removed (every report applied
+    /// and notified), the T-EAS's report emits a second ACR_COMPLETE and the
+    /// count assertion fails.
+    #[test]
+    fn an_acr_result_is_notified_once_however_often_it_is_reported_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        const UE: &str = "msisdn-2319-once";
+        const EAS: &str = "eas.msisdn-2319-once";
+        const CB: &str = "http://eec-2319-once/";
+        initiate_acr(&sk, UE, "s.2319-once", "t.2319-once");
+        create_acrevents_ok(
+            &sk,
+            &format!(
+                r#"{{"eecId":"eec-2319-once","ueId":"{UE}","easIds":["{EAS}"],
+                    "eventIds":"ACR_COMPLETE","notificationDestination":"{CB}"}}"#
+            ),
         );
-        assert!(
-            c.eec_context_pull("cntx-msisdn-2319-other").is_some(),
-            "a failure for another cause keeps it"
+        let req = SbiRequest::post("/eees-eel-acr/v1/subscriptions")
+            .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EEL_ACR))
+            .with_body(
+                format!(r#"{{"easId":"{EAS}","notificationUri":"{CB}act"}}"#),
+                "application/json",
+            );
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+        let _ = n.drain();
+        let report = |result: &str, other: &str| {
+            acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"{result}","ueId":"{UE}",
+                        "easEndPoint":{{"fqdn":"{other}.2319-once"}}}}}}"#
+                ),
+            )
+            .status
+        };
+        assert_eq!(report("SUCCESSFUL", "t"), 204); // the S-EAS
+        assert_eq!(report("SUCCESSFUL", "s"), 204); // the T-EAS
+        assert_eq!(report("SUCCESSFUL", "t"), 204); // a retransmission
+        assert_eq!(report("FAILED", "s"), 204); // a conflicting later result
+        let sent: Vec<_> = n
+            .drain()
+            .into_iter()
+            .filter(|q| q.callback_uri.starts_with(CB))
+            .map(|q| q.kind)
+            .collect();
+        assert_eq!(
+            sent.iter().filter(|&&k| k == "ACRInfoNotification").count(),
+            1,
+            "{sent:?}"
         );
-        drop(c);
+        assert_eq!(
+            sent.iter().filter(|&&k| k == "ACTStatusNotif").count(),
+            1,
+            "{sent:?}"
+        );
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Completed));
+
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
         auth::clear_auth_jwks();
     }
 

@@ -89,6 +89,18 @@ pub enum AcrStatus {
     Failed,
 }
 
+impl AcrStatus {
+    /// `DETERMINED` or `INITIATED`: the ACR has no ACT result yet.
+    pub fn in_progress(&self) -> bool {
+        matches!(self, AcrStatus::Determined | AcrStatus::Initiated)
+    }
+
+    /// `COMPLETED` or `FAILED`: the ACR has its ACT result.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, AcrStatus::Completed | AcrStatus::Failed)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // eees-appctxtreloc: Determine / Initiate / Declare (TS 24.558 §6.5.5)
 // ---------------------------------------------------------------------------
@@ -399,8 +411,10 @@ pub struct ACRDataStatus {
 /// Per-UE ACR relocation state maintained by the EES.
 ///
 /// Keyed (in `acr_states`) by the UE identity where available, else the
-/// requestor (see [`acr_ue_key`]). The `eees-acrstatus-update` path creates no
-/// record: it finds the UE's ACR by `ueId` and EAS endpoint (#2319).
+/// requestor (see [`acr_ue_key`]). The `eees-acrstatus-update` path finds the
+/// UE's ACR by `ueId` and EAS endpoint (#2319); it records one only as the
+/// T-EES of an ACR whose EEC context was transferred to it (R1 M1, see
+/// `EesContext::acr_status_update`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AcrState {
     pub requestor_id: Option<String>,
@@ -413,6 +427,11 @@ pub struct AcrState {
     /// ACR parameters (`predictExpTime`) received via `eees-acr-param`
     /// `POST /send-acrparamsinfo` (D4); `None` until such a push arrives.
     pub acr_params: Option<AcrParameters>,
+    /// The `cntxId`s of the EEC contexts transferred to this EES for this
+    /// ACR, which make it the ACR's T-EES. `None` on the EES that determined
+    /// or initiated the ACR (its S-EES, or both ends when the EES does not
+    /// change): no context was transferred to it, so it has none to remove.
+    pub transferred_cntx_ids: Option<Vec<String>>,
 }
 
 /// Error outcomes from ACR context operations.
