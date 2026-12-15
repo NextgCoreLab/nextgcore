@@ -439,6 +439,28 @@ impl Default for SgwcTunnel {
 // SGWC Context (Main)
 // ============================================================================
 
+/// The context's pool limits (#2376): how many UEs, sessions, bearers and tunnels it
+/// holds at most. An add past one is refused, and a Create Session Request then gets
+/// "No resources available" (TS 29.274 §8.4, Table 8.4-1). 0 means no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    pub ue: usize,
+    pub sess: usize,
+    pub bearer: usize,
+    pub tunnel: usize,
+}
+
+impl PoolLimits {
+    /// What the daemon sets at startup: 1024 UEs, four sessions per UE, four bearers
+    /// per session, and the two tunnels (S1-U, S5/S8-U) of each bearer.
+    pub const DEFAULT: PoolLimits = PoolLimits {
+        ue: 1024,
+        sess: 4096,
+        bearer: 16384,
+        tunnel: 32768,
+    };
+}
+
 /// SGWC Context - main context structure for SGWC
 /// Port of sgwc_context_t from context.h
 pub struct SgwcContext {
@@ -499,15 +521,16 @@ pub struct SgwcContext {
     /// The SGW-U peers from `sgwc.pfcp.client.sgwu` (#387), in file order.
     sgwu_peers: RwLock<Vec<std::net::SocketAddr>>,
 
-    // Pool limits
+    // Pool limits (#2376): atomics, so [`SgwcContext::init`] sets them through the
+    // shared `Arc` the process holds. 0 means no limit, as before `init`.
     /// Maximum number of UEs
-    max_num_of_ue: usize,
+    max_num_of_ue: AtomicUsize,
     /// Maximum number of sessions
-    max_num_of_sess: usize,
+    max_num_of_sess: AtomicUsize,
     /// Maximum number of bearers
-    max_num_of_bearer: usize,
+    max_num_of_bearer: AtomicUsize,
     /// Maximum number of tunnels
-    max_num_of_tunnel: usize,
+    max_num_of_tunnel: AtomicUsize,
 
     /// Context initialized flag
     initialized: AtomicBool,
@@ -541,43 +564,67 @@ impl SgwcContext {
             pfcp_node_ip: RwLock::new(None),
             gtpc_server_ip: RwLock::new(None),
             sgwu_peers: RwLock::new(Vec::new()),
-            max_num_of_ue: 0,
-            max_num_of_sess: 0,
-            max_num_of_bearer: 0,
-            max_num_of_tunnel: 0,
+            max_num_of_ue: AtomicUsize::new(0),
+            max_num_of_sess: AtomicUsize::new(0),
+            max_num_of_bearer: AtomicUsize::new(0),
+            max_num_of_tunnel: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
         }
     }
 
-    /// Initialize the SGWC context
-    pub fn init(&mut self, max_ue: usize, max_sess: usize, max_bearer: usize, max_tunnel: usize) {
-        if self.initialized.load(Ordering::SeqCst) {
+    /// Initialize the SGWC context with its pool limits.
+    ///
+    /// #2376: `&self`, so it runs on the context the process shares. It took `&mut
+    /// self`, and `main.rs` reached it through `Arc::try_unwrap`, which always failed
+    /// there (the `OnceLock` holds a reference of its own): the limits stayed 0 and
+    /// every add ran without one. Only the first call sets them.
+    pub fn init(&self, limits: PoolLimits) {
+        if self
+            .initialized
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
 
-        self.max_num_of_ue = max_ue;
-        self.max_num_of_sess = max_sess;
-        self.max_num_of_bearer = max_bearer;
-        self.max_num_of_tunnel = max_tunnel;
-        self.initialized.store(true, Ordering::SeqCst);
+        self.max_num_of_ue.store(limits.ue, Ordering::SeqCst);
+        self.max_num_of_sess.store(limits.sess, Ordering::SeqCst);
+        self.max_num_of_bearer
+            .store(limits.bearer, Ordering::SeqCst);
+        self.max_num_of_tunnel
+            .store(limits.tunnel, Ordering::SeqCst);
 
         log::info!(
             "SGWC context initialized with max {} UEs, {} sessions, {} bearers, {} tunnels",
-            self.max_num_of_ue,
-            self.max_num_of_sess,
-            self.max_num_of_bearer,
-            self.max_num_of_tunnel
+            limits.ue,
+            limits.sess,
+            limits.bearer,
+            limits.tunnel
         );
     }
 
-    /// Finalize the SGWC context
-    pub fn fini(&mut self) {
-        if !self.initialized.load(Ordering::SeqCst) {
+    /// The pool limits in force: all 0 (no limit) until [`Self::init`].
+    pub fn limits(&self) -> PoolLimits {
+        PoolLimits {
+            ue: self.max_num_of_ue.load(Ordering::SeqCst),
+            sess: self.max_num_of_sess.load(Ordering::SeqCst),
+            bearer: self.max_num_of_bearer.load(Ordering::SeqCst),
+            tunnel: self.max_num_of_tunnel.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Finalize the SGWC context: every UE goes, with its sessions, bearers and
+    /// tunnels. `&self` for the same reason as [`Self::init`] (#2376).
+    pub fn fini(&self) {
+        if self
+            .initialized
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
 
         self.ue_remove_all();
-        self.initialized.store(false, Ordering::SeqCst);
         log::info!("SGWC context finalized");
     }
 
@@ -740,8 +787,9 @@ impl SgwcContext {
         let mut imsi_hash = self.imsi_hash.write().ok()?;
         let mut sgw_s11_teid_hash = self.sgw_s11_teid_hash.write().ok()?;
 
-        if self.max_num_of_ue > 0 && sgwc_ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
+        let max = self.max_num_of_ue.load(Ordering::SeqCst);
+        if max > 0 && sgwc_ue_list.len() >= max {
+            log::error!("Maximum number of UEs [{max}] reached");
             return None;
         }
 
@@ -921,11 +969,9 @@ impl SgwcContext {
         let mut sess_list = self.sess_list.write().ok()?;
         let mut sgwc_sxa_seid_hash = self.sgwc_sxa_seid_hash.write().ok()?;
 
-        if self.max_num_of_sess > 0 && sess_list.len() >= self.max_num_of_sess {
-            log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
-            );
+        let max = self.max_num_of_sess.load(Ordering::SeqCst);
+        if max > 0 && sess_list.len() >= max {
+            log::error!("Maximum number of sessions [{max}] reached");
             return None;
         }
 
@@ -1072,11 +1118,9 @@ impl SgwcContext {
         // Insert bearer
         {
             let mut bearer_list = self.bearer_list.write().ok()?;
-            if self.max_num_of_bearer > 0 && bearer_list.len() >= self.max_num_of_bearer {
-                log::error!(
-                    "Maximum number of bearers [{}] reached",
-                    self.max_num_of_bearer
-                );
+            let max = self.max_num_of_bearer.load(Ordering::SeqCst);
+            if max > 0 && bearer_list.len() >= max {
+                log::error!("Maximum number of bearers [{max}] reached");
                 return None;
             }
             bearer_list.insert(id, bearer.clone());
@@ -1091,9 +1135,17 @@ impl SgwcContext {
             }
         }
 
-        // Add downlink and uplink tunnels
-        self.tunnel_add(id, gtp_interface::S5_S8_SGW_GTP_U);
-        self.tunnel_add(id, gtp_interface::S1_U_SGW_GTP_U);
+        // Add downlink and uplink tunnels. #2376: with the limits in force a tunnel
+        // can be refused (the indirect forwarding tunnels count too); a bearer without
+        // both has no user plane, so it is not added at all.
+        if self
+            .tunnel_add(id, gtp_interface::S5_S8_SGW_GTP_U)
+            .and_then(|_| self.tunnel_add(id, gtp_interface::S1_U_SGW_GTP_U))
+            .is_none()
+        {
+            self.bearer_remove(id);
+            return None;
+        }
 
         log::debug!("[Added] SGWC Bearer (id={id})");
         // Re-fetch so the returned bearer carries the tunnel ids added above
@@ -1202,11 +1254,9 @@ impl SgwcContext {
         // Insert tunnel
         {
             let mut tunnel_list = self.tunnel_list.write().ok()?;
-            if self.max_num_of_tunnel > 0 && tunnel_list.len() >= self.max_num_of_tunnel {
-                log::error!(
-                    "Maximum number of tunnels [{}] reached",
-                    self.max_num_of_tunnel
-                );
+            let max = self.max_num_of_tunnel.load(Ordering::SeqCst);
+            if max > 0 && tunnel_list.len() >= max {
+                log::error!("Maximum number of tunnels [{max}] reached");
                 return None;
             }
             tunnel_list.insert(id, tunnel.clone());
@@ -1601,6 +1651,54 @@ mod tests {
 
         ctx.bearer_remove(bearer.id);
         assert!(ctx.dl_tunnel_in_bearer(bearer.id).is_none());
+    }
+
+    /// #2376: a bearer whose two tunnels cannot both be added (the tunnel limit) is
+    /// not added: no bearer without a user plane is left in the session.
+    #[test]
+    fn a_bearer_without_room_for_its_tunnels_is_not_added() {
+        let ctx = SgwcContext::new();
+        ctx.init(PoolLimits {
+            ue: 0,
+            sess: 0,
+            bearer: 0,
+            tunnel: 3,
+        });
+        let ue = ctx
+            .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x21])
+            .unwrap();
+        let sess = ctx.sess_add(ue.id, "internet").unwrap();
+        let first = ctx.bearer_add(sess.id).expect("room for both tunnels");
+        assert!(
+            ctx.bearer_add(sess.id).is_none(),
+            "room for one tunnel only"
+        );
+        assert_eq!(
+            ctx.sess_find_by_id(sess.id).unwrap().bearer_ids,
+            vec![first.id]
+        );
+        assert_eq!(ctx.bearer_list.read().unwrap().len(), 1);
+        assert_eq!(ctx.tunnel_list.read().unwrap().len(), 2);
+    }
+
+    /// #2376: only the first `init` sets the limits, and `fini` empties the context.
+    #[test]
+    fn init_sets_the_limits_once_and_fini_empties_the_context() {
+        let ctx = SgwcContext::new();
+        assert_eq!(ctx.limits().ue, 0, "no limit before init");
+        ctx.init(PoolLimits::DEFAULT);
+        ctx.init(PoolLimits {
+            ue: 1,
+            sess: 1,
+            bearer: 1,
+            tunnel: 1,
+        });
+        assert_eq!(ctx.limits(), PoolLimits::DEFAULT);
+        ctx.ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x22])
+            .unwrap();
+        ctx.fini();
+        assert_eq!(ctx.ue_count(), 0);
+        assert!(!ctx.is_initialized());
     }
 
     #[test]

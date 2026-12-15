@@ -12,7 +12,7 @@ use clap::Parser;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use nextgcore_sgwcd::context::sgwc_self;
+use nextgcore_sgwcd::context::{sgwc_self, PoolLimits, SgwcContext};
 use nextgcore_sgwcd::event::{SgwcEvent, SgwcEventId};
 use nextgcore_sgwcd::sm::SgwcFsm;
 use nextgcore_sgwcd::timer::SgwcTimerId;
@@ -61,6 +61,13 @@ pub struct SgwcApp {
     pfcp_assoc_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Set the context's pool limits at startup (#2376), on the context the process
+/// shares. This used `Arc::try_unwrap`, which always failed (the `OnceLock` keeps a
+/// reference, and so does the caller), so the limits were never set.
+fn init_context(ctx: &Arc<SgwcContext>) {
+    ctx.init(PoolLimits::DEFAULT);
+}
+
 impl SgwcApp {
     /// Create a new SGWC application
     pub fn new() -> Self {
@@ -95,14 +102,7 @@ impl SgwcApp {
         // node advertising the loopback default for its whole life.
         let file_config = config::load_config(config_path);
         config::apply(&ctx, &file_config);
-        // In a real implementation, these values would come from config
-        if let Ok(mut ctx_guard) = Arc::try_unwrap(ctx.clone()).inspect_err(|_arc| {
-            // Context is shared, we need to use interior mutability
-            // For now, just log that we're using defaults
-            log::debug!("Using default context configuration");
-        }) {
-            ctx_guard.init(1024, 4096, 16384, 32768);
-        }
+        init_context(&ctx);
         log::debug!("SGWC context initialized");
 
         // Initialize SGWC state machine with entry event
@@ -251,13 +251,8 @@ impl SgwcApp {
         gtp_path::gtp_close();
         log::debug!("GTP path closed");
 
-        // Finalize context
-        let ctx = sgwc_self();
-        if let Ok(mut ctx_guard) = Arc::try_unwrap(ctx.clone()).map_err(|_| {
-            log::debug!("Context cleanup via shared reference");
-        }) {
-            ctx_guard.fini();
-        }
+        // Finalize context (#2376: on the shared context, as `init_context`).
+        sgwc_self().fini();
         log::debug!("SGWC context finalized");
 
         log::info!("SGWC shutdown complete");
@@ -384,6 +379,30 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst));
         app.stop();
         assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    /// #2376: startup sets the pool limits on the context the process shares. With
+    /// `Arc::try_unwrap` here, another reference (the `OnceLock`'s) made it fail, and
+    /// the limits stayed 0. A session past the limit is refused.
+    #[test]
+    fn startup_sets_the_limits_on_the_shared_context() {
+        let ctx = Arc::new(SgwcContext::new());
+        let shared = ctx.clone();
+        init_context(&ctx);
+        assert_eq!(shared.limits(), PoolLimits::DEFAULT);
+        assert!(shared.is_initialized());
+
+        let ue = shared
+            .ue_add(&[0x09, 0x10, 0x10, 0x00, 0x00, 0x23, 0x76])
+            .expect("ue");
+        for n in 0..PoolLimits::DEFAULT.sess {
+            assert!(shared.sess_add(ue.id, "internet").is_some(), "session {n}");
+        }
+        assert!(
+            shared.sess_add(ue.id, "internet").is_none(),
+            "the session past the limit is refused"
+        );
+        assert_eq!(shared.sess_count(), PoolLimits::DEFAULT.sess);
     }
 
     #[test]

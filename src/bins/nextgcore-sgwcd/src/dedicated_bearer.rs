@@ -190,8 +190,9 @@ const HOLD_PER_SESSION: usize = 15;
 
 /// At most this many are held in all (#2360): a bound of its own, the size of
 /// `ABANDONED_S5C_CAP` (the abandoned Creates, the other list S5/S8 fills). It does
-/// not follow the number of sessions, which nothing bounds (#2376). Each entry holds
-/// a copy of its request, and each hold walks the list to prune expired entries.
+/// not follow the session limit (`PoolLimits::DEFAULT`, set at startup since #2376),
+/// though the two are equal today. Each entry holds a copy of its request, and each
+/// hold walks the list to prune expired entries.
 const HOLD_TOTAL: usize = 4096;
 
 /// Create Bearer Requests refused at once at [`HOLD_PER_SESSION`] or [`HOLD_TOTAL`]
