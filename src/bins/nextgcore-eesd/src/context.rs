@@ -191,6 +191,19 @@ pub struct EasReplaced {
     pub current: EasRegistration,
 }
 
+/// A vacant `acr_states` key for another ACR of `base`'s UE or EEC: `base`
+/// itself, else `base@<hint>` (the ACR's transferred `cntxId`), else
+/// `base@<uuid>`.
+fn vacant_acr_key(states: &HashMap<String, AcrState>, base: &str, hint: Option<String>) -> String {
+    if !states.contains_key(base) {
+        return base.to_string();
+    }
+    match hint.map(|h| format!("{base}@{h}")) {
+        Some(k) if !states.contains_key(&k) => k,
+        _ => format!("{base}@{}", Uuid::new_v4()),
+    }
+}
+
 /// What [`EesContext::acr_status_update`] did: the ACR as it now stands, and
 /// whether this report was the one that finished it (`first`), which is when
 /// its subscribers are told.
@@ -1193,7 +1206,9 @@ impl EesContext {
     /// The first terminal result is applied (`first` true). A later report for
     /// an ACR already COMPLETED or FAILED (the other EAS reporting too, a
     /// retransmission, or a conflicting result) changes nothing and is not
-    /// notified again (R1 m3): the first terminal result stands.
+    /// notified again (R1 m3): the first terminal result stands. R4-M1: unless
+    /// rule 2 ties the report to a transferred context no ACR has claimed;
+    /// that is a new ACR of the same identity, recorded beside the old one.
     ///
     /// A failure with cause `ACR_CANCELLATION` removes "the transferred EEC
     /// context" (step 2) only where there is one: the contexts recorded as
@@ -1220,18 +1235,34 @@ impl EesContext {
                 .max_by_key(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::in_progress))
                 .map(|(k, _)| k.clone())
         };
-        let known = self.acr_states.read().ok().and_then(|s| find(&s));
-        let recorded = match known {
+        let terminal = |states: &HashMap<String, AcrState>, key: &str| {
+            states
+                .get(key)
+                .and_then(|st| st.status.as_ref())
+                .is_some_and(AcrStatus::is_terminal)
+        };
+        let known_in_progress = self
+            .acr_states
+            .read()
+            .ok()
+            .and_then(|s| find(&s).filter(|k| !terminal(&s, k)));
+        // R4-M1: an ACR found only with its result already in may be an
+        // earlier ACR of the same identity (same UE and EASes). A transferred
+        // context rule 2 ties to the report, one no ACR has claimed, makes it
+        // a new ACR. A retransmission finds none: its context was removed
+        // (cancellation) or is claimed (otherwise).
+        let recorded = match known_in_progress {
             Some(_) => None,
-            None => Some(self.acr_as_target(eas_id, info)?),
+            None => self.acr_as_target(eas_id, info),
         };
         let (state, first) = {
             let mut states = self.acr_states.write().ok()?;
-            let key = match (find(&states), recorded) {
-                (Some(key), _) => key,
+            let found = find(&states);
+            let key = match (found, recorded) {
+                (Some(key), _) if !terminal(&states, &key) => key,
                 // R3-M1: complete the record the ACR parameters made, if it
                 // is still unclaimed, rather than mint a second one.
-                (None, Some((Some(params_key), state)))
+                (_, Some((Some(params_key), state)))
                     if states.get(&params_key).is_some_and(|st| st.ue_id.is_none()) =>
                 {
                     let st = states.get_mut(&params_key)?;
@@ -1242,24 +1273,20 @@ impl EesContext {
                     st.status.get_or_insert(AcrStatus::Initiated);
                     params_key
                 }
-                (None, Some((_, state))) => {
-                    let mut key = acr_ue_key(Some(&info.ue_id), None);
-                    if states.contains_key(&key) {
-                        // The UE's key holds another ACR (one this EES ran as
-                        // S-EES, say): keep it, and key this one apart.
-                        key = format!(
-                            "{key}@{}",
-                            state
-                                .transferred_cntx_ids
-                                .as_deref()
-                                .and_then(|c| c.first())
-                                .map(String::as_str)
-                                .unwrap_or_default()
-                        );
-                    }
+                (_, Some((_, state))) => {
+                    // The UE's key may hold another ACR (one this EES ran as
+                    // S-EES, or an earlier one of the same identity): keep it,
+                    // with its claim on its context, and key this one apart.
+                    let hint = state
+                        .transferred_cntx_ids
+                        .as_deref()
+                        .and_then(|c| c.first())
+                        .cloned();
+                    let key = vacant_acr_key(&states, &acr_ue_key(Some(&info.ue_id), None), hint);
                     states.insert(key.clone(), state);
                     key
                 }
+                (Some(key), None) => key,
                 (None, None) => return None,
             };
             let st = states.get_mut(&key)?;
@@ -1554,9 +1581,30 @@ impl EesContext {
     /// `ACRParamsInfo` (source/target AS endpoints + `acrParams`) into the
     /// `eecId`-keyed ACR state (created if absent). Keyed the same way
     /// [`acr_find`](Self::acr_find)`(None, Some(eecId))` reads it back.
+    ///
+    /// R4-M1: parameters for an ACR whose record already has its result are a
+    /// new ACR of the same EEC. The finished record is kept under a key of its
+    /// own (with its claim on the context transferred for it) and a fresh one
+    /// started. Parameters for an ACR still in progress update it.
     pub fn acr_store_params(&self, info: &ACRParamsInfo) {
         let key = acr_ue_key(None, Some(&info.eec_id));
         if let Ok(mut states) = self.acr_states.write() {
+            let finished = states
+                .get(&key)
+                .and_then(|st| st.status.as_ref())
+                .is_some_and(AcrStatus::is_terminal);
+            if finished {
+                // Keyed apart while `key` is still taken, so never `key`.
+                let hint = states
+                    .get(&key)
+                    .and_then(|st| st.transferred_cntx_ids.as_deref())
+                    .and_then(|c| c.first())
+                    .cloned();
+                let archive = vacant_acr_key(&states, &key, hint);
+                if let Some(done) = states.remove(&key) {
+                    states.insert(archive, done);
+                }
+            }
             let state = states.entry(key).or_default();
             state
                 .requestor_id

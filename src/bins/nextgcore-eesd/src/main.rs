@@ -8315,9 +8315,15 @@ mod tests {
 
     /// Push an EEC context `cntx-<ue>` for `ue`, with `extra` members.
     fn push_context_json(sk: &SigningKey, ue: &str, extra: &str) {
+        push_context_as(sk, ue, &format!("cntx-{ue}"), extra);
+    }
+
+    /// Push an EEC context `cntx` for `ue` (EEC `eec-<ue>`), with `extra`
+    /// members.
+    fn push_context_as(sk: &SigningKey, ue: &str, cntx: &str, extra: &str) {
         let push = format!(
             r#"{{"eesId":"ees-src","tgtEas":{{"fqdn":"t.{ue}"}},
-                "eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}","ueId":"{ue}"{extra}}}}}"#
+                "eecCntx":{{"eecId":"eec-{ue}","cntxId":"{cntx}","ueId":"{ue}"{extra}}}}}"#
         );
         let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
             .with_header("Authorization", reloc_bearer(sk, "k1"))
@@ -8532,6 +8538,115 @@ mod tests {
                 assert_eq!(st.ue_id, None, "{ue}: the parameters' record untouched");
             }
         }
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, R4-M1: a second ACR with the same identity (UE, S-EAS, T-EAS)
+    /// at the same T-EES is a new ACR, not a repeat of the first. ACR 1
+    /// transfers c1 and succeeds; ACR 2 transfers c2 and is cancelled. ACR 2
+    /// is applied and notified, c2 is removed and c1 kept; a retransmission of
+    /// ACR 2's report stays a silent 204. Both ways of tying the report: a
+    /// session with the S-EAS, and the ACR parameters (sent again for ACR 2).
+    ///
+    /// REVERT-VERIFIED: with rule 2 not tried when only a finished ACR
+    /// matches, ACR 2 is a silent repeat and the notification assertion fails;
+    /// with the parameters for a finished ACR merged into it (no fresh
+    /// record), the params case fails the same way; with a new ACR replacing
+    /// the old record (losing its claim on c1), ACR 2's retransmission ties c1
+    /// and the silent-204 assertion fails.
+    #[test]
+    fn a_second_acr_of_the_same_identity_is_a_new_acr_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        let held = |cntx: &str| ees_self().read().unwrap().eec_context_pull(cntx).is_some();
+
+        for (ue, by_params) in [
+            ("msisdn-2319-again-sess", false),
+            ("msisdn-2319-again-params", true),
+        ] {
+            let cb = format!("http://act-{ue}/");
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("t.{ue}"), "V2X");
+            let req = SbiRequest::post("/eees-eel-acr/v1/subscriptions")
+                .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EEL_ACR))
+                .with_body(
+                    format!(r#"{{"easId":"eas.{ue}","notificationUri":"{cb}"}}"#),
+                    "application/json",
+                );
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+            let _ = n.drain();
+            let acts = |n: &notifier::QueueNotifier| -> Vec<String> {
+                n.drain()
+                    .into_iter()
+                    .filter(|q| q.callback_uri.starts_with(&cb))
+                    .map(|q| {
+                        serde_json::from_value::<acr::ACTStatusNotif>(q.body)
+                            .unwrap()
+                            .act_status
+                    })
+                    .collect()
+            };
+            let sessions = if by_params {
+                String::new()
+            } else {
+                format!(
+                    r#","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{ue}",
+                        "endPt":{{"fqdn":"s.{ue}"}}}}]}}"#
+                )
+            };
+            let relocate = |cntx: &str| {
+                push_context_as(&sk, ue, cntx, &sessions);
+                if by_params {
+                    let params = format!(
+                        r#"{{"requestorId":"eas.{ue}","eecId":"eec-{ue}","acId":"ac1",
+                            "sAsEndPoint":{{"fqdn":"s.{ue}"}},
+                            "tAsEndPoint":{{"fqdn":"t.{ue}"}},
+                            "acrParams":{{"predictExpTime":"2030-01-01T00:00:00Z"}}}}"#
+                    );
+                    let req = SbiRequest::post("/eees-acr-param/v1/send-acrparamsinfo")
+                        .with_header("Authorization", bearer(&sk, "k1", "eees-acr-param"))
+                        .with_body(params, "application/json");
+                    assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+                }
+            };
+            let report = |result: &str| {
+                let cause = if result == "FAILED" {
+                    r#""actFailureCause":"ACR_CANCELLATION","#
+                } else {
+                    ""
+                };
+                acr_status_update(
+                    &sk,
+                    &format!(
+                        r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"{result}",
+                            {cause}"ueId":"{ue}","easEndPoint":{{"fqdn":"s.{ue}"}}}}}}"#
+                    ),
+                )
+                .status
+            };
+            let (c1, c2) = (format!("c1-{ue}"), format!("c2-{ue}"));
+
+            relocate(&c1);
+            assert_eq!(report("SUCCESSFUL"), 204, "{ue}: ACR 1");
+            assert_eq!(acts(&n), vec!["SUCCESSFUL".to_string()], "{ue}: ACR 1");
+
+            relocate(&c2);
+            assert_eq!(report("FAILED"), 204, "{ue}: ACR 2");
+            assert_eq!(acts(&n), vec!["FAILED".to_string()], "{ue}: ACR 2 notified");
+            assert!(!held(&c2), "{ue}: ACR 2's context removed");
+            assert!(held(&c1), "{ue}: ACR 1's context kept");
+
+            assert_eq!(report("FAILED"), 204, "{ue}: retransmitted");
+            assert!(acts(&n).is_empty(), "{ue}: a retransmission is silent");
+            assert!(held(&c1), "{ue}: ACR 1's context still kept");
+        }
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
         auth::clear_auth_jwks();
     }
 
