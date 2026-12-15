@@ -1181,9 +1181,10 @@ impl EesContext {
     /// 1. an ACR this EES holds for the UE whose S-EAS or T-EAS endpoint is
     ///    `easEndPoint` (one still in progress preferred);
     /// 2. failing that (R1 M1), an EEC context transferred to this EES for
-    ///    the UE, whose session contexts include an EAS at `easEndPoint`
-    ///    (R2-M1: a context listing none is no evidence, see
-    ///    `acr_as_target`): this EES is then the ACR's T-EES, a different server
+    ///    the UE and tied to the report by the ACR parameters received for its
+    ///    EEC (R3-M1) or by a session with the EAS at `easEndPoint` (R2-M1: a
+    ///    context with neither is no evidence, see `acr_as_target`): this EES
+    ///    is then the ACR's T-EES, a different server
     ///    from the S-EES that holds the ACR, and the reporter is the T-EAS.
     ///    The ACR is recorded here (S-EAS endpoint `easEndPoint`, T-EAS the
     ///    reporter's registered endpoint, the transferred `cntxId`s), so a
@@ -1228,7 +1229,20 @@ impl EesContext {
             let mut states = self.acr_states.write().ok()?;
             let key = match (find(&states), recorded) {
                 (Some(key), _) => key,
-                (None, Some(state)) => {
+                // R3-M1: complete the record the ACR parameters made, if it
+                // is still unclaimed, rather than mint a second one.
+                (None, Some((Some(params_key), state)))
+                    if states.get(&params_key).is_some_and(|st| st.ue_id.is_none()) =>
+                {
+                    let st = states.get_mut(&params_key)?;
+                    st.ue_id = state.ue_id;
+                    st.transferred_cntx_ids = state.transferred_cntx_ids;
+                    st.eas_id.get_or_insert_with(|| eas_id.to_string());
+                    st.t_eas_id.get_or_insert_with(|| eas_id.to_string());
+                    st.status.get_or_insert(AcrStatus::Initiated);
+                    params_key
+                }
+                (None, Some((_, state))) => {
                     let mut key = acr_ue_key(Some(&info.ue_id), None);
                     if states.contains_key(&key) {
                         // The UE's key holds another ACR (one this EES ran as
@@ -1287,36 +1301,104 @@ impl EesContext {
     }
 
     /// R1 M1: the ACR an ACT result reports on, as this EES's record of it as
-    /// T-EES, when an EEC context was transferred here for `info.ueId` whose
-    /// session contexts name the EAS at `info.easEndPoint`. That session is
-    /// the AC's session with the S-EAS, so the reported "other EAS" is the
-    /// S-EAS of the transfer that brought the context, and this EES its T-EES.
-    /// `None` when there is no such context.
+    /// T-EES, found through an EEC context transferred here for `info.ueId`.
+    /// Returns the key of an `acr_states` record to complete, if one is to be
+    /// (rule b), and the ACR as this EES records it. `None` when no context
+    /// is tied to the report by positive evidence (R2-M1):
     ///
-    /// R2-M1: only that positive evidence counts. A context listing no session
-    /// says nothing about which relocation brought it: it may be the live
-    /// context an S-EES received in an earlier relocation, and the report one
-    /// about a later ACR it ran (and replaced) itself. Such a report is
-    /// answered 404 and writes and removes nothing. The pushed `tgtEas` is no
-    /// better evidence: it names the reporter as the T-EAS of that earlier
-    /// transfer, which the S-EAS of the next ACR also is. A context already
-    /// recorded as transferred for another ACR is not taken again.
-    fn acr_as_target(&self, eas_id: &str, info: &crate::acr::ACTResultInfo) -> Option<AcrState> {
-        let claimed: Vec<String> = self
-            .acr_states
+    /// a. R3-M1: the ACR parameters (TS 23.558 §8.8.3.9) the S-EES sent this
+    ///    EES for the EEC: `sAsEndPoint` is the reported other EAS,
+    ///    `tAsEndPoint` the reporter's registered endpoint. That is the ACR's
+    ///    identity (§8.8.2.4 step 2). The context is the EEC's (`eecId`, joined
+    ///    to the record's) for the UE. Only a record the parameters alone made
+    ///    counts (no ACR determined or initiated here, so no status) and only
+    ///    while it names no UE.
+    /// b. The context's session contexts name the EAS at `info.easEndPoint`.
+    ///    That session is the AC's session with the S-EAS, so the reported
+    ///    other EAS is the S-EAS of the transfer that brought the context, and
+    ///    this EES its T-EES.
+    ///
+    /// A context listing no session, with no ACR parameters to tie it, says
+    /// nothing about which relocation brought it: it may be the live context
+    /// an S-EES received in an earlier relocation, and the report one about a
+    /// later ACR it ran (and replaced) itself. Such a report is answered 404
+    /// and writes and removes nothing. The pushed `tgtEas` is no better
+    /// evidence: it names the reporter as the T-EAS of that earlier transfer,
+    /// which the S-EAS of the next ACR also is. A context already recorded as
+    /// transferred for another ACR is not taken again.
+    fn acr_as_target(
+        &self,
+        eas_id: &str,
+        info: &crate::acr::ACTResultInfo,
+    ) -> Option<(Option<String>, AcrState)> {
+        let reporter_at: Vec<crate::types::EndPoint> = self
+            .registrations
             .read()
             .ok()?
             .values()
-            .filter_map(|st| st.transferred_cntx_ids.as_ref())
-            .flatten()
-            .cloned()
+            .map(|r| &r.eas_prof)
+            .filter(|p| p.eas_id == eas_id)
+            .map(|p| p.end_pt.clone())
             .collect();
+        let (claimed, params): (Vec<String>, Vec<(String, AcrState)>) = {
+            let states = self.acr_states.read().ok()?;
+            let claimed = states
+                .values()
+                .filter_map(|st| st.transferred_cntx_ids.as_ref())
+                .flatten()
+                .cloned()
+                .collect();
+            let mut params: Vec<(String, AcrState)> = states
+                .iter()
+                .filter(|(_, st)| {
+                    st.ue_id.is_none()
+                        && st.status.is_none()
+                        && st.acr_params.is_some()
+                        && st
+                            .s_eas_endpoint
+                            .as_ref()
+                            .is_some_and(|e| e.shares_address(&info.eas_end_point))
+                        && st
+                            .t_eas_endpoint
+                            .as_ref()
+                            .is_some_and(|t| reporter_at.iter().any(|r| r.shares_address(t)))
+                })
+                .map(|(k, st)| (k.clone(), st.clone()))
+                .collect();
+            params.sort_by(|a, b| a.0.cmp(&b.0));
+            (claimed, params)
+        };
+        let ctxs = self.eec_contexts.read().ok()?;
+        let unclaimed_of_ue = |c: &&EECContext| {
+            c.ue_id.as_deref() == Some(info.ue_id.as_str()) && !claimed.contains(&c.cntx_id)
+        };
+        let ids_of = |hits: Vec<&EECContext>| {
+            let mut ids: Vec<String> = hits.iter().map(|c| c.cntx_id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        // a. ACR parameters joined to the EEC's context by eecId.
+        for (key, st) in params {
+            let eec = st.requestor_id.as_deref().unwrap_or_default();
+            let hits: Vec<&EECContext> = ctxs
+                .values()
+                .filter(unclaimed_of_ue)
+                .filter(|c| c.eec_id == eec)
+                .collect();
+            if !hits.is_empty() {
+                let state = AcrState {
+                    ue_id: Some(info.ue_id.clone()),
+                    transferred_cntx_ids: Some(ids_of(hits)),
+                    ..st
+                };
+                return Some((Some(key), state));
+            }
+        }
+        // b. A session with the reported other EAS.
         let (eec_id, cntx_ids) = {
-            let ctxs = self.eec_contexts.read().ok()?;
             let mut hits: Vec<&EECContext> = ctxs
                 .values()
-                .filter(|c| c.ue_id.as_deref() == Some(info.ue_id.as_str()))
-                .filter(|c| !claimed.contains(&c.cntx_id))
+                .filter(unclaimed_of_ue)
                 .filter(|c| {
                     c.sess_cntxs.as_ref().is_some_and(|s| {
                         s.sess_cntxs
@@ -1327,11 +1409,9 @@ impl EesContext {
                 .collect();
             hits.sort_by(|a, b| a.cntx_id.cmp(&b.cntx_id));
             let first = hits.first()?;
-            (
-                first.eec_id.clone(),
-                hits.iter().map(|c| c.cntx_id.clone()).collect::<Vec<_>>(),
-            )
+            (first.eec_id.clone(), ids_of(hits))
         };
+        drop(ctxs);
         // The reporter is the T-EAS, registered here: its endpoint is the
         // T-EAS endpoint (the registration of that EAS ID not at the S-EAS's
         // address, should both instances be registered here).
@@ -1341,17 +1421,20 @@ impl EesContext {
                 .find(|p| p.eas_id == eas_id && !p.end_pt.shares_address(&info.eas_end_point))
                 .map(|p| p.end_pt.clone())
         });
-        Some(AcrState {
-            requestor_id: Some(eec_id),
-            ue_id: Some(info.ue_id.clone()),
-            eas_id: Some(eas_id.to_string()),
-            s_eas_endpoint: Some(info.eas_end_point.clone()),
-            t_eas_id: Some(eas_id.to_string()),
-            t_eas_endpoint,
-            status: Some(AcrStatus::Initiated),
-            acr_params: None,
-            transferred_cntx_ids: Some(cntx_ids),
-        })
+        Some((
+            None,
+            AcrState {
+                requestor_id: Some(eec_id),
+                ue_id: Some(info.ue_id.clone()),
+                eas_id: Some(eas_id.to_string()),
+                s_eas_endpoint: Some(info.eas_end_point.clone()),
+                t_eas_id: Some(eas_id.to_string()),
+                t_eas_endpoint,
+                status: Some(AcrStatus::Initiated),
+                acr_params: None,
+                transferred_cntx_ids: Some(cntx_ids),
+            },
+        ))
     }
 
     /// ACR status update, EDGE-3 part (TS 23.558 §8.8.3.8 steps 1-2, TS 29.558

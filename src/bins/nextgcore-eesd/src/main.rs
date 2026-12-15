@@ -8462,6 +8462,79 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
+    /// #2319, R3-M1: the S-EES sent this EES the ACR parameters for the EEC
+    /// (TS 23.558 §8.8.3.9: eecId, sAsEndPoint, tAsEndPoint, the ACR's
+    /// identity). They tie the report to the EEC's transferred context even
+    /// when the context lists no session. The report names the S-EAS
+    /// (`sAsEndPoint`) and comes from the EAS registered at `tAsEndPoint`:
+    /// 204, the context is removed on cancellation, and the parameters'
+    /// `req:<eecId>` record is completed, not a second one minted. A mismatched
+    /// sAs or tAs ties nothing: 404, the context stays.
+    ///
+    /// REVERT-VERIFIED: with rule a (ACR parameters) skipped, the positive case
+    /// is answered 404 and its 204 assertion fails; with the tAsEndPoint check
+    /// dropped, the mismatched-tAs case is answered 204 and its 404 assertion
+    /// fails.
+    #[test]
+    fn acr_parameters_tie_the_transferred_context_to_the_act_result_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let keys = || ees_self().read().unwrap().acr_state_keys();
+
+        for (ue, s_as, t_as, tied) in [
+            ("msisdn-2319-params", "s", "t", true),
+            ("msisdn-2319-params-sas", "other-s", "t", false),
+            ("msisdn-2319-params-tas", "s", "other-t", false),
+        ] {
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("t.{ue}"), "V2X");
+            push_context_json(&sk, ue, "");
+            let params = format!(
+                r#"{{"requestorId":"eas.{ue}","eecId":"eec-{ue}","acId":"ac1",
+                    "sAsEndPoint":{{"fqdn":"{s_as}.{ue}"}},
+                    "tAsEndPoint":{{"fqdn":"{t_as}.{ue}"}},
+                    "acrParams":{{"predictExpTime":"2030-01-01T00:00:00Z"}}}}"#
+            );
+            let req = SbiRequest::post("/eees-acr-param/v1/send-acrparamsinfo")
+                .with_header("Authorization", bearer(&sk, "k1", "eees-acr-param"))
+                .with_body(params, "application/json");
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+            let before = keys();
+            let resp = acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"FAILED",
+                        "actFailureCause":"ACR_CANCELLATION","ueId":"{ue}",
+                        "easEndPoint":{{"fqdn":"s.{ue}"}}}}}}"#
+                ),
+            );
+            assert_eq!(keys(), before, "{ue}: no second ACR record");
+            let st = ees_self()
+                .read()
+                .unwrap()
+                .acr_find(None, Some(&format!("eec-{ue}")))
+                .unwrap();
+            if tied {
+                assert_eq!(resp.status, 204, "{ue}: {:?}", resp.http.content);
+                assert!(
+                    !context_held(ue),
+                    "{ue}: the transferred context is removed"
+                );
+                assert_eq!(st.ue_id.as_deref(), Some(ue));
+                assert_eq!(st.status, Some(acr::AcrStatus::Failed));
+                assert_eq!(st.transferred_cntx_ids, Some(vec![format!("cntx-{ue}")]));
+            } else {
+                assert_eq!(resp.status, 404, "{ue}");
+                assert!(context_held(ue), "{ue}: the context stays");
+                assert_eq!(st.ue_id, None, "{ue}: the parameters' record untouched");
+            }
+        }
+        auth::clear_auth_jwks();
+    }
+
     /// #2319, R1 M2: the EES that holds the ACR (its S-EES, or both ends) has
     /// no context transferred for it. A context it holds for the UE (from an
     /// earlier relocation to it) is the UE's live one, and a cancellation
