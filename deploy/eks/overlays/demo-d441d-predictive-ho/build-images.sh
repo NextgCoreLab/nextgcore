@@ -181,7 +181,7 @@ sim_copied() {
         # shellcheck disable=SC2206  # tok is a pattern, expanded in the context
         for f in "${dir}/"${tok}; do
           if [[ -d "${f}" ]]; then
-            echo "${df}: COPY source ${tok} is a directory: list its binaries by name" >&2
+            echo "${df}: COPY source ${tok} matches directory ${f#"${dir}/"}: list its binaries by name" >&2
             return 1
           fi
           if [[ -f "${f}" ]]; then echo "${f}"; fi
