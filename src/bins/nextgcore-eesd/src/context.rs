@@ -1150,17 +1150,82 @@ impl EesContext {
         Ok(state)
     }
 
-    /// ACR status update (TS 29.558 §8.9) — record a status change reported by
-    /// an EAS. Keyed by `easId` (`ACRUpdateData` carries no `ueId`). The EES
-    /// would notify subscribed EAS/EEC endpoints here; delivery is STUB.
-    pub fn acr_status_update(&self, eas_id: &str, status: AcrStatus) {
-        let key = format!("eas:{eas_id}");
-        if let Ok(mut states) = self.acr_states.write() {
-            let state = states.entry(key).or_insert_with(AcrState::default);
-            state.eas_id = Some(eas_id.to_string());
+    /// ACR status update (TS 29.558 §5.12.2.2, TS 23.558 §8.8.3.8) — apply the
+    /// ACT result an EAS reports to the ACR it belongs to, and return that ACR
+    /// as updated; `None` when this EES holds no such ACR.
+    ///
+    /// The ACR is the one for `info.ueId` whose S-EAS or T-EAS endpoint is
+    /// `info.easEndPoint`, the endpoint of "the other EAS involved in the ACT"
+    /// (step 2). #2319: this used to write a record keyed `eas:<easId>` (on
+    /// the premise that `ACRUpdateData` carries no `ueId`), which completed
+    /// nothing: the UE's own ACR stayed `INITIATED`.
+    ///
+    /// Among several matching ACRs one still in progress (`DETERMINED`,
+    /// `INITIATED`) is preferred over a finished one.
+    ///
+    /// A failure with cause `ACR_CANCELLATION` also removes the EEC contexts
+    /// transferred for the UE: "the T-EES which receives the ACR status update
+    /// request message removes the transferred EEC context" (step 2).
+    pub fn acr_status_update(
+        &self,
+        info: &crate::acr::ACTResultInfo,
+        status: AcrStatus,
+    ) -> Option<AcrState> {
+        let updated = {
+            let mut states = self.acr_states.write().ok()?;
+            let involves = |st: &AcrState| {
+                st.ue_id.as_deref() == Some(info.ue_id.as_str())
+                    && [&st.s_eas_endpoint, &st.t_eas_endpoint]
+                        .into_iter()
+                        .flatten()
+                        .any(|ep| ep.shares_address(&info.eas_end_point))
+            };
+            let in_progress = |st: &AcrState| {
+                matches!(
+                    st.status,
+                    Some(AcrStatus::Determined) | Some(AcrStatus::Initiated)
+                )
+            };
+            let key = states
+                .iter()
+                .filter(|(_, st)| involves(st))
+                .max_by_key(|(_, st)| in_progress(st))
+                .map(|(k, _)| k.clone())?;
+            let state = states.get_mut(&key)?;
             state.status = Some(status.clone());
+            state.clone()
+        };
+        log::info!(
+            "ACR status update: ueId={} status={status:?} (ACT result {})",
+            info.ue_id,
+            info.act_result
+        );
+        if status == AcrStatus::Failed
+            && info.act_failure_cause.as_deref() == Some(crate::acr::ACT_FAILURE_ACR_CANCELLATION)
+        {
+            if let Ok(mut ctxs) = self.eec_contexts.write() {
+                let before = ctxs.len();
+                ctxs.retain(|_, c| c.ue_id.as_deref() != Some(info.ue_id.as_str()));
+                let removed = before - ctxs.len();
+                if removed > 0 {
+                    log::info!(
+                        "ACR cancelled: removed {removed} transferred EEC context(s) for ueId={}",
+                        info.ue_id
+                    );
+                }
+            }
         }
-        log::debug!("ACR status update (stub notify): easId={eas_id} status={status:?}");
+        Some(updated)
+    }
+
+    /// The `acr_states` keys (test-only inspector: #2319 asserts that a status
+    /// update writes no record of its own).
+    #[cfg(test)]
+    pub fn acr_state_keys(&self) -> Vec<String> {
+        self.acr_states
+            .read()
+            .map(|s| s.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Look up the current ACR state for a UE (or requestor) identity.

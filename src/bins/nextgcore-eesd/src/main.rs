@@ -2527,9 +2527,16 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
 /// (`POST .../eees-acrstatus-update/v1/request-acrupdate`).
 ///
 /// Parses `ACRUpdateData` (TS 29.558 §8.9.6.2.2; mandatory: `easId`, plus at
-/// least one of `actResultInfo`/`e3SubscIds`/`e3NotificationUri`), derives the
-/// ACR status from `actResultInfo.actResult`, updates the ACR state, and
-/// returns **204 No Content**. The EES (stub) logs notifications.
+/// least one of `actResultInfo`/`e3SubscIds`/`e3NotificationUri`) and returns
+/// **204 No Content**.
+///
+/// #2319: an `actResultInfo` carries the UE and the other EAS's endpoint, and
+/// they identify the ACR it reports on (TS 23.558 §8.8.3.8 step 2): that ACR
+/// is completed (`SUCCESSFUL`) or failed (`FAILED`), and its subscribers told.
+/// `actResultInfo` without its mandatory `ueId`/`easEndPoint` is refused
+/// (400); one naming no ACR this EES holds is answered 404
+/// `RESOURCE_NOT_FOUND`, with nothing recorded. An update with no ACT result
+/// (`e3SubscIds`/`e3NotificationUri` only) changes no ACR.
 async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
     log::info!("ACR Status Update");
     let value = match parse_json_body(request) {
@@ -2540,7 +2547,7 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
         Ok(r) => r,
         Err(e) => {
             return send_bad_request(
-                &format!("Missing or invalid mandatory IE (easId): {e}"),
+                &format!("Missing or invalid mandatory IE: {e}"),
                 Some(cause::MANDATORY_IE_MISSING),
             );
         }
@@ -2561,49 +2568,66 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         );
     }
-    // Derive ACR status from ACTResultInfo.actResult (ACTResult enum) when present.
-    let status = req
-        .act_result_info
-        .as_ref()
-        .and_then(|v| v.get("actResult"))
-        .and_then(|r| r.as_str())
-        .map(|s| {
-            if s.to_ascii_uppercase().contains("FAIL") {
-                AcrStatus::Failed
-            } else {
-                AcrStatus::Completed
-            }
-        })
-        .unwrap_or(AcrStatus::Initiated);
-    let ctx = ees_self();
-    if let Ok(c) = ctx.read() {
-        c.acr_status_update(&req.eas_id, status.clone());
-        // #106: an ACR that reached a terminal ACT outcome is what an
-        // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11). Only the terminal
-        // states carry a reportable `ACTResult` — an in-progress ACR has neither
-        // SUCCESSFUL nor FAILED to report, so nothing is sent for it.
-        let act_status = match status {
-            AcrStatus::Completed => Some(acr::ACT_RESULT_SUCCESSFUL),
-            AcrStatus::Failed => Some(acr::ACT_RESULT_FAILED),
-            _ => None,
-        };
-        if let Some(act_status) = act_status {
-            c.notify_act_status_subscribers(&req.eas_id, act_status);
-        }
-    }
-    // D5: a status-update reaching COMPLETED fires ACR_COMPLETE to matching
-    // acrevents subscribers. This path carries no eecId/ueId, so easId
-    // membership alone selects (conservative — see `ACREventsSubscription`).
-    if status == AcrStatus::Completed {
-        emit_acrevents(
-            acrevents::EVENT_ACR_COMPLETE,
-            None,
-            None,
-            Some(req.eas_id.as_str()),
-            None,
-            None,
+    let Some(info) = req.act_result_info.as_ref() else {
+        // No ACT result: nothing completes or fails an ACR.
+        return SbiResponse::with_status(204);
+    };
+    if info.ue_id.trim().is_empty() || info.eas_end_point.is_empty() {
+        return send_bad_request(
+            "Mandatory IE actResultInfo.ueId/easEndPoint is empty",
+            Some(cause::MANDATORY_IE_MISSING),
         );
     }
+    // `ACTResult` is an open enumeration; a value this release does not define
+    // says neither that the ACT succeeded nor that it failed.
+    let (status, act_status) = match info.act_result.as_str() {
+        acr::ACT_RESULT_SUCCESSFUL => (AcrStatus::Completed, acr::ACT_RESULT_SUCCESSFUL),
+        acr::ACT_RESULT_FAILED => (AcrStatus::Failed, acr::ACT_RESULT_FAILED),
+        other => {
+            return send_bad_request(
+                &format!("actResultInfo.actResult {other} is neither SUCCESSFUL nor FAILED"),
+                Some(cause::MANDATORY_IE_INCORRECT),
+            );
+        }
+    };
+    let ctx = ees_self();
+    let updated = ctx.read().ok().and_then(|c| {
+        let state = c.acr_status_update(info, status.clone())?;
+        // #106: an ACR that reached a terminal ACT outcome is what an
+        // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11).
+        c.notify_act_status_subscribers(&req.eas_id, act_status);
+        Some(state)
+    });
+    let Some(state) = updated else {
+        return send_not_found(
+            &format!(
+                "No ACR for ueId={} involving the EAS at the given easEndPoint",
+                info.ue_id
+            ),
+            Some(cause::RESOURCE_NOT_FOUND),
+        );
+    };
+    // D5: the ACR's outcome fires ACR_COMPLETE to matching acrevents
+    // subscribers. #2319: the update now names the UE, so a subscriber for
+    // another UE is no longer selected by `easId` alone, and the event carries
+    // the result (`acrRes`) and the T-EAS endpoint, as `ACRCompleteEventInfo`
+    // requires.
+    let acr_status = ACRCompleteEventInfo {
+        acr_res: status == AcrStatus::Completed,
+        t_eas_endpoint: state
+            .t_eas_endpoint
+            .clone()
+            .unwrap_or_else(|| info.eas_end_point.clone()),
+        fail_reason: info.act_failure_cause.clone(),
+    };
+    emit_acrevents(
+        acrevents::EVENT_ACR_COMPLETE,
+        state.requestor_id.as_deref(),
+        Some(info.ue_id.as_str()),
+        Some(req.eas_id.as_str()),
+        None,
+        Some(acr_status),
+    );
     SbiResponse::with_status(204)
 }
 
@@ -5811,10 +5835,19 @@ mod tests {
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
 
+        // #2319: an ACT result reports on an ACR the EES holds, so make one.
+        let init = r#"{"requestorId":"eec-upd","tEasEndpoint":{"fqdn":"upd-t.example.com"},
+            "easNotifInd":true,"ueId":"msisdn-upd"}"#;
+        let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-appctxtreloc"))
+            .with_body(init, "application/json");
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+
         // Valid ACR status update → 204.
         let body = r#"{
-            "easId":"upd-t.example.com",
-            "actResultInfo":{"actResult":"ACT_SUCCESSFUL"}
+            "easId":"upd-s.example.com",
+            "actResultInfo":{"actResult":"SUCCESSFUL","ueId":"msisdn-upd",
+                "easEndPoint":{"fqdn":"upd-t.example.com"}}
         }"#;
         let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
             .with_header("Authorization", bearer(&sk, "k1", "eees-acrstatus-update"))
@@ -5822,7 +5855,8 @@ mod tests {
         assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
 
         // Missing easId → 400.
-        let bad = r#"{"actResultInfo":{"actResult":"ACT_SUCCESSFUL"}}"#;
+        let bad = r#"{"actResultInfo":{"actResult":"SUCCESSFUL","ueId":"msisdn-upd",
+            "easEndPoint":{"fqdn":"upd-t.example.com"}}}"#;
         let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
             .with_header("Authorization", bearer(&sk, "k1", "eees-acrstatus-update"))
             .with_body(bad, "application/json");
@@ -7385,6 +7419,15 @@ mod tests {
         notifier::set_notifier(n.clone());
         let _ = n.drain();
 
+        // #2319: the ACR the ACT results report on (UE + T-EAS endpoint).
+        let init = r#"{"requestorId":"eec-act-notify","tEasEndpoint":{"fqdn":"t.act-notify"},
+            "easNotifInd":true,"ueId":"msisdn-act-notify"}"#;
+        let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-appctxtreloc"))
+            .with_body(init, "application/json");
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+        const RESULT: &str = r#""ueId":"msisdn-act-notify","easEndPoint":{"fqdn":"t.act-notify"}"#;
+
         // Subscribe for ACT status on this EAS.
         let req = SbiRequest::post("/eees-eel-acr/v1/subscriptions")
             .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EEL_ACR))
@@ -7426,7 +7469,7 @@ mod tests {
         // A successful ACT fires exactly one notification.
         assert_eq!(
             status_update(format!(
-                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"SUCCESSFUL"}}}}"#
+                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"SUCCESSFUL",{RESULT}}}}}"#
             ))
             .status,
             204
@@ -7440,7 +7483,7 @@ mod tests {
         // A failed ACT reports FAILED, not SUCCESSFUL.
         assert_eq!(
             status_update(format!(
-                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"FAILED"}}}}"#
+                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"FAILED",{RESULT}}}}}"#
             ))
             .status,
             204
@@ -8027,6 +8070,270 @@ mod tests {
             );
         assert_eq!(block_on(ees_sbi_request_handler(req)).status, 400);
 
+        auth::clear_auth_jwks();
+    }
+
+    // ---- #2319: an ACR status update completes or fails the UE's ACR
+    // (TS 23.558 §8.8.3.8, TS29558_Eees_ACRStatusUpdate.yaml) ------------------
+
+    /// POST an `ACRUpdateData` body to the status-update route.
+    fn acr_status_update(sk: &SigningKey, body: &str) -> SbiResponse {
+        let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
+            .with_header(
+                "Authorization",
+                bearer(sk, "k1", auth::SCOPE_ACRSTATUS_UPDATE),
+            )
+            .with_body(body, "application/json");
+        block_on(ees_sbi_request_handler(req))
+    }
+
+    /// Initiate an ACR for `ue` from S-EAS `s` to T-EAS `t` (FQDN endpoints).
+    fn initiate_acr(sk: &SigningKey, ue: &str, s: &str, t: &str) {
+        let body = format!(
+            r#"{{"requestorId":"eec-{ue}","ueId":"{ue}","easId":"eas.{ue}",
+                "sEasEndpoint":{{"fqdn":"{s}"}},"tEasEndpoint":{{"fqdn":"{t}"}},
+                "easNotifInd":true}}"#
+        );
+        let req = SbiRequest::post("/eees-appctxtreloc/v1/initiate")
+            .with_header("Authorization", bearer(sk, "k1", auth::SCOPE_APPCTXTRELOC))
+            .with_body(body, "application/json");
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+    }
+
+    fn acr_status_of(ue: &str) -> Option<acr::AcrStatus> {
+        ees_self()
+            .read()
+            .unwrap()
+            .acr_find(Some(ue), None)
+            .and_then(|s| s.status)
+    }
+
+    /// #2319: the S-EAS reports a successful ACT naming the UE and the T-EAS
+    /// endpoint; the UE's INITIATED ACR becomes COMPLETED, no `eas:` record is
+    /// written, and ACR_COMPLETE reaches the UE's ACR-events subscriber (with
+    /// `acrRes` and the T-EAS endpoint) but not another UE's subscriber of the
+    /// same EAS.
+    ///
+    /// REVERT-VERIFIED: with `acr_status_update` reverted to writing an
+    /// `eas:<easId>` record and returning it, the UE's ACR stays INITIATED and
+    /// the COMPLETED assertion fails.
+    #[test]
+    fn an_act_result_completes_the_ues_initiated_acr_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        const UE: &str = "msisdn-2319-ok";
+        const EAS: &str = "eas.msisdn-2319-ok";
+        const CB: &str = "http://eec-2319-ok/";
+
+        initiate_acr(&sk, UE, "s.2319-ok", "t.2319-ok");
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
+        for (who, ue) in [("mine", UE), ("other", "msisdn-2319-someone-else")] {
+            create_acrevents_ok(
+                &sk,
+                &format!(
+                    r#"{{"eecId":"eec-2319-{who}","ueId":"{ue}","easIds":["{EAS}"],
+                        "eventIds":"ACR_COMPLETE","notificationDestination":"{CB}{who}"}}"#
+                ),
+            );
+        }
+        let _ = n.drain();
+
+        let resp = acr_status_update(
+            &sk,
+            &format!(
+                r#"{{"easId":"{EAS}","actResultInfo":{{"actResult":"SUCCESSFUL","ueId":"{UE}",
+                    "easEndPoint":{{"fqdn":"t.2319-ok"}}}}}}"#
+            ),
+        );
+        assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Completed));
+        let keys = ees_self().read().unwrap().acr_state_keys();
+        assert!(
+            !keys.iter().any(|k| k.starts_with("eas:")),
+            "a status update writes no record of its own: {keys:?}"
+        );
+
+        let got: Vec<_> = n
+            .drain()
+            .into_iter()
+            .filter(|q| q.kind == "ACRInfoNotification" && q.callback_uri.starts_with(CB))
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].callback_uri, format!("{CB}mine"));
+        let notif: ACRInfoNotification = serde_json::from_value(got[0].body.clone()).unwrap();
+        let st = notif.acr_status.expect("ACR_COMPLETE carries acrStatus");
+        assert!(st.acr_res);
+        assert_eq!(st.t_eas_endpoint.fqdn.as_deref(), Some("t.2319-ok"));
+
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319: the T-EAS reports a failed ACT (naming the S-EAS endpoint, "the
+    /// other EAS involved"); the ACR becomes FAILED. With cause
+    /// `ACR_CANCELLATION` the EEC context transferred for that UE is removed;
+    /// with cause `OTHER` it stays.
+    ///
+    /// REVERT-VERIFIED: with the `ACR_CANCELLATION` branch removed from
+    /// `acr_status_update`, the cancelled UE's EEC context is still pullable
+    /// and the assertion fails.
+    #[test]
+    fn a_failed_act_fails_the_acr_and_a_cancellation_drops_the_eec_context_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+
+        for (ue, cause) in [
+            ("msisdn-2319-cancel", "ACR_CANCELLATION"),
+            ("msisdn-2319-other", "OTHER"),
+        ] {
+            initiate_acr(&sk, ue, &format!("s.{ue}"), &format!("t.{ue}"));
+            let push = format!(
+                r#"{{"eesId":"ees-src","eecCntx":{{"eecId":"eec-{ue}","cntxId":"cntx-{ue}",
+                    "ueId":"{ue}"}}}}"#
+            );
+            let req = SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
+                .with_header("Authorization", reloc_bearer(&sk, "k1"))
+                .with_body(push, "application/json");
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 204);
+
+            let resp = acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"FAILED",
+                        "actFailureCause":"{cause}","ueId":"{ue}",
+                        "easEndPoint":{{"fqdn":"s.{ue}"}}}}}}"#
+                ),
+            );
+            assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+            assert_eq!(acr_status_of(ue), Some(acr::AcrStatus::Failed));
+        }
+        let ctx = ees_self();
+        let c = ctx.read().unwrap();
+        assert!(
+            c.eec_context_pull("cntx-msisdn-2319-cancel").is_none(),
+            "a cancelled ACR's transferred EEC context is removed"
+        );
+        assert!(
+            c.eec_context_pull("cntx-msisdn-2319-other").is_some(),
+            "a failure for another cause keeps it"
+        );
+        drop(c);
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319: `actResultInfo` without its mandatory `ueId` or `easEndPoint`, or
+    /// with an `actResult` that is neither SUCCESSFUL nor FAILED, is refused
+    /// with 400 and leaves the ACR as it was.
+    ///
+    /// REVERT-VERIFIED: with `act_result_info` back to untyped JSON (the
+    /// `ueId`/`easEndPoint` requirement gone and only `actResult` read), the
+    /// body without `ueId` is accepted and the first 400 assertion fails.
+    #[test]
+    fn an_act_result_without_ue_or_endpoint_is_refused_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const UE: &str = "msisdn-2319-bad";
+        initiate_acr(&sk, UE, "s.2319-bad", "t.2319-bad");
+
+        for (info, cause) in [
+            (
+                r#"{"actResult":"SUCCESSFUL","easEndPoint":{"fqdn":"t.2319-bad"}}"#,
+                "MANDATORY_IE_MISSING",
+            ),
+            (
+                r#"{"actResult":"SUCCESSFUL","ueId":"msisdn-2319-bad"}"#,
+                "MANDATORY_IE_MISSING",
+            ),
+            (
+                r#"{"actResult":"SUCCESSFUL","ueId":"msisdn-2319-bad","easEndPoint":{}}"#,
+                "MANDATORY_IE_MISSING",
+            ),
+            (
+                r#"{"actResult":"MAYBE","ueId":"msisdn-2319-bad","easEndPoint":{"fqdn":"t.2319-bad"}}"#,
+                "MANDATORY_IE_INCORRECT",
+            ),
+        ] {
+            let resp = acr_status_update(
+                &sk,
+                &format!(r#"{{"easId":"eas.2319-bad","actResultInfo":{info}}}"#),
+            );
+            assert_eq!(resp.status, 400, "{info}");
+            assert!(
+                resp.http.content.as_deref().unwrap().contains(cause),
+                "{info}: {:?}",
+                resp.http.content
+            );
+        }
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319: an ACT result naming no ACR this EES holds — an unknown UE, or the
+    /// UE's ACR but an endpoint that is neither its S-EAS nor its T-EAS — is
+    /// answered 404 `RESOURCE_NOT_FOUND` and writes nothing.
+    ///
+    /// REVERT-VERIFIED: with the endpoint check dropped from the ACR lookup
+    /// (any ACR of the UE matches), the wrong-endpoint update completes the ACR
+    /// and its 404 assertion fails.
+    #[test]
+    fn an_act_result_for_no_acr_is_404_and_writes_nothing_2319() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const UE: &str = "msisdn-2319-none";
+        initiate_acr(&sk, UE, "s.2319-none", "t.2319-none");
+        let keys_before = {
+            let mut k = ees_self().read().unwrap().acr_state_keys();
+            k.sort();
+            k
+        };
+
+        for (ue, fqdn) in [
+            ("msisdn-2319-nobody", "t.2319-none"),
+            (UE, "elsewhere.2319-none"),
+        ] {
+            let resp = acr_status_update(
+                &sk,
+                &format!(
+                    r#"{{"easId":"eas.2319-none","actResultInfo":{{"actResult":"SUCCESSFUL",
+                        "ueId":"{ue}","easEndPoint":{{"fqdn":"{fqdn}"}}}}}}"#
+                ),
+            );
+            assert_eq!(resp.status, 404, "{ue} @ {fqdn}");
+            assert!(resp
+                .http
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("RESOURCE_NOT_FOUND"));
+        }
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
+        let mut keys_after = ees_self().read().unwrap().acr_state_keys();
+        keys_after.sort();
+        assert_eq!(keys_before, keys_after, "a 404 writes no record");
+
+        // An update with no ACT result touches no ACR either.
+        let resp = acr_status_update(&sk, r#"{"easId":"eas.2319-none","e3SubscIds":["s-1"]}"#);
+        assert_eq!(resp.status, 204);
+        assert_eq!(acr_status_of(UE), Some(acr::AcrStatus::Initiated));
         auth::clear_auth_jwks();
     }
 }
