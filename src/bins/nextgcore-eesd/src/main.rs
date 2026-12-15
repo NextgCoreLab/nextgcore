@@ -8407,12 +8407,14 @@ mod tests {
     ///   B runs ACR #1 B->C, replaced by ACR #2 B->D. The S-EAS reports #1
     ///   cancelled, naming C: 404, the context stays, no ACR is recorded.
     /// - A context listing sessions at X and Y, taken by the ACR reported
-    ///   naming X, is not taken again by a report naming Y.
+    ///   naming X, is not taken again by a repeat naming X; a report naming Y
+    ///   is another ACR (another S-EAS, R5-M2: claims are per ACR identity)
+    ///   and takes it too.
     ///
     /// REVERT-VERIFIED: with a context listing no session accepted again
     /// (`is_none_or`), the replaced-ACR report is answered 204 and the 404
-    /// assertion fails; with the already-claimed filter removed, the report
-    /// naming Y is answered 204 and its 404 assertion fails.
+    /// assertion fails; with the already-claimed filter removed, the repeat
+    /// naming X mints a second ACR and the key-count assertion fails.
     #[test]
     fn only_a_session_with_the_reported_eas_ties_a_context_to_the_acr_2319() {
         let _g = auth::GLOBAL_STATE_TEST_LOCK
@@ -8463,8 +8465,10 @@ mod tests {
         };
         assert_eq!(report("x"), 204);
         let before = keys();
-        assert_eq!(report("y"), 404, "the context is the ACR-x's already");
-        assert_eq!(keys(), before);
+        assert_eq!(report("x"), 204, "a repeat");
+        assert_eq!(keys(), before, "the context is the ACR-x's already");
+        assert_eq!(report("y"), 204, "another ACR (S-EAS y) of the context");
+        assert_eq!(keys().len(), before.len() + 1);
         auth::clear_auth_jwks();
     }
 
@@ -8779,6 +8783,104 @@ mod tests {
             Some(acr::AcrStatus::Initiated),
             "the stale B->A record untouched"
         );
+        auth::clear_auth_jwks();
+    }
+
+    /// #2319, R5-M1: the chain A->B->C seen at B. The record B keeps as
+    /// T-EES of A->B (its claim on ctx-ab) survives B's own S-EES record of
+    /// B->C at the same UE key. Claims are per ACR identity (R5-M2), so the
+    /// context B held when it initiated B->C does not hide a late A->B report.
+    /// - C1: A->B OK; B->C initiated and cancelled (ctx-ab kept); the A->B
+    ///   OK retransmitted is a silent 204, and a conflicting A->B CANCEL too.
+    /// - C2: B->C initiated first; then the late A->B OK: applied (204),
+    ///   recorded apart; B->C's own OK still applies to B->C.
+    ///
+    /// REVERT-VERIFIED: with S-EES writes overwriting the UE key again, the
+    /// A->B record and its claim are lost, the C1 retransmission is taken for
+    /// a new ACR and notified, and the "C1.3/C1.4 silent" assertion fails;
+    /// with claims not scoped to the identity, the late C2 report is answered
+    /// 404 and its 204 assertion fails.
+    #[test]
+    fn a_chain_keeps_the_t_ees_record_and_its_claims_per_acr_2319() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        let held = |cntx: &str| ees_self().read().unwrap().eec_context_pull(cntx).is_some();
+        for ue in ["msisdn-2319-chain1", "msisdn-2319-chain2"] {
+            let cb = format!("http://act-{ue}/");
+            register_eas_at(&sk, &format!("eas.{ue}"), &format!("b.{ue}"), "V2X");
+            let req = SbiRequest::post("/eees-eel-acr/v1/subscriptions")
+                .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_EEL_ACR))
+                .with_body(
+                    format!(r#"{{"easId":"eas.{ue}","notificationUri":"{cb}"}}"#),
+                    "application/json",
+                );
+            assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+            let acts = || -> Vec<String> {
+                n.drain()
+                    .into_iter()
+                    .filter(|q| q.callback_uri.starts_with(&cb))
+                    .map(|q| {
+                        serde_json::from_value::<acr::ACTStatusNotif>(q.body)
+                            .unwrap()
+                            .act_status
+                    })
+                    .collect()
+            };
+            let report = |result: &str, other: &str| {
+                let r = if result == "CANCEL" {
+                    r#""actResult":"FAILED","actFailureCause":"ACR_CANCELLATION""#
+                } else {
+                    r#""actResult":"SUCCESSFUL""#
+                };
+                acr_status_update(
+                    &sk,
+                    &format!(
+                        r#"{{"easId":"eas.{ue}","actResultInfo":{{{r},"ueId":"{ue}",
+                            "easEndPoint":{{"fqdn":"{other}.{ue}"}}}}}}"#
+                    ),
+                )
+                .status
+            };
+            let ab = format!("ab-{ue}");
+            push_context_as(
+                &sk,
+                ue,
+                &ab,
+                &format!(
+                    r#","sessCntxs":{{"sessCntxs":[{{"easId":"eas.{ue}",
+                        "endPt":{{"fqdn":"a.{ue}"}}}}]}}"#
+                ),
+            );
+            let _ = acts();
+            if ue.ends_with("chain1") {
+                assert_eq!(report("OK", "a"), 204, "C1.1 A->B");
+                assert_eq!(acts(), vec!["SUCCESSFUL".to_string()]);
+                initiate_acr(&sk, ue, &format!("b.{ue}"), &format!("c.{ue}"));
+                assert_eq!(report("CANCEL", "c"), 204, "C1.2 B->C");
+                assert_eq!(acts(), vec!["FAILED".to_string()]);
+                assert!(held(&ab), "C1.2: the live ctx-ab kept");
+                assert_eq!(report("OK", "a"), 204, "C1.3 A->B retransmitted");
+                assert_eq!(report("CANCEL", "a"), 204, "C1.4 conflicting");
+                assert!(acts().is_empty(), "C1.3/C1.4 silent");
+                assert!(held(&ab), "C1.4: ctx-ab kept");
+            } else {
+                initiate_acr(&sk, ue, &format!("b.{ue}"), &format!("c.{ue}"));
+                assert_eq!(report("OK", "a"), 204, "C2.1 late A->B");
+                assert_eq!(acts(), vec!["SUCCESSFUL".to_string()]);
+                assert_eq!(report("OK", "c"), 204, "C2.2 B->C");
+                assert_eq!(acts(), vec!["SUCCESSFUL".to_string()]);
+                assert_eq!(acr_status_of(ue), Some(acr::AcrStatus::Completed));
+                assert!(held(&ab));
+            }
+        }
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
         auth::clear_auth_jwks();
     }
 

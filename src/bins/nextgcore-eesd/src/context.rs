@@ -191,6 +191,41 @@ pub struct EasReplaced {
     pub current: EasRegistration,
 }
 
+/// Whether an ACT result (`info`: the UE and "the other EAS involved")
+/// reports on an ACR of `st`'s identity: the same UE, and the named EAS at one
+/// of its ends.
+fn acr_involves(st: &AcrState, info: &crate::acr::ACTResultInfo) -> bool {
+    st.ue_id.as_deref() == Some(info.ue_id.as_str())
+        && [&st.s_eas_endpoint, &st.t_eas_endpoint]
+            .into_iter()
+            .flatten()
+            .any(|ep| ep.shares_address(&info.eas_end_point))
+}
+
+/// Store an ACR this EES runs as S-EES (determine, initiate, declare,
+/// EEL-managed) under `key`. R5-M1: a record there that this EES keeps as
+/// T-EES (it has `transferred_cntx_ids`) is another ACR, and its claim on the
+/// context transferred for it must survive: it is moved to a key of its own
+/// first, never overwritten.
+fn put_s_ees_acr(states: &mut HashMap<String, AcrState>, key: String, state: AcrState) {
+    if let Some(t) = states
+        .get(&key)
+        .filter(|st| st.transferred_cntx_ids.is_some())
+    {
+        let hint = t
+            .transferred_cntx_ids
+            .as_deref()
+            .and_then(|c| c.first())
+            .cloned();
+        // Computed while `key` is taken, so never `key`.
+        let apart = vacant_acr_key(states, &key, hint);
+        if let Some(t) = states.remove(&key) {
+            states.insert(apart, t);
+        }
+    }
+    states.insert(key, state);
+}
+
 /// A vacant `acr_states` key for another ACR of `base`'s UE or EEC: `base`
 /// itself, else `base@<hint>` (the ACR's transferred `cntxId`), else
 /// `base@<uuid>`.
@@ -1084,7 +1119,7 @@ impl EesContext {
         };
         let key = acr_ue_key(req.ue_id.as_deref(), Some(&req.requestor_id));
         if let Ok(mut states) = self.acr_states.write() {
-            states.insert(key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone());
         }
         log::debug!(
             "ACR determined: requestorId={} ueId={:?} tEasId={:?}",
@@ -1128,10 +1163,15 @@ impl EesContext {
             held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
         };
         if let Ok(mut states) = self.acr_states.write() {
-            if let Some(prev) = states.get(&key) {
+            // The determined T-EAS, from this EES's own record (not from a
+            // record it keeps as T-EES of another ACR).
+            if let Some(prev) = states
+                .get(&key)
+                .filter(|st| st.transferred_cntx_ids.is_none())
+            {
                 state.t_eas_id = prev.t_eas_id.clone();
             }
-            states.insert(key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone());
         }
         log::debug!(
             "ACR initiated: requestorId={} ueId={:?}",
@@ -1160,7 +1200,7 @@ impl EesContext {
             held_cntx_ids: self.ue_cntx_ids(Some(req.ue_id.as_str())),
         };
         if let Ok(mut states) = self.acr_states.write() {
-            states.insert(key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone());
         }
         log::info!(
             "ACR completed (stub notify): ueId={} tEasId={}",
@@ -1197,7 +1237,7 @@ impl EesContext {
         };
         let key = acr_ue_key(Some(ue_id), None);
         if let Ok(mut states) = self.acr_states.write() {
-            states.insert(key, state.clone());
+            put_s_ees_acr(&mut states, key, state.clone());
         }
         log::debug!("EEL ACR initiated: ueId={ue_id} tEasId={:?}", t_eas_id);
         Ok(state)
@@ -1247,17 +1287,10 @@ impl EesContext {
         info: &crate::acr::ACTResultInfo,
         status: AcrStatus,
     ) -> Option<AcrStatusUpdated> {
-        let involves = |st: &AcrState| {
-            st.ue_id.as_deref() == Some(info.ue_id.as_str())
-                && [&st.s_eas_endpoint, &st.t_eas_endpoint]
-                    .into_iter()
-                    .flatten()
-                    .any(|ep| ep.shares_address(&info.eas_end_point))
-        };
         let find = |states: &HashMap<String, AcrState>| {
             states
                 .iter()
-                .filter(|(_, st)| involves(st))
+                .filter(|(_, st)| acr_involves(st, info))
                 .max_by_key(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::in_progress))
                 .map(|(k, _)| k.clone())
         };
@@ -1385,8 +1418,12 @@ impl EesContext {
             .collect();
         let (claimed, params): (Vec<String>, Vec<(String, AcrState)>) = {
             let states = self.acr_states.read().ok()?;
+            // R5-M2: a claim holds against reports on an ACR of the claiming
+            // record's identity only. A context another ACR (another AC, or
+            // another S-EAS/T-EAS pair) took or held stays free for this one.
             let claimed = states
                 .values()
+                .filter(|st| acr_involves(st, info))
                 .flat_map(|st| [&st.transferred_cntx_ids, &st.held_cntx_ids])
                 .flatten()
                 .flatten()
