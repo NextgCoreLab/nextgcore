@@ -429,6 +429,10 @@ struct ResolvedLists {
     guami: Option<Vec<context::Guami>>,
     tai: Option<Vec<context::ServedTai>>,
     plmn_support: Option<Vec<context::PlmnSupport>>,
+    /// `amf.security.integrity_order`, as NIA numbers (#2402).
+    integrity_order: Option<Vec<u8>>,
+    /// `amf.security.ciphering_order`, as NEA numbers (#2402).
+    ciphering_order: Option<Vec<u8>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -917,26 +921,14 @@ impl AmfApp {
             );
         }
 
-        // Security algorithms
-        if let Some(security) = amf_section.security {
-            if security.integrity_order.is_some() {
-                ctx.integrity_order.clear();
-                ctx.num_of_integrity_order = 0;
-            }
-            if security.ciphering_order.is_some() {
-                ctx.ciphering_order.clear();
-                ctx.num_of_ciphering_order = 0;
-            }
-            for algo_str in security.integrity_order.unwrap_or_default() {
-                let algo_id = Self::parse_integrity_algorithm(&algo_str);
-                ctx.integrity_order.push(algo_id);
-                ctx.num_of_integrity_order += 1;
-            }
-            for algo_str in security.ciphering_order.unwrap_or_default() {
-                let algo_id = Self::parse_ciphering_algorithm(&algo_str);
-                ctx.ciphering_order.push(algo_id);
-                ctx.num_of_ciphering_order += 1;
-            }
+        // Security algorithms, resolved (and refused if unknown, #2402) with the lists.
+        if let Some(order) = lists.integrity_order {
+            ctx.num_of_integrity_order = order.len();
+            ctx.integrity_order = order;
+        }
+        if let Some(order) = lists.ciphering_order {
+            ctx.num_of_ciphering_order = order.len();
+            ctx.ciphering_order = order;
         }
 
         // 5GMM timers (`amf.time`). Previously dropped: the shipped configs all
@@ -1115,11 +1107,59 @@ impl AmfApp {
                 Some(resolved)
             }
         };
+        // #2402: an algorithm name that is not one is refused, not read as the null
+        // algorithm. `NIA-2` or `128NIA2` used to become NIA0/NEA0 at the position it
+        // held, so a typo in `ciphering_order` gave every UE that supports none of the
+        // entries before it no ciphering (every UE supports NEA0, TS 33.501 §5.11.1.1).
+        let security = section.security.as_ref();
+        let integrity_order = security
+            .and_then(|s| s.integrity_order.as_deref())
+            .map(|names| {
+                Self::resolve_algorithm_order(
+                    names,
+                    "amf.security.integrity_order",
+                    Self::parse_integrity_algorithm,
+                )
+            })
+            .transpose()?;
+        let ciphering_order = security
+            .and_then(|s| s.ciphering_order.as_deref())
+            .map(|names| {
+                Self::resolve_algorithm_order(
+                    names,
+                    "amf.security.ciphering_order",
+                    Self::parse_ciphering_algorithm,
+                )
+            })
+            .transpose()?;
         Ok(ResolvedLists {
             guami,
             tai,
             plmn_support,
+            integrity_order,
+            ciphering_order,
         })
+    }
+
+    /// #2402: the algorithm numbers `names` stand for, in order, or an error naming
+    /// `key` and the first name `parse` does not know.
+    fn resolve_algorithm_order(
+        names: &[String],
+        key: &str,
+        parse: fn(&str) -> Option<u8>,
+    ) -> Result<Vec<u8>, String> {
+        names
+            .iter()
+            .map(|name| {
+                parse(name).ok_or_else(|| {
+                    format!(
+                        "{key} names {name:?}, which is not an algorithm this AMF knows \
+                         (NIA0-NIA3 / NEA0-NEA3, or 128-NIA1-3 / 128-NEA1-3; TS 33.501 \
+                         §5.11.1); refusing it rather than reading it as the null algorithm"
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Build a runtime PlmnSupport from its typed YAML representation. `Ok(None)` for an
@@ -1175,25 +1215,27 @@ impl AmfApp {
         }))
     }
 
-    /// Parse integrity algorithm name to ID
-    fn parse_integrity_algorithm(name: &str) -> u8 {
+    /// The NIA number an `integrity_order` name stands for (case-insensitive), or
+    /// `None` for a name that is not one (#2402).
+    fn parse_integrity_algorithm(name: &str) -> Option<u8> {
         match name.to_uppercase().as_str() {
-            "NIA0" => 0,
-            "NIA1" | "128-NIA1" => 1,
-            "NIA2" | "128-NIA2" => 2,
-            "NIA3" | "128-NIA3" => 3,
-            _ => 0,
+            "NIA0" => Some(0),
+            "NIA1" | "128-NIA1" => Some(1),
+            "NIA2" | "128-NIA2" => Some(2),
+            "NIA3" | "128-NIA3" => Some(3),
+            _ => None,
         }
     }
 
-    /// Parse ciphering algorithm name to ID
-    fn parse_ciphering_algorithm(name: &str) -> u8 {
+    /// The NEA number a `ciphering_order` name stands for (case-insensitive), or
+    /// `None` for a name that is not one (#2402).
+    fn parse_ciphering_algorithm(name: &str) -> Option<u8> {
         match name.to_uppercase().as_str() {
-            "NEA0" => 0,
-            "NEA1" | "128-NEA1" => 1,
-            "NEA2" | "128-NEA2" => 2,
-            "NEA3" | "128-NEA3" => 3,
-            _ => 0,
+            "NEA0" => Some(0),
+            "NEA1" | "128-NEA1" => Some(1),
+            "NEA2" | "128-NEA2" => Some(2),
+            "NEA3" | "128-NEA3" => Some(3),
+            _ => None,
         }
     }
 
@@ -2106,6 +2148,91 @@ mod tests {
             let entry: PlmnSupportYaml = serde_yaml::from_str(yaml).expect("yaml");
             let err = AmfApp::resolve_plmn_support(0, entry).expect_err(yaml);
             assert!(err.contains("no usable S-NSSAI"), "{err}");
+        }
+    }
+
+    /// #2402: each algorithm spelling the AMF accepted before maps as it did, in any case,
+    /// and a name that is not an algorithm is `None`, not 0 (the null algorithm).
+    #[test]
+    fn algorithm_names_map_to_their_numbers_and_unknown_ones_to_none() {
+        for (names, n) in [
+            (&["NIA0", "nia0"][..], 0u8),
+            (&["NIA1", "128-NIA1", "128-nia1"][..], 1),
+            (&["NIA2", "128-NIA2", "nia2"][..], 2),
+            (&["NIA3", "128-NIA3", "Nia3"][..], 3),
+        ] {
+            for name in names {
+                assert_eq!(AmfApp::parse_integrity_algorithm(name), Some(n), "{name}");
+                let nea = name.replace("IA", "EA").replace("ia", "ea");
+                assert_eq!(AmfApp::parse_ciphering_algorithm(&nea), Some(n), "{nea}");
+            }
+        }
+        for name in ["NIA-2", "128NIA2", "NIA4", "", "EIA2", "NEA2", "128-NIA0"] {
+            assert_eq!(AmfApp::parse_integrity_algorithm(name), None, "{name:?}");
+        }
+        for name in ["NEA-2", "128NEA2", "NEA4", "", "EEA2", "NIA2", "128-NEA0"] {
+            assert_eq!(AmfApp::parse_ciphering_algorithm(name), None, "{name:?}");
+        }
+    }
+
+    /// #2402: an unknown name in `integrity_order` or `ciphering_order` stops the load
+    /// with an error naming the key and the value, and nothing of the configuration is
+    /// applied (it is refused with the lists, before the first write). Before, the name
+    /// was read as NIA0/NEA0 at the position it held: `[ NEA-2, NEA1 ]` gave every UE
+    /// no ciphering.
+    #[tokio::test]
+    async fn an_unknown_algorithm_name_refuses_the_configuration() {
+        use std::io::Write;
+
+        let _policy = crate::emergency::emergency_policy_test_guard().await;
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        context::amf_context_init(64, 1024, 4096);
+        let ctx_arc = context::amf_self();
+        let before = {
+            let c = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
+            (
+                c.integrity_order.clone(),
+                c.ciphering_order.clone(),
+                c.amf_name.clone(),
+            )
+        };
+        for (key, orders, bad) in [
+            (
+                "amf.security.integrity_order",
+                "integrity_order: [ NIA2, NIA-2 ]\n    ciphering_order: [ NEA2 ]",
+                "NIA-2",
+            ),
+            (
+                "amf.security.ciphering_order",
+                "integrity_order: [ NIA2 ]\n    ciphering_order: [ 128NEA2, NEA1 ]",
+                "128NEA2",
+            ),
+        ] {
+            let yaml = format!("amf:\n  amf_name: amf-2402\n  security:\n    {orders}\n");
+            let path = unique_fixture_path("nextgcore-amfd-2402-algorithm-name.yaml");
+            std::fs::File::create(&path)
+                .and_then(|mut f| f.write_all(yaml.as_bytes()))
+                .expect("write the fixture config");
+            let err = AmfApp::new()
+                .load_config(path.to_str().expect("utf-8 temp path"))
+                .await
+                .expect_err("an unknown algorithm name must refuse the configuration")
+                .to_string();
+            remove_fixture(&path);
+            assert!(
+                err.contains(key) && err.contains(&format!("{bad:?}")),
+                "the error names the key and the value: {err}"
+            );
+            let c = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                (
+                    c.integrity_order.clone(),
+                    c.ciphering_order.clone(),
+                    c.amf_name.clone()
+                ),
+                before,
+                "{key}: a refused configuration applies nothing"
+            );
         }
     }
 
