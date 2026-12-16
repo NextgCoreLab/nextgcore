@@ -6356,11 +6356,15 @@ impl NgapServer {
         // §6.7.3.6 / §10.2.2.2: NIA0 + NEA0, forced.
         state.amf_ue.selected_int_algorithm = 0;
         state.amf_ue.selected_enc_algorithm = 0;
-        // A NATIVE 5G security context (nas_tsc 0, TS 24.501 §9.11.3.32) with an ngKSI the UE
-        // is not already using, exactly as the authenticated path picks one — the UE has to be
-        // able to name this context in later messages regardless of how its root was made.
+        // A NATIVE 5G security context (nas_tsc 0, TS 24.501 §9.11.3.32) named by ngKSI
+        // "000" (#2406). TS 24.501 §5.4.2.2: "The AMF shall create a locally generated
+        // K_AMF and send the SECURITY MODE COMMAND message including an ngKSI value in the
+        // ngKSI IE set to "000" and 5G-IA0 and 5G-EA0 as the selected NAS security
+        // algorithms". That value, not one past the UE's as on the authenticated path, is
+        // what tells the UE to derive a locally generated K_AMF; the UE names the context
+        // by it in later messages.
         state.amf_ue.nas_tsc = 0;
-        state.amf_ue.nas_ksi = select_ngksi(state.amf_ue.nas_ue_ksi);
+        state.amf_ue.nas_ksi = 0;
         // Initial ABBA (TS 33.501 Annex A.7.1), as on the authenticated path: the SMC carries
         // it, and §10.2.2.3.1's "all key derivations proceed as if" covers this one too.
         state.amf_ue.abba = [0x00, 0x00];

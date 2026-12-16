@@ -492,3 +492,99 @@ async fn an_emergency_context_that_authenticates_is_no_longer_unauthenticated() 
     std::env::remove_var("AUSF_SBI_PORT");
     server.forget_ue(id);
 }
+
+/// **#2406.** The SECURITY MODE COMMAND of an unauthenticated emergency registration
+/// names its locally generated context with ngKSI "000" (TS 24.501 §5.4.2.2: "The AMF
+/// shall create a locally generated K_AMF and send the SECURITY MODE COMMAND message
+/// including an ngKSI value in the ngKSI IE set to "000" and 5G-IA0 and 5G-EA0 as the
+/// selected NAS security algorithms"), whatever ngKSI the UE's REGISTRATION REQUEST
+/// carried, and the AMF names the context the same way afterwards.
+///
+/// Before #2406 it took the ngKSI the authenticated path takes, one past the UE's
+/// (`select_ngksi`): "001" for a UE that sent "000", "100" for one that sent "011". Only
+/// "no key is available" ("111") happened to give "000".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_unauthenticated_emergency_context_is_named_by_ngksi_000() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guami = ServeOneGuami::install();
+    let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    let mut server = capturing_ngap_server().await;
+    server
+        .emergency
+        .set_policy(crate::emergency::allow_unauthenticated_emergency());
+    let suci = [
+        0x01, 0x99, 0xF9, 0x07, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x06,
+    ];
+
+    // The ngKSI half-octet of the request (TS 24.501 §9.11.3.32): TSC 0 with KSI 0, 3
+    // and 6, a mapped context's KSI 2, and "no key is available".
+    for (n, ue_ngksi) in [0x0u8, 0x3, 0x6, 0xA, 0x7].into_iter().enumerate() {
+        let (id, ran) = (24_060_001 + n as u64, 2_406_001 + n as u32);
+        let mut request = vec![
+            0x7E,
+            0x00,
+            message_type::REGISTRATION_REQUEST,
+            (ue_ngksi << 4) | crate::gmm_build::registration_type::EMERGENCY,
+        ];
+        request.extend_from_slice(&(suci.len() as u16).to_be_bytes());
+        request.extend_from_slice(&suci);
+        let mut ue = UeNasContext::new(id, ran, ASSOC, false);
+        ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
+        server.ue_auth_state.insert(id, ue);
+        server
+            .handle_registration_request_nas(ASSOC, id, ran, &request, false)
+            .await
+            .expect("Registration Request handled");
+
+        let sent = downlink_nas(&mut server);
+        let [smc] = sent.as_slice() else {
+            panic!("ngKSI {ue_ngksi:#x}: one SECURITY MODE COMMAND: {sent:02x?}");
+        };
+        assert_eq!(
+            smc.get(7..11),
+            Some(&[0x7E, 0x00, message_type::SECURITY_MODE_COMMAND, 0x00][..]),
+            "ngKSI {ue_ngksi:#x}: the SMC with the null algorithms"
+        );
+        assert_eq!(
+            smc[11] & 0x0F,
+            0,
+            "ngKSI {ue_ngksi:#x}: the SMC's ngKSI is \"000\", native: {smc:02x?}"
+        );
+        let state = server.ue_auth_state.get(id).expect("the UE");
+        assert!(state.amf_ue.unauthenticated_emergency, "precondition");
+        assert_eq!(
+            (state.amf_ue.nas_tsc, state.amf_ue.nas_ksi),
+            (0, 0),
+            "ngKSI {ue_ngksi:#x}: the AMF names the context as the SMC did"
+        );
+
+        // The UE takes the context into use: its SECURITY MODE COMPLETE is accepted.
+        let mut complete = vec![0x7E, 0x00, message_type::SECURITY_MODE_COMPLETE, 0x77];
+        complete.extend_from_slice(&(IMEISV.len() as u16).to_be_bytes());
+        complete.extend_from_slice(&IMEISV);
+        server
+            .handle_uplink_nas_transport(
+                ASSOC,
+                &uplink_nas_transport(
+                    id,
+                    ran,
+                    &under_ia0(
+                        security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                        0,
+                        &complete,
+                    ),
+                ),
+            )
+            .await
+            .expect("handled");
+        let state = server.ue_auth_state.get(id).expect("the UE");
+        assert!(
+            state.amf_ue.security_context_available && state.amf_ue.nas_ksi == 0,
+            "ngKSI {ue_ngksi:#x}: the context named \"000\" is in use"
+        );
+        take_sent_ngap(&mut server);
+        server.forget_ue(id);
+    }
+}
