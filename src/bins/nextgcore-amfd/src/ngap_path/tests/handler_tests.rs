@@ -9147,3 +9147,54 @@ async fn a_transferred_session_goes_to_the_smf_the_transfer_named_2385() {
     );
     forget_sessions(ue);
 }
+
+/// **#2385**: an answer's Binding Indication is stored with the context it answered
+/// for: its reference at that SMF, the instance compared without regard to case, or
+/// without an instance the authority dialled. The same reference at another SMF is
+/// another context and keeps its binding.
+#[tokio::test]
+async fn an_answers_binding_goes_to_the_context_at_that_smf_only_2385() {
+    let mut server = capturing_ngap_server().await;
+    let ue = 7_238_504u64;
+    for (psi, instance, host) in [
+        (1u8, Some("smf-2385-a"), "127.0.0.1"),
+        (2, Some("smf-2385-b"), "127.0.0.1"),
+        (3, None, "127.0.0.2"),
+    ] {
+        server
+            .sm_context_refs
+            .insert((ue, psi), "same-2385".to_string());
+        server.sm_context_smfs.insert(
+            (ue, psi),
+            SessionSmf {
+                endpoint: (host.to_string(), 7777),
+                instance: instance.map(str::to_string),
+                ..Default::default()
+            },
+        );
+    }
+    for smf in ["SMF-2385-B", "127.0.0.2:7777"] {
+        crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
+            of: crate::sbi_path::BindingOf::Context {
+                sm_ref: "same-2385".to_string(),
+                smf: smf.to_string(),
+            },
+            binding: UPDATED_BINDING_2385.to_string(),
+        });
+    }
+    server.apply_sm_context_bindings();
+
+    let binding = |psi| server.sm_context_smfs[&(ue, psi)].binding.clone();
+    assert_eq!(binding(1), None, "another SMF's context");
+    assert_eq!(
+        binding(2).as_deref(),
+        Some(UPDATED_BINDING_2385),
+        "the instance"
+    );
+    assert_eq!(
+        binding(3).as_deref(),
+        Some(UPDATED_BINDING_2385),
+        "no instance: the authority"
+    );
+    server.forget_ue(ue);
+}
