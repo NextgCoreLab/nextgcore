@@ -1326,6 +1326,9 @@ pub struct PfcpSessionInfo {
     /// that a PFCP Session Retention Information IE lists (TS 29.244 §8.2.135, #718).
     pub cp_f_seid_ipv4: Option<Ipv4Addr>,
     pub cp_f_seid_ipv6: Option<std::net::Ipv6Addr>,
+    /// #2424: the Node ID IE value of the Session Establishment Request: with
+    /// the CP F-SEID, which CP function's session this is.
+    pub cp_node_id: Vec<u8>,
     pub ue_ipv4: Option<Ipv4Addr>,
     /// #2396: the UE's IPv6 prefix (TS 29.244 §8.2.62).
     pub ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
@@ -1373,43 +1376,52 @@ pub(crate) fn update_pdr_ue_ipv4(pdi: &crate::n4_build::ParsedPdi) -> Option<Ipv
         .filter(|ip| !ip.is_unspecified())
 }
 
-/// #2424: the sessions holding a UE address `new` names: its IPv4 address
-/// (not the unspecified one, which names no UE), or an IPv6 prefix overlapping
-/// its own (one holds the other, TS 29.244 §8.2.62).
+/// #2424: the sessions an establishment `new` replaces, or the live session
+/// holding a UE address it names.
 ///
-/// A holder with the same CP F-SEID is stale, and is returned to be replaced: a
-/// CP function sends each session "a new PFCP F-SEID" (TS 29.244 §6.3.2.2), so
-/// one that establishes with an F-SEID this UPF already holds is re-establishing
-/// a session it has lost (TS 23.527 §4.3.2, §4.4). Any other holder is live, a
-/// session the CP function (or another PFCP entity of its SMF set, §5.22) still
-/// controls, and its address is not this request's to take: `Err((holder,
-/// ipv4))`, `ipv4` false for a prefix overlap.
+/// A session with `new`'s CP F-SEID, sent by the same CP function (Node ID),
+/// is stale, whatever its addresses, and is returned to be replaced. "The SEID
+/// uniquely identifies a PFCP session at an IP address of a PFCP entity" and
+/// "an F-SEID shall be released after the PFCP session is released" (TS 29.244
+/// §5.6.2); a CP function sends each session "a new PFCP F-SEID" (§6.3.2.2),
+/// unique within its SMF set (§5.22.2, §5.22.3). One that establishes with an
+/// F-SEID this UPF still holds has therefore released that session, or lost
+/// it and is re-establishing it (TS 23.527 §4.3.2, §4.4). Kept, the old session
+/// would hold its TEIDs, rules and routes for good, beside a second session
+/// on the same F-SEID.
+///
+/// Any other session holding `new`'s UE IPv4 address (not the unspecified one,
+/// which names no UE) or an IPv6 prefix overlapping its own (one holds the
+/// other, §8.2.62) is live: a session that CP function, another PFCP entity of
+/// its SMF set (§5.22) or another CP function still controls. Its address is not
+/// this request's to take: `Err((holder, ipv4))`, `ipv4` false for a prefix.
 ///
 /// After a CP function restart the holders are already gone: the restart is
 /// detected by the Recovery Time Stamp of a Heartbeat or of the Association
 /// Setup without session retention, which delete the association's sessions
 /// first (TS 23.527 §4.2, §4.4.2.1).
-fn ue_address_holders(
+fn establishment_conflicts(
     sessions: &HashMap<u64, PfcpSessionInfo>,
     new: &PfcpSessionInfo,
 ) -> Result<Vec<u64>, (u64, bool)> {
     let ipv4 = new.ue_ipv4.filter(|ip| !ip.is_unspecified());
     let mut stale = Vec::new();
     for other in sessions.values() {
+        let same_cp_f_seid = other.smf_seid == new.smf_seid
+            && other.cp_f_seid_ipv4 == new.cp_f_seid_ipv4
+            && other.cp_f_seid_ipv6 == new.cp_f_seid_ipv6
+            && other.cp_node_id == new.cp_node_id;
+        if same_cp_f_seid {
+            stale.push(other.upf_seid);
+            continue;
+        }
         let on_ipv4 = ipv4.is_some() && other.ue_ipv4 == ipv4;
         let on_ipv6 = new
             .ue_ipv6
             .is_some_and(|p| other.ue_ipv6.is_some_and(|o| o.overlaps(&p)));
-        if !on_ipv4 && !on_ipv6 {
-            continue;
-        }
-        let same_cp_f_seid = other.smf_seid == new.smf_seid
-            && other.cp_f_seid_ipv4 == new.cp_f_seid_ipv4
-            && other.cp_f_seid_ipv6 == new.cp_f_seid_ipv6;
-        if !same_cp_f_seid {
+        if on_ipv4 || on_ipv6 {
             return Err((other.upf_seid, on_ipv4));
         }
-        stale.push(other.upf_seid);
     }
     Ok(stale)
 }
@@ -2781,6 +2793,10 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2424: the sending CP function, part of the session's identity.
+        let cp_node_id = ParsedIe::find_ie(&ies, pfcp_ie::NODE_ID)
+            .map(|ie| ie.value.clone())
+            .unwrap_or_default();
         // Parse CP F-SEID (SMF's SEID) — presence checked above
         let f_seid_ie = ParsedIe::find_ie(&ies, pfcp_ie::F_SEID).unwrap();
         let (smf_seid, cp_f_seid_ipv4, cp_f_seid_ipv6) = match ParsedFSeid::parse(&f_seid_ie.value)
@@ -3265,6 +3281,7 @@ impl PfcpServer {
             smf_addr: src_addr,
             cp_f_seid_ipv4,
             cp_f_seid_ipv6,
+            cp_node_id,
             ue_ipv4,
             ue_ipv6,
             ul_teid,
@@ -3292,11 +3309,12 @@ impl PfcpServer {
             tsn_bridge: None,
         };
 
-        // #2424: a UE address another session holds. Checked and committed under
-        // one write lock, so two establishments cannot both take an address.
+        // #2424: the session this one replaces (its CP F-SEID), or a UE address a
+        // live session holds. Checked and committed under one write lock, so two
+        // establishments cannot both take an address or an F-SEID.
         let replaced = {
             let mut sessions = self.sessions.write().await;
-            match ue_address_holders(&sessions, &session_info) {
+            match establishment_conflicts(&sessions, &session_info) {
                 Err((holder, ipv4)) => {
                     drop(sessions);
                     let pdr_id = if ipv4 { ue_ipv4_pdr } else { ue_ipv6_pdr };
@@ -3335,9 +3353,9 @@ impl PfcpServer {
         // so the address routes here once the response is sent.
         for (old_seid, old_ue_ipv4) in replaced {
             log::warn!(
-                "Session {old_seid:#x} replaced by {upf_seid:#x}: re-established with its \
-                 CP F-SEID (SEID {smf_seid:#x}), so the CP function no longer holds it \
-                 (TS 29.244 §6.3.2.2)"
+                "Session {old_seid:#x} replaced by {upf_seid:#x}: established again with \
+                 its CP F-SEID (SEID {smf_seid:#x}), which the CP function releases with \
+                 a session (TS 29.244 §5.6.2)"
             );
             let _ = self
                 .send_session_event(PfcpSessionEvent::SessionDeleted {
@@ -13145,6 +13163,20 @@ mod tests {
         v6: Option<(&str, u8)>,
         resti: bool,
     ) -> Vec<u8> {
+        let node = Ipv4Addr::new(127, 0, 0, 9);
+        establish_from_2424(smf, addr, seq, (node, cp_seid, cp), v4, v6, resti).await
+    }
+
+    /// [`establish_resti_2424`] with the Node ID `node` of the sending CP function.
+    async fn establish_from_2424(
+        smf: &UdpSocket,
+        addr: SocketAddr,
+        seq: u32,
+        (node, cp_seid, cp): (Ipv4Addr, u64, Ipv4Addr),
+        v4: Option<Ipv4Addr>,
+        v6: Option<(&str, u8)>,
+        resti: bool,
+    ) -> Vec<u8> {
         let pdr = |id: u16, src: u8, ue: Vec<u8>| {
             let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
             pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, src);
@@ -13175,7 +13207,7 @@ mod tests {
             v
         });
         let mut b = crate::n4_build::PfcpMessageBuilder::new();
-        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_node_id(&NodeId::Ipv4(node));
         b.add_f_seid(&crate::n4_build::FSeid {
             seid: cp_seid,
             ipv4: Some(cp),
@@ -13429,6 +13461,118 @@ mod tests {
                 "A's TEID routes nothing"
             );
         }
+    }
+
+    /// **#2424: an establishment with a CP F-SEID a session holds replaces that
+    /// session, whatever its addresses.** "An F-SEID shall be released after the
+    /// PFCP session is released" (TS 29.244 §5.6.2) and each session gets "a new
+    /// PFCP F-SEID" (§6.3.2.2), unique in the SMF set (§5.22.2): the CP function
+    /// no longer has session A. A, on 10.45.24.11 and 2001:db8:24:11::/64, is
+    /// deleted here and in the data plane, its TEID goes back and its addresses
+    /// route nothing; the new session routes its own. The same SEID at another
+    /// CP address, or from another CP function (Node ID), is another session and
+    /// both are kept. Before, A stayed for good beside a second session on its
+    /// F-SEID.
+    #[tokio::test]
+    async fn a_held_cp_f_seid_replaces_its_session_whatever_its_addresses_2424() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let node = Ipv4Addr::new(127, 0, 0, 9);
+        let _ = associate(&smf, addr, node, 1, None).await;
+        let v4 = |d: u8| Ipv4Addr::new(10, 45, 24, d);
+        let at = |dp: &crate::data_plane::DataPlane, d: u8, v6: &str| {
+            (
+                dp.sessions.find_by_ue_ip(v4(d)).map(|s| s.upf_seid),
+                dp.sessions
+                    .find_by_ue_ipv6(v6.parse().unwrap())
+                    .map(|s| s.upf_seid),
+            )
+        };
+        let resp = establish_2424(
+            &smf,
+            addr,
+            2,
+            (0x51, node),
+            Some(v4(11)),
+            Some(("2001:db8:24:11::1", 64)),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let a = seid_of_2424(&server, 0x51).await.unwrap();
+        let held = server.teids.in_use();
+
+        let resp = establish_2424(
+            &smf,
+            addr,
+            3,
+            (0x51, node),
+            Some(v4(12)),
+            Some(("2001:db8:24:12::1", 64)),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await; // A's deletion
+        apply_next(&mut rx, &dp).await; // the new session
+        let sessions = server.sessions.read().await.clone();
+        assert!(!sessions.contains_key(&a), "A is gone");
+        assert_eq!(sessions.len(), 1, "one session on the F-SEID");
+        let new = seid_of_2424(&server, 0x51).await.unwrap();
+        assert!(
+            dp.sessions.find_by_seid(a).is_none(),
+            "and from the data plane"
+        );
+        assert_eq!(
+            at(&dp, 11, "2001:db8:24:11::9"),
+            (None, None),
+            "A's addresses"
+        );
+        assert_eq!(at(&dp, 12, "2001:db8:24:12::9"), (Some(new), Some(new)));
+        assert_eq!(server.teids.in_use(), held, "A's TEID went back");
+
+        // The same SEID at another CP address, or from another CP function: other
+        // sessions, kept beside it.
+        for (seq, what, from, d, v6) in [
+            (
+                4,
+                "another CP address",
+                (node, 0x51, Ipv4Addr::new(127, 0, 0, 10)),
+                13,
+                "2001:db8:24:13::1",
+            ),
+            (
+                5,
+                "another Node ID",
+                (Ipv4Addr::new(127, 0, 0, 11), 0x51, node),
+                14,
+                "2001:db8:24:14::1",
+            ),
+        ] {
+            let before = server.sessions.read().await.len();
+            let resp =
+                establish_from_2424(&smf, addr, seq, from, Some(v4(d)), Some((v6, 64)), false)
+                    .await;
+            assert_eq!(
+                response_cause(&resp),
+                PfcpCause::RequestAccepted as u8,
+                "{what}"
+            );
+            apply_next(&mut rx, &dp).await;
+            assert_eq!(
+                server.sessions.read().await.len(),
+                before + 1,
+                "{what}: both kept"
+            );
+            assert_eq!(
+                at(&dp, 12, "2001:db8:24:12::9"),
+                (Some(new), Some(new)),
+                "{what}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing deleted");
     }
 
     /// **#2424: restoration after a CP function restart.** A restarted SMF sets
@@ -15186,6 +15330,7 @@ mod tests {
                 smf_addr,
                 cp_f_seid_ipv4: None,
                 cp_f_seid_ipv6: None,
+                cp_node_id: Vec::new(),
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 7)),
                 ue_ipv6: None,
                 ul_teid: 0x100,
