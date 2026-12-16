@@ -196,6 +196,12 @@ pub struct NefMonitoringSubscription {
     /// or TS 29.591 NefEventExposureNotif). T8 for a record from before #2154.
     #[serde(default)]
     pub northbound_api: crate::NorthboundApi,
+    /// #2323: the southbound leg asks the AMF for cell changes
+    /// (`locationFilterList: [TAI, CELL_ID]`), granted under
+    /// `nef.cell_location_afs`. `false` for a record from before #2323, which was
+    /// made at TA level.
+    #[serde(default)]
+    pub cell_location: bool,
 }
 
 impl NefMonitoringSubscription {
@@ -238,7 +244,14 @@ impl NefMonitoringSubscription {
             notify_token: Some(nextgcore_sbi::callback_auth::CallbackToken::mint()),
             southbound_expiry: None,
             northbound_api: crate::NorthboundApi::default(),
+            cell_location: false,
         }
+    }
+
+    /// Record that the leg asks for cell changes (#2323).
+    pub fn with_cell_location(mut self, cell_location: bool) -> Self {
+        self.cell_location = cell_location;
+        self
     }
 
     /// Record the northbound API it was made on (#2154).
@@ -412,6 +425,10 @@ pub struct NefContext {
     /// This NEF's NF instance ID (advertised as `nfId` in southbound
     /// subscribe requests).
     nf_instance_id: Option<String>,
+    /// #2323: `nef.cell_location_afs`, the verified AF identities that may have
+    /// cell-level location reports (TS 29.122 §4.4.2.2.1 operator policy).
+    /// Empty: none.
+    cell_location_afs: Vec<String>,
     /// Maximum stored monitoring subscriptions.
     max_subscriptions: usize,
     /// Maximum stored device triggering transactions.
@@ -442,6 +459,7 @@ impl NefContext {
             udm_sdm_uri: None,
             notify_base: None,
             nf_instance_id: None,
+            cell_location_afs: Vec::new(),
             max_subscriptions: 0,
             max_transactions: 0,
             initialized: AtomicBool::new(false),
@@ -499,6 +517,16 @@ impl NefContext {
     /// [`udm_uri`](Self::udm_uri) when `None` is passed, since it is the same UDM.
     pub fn set_udm_sdm_uri(&mut self, udm_sdm_uri: Option<String>) {
         self.udm_sdm_uri = udm_sdm_uri.or_else(|| self.udm_uri.clone());
+    }
+
+    /// #2323: set `nef.cell_location_afs` (startup, and tests).
+    pub fn set_cell_location_afs(&mut self, afs: Vec<String>) {
+        self.cell_location_afs = afs;
+    }
+
+    /// #2323: the AFs allowed cell-level location reports.
+    pub fn cell_location_afs(&self) -> Vec<String> {
+        self.cell_location_afs.clone()
     }
 
     /// #2260: point UE ID mapping provisioning at a UDR (`--udr-uri`).
