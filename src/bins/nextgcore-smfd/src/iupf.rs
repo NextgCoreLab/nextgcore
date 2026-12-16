@@ -609,7 +609,8 @@ pub fn establishment_body(client: &PfcpClient, psa_seid: u64, psa_ul: (u32, [u8;
     b.add_f_seid(leg_seid(psa_seid), Some(client.node_ip()), None);
     let pdr = |pdr_id: u16, source_interface: u8, far_id: u32| PdrParams {
         pdr_id,
-        precedence: 100,
+        // #2314: each relays its whole tunnel, behind any PDR a PCC rule adds.
+        precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface,
         f_teid: Some((0, None, None)),
         outer_header_removal: Some(0),

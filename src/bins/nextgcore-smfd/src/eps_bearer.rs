@@ -56,7 +56,8 @@ pub(crate) const EPS_UL_RULE_BASE: u16 = 0x60;
 /// DL PDR / FAR base.
 pub(crate) const EPS_DL_RULE_BASE: u16 = 0x80;
 /// Precedence of a dedicated bearer's DL PDR: ahead of the default bearer's PDR 2
-/// (precedence 100; lower wins, TS 29.244 §8.2.11), as #583's are.
+/// ([`crate::n4_build::MATCH_ALL_PDR_PRECEDENCE`]; lower wins, TS 29.244 §8.2.11), as
+/// #583's are.
 const DEDICATED_DL_PRECEDENCE: u32 = 50;
 
 /// The PGW-U rule ids of a bearer with rule index `k`: (UL PDR/QER, DL PDR/FAR).
@@ -690,6 +691,8 @@ pub async fn activate(
         create_qers: vec![qer],
         create_pdrs: vec![crate::n4_build::PdrParams {
             pdr_id: ul,
+            // Not #2314's match-all: it detects on its own S5/S8-U F-TEID, so it takes
+            // only this bearer's tunnel, ahead of the default bearer's PDR 1.
             precedence: 100,
             source_interface: 0,           // Access: from the SGW-U
             f_teid: Some((0, None, None)), // CHOOSE

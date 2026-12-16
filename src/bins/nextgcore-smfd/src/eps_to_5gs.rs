@@ -54,8 +54,8 @@ const DEDICATED_DL_PDR_BASE: u16 = 0x30;
 const FORWARDING_RULE_BASE: u8 = 0x50;
 const FORWARDING_FAR_ID: u32 = 0x50;
 /// Precedence of a dedicated bearer's DL PDR: ahead of the default bearer's catch-all PDR 2
-/// (precedence 100; lower wins, TS 29.244 §8.2.11), as a TFT's filters are ahead of the
-/// match-all default.
+/// ([`crate::n4_build::MATCH_ALL_PDR_PRECEDENCE`]; lower wins, TS 29.244 §8.2.11), as a
+/// TFT's filters are ahead of the match-all default.
 const DEDICATED_DL_PRECEDENCE: u32 = 50;
 /// Precedence of a forwarding PDR. It detects on its own F-TEID only, so it can never
 /// shadow another PDR's traffic.
@@ -228,7 +228,8 @@ async fn pfcp_create_n3_uplink(
     let params = SessionModificationParams {
         create_pdrs: vec![PdrParams {
             pdr_id: N3_UL_PDR_ID,
-            precedence: 100,
+            // #2314: the default flow's match-all, as PDR 1 is.
+            precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
             source_interface: 0,           // Access
             f_teid: Some((0, None, None)), // CHOOSE: the UPF allocates
             ue_ip_address: Some((Some(ue_ip), None, true)),
@@ -493,7 +494,8 @@ async fn pfcp_create_dedicated_uplinks(
             .iter()
             .map(|b| PdrParams {
                 pdr_id: u16::from(DEDICATED_RULE_BASE + b.ebi),
-                precedence: 100,
+                // #2314: it takes all its QFI's uplink, so it is a match-all too.
+                precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
                 source_interface: 0, // Access
                 f_teid: Some((n3_ul.0, Some(n3_ul.1), None)),
                 outer_header_removal: Some(0),
@@ -1301,6 +1303,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         arp_priority_level: default_bearer.qos.arp_priority_level,
                         ambr_ul_bps: sess.session_ambr.uplink,
                         ambr_dl_bps: sess.session_ambr.downlink,
+                        // No SM policy association, so no PCF PCC rule (#2313).
+                        pcc_decisions: crate::policy::PccDecisions::default(),
+                        pcc_sdf: Vec::new(),
                         sm_context_status_uri: sess.sm_context_status_uri.clone(),
                         serving_amf: None,
                         serving_amf_writer: 0,
@@ -2686,6 +2691,17 @@ mod tests {
                 && n4_has(&mods[1], 1, &n3_fteid)
                 && n4_has(&mods[1], 1, &[0x00, 0x7C, 0x00, 0x01, DEDICATED_EBI]),
             "Create PDR 0x16 on the N3 F-TEID, QFI 6"
+        );
+        // #2314: each takes all of its QoS flow's uplink, so each is behind any PDR a
+        // PCC rule installs.
+        let all = crate::n4_build::MATCH_ALL_PDR_PRECEDENCE;
+        assert_eq!(
+            crate::n4_build::create_pdr_precedences(&mods[0]),
+            vec![(3, all)]
+        );
+        assert_eq!(
+            crate::n4_build::create_pdr_precedences(&mods[1]),
+            vec![(0x16, all)]
         );
         // GBR IE (type 27): UL 32 kbps, DL 64 kbps, 5 octets each.
         assert!(

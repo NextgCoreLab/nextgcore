@@ -1463,6 +1463,20 @@ pub fn build_session_deletion_request() -> Vec<u8> {
 // PDR Builder
 // ============================================================================
 
+/// #2314: the precedence of a session's match-all PDRs: the default QoS flow's
+/// uplink PDR 1 and downlink PDR 2 at the establishment, PDR 1 when it is
+/// recovered, the N3 uplink PDRs EPS→5GS interworking creates, and the I-UPF
+/// leg's two PDRs.
+///
+/// PDRs are evaluated in increasing order of precedence (TS 23.501 §5.7.1.9,
+/// TS 29.244 §8.2.11, an Unsigned32), and the PDRs installed for a PCC rule take
+/// the rule's precedence (TS 23.501 §5.7.1.5). A PCC rule's precedence is a
+/// Uinteger, 0-255 unless "ExtendedPrecedenceRange" is supported (TS 29.512
+/// Table 5.6.2.6-1, NOTE 4), so only the largest value puts these PDRs behind
+/// every PCC rule's whatever the PCF sends. At 100 they were ahead of pcfd's
+/// AF rules (100 + medCompN), whose PDRs would then never match.
+pub const MATCH_ALL_PDR_PRECEDENCE: u32 = u32::MAX;
+
 /// PDR (Packet Detection Rule) parameters
 #[derive(Debug, Clone, Default)]
 pub struct PdrParams {
@@ -1472,6 +1486,10 @@ pub struct PdrParams {
     pub far_id: Option<u32>,
     pub urr_ids: Vec<u32>,
     pub qer_id: Option<u32>,
+    /// #2315: QER IDs after `qer_id`, each enforced too (TS 29.244 Table 7.5.2.2-1
+    /// lets a PDR name several): a PCC rule's PDR is policed by the rule's QER and
+    /// by the Session-AMBR's.
+    pub extra_qer_ids: Vec<u32>,
     pub outer_header_removal: Option<u8>,
     pub f_teid: Option<(u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
     pub ue_ip_address: Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)>,
@@ -1555,6 +1573,9 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     // QER ID
     if let Some(qer_id) = params.qer_id {
         builder.add_qer_id(qer_id);
+    }
+    for qer_id in &params.extra_qer_ids {
+        builder.add_qer_id(*qer_id);
     }
 
     builder.build()
@@ -1949,6 +1970,42 @@ pub fn build_create_bar(params: &BarParams) -> Vec<u8> {
     }
 
     builder.build()
+}
+
+/// #2314, for tests: the (PDR ID, Precedence) of each Create PDR at the top
+/// level of a PFCP request body, in order.
+#[cfg(test)]
+pub(crate) fn create_pdr_precedences(body: &[u8]) -> Vec<(u16, u32)> {
+    fn ies(buf: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off + 4 <= buf.len() {
+            let t = u16::from_be_bytes([buf[off], buf[off + 1]]);
+            let l = usize::from(u16::from_be_bytes([buf[off + 2], buf[off + 3]]));
+            let end = (off + 4 + l).min(buf.len());
+            out.push((t, &buf[off + 4..end]));
+            off = end;
+        }
+        out
+    }
+    ies(body)
+        .into_iter()
+        .filter(|(t, _)| *t == pfcp_ie::CREATE_PDR)
+        .map(|(_, pdr)| {
+            let inner = ies(pdr);
+            let get = |ty: u16| {
+                inner
+                    .iter()
+                    .find(|(t, _)| *t == ty)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("a Create PDR without IE {ty}: {pdr:02x?}"))
+            };
+            (
+                u16::from_be_bytes(get(pfcp_ie::PDR_ID).try_into().unwrap()),
+                u32::from_be_bytes(get(pfcp_ie::PRECEDENCE).try_into().unwrap()),
+            )
+        })
+        .collect()
 }
 
 // ============================================================================

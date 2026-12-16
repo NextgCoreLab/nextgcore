@@ -3658,15 +3658,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                         "No subscription policy data for dnn={dnn} sst={sst} — \
                          using config-default session data (5QI=9, AMBR 100/100 Mbps)"
                     );
-                    nudr_handler::SessionData {
-                        qos_index: 9,
-                        arp_priority_level: 8,
-                        arp_preempt_cap: false,
-                        arp_preempt_vuln: true,
-                        ambr_uplink: 100_000_000,
-                        ambr_downlink: 100_000_000,
-                        pcc_rules: vec![],
-                    }
+                    nudr_handler::SessionData::local_default()
                 }
             };
             let decision = build_sm_policy_decision(
@@ -4861,6 +4853,26 @@ pub async fn handle_sm_policy_update_notify(
             } else {
                 serde_json::json!({})
             };
+
+            // #2384 review m8: a re-derived default QoS takes the AF rules' QosData
+            // with it, so they keep binding to the default QoS flow (TS 23.503
+            // §6.1.3.2.4); only those whose ARP changes are sent (§4.2.6.1).
+            if let Some(arp) = sess_rules
+                .as_object()
+                .and_then(|rules| rules.values().find_map(|r| r.get("authDefQos")?.get("arp")))
+                .and_then(crate::npcf_handler::qos_arp_from_json)
+            {
+                if let Ok(context) = ctx.read() {
+                    context.sess_modify(sess.id, |stored| {
+                        let (rules, changed) = crate::npcf_handler::af_rules_with_default_arp(
+                            &stored.af_pcc_rules,
+                            arp,
+                        );
+                        stored.af_pcc_rules = rules;
+                        qos_decs.extend(changed);
+                    });
+                }
+            }
 
             SbiResponse::with_status(200)
                 .with_json_body(&serde_json::json!({
@@ -15216,6 +15228,246 @@ mod tests {
         .await;
         let (_, _, ul, dl) = sess_rule_1541(&got["sessRules"]);
         assert_eq!((ul.as_str(), dl.as_str()), ("3 Mbps", "4 Mbps"), "{got}");
+    }
+
+    // ---- #2384 review m8: the AF rules' ARP follows the authorized default ARP ----
+
+    /// #2384 review m8: give the session of `sm_policy_id` one AF rule, as an AF
+    /// session's creation does (`media_components_to_pcc`, with the authorized default
+    /// ARP of that moment); answers its QosData id and ARP.
+    fn add_af_rule_2384(sm_policy_id: &str) -> (String, Option<crate::npcf_handler::QosArp>) {
+        use crate::npcf_handler::{
+            media_components_to_pcc, AscReqData, FlowUsage, MediaComponent, MediaSubComponent,
+            MediaType,
+        };
+        let req = AscReqData {
+            med_components: vec![MediaComponent {
+                med_comp_n: 1,
+                med_type: MediaType::Application,
+                mar_bw_dl: Some("10 Mbps".to_string()),
+                med_sub_comps: vec![MediaSubComponent {
+                    f_num: 1,
+                    flow_usage: FlowUsage::NoInfo,
+                    f_descs: vec!["permit out ip from 192.0.2.1 to assigned".to_string()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = pcf_self();
+        let context = ctx.read().expect("context");
+        let mut sess = context
+            .sess_find_by_sm_policy_id(sm_policy_id)
+            .expect("session");
+        sess.af_pcc_rules = media_components_to_pcc(&req, &sess, 7);
+        let qos = &sess.af_pcc_rules[0].qos_data;
+        let out = (qos.qos_id.clone(), qos.arp);
+        context.sess_update(&sess);
+        out
+    }
+
+    /// #2384 review m8: the ARP the session of `sm_policy_id` holds on its AF rule.
+    fn held_af_arp_2384(sm_policy_id: &str) -> Option<crate::npcf_handler::QosArp> {
+        pcf_self()
+            .read()
+            .expect("context")
+            .sess_find_by_sm_policy_id(sm_policy_id)
+            .expect("session")
+            .af_pcc_rules[0]
+            .qos_data
+            .arp
+    }
+
+    /// #2384 review m8 (TS 23.503 §6.1.3.2.4; TS 29.512 §4.2.6.1): a re-authorisation
+    /// whose decision changes the authorized default ARP also sends the AF rules'
+    /// QosData with that ARP, and the session keeps them so. The AF rule was made with
+    /// the ARP of the decision then (the create's local default, level 8); the
+    /// subscription's is level 2. Before, the notify carried `authDefQos.arp` 2 and no
+    /// AF QosData, so at the SMF the AF rule (still 8) bound to no QoS flow.
+    ///
+    /// REVERT-VERIFIED: with `build_sm_policy_notification` sending `parts.qos_decs`
+    /// alone again, "the AF QosData sent" fails (`left: Null`); with
+    /// `pcf_sbi_send_smpolicycontrol_update_notify` not storing the re-derived rules,
+    /// "the session keeps the AF rule" fails (`left: ... priority_level: 8`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_reauthorised_default_arp_takes_the_af_rules_qos_data_with_it_2384() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000023841";
+        seed_subscriber_1383(supi);
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(
+            "\"sst\":1".to_string(),
+            sm_policy_body(1, "internet", true, false),
+        );
+        let peers = start_policy_data_peers(answers).await;
+        let pol = seed_sm_policy_session(supi, 23, 1, "internet", peers.smf_port, None);
+        let (qos_id, created_arp) = add_af_rule_2384(&pol);
+        assert_eq!(created_arp.map(|a| a.priority_level), Some(8), "control");
+
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            &crate::policy_data_sub::test_notify_path(),
+            Some(serde_json::json!({ "ueId": supi })),
+        ))
+        .await;
+        assert_eq!(resp.status, 204);
+        let got = await_notifications(&peers, 1).await;
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let decision = &got[0].1["smPolicyDecision"];
+        let def_arp = decision["sessRules"]
+            .as_object()
+            .and_then(|r| r.values().next())
+            .map(|r| r["authDefQos"]["arp"].clone())
+            .expect("authDefQos");
+        assert_eq!(
+            def_arp["priorityLevel"], 2,
+            "the subscription's: {decision}"
+        );
+        assert_eq!(
+            decision["qosDecs"][&qos_id]["arp"], def_arp,
+            "the AF QosData sent, with the default ARP: {decision}"
+        );
+        assert_eq!(
+            held_af_arp_2384(&pol),
+            crate::npcf_handler::qos_arp_from_json(&def_arp),
+            "the session keeps the AF rule as the SMF now holds it"
+        );
+    }
+
+    /// #2384 review m8 (R3 P7): the demo-cap restore (`restore_demo_cap`), which
+    /// re-authorises the session as the UpdateNotify does, sends the AF rules' QosData
+    /// with the decision's default ARP and, once delivered, stores them so. The AF rule
+    /// here holds an ARP the decision no longer has (level 9; the subscription's is 2).
+    ///
+    /// REVERT-VERIFIED: with `restore_demo_cap` not storing the re-derived rules, "the
+    /// session keeps the AF rule" fails (`left: Some(QosArp { priority_level: 9, .. })`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_demo_cap_restore_takes_the_af_rules_qos_data_with_it_2384() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let peers = start_policy_data_peers(std::collections::HashMap::new()).await;
+        let supi = "imsi-001010000023843";
+        seed_subscriber_1383(supi);
+        let pol = create_for_1383(supi, 24, "10.45.23.84", peers.smf_port).await;
+        let (qos_id, _) = add_af_rule_2384(&pol);
+        let id = {
+            let ctx = pcf_self();
+            let context = ctx.read().expect("context");
+            let mut sess = context.sess_find_by_sm_policy_id(&pol).expect("session");
+            sess.af_pcc_rules[0].qos_data.arp = Some(crate::npcf_handler::QosArp {
+                priority_level: 9,
+                preempt_cap: false,
+                preempt_vuln: true,
+            });
+            sess.demo_ambr_cap = Some(crate::context::DemoAmbrCap {
+                writer: "test-2384".into(),
+                uplink_bps: 1_000_000,
+                downlink_bps: 2_000_000,
+                generation: 0,
+            });
+            context.sess_update(&sess);
+            sess.id
+        };
+        peers.notified.lock().unwrap().clear();
+        let quick = sbi_path::RestoreRetry {
+            rounds: 1,
+            first: Duration::from_millis(10),
+            max: Duration::from_millis(10),
+        };
+        assert_eq!(
+            sbi_path::restore_demo_cap(id, quick).await,
+            sbi_path::RestoreOutcome::Delivered
+        );
+        let got = await_notifications(&peers, 1).await;
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+        let decision = &got[0].1["smPolicyDecision"];
+        let def_arp = decision["sessRules"]
+            .as_object()
+            .and_then(|r| r.values().next())
+            .map(|r| r["authDefQos"]["arp"].clone())
+            .expect("authDefQos");
+        assert_eq!(
+            def_arp["priorityLevel"], 2,
+            "the subscription's: {decision}"
+        );
+        assert_eq!(
+            decision["qosDecs"][&qos_id]["arp"], def_arp,
+            "the AF QosData sent, with the default ARP: {decision}"
+        );
+        assert_eq!(
+            held_af_arp_2384(&pol),
+            crate::npcf_handler::qos_arp_from_json(&def_arp),
+            "the session keeps the AF rule as the SMF now holds it"
+        );
+    }
+
+    /// #2384 review m8: the same for a VPLMN_QOS_CH update (TS 29.512 §4.2.4.5), whose
+    /// answer re-derives the default QoS within the VPLMN's ARP: its `qosDecs` carry
+    /// the AF QosData with that ARP. An update that leaves the default ARP as it is
+    /// sends no AF QosData (§4.2.6.1: an unmodified entry is not sent).
+    ///
+    /// REVERT-VERIFIED: without the re-derivation after `sess_rules` in
+    /// `handle_sm_policy_update_notify`, "the AF QosData sent" fails (`left: Null`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_vplmn_bounded_default_arp_takes_the_af_rules_qos_data_with_it_2384() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cap =
+            crate::test_support::session_ambr_cap(crate::session_ambr_cap::SessionAmbrCap::None);
+        crate::test_support::init_context();
+        let (status, body, id) =
+            sm_create_1541("imsi-001010000023842", VPLMN_QOS_FEAT_1541, None).await;
+        assert_eq!(status, 201, "{body}");
+        let (qos_id, created_arp) = add_af_rule_2384(&id);
+        assert_eq!(created_arp.map(|a| a.priority_level), Some(2), "control");
+
+        let update = |body: serde_json::Value| {
+            let id = id.clone();
+            async move {
+                let resp = pcf_sbi_request_handler(make_request(
+                    "POST",
+                    &format!("/npcf-smpolicycontrol/v1/sm-policies/{id}/update"),
+                    Some(body),
+                ))
+                .await;
+                assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+                serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref().unwrap())
+                    .unwrap()
+            }
+        };
+        let vplmn = serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["VPLMN_QOS_CH"],
+            "vplmnQos": vplmn_qos_1541(),
+        });
+        let got = update(vplmn.clone()).await;
+        let (_, def_arp, _, _) = sess_rule_1541(&got["sessRules"]);
+        assert_eq!(def_arp, arp_1541(9, "NOT_PREEMPT", "PREEMPTABLE"), "{got}");
+        assert_eq!(
+            got["qosDecs"][&qos_id]["arp"], def_arp,
+            "the AF QosData sent, with the default ARP: {got}"
+        );
+        assert_eq!(
+            held_af_arp_2384(&id),
+            crate::npcf_handler::qos_arp_from_json(&def_arp)
+        );
+
+        let got = update(vplmn).await;
+        assert!(
+            got["qosDecs"].get(&qos_id).is_none(),
+            "unchanged, so not sent again: {got}"
+        );
     }
 
     /// SM policy create for `supi` through the real router, its notificationUri on the

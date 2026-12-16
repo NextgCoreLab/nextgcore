@@ -43,7 +43,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::event_exposure::QosMonResult;
-use crate::policy::{QosMonDelta, RuleQosMon};
+use crate::policy::{merge_patch, QosMonDelta, RuleQosMon};
 use nextgcore_pfcp::qos_monitoring::{
     PacketDelayThresholds, QosMonitoringPerQosFlowControlInformation, ReportingFrequency,
     RequestedQosMonitoring,
@@ -299,25 +299,6 @@ fn with<T>(f: impl FnOnce(&mut HashMap<String, Session>) -> T) -> T {
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
     with(|m| m.clear());
-}
-
-/// RFC 7396 merge patch of `patch` onto `target`.
-fn merge_patch(target: &mut Value, patch: &Value) {
-    let Value::Object(p) = patch else {
-        *target = patch.clone();
-        return;
-    };
-    if !target.is_object() {
-        *target = Value::Object(Default::default());
-    }
-    let t = target.as_object_mut().expect("an object");
-    for (k, v) in p {
-        if v.is_null() {
-            t.remove(k);
-        } else {
-            merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
-        }
-    }
 }
 
 /// Apply a decision's QoS monitoring delta to session `r` (TS 29.512 §4.2.6.1:

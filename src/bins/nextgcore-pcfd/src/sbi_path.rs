@@ -757,6 +757,13 @@ pub(crate) fn session_data_for_reevaluation(
 /// session data ([`session_data_for_reevaluation`]), with the session data it was
 /// built from.
 ///
+/// #2384 review m8: and the session's AF rules re-derived against the decision's
+/// authorized default ARP ([`crate::npcf_handler::af_rules_with_default_arp`]): those
+/// whose ARP it changes go in `qosDecs`. The ARP is returned too: the caller
+/// re-derives the rules the session holds when it stores the session data (not
+/// the copy read here, which an AF may have changed since), so a later AF
+/// notification sends them as the SMF holds them.
+///
 /// `None` when there is no decision to send: the session's SUPI cannot be resolved,
 /// or its session data can neither be read nor was stored. Before #1383 this read
 /// the session data for an EMPTY SUPI, which fails `InvalidSupi`, and the read's
@@ -765,7 +772,11 @@ pub(crate) fn session_data_for_reevaluation(
 /// has, which is the only answer that is not wrong.
 fn build_sm_policy_notification(
     sess: &crate::context::PcfSess,
-) -> Option<(serde_json::Value, crate::nudr_handler::SessionData)> {
+) -> Option<(
+    serde_json::Value,
+    crate::nudr_handler::SessionData,
+    crate::npcf_handler::QosArp,
+)> {
     let Some(supi) = session_supi(sess) else {
         log::warn!(
             "[sm_policy_id={}] SM policy update notify: the session's UE-SM (id={}) is \
@@ -797,17 +808,24 @@ fn build_sm_policy_notification(
     // the local default and silently reverted a subscriber whose policy data
     // says otherwise -- so the notify LOOKED like a decision and undid one.
     apply_policy_dnn_charging(&mut chg_decs, sess.policy_dnn_data.as_ref());
+    // #2384 review m8: the AF rules' QosData follow the default ARP they bind by.
+    let arp = crate::npcf_handler::qos_arp_of(&effective);
+    let (_, af_qos_decs) = crate::npcf_handler::af_rules_with_default_arp(&sess.af_pcc_rules, arp);
+    let mut qos_decs = parts.qos_decs;
+    if let Some(map) = qos_decs.as_object_mut() {
+        map.extend(af_qos_decs);
+    }
     let body = serde_json::json!({
         "resourceUri": pcf_resource_uri(&format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id)),
         "smPolicyDecision": {
             "sessRules": parts.sess_rules,
             "pccRules": parts.pcc_rules,
-            "qosDecs": parts.qos_decs,
+            "qosDecs": qos_decs,
             "chgDecs": chg_decs,
             "traffContDecs": parts.traff_cont_decs,
         },
     });
-    Some((body, sd))
+    Some((body, sd, arp))
 }
 
 /// The session data the decision for `sess` is built from (#1402): `sd` with its
@@ -901,7 +919,7 @@ pub fn pcf_sbi_send_smpolicycontrol_update_notify(sess_id: u64) -> bool {
         log::warn!("[sess_id={sess_id}] SM policy update notify: no notification URI stored");
         return false;
     };
-    let Some((body, sd)) = build_sm_policy_notification(&sess) else {
+    let Some((body, sd, arp)) = build_sm_policy_notification(&sess) else {
         return false;
     };
     // What the SMF is about to hold is what a later re-evaluation falls back to.
@@ -912,6 +930,9 @@ pub fn pcf_sbi_send_smpolicycontrol_update_notify(sess_id: u64) -> bool {
     if let Ok(ctx) = crate::context::pcf_self().read() {
         if let Some(mut stored) = ctx.sess_find_by_id(sess_id) {
             stored.authorised_session_data = Some(sd);
+            // #2384 review m8: and the AF rules with the ARP the notify sends them.
+            stored.af_pcc_rules =
+                crate::npcf_handler::af_rules_with_default_arp(&stored.af_pcc_rules, arp).0;
             ctx.sess_update(&stored);
         }
     }
@@ -1110,7 +1131,7 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
             );
             return RestoreOutcome::Failed;
         };
-        let Some((body, sd)) = build_sm_policy_notification(&sess) else {
+        let Some((body, sd, arp)) = build_sm_policy_notification(&sess) else {
             continue;
         };
         let status = send_notification_post(&uri, "/update", &body).await;
@@ -1160,6 +1181,9 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
                 }
                 if outcome == RestoreOutcome::Delivered {
                     stored.authorised_session_data = Some(sd);
+                    // #2384 review m8: as the UpdateNotify path stores them.
+                    stored.af_pcc_rules =
+                        crate::npcf_handler::af_rules_with_default_arp(&stored.af_pcc_rules, arp).0;
                 }
             });
         }
