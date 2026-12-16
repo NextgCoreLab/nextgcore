@@ -69,6 +69,13 @@ fn smfd_refuses_a_wildcard_sbi_bind_with_nothing_to_advertise() {
 /// keeps running.
 #[test]
 fn smfd_starts_when_it_has_a_host_to_advertise() {
+    // #2388: macOS has no 127.0.0.2 unless aliased; skip, saying so, only then.
+    if !nextgcore_sbi::test_support::has_local_addr(
+        "127.0.0.2".parse().unwrap(),
+        "smfd_starts_when_it_has_a_host_to_advertise",
+    ) {
+        return;
+    }
     let port = std::net::TcpListener::bind("127.0.0.2:0")
         .unwrap()
         .local_addr()

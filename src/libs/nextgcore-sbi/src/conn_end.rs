@@ -14,9 +14,23 @@
 //! The rule here: a peer that ended the connection in order (EOF, or a GOAWAY
 //! with `NO_ERROR`) is `debug`, anything else is `warn`, and both name the peer
 //! and the full cause chain.
+//!
+//! #2388: on the server, a reset from a peer that never sent a byte is a probe
+//! too. The server writes its SETTINGS frame as soon as it accepts; a probe that
+//! closes after that frame arrived closes with unread data, which the kernel
+//! sends as a RST rather than a FIN, so the same probe read as EOF or as a reset
+//! depending on timing (1 in 30 runs of the #1338 test on macOS). A peer that
+//! sent nothing never spoke HTTP/2, so nothing it reset was lost. A reset after
+//! any byte stays `warn`. [`PeerSpoke`] records whether a byte came.
 
 use std::error::Error as StdError;
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// How a connection driver ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +108,109 @@ pub(crate) fn log_conn_end(what: &str, peer: &str, err: &hyper::Error) -> ConnEn
         ConnEnd::Failed => log::warn!("{what} connection with {peer} failed: {}", chain(err)),
     }
     end
+}
+
+/// [`log_conn_end`] for a server connection, knowing whether the peer sent any
+/// byte (#2388): a reset from a peer that sent none is `debug`, as a probe's EOF
+/// is; every other end is classified as [`log_conn_end`] does.
+pub(crate) fn log_server_conn_end(
+    what: &str,
+    peer: &str,
+    err: &hyper::Error,
+    peer_sent_a_byte: bool,
+) -> ConnEnd {
+    if !peer_sent_a_byte
+        && io_cause(err).is_some_and(|io| io.kind() == io::ErrorKind::ConnectionReset)
+    {
+        log::debug!(
+            "{what} connection with {peer} closed by peer before sending a byte (reset; \
+             a TCP probe racing the server's SETTINGS): {}",
+            chain(err)
+        );
+        return ConnEnd::PeerClosed;
+    }
+    log_conn_end(what, peer, err)
+}
+
+/// The first I/O error in `err`'s cause chain, looking inside an h2 error too.
+fn io_cause(err: &hyper::Error) -> Option<&io::Error> {
+    let mut cause: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<io::Error>() {
+            return Some(io);
+        }
+        if let Some(io) = e.downcast_ref::<h2::Error>().and_then(h2::Error::get_io) {
+            return Some(io);
+        }
+        cause = e.source();
+    }
+    None
+}
+
+/// A server connection's stream that records whether the peer sent any byte
+/// (#2388), for [`log_server_conn_end`].
+pub(crate) struct PeerSpoke<S> {
+    inner: S,
+    spoke: Arc<AtomicBool>,
+}
+
+impl<S> PeerSpoke<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        Self {
+            inner,
+            spoke: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Set once a read returned at least one byte.
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.spoke)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PeerSpoke<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.spoke.store(true, Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PeerSpoke<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// The same rule for a TLS accept that failed before HTTP/2 started: a peer

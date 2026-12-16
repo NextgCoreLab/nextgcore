@@ -15056,6 +15056,13 @@ mod tests {
     /// Heartbeat Request from the stranger is still answered (TS 23.007 §19A).
     #[tokio::test]
     async fn pfcp_requests_from_a_host_that_is_no_upf_are_refused_and_counted() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "pfcp_requests_from_a_host_that_is_no_upf_are_refused_and_counted",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let (upf, _seen, upf_task) = raw_upf(None).await;
@@ -15109,6 +15116,13 @@ mod tests {
     /// complete the request; the UPF's own response does.
     #[tokio::test]
     async fn a_response_from_the_wrong_host_does_not_complete_a_pfcp_request() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_response_from_the_wrong_host_does_not_complete_a_pfcp_request",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -15340,6 +15354,13 @@ mod tests {
     /// it went to pool slot 0, which read the new stamp as A's restart.
     #[tokio::test]
     async fn a_strangers_heartbeat_with_a_new_stamp_tears_nothing_down() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_strangers_heartbeat_with_a_new_stamp_tears_nothing_down",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
@@ -15451,6 +15472,13 @@ mod tests {
     /// pool member, is B's: B's Session Report on it is accepted, A's is refused.
     #[tokio::test]
     async fn a_restored_session_on_a_non_default_upf_takes_its_reports() {
+        // #2388: first, before any state: macOS has no 127.0.0.3 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.3".parse().unwrap(),
+            "a_restored_session_on_a_non_default_upf_takes_its_reports",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
@@ -15582,6 +15610,13 @@ mod tests {
     /// session. Before the gate, it released A's association.
     #[tokio::test]
     async fn a_strangers_association_release_is_refused_and_releases_nothing() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_strangers_association_release_is_refused_and_releases_nothing",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
@@ -15625,6 +15660,13 @@ mod tests {
     /// UPF) is the default UPF's, so another UPF cannot report on it.
     #[tokio::test]
     async fn reports_on_unknown_and_restored_sessions_are_checked() {
+        // #2388: first, before any state: macOS has no 127.0.0.3 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.3".parse().unwrap(),
+            "reports_on_unknown_and_restored_sessions_are_checked",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
@@ -15697,6 +15739,13 @@ mod tests {
     /// learnt at Association Setup) is accepted for its own session.
     #[tokio::test]
     async fn a_upf_reports_from_its_other_address() {
+        // #2388: first, before any state: macOS has no 127.0.0.4 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.4".parse().unwrap(),
+            "a_upf_reports_from_its_other_address",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
@@ -15972,6 +16021,13 @@ mod tests {
     /// on another UPF is refused with cause 65.
     #[tokio::test]
     async fn a_upf_cannot_report_on_another_upfs_session() {
+        // #2388: first, before any state: macOS has no 127.0.0.3 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.3".parse().unwrap(),
+            "a_upf_cannot_report_on_another_upfs_session",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let upf_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -16225,6 +16281,13 @@ mod tests {
     /// second layer behind that.
     #[tokio::test]
     async fn a_heartbeat_from_a_stranger_cannot_release_a_upfs_sessions() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_heartbeat_from_a_stranger_cannot_release_a_upfs_sessions",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let fx = restart_fixture("92803", Duration::ZERO).await;
@@ -16441,6 +16504,13 @@ mod tests {
     /// association's UPF is refused with cause 72 and tears nothing down.
     #[tokio::test]
     async fn a_strangers_association_release_is_refused() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_strangers_association_release_is_refused",
+        ) {
+            return;
+        }
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let fx = restart_fixture("92808", Duration::ZERO).await;
@@ -25436,6 +25506,13 @@ mod tests {
     /// association's UPF is refused with cause 72 and changes nothing.
     #[tokio::test]
     async fn a_node_report_from_another_host_is_refused() {
+        // #2388: first, before any state: macOS has no 127.0.0.2 unless aliased.
+        if !nextgcore_sbi::test_support::has_local_addr(
+            "127.0.0.2".parse().unwrap(),
+            "a_node_report_from_another_host_is_refused",
+        ) {
+            return;
+        }
         let _state = up_path::UP_PATH_TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
         let upf = pfcp_path::stand_in::associated_upf().await;

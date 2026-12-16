@@ -56,6 +56,10 @@ pub const ANY_NF_INSTANCE_ID_ENV: &str = "NEXTGCORE_NF_INSTANCE_ID";
 /// divergence is the defect this module closes.
 static NF_INSTANCE_ID: OnceLock<String> = OnceLock::new();
 
+/// #2412 (m4): whether [`seed`] pinned [`NF_INSTANCE_ID`], so a refusal names the
+/// flag only when a flag pinned it.
+static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// #2123 (#2120 item 3): the NF type this process first resolved its ID as,
 /// in [`nf_instance_id`]. Every daemon calls that with its own type, so this is
 /// the type it is, known before (and without) a self NF instance.
@@ -111,7 +115,11 @@ fn per_type_pin(nf_type: NfType, env: impl Fn(&str) -> Option<String>) -> Option
 /// environment variable or an unset flag must fall through to the next source,
 /// not register this NF under the empty string.
 pub fn seed(id: &str) -> bool {
-    seed_in(&NF_INSTANCE_ID, id)
+    let pinned = seed_in(&NF_INSTANCE_ID, id);
+    if pinned {
+        SEEDED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pinned
 }
 
 /// [`seed`] into `cell` (#2161: the tests pin a cell of their own, so no other
@@ -203,24 +211,41 @@ pub fn is_nf_instance_id(id: &str) -> bool {
 /// an error.
 pub fn checked_nf_instance_id(nf_type: NfType) -> Result<&'static str, String> {
     let id = nf_instance_id(nf_type);
-    match refusal(id, nf_type, non_empty_env) {
+    let seeded = SEEDED.load(std::sync::atomic::Ordering::SeqCst);
+    match refusal(id, nf_type, seeded, non_empty_env) {
         None => Ok(id),
         Some(why) => Err(why),
     }
 }
 
 /// [`checked_nf_instance_id`]'s verdict on `id`: `None` for an `NfInstanceId`,
-/// else why not, naming the first source in [`nf_instance_id`]'s precedence that
-/// holds `id`. `env` reads one variable. A value no variable holds was seeded.
-fn refusal(id: &str, nf_type: NfType, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// else why not, naming the source in [`nf_instance_id`]'s precedence that pinned
+/// it: the `--nf-instance-id` flag when `seeded` ([`seed`] is called only for that
+/// flag, and wins over every variable), else the first variable that holds `id`.
+/// `env` reads one variable.
+///
+/// #2412 (m4): the flag was named whenever no variable held `id`, as if every
+/// daemon had one; smfd has none. And a seed equal to a variable's value named the
+/// variable. Neither variable holding an unseeded `id` means the environment
+/// changed after it was read; the variables are then named, not a flag.
+fn refusal(
+    id: &str,
+    nf_type: NfType,
+    seeded: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     if is_nf_instance_id(id) {
         return None;
     }
-    let source = std::iter::once(ANY_NF_INSTANCE_ID_ENV.to_string())
-        .chain(std::iter::once(type_env_var(nf_type)))
-        .chain(legacy_type_env_var(nf_type).map(str::to_string))
-        .find(|var| env(var).as_deref() == Some(id))
-        .unwrap_or_else(|| "--nf-instance-id".to_string());
+    let source = if seeded {
+        "--nf-instance-id".to_string()
+    } else {
+        std::iter::once(ANY_NF_INSTANCE_ID_ENV.to_string())
+            .chain(std::iter::once(type_env_var(nf_type)))
+            .chain(legacy_type_env_var(nf_type).map(str::to_string))
+            .find(|var| env(var).as_deref() == Some(id))
+            .unwrap_or_else(|| format!("{ANY_NF_INSTANCE_ID_ENV} or {}", type_env_var(nf_type)))
+    };
     Some(format!(
         "nfInstanceId {id:?}, pinned by {source}, is not a UUID version 4 (TS 29.571 \
          §5.3.2 NfInstanceId, RFC 9562 §4): the {} would register under it at the NRF \
@@ -374,6 +399,7 @@ mod tests {
         let why = refusal(
             "smf-1",
             NfType::Smf,
+            false,
             env(&[("NEXTGCORE_SMF_INSTANCE_ID", "smf-1")]),
         )
         .expect("refused");
@@ -391,7 +417,7 @@ mod tests {
             ("NEXTGCORE_SMF_INSTANCE_ID", "smf"),
         ]);
         assert!(
-            refusal("any", NfType::Smf, both)
+            refusal("any", NfType::Smf, false, both)
                 .expect("refused")
                 .contains("pinned by NEXTGCORE_NF_INSTANCE_ID,"),
             "both set"
@@ -403,7 +429,7 @@ mod tests {
             ("NEXTGCORE_SMF_INSTANCE_ID", "smf-1"),
         ]);
         assert!(
-            refusal("smf-1", NfType::Smf, same)
+            refusal("smf-1", NfType::Smf, false, same)
                 .expect("refused")
                 .contains("pinned by NEXTGCORE_NF_INSTANCE_ID,"),
             "both set to one value"
@@ -412,6 +438,7 @@ mod tests {
             refusal(
                 "old",
                 NfType::Mbsmf,
+                false,
                 env(&[("NEXTGCORE_MBSMF_INSTANCE_ID", "old")])
             )
             .expect("refused")
@@ -419,34 +446,66 @@ mod tests {
             "the legacy name"
         );
         assert!(
-            refusal("seeded", NfType::Nrf, env(&[]))
+            refusal("seeded", NfType::Nrf, true, env(&[]))
                 .expect("refused")
                 .contains("pinned by --nf-instance-id,"),
             "seeded"
         );
-        // A seed wins over both variables, so a value neither holds was seeded.
+        // A seed wins over both variables.
         let set = env(&[
             ("NEXTGCORE_NF_INSTANCE_ID", "any"),
             ("NEXTGCORE_NRF_INSTANCE_ID", "nrf"),
         ]);
         assert!(
-            refusal("seeded", NfType::Nrf, set)
+            refusal("seeded", NfType::Nrf, true, set)
                 .expect("refused")
                 .contains("pinned by --nf-instance-id,"),
             "seeded over set variables"
+        );
+        // #2412 (m4): a seed equal to a variable's value is still the seed.
+        assert!(
+            refusal(
+                "nrf",
+                NfType::Nrf,
+                true,
+                env(&[("NEXTGCORE_NRF_INSTANCE_ID", "nrf")])
+            )
+            .expect("refused")
+            .contains("pinned by --nf-instance-id,"),
+            "seeded with the variable's value"
+        );
+        // #2412 (m4): unseeded, no variable holding the value (the environment
+        // changed after it was read) names the variables, not a flag smfd lacks.
+        let why = refusal(
+            "smf-1",
+            NfType::Smf,
+            false,
+            env(&[("NEXTGCORE_SMF_INSTANCE_ID", "smf-2")]),
+        )
+        .expect("refused");
+        assert!(
+            why.contains("pinned by NEXTGCORE_NF_INSTANCE_ID or NEXTGCORE_SMF_INSTANCE_ID,")
+                && !why.contains("--nf-instance-id"),
+            "{why}"
         );
         let valid = env(&[(
             "NEXTGCORE_SMF_INSTANCE_ID",
             "6b1d7e3c-0000-4000-8000-0000000005f0",
         )]);
         assert_eq!(
-            refusal("6b1d7e3c-0000-4000-8000-0000000005f0", NfType::Smf, valid),
+            refusal(
+                "6b1d7e3c-0000-4000-8000-0000000005f0",
+                NfType::Smf,
+                false,
+                valid
+            ),
             None
         );
         assert_eq!(
             refusal(
                 "54804518-4191-46B3-955C-AC631F953ED8",
                 NfType::Amf,
+                true,
                 env(&[])
             ),
             None

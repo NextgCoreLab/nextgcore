@@ -4589,9 +4589,14 @@ impl TestLock {
     /// counts against those at acquisition (#1092): a test that leaves its UEs
     /// behind fails, by name, instead of filling the context for its successors.
     pub(crate) const fn with_census() -> Self {
+        // The fields written out, not `..Self::new()` (#2388): the functional update
+        // drops the rest of `new()`'s value at compile time, and `std::sync::Mutex`
+        // has a destructor on macOS (pthread-backed), which a `const fn` cannot run
+        // (E0493). On Linux (futex-backed) it has none, so this only broke macOS.
         Self {
+            inner: tokio::sync::Mutex::const_new(()),
+            holder: std::sync::Mutex::new(None),
             census: true,
-            ..Self::new()
         }
     }
 

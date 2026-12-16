@@ -93,7 +93,9 @@ pub fn tun_open(ifname: &str, is_tap: bool) -> TunResult<TunDevice> {
             .ifr_name
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
+            // `c_char` is `i8` on x86 and `u8` on aarch64, where `c as u8` is
+            // clippy::unnecessary_cast (#2388); the bytes are the same either way.
+            .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
             .collect();
         String::from_utf8_lossy(&name_slice).to_string()
     };

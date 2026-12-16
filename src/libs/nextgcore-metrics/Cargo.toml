@@ -18,6 +18,10 @@ tokio.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 
+# #2388: the process families on macOS (`proc_pidinfo`, `getrusage`).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 

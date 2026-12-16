@@ -39,6 +39,47 @@ use std::time::{Duration, Instant};
 /// words the error around it.
 pub const ADDR_IN_USE: &str = "Address already in use";
 
+/// Whether this host has the address `ip`, for a test that binds a non-default
+/// loopback address such as `127.0.0.2` (#2388). Linux routes all of
+/// `127.0.0.0/8` to `lo`, so there it always does; macOS has only `127.0.0.1`
+/// until `sudo ifconfig lo0 alias 127.0.0.2 up`.
+///
+/// `false` only when the address is absent (`AddrNotAvailable`) on a dev host,
+/// and then it says on stderr that `test` is skipped, why, and the command that
+/// enables it. The caller returns early. Under CI (`CI` set, as GitHub Actions
+/// does) an absent address panics with the same message instead: a guarded test
+/// must run there, so a runner without the address fails rather than going green
+/// with the test skipped. Any other bind error panics: it is not a missing
+/// address.
+pub fn has_local_addr(ip: IpAddr, test: &str) -> bool {
+    has_local_addr_in(ip, test, on_ci())
+}
+
+/// Whether `CI` is set to anything but empty, `false` or `0`.
+fn on_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.trim(), "" | "false" | "0"))
+}
+
+/// [`has_local_addr`] with the CI decision passed in, so both branches are tested.
+fn has_local_addr_in(ip: IpAddr, test: &str, on_ci: bool) -> bool {
+    match std::net::UdpSocket::bind((ip, 0)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            let why = format!(
+                "{ip} is not an address of this host ({e}). \
+                 On macOS, `sudo ifconfig lo0 alias {ip} up` adds it."
+            );
+            assert!(
+                !on_ci,
+                "NOT SKIPPED under CI {test}: {why} CI is set, so a guarded test must run (#2388)."
+            );
+            eprintln!("SKIPPED {test}: {why}");
+            false
+        }
+        Err(e) => panic!("probing whether this host has {ip}: {e}"),
+    }
+}
+
 /// A port on `ip` that is free now, recorded like [`free_port`](super::free_port)'s
 /// so this process does not hand it out twice. For a non-default loopback
 /// address such as `127.0.0.2`.
@@ -507,6 +548,33 @@ impl<F: FnMut(&mut Command, u16, &Path)> Run<F> {
 
 #[cfg(test)]
 mod tests {
+    use super::has_local_addr_in;
+
+    /// #2388: the skip helper answers for the address itself, and is false only
+    /// for an address the host does not have, off CI. 192.0.2.1 is TEST-NET-1
+    /// (RFC 5737), never assigned to a host.
+    #[test]
+    fn has_local_addr_is_false_only_for_an_absent_address_off_ci() {
+        let present = "127.0.0.1".parse().unwrap();
+        let absent = "192.0.2.1".parse().unwrap();
+        assert!(has_local_addr_in(present, "premise", false));
+        assert!(
+            has_local_addr_in(present, "premise", true),
+            "present on CI too"
+        );
+        assert!(!has_local_addr_in(absent, "the absent case", false));
+    }
+
+    /// #2388: under CI an absent address fails the test rather than skipping it,
+    /// so a runner without the alias cannot go green with the coverage gone.
+    #[test]
+    #[should_panic(
+        expected = "NOT SKIPPED under CI the absent case on CI: 192.0.2.1 is not an address"
+    )]
+    fn has_local_addr_panics_for_an_absent_address_on_ci() {
+        has_local_addr_in("192.0.2.1".parse().unwrap(), "the absent case on CI", true);
+    }
+
     use super::*;
 
     #[test]
