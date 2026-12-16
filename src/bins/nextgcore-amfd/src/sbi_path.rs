@@ -5427,7 +5427,7 @@ fn nsmf_pdusession_endpoint(inst: &serde_json::Value) -> Option<(String, u16)> {
 pub async fn discover_smf_by_pgw(
     pgw_fqdn: Option<&str>,
     pgw_ipv4: Option<[u8; 4]>,
-) -> Result<(String, u16), String> {
+) -> Result<DiscoveredSmf, String> {
     let override_uri = PGW_DISCOVERY_NRF_OVERRIDE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5488,8 +5488,15 @@ pub async fn discover_smf_by_pgw(
         if !smf_profile_serves_pgw(inst, pgw_fqdn, pgw_ipv4) {
             continue;
         }
-        if let Some(ep) = nsmf_pdusession_endpoint(inst) {
-            return Ok(ep);
+        if let Some(endpoint) = nsmf_pdusession_endpoint(inst) {
+            return Ok(DiscoveredSmf {
+                endpoint,
+                instance: inst
+                    .get("nfInstanceId")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
+            });
         }
     }
     Err(format!(
@@ -5500,6 +5507,35 @@ pub async fn discover_smf_by_pgw(
             .unwrap_or_default(),
         instances.len()
     ))
+}
+
+/// The SMF+PGW-C [`discover_smf_by_pgw`] found for a PDN connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSmf {
+    /// Its `nsmf-pdusession` endpoint.
+    pub endpoint: (String, u16),
+    /// #2403: its NF profile's `nfInstanceId`, when the profile has one.
+    pub instance: Option<String>,
+}
+
+/// #2403 item 2: the SMF instance of an EPS→5GS session whose 201 named no producer
+/// and whose endpoint the discovery cache does not hold: the one the NRF named for its
+/// PGW-C ([`DiscoveredSmf::instance`]), when that SMF is the one that answered (no
+/// failover to another endpoint) and its endpoint is not shared. Before, only the
+/// address of the discovery was kept, so such a session recorded no SMF instance and
+/// the #2330 instance rule had nothing to fall back on: the AMF could not tell that
+/// SMF's later answers from another's. An instance the 201 or the cache gave is kept.
+pub(crate) fn adopt_discovered_instance(
+    created: &mut EpsHandoverCreated,
+    discovered: &DiscoveredSmf,
+) {
+    if created.smf_instance_id.is_some() || created.smf_shared {
+        return;
+    }
+    let answered = created.smf_authority.as_deref().and_then(split_authority);
+    if answered.as_ref() == Some(&discovered.endpoint) {
+        created.smf_instance_id = discovered.instance.clone();
+    }
 }
 
 /// What an EPS→5GS `Nsmf_PDUSession_CreateSMContext` sends (TS 23.502 step 4).
@@ -8798,6 +8834,75 @@ mod body_cap_tests {
         len.store(MAX_SMALL_RESPONSE_BODY + 1, Ordering::SeqCst);
         assert!(admit().await, "refused for its size: degrade-open admits");
         server.stop().await.expect("stop");
+    }
+
+    /// **#2403 item 2.** The PGW-C discovery keeps the selected profile's
+    /// `nfInstanceId` with its endpoint, and a profile without one gives none.
+    #[tokio::test]
+    async fn the_smf_found_by_its_pgw_comes_with_its_instance_2403() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let id = "c2403000-0000-4000-8000-000000002403";
+        let answer = |id: Option<&str>| {
+            let mut p = serde_json::json!({
+                "nfType": "SMF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": ["10.24.3.1"],
+                "smfInfo": { "pgwFqdn": "pgw.2403.example" },
+                "nfServices": [{
+                    "serviceInstanceId": "nsmf-1",
+                    "serviceName": "nsmf-pdusession",
+                    "ipEndPoints": [{ "ipv4Address": "10.24.3.1", "port": 7703 }],
+                }],
+            });
+            if let Some(id) = id {
+                p["nfInstanceId"] = serde_json::json!(id);
+            }
+            serde_json::json!({ "nfInstances": [p] })
+        };
+        for (expected, body) in [(None, answer(None)), (Some(id), answer(Some(id)))] {
+            let (server, port, len) = padded_peer(200, body).await;
+            len.store(4096, Ordering::SeqCst);
+            set_pgw_discovery_nrf_for_test(Some(format!("http://127.0.0.1:{port}")));
+            let found = discover_smf_by_pgw(Some("pgw.2403.example"), None).await;
+            set_pgw_discovery_nrf_for_test(None);
+            server.stop().await.expect("stop");
+            assert_eq!(
+                found,
+                Ok(DiscoveredSmf {
+                    endpoint: ("10.24.3.1".to_string(), 7703),
+                    instance: expected.map(str::to_string),
+                })
+            );
+        }
+    }
+
+    /// **#2403 item 2.** An EPS→5GS session whose 201 named no producer, at an endpoint
+    /// the cache does not hold, records the instance the NRF named for its PGW-C, when
+    /// that SMF answered. Not when another SMF answered (a failover), when the endpoint is
+    /// shared, or when the 201 or the cache already gave one.
+    #[test]
+    fn an_eps_session_records_the_instance_discovered_for_its_pgw_2403() {
+        let discovered = DiscoveredSmf {
+            endpoint: ("10.24.3.1".to_string(), 7703),
+            instance: Some("c2403000-0000-4000-8000-000000002403".to_string()),
+        };
+        let created = |authority: &str, instance: Option<&str>, shared: bool| {
+            let mut c = EpsHandoverCreated {
+                smf_authority: Some(authority.to_string()),
+                smf_instance_id: instance.map(str::to_string),
+                smf_shared: shared,
+                ..Default::default()
+            };
+            adopt_discovered_instance(&mut c, &discovered);
+            c.smf_instance_id
+        };
+        assert_eq!(created("10.24.3.1:7703", None, false), discovered.instance);
+        assert_eq!(created("10.24.3.2:7703", None, false), None, "another SMF");
+        assert_eq!(created("10.24.3.1:7703", None, true), None, "shared");
+        assert_eq!(
+            created("10.24.3.1:7703", Some("from-the-201"), false).as_deref(),
+            Some("from-the-201")
+        );
     }
 
     /// The NRF discovery by PGW-C, at a stand-in NRF through the module's own
