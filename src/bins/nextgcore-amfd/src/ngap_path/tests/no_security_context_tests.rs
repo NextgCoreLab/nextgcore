@@ -57,6 +57,8 @@ pub(super) fn awaiting_identity(
     ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
     ue.amf_ue.registration_type = crate::gmm_build::registration_type::MOBILITY_UPDATING;
     assert!(!ue.amf_ue.security_context_available);
+    // #2397: the IDENTITY REQUEST T3570 supervises asked for the SUCI.
+    ue.identity_requested = Some(mobile_identity_type::SUCI);
     server.ue_auth_state.insert(amf_ue_ngap_id, ue);
     // No PDU to resend: no test here lets T3570 expire.
     server.arm_retx(

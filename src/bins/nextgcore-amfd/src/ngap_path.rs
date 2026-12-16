@@ -972,6 +972,15 @@ fn processed_before_secure_exchange(plain: &[u8]) -> bool {
     }
 }
 
+/// #2397, TS 24.501 §4.4.2.5: whether a HANDOVER NOTIFY establishes the secure exchange
+/// of NAS messages on the target: for an N1 mode to N1 mode handover (`from_n1_mode`)
+/// of a UE with a 5G NAS security context, whose parameters the target sent in the AS
+/// signalling. Not for an inter-system change from S1 mode, which establishes it with
+/// the protected REGISTRATION REQUEST that follows.
+fn notify_establishes_secure_exchange(from_n1_mode: bool, has_context: bool) -> bool {
+    from_n1_mode && has_context
+}
+
 /// Whether the IDENTITY RESPONSE `plain` carries a SUCI. §4.4.4.3 b) lets one through
 /// "if requested identification parameter is SUCI"; this AMF requests no other identity
 /// before it has a security context (the IMEISV request follows the security mode
@@ -1462,10 +1471,12 @@ pub struct UeNasContext {
     /// from 5GMM-IDLE, and absent from a fresh context. A verified DEREGISTRATION
     /// REQUEST from 5GMM-IDLE leaves it as it was, as the procedure releases the
     /// connection. An intra-AMF N2 handover keeps it ("shall be continued after N1 mode
-    /// to N1 mode handover"); a context received by an inter-AMF handover starts
-    /// without it, until its first verified uplink. Cleared when the connection is
-    /// released (#2370 review R2 M1): §4.4.2.5 ends the secure exchange with the
-    /// connection. Not persisted: a context restored from the store has no connection.
+    /// to N1 mode handover"); a context received by an inter-AMF handover gets it at
+    /// the HANDOVER NOTIFY (#2397: the UE took the target's NAS security parameters,
+    /// sent in the AS signalling), and one received by an EPS->5GS handover with its
+    /// first verified uplink. Cleared when the connection is released (#2370 review R2
+    /// M1): §4.4.2.5 ends the secure exchange with the connection. Not persisted: a
+    /// context restored from the store has no connection.
     secure_exchange: bool,
     /// #2390: the uplink NAS COUNT of the most recent SECURITY MODE COMPLETE on this NAS
     /// signalling connection, recorded when the AMF accepts it. When a NAS SMC ran on
@@ -1477,6 +1488,14 @@ pub struct UeNasContext {
     /// initial NAS message is the one. Like `secure_exchange`, it belongs to the
     /// connection: cleared on a new connection and at release, and not persisted.
     smc_complete_ul_count: Option<u32>,
+    /// #2397: the identity the most recent IDENTITY REQUEST asked for (the 5GS mobile
+    /// identity type, SUCI or IMEISV). An IDENTITY RESPONSE is processed only while
+    /// T3570 supervises that request and only for that identity (TS 24.501 §5.4.3.4:
+    /// the AMF stops T3570 on the response to its request). So §4.4.4.3 b)'s
+    /// "IDENTITY RESPONSE, if requested identification parameter is SUCI" holds for the
+    /// identity requested, not only the one the response carries: an unsolicited plain
+    /// response naming a SUCI no longer replaces the UE's identity before the SMC.
+    identity_requested: Option<u8>,
     /// #2370 review M1 / m3: the context as it was when a REGISTRATION REQUEST that
     /// failed the integrity check started a re-authentication (TS 24.501 §4.4.4.3), held
     /// until the authentication succeeds. "If authentication procedure is not successful
@@ -1542,6 +1561,7 @@ impl std::fmt::Debug for UeNasContext {
         d.field("autn", &"<redacted>");
         d.field("registered", &self.registered);
         d.field("pei_requested", &self.pei_requested);
+        d.field("identity_requested", &self.identity_requested);
         d.field("auth_failure_count", &self.auth_failure_count);
         d.field("retx", &self.retx);
         d.field("reachability", &self.reachability);
@@ -1667,6 +1687,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         suci,
         autn,
         pei_requested,
+        identity_requested,
         auth_failure_count,
         retx,
         reachability,
@@ -1693,6 +1714,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.suci = suci;
     live.autn = autn;
     live.pei_requested = pei_requested;
+    live.identity_requested = identity_requested;
     live.auth_failure_count = auth_failure_count;
     live.retx = retx;
     live.reachability = reachability;
@@ -1880,6 +1902,7 @@ impl UeNasContext {
             location_evaluated: None,
             secure_exchange: false,
             smc_complete_ul_count: None,
+            identity_requested: None,
             reauth_rollback: None,
             emergency_service_request: None,
             pending_idle_move: None,
@@ -5811,6 +5834,9 @@ impl NgapServer {
                     ngap_pdu,
                     RetxNas::Plain,
                 );
+                self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                    s.identity_requested = Some(mobile_identity_type::SUCI);
+                });
             }
             other => {
                 log::error!("Unsupported mobile identity type {other} in Registration Request");
@@ -7049,26 +7075,49 @@ impl NgapServer {
         let content = &nas[5..5 + id_len];
         let id_type = content[0] & 0x07;
 
-        // Stop T3570. Persisted through `with_mut` before anything below `.await`s:
+        // #2397: processed only as the answer to the IDENTITY REQUEST T3570 supervises,
+        // for the identity it asked for (TS 24.501 §5.4.3.4). Before, any IDENTITY
+        // RESPONSE was processed: a plain one carrying a SUCI, which §4.4.4.3 b) admits
+        // before the SMC only when the SUCI was requested, replaced the UE's SUCI with
+        // another subscriber's and restarted the authentication.
+        //
+        // Then stop T3570. Persisted through `with_mut` before anything below `.await`s:
         // the identity the UE just supplied is read by `start_authentication` and
         // `complete_registration`, so a mutation dropped with a clone would send
         // the AMF to the AUSF with no SUCI at all.
-        if self
-            .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |state| {
-                if matches!(
-                    state.retx,
-                    Some(NasRetx {
-                        timer: NasProcTimer::T3570,
-                        ..
-                    })
-                ) {
-                    state.retx = None;
+        let answered = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
+            let t3570 = matches!(
+                state.retx,
+                Some(NasRetx {
+                    timer: NasProcTimer::T3570,
+                    ..
+                })
+            );
+            let requested = match state.identity_requested {
+                Some(t) if t == mobile_identity_type::SUCI => id_type == t,
+                Some(t) if t == mobile_identity_type::IMEISV => {
+                    id_type == t || id_type == mobile_identity_type::IMEI
                 }
-            })
-            .is_none()
-        {
-            return Ok(());
+                _ => false,
+            };
+            if !(t3570 && requested) {
+                return false;
+            }
+            state.retx = None;
+            state.identity_requested = None;
+            true
+        });
+        match answered {
+            None => return Ok(()),
+            Some(false) => {
+                log::warn!(
+                    "IDENTITY RESPONSE (identity type {id_type}) from UE {amf_ue_ngap_id} \
+                     answers no IDENTITY REQUEST for that identity: discarded \
+                     (TS 24.501 §5.4.3.4, §4.4.4.3)"
+                );
+                return Ok(());
+            }
+            Some(true) => {}
         }
 
         match id_type {
@@ -7382,6 +7431,9 @@ impl NgapServer {
                     sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
                 },
             );
+            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                s.identity_requested = Some(mobile_identity_type::IMEISV);
+            });
             return Ok(());
         }
 
@@ -19904,10 +19956,28 @@ impl NgapServer {
             .map(|s| (s.association_id, s.ran_ue_ngap_id))
             .filter(|pair| *pair != (association_id, notify.ran_ue_ngap_id));
 
+        // #2397: an N1 mode to N1 mode handover (intra- or inter-AMF), not an inter-system
+        // change from S1 mode.
+        let from_n1_mode = !self.eps_ho_in_flight.contains_key(&notify.amf_ue_ngap_id);
         let updated = self.ue_auth_state.with_mut(notify.amf_ue_ngap_id, |state| {
             // Move the serving association/RAN-UE-NGAP-ID and location to the
             // target now that the UE has arrived (TS 23.502 Section 4.9.1.3).
             state.seed_location_baseline();
+            // #2397, TS 24.501 §4.4.2.5: during an N1 mode to N1 mode handover the
+            // secure exchange of NAS messages is established by the NAS security
+            // parameters the target AMF sent in the AS signalling, and "shall be
+            // continued after N1 mode to N1 mode handover". The UE has used them to
+            // reach the target. An intra-AMF handover had it already; an inter-AMF
+            // target's context arrived without it, which left plain first-list
+            // messages processed until the UE's first protected uplink. An EPS->5GS
+            // handover establishes it only with the protected REGISTRATION REQUEST
+            // (§4.4.2.5 b)), so it is left as it is.
+            if notify_establishes_secure_exchange(
+                from_n1_mode,
+                state.amf_ue.security_context_available,
+            ) {
+                state.secure_exchange = true;
+            }
             state.association_id = association_id;
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
