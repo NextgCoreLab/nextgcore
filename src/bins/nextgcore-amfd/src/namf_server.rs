@@ -2384,6 +2384,7 @@ fn periodic_target_supis(sub: &EventSubscription) -> Vec<String> {
             .ue_store()
             .snapshot()
             .into_iter()
+            .filter(|(_, record)| !record.is_provisional())
             .map(|(_, record)| record.amf_ue)
             .collect()
     } else {
@@ -2422,6 +2423,7 @@ fn periodic_location_reports(sub: &EventSubscription) -> Vec<Value> {
             .ue_store()
             .snapshot()
             .into_iter()
+            .filter(|(_, record)| !record.is_provisional())
             .map(|(_, record)| record.amf_ue)
             .collect()
     } else {
@@ -2943,6 +2945,7 @@ fn build_immediate_reports(
                     .ue_store()
                     .snapshot()
                     .into_iter()
+                    .filter(|(_, s)| !s.is_provisional())
                     .map(|(_, s)| s.amf_ue.clone())
                     .collect()
             })
@@ -4541,6 +4544,7 @@ pub fn fire_ues_in_area_report() {
             .ue_store()
             .snapshot()
             .into_iter()
+            .filter(|(_, state)| !state.is_provisional())
             .map(|(_, state)| state.amf_ue.clone())
             .collect()
     };

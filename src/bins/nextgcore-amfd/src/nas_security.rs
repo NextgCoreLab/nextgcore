@@ -120,6 +120,102 @@ pub fn unverified_plain_message(message: &[u8]) -> Option<&[u8]> {
         .then_some(plain)
 }
 
+/// Estimate the 24-bit candidate UL NAS COUNT from `stored_ul_count` and the
+/// received 8-bit `sqn` (TS 24.501 §4.4.3.1 / §4.4.3.5) without mutating state.
+fn candidate_ul_count(stored_ul_count: u32, sqn: u8) -> u32 {
+    let stored = stored_ul_count & 0x00ff_ffff;
+    let current_sqn = (stored & 0xff) as u8;
+    let candidate = if current_sqn > sqn {
+        ((stored & 0xffff00) + 0x100) | (sqn as u32)
+    } else {
+        (stored & 0xffff00) | (sqn as u32)
+    };
+    candidate & 0x00ff_ffff
+}
+
+/// Recover the unverified plain 5GS NAS message from a security-protected uplink
+/// frame whose MAC verification failed, so the caller can apply TS 24.501 §4.4.4.3's
+/// pre-secure-exchange exceptions (#2370).
+///
+/// Does not mutate `amf_ue` (including `ul_count` and `ul_count_established`).
+/// Returns `None` unless the recovered payload is a plain 5GMM message
+/// (`[0x7E, 0x00, ..]`, length >= 3):
+/// - security header type 1 (`INTEGRITY_PROTECTED`): read directly from `message[7..]`;
+/// - security header type 2 (`INTEGRITY_PROTECTED_AND_CIPHERED`): read directly under
+///   5G-EA0, or deciphered against the candidate UL COUNT otherwise;
+/// - types 3 and 4 (new-context headers, reserved for SMC / SMC Complete) and any
+///   other header type: `None`, because neither has a §4.4.4.3 exception.
+pub fn unverified_plain_on_mac_failure(
+    amf_ue: &AmfUe,
+    security_header_type: u8,
+    message: &[u8],
+) -> Option<Vec<u8>> {
+    if message.first() != Some(&0x7E) || message.len() < 10 {
+        return None;
+    }
+    match security_header_type {
+        security_header::INTEGRITY_PROTECTED => {
+            unverified_plain_message(message).map(<[u8]>::to_vec)
+        }
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED => {
+            let mut plain = message[7..].to_vec();
+            if amf_ue.selected_enc_algorithm != 0 {
+                let count = candidate_ul_count(amf_ue.ul_count, message[6]);
+                if amf_ue.use_nextgcore_nas_security {
+                    use nextgcore_nas::common::security::NasSecurityContext;
+                    use nextgcore_nas::common::types::SecurityAlgorithms;
+                    let ctx = NasSecurityContext::new(
+                        SecurityAlgorithms {
+                            ciphering: amf_ue.selected_enc_algorithm,
+                            integrity: 0,
+                        },
+                        amf_ue.knas_enc,
+                        amf_ue.knas_int,
+                    );
+                    plain = ctx.cipher(direction::UPLINK, 1, count, &plain).ok()?;
+                } else {
+                    nas_encrypt(
+                        amf_ue.selected_enc_algorithm,
+                        &amf_ue.knas_enc,
+                        count,
+                        amf_ue.access_type,
+                        direction::UPLINK,
+                        &mut plain,
+                    );
+                }
+            }
+            (plain.len() >= 3 && plain[0] == 0x7E && plain[1] == security_header::PLAIN_NAS_MESSAGE)
+                .then_some(plain)
+        }
+        _ => None,
+    }
+}
+
+/// #2416: an uplink frame with a new-5G-NAS-security-context header type (3 or 4)
+/// is the first message under a context the AMF has just taken into use with a
+/// SECURITY MODE COMMAND, which cleared the replay baseline ([`nas_5gs_security_encode`]).
+/// Once an uplink message has been verified under that context the baseline is set,
+/// and such a frame is a replay of NAS COUNT 0: "for a given 5G NAS security context,
+/// a given NAS COUNT value shall be accepted at most one time" (TS 24.501 §4.4.3.2),
+/// and the stored uplink COUNT is "the largest uplink NAS COUNT used in a
+/// successfully integrity checked NAS message" (§4.4.3.1). Accepting it would reset
+/// both. Marks `mac_failed` when it returns true; mutates nothing else. Replay
+/// protection is not applicable under 5G-IA0 (§4.4.3.2).
+fn replayed_new_context_frame(amf_ue: &mut AmfUe, header_type: &SecurityHeaderType) -> bool {
+    let replay = header_type.new_security_context
+        && header_type.integrity_protected
+        && amf_ue.ul_count_established;
+    if replay {
+        log::warn!(
+            "NAS replay rejected: new-security-context uplink frame after the context's \
+             replay baseline was established (UL COUNT 0x{:06x}), discarding",
+            amf_ue.ul_count & 0x00ff_ffff
+        );
+        amf_ue.mac_failed = true;
+    }
+    replay
+}
+
 /// NAS security header
 #[derive(Debug, Clone, Default)]
 pub struct NasSecurityHeader {
@@ -213,10 +309,13 @@ fn nas_5gs_security_encode_legacy(
     let mut integrity_protected = header_type.integrity_protected;
     let mut ciphered = header_type.ciphered;
 
-    // Reset counters for new security context
+    // Reset counters for new security context. The replay baseline goes with the
+    // uplink COUNT: the first uplink message under the new context (the SECURITY
+    // MODE COMPLETE) starts it again (#2416). State only: the bytes are unchanged.
     if header_type.new_security_context {
         amf_ue.dl_count = 0;
         amf_ue.ul_count = 0;
+        amf_ue.ul_count_established = false;
     }
 
     // Disable ciphering/integrity if algorithm is null
@@ -354,12 +453,6 @@ fn nas_5gs_security_decode_legacy(
     }
     let mut header_type = SecurityHeaderType::from_byte(security_header_type);
 
-    // Reset counters for new security context (clear the replay baseline too).
-    if header_type.new_security_context {
-        amf_ue.ul_count = 0;
-        amf_ue.ul_count_established = false;
-    }
-
     // Disable ciphering/integrity if algorithm is null
     if amf_ue.selected_enc_algorithm == 0 {
         header_type.ciphered = false;
@@ -387,25 +480,25 @@ fn nas_5gs_security_decode_legacy(
     let sqn = header.sequence_number;
 
     // amfd-04: derive a CANDIDATE UL COUNT from the received SQN WITHOUT touching
-    // the stored COUNT. The overflow octet (high 16 bits) is taken from the
-    // stored COUNT and bumped exactly once on an SQN wrap (TS 24.501 §4.4.3.5),
-    // so a forged/replayed SQN cannot mutate state before the MAC is checked.
-    let stored = amf_ue.ul_count & 0x00ff_ffff;
-    let candidate = {
-        let current_sqn = (stored & 0xff) as u8;
-        if current_sqn > sqn {
-            ((stored & 0xffff00) + 0x100) | (sqn as u32)
-        } else {
-            (stored & 0xffff00) | (sqn as u32)
-        }
-    } & 0x00ff_ffff;
+    // the stored COUNT. A new-security-context header starts from 0 with no replay
+    // baseline, committed only after verification so a failing new-context frame
+    // cannot reset an established context's UL COUNT or replay baseline.
+    if replayed_new_context_frame(amf_ue, &header_type) {
+        return Err(NasSecurityError::MacVerificationFailed);
+    }
+    let (stored, established) = if header_type.new_security_context {
+        (0, false)
+    } else {
+        (amf_ue.ul_count & 0x00ff_ffff, amf_ue.ul_count_established)
+    };
+    let candidate = candidate_ul_count(stored, sqn);
 
     // amfd-04: replay protection (TS 24.501 §4.4.3.2). Once a baseline has been
     // established under an active integrity context, a frame whose candidate
     // COUNT does not strictly advance the last accepted COUNT is a replay/old
     // message and is dropped. The bootstrap frame (no baseline yet) is accepted.
     // "Replay protection is not applicable when 5G-IA0 is used" (§4.4.3.2).
-    if header_type.integrity_protected && amf_ue.ul_count_established && candidate <= stored {
+    if header_type.integrity_protected && established && candidate <= stored {
         log::warn!(
             "NAS replay/old COUNT rejected: candidate=0x{candidate:06x} \
              <= last-accepted=0x{stored:06x}, discarding"
@@ -449,9 +542,11 @@ fn nas_5gs_security_decode_legacy(
     // Under 5G-IA0 the COUNT may wrap around and the context continues (§4.4.3.5):
     // the candidate is taken modulo 2^24 above.
     amf_ue.ul_count = candidate;
-    if header_type.integrity_protected {
-        amf_ue.ul_count_established = true;
-    }
+    amf_ue.ul_count_established = if header_type.new_security_context {
+        header_type.integrity_protected
+    } else {
+        amf_ue.ul_count_established || header_type.integrity_protected
+    };
 
     // Decrypt if ciphered (against the committed count).
     let mut decrypted = payload.to_vec();
@@ -616,12 +711,6 @@ fn nas_5gs_security_decode_nextgcore(
     }
     let mut header_type = SecurityHeaderType::from_byte(security_header_type);
 
-    // New security context => zero UL COUNT + clear replay baseline.
-    if header_type.new_security_context {
-        amf_ue.ul_count = 0;
-        amf_ue.ul_count_established = false;
-    }
-
     if amf_ue.selected_enc_algorithm == 0 {
         header_type.ciphered = false;
     }
@@ -639,8 +728,16 @@ fn nas_5gs_security_decode_nextgcore(
     // §10.2.2.1), wrapping around at 2^24 with the context kept (§4.4.3.5), as the legacy
     // path does (#2380). No replay baseline is established: only a verified frame sets it.
     if !header_type.ciphered && !header_type.integrity_protected {
-        let candidate = nas_count_from_u32(amf_ue.ul_count).estimate(message[6]);
+        let base = if header_type.new_security_context {
+            0
+        } else {
+            amf_ue.ul_count
+        };
+        let candidate = nas_count_from_u32(base).estimate(message[6]);
         amf_ue.ul_count = nas_count_to_u32(candidate);
+        if header_type.new_security_context {
+            amf_ue.ul_count_established = false;
+        }
         return Ok(message[7..].to_vec());
     }
 
@@ -651,13 +748,21 @@ fn nas_5gs_security_decode_nextgcore(
     // C3 STRICT replay (E2E-UNVALIDATED): reject a frame whose estimated COUNT
     // is not strictly forward of the last successfully-verified UL COUNT. Only
     // active once integrity is on and a baseline has been established (so the
-    // bootstrap COUNT-0 message is accepted).
-    let stored = nas_count_from_u32(amf_ue.ul_count);
+    // bootstrap COUNT-0 message is accepted). New-context frames start from 0 and
+    // commit only on verification so a failing frame cannot reset the stored state.
+    if replayed_new_context_frame(amf_ue, &header_type) {
+        return Err(NasSecurityError::MacVerificationFailed);
+    }
+    let (stored, established) = if header_type.new_security_context {
+        (nas_count_from_u32(0), false)
+    } else {
+        (
+            nas_count_from_u32(amf_ue.ul_count),
+            amf_ue.ul_count_established,
+        )
+    };
     let candidate = stored.estimate(sqn);
-    if amf_ue.ul_count_established
-        && header_type.integrity_protected
-        && candidate.value() <= stored.value()
-    {
+    if established && header_type.integrity_protected && candidate.value() <= stored.value() {
         amf_ue.mac_failed = true;
         return Err(NasSecurityError::MacVerificationFailed);
     }
@@ -682,7 +787,11 @@ fn nas_5gs_security_decode_nextgcore(
         Ok(plain) => {
             // WRITEBACK the validated COUNT so it persists via the memento.
             amf_ue.ul_count = nas_count_to_u32(ctx.ul_count);
-            amf_ue.ul_count_established = true;
+            amf_ue.ul_count_established = if header_type.new_security_context {
+                header_type.integrity_protected
+            } else {
+                amf_ue.ul_count_established || header_type.integrity_protected
+            };
             Ok(plain)
         }
         Err(NasError::MacVerificationFailed) | Err(NasError::ReplayedSequenceNumber) => {
@@ -2484,5 +2593,188 @@ mod tests {
             "with NIA0 absent from the AMF mask the intersection is empty and the \
              existing fail-close handles it"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #2370: unverified plain recovery on MAC failure and non-destructive SHT 3/4 failure
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn unverified_plain_on_mac_failure_reads_sht1_and_sht2_only() {
+        let plain = vec![0x7E, 0x00, 0x4C, 0x00, 0x00, 0x07];
+
+        for canary in [false, true] {
+            let mut ue = create_test_ue();
+            ue.use_nextgcore_nas_security = canary;
+            ue.ul_count = 3;
+
+            // SHT 1 (integrity protected, unciphered): read directly.
+            let mut sht1 = vec![
+                0x7E,
+                security_header::INTEGRITY_PROTECTED,
+                0xDE,
+                0xAD,
+                0xBE,
+                0xEF,
+                0x04,
+            ];
+            sht1.extend_from_slice(&plain);
+            assert_eq!(
+                unverified_plain_on_mac_failure(&ue, security_header::INTEGRITY_PROTECTED, &sht1),
+                Some(plain.clone()),
+                "canary={canary} SHT 1"
+            );
+
+            // SHT 2 (integrity protected and ciphered) under 5G-EA2 with matching knas_enc.
+            let mut sht2 = make_legacy_uplink_frame(
+                &ue,
+                &plain,
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                4,
+            );
+            sht2[2] ^= 0xFF;
+            assert_eq!(
+                unverified_plain_on_mac_failure(
+                    &ue,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                    &sht2
+                ),
+                Some(plain.clone()),
+                "canary={canary} SHT 2 matching key"
+            );
+            assert_eq!(ue.ul_count, 3, "canary={canary} must not mutate ul_count");
+
+            // SHT 2 under 5G-EA2 with wrong key produces non-5GMM bytes -> None.
+            let mut wrong_key = ue.clone();
+            wrong_key.knas_enc = [0x99; 16];
+            assert_eq!(
+                unverified_plain_on_mac_failure(
+                    &wrong_key,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                    &sht2
+                ),
+                None,
+                "canary={canary} SHT 2 wrong key"
+            );
+
+            // SHT 2 under 5G-EA0 (null ciphering): read directly.
+            let mut ea0_ue = ue.clone();
+            ea0_ue.selected_enc_algorithm = 0;
+            let mut sht2_ea0 = vec![
+                0x7E,
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                0xDE,
+                0xAD,
+                0xBE,
+                0xEF,
+                0x04,
+            ];
+            sht2_ea0.extend_from_slice(&plain);
+            assert_eq!(
+                unverified_plain_on_mac_failure(
+                    &ea0_ue,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                    &sht2_ea0
+                ),
+                Some(plain.clone()),
+                "canary={canary} SHT 2 EA0"
+            );
+
+            // SHT 3 and SHT 4 (new-context headers) are never recovered for §4.4.4.3.
+            for sht in [
+                security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            ] {
+                let mut f = make_legacy_uplink_frame(&ue, &plain, sht, 0);
+                f[2] ^= 0xFF;
+                assert_eq!(
+                    unverified_plain_on_mac_failure(&ue, sht, &f),
+                    None,
+                    "canary={canary} SHT {sht} must return None"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failing_new_context_frame_does_not_reset_established_ul_count() {
+        for canary in [false, true] {
+            let mut ue = create_test_ue();
+            ue.use_nextgcore_nas_security = canary;
+            ue.ul_count = 7;
+            ue.ul_count_established = true;
+            let sht =
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+            let mut frame = make_legacy_uplink_frame(&ue, &[0x7E, 0x00, 0x5E], sht, 0);
+            frame[2] ^= 0xFF;
+            let res = nas_5gs_security_decode(&mut ue, sht, &frame);
+            assert!(
+                matches!(res, Err(NasSecurityError::MacVerificationFailed)),
+                "canary={canary} must reject tampered SHT 4"
+            );
+            assert_eq!(ue.ul_count, 7, "canary={canary} ul_count preserved");
+            assert!(
+                ue.ul_count_established,
+                "canary={canary} replay baseline preserved"
+            );
+        }
+    }
+
+    /// #2416 (reviewer scratch test S5 of #2370 R1): a correctly protected SECURITY MODE
+    /// COMPLETE with header type 4 at NAS COUNT 0, replayed after the new context's
+    /// uplink COUNT has advanced, is a replay (TS 24.501 §4.4.3.2). It used to verify,
+    /// reset the stored uplink COUNT to 0 and leave the baseline set, so the UE's next
+    /// COUNTs were judged against 0. The first one, after the SECURITY MODE COMMAND, is
+    /// still accepted, on both decoders.
+    #[test]
+    fn replayed_new_context_frame_does_not_reset_established_ul_count() {
+        let sht2 = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        let sht3 = security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+        let sht4 =
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+        for canary in [false, true] {
+            let mut ue = create_test_ue();
+            ue.use_nextgcore_nas_security = canary;
+            // An established context, as after an earlier registration.
+            ue.ul_count = 7;
+            ue.ul_count_established = true;
+
+            // The AMF takes a new context into use: the SMC clears the baseline.
+            nas_5gs_security_encode(&mut ue, &[0x7E, 0x00, 0x5D], sht3)
+                .expect("SECURITY MODE COMMAND encodes");
+            assert_eq!(ue.ul_count, 0, "canary={canary} SMC resets the UL COUNT");
+            assert!(
+                !ue.ul_count_established,
+                "canary={canary} SMC clears the replay baseline"
+            );
+
+            // The SECURITY MODE COMPLETE at COUNT 0 is accepted and sets the baseline.
+            let smc_complete = make_legacy_uplink_frame(&ue, &[0x7E, 0x00, 0x5E], sht4, 0);
+            let out = nas_5gs_security_decode(&mut ue, sht4, &smc_complete)
+                .expect("the first SHT 4 frame after the SMC verifies");
+            assert_eq!(out, [0x7E, 0x00, 0x5E], "canary={canary}");
+            assert!(ue.ul_count_established, "canary={canary}");
+
+            // The UE goes on to COUNT 7 under the new context.
+            let f7 = make_legacy_uplink_frame(&ue, &[0x7E, 0x00, 0x43], sht2, 7);
+            nas_5gs_security_decode(&mut ue, sht2, &f7).expect("COUNT 7 verifies");
+            assert_eq!(ue.ul_count, 7, "canary={canary}");
+
+            // The replayed SECURITY MODE COMPLETE is rejected and changes nothing.
+            let res = nas_5gs_security_decode(&mut ue, sht4, &smc_complete);
+            assert!(
+                matches!(res, Err(NasSecurityError::MacVerificationFailed)),
+                "canary={canary} replayed SHT 4 must be rejected, got {res:?}"
+            );
+            assert!(ue.mac_failed, "canary={canary} replay marks mac_failed");
+            assert_eq!(ue.ul_count, 7, "canary={canary} UL COUNT kept");
+            assert!(ue.ul_count_established, "canary={canary} baseline kept");
+
+            // And COUNT 8 is still accepted after it.
+            ue.mac_failed = false;
+            let f8 = make_legacy_uplink_frame(&ue, &[0x7E, 0x00, 0x43], sht2, 8);
+            nas_5gs_security_decode(&mut ue, sht2, &f8).expect("COUNT 8 verifies");
+            assert_eq!(ue.ul_count, 8, "canary={canary}");
+        }
     }
 }

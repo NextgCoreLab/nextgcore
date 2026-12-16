@@ -79,6 +79,12 @@ pub trait UeIdentity {
     fn amf_ue(&self) -> &AmfUe;
     /// The RAN UE NGAP ID currently serving this UE.
     fn ran_ue_ngap_id(&self) -> u32;
+    /// #2370 review R2 B1: a record that carries a UE's identity without being that UE
+    /// yet (a provisional copy made for an authentication). The identity resolvers
+    /// below skip it.
+    fn is_provisional(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Clone + UeIdentity> UeStore<T> {
@@ -238,7 +244,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn find_by_supi(&self, supi: &str) -> Option<(u64, T)> {
         self.read()
             .iter()
-            .find(|(_, ue)| ue.amf_ue().supi.as_deref() == Some(supi))
+            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
             .map(|(id, ue)| (*id, ue.clone()))
     }
 
@@ -251,7 +257,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         let mut all: Vec<(u64, T)> = self
             .read()
             .iter()
-            .filter(|(_, ue)| ue.amf_ue().supi.as_deref() == Some(supi))
+            .filter(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
             .map(|(id, ue)| (*id, ue.clone()))
             .collect();
         all.sort_unstable_by_key(|(id, _)| *id);
@@ -262,7 +268,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn find_by_guti(&self, guti: &Guti5gs) -> Option<(u64, T)> {
         self.read()
             .iter()
-            .find(|(_, ue)| &ue.amf_ue().current_guti == guti)
+            .find(|(_, ue)| !ue.is_provisional() && &ue.amf_ue().current_guti == guti)
             .map(|(id, ue)| (*id, ue.clone()))
     }
 

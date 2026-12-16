@@ -1697,6 +1697,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         sm_context_status_key: None,
         callback_tokens: false,
         sdm_subscription_id: None,
+        sdm_subscription_udm: None,
         sdm_notify_token: None,
         am_data: None,
         policy_association: Default::default(),
