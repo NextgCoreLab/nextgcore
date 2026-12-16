@@ -129,7 +129,29 @@ fn seed_in(cell: &OnceLock<String>, id: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    cell.set(id.to_string()).is_ok()
+    cell.set(as_sent(id.to_string(), "--nf-instance-id"))
+        .is_ok()
+}
+
+/// #2413: a pinned `id` as this NF sends it. TS 29.571 §5.3.2 (`NfInstanceId`): the
+/// hexadecimal letters "should be formatted as lower-case characters by the sender",
+/// and this NF sends its ID to the NRF (`/nf-instances/<id>`) and in every
+/// `3gpp-Sbi-Producer-Id`. So an `NfInstanceId` pinned in upper or mixed case is
+/// lowered, with a warning naming `source`: a receiver that compares exactly would
+/// not match the pinned spelling, and the deploy tools (`generate-dev-certs.sh`,
+/// `smf_instance_id.py`) issue certificates for the lower-case form only. Anything
+/// else is kept as it is, for [`checked_nf_instance_id`] to refuse by its pinned
+/// spelling.
+fn as_sent(id: String, source: &str) -> String {
+    if !is_nf_instance_id(&id) || !id.bytes().any(|b| b.is_ascii_uppercase()) {
+        return id;
+    }
+    let lower = id.to_ascii_lowercase();
+    log::warn!(
+        "nfInstanceId {id} pinned by {source} has upper-case hex digits; this NF uses \
+         {lower}, the form a sender formats it in (TS 29.571 §5.3.2)"
+    );
+    lower
 }
 
 /// This NF's `nfInstanceId`, resolved on first call and stable thereafter.
@@ -144,16 +166,26 @@ pub fn nf_instance_id(nf_type: NfType) -> &'static str {
 
 /// [`nf_instance_id`]'s resolution, memoized in `cell` (#2161).
 fn resolve_in(cell: &OnceLock<String>, nf_type: NfType) -> &str {
+    resolve_in_env(cell, nf_type, non_empty_env)
+}
+
+/// [`resolve_in`], reading each variable with `env` (#2413: the tests pin by a
+/// variable without touching the process environment).
+fn resolve_in_env(
+    cell: &OnceLock<String>,
+    nf_type: NfType,
+    env: impl Fn(&str) -> Option<String>,
+) -> &str {
     cell.get_or_init(|| {
-        if let Some(id) = non_empty_env(ANY_NF_INSTANCE_ID_ENV) {
+        if let Some(id) = env(ANY_NF_INSTANCE_ID_ENV) {
             log::info!(
                 "nfInstanceId {id} pinned by {ANY_NF_INSTANCE_ID_ENV} (NF type {})",
                 nf_type.to_str()
             );
-            return id;
+            return as_sent(id, ANY_NF_INSTANCE_ID_ENV);
         }
         let per_type = type_env_var(nf_type);
-        if let Some((id, var)) = per_type_pin(nf_type, non_empty_env) {
+        if let Some((id, var)) = per_type_pin(nf_type, &env) {
             if var == per_type {
                 log::info!("nfInstanceId {id} pinned by {per_type}");
             } else {
@@ -162,7 +194,7 @@ fn resolve_in(cell: &OnceLock<String>, nf_type: NfType) -> &str {
                      #1680; set {per_type} instead"
                 );
             }
-            return id;
+            return as_sent(id, &var);
         }
         let id = uuid::Uuid::new_v4().to_string();
         // Worth an info!: an operator who meant to pin this and mistyped the
@@ -519,6 +551,38 @@ mod tests {
     fn an_empty_or_blank_seed_is_ignored() {
         assert!(!seed(""));
         assert!(!seed("   "));
+    }
+
+    /// #2413, TS 29.571 §5.3.2: the hexadecimal letters of an `NfInstanceId` "should be
+    /// formatted as lower-case characters by the sender". A UUID pinned in upper or
+    /// mixed case, by the flag, the any-NF variable, the per-type variable or its
+    /// legacy name, is the lower-case UUID this NF registers and names itself by. A
+    /// pin that is not a UUID keeps its spelling, so the refusal names it as pinned.
+    #[test]
+    fn an_upper_case_pin_is_used_in_lower_case_2413() {
+        const UPPER: &str = "6F4C1C2E-1A2B-4C3D-9E8F-0A1B2C3D4E5F";
+        const LOWER: &str = "6f4c1c2e-1a2b-4c3d-9e8f-0a1b2c3d4e5f";
+        let cell = OnceLock::new();
+        assert!(seed_in(&cell, &format!(" {UPPER} ")));
+        assert_eq!(resolve_in(&cell, NfType::Smf), LOWER, "the flag");
+        for (var, nf_type) in [
+            (ANY_NF_INSTANCE_ID_ENV, NfType::Smf),
+            ("NEXTGCORE_SMF_INSTANCE_ID", NfType::Smf),
+            ("NEXTGCORE_MBSMF_INSTANCE_ID", NfType::Mbsmf),
+        ] {
+            let cell = OnceLock::new();
+            let env = |k: &str| (k == var).then(|| "6f4C1C2E-1a2b-4C3D-9e8F-0A1B2C3D4E5F".into());
+            assert_eq!(resolve_in_env(&cell, nf_type, env), LOWER, "{var}");
+        }
+        let cell = OnceLock::new();
+        let env = |k: &str| (k == "NEXTGCORE_SMF_INSTANCE_ID").then(|| LOWER.to_string());
+        assert_eq!(resolve_in_env(&cell, NfType::Smf, env), LOWER);
+        for not_a_uuid in ["SMF-ONE", "6F4C1C2E-1A2B-1C3D-9E8F-0A1B2C3D4E5F"] {
+            let cell = OnceLock::new();
+            assert!(seed_in(&cell, not_a_uuid));
+            assert_eq!(resolve_in(&cell, NfType::Smf), not_a_uuid);
+            assert!(refusal(not_a_uuid, NfType::Smf, true, |_| None).is_some());
+        }
     }
 
     /// The resolver is memoized, which is the property that dissolves the

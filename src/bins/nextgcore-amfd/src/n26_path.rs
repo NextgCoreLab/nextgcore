@@ -494,9 +494,11 @@ pub fn clear_forward_relocation_state_for_test() {
 /// One PDN connection prepared at its SMF+PGW-C (TS 23.502 §4.11.1.2.2.2 steps 4-7).
 #[derive(Debug, Clone)]
 pub struct EpsHoSession {
-    /// The SMF+PGW-C's `nsmf-pdusession` endpoint, resolved by its S5/S8 FQDN (step 3).
-    /// Kept per session: different PDN connections may anchor on different SMFs, and every
-    /// later Update must reach the one that holds this context.
+    /// The SMF that holds this SM context: the one that answered the CreateSMContext
+    /// ([`eps_ho_session_smf`]), else the SMF+PGW-C's `nsmf-pdusession` endpoint resolved
+    /// by its S5/S8 FQDN (step 3). Kept per session: different PDN connections may anchor
+    /// on different SMFs, and every later Update (PREPARED, COMPLETED, CANCELLED) must
+    /// reach the one that holds this context.
     pub smf: (String, u16),
     /// The PDN connection's default bearer, from the MME.
     pub linked_ebi: u8,
@@ -504,6 +506,23 @@ pub struct EpsHoSession {
     pub apn_ambr_kbps: Option<(u32, u32)>,
     /// What the SMF answered (step 7).
     pub created: crate::sbi_path::EpsHandoverCreated,
+}
+
+/// #2403: where an EPS→5GS session's handover steps go: the SMF that answered its
+/// CreateSMContext (`created.smf_authority`, which #2375 records as the session's SMF),
+/// else `dialled`. They differ when the SBI client failed over and another SMF of the
+/// set answered: the steps then went to the endpoint dialled, which holds no context,
+/// while every later exchange followed the recorded SMF (TS 23.502 §4.11.1.2.2.2 step 7:
+/// the AMF stores the SMF ID that holds the context).
+pub(crate) fn eps_ho_session_smf(
+    dialled: (String, u16),
+    created: &crate::sbi_path::EpsHandoverCreated,
+) -> (String, u16) {
+    created
+        .smf_authority
+        .as_deref()
+        .and_then(crate::sbi_path::split_authority)
+        .unwrap_or(dialled)
 }
 
 /// An EPS→5GS handover the N26 leg prepared up to step 7, waiting for the NGAP layer to send
@@ -1331,11 +1350,11 @@ impl N26Server {
                 .as_ref()
                 .and_then(|f| f.ipv4_addr)
                 .filter(|a| *a != [0, 0, 0, 0]);
-            let (smf_host, smf_port) =
+            let discovered =
                 match crate::sbi_path::discover_smf_by_pgw(pdn.pgw_node_name.as_deref(), pgw_ip)
                     .await
                 {
-                    Ok(ep) => ep,
+                    Ok(found) => found,
                     Err(e) => {
                         // Step 3: "If the initial AMF cannot retrieve the address of the
                         // corresponding SMF for a PDN connection, it will not move the PDN
@@ -1350,6 +1369,7 @@ impl N26Server {
                         continue;
                     }
                 };
+            let (smf_host, smf_port) = discovered.endpoint.clone();
             let create = crate::sbi_path::EpsHandoverCreate {
                 supi: supi.clone(),
                 pei: pei.clone(),
@@ -1368,7 +1388,10 @@ impl N26Server {
             )
             .await
             {
-                Ok(created) => {
+                Ok(mut created) => {
+                    // #2403: the instance the NRF named for the PGW-C, when the 201 and
+                    // the cache name none.
+                    crate::sbi_path::adopt_discovered_instance(&mut created, &discovered);
                     log::info!(
                         "N26 EPS→5GS (seq={seq}): APN {:?} (linked EBI {}) prepared on SMF \
                          {smf_host}:{smf_port} as PDU session {} (ref={}, EBIs {:?})",
@@ -1379,7 +1402,7 @@ impl N26Server {
                         created.allocated_ebis
                     );
                     sessions.push(EpsHoSession {
-                        smf: (smf_host, smf_port),
+                        smf: eps_ho_session_smf((smf_host, smf_port), &created),
                         linked_ebi: pdn.linked_ebi,
                         apn_ambr_kbps: pdn.apn_ambr_kbps,
                         created,
@@ -2402,6 +2425,38 @@ pub async fn n26_open(bind: Option<SocketAddr>, restart_counter: u8) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2403 item 1: an EPS→5GS session's handover steps go to the SMF that answered its
+    /// CreateSMContext, the one #2375 records, not the endpoint dialled when the SBI
+    /// client failed over to another SMF; with no answering authority known, to the
+    /// endpoint dialled.
+    #[test]
+    fn the_handover_steps_go_to_the_smf_that_answered_the_create_2403() {
+        let dialled = ("10.0.0.1".to_string(), 7777);
+        let answered = crate::sbi_path::EpsHandoverCreated {
+            smf_authority: Some("10.0.0.2:8805".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            eps_ho_session_smf(dialled.clone(), &answered),
+            ("10.0.0.2".to_string(), 8805)
+        );
+        let v6 = crate::sbi_path::EpsHandoverCreated {
+            smf_authority: Some("[fd00::2]:7777".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            eps_ho_session_smf(dialled.clone(), &v6),
+            ("fd00::2".to_string(), 7777)
+        );
+        for unknown in [None, Some("no-port".to_string())] {
+            let created = crate::sbi_path::EpsHandoverCreated {
+                smf_authority: unknown,
+                ..Default::default()
+            };
+            assert_eq!(eps_ho_session_smf(dialled.clone(), &created), dialled);
+        }
+    }
     use crate::context::{AmfUe, Guti5gs};
 
     /// **#755 (review of #851, MINOR 5).** Only a RESPONSE is cached for retransmission

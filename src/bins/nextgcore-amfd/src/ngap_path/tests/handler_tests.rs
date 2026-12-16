@@ -2217,6 +2217,46 @@ async fn the_session_records_the_smf_instance_that_created_it_2309() {
     server.forget_ue(ue);
 }
 
+/// **#2385** (review m2 on #2330): a move of an SMF instance re-pins every session of
+/// that instance, whichever spelling of its ID the session recorded. TS 29.571 Table
+/// 5.3.2-1: the hex letters "shall be handled as case-insensitive by the receiver".
+/// Since #2330 one session can hold the 201's lowered producer and another the NRF
+/// cache's upper-case ID; the move found by one re-pinned only the sessions with its
+/// spelling, so the other kept a stale endpoint in its store record. Another
+/// instance's session stays where it is.
+#[tokio::test]
+async fn a_move_re_pins_the_sessions_of_either_spelling_of_the_instance_2385() {
+    let mut server = capturing_ngap_server().await;
+    let upper = "A3850000-0000-4000-8000-00000000ABCD";
+    let lower = upper.to_ascii_lowercase();
+    let old = ("127.0.0.1".to_string(), 23_851);
+    let new = ("127.0.0.2".to_string(), 23_852);
+    let ue = 23_850_001u64;
+    for (psi, instance) in [
+        (1u8, upper.to_string()),
+        (2, lower.clone()),
+        (3, "b3850000-0000-4000-8000-00000000abcd".to_string()),
+    ] {
+        server.sm_context_smfs.insert(
+            (ue, psi),
+            SessionSmf {
+                endpoint: old.clone(),
+                instance: Some(instance),
+                shared: false,
+            },
+        );
+    }
+
+    crate::sbi_path::note_smf_move(&lower, &new);
+    server.apply_smf_moves();
+
+    let endpoint = |psi| server.sm_context_smfs[&(ue, psi)].endpoint.clone();
+    assert_eq!(endpoint(1), new, "the upper-case spelling moves too");
+    assert_eq!(endpoint(2), new, "the spelling the move was found under");
+    assert_eq!(endpoint(3), old, "another instance stays");
+    server.forget_ue(ue);
+}
+
 /// The 5GSM message a DL NAS TRANSPORT in `sent` carries (NEA0: the plain message
 /// follows the 7-octet security header).
 fn delivered_n1(sent: &[(u64, Vec<u8>)]) -> Vec<u8> {

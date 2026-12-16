@@ -875,3 +875,185 @@ fn only_the_first_list_of_4_4_4_3_is_processed_before_the_secure_exchange() {
     assert!(!processed_before_secure_exchange(&[0x7E, 0x00, 0x4C]));
     assert!(!processed_before_secure_exchange(&[0x7E, 0x00, 0x4F]));
 }
+
+/// `plain` as the UE `ue` sends it at uplink NAS COUNT `count` under its current
+/// context: integrity protected and ciphered (security header type 2).
+fn ue_sends_protected(ue: &AmfUe, plain: &[u8], count: u8) -> Vec<u8> {
+    let mut body = plain.to_vec();
+    nas_security::nas_encrypt(
+        ue.selected_enc_algorithm,
+        &ue.knas_enc,
+        u32::from(count),
+        ue.access_type,
+        nas_security::direction::UPLINK,
+        &mut body,
+    );
+    let mut mac_input = vec![count];
+    mac_input.extend_from_slice(&body);
+    let mac = nas_security::nas_mac_calculate(
+        ue.selected_int_algorithm,
+        &ue.knas_int,
+        u32::from(count),
+        ue.access_type,
+        nas_security::direction::UPLINK,
+        &mac_input,
+    );
+    let mut nas = vec![0x7E, security_header::INTEGRITY_PROTECTED_AND_CIPHERED];
+    nas.extend_from_slice(&mac);
+    nas.push(count);
+    nas.extend_from_slice(&body);
+    nas
+}
+
+/// **#2397 item 1.** On the UPLINK NAS TRANSPORT path the first uplink that passes the
+/// integrity check establishes the secure exchange, whichever message it is
+/// (TS 24.501 §4.4.2.5; the case of an EPS->5GS handover's protected REGISTRATION
+/// REQUEST and of an inter-AMF target's first uplink). Here a protected 5GMM STATUS
+/// between the AUTHENTICATION RESPONSE and the SECURITY MODE COMPLETE: after it, a
+/// plain DEREGISTRATION REQUEST, which §4.4.4.3 processes before the secure exchange, is
+/// discarded.
+///
+/// A mutation that sets the flag only for a verified SECURITY MODE COMPLETE passed every
+/// #2373 test; this one fails under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_uplink_other_than_the_security_mode_complete_establishes_the_exchange() {
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+    let (n, id, ran) = ids(8, 0);
+    ue_at(&mut server, n, id, ran, Stage::AfterAuthentication).await;
+    let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
+
+    // 5GMM STATUS, 5GMM cause #111 "protocol error, unspecified" (TS 24.501 §8.2.29).
+    let status = [0x7E, 0x00, message_type::GMM_STATUS, 111];
+    uplink(&mut server, id, ran, &ue_sends_protected(&ue, &status, 0)).await;
+    assert!(
+        secure_exchange(&server, id),
+        "the verified 5GMM STATUS established the secure exchange"
+    );
+    let _ = sent(&mut server);
+
+    uplink(&mut server, id, ran, &deregistration_request(n)).await;
+    settle_offloaded_sbi(&mut server).await;
+    assert_eq!(
+        sent(&mut server),
+        Vec::new(),
+        "the plain request is discarded"
+    );
+    assert!(server.ue_auth_state.contains(id), "the UE is kept");
+    assert_eq!(running_timer(&server, id), Some(NasProcTimer::T3560));
+    server.ue_auth_state.remove(id);
+}
+
+/// **#2397 item 2**, TS 24.501 §4.4.4.3 b), §5.4.3.4: an IDENTITY RESPONSE is processed
+/// only as the answer to the IDENTITY REQUEST that T3570 supervises, for the identity it
+/// asked for.
+/// - Before the authentication, with no IDENTITY REQUEST sent (T3560 runs for the
+///   AUTHENTICATION REQUEST), a plain response naming another subscriber's SUCI is
+///   discarded: the UE's SUCI stays, nothing is sent, no authentication restarts.
+///   Before #2397 it replaced the SUCI and restarted the authentication.
+/// - After the SMC, with T3570 running for the IMEISV, a protected response carrying a
+///   SUCI is discarded the same way, and the IMEISV that was asked for is then taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_response_for_no_outstanding_request_is_discarded() {
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+    let mut other = SUCI;
+    other[12] = 0x99;
+
+    let (n, id, ran) = ids(9, 0);
+    ue_at(&mut server, n, id, ran, Stage::BeforeAuthentication).await;
+    let suci = server.ue_auth_state.get(id).expect("the UE").suci;
+    uplink(&mut server, id, ran, &identity_response(&other)).await;
+    settle_offloaded_sbi(&mut server).await;
+    assert_eq!(
+        sent(&mut server),
+        Vec::new(),
+        "unsolicited: nothing is sent"
+    );
+    assert_eq!(server.ue_auth_state.get(id).expect("the UE").suci, suci);
+    assert_eq!(running_timer(&server, id), Some(NasProcTimer::T3560));
+    server.ue_auth_state.remove(id);
+
+    let (n, id, ran) = ids(9, 1);
+    ue_at(&mut server, n, id, ran, Stage::AfterSecurityModeControl).await;
+    let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
+    let suci = server.ue_auth_state.get(id).expect("the UE").suci;
+    let carried_suci = identity_response(&other);
+    uplink(
+        &mut server,
+        id,
+        ran,
+        &ue_sends_protected(&ue, &carried_suci, 1),
+    )
+    .await;
+    settle_offloaded_sbi(&mut server).await;
+    assert_eq!(
+        sent(&mut server),
+        Vec::new(),
+        "a SUCI for an IMEISV request"
+    );
+    let state = server.ue_auth_state.get(id).expect("the UE");
+    assert_eq!(state.suci, suci, "the SUCI is not replaced");
+    assert_eq!(state.amf_ue.pei, None);
+    assert_eq!(running_timer(&server, id), Some(NasProcTimer::T3570));
+
+    uplink(
+        &mut server,
+        id,
+        ran,
+        &ue_sends_protected(&ue, &identity_response(&IMEISV), 2),
+    )
+    .await;
+    settle_offloaded_sbi(&mut server).await;
+    // The registration goes on to its completion (no UDM here, so it ends there).
+    assert_ne!(
+        running_timer(&server, id),
+        Some(NasProcTimer::T3570),
+        "the IMEISV asked for answers the request: T3570 stops"
+    );
+    assert_ne!(sent(&mut server), Vec::new(), "the AMF acts on it");
+    server.ue_auth_state.remove(id);
+}
+
+/// **#2397 item 3**, TS 24.501 §4.4.2.5: during an N1 mode to N1 mode handover the
+/// secure exchange of NAS messages is established by the NAS security parameters the
+/// target AMF sends in the AS signalling. A context an inter-AMF target received comes
+/// without the flag; the HANDOVER NOTIFY, the UE arrived with those parameters, sets
+/// it. Before #2397 plain first-list messages were processed there until the UE's
+/// first protected uplink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handover_notify_establishes_the_secure_exchange_on_the_target() {
+    let mut server = capturing_ngap_server().await;
+    let (source, target) = (23_970_101u64, 23_970_102u64);
+    super::seed_gnb_session(&server, source).await;
+    super::seed_gnb_session(&server, target).await;
+    let ue = 23_970_001u64;
+    let mut state = UeNasContext::new(ue, 23_971, source, false);
+    state.registered = true;
+    state.amf_ue.security_context_available = true;
+    server.ue_auth_state.insert(ue, state);
+    server.handover_target_assoc.insert(ue, (target, 23_972));
+    assert!(
+        !secure_exchange(&server, ue),
+        "as an inter-AMF target receives it"
+    );
+
+    server
+        .handle_handover_notify(target, &super::handover_notify_pdu(ue, 23_972))
+        .await
+        .expect("HANDOVER NOTIFY handled");
+    assert!(secure_exchange(&server, ue));
+    server.forget_ue(ue);
+}
+
+/// #2397 item 3: the HANDOVER NOTIFY of an N1 mode to N1 mode handover establishes the
+/// secure exchange for a UE with a NAS security context; that of an EPS->5GS handover
+/// does not (its protected REGISTRATION REQUEST does, §4.4.2.5 b)).
+#[test]
+fn only_an_n1_mode_handover_notify_establishes_the_secure_exchange() {
+    assert!(notify_establishes_secure_exchange(true, true));
+    assert!(!notify_establishes_secure_exchange(false, true));
+    assert!(!notify_establishes_secure_exchange(true, false));
+}
