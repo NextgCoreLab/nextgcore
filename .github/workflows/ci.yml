@@ -888,6 +888,14 @@ jobs:
           # SBI_TLS_IDS entry that names a row twice or gives an ID another row
           # holds, before it issues anything (#2412 m1).
           bash docker/rust/certs/test-compose-tls-init.sh
+          # generate-dev-certs.sh issues the table's identities (#1617) under
+          # this bash, and under bash 3.2, macOS's /bin/bash, which has no
+          # associative arrays (#2426): the official bash:3.2 image, pinned;
+          # GEN_BASH_MAJOR=3 fails the run if that bash is not 3.x.
+          bash docker/rust/certs/test-generate-dev-certs.sh
+          docker run --rm -v "$PWD/docker/rust/certs:/c:ro" \
+            bash:3.2@sha256:cf0cad9724a4ef6abc3a94e83bb3b7622770ed3063f4a4827339c0ab62d2b643 \
+            sh -c 'apk add --no-cache openssl >/dev/null && GEN_BASH=/usr/local/bin/bash GEN_BASH_MAJOR=3 bash /c/test-generate-dev-certs.sh'
           # k8s/nrf-tls-gate.sh (the e2e TLS-registration gate) and the image
           # HEALTHCHECK script, each against a stub (no cluster, no curl run).
           bash k8s/test-nrf-tls-gate.sh
