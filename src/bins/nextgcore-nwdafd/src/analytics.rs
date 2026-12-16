@@ -515,14 +515,20 @@ impl AnalyticsEngine {
     /// cell count (a first-order transition count over the held history), not how
     /// often each cell was visited.
     ///
+    /// #2332: only a change of cell is a transition. Two consecutive reports from
+    /// the same cell (a UE reporting again without moving) count for nothing, so
+    /// the prediction is the most likely *different* next cell, never the current
+    /// one: what its consumers want (the D440C paging target after the last cell,
+    /// the D441C handover target). A UE seen in one cell only has no prediction.
+    ///
     /// #2328: a tie goes to the candidate whose latest transition out of the
     /// current cell is the most recent in the history (report order). The answer
     /// depends on the history alone; before, it followed `HashMap` iteration
     /// order, which differs from one process (and one map) to the next.
     ///
     /// `prediction_probability` is the predicted cell's share of the transitions
-    /// out of the current cell. With none yet, `predicted_next_cell` is `None` and
-    /// the probability 0.
+    /// out of the current cell to another cell. With none yet, `predicted_next_cell`
+    /// is `None` and the probability 0.
     pub fn predict_mobility(&self, supi: &str) -> Option<UeMobilityPrediction> {
         let history = self.ue_cells.get(supi)?;
         let current_cell = history.last()?.0;
@@ -531,7 +537,7 @@ impl AnalyticsEngine {
         // and the history index of the latest one.
         let mut next_counts: HashMap<u64, (u32, usize)> = HashMap::new();
         for (i, step) in history.windows(2).enumerate() {
-            if step[0].0 == current_cell {
+            if step[0].0 == current_cell && step[1].0 != current_cell {
                 let (count, latest) = next_counts.entry(step[1].0).or_default();
                 *count += 1;
                 *latest = i;
@@ -762,6 +768,66 @@ mod tests {
             let pred = predict(&[5, 7, 5, 8, 5, 7, 5, 8, 5, 9, 5]);
             assert_eq!(pred.predicted_next_cell, Some(8), "8 moved last of the two");
             assert_eq!(pred.prediction_probability, 0.4);
+        }
+    }
+
+    /// #2332: a repeated report from the same cell is no transition. The
+    /// prediction is the most likely different next cell, so a UE that reports
+    /// again without moving does not predict "stays", and the repeats do not
+    /// dilute the probability or win a #2328 tie by recency.
+    ///
+    /// REVERT-VERIFIED: counting self-transitions again, this fails at "the last
+    /// two reports are from B" (the answer is B itself).
+    #[test]
+    fn a_repeated_report_is_no_transition_2332() {
+        let predict = |cells: &[u64]| {
+            let mut engine = AnalyticsEngine::new();
+            for (t, &cell) in cells.iter().enumerate() {
+                engine.ingest_ue_cell("imsi-001010000002332", cell, t as u64);
+            }
+            engine
+                .predict_mobility("imsi-001010000002332")
+                .expect("a history is held")
+        };
+        let (a, b, c) = (0xA, 0xB, 0xC);
+
+        // The issue's case: B to A once, B to C once, then B reported twice. B→B
+        // was the most recent "transition" and won the tie; now A and C tie and C,
+        // the more recent move, wins.
+        let pred = predict(&[b, a, b, c, b, b]);
+        assert_eq!(
+            (pred.current_cell, pred.predicted_next_cell),
+            (b, Some(c)),
+            "the last two reports are from B"
+        );
+        assert_eq!(pred.prediction_probability, 0.5);
+
+        // Repeats anywhere in the history: B→B→B→A counts once, B→C once, and the
+        // three B→B pairs neither win nor dilute. A is two moves out of three.
+        let pred = predict(&[b, b, b, a, b, c, b, b, a, a, b, b]);
+        assert_eq!(pred.predicted_next_cell, Some(a));
+        assert!((pred.prediction_probability - 2.0 / 3.0).abs() < 1e-12);
+
+        // A UE that never left its cell has no next cell to predict.
+        let pred = predict(&[b, b, b, b]);
+        assert_eq!((pred.current_cell, pred.predicted_next_cell), (b, None));
+        assert_eq!(pred.prediction_probability, 0.0);
+        let pred = predict(&[b]);
+        assert_eq!(pred.predicted_next_cell, None);
+
+        // Never the current cell, whatever the history.
+        for history in [
+            &[a, a, b, b, a, a][..],
+            &[c, b, c, c, c],
+            &[a, b, a, b, b, b, b, b, b, b, b],
+        ] {
+            let pred = predict(history);
+            assert_ne!(
+                pred.predicted_next_cell,
+                Some(pred.current_cell),
+                "{history:?}"
+            );
+            assert!(pred.predicted_next_cell.is_some(), "{history:?}");
         }
     }
 
