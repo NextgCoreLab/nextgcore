@@ -913,11 +913,14 @@ pub struct DataPlanePdr {
     pub qer_ids: Arc<[u32]>,
     pub urr_ids: Vec<u32>,
     pub outer_header_removal: Option<u8>,
-    /// Compiled SDF filter rule for 5-tuple matching (None = match all)
-    pub sdf_rule: Option<nextgcore_ipfw::IpfwRule>,
-    /// QFI from the PDI (TS 29.244 8.2.89) — when set, an uplink G-PDU must
-    /// carry the same QFI in its PDU Session Container to match this PDR
-    pub qfi: Option<u8>,
+    /// The PDI's compiled SDF filters for 5-tuple matching: `None` when it has
+    /// none (every packet matches), else a packet matches when it matches any of
+    /// them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4).
+    pub sdf_rules: Option<Vec<nextgcore_ipfw::IpfwRule>>,
+    /// The PDI's QFIs (TS 29.244 8.2.89, Table 7.5.2.2-2: a list) — when there
+    /// are any, an uplink G-PDU carrying a QFI in its PDU Session Container must
+    /// carry one of them to match this PDR
+    pub qfis: Vec<u8>,
 }
 
 /// The PDR a packet matched (#1450): see [`DataPlaneSession::match_tunnel_pdr`].
@@ -2614,6 +2617,82 @@ pub struct EstablishedRules {
     pub bars: HashMap<u8, DataPlaneBar>,
 }
 
+/// A UE's IPv6 prefix, as the UE IP Address IE of a PDI names it (TS 29.244
+/// §8.2.62): "When using UE IP address IE in a PDI to match packets, the UP
+/// function shall only use the IPv6 prefix part and ignore the interface
+/// identifier part." `prefix` holds the prefix bits only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UeIpv6Prefix {
+    pub prefix: Ipv6Addr,
+    pub len: u8,
+}
+
+impl UeIpv6Prefix {
+    /// The prefix of `addr` that is `len` bits long.
+    pub fn new(addr: Ipv6Addr, len: u8) -> Self {
+        let len = len.min(128);
+        Self {
+            prefix: Ipv6Addr::from(Self::masked(u128::from(addr), len)),
+            len,
+        }
+    }
+
+    /// The IPv6 prefix a UE IP Address IE names: its IPv6 address cut to its
+    /// prefix length. `None` with no IPv6 address, or the unspecified one.
+    pub fn of(ue: &crate::n4_build::ParsedUeIpAddr) -> Option<Self> {
+        let addr = ue.ipv6.filter(|a| !a.is_unspecified())?;
+        Some(Self::new(addr, ue.ipv6_prefix_len))
+    }
+
+    fn masked(bits: u128, len: u8) -> u128 {
+        match len {
+            0 => 0,
+            l => bits & (u128::MAX << (128 - u32::from(l.min(128)))),
+        }
+    }
+
+    /// Whether `addr` is in this prefix.
+    pub fn contains(&self, addr: Ipv6Addr) -> bool {
+        Self::masked(u128::from(addr), self.len) == u128::from(self.prefix)
+    }
+
+    /// Whether one of the two prefixes holds the other.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.prefix) || other.contains(self.prefix)
+    }
+}
+
+/// #2396: why an uplink packet of a session with the UE IPv6 prefix `prefix`
+/// is not the UE's, or `None` when it may be. An IPv6 source
+/// must be in the prefix, link-local (fe80::/10) or unspecified; an IPv4 packet
+/// is the IPv4 check's when the session has an IPv4 address, and refused when it
+/// has none; anything else is refused.
+fn ipv6_session_source_refusal(
+    ip_payload: &[u8],
+    prefix: UeIpv6Prefix,
+    ue_ipv4: Option<Ipv4Addr>,
+) -> Option<String> {
+    match ip_payload.first().map(|b| b >> 4) {
+        Some(IP_VERSION_6) => {
+            if ip_payload.len() < 40 {
+                return Some(format!(
+                    "a {}B IPv6 packet, no full header",
+                    ip_payload.len()
+                ));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip_payload[8..24]);
+            let src = Ipv6Addr::from(octets);
+            let link_local = src.segments()[0] & 0xffc0 == 0xfe80;
+            (!(prefix.contains(src) || link_local || src.is_unspecified()))
+                .then(|| format!("inner source {src} outside the UE prefix"))
+        }
+        Some(IP_VERSION_4) if ue_ipv4.is_some() => None,
+        Some(IP_VERSION_4) => Some("an IPv4 packet on a session with no UE IPv4 address".into()),
+        version => Some(format!("IP version {version:?}, neither IPv4 nor IPv6")),
+    }
+}
+
 /// Session entry for data plane forwarding
 #[derive(Debug)]
 pub struct DataPlaneSession {
@@ -2625,6 +2704,10 @@ pub struct DataPlaneSession {
     /// and only ever written by [`SessionManager::rebind_ue_ip`], under the UE-IP
     /// index's lock, so the index and the session never disagree.
     ue_ipv4: RwLock<Option<Ipv4Addr>>,
+    /// #2396: the UE's IPv6 prefix, the downlink lookup key of an IPv6 packet.
+    /// Written only by [`SessionManager::add_session`] and
+    /// [`SessionManager::rebind_ue_ipv6`], under the IPv6 index's lock.
+    ue_ipv6: RwLock<Option<UeIpv6Prefix>>,
     /// Uplink TEID (UPF receives on this TEID)
     pub ul_teid: u32,
     /// The downlink tunnel -- (DL TEID the UPF sends with, gNB/eNB address) -- as ONE
@@ -2697,6 +2780,11 @@ impl DataPlaneSession {
         *self.ue_ipv4.read().unwrap()
     }
 
+    /// The session's UE IPv6 prefix (#2396), copied out of its lock.
+    pub fn ue_ipv6(&self) -> Option<UeIpv6Prefix> {
+        *self.ue_ipv6.read().unwrap()
+    }
+
     /// The downlink tunnel `(DL TEID, gNB address)`, copied out of its lock.
     pub fn dl_tunnel(&self) -> (u32, SocketAddr) {
         *self.dl_tunnel.read().unwrap()
@@ -2734,6 +2822,7 @@ impl DataPlaneSession {
             upf_seid,
             smf_seid,
             ue_ipv4: RwLock::new(ue_ipv4),
+            ue_ipv6: RwLock::new(None),
             ul_teid,
             dl_tunnel: RwLock::new((dl_teid, gnb_addr)),
             pdu_session_id,
@@ -2828,6 +2917,11 @@ pub struct SessionManager {
     ul_teid_map: RwLock<HashMap<u32, Arc<DataPlaneSession>>>,
     /// UE IP -> Session mapping
     ue_ip_map: RwLock<HashMap<Ipv4Addr, Arc<DataPlaneSession>>>,
+    /// #2396: UE IPv6 prefix -> session, by prefix length and then the prefix
+    /// bits. A downlink IPv6 packet's session is the longest prefix holding its
+    /// destination; sessions use one or a few prefix lengths, so a lookup is a
+    /// hash probe per length in use.
+    ue_ipv6_map: RwLock<std::collections::BTreeMap<u8, HashMap<u128, Arc<DataPlaneSession>>>>,
     /// #583: F-TEIDs a session holds beyond its establishment `ul_teid` -- PDRs a Session
     /// Modification created on their own tunnel (an N3 uplink added at an EPS→5GS handover,
     /// an indirect-forwarding tunnel). Keyed to the SEID rather than the session `Arc`,
@@ -2845,6 +2939,7 @@ impl SessionManager {
             seid_map: RwLock::new(HashMap::new()),
             ul_teid_map: RwLock::new(HashMap::new()),
             ue_ip_map: RwLock::new(HashMap::new()),
+            ue_ipv6_map: RwLock::new(Default::default()),
             extra_ul_teids: RwLock::new(HashMap::new()),
             next_teid: AtomicU64::new(1),
             next_seid: AtomicU64::new(1),
@@ -2881,6 +2976,14 @@ impl SessionManager {
         if let Some(ip) = session.ue_ipv4() {
             let mut ip_map = self.ue_ip_map.write().unwrap();
             ip_map.insert(ip, session.clone());
+        }
+        if let Some(p) = session.ue_ipv6() {
+            self.ue_ipv6_map
+                .write()
+                .unwrap()
+                .entry(p.len)
+                .or_default()
+                .insert(u128::from(p.prefix), session.clone());
         }
 
         log::info!(
@@ -3043,6 +3146,70 @@ impl SessionManager {
         map.get(&ip).cloned()
     }
 
+    /// #2396: the session whose UE IPv6 prefix holds `ip`, the longest when
+    /// prefixes nest (TS 29.244 §8.2.62: only the prefix part is matched).
+    pub fn find_by_ue_ipv6(&self, ip: Ipv6Addr) -> Option<Arc<DataPlaneSession>> {
+        let map = self.ue_ipv6_map.read().unwrap();
+        map.iter().rev().find_map(|(len, by_prefix)| {
+            by_prefix
+                .get(&u128::from(UeIpv6Prefix::new(ip, *len).prefix))
+                .cloned()
+        })
+    }
+
+    /// #2396: move `session`'s UE IPv6 prefix to `p`, as an Update PDR's PDI names
+    /// it, in one critical section over the IPv6 index ([`Self::rebind_ue_ip`]'s
+    /// counterpart). Returns `false`, changing nothing, when `p` is another
+    /// session's prefix; the PFCP layer refuses that Update PDR first.
+    pub fn rebind_ue_ipv6(&self, session: &Arc<DataPlaneSession>, p: UeIpv6Prefix) -> bool {
+        let seid = session.upf_seid;
+        let mut map = self.ue_ipv6_map.write().unwrap();
+        let key = u128::from(p.prefix);
+        if map
+            .get(&p.len)
+            .and_then(|m| m.get(&key))
+            .is_some_and(|s| s.upf_seid != seid)
+        {
+            log::error!(
+                "Update PDR on SEID {seid:#x}: UE IPv6 prefix {}/{} is another session's; \
+                 the session keeps its prefix",
+                p.prefix,
+                p.len
+            );
+            return false;
+        }
+        let old = session.ue_ipv6.write().unwrap().replace(p);
+        if let Some(old) = old.filter(|old| *old != p) {
+            Self::forget_ipv6(&mut map, old, seid);
+            log::info!(
+                "SEID {seid:#x}: UE IPv6 prefix {}/{} -> {}/{}",
+                old.prefix,
+                old.len,
+                p.prefix,
+                p.len
+            );
+        }
+        map.entry(p.len).or_default().insert(key, session.clone());
+        true
+    }
+
+    /// Drop `p` from the IPv6 index while it is `seid`'s.
+    fn forget_ipv6(
+        map: &mut std::collections::BTreeMap<u8, HashMap<u128, Arc<DataPlaneSession>>>,
+        p: UeIpv6Prefix,
+        seid: u64,
+    ) {
+        if let Some(by_prefix) = map.get_mut(&p.len) {
+            let key = u128::from(p.prefix);
+            if by_prefix.get(&key).is_some_and(|s| s.upf_seid == seid) {
+                by_prefix.remove(&key);
+            }
+            if by_prefix.is_empty() {
+                map.remove(&p.len);
+            }
+        }
+    }
+
     /// Update session downlink info (called when gNB provides DL TEID)
     pub fn update_session_dl(&self, seid: u64, dl_teid: u32, gnb_addr: SocketAddr) -> bool {
         if let Some(_session) = self.find_by_seid(seid) {
@@ -3084,6 +3251,9 @@ impl SessionManager {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
                 ip_map.remove(&ip);
             }
+            if let Some(p) = sess.ue_ipv6() {
+                Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, seid);
+            }
 
             log::info!("Session removed: SEID={seid:#x}");
             true
@@ -3111,6 +3281,9 @@ impl SessionManager {
             if let Some(ip) = sess.ue_ipv4() {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
                 ip_map.remove(&ip);
+            }
+            if let Some(p) = sess.ue_ipv6() {
+                Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, sess.upf_seid);
             }
         }
     }
@@ -3150,7 +3323,25 @@ impl SessionManager {
 /// The 5-tuple of a dropped packet for its log line (#1345), or a placeholder when
 /// the packet carried no parsable IPv4 header.
 fn describe_tuple(tuple: Option<&PacketTuple>) -> String {
+    let v6 = |w: &[u32; 4]| {
+        let mut b = [0u8; 16];
+        for (i, word) in w.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        Ipv6Addr::from(b)
+    };
     match tuple {
+        Some(PacketTuple {
+            ipv6: Some((src, dst)),
+            protocol,
+            src_port,
+            dst_port,
+            ..
+        }) => format!(
+            "proto={protocol} [{}]:{src_port} -> [{}]:{dst_port}",
+            v6(src),
+            v6(dst)
+        ),
         Some(t) => format!(
             "proto={} {}:{} -> {}:{}",
             t.protocol,
@@ -3159,7 +3350,7 @@ fn describe_tuple(tuple: Option<&PacketTuple>) -> String {
             Ipv4Addr::from(t.dst_ip),
             t.dst_port
         ),
-        None => "no IPv4 5-tuple".to_string(),
+        None => "no 5-tuple".to_string(),
     }
 }
 
@@ -3182,20 +3373,36 @@ fn describe_ipv6(pkt: &[u8]) -> Option<String> {
 /// Packet 5-tuple for SDF filter matching
 #[derive(Debug, Clone, Copy)]
 pub struct PacketTuple {
+    /// The IPv4 source and destination; 0 for an IPv6 packet.
     pub src_ip: u32,
     pub dst_ip: u32,
     pub protocol: u8,
     pub src_port: u16,
     pub dst_port: u16,
+    /// An IPv6 packet's source and destination, each as four big-endian words
+    /// (the layout of `nextgcore_ipfw::IpAddrMask`); `None` for IPv4.
+    pub ipv6: Option<([u32; 4], [u32; 4])>,
 }
 
 impl PacketTuple {
     /// Extract 5-tuple from an IPv4 packet payload (starting at IP header)
+    ///
+    /// `None` for anything but an IPv4 packet (#2396): an IPv6 packet read as
+    /// IPv4 gives a tuple out of its address bytes, which an IPv4 SDF filter
+    /// could then match.
     pub fn from_ipv4_packet(ip_payload: &[u8]) -> Option<Self> {
-        if ip_payload.len() < 20 {
+        if ip_payload.len() < 20 || ip_payload[0] >> 4 != IP_VERSION_4 {
             return None;
         }
         let ihl = ((ip_payload[0] & 0x0F) as usize) * 4;
+        // R2 MINOR 5: an IHL below 5 is no IPv4 header (RFC 791); its "ports"
+        // were read from inside the IP header (the destination address).
+        if ihl < 20 {
+            return None;
+        }
+        // Only the first fragment (Fragment Offset 0) holds the transport
+        // header; a later one's first octets are payload, not ports.
+        let first_fragment = u16::from_be_bytes([ip_payload[6], ip_payload[7]]) & 0x1FFF == 0;
         let protocol = ip_payload[9];
         let src_ip = u32::from_be_bytes([
             ip_payload[12],
@@ -3212,7 +3419,7 @@ impl PacketTuple {
 
         // Extract ports for TCP (6) and UDP (17)
         let (src_port, dst_port) =
-            if (protocol == 6 || protocol == 17) && ip_payload.len() >= ihl + 4 {
+            if (protocol == 6 || protocol == 17) && first_fragment && ip_payload.len() >= ihl + 4 {
                 let sp = u16::from_be_bytes([ip_payload[ihl], ip_payload[ihl + 1]]);
                 let dp = u16::from_be_bytes([ip_payload[ihl + 2], ip_payload[ihl + 3]]);
                 (sp, dp)
@@ -3226,25 +3433,136 @@ impl PacketTuple {
             protocol,
             src_port,
             dst_port,
+            ipv6: None,
+        })
+    }
+
+    /// The 5-tuple of an IPv4 or an IPv6 packet (by its version nibble), `None`
+    /// for anything else.
+    pub fn from_ip_packet(ip_payload: &[u8]) -> Option<Self> {
+        match ip_payload.first().map(|b| b >> 4) {
+            Some(IP_VERSION_4) => Self::from_ipv4_packet(ip_payload),
+            Some(IP_VERSION_6) => Self::from_ipv6_packet(ip_payload),
+            _ => None,
+        }
+    }
+
+    /// The 5-tuple of an IPv6 packet: its addresses, and the protocol and ports
+    /// of the upper-layer header after any Hop-by-Hop, Routing, Destination
+    /// Options, Fragment or AH extension header (RFC 8200 §4, RFC 4302 §2). A
+    /// non-first fragment, or a header chain past the packet's end, has no ports
+    /// (0, as for IPv4 without TCP or UDP). `None` unless an IPv6 packet with
+    /// its fixed header (40 octets).
+    pub fn from_ipv6_packet(ip_payload: &[u8]) -> Option<Self> {
+        if ip_payload.len() < 40 || ip_payload[0] >> 4 != IP_VERSION_6 {
+            return None;
+        }
+        let words = |at: usize| -> [u32; 4] {
+            std::array::from_fn(|i| {
+                let o = at + 4 * i;
+                u32::from_be_bytes([
+                    ip_payload[o],
+                    ip_payload[o + 1],
+                    ip_payload[o + 2],
+                    ip_payload[o + 3],
+                ])
+            })
+        };
+        let (src, dst) = (words(8), words(24));
+        let mut next = ip_payload[6];
+        let mut at = 40;
+        let mut ports_follow = true;
+        loop {
+            let len = match next {
+                // Hop-by-Hop, Routing, Destination Options: (Hdr Ext Len + 1) * 8.
+                0 | 43 | 60 => ip_payload.get(at + 1).map(|l| (usize::from(*l) + 1) * 8),
+                // Fragment: 8 octets; only the first fragment holds the ports.
+                // R2 MINOR 5: a later fragment's octets after it are payload, not
+                // headers, so the walk stops there with the Fragment header's Next
+                // Header as the protocol; it used to read the payload as headers.
+                44 => {
+                    let offset = ip_payload
+                        .get(at + 2..at + 4)
+                        .map(|o| u16::from_be_bytes([o[0], o[1]]) >> 3);
+                    if offset != Some(0) {
+                        ports_follow = false;
+                        if let Some(&following) = ip_payload.get(at) {
+                            next = following;
+                        }
+                        break;
+                    }
+                    Some(8)
+                }
+                // Authentication Header: (Payload Len + 2) * 4.
+                51 => ip_payload.get(at + 1).map(|l| (usize::from(*l) + 2) * 4),
+                _ => break,
+            };
+            let (Some(len), Some(&following)) = (len, ip_payload.get(at)) else {
+                ports_follow = false;
+                break;
+            };
+            next = following;
+            at += len;
+        }
+        let (src_port, dst_port) = match ip_payload.get(at..at + 4) {
+            Some(p) if ports_follow && (next == 6 || next == 17) => (
+                u16::from_be_bytes([p[0], p[1]]),
+                u16::from_be_bytes([p[2], p[3]]),
+            ),
+            _ => (0, 0),
+        };
+        Some(PacketTuple {
+            src_ip: 0,
+            dst_ip: 0,
+            protocol: next,
+            src_port,
+            dst_port,
+            ipv6: Some((src, dst)),
         })
     }
 
     /// Check if this packet matches an IpfwRule
     fn matches_rule(&self, rule: &nextgcore_ipfw::IpfwRule) -> bool {
+        let in_prefix = |addr: &[u32; 4], m: &nextgcore_ipfw::IpAddrMask| {
+            (0..4).all(|i| addr[i] & m.mask[i] == m.addr[i] & m.mask[i])
+        };
+        match &self.ipv6 {
+            None => {
+                // #2396: a rule naming an IPv6 address matches IPv6 packets only,
+                // and this is an IPv4 packet. Its IPv4 members are unset, so it
+                // used to match every IPv4 packet of its protocol and ports.
+                if rule.ipv6_src || rule.ipv6_dst {
+                    return false;
+                }
+                if rule.ipv4_src
+                    && (self.src_ip & rule.ip.src.mask[0])
+                        != (rule.ip.src.addr[0] & rule.ip.src.mask[0])
+                {
+                    return false;
+                }
+                if rule.ipv4_dst
+                    && (self.dst_ip & rule.ip.dst.mask[0])
+                        != (rule.ip.dst.addr[0] & rule.ip.dst.mask[0])
+                {
+                    return false;
+                }
+            }
+            // An IPv6 packet: an IPv4 rule never matches it, an IPv6 one by its
+            // source and destination prefixes.
+            Some((src, dst)) => {
+                if rule.ipv4_src || rule.ipv4_dst {
+                    return false;
+                }
+                if rule.ipv6_src && !in_prefix(src, &rule.ip.src) {
+                    return false;
+                }
+                if rule.ipv6_dst && !in_prefix(dst, &rule.ip.dst) {
+                    return false;
+                }
+            }
+        }
         // Check protocol (0 = any)
         if rule.proto != 0 && rule.proto != self.protocol {
-            return false;
-        }
-        // Check source IP (if specified)
-        if rule.ipv4_src
-            && (self.src_ip & rule.ip.src.mask[0]) != (rule.ip.src.addr[0] & rule.ip.src.mask[0])
-        {
-            return false;
-        }
-        // Check destination IP (if specified)
-        if rule.ipv4_dst
-            && (self.dst_ip & rule.ip.dst.mask[0]) != (rule.ip.dst.addr[0] & rule.ip.dst.mask[0])
-        {
             return false;
         }
         // Check source port range (if specified)
@@ -3369,16 +3687,17 @@ impl DataPlaneSession {
             }
             // QFI matching (TS 29.244 7.5.2.2): a PDI with a QFI only matches
             // packets carrying the same QFI
-            if let (Some(pdr_qfi), Some(qfi)) = (pdr.qfi, pkt_qfi) {
-                if pdr_qfi != qfi {
+            if let Some(qfi) = pkt_qfi {
+                if !pdr.qfis.is_empty() && !pdr.qfis.contains(&qfi) {
                     continue;
                 }
             }
-            // SDF filter matching: if rule present, packet must match
-            if let Some(ref rule) = pdr.sdf_rule {
+            // SDF filter matching: with filters, the packet must match one of
+            // them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4)
+            if let Some(rules) = &pdr.sdf_rules {
                 match packet {
                     Some(pkt) => {
-                        if !pkt.matches_rule(rule) {
+                        if !rules.iter().any(|rule| pkt.matches_rule(rule)) {
                             continue;
                         }
                     }
@@ -3809,8 +4128,8 @@ pub enum DropReason {
     NoPdrMatch,
     /// TUN-side IPv4 packet for a destination that is no session's UE address.
     NoSession,
-    /// TUN-side IPv6 packet: the downlink session lookup is IPv4-only, so this is
-    /// typically the kernel's own RS/ND/MLD traffic on the TUN.
+    /// TUN-side IPv6 packet for a destination in no session's UE IPv6 prefix
+    /// (#2396), typically the kernel's own RS/ND/MLD traffic on the TUN.
     DlIpv6,
     /// TUN-side packet that is neither a full IPv4 header nor IPv6.
     DlUnparsable,
@@ -4716,7 +5035,7 @@ impl DataPlane {
 
         // --- PDR matching (uplink: source_interface = Access), on the tunnel the
         // G-PDU arrived on (#583) ---
-        let pkt_tuple = PacketTuple::from_ipv4_packet(ip_payload);
+        let pkt_tuple = PacketTuple::from_ip_packet(ip_payload);
         let pkt_qfi = extract_qfi_from_gtp_header(pkt);
         let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
@@ -4787,8 +5106,9 @@ impl DataPlane {
         // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the inner source IP of
         // a G-PDU received on a tunnel MUST equal the UE IP allocated to that
         // PDU session. A mismatch is a spoofed/misrouted packet and is dropped.
-        // (Only enforced when the session has an allocated UE IPv4; IPv6 / no
-        // address sessions fall through unchanged.)
+        // (Enforced here when the session has an allocated UE IPv4; the UE IPv6
+        // prefix is checked below, #2396; a session with neither, an I-UPF's,
+        // falls through unchanged.)
         // A downlink packet from the PSA (#1450) is addressed TO the UE.
         if let Some(ue_ip) = session.ue_ipv4().filter(|_| !downlink) {
             if ip_payload.len() >= 20 && (ip_payload[0] >> 4) == IP_VERSION_4 {
@@ -4812,6 +5132,29 @@ impl DataPlane {
                     });
                     return;
                 }
+            }
+        }
+        // #2396: the same for a session with a UE IPv6 prefix, as an IPv6-only
+        // session now is in the data plane. The Access PDR's UE IP Address (S/D =
+        // source) names the prefix the UE's packets come from, and only the
+        // prefix part is matched (TS 29.244 §8.2.62): the UE picks its own
+        // interface identifier (TS 23.501 §5.8.2.2.3). A link-local or
+        // unspecified source is the UE's own Router/Neighbor Solicitation to the
+        // SMF on the PDU session's link (§5.8.2.2.3, RFC 4861), not routable past
+        // it. An IPv4 packet on a session with no IPv4 address, a truncated IPv6
+        // header and any other version are no packet of this UE either.
+        if let Some(prefix) = session.ue_ipv6().filter(|_| !downlink) {
+            if let Some(why) = ipv6_session_source_refusal(ip_payload, prefix, session.ue_ipv4()) {
+                log::warn!(
+                    "UL source spoofing on TEID 0x{:x}: {why} (UE prefix {}/{}) — dropped",
+                    header.teid,
+                    prefix.prefix,
+                    prefix.len
+                );
+                self.stats.record_drop(DropReason::Spoofed, || {
+                    format!("UL TEID 0x{:x} from {from}: {why}", header.teid)
+                });
+                return;
             }
         }
 
@@ -5006,7 +5349,7 @@ impl DataPlane {
     }
 
     /// Handle downlink packet (from TUN, to gNB via GTP-U)
-    async fn handle_downlink_packet(&self, pkt: &[u8], gtpu: &TokioUdpSocket) {
+    pub(crate) async fn handle_downlink_packet(&self, pkt: &[u8], gtpu: &TokioUdpSocket) {
         if pkt.is_empty() {
             return;
         }
@@ -5021,7 +5364,7 @@ impl DataPlane {
             self.stats.record_drop(DropReason::Oversize, || {
                 format!(
                     "DL inner packet {payload_len}B > TUN MTU {TUN_MTU}: {}",
-                    describe_tuple(PacketTuple::from_ipv4_packet(pkt).as_ref())
+                    describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                 )
             });
             return;
@@ -5033,22 +5376,33 @@ impl DataPlane {
             }
             _ => None,
         };
+        // #2396: an IPv6 packet's session is the one whose UE IPv6 prefix holds the
+        // destination (TS 29.244 §8.2.62). Before, only IPv4 was looked up, so no
+        // IPv6 packet reached a session and every downlink IPv6 SDF filter was dead.
+        let dst_ipv6 = match ip_version {
+            IP_VERSION_6 if pkt.len() >= 40 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&pkt[24..40]);
+                Some(Ipv6Addr::from(octets))
+            }
+            _ => None,
+        };
 
         // Find session by destination UE IP
-        let session = dst_ip.and_then(|ip| self.sessions.find_by_ue_ip(ip));
-
-        let dl_pkt_tuple = if ip_version == IP_VERSION_4 {
-            PacketTuple::from_ipv4_packet(pkt)
-        } else {
-            None
+        let session = match (dst_ip, dst_ipv6) {
+            (Some(ip), _) => self.sessions.find_by_ue_ip(ip),
+            (None, Some(ip)) => self.sessions.find_by_ue_ipv6(ip),
+            (None, None) => None,
         };
+
+        let dl_pkt_tuple = PacketTuple::from_ip_packet(pkt);
 
         let session = match session {
             Some(s) => s,
             None => {
                 // No PFCP session for this destination — discard. #1345: told apart
-                // by what the TUN handed us, because an IPv6 packet (the kernel's own
-                // RS/ND/MLD on the TUN) is not a missing session.
+                // by what the TUN handed us, because an IPv6 packet in no UE prefix
+                // (the kernel's own RS/ND/MLD on the TUN) is not a missing session.
                 match (ip_version, dst_ip) {
                     (IP_VERSION_4, Some(_)) => {
                         self.stats.record_drop(DropReason::NoSession, || {
@@ -5293,7 +5647,7 @@ impl DataPlane {
                 format!(
                     "DL SEID 0x{:x} FAR {fid}, buffer full: {}",
                     session.upf_seid,
-                    describe_tuple(PacketTuple::from_ipv4_packet(pkt).as_ref())
+                    describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                 )
             });
             return;
@@ -5493,8 +5847,8 @@ impl DataPlane {
                 qer_ids: Default::default(),
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0), // GTP-U/UDP/IPv4
-                sdf_rule: None,                // match all
-                qfi: None,
+                sdf_rules: None,               // match all
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -5504,8 +5858,8 @@ impl DataPlane {
                 qer_ids: Default::default(),
                 urr_ids: Vec::new(),
                 outer_header_removal: None,
-                sdf_rule: None, // match all
-                qfi: None,
+                sdf_rules: None, // match all
+                qfis: Vec::new(),
             },
         ];
         pdrs.sort_by_key(|p| p.precedence);
@@ -5569,6 +5923,7 @@ impl DataPlane {
         upf_seid: u64,
         smf_seid: u64,
         ue_ip: Option<Ipv4Addr>,
+        ue_ipv6: Option<UeIpv6Prefix>,
         ul_teid: u32,
         dl_teid: u32,
         gnb_addr: SocketAddr,
@@ -5578,6 +5933,7 @@ impl DataPlane {
         let session = DataPlaneSession::new_empty(
             upf_seid, smf_seid, ue_ip, ul_teid, dl_teid, gnb_addr, None, qfi,
         );
+        *session.ue_ipv6.write().unwrap_or_else(|e| e.into_inner()) = ue_ipv6;
         let EstablishedRules {
             mut pdrs,
             fars,
@@ -6888,6 +7244,83 @@ mod tests {
         assert_eq!(u16::from_be_bytes([header[8], header[9]]), 1234);
     }
 
+    /// **#2396: the downlink lookup by UE IPv6 prefix.** Only the prefix part is
+    /// matched (TS 29.244 §8.2.62), the longest prefix wins where two nest, a
+    /// removed session's prefix routes nothing, and a rebind moves the key but
+    /// never onto another session's prefix.
+    #[test]
+    fn a_downlink_ipv6_destination_finds_the_session_of_its_prefix_2396() {
+        let mgr = SessionManager::new();
+        let ip = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let gnb: SocketAddr = "127.0.0.1:2152".parse().unwrap();
+        let add = |seid: u64, teid: u32, p: Option<UeIpv6Prefix>| {
+            let s = DataPlaneSession::new_empty(seid, seid, None, teid, teid, gnb, None, None);
+            *s.ue_ipv6.write().unwrap() = p;
+            mgr.add_session(s)
+        };
+        let a = add(0xA, 0xA1, Some(UeIpv6Prefix::new(ip("2001:db8:1::77"), 48)));
+        let b = add(
+            0xB,
+            0xB1,
+            Some(UeIpv6Prefix::new(ip("2001:db8:1:2::1"), 64)),
+        );
+        let found = |addr: &str| mgr.find_by_ue_ipv6(ip(addr)).map(|s| s.upf_seid);
+        assert_eq!(
+            a.ue_ipv6().map(|p| p.prefix),
+            Some(ip("2001:db8:1::")),
+            "the interface identifier is not part of the key"
+        );
+        assert_eq!(found("2001:db8:1:2::abcd"), Some(0xB), "the longer prefix");
+        assert_eq!(found("2001:db8:1:3::1"), Some(0xA));
+        assert_eq!(found("2001:db8:2::1"), None);
+        assert_eq!(found("fe80::1"), None, "link-local, the kernel's own");
+
+        assert!(
+            !mgr.rebind_ue_ipv6(&a, UeIpv6Prefix::new(ip("2001:db8:1:2::"), 64)),
+            "B's prefix"
+        );
+        assert_eq!(found("2001:db8:1:2::abcd"), Some(0xB));
+        assert!(mgr.rebind_ue_ipv6(&b, UeIpv6Prefix::new(ip("2001:db8:9:9::"), 64)));
+        assert_eq!(found("2001:db8:9:9::5"), Some(0xB), "B's new prefix");
+        assert_eq!(
+            found("2001:db8:1:2::abcd"),
+            Some(0xA),
+            "B's old one is A's /48"
+        );
+
+        // A dual-stack session is found by either family.
+        let c = DataPlaneSession::new_empty(
+            0xC,
+            0xC,
+            Some(Ipv4Addr::new(10, 45, 0, 7)),
+            0xC1,
+            0xC1,
+            gnb,
+            None,
+            None,
+        );
+        *c.ue_ipv6.write().unwrap() = Some(UeIpv6Prefix::new(ip("2001:db8:c::"), 64));
+        mgr.add_session(c);
+        assert_eq!(found("2001:db8:c::9"), Some(0xC));
+        assert_eq!(
+            mgr.find_by_ue_ip(Ipv4Addr::new(10, 45, 0, 7))
+                .map(|s| s.upf_seid),
+            Some(0xC)
+        );
+        assert!(mgr.remove_session_by_seid(0xC));
+        assert_eq!(found("2001:db8:c::9"), None);
+        assert!(mgr.find_by_ue_ip(Ipv4Addr::new(10, 45, 0, 7)).is_none());
+
+        assert!(mgr.remove_session_by_seid(0xB));
+        assert_eq!(
+            found("2001:db8:9:9::5"),
+            None,
+            "a removed session routes nothing"
+        );
+        assert!(mgr.remove_session_by_seid(0xA));
+        assert_eq!(found("2001:db8:1:3::1"), None);
+    }
+
     #[test]
     fn test_session_manager() {
         let mgr = SessionManager::new();
@@ -7012,6 +7445,295 @@ mod tests {
         assert_eq!(tuple.dst_port, 80);
     }
 
+    /// #2396: an IPv6 packet's 5-tuple: its addresses as four big-endian words,
+    /// the upper-layer protocol and ports after its extension headers; no ports in
+    /// a non-first fragment or past a truncated header chain; `None` for a short
+    /// packet or another version.
+    #[test]
+    fn an_ipv6_packet_is_read_into_a_5_tuple_2396() {
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00::42".parse().unwrap();
+        let packet = |next: u8, ext: &[u8]| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, next, 64];
+            p.extend_from_slice(&src.octets());
+            p.extend_from_slice(&dst.octets());
+            p.extend_from_slice(ext);
+            p.extend_from_slice(&[0x13, 0x88, 0x9c, 0x40]); // 5000 -> 40000
+            p
+        };
+        let t = PacketTuple::from_ip_packet(&packet(17, &[])).unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (17, 5000, 40000));
+        assert_eq!(
+            t.ipv6,
+            Some(([0x2001_0db8, 0, 0, 1], [0xfd00_0000, 0, 0, 0x42]))
+        );
+        // Destination Options (8 octets), then a first Fragment, then TCP.
+        let dest_opts = [44, 0, 1, 4, 0, 0, 0, 0];
+        let first_fragment = [6, 0, 0x00, 0x01, 0, 0, 0, 1];
+        let t =
+            PacketTuple::from_ip_packet(&packet(60, &[&dest_opts[..], &first_fragment].concat()))
+                .unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (6, 5000, 40000));
+        // A non-first fragment (offset 1) holds no ports.
+        let later_fragment = [17, 0, 0x00, 0x08, 0, 0, 0, 1];
+        let t = PacketTuple::from_ip_packet(&packet(44, &later_fragment)).unwrap();
+        assert_eq!((t.protocol, t.src_port, t.dst_port), (17, 0, 0));
+        // A Hop-by-Hop header claiming more octets than the packet has.
+        let t = PacketTuple::from_ip_packet(&packet(0, &[17, 9])).unwrap();
+        assert_eq!((t.src_port, t.dst_port), (0, 0));
+        assert!(PacketTuple::from_ip_packet(&packet(17, &[])[..39]).is_none());
+        assert!(PacketTuple::from_ipv4_packet(&packet(17, &[])).is_none());
+        assert!(PacketTuple::from_ip_packet(&[0x50; 40]).is_none());
+    }
+
+    /// R2 MINOR 5 (#2396): fragments and short headers. A non-first IPv6
+    /// fragment ends the header walk at its Fragment header, whose Next Header is
+    /// the protocol, with no ports; the payload after it used to be walked as
+    /// headers. A non-first IPv4 fragment (offset != 0) has no ports; a first one
+    /// with More Fragments set has. An IPv4 header with IHL < 5 is no header:
+    /// its ports used to be read from its own destination address.
+    #[test]
+    fn fragments_and_short_headers_give_no_ports_2396() {
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 44, 64];
+        v6.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6.extend_from_slice(&"fd00::42".parse::<Ipv6Addr>().unwrap().octets());
+        // Fragment, Next Header Destination Options, offset 1; then payload that
+        // reads as a Destination Options header naming UDP, then "ports".
+        v6.extend_from_slice(&[60, 0, 0x00, 0x08, 0, 0, 0, 1]);
+        v6.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0, 0x13, 0x88, 0x9c, 0x40]);
+        let t = PacketTuple::from_ip_packet(&v6).unwrap();
+        assert_eq!(
+            (t.protocol, t.src_port, t.dst_port),
+            (60, 0, 0),
+            "the Fragment header's Next Header, no ports"
+        );
+
+        let v4 = |b0: u8, frag: [u8; 2]| {
+            let mut p = vec![0u8; 28];
+            p[0] = b0;
+            p[2..4].copy_from_slice(&28u16.to_be_bytes());
+            p[6..8].copy_from_slice(&frag);
+            p[8] = 64;
+            p[9] = 17;
+            p[12..16].copy_from_slice(&[198, 51, 100, 1]);
+            p[16..20].copy_from_slice(&[10, 45, 0, 42]);
+            p[20..24].copy_from_slice(&[0x13, 0x88, 0x9c, 0x40]);
+            p
+        };
+        let ports = |p: &[u8]| PacketTuple::from_ip_packet(p).map(|t| (t.src_port, t.dst_port));
+        assert_eq!(
+            ports(&v4(0x45, [0, 0])),
+            Some((5000, 40000)),
+            "unfragmented"
+        );
+        assert_eq!(
+            ports(&v4(0x45, [0x20, 0x00])),
+            Some((5000, 40000)),
+            "first fragment (MF, offset 0)"
+        );
+        assert_eq!(ports(&v4(0x45, [0x00, 0x01])), Some((0, 0)), "offset 1");
+        assert_eq!(
+            ports(&v4(0x45, [0x3F, 0xFF])),
+            Some((0, 0)),
+            "offset 0x1FFF, MF"
+        );
+        assert_eq!(ports(&v4(0x44, [0, 0])), None, "IHL 4");
+        assert_eq!(ports(&v4(0x40, [0, 0])), None, "IHL 0");
+    }
+
+    /// #2396: which uplink packets of a session with a UE IPv6 prefix are refused
+    /// as not the UE's: an IPv6 source outside the prefix, an IPv4 packet when
+    /// the session has no IPv4 address, a truncated IPv6 header, another version.
+    #[test]
+    fn an_ipv6_sessions_uplink_source_is_checked_against_its_prefix_2396() {
+        let prefix = UeIpv6Prefix::new("2001:db8:7:1::1".parse().unwrap(), 64);
+        let v6 = |src: &str| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+            p.extend_from_slice(&src.parse::<Ipv6Addr>().unwrap().octets());
+            p.extend_from_slice(&"2001:db8:ff::9".parse::<Ipv6Addr>().unwrap().octets());
+            p
+        };
+        let mut v4 = vec![0x45; 20];
+        v4[12..16].copy_from_slice(&[10, 45, 0, 42]);
+        let refused = |p: &[u8], ue_ipv4: Option<Ipv4Addr>| {
+            ipv6_session_source_refusal(p, prefix, ue_ipv4).is_some()
+        };
+        let ue4 = Some(Ipv4Addr::new(10, 45, 0, 42));
+        for (src, want) in [
+            ("2001:db8:7:1::1", false),
+            ("2001:db8:7:1:a:b:c:d", false),
+            ("fe80::1", false),
+            ("febf::1", false),
+            ("::", false),
+            ("2001:db8:7:2::1", true),
+            ("fec0::1", true),
+            ("::1", true),
+            ("ff02::2", true),
+        ] {
+            assert_eq!(refused(&v6(src), None), want, "IPv6 from {src}");
+        }
+        assert!(refused(&v6("2001:db8:7:1::1")[..39], None), "39 octets");
+        assert!(refused(&[0x60], None), "one octet");
+        assert!(refused(&v4, None), "IPv4 on an IPv6-only session");
+        assert!(
+            !refused(&v4, ue4),
+            "IPv4 on an IPv4v6 session: the IPv4 check's"
+        );
+        assert!(refused(&[0x50; 40], ue4), "version 5");
+        assert!(refused(&[], ue4), "empty");
+    }
+
+    /// Abuse cases for the wire-reachable readers this PR touches (#2392-#2396):
+    /// every truncation of crafted packets (extension headers, fragments, short
+    /// IHL), random packets, random and truncated Flow Descriptions, and
+    /// truncated or random SDF Filter / UE IP Address IE values. None may panic;
+    /// whatever reads as a 5-tuple is matched against compiled IPv4 and IPv6
+    /// rules and checked as an IPv6 session's uplink. Deterministic (xorshift).
+    #[test]
+    fn malformed_packets_descriptions_and_ies_never_panic_2396() {
+        let mut state = 0x2396_2392_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let v6 = |next_header: u8, ext: &[u8]| {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, next_header, 64];
+            p.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+            p.extend_from_slice(&[
+                0x20, 0x01, 0x0d, 0xb8, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+            ]);
+            p.extend_from_slice(ext);
+            p.extend_from_slice(&[0x13, 0x88, 0x9c, 0x40, 0, 8, 0, 0]);
+            p
+        };
+        let mut v4 = vec![0x45, 0, 0, 28, 0, 0, 0x20, 0, 64, 17, 0, 0];
+        v4.extend_from_slice(&[
+            10, 45, 0, 42, 198, 51, 100, 1, 0x13, 0x88, 0x9c, 0x40, 0, 8, 0, 0,
+        ]);
+        let seeds: Vec<Vec<u8>> = vec![
+            v4.clone(),
+            [&[0x4F][..], &v4[1..]].concat(),
+            [&[0x41][..], &v4[1..]].concat(),
+            v6(17, &[]),
+            v6(0, &[17, 0, 1, 4, 0, 0, 0, 0]),
+            v6(60, &[44, 0, 1, 4, 0, 0, 0, 0, 6, 0, 0, 1, 0, 0, 0, 1]),
+            v6(44, &[60, 0, 0, 8, 0, 0, 0, 1, 17, 0xff, 0, 0]),
+            v6(43, &[51, 0xff, 0, 0, 0, 0, 0, 0]),
+            v6(51, &[17, 0xff, 0, 0, 0, 0, 0, 0]),
+            v6(0, &[0, 0, 1, 4, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 0]),
+        ];
+        let rules: Vec<nextgcore_ipfw::IpfwRule> = [
+            "permit out 17 from 198.51.100.1 5000 to assigned",
+            "permit out ip from 2001:db8::/32 to assigned",
+            "permit out 6 from 2001:db8::/32 1-65535 to 10.45.0.0/16",
+        ]
+        .iter()
+        .filter_map(|d| nextgcore_ipfw::compile_rule(d).ok())
+        .collect();
+        let prefix = UeIpv6Prefix::new("2001:db8:7:1::".parse().unwrap(), 64);
+        let exercise = |pkt: &[u8]| {
+            let tuple = PacketTuple::from_ip_packet(pkt);
+            let _ = describe_tuple(tuple.as_ref());
+            if let Some(t) = &tuple {
+                for r in &rules {
+                    let _ = t.matches_rule(r);
+                }
+            }
+            let _ = ipv6_session_source_refusal(pkt, prefix, None);
+            let _ = describe_ipv6(pkt);
+        };
+        for seed in &seeds {
+            for len in 0..=seed.len() {
+                exercise(&seed[..len]);
+            }
+        }
+        for _ in 0..20_000 {
+            let seed = &seeds[(next() % seeds.len() as u64) as usize];
+            let mut pkt = seed.clone();
+            for _ in 0..(next() % 6) {
+                let at = (next() % pkt.len() as u64) as usize;
+                pkt[at] = next() as u8;
+            }
+            pkt.truncate((next() % (pkt.len() as u64 + 1)) as usize);
+            exercise(&pkt);
+            let random: Vec<u8> = (0..next() % 80).map(|_| next() as u8).collect();
+            exercise(&random);
+        }
+
+        let words = [
+            "permit",
+            "deny",
+            "out",
+            "in",
+            "17",
+            "6",
+            "ip",
+            "256",
+            "from",
+            "to",
+            "assigned",
+            "any",
+            "2001:db8::/32",
+            "2001:db8::/129",
+            "10.0.0.0/8",
+            "10.0.0.0/33",
+            "5000",
+            "0",
+            "0-0",
+            "1-2",
+            "2-1",
+            "65535",
+            "65536",
+            "5000,6000",
+            "-",
+            "/",
+            "::",
+            "!",
+            "frag",
+            "",
+        ];
+        let valid = "permit out 17 from 2001:db8::/32 5000-5010 to assigned 40000";
+        for len in 0..=valid.len() {
+            let _ = nextgcore_ipfw::compile_rule(&valid[..len]);
+        }
+        for _ in 0..20_000 {
+            let n = next() % 12;
+            let d: Vec<&str> = (0..n)
+                .map(|_| words[(next() % words.len() as u64) as usize])
+                .collect();
+            let _ = nextgcore_ipfw::compile_rule(&d.join(" "));
+        }
+
+        let mut sdf = vec![0x01 | 0x02 | 0x04 | 0x08 | 0x10, 0];
+        sdf.extend_from_slice(&(valid.len() as u16).to_be_bytes());
+        sdf.extend_from_slice(valid.as_bytes());
+        sdf.extend_from_slice(&[0xb8, 0xfc, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 7]);
+        let ue_ip = [
+            &[0x01 | 0x02 | 0x08][..],
+            &[10, 45, 0, 42],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[4],
+        ]
+        .concat();
+        for len in 0..=sdf.len() {
+            let _ = crate::n4_build::ParsedSdfFilter::parse(&sdf[..len]);
+        }
+        for len in 0..=ue_ip.len() {
+            let _ = crate::n4_build::ParsedUeIpAddr::parse(&ue_ip[..len]);
+        }
+        for _ in 0..20_000 {
+            let random: Vec<u8> = (0..next() % 48).map(|_| next() as u8).collect();
+            let _ = crate::n4_build::ParsedSdfFilter::parse(&random);
+            if let Ok(ue) = crate::n4_build::ParsedUeIpAddr::parse(&random) {
+                if let Some(p) = UeIpv6Prefix::of(&ue) {
+                    let _ = p.contains(Ipv6Addr::LOCALHOST);
+                }
+            }
+        }
+    }
+
     // -- matches_rule tests --
 
     #[test]
@@ -7022,6 +7744,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.proto = 17; // UDP — mismatch with TCP
@@ -7036,6 +7759,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let rule = nextgcore_ipfw::IpfwRule::default(); // proto=0 = any
         assert!(tuple.matches_rule(&rule));
@@ -7049,6 +7773,7 @@ mod tests {
             protocol: 17,
             src_port: 5000,
             dst_port: 80,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.ipv4_src = true;
@@ -7076,6 +7801,7 @@ mod tests {
             protocol: 17,
             src_port: 5000,
             dst_port: 8080,
+            ipv6: None,
         };
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         // Port range 80-8080 (inclusive)
@@ -7271,8 +7997,8 @@ mod tests {
             qer_ids: qers.into(),
             urr_ids: Vec::new(),
             outer_header_removal: None,
-            sdf_rule: None,
-            qfi: None,
+            sdf_rules: None,
+            qfis: Vec::new(),
         };
         *session.pdrs.write().unwrap() = vec![
             pdr(1, &[1, 2]),
@@ -7351,8 +8077,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
-            qfi: None,
+            sdf_rules: None,
+            qfis: Vec::new(),
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -7360,6 +8086,7 @@ mod tests {
             protocol: 6,
             src_port: 1,
             dst_port: 80,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
@@ -7378,8 +8105,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: Some(rule),
-            qfi: None,
+            sdf_rules: Some(vec![rule]),
+            qfis: Vec::new(),
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -7387,6 +8114,7 @@ mod tests {
             protocol: 17,
             src_port: 5060,
             dst_port: 5060,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
@@ -7406,8 +8134,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: Some(rule),
-                qfi: None,
+                sdf_rules: Some(vec![rule]),
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -7417,8 +8145,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None, // wildcard
-                qfi: None,
+                sdf_rules: None, // wildcard
+                qfis: Vec::new(),
             },
         ]);
         // TCP packet — doesn't match UDP SDF rule, falls through to wildcard
@@ -7428,6 +8156,7 @@ mod tests {
             protocol: 6,
             src_port: 1000,
             dst_port: 80,
+            ipv6: None,
         };
         let result = session.match_pdr_with_packet(SRC_INTF_ACCESS, Some(&pkt), None);
         assert!(result.is_some());
@@ -7445,8 +8174,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
-                qfi: None,
+                sdf_rules: None,
+                qfis: Vec::new(),
             },
             DataPlanePdr {
                 pdr_id: 1,
@@ -7456,8 +8185,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
-                qfi: None,
+                sdf_rules: None,
+                qfis: Vec::new(),
             },
         ]);
         // Should match pdr_id=2 first (it's at index 0) even though higher precedence number
@@ -7477,8 +8206,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
-            qfi: None,
+            sdf_rules: None,
+            qfis: Vec::new(),
         }]);
         let result = session.match_pdr_with_packet(SRC_INTF_CORE, None, None);
         assert!(result.is_none());
@@ -7579,8 +8308,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
-            qfi: None,
+            sdf_rules: None,
+            qfis: Vec::new(),
         }]);
         session.fars.write().unwrap().insert(
             2,
@@ -7637,8 +8366,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: None,
-            qfi: None,
+            sdf_rules: None,
+            qfis: Vec::new(),
         }]);
         // A Core PDR is invisible to an Access (uplink) lookup.
         assert!(session
@@ -7824,8 +8553,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
-                qfi: Some(5),
+                sdf_rules: None,
+                qfis: vec![5],
             },
             DataPlanePdr {
                 pdr_id: 2,
@@ -7835,8 +8564,8 @@ mod tests {
                 qer_ids: Default::default(),
                 urr_ids: vec![],
                 outer_header_removal: None,
-                sdf_rule: None,
-                qfi: None,
+                sdf_rules: None,
+                qfis: Vec::new(),
             },
         ]);
         // Packet with QFI 9 must skip the QFI=5 PDR and hit the wildcard
@@ -7859,8 +8588,8 @@ mod tests {
             qer_ids: Default::default(),
             urr_ids: vec![],
             outer_header_removal: None,
-            sdf_rule: Some(rule),
-            qfi: None,
+            sdf_rules: Some(vec![rule]),
+            qfis: Vec::new(),
         }]);
         // Without packet info an SDF-filtered PDR must NOT match
         assert!(session
@@ -8190,8 +8919,8 @@ mod tests {
                 qer_ids: vec![0x55].into(),
                 urr_ids: Vec::new(),
                 outer_header_removal: Some(0),
-                sdf_rule: None,
-                qfi: None,
+                sdf_rules: None,
+                qfis: Vec::new(),
             },
         );
         session.pdr_teids.write().unwrap().insert(0x55, 0x833);

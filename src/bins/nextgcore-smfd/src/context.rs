@@ -1146,6 +1146,12 @@ pub struct HandoverInfo {
     /// - #583, an EPS→5GS handover: the EPS bearers' EBIs (TS 23.502 §4.11.1.2.2.2 step 12);
     /// - #982, an intra-5GS N2 handover: the QFIs forwarded (TS 23.502 §4.9.1.3.2 step 11d).
     pub forwarding_ids: Vec<u8>,
+    /// #2395: the dedicated EPS bearers an EPS→5GS preparation installed a QoS flow for
+    /// at step 6 (uplink PDR and QER `0x10 + EBI`). Execution gives these, and only
+    /// these, a downlink PDR naming that QER, and CANCELLED removes these: a bearer the
+    /// preparation did not see (activated after it) has no such QER at the UPF, and a
+    /// PDR naming it is refused (TS 29.244 §6.3.3.3).
+    pub dedicated_ebis: Vec<u8>,
 }
 
 /// Charging info
@@ -1208,6 +1214,10 @@ pub struct SmfSess {
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
+    /// #2395: the EBIs whose dedicated QoS flow has a downlink PDR (`0x30 + EBI`) at the
+    /// UPF, as an EPS→5GS execution installed them. A split PDU session (#582) moves
+    /// these PDRs with an Update PDR, which names a PDR the UPF must hold.
+    pub dedicated_dl_ebis: Vec<u8>,
     /// SBI features
     pub smpolicycontrol_features: u64,
     /// SMF N4 TEID
@@ -1390,6 +1400,7 @@ impl SmfSess {
             sm_data: SmData::default(),
             epc: false,
             dc_tunnel_fars: Vec::new(),
+            dedicated_dl_ebis: Vec::new(),
             smpolicycontrol_features: 0,
             smf_n4_teid: 0,
             sgw_s5c_teid: 0,

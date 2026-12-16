@@ -56,8 +56,8 @@ fn pdr(pdr_id: u16, source_interface: u8, far_id: u32) -> DataPlanePdr {
         qer_ids: Default::default(),
         urr_ids: Vec::new(),
         outer_header_removal: Some(0),
-        sdf_rule: None,
-        qfi: None,
+        sdf_rules: None,
+        qfis: Vec::new(),
     }
 }
 
@@ -95,6 +95,7 @@ async fn i_upf_with_ue(ue: Option<Ipv4Addr>) -> Rig {
         SEID,
         0x11450,
         ue,
+        None,
         UL_TEID,
         DL_TEID,
         SocketAddr::new(IpAddr::V4(gnb_ip), GTPU_PORT),
@@ -526,7 +527,7 @@ async fn an_n9_g_pdu_its_core_pdr_misses_is_dropped_not_reflected_to_the_psa() {
     let session = r.dp.sessions.find_by_seid(SEID).unwrap();
     for p in session.pdrs.write().unwrap().iter_mut() {
         if p.pdr_id == 2 {
-            p.qfi = Some(5);
+            p.qfis = vec![5];
         }
     }
     let dl = PduSessionContainer::dl(QFI);

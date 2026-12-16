@@ -1243,6 +1243,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         sess.handover.prepared = false;
         sess.handover.target_dl_known = false;
         sess.handover.forwarding_ids.clear();
+        sess.handover.dedicated_ebis = dedicated.iter().map(|b| b.ebi).collect();
     }
     sess.handover.n3_ul_pdr_id = Some(N3_UL_PDR_ID);
     sess.handover.data_forwarding_not_possible = forwarding.not_possible();
@@ -1812,6 +1813,8 @@ async fn handle_completed_inner(
         .as_ref()
         .map(|s| s.handover.forwarding_ids.clone())
         .unwrap_or_default();
+    // The dedicated flows given a downlink PDR (`0x30 + EBI`) by the switch.
+    let mut dedicated_dl_ebis: Vec<u8> = Vec::new();
     let switched = if was_eps {
         // (rule index, whether the bearer has a downlink rule): #619 installs no downlink
         // PDR/FAR for a bearer without a downlink filter, so none is removed for it.
@@ -1822,12 +1825,26 @@ async fn handle_completed_inner(
                 .map(|b| (b.eps_rule_index, !downlink_filters(b).is_empty()))
                 .collect()
         });
+        // #2395: the bearers the preparation gave a QoS flow (QER `0x10 + EBI`), not "every
+        // bearer but the first": a bearer activated after the preparation has no QER at
+        // the UPF, the target NG-RAN was not told of it, and a PDR naming its QER would
+        // be refused with the whole switch.
         let (ue_ip, dedicated_dl) = sess.as_ref().map_or((None, Vec::new()), |s| {
-            let bearers = session_bearers(s);
-            let default_ebi = bearers.first().map(|b| b.ebi);
-            let dedicated = bearers
+            let prepared = &s.handover.dedicated_ebis;
+            let dedicated = session_bearers(s)
                 .iter()
-                .filter(|b| Some(b.ebi) != default_ebi)
+                .filter(|b| {
+                    let ok = prepared.contains(&b.ebi);
+                    if !ok && b.eps_rule_index != 0 {
+                        log::warn!(
+                            "COMPLETED for ref={sm_context_ref}: dedicated EBI {} was activated \
+                             after the preparation and has no QoS flow, so its downlink \
+                             stays on the default flow",
+                            b.ebi
+                        );
+                    }
+                    ok
+                })
                 .filter_map(|b| {
                     let filters = downlink_filters(b);
                     if filters.is_empty() {
@@ -1845,6 +1862,7 @@ async fn handle_completed_inner(
                 .collect();
             (s.ipv4_addr.map(|a| a.octets()), dedicated)
         });
+        dedicated_dl_ebis = dedicated_dl.iter().map(|(ebi, _)| *ebi).collect();
         pfcp_switch_to_ngran(
             smf_n4_seid,
             upf_seid,
@@ -1882,6 +1900,7 @@ async fn handle_completed_inner(
         sess.handover.eps_to_5gs = false;
         sess.handover.n3_ul_pdr_id = None;
         sess.handover.forwarding_ids.clear();
+        sess.handover.dedicated_ebis.clear();
         // The UE is CONNECTED on the target and the downlink FAR forwards to it, so the
         // user plane is ACTIVATED whatever it was before -- including after the source's
         // AN release DEACTIVATED it mid-handover (#805, the #738 ordering). Left
@@ -1891,6 +1910,7 @@ async fn handle_completed_inner(
             // The PDN connection is a PDU session now; its S5/S8 leg was released above.
             sess.epc = false;
             sess.establishment_accept_sent = true;
+            sess.dedicated_dl_ebis = dedicated_dl_ebis.clone();
         }
         // #2291: in place, the fields set above.
         if let Ok(ctx) = smf_self().read() {
@@ -1900,10 +1920,12 @@ async fn handle_completed_inner(
                 s.handover.eps_to_5gs = false;
                 s.handover.n3_ul_pdr_id = None;
                 s.handover.forwarding_ids.clear();
+                s.handover.dedicated_ebis.clear();
                 s.up_cnx_state = context::UpCnxState::Activated;
                 if was_eps {
                     s.epc = false;
                     s.establishment_accept_sent = true;
+                    s.dedicated_dl_ebis = dedicated_dl_ebis.clone();
                 }
             });
         }
@@ -1966,12 +1988,11 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
     if let Some(mut sess) = sess {
         if sess.handover.eps_to_5gs {
             if let Some(upf_seid) = crate::lookup_upf_seid(sm_context_ref) {
-                let bearers = session_bearers(&sess);
-                let dedicated: Vec<u8> = bearers.iter().skip(1).map(|b| b.ebi).collect();
+                // #2395: what step 6 installed, not "every bearer but the first".
                 if let Err(e) = pfcp_remove_n3_uplink(
                     crate::smf_n4_seid_for(sm_context_ref),
                     upf_seid,
-                    &dedicated,
+                    &sess.handover.dedicated_ebis,
                     &sess.handover.forwarding_ids,
                 )
                 .await
@@ -2370,14 +2391,20 @@ mod tests {
     }
 
     fn seed_dedicated_gbr_bearer_with(pgw_c_teid: u32, dl_filter: &str) {
+        seed_gbr_bearer(pgw_c_teid, DEDICATED_EBI, dl_filter);
+    }
+
+    /// A dedicated GBR bearer `ebi` (QFI = EBI) on the PDN connection at `pgw_c_teid`,
+    /// with the downlink packet filter `dl_filter`.
+    fn seed_gbr_bearer(pgw_c_teid: u32, ebi: u8, dl_filter: &str) {
         let handle = smf_self();
         let ctx = handle.read().unwrap();
         let sess = ctx
             .sess_find_by_teid(pgw_c_teid)
             .expect("the PDN connection");
         let mut bearer = ctx.bearer_add(sess.id).expect("a bearer slot");
-        bearer.ebi = DEDICATED_EBI;
-        bearer.qfi = DEDICATED_EBI;
+        bearer.ebi = ebi;
+        bearer.qfi = ebi;
         bearer.qos = context::Qos {
             index: 1,
             arp_priority_level: 2,
@@ -3847,6 +3874,179 @@ mod tests {
         reference
     }
 
+    /// **#2395, on a real upfd (its library, in process).** A dedicated bearer activated
+    /// between the preparation and the execution of an EPS→5GS handover got no QoS flow
+    /// at step 6 (no QER `0x10 + EBI`), and the target NG-RAN was not told of it. The
+    /// execution switched with a downlink PDR for every bearer but the first, so it
+    /// created PDR `0x30 + EBI` naming that QER, which upfd refuses (TS 29.244
+    /// §6.3.3.3: "Rule creation/modification Failure") with the whole switch: the
+    /// handover failed 504. Now the execution installs the bearers step 6 prepared, the
+    /// late one's downlink staying on the default flow, and the switch is accepted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_bearer_activated_after_the_preparation_does_not_fail_the_switch_2395() {
+        const LATE_EBI: u8 = 7;
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        let upf = crate::tests::iupf_e2e_tests::upf(37).await;
+        let _n4 = crate::pfcp_path::stand_in::real_upf(([127, 0, 0, 1], 0).into(), upf.pfcp).await;
+        crate::context::smf_context_init(64, 256, 512);
+        let (s5, pgw_c, _) = establish_pdn(Some(&pco_with_psi(5))).await;
+        seed_dedicated_gbr_bearer(pgw_c.0);
+        use base64::Engine as _;
+        let created = handle_create(&serde_json::json!({
+            "supi": format!("imsi-{IMSI}"),
+            "hoState": "PREPARING",
+            "ueEpsPdnConnection": base64::engine::general_purpose::STANDARD.encode(pdn_connection(pgw_c)),
+        }))
+        .await;
+        assert_eq!(created.status, 201, "step 6 on the real UPF");
+        let reference =
+            serde_json::from_str::<serde_json::Value>(created.http.content.as_deref().unwrap())
+                .unwrap()["smContextRef"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        seed_gbr_bearer(
+            pgw_c.0,
+            LATE_EBI,
+            "permit out 17 from 198.51.100.8 to assigned",
+        );
+        assert_eq!(
+            handle_prepared(&reference, &ho_ack_transfer()).await.status,
+            200
+        );
+        let completed = handle_completed(&reference, None).await;
+        let upf_seid = crate::lookup_upf_seid(&reference).expect("the N4 session");
+        let mut pdrs = Vec::new();
+        for _ in 0..100 {
+            pdrs = upf
+                .dp
+                .sessions
+                .find_by_seid(upf_seid)
+                .map(|s| {
+                    let mut ids: Vec<u16> =
+                        s.pdrs.read().unwrap().iter().map(|p| p.pdr_id).collect();
+                    ids.sort_unstable();
+                    ids
+                })
+                .unwrap_or_default();
+            if pdrs.contains(&dedicated_dl_pdr_id(DEDICATED_EBI)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let installed = smf_self()
+            .read()
+            .ok()
+            .and_then(|ctx| ctx.sess_find_by_sm_context_ref(&reference))
+            .map(|s| s.dedicated_dl_ebis);
+        s5.close();
+        assert_eq!(completed.status, 200, "the switch is accepted");
+        assert!(
+            pdrs.contains(&dedicated_dl_pdr_id(DEDICATED_EBI)),
+            "the prepared bearer's downlink PDR: {pdrs:x?}"
+        );
+        assert!(
+            !pdrs.contains(&dedicated_dl_pdr_id(LATE_EBI)),
+            "none for the late bearer: {pdrs:x?}"
+        );
+        assert_eq!(installed, Some(vec![DEDICATED_EBI]));
+    }
+
+    /// **#2395, on a real upfd (its library, in process).** A split PDU session (#582)
+    /// split, split again over a moved secondary tunnel, then collapsed by a path switch:
+    /// each modification now updates PDR 0x36 (and FAR 0x71 once it exists) instead of
+    /// removing and creating the same rule id (TS 29.244 §6.3.3.2), and the UPF ends each
+    /// step with the dedicated flow on the right tunnel and the default flow on its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_split_pdu_session_moves_its_flows_on_a_real_upf_2395() {
+        const MN: (u32, [u8; 4]) = (0x0000_A001, [10, 1, 2, 3]);
+        const SN: (u32, [u8; 4]) = (0x0000_B002, [10, 7, 7, 7]);
+        const SN2: (u32, [u8; 4]) = (0x0000_B003, [10, 7, 7, 8]);
+        const TARGET: (u32, [u8; 4]) = (0x0000_C103, [10, 9, 9, 9]);
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        let upf = crate::tests::iupf_e2e_tests::upf(38).await;
+        let _n4 = crate::pfcp_path::stand_in::real_upf(([127, 0, 0, 1], 0).into(), upf.pfcp).await;
+        crate::context::smf_context_init(64, 256, 512);
+        let (s5, pgw_c, _) = establish_pdn(Some(&pco_with_psi(5))).await;
+        let reference = moved_session_with_a_dedicated_flow(pgw_c).await;
+        let upf_seid = crate::lookup_upf_seid(&reference).expect("the N4 session");
+        // (FAR 2's tunnel, FAR 0x71's tunnel, PDR 0x36's FAR) at the UPF's data plane.
+        let state = || {
+            let s = upf.dp.sessions.find_by_seid(upf_seid)?;
+            let fars = s.fars.read().unwrap();
+            let tunnel = |id: u32| {
+                fars.get(&id).and_then(|f| match (f.ohc_teid, f.ohc_addr) {
+                    (Some(t), Some(std::net::IpAddr::V4(a))) => Some((t, a.octets())),
+                    _ => None,
+                })
+            };
+            let pdr = s
+                .pdrs
+                .read()
+                .unwrap()
+                .iter()
+                .find(|p| p.pdr_id == dedicated_dl_pdr_id(DEDICATED_EBI))
+                .and_then(|p| p.far_id);
+            Some((tunnel(2), tunnel(0x71), pdr))
+        };
+        let settled = |want: (Option<(u32, [u8; 4])>, Option<(u32, [u8; 4])>, Option<u32>)| {
+            let state = &state;
+            async move {
+                let mut got = None;
+                for _ in 0..100 {
+                    got = state();
+                    if got == Some(want) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                got
+            }
+        };
+        let split = |additional: (u32, [u8; 4])| {
+            split_indication((MN, &[5]), &[(additional, &[DEDICATED_EBI])])
+        };
+
+        let first = crate::an_initiated_modification(&reference, &split(SN)).await;
+        let after_split = settled((Some(MN), Some(SN), Some(0x71))).await;
+        let again = crate::an_initiated_modification(&reference, &split(SN2)).await;
+        let after_again = settled((Some(MN), Some(SN2), Some(0x71))).await;
+        let switched = crate::pfcp_session_modify(
+            crate::smf_n4_seid_for(&reference),
+            upf_seid,
+            TARGET.0,
+            TARGET.1,
+        )
+        .await;
+        let after_switch = settled((Some(TARGET), None, Some(2))).await;
+        s5.close();
+
+        assert_eq!(first.status, 200, "split");
+        assert_eq!(
+            after_split,
+            Some((Some(MN), Some(SN), Some(0x71))),
+            "the dedicated flow on FAR 0x71 toward the SN, the default flow on the MN"
+        );
+        assert_eq!(again.status, 200, "split again");
+        assert_eq!(
+            after_again,
+            Some((Some(MN), Some(SN2), Some(0x71))),
+            "FAR 0x71 moved to the new SN tunnel"
+        );
+        assert!(switched.is_ok(), "the path switch: {switched:?}");
+        assert_eq!(
+            after_switch,
+            Some((Some(TARGET), None, Some(2))),
+            "collapsed onto FAR 2 at the target, FAR 0x71 removed"
+        );
+    }
+
     /// #582, TS 38.413 §8.2.5.2: a Modify Indication for a split PDU session (dual
     /// connectivity) installs the additional NG-U tunnel at the UPF -- a FAR of its own, the
     /// flows it carries re-pointed at it -- and the Modify Confirm Transfer confirms those
@@ -3929,10 +4129,43 @@ mod tests {
                 && n4_has(&mods[0], 3, &ohc(SN)),
             "Create FAR 0x71 → the SN tunnel"
         );
+        let pdr_36 = [0x00, 0x38, 0x00, 0x02, 0x00, 0x36];
+        let far_71 = [0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 0x71];
         assert!(
-            n4_has(&mods[0], 15, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x36])
-                && n4_has(&mods[0], 1, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 0x71]),
-            "the dedicated flow's DL PDR 0x36 re-created on FAR 0x71"
+            n4_has(&mods[0], 9, &pdr_36) && n4_has(&mods[0], 9, &far_71),
+            "the dedicated flow's DL PDR 0x36 updated onto FAR 0x71"
+        );
+        // #2395, TS 29.244 §6.3.3.2: no Remove and Create of one rule id in a message.
+        assert!(
+            !n4_has(&mods[0], 15, &pdr_36) && !n4_has(&mods[0], 1, &pdr_36),
+            "PDR 0x36 is neither removed nor created"
+        );
+
+        // #2395: the same split indicated again, its secondary tunnel moved: FAR 0x71 is
+        // updated, not removed and created again.
+        const SN2: (u32, [u8; 4]) = (0x0000_B003, [10, 7, 7, 8]);
+        upf.clear_seen();
+        let resp = crate::an_initiated_modification(
+            &reference,
+            &split_indication((MN, &[5]), &[(SN2, &[DEDICATED_EBI])]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        let mods = upf.modification_bodies();
+        assert_eq!(mods.len(), 1, "one N4 Session Modification");
+        assert!(
+            n4_has(&mods[0], 10, &far_71) && n4_has(&mods[0], 10, &ohc(SN2)),
+            "Update FAR 0x71 → the moved SN tunnel"
+        );
+        assert!(
+            !n4_has(&mods[0], 16, &far_71) && !n4_has(&mods[0], 3, &far_71),
+            "FAR 0x71 is neither removed nor created"
+        );
+        assert!(
+            n4_has(&mods[0], 9, &pdr_36)
+                && !n4_has(&mods[0], 15, &pdr_36)
+                && !n4_has(&mods[0], 1, &pdr_36),
+            "PDR 0x36 updated, neither removed nor created"
         );
 
         // Back to one tunnel.
@@ -3955,9 +4188,10 @@ mod tests {
             "Remove FAR 0x71"
         );
         assert!(
-            n4_has(&mods[0], 1, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 2])
+            n4_has(&mods[0], 9, &pdr_36)
+                && n4_has(&mods[0], 9, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 2])
                 && !n4_has(&mods[0], 3, &[0x00, 0x6C]),
-            "PDR 0x36 back on FAR 2, no tunnel FAR created"
+            "PDR 0x36 updated back onto FAR 2, no tunnel FAR created"
         );
         s5.close();
     }
@@ -4014,10 +4248,15 @@ mod tests {
             n4_has(&mods[0], 16, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 0x71]),
             "Remove FAR 0x71"
         );
+        let pdr_36 = [0x00, 0x38, 0x00, 0x02, 0x00, 0x36];
         assert!(
-            n4_has(&mods[0], 15, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x36])
-                && n4_has(&mods[0], 1, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 2]),
-            "the dedicated flow's DL PDR 0x36 re-created on FAR 2"
+            n4_has(&mods[0], 9, &pdr_36)
+                && n4_has(&mods[0], 9, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 2]),
+            "the dedicated flow's DL PDR 0x36 updated onto FAR 2"
+        );
+        assert!(
+            !n4_has(&mods[0], 15, &pdr_36) && !n4_has(&mods[0], 1, &pdr_36),
+            "#2395: PDR 0x36 is neither removed nor created"
         );
         assert!(sess().dc_tunnel_fars.is_empty(), "no longer split");
 

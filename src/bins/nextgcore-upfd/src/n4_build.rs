@@ -1221,6 +1221,10 @@ impl ParsedFTeid {
 pub struct ParsedUeIpAddr {
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
+    /// The UE's IPv6 prefix length (TS 29.244 §8.2.62): 64 less the IPv6 Prefix
+    /// Delegation Bits when IPv6D is set, the IPv6 Prefix Length when IP6PL is,
+    /// otherwise the default /64. A field of 0 ("determined by the local
+    /// configuration") is the default /64 too. 0 with no IPv6 address.
     pub ipv6_prefix_len: u8,
     pub source: bool,      // SD=0: source (uplink)
     pub destination: bool, // SD=1: destination (downlink)
@@ -1237,6 +1241,7 @@ impl ParsedUeIpAddr {
         let v4 = (flags & 0x02) != 0;
         let sd = (flags & 0x04) != 0; // Source/Destination
         let ipv6d = (flags & 0x08) != 0; // IPv6 prefix delegated
+        let ip6pl = (flags & 0x40) != 0; // IPv6 Prefix Length present
 
         let mut cursor = &data[1..];
 
@@ -1263,12 +1268,27 @@ impl ParsedUeIpAddr {
             None
         };
 
-        let ipv6_prefix_len = if ipv6d && !cursor.is_empty() {
-            cursor[0]
-        } else if v6 {
-            64 // default prefix length
-        } else {
+        // #2396: octet r (IPv6D) is the number of bits delegated relative to the
+        // default /64, so a /60 is "4"; octet s (IP6PL, only without IPv6D) is the
+        // prefix length itself. Octet r used to be taken for the length.
+        let ipv6_prefix_len = if !v6 {
             0
+        } else if ipv6d {
+            match cursor.first() {
+                None => return Err("UE IP Address: IPv6D set, no Prefix Delegation Bits"),
+                Some(0) => 64,
+                Some(&bits) if bits <= 64 => 64 - bits,
+                Some(_) => return Err("UE IP Address: more than 64 Prefix Delegation Bits"),
+            }
+        } else if ip6pl {
+            match cursor.first() {
+                None => return Err("UE IP Address: IP6PL set, no IPv6 Prefix Length"),
+                Some(0) => 64,
+                Some(&len) if len <= 128 => len,
+                Some(_) => return Err("UE IP Address: IPv6 Prefix Length above 128"),
+            }
+        } else {
+            64
         };
 
         Ok(Self {
@@ -1550,9 +1570,13 @@ pub struct ParsedPdi {
     pub local_f_teid: Option<ParsedFTeid>,
     pub network_instance: Option<String>,
     pub ue_ip_address: Option<ParsedUeIpAddr>,
-    pub qfi: Option<u8>,
-    /// Flow description from the first SDF Filter IE (3GPP TS 29.212 IPFilterRule)
-    pub sdf_flow_description: Option<String>,
+    /// Every QFI IE of the PDI, in order: "Several IEs with the same IE type may be
+    /// present to provision a list of QFIs" (TS 29.244 Table 7.5.2.2-2). A packet
+    /// carrying any of them matches; none means any QFI.
+    pub qfis: Vec<u8>,
+    /// #2392: every SDF Filter IE of the PDI, in order. A packet matches the PDI
+    /// if it matches any of them (TS 29.244 Table 7.5.2.2-2 NOTE 4).
+    pub sdf_filters: Vec<ParsedSdfFilter>,
     /// #2208: the Source Interface Type (3GPP Interface Type IE 160, TS 29.244
     /// §8.2.118, Table 7.5.2.2-2), its 6-bit value: 11-14 N3, 15/21/23 N9.
     pub source_interface_type: Option<u8>,
@@ -1592,30 +1616,82 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         pdi.ue_ip_address = Some(ParsedUeIpAddr::parse(&ie.value)?);
     }
 
-    // QFI
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::QFI) {
-        if !ie.value.is_empty() {
-            pdi.qfi = Some(ie.value[0]);
-        }
-    }
+    // Every QFI, not the first one only (Table 7.5.2.2-2: a list of QFIs). The QFI
+    // is the low 6 bits of the octet (§8.2.89).
+    pdi.qfis = ParsedIe::find_all_ies(&ies, pfcp_ie::QFI)
+        .iter()
+        .filter_map(|ie| ie.value.first().map(|q| q & 0x3F))
+        .collect();
 
-    // SDF Filter - extract flow description string
-    // SDF Filter IE format: Flags (2 bytes) + Flow Description Length (2 bytes) + Flow Description
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::SDF_FILTER) {
-        if ie.value.len() >= 4 {
-            let flags = ie.value[0];
-            // Bit 0 (FD) = Flow Description present
-            if flags & 0x01 != 0 {
-                let fd_len = u16::from_be_bytes([ie.value[2], ie.value[3]]) as usize;
-                if ie.value.len() >= 4 + fd_len {
-                    pdi.sdf_flow_description =
-                        Some(String::from_utf8_lossy(&ie.value[4..4 + fd_len]).to_string());
-                }
-            }
-        }
-    }
+    // #2392: every SDF Filter, not the first one only (Table 7.5.2.2-2 NOTE 4).
+    pdi.sdf_filters = ParsedIe::find_all_ies(&ies, pfcp_ie::SDF_FILTER)
+        .iter()
+        .map(|ie| ParsedSdfFilter::parse(&ie.value))
+        .collect();
 
     Ok(pdi)
+}
+
+/// One SDF Filter IE of a PDI (TS 29.244 §8.2.5), as received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSdfFilter {
+    /// Octet 5: FD, TTC, SPI, FL, BID and SMMII (bits 1 to 6).
+    pub flags: u8,
+    /// The Flow Description (TS 29.212 §5.4.2 IPFilterRule), when FD is set and
+    /// the IE holds all of it.
+    pub flow_description: Option<String>,
+    /// The SDF Filter ID, when BID is set and the IE holds it: a bidirectional
+    /// SDF filter (§5.2.1A.3), defined once per session with its Flow
+    /// Description and then named by this ID alone.
+    pub sdf_filter_id: Option<u32>,
+}
+
+impl ParsedSdfFilter {
+    /// FD (§8.2.5, octet 5 bit 1): a Flow Description is present.
+    pub const FD: u8 = 0x01;
+    /// TTC, SPI, FL and SMMII (bits 2, 3, 4 and 6): further fields a packet is to
+    /// match (ToS Traffic Class, Security Parameter Index, Flow Label, (S)RTP
+    /// multiplexed media), none of which upfd matches on (#2394). BID (bit 5)
+    /// only names the filter.
+    pub const UNMATCHED_FIELDS: u8 = 0x02 | 0x04 | 0x08 | 0x20;
+    /// BID (§8.2.5, octet 5 bit 5): a bidirectional SDF filter, with an SDF
+    /// Filter ID.
+    pub const BID: u8 = 0x10;
+
+    /// The value of an SDF Filter IE: octet 5 holds the flags, octet 6 is spare,
+    /// then with FD a 2-octet length and the Flow Description.
+    pub fn parse(value: &[u8]) -> Self {
+        let flags = value.first().copied().unwrap_or(0);
+        let flow_description = (flags & Self::FD != 0)
+            .then(|| {
+                let len = usize::from(u16::from_be_bytes([*value.get(2)?, *value.get(3)?]));
+                let fd = value.get(4..4 + len)?;
+                Some(String::from_utf8_lossy(fd).into_owned())
+            })
+            .flatten();
+        // The SDF Filter ID follows the Flow Description, ToS Traffic Class (2
+        // octets), Security Parameter Index (4) and Flow Label (3) each present
+        // (Figure 8.2.5-1).
+        let sdf_filter_id = (flags & Self::BID != 0)
+            .then(|| {
+                let mut at = 2;
+                if flags & Self::FD != 0 {
+                    at += 2 + usize::from(u16::from_be_bytes([*value.get(2)?, *value.get(3)?]));
+                }
+                at += [(0x02, 2), (0x04, 4), (0x08, 3)]
+                    .iter()
+                    .filter(|(flag, _)| flags & flag != 0)
+                    .map(|(_, len)| len)
+                    .sum::<usize>();
+                Some(u32::from_be_bytes(value.get(at..at + 4)?.try_into().ok()?))
+            })
+            .flatten();
+        Self {
+            flags,
+            flow_description,
+            sdf_filter_id,
+        }
+    }
 }
 
 /// Parse Create FAR IE
@@ -3110,8 +3186,8 @@ mod tests {
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 0);
         assert_eq!(
-            pdi.sdf_flow_description.as_deref(),
-            Some("permit out ip from any to any")
+            flow_descriptions(&pdi),
+            vec![Some("permit out ip from any to any")]
         );
     }
 
@@ -3132,7 +3208,12 @@ mod tests {
 
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 1);
-        assert!(pdi.sdf_flow_description.is_none());
+        assert_eq!(
+            pdi.sdf_filters.len(),
+            1,
+            "the filter is kept, with no description"
+        );
+        assert_eq!(flow_descriptions(&pdi), vec![None]);
     }
 
     #[test]
@@ -3149,7 +3230,8 @@ mod tests {
         pdi_data.extend_from_slice(&[0x01, 0x00]); // flags only, no length
 
         let pdi = parse_pdi(&pdi_data).unwrap();
-        assert!(pdi.sdf_flow_description.is_none()); // graceful: not enough bytes
+        // graceful: not enough bytes for the description it announces
+        assert_eq!(flow_descriptions(&pdi), vec![None]);
     }
 
     #[test]
@@ -3157,7 +3239,7 @@ mod tests {
         let flow = "permit out 17 from 10.0.0.1 to 10.0.0.2 80";
         let pdi_data = build_pdi_ie_with_sdf(0, flow);
         let pdi = parse_pdi(&pdi_data).unwrap();
-        assert_eq!(pdi.sdf_flow_description.as_deref(), Some(flow));
+        assert_eq!(flow_descriptions(&pdi), vec![Some(flow)]);
     }
 
     #[test]
@@ -3170,7 +3252,79 @@ mod tests {
 
         let pdi = parse_pdi(&pdi_data).unwrap();
         assert_eq!(pdi.source_interface, 0);
-        assert!(pdi.sdf_flow_description.is_none());
+        assert!(pdi.sdf_filters.is_empty());
+    }
+
+    /// The Flow Description of each SDF Filter of `pdi`, in order.
+    fn flow_descriptions(pdi: &ParsedPdi) -> Vec<Option<&str>> {
+        pdi.sdf_filters
+            .iter()
+            .map(|f| f.flow_description.as_deref())
+            .collect()
+    }
+
+    /// **#2392.** A PDI with several SDF Filter IEs keeps every one, in order
+    /// (TS 29.244 Table 7.5.2.2-2 NOTE 4: the PDI matches a packet matching any).
+    /// Before, only the first was read.
+    #[test]
+    fn every_sdf_filter_of_a_pdi_is_read_2392() {
+        let first = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let second = "permit out 6 from 203.0.113.9 443 to assigned";
+        let mut pdi_data = build_pdi_ie_with_sdf(1, first);
+        let sdf_value = build_sdf_filter_ie_value(second);
+        pdi_data.extend_from_slice(&pfcp_ie::SDF_FILTER.to_be_bytes());
+        pdi_data.extend_from_slice(&(sdf_value.len() as u16).to_be_bytes());
+        pdi_data.extend_from_slice(&sdf_value);
+
+        let pdi = parse_pdi(&pdi_data).unwrap();
+        assert_eq!(flow_descriptions(&pdi), vec![Some(first), Some(second)]);
+    }
+
+    /// Every QFI IE of a PDI is read, in order, its low 6 bits (TS 29.244 Table
+    /// 7.5.2.2-2: a list of QFIs; §8.2.89). Before, only the first was read.
+    #[test]
+    fn every_qfi_of_a_pdi_is_read_2392() {
+        let mut pdi_data = build_pdi_ie_with_sdf(1, "permit out ip from any to assigned");
+        for q in [5u8, 0xC6] {
+            pdi_data.extend_from_slice(&pfcp_ie::QFI.to_be_bytes());
+            pdi_data.extend_from_slice(&1u16.to_be_bytes());
+            pdi_data.push(q);
+        }
+        assert_eq!(parse_pdi(&pdi_data).unwrap().qfis, vec![5, 6]);
+    }
+
+    /// The SDF Filter ID of a bidirectional SDF filter (BID), after the fields
+    /// present before it (Figure 8.2.5-1): with a Flow Description, alone, and
+    /// after a ToS Traffic Class and a Flow Label. BID with the ID cut short, and
+    /// no BID, read no ID.
+    #[test]
+    fn the_sdf_filter_id_of_a_bidirectional_filter_is_read_2392() {
+        let fd = b"permit out 17 from 198.51.100.1 to assigned";
+        let mut with_fd = vec![0x11, 0];
+        with_fd.extend_from_slice(&(fd.len() as u16).to_be_bytes());
+        with_fd.extend_from_slice(fd);
+        with_fd.extend_from_slice(&7u32.to_be_bytes());
+        let f = ParsedSdfFilter::parse(&with_fd);
+        assert_eq!(f.sdf_filter_id, Some(7));
+        assert_eq!(
+            f.flow_description.as_deref().map(str::as_bytes),
+            Some(&fd[..])
+        );
+
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x10, 0, 0, 0, 1, 2]).sdf_filter_id,
+            Some(0x102)
+        );
+        let ttc_fl = [0x1A, 0, 0xB8, 0xFC, 0, 0, 1, 0, 0, 0, 9];
+        assert_eq!(ParsedSdfFilter::parse(&ttc_fl).sdf_filter_id, Some(9));
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x10, 0, 0, 0, 1]).sdf_filter_id,
+            None
+        );
+        assert_eq!(
+            ParsedSdfFilter::parse(&[0x00, 0, 0, 0, 0, 1]).sdf_filter_id,
+            None
+        );
     }
 
     // -- Uplink F-TEID allocation round-trip (CH / teid==0 request) --
@@ -3259,6 +3413,44 @@ mod tests {
         // Bit1 (0x01) = V4 (was previously asserting the swapped 0x02 bug).
         assert_ne!(flags & 0x01, 0, "response F-TEID must carry IPv4 (V4=Bit1)");
         assert_eq!(&fteid_val[5..9], &upf_n3.octets());
+    }
+
+    /// **#2396: the UE's IPv6 prefix length, TS 29.244 §8.2.62.** Octet r (IPv6D)
+    /// is the bits delegated relative to /64 ("if /60 IPv6 prefix is used, the
+    /// value shall be set to 4"), octet s (IP6PL) the length itself, and neither
+    /// means /64; a field of 0 is left to the local configuration, /64 here. Octet
+    /// r used to be taken for the length, so a /60 read as a /4.
+    #[test]
+    fn the_ue_ipv6_prefix_length_is_read_as_8_2_62_defines_it_2396() {
+        let v6 = |flags: u8, tail: &[u8]| {
+            let mut v = vec![flags];
+            v.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]);
+            v.extend_from_slice(tail);
+            ParsedUeIpAddr::parse(&v).map(|u| u.ipv6_prefix_len)
+        };
+        assert_eq!(v6(0x01, &[]), Ok(64), "V6 alone: /64");
+        assert_eq!(v6(0x01 | 0x08, &[4]), Ok(60), "IPv6D, 4 bits: /60");
+        assert_eq!(v6(0x01 | 0x08, &[8]), Ok(56), "IPv6D, 8 bits: /56");
+        assert_eq!(
+            v6(0x01 | 0x08, &[0]),
+            Ok(64),
+            "IPv6D, 0: local configuration"
+        );
+        assert!(v6(0x01 | 0x08, &[65]).is_err(), "IPv6D, more than 64 bits");
+        assert!(v6(0x01 | 0x08, &[]).is_err(), "IPv6D with no octet r");
+        assert_eq!(v6(0x01 | 0x40, &[72]), Ok(72), "IP6PL 72: /72");
+        assert_eq!(v6(0x01 | 0x40, &[128]), Ok(128), "IP6PL 128: one address");
+        assert_eq!(
+            v6(0x01 | 0x40, &[0]),
+            Ok(64),
+            "IP6PL 0: local configuration"
+        );
+        assert!(v6(0x01 | 0x40, &[129]).is_err(), "IP6PL above 128");
+        assert_eq!(
+            ParsedUeIpAddr::parse(&[0x02, 10, 45, 0, 2]).map(|u| u.ipv6_prefix_len),
+            Ok(0),
+            "no IPv6 address"
+        );
     }
 
     /// upfd-03: TS 29.244 §8.2.62 Fig 8.2.62-1 — octet-5 Bit7 (0x40) = IP6PL

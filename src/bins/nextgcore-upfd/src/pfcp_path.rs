@@ -548,6 +548,11 @@ impl ApplyWaitStats {
 
 /// Event sent to data plane when PFCP session is created/modified/deleted
 #[derive(Debug, Clone)]
+// One event per accepted PFCP session request, moved once through the channel to
+// the data plane; the modification is the common one, so boxing it would allocate
+// for most events to shrink the rare ones (clippy `large_enum_variant`, crossed
+// when the modification gained `refiltered_pdrs`).
+#[allow(clippy::large_enum_variant)]
 pub enum PfcpSessionEvent {
     /// Session established - create forwarding rules
     SessionEstablished {
@@ -555,6 +560,8 @@ pub enum PfcpSessionEvent {
         smf_seid: u64,
         /// UE IPv4 address assigned
         ue_ipv4: Option<Ipv4Addr>,
+        /// #2396: the UE's IPv6 prefix, the downlink lookup key of IPv6 packets
+        ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
         /// Uplink TEID (UPF receives from gNB)
         ul_teid: u32,
         /// Downlink TEID (UPF sends to gNB)
@@ -585,7 +592,8 @@ pub enum PfcpSessionEvent {
         /// Updated gNB address
         gnb_addr: Option<Ipv4Addr>,
         /// Rule ids to detach, applied BEFORE the creates so a modification that
-        /// removes and re-creates the same id ends with the new rule (§7.5.4).
+        /// removes and re-creates the same id ends with the new rule (see
+        /// `held_after` for the order).
         removed_pdr_ids: Vec<u16>,
         removed_far_ids: Vec<u32>,
         removed_qer_ids: Vec<u32>,
@@ -613,6 +621,10 @@ pub enum PfcpSessionEvent {
         drop_buffered: bool,
         /// DL tunnel endpoint before this modification (TEID, gNB address)
         old_dl_tunnel: Option<(u32, Ipv4Addr)>,
+        /// The SDF filters, compiled, of each PDR the message does not touch that
+        /// names a bidirectional SDF filter the message redefines (TS 29.244
+        /// §5.2.1A.3, [`crate::session_apply::BidSdfFilters`]).
+        refiltered_pdrs: Vec<(u16, crate::session_apply::CompiledSdfFilters)>,
     },
     /// Session deleted - remove forwarding rules
     SessionDeleted {
@@ -1122,6 +1134,57 @@ fn note_first_rule_failure(slot: &mut Option<N4Failure>, rule: crate::n4_build::
     }
 }
 
+/// #2394: the first PDR of `pdrs` (`(PDR ID, its PDI if the IE carries one)`)
+/// whose SDF filters this UP function cannot apply
+/// ([`crate::session_apply::sdf_rules_of`]), as the Failed Rule ID of a "Rule
+/// creation/modification Failure" (TS 29.244 §6.3.2.3, §6.3.3.3).
+fn first_unappliable_pdr<'a>(
+    pdrs: impl IntoIterator<Item = (u16, Option<&'a crate::n4_build::ParsedPdi>)>,
+    from: SocketAddr,
+) -> Option<crate::n4_build::FailedRule> {
+    pdrs.into_iter().find_map(|(pdr_id, pdi)| {
+        let e = crate::session_apply::sdf_rules_of(pdi?).err()?;
+        log::warn!("PDR {pdr_id} from {from}: {e}; the request is refused");
+        Some(crate::n4_build::FailedRule::Pdr(pdr_id))
+    })
+}
+
+/// #2395: whether the PDR `(PDR ID, FAR ID, QER IDs, URR IDs)` (the IDs a Create
+/// PDR or an Update PDR carries) names a FAR, QER or URR the session would not
+/// hold; `far`, `qer` and `urr` tell which it would. Logged when it does.
+fn dangling_reference(
+    (pdr_id, far_id, qer_ids, urr_ids): (u16, Option<u32>, Option<&Vec<u32>>, Option<&Vec<u32>>),
+    far: impl Fn(u32) -> bool,
+    qer: impl Fn(u32) -> bool,
+    urr: impl Fn(u32) -> bool,
+    from: SocketAddr,
+) -> bool {
+    let missing = far_id
+        .filter(|id| !far(*id))
+        .map(|id| ("FAR", id))
+        .or_else(|| {
+            qer_ids
+                .into_iter()
+                .flatten()
+                .find(|id| !qer(**id))
+                .map(|id| ("QER", *id))
+        })
+        .or_else(|| {
+            urr_ids
+                .into_iter()
+                .flatten()
+                .find(|id| !urr(**id))
+                .map(|id| ("URR", *id))
+        });
+    if let Some((kind, id)) = missing {
+        log::warn!(
+            "PDR {pdr_id} from {from} names {kind} {id}, which the session does not hold; \
+             the request is refused"
+        );
+    }
+    missing.is_some()
+}
+
 /// Why a Session Modification is refused: a missing or faulty IE (its Cause and
 /// Offending IE), or a rule it could not create or modify (Failed Rule ID, #1154).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1264,6 +1327,8 @@ pub struct PfcpSessionInfo {
     pub cp_f_seid_ipv4: Option<Ipv4Addr>,
     pub cp_f_seid_ipv6: Option<std::net::Ipv6Addr>,
     pub ue_ipv4: Option<Ipv4Addr>,
+    /// #2396: the UE's IPv6 prefix (TS 29.244 §8.2.62).
+    pub ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
     pub ul_teid: u32,
     pub dl_teid: u32,
     pub gnb_addr: Option<Ipv4Addr>,
@@ -1308,22 +1373,39 @@ pub(crate) fn update_pdr_ue_ipv4(pdi: &crate::n4_build::ParsedPdi) -> Option<Ipv
         .filter(|ip| !ip.is_unspecified())
 }
 
+/// #2396: the UE IPv6 prefix a PDI names ([`update_pdr_ue_ipv4`]'s counterpart),
+/// an establishment's or the one an Update PDR moves the session to.
+pub(crate) fn pdi_ue_ipv6(
+    pdi: &crate::n4_build::ParsedPdi,
+) -> Option<crate::data_plane::UeIpv6Prefix> {
+    pdi.ue_ip_address
+        .as_ref()
+        .and_then(crate::data_plane::UeIpv6Prefix::of)
+}
+
 /// The FARs a Session Modification creates with a tunnel of their own (#619): each
-/// one a PDR created by the same message uses, and created with an Outer Header
-/// Creation.
+/// one a PDR the same message creates or updates uses, and created with an Outer
+/// Header Creation.
 ///
 /// That is #583's indirect forwarding tunnel (an Access PDR's FAR toward the target
-/// RAN) or a dedicated EPS bearer's S5/S8-U tunnel (a Core PDR's FAR toward the SGW,
-/// TS 23.401 §5.4.1). Neither is the session's downlink tunnel. A FAR created with no
-/// endpoint (FAR 2 buffering until the access side is known) is the session's, and
-/// its first Update sets the session's tunnel. The PFCP layer and the data plane
-/// both apply this one rule, each to its own store.
+/// RAN), a dedicated EPS bearer's S5/S8-U tunnel (a Core PDR's FAR toward the SGW,
+/// TS 23.401 §5.4.1), or a split PDU session's additional NG-U tunnel that an
+/// existing dedicated flow's PDR is moved onto with an Update PDR (#582; smfd updates
+/// that PDR rather than removing and creating it again, TS 29.244 §6.3.3.2). None is
+/// the session's downlink tunnel. A FAR created with no endpoint (FAR 2 buffering
+/// until the access side is known) is the session's, and its first Update sets the
+/// session's tunnel. The PFCP layer and the data plane both apply this one rule,
+/// each to its own store.
 pub(crate) fn own_tunnel_fars_created(
     created_pdrs: &[crate::n4_build::ParsedCreatePdr],
+    updated_pdrs: &[crate::n4_build::ParsedUpdatePdr],
     created_fars: &[crate::n4_build::ParsedCreateFar],
 ) -> std::collections::HashSet<u32> {
-    let used: std::collections::HashSet<u32> =
-        created_pdrs.iter().filter_map(|p| p.far_id).collect();
+    let used: std::collections::HashSet<u32> = created_pdrs
+        .iter()
+        .filter_map(|p| p.far_id)
+        .chain(updated_pdrs.iter().filter_map(|u| u.far_id))
+        .collect();
     created_fars
         .iter()
         .filter(|f| used.contains(&f.far_id))
@@ -1389,11 +1471,20 @@ pub struct SessionRuleIds {
     /// Each goes back to the pool once no PDR of the session detects on it, or
     /// with the session.
     pub held_teids: std::collections::HashSet<u32>,
+    /// The session's bidirectional SDF filters, and the PDRs naming them (TS
+    /// 29.244 §5.2.1A.3).
+    pub bid_sdf_filters: crate::session_apply::BidSdfFilters,
 }
 
 /// #1741: whether a Session Modification leaves `id` held: created by it, or held
-/// before it and not removed by it (TS 29.244 §7.5.4 applies removals, then creates,
-/// then updates). Lets an Update naming no rule be refused before anything is written.
+/// before it and not removed by it. Lets an Update naming no rule be refused before
+/// anything is written.
+///
+/// This UP function applies a message's removals, then its creates, then its
+/// updates. TS 29.244 §7.5.4 sets no order; §6.3.3.2 has the CP function never name
+/// one rule id twice in a message ("shall not include multiple updates ... for the
+/// same rule identified by the Rule ID"), and this order is the only reading that
+/// makes sense of a message that does (#2395).
 fn held_after<T: Copy + Eq + std::hash::Hash>(
     held: &std::collections::HashSet<T>,
     removed: &[T],
@@ -2614,13 +2705,8 @@ impl PfcpServer {
             log::warn!("Session Establishment from {src_addr} without PFCP association");
             let resp_payload =
                 build_failure_response(PfcpCause::NoEstablishedPfcpAssociation, None);
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                header.seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2646,13 +2732,8 @@ impl PfcpServer {
             );
             let resp_payload =
                 build_failure_response(PfcpCause::MandatoryIeMissing, Some(offending));
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                header.seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
@@ -2671,13 +2752,8 @@ impl PfcpServer {
                 log::warn!("Malformed CP F-SEID from {src_addr}: {e}");
                 let resp_payload =
                     build_failure_response(PfcpCause::MandatoryIeIncorrect, Some(pfcp_ie::F_SEID));
-                let response = self.build_response(
-                    pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                    header.seid,
-                    header.sequence_number,
-                    &resp_payload,
-                    true,
-                );
+                let response =
+                    self.establishment_refusal(header.seid, header.sequence_number, &resp_payload);
                 self.reply(&response, src_addr)
                     .await
                     .map_err(|e| format!("Send error: {e}"))?;
@@ -2723,13 +2799,8 @@ impl PfcpServer {
                             Some(pfcp_ie::CREATE_QER),
                         ),
                     };
-                    let response = self.build_response(
-                        pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                        smf_seid,
-                        header.sequence_number,
-                        &resp_payload,
-                        true,
-                    );
+                    let response =
+                        self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
                     self.reply(&response, src_addr)
                         .await
                         .map_err(|e| format!("Send error: {e}"))?;
@@ -2750,7 +2821,7 @@ impl PfcpServer {
         // skipped, so the session ran without that rule: a PDR that never matched,
         // a missing FAR, a URR that never reported.
         let mut malformed: Option<N4Failure> = None;
-        let create_pdrs = parse_rule_list(
+        let mut create_pdrs = parse_rule_list(
             &ies,
             pfcp_ie::CREATE_PDR,
             RuleIdPresence::Mandatory,
@@ -2774,17 +2845,83 @@ impl PfcpServer {
         if let Some(failure) = malformed {
             log::warn!("Session Establishment from {src_addr}: {failure:?} — rejecting");
             let resp_payload = failure.response_body();
-            let response = self.build_response(
-                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
-                smf_seid,
-                header.sequence_number,
-                &resp_payload,
-                true,
-            );
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
             return Ok(());
+        }
+
+        // #2394: a Create PDR whose SDF filter this UP function cannot apply refuses
+        // the establishment with "Rule creation/modification Failure" and its PDR
+        // ID, before anything is allocated: "discard all the received rules and not
+        // create any PFCP session context" (TS 29.244 §6.3.2.3). It used to be
+        // installed with the filter left out, matching every packet on its
+        // interface.
+        //
+        // TS 29.244 §5.2.1A.3: a PDR naming a bidirectional SDF filter by its ID
+        // alone is given the Flow Description another PDR of the request defines
+        // with that ID; an ID none defines is refused likewise.
+        let mut bid_sdf_filters = crate::session_apply::BidSdfFilters::default();
+        let bid_refusal = bid_sdf_filters
+            .apply(&[], create_pdrs.iter_mut().map(|p| (p.pdr_id, &mut p.pdi)))
+            .err();
+        if let Some(rule) = bid_refusal
+            .map(|(pdr_id, why)| {
+                log::warn!(
+                    "PDR {pdr_id} from {src_addr}: {why} (TS 29.244 §5.2.1A.3); the \
+                     request is refused"
+                );
+                crate::n4_build::FailedRule::Pdr(pdr_id)
+            })
+            .or_else(|| {
+                first_unappliable_pdr(
+                    create_pdrs.iter().map(|p| (p.pdr_id, Some(&p.pdi))),
+                    src_addr,
+                )
+            })
+        {
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
+        // #2395: and so does a Create PDR naming a FAR, QER or URR that no Create
+        // FAR, QER or URR of the request defines: the rule could not be applied as
+        // the CP function asked (TS 29.244 §6.3.2.3). Such a PDR used to run without
+        // it, for a QER unpoliced (`check_qer_gates` skips a QER it does not hold).
+        {
+            let far_ids: std::collections::HashSet<u32> =
+                create_fars.iter().map(|f| f.far_id).collect();
+            let qer_ids: std::collections::HashSet<u32> =
+                parsed_qers.iter().map(|q| q.qer_id).collect();
+            let urr_ids: std::collections::HashSet<u32> =
+                create_urrs.iter().map(|u| u.urr_id).collect();
+            let dangling = create_pdrs.iter().find(|p| {
+                dangling_reference(
+                    (p.pdr_id, p.far_id, Some(&p.qer_ids), Some(&p.urr_ids)),
+                    |id| far_ids.contains(&id),
+                    |id| qer_ids.contains(&id),
+                    |id| urr_ids.contains(&id),
+                    src_addr,
+                )
+            });
+            if let Some(p) = dangling {
+                let resp_payload = crate::n4_build::build_rule_failure_response(
+                    crate::n4_build::FailedRule::Pdr(p.pdr_id),
+                );
+                let response =
+                    self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+                self.reply(&response, src_addr)
+                    .await
+                    .map_err(|e| format!("Send error: {e}"))?;
+                return Ok(());
+            }
         }
 
         // Allocate UPF SEID
@@ -2793,6 +2930,7 @@ impl PfcpServer {
 
         // Parse Create PDRs
         let mut ue_ipv4: Option<Ipv4Addr> = None;
+        let mut ue_ipv6: Option<crate::data_plane::UeIpv6Prefix> = None;
         let mut ul_teid: u32 = 0;
         let mut created_pdrs = Vec::new();
         let mut parsed_pdrs = Vec::new();
@@ -2854,12 +2992,10 @@ impl PfcpServer {
                         let resp_payload = crate::n4_build::build_rule_failure_response(
                             crate::n4_build::FailedRule::Pdr(pdr.pdr_id),
                         );
-                        let response = self.build_response(
-                            pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                        let response = self.establishment_refusal(
                             smf_seid,
                             header.sequence_number,
                             &resp_payload,
-                            true,
                         );
                         self.reply(&response, src_addr)
                             .await
@@ -2901,12 +3037,10 @@ impl PfcpServer {
                             let resp_payload = crate::n4_build::build_rule_failure_response(
                                 crate::n4_build::FailedRule::Pdr(pdr.pdr_id),
                             );
-                            let response = self.build_response(
-                                pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+                            let response = self.establishment_refusal(
                                 smf_seid,
                                 header.sequence_number,
                                 &resp_payload,
-                                true,
                             );
                             self.reply(&response, src_addr)
                                 .await
@@ -2947,6 +3081,10 @@ impl PfcpServer {
                     ue_ipv4 = Some(addr);
                     log::debug!("UE IPv4: {addr}");
                 }
+            }
+            if let Some(p) = pdi_ue_ipv6(&pdr.pdi) {
+                ue_ipv6 = Some(p);
+                log::debug!("UE IPv6 prefix: {}/{}", p.prefix, p.len);
             }
 
             created_pdrs.push(CreatedPdr {
@@ -2989,7 +3127,7 @@ impl PfcpServer {
         // such PDR the last OHC stands, as before.
         if let Some((teid, addr)) = parsed_pdrs
             .iter()
-            .filter(|p| p.pdi.source_interface == 1 && p.pdi.sdf_flow_description.is_none())
+            .filter(|p| p.pdi.source_interface == 1 && p.pdi.sdf_filters.is_empty())
             .filter_map(|p| p.far_id)
             .find_map(|id| {
                 parsed_fars
@@ -3082,6 +3220,7 @@ impl PfcpServer {
             cp_f_seid_ipv4,
             cp_f_seid_ipv6,
             ue_ipv4,
+            ue_ipv6,
             ul_teid,
             dl_teid,
             gnb_addr,
@@ -3098,6 +3237,7 @@ impl PfcpServer {
                 srr_ids: parsed_srrs.iter().map(|r| r.srr_id).collect(),
                 pdr_teids,
                 held_teids: chosen_teids.into_iter().collect(),
+                bid_sdf_filters,
             },
             // #321: no bridge until the SMF configures one. An establishment
             // deliberately does not create an empty one — `Some(empty bridge)` and
@@ -3118,6 +3258,7 @@ impl PfcpServer {
             upf_seid,
             smf_seid,
             ue_ipv4,
+            ue_ipv6,
             ul_teid,
             dl_teid,
             gnb_addr,
@@ -3502,7 +3643,7 @@ impl PfcpServer {
         // The DL tunnel this session forwards on is whatever the LAST Outer Header
         // Creation on the message names, from a Create or an Update alike. Creates
         // are considered first so an Update in the same message wins, which is the
-        // order §7.5.4 applies them in.
+        // order this UP function applies them in (`held_after`).
         //
         // #583: except a FAR created together with an ACCESS-source PDR that uses it --
         // a tunnel relaying toward the access side (indirect data forwarding), whose
@@ -3516,7 +3657,12 @@ impl PfcpServer {
         // `DataPlaneSession::own_tunnel_fars`), so a later Update FAR on it moves that
         // FAR alone, and a move of the session's tunnel leaves it where it points. Which Updates move the session's tunnel therefore
         // depends on the session, and is decided under its lock below.
-        let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &created_fars);
+        //
+        // #2395: a FAR created together with an Update PDR that moves onto it is one
+        // too: smfd moves a split PDU session's dedicated flow onto an additional NG-U
+        // tunnel that way, not by removing and creating its PDR again (TS 29.244
+        // §6.3.3.2: no two operations on one Rule ID in a message).
+        let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &updated_pdrs, &created_fars);
         // #1450: and never a FAR toward the Core: that is an I-UPF's N9 tunnel to the
         // PSA, not a downlink.
         let tunnel_of = |far: &crate::n4_build::ParsedCreateFar| {
@@ -3622,10 +3768,11 @@ impl PfcpServer {
         // unknown SEID (TS 29.244 7.5.5, cause 65)
         //
         // The rule-id bookkeeping is updated in the SAME critical section, in
-        // §7.5.4's application order — remove, then create, then update — so a
+        // this UP function's order — remove, then create, then update (`held_after`) — so a
         // modification that removes and re-creates one id ends holding it, and an
         // Update naming a rule this session does not hold is caught HERE, before a
         // response claiming acceptance has been sent.
+        let mut refiltered_pdrs = Vec::new();
         let lookup = {
             let mut sessions = self.sessions.write().await;
             // #1682: an Update PDR's new F-TEID or UE IP address must not be another
@@ -3639,12 +3786,15 @@ impl PfcpServer {
                     let pdi = u.pdi.as_ref()?;
                     let teid = pdi.local_f_teid.as_ref().map(|f| f.teid);
                     let ue_ip = update_pdr_ue_ipv4(pdi);
+                    let ue_ipv6 = pdi_ue_ipv6(pdi);
                     sessions
                         .iter()
                         .filter(|(seid, _)| **seid != upf_seid)
                         .any(|(_, other)| {
                             teid.is_some_and(|t| other.rules.pdr_teids.values().any(|v| *v == t))
                                 || (ue_ip.is_some() && other.ue_ipv4 == ue_ip)
+                                || ue_ipv6
+                                    .is_some_and(|p| other.ue_ipv6.is_some_and(|o| o.overlaps(&p)))
                         })
                         .then_some(u.pdr_id)
                 })
@@ -3669,13 +3819,53 @@ impl PfcpServer {
                         );
                     }
                 } else {
+                    // #2394: a Create or Update PDR whose SDF filter this UP function
+                    // cannot apply refuses the modification, which then changes
+                    // nothing (§6.3.3.3). Judged once its bidirectional SDF filters
+                    // named by ID alone are given the session's definitions (TS
+                    // 29.244 §5.2.1A.3), on a copy kept only if the modification is
+                    // accepted; an ID the session does not define is refused too.
+                    let mut bid_sdf_filters = session.rules.bid_sdf_filters.clone();
+                    match bid_sdf_filters.apply(
+                        &removed_pdr_ids,
+                        created_pdrs
+                            .iter_mut()
+                            .map(|p| (p.pdr_id, &mut p.pdi))
+                            .chain(
+                                updated_pdrs
+                                    .iter_mut()
+                                    .filter_map(|u| Some((u.pdr_id, u.pdi.as_mut()?))),
+                            ),
+                    ) {
+                        Ok(refiltered) => refiltered_pdrs = refiltered,
+                        Err((pdr_id, why)) => {
+                            log::warn!(
+                                "PDR {pdr_id} on SEID {upf_seid:#x}: {why} (TS 29.244 \
+                                 §5.2.1A.3); refused"
+                            );
+                            note_first_rule_failure(
+                                &mut failure,
+                                crate::n4_build::FailedRule::Pdr(pdr_id),
+                            );
+                        }
+                    }
+                    if let Some(rule) = first_unappliable_pdr(
+                        created_pdrs
+                            .iter()
+                            .map(|p| (p.pdr_id, Some(&p.pdi)))
+                            .chain(updated_pdrs.iter().map(|u| (u.pdr_id, u.pdi.as_ref()))),
+                        src_addr,
+                    ) {
+                        note_first_rule_failure(&mut failure, rule);
+                    }
                     // #1741: every check that can reject the modification runs BEFORE
                     // anything is written. A rejected request leaves the PFCP session
                     // context "as if the PFCP Session Modification Request had not been
                     // received" (TS 29.244 §6.3.3, 29244-k00.txt:13687-13693), so the
                     // "no such rule" refusals below are judged against the rule set the
                     // message WOULD leave (held, minus its removals, plus its creates, in
-                    // §7.5.4's order), and only an accepted modification then writes it.
+                    // that order, see `held_after`), and only an accepted modification
+                    // then writes it.
                     // #1834: a TEID the CP function names itself in a Create PDR or
                     // an Update PDR must not be one the pool holds for another
                     // session (or for this message's own CHOOSE): that would route
@@ -3758,6 +3948,56 @@ impl PfcpServer {
                             );
                         }
                     }
+                    // #2395: every FAR, QER and URR a Create PDR or an Update PDR
+                    // names must be one the session holds once the message is
+                    // applied (§6.3.3.3); a PDR naming one it would not is refused
+                    // as a rule it cannot apply, and nothing is written.
+                    let refs =
+                        created_pdrs
+                            .iter()
+                            .map(|p| (p.pdr_id, p.far_id, Some(&p.qer_ids), Some(&p.urr_ids)))
+                            .chain(updated_pdrs.iter().map(|u| {
+                                (u.pdr_id, u.far_id, u.qer_ids.as_ref(), u.urr_ids.as_ref())
+                            }));
+                    let created_far_ids: Vec<u32> = created_fars.iter().map(|c| c.far_id).collect();
+                    let created_qer_ids: Vec<u32> = created_qers.iter().map(|c| c.qer_id).collect();
+                    let created_urr_ids: Vec<u32> = created_urrs.iter().map(|c| c.urr_id).collect();
+                    let rules = &session.rules;
+                    for r in refs {
+                        if dangling_reference(
+                            r,
+                            |id| {
+                                held_after(
+                                    &rules.far_ids,
+                                    &removed_far_ids,
+                                    created_far_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            |id| {
+                                held_after(
+                                    &rules.qer_ids,
+                                    &removed_qer_ids,
+                                    created_qer_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            |id| {
+                                held_after(
+                                    &rules.urr_ids,
+                                    &removed_urr_ids,
+                                    created_urr_ids.iter().copied(),
+                                    id,
+                                )
+                            },
+                            src_addr,
+                        ) {
+                            note_first_rule_failure(
+                                &mut failure,
+                                crate::n4_build::FailedRule::Pdr(r.0),
+                            );
+                        }
+                    }
                     for f in &mod_fars {
                         if !held_after(
                             &session.rules.far_ids,
@@ -3811,6 +4051,7 @@ impl PfcpServer {
                     }
 
                     if failure.is_none() {
+                        session.rules.bid_sdf_filters = bid_sdf_filters;
                         for id in &removed_far_ids {
                             session.rules.own_tunnel_far_ids.remove(id);
                         }
@@ -3897,7 +4138,7 @@ impl PfcpServer {
                             session.rules.srr_ids.insert(r.srr_id);
                         }
                         // #1682: which F-TEID each PDR detects on, and the session's UE IP
-                        // address, in §7.5.4's order (remove, create, update). Committed only
+                        // address, in `held_after`'s order (remove, create, update). Committed only
                         // for a modification that is accepted: a rejected one applies nothing
                         // (below), so recording its keys would refuse a later session the TEID
                         // or address this one never took.
@@ -3940,6 +4181,9 @@ impl PfcpServer {
                         for u in &updated_pdrs {
                             if let Some(ip) = u.pdi.as_ref().and_then(update_pdr_ue_ipv4) {
                                 session.ue_ipv4 = Some(ip);
+                            }
+                            if let Some(p) = u.pdi.as_ref().and_then(pdi_ue_ipv6) {
+                                session.ue_ipv6 = Some(p);
                             }
                         }
                     }
@@ -4164,6 +4408,7 @@ impl PfcpServer {
             send_end_marker,
             drop_buffered,
             old_dl_tunnel,
+            refiltered_pdrs,
         });
 
         // #2287: in effect before it is answered (TS 29.244 §6.3.3.3:
@@ -4583,7 +4828,7 @@ impl PfcpServer {
     }
 
     /// #1389 part 3: apply an establishment's or modification's SRR operations to
-    /// the per QoS flow monitor, in §7.5.4's order (remove, create, update).
+    /// the per QoS flow monitor, in `held_after`'s order (remove, create, update).
     /// Returns the stop reports of the monitoring that ended.
     fn apply_srrs(
         &self,
@@ -5690,6 +5935,25 @@ impl PfcpServer {
     }
 
     /// Build PFCP response message
+    /// A Session Establishment Response refusing the request: the Node ID, which
+    /// Table 7.5.3.1-1 makes mandatory in every one ("M"), then `body` (the Cause
+    /// and its Offending IE or Failed Rule ID). Every refusal goes through here,
+    /// so none leaves the Node ID out; the accepted response is
+    /// [`build_session_establishment_response`]'s.
+    fn establishment_refusal(&self, seid: u64, seq: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = crate::n4_build::PfcpMessageBuilder::new();
+        payload.add_node_id(&self.local_node_id);
+        let mut payload = payload.build();
+        payload.extend_from_slice(body);
+        self.build_response(
+            pfcp_type::SESSION_ESTABLISHMENT_RESPONSE,
+            seid,
+            seq,
+            &payload,
+            true,
+        )
+    }
+
     fn build_response(
         &self,
         msg_type: u8,
@@ -8815,6 +9079,100 @@ mod tests {
         );
     }
 
+    /// #2395: a FAR created with a tunnel in the message whose Update PDR moves a
+    /// dedicated flow's downlink onto it is that flow's tunnel, as one created with a
+    /// Create PDR is: smfd splits a PDU session over an additional NG-U tunnel that way
+    /// (#582), since TS 29.244 §6.3.3.2 has it never remove and create one PDR id in a
+    /// message. It does not move the session's downlink tunnel, and a later move of the
+    /// session's tunnel leaves it where it points.
+    #[tokio::test]
+    async fn a_tunnel_an_update_pdr_moves_onto_is_its_own_2395() {
+        const DEFAULT: (u32, [u8; 4]) = (0x0000_0A0A, [127, 58, 3, 1]);
+        const SECONDARY: (u32, [u8; 4]) = (0x0000_B102, [127, 58, 3, 2]);
+        const MOVED: (u32, [u8; 4]) = (0x0000_0C0C, [127, 58, 3, 12]);
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let far = |id: u32| {
+            dp.sessions
+                .find_by_seid(upf_seid)
+                .and_then(|s| s.fars.read().unwrap().get(&id).cloned())
+                .map(|f| (f.ohc_teid, f.ohc_addr.map(|a| a.to_string())))
+        };
+        let at =
+            |t: (u32, [u8; 4])| Some((Some(t.0), Some(std::net::Ipv4Addr::from(t.1).to_string())));
+        let session_tunnel = || async { server.sessions.read().await[&upf_seid].dl_teid };
+        let update_far = |id: u32, ohc: (u32, [u8; 4])| {
+            (pfcp_ie::UPDATE_FAR, forwarding_far(id, Some(ohc), true))
+        };
+        let flow = |far_id: u32| {
+            sdf_pdr_2392(
+                0x36,
+                50,
+                1,
+                &[sdf_filter_2392(
+                    "permit out 17 from 198.51.100.7 5004 to assigned",
+                )],
+                far_id,
+            )
+        };
+        let mut seq = 60;
+        let mut send = |ies: Vec<(u16, Vec<u8>)>| {
+            seq += 1;
+            let s = seq;
+            let smf = &smf;
+            async move { modify_2392(smf, addr, upf_seid, s, &ies).await }
+        };
+
+        // The default downlink (PDR 2, FAR 2 buffering), the session's tunnel set by
+        // Update FAR 2, then the dedicated flow's PDR 0x36 on FAR 2 too: what smfd's
+        // EPS→5GS execution leaves.
+        let resp = send(vec![
+            (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 100, 1, &[], 2)),
+            (pfcp_ie::CREATE_FAR, forwarding_far(2, None, false)),
+        ])
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = send(vec![update_far(2, DEFAULT)]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = send(vec![(pfcp_ie::CREATE_PDR, flow(2))]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(session_tunnel().await, DEFAULT.0);
+
+        // Split: FAR 0x71 toward the secondary node, PDR 0x36 updated onto it.
+        let resp = send(vec![
+            (
+                pfcp_ie::CREATE_FAR,
+                forwarding_far(0x71, Some(SECONDARY), false),
+            ),
+            (pfcp_ie::UPDATE_PDR, flow(0x71)),
+        ])
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            session_tunnel().await,
+            DEFAULT.0,
+            "the secondary tunnel does not move the session's"
+        );
+        assert_eq!(far(0x71), at(SECONDARY));
+        let ue = [10, 45, 0, 42];
+        let packet = ipv4_packet_2392(17, [198, 51, 100, 7], 5004, ue, 7000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &packet), Some(0x71));
+
+        // The session's tunnel moves: FAR 0x71 stays on the secondary node.
+        let resp = send(vec![update_far(2, MOVED)]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), at(MOVED));
+        assert_eq!(
+            far(0x71),
+            at(SECONDARY),
+            "the move must not overwrite the secondary tunnel"
+        );
+    }
+
     /// #619 review: a session ESTABLISHED with a dedicated bearer's downlink already in it
     /// (a restoration, or an SMF that sends the whole rule set at once) keeps that
     /// tunnel's endpoint when the session's tunnel moves, as one a modification created
@@ -8849,6 +9207,8 @@ mod tests {
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
         b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        // #2395: the URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let mut body = b.build();
         if dedicated_first {
             body.extend(downlink_rule(0x81, 0x81, Some(DEDICATED)));
@@ -9638,7 +9998,11 @@ mod tests {
             0x1605_ffff,
             &pdr,
             &far,
-            &[(pfcp_ie::CREATE_URR, urr.clone())],
+            // #2395: with the QER PDR 1 names.
+            &[
+                (pfcp_ie::CREATE_URR, urr.clone()),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+            ],
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -9737,7 +10101,11 @@ mod tests {
         let (server, smf, addr, _rx) = spawn_test_server().await;
         let pdr = pdr_body(1, 100, 1, 1, 1);
         let far = far_body(1, 0x02);
-        let urr = vec![(pfcp_ie::CREATE_URR, urr_body(1, None, Some(10), None))];
+        // #2395: the URR and QER PDR 1 names.
+        let urr = vec![
+            (pfcp_ie::CREATE_URR, urr_body(1, None, Some(10), None)),
+            (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+        ];
         let cases = short_pdr_references_1616(&pdr);
         assert_eq!(cases.len(), 24);
         for (seid, (name, _, short_pdr)) in (0x1616_0000u64..).zip(cases) {
@@ -10089,6 +10457,12 @@ mod tests {
                 .to_vec()
         };
         assert_eq!(qers(&dp), vec![1]);
+        // #2395: QER 2, for PDR 1 to name.
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(2, 5));
+        let resp = exchange(&smf, addr, &encode_pfcp(52, Some(upf_seid), 30, &b.build())).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
         let mut seq = 30u32;
         for (ids, want) in [
             (vec![Some(1u32), Some(2)], vec![1, 2]),
@@ -11895,7 +12269,7 @@ mod tests {
     }
 
     /// A create and a remove of the SAME id in one message must end holding the NEW
-    /// rule: §7.5.4 applies removals before creates, and getting that order wrong
+    /// rule: removals apply before creates (`held_after`), and getting that order wrong
     /// leaves the session with nothing.
     #[tokio::test]
     async fn a_remove_and_create_of_one_id_ends_with_the_new_rule() {
@@ -12347,6 +12721,9 @@ mod tests {
         });
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(
             response_cause(&resp),
@@ -12660,6 +13037,9 @@ mod tests {
             &pdr_body_on(1, 100, 1, 1, 1, 0x2000 + cp_seid as u32),
         );
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         let resp = exchange(smf, upf, &encode_pfcp(50, Some(0), 50, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         let after = server.sessions.read().await;
@@ -14328,6 +14708,7 @@ mod tests {
                 cp_f_seid_ipv4: None,
                 cp_f_seid_ipv6: None,
                 ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 7)),
+                ue_ipv6: None,
                 ul_teid: 0x100,
                 dl_teid: 0x200,
                 gnb_addr: Some(Ipv4Addr::new(127, 0, 0, 1)),
@@ -14836,6 +15217,8 @@ mod tests {
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
         b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        // #2395: the URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         b.add_tlv(pfcp_ie::CREATE_SRR, &srr_body(2, &[5, 7]));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -14917,6 +15300,9 @@ mod tests {
         });
         b.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body(1, 100, 1, 1, 1));
         b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        // #2395: the QER and URR PDR 1 names.
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 5));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
         b.add_tlv(pfcp_ie::CREATE_SRR, &srr_body(2, &[5]));
         let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
@@ -15382,5 +15768,2077 @@ mod tests {
             vec!["reply", "resend_cached", "send_request"],
             "a PFCP send outside the three helpers: route a response through reply()"
         );
+    }
+
+    // ================================================================
+    // #2392-#2396: the SDF filters of a PDI, on real PFCP bytes and real packets
+    // ================================================================
+
+    /// An SDF Filter IE value carrying the Flow Description `fd` (TS 29.244 §8.2.5:
+    /// FD, a spare octet, the 2-octet length, the description).
+    fn sdf_filter_2392(fd: &str) -> Vec<u8> {
+        let mut v = vec![0x01, 0x00];
+        v.extend_from_slice(&(fd.len() as u16).to_be_bytes());
+        v.extend_from_slice(fd.as_bytes());
+        v
+    }
+
+    /// A Create PDR body: PDR `pdr_id` at `precedence` on `source_interface`
+    /// (Access on `pdr_body`'s F-TEID 0x1234, as smfd's UL SDF PDRs share PDR 1's),
+    /// UE 10.45.0.42, one SDF Filter IE per entry of `filters`, toward FAR `far_id`.
+    fn sdf_pdr_2392(
+        pdr_id: u16,
+        precedence: u32,
+        source_interface: u8,
+        filters: &[Vec<u8>],
+        far_id: u32,
+    ) -> Vec<u8> {
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, source_interface);
+        if source_interface == crate::data_plane::SRC_INTF_ACCESS {
+            pdi.add_f_teid(&crate::n4_build::FTeid {
+                teid: 0x1234,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                ipv6: None,
+                choose: false,
+                choose_id: None,
+            });
+        }
+        pdi.add_ue_ip_address(
+            &crate::n4_build::UeIpAddress {
+                ipv4: Some(Ipv4Addr::new(10, 45, 0, 42)),
+                ipv6: None,
+                ipv6_prefix_len: 0,
+            },
+            source_interface == crate::data_plane::SRC_INTF_ACCESS,
+        );
+        for f in filters {
+            pdi.add_tlv(pfcp_ie::SDF_FILTER, f);
+        }
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_pdr_id(pdr_id);
+        b.add_u32(pfcp_ie::PRECEDENCE, precedence);
+        b.add_tlv(pfcp_ie::PDI, &pdi.build());
+        b.add_u32(pfcp_ie::FAR_ID, far_id);
+        b.build()
+    }
+
+    /// A Session Modification of `upf_seid` carrying the `(IE type, body)` pairs.
+    async fn modify_2392(
+        smf: &UdpSocket,
+        addr: SocketAddr,
+        upf_seid: u64,
+        seq: u32,
+        ies: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        for (t, body) in ies {
+            b.add_tlv(*t, body);
+        }
+        exchange(smf, addr, &encode_pfcp(52, Some(upf_seid), seq, &b.build())).await
+    }
+
+    /// A real IPv4 packet, protocol `proto` (6 or 17), `src`:`sport` to `dst`:`dport`.
+    fn ipv4_packet_2392(proto: u8, src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
+        let mut ip = vec![0u8; 40];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        let csum = crate::data_plane::ipv4_header_checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        ip[20..22].copy_from_slice(&sport.to_be_bytes());
+        ip[22..24].copy_from_slice(&dport.to_be_bytes());
+        ip
+    }
+
+    /// The FAR of the PDR a downlink `packet` matches in the data plane's session
+    /// `upf_seid`, by the downlink path's own match (`handle_downlink_packet`).
+    fn dl_far_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u32> {
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let tuple = crate::data_plane::PacketTuple::from_ip_packet(packet);
+        session
+            .match_pdr_with_packet(crate::data_plane::SRC_INTF_CORE, tuple.as_ref(), None)
+            .and_then(|(far_id, ..)| far_id)
+    }
+
+    /// The PDR an uplink `packet` on TEID 0x1234 matches in session `upf_seid`, by
+    /// the uplink path's own match (`handle_uplink_packet`).
+    fn ul_pdr_2392(dp: &crate::data_plane::DataPlane, upf_seid: u64, packet: &[u8]) -> Option<u16> {
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let tuple = crate::data_plane::PacketTuple::from_ip_packet(packet);
+        session
+            .match_tunnel_pdr(0x1234, tuple.as_ref(), None)
+            .map(|m| m.pdr_id)
+    }
+
+    /// **#2392.** A PDR with several SDF Filters matches a packet matching any of
+    /// them (TS 29.244 Table 7.5.2.2-2 NOTE 4), here the second: a dedicated bearer's
+    /// downlink PDR carries one filter per TFT component (smfd `downlink_rules`).
+    /// Before, only the first filter was read and such a packet fell through to the
+    /// session's default downlink, escaping the PDR's FAR, QER and URR.
+    #[tokio::test]
+    async fn a_packet_matching_the_second_sdf_filter_matches_the_pdr_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filters = [
+            sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned"),
+            sdf_filter_2392("permit out 6 from 203.0.113.9 443 to assigned"),
+        ];
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x20, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x21, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x20, 50, 1, &filters, 0x20),
+                ),
+                // The session's default downlink, below it.
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x21)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let second = ipv4_packet_2392(6, [203, 0, 113, 9], 443, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &second),
+            Some(0x20),
+            "a packet matching the second filter takes the PDR's FAR"
+        );
+        let first = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &first),
+            Some(0x20),
+            "and the first"
+        );
+        let neither = ipv4_packet_2392(6, [198, 51, 100, 1], 5000, ue, 40000);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &neither),
+            Some(0x21),
+            "a packet matching neither takes the default downlink"
+        );
+    }
+
+    /// **#2393.** An uplink PDR's SDF filter is swapped (TS 29.244 §5.2.1A.2A): the
+    /// flow description "permit out 17 from 198.51.100.1 5000 to assigned" is the
+    /// downlink form (TS 29.212 §5.4.2), so on an ACCESS PDR it matches the UE's
+    /// packets TO 198.51.100.1:5000, and nothing else. Before, it was compared as
+    /// received and matched only packets FROM 198.51.100.1:5000, which a UE does
+    /// not send: the uplink SDF PDR never matched its traffic.
+    #[tokio::test]
+    async fn an_uplink_sdf_filter_is_swapped_2393() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x22, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x22, 50, 0, &[filter], 0x22),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let to_remote = ipv4_packet_2392(17, ue, 40000, remote, 5000);
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &to_remote),
+            Some(0x22),
+            "the UE's packet to 198.51.100.1:5000 matches the uplink SDF PDR"
+        );
+        for (what, pkt) in [
+            (
+                "another port",
+                ipv4_packet_2392(17, ue, 40000, remote, 5001),
+            ),
+            (
+                "another host",
+                ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 2], 5000),
+            ),
+            ("TCP", ipv4_packet_2392(6, ue, 40000, remote, 5000)),
+            (
+                "the filter as received (from the remote end)",
+                ipv4_packet_2392(17, remote, 5000, ue, 40000),
+            ),
+        ] {
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &pkt),
+                Some(1),
+                "{what}: the session's default uplink PDR 1"
+            );
+        }
+    }
+
+    /// **#2393.** A downlink (CORE) PDR's filter is applied as is (§5.2.1A.2A): the
+    /// same flow description matches packets from 198.51.100.1:5000 to the UE.
+    #[tokio::test]
+    async fn a_downlink_sdf_filter_is_applied_as_is_2393() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x23, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x23, 50, 1, &[filter], 0x23),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let from_remote = ipv4_packet_2392(17, remote, 5000, ue, 40000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &from_remote), Some(0x23));
+        let swapped = ipv4_packet_2392(17, ue, 40000, remote, 5000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &swapped), None, "not swapped");
+    }
+
+    /// **#2392's class, for the QFI.** A PDI carrying several QFI IEs provisions a list
+    /// of QFIs (TS 29.244 Table 7.5.2.2-2: "Several IEs with the same IE type may be
+    /// present to provision a list of QFIs"), and an uplink G-PDU carrying any of them
+    /// matches the PDR. Before, only the first QFI was read, so a packet on the second
+    /// fell through to the session's other uplink PDR, its QER and URR.
+    #[tokio::test]
+    async fn a_packet_on_the_second_qfi_of_a_pdi_matches_the_pdr_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(
+            pfcp_ie::SOURCE_INTERFACE,
+            crate::data_plane::SRC_INTF_ACCESS,
+        );
+        pdi.add_f_teid(&crate::n4_build::FTeid {
+            teid: 0x1234,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+            ipv6: None,
+            choose: false,
+            choose_id: None,
+        });
+        pdi.add_u8(pfcp_ie::QFI, 5);
+        pdi.add_u8(pfcp_ie::QFI, 6);
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(0x40);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 50);
+        pdr.add_tlv(pfcp_ie::PDI, &pdi.build());
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            30,
+            &[(pfcp_ie::CREATE_PDR, pdr.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let session = dp.sessions.find_by_seid(upf_seid).expect("the session");
+        let packet = ipv4_packet_2392(17, [10, 45, 0, 42], 40000, [198, 51, 100, 1], 5000);
+        let tuple = crate::data_plane::PacketTuple::from_ipv4_packet(&packet);
+        let pdr_on = |qfi: u8| {
+            session
+                .match_tunnel_pdr(0x1234, tuple.as_ref(), Some(qfi))
+                .map(|m| m.pdr_id)
+        };
+        assert_eq!(pdr_on(5), Some(0x40), "the first QFI");
+        assert_eq!(pdr_on(6), Some(0x40), "the second QFI");
+        assert_eq!(pdr_on(7), Some(1), "another QFI takes PDR 1");
+    }
+
+    /// A bidirectional SDF Filter IE value (TS 29.244 §8.2.5, BID): with `fd`, its
+    /// definition under SDF Filter ID `id`; without, a reference to it by `id`
+    /// alone (§5.2.1A.3).
+    fn bid_filter_2392(id: u32, fd: Option<&str>) -> Vec<u8> {
+        let mut v = match fd {
+            Some(fd) => {
+                let mut v = sdf_filter_2392(fd);
+                v[0] |= 0x10;
+                v
+            }
+            None => vec![0x10, 0x00],
+        };
+        v.extend_from_slice(&id.to_be_bytes());
+        v
+    }
+
+    /// **#2392's class: a bidirectional SDF filter (TS 29.244 §5.2.1A.3).** The
+    /// CP function defines it once, with its Flow Description and SDF Filter ID 7,
+    /// in a downlink PDR, and an uplink PDR names it by ID 7 alone (here ahead of
+    /// the definition in the message). Each applies it by its own Source
+    /// Interface (§5.2.1A.2A): as is downlink, swapped uplink. Redefined by an
+    /// Update PDR of the downlink PDR, the uplink PDR the message does not touch
+    /// applies the new one ("shall apply any modification ... to all PDRs ...
+    /// making use of this SDF Filter"); with the defining PDR removed, the uplink
+    /// PDR keeps it and a new PDR can still name it. Before, a reference by ID was
+    /// refused (#2394), and before #2394 it was installed matching every packet.
+    #[tokio::test]
+    async fn a_bidirectional_sdf_filter_named_by_its_id_applies_in_both_directions_2392() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let at_5000 = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x30, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x31, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x31, 50, 0, &[bid_filter_2392(7, None)], 0x31),
+                ),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x30, 50, 1, &[bid_filter_2392(7, Some(at_5000))], 0x30),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let dl = |port| ipv4_packet_2392(17, remote, port, ue, 40000);
+        let ul = |port| ipv4_packet_2392(17, ue, 40000, remote, port);
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(5000)),
+            Some(0x30),
+            "downlink, as is"
+        );
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(5000)),
+            Some(0x31),
+            "uplink, swapped"
+        );
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(5001)),
+            Some(1),
+            "not another port"
+        );
+
+        // Redefined by an Update PDR of the downlink PDR.
+        let created = sdf_pdr_2392(
+            0x30,
+            50,
+            1,
+            &[bid_filter_2392(
+                7,
+                Some("permit out 17 from 198.51.100.1 6000 to assigned"),
+            )],
+            0x30,
+        );
+        let mut update = crate::n4_build::PfcpMessageBuilder::new();
+        update.add_pdr_id(0x30);
+        update.add_tlv(
+            pfcp_ie::PDI,
+            &ParsedIe::find_ie(&ParsedIe::parse_all(&created), pfcp_ie::PDI)
+                .unwrap()
+                .value,
+        );
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            11,
+            &[(pfcp_ie::UPDATE_PDR, update.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(dl_far_2392(&dp, upf_seid, &dl(6000)), Some(0x30));
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(6000)),
+            Some(0x31),
+            "the uplink PDR applies the new definition"
+        );
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(5000)),
+            Some(1),
+            "and no longer the old one"
+        );
+
+        // The defining PDR removed: the uplink PDR keeps the filter, and a new PDR
+        // names it.
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            12,
+            &[
+                (pfcp_ie::REMOVE_PDR, remove_body_u16(0x30)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x32, 50, 1, &[bid_filter_2392(7, None)], 0x30),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(ul_pdr_2392(&dp, upf_seid, &ul(6000)), Some(0x31));
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(6000)),
+            Some(0x30),
+            "PDR 0x32"
+        );
+        assert_eq!(dl_far_2392(&dp, upf_seid, &dl(5000)), None);
+        assert!(server.sessions.read().await[&upf_seid]
+            .rules
+            .pdr_ids
+            .contains(&0x32));
+    }
+
+    /// **TS 29.244 §5.2.1A.3, a redefinition reaches the PDR that defined the
+    /// filter first.** PDR 0x30 (downlink) defines SDF Filter ID 7 itself; a later
+    /// modification has PDR 0x31 (uplink) define ID 7 anew. "The UP function shall
+    /// apply any modification of a bidirectional SDF Filter to all PDRs of the
+    /// PFCP/N4 session making use of this SDF Filter": PDR 0x30 moves to the new
+    /// definition too. Before (PR review), a PDR that carried its own definition
+    /// kept it, so the one filter had two definitions in one session.
+    #[tokio::test]
+    async fn a_pdr_with_its_own_definition_follows_a_redefinition_2392() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let at = |port: u16| format!("permit out 17 from 198.51.100.1 {port} to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x30, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x30, 50, 1, &[bid_filter_2392(7, Some(&at(5000)))], 0x30),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let ue = [10, 45, 0, 42];
+        let remote = [198, 51, 100, 1];
+        let dl = |port| ipv4_packet_2392(17, remote, port, ue, 40000);
+        let ul = |port| ipv4_packet_2392(17, ue, 40000, remote, port);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &dl(5000)), Some(0x30));
+
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            11,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x31, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x31, 50, 0, &[bid_filter_2392(7, Some(&at(6000)))], 0x31),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &ul(6000)),
+            Some(0x31),
+            "uplink, new"
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(6000)),
+            Some(0x30),
+            "PDR 0x30 follows the redefinition"
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &dl(5000)),
+            None,
+            "and no longer applies its own first definition"
+        );
+    }
+
+    /// **TS 29.244 §5.2.1A.3, one ID defined twice in one message.** Two PDRs of
+    /// one modification giving SDF Filter ID 8 different Flow Descriptions ask for
+    /// one filter with two definitions: refused with "Rule creation/modification
+    /// Failure" naming the second, nothing applied. The same definition twice is
+    /// one filter, and accepted.
+    #[tokio::test]
+    async fn one_sdf_filter_id_defined_two_ways_in_a_message_is_refused_2392() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let at_5000 = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let at_6000 = "permit out 17 from 198.51.100.1 6000 to assigned";
+        let message = |second: &str| {
+            vec![
+                (pfcp_ie::CREATE_FAR, far_body(0x32, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x32, 50, 1, &[bid_filter_2392(8, Some(at_5000))], 0x32),
+                ),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x33, 50, 0, &[bid_filter_2392(8, Some(second))], 0x32),
+                ),
+            ]
+        };
+        let resp = modify_2392(&smf, addr, upf_seid, 10, &message(at_6000)).await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            (
+                PfcpCause::RuleCreationModificationFailure as u8,
+                Some(crate::n4_build::FailedRule::Pdr(0x33).encode_value())
+            )
+        );
+        let rules = server.sessions.read().await[&upf_seid].rules.clone();
+        assert!(!rules.pdr_ids.contains(&0x32) && !rules.far_ids.contains(&0x32));
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+
+        let resp = modify_2392(&smf, addr, upf_seid, 11, &message(at_5000)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let packet = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, [10, 45, 0, 42], 40000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &packet), Some(0x32));
+    }
+
+    /// **TS 29.244 §5.2.1A.3, an unknown SDF Filter ID.** A PDR naming an SDF Filter
+    /// ID the session (or the request) does not define is refused with "Rule
+    /// creation/modification Failure" naming the PDR, and nothing is applied
+    /// (§6.3.2.3, §6.3.3.3). An ID defined by an establishment is the session's
+    /// for later modifications; one no PDR names any more is forgotten.
+    #[tokio::test]
+    async fn an_unknown_sdf_filter_id_is_refused_2392() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let rule_failure = |pdr: u16| {
+            (
+                PfcpCause::RuleCreationModificationFailure as u8,
+                Some(crate::n4_build::FailedRule::Pdr(pdr).encode_value()),
+            )
+        };
+        let at_5000 = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let establishment = |filters: Vec<Vec<u8>>| {
+            vec![
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2392)),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(0x24, 50, 1, &filters, 1)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+        };
+        // An establishment naming ID 9, which none of its PDRs defines.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            20,
+            0x2392_0001,
+            &establishment(vec![bid_filter_2392(9, None)]),
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            rule_failure(0x24)
+        );
+        assert_eq!(node_id_of(&resp), Some(own_node_id(&server)), "the Node ID");
+        assert_eq!(server.sessions.read().await.len(), 1, "no session created");
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+
+        // One defining ID 7: a later modification names it.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            21,
+            0x2392_0002,
+            &establishment(vec![bid_filter_2392(7, Some(at_5000))]),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let _ = rx.recv().await;
+        let other = *server
+            .sessions
+            .read()
+            .await
+            .iter()
+            .find(|(_, s)| s.smf_seid == 0x2392_0002)
+            .expect("the session")
+            .0;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            other,
+            22,
+            &[(
+                pfcp_ie::CREATE_PDR,
+                sdf_pdr_2392(0x26, 60, 1, &[bid_filter_2392(7, None)], 1),
+            )],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let _ = rx.recv().await;
+
+        // A modification naming ID 9: refused, nothing applied.
+        let to_remote = ipv4_packet_2392(17, [10, 45, 0, 42], 40000, [198, 51, 100, 1], 5000);
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            23,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x25, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x25, 50, 0, &[bid_filter_2392(9, None)], 0x25),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            rule_failure(0x25)
+        );
+        let rules = server.sessions.read().await[&upf_seid].rules.clone();
+        assert!(!rules.pdr_ids.contains(&0x25) && !rules.far_ids.contains(&0x25));
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+        assert_eq!(ul_pdr_2392(&dp, upf_seid, &to_remote), Some(1));
+
+        // A definition in a refused modification (its PDR names FAR 0x99, which
+        // the session does not hold, #2395) is not kept.
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            30,
+            &[(
+                pfcp_ie::CREATE_PDR,
+                sdf_pdr_2392(0x29, 50, 1, &[bid_filter_2392(5, Some(at_5000))], 0x99),
+            )],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            rule_failure(0x29)
+        );
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            31,
+            &[(
+                pfcp_ie::CREATE_PDR,
+                sdf_pdr_2392(0x2A, 50, 1, &[bid_filter_2392(5, None)], 1),
+            )],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            rule_failure(0x2A)
+        );
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+
+        // ID 7 of a removed PDR no other PDR names is forgotten.
+        for (seq, ies) in [
+            (
+                24,
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x27, 50, 1, &[bid_filter_2392(7, Some(at_5000))], 1),
+                )],
+            ),
+            (25, vec![(pfcp_ie::REMOVE_PDR, remove_body_u16(0x27))]),
+        ] {
+            let resp = modify_2392(&smf, addr, upf_seid, seq, &ies).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+        }
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            26,
+            &[(
+                pfcp_ie::CREATE_PDR,
+                sdf_pdr_2392(0x28, 50, 1, &[bid_filter_2392(7, None)], 1),
+            )],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            rule_failure(0x28)
+        );
+    }
+
+    /// The Node ID IE value of a PFCP response, if it carries one.
+    fn node_id_of(resp: &[u8]) -> Option<Vec<u8>> {
+        let (_, body) = ParsedPfcpHeader::parse(resp).ok()?;
+        ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::NODE_ID).map(|ie| ie.value.to_vec())
+    }
+
+    /// The Node ID IE value `server` answers with (TS 29.244 §8.2.38).
+    fn own_node_id(server: &PfcpServer) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&server.local_node_id);
+        ParsedIe::find_ie(&ParsedIe::parse_all(&b.build()), pfcp_ie::NODE_ID)
+            .expect("a Node ID")
+            .value
+            .to_vec()
+    }
+
+    /// **PR review R1, MINOR 3.** Every Session Establishment Response carries the
+    /// Node ID, a refusal too: Table 7.5.3.1-1 makes it mandatory ("M") with no
+    /// condition. Refusals for a missing mandatory IE, a malformed CP F-SEID, a
+    /// Create PDR with no PDR ID, an SDF filter that cannot be applied (#2394) and a
+    /// PDR naming an undefined rule (#2395) each carry the UP function's Node ID;
+    /// before, none did.
+    #[tokio::test]
+    async fn every_establishment_refusal_carries_the_node_id() {
+        let (server, smf, addr, _rx, _dp, _upf_seid) = established_session().await;
+        let node_id = own_node_id(&server);
+        let mut no_f_seid = crate::n4_build::PfcpMessageBuilder::new();
+        no_f_seid.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        let resp = exchange(
+            &smf,
+            addr,
+            &encode_pfcp(50, Some(0), 40, &no_f_seid.build()),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::MandatoryIeMissing as u8);
+        assert_eq!(
+            node_id_of(&resp),
+            Some(node_id.clone()),
+            "a missing CP F-SEID"
+        );
+
+        let mut bad_f_seid = crate::n4_build::PfcpMessageBuilder::new();
+        bad_f_seid.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        bad_f_seid.add_tlv(pfcp_ie::F_SEID, &[0x02, 0, 0]);
+        bad_f_seid.add_tlv(pfcp_ie::CREATE_PDR, &pdr_body_on(1, 100, 1, 1, 1, 0x2397));
+        bad_f_seid.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        let resp = exchange(
+            &smf,
+            addr,
+            &encode_pfcp(50, Some(0), 41, &bad_f_seid.build()),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::MandatoryIeIncorrect as u8);
+        assert_eq!(
+            node_id_of(&resp),
+            Some(node_id.clone()),
+            "a malformed CP F-SEID"
+        );
+
+        let rules = |pdr: Vec<u8>| {
+            vec![
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2397)),
+                (pfcp_ie::CREATE_PDR, pdr),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+        };
+        let mut no_pdr_id = crate::n4_build::PfcpMessageBuilder::new();
+        no_pdr_id.add_u32(pfcp_ie::PRECEDENCE, 50);
+        for (n, (what, pdr, cause)) in [
+            (
+                "a Create PDR with no PDR ID",
+                no_pdr_id.build(),
+                PfcpCause::MandatoryIeMissing,
+            ),
+            (
+                "an SDF filter that cannot be applied (#2394)",
+                sdf_pdr_2392(
+                    0x24,
+                    50,
+                    1,
+                    &[sdf_filter_2392(
+                        "permit out 17 frm 198.51.100.1 to assigned",
+                    )],
+                    1,
+                ),
+                PfcpCause::RuleCreationModificationFailure,
+            ),
+            (
+                "an undefined QER (#2395)",
+                referencing_pdr_2395(0x200, 1, 0x200, 1),
+                PfcpCause::RuleCreationModificationFailure,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = establish_2394(
+                &smf,
+                addr,
+                42 + n as u32,
+                0x2397_0000 + n as u64,
+                &rules(pdr),
+            )
+            .await;
+            assert_eq!(response_cause(&resp), cause as u8, "{what}");
+            assert_eq!(node_id_of(&resp), Some(node_id.clone()), "{what}");
+        }
+        let resp = establish_2394(
+            &smf,
+            addr,
+            50,
+            0x2397_1000,
+            &rules(sdf_pdr_2392(0x24, 50, 1, &[], 1)),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(node_id_of(&resp), Some(node_id), "and the accepted one");
+    }
+
+    /// Source guard for the above: a Session Establishment Response is built in two
+    /// places only, the accepted one's and `establishment_refusal`'s, so a new
+    /// refusal cannot send one without the Node ID.
+    #[test]
+    fn establishment_responses_are_built_in_two_places() {
+        let src = include_str!("pfcp_path.rs");
+        let production = &src[..src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the tests module")];
+        let built = production.matches("self.build_response(\n").count();
+        assert!(built > 2, "the guard reads the source it means to");
+        let establishment = production
+            .split("self.build_response(")
+            .skip(1)
+            .filter(|call| {
+                call.trim_start()
+                    .starts_with("pfcp_type::SESSION_ESTABLISHMENT_RESPONSE")
+            })
+            .count();
+        assert_eq!(
+            establishment, 2,
+            "a Session Establishment Response built outside establishment_refusal: \
+             a refusal must carry the Node ID (TS 29.244 Table 7.5.3.1-1)"
+        );
+    }
+
+    /// A Session Establishment from CP SEID `cp_seid` carrying the `(IE type, body)`
+    /// pairs after its Node ID and CP F-SEID; returns the response.
+    async fn establish_2394(
+        smf: &UdpSocket,
+        addr: SocketAddr,
+        seq: u32,
+        cp_seid: u64,
+        ies: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_f_seid(&crate::n4_build::FSeid {
+            seid: cp_seid,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+            ipv6: None,
+        });
+        for (t, body) in ies {
+            b.add_tlv(*t, body);
+        }
+        exchange(smf, addr, &encode_pfcp(50, Some(0), seq, &b.build())).await
+    }
+
+    /// SDF Filter IE values this UP function cannot apply (#2394), each with what
+    /// is wrong with it.
+    fn unappliable_filters_2394() -> Vec<(&'static str, Vec<u8>)> {
+        let mut truncated = sdf_filter_2392("permit out 17 from 198.51.100.1 to assigned");
+        truncated.truncate(truncated.len() - 3);
+        let mut with_ttc = sdf_filter_2392("permit out 17 from 198.51.100.1 to assigned");
+        with_ttc[0] |= 0x02; // TTC
+        with_ttc.extend_from_slice(&[0xb8, 0xfc]); // ToS Traffic Class
+        vec![
+            (
+                "a Flow Description that does not compile",
+                sdf_filter_2392("permit out 17 frm 198.51.100.1 to assigned"),
+            ),
+            (
+                "'to' before 'from' (compiling it panicked)",
+                sdf_filter_2392("permit out 17 to assigned from 198.51.100.1"),
+            ),
+            (
+                "an option (TS 29.212 §5.4.2: none), which was ignored",
+                sdf_filter_2392("permit out 6 from 198.51.100.1 to assigned established"),
+            ),
+            (
+                "a port list (TS 29.212 §5.4.2: a port number or a port range)",
+                sdf_filter_2392("permit out 17 from 198.51.100.1 5000,6000-6010 to assigned"),
+            ),
+            (
+                "an IPv4 and an IPv6 address (a rule matching nothing)",
+                sdf_filter_2392("permit out 17 from 2001:db8::1 to 10.45.0.42"),
+            ),
+            (
+                "port 0 (it was read as any port)",
+                sdf_filter_2392("permit out 17 from 198.51.100.1 0 to assigned"),
+            ),
+            ("no Flow Description (FD clear)", vec![0x00, 0x00]),
+            ("a Flow Description past the IE's end", truncated),
+            ("a ToS Traffic Class to match", with_ttc),
+        ]
+    }
+
+    /// **#2394.** An establishment with a Create PDR whose SDF filter cannot be
+    /// applied is refused with "Rule creation/modification Failure" naming the PDR
+    /// (TS 29.244 §6.3.2.3: "discard all the received rules and not create any
+    /// PFCP session context"): no session, nothing for the data plane, its TEID
+    /// free. Before, the PDR was installed with the filter left out and matched
+    /// every downlink packet of the session at its precedence.
+    #[tokio::test]
+    async fn an_establishment_with_an_unappliable_sdf_filter_is_refused_2394() {
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let good = sdf_filter_2392("permit out 17 from 198.51.100.1 5000 to assigned");
+        for (n, (what, bad)) in unappliable_filters_2394().into_iter().enumerate() {
+            let seq = 20 + n as u32;
+            let resp = establish_2394(
+                &smf,
+                addr,
+                seq,
+                0x2394_0000 + n as u64,
+                &[
+                    (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2394)),
+                    (
+                        pfcp_ie::CREATE_PDR,
+                        sdf_pdr_2392(0x24, 50, 1, &[good.clone(), bad], 1),
+                    ),
+                    (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                    (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                    (
+                        pfcp_ie::CREATE_URR,
+                        urr_body(1, Some(1_000_000), None, None),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x24).encode_value())
+                ),
+                "{what}"
+            );
+            assert_eq!(
+                node_id_of(&resp),
+                Some(own_node_id(&server)),
+                "{what}: the Node ID (Table 7.5.3.1-1)"
+            );
+            assert_eq!(
+                server.sessions.read().await.len(),
+                1,
+                "{what}: no session created, the fixture's only"
+            );
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+        }
+        // Its TEID went back: the same establishment with good filters takes it.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            40,
+            0x2394_1000,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2394)),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(0x24, 50, 1, &[good], 1)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2394.** A modification creating, or updating with a new PDI, a PDR whose
+    /// SDF filter cannot be applied is refused naming the PDR, and changes
+    /// nothing (§6.3.3.3): the session's rules and its data plane are as before.
+    #[tokio::test]
+    async fn a_modification_with_an_unappliable_sdf_filter_changes_nothing_2394() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let ue = [10, 45, 0, 42];
+        let to_remote = ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 1], 5000);
+        let mut seq = 20;
+        for (what, bad) in unappliable_filters_2394() {
+            // A Create PDR (with the FAR it uses, which must not be created either).
+            seq += 1;
+            let resp = modify_2392(
+                &smf,
+                addr,
+                upf_seid,
+                seq,
+                &[
+                    (pfcp_ie::CREATE_FAR, far_body(0x25, 0x02)),
+                    (
+                        pfcp_ie::CREATE_PDR,
+                        sdf_pdr_2392(0x25, 50, 1, std::slice::from_ref(&bad), 0x25),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x25).encode_value())
+                ),
+                "Create PDR, {what}"
+            );
+            // An Update PDR replacing PDR 1's PDI with one carrying the filter.
+            let mut update = crate::n4_build::PfcpMessageBuilder::new();
+            let created = sdf_pdr_2392(1, 100, 0, &[bad], 1);
+            let ies = ParsedIe::parse_all(&created);
+            update.add_pdr_id(1);
+            update.add_tlv(
+                pfcp_ie::PDI,
+                &ParsedIe::find_ie(&ies, pfcp_ie::PDI).unwrap().value,
+            );
+            seq += 1;
+            let resp = modify_2392(
+                &smf,
+                addr,
+                upf_seid,
+                seq,
+                &[(pfcp_ie::UPDATE_PDR, update.build())],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(1).encode_value())
+                ),
+                "Update PDR, {what}"
+            );
+
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x25), "{what}: PDR not created");
+            assert!(!rules.far_ids.contains(&0x25), "{what}: nor its FAR");
+            drop(sessions);
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &to_remote),
+                Some(1),
+                "{what}: PDR 1 unchanged, still matching the UE's uplink"
+            );
+        }
+    }
+
+    /// A Create PDR body: Core PDR `pdr_id` at precedence 101 toward the UE, on an
+    /// SDF filter, naming FAR `far_id`, QER `qer_id` and URR `urr_id` (#2395, the
+    /// shape of smfd's PCC rule PDR 0x200).
+    fn referencing_pdr_2395(pdr_id: u16, far_id: u32, qer_id: u32, urr_id: u32) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        for ie in ParsedIe::parse_all(&sdf_pdr_2392(
+            pdr_id,
+            101,
+            1,
+            &[sdf_filter_2392(
+                "permit out 17 from 198.51.100.1 5000 to assigned",
+            )],
+            far_id,
+        )) {
+            b.add_tlv(ie.ie_type, &ie.value);
+        }
+        b.add_u32(pfcp_ie::QER_ID, qer_id);
+        b.add_u32(pfcp_ie::URR_ID, urr_id);
+        b.build()
+    }
+
+    /// **#2395.** An establishment whose Create PDR names a QER (or FAR, or URR)
+    /// that no Create QER (FAR, URR) of the request defines is refused with "Rule
+    /// creation/modification Failure" naming the PDR, and creates no session
+    /// (TS 29.244 §6.3.2.3). Before, the PDR was installed and ran unpoliced:
+    /// `check_qer_gates` skips a QER ID the session does not hold.
+    #[tokio::test]
+    async fn an_establishment_naming_an_undefined_rule_is_refused_2395() {
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let base = |pdr: Vec<u8>| {
+            vec![
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 1, 0x2395)),
+                (pfcp_ie::CREATE_PDR, pdr),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+        };
+        for (n, (what, pdr)) in [
+            ("an undefined QER", referencing_pdr_2395(0x200, 1, 0x200, 1)),
+            ("an undefined FAR", referencing_pdr_2395(0x200, 0x200, 1, 1)),
+            ("an undefined URR", referencing_pdr_2395(0x200, 1, 1, 0x200)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = establish_2394(
+                &smf,
+                addr,
+                20 + n as u32,
+                0x2395_0000 + n as u64,
+                &base(pdr),
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(0x200).encode_value())
+                ),
+                "{what}"
+            );
+            assert_eq!(
+                node_id_of(&resp),
+                Some(own_node_id(&server)),
+                "{what}: the Node ID (Table 7.5.3.1-1)"
+            );
+            assert_eq!(server.sessions.read().await.len(), 1, "{what}: no session");
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+        }
+        // With its Create QER the same request is accepted, and its TEID was free.
+        let mut ies = base(referencing_pdr_2395(0x200, 1, 0x200, 1));
+        ies.push((pfcp_ie::CREATE_QER, qer_body(0x200, 5)));
+        let resp = establish_2394(&smf, addr, 30, 0x2395_1000, &ies).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2395.** In a modification, a Create PDR or an Update PDR must name rules
+    /// the session holds once the message is applied: held before and not removed
+    /// by it, or created by it (§6.3.3.3). One naming another is refused naming the
+    /// PDR, and nothing of the message is applied.
+    #[tokio::test]
+    async fn a_modification_naming_an_undefined_rule_changes_nothing_2395() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let update_qer = |qer_id: u32| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_pdr_id(1);
+            b.add_u32(pfcp_ie::QER_ID, qer_id);
+            b.build()
+        };
+        let refused: [(&str, Vec<(u16, Vec<u8>)>, u16); 5] = [
+            (
+                "a Create PDR naming a QER the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 0x200, 1),
+                )],
+                0x200,
+            ),
+            (
+                "a Create PDR naming a FAR the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 0x200, 1, 1),
+                )],
+                0x200,
+            ),
+            (
+                "a Create PDR naming a URR the session does not hold",
+                vec![(
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 1, 0x200),
+                )],
+                0x200,
+            ),
+            (
+                "an Update PDR naming a QER the session does not hold",
+                vec![(pfcp_ie::UPDATE_PDR, update_qer(0x200))],
+                1,
+            ),
+            (
+                "a Create PDR naming a QER the same message removes",
+                vec![
+                    (pfcp_ie::REMOVE_QER, remove_body_u32(pfcp_ie::QER_ID, 1)),
+                    (pfcp_ie::CREATE_PDR, referencing_pdr_2395(0x200, 1, 1, 1)),
+                ],
+                0x200,
+            ),
+        ];
+        let mut seq = 20;
+        for (what, ies, pdr_id) in refused {
+            seq += 1;
+            let resp = modify_2392(&smf, addr, upf_seid, seq, &ies).await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(pdr_id).encode_value())
+                ),
+                "{what}"
+            );
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x200), "{what}: PDR not created");
+            assert!(rules.qer_ids.contains(&1), "{what}: QER 1 not removed");
+            drop(sessions);
+            assert!(rx.try_recv().is_err(), "{what}: nothing for the data plane");
+            let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+            let pdrs = session.pdrs.read().unwrap();
+            assert_eq!(pdrs.len(), 1, "{what}: the data plane holds PDR 1 only");
+            assert_eq!(&pdrs[0].qer_ids[..], &[1], "{what}: PDR 1 unchanged");
+        }
+        // The same Create PDR with its Create QER in the message is accepted, and so
+        // is an Update PDR naming that QER afterwards.
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            40,
+            &[
+                (pfcp_ie::CREATE_QER, qer_body(0x200, 5)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    referencing_pdr_2395(0x200, 1, 0x200, 1),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            41,
+            &[(pfcp_ie::UPDATE_PDR, update_qer(0x200))],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2395.** A modification that removes a FAR and a PDR and creates each again
+    /// under the same id, the PDR naming the FAR, is accepted and leaves the NEW rules:
+    /// this UP function applies a message's removals before its creates, so the
+    /// re-created PDR names a FAR the session holds once the message is applied.
+    /// TS 29.244 §7.5.4 sets no order, and §6.3.3.2 has the CP function never send
+    /// this ("shall not include multiple updates ... for the same rule identified by
+    /// the Rule ID"); a CP function that does still gets the only reading that makes
+    /// sense of it, rather than a refusal or a session left on the old tunnel.
+    #[tokio::test]
+    async fn a_rule_removed_and_created_again_in_one_modification_is_the_new_one_2395() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let pdr = |fd: &str| sdf_pdr_2392(0x31, 101, 1, &[sdf_filter_2392(fd)], 0x71);
+        let old_fd = "permit out 17 from 198.51.100.1 5000 to assigned";
+        let new_fd = "permit out 17 from 198.51.100.2 6000 to assigned";
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            50,
+            &[
+                (
+                    pfcp_ie::CREATE_FAR,
+                    forwarding_far(0x71, Some((0xa, [192, 0, 2, 1])), false),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(old_fd)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            51,
+            &[
+                (pfcp_ie::REMOVE_PDR, remove_body_u16(0x31)),
+                (pfcp_ie::REMOVE_FAR, remove_body_u32(pfcp_ie::FAR_ID, 0x71)),
+                (
+                    pfcp_ie::CREATE_FAR,
+                    forwarding_far(0x71, Some((0xb, [192, 0, 2, 2])), false),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(new_fd)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let sessions = server.sessions.read().await;
+        let rules = &sessions[&upf_seid].rules;
+        assert!(rules.pdr_ids.contains(&0x31), "PDR 0x31 held");
+        assert!(rules.far_ids.contains(&0x71), "FAR 0x71 held");
+        drop(sessions);
+        apply_next(&mut rx, &dp).await;
+
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let far = session.fars.read().unwrap().get(&0x71).cloned();
+        assert_eq!(
+            far.map(|f| (f.ohc_teid, f.ohc_addr)),
+            Some((Some(0xb), Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))))),
+            "FAR 0x71 is the re-created one"
+        );
+        drop(session);
+        let ue = [10, 45, 0, 42];
+        let new = ipv4_packet_2392(17, [198, 51, 100, 2], 6000, ue, 7000);
+        let old = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, ue, 7000);
+        assert_eq!(dl_far_2392(&dp, upf_seid, &new), Some(0x71), "new filter");
+        assert_eq!(dl_far_2392(&dp, upf_seid, &old), None, "old filter gone");
+    }
+
+    /// **#2396.** An SDF filter naming only IPv6 addresses never matches an IPv4
+    /// packet: such a downlink packet takes the session's default downlink. Before,
+    /// the filter's IPv6 members were never compared and its IPv4 members are
+    /// unset, so "permit out ip from 2001:db8::1 to assigned" matched every IPv4
+    /// packet (the review of #2315 saw 192.0.2.2 take the rule's QER).
+    #[tokio::test]
+    async fn an_ipv6_sdf_filter_matches_no_ipv4_packet_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x26, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x27, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x26,
+                        50,
+                        1,
+                        &[
+                            sdf_filter_2392("permit out ip from 2001:db8::1 to assigned"),
+                            sdf_filter_2392("permit out 17 from 2001:db8::/32 5000 to assigned"),
+                        ],
+                        0x26,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x27)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        for (what, pkt) in [
+            ("UDP", ipv4_packet_2392(17, [192, 0, 2, 2], 5000, ue, 40000)),
+            ("TCP", ipv4_packet_2392(6, [192, 0, 2, 2], 443, ue, 40000)),
+        ] {
+            assert_eq!(
+                dl_far_2392(&dp, upf_seid, &pkt),
+                Some(0x27),
+                "{what} from 192.0.2.2: the default downlink, not the IPv6 rule's"
+            );
+        }
+    }
+
+    /// **#2396, the reverse.** An IPv4 SDF filter never matches an IPv6 packet: the
+    /// IPv6 packet's 5-tuple is an IPv6 one, which no IPv4 rule matches, so it takes
+    /// the session's PDR without an SDF filter. Before, an IPv6 packet was
+    /// read as IPv4: its source address octets 8 to 11 became the destination, so
+    /// an uplink packet from 2001:db8::c633:6401:0:0 matched the (swapped) filter
+    /// "permit out ip from 198.51.100.0/24 to assigned".
+    #[tokio::test]
+    async fn an_ipv4_sdf_filter_matches_no_ipv6_packet_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out ip from 198.51.100.0/24 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x28, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x28, 50, 0, &[filter], 0x28),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = [10, 45, 0, 42];
+        let v4 = ipv4_packet_2392(17, ue, 40000, [198, 51, 100, 7], 53);
+        assert_eq!(ul_pdr_2392(&dp, upf_seid, &v4), Some(0x28), "IPv4 matches");
+
+        // IPv6/UDP 2001:db8::c633:6401:0:0 -> 2001:db8::53, real header bytes.
+        let src: std::net::Ipv6Addr = "2001:db8::c633:6401:0:0".parse().unwrap();
+        let dst: std::net::Ipv6Addr = "2001:db8::53".parse().unwrap();
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 8, 17, 64];
+        v6.extend_from_slice(&src.octets());
+        v6.extend_from_slice(&dst.octets());
+        v6.extend_from_slice(&40000u16.to_be_bytes());
+        v6.extend_from_slice(&53u16.to_be_bytes());
+        v6.extend_from_slice(&8u16.to_be_bytes());
+        v6.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            ul_pdr_2392(&dp, upf_seid, &v6),
+            Some(1),
+            "the IPv6 packet takes PDR 1, which has no SDF filter"
+        );
+    }
+
+    /// A real IPv6 packet, next header `proto` (6 or 17) after the `ext` extension
+    /// header octets (each starting with its own next header), `src`:`sport` to
+    /// `dst`:`dport`.
+    fn ipv6_packet_2396(
+        proto: u8,
+        ext: &[u8],
+        src: &str,
+        sport: u16,
+        dst: &str,
+        dport: u16,
+    ) -> Vec<u8> {
+        let first = if ext.is_empty() { proto } else { 0 };
+        let mut ip = vec![0x60, 0, 0, 0];
+        ip.extend_from_slice(&((ext.len() + 8) as u16).to_be_bytes());
+        ip.extend_from_slice(&[first, 64]);
+        ip.extend_from_slice(&src.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ip.extend_from_slice(&dst.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ip.extend_from_slice(ext);
+        ip.extend_from_slice(&sport.to_be_bytes());
+        ip.extend_from_slice(&dport.to_be_bytes());
+        ip.extend_from_slice(&[0, 8, 0, 0]);
+        ip
+    }
+
+    /// **R2 MINOR 5 (#2396): fragments and short headers against SDF filters.**
+    /// PDR 0x40 takes "permit out 17 from 198.51.100.1 5000 to assigned" and PDR
+    /// 0x41 "permit out 17 from 2001:db8::/32 to assigned"; PDR 2 takes the rest.
+    /// An IPv4 first fragment from port 5000 is PDR 0x40's; a later fragment
+    /// whose payload starts with the same octets is not (it has no ports), nor is
+    /// a packet with IHL 4, whose "ports" were read from its destination address.
+    /// A later IPv6 fragment whose Fragment header names Destination Options is
+    /// not PDR 0x41's: its payload, read as a header naming UDP, made it one.
+    #[tokio::test]
+    async fn fragments_and_short_headers_match_no_sdf_filter_by_port_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x40, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x41, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x42, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x40,
+                        50,
+                        1,
+                        &[sdf_filter_2392(
+                            "permit out 17 from 198.51.100.1 5000 to assigned",
+                        )],
+                        0x40,
+                    ),
+                ),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(
+                        0x41,
+                        50,
+                        1,
+                        &[sdf_filter_2392(
+                            "permit out 17 from 2001:db8::/32 to assigned",
+                        )],
+                        0x41,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x42)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let v4 = |b0: u8, frag: [u8; 2], dst: [u8; 4]| {
+            let mut p = ipv4_packet_2392(17, [198, 51, 100, 1], 5000, dst, 40000);
+            p[0] = b0;
+            p[6..8].copy_from_slice(&frag);
+            p
+        };
+        let ue = [10, 45, 0, 42];
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x45, [0x20, 0], ue)),
+            Some(0x40)
+        );
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x45, [0x00, 0x01], ue)),
+            Some(0x42),
+            "a later fragment has no ports"
+        );
+        // IHL 4: the "ports" at octet 16 are the destination 19.136.0.1, read as
+        // 5000 -> 1.
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v4(0x44, [0, 0], [0x13, 0x88, 0, 1])),
+            Some(0x42),
+            "IHL 4 is no header"
+        );
+
+        let later_fragment = [60, 0, 0x00, 0x08, 0, 0, 0, 1, 17, 0, 1, 4, 0, 0, 0, 0];
+        let mut v6 = ipv6_packet_2396(44, &later_fragment, "2001:db8::9", 5000, "fd00::42", 40000);
+        v6[6] = 44;
+        assert_eq!(
+            dl_far_2392(&dp, upf_seid, &v6),
+            Some(0x42),
+            "a later IPv6 fragment is not walked into"
+        );
+    }
+
+    /// **#2396: an IPv6-only session's uplink source is checked.** Installing
+    /// IPv6-only sessions in the data plane let their uplink flow; the source
+    /// check (TS 23.501 §5.6.1 in the IPv4 check) covered IPv4 only. G-PDUs on
+    /// the session's TEID through `handle_uplink_packet`: a source in the UE's
+    /// prefix 2001:db8:7:1::/64 (any interface identifier), link-local or
+    /// unspecified is forwarded; one in another prefix, an IPv4 packet, a
+    /// truncated IPv6 header and another version are dropped as spoofed. After
+    /// an Update PDR moves the UE to 2001:db8:7:9::/64, the old prefix is refused
+    /// and the new one forwarded.
+    #[tokio::test]
+    async fn an_ipv6_sessions_uplink_from_outside_its_prefix_is_dropped_2396() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        let access_pdi = |ue: &str| {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
+            pdi.add_f_teid(&crate::n4_build::FTeid {
+                teid: 0x5398,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                ipv6: None,
+                choose: false,
+                choose_id: None,
+            });
+            let mut ue_ip = vec![0x01]; // V6, S/D = source
+            ue_ip.extend_from_slice(&ue.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip);
+            pdi.build()
+        };
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(1);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
+        pdr.add_tlv(pfcp_ie::PDI, &access_pdi("2001:db8:7:1::1"));
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            2,
+            0x2398,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let upf_seid = *server.sessions.read().await.keys().next().unwrap();
+
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("/dev/null");
+        let tun_fd = std::os::unix::io::AsRawFd::as_raw_fd(&sink);
+        let gnb: SocketAddr = "127.0.0.4:2152".parse().unwrap();
+        // (forwarded, dropped as spoofed) for one inner packet.
+        let send = |inner: Vec<u8>| {
+            let dp = &dp;
+            async move {
+                let mut g = vec![0x30, 0xFF];
+                g.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+                g.extend_from_slice(&0x5398u32.to_be_bytes());
+                g.extend_from_slice(&inner);
+                let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+                let spoofed = crate::data_plane::DropReason::Spoofed;
+                let before = (
+                    session
+                        .ul_packets
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    dp.stats.drops(spoofed),
+                );
+                dp.handle_uplink_packet(&g, gnb, tun_fd).await;
+                (
+                    session
+                        .ul_packets
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        - before.0,
+                    dp.stats.drops(spoofed) - before.1,
+                )
+            }
+        };
+        let from = |src: &str| ipv6_packet_2396(17, &[], src, 40000, "2001:db8:ff::9", 5000);
+        const FORWARDED: (u64, u64) = (1, 0);
+        const SPOOFED: (u64, u64) = (0, 1);
+        for (what, pkt, want) in [
+            ("the UE's address", from("2001:db8:7:1::1"), FORWARDED),
+            (
+                "another interface identifier",
+                from("2001:db8:7:1::beef"),
+                FORWARDED,
+            ),
+            (
+                "link-local (a Router Solicitation)",
+                from("fe80::1"),
+                FORWARDED,
+            ),
+            ("unspecified", from("::"), FORWARDED),
+            ("another prefix", from("2001:db8:7:2::1"), SPOOFED),
+            (
+                "a global address elsewhere",
+                from("2001:db8:ff::66"),
+                SPOOFED,
+            ),
+            (
+                "IPv4, the session has no IPv4 address",
+                ipv4_packet_2392(17, [10, 45, 0, 42], 40000, [198, 51, 100, 1], 5000),
+                SPOOFED,
+            ),
+            (
+                "a truncated IPv6 header",
+                from("2001:db8:7:1::1")[..39].to_vec(),
+                SPOOFED,
+            ),
+            ("IP version 5", vec![0x50; 48], SPOOFED),
+        ] {
+            assert_eq!(send(pkt).await, want, "{what}");
+        }
+
+        let mut update = crate::n4_build::PfcpMessageBuilder::new();
+        update.add_pdr_id(1);
+        update.add_tlv(pfcp_ie::PDI, &access_pdi("2001:db8:7:9::1"));
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            3,
+            &[(pfcp_ie::UPDATE_PDR, update.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(send(from("2001:db8:7:9::5")).await, FORWARDED, "new prefix");
+        assert_eq!(send(from("2001:db8:7:1::1")).await, SPOOFED, "old prefix");
+    }
+
+    /// **#2396: an IPv6 PDU session's downlink, end to end.** An establishment
+    /// for a UE with the IPv6 prefix 2001:db8:1:2::/64 and no IPv4 address (UE IP
+    /// Address IE, TS 29.244 §8.2.62): Core PDR 0x60 with the SDF filter "permit
+    /// out 17 from 2001:db8:ff::/48 5000 to assigned" on FAR 0x60 (TEID 0x600),
+    /// Core PDR 0x61 without one on FAR 0x61 (TEID 0x610). IPv6 packets from the
+    /// TUN go through `handle_downlink_packet` and come out at the gNB as G-PDUs:
+    /// to any address of the prefix, from the filter's prefix and port, on TEID
+    /// 0x600; from another port on 0x610; to another prefix nowhere. An Update PDR
+    /// moving the UE to 2001:db8:1:9::/64 moves the lookup with it; another
+    /// session's Update PDR may not take that prefix or one holding it (refused,
+    /// as #1682 refuses another session's UE IPv4 address); the deletion takes
+    /// it away. Before, the downlink lookup was IPv4-only and an
+    /// IPv6-only session was not installed in the data plane at all, so no IPv6
+    /// packet reached a session and every downlink IPv6 SDF filter was dead.
+    #[tokio::test]
+    async fn an_ipv6_session_downlink_is_found_by_its_prefix_and_filtered_2396() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+
+        let gnb = tokio::net::UdpSocket::bind("127.0.23.96:2152")
+            .await
+            .unwrap();
+        let gtpu = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // UE IP Address, V6 (0x01), S/D = destination (0x04) on a Core PDR; with
+        // IP6PL (0x40) and the length when it is not the default /64.
+        let ue_ip_len = |source_interface: u8, ue: &str, len: u8| {
+            let sd = if source_interface == 1 { 0x04 } else { 0 };
+            let mut v = vec![0x01 | sd | if len == 64 { 0 } else { 0x40 }];
+            v.extend_from_slice(&ue.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            if len != 64 {
+                v.push(len);
+            }
+            v
+        };
+        let ue_ip = |source_interface: u8, ue: &str| ue_ip_len(source_interface, ue, 64);
+        let pdr_of = |id: u16, src: u8, teid: u32, ue: &str| {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, src);
+            if src == 0 {
+                pdi.add_f_teid(&crate::n4_build::FTeid {
+                    teid,
+                    ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                    ipv6: None,
+                    choose: false,
+                    choose_id: None,
+                });
+            }
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip(src, ue));
+            (id, pdi)
+        };
+        let pdr = |id: u16, prec: u32, src: u8, filter: Option<&str>, far: u32| {
+            let (id, mut pdi) = pdr_of(id, src, 0x5396, "2001:db8:1:2::1");
+            if let Some(f) = filter {
+                pdi.add_tlv(pfcp_ie::SDF_FILTER, &sdf_filter_2392(f));
+            }
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_pdr_id(id);
+            b.add_u32(pfcp_ie::PRECEDENCE, prec);
+            b.add_tlv(pfcp_ie::PDI, &pdi.build());
+            b.add_u32(pfcp_ie::FAR_ID, far);
+            b.build()
+        };
+        let dl_far = |id: u32, teid: u32| {
+            let mut ohc = vec![0x01, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&[127, 0, 23, 96]);
+            let mut fp = crate::n4_build::PfcpMessageBuilder::new();
+            fp.add_u8(pfcp_ie::DESTINATION_INTERFACE, 0); // Access
+            fp.add_tlv(pfcp_ie::OUTER_HEADER_CREATION, &ohc);
+            let mut far = crate::n4_build::PfcpMessageBuilder::new();
+            far.add_u32(pfcp_ie::FAR_ID, id);
+            far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x02, 0x00]);
+            far.add_tlv(pfcp_ie::FORWARDING_PARAMETERS, &fp.build());
+            far.build()
+        };
+        let resp = establish_2394(
+            &smf,
+            addr,
+            2,
+            0x2396,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr(1, 100, 0, None, 1)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    pdr(
+                        0x60,
+                        50,
+                        1,
+                        Some("permit out 17 from 2001:db8:ff::/48 5000 to assigned"),
+                        0x60,
+                    ),
+                ),
+                (pfcp_ie::CREATE_PDR, pdr(0x61, 200, 1, None, 0x61)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_FAR, dl_far(0x60, 0x600)),
+                (pfcp_ie::CREATE_FAR, dl_far(0x61, 0x610)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let upf_seid = *server.sessions.read().await.keys().next().unwrap();
+        assert!(
+            dp.sessions.find_by_seid(upf_seid).is_some(),
+            "an IPv6-only session is installed in the data plane"
+        );
+
+        // The TEID of the G-PDU `pkt` comes out on at the gNB, or None.
+        let downlink = |pkt: Vec<u8>| {
+            let (dp, gnb, gtpu) = (&dp, &gnb, &gtpu);
+            async move {
+                dp.handle_downlink_packet(&pkt, gtpu).await;
+                let mut buf = [0u8; 2048];
+                let got = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    gnb.recv_from(&mut buf),
+                )
+                .await
+                .ok()
+                .map(|r| r.unwrap().0)?;
+                assert!(
+                    buf[..got].ends_with(&pkt),
+                    "the inner packet, carried intact"
+                );
+                Some(u32::from_be_bytes(buf[4..8].try_into().unwrap()))
+            }
+        };
+        let from =
+            |sport: u16, ue: &str| ipv6_packet_2396(17, &[], "2001:db8:ff::9", sport, ue, 40000);
+        assert_eq!(
+            downlink(from(5000, "2001:db8:1:2::abcd")).await,
+            Some(0x600),
+            "any address of the UE's prefix, the filter's flow: PDR 0x60"
+        );
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:2::abcd")).await,
+            Some(0x610),
+            "another port: PDR 0x61"
+        );
+        let unrouted = dp.stats.drops(crate::data_plane::DropReason::DlIpv6);
+        assert_eq!(
+            downlink(from(5000, "2001:db8:1:3::1")).await,
+            None,
+            "another prefix"
+        );
+        assert_eq!(
+            dp.stats.drops(crate::data_plane::DropReason::DlIpv6),
+            unrouted + 1
+        );
+
+        // An Update PDR moves the UE to 2001:db8:1:9::/64.
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 1);
+        pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip(1, "2001:db8:1:9::1"));
+        let mut update = crate::n4_build::PfcpMessageBuilder::new();
+        update.add_pdr_id(0x61);
+        update.add_tlv(pfcp_ie::PDI, &pdi.build());
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            3,
+            &[(pfcp_ie::UPDATE_PDR, update.build())],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(downlink(from(5001, "2001:db8:1:9::5")).await, Some(0x610));
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:2::abcd")).await,
+            None,
+            "the old prefix routes nothing"
+        );
+
+        // A second session, on 2001:db8:1:5::/64, may not take the first one's
+        // prefix, nor a /48 holding it: that would take its downlink.
+        let (_, b_pdi) = pdr_of(1, 0, 0x5397, "2001:db8:1:5::1");
+        let mut b_pdr = crate::n4_build::PfcpMessageBuilder::new();
+        b_pdr.add_pdr_id(1);
+        b_pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
+        b_pdr.add_tlv(pfcp_ie::PDI, &b_pdi.build());
+        b_pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            4,
+            0x2397,
+            &[
+                (pfcp_ie::CREATE_PDR, b_pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let b_seid = *server
+            .sessions
+            .read()
+            .await
+            .keys()
+            .find(|k| **k != upf_seid)
+            .unwrap();
+        for (seq, what, ue, len) in [
+            (5, "the first session's /64", "2001:db8:1:9::7", 64),
+            (6, "a /48 holding it", "2001:db8:1::", 48),
+        ] {
+            let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+            pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
+            pdi.add_tlv(pfcp_ie::UE_IP_ADDRESS, &ue_ip_len(0, ue, len));
+            let mut update = crate::n4_build::PfcpMessageBuilder::new();
+            update.add_pdr_id(1);
+            update.add_tlv(pfcp_ie::PDI, &pdi.build());
+            let resp = modify_2392(
+                &smf,
+                addr,
+                b_seid,
+                seq,
+                &[(pfcp_ie::UPDATE_PDR, update.build())],
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Pdr(1).encode_value())
+                ),
+                "{what}: refused"
+            );
+            assert!(rx.try_recv().is_err(), "{what}: nothing applied");
+        }
+        assert_eq!(downlink(from(5001, "2001:db8:1:9::5")).await, Some(0x610));
+
+        let resp = exchange(&smf, addr, &encode_pfcp(54, Some(upf_seid), 7, &[])).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(
+            downlink(from(5001, "2001:db8:1:9::5")).await,
+            None,
+            "a deleted session routes nothing"
+        );
+    }
+
+    /// **#2396: IPv6 SDF filters match IPv6 packets.** "Apply every SDF filter of a
+    /// PDI" for an IPv6 PDU session: a downlink PDR's filter "permit out 17 from
+    /// 2001:db8::/32 5000 to assigned" takes the IPv6 packets from that prefix and
+    /// port and no others, and the same filter on an uplink PDR (swapped, §5.2.1A.2A)
+    /// the UE's packets to it, also behind a Hop-by-Hop Options header. An IPv4
+    /// packet from 198.51.100.1:5000 matches neither. Before, upfd read no IPv6
+    /// packet into a 5-tuple, so an IPv6 packet matched no SDF filter at all and
+    /// took the session's PDR without one.
+    #[tokio::test]
+    async fn an_ipv6_sdf_filter_matches_ipv6_packets_in_both_directions_2396() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 2001:db8::/32 5000 to assigned");
+        let resp = modify_2392(
+            &smf,
+            addr,
+            upf_seid,
+            10,
+            &[
+                (pfcp_ie::CREATE_FAR, far_body(0x2D, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x2E, 0x02)),
+                (pfcp_ie::CREATE_FAR, far_body(0x2F, 0x02)),
+                (
+                    pfcp_ie::CREATE_PDR,
+                    sdf_pdr_2392(0x2D, 50, 1, std::slice::from_ref(&filter), 0x2D),
+                ),
+                (pfcp_ie::CREATE_PDR, sdf_pdr_2392(2, 200, 1, &[], 0x2E)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(0x2F, Some(1_000_000), None, None),
+                ),
+                (pfcp_ie::CREATE_PDR, {
+                    let mut pdr = sdf_pdr_2392(0x2F, 50, 0, &[filter], 0x2F);
+                    let mut urr = crate::n4_build::PfcpMessageBuilder::new();
+                    urr.add_u32(pfcp_ie::URR_ID, 0x2F);
+                    pdr.extend_from_slice(&urr.build());
+                    pdr
+                }),
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let ue = "fd00::42";
+        for (what, pkt, far) in [
+            (
+                "from the prefix and port",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5000, ue, 40000),
+                0x2D,
+            ),
+            (
+                "another prefix",
+                ipv6_packet_2396(17, &[], "2001:db9::9", 5000, ue, 40000),
+                0x2E,
+            ),
+            (
+                "another port",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5001, ue, 40000),
+                0x2E,
+            ),
+            (
+                "TCP",
+                ipv6_packet_2396(6, &[], "2001:db8::9", 5000, ue, 40000),
+                0x2E,
+            ),
+            (
+                "IPv4 from 198.51.100.1:5000",
+                ipv4_packet_2392(17, [198, 51, 100, 1], 5000, [10, 45, 0, 42], 40000),
+                0x2E,
+            ),
+        ] {
+            assert_eq!(
+                dl_far_2392(&dp, upf_seid, &pkt),
+                Some(far),
+                "downlink, {what}"
+            );
+        }
+
+        // A Hop-by-Hop Options header (next header UDP, 8 octets of PadN).
+        let hop_by_hop = [17, 0, 1, 4, 0, 0, 0, 0];
+        for (what, pkt, pdr) in [
+            (
+                "to the prefix and port",
+                ipv6_packet_2396(17, &[], ue, 40000, "2001:db8::9", 5000),
+                0x2F,
+            ),
+            (
+                "behind a Hop-by-Hop Options header",
+                ipv6_packet_2396(17, &hop_by_hop, ue, 40000, "2001:db8::9", 5000),
+                0x2F,
+            ),
+            (
+                "to another prefix",
+                ipv6_packet_2396(17, &[], ue, 40000, "2001:db9::9", 5000),
+                1,
+            ),
+            (
+                "as received (from the prefix)",
+                ipv6_packet_2396(17, &[], "2001:db8::9", 5000, ue, 40000),
+                1,
+            ),
+        ] {
+            assert_eq!(
+                ul_pdr_2392(&dp, upf_seid, &pkt),
+                Some(pdr),
+                "uplink, {what}"
+            );
+        }
+
+        // The same, as G-PDUs on TEID 0x1234 through the uplink data path: the
+        // packet to the prefix and port is counted by PDR 0x2F's URR, the one to
+        // another prefix is not.
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("/dev/null");
+        let tun_fd = std::os::unix::io::AsRawFd::as_raw_fd(&sink);
+        let gpdu = |inner: &[u8]| {
+            let mut g = vec![0x30, 0xFF];
+            g.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+            g.extend_from_slice(&0x1234u32.to_be_bytes());
+            g.extend_from_slice(inner);
+            g
+        };
+        let counted = || {
+            dp.sessions
+                .find_by_seid(upf_seid)
+                .unwrap()
+                .urrs
+                .read()
+                .unwrap()[&0x2F]
+                .acc_ul_pkts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let gnb: SocketAddr = "127.0.0.4:2152".parse().unwrap();
+        let to_prefix = ipv6_packet_2396(17, &hop_by_hop, ue, 40000, "2001:db8::9", 5000);
+        dp.handle_uplink_packet(&gpdu(&to_prefix), gnb, tun_fd)
+            .await;
+        assert_eq!(
+            counted(),
+            1,
+            "the G-PDU to the prefix and port takes PDR 0x2F"
+        );
+        let elsewhere = ipv6_packet_2396(17, &[], ue, 40000, "2001:db9::9", 5000);
+        dp.handle_uplink_packet(&gpdu(&elsewhere), gnb, tun_fd)
+            .await;
+        assert_eq!(counted(), 1, "the one to another prefix does not");
     }
 }

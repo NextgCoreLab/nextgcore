@@ -34,12 +34,12 @@ const GNB_ECHO_HOLD_MS: u64 = 40;
 const RAN_DL_MS: u32 = 2;
 const RAN_UL_MS: u32 = 3;
 
-struct Upf {
-    pfcp: std::net::SocketAddr,
+pub(crate) struct Upf {
+    pub(crate) pfcp: std::net::SocketAddr,
     /// The UPF's N4 session census.
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// Its data plane, to read the rules it holds.
-    dp: Arc<DataPlane>,
+    pub(crate) dp: Arc<DataPlane>,
     ip: std::net::Ipv4Addr,
     runtime: runtime::Runtime,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -87,7 +87,7 @@ async fn bind_2152(net: u8) -> (tokio::net::UdpSocket, std::net::Ipv4Addr) {
 }
 
 /// A UPF with GPQM and QFQM, its PFCP server and GTP-U socket on one address.
-async fn upf(net: u8) -> Upf {
+pub(crate) async fn upf(net: u8) -> Upf {
     let (sock, ip) = bind_2152(net).await;
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut dp = DataPlane::new(shutdown.clone());
