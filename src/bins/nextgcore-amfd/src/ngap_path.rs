@@ -4600,10 +4600,9 @@ impl NgapServer {
         // 1. `handle_service_request_nas` reads the UE back out of the store to build the
         //    Service Accept and to fire its events. A write placed after dispatch would
         //    leave `report_location_change` reading the OLD TAI — the same defect, relocated.
-        // 2. The legacy raw-5GSM branch (`epd == 0x2E`) and the MAC-failure branch both
-        //    return early. Each is still an Uplink NAS Transport carrying a mandatory,
-        //    already-validated location, and a UE whose PDU session signalling arrives
-        //    from a new cell has still moved.
+        // 2. The discard of a bare 5GSM PDU (`epd == 0x2E`, #2382) and the MAC-failure
+        //    branch both return early. Each is still an Uplink NAS Transport carrying a
+        //    mandatory, already-validated location.
         // 3. The IE's validity does not depend on the NAS payload: it was decoded and
         //    accepted before `decode_uplink_nas_transport_asn1` returned. Nothing below can
         //    make it untrue.
@@ -4709,16 +4708,17 @@ impl NgapServer {
 
         let epd = ul_nas.nas_pdu[0];
 
-        // Legacy compatibility: raw 5GSM PDU not wrapped in UL NAS TRANSPORT
+        // #2382: a 5GSM message travels from the UE only inside a 5GMM UL NAS TRANSPORT
+        // (TS 24.501 §8.3.1, §9.11.3.39), under the 5GMM security of the connection
+        // (§4.4.4.3). A NAS-PDU that starts with the 5GSM EPD is no message N1 defines
+        // from the UE. Before, it went straight to the SMF with no integrity check and
+        // no security-state gate, before authentication included.
         if epd == 0x2E {
-            self.handle_5gsm_message(
-                association_id,
-                ul_nas.amf_ue_ngap_id,
-                ul_nas.ran_ue_ngap_id,
-                &ul_nas.nas_pdu,
-                None,
-            )
-            .await?;
+            log::warn!(
+                "Bare 5GSM NAS-PDU (EPD 0x2E, not in a UL NAS TRANSPORT) from UE {}: \
+                 discarded (TS 24.501 §8.3.1, §4.4.4.3)",
+                ul_nas.amf_ue_ngap_id
+            );
             return Ok(());
         }
 
@@ -26149,6 +26149,8 @@ mod tests {
     mod ue_context_store_tests;
     /// #999: every handler's undecodable arm answers TS 38.413 §10.2.
     mod undecodable_tests;
+    /// #2382: what an UPLINK NAS TRANSPORT may carry.
+    mod uplink_nas_gate_tests;
 
     use super::*;
     use crate::context::AmfContext;
