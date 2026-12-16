@@ -87,9 +87,28 @@ HOME_DOMAIN="${HOME_DOMAIN:-5gc.mnc070.mcc999.3gppnetwork.org}"
 NFTYPES_OID="1.3.6.1.5.5.7.1.34"
 # ---------------------------------------------------------------------------
 
-# name -> nfType / nfInstanceId / addresses, from the identity table.
-declare -A NF_TYPE NF_ID NF_IPS
+# The identity table, one entry per index: NF_LIST[i] is the cert name,
+# NF_TYPES[i] / NF_IDS[i] / NF_ADDRS[i] its nfType, nfInstanceId and
+# addresses. Indexed arrays rather than `declare -A`: the script runs under
+# macOS's /bin/bash 3.2 too (k8s/nf-tls-secrets.sh, #2426).
 NF_LIST=()
+NF_TYPES=()
+NF_IDS=()
+NF_ADDRS=()
+
+# nf_lookup NAME: set NF_TYPE, NF_ID and NF_IPS to NAME's entry; 1 if none.
+# Names are compared whole (amf is not amf-2).
+nf_lookup() {
+    local i=0
+    while [[ $i -lt ${#NF_LIST[@]} ]]; do
+        if [[ "${NF_LIST[$i]}" == "$1" ]]; then
+            NF_TYPE="${NF_TYPES[$i]}"; NF_ID="${NF_IDS[$i]}"; NF_IPS="${NF_ADDRS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
 while read -r name type id ips rest; do
     [[ -z "${name:-}" || "$name" == \#* ]] && continue
     if [[ -z "${ips:-}" || -n "${rest:-}" ]]; then
@@ -104,12 +123,12 @@ while read -r name type id ips rest; do
     if ! [[ "$type" =~ ^[A-Z0-9_]{1,32}$ ]]; then
         echo "$name: $type is not an NF type (RFC 9310: IA5String, 1-32 characters)" >&2; exit 1
     fi
-    if [[ -n "${NF_ID[$name]:-}" ]]; then
+    if nf_lookup "$name"; then
         echo "$name appears twice in $IDS_FILE" >&2; exit 1
     fi
-    NF_TYPE[$name]="$type"
-    NF_ID[$name]="$id"
-    NF_IPS[$name]="$ips"
+    NF_TYPES+=("$type")
+    NF_IDS+=("$id")
+    NF_ADDRS+=("$ips")
     NF_LIST+=("$name")
 done < "$IDS_FILE"
 [[ ${#NF_LIST[@]} -gt 0 ]] || { echo "no NF in $IDS_FILE" >&2; exit 1; }
@@ -169,10 +188,11 @@ nf_types_der_hex() {
 # The subjectAltName of <nf>.crt as `openssl x509 -text` prints it.
 expected_san() {
     local NF="$1" ip san
-    san="URI:urn:uuid:${NF_ID[$NF]}, DNS:${NF}, DNS:nextgcore-${NF}"
+    nf_lookup "$NF"
+    san="URI:urn:uuid:${NF_ID}, DNS:${NF}, DNS:nextgcore-${NF}"
     if [[ "$LOOPBACK" == 1 ]]; then san+=", DNS:localhost, IP Address:127.0.0.1"; fi
-    if [[ "${NF_IPS[$NF]}" != "-" ]]; then
-        for ip in ${NF_IPS[$NF]//,/ }; do san+=", IP Address:${ip}"; done
+    if [[ "${NF_IPS}" != "-" ]]; then
+        for ip in ${NF_IPS//,/ }; do san+=", IP Address:${ip}"; done
     fi
     printf '%s' "$san"
 }
@@ -188,8 +208,9 @@ cert_is_current() {
     [[ "$(grep -A1 "Subject Alternative Name" <<<"$text" | tail -1 | sed 's/^ *//')" \
         == "$(expected_san "$NF")" ]] || return 1
     grep -q "TLS Web Client Authentication" <<<"$text" || return 1
+    nf_lookup "$NF"
     der_hex="$(openssl x509 -in "${NF}.crt" -outform DER | od -An -v -tx1 | tr -d ' \n')"
-    [[ "$der_hex" == *"$(nf_types_der_hex "${NF_TYPE[$NF]}")"* ]] || return 1
+    [[ "$der_hex" == *"$(nf_types_der_hex "${NF_TYPE}")"* ]] || return 1
 }
 
 generate_nf_cert() {
@@ -198,8 +219,9 @@ generate_nf_cert() {
         echo "   ${NF}.crt already current (skipping)"
         return
     fi
+    nf_lookup "$NF"
     if [[ -f "${NF}.crt" ]]; then
-        echo "   ${NF}.crt does not carry urn:uuid:${NF_ID[$NF]}, NFTypes ${NF_TYPE[$NF]} and exactly its SANs, or another CA issued it: re-issuing"
+        echo "   ${NF}.crt does not carry urn:uuid:${NF_ID}, NFTypes ${NF_TYPE} and exactly its SANs, or another CA issued it: re-issuing"
     fi
 
     {
@@ -213,9 +235,9 @@ authorityKeyIdentifier = keyid:always
 subjectAltName = @alt_names
 ${NFTYPES_OID} = ASN1:SEQUENCE:nf_types
 [nf_types]
-nfType.1 = IA5STRING:${NF_TYPE[$NF]}
+nfType.1 = IA5STRING:${NF_TYPE}
 [alt_names]
-URI.1 = urn:uuid:${NF_ID[$NF]}
+URI.1 = urn:uuid:${NF_ID}
 DNS.1 = ${NF}
 DNS.2 = nextgcore-${NF}
 EXTEOF
@@ -227,8 +249,8 @@ EXTEOF
         fi
         # Only this NF's own addresses: a certificate naming every NF's
         # address would let any NF pass as any other NF's server.
-        if [[ "${NF_IPS[$NF]}" != "-" ]]; then
-            for ip in ${NF_IPS[$NF]//,/ }; do
+        if [[ "${NF_IPS}" != "-" ]]; then
+            for ip in ${NF_IPS//,/ }; do
                 echo "IP.${idx} = ${ip}"; idx=$((idx + 1))
             done
         fi
@@ -249,7 +271,8 @@ EXTEOF
         -extensions v3_nf 2>/dev/null
     rm -f "${NF}.csr" "${NF}.ext"
     cert_is_current "$NF" || { echo "${NF}.crt was issued without its identity" >&2; exit 1; }
-    echo "   ${NF}.crt (urn:uuid:${NF_ID[$NF]}, NFTypes ${NF_TYPE[$NF]})"
+    nf_lookup "$NF"
+    echo "   ${NF}.crt (urn:uuid:${NF_ID}, NFTypes ${NF_TYPE})"
 }
 
 echo ""
@@ -269,8 +292,9 @@ echo ""
 echo "==> Certificate summary ($(pwd)):"
 echo "    CA:          ca.crt  (trust anchor)"
 for NF in "${NF_LIST[@]}"; do
+    nf_lookup "$NF"
     EXPIRY=$(openssl x509 -noout -enddate -in "${NF}.crt" 2>/dev/null | cut -d= -f2)
-    echo "    ${NF}:  ${NF}.crt  ${NF_TYPE[$NF]} urn:uuid:${NF_ID[$NF]}  (expires: ${EXPIRY})"
+    echo "    ${NF}:  ${NF}.crt  ${NF_TYPE} urn:uuid:${NF_ID}  (expires: ${EXPIRY})"
 done
 echo ""
 echo "    To verify an NRF that serves TLS:"
