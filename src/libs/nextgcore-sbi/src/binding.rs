@@ -136,7 +136,7 @@ impl BindingEntity {
         let instance = |i: &String| i.eq_ignore_ascii_case(id);
         let set = |s: &String| sets.iter().any(|m| m.eq_ignore_ascii_case(s));
         match self.level.as_str() {
-            "nf-instance" | "nfservice-instance" => self.nfinst.as_ref().map_or(true, instance),
+            "nf-instance" | "nfservice-instance" => self.nfinst.as_ref().is_none_or(instance),
             "nf-set" => self.nfset.as_ref().is_some_and(set),
             _ => match (&self.nfinst, &self.nfset) {
                 (Some(i), _) => instance(i),
