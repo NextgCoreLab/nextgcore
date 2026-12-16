@@ -3885,6 +3885,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::await_holding_lock)]
     async fn a_bearer_activated_after_the_preparation_does_not_fail_the_switch_2395() {
+        // #2388: first, before any state: the real UPF is on 127.37.x.1.
+        if !crate::tests::iupf_e2e_tests::has_net(
+            37,
+            "a_bearer_activated_after_the_preparation_does_not_fail_the_switch_2395",
+        ) {
+            return;
+        }
         const LATE_EBI: u8 = 7;
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -3963,6 +3970,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::await_holding_lock)]
     async fn a_split_pdu_session_moves_its_flows_on_a_real_upf_2395() {
+        // #2388: first, before any state: the real UPF is on 127.38.x.1.
+        if !crate::tests::iupf_e2e_tests::has_net(
+            38,
+            "a_split_pdu_session_moves_its_flows_on_a_real_upf_2395",
+        ) {
+            return;
+        }
         const MN: (u32, [u8; 4]) = (0x0000_A001, [10, 1, 2, 3]);
         const SN: (u32, [u8; 4]) = (0x0000_B002, [10, 7, 7, 7]);
         const SN2: (u32, [u8; 4]) = (0x0000_B003, [10, 7, 7, 8]);

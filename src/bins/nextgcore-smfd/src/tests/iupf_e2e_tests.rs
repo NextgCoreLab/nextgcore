@@ -75,6 +75,16 @@ impl Drop for ProcessStateRestore {
     }
 }
 
+/// Whether this host has `127.net.0.0/16`, which these tests take their UPF and
+/// gNB addresses from (#2388). Linux has all of `127.0.0.0/8`; macOS has only
+/// `127.0.0.1`, so there each test is skipped, saying so, before it seeds any state.
+pub(crate) fn has_net(net: u8, test: &str) -> bool {
+    nextgcore_sbi::test_support::has_local_addr(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, net, 1, 1)),
+        test,
+    )
+}
+
 /// A free `127.net.x.1` with UDP 2152 bound, the GTP-U port a UPF sends to.
 async fn bind_2152(net: u8) -> (tokio::net::UdpSocket, std::net::Ipv4Addr) {
     for x in 1..=254u8 {
@@ -106,16 +116,19 @@ pub(crate) async fn upf(net: u8) -> Upf {
     let sessions = server.session_count_handle();
     let mut fds = [0 as libc::c_int; 2];
     assert_eq!(
-        unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
-                0,
-                fds.as_mut_ptr(),
-            )
-        },
+        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
         0
     );
+    // Non-blocking by fcntl, not `SOCK_NONBLOCK`, which is Linux-only (#2388).
+    for fd in fds {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0, "F_GETFL");
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "F_SETFL O_NONBLOCK"
+        );
+    }
     let dp = Arc::new(dp);
     let runtime = runtime::start(
         Arc::new(server),
@@ -232,6 +245,18 @@ async fn n6_read(fd: RawFd) -> Option<Vec<u8>> {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_s_traffic_goes_through_the_i_upf_both_ways_2208() {
+    if !has_net(
+        25,
+        "a_session_s_traffic_goes_through_the_i_upf_both_ways_2208",
+    ) || !has_net(
+        26,
+        "a_session_s_traffic_goes_through_the_i_upf_both_ways_2208",
+    ) || !has_net(
+        27,
+        "a_session_s_traffic_goes_through_the_i_upf_both_ways_2208",
+    ) {
+        return;
+    }
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
@@ -465,6 +490,18 @@ async fn a_session_s_traffic_goes_through_the_i_upf_both_ways_2208() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208() {
+    if !has_net(
+        22,
+        "the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208",
+    ) || !has_net(
+        23,
+        "the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208",
+    ) || !has_net(
+        24,
+        "the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208",
+    ) {
+        return;
+    }
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -776,6 +813,12 @@ async fn session_with_refusing_psa_on(
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208() {
+    if !has_net(
+        28,
+        "a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208",
+    ) {
+        return;
+    }
     use crate::n4_build::apply_action::{BUFF, FORW};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -922,6 +965,9 @@ async fn a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_psa_teardown_deletes_the_i_upf_session_2208() {
+    if !has_net(29, "a_psa_teardown_deletes_the_i_upf_session_2208") {
+        return;
+    }
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _q = qos_mon::TEST_LOCK.lock().await;
@@ -974,6 +1020,9 @@ fn last_psa_far2_action(psa: &pfcp_path::stand_in::StandInUpf) -> Option<u16> {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_i_upf_loss_releases_its_sessions_at_the_psa_2225() {
+    if !has_net(30, "an_i_upf_loss_releases_its_sessions_at_the_psa_2225") {
+        return;
+    }
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _q = qos_mon::TEST_LOCK.lock().await;
@@ -1048,6 +1097,12 @@ async fn an_i_upf_loss_releases_its_sessions_at_the_psa_2225() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_i_upf_path_failure_deactivates_then_releases_its_sessions_2225() {
+    if !has_net(
+        31,
+        "an_i_upf_path_failure_deactivates_then_releases_its_sessions_2225",
+    ) {
+        return;
+    }
     use crate::n4_build::apply_action::{BUFF, FORW, NOCP};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -1130,6 +1185,12 @@ async fn an_i_upf_path_failure_deactivates_then_releases_its_sessions_2225() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_i_upf_error_indication_report_is_its_psa_session_s_2225() {
+    if !has_net(
+        32,
+        "an_i_upf_error_indication_report_is_its_psa_session_s_2225",
+    ) {
+        return;
+    }
     use crate::n4_build::apply_action::{BUFF, FORW, NOCP};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -1234,6 +1295,12 @@ async fn an_i_upf_error_indication_report_is_its_psa_session_s_2225() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_i_upf_downlink_data_report_pages_for_its_psa_session_2225() {
+    if !has_net(
+        33,
+        "an_i_upf_downlink_data_report_pages_for_its_psa_session_2225",
+    ) {
+        return;
+    }
     use nextgcore_sbi::message::SbiResponse;
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -1317,6 +1384,15 @@ async fn an_i_upf_downlink_data_report_pages_for_its_psa_session_2225() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_i_upf_gets_no_stale_deletion_and_its_new_leg_survives_2225() {
+    if !has_net(
+        34,
+        "a_restarted_i_upf_gets_no_stale_deletion_and_its_new_leg_survives_2225",
+    ) || !has_net(
+        35,
+        "a_restarted_i_upf_gets_no_stale_deletion_and_its_new_leg_survives_2225",
+    ) {
+        return;
+    }
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _q = qos_mon::TEST_LOCK.lock().await;
@@ -1403,6 +1479,12 @@ async fn a_restarted_i_upf_gets_no_stale_deletion_and_its_new_leg_survives_2225(
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unanswered_leg_deletion_is_queued_and_resent_once_retained_2225() {
+    if !has_net(
+        36,
+        "an_unanswered_leg_deletion_is_queued_and_resent_once_retained_2225",
+    ) {
+        return;
+    }
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _q = qos_mon::TEST_LOCK.lock().await;
@@ -1704,6 +1786,12 @@ async fn a_panicking_i_upf_test_leaves_no_process_state_behind_2270() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314() {
+    if !has_net(
+        37,
+        "a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314",
+    ) {
+        return;
+    }
     use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -1837,6 +1925,9 @@ async fn a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314(
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
+    if !has_net(38, "the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315") {
+        return;
+    }
     use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -1939,6 +2030,12 @@ async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {
+    if !has_net(
+        40,
+        "an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315",
+    ) {
+        return;
+    }
     use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);

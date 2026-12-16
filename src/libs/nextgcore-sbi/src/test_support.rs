@@ -25,7 +25,9 @@ pub mod oauth2;
 #[cfg(any(test, feature = "test-support"))]
 pub use dev_pki::DevPki;
 pub use listener_profile::assert_listener_follows_sbi_profile;
-pub use nf_process::{claim_port, free_port_on, spawn_port, NfProcess, NfSpawn, ADDR_IN_USE};
+pub use nf_process::{
+    claim_port, free_port_on, has_local_addr, spawn_port, NfProcess, NfSpawn, ADDR_IN_USE,
+};
 
 /// Every port this module has handed out in this process, by either route.
 ///
@@ -222,8 +224,8 @@ pub fn bound_listener() -> BoundListener {
     }
 }
 
-/// A loopback port held **bound but not listening**: a peer that is down now and
-/// can come back later on the same address.
+/// A loopback port held **but not listening**: a peer that is down now and can
+/// come back later on the same address.
 ///
 /// A connection to it is refused (the kernel answers the SYN with a RST), and the
 /// port stays held for the whole test, so no other test's stand-in can be handed it
@@ -232,9 +234,26 @@ pub fn bound_listener() -> BoundListener {
 /// between, a sibling test's `bind(:0)` could be given that port, so the "down"
 /// peer answered, or the rebind failed (#1050). [`refused_port`] is simpler where
 /// the peer never comes back. Use this where it does.
+///
+/// # How the port is held
+///
+/// - **Linux**: a socket bound to it and not listening. Linux answers a SYN to it
+///   with a RST.
+/// - **Elsewhere** (#2388): the local end of a connection to a private listener.
+///   macOS drops a SYN to a bound, non-listening socket instead, so a connect
+///   there timed out after about 8 s rather than being refused, and the tests
+///   that wait less for a refusal failed on macOS only. A port held by a
+///   connection has no listener, so a SYN to it gets a RST on every platform,
+///   and no other socket can bind it without `SO_REUSEADDR`. [`DownPort::listen`]
+///   binds its listener with `SO_REUSEADDR` before the connection is closed, so
+///   the port is held throughout.
 #[derive(Debug)]
 pub struct DownPort {
+    #[cfg(target_os = "linux")]
     socket: tokio::net::TcpSocket,
+    /// The connection whose local end holds the port, and its peer's listener.
+    #[cfg(not(target_os = "linux"))]
+    holder: (std::net::TcpStream, TcpListener),
     addr: SocketAddr,
 }
 
@@ -257,7 +276,17 @@ impl DownPort {
     /// (`listen` registers the socket with the runtime's reactor before it is
     /// handed back as a `std` listener).
     pub fn listen(self) -> TcpListener {
-        self.socket
+        #[cfg(target_os = "linux")]
+        let socket = self.socket;
+        #[cfg(not(target_os = "linux"))]
+        let socket = {
+            let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+            socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+            socket.bind(self.addr).expect("bind the held port");
+            socket
+        };
+        // `self`, the holding connection elsewhere, is dropped after this.
+        socket
             .listen(64)
             .expect("listen on the held port")
             .into_std()
@@ -273,17 +302,36 @@ impl DownPort {
 ///
 /// If a socket cannot be created or bound to `127.0.0.1:0`.
 pub fn down_port() -> DownPort {
-    let (socket, port) = issue_unique("a held port", || {
-        let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("bind the held port");
-        let port = socket.local_addr().expect("held port addr").port();
-        (socket, port)
-    });
-    DownPort {
-        socket,
-        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+    #[cfg(target_os = "linux")]
+    {
+        let (socket, port) = issue_unique("a held port", || {
+            let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+            socket
+                .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("bind the held port");
+            let port = socket.local_addr().expect("held port addr").port();
+            (socket, port)
+        });
+        DownPort {
+            socket,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (holder, port) = issue_unique("a held port", || {
+            let peer = TcpListener::bind("127.0.0.1:0").expect("the holder's peer");
+            // On loopback the handshake completes in the peer's backlog; it is
+            // never accepted, and needs not be.
+            let stream = std::net::TcpStream::connect(peer.local_addr().expect("peer addr"))
+                .expect("connect the holder");
+            let port = stream.local_addr().expect("held port addr").port();
+            ((stream, peer), port)
+        });
+        DownPort {
+            holder,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        }
     }
 }
 
@@ -670,6 +718,14 @@ mod tests {
             refused.map(|_| ()).map_err(|e| e.kind()),
             Err(std::io::ErrorKind::ConnectionRefused),
             "a held, non-listening port must refuse"
+        );
+        // Without SO_REUSEADDR, which `std::net::TcpListener::bind` sets on Unix
+        // (and macOS then lets it share a port held only by a connection).
+        let plain = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a TCP socket");
+        assert!(
+            plain.bind(&addr.into()).is_err(),
+            "the port is held: a plain bind of it fails (#1050)"
         );
         let listener = down.listen();
         assert_eq!(listener.local_addr().expect("addr"), addr);

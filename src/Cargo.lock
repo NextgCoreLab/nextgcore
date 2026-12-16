@@ -2820,6 +2820,7 @@ name = "nextgcore-metrics"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "log",
  "nextgcore-core",
  "nextgcore-demo",

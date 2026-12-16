@@ -56,6 +56,13 @@ fn udp_taken(addr: SocketAddr) -> bool {
 
 #[test]
 fn amfd_binds_its_yaml_ngap_and_sbi_addresses_unless_overridden() {
+    // #2388: macOS has no 127.0.0.2 unless aliased; skip, saying so, only then.
+    if !nextgcore_sbi::test_support::has_local_addr(
+        "127.0.0.2".parse().unwrap(),
+        "amfd_binds_its_yaml_ngap_and_sbi_addresses_unless_overridden",
+    ) {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("amfd-1311-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 127.0.0.2: loopback, but not the 127.0.0.1 default.

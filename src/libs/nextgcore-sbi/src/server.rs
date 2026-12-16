@@ -3921,21 +3921,34 @@ mod accept_path_tests {
         );
     }
 
-    /// Through the real accept loop: a listener whose read side is shut down
-    /// fails every `accept()` at once with EINVAL, as EMFILE would. With the
-    /// backoff it warns at about 0, 10, 30, 70, 150, 310, 630 and 1270 ms, so
-    /// eight times in 1.4 s, and is then inside a 1 s pause. Without the
-    /// backoff the loop spun: 464 warns in 500 ms when revert-checked.
+    /// Through the real accept loop: a "listener" that fails every `accept()` at
+    /// once, as EMFILE would. With the backoff it warns at about 0, 10, 30, 70,
+    /// 150, 310, 630 and 1270 ms, so eight times in 1.4 s, and is then inside a
+    /// 1 s pause. Without the backoff the loop spun: 464 warns in 500 ms when
+    /// revert-checked.
+    ///
+    /// #2388: the listener is a UDP socket with a datagram queued, adopted as a
+    /// TCP listener. It stays readable, and `accept()` on it fails with
+    /// EOPNOTSUPP every time, on Linux and macOS alike. This used a listener
+    /// whose read side was shut down (EINVAL from `accept()`), which only Linux
+    /// allows: macOS refuses the shutdown with ENOTCONN.
+    #[cfg(unix)]
     #[tokio::test]
     async fn persistent_accept_errors_are_paced_not_spun() {
+        use std::os::fd::{FromRawFd, IntoRawFd};
         assert!(
             nextgcore_core::test_log::init(),
             "premise: the capture logger"
         );
-        let (listener, addr) = crate::test_support::bound_listener().into_parts();
-        socket2::SockRef::from(&listener)
-            .shutdown(std::net::Shutdown::Read)
-            .expect("shut the listener's read side");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
+        let addr = udp.local_addr().expect("its address");
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("a sender")
+            .send_to(b"readable", addr)
+            .expect("queue a datagram, so the socket is readable");
+        // SAFETY: the descriptor is owned by `udp`, released by `into_raw_fd`, and
+        // owned by the listener from here on.
+        let listener = unsafe { std::net::TcpListener::from_raw_fd(udp.into_raw_fd()) };
         // A watch, registered before the loop starts failing: the shared
         // capture buffer evicts under parallel trace output, which once left a
         // single record of eight in CI (#1342, #1360).

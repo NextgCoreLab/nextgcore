@@ -952,9 +952,94 @@ fn boot_time() -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// Render the `process_*` families (Linux; elsewhere only what is portable) and
+/// The `process_*` families on macOS, which has no `/proc` (#2388): CPU time from
+/// `getrusage`, memory and start time from `proc_pidinfo`, open descriptors from
+/// `/dev/fd`. Returns the start time. A dev-host NF exported none of these before,
+/// so its process panels were empty and the tests asserting them failed.
+#[cfg(target_os = "macos")]
+fn render_process_macos(out: &mut String) -> Option<f64> {
+    // SAFETY: `rusage` is plain data; `getrusage` fills it for this process.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+        let secs = |t: libc::timeval| t.tv_sec as f64 + f64::from(t.tv_usec) / 1e6;
+        write_metric(
+            out,
+            "process_cpu_seconds_total",
+            "counter",
+            "Total user and system CPU time spent in seconds",
+            secs(usage.ru_utime) + secs(usage.ru_stime),
+        );
+    }
+    let pid = std::process::id() as libc::c_int;
+    // SAFETY: both structs are plain data, and `proc_pidinfo` writes at most
+    // `size` bytes into each; a short return leaves them unread.
+    let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut task as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    if got == size {
+        write_metric(
+            out,
+            "process_resident_memory_bytes",
+            "gauge",
+            "Resident memory size in bytes",
+            task.pti_resident_size,
+        );
+        write_metric(
+            out,
+            "process_virtual_memory_bytes",
+            "gauge",
+            "Virtual memory size in bytes",
+            task.pti_virtual_size,
+        );
+    }
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    let start =
+        (got == size).then(|| bsd.pbi_start_tvsec as f64 + bsd.pbi_start_tvusec as f64 / 1e6);
+    if let Some(start) = start {
+        write_metric(
+            out,
+            "process_start_time_seconds",
+            "gauge",
+            "Start time of the process since unix epoch in seconds",
+            start,
+        );
+    }
+    if let Ok(fds) = std::fs::read_dir("/dev/fd") {
+        write_metric(
+            out,
+            "process_open_fds",
+            "gauge",
+            "Number of open file descriptors",
+            fds.count(),
+        );
+    }
+    start
+}
+
+/// Render the `process_*` families (Linux from `/proc`, macOS through
+/// [`render_process_macos`]; elsewhere only what is portable) and
 /// `nextgcore_uptime_seconds`.
 pub fn render_process(out: &mut String) {
+    #[cfg(target_os = "macos")]
+    let rendered_before = out.len();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -1010,6 +1095,12 @@ pub fn render_process(out: &mut String) {
             "Number of open file descriptors",
             fds.count(),
         );
+    }
+    // macOS has no `/proc`, so nothing above was rendered; were one mounted,
+    // the families above would be, and are not rendered twice.
+    #[cfg(target_os = "macos")]
+    if out.len() == rendered_before {
+        start_time = render_process_macos(out);
     }
     let uptime = match start_time {
         Some(start) if now >= start => now - start,
@@ -1493,7 +1584,8 @@ mod tests {
         let mut out = String::new();
         render_process(&mut out);
         assert!(has_series(&out, "nextgcore_uptime_seconds"), "{out}");
-        if cfg!(target_os = "linux") {
+        // #2388: macOS too, through `proc_pidinfo` and `getrusage`.
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             for name in [
                 "process_cpu_seconds_total",
                 "process_start_time_seconds",
