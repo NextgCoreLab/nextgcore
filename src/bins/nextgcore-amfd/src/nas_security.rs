@@ -472,8 +472,10 @@ fn nas_5gs_security_decode_legacy(
     // §4.4.4.1). Its COUNT is still estimated from the SQN and committed (TS 33.501
     // §10.2.2.1: "Uplink and downlink NAS COUNT are incremented for NAS message that use
     // NIA0, as for any other NAS messages"). #2380: this used to return before the
-    // estimate, so the stored uplink COUNT never moved under 5G-IA0, and a K_gNB derived
-    // from it later (Annex A.9, for a SERVICE REQUEST from CM-IDLE) was not the UE's.
+    // estimate, so the stored uplink COUNT never moved under 5G-IA0. (#2410: what it feeds,
+    // a K_gNB derived later under Annex A.9, is not the UE's in any case: the UE and the
+    // AMF each generate their own K_AMF, §10.2.2.3.1, and under the null algorithms "it is
+    // irrelevant that the network and the UE derive different keys", §10.2.2.3.2.)
 
     // Parse security header
     let header = NasSecurityHeader::decode(message).ok_or(NasSecurityError::InvalidHeader)?;
@@ -727,14 +729,21 @@ fn nas_5gs_security_decode_nextgcore(
     // §4.4.3.2), but the COUNT is still estimated from the SQN and committed (TS 33.501
     // §10.2.2.1), wrapping around at 2^24 with the context kept (§4.4.3.5), as the legacy
     // path does (#2380). No replay baseline is established: only a verified frame sets it.
+    //
+    // #2410: estimated as the legacy path estimates it, a backward SQN into the next
+    // overflow generation. `NasCount::estimate` keeps a backward SQN in the stored
+    // generation, for the integrity-protected path below to refuse as a replay; nothing
+    // is refused here, so that estimate moved the stored COUNT back. TS 24.501 §4.4.3.1
+    // allows an estimate lower than the stored COUNT only when the receiver "can
+    // guarantee that this NAS message was not previously accepted", and without a MAC
+    // nothing does.
     if !header_type.ciphered && !header_type.integrity_protected {
         let base = if header_type.new_security_context {
             0
         } else {
             amf_ue.ul_count
         };
-        let candidate = nas_count_from_u32(base).estimate(message[6]);
-        amf_ue.ul_count = nas_count_to_u32(candidate);
+        amf_ue.ul_count = candidate_ul_count(base, message[6]);
         if header_type.new_security_context {
             amf_ue.ul_count_established = false;
         }
@@ -1564,6 +1573,61 @@ mod tests {
             );
             assert_eq!(ue.ul_count, 0, "canary={canary} COUNT wrap");
             assert!(!ue.ul_count_established, "canary={canary} COUNT wrap");
+        }
+    }
+
+    /// #2410 (m1): under 5G-IA0 a backward SQN is estimated FORWARD, into the next
+    /// overflow generation, on both decode paths. TS 24.501 §4.4.3.1: the receiver may
+    /// estimate a COUNT lower than the stored one only "if the receiver can guarantee
+    /// that this NAS message was not previously accepted"; "otherwise, the receiver
+    /// selects the estimated NAS overflow counter so that the estimated NAS COUNT value is
+    /// higher than the stored NAS COUNT value". Under 5G-IA0 there is no MAC and no replay
+    /// protection (§4.4.3.2), so nothing guarantees it: SQN 5 after COUNT 0x000009 is
+    /// 0x000105.
+    ///
+    /// Before #2410 the nextgcore path committed 0x000005 (its integrity-protected
+    /// estimate, which keeps a backward SQN in the stored generation and then refuses it
+    /// as a replay; under 5G-IA0 nothing was refused and the stored COUNT went back).
+    #[test]
+    fn a_backward_sqn_under_ia0_is_estimated_into_the_next_generation() {
+        let body = [0x7e, 0x00, 0x43];
+        let protected = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        let frame = |sqn: u8| {
+            let mut f = vec![0x7e, protected, 0, 0, 0, 0, sqn];
+            f.extend_from_slice(&body);
+            f
+        };
+        for canary in [false, true] {
+            for (what, stored, sqn, expected) in [
+                ("SQN 5 after COUNT 9", 0x00_0009u32, 5u8, 0x00_0105u32),
+                ("SQN 0x10 after 0x0290", 0x00_0290, 0x10, 0x00_0310),
+                (
+                    "SQN 0x01 after 0xFE, past the midpoint",
+                    0x00_00FE,
+                    0x01,
+                    0x00_0101,
+                ),
+                ("SQN 0x80 after 0x7F", 0x00_007F, 0x80, 0x00_0080),
+                ("SQN 0x7F after 0x80", 0x00_0080, 0x7F, 0x00_017F),
+                ("the same SQN", 0x00_0009, 9, 0x00_0009),
+            ] {
+                let mut ue = create_test_ue();
+                ue.selected_int_algorithm = 0;
+                ue.selected_enc_algorithm = 0;
+                ue.use_nextgcore_nas_security = canary;
+                ue.ul_count = stored;
+                assert_eq!(
+                    nas_5gs_security_decode(&mut ue, protected, &frame(sqn)),
+                    Ok(body.to_vec()),
+                    "canary={canary} {what}"
+                );
+                assert_eq!(
+                    ue.ul_count, expected,
+                    "canary={canary} {what}: {:#08x}",
+                    ue.ul_count
+                );
+                assert!(!ue.ul_count_established, "canary={canary} {what}");
+            }
         }
     }
 

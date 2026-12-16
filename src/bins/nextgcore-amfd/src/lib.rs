@@ -110,8 +110,9 @@ pub mod test_support {
     /// `SmfEnvGuard` tests already use, so no two tests can deadlock.
     pub static SMF_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-    /// #2039: a test that replaces the process-wide served GUAMIs (`served_guami`,
-    /// read by every GUTI resolution) must hold [`CONTEXT_GUARD`]. Two GUAMI guards
+    /// #2039: a test that replaces part of the process-wide AMF context (the served
+    /// GUAMIs, `served_guami`, read by every GUTI resolution; the NAS algorithm orders,
+    /// #2410) must hold [`CONTEXT_GUARD`]. Two GUAMI guards
     /// each save the list and put it back on drop, so one held outside the lock
     /// restored a stale (empty) list in the middle of a sibling's registration:
     /// "the UNACKNOWLEDGED 5G-GUTI must identify the UE" at shuffle seed 1, every
@@ -121,7 +122,10 @@ pub mod test_support {
     #[track_caller]
     pub(crate) fn assert_context_guard_held(what: &str) {
         if CONTEXT_GUARD.try_lock().is_ok() {
-            panic!("{what} replaces the served GUAMIs with CONTEXT_GUARD free: take it (#2039)");
+            panic!(
+                "{what} replaces part of the process-wide AMF context with CONTEXT_GUARD \
+                 free: take it (#2039)"
+            );
         }
     }
 

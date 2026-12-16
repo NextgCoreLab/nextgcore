@@ -75,6 +75,29 @@ pub(super) fn uplink_nas_transport(
     })
 }
 
+/// #2382: the 5GSM message `sm` as a UE sends it (TS 24.501 §8.3.1, §5.4.5.2): in a UL
+/// NAS TRANSPORT with payload container type "N1 SM information", the PDU session ID
+/// `sm[1]` and, for a PDU SESSION ESTABLISHMENT REQUEST, Request type "initial
+/// request", integrity-protected at the UE's next uplink NAS COUNT; then in an Uplink
+/// NAS Transport for (`ue`, `ran`). The AMF discards a bare 5GSM PDU.
+pub(super) fn ue_sends_5gsm(server: &NgapServer, ue: u64, ran: u32, sm: &[u8]) -> Vec<u8> {
+    let count = server.ue_auth_state.get(ue).map_or(0, |s| {
+        if s.amf_ue.ul_count_established {
+            ((s.amf_ue.ul_count & 0xFF) as u8).wrapping_add(1)
+        } else {
+            0
+        }
+    });
+    let mut inner = vec![0x7E, 0x00, message_type::UL_NAS_TRANSPORT, 0x01];
+    inner.extend_from_slice(&(sm.len() as u16).to_be_bytes());
+    inner.extend_from_slice(sm);
+    inner.extend_from_slice(&[0x12, sm[1]]);
+    if sm.get(3) == Some(&0xC1) {
+        inner.push(0x81);
+    }
+    uplink_nas_transport(ue, ran, &ue_protect(&inner, count))
+}
+
 /// A plain SERVICE REQUEST (TS 24.501 §8.2.16), service type "data", with an
 /// Uplink data status (IEI 0x40) naming the PSIs in `uplink_psis` when given.
 pub(super) fn service_request(uplink_psis: Option<u16>) -> Vec<u8> {
@@ -1452,7 +1475,7 @@ fn ue_ready_for_sessions(server: &mut NgapServer, ue: u64, ran: u32) {
 
 /// Run the establishment supervision until no attempt is in flight and every
 /// outcome has been applied (the attempts run off the NGAP task, #796 M1).
-async fn settle_establishments(server: &mut NgapServer) {
+pub(super) async fn settle_establishments(server: &mut NgapServer) {
     for _ in 0..500 {
         server.process_pending_establishments().await;
         server.process_sbi_outcomes().await;
@@ -1492,7 +1515,7 @@ async fn an_establishment_while_the_smf_restarts_is_retried_and_succeeds() {
 
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
     assert!(
@@ -1557,7 +1580,7 @@ async fn a_retried_establishment_carries_its_first_origination_timestamp() {
 
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
     // #922: the first attempt runs off the NGAP task; let it fail.
@@ -1575,7 +1598,7 @@ async fn a_retried_establishment_carries_its_first_origination_timestamp() {
     // The UE retransmits (T3580) a little later: the same establishment.
     tokio::time::sleep(Duration::from_millis(5)).await;
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
     assert_eq!(
@@ -1625,7 +1648,7 @@ async fn a_retried_establishment_carries_its_first_origination_timestamp() {
 
 /// A protected UL NAS TRANSPORT carrying `sm` (N1 SM information) for PSI
 /// `sm[1]`, with Request type "initial request" (TS 24.501 §8.2.10).
-fn ul_nas_transport_initial_request(sm: &[u8], count: u8) -> Vec<u8> {
+pub(super) fn ul_nas_transport_initial_request(sm: &[u8], count: u8) -> Vec<u8> {
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01];
     inner.extend_from_slice(&(sm.len() as u16).to_be_bytes());
     inner.extend_from_slice(sm);
@@ -1809,7 +1832,7 @@ async fn an_establishment_with_no_smf_back_in_the_window_gets_payload_not_forwar
 
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
     // The window started a while ago (the first failure is what counts).
@@ -1821,7 +1844,7 @@ async fn an_establishment_with_no_smf_back_in_the_window_gets_payload_not_forwar
         .first_failure = started - ESTABLISHMENT_RETRY_WINDOW;
     // A UE retransmission meanwhile keeps that original start.
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
 
@@ -1921,8 +1944,9 @@ fn sets_up(sent: &[(u64, Vec<u8>)], psi: u8) -> bool {
 /// Ask for PSI 5 and let the first CreateSMContext come back.
 async fn request_psi_5(server: &mut NgapServer, ue: u64, ran: u32) {
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    let ul = ue_sends_5gsm(server, ue, ran, &request);
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ul)
         .await
         .expect("handled");
     settle_establishments(server).await;
@@ -2330,14 +2354,26 @@ async fn an_unanswering_smf_does_not_hold_the_ngap_task() {
 
     // N2 is still served while the attempt hangs: the UE's retransmission is
     // handled at once and starts no second attempt.
+    // Cleared, so the retransmission's arrival at the 5GSM handler shows below.
+    server
+        .pending_establishments
+        .get_mut(&(ue, 5))
+        .expect("waiting")
+        .sm_pdu
+        .clear();
     let started = std::time::Instant::now();
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
         .await
         .expect("handled");
     assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(server.sbi_offload.in_flight(), 1);
     assert!(take_sent_ngap(&mut server).is_empty());
+    assert_eq!(
+        server.pending_establishments[&(ue, 5)].sm_pdu,
+        request,
+        "the retransmission reached the waiting establishment"
+    );
     server.forget_ue(ue);
 }
 
@@ -2616,7 +2652,7 @@ async fn the_window_runs_from_arrival_through_the_uplink_nas_handler() {
     server
         .handle_uplink_nas_transport(
             ASSOC,
-            &uplink_nas_transport(ue, ran, &[0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF]),
+            &ue_sends_5gsm(&server, ue, ran, &[0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF]),
         )
         .await
         .expect("handled");
@@ -3552,19 +3588,34 @@ async fn a_deregistered_ue_leaves_no_session_state_behind() {
 /// that PSI and keeps its sibling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_pdu_session_is_forgotten_and_its_sibling_kept() {
-    let (_smf, port, _calls) = activating_smf().await;
+    let (_smf, port, calls) = activating_smf().await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran) = (7_756_002u64, 57);
     secured_registered_ue(&mut server, ue, ran);
     hold_session(&mut server, ue, 1, "prune-756-rel-1", port);
     hold_session(&mut server, ue, 2, "prune-756-rel-2", port);
 
-    // A raw 5GSM PDU SESSION RELEASE REQUEST for PSI 1 (the legacy 0x2E path).
+    // A PDU SESSION RELEASE REQUEST for PSI 1.
     let release_request = [0x2E, 0x01, 0x07, 0xD1];
     server
-        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &release_request))
+        .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &release_request))
         .await
         .expect("handled");
+    server.sbi_offload.settle().await;
+    let uris: Vec<String> = calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .map(|(u, _)| u.clone())
+        .collect();
+    let released: Vec<&String> = uris
+        .iter()
+        .filter(|u| u.contains("/sm-contexts/prune-756-rel-"))
+        .collect();
+    assert!(
+        matches!(released.as_slice(), [u] if u.ends_with("/sm-contexts/prune-756-rel-1/modify")),
+        "the release request reaches the SMF for PSI 1 only: {uris:?}"
+    );
     assert_eq!(
         session_state_of(&server, ue),
         (2, 2, 2),
@@ -3620,8 +3671,8 @@ async fn the_sweep_drops_orphaned_session_state_and_keeps_live_state() {
     server.forget_ue_sessions(gone);
 }
 
-/// A raw 5GSM PDU SESSION ESTABLISHMENT REQUEST for `psi` (the legacy 0x2E
-/// path): PTI 1, integrity protection maximum data rate full.
+/// A 5GSM PDU SESSION ESTABLISHMENT REQUEST for `psi`: PTI 1, integrity protection
+/// maximum data rate full. A UE sends it in a UL NAS TRANSPORT ([`ue_sends_5gsm`]).
 pub(super) fn establishment_request(psi: u8) -> Vec<u8> {
     vec![0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF]
 }
@@ -3648,7 +3699,7 @@ async fn establish_psi_5(
     server
         .handle_uplink_nas_transport(
             ASSOC,
-            &uplink_nas_transport(ue, ran, &establishment_request(5)),
+            &ue_sends_5gsm(&server, ue, ran, &establishment_request(5)),
         )
         .await
         .expect("handled");
@@ -4468,7 +4519,7 @@ async fn a_first_create_sm_context_to_an_unanswering_smf_does_not_hold_the_ngap_
     let started = std::time::Instant::now();
     for (ue, ran) in [(a, 110), (b, 111)] {
         server
-            .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &request))
+            .handle_uplink_nas_transport(ASSOC, &ue_sends_5gsm(&server, ue, ran, &request))
             .await
             .expect("handled");
     }
@@ -4505,7 +4556,7 @@ async fn a_first_create_sm_context_answered_off_the_task_sets_the_session_up() {
     server
         .handle_uplink_nas_transport(
             ASSOC,
-            &uplink_nas_transport(ue, ran, &[0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF]),
+            &ue_sends_5gsm(&server, ue, ran, &[0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF]),
         )
         .await
         .expect("handled");
@@ -5120,7 +5171,9 @@ fn deciphered_registration_accept(
 }
 
 /// The decoded REGISTRATION ACCEPT of a plain 5GMM message.
-fn registration_accept_of_plain(plain: &[u8]) -> nextgcore_nas::fiveg::message::RegistrationAccept {
+pub(super) fn registration_accept_of_plain(
+    plain: &[u8],
+) -> nextgcore_nas::fiveg::message::RegistrationAccept {
     use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
     match parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(plain)) {
         Ok(FiveGmmMessage::RegistrationAccept(a)) => a,
@@ -6198,6 +6251,7 @@ async fn abort_with_sessions(
                     deadline: Instant::now() - Duration::from_secs(1),
                     retries: 100,
                     ngap_pdu: vec![0x00],
+                    nas: RetxNas::Plain,
                 });
             });
             server.process_nas_timers().await.expect("timers");
@@ -6211,6 +6265,7 @@ async fn abort_with_sessions(
                     deadline: Instant::now() - Duration::from_secs(1),
                     retries: 100,
                     ngap_pdu: vec![0x00],
+                    nas: RetxNas::Plain,
                 });
             });
             server.process_nas_timers().await.expect("timers");

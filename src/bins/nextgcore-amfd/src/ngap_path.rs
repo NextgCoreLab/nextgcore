@@ -1188,8 +1188,99 @@ struct NasRetx {
     deadline: Instant,
     /// Number of retransmissions already performed
     retries: u32,
-    /// The complete NGAP Downlink NAS Transport PDU to resend
+    /// The NGAP PDU the message was first sent in: a Downlink NAS Transport, or the
+    /// Initial Context Setup Request a Registration Accept rode
     ngap_pdu: Vec<u8>,
+    /// The NAS message in it, and so how a retransmission re-sends it (#2405)
+    nas: RetxNas,
+}
+
+/// The downlink NAS message a [`NasRetx`] retransmits (#2405).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetxNas {
+    /// A plain 5GMM message. It carries no NAS COUNT, so the NGAP PDU is re-sent as it
+    /// was.
+    Plain,
+    /// A security-protected 5GMM message: `plain`, the message before protection, and
+    /// `sht`, the security header type it was sent with.
+    ///
+    /// TS 24.501 §4.4.3.1: "After each new or retransmitted outbound SECURITY PROTECTED
+    /// 5GS NAS MESSAGE message, the sender shall increase the NAS COUNT number by one",
+    /// and the UE accepts a given COUNT once (§4.4.3.2). So each retransmission protects
+    /// the message afresh, at the next downlink NAS COUNT ([`reprotected_retransmission`]).
+    Protected { plain: Vec<u8>, sht: u8 },
+}
+
+/// The NGAP PDU that retransmits `stored` with its NAS-PDU protected afresh at the next
+/// downlink NAS COUNT of `amf_ue` (#2405), or `None` when `stored` carries no NAS-PDU
+/// this can replace (nothing is protected then, so no COUNT is spent).
+///
+/// `plain` and `sht` are the message and the security header type it was first sent
+/// with. A "new 5G NAS security context" header type (a SECURITY MODE COMMAND) is kept on
+/// the wire, but the counts are not reset a second time: the context was new when the
+/// first copy was sent, and §4.4.3.1 increments the COUNT for a retransmitted message as
+/// for a new one. The security header type octet is outside the MAC (TS 24.501
+/// §4.4.3.3: the MAC covers the sequence number and the message), so protecting under
+/// the matching existing-context type and writing the original type back gives what the
+/// UE verifies.
+///
+/// The NGAP PDU keeps its shape: a Downlink NAS Transport stays one, and an Initial
+/// Context Setup Request (a Registration Accept under T3550) keeps every other IE.
+fn reprotected_retransmission(
+    amf_ue: &mut AmfUe,
+    stored: &[u8],
+    plain: &[u8],
+    sht: u8,
+) -> Option<Vec<u8>> {
+    use nextgcore_ngap_gen::generated as g;
+    let Ok(mut pdu) = nextgcore_ngap_gen::decode(stored) else {
+        return None;
+    };
+    let g::NGAP_PDU::InitiatingMessage(ref mut m) = pdu else {
+        return None;
+    };
+    let nas_pdu: &mut Vec<u8> = match m.value {
+        g::InitiatingMessageValue::Id_DownlinkNASTransport(ref mut t) => {
+            t.protocol_i_es.0.iter_mut().find_map(|ie| match ie.value {
+                g::DownlinkNASTransportProtocolIEs_EntryValue::Id_NAS_PDU(ref mut n) => {
+                    Some(&mut n.0)
+                }
+                _ => None,
+            })?
+        }
+        g::InitiatingMessageValue::Id_InitialContextSetup(ref mut r) => {
+            r.protocol_i_es.0.iter_mut().find_map(|ie| match ie.value {
+                g::InitialContextSetupRequestProtocolIEs_EntryValue::Id_NAS_PDU(ref mut n) => {
+                    Some(&mut n.0)
+                }
+                _ => None,
+            })?
+        }
+        _ => return None,
+    };
+    let existing_context_sht = match sht {
+        security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
+            security_header::INTEGRITY_PROTECTED
+        }
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED
+        }
+        // An existing context must still be there: one dropped since the first copy
+        // leaves nothing to protect the message with.
+        other if !amf_ue.security_context_available => {
+            log::warn!(
+                "retransmission under security header type {other}: no NAS security context"
+            );
+            return None;
+        }
+        other => other,
+    };
+    let mut protected = nas_security::nas_5gs_security_encode(amf_ue, plain, existing_context_sht)?;
+    if let Some(header_type) = protected.get_mut(1) {
+        *header_type = sht;
+    }
+    *nas_pdu = protected;
+    nextgcore_ngap_gen::encode(&pdu).ok()
 }
 
 /// Which reachability supervision timer is running for an idle registered UE
@@ -1372,12 +1463,20 @@ pub struct UeNasContext {
     /// REQUEST from 5GMM-IDLE leaves it as it was, as the procedure releases the
     /// connection. An intra-AMF N2 handover keeps it ("shall be continued after N1 mode
     /// to N1 mode handover"); a context received by an inter-AMF handover starts
-    /// without it, until its first verified uplink. Not cleared at release: §4.4.2.5
-    /// ends the secure exchange with the connection, but a released connection carries
-    /// no NAS, so an Uplink NAS Transport still naming its NGAP IDs gets no plain
-    /// message processed. Not persisted: a context restored from the store has no
-    /// connection.
+    /// without it, until its first verified uplink. Cleared when the connection is
+    /// released (#2370 review R2 M1): §4.4.2.5 ends the secure exchange with the
+    /// connection. Not persisted: a context restored from the store has no connection.
     secure_exchange: bool,
+    /// #2390: the uplink NAS COUNT of the most recent SECURITY MODE COMPLETE on this NAS
+    /// signalling connection, recorded when the AMF accepts it. When a NAS SMC ran on
+    /// the connection, the initial K_gNB is derived from this COUNT (TS 33.501
+    /// §6.8.1.1.2.2, §6.8.1.1.2.3, Annex A.9), not from whatever the uplink COUNT has
+    /// become by the time the Initial Context Setup goes: an IDENTITY RESPONSE for the
+    /// IMEISV in between moves it, and the UE derives its K_gNB from the SECURITY MODE
+    /// COMPLETE's. `None` when no SMC completed on the connection; then the COUNT of the
+    /// initial NAS message is the one. Like `secure_exchange`, it belongs to the
+    /// connection: cleared on a new connection and at release, and not persisted.
+    smc_complete_ul_count: Option<u32>,
     /// #2370 review M1 / m3: the context as it was when a REGISTRATION REQUEST that
     /// failed the integrity check started a re-authentication (TS 24.501 §4.4.4.3), held
     /// until the authentication succeeds. "If authentication procedure is not successful
@@ -1584,6 +1683,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         release_after_registration,
         location_evaluated,
         secure_exchange,
+        smc_complete_ul_count,
         emergency_service_request,
         ..
     } = copy;
@@ -1609,6 +1709,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.release_after_registration = release_after_registration;
     live.location_evaluated = location_evaluated;
     live.secure_exchange = secure_exchange;
+    live.smc_complete_ul_count = smc_complete_ul_count;
     live.emergency_service_request = emergency_service_request;
     live.reauth_rollback = None;
     live.pending_idle_move = None;
@@ -1778,6 +1879,7 @@ impl UeNasContext {
             guti_reallocation_owed: false,
             location_evaluated: None,
             secure_exchange: false,
+            smc_complete_ul_count: None,
             reauth_rollback: None,
             emergency_service_request: None,
             pending_idle_move: None,
@@ -2344,7 +2446,8 @@ struct RegistrationUpdateRest {
     /// The REGISTRATION REQUEST's session IEs, to tell a repeated request from a new
     /// one (TS 24.501 §5.5.1.3.8 e)).
     requested_ies: Option<ServiceRequestSessionIes>,
-    /// The REGISTRATION REQUEST's uplink NAS COUNT, for a new connection's K_gNB.
+    /// The uplink NAS COUNT a new connection's K_gNB is derived from: the REGISTRATION
+    /// REQUEST's, or the most recent SECURITY MODE COMPLETE's (#2390).
     ul_count: u32,
     /// The page the request answered (#1102).
     page: Option<crate::context::PagingContext>,
@@ -4005,6 +4108,7 @@ impl NgapServer {
                         s.left_cm_idle = false;
                         // #2370 review R2 M1: the secure exchange is the connection's.
                         s.secure_exchange = false;
+                        s.smc_complete_ul_count = None;
                         // #1442: no Release Complete, so no recommendation.
                         s.amf_ue.recommended_paging.clear();
                         (went_idle, abort_on_ng_release(amf_ue_ngap_id, s))
@@ -4600,10 +4704,9 @@ impl NgapServer {
         // 1. `handle_service_request_nas` reads the UE back out of the store to build the
         //    Service Accept and to fire its events. A write placed after dispatch would
         //    leave `report_location_change` reading the OLD TAI — the same defect, relocated.
-        // 2. The legacy raw-5GSM branch (`epd == 0x2E`) and the MAC-failure branch both
-        //    return early. Each is still an Uplink NAS Transport carrying a mandatory,
-        //    already-validated location, and a UE whose PDU session signalling arrives
-        //    from a new cell has still moved.
+        // 2. The discard of a bare 5GSM PDU (`epd == 0x2E`, #2382) and the MAC-failure
+        //    branch both return early. Each is still an Uplink NAS Transport carrying a
+        //    mandatory, already-validated location.
         // 3. The IE's validity does not depend on the NAS payload: it was decoded and
         //    accepted before `decode_uplink_nas_transport_asn1` returned. Nothing below can
         //    make it untrue.
@@ -4709,16 +4812,17 @@ impl NgapServer {
 
         let epd = ul_nas.nas_pdu[0];
 
-        // Legacy compatibility: raw 5GSM PDU not wrapped in UL NAS TRANSPORT
+        // #2382: a 5GSM message travels from the UE only inside a 5GMM UL NAS TRANSPORT
+        // (TS 24.501 §8.3.1, §9.11.3.39), under the 5GMM security of the connection
+        // (§4.4.4.3). A NAS-PDU that starts with the 5GSM EPD is no message N1 defines
+        // from the UE. Before, it went straight to the SMF with no integrity check and
+        // no security-state gate, before authentication included.
         if epd == 0x2E {
-            self.handle_5gsm_message(
-                association_id,
-                ul_nas.amf_ue_ngap_id,
-                ul_nas.ran_ue_ngap_id,
-                &ul_nas.nas_pdu,
-                None,
-            )
-            .await?;
+            log::warn!(
+                "Bare 5GSM NAS-PDU (EPD 0x2E, not in a UL NAS TRANSPORT) from UE {}: \
+                 discarded (TS 24.501 §8.3.1, §4.4.4.3)",
+                ul_nas.amf_ue_ngap_id
+            );
             return Ok(());
         }
 
@@ -5701,7 +5805,12 @@ impl NgapServer {
                         &identity_request,
                     )
                     .await?;
-                self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3570, ngap_pdu);
+                self.arm_retx(
+                    amf_ue_ngap_id,
+                    NasProcTimer::T3570,
+                    ngap_pdu,
+                    RetxNas::Plain,
+                );
             }
             other => {
                 log::error!("Unsupported mobile identity type {other} in Registration Request");
@@ -6189,7 +6298,12 @@ impl NgapServer {
                         &auth_request,
                     )
                     .await?;
-                self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3560, ngap_pdu);
+                self.arm_retx(
+                    amf_ue_ngap_id,
+                    NasProcTimer::T3560,
+                    ngap_pdu,
+                    RetxNas::Plain,
+                );
                 log::info!("Authentication Request sent to UE {amf_ue_ngap_id}");
             }
             Err(e) => {
@@ -6343,11 +6457,15 @@ impl NgapServer {
         // §6.7.3.6 / §10.2.2.2: NIA0 + NEA0, forced.
         state.amf_ue.selected_int_algorithm = 0;
         state.amf_ue.selected_enc_algorithm = 0;
-        // A NATIVE 5G security context (nas_tsc 0, TS 24.501 §9.11.3.32) with an ngKSI the UE
-        // is not already using, exactly as the authenticated path picks one — the UE has to be
-        // able to name this context in later messages regardless of how its root was made.
+        // A NATIVE 5G security context (nas_tsc 0, TS 24.501 §9.11.3.32) named by ngKSI
+        // "000" (#2406). TS 24.501 §5.4.2.2: "The AMF shall create a locally generated
+        // K_AMF and send the SECURITY MODE COMMAND message including an ngKSI value in the
+        // ngKSI IE set to "000" and 5G-IA0 and 5G-EA0 as the selected NAS security
+        // algorithms". That value, not one past the UE's as on the authenticated path, is
+        // what tells the UE to derive a locally generated K_AMF; the UE names the context
+        // by it in later messages.
         state.amf_ue.nas_tsc = 0;
-        state.amf_ue.nas_ksi = select_ngksi(state.amf_ue.nas_ue_ksi);
+        state.amf_ue.nas_ksi = 0;
         // Initial ABBA (TS 33.501 Annex A.7.1), as on the authenticated path: the SMC carries
         // it, and §10.2.2.3.1's "all key derivations proceed as if" covers this one too.
         state.amf_ue.abba = [0x00, 0x00];
@@ -6413,7 +6531,15 @@ impl NgapServer {
                 &smc_protected,
             )
             .await?;
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3560, ngap_pdu);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3560,
+            ngap_pdu,
+            RetxNas::Protected {
+                plain: smc_plain,
+                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            },
+        );
         log::warn!(
             "Security Mode Command with NULL algorithms (NIA0/NEA0) sent to UE \
              {amf_ue_ngap_id}: this emergency session has NO NAS integrity or ciphering \
@@ -6568,6 +6694,14 @@ impl NgapServer {
         // "In case of authentication success the AMF will send a NAS SMC selecting algorithms
         // with a non-NULL integrity algorithm". Returns false for a non-emergency
         // registration, which is the overwhelming majority and needs no branch.
+        //
+        // #2391: and the NAS context is no longer an unauthenticated emergency one. A UE
+        // whose emergency registration went on unauthenticated can authenticate later on
+        // the same context (it registers again on its connection, or its 5GMM-IDLE
+        // request fails its integrity check, #2370). Left set, the flag kept the
+        // Allowed NSSAI out of its Accept, its registration away from the UDM, PCF and
+        // NSACF, and its NGAP UE security capabilities null.
+        state.amf_ue.unauthenticated_emergency = false;
         if self.emergency.mark_authenticated(amf_ue_ngap_id) {
             log::info!(
                 "EMERGENCY registration for UE {amf_ue_ngap_id} is AUTHENTICATED: it keeps the \
@@ -6773,7 +6907,15 @@ impl NgapServer {
                 &smc_protected,
             )
             .await?;
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3560, ngap_pdu);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3560,
+            ngap_pdu,
+            RetxNas::Protected {
+                plain: smc_plain,
+                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            },
+        );
         log::info!("Security Mode Command sent to UE {amf_ue_ngap_id} (protected)");
         Ok(())
     }
@@ -6996,6 +7138,13 @@ impl NgapServer {
         nas: &[u8],
     ) -> Result<()> {
         log::info!("Security Mode Complete from UE {amf_ue_ngap_id}");
+        // #2390: its uplink NAS COUNT, which the decode just accepted, is the freshness
+        // parameter of the K_gNB of this connection (TS 33.501 §6.8.1.1.2.2, Annex A.9).
+        // Only a SECURITY MODE COMPLETE that passed the integrity check gets here
+        // (TS 24.501 §4.4.4.3).
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
+        });
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
         // the UE has since sent a REGISTRATION REQUEST, whose own security mode control
@@ -7224,7 +7373,15 @@ impl NgapServer {
             let ngap_pdu = self
                 .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
                 .await?;
-            self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3570, ngap_pdu);
+            self.arm_retx(
+                amf_ue_ngap_id,
+                NasProcTimer::T3570,
+                ngap_pdu,
+                RetxNas::Protected {
+                    plain,
+                    sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                },
+            );
             return Ok(());
         }
 
@@ -7915,9 +8072,10 @@ impl NgapServer {
         ul_count: u32,
     ) -> Result<()> {
         // KgNB from the uplink NAS COUNT of the REGISTRATION REQUEST (`ul_count`, taken
-        // when it arrived), as the initial registration and the idle Service Request
-        // derive it (TS 33.501 Annex A.9), and the {NH, NCC} chain restarted from it
-        // (Annex A.10).
+        // when it arrived), or of the most recent SECURITY MODE COMPLETE when a NAS SMC
+        // ran on the connection (#2390, TS 33.501 §6.8.1.1.2.2), as the initial
+        // registration and the idle Service Request derive it (Annex A.9), and the
+        // {NH, NCC} chain restarted from it (Annex A.10).
         let kgnb = nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(
             &state.amf_ue.kamf,
             ul_count,
@@ -8119,7 +8277,12 @@ impl NgapServer {
         };
         // A new NG connection's K_gNB comes from this request's uplink NAS COUNT (TS
         // 33.501 Annex A.9), taken now: the Accept may wait for SMF answers below.
-        let ul_count = state.amf_ue.ul_count;
+        // #2390: or from the most recent SECURITY MODE COMPLETE's, when a NAS SMC ran
+        // on the connection (§6.8.1.1.2.2, §6.8.1.1.2.3), as the UE derives it. An
+        // IDENTITY RESPONSE for the IMEISV after the SMC has moved the current COUNT
+        // past it, and the gNB got a K_gNB the UE did not have. Without an SMC the
+        // current COUNT is the request's: the IMEISV is asked for only after an SMC.
+        let ul_count = state.smc_complete_ul_count.unwrap_or(state.amf_ue.ul_count);
         let Some(ies) = ies else {
             return self
                 .send_registration_accept_reconciled(
@@ -8200,7 +8363,9 @@ impl NgapServer {
 
     /// The Registration Accept once a registration update's sessions are reconciled
     /// (`reconciled`), or for any other registration (`None`). `ul_count` is the uplink
-    /// NAS COUNT of the REGISTRATION REQUEST, for a new connection's K_gNB.
+    /// NAS COUNT a new connection's K_gNB is derived from: the REGISTRATION REQUEST's,
+    /// or the most recent SECURITY MODE COMPLETE's when a NAS SMC ran on the
+    /// connection (#2390).
     #[allow(clippy::too_many_arguments)]
     async fn send_registration_accept_reconciled(
         &mut self,
@@ -8347,7 +8512,15 @@ impl NgapServer {
                     ran_ue_ngap_id,
                     &protected,
                 ) {
-                    Some(pdu) => self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3550, pdu),
+                    Some(pdu) => self.arm_retx(
+                        amf_ue_ngap_id,
+                        NasProcTimer::T3550,
+                        pdu,
+                        RetxNas::Protected {
+                            plain,
+                            sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                        },
+                    ),
                     None => log::error!("Failed to build the Registration Accept's T3550 PDU"),
                 }
             }
@@ -8411,6 +8584,11 @@ impl NgapServer {
         // Derive KgNB (TS 33.501 Annex A.9): KDF(Kamf, uplink NAS COUNT, access
         // type distinguisher). The access type distinguisher is 0x01 for 3GPP
         // access and 0x02 for non-3GPP access — matching the stored access_type.
+        //
+        // #2390: `ul_count`, chosen when the Accept was prepared: the most recent
+        // SECURITY MODE COMPLETE's when a NAS SMC ran on this connection. The current
+        // COUNT was used here before, which an IDENTITY RESPONSE for the IMEISV after
+        // the SMC had moved.
         let access_type_distinguisher = if state.amf_ue.access_type == 0 {
             ACCESS_TYPE_3GPP
         } else {
@@ -8418,7 +8596,7 @@ impl NgapServer {
         };
         let kgnb = nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(
             &state.amf_ue.kamf,
-            state.amf_ue.ul_count,
+            ul_count,
             access_type_distinguisher,
         );
         state.amf_ue.kgnb = kgnb;
@@ -8507,7 +8685,15 @@ impl NgapServer {
         // Arm T3550 against the ICS PDU: until the gNB confirms with an ICS
         // Response, the retransmission carries the whole request (Registration
         // Accept included), so the UE still receives the NAS message on retx.
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3550, ics);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3550,
+            ics,
+            RetxNas::Protected {
+                plain,
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
+        );
         log::info!(
             "Initial Context Setup Request sent to gNB for UE {amf_ue_ngap_id} \
              (KgNB derived, Registration Accept piggybacked, 5G-TMSI=0x{tmsi:08x})"
@@ -9142,6 +9328,8 @@ impl NgapServer {
         // re-activated by this registration has to ride an Initial Context Setup.
         state.initial_context_setup_request_sent = false;
         state.initial_context_setup_response_received = false;
+        // #2390: no SECURITY MODE COMPLETE on this connection yet.
+        state.smc_complete_ul_count = None;
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -10621,7 +10809,15 @@ impl NgapServer {
         // Armed only once the command has been HANDED TO THE TRANSPORT: a timer
         // supervising a message that never left would abort a procedure that never
         // started. The `?` above is what enforces that ordering.
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3555, ngap_pdu);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3555,
+            ngap_pdu,
+            RetxNas::Protected {
+                plain,
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
+        );
         log::info!(
             "Configuration Update Command sent to UE {amf_ue_ngap_id}: 5G-GUTI reallocation, \
              T3555 armed"
@@ -10794,7 +10990,15 @@ impl NgapServer {
         let ngap_pdu = self
             .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
             .await?;
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3555, ngap_pdu);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3555,
+            ngap_pdu,
+            RetxNas::Protected {
+                plain,
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
+        );
         log::info!(
             "Configuration Update Command sent to UE {amf_ue_ngap_id}: UE radio capability \
              ID, T3555 armed"
@@ -12133,7 +12337,15 @@ impl NgapServer {
         let ngap_pdu = self
             .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
             .await?;
-        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3522, ngap_pdu);
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3522,
+            ngap_pdu,
+            RetxNas::Protected {
+                plain,
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
+        );
         log::info!("Network-initiated Deregistration Request sent to UE {amf_ue_ngap_id}");
         Ok(())
     }
@@ -16222,7 +16434,13 @@ impl NgapServer {
     }
 
     /// Arm a GMM procedure retransmission timer for a UE
-    fn arm_retx(&mut self, amf_ue_ngap_id: u64, timer: NasProcTimer, ngap_pdu: Vec<u8>) {
+    fn arm_retx(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        timer: NasProcTimer,
+        ngap_pdu: Vec<u8>,
+        nas: RetxNas,
+    ) {
         let (_max, duration) = timer.config(&self.timer_configs);
         #[cfg(feature = "ntn")]
         let duration = timer.ntn_compensated(
@@ -16238,6 +16456,7 @@ impl NgapServer {
                 deadline: Instant::now() + duration,
                 retries: 0,
                 ngap_pdu,
+                nas,
             });
             crate::racs::arm_in_flight(&mut state.amf_ue);
         });
@@ -16498,12 +16717,15 @@ impl NgapServer {
                 // arms the timer: a duplicate Complete for a UE already idle must not
                 // re-send DEACTIVATED or push the reachability deadline back.
                 let went_idle = s.registered && !s.cm_idle;
+                // #2370 review R2 M1: the secure exchange is the connection's (TS 24.501
+                // §4.4.4.3, "for the NAS signalling connection"), and so is the COUNT of
+                // its SECURITY MODE COMPLETE (#2390). Both end with it, for a UE whose
+                // registration had not completed too: its context is kept.
+                s.secure_exchange = false;
+                s.smc_complete_ul_count = None;
                 if s.registered {
                     s.cm_idle = true;
                     s.left_cm_idle = false;
-                    // #2370 review R2 M1: the secure exchange is the connection's
-                    // (TS 24.501 §4.4.4.3, "for the NAS signalling connection").
-                    s.secure_exchange = false;
                     // #1442: the recommendation of THIS release replaces any earlier
                     // one, and a release with none clears it, so a page in this
                     // idle period never follows a stale one.
@@ -17021,10 +17243,25 @@ impl NgapServer {
                     retx.retries
                 );
                 let association_id = state.association_id;
-                let pdu = retx.ngap_pdu.clone();
+                // #2405: a protected message goes again at the next downlink NAS COUNT,
+                // not at the COUNT its first copy used, which the UE has already seen.
+                let pdu = match &retx.nas {
+                    RetxNas::Plain => Some(retx.ngap_pdu.clone()),
+                    RetxNas::Protected { plain, sht } => {
+                        reprotected_retransmission(&mut state.amf_ue, &retx.ngap_pdu, plain, *sht)
+                    }
+                };
                 state.retx = Some(retx);
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                let _ = self.send_to_association(association_id, &pdu).await;
+                match pdu {
+                    Some(pdu) => {
+                        let _ = self.send_to_association(association_id, &pdu).await;
+                    }
+                    None => log::error!(
+                        "UE {amf_ue_ngap_id}: could not protect the retransmission afresh; \
+                         not re-sent (its first copy's NAS COUNT would be a replay)"
+                    ),
+                }
                 continue;
             }
 
@@ -21955,6 +22192,7 @@ impl NgapServer {
                 state.left_cm_idle = false;
                 // #2370 review R2 M1: the secure exchange is the connection's.
                 state.secure_exchange = false;
+                state.smc_complete_ul_count = None;
                 // #1442: a recommendation from an earlier release is stale; the
                 // Release Complete answering the command below brings the new one.
                 state.amf_ue.recommended_paging.clear();
@@ -26149,6 +26387,8 @@ mod tests {
     mod ue_context_store_tests;
     /// #999: every handler's undecodable arm answers TS 38.413 §10.2.
     mod undecodable_tests;
+    /// #2382 / #2383: what an UPLINK NAS TRANSPORT may carry, and for which connection.
+    mod uplink_nas_gate_tests;
 
     use super::*;
     use crate::context::AmfContext;
@@ -28518,6 +28758,7 @@ mod tests {
                             deadline: Instant::now() - Duration::from_secs(1),
                             retries: max_count,
                             ngap_pdu: Vec::new(),
+                            nas: RetxNas::Plain,
                         });
                     });
                     let _ = ngap.process_nas_timers().await;
@@ -33022,6 +33263,7 @@ mod tests {
             deadline: Instant::now() - Duration::from_secs(1),
             retries: max_count,
             ngap_pdu: Vec::new(),
+            nas: RetxNas::Plain,
         });
         ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
 
@@ -33739,6 +33981,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_millis(50),
                 retries: 0,
                 ngap_pdu: vec![0x00, 0x04, 0x40, ran as u8],
+                nas: RetxNas::Plain,
             });
             ngap.ue_auth_state.insert(ue, state);
         };
@@ -33840,6 +34083,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_millis(50),
                 retries: 0,
                 ngap_pdu: vec![0x00, 0x04, 0x40, ran as u8],
+                nas: RetxNas::Plain,
             });
             ngap.ue_auth_state.insert(ue, state);
         }
@@ -44952,7 +45196,12 @@ mod tests {
             ue_ctx.amf_ue.current_guti.tmsi = 0x4444_4444;
             ue_ctx.amf_ue.next_guti.tmsi = 0x5555_5555;
         });
-        ngap.arm_retx(amf_ue_ngap_id, NasProcTimer::T3555, vec![0x00, 0x2E]);
+        ngap.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3555,
+            vec![0x00, 0x2E],
+            RetxNas::Plain,
+        );
         assert!(
             ngap.ue_auth_state
                 .get(amf_ue_ngap_id)
@@ -45640,7 +45889,12 @@ mod tests {
         ue_ctx.amf_ue.current_guti.tmsi = 0x2222_2222;
         ue_ctx.amf_ue.next_guti.tmsi = 0x3333_3333;
         ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
-        ngap.arm_retx(amf_ue_ngap_id, NasProcTimer::T3555, vec![0x00, 0x2E]);
+        ngap.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3555,
+            vec![0x00, 0x2E],
+            RetxNas::Plain,
+        );
 
         let (max_count, _) = NasProcTimer::T3555.config(&ngap.timer_configs);
         assert!(max_count >= 1, "T3555 must have a retransmission budget");
@@ -45711,10 +45965,10 @@ mod tests {
         let mut ue_a = UeNasContext::new(a, 74, 19_740_001, false);
         ue_a.amf_ue.supi = Some("imsi-001010001974001".to_string());
         ngap.ue_auth_state.insert(a, ue_a);
-        ngap.arm_retx(a, NasProcTimer::T3560, vec![0x00, 0x04]);
+        ngap.arm_retx(a, NasProcTimer::T3560, vec![0x00, 0x04], RetxNas::Plain);
         ngap.ue_auth_state
             .insert(b, UeNasContext::new(b, 75, 19_740_001, false));
-        ngap.arm_retx(b, NasProcTimer::T3555, vec![0x00, 0x2E]);
+        ngap.arm_retx(b, NasProcTimer::T3555, vec![0x00, 0x2E], RetxNas::Plain);
         for (id, retries) in [(a, max_count), (b, 0)] {
             ngap.ue_auth_state.with_mut(id, |state| {
                 let retx = state.retx.as_mut().expect("armed");
@@ -46519,6 +46773,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(6),
             retries: 0,
             ngap_pdu: Vec::new(),
+            nas: RetxNas::Plain,
         });
         ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
 
@@ -50353,7 +50608,12 @@ mod tests {
         state.initial_context_setup_request_sent = true;
         state.gmm_fsm.transition_to_initial_context_setup();
         ngap.ue_auth_state.insert(amf_ue_ngap_id, state);
-        ngap.arm_retx(amf_ue_ngap_id, NasProcTimer::T3550, vec![0x00, 0x0e]);
+        ngap.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3550,
+            vec![0x00, 0x0e],
+            RetxNas::Plain,
+        );
     }
 
     /// `(response received, FSM state, T3550 armed)` for the UE.

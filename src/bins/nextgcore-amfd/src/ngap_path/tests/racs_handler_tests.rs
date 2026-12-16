@@ -28,6 +28,7 @@ fn racs_ue_with_pending(server: &mut NgapServer, ue: u64, ran: u32, pending: Opt
             deadline: Instant::now() + Duration::from_secs(6),
             retries: 0,
             ngap_pdu: PENDING_PDU.to_vec(),
+            nas: RetxNas::Plain,
         });
     });
 }

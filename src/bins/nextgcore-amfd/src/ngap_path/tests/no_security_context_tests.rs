@@ -59,7 +59,12 @@ pub(super) fn awaiting_identity(
     assert!(!ue.amf_ue.security_context_available);
     server.ue_auth_state.insert(amf_ue_ngap_id, ue);
     // No PDU to resend: no test here lets T3570 expire.
-    server.arm_retx(amf_ue_ngap_id, NasProcTimer::T3570, Vec::new());
+    server.arm_retx(
+        amf_ue_ngap_id,
+        NasProcTimer::T3570,
+        Vec::new(),
+        RetxNas::Plain,
+    );
 }
 
 /// A stand-in AUSF that answers every UE authentication with a 5G-AKA vector, under
@@ -345,7 +350,12 @@ async fn a_security_mode_complete_under_ia0_and_ea0_is_handled() {
         // The SECURITY MODE COMMAND's encode took the context into use.
         ue.amf_ue.security_context_available = true;
         server.ue_auth_state.insert(amf_ue_ngap_id, ue);
-        server.arm_retx(amf_ue_ngap_id, NasProcTimer::T3560, Vec::new());
+        server.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3560,
+            Vec::new(),
+            RetxNas::Plain,
+        );
 
         server
             .handle_uplink_nas_transport(

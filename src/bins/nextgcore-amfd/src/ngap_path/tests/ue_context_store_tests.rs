@@ -1354,6 +1354,7 @@ async fn the_sweep_writes_changes_only_and_deletes_ues_no_longer_held() {
             deadline: Instant::now() + Duration::from_secs(6),
             retries: 0,
             ngap_pdu: Vec::new(),
+            nas: RetxNas::Plain,
         });
     });
     store_now(&mut server).await;
