@@ -1372,12 +1372,20 @@ pub struct UeNasContext {
     /// REQUEST from 5GMM-IDLE leaves it as it was, as the procedure releases the
     /// connection. An intra-AMF N2 handover keeps it ("shall be continued after N1 mode
     /// to N1 mode handover"); a context received by an inter-AMF handover starts
-    /// without it, until its first verified uplink. Not cleared at release: §4.4.2.5
-    /// ends the secure exchange with the connection, but a released connection carries
-    /// no NAS, so an Uplink NAS Transport still naming its NGAP IDs gets no plain
-    /// message processed. Not persisted: a context restored from the store has no
-    /// connection.
+    /// without it, until its first verified uplink. Cleared when the connection is
+    /// released (#2370 review R2 M1): §4.4.2.5 ends the secure exchange with the
+    /// connection. Not persisted: a context restored from the store has no connection.
     secure_exchange: bool,
+    /// #2390: the uplink NAS COUNT of the most recent SECURITY MODE COMPLETE on this NAS
+    /// signalling connection, recorded when the AMF accepts it. When a NAS SMC ran on
+    /// the connection, the initial K_gNB is derived from this COUNT (TS 33.501
+    /// §6.8.1.1.2.2, §6.8.1.1.2.3, Annex A.9), not from whatever the uplink COUNT has
+    /// become by the time the Initial Context Setup goes: an IDENTITY RESPONSE for the
+    /// IMEISV in between moves it, and the UE derives its K_gNB from the SECURITY MODE
+    /// COMPLETE's. `None` when no SMC completed on the connection; then the COUNT of the
+    /// initial NAS message is the one. Like `secure_exchange`, it belongs to the
+    /// connection: cleared on a new connection and at release, and not persisted.
+    smc_complete_ul_count: Option<u32>,
     /// #2370 review M1 / m3: the context as it was when a REGISTRATION REQUEST that
     /// failed the integrity check started a re-authentication (TS 24.501 §4.4.4.3), held
     /// until the authentication succeeds. "If authentication procedure is not successful
@@ -1584,6 +1592,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         release_after_registration,
         location_evaluated,
         secure_exchange,
+        smc_complete_ul_count,
         emergency_service_request,
         ..
     } = copy;
@@ -1609,6 +1618,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.release_after_registration = release_after_registration;
     live.location_evaluated = location_evaluated;
     live.secure_exchange = secure_exchange;
+    live.smc_complete_ul_count = smc_complete_ul_count;
     live.emergency_service_request = emergency_service_request;
     live.reauth_rollback = None;
     live.pending_idle_move = None;
@@ -1778,6 +1788,7 @@ impl UeNasContext {
             guti_reallocation_owed: false,
             location_evaluated: None,
             secure_exchange: false,
+            smc_complete_ul_count: None,
             reauth_rollback: None,
             emergency_service_request: None,
             pending_idle_move: None,
@@ -2344,7 +2355,8 @@ struct RegistrationUpdateRest {
     /// The REGISTRATION REQUEST's session IEs, to tell a repeated request from a new
     /// one (TS 24.501 §5.5.1.3.8 e)).
     requested_ies: Option<ServiceRequestSessionIes>,
-    /// The REGISTRATION REQUEST's uplink NAS COUNT, for a new connection's K_gNB.
+    /// The uplink NAS COUNT a new connection's K_gNB is derived from: the REGISTRATION
+    /// REQUEST's, or the most recent SECURITY MODE COMPLETE's (#2390).
     ul_count: u32,
     /// The page the request answered (#1102).
     page: Option<crate::context::PagingContext>,
@@ -4005,6 +4017,7 @@ impl NgapServer {
                         s.left_cm_idle = false;
                         // #2370 review R2 M1: the secure exchange is the connection's.
                         s.secure_exchange = false;
+                        s.smc_complete_ul_count = None;
                         // #1442: no Release Complete, so no recommendation.
                         s.amf_ue.recommended_paging.clear();
                         (went_idle, abort_on_ng_release(amf_ue_ngap_id, s))
@@ -6996,6 +7009,13 @@ impl NgapServer {
         nas: &[u8],
     ) -> Result<()> {
         log::info!("Security Mode Complete from UE {amf_ue_ngap_id}");
+        // #2390: its uplink NAS COUNT, which the decode just accepted, is the freshness
+        // parameter of the K_gNB of this connection (TS 33.501 §6.8.1.1.2.2, Annex A.9).
+        // Only a SECURITY MODE COMPLETE that passed the integrity check gets here
+        // (TS 24.501 §4.4.4.3).
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
+        });
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
         // the UE has since sent a REGISTRATION REQUEST, whose own security mode control
@@ -7915,9 +7935,10 @@ impl NgapServer {
         ul_count: u32,
     ) -> Result<()> {
         // KgNB from the uplink NAS COUNT of the REGISTRATION REQUEST (`ul_count`, taken
-        // when it arrived), as the initial registration and the idle Service Request
-        // derive it (TS 33.501 Annex A.9), and the {NH, NCC} chain restarted from it
-        // (Annex A.10).
+        // when it arrived), or of the most recent SECURITY MODE COMPLETE when a NAS SMC
+        // ran on the connection (#2390, TS 33.501 §6.8.1.1.2.2), as the initial
+        // registration and the idle Service Request derive it (Annex A.9), and the
+        // {NH, NCC} chain restarted from it (Annex A.10).
         let kgnb = nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(
             &state.amf_ue.kamf,
             ul_count,
@@ -8119,7 +8140,12 @@ impl NgapServer {
         };
         // A new NG connection's K_gNB comes from this request's uplink NAS COUNT (TS
         // 33.501 Annex A.9), taken now: the Accept may wait for SMF answers below.
-        let ul_count = state.amf_ue.ul_count;
+        // #2390: or from the most recent SECURITY MODE COMPLETE's, when a NAS SMC ran
+        // on the connection (§6.8.1.1.2.2, §6.8.1.1.2.3), as the UE derives it. An
+        // IDENTITY RESPONSE for the IMEISV after the SMC has moved the current COUNT
+        // past it, and the gNB got a K_gNB the UE did not have. Without an SMC the
+        // current COUNT is the request's: the IMEISV is asked for only after an SMC.
+        let ul_count = state.smc_complete_ul_count.unwrap_or(state.amf_ue.ul_count);
         let Some(ies) = ies else {
             return self
                 .send_registration_accept_reconciled(
@@ -8200,7 +8226,9 @@ impl NgapServer {
 
     /// The Registration Accept once a registration update's sessions are reconciled
     /// (`reconciled`), or for any other registration (`None`). `ul_count` is the uplink
-    /// NAS COUNT of the REGISTRATION REQUEST, for a new connection's K_gNB.
+    /// NAS COUNT a new connection's K_gNB is derived from: the REGISTRATION REQUEST's,
+    /// or the most recent SECURITY MODE COMPLETE's when a NAS SMC ran on the
+    /// connection (#2390).
     #[allow(clippy::too_many_arguments)]
     async fn send_registration_accept_reconciled(
         &mut self,
@@ -8411,6 +8439,11 @@ impl NgapServer {
         // Derive KgNB (TS 33.501 Annex A.9): KDF(Kamf, uplink NAS COUNT, access
         // type distinguisher). The access type distinguisher is 0x01 for 3GPP
         // access and 0x02 for non-3GPP access — matching the stored access_type.
+        //
+        // #2390: `ul_count`, chosen when the Accept was prepared: the most recent
+        // SECURITY MODE COMPLETE's when a NAS SMC ran on this connection. The current
+        // COUNT was used here before, which an IDENTITY RESPONSE for the IMEISV after
+        // the SMC had moved.
         let access_type_distinguisher = if state.amf_ue.access_type == 0 {
             ACCESS_TYPE_3GPP
         } else {
@@ -8418,7 +8451,7 @@ impl NgapServer {
         };
         let kgnb = nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(
             &state.amf_ue.kamf,
-            state.amf_ue.ul_count,
+            ul_count,
             access_type_distinguisher,
         );
         state.amf_ue.kgnb = kgnb;
@@ -9142,6 +9175,8 @@ impl NgapServer {
         // re-activated by this registration has to ride an Initial Context Setup.
         state.initial_context_setup_request_sent = false;
         state.initial_context_setup_response_received = false;
+        // #2390: no SECURITY MODE COMPLETE on this connection yet.
+        state.smc_complete_ul_count = None;
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -16498,12 +16533,15 @@ impl NgapServer {
                 // arms the timer: a duplicate Complete for a UE already idle must not
                 // re-send DEACTIVATED or push the reachability deadline back.
                 let went_idle = s.registered && !s.cm_idle;
+                // #2370 review R2 M1: the secure exchange is the connection's (TS 24.501
+                // §4.4.4.3, "for the NAS signalling connection"), and so is the COUNT of
+                // its SECURITY MODE COMPLETE (#2390). Both end with it, for a UE whose
+                // registration had not completed too: its context is kept.
+                s.secure_exchange = false;
+                s.smc_complete_ul_count = None;
                 if s.registered {
                     s.cm_idle = true;
                     s.left_cm_idle = false;
-                    // #2370 review R2 M1: the secure exchange is the connection's
-                    // (TS 24.501 §4.4.4.3, "for the NAS signalling connection").
-                    s.secure_exchange = false;
                     // #1442: the recommendation of THIS release replaces any earlier
                     // one, and a release with none clears it, so a page in this
                     // idle period never follows a stale one.
@@ -21955,6 +21993,7 @@ impl NgapServer {
                 state.left_cm_idle = false;
                 // #2370 review R2 M1: the secure exchange is the connection's.
                 state.secure_exchange = false;
+                state.smc_complete_ul_count = None;
                 // #1442: a recommendation from an earlier release is stale; the
                 // Release Complete answering the command below brings the new one.
                 state.amf_ue.recommended_paging.clear();
