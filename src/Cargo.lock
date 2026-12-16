@@ -3484,6 +3484,7 @@ dependencies = [
  "log",
  "nextgcore-app",
  "nextgcore-core",
+ "nextgcore-demo",
  "nextgcore-gtp",
  "nextgcore-ipfw",
  "nextgcore-metrics",
@@ -3492,6 +3493,7 @@ dependencies = [
  "nextgcore-tun",
  "proptest",
  "serde_json",
+ "serde_yaml",
  "tokio",
  "uuid",
 ]

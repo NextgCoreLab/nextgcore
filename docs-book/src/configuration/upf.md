@@ -2,11 +2,15 @@
 
 The UPF (User Plane Function, `nextgcore-upfd`) terminates the N4/PFCP interface toward the SMF and the N3/GTP-U interface toward the gNB, and forwards user traffic through a TUN device.
 
-> **Important — how the UPF is actually configured:** unlike most other NextGCore NFs, `nextgcore-upfd` currently takes its runtime settings from **command-line flags**, not from the YAML file. The `-c/--config` flag points at a YAML file, and if that file exists the daemon reads it — but it only logs the file size at `debug` level (`main.rs`, "Configuration file loaded (N bytes)") and **does not deserialize or apply any of its contents**. There is no `#[derive(Deserialize)]` config struct in the UPF binary. The entire YAML file is therefore parsed-but-inert today; it is shipped for deployment-layout consistency with the other NFs (Docker/k8s/Helm mount it), and CLI flags are the source of truth.
+> **Important — how the UPF is actually configured:** unlike most other NextGCore NFs, `nextgcore-upfd` currently takes its runtime settings from **command-line flags**, not from the YAML file. The `-c/--config` flag points at a YAML file; the daemon reads only two things from it: the logger level (`logger.level`, when `--log-level` and `RUST_LOG` are unset) and the shared `demo:` block (#2322, below). There is no `#[derive(Deserialize)]` config struct in the UPF binary, and every other key is inert; the file is shipped for deployment-layout consistency with the other NFs (Docker/k8s/Helm mount it), and CLI flags are the source of truth.
+
+## The `demo:` block
+
+upfd reads the shared `demo:` block at the root of its config file (nextgsim#458, #2322), like amfd, eesd, nefd, nwdafd, pcfd and smfd. No demo is wired into the UPF, so upfd registers none: `demo: {}`, `demo: {enabled: false}` or no block at all start as before, and any `demo.<key>` entry fails startup with the named error (`unknown demo key ...`), even under `demo.enabled: false`. A file that is not valid YAML is ignored as before (one `debug` line), unless it has a top-level `demo:` key: that block cannot be checked, so startup fails. A missing file starts as before; an unreadable one logs a `warn` line and starts.
 
 ## Example YAML (`docker/rust/configs/5gc/upf.yaml`)
 
-This is the file mounted in the Docker E2E deployment. Every key below is currently ignored by the daemon (see note above):
+This is the file mounted in the Docker E2E deployment. Every key below is currently ignored by the daemon (see note above); it has no `demo:` block:
 
 ```yaml
 # UPF (User Plane Function) Configuration
@@ -60,7 +64,7 @@ Defaults below are the real clap `default_value`s from the source.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `-c, --config` | string | `/etc/nextgcore/upf.yaml` | Configuration file path. Read if present, but contents are not applied (see note above). |
+| `-c, --config` | string | `/etc/nextgcore/upf.yaml` | Configuration file path. Read if present for `logger.level` and the `demo:` block only (see note above). |
 | `-l, --log-file` | string | *(none)* | Log file path. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | bool | `false` | Disable colored log output. |
