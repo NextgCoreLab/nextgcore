@@ -26149,7 +26149,7 @@ mod tests {
     mod ue_context_store_tests;
     /// #999: every handler's undecodable arm answers TS 38.413 §10.2.
     mod undecodable_tests;
-    /// #2382: what an UPLINK NAS TRANSPORT may carry.
+    /// #2382 / #2383: what an UPLINK NAS TRANSPORT may carry, and for which connection.
     mod uplink_nas_gate_tests;
 
     use super::*;
