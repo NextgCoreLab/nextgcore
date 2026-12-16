@@ -1338,7 +1338,7 @@ pub struct DialledSmf {
 impl DialledSmf {
     /// An SMF the AMF dials with no context of its own recorded: `SMF_SBI_ADDR`, or
     /// the one it selected (no Location, no binding).
-    pub(crate) fn at(endpoint: (String, u16)) -> Self {
+    pub fn at(endpoint: (String, u16)) -> Self {
         Self {
             host: endpoint.0,
             port: endpoint.1,
