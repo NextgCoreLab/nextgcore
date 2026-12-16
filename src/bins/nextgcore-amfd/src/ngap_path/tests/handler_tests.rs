@@ -2211,6 +2211,7 @@ async fn the_session_records_the_smf_instance_that_created_it_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: Some("smf-2309-creator".to_string()),
             shared: false,
+            ..Default::default()
         }),
         "the SMF instance is recorded"
     );
@@ -2243,6 +2244,7 @@ async fn a_move_re_pins_the_sessions_of_either_spelling_of_the_instance_2385() {
                 endpoint: old.clone(),
                 instance: Some(instance),
                 shared: false,
+                ..Default::default()
             },
         );
     }
@@ -2572,6 +2574,7 @@ async fn a_late_success_for_an_earlier_request_is_released_not_applied() {
                 smf_authority: Some(format!("127.0.0.1:{smf_port}")),
                 smf_instance_id: None,
                 smf_shared: false,
+                ..Default::default()
             }),
         })
         .await
@@ -7500,6 +7503,7 @@ async fn a_service_request_after_the_smf_lost_its_state_releases_the_session_230
             endpoint: (OLD_SMF_POD.0.to_string(), OLD_SMF_POD.1),
             instance: Some("smf-2309-moved".to_string()),
             shared: false,
+            ..Default::default()
         },
     );
     server.forced_amf_ue_ngap_id = Some(new_id);
@@ -7765,6 +7769,7 @@ async fn a_404_from_another_smf_after_a_failover_releases_nothing_2309() {
             endpoint: ("127.0.0.1".to_string(), dead),
             instance: Some("smf-2309-own".to_string()),
             shared: false,
+            ..Default::default()
         },
     );
 
@@ -7888,6 +7893,7 @@ async fn a_404_from_an_unconfirmed_fallback_releases_nothing_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: Some("smf-2309-unlisted".to_string()),
             shared: false,
+            ..Default::default()
         },
     );
 
@@ -7928,6 +7934,7 @@ async fn a_404_from_a_shared_endpoint_releases_nothing_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: None,
             shared: true,
+            ..Default::default()
         },
     );
 
@@ -7994,6 +8001,7 @@ async fn a_404_naming_another_smf_instance_releases_nothing_2312() {
         endpoint: ("127.0.0.1".to_string(), port),
         instance: Some("smf-2312-own".to_string()),
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-other-1", port, smf);
 
@@ -8028,6 +8036,7 @@ async fn a_404_without_a_producer_id_releases_nothing_2312() {
         endpoint: ("127.0.0.1".to_string(), port),
         instance: Some("smf-2312-quiet".to_string()),
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-quiet-1", port, smf);
 
@@ -8059,6 +8068,7 @@ async fn a_404_naming_the_sessions_own_smf_instance_releases_it_2312() {
         endpoint: ("127.0.0.1".to_string(), port),
         instance: Some("SMF-2312-Unlisted".to_string()),
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-own-1", port, smf);
 
@@ -8119,6 +8129,7 @@ async fn a_fallback_404_releases_only_for_the_sessions_own_stable_smf_id_2331() 
             endpoint: ("127.0.0.1".to_string(), *port),
             instance: Some(OWN.to_string()),
             shared: false,
+            ..Default::default()
         };
         ue_with_psi1_at(&mut server, ue, ran, &format!("gone-2331-{i}"), *port, smf);
 
@@ -8159,6 +8170,7 @@ async fn an_instance_less_session_away_from_smf_sbi_addr_releases_nothing_2312()
         endpoint: ("127.0.0.1".to_string(), port),
         instance: None,
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-legacy-1", port, smf);
 
@@ -8195,6 +8207,7 @@ async fn an_instance_less_session_where_several_smfs_are_now_releases_nothing_23
         endpoint: ("127.0.0.1".to_string(), port),
         instance: None,
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-twins-1", port, smf);
 
@@ -8239,6 +8252,7 @@ async fn a_404_after_a_resend_releases_no_instance_less_session_2312() {
         endpoint: ("127.0.0.1".to_string(), dead),
         instance: None,
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(&mut server, ue, ran, "gone-2312-resend-1", dead, smf);
 
@@ -8281,6 +8295,7 @@ async fn ue_with_psi1_of_cached_instance(
         endpoint: ("127.0.0.1".to_string(), port),
         instance: Some(own.to_string()),
         shared: false,
+        ..Default::default()
     };
     ue_with_psi1_at(server, ue, ran, sm_ref, port, smf);
 }
@@ -8494,6 +8509,7 @@ async fn a_session_created_at_a_shared_endpoint_is_marked_shared_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: None,
             shared: true,
+            ..Default::default()
         }),
         "marked shared"
     );
@@ -8526,6 +8542,7 @@ async fn a_session_is_re_pinned_where_its_smf_instance_now_is_2309() {
             endpoint: (OLD_SMF_POD.0.to_string(), OLD_SMF_POD.1),
             instance: Some("smf-2309-repin".to_string()),
             shared: false,
+            ..Default::default()
         },
     );
 
@@ -8584,6 +8601,7 @@ async fn an_existing_emergency_session_request_follows_its_smf_instance_2309() {
             endpoint: ("127.0.0.1".to_string(), dead),
             instance: Some("smf-2309-emergency".to_string()),
             shared: false,
+            ..Default::default()
         },
     );
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
@@ -8705,6 +8723,7 @@ fn created_by_creator_2330(port: u16) -> SessionSmf {
         endpoint: ("127.0.0.1".to_string(), port),
         instance: Some("smf-2330-creator".to_string()),
         shared: false,
+        ..Default::default()
     }
 }
 
@@ -8845,5 +8864,286 @@ async fn an_smf_cached_while_the_create_is_in_flight_is_not_the_sessions_2330() 
         "the session is recorded under the SMF that created it"
     );
     server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2385**, TS 29.500 §6.12.1: the context's Location was not reachable and its SMF
+/// instance answered at its endpoint, so the sessions whose Location is that
+/// authority drop it, and their next exchanges go to the instance directly. Another
+/// Location of the instance, and another instance at the same Location, stay. A move
+/// the cache shows moves every session of the instance and drops their Locations:
+/// the new producer's apiRoot replaces the old one (§6.5.3.3 bullet 5).
+#[test]
+fn a_location_found_unreachable_is_dropped_by_its_sessions_only_2385() {
+    use crate::sbi_path::{SmContextApiRoot, SmfMove};
+    let id = "c3850000-0000-4000-8000-0000000000aa";
+    let root = |host: &str| SmContextApiRoot {
+        scheme: "http".to_string(),
+        host: host.to_string(),
+        port: 80,
+        prefix: "/a".to_string(),
+    };
+    let endpoint = ("10.0.0.9".to_string(), 7777);
+    let session = |instance: &str, at: &str| SessionSmf {
+        endpoint: endpoint.clone(),
+        instance: Some(instance.to_string()),
+        api_root: Some(root(at)),
+        ..Default::default()
+    };
+    let mut smfs = HashMap::new();
+    smfs.insert((1u64, 1u8), session(&id.to_ascii_uppercase(), "10.0.0.50"));
+    smfs.insert((1, 2), session(id, "10.0.0.51"));
+    smfs.insert((1, 3), session("another-2385", "10.0.0.50"));
+
+    let found = SmfMove {
+        instance: id.to_string(),
+        endpoint: endpoint.clone(),
+        unreachable_location: Some(("10.0.0.50".to_string(), 80)),
+    };
+    assert_eq!(repin_smf_sessions(&mut smfs, &found), [(1, 1)]);
+    assert_eq!(
+        smfs[&(1, 1)].api_root,
+        None,
+        "the unreachable Location is dropped"
+    );
+    assert_eq!(smfs[&(1, 1)].endpoint, endpoint);
+    assert_eq!(
+        smfs[&(1, 2)].api_root,
+        Some(root("10.0.0.51")),
+        "another Location"
+    );
+    assert_eq!(
+        smfs[&(1, 3)].api_root,
+        Some(root("10.0.0.50")),
+        "another instance"
+    );
+
+    let moved = SmfMove {
+        instance: id.to_string(),
+        endpoint: ("10.0.0.10".to_string(), 7777),
+        unreachable_location: None,
+    };
+    let mut keys = repin_smf_sessions(&mut smfs, &moved);
+    keys.sort_unstable();
+    assert_eq!(keys, [(1, 1), (1, 2)]);
+    assert_eq!(smfs[&(1, 2)].api_root, None, "a move drops the Location");
+    assert_eq!(smfs[&(1, 2)].endpoint, moved.endpoint);
+    assert_eq!(smfs[&(1, 3)].endpoint, endpoint, "another instance stays");
+}
+
+/// The Binding Indication a [`located_smf`] gives a context at its Create, and the
+/// one it gives on every later answer.
+const CREATED_BINDING_2385: &str = "bl=nf-instance; nfinst=smf-2385-e2e; recoverytime=x";
+const UPDATED_BINDING_2385: &str = "bl=nf-set; nfset=set-2385.smfset.5gc.mnc001.mcc001";
+
+/// A stand-in SMF that creates context `loc-2385` with a Location under the apiRoot
+/// prefix `/pfx` and [`CREATED_BINDING_2385`], and answers every later request 204
+/// with [`UPDATED_BINDING_2385`], recording its `(uri, 3gpp-Sbi-Routing-Binding)`.
+async fn located_smf() -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+) {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let port = addr.port();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SReq| {
+            let sink = Arc::clone(&sink);
+            async move {
+                if req.header.uri.ends_with("/nsmf-pdusession/v1/sm-contexts") {
+                    let body = serde_json::json!({
+                        "smContextRef": "loc-2385",
+                        "n1SmMsg": base64::engine::general_purpose::STANDARD
+                            .encode([0x2E, 0x05, 0x01, 0xC2]),
+                        "n2SmInfo": base64::engine::general_purpose::STANDARD
+                            .encode(transfer_for("loc-2385")),
+                    });
+                    let mut created = SResp::with_status(201)
+                        .with_header(
+                            "location",
+                            format!(
+                                "http://127.0.0.1:{port}/pfx/nsmf-pdusession/v1/sm-contexts/loc-2385"
+                            ),
+                        )
+                        .with_body(body.to_string(), "application/json");
+                    created.http.set_binding(CREATED_BINDING_2385);
+                    return created;
+                }
+                sink.lock()
+                    .unwrap()
+                    .push((req.header.uri.clone(), req.http.routing_binding().cloned()));
+                let mut answer = SResp::no_content();
+                answer.http.set_binding(UPDATED_BINDING_2385);
+                answer
+            }
+        })
+        .await
+        .expect("stand-in SMF starts");
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (server, port, seen)
+}
+
+/// **#2385**, TS 29.500 §6.12. The 201 creating PSI 5's context names its Location,
+/// under an apiRoot prefix, and a Binding Indication. The session records both, and
+/// its record names the resource URI and binding for a UE context transfer. Its
+/// next request goes to the Location with the Routing Binding (§6.12.2). The SMF
+/// answers with a new Binding Indication (§6.12.1, "a service response ... modifying
+/// a resource"): the session stores it, and the request after carries it.
+///
+/// REVERT-VERIFIED: with the Location unparsed, this fails at "the Location's prefix".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_requests_go_to_its_location_with_its_binding_2385() {
+    let (_smf, port, seen) = located_smf().await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _seeded = SeededSmfs {
+        ids: &[],
+        held_down: ("127.0.0.1", port),
+    };
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_238_501u64, 121);
+    ue_ready_for_sessions(&mut server, ue, ran);
+
+    request_psi_5(&mut server, ue, ran).await;
+
+    let location = format!("http://127.0.0.1:{port}/pfx/nsmf-pdusession/v1/sm-contexts/loc-2385");
+    let smf = server
+        .sm_context_smfs
+        .get(&(ue, 5))
+        .cloned()
+        .expect("recorded");
+    assert_eq!(
+        smf.api_root.as_ref().map(|r| r.prefix.as_str()),
+        Some("/pfx"),
+        "the Location's prefix"
+    );
+    assert_eq!(smf.binding.as_deref(), Some(CREATED_BINDING_2385));
+    let record = || {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let sess = guard.sess_find_by_psi(ue, 5).expect("held");
+        (sess.sm_context_resource_uri, sess.smf_binding)
+    };
+    assert_eq!(
+        record(),
+        (
+            Some(location.clone()),
+            Some(CREATED_BINDING_2385.to_string())
+        ),
+        "the session record names them for a transfer"
+    );
+
+    server.deactivate_up_connections(ue).await;
+    drive_sbi(&mut server).await;
+    assert_eq!(
+        server.sm_context_smfs[&(ue, 5)].binding.as_deref(),
+        Some(UPDATED_BINDING_2385),
+        "the new binding is stored"
+    );
+    assert_eq!(record().1.as_deref(), Some(UPDATED_BINDING_2385));
+    server.deactivate_up_connections(ue).await;
+    drive_sbi(&mut server).await;
+
+    let modify = "/pfx/nsmf-pdusession/v1/sm-contexts/loc-2385/modify".to_string();
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        [
+            (
+                modify.clone(),
+                Some("bl=nf-instance; nfinst=smf-2385-e2e".to_string())
+            ),
+            (modify, Some(UPDATED_BINDING_2385.to_string())),
+        ]
+    );
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2385**, TS 29.502 §5.2.2.5.1: an SMF that took a session over may notify it with
+/// "an updated binding indication in the HTTP headers". The session the notification
+/// names, by the UE's SUPI and the PSI, stores it; another PSI does not.
+#[tokio::test]
+async fn a_notified_binding_is_stored_with_the_session_2385() {
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_238_502u64, 122);
+    secured_registered_ue(&mut server, ue, ran);
+    let supi = "imsi-001010000238502";
+    server.ue_auth_state.with_mut(ue, |s| {
+        s.amf_ue.supi = Some(supi.to_string());
+    });
+    for psi in [1, 2] {
+        hold_session(&mut server, ue, psi, &format!("ntf-2385-{psi}"), 7777);
+    }
+
+    crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
+        of: crate::sbi_path::BindingOf::Session {
+            supi: supi.to_string(),
+            psi: 2,
+        },
+        binding: UPDATED_BINDING_2385.to_string(),
+    });
+    server.apply_sm_context_bindings();
+
+    assert_eq!(server.sm_context_smfs[&(ue, 1)].binding, None);
+    assert_eq!(
+        server.sm_context_smfs[&(ue, 2)].binding.as_deref(),
+        Some(UPDATED_BINDING_2385)
+    );
+    server.forget_ue(ue);
+    forget_sessions(ue);
+}
+
+/// **#2385**: a session a UE context transfer gave this AMF, with the context's
+/// resource URI and SMF, is addressed there, the apiRoot prefix and the binding
+/// included; one transferred with a bare reference still goes to SMF_SBI_ADDR.
+#[tokio::test]
+async fn a_transferred_session_goes_to_the_smf_the_transfer_named_2385() {
+    let server = capturing_ngap_server().await;
+    let ue = 7_238_503u64;
+    crate::context::amf_context_init(64, 1024, 4096);
+    {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        for (psi, uri) in [
+            (
+                1u8,
+                Some("http://10.0.0.7:7777/pfx/nsmf-pdusession/v1/sm-contexts/tr-2385-1"),
+            ),
+            (2, None),
+        ] {
+            let mut sess = guard.sess_add(ue, psi).expect("added");
+            sess.sm_context_ref = Some(format!("tr-2385-{psi}"));
+            sess.sm_context_resource_uri = uri.map(str::to_string);
+            sess.smf_instance_id = Some("smf-2385-tr".to_string());
+            sess.smf_binding = Some("bl=nf-instance; nfinst=smf-2385-tr".to_string());
+            guard.sess_update(&sess);
+        }
+    }
+
+    let named = server.smf_target_for(ue, 1);
+    assert_eq!(named.endpoint, ("10.0.0.7".to_string(), 7777));
+    assert_eq!(named.instance.as_deref(), Some("smf-2385-tr"));
+    assert_eq!(named.api_root.map(|r| r.prefix), Some("/pfx".to_string()));
+    assert_eq!(
+        named.binding.as_deref(),
+        Some("bl=nf-instance; nfinst=smf-2385-tr")
+    );
+    assert_eq!(
+        server.smf_target_for(ue, 2).endpoint,
+        NgapServer::smf_sbi_target(),
+        "a bare reference: SMF_SBI_ADDR"
+    );
     forget_sessions(ue);
 }

@@ -499,7 +499,7 @@ pub struct EpsHoSession {
     /// by its S5/S8 FQDN (step 3). Kept per session: different PDN connections may anchor
     /// on different SMFs, and every later Update (PREPARED, COMPLETED, CANCELLED) must
     /// reach the one that holds this context.
-    pub smf: (String, u16),
+    pub smf: crate::sbi_path::DialledSmf,
     /// The PDN connection's default bearer, from the MME.
     pub linked_ebi: u8,
     /// The PDN connection's APN-AMBR from the MME, (uplink, downlink) kbps.
@@ -514,15 +514,26 @@ pub struct EpsHoSession {
 /// set answered: the steps then went to the endpoint dialled, which holds no context,
 /// while every later exchange followed the recorded SMF (TS 23.502 §4.11.1.2.2.2 step 7:
 /// the AMF stores the SMF ID that holds the context).
+///
+/// #2385: and at the context's Location first, with its Routing Binding (TS 29.500
+/// §6.12.1, §6.12.2). The steps follow within seconds of the create, so the SMF is
+/// taken as the create found it, without a new cache lookup.
 pub(crate) fn eps_ho_session_smf(
     dialled: (String, u16),
     created: &crate::sbi_path::EpsHandoverCreated,
-) -> (String, u16) {
-    created
-        .smf_authority
-        .as_deref()
-        .and_then(crate::sbi_path::split_authority)
-        .unwrap_or(dialled)
+) -> crate::sbi_path::DialledSmf {
+    crate::sbi_path::SessionSmf {
+        endpoint: created
+            .smf_authority
+            .as_deref()
+            .and_then(crate::sbi_path::split_authority)
+            .unwrap_or(dialled),
+        instance: created.smf_instance_id.clone(),
+        shared: created.smf_shared,
+        api_root: created.api_root.clone(),
+        binding: created.binding.clone(),
+    }
+    .session_target()
 }
 
 /// An EPS→5GS handover the N26 leg prepared up to step 7, waiting for the NGAP layer to send
@@ -1514,8 +1525,7 @@ impl N26Server {
     pub(crate) async fn abandon_cancelled_preparation(&self, prep: EpsToFivegsPreparation) {
         for sess in &prep.sessions {
             let _ = crate::sbi_path::call_smf_cancel_sm_context_handover(
-                &sess.smf.0,
-                sess.smf.1,
+                &sess.smf,
                 &sess.created.sm_context_ref,
             )
             .await;
@@ -1931,7 +1941,8 @@ impl N26Server {
                 continue;
             };
 
-            match crate::sbi_path::call_smf_retrieve_sm_context(&smf_host, smf_port, sm_ref).await {
+            let smf = crate::sbi_path::DialledSmf::at((smf_host, smf_port));
+            match crate::sbi_path::call_smf_retrieve_sm_context(&smf, sm_ref).await {
                 Ok(Some(container)) => {
                     match pdn_connection_from_smf_container(&container, ebi, &sess) {
                         Some(pdn) => out.push(pdn),
@@ -2432,13 +2443,14 @@ mod tests {
     /// endpoint dialled.
     #[test]
     fn the_handover_steps_go_to_the_smf_that_answered_the_create_2403() {
+        let endpoint = |d: crate::sbi_path::DialledSmf| (d.host, d.port);
         let dialled = ("10.0.0.1".to_string(), 7777);
         let answered = crate::sbi_path::EpsHandoverCreated {
             smf_authority: Some("10.0.0.2:8805".to_string()),
             ..Default::default()
         };
         assert_eq!(
-            eps_ho_session_smf(dialled.clone(), &answered),
+            endpoint(eps_ho_session_smf(dialled.clone(), &answered)),
             ("10.0.0.2".to_string(), 8805)
         );
         let v6 = crate::sbi_path::EpsHandoverCreated {
@@ -2446,7 +2458,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            eps_ho_session_smf(dialled.clone(), &v6),
+            endpoint(eps_ho_session_smf(dialled.clone(), &v6)),
             ("fd00::2".to_string(), 7777)
         );
         for unknown in [None, Some("no-port".to_string())] {
@@ -2454,8 +2466,43 @@ mod tests {
                 smf_authority: unknown,
                 ..Default::default()
             };
-            assert_eq!(eps_ho_session_smf(dialled.clone(), &created), dialled);
+            assert_eq!(
+                endpoint(eps_ho_session_smf(dialled.clone(), &created)),
+                dialled
+            );
         }
+    }
+
+    /// #2385: the steps go to the context's Location first, with the SMF that answered
+    /// as the fallback and the context's Routing Binding (TS 29.500 §6.12), unverified:
+    /// no cache lookup confirmed the SMF there.
+    #[test]
+    fn the_handover_steps_go_to_the_contexts_location_2385() {
+        let located = crate::sbi_path::EpsHandoverCreated {
+            smf_authority: Some("10.0.0.2:8805".to_string()),
+            smf_instance_id: Some("smf-2385-eps".to_string()),
+            api_root: Some(crate::sbi_path::SmContextApiRoot {
+                scheme: "http".to_string(),
+                host: "10.0.0.3".to_string(),
+                port: 80,
+                prefix: "/pfx".to_string(),
+            }),
+            binding: Some("bl=nf-instance; nfinst=smf-2385-eps; recoverytime=x".to_string()),
+            ..Default::default()
+        };
+        let at = eps_ho_session_smf(("10.0.0.1".to_string(), 7777), &located);
+        assert_eq!(
+            at,
+            crate::sbi_path::DialledSmf {
+                host: "10.0.0.3".to_string(),
+                port: 80,
+                instance: Some("smf-2385-eps".to_string()),
+                verified: false,
+                prefix: "/pfx".to_string(),
+                routing_binding: Some("bl=nf-instance; nfinst=smf-2385-eps".to_string()),
+                fallback: Some(("10.0.0.2".to_string(), 8805)),
+            }
+        );
     }
     use crate::context::{AmfUe, Guti5gs};
 

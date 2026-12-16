@@ -1031,6 +1031,20 @@ fn handle_sm_context_status_callback(
         })
         .unwrap_or_default();
     log::info!("[{supi}] SM context status for PSI {psi}: {state}");
+    // #2385: an SMF that took the context over (TS 29.502 §5.2.2.5.1, "UPDATED" with
+    // "CHANGED_ANCHOR_SMF") may "carry an updated binding indication in the HTTP
+    // headers"; the session's later exchanges are routed by it (TS 29.500 §6.12.1).
+    if let (Some(binding), Ok(psi)) = (request.http.binding(), psi.parse::<u8>()) {
+        if state != "RELEASED" {
+            crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
+                of: crate::sbi_path::BindingOf::Session {
+                    supi: supi.to_string(),
+                    psi,
+                },
+                binding: binding.clone(),
+            });
+        }
+    }
     if state == "RELEASED" {
         if let (Ok(psi), Some(ue)) = (psi.parse::<u8>(), find_ue_by_context_id(supi)) {
             if let Ok(guard) = amf_self().read() {
@@ -6718,13 +6732,31 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
             if let Some(sd) = sess.s_nssai.sd {
                 snssai["sd"] = json!(format!("{sd:06X}"));
             }
-            Some(json!({
+            // #2385: `smContextRef` is the context's resource URI, apiRoot included
+            // (TS 29.518 Table 6.1.6.2.19-1, "Uri"), with the SMF instance and the
+            // context's Binding Indication, so the target AMF reaches the SMF that
+            // holds it (TS 29.500 §6.12). The bare reference only for a session with
+            // no SMF recorded.
+            let mut context = json!({
                 "pduSessionId": sess.psi,
-                "smContextRef": sm_context_ref,
+                "smContextRef": sess
+                    .sm_context_resource_uri
+                    .as_deref()
+                    .unwrap_or(sm_context_ref),
                 "sNssai": snssai,
                 "dnn": dnn,
                 "accessType": "3GPP_ACCESS",
-            }))
+            });
+            if let Some(id) = &sess.smf_instance_id {
+                context["hsmfId"] = json!(id);
+            }
+            if let Some(binding) = &sess.smf_binding {
+                context["smfBindingInfo"] = json!(binding);
+                if let Some(level) = sbi_binding_level(binding) {
+                    context["smfBinding"] = json!(level);
+                }
+            }
+            Some(context)
         })
         .collect();
     if !session_contexts.is_empty() {
@@ -6732,6 +6764,21 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
     }
 
     ue_context
+}
+
+/// #2385: the `SbiBindingLevel` (TS 29.518 §6.1.6.3.14) of a Binding Indication: its
+/// first element's `bl` (TS 29.500 §5.2.3.2.6). `None` for a level the enumeration
+/// lacks.
+fn sbi_binding_level(binding: &str) -> Option<&'static str> {
+    let routing = nextgcore_sbi::binding::routing_binding_of(binding)?;
+    let entity = nextgcore_sbi::binding::parse_routing_binding(&routing)?;
+    match entity.level.as_str() {
+        "nf-instance" => Some("NF_INSTANCE_BINDING"),
+        "nf-set" => Some("NF_SET_BINDING"),
+        "nfservice-set" => Some("NF_SERVICE_SET_BINDING"),
+        "nfservice-instance" => Some("NF_SERVICE_INSTANCE_BINDING"),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7341,7 +7388,24 @@ fn record_transferred_sessions(ue_id: u64, ue_context: &Value, ue_context_id: &s
         };
         let Some(mut sess) = created else { continue };
         if let Some(sm_ref) = session.get("smContextRef").and_then(Value::as_str) {
-            sess.sm_context_ref = Some(sm_ref.to_string());
+            // #2385: the context's resource URI (TS 29.518 Table 6.1.6.2.19-1), whose
+            // last segment is the reference every Nsmf request names; a bare
+            // reference from an AMF before #2385 as it is.
+            match transferred_sm_context_ref(sm_ref) {
+                Some(bare) => {
+                    sess.sm_context_ref = Some(bare.to_string());
+                    sess.sm_context_resource_uri = Some(sm_ref.to_string());
+                }
+                None => sess.sm_context_ref = Some(sm_ref.to_string()),
+            }
+            sess.smf_instance_id = session
+                .get("hsmfId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            sess.smf_binding = session
+                .get("smfBindingInfo")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
         if let Some(dnn) = session.get("dnn").and_then(Value::as_str) {
             sess.dnn = Some(dnn.to_string());
@@ -7386,6 +7450,16 @@ fn record_transferred_sessions(ue_id: u64, ue_context: &Value, ue_context_id: &s
         );
     }
     recorded
+}
+
+/// #2385: the SM context reference of a transferred `smContextRef` that is an SM
+/// context resource URI (TS 29.502 Table 6.1.3.2.3.1-4); `None` for anything else, a
+/// bare reference included.
+fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
+    let bare = sm_context_ref.rsplit('/').next()?;
+    crate::sbi_path::SmContextApiRoot::of_location(sm_context_ref, bare, None)
+        .filter(|_| sm_context_ref.contains("://"))
+        .map(|_| bare)
 }
 
 /// Create a UE context on THIS AMF, seeded from a peer's `UeContext`.
@@ -12454,6 +12528,61 @@ mod tests {
         assert_eq!(
             post(crate::sbi_path::sm_context_status_token(&key, 5, "second")).await,
             204
+        );
+    }
+
+    /// #2385, TS 29.502 §5.2.2.5.1: an SMF that took a session over notifies it
+    /// "UPDATED" and may "carry an updated binding indication in the HTTP headers". It
+    /// is noted for the session the URI names, for the NGAP task to store. A RELEASED
+    /// notification's binding is not: the session is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_notified_binding_is_noted_for_the_session_2385() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000023851";
+        let ue = setup_ue(supi, true, true);
+        let key = format!("smst-{supi}");
+        let mut sess = setup_sess(&ue, 5);
+        sess.sm_context_status_nonce = Some("n2385".to_string());
+        amf_self().read().expect("ctx").sess_update(&sess);
+        let token = crate::sbi_path::sm_context_status_token(&key, 5, "n2385");
+        let notify = |state: &str| {
+            let mut req = SbiRequest::post(format!(
+                "/namf-callback/v1/{supi}/5/sm-context-status/{token}"
+            ))
+            .with_json_body(&json!({
+                "statusInfo": { "resourceStatus": state, "cause": "CHANGED_ANCHOR_SMF" },
+            }))
+            .expect("json");
+            req.http.set_binding("bl=nf-instance; nfinst=smf-2385-new");
+            req
+        };
+        let for_this_ue = |since| {
+            crate::sbi_path::sm_context_bindings_since(since)
+                .1
+                .into_iter()
+                .filter(|b| {
+                    matches!(&b.of, crate::sbi_path::BindingOf::Session { supi: s, .. } if s == supi)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let since = crate::sbi_path::sm_context_bindings_since(u64::MAX).0;
+        assert_eq!(namf_request_handler(notify("UPDATED")).await.status, 204);
+        assert_eq!(
+            for_this_ue(since),
+            [crate::sbi_path::SmContextBinding {
+                of: crate::sbi_path::BindingOf::Session {
+                    supi: supi.to_string(),
+                    psi: 5,
+                },
+                binding: "bl=nf-instance; nfinst=smf-2385-new".to_string(),
+            }]
+        );
+        let since = crate::sbi_path::sm_context_bindings_since(u64::MAX).0;
+        assert_eq!(namf_request_handler(notify("RELEASED")).await.status, 204);
+        assert!(
+            for_this_ue(since).is_empty(),
+            "a released session's binding"
         );
     }
 
@@ -19078,6 +19207,137 @@ mod subscription_owner_tests_1865 {
                 .iter()
                 .any(|s| s.amf_status_uri == "http://127.0.0.1:9/x-1865"),
             "nothing stored"
+        );
+    }
+}
+
+/// #2385: a UE context transfer names each session's SMF (TS 29.518 Table
+/// 6.1.6.2.19-1), and the target AMF reaches it there.
+#[cfg(test)]
+mod tests_transfer_smf_2385 {
+    use super::*;
+
+    /// The source AMF sends the context's resource URI as `smContextRef` (a "Uri",
+    /// apiRoot included), the SMF instance as `hsmfId`, and the Binding Indication as
+    /// `smfBindingInfo` with its level as `smfBinding`. A session with no SMF
+    /// recorded is sent with its bare reference, as before.
+    #[test]
+    fn a_transfer_names_each_sessions_smf_2385() {
+        let ue = AmfUe::new(2_385_001, NEXTGCORE_INVALID_POOL_ID);
+        let mut located = AmfSess::new(1, ue.id, 5);
+        located.sm_context_ref = Some("tx-2385-a".to_string());
+        located.dnn = Some("internet".to_string());
+        located.sm_context_resource_uri =
+            Some("http://10.0.0.7:7777/pfx/nsmf-pdusession/v1/sm-contexts/tx-2385-a".to_string());
+        located.smf_instance_id = Some("smf-2385-tx".to_string());
+        located.smf_binding =
+            Some("bl=nf-set; nfset=set1.smfset.5gc.mnc001.mcc001; recoverytime=x".to_string());
+        let mut bare = AmfSess::new(2, ue.id, 6);
+        bare.sm_context_ref = Some("tx-2385-b".to_string());
+        bare.dnn = Some("internet".to_string());
+
+        let json = build_ue_context_json(&ue, &[located, bare]);
+        let sessions = json["sessionContextList"].as_array().expect("sessions");
+        assert_eq!(
+            sessions[0]["smContextRef"],
+            "http://10.0.0.7:7777/pfx/nsmf-pdusession/v1/sm-contexts/tx-2385-a"
+        );
+        assert_eq!(sessions[0]["hsmfId"], "smf-2385-tx");
+        assert_eq!(
+            sessions[0]["smfBindingInfo"],
+            "bl=nf-set; nfset=set1.smfset.5gc.mnc001.mcc001; recoverytime=x"
+        );
+        assert_eq!(sessions[0]["smfBinding"], "NF_SET_BINDING");
+        assert_eq!(sessions[1]["smContextRef"], "tx-2385-b");
+        for member in ["hsmfId", "smfBindingInfo", "smfBinding"] {
+            assert!(sessions[1].get(member).is_none(), "{member}");
+        }
+        assert_eq!(
+            [
+                "bl=nf-instance; nfinst=a",
+                "bl=nf-set; nfset=s",
+                "bl=nfservice-set; nfserviceset=s",
+                "bl=nfservice-instance; nfservinst=i; nfinst=a",
+                "bl=other; nfinst=a",
+            ]
+            .map(sbi_binding_level),
+            [
+                Some("NF_INSTANCE_BINDING"),
+                Some("NF_SET_BINDING"),
+                Some("NF_SERVICE_SET_BINDING"),
+                Some("NF_SERVICE_INSTANCE_BINDING"),
+                None
+            ]
+        );
+    }
+
+    /// The target AMF takes an absolute `smContextRef` apart: the reference its Nsmf
+    /// requests name, and the resource URI, with the SMF instance and binding. A bare
+    /// reference, as an AMF before #2385 sends, is taken as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_received_transfer_records_each_sessions_smf_2385() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        crate::context::amf_context_init(64, 1024, 4096);
+        let ue_id = 2_385_002u64;
+        let uri = "https://smf.example:8443/pfx/nsmf-pdusession/v1/sm-contexts/rx-2385-a";
+        let ue_context = json!({
+            "sessionContextList": [{
+                "pduSessionId": 5,
+                "smContextRef": uri,
+                "hsmfId": "smf-2385-rx",
+                "smfBindingInfo": "bl=nf-instance; nfinst=smf-2385-rx",
+                "smfBinding": "NF_INSTANCE_BINDING",
+                "sNssai": { "sst": 1 },
+                "dnn": "internet",
+                "accessType": "3GPP_ACCESS",
+            }, {
+                "pduSessionId": 6,
+                "smContextRef": "rx-2385-b",
+                "sNssai": { "sst": 1 },
+                "dnn": "internet",
+                "accessType": "3GPP_ACCESS",
+            }],
+        });
+        assert_eq!(
+            record_transferred_sessions(ue_id, &ue_context, "rx-2385"),
+            2
+        );
+        let ctx = amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let a = guard.sess_find_by_psi(ue_id, 5).expect("PSI 5");
+        let b = guard.sess_find_by_psi(ue_id, 6).expect("PSI 6");
+        for sess in guard.sess_list_for_ue(ue_id) {
+            guard.sess_remove(sess.id);
+        }
+        drop(guard);
+        assert_eq!(
+            (
+                a.sm_context_ref.as_deref(),
+                a.sm_context_resource_uri.as_deref(),
+                a.smf_instance_id.as_deref(),
+                a.smf_binding.as_deref()
+            ),
+            (
+                Some("rx-2385-a"),
+                Some(uri),
+                Some("smf-2385-rx"),
+                Some("bl=nf-instance; nfinst=smf-2385-rx")
+            )
+        );
+        assert_eq!(
+            (
+                b.sm_context_ref.as_deref(),
+                b.sm_context_resource_uri.as_deref()
+            ),
+            (Some("rx-2385-b"), None)
+        );
+        assert_eq!(
+            transferred_sm_context_ref("ftp://x/nsmf-pdusession/v1/sm-contexts/r"),
+            None
+        );
+        assert_eq!(
+            transferred_sm_context_ref("/nsmf-pdusession/v1/sm-contexts/r"),
+            None
         );
     }
 }
