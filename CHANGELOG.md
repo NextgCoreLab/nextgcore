@@ -28,6 +28,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   demo, so a UPF config with any `demo.<key>` entry, or a config that is not YAML but has a
   top-level `demo:` key, now fails startup with a named error; before, upfd ignored the file. No
   shipped UPF or PGW-U config has a `demo:` block.
+- **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
+  subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
+  29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
+  `invalidParams` naming `/accuracy`; before, it was subscribed at TA level and echoed as asked.
+  `GEO_AREA` and `CIVIC_ADDR` are still subscribed, and the 201 now says the accuracy applied
+  (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
+  with `TA_RA`, are unchanged.
 
 ## [0.2.0] — 2026-12-10
 

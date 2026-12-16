@@ -1344,16 +1344,18 @@ async fn handle_monitoring_subscription_create_inner(
         &cell_location_afs,
     ) {
         Ok(grant) => grant,
-        Err(detail) => return send_bad_request(&detail, Some("OPTIONAL_IE_INCORRECT")),
+        // #2433: TS 29.122 Table 5.2.6-1 400 for an incorrect parameter, with the
+        // TS 29.500 cause and `invalidParams` naming it. Nothing is subscribed.
+        Err(reason) => return accuracy_refused(reason),
     };
-    // The subscription as granted: a mapped accuracy is what the AF is told (the
-    // 201 body) and what is stored, never the finer one it asked for.
+    // The subscription as granted: the accuracy applied is what the AF is told
+    // (the 201 body) and what is stored, never the one it asked for.
     let mut raw = body.clone();
     if let Some(mapped) = grant.mapped_to {
         log::info!(
-            "monitoring subscription for scsAsId={scs_as_id}: accuracy {} is not permitted for \
-             caller {owner_id:?} (not on nef.{}); mapped to {mapped}",
-            location_accuracy::CELL_LEVEL,
+            "monitoring subscription for scsAsId={scs_as_id}: accuracy {} mapped to {mapped} for \
+             caller {owner_id:?} (nef.{}; this NEF delivers cell or TA level only)",
+            data["accuracy"],
             location_accuracy::CELL_LOCATION_AFS_KEY,
         );
         let mut granted = data.clone();
@@ -1691,6 +1693,22 @@ fn device_triggering_invalid_params(data: &serde_json::Value) -> Vec<(String, St
         }
     }
     out
+}
+
+/// #2433: the 400 for a monitoring subscription whose `accuracy` is not one of
+/// the four TS 29.522 §4.4.2 makes applicable to 5G: TS 29.122 Table 5.2.6-1
+/// ("incorrect parameters"), cause `OPTIONAL_IE_INCORRECT` (TS 29.500 Table
+/// 5.2.7.2-1) and `invalidParams` naming `accuracy` (TS 29.571 `InvalidParam`).
+fn accuracy_refused(reason: String) -> SbiResponse {
+    let mut problem = nextgcore_sbi::message::ProblemDetails::with_status(400)
+        .with_title("Bad Request")
+        .with_detail(format!("accuracy {reason}"))
+        .with_cause("OPTIONAL_IE_INCORRECT");
+    problem.invalid_params = Some(vec![nextgcore_sbi::message::InvalidParam {
+        param: "/accuracy".to_string(),
+        reason: Some(reason),
+    }]);
+    SbiResponse::with_status(400).with_problem(&problem)
 }
 
 /// A 400 for a `DeviceTriggering` that lacks a mandatory member or has one of
@@ -5321,6 +5339,7 @@ mod tests {
             create_with_accuracy_2323(Some(serde_json::json!(7)), Some("af-cell"), &["af-cell"]);
         assert_eq!(status, 400, "{echoed}");
         assert_eq!(echoed["cause"], "OPTIONAL_IE_INCORRECT");
+        assert_eq!(echoed["invalidParams"][0]["param"], "/accuracy");
         assert!(posts.is_empty(), "{posts:?}");
     }
 
@@ -5424,6 +5443,78 @@ mod tests {
         json.as_object_mut().unwrap().remove("cell_location");
         let old: NefMonitoringSubscription = serde_json::from_value(json).unwrap();
         assert!(!old.cell_location);
+    }
+
+    /// #2433: GEO_AREA or CIVIC_ADDR from a listed AF gets cell level, the most
+    /// this NEF delivers: the AMF event carries `[TAI, CELL_ID]`, and the 201 body
+    /// and the stored subscription say CGI_ECGI, the accuracy applied.
+    #[test]
+    fn geo_or_civic_from_a_listed_af_is_cell_level_and_says_so_2433() {
+        for asked in ["GEO_AREA", "CIVIC_ADDR"] {
+            let (status, echoed, posts, stored) = create_with_accuracy_2323(
+                Some(serde_json::json!(asked)),
+                Some("af-cell"),
+                &["af-cell"],
+            );
+            assert_eq!(status, 201, "{asked}: {echoed}");
+            assert_eq!(posts.len(), 1, "{asked}");
+            assert_eq!(
+                posts[0]["subscription"]["eventList"][0]["locationFilterList"],
+                serde_json::json!(["TAI", "CELL_ID"]),
+                "{asked}"
+            );
+            assert_eq!(echoed["accuracy"], "CGI_ECGI", "{asked}");
+            let stored = stored.expect("stored");
+            assert!(
+                stored.contains("CGI_ECGI")
+                    && !stored.contains(asked)
+                    && stored.ends_with("cell_location=true"),
+                "{stored}"
+            );
+        }
+    }
+
+    /// #2433: GEO_AREA or CIVIC_ADDR from anyone else is TA level, and the 201
+    /// body and the stored subscription say TA_RA.
+    #[test]
+    fn geo_or_civic_from_an_unlisted_af_is_ta_level_and_says_so_2433() {
+        for (asked, caller) in [("GEO_AREA", Some("af-other")), ("CIVIC_ADDR", None)] {
+            let (status, echoed, posts, stored) =
+                create_with_accuracy_2323(Some(serde_json::json!(asked)), caller, &["af-cell"]);
+            assert_eq!(status, 201, "{asked}: {echoed}");
+            assert_eq!(
+                posts[0]["subscription"]["eventList"],
+                serde_json::json!([{ "type": "LOCATION_REPORT" }]),
+                "{asked}"
+            );
+            assert_eq!(echoed["accuracy"], "TA_RA", "{asked}");
+            let stored = stored.expect("stored");
+            assert!(
+                stored.contains("TA_RA")
+                    && !stored.contains(asked)
+                    && stored.ends_with("cell_location=false"),
+                "{stored}"
+            );
+        }
+    }
+
+    /// #2433: an accuracy not applicable to 5G (TS 29.522 §4.4.2) is refused 400
+    /// OPTIONAL_IE_INCORRECT with `invalidParams` naming it, before the AMF, even
+    /// from a listed AF.
+    #[test]
+    fn an_accuracy_not_applicable_to_5g_is_refused_before_the_amf_2433() {
+        for bad in ["ENODEB", "PLMN", "TWAN_ID", "NOT_A_VALUE"] {
+            let (status, echoed, posts, stored) = create_with_accuracy_2323(
+                Some(serde_json::json!(bad)),
+                Some("af-cell"),
+                &["af-cell"],
+            );
+            assert_eq!(status, 400, "{bad}: {echoed}");
+            assert_eq!(echoed["cause"], "OPTIONAL_IE_INCORRECT", "{bad}");
+            assert_eq!(echoed["invalidParams"][0]["param"], "/accuracy", "{bad}");
+            assert!(posts.is_empty(), "{bad}: {posts:?}");
+            assert!(stored.is_none(), "{bad}");
+        }
     }
 
     /// #2323: the filter goes only on a LOCATION_REPORT event.

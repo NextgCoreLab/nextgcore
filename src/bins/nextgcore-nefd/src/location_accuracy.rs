@@ -11,14 +11,25 @@
 //! identities that may have cell level. It is empty by default, so no AF gets
 //! more than TA changes until an operator names it.
 //!
-//! - CGI_ECGI from a listed AF: the Namf_EventExposure LOCATION_REPORT event
-//!   carries `locationFilterList: [TAI, CELL_ID]` (TS 29.518 Table 6.2.6.2.3-1,
-//!   `LocationFilter` §6.2.6.3.5), so the AMF reports a cell change inside a TA
-//!   as well as a TA change. Without the list the AMF reports TA changes only.
-//! - CGI_ECGI from any other caller (an unlisted AF, or one this NEF did not
-//!   verify): mapped to TA_RA. The subscription is made at TA level and the 201
-//!   body says `accuracy: TA_RA`, so the AF is told what it was granted.
-//! - TA_RA, no `accuracy`, or another value: the subscribe body is unchanged.
+//! What the NEF can deliver is the AMF's: cell level (a cell change, under the
+//! LOCATION_REPORT filter `[TAI, CELL_ID]`, TS 29.518 Table 6.2.6.2.3-1,
+//! `LocationFilter` §6.2.6.3.5) or TA level (no filter: TA changes only). It uses
+//! no GMLC, so a geographic or civic location is never delivered. Per request:
+//!
+//! - no `accuracy`, or TA_RA: TA level; the subscribe body is unchanged.
+//! - CGI_ECGI, GEO_AREA or CIVIC_ADDR (#2433): the finest level the policy permits
+//!   that caller. A listed AF gets cell level, which is the request itself for
+//!   CGI_ECGI and is mapped to CGI_ECGI for GEO_AREA and CIVIC_ADDR. Any other
+//!   caller (an unlisted AF, or one this NEF did not verify) is mapped to TA_RA.
+//!   The 201 body and the stored subscription carry the accuracy applied, so the
+//!   AF is told what it got.
+//! - any other value, a string or not: refused 400 `OPTIONAL_IE_INCORRECT`, with
+//!   `invalidParams` naming `accuracy` (TS 29.122 Table 5.2.6-1, "incorrect
+//!   parameters"; TS 29.500 Table 5.2.7.2-1). ENODEB, PLMN and TWAN_ID are not
+//!   applicable to 5G (TS 29.522 §4.4.2), and a value this release does not define
+//!   is not one of the four that are. Nothing is subscribed.
+//!
+//! `accuracy` means nothing for another monitoring type and is ignored there.
 
 use serde_json::Value;
 
@@ -93,10 +104,14 @@ impl Grant {
     }
 }
 
+/// The `accuracy` values TS 29.522 §4.4.2 makes applicable to 5G event
+/// monitoring.
+pub(crate) const APPLICABLE_5G: [&str; 4] = [CELL_LEVEL, TA_LEVEL, "GEO_AREA", "CIVIC_ADDR"];
+
 /// Decide the grant for a create request `data` of `monitoring_type` from
 /// `caller` (the identity this NEF verified, `None` when it verified none),
-/// under the allow-list `allowed`. `Err` is the 400 detail for an `accuracy`
-/// that is not a string.
+/// under the allow-list `allowed`. `Err` is the 400 `invalidParams` reason for an
+/// `accuracy` that is not one of [`APPLICABLE_5G`].
 pub(crate) fn grant(
     data: &Value,
     monitoring_type: &str,
@@ -111,17 +126,23 @@ pub(crate) fn grant(
         Some(Value::String(s)) => s.as_str(),
         Some(other) => {
             return Err(format!(
-                "accuracy must be a TS 29.122 Accuracy string, got {other}"
+                "must be a TS 29.122 Accuracy string (one of {APPLICABLE_5G:?} in 5G), got {other}"
             ))
         }
     };
-    if accuracy != CELL_LEVEL {
+    if accuracy == TA_LEVEL {
         return Ok(Grant::UNCHANGED);
+    }
+    if !APPLICABLE_5G.contains(&accuracy) {
+        return Err(format!(
+            "{accuracy:?} is not applicable to 5G event monitoring (TS 29.522 §4.4.2: one of \
+             {APPLICABLE_5G:?})"
+        ));
     }
     if caller.is_some_and(|id| allowed.iter().any(|a| a == id)) {
         Ok(Grant {
             cell: true,
-            mapped_to: None,
+            mapped_to: (accuracy != CELL_LEVEL).then_some(CELL_LEVEL),
         })
     } else {
         Ok(Grant {
@@ -182,8 +203,6 @@ mod tests {
             serde_json::json!({ "monitoringType": "LOCATION_REPORTING" }),
             body(Value::Null),
             body(serde_json::json!("TA_RA")),
-            body(serde_json::json!("GEO_AREA")),
-            body(serde_json::json!("cgi_ecgi")),
         ] {
             let g = grant(&data, "LOCATION_REPORTING", Some("af-cell"), &listed()).unwrap();
             assert_eq!(g, Grant::UNCHANGED, "{data}");
@@ -197,6 +216,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g, Grant::UNCHANGED);
+    }
+
+    /// #2433: GEO_AREA and CIVIC_ADDR get the finest level the policy permits:
+    /// cell level (said as CGI_ECGI) for a listed AF, TA_RA for anyone else.
+    #[test]
+    fn geo_and_civic_get_the_permitted_level_and_say_so_2433() {
+        for asked in ["GEO_AREA", "CIVIC_ADDR"] {
+            let data = body(serde_json::json!(asked));
+            let g = grant(&data, "LOCATION_REPORTING", Some("af-cell"), &listed()).unwrap();
+            assert_eq!(
+                g,
+                Grant {
+                    cell: true,
+                    mapped_to: Some("CGI_ECGI")
+                },
+                "{asked}"
+            );
+            for caller in [Some("af-other"), None] {
+                let g = grant(&data, "LOCATION_REPORTING", caller, &listed()).unwrap();
+                assert_eq!(
+                    g,
+                    Grant {
+                        cell: false,
+                        mapped_to: Some("TA_RA")
+                    },
+                    "{asked} {caller:?}"
+                );
+            }
+        }
+    }
+
+    /// #2433: a value that is not one of the four 5G ones is refused, whoever
+    /// asks: the 4G-only ones (TS 29.522 §4.4.2) and any undefined string.
+    #[test]
+    fn a_value_not_applicable_to_5g_is_refused_2433() {
+        for bad in ["ENODEB", "PLMN", "TWAN_ID", "cgi_ecgi", "", "CELL"] {
+            let e = grant(
+                &body(serde_json::json!(bad)),
+                "LOCATION_REPORTING",
+                Some("af-cell"),
+                &listed(),
+            )
+            .expect_err(bad);
+            assert!(e.contains("not applicable to 5G"), "{e}");
+        }
+        // Not for another monitoring type, where accuracy means nothing.
+        assert_eq!(
+            grant(
+                &body(serde_json::json!("PLMN")),
+                "UE_REACHABILITY",
+                None,
+                &[]
+            ),
+            Ok(Grant::UNCHANGED)
+        );
     }
 
     #[test]
