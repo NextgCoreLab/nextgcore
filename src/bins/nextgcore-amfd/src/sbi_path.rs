@@ -1264,21 +1264,32 @@ static SMF_MOVES: std::sync::Mutex<SmfMoves> = std::sync::Mutex::new(SmfMoves {
     log: std::collections::VecDeque::new(),
 });
 
-fn note_smf_move(id: &str, endpoint: &(String, u16)) {
-    let mut moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
-    if moves
-        .log
-        .back()
-        .is_some_and(|(_, i, ep)| i == id && ep == endpoint)
-    {
-        return;
+impl SmfMoves {
+    /// Note that instance `id` is at `endpoint`, unless that is the last move noted.
+    fn note(&mut self, id: &str, endpoint: &(String, u16)) {
+        if self
+            .log
+            .back()
+            // #2385: an NF instance ID compares without regard to case (TS 29.571
+            // Table 5.3.2-1); the same instance in another spelling is the same move.
+            .is_some_and(|(_, i, ep)| i.eq_ignore_ascii_case(id) && ep == endpoint)
+        {
+            return;
+        }
+        let seq = self.next;
+        self.next += 1;
+        self.log.push_back((seq, id.to_string(), endpoint.clone()));
+        if self.log.len() > SMF_MOVES_KEPT {
+            self.log.pop_front();
+        }
     }
-    let seq = moves.next;
-    moves.next += 1;
-    moves.log.push_back((seq, id.to_string(), endpoint.clone()));
-    if moves.log.len() > SMF_MOVES_KEPT {
-        moves.log.pop_front();
-    }
+}
+
+pub(crate) fn note_smf_move(id: &str, endpoint: &(String, u16)) {
+    SMF_MOVES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note(id, endpoint);
 }
 
 /// R1 m1 on #2311: the SMF moves noted after sequence `after`, oldest first, and
@@ -5947,6 +5958,37 @@ async fn update_sm_context_ho_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2385 (review m2 on #2330): the move log treats two spellings of one SMF
+    /// instance ID as one instance (TS 29.571 Table 5.3.2-1: the receiver handles the
+    /// hex letters case-insensitively). A session recorded under the 201's lowered
+    /// producer and one recorded under the NRF cache's upper-case ID find the same
+    /// move; it is noted once. A move to another endpoint, or of another instance,
+    /// is still noted.
+    #[test]
+    fn a_move_found_under_two_spellings_is_noted_once_2385() {
+        let mut moves = SmfMoves {
+            next: 1,
+            log: std::collections::VecDeque::new(),
+        };
+        let at = |port| ("10.0.0.9".to_string(), port);
+        let upper = "6F4C1C2E-1A2B-4C3D-9E8F-0A1B2C3D4E5F";
+        let lower = upper.to_ascii_lowercase();
+        moves.note(upper, &at(7777));
+        moves.note(&lower, &at(7777));
+        assert_eq!(
+            moves.log.len(),
+            1,
+            "one instance, one move: {:?}",
+            moves.log
+        );
+        moves.note(&lower, &at(7778));
+        moves.note("7f4c1c2e-1a2b-4c3d-9e8f-0a1b2c3d4e5f", &at(7778));
+        assert_eq!(
+            moves.log.iter().map(|(seq, ..)| *seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
 
     /// #2005 (R32 on #2002): a DECREASE whose OAuth2 token request the NRF
     /// never answers is given up within `DECREASE_BOUND` (connect + request,

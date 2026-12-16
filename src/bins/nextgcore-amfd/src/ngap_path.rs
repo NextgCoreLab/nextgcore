@@ -17523,7 +17523,16 @@ impl NgapServer {
         for (id, endpoint) in moves {
             let mut moved = 0usize;
             for smf in self.sm_context_smfs.values_mut() {
-                if smf.instance.as_deref() == Some(id.as_str()) && smf.endpoint != endpoint {
+                // #2385: an NF instance ID compares without regard to case (TS 29.571
+                // Table 5.3.2-1, RFC 9562 §4). Since #2330 two sessions of one instance
+                // can hold different spellings of its ID (the 201's producer, lowered,
+                // and the NRF cache's), and both move with it.
+                if smf
+                    .instance
+                    .as_deref()
+                    .is_some_and(|i| i.eq_ignore_ascii_case(&id))
+                    && smf.endpoint != endpoint
+                {
                     smf.endpoint = endpoint.clone();
                     moved += 1;
                 }
