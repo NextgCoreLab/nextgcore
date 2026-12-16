@@ -1033,7 +1033,8 @@ impl EesContext {
         let matched = pending.len();
         for (uri, sub_id, event, body) in pending {
             log::info!(
-                "EasDiscoveryNotification({event}) enqueued: subscriptionId={sub_id} uri={uri}"
+                "EasDiscoveryNotification({event}) enqueued: subscriptionId={sub_id} uri={}",
+                nextgcore_sbi::log_redact::redact_last_segment(&uri)
             );
             crate::notifier::enqueue(uri, body, "EasDiscoveryNotification");
         }
@@ -1749,8 +1750,9 @@ impl EesContext {
                 }
             }
             log::info!(
-                "ACR status update: {} EDGE-3 subscription(s) of easId={eas_id} now notify {uri}",
-                targets.len()
+                "ACR status update: {} EDGE-3 subscription(s) of easId={eas_id} now notify {}",
+                targets.len(),
+                nextgcore_sbi::log_redact::redact_last_segment(uri)
             );
         }
         true
