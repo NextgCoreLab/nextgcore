@@ -1756,9 +1756,13 @@ impl SbiServer {
                                                     overload_reporter:
                                                         overload_reporter_ref,
                                                 };
+                                                let tls_stream =
+                                                    crate::conn_end::PeerSpoke::new(tls_stream);
+                                                let peer_spoke = tls_stream.flag();
                                                 let io = TokioIo::new(tls_stream);
                                                 serve_connection_gracefully(
                                                     io,
+                                                    peer_spoke,
                                                     service,
                                                     http2_limits,
                                                     conn_graceful,
@@ -1793,9 +1797,12 @@ impl SbiServer {
                                         server_identity: server_identity_ref,
                                         overload_reporter: overload_reporter_ref,
                                     };
+                                    let stream = crate::conn_end::PeerSpoke::new(stream);
+                                    let peer_spoke = stream.flag();
                                     let io = TokioIo::new(stream);
                                     tokio::spawn(serve_connection_gracefully(
                                         io,
+                                        peer_spoke,
                                         service,
                                         http2_limits,
                                         conn_graceful,
@@ -1915,6 +1922,7 @@ impl SbiServer {
 /// point. [`RunningState::drain`] resolves once every token has dropped.
 async fn serve_connection_gracefully<I, H>(
     io: I,
+    peer_spoke: std::sync::Arc<std::sync::atomic::AtomicBool>,
     service: SbiService<H>,
     http2_limits: Http2Limits,
     mut graceful: watch::Receiver<bool>,
@@ -1954,7 +1962,12 @@ async fn serve_connection_gracefully<I, H>(
     // kubelet `tcpSocket` probe (connect, close, no preface) printed it as the
     // bare `HTTP/2 connection error: connection error` every 7.5 s in every NF.
     if let Err(e) = drained {
-        crate::conn_end::log_conn_end(label, &peer.to_string(), &e);
+        crate::conn_end::log_server_conn_end(
+            label,
+            &peer.to_string(),
+            &e,
+            peer_spoke.load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
     drop(drain_token);
 }
@@ -3800,8 +3813,29 @@ mod tcp_probe_tests {
         // A watch, registered before the close that logs: the shared capture
         // buffer evicts under parallel trace output (#1360).
         let watch = nextgcore_core::test_log::watch(format!("with {prober} "));
-        drop(probe); // FIN, no preface: a kubelet tcpSocket probe
+        // FIN, no preface: a kubelet tcpSocket probe. #2388: the write half is
+        // shut, not the socket dropped, so the close is a FIN whatever the timing:
+        // dropping it once the server's SETTINGS had arrived unread sent a RST
+        // (1 in 30 runs on macOS), which is the next test's case.
+        let mut probe = probe;
+        tokio::io::AsyncWriteExt::shutdown(&mut probe)
+            .await
+            .expect("shut the write half");
 
+        let records = one_record(&watch).await;
+        assert!(
+            records[0].starts_with("DEBUG ")
+                && records[0].contains(&format!("SBI server HTTP/2 connection with {prober}"))
+                && records[0].contains("closed by peer")
+                && records[0].contains("preface"),
+            "{records:?}"
+        );
+        drop(probe);
+        server.stop().await.expect("stop");
+    }
+
+    /// Wait up to 5 s for the watched connection's end, and require exactly one.
+    async fn one_record(watch: &nextgcore_core::test_log::Watch) -> Vec<String> {
         let records = crate::test_support::poll_until(
             Duration::from_secs(5),
             Duration::from_millis(20),
@@ -3813,14 +3847,77 @@ mod tcp_probe_tests {
         .await
         .unwrap_or_default();
         assert_eq!(records.len(), 1, "one connection-end record: {records:?}");
+        records
+    }
+
+    /// A probe that resets: it waits for the server's SETTINGS (so the server is
+    /// reading the preface), sends `preface_part` (nothing, for a probe), and
+    /// closes with SO_LINGER 0, which is always a RST. Returns the server's one
+    /// connection-end record and the prober's address.
+    async fn reset_after(preface_part: &[u8]) -> (String, std::net::SocketAddr) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         assert!(
-            records[0].starts_with("DEBUG ")
-                && records[0].contains(&format!("SBI server HTTP/2 connection with {prober}"))
-                && records[0].contains("closed by peer")
-                && records[0].contains("preface"),
-            "{records:?}"
+            nextgcore_core::test_log::init(),
+            "premise: the capture logger"
         );
+        let (server, addr) =
+            crate::test_support::sbi_server_on_free_port(|_req: SbiRequest| async {
+                SbiResponse::with_status(200)
+            })
+            .await;
+        let mut probe = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("probe connects");
+        let prober = probe.local_addr().expect("probe address");
+        let watch = nextgcore_core::test_log::watch(format!("with {prober} "));
+        let mut first = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(5), probe.read_exact(&mut first))
+            .await
+            .expect("the server's SETTINGS within 5 s")
+            .expect("read the SETTINGS frame header");
+        assert_eq!(
+            first[3], 0x4,
+            "premise: the server's first frame is SETTINGS"
+        );
+        probe.write_all(preface_part).await.expect("send");
+        probe.flush().await.expect("flush");
+        socket2::SockRef::from(&probe)
+            .set_linger(Some(Duration::ZERO))
+            .expect("SO_LINGER 0");
+        drop(probe);
+        let records = one_record(&watch).await;
         server.stop().await.expect("stop");
+        (records[0].clone(), prober)
+    }
+
+    /// #2388: the same probe closing after the server's SETTINGS arrived closes
+    /// with a RST, not a FIN. A peer that sent no byte never spoke HTTP/2, so this
+    /// is a probe as the EOF is: `debug`, naming the prober and the reset.
+    #[tokio::test]
+    async fn a_tcp_probe_that_resets_before_sending_a_byte_is_logged_at_debug_2388() {
+        let (record, prober) = reset_after(b"").await;
+        assert!(
+            record.starts_with("DEBUG ")
+                && record.contains(&format!("SBI server HTTP/2 connection with {prober}"))
+                && record.contains("closed by peer before sending a byte (reset")
+                && record.contains("reset by peer"),
+            "{record}"
+        );
+    }
+
+    /// #2388, the other side of the rule: a peer that sent a byte (part of the
+    /// preface) and then reset was speaking HTTP/2, so its reset is a failure.
+    #[tokio::test]
+    async fn a_reset_after_the_peer_sent_a_byte_stays_a_warning_2388() {
+        let (record, prober) = reset_after(b"PRI * HTTP/2.0\r\n").await;
+        assert!(
+            record.starts_with("WARN ")
+                && record.contains(&format!(
+                    "SBI server HTTP/2 connection with {prober} failed"
+                ))
+                && record.contains("reset by peer"),
+            "{record}"
+        );
     }
 }
 
