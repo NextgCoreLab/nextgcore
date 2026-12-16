@@ -536,6 +536,11 @@ pub struct EECContext {
     /// True when UE mobility support is required (yaml:259-264).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ue_mob_supp_ind: Option<bool>,
+    /// Not on the wire: the `tgtEas` of the `EECContextPush` that brought this
+    /// context here, the T-EAS the S-EES relocated it for. R5-M3: only that
+    /// EAS may report the ACT result that ties this context to its ACR.
+    #[serde(skip)]
+    pub pushed_tgt_eas: Option<crate::types::EndPoint>,
 }
 
 /// `SessionContexts` (TS29558_Eees_EECContextRelocation.yaml:140-151).
@@ -1130,6 +1135,7 @@ mod tests {
                 sess_cntxs: None,
                 eec_srv_cont_supp: None,
                 ue_mob_supp_ind: None,
+                pushed_tgt_eas: None,
             },
             tgt_eas: None,
             acr_scenarios_sel_req: None,

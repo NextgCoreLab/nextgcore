@@ -15,8 +15,8 @@
 //!   response body.
 //!
 //! Rarely-used attributes whose data types live in other specs (e.g.
-//! `ExpectedLocationArea`, `TunnelInfo`, `RouteToLocation`, `EasCharacteristics`,
-//! `ACTResultInfo`) are carried as passthrough JSON ([`serde_json::Value`]) so
+//! `ExpectedLocationArea`, `TunnelInfo`, `RouteToLocation`, `EasCharacteristics`)
+//! are carried as passthrough JSON ([`serde_json::Value`]) so
 //! the wire representation is preserved without fabricating a local structure;
 //! full local models for those are a follow-up.
 //!
@@ -87,6 +87,18 @@ pub enum AcrStatus {
     Completed,
     /// ACR aborted or rolled back.
     Failed,
+}
+
+impl AcrStatus {
+    /// `DETERMINED` or `INITIATED`: the ACR has no ACT result yet.
+    pub fn in_progress(&self) -> bool {
+        matches!(self, AcrStatus::Determined | AcrStatus::Initiated)
+    }
+
+    /// `COMPLETED` or `FAILED`: the ACR has its ACT result.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, AcrStatus::Completed | AcrStatus::Failed)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -333,10 +345,11 @@ pub struct ACRUpdateData {
     /// Identifier of the concerned AC, optional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ac_id: Option<String>,
-    /// Status of ACT (success/failure and related info); conditional
-    /// (ACTResultInfo passthrough).
+    /// Status of ACT (success/failure and related info); conditional.
+    /// #2319: typed, so its mandatory `ueId` and `easEndPoint` are enforced
+    /// (it was passthrough JSON, and only `actResult` was ever read).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub act_result_info: Option<serde_json::Value>,
+    pub act_result_info: Option<ACTResultInfo>,
     /// List of EDGE-3 subscription identifiers; conditional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub e3_subsc_ids: Option<Vec<String>>,
@@ -344,6 +357,39 @@ pub struct ACRUpdateData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub e3_notification_uri: Option<String>,
 }
+
+/// `ACTResultInfo` (`TS29558_Eees_ACRStatusUpdate.yaml:132-149`) — the result
+/// of the ACT and what identifies its ACR. `actResult`, `ueId` and
+/// `easEndPoint` are mandatory: TS 23.558 §8.8.3.8 step 2, "When the ACR
+/// status update request message of step 1 includes the ACT result, it shall
+/// also include the UEID and endpoint information of the other EAS involved in
+/// the ACT. The EES uses UEID and EAS endpoint information to identify the
+/// corresponding ACR."
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ACTResultInfo {
+    /// `ACTResult` (open enumeration: `SUCCESSFUL`, `FAILED`).
+    pub act_result: String,
+    /// `ACTFailureCause` (open enumeration: `ACR_CANCELLATION`, `OTHER`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act_failure_cause: Option<String>,
+    /// `AppGroupInfo` (passthrough).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_grp_info: Option<serde_json::Value>,
+    /// GPSI of the UE whose application context was transferred.
+    pub ue_id: String,
+    /// Endpoint of the OTHER EAS in the ACT: the T-EAS when the S-EAS reports,
+    /// the S-EAS when the T-EAS does.
+    pub eas_end_point: EndPoint,
+}
+
+/// `ACTFailureCause` value: the ACT failed because the ACR was cancelled. The
+/// T-EES then removes the transferred EEC context (TS 23.558 §8.8.3.8 step 2).
+pub const ACT_FAILURE_ACR_CANCELLATION: &str = "ACR_CANCELLATION";
+
+/// `E3SubscsStatus` values (TS 29.558 §8.9.6.3.4; open enumeration).
+pub const E3_SUBSCS_STATUS_SUCCESSFUL: &str = "SUCCESSFUL";
+pub const E3_SUBSCS_STATUS_FAILED: &str = "FAILED";
 
 /// `ACRDataStatus` (TS 29.558 §8.9.6.2.3) — optional response body of
 /// `Eees_ACRStatusUpdate_Request`.
@@ -364,9 +410,11 @@ pub struct ACRDataStatus {
 
 /// Per-UE ACR relocation state maintained by the EES.
 ///
-/// Keyed (in `acr_states`) by the UE identity where available (see
-/// [`super::context`]); the `eees-acrstatus-update` path, which carries no
-/// `ueId`, keys its record by `easId`.
+/// Keyed (in `acr_states`) by the UE identity where available, else the
+/// requestor (see [`acr_ue_key`]). The `eees-acrstatus-update` path finds the
+/// UE's ACR by `ueId` and EAS endpoint (#2319); it records one only as the
+/// T-EES of an ACR whose EEC context was transferred to it (R1 M1, see
+/// `EesContext::acr_status_update`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AcrState {
     pub requestor_id: Option<String>,
@@ -379,6 +427,26 @@ pub struct AcrState {
     /// ACR parameters (`predictExpTime`) received via `eees-acr-param`
     /// `POST /send-acrparamsinfo` (D4); `None` until such a push arrives.
     pub acr_params: Option<AcrParameters>,
+    /// The `cntxId`s of the EEC contexts transferred to this EES for this
+    /// ACR, which make it the ACR's T-EES. `None` on the EES that determined
+    /// or initiated the ACR (its S-EES, or both ends when the EES does not
+    /// change): no context was transferred to it, so it has none to remove.
+    pub transferred_cntx_ids: Option<Vec<String>>,
+    /// The `cntxId`s of the UE's EEC contexts this EES held when it ran this
+    /// ACR as its S-EES (determine, initiate, declare or EEL-managed ACR).
+    /// They are the UE's live contexts, the source of this ACR, so they
+    /// cannot be the transferred context of an ACR reported later (R4 sweep:
+    /// a retransmitted S-EAS report in a ping-pong A->B->A would otherwise
+    /// tie the context from A->B and, on cancellation, delete it). They
+    /// count as claimed and are never removed by a cancellation.
+    pub held_cntx_ids: Option<Vec<String>>,
+    /// The key this record was moved off (`ue:<UE>` or the ACR parameters
+    /// key) to make room for another ACR of the same UE or EEC; `None` for a
+    /// record at its own key. Bounds what is kept (`prune_acr_archive`).
+    pub archived_from: Option<String>,
+    /// When the ACR got its result, as an EES-wide sequence number (0 while
+    /// in progress): the oldest finished records are the first pruned.
+    pub finished_seq: u64,
 }
 
 /// Error outcomes from ACR context operations.
@@ -390,6 +458,14 @@ pub enum AcrContextError {
     NoTEasAvailable,
     /// Internal lock failure → 500.
     Internal,
+}
+
+/// R5-M2: the `acr_states` key of the record ACR parameters
+/// (`send-acrparamsinfo`) make at a T-EES. An ACR's identity includes its ACID
+/// (TS 23.558 §8.8.2.4 step 2; `ACRParamsInfo.acId` is mandatory), so two ACs
+/// of one EEC relocating at once keep two records.
+pub fn acr_params_key(eec_id: &str, ac_id: &str) -> String {
+    format!("req:{eec_id}#ac:{ac_id}")
 }
 
 /// Build the `acr_states` map key for a UE-scoped ACR record: the GPSI when
@@ -580,18 +656,42 @@ mod tests {
     fn test_acr_update_data_roundtrip() {
         let body = r#"{
             "easId":"eas-t.example.com",
-            "actResultInfo":{"actResult":"ACT_SUCCESSFUL"}
+            "actResultInfo":{"actResult":"SUCCESSFUL","ueId":"msisdn-1",
+                "easEndPoint":{"fqdn":"eas-s.example.com"}}
         }"#;
         let req: ACRUpdateData = serde_json::from_str(body).unwrap();
         assert_eq!(req.eas_id, "eas-t.example.com");
-        assert!(req.act_result_info.is_some());
+        let info = req.act_result_info.unwrap();
+        assert_eq!(info.ue_id, "msisdn-1");
+        assert_eq!(
+            info.eas_end_point.fqdn.as_deref(),
+            Some("eas-s.example.com")
+        );
     }
 
     /// Missing mandatory `easId` fails to deserialize.
     #[test]
     fn test_acr_update_data_missing_eas_id_fails() {
-        let body = r#"{"actResultInfo":{"actResult":"ACT_SUCCESSFUL"}}"#;
+        let body = r#"{"actResultInfo":{"actResult":"SUCCESSFUL","ueId":"msisdn-1",
+            "easEndPoint":{"fqdn":"eas-s.example.com"}}}"#;
         assert!(serde_json::from_str::<ACRUpdateData>(body).is_err());
+    }
+
+    /// #2319: `ACTResultInfo` requires `actResult`, `ueId` and `easEndPoint`
+    /// (`TS29558_Eees_ACRStatusUpdate.yaml:146-149`).
+    #[test]
+    fn act_result_info_requires_its_three_members_2319() {
+        for info in [
+            r#"{"ueId":"msisdn-1","easEndPoint":{"fqdn":"e"}}"#,
+            r#"{"actResult":"SUCCESSFUL","easEndPoint":{"fqdn":"e"}}"#,
+            r#"{"actResult":"SUCCESSFUL","ueId":"msisdn-1"}"#,
+        ] {
+            let body = format!(r#"{{"easId":"eas-t","actResultInfo":{info}}}"#);
+            assert!(
+                serde_json::from_str::<ACRUpdateData>(&body).is_err(),
+                "{info} must not parse"
+            );
+        }
     }
 
     // ---- AcrStatus ----------------------------------------------------------

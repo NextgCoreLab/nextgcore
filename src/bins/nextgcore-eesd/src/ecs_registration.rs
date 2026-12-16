@@ -704,6 +704,7 @@ mod tests {
                         ac_ids: None,
                         svc_area: None,
                         svc_kpi: None,
+                        ..Default::default()
                     },
                     exp_time: None,
                     supp_feat: None,

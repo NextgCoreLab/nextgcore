@@ -101,9 +101,9 @@ impl ACREventsSubscription {
     /// subscriber. The filter is deliberately conservative (TS 24.558 §6.4):
     /// the subscribed event must match, the transition's EAS must be one of the
     /// subscribed `easIds`, and — when the transition carries an identity — the
-    /// `eecId` or `ueId` must match. The `easId`-keyed status-update path
-    /// carries no identity (`eec_id`/`ue_id` both `None`), so `easId`
-    /// membership alone selects there.
+    /// `eecId` or `ueId` must match. A transition with no identity
+    /// (`eec_id`/`ue_id` both `None`) is selected by `easId` membership alone;
+    /// the status-update path names the UE since #2319.
     pub fn matches(
         &self,
         event_id: &str,
@@ -321,6 +321,7 @@ mod tests {
                         ac_ids: None,
                         svc_area: None,
                         svc_kpi: None,
+                        ..Default::default()
                     },
                     vendor_specific: None,
                 }),
@@ -475,7 +476,7 @@ mod tests {
         ));
     }
 
-    /// Identity-less status-update path: easId membership alone selects.
+    /// An identity-less transition: easId membership alone selects.
     #[test]
     fn test_matches_status_update_no_identity() {
         let s = sub_for(EVENT_ACR_COMPLETE, "eec-1", &["eas-t.example.com"], None);
