@@ -1109,9 +1109,9 @@ impl ServingUpdate {
                 }
             }
         };
-        let (host, port) = self.smf.dial().await;
+        let smf_dialled = self.smf.dial().await;
         let result =
-            crate::sbi_path::call_smf_update_serving_amf(&host, port, &self.sm_ref, &self.serving)
+            crate::sbi_path::call_smf_update_serving_amf(&smf_dialled, &self.sm_ref, &self.serving)
                 .await;
         drop(permits);
         let Err(e) = result else {

@@ -186,11 +186,11 @@ impl Requeuer {
 
 /// What a spawned task sends back.
 enum Report {
-    Outcome(SbiOutcome),
+    /// Boxed: an outcome is several times the size of the other reports (#2385
+    /// grew a CreateSMContext's answer by its Location and binding).
+    Outcome(Box<SbiOutcome>),
     /// The keyed exchange `job` finished (its outcome, if any, was sent first).
-    KeyDone {
-        job: u64,
-    },
+    KeyDone { job: u64 },
     /// A requeueable job's wait is over: queue `job` for the key in `cell`.
     Requeue {
         cell: KeyCell,
@@ -595,7 +595,7 @@ impl SbiOffload {
         }
         while let Ok(report) = self.rx.try_recv() {
             match report {
-                Report::Outcome(outcome) => return Some(outcome),
+                Report::Outcome(outcome) => return Some(*outcome),
                 Report::KeyDone { job } => self.key_done(job),
                 Report::Requeue { cell, job, counted } => self.requeue(cell, job, counted),
             }
@@ -614,7 +614,7 @@ impl SbiOffload {
             return;
         }
         match self.rx.recv().await {
-            Some(Report::Outcome(outcome)) => self.ready.push_back(outcome),
+            Some(Report::Outcome(outcome)) => self.ready.push_back(*outcome),
             Some(Report::KeyDone { job }) => self.key_done(job),
             Some(Report::Requeue { cell, job, counted }) => self.requeue(cell, job, counted),
             // The sender lives in `self`, so the channel never closes.
@@ -646,7 +646,7 @@ impl SbiOffload {
         for _ in 0..2000 {
             while let Ok(report) = self.rx.try_recv() {
                 match report {
-                    Report::Outcome(outcome) => self.ready.push_back(outcome),
+                    Report::Outcome(outcome) => self.ready.push_back(*outcome),
                     Report::KeyDone { job } => self.key_done(job),
                     Report::Requeue { cell, job, counted } => self.requeue(cell, job, counted),
                 }
@@ -742,7 +742,7 @@ impl SbiOffload {
             if let Some(outcome) = make().await {
                 // The receiver lives as long as the NGAP server; after it is gone
                 // there is nobody to apply the outcome to.
-                let _ = tx.send(Report::Outcome(outcome));
+                let _ = tx.send(Report::Outcome(Box::new(outcome)));
             }
             if let Some((job, _)) = keyed {
                 let _ = tx.send(Report::KeyDone { job });

@@ -121,6 +121,14 @@ pub struct StoredSession {
     /// 404 from it is trusted; false when written before.
     #[serde(default)]
     pub smf_shared: bool,
+    /// #2385: the apiRoot of the SM context's Location, where its exchanges go first
+    /// (TS 29.500 §6.12.1); absent when it is the SMF's endpoint, or written before.
+    #[serde(default)]
+    pub smf_api_root: Option<crate::sbi_path::SmContextApiRoot>,
+    /// #2385: the SM context's Binding Indication (TS 29.500 §6.12.2); absent when the
+    /// SMF gave none, or written before.
+    #[serde(default)]
+    pub smf_binding: Option<String>,
     pub s_nssai: SNssai,
     pub dnn: Option<String>,
     /// The nonce of the session's `smContextStatusUri` token (#1518); absent for a
@@ -705,6 +713,8 @@ impl NgapServer {
                 smf: smf.map(|s| s.endpoint.clone()),
                 smf_instance: smf.and_then(|s| s.instance.clone()),
                 smf_shared: smf.is_some_and(|s| s.shared),
+                smf_api_root: smf.and_then(|s| s.api_root.clone()),
+                smf_binding: smf.and_then(|s| s.binding.clone()),
                 s_nssai: sess.as_ref().map(|s| s.s_nssai.clone()).unwrap_or_default(),
                 status_nonce: sess
                     .as_ref()
@@ -1038,6 +1048,8 @@ impl NgapServer {
                         endpoint: smf.clone(),
                         instance: s.smf_instance.clone(),
                         shared: s.smf_shared,
+                        api_root: s.smf_api_root.clone(),
+                        binding: s.smf_binding.clone(),
                     },
                 );
             }
@@ -1048,6 +1060,10 @@ impl NgapServer {
                 sess.s_nssai = s.s_nssai.clone();
                 sess.dnn = s.dnn.clone();
                 sess.sm_context_status_nonce = s.status_nonce.clone();
+                // #2385: and its SMF, for a UE context transfer to name.
+                if let Some(smf) = self.sm_context_smfs.get(&(id, s.psi)) {
+                    super::note_session_smf(&mut sess, smf, &s.sm_context_ref);
+                }
                 guard.sess_update(&sess);
             }
         }

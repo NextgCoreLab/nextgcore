@@ -1238,6 +1238,13 @@ impl SbiClient {
     /// when it has none, the NF's registered NRF re-discovery runs and the cache
     /// is consulted again. `None` when the failed endpoint was not a discovered
     /// profile, or no alternative exists.
+    ///
+    /// #2385: a request that carries a `3gpp-Sbi-Routing-Binding` targets a resource
+    /// only its binding entity has access to, so only that entity is a candidate,
+    /// then the backup NF it names (TS 29.500 §6.12.1, §6.12.2: the consumer "shall
+    /// use this information for selecting or reselecting an NF Service Producer which
+    /// has access to the NF Service Resource context"). Any other instance of the
+    /// service holds no such resource.
     async fn failover_target(
         &self,
         request: &SbiRequest,
@@ -1253,11 +1260,28 @@ impl SbiClient {
         let service_name = path.split(['/', '?']).next().unwrap_or("");
         let service = crate::types::SbiServiceType::from_name(service_name)?;
         let ctx = crate::context::global_context();
+        let bound = request
+            .http
+            .routing_binding()
+            .and_then(|b| crate::binding::parse_routing_binding(b));
         let pick = |instances: Vec<crate::context::NfInstance>| {
-            instances.into_iter().find_map(|i| {
+            let usable = |i: &crate::context::NfInstance| {
                 let (host, port) = i.endpoint_for(service)?;
                 (!ctx.endpoint_held_down(&host, port)).then_some((host, port))
-            })
+            };
+            match &bound {
+                None => instances.iter().find_map(usable),
+                Some(entity) => instances
+                    .iter()
+                    .filter(|i| entity.admits(&i.id, &i.nf_set_ids))
+                    .find_map(usable)
+                    .or_else(|| {
+                        instances
+                            .iter()
+                            .filter(|i| entity.is_backup(&i.id))
+                            .find_map(usable)
+                    }),
+            }
         };
         let found = match pick(ctx.find_nf_instances_by_service(service).await) {
             Some(ep) => Some(ep),
@@ -1287,9 +1311,13 @@ impl SbiClient {
         // (TS 29.500 §6.12.2): the producer told us which instance/set holds the
         // resource, and a consumer is expected to convey it on subsequent
         // requests so an SCP can route them there.
+        // #2385: as a Routing Binding (§5.2.3.2.5), which carries the binding entity
+        // only, not the Binding's scope, recovery time or group parameters.
         if let Some(binding) = self.learned_binding(target_key) {
             if request.http.routing_binding().is_none() {
-                request.http.set_routing_binding(binding);
+                if let Some(routing) = crate::binding::routing_binding_of(&binding) {
+                    request.http.set_routing_binding(routing);
+                }
             }
         }
 
@@ -2579,6 +2607,73 @@ mod tests {
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.clear_endpoint_failure("127.0.0.1", old_port);
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// #2385: an undelivered request that carries a `3gpp-Sbi-Routing-Binding` is
+    /// resent only to its binding entity, then the backup NF the binding names, never
+    /// to another instance of the service: that one has no access to the resource
+    /// (TS 29.500 §6.12.1, §6.12.2). An NF set binding admits any member of the set.
+    #[tokio::test]
+    async fn an_undelivered_request_is_resent_only_to_its_binding_entity_2385() {
+        use crate::context::global_context;
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let bound_hits = Arc::new(AtomicUsize::new(0));
+        let other = serve_fixed(200, vec![], "{}", other_hits.clone()).await;
+        let bound = serve_fixed(200, vec![], "{}", bound_hits.clone()).await;
+        let (old_id, other_id, bound_id) = ("smf-2385-old", "smf-2385-other", "SMF-2385-BOUND");
+        let mut in_set = smf_profile(bound_id, bound.port());
+        in_set.nf_set_ids = vec!["set1.smfset.5gc.mnc012.mcc345".to_string()];
+
+        let send = |binding: &'static str| {
+            let in_set = in_set.clone();
+            async move {
+                let old = dead_port();
+                let profiles = vec![
+                    smf_profile(old_id, old.port()),
+                    smf_profile(other_id, other.port()),
+                    in_set.clone(),
+                ];
+                global_context()
+                    .replace_nf_instances(NfType::Smf, profiles, Duration::from_secs(3600))
+                    .await;
+                let client = SbiClient::new(
+                    SbiClientConfig::new("127.0.0.1", old.port())
+                        .with_connect_timeout(Duration::from_millis(500)),
+                );
+                let mut request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts/r1/modify")
+                    .with_body("{}".to_string(), "application/json");
+                request.http.set_routing_binding(binding);
+                let result = client.send_request(request).await;
+                global_context().clear_endpoint_failure("127.0.0.1", old.port());
+                result
+            }
+        };
+
+        for binding in [
+            "bl=nf-instance; nfinst=smf-2385-bound",
+            "bl=nf-set; nfset=SET1.smfset.5gc.mnc012.mcc345",
+            "bl=nf-instance; nfinst=smf-2385-gone; backupnf=smf-2385-bound",
+        ] {
+            let before = bound_hits.load(Ordering::SeqCst);
+            let resp = send(binding).await.expect("resent to the binding entity");
+            assert_eq!(resp.status, 200, "{binding}");
+            assert_eq!(bound_hits.load(Ordering::SeqCst), before + 1, "{binding}");
+            assert_eq!(other_hits.load(Ordering::SeqCst), 0, "{binding}");
+        }
+
+        // An instance binding to an instance not cached: no other SMF has the context.
+        let err = send("bl=nf-instance; nfinst=smf-2385-gone")
+            .await
+            .expect_err("no candidate");
+        assert!(matches!(err, SbiError::ConnectionError(_)), "{err:?}");
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
     }
 

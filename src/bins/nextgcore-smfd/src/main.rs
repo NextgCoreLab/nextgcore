@@ -31619,8 +31619,7 @@ mod tests {
         )
         .expect("encodes");
         let answer = nextgcore_amfd::sbi_path::call_smf_n2_handover_step(
-            "127.0.0.1",
-            addr.port(),
+            &nextgcore_amfd::sbi_path::DialledSmf::at(("127.0.0.1".to_string(), addr.port())),
             &reference,
             "PREPARED",
             Some(("HANDOVER_RES_ALLOC_FAIL", &alloc_fail)),
@@ -40826,8 +40825,7 @@ mod path_switch_ack_tests {
             .expect("the SMF serves");
 
         let answer = nextgcore_amfd::sbi_path::call_smf_n2_handover_step(
-            "127.0.0.1",
-            addr.port(),
+            &nextgcore_amfd::sbi_path::DialledSmf::at(("127.0.0.1".to_string(), addr.port())),
             &r,
             "PREPARING",
             Some(("HANDOVER_REQUIRED", &[0x00])),

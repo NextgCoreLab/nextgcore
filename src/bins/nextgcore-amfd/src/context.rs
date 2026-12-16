@@ -6655,8 +6655,15 @@ pub struct AmfSess {
     pub pti: u8,
     /// Request type
     pub request_type: u8,
-    /// SM context resource URI
+    /// SM context resource URI: `{apiRoot}/nsmf-pdusession/v1/sm-contexts/{ref}`, the
+    /// `smContextRef` a UE context transfer carries (TS 29.518 Table 6.1.6.2.19-1).
+    /// #2385: kept by the NGAP task from the session's SMF, or as a transfer gave it.
     pub sm_context_resource_uri: Option<String>,
+    /// #2385: the SMF instance holding the SM context (`hsmfId` in a transfer).
+    pub smf_instance_id: Option<String>,
+    /// #2385: the SM context's Binding Indication (TS 29.500 §6.12.2;
+    /// `smfBindingInfo` in a transfer).
+    pub smf_binding: Option<String>,
     /// SM context ref
     pub sm_context_ref: Option<String>,
     /// PDU session release complete received flag
@@ -6719,6 +6726,8 @@ impl AmfSess {
             pti: 0,
             request_type: 0,
             sm_context_resource_uri: None,
+            smf_instance_id: None,
+            smf_binding: None,
             sm_context_ref: None,
             pdu_session_release_complete_received: false,
             pdu_session_resource_release_response_received: false,

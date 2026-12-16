@@ -1106,7 +1106,7 @@ pub fn amf_sess_have_session_release_pending(_sess: &AmfSess) -> bool {
 // ============================================================================
 
 /// SM Context Create response from SMF
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SmContextCreateResponse {
     /// N1 SM message (NAS PDU Session Establishment Accept)
     pub n1_sm_msg: Vec<u8>,
@@ -1128,6 +1128,13 @@ pub struct SmContextCreateResponse {
     /// discovered SMFs were at `smf_authority`, so which one holds the context is
     /// unknown.
     pub smf_shared: bool,
+    /// #2385: the apiRoot of the 201's Location, where later requests for the context
+    /// go first (TS 29.500 §6.12.1); `None` when it addresses the context where it
+    /// was created ([`SmContextApiRoot::of_location`]).
+    pub api_root: Option<SmContextApiRoot>,
+    /// #2385: the 201's `3gpp-Sbi-Binding`, the context's Binding Indication (TS
+    /// 29.500 §6.12.2).
+    pub binding: Option<String>,
 }
 
 /// #2309: the SMF holding a PDU session's SM context (#669). `endpoint` is where
@@ -1140,7 +1147,7 @@ pub struct SmContextCreateResponse {
 /// the old endpoint and the SBI client's failover (#664) finds no replacement for
 /// it. Every exchange for the session then waited out a connect timeout to the
 /// dead IP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionSmf {
     pub endpoint: (String, u16),
     pub instance: Option<String>,
@@ -1148,22 +1155,158 @@ pub(crate) struct SessionSmf {
     /// SMFs were at `endpoint` at Create. Nothing ties an answer from there to the
     /// SMF that holds the context, so no 404 from it is trusted.
     pub shared: bool,
+    /// #2385: the apiRoot of the context's resource URI, from its 201's Location,
+    /// where every request for the context goes first (TS 29.500 §6.12.1). `None`
+    /// when the Location gave none (a relative one with no prefix), after the SMF
+    /// instance moved (its apiRoot replaced, §6.5.3.3 bullet 5), or for a session
+    /// recorded before #2385.
+    pub api_root: Option<SmContextApiRoot>,
+    /// #2385: the context's Binding Indication, the value of the producer's
+    /// `3gpp-Sbi-Binding` (TS 29.500 §5.2.3.2.6), stored as §6.12.2 requires and sent
+    /// back as a Routing Binding on every request for the context. Replaced by a
+    /// later answer or notification that carries one; one without it leaves it as it
+    /// was (§6.12.1).
+    pub binding: Option<String>,
 }
 
 impl From<(String, u16)> for SessionSmf {
     fn from(endpoint: (String, u16)) -> Self {
         Self {
             endpoint,
-            instance: None,
-            shared: false,
+            ..Default::default()
         }
+    }
+}
+
+/// #2385: the apiRoot of an SM context's resource URI (TS 29.501 §4.4.1), as the
+/// context's 201 Location gave it: `{apiRoot}/nsmf-pdusession/<apiVersion>/sm-contexts/
+/// {smContextRef}` (TS 29.502 Table 6.1.3.2.3.1-4). TS 29.500 §6.12.1: a request
+/// targeting the context uses this resource URI first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SmContextApiRoot {
+    /// `http` or `https`.
+    pub scheme: String,
+    /// The authority's host, an IPv6 address without its brackets.
+    pub host: String,
+    pub port: u16,
+    /// The path before `/nsmf-pdusession`, `""` for none (TS 29.501 §4.4.1
+    /// "apiPrefix").
+    pub prefix: String,
+}
+
+/// #2385: what a 201 creating SM context `sm_ref` says of where later requests for it
+/// go: the apiRoot of its Location ([`SmContextApiRoot::of_location`], a relative
+/// one resolved against `answered`) and its `3gpp-Sbi-Binding` (TS 29.500 §6.12).
+fn created_location(
+    response: &SbiResponse,
+    sm_ref: &str,
+    answered: Option<&str>,
+) -> (Option<SmContextApiRoot>, Option<String>) {
+    let api_root = response
+        .http
+        .headers
+        .get("location")
+        .and_then(|location| SmContextApiRoot::of_location(location, sm_ref, answered));
+    if let Some(root) = &api_root {
+        let ours = nextgcore_sbi::security::sbi_peer_client_config(&root.host, root.port).scheme;
+        if root.scheme != ours.as_str() {
+            log::warn!(
+                "SM context {sm_ref}: its Location is {}, and this AMF dials its SMFs with \
+                 {ours}; its requests go there with {ours}",
+                root.resource_uri(sm_ref)
+            );
+        }
+    }
+    (api_root, response.http.binding().cloned())
+}
+
+/// The part of an SM context's resource URI after its apiRoot, up to its reference.
+pub(crate) const SM_CONTEXTS_PATH: &str = "/nsmf-pdusession/v1/sm-contexts/";
+
+impl SmContextApiRoot {
+    /// The apiRoot of `location`, when it is the resource URI of SM context `sm_ref`
+    /// (its last segment) with TS 29.502's structure. A relative Location (RFC 9110
+    /// §10.2.2) is resolved against `answered`, the authority of the request it
+    /// answered; one with no prefix gives `None`, which addresses the context where it
+    /// was created, as before #2385. A missing port is the scheme's (RFC 3986 §3.2.3).
+    pub fn of_location(location: &str, sm_ref: &str, answered: Option<&str>) -> Option<Self> {
+        let location = location.trim();
+        let (scheme, authority, path) = match location.split_once("://") {
+            Some((scheme, rest)) => {
+                let (authority, path) = rest.split_at(rest.find('/')?);
+                (scheme.to_ascii_lowercase(), authority, path)
+            }
+            None if location.starts_with('/') => ("http".to_string(), answered?, location),
+            None => return None,
+        };
+        let port = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let at = path.rfind(SM_CONTEXTS_PATH)?;
+        let prefix = &path[..at];
+        if sm_ref.is_empty() || path[at + SM_CONTEXTS_PATH.len()..] != *sm_ref {
+            return None;
+        }
+        if !location.contains("://") && prefix.is_empty() {
+            return None;
+        }
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(v6) => {
+                let (host, rest) = v6.split_once(']')?;
+                match rest.strip_prefix(':') {
+                    Some(p) => (host, p.parse().ok()?),
+                    None if rest.is_empty() => (host, port),
+                    None => return None,
+                }
+            }
+            None => match authority.split_once(':') {
+                Some((host, p)) => (host, p.parse().ok()?),
+                None => (authority, port),
+            },
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(Self {
+            scheme,
+            host: host.to_string(),
+            port,
+            prefix: prefix.to_string(),
+        })
+    }
+
+    /// The resource URI of SM context `sm_ref` under this apiRoot.
+    pub fn resource_uri(&self, sm_ref: &str) -> String {
+        format!(
+            "{}://{}{}{SM_CONTEXTS_PATH}{sm_ref}",
+            self.scheme,
+            authority_of(&(self.host.clone(), self.port)),
+            self.prefix
+        )
+    }
+
+    /// Its authority as `(host, port)`.
+    pub fn endpoint(&self) -> (String, u16) {
+        (self.host.clone(), self.port)
+    }
+}
+
+/// `host:port`, an IPv6 host in brackets (RFC 3986 §3.2.2).
+pub(crate) fn authority_of((host, port): &(String, u16)) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
 /// Where an exchange for a session goes (#2309), and whether that endpoint is
 /// known to be the session's own SMF.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DialledSmf {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DialledSmf {
     pub host: String,
     pub port: u16,
     /// #2312: the SMF instance recorded for the session, if any. A 404
@@ -1179,13 +1322,124 @@ pub(crate) struct DialledSmf {
     /// Only an instance-less session's 404 is decided by this; a session with an
     /// instance is decided by the answer's producer ([`sm_context_lost_at`]).
     pub verified: bool,
+    /// #2385: the path before `/nsmf-pdusession`, the context's apiRoot prefix when
+    /// `host:port` is its Location's authority (TS 29.500 §6.12.1); `""` otherwise.
+    pub prefix: String,
+    /// #2385: the `3gpp-Sbi-Routing-Binding` every request for the context carries
+    /// (TS 29.500 §6.12.2), from its stored Binding Indication.
+    pub routing_binding: Option<String>,
+    /// #2385: where the request goes when `host:port`, the context's Location, is not
+    /// reachable: the binding entity, the session's SMF instance at its endpoint
+    /// (§6.12.1), at the standard resource path. `None` when that is where the
+    /// Location points anyway.
+    pub fallback: Option<(String, u16)>,
+}
+
+impl DialledSmf {
+    /// An SMF the AMF dials with no context of its own recorded: `SMF_SBI_ADDR`, or
+    /// the one it selected (no Location, no binding).
+    pub fn at(endpoint: (String, u16)) -> Self {
+        Self {
+            host: endpoint.0,
+            port: endpoint.1,
+            ..Default::default()
+        }
+    }
+
+    /// Where the exchange goes, as `(host, port)`.
+    pub(crate) fn endpoint(&self) -> (String, u16) {
+        (self.host.clone(), self.port)
+    }
+
+    /// The path of SM context `sm_context_ref`'s custom operation `op` (`modify`,
+    /// `release`, `retrieve`) under this target's apiRoot prefix.
+    pub(crate) fn path(&self, sm_context_ref: &str, op: &str) -> String {
+        format!("{}{SM_CONTEXTS_PATH}{sm_context_ref}/{op}", self.prefix)
+    }
 }
 
 impl SessionSmf {
-    /// Where the session's next exchange goes: [`Self::dial_checked`]'s endpoint.
-    pub(crate) async fn dial(&self) -> (String, u16) {
-        let d = self.dial_checked().await;
-        (d.host, d.port)
+    /// #2385: an exchange for the context at `endpoint`, with the context's Routing
+    /// Binding (TS 29.500 §6.12.2) and no apiRoot prefix.
+    fn at_endpoint(&self, (host, port): (String, u16), verified: bool) -> DialledSmf {
+        DialledSmf {
+            host,
+            port,
+            instance: self.instance.clone(),
+            verified,
+            routing_binding: self
+                .binding
+                .as_deref()
+                .and_then(nextgcore_sbi::binding::routing_binding_of),
+            ..Default::default()
+        }
+    }
+
+    /// #2385: an exchange for the context at its Location, the apiRoot of its resource
+    /// URI, first (TS 29.500 §6.12.1), with `endpoint`, where the SMF instance is, as
+    /// the binding entity to fall back to; at `endpoint` when there is no Location.
+    pub(crate) fn located(&self, endpoint: (String, u16), verified: bool) -> DialledSmf {
+        match &self.api_root {
+            Some(root) => {
+                let fallback = (root.endpoint() != endpoint).then_some(endpoint);
+                DialledSmf {
+                    prefix: root.prefix.clone(),
+                    fallback,
+                    ..self.at_endpoint(root.endpoint(), verified)
+                }
+            }
+            None => self.at_endpoint(endpoint, verified),
+        }
+    }
+
+    /// #2385: the SM context's resource URI, `{apiRoot}/nsmf-pdusession/v1/sm-contexts/
+    /// {sm_ref}` (TS 29.502 Table 6.1.3.2.3.1-4): its Location, else under the
+    /// endpoint the SMF is at, with this AMF's SBI scheme.
+    pub(crate) fn resource_uri(&self, sm_ref: &str) -> String {
+        match &self.api_root {
+            Some(root) => root.resource_uri(sm_ref),
+            None => format!(
+                "{}{SM_CONTEXTS_PATH}{sm_ref}",
+                nextgcore_sbi::security::sbi_peer_client_config(&self.endpoint.0, self.endpoint.1)
+                    .base_uri()
+            ),
+        }
+    }
+
+    /// #2385: the SMF of a session a UE context transfer gave this AMF (TS 29.518
+    /// Table 6.1.6.2.19-1): its `smContextRef` resource URI, `hsmfId` and
+    /// `smfBindingInfo`. `None` when `resource_uri` is not the absolute URI of SM
+    /// context `sm_ref`.
+    pub(crate) fn of_transferred(
+        resource_uri: &str,
+        sm_ref: &str,
+        instance: Option<String>,
+        binding: Option<String>,
+    ) -> Option<Self> {
+        if !resource_uri.contains("://") {
+            return None;
+        }
+        let root = SmContextApiRoot::of_location(resource_uri, sm_ref, None)?;
+        Some(Self {
+            endpoint: root.endpoint(),
+            instance,
+            shared: false,
+            api_root: (!root.prefix.is_empty()).then_some(root),
+            binding,
+        })
+    }
+
+    /// #2385: where the context is, as recorded, with no cache lookup: its Location,
+    /// else its endpoint. For exchanges that follow the create within one procedure
+    /// (an EPS→5GS handover's steps, the release of a context created for an
+    /// abandoned establishment). Unverified: no 404 from it releases anything.
+    pub(crate) fn session_target(&self) -> DialledSmf {
+        self.located(self.endpoint.clone(), false)
+    }
+
+    /// Where the session's next exchange goes: [`Self::dial_checked`].
+    pub(crate) async fn dial(&self) -> DialledSmf {
+        self.dial_checked().await
     }
 
     /// Where the session's next exchange goes: the SMF instance's Nsmf_PDUSession
@@ -1196,24 +1450,32 @@ impl SessionSmf {
     /// finds is noted for the NGAP task, which re-pins the instance's sessions
     /// ([`smf_moves_since`]). Runs inside the off-task exchange (#922), never on
     /// the NGAP task.
+    ///
+    /// #2385: with no move, the exchange goes to the context's Location, its apiRoot
+    /// authority and prefix, first (TS 29.500 §6.12.1), with the SMF's endpoint as the
+    /// fallback for when it is not reachable. A move is a producer change the AMF
+    /// learned of from the NRF (§6.5.3.3 bullet 3): the new endpoint replaces the
+    /// apiRoot (bullet 5), so no prefix applies there. Every exchange carries the
+    /// context's Routing Binding (§6.12.2).
     pub(crate) async fn dial_checked(&self) -> DialledSmf {
-        let at = |(host, port): (String, u16), verified| DialledSmf {
-            host,
-            port,
-            instance: self.instance.clone(),
-            verified,
-        };
+        let at = |endpoint: (String, u16), verified| self.at_endpoint(endpoint, verified);
+        let located = |endpoint: (String, u16), verified| self.located(endpoint, verified);
         let Some(id) = self.instance.as_deref() else {
             // #2312 (R1's n1 on #2311): an instance-less session is trusted only at
             // the configured SMF_SBI_ADDR target, the one-SMF topology. A session
             // restored from a store record written before #2309 has a pod IP and
             // no instance; another SMF may have taken that IP. Its `smf_shared`
             // defaulted to false, so the discovery cache is asked again: several
-            // SMFs at the address now leave it unverified too.
+            // SMFs at the address now leave it unverified too. #2385: the rule holds
+            // for the authority dialled, the Location's when there is one.
+            let dialled = self
+                .api_root
+                .as_ref()
+                .map_or_else(|| self.endpoint.clone(), SmContextApiRoot::endpoint);
             let verified = !self.shared
-                && is_smf_sbi_target(&self.endpoint)
-                && smfs_at(&self.endpoint.0, self.endpoint.1).await != SmfsAt::Several;
-            return at(self.endpoint.clone(), verified);
+                && is_smf_sbi_target(&dialled)
+                && smfs_at(&dialled.0, dialled.1).await != SmfsAt::Several;
+            return located(self.endpoint.clone(), verified);
         };
         let current = match cached_smf_endpoint(id).await {
             Some(ep) => Some(ep),
@@ -1237,16 +1499,17 @@ impl SessionSmf {
                         ep.1
                     );
                     note_smf_move(id, &ep);
+                    return at(ep, true);
                 }
-                at(ep, true)
+                located(ep, true)
             }
-            None => at(self.endpoint.clone(), false),
+            None => located(self.endpoint.clone(), false),
         }
     }
 }
 
 /// R1 m1 on #2311: the SMF instances found at a new endpoint, in the order found:
-/// `(sequence, instance ID, endpoint)`. Written off the NGAP task by
+/// `(sequence, move)`. Written off the NGAP task by
 /// [`SessionSmf::dial_checked`]; each NGAP task applies the entries past the last
 /// sequence it applied ([`smf_moves_since`]), so the store records the current
 /// endpoint and later exchanges dial it directly. Bounded: an NGAP task that fell
@@ -1254,7 +1517,19 @@ impl SessionSmf {
 /// exchange anyway.
 struct SmfMoves {
     next: u64,
-    log: std::collections::VecDeque<(u64, String, (String, u16))>,
+    log: std::collections::VecDeque<(u64, SmfMove)>,
+}
+
+/// R1 m1 on #2311: an SMF instance found at a new endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SmfMove {
+    pub instance: String,
+    pub endpoint: (String, u16),
+    /// #2385: found because the context Location at this authority was not reachable
+    /// and the instance answered at `endpoint` (TS 29.500 §6.12.1). Only the sessions
+    /// whose Location is there move; `None` for a move the discovery cache showed,
+    /// which moves every session of the instance elsewhere.
+    pub unreachable_location: Option<(String, u16)>,
 }
 
 const SMF_MOVES_KEPT: usize = 256;
@@ -1265,20 +1540,20 @@ static SMF_MOVES: std::sync::Mutex<SmfMoves> = std::sync::Mutex::new(SmfMoves {
 });
 
 impl SmfMoves {
-    /// Note that instance `id` is at `endpoint`, unless that is the last move noted.
-    fn note(&mut self, id: &str, endpoint: &(String, u16)) {
-        if self
-            .log
-            .back()
+    /// Note `found`, unless it is the last move noted.
+    fn note(&mut self, found: SmfMove) {
+        if self.log.back().is_some_and(|(_, last)| {
             // #2385: an NF instance ID compares without regard to case (TS 29.571
             // Table 5.3.2-1); the same instance in another spelling is the same move.
-            .is_some_and(|(_, i, ep)| i.eq_ignore_ascii_case(id) && ep == endpoint)
-        {
+            last.instance.eq_ignore_ascii_case(&found.instance)
+                && last.endpoint == found.endpoint
+                && last.unreachable_location == found.unreachable_location
+        }) {
             return;
         }
         let seq = self.next;
         self.next += 1;
-        self.log.push_back((seq, id.to_string(), endpoint.clone()));
+        self.log.push_back((seq, found));
         if self.log.len() > SMF_MOVES_KEPT {
             self.log.pop_front();
         }
@@ -1286,23 +1561,167 @@ impl SmfMoves {
 }
 
 pub(crate) fn note_smf_move(id: &str, endpoint: &(String, u16)) {
+    note_smf_found(SmfMove {
+        instance: id.to_string(),
+        endpoint: endpoint.clone(),
+        unreachable_location: None,
+    });
+}
+
+fn note_smf_found(found: SmfMove) {
     SMF_MOVES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .note(id, endpoint);
+        .note(found);
 }
 
 /// R1 m1 on #2311: the SMF moves noted after sequence `after`, oldest first, and
 /// the sequence to pass next time.
-pub(crate) fn smf_moves_since(after: u64) -> (u64, Vec<(String, (String, u16))>) {
+pub(crate) fn smf_moves_since(after: u64) -> (u64, Vec<SmfMove>) {
     let moves = SMF_MOVES.lock().unwrap_or_else(|e| e.into_inner());
     let newer = moves
         .log
         .iter()
-        .filter(|(seq, ..)| *seq > after)
-        .map(|(_, id, ep)| (id.clone(), ep.clone()))
+        .filter(|(seq, _)| *seq > after)
+        .map(|(_, found)| found.clone())
         .collect();
     (moves.next - 1, newer)
+}
+
+/// #2385: a Binding Indication an SMF gave for an SM context after its 201: on an
+/// answer to a request for it (TS 29.500 §6.12.1 bullet 1, "a service response ...
+/// modifying a resource"), or on a status notification (bullet 6; TS 29.502
+/// §5.2.2.5.1, an anchor change). Written off the NGAP task; the NGAP task stores it
+/// with the session ([`sm_context_bindings_since`]), as it re-pins SMF moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SmContextBinding {
+    pub of: BindingOf,
+    /// The `3gpp-Sbi-Binding` value.
+    pub binding: String,
+}
+
+/// Which session an [`SmContextBinding`] is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BindingOf {
+    /// The context `sm_ref` at the SMF `smf`: its instance ID, else the `host:port` the
+    /// request went to.
+    Context { sm_ref: String, smf: String },
+    /// PDU session `psi` of the UE `supi`, as a status notification's URI names it.
+    Session { supi: String, psi: u8 },
+}
+
+struct SmContextBindings {
+    next: u64,
+    log: std::collections::VecDeque<(u64, SmContextBinding)>,
+}
+
+static SM_CONTEXT_BINDINGS: std::sync::Mutex<SmContextBindings> =
+    std::sync::Mutex::new(SmContextBindings {
+        next: 1,
+        log: std::collections::VecDeque::new(),
+    });
+
+pub(crate) fn note_sm_context_binding(update: SmContextBinding) {
+    let mut bindings = SM_CONTEXT_BINDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if bindings.log.back().is_some_and(|(_, last)| *last == update) {
+        return;
+    }
+    let seq = bindings.next;
+    bindings.next += 1;
+    bindings.log.push_back((seq, update));
+    if bindings.log.len() > SMF_MOVES_KEPT {
+        bindings.log.pop_front();
+    }
+}
+
+/// #2385: the Binding Indications noted after sequence `after`, oldest first, and the
+/// sequence to pass next time.
+pub(crate) fn sm_context_bindings_since(after: u64) -> (u64, Vec<SmContextBinding>) {
+    let bindings = SM_CONTEXT_BINDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let newer = bindings
+        .log
+        .iter()
+        .filter(|(seq, _)| *seq > after)
+        .map(|(_, update)| update.clone())
+        .collect();
+    (bindings.next - 1, newer)
+}
+
+/// #2385: send `request`, built for SM context `sm_context_ref` at `smf.path(..)`, to
+/// the SMF that holds the context.
+///
+/// - It carries the context's Routing Binding (TS 29.500 §6.12.2).
+/// - It goes to the context's Location first (§6.12.1). When that is not reachable,
+///   the request provably undelivered (the #664 rule), it is resent once to the
+///   binding entity, the session's SMF at `smf.fallback`, at the standard resource
+///   path. An instance that answers there is noted as moved from the Location, so the
+///   NGAP task drops the stale Location and later exchanges go there directly.
+/// - A Binding Indication on the answer is noted for the session (§6.12.1).
+async fn send_sm_context_request(
+    smf: &DialledSmf,
+    mut request: SbiRequest,
+) -> nextgcore_sbi::error::SbiResult<SbiResponse> {
+    let sm_ref = request
+        .header
+        .uri
+        .strip_prefix(&smf.prefix)
+        .and_then(|p| p.strip_prefix(SM_CONTEXTS_PATH))
+        .and_then(|p| p.split('/').next())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(routing) = &smf.routing_binding {
+        request.http.set_routing_binding(routing.clone());
+    }
+    let retry = smf.fallback.clone().map(|ep| (ep, request.clone()));
+    let mut result = smf_client(&smf.host, smf.port).send_request(request).await;
+    let mut answered = (smf.host.clone(), smf.port);
+    if let (Err(nextgcore_sbi::error::SbiError::ConnectionError(e)), Some((ep, mut request))) =
+        (&result, retry)
+    {
+        log::warn!(
+            "SM context {sm_ref}: its Location {} is not reachable ({e}); resending once \
+             to its SMF at {} (TS 29.500 §6.12.1)",
+            authority_of(&answered),
+            authority_of(&ep)
+        );
+        if let Some(standard) = request.header.uri.strip_prefix(&smf.prefix) {
+            request.header.uri = standard.to_string();
+        }
+        result = smf_client(&ep.0, ep.1).send_request(request).await;
+        if let (Ok(response), Some(id)) = (&result, smf.instance.as_deref()) {
+            if response.header.authority.is_none() {
+                note_smf_found(SmfMove {
+                    instance: id.to_string(),
+                    endpoint: ep.clone(),
+                    unreachable_location: Some(answered.clone()),
+                });
+            }
+        }
+        answered = ep;
+    }
+    if let Ok(response) = &result {
+        if let Some(binding) = response.http.binding() {
+            if smf.routing_binding.as_deref()
+                != nextgcore_sbi::binding::routing_binding_of(binding).as_deref()
+            {
+                note_sm_context_binding(SmContextBinding {
+                    of: BindingOf::Context {
+                        sm_ref,
+                        smf: smf
+                            .instance
+                            .clone()
+                            .unwrap_or_else(|| authority_of(&answered)),
+                    },
+                    binding: binding.clone(),
+                });
+            }
+        }
+    }
+    result
 }
 
 /// #2309: the Nsmf_PDUSession endpoint of the cached SMF instance `id`.
@@ -1755,6 +2174,8 @@ pub async fn call_smf_create_sm_context(
         smf_authority.as_deref(),
     )
     .await;
+    let (api_root, binding) =
+        created_location(&response, &sm_context_ref, smf_authority.as_deref());
     Ok(SmContextCreateResponse {
         n1_sm_msg,
         n2_sm_info,
@@ -1762,6 +2183,8 @@ pub async fn call_smf_create_sm_context(
         smf_authority,
         smf_instance_id,
         smf_shared,
+        api_root,
+        binding,
     })
 }
 
@@ -1827,17 +2250,14 @@ pub(crate) fn problem_cause(content: Option<&str>) -> Option<String> {
 /// Nsmf_PDUSession_UpdateSMContext with `upCnxState: DEACTIVATED` (TS 29.502
 /// §5.2.2.3.2.2, TS 23.502 §4.2.6 step 5).
 pub async fn call_smf_deactivate_up_connection(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
 ) -> SbiResult<()> {
-    let client = smf_client(smf_host, smf_port);
     let body = serde_json::json!({ "upCnxState": "DEACTIVATED" });
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request =
         SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF UP deactivation failed: {e}")))?;
     if !response.is_success() {
@@ -2111,17 +2531,14 @@ where
 /// rather than to the AMF that failed (TS 23.501 §5.21.2.3: the new AMF updates the
 /// peers).
 pub async fn call_smf_update_serving_amf(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     serving: &serde_json::Value,
 ) -> SbiResult<()> {
-    let client = smf_client(smf_host, smf_port);
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request =
         SbiRequest::post(&path).with_body(serving.to_string(), content_type::APPLICATION_JSON);
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF serving-AMF update failed: {e}")))?;
     if !response.is_success() {
@@ -2137,17 +2554,14 @@ pub async fn call_smf_update_serving_amf(
 /// error when the SMF refuses or answers with no N2 SM information, which the
 /// caller reports in the Service Accept as a failed re-activation.
 pub async fn call_smf_activate_up_connection(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
 ) -> SbiResult<Vec<u8>> {
-    let client = smf_client(smf_host, smf_port);
     let body = serde_json::json!({ "upCnxState": "ACTIVATING" });
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request =
         SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF UP activation failed: {e}")))?;
     if !response.is_success() {
@@ -2305,8 +2719,7 @@ pub struct SmContextUpdateRefusal {
 /// Returns the response's `n2SmInfo` binary part, empty when the SMF sent none — which is
 /// the caller's cue that it has nothing conformant to put in the acknowledge.
 pub async fn call_smf_update_sm_context_n2(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n2_sm_info_type: &str,
     n2_sm_info: &[u8],
@@ -2317,14 +2730,12 @@ pub async fn call_smf_update_sm_context_n2(
         n2_sm_info.len()
     );
 
-    let client = smf_client(smf_host, smf_port);
-
     let body = serde_json::json!({
         "n2SmInfo": { "contentId": "n2SmInfo" },
         "n2SmInfoType": n2_sm_info_type,
     });
 
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request = SbiRequest::post(&path)
         .with_body(body.to_string(), content_type::APPLICATION_JSON)
         .with_part(SbiPart::with_content(
@@ -2332,8 +2743,7 @@ pub async fn call_smf_update_sm_context_n2(
             content_type::APPLICATION_NGAP,
             bytes::Bytes::copy_from_slice(n2_sm_info),
         ));
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF update failed: {e}")))?;
 
@@ -2376,12 +2786,11 @@ pub async fn call_smf_update_sm_context_n2(
 /// Release Complete (TS 23.502 §4.3.4.2 step 10) -- as an UpdateSMContext carrying ONLY
 /// the N1 container (TS 29.502 §5.2.2.3.2), which the SMF dispatches on the 5GSM type.
 pub async fn call_smf_update_sm_context_n1_only(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n1_sm_msg: &[u8],
 ) -> SbiResult<()> {
-    call_smf_update_sm_context_n1_at(smf_host, smf_port, sm_context_ref, n1_sm_msg, None)
+    call_smf_update_sm_context_n1_at(smf, sm_context_ref, n1_sm_msg, None)
         .await
         .map(|_| ())
 }
@@ -2394,18 +2803,16 @@ pub async fn call_smf_update_sm_context_n1_only(
 /// Returns the `n1SmMsg` the SMF answered with, empty when it sent none (#1471: a
 /// 5GSM STATUS or a REMOTE UE REPORT RESPONSE for the UE).
 pub async fn call_smf_update_sm_context_n1_at(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n1_sm_msg: &[u8],
     ue_location: Option<serde_json::Value>,
 ) -> SbiResult<Vec<u8>> {
-    let client = smf_client(smf_host, smf_port);
     let mut body = serde_json::json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
     if let Some(loc) = ue_location {
         body["ueLocation"] = loc;
     }
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request = SbiRequest::post(&path)
         .with_body(body.to_string(), content_type::APPLICATION_JSON)
         .with_part(SbiPart::with_content(
@@ -2413,8 +2820,7 @@ pub async fn call_smf_update_sm_context_n1_at(
             content_type::APPLICATION_5GNAS,
             bytes::Bytes::copy_from_slice(n1_sm_msg),
         ));
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF update (N1) failed: {e}")))?;
     if !response.is_success() {
@@ -2438,8 +2844,7 @@ pub async fn call_smf_update_sm_context_n1_at(
 /// Sends POST /nsmf-pdusession/v1/sm-contexts/{ref}/modify with N1 SM info
 /// from UE's PDU Session Modification Request. Returns updated N1+N2 from SMF.
 pub async fn call_smf_update_sm_context_with_n1(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n1_sm_msg: &[u8],
 ) -> Result<SmContextUpdateResponse, SmContextUpdateRefusal> {
@@ -2455,7 +2860,7 @@ pub async fn call_smf_update_sm_context_with_n1(
         "n1SmMsg": { "contentId": "n1SmMsg" },
         "n2SmInfoType": "PDU_RES_MOD_REQ"
     });
-    update_sm_context_with_ue_n1(smf_host, smf_port, sm_context_ref, n1_sm_msg, body).await
+    update_sm_context_with_ue_n1(smf, sm_context_ref, n1_sm_msg, body).await
 }
 
 /// Forward a UE's PDU SESSION RELEASE REQUEST to its SMF (#1637): an
@@ -2465,8 +2870,7 @@ pub async fn call_smf_update_sm_context_with_n1(
 /// active, the N2 PDU Session Resource Release Command Transfer (`PDU_RES_REL_CMD`,
 /// step 3a). A refusal carries its PDU SESSION RELEASE REJECT (TS 24.501 §6.4.3.4).
 pub async fn call_smf_update_sm_context_release_request(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n1_sm_msg: &[u8],
     ue_location: Option<serde_json::Value>,
@@ -2479,21 +2883,19 @@ pub async fn call_smf_update_sm_context_release_request(
     if let Some(loc) = ue_location {
         body["ueLocation"] = loc;
     }
-    update_sm_context_with_ue_n1(smf_host, smf_port, sm_context_ref, n1_sm_msg, body).await
+    update_sm_context_with_ue_n1(smf, sm_context_ref, n1_sm_msg, body).await
 }
 
 /// POST `/sm-contexts/{ref}/modify` with `body` and the UE's `n1_sm_msg` as its
 /// `n1SmMsg` part. The answer's N1 and N2 SM information on a 2xx; on a 4xx/5xx,
 /// the SmContextUpdateError's N1, if any (#1590).
 async fn update_sm_context_with_ue_n1(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     n1_sm_msg: &[u8],
     body: serde_json::Value,
 ) -> Result<SmContextUpdateResponse, SmContextUpdateRefusal> {
-    let client = smf_client(smf_host, smf_port);
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let request = SbiRequest::post(&path)
         .with_body(body.to_string(), content_type::APPLICATION_JSON)
         .with_part(SbiPart::with_content(
@@ -2501,13 +2903,13 @@ async fn update_sm_context_with_ue_n1(
             content_type::APPLICATION_5GNAS,
             bytes::Bytes::copy_from_slice(n1_sm_msg),
         ));
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| SmContextUpdateRefusal {
-            reason: format!("SMF update failed: {e}"),
-            n1_sm_msg: None,
-        })?;
+    let response =
+        send_sm_context_request(smf, request)
+            .await
+            .map_err(|e| SmContextUpdateRefusal {
+                reason: format!("SMF update failed: {e}"),
+                n1_sm_msg: None,
+            })?;
 
     let response_body: serde_json::Value = response
         .http
@@ -2550,24 +2952,20 @@ async fn update_sm_context_with_ue_n1(
 ///
 /// Sends POST /nsmf-pdusession/v1/sm-contexts/{ref}/release to SMF,
 /// which triggers PFCP Session Deletion to UPF.
-pub async fn call_smf_release_sm_context(
-    smf_host: &str,
-    smf_port: u16,
-    sm_context_ref: &str,
-) -> SbiResult<()> {
+pub async fn call_smf_release_sm_context(smf: &DialledSmf, sm_context_ref: &str) -> SbiResult<()> {
     log::info!("Calling SMF SM Context Release: ref={sm_context_ref}");
-
-    let client = smf_client(smf_host, smf_port);
 
     let body = serde_json::json!({
         "cause": "REL_DUE_TO_UE_REQUEST"
     });
 
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/release");
-    let response = client
-        .post_json(&path, &body)
-        .await
-        .map_err(|e| SbiError::RequestFailed(format!("SMF release failed: {e}")))?;
+    let path = smf.path(sm_context_ref, "release");
+    let response = send_sm_context_request(
+        smf,
+        SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON),
+    )
+    .await
+    .map_err(|e| SbiError::RequestFailed(format!("SMF release failed: {e}")))?;
 
     if !response.is_success() {
         return Err(status_failure("SMF release", &response));
@@ -2605,15 +3003,12 @@ pub async fn call_smf_release_sm_context(
 /// something else — the caller treats it as "this session is not transferable" rather than
 /// as a failure.
 pub async fn call_smf_retrieve_sm_context(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
 ) -> SbiResult<Option<Vec<u8>>> {
     use base64::Engine as _;
 
     log::info!("Calling SMF SM Context Retrieve for N26 transfer: ref={sm_context_ref}");
-
-    let client = smf_client(smf_host, smf_port);
 
     // `smContextType: "EPS_PDN_CONNECTION"` asks for exactly the member this leg needs.
     // §6.1.6.2.27 makes `ueEpsPdnConnection` the answer when the type is absent OR names
@@ -2622,11 +3017,13 @@ pub async fn call_smf_retrieve_sm_context(
     // three possible answers this caller expects.
     let body = serde_json::json!({ "smContextType": "EPS_PDN_CONNECTION" });
 
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/retrieve");
-    let response = client
-        .post_json(&path, &body)
-        .await
-        .map_err(|e| SbiError::RequestFailed(format!("SMF retrieve failed: {e}")))?;
+    let path = smf.path(sm_context_ref, "retrieve");
+    let response = send_sm_context_request(
+        smf,
+        SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON),
+    )
+    .await
+    .map_err(|e| SbiError::RequestFailed(format!("SMF retrieve failed: {e}")))?;
 
     if !response.is_success() {
         return Err(status_failure("SMF retrieve", &response));
@@ -5643,6 +6040,10 @@ pub struct EpsHandoverCreated {
     /// #2375: the 201 named no producer, and several cached SMFs are at
     /// `smf_authority` ([`SmContextCreateResponse::smf_shared`]).
     pub smf_shared: bool,
+    /// #2385: the apiRoot of the 201's Location ([`SmContextCreateResponse::api_root`]).
+    pub api_root: Option<SmContextApiRoot>,
+    /// #2385: the 201's `3gpp-Sbi-Binding` ([`SmContextCreateResponse::binding`]).
+    pub binding: Option<String>,
 }
 
 /// Parse an `SmContextCreatedData` answering an EPS→5GS create.
@@ -5755,6 +6156,8 @@ pub async fn call_smf_create_sm_context_eps_handover(
         .unwrap_or_else(|| format!("{smf_host}:{smf_port}"));
     let (instance, shared) =
         sm_context_creator(response.http.producer_nf_instance_id(), Some(&authority)).await;
+    (created.api_root, created.binding) =
+        created_location(&response, &created.sm_context_ref, Some(&authority));
     created.smf_authority = Some(authority);
     created.smf_instance_id = instance;
     created.smf_shared = shared;
@@ -5769,33 +6172,23 @@ pub async fn call_smf_create_sm_context_eps_handover(
 /// Returns the response's `epsBearerSetup` elements (step 13: *"The data forwarding
 /// information is included in the EPS Bearer Setup List"*), which step 14 carries to the MME.
 pub async fn call_smf_update_sm_context_ho_state(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     ho_state: &str,
     n2: Option<(&str, &[u8])>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let cause = (ho_state == "CANCELLED").then_some("HO_FAILURE");
-    update_sm_context_ho_state(smf_host, smf_port, sm_context_ref, ho_state, cause, n2).await
+    update_sm_context_ho_state(smf, sm_context_ref, ho_state, cause, n2).await
 }
 
 /// Tell the SMF an EPS→5GS handover the source cancelled is CANCELLED (#592, TS 23.502
 /// §4.11.1.2.3 step 4b; TS 29.502 §5.2.2.3.8.4 applies §5.2.2.3.4.4): `hoState` CANCELLED
 /// with cause `HO_CANCEL` (a cancel, where `HO_FAILURE` is §5.2.2.3.8.5's target refusal).
 pub async fn call_smf_cancel_sm_context_handover(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
-    update_sm_context_ho_state(
-        smf_host,
-        smf_port,
-        sm_context_ref,
-        "CANCELLED",
-        Some("HO_CANCEL"),
-        None,
-    )
-    .await
+    update_sm_context_ho_state(smf, sm_context_ref, "CANCELLED", Some("HO_CANCEL"), None).await
 }
 
 /// One step of an intra-5GS N2 handover at the SMF (TS 29.502 §5.2.2.3.4,
@@ -5813,25 +6206,16 @@ pub async fn call_smf_cancel_sm_context_handover(
 ///
 /// `Ok(None)` is a success with no N2 SM information in the answer.
 pub async fn call_smf_n2_handover(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     ho_state: &str,
     n2: Option<(&str, &[u8])>,
     target_id: Option<&serde_json::Value>,
     cause: Option<&str>,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
-    call_smf_n2_handover_step(
-        smf_host,
-        smf_port,
-        sm_context_ref,
-        ho_state,
-        n2,
-        target_id,
-        cause,
-    )
-    .await
-    .map_err(|refusal| refusal.reason)
+    call_smf_n2_handover_step(smf, sm_context_ref, ho_state, n2, target_id, cause)
+        .await
+        .map_err(|refusal| refusal.reason)
 }
 
 /// An N2 handover step the SMF did not carry out (#1171): why, and the N2 SM
@@ -5857,15 +6241,13 @@ impl N2HandoverRefusal {
 
 /// [`call_smf_n2_handover`], keeping the N2 SM information of an error answer.
 pub async fn call_smf_n2_handover_step(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     ho_state: &str,
     n2: Option<(&str, &[u8])>,
     target_id: Option<&serde_json::Value>,
     cause: Option<&str>,
 ) -> Result<Option<(String, Vec<u8>)>, N2HandoverRefusal> {
-    let client = smf_client(smf_host, smf_port);
     let mut body = serde_json::json!({ "hoState": ho_state });
     if let Some(target_id) = target_id {
         body["targetId"] = target_id.clone();
@@ -5873,7 +6255,7 @@ pub async fn call_smf_n2_handover_step(
     if let Some(cause) = cause {
         body["cause"] = serde_json::json!(cause);
     }
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let mut request = SbiRequest::post(&path);
     if let Some((info_type, transfer)) = n2 {
         body["n2SmInfo"] = serde_json::json!({ "contentId": "n2SmInfo" });
@@ -5888,8 +6270,7 @@ pub async fn call_smf_n2_handover_step(
     } else {
         request = request.with_body(body.to_string(), content_type::APPLICATION_JSON);
     }
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| N2HandoverRefusal {
             reason: format!("UpdateSMContext ({ho_state}) failed: {e}"),
@@ -5933,19 +6314,17 @@ pub fn n2_handover_answer(
 }
 
 async fn update_sm_context_ho_state(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &DialledSmf,
     sm_context_ref: &str,
     ho_state: &str,
     cause: Option<&str>,
     n2: Option<(&str, &[u8])>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let client = smf_client(smf_host, smf_port);
     let mut body = serde_json::json!({ "hoState": ho_state });
     if let Some(cause) = cause {
         body["cause"] = serde_json::json!(cause);
     }
-    let path = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify");
+    let path = smf.path(sm_context_ref, "modify");
     let mut request = SbiRequest::post(&path);
     if let Some((info_type, transfer)) = n2 {
         body["n2SmInfo"] = serde_json::json!({ "contentId": "n2SmInfo" });
@@ -5960,8 +6339,7 @@ async fn update_sm_context_ho_state(
     } else {
         request = request.with_body(body.to_string(), content_type::APPLICATION_JSON);
     }
-    let response = client
-        .send_request(request)
+    let response = send_sm_context_request(smf, request)
         .await
         .map_err(|e| format!("UpdateSMContext ({ho_state}) failed: {e}"))?;
     if !response.is_success() {
@@ -6008,18 +6386,23 @@ mod tests {
             log: std::collections::VecDeque::new(),
         };
         let at = |port| ("10.0.0.9".to_string(), port);
+        let found = |id: &str, endpoint| SmfMove {
+            instance: id.to_string(),
+            endpoint,
+            unreachable_location: None,
+        };
         let upper = "6F4C1C2E-1A2B-4C3D-9E8F-0A1B2C3D4E5F";
         let lower = upper.to_ascii_lowercase();
-        moves.note(upper, &at(7777));
-        moves.note(&lower, &at(7777));
+        moves.note(found(upper, at(7777)));
+        moves.note(found(&lower, at(7777)));
         assert_eq!(
             moves.log.len(),
             1,
             "one instance, one move: {:?}",
             moves.log
         );
-        moves.note(&lower, &at(7778));
-        moves.note("7f4c1c2e-1a2b-4c3d-9e8f-0a1b2c3d4e5f", &at(7778));
+        moves.note(found(&lower, at(7778)));
+        moves.note(found("7f4c1c2e-1a2b-4c3d-9e8f-0a1b2c3d4e5f", at(7778)));
         assert_eq!(
             moves.log.iter().map(|(seq, ..)| *seq).collect::<Vec<_>>(),
             [1, 2, 3]
@@ -7841,17 +8224,25 @@ mod tests {
             .await
             .expect("fake SMF");
 
-        let resp =
-            call_smf_update_sm_context_n2("127.0.0.1", port, "7", "PDU_RES_NTY_REL", &[0x00])
-                .await
-                .expect("update");
+        let resp = call_smf_update_sm_context_n2(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "7",
+            "PDU_RES_NTY_REL",
+            &[0x00],
+        )
+        .await
+        .expect("update");
         assert_eq!(
             resp.n1_sm_msg, RELEASE_COMMAND,
             "the Release Command reaches the AMF"
         );
-        call_smf_update_sm_context_n1_only("127.0.0.1", port, "7", &[0x2E, 1, 0, 0xD4])
-            .await
-            .expect("release complete");
+        call_smf_update_sm_context_n1_only(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "7",
+            &[0x2E, 1, 0, 0xD4],
+        )
+        .await
+        .expect("release complete");
         let bodies = seen.lock().unwrap().clone();
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[1]["n1SmMsg"]["contentId"], "n1SmMsg");
@@ -8964,6 +9355,7 @@ mod tests_session_smf_2309 {
             endpoint: ("10.244.0.30".to_string(), 7777),
             instance: instance.map(str::to_string),
             shared: false,
+            ..Default::default()
         }
     }
 
@@ -8980,17 +9372,20 @@ mod tests_session_smf_2309 {
         cache_smf("smf-2309-dial", "127.0.0.9", 17_777).await;
 
         assert_eq!(
-            session_smf(Some("smf-2309-dial")).dial().await,
+            session_smf(Some("smf-2309-dial")).dial().await.endpoint(),
             ("127.0.0.9".to_string(), 17_777),
             "the instance's current endpoint"
         );
         assert_eq!(
-            session_smf(None).dial().await,
+            session_smf(None).dial().await.endpoint(),
             ("10.244.0.30".to_string(), 7777),
             "no instance ID: where the session was created"
         );
         assert_eq!(
-            session_smf(Some("smf-2309-unknown")).dial().await,
+            session_smf(Some("smf-2309-unknown"))
+                .dial()
+                .await
+                .endpoint(),
             ("10.244.0.30".to_string(), 7777),
             "an instance nobody knows: where the session was created"
         );
@@ -9009,7 +9404,7 @@ mod tests_session_smf_2309 {
         cache_smf("smf-2309-third", "127.0.0.16", 17_784).await;
 
         assert_eq!(
-            session_smf(Some("smf-2309-mine")).dial().await,
+            session_smf(Some("smf-2309-mine")).dial().await.endpoint(),
             ("10.244.0.30".to_string(), 7777),
             "not another SMF instance"
         );
@@ -9095,15 +9490,18 @@ mod tests_session_smf_2309 {
 
         for _ in 0..3 {
             assert_eq!(
-                session_smf(Some("smf-2309-same")).dial().await,
+                session_smf(Some("smf-2309-same")).dial().await.endpoint(),
                 ("10.244.0.30".to_string(), 7777)
             );
-            assert_eq!(session_smf(None).dial().await.1, 7777);
+            assert_eq!(session_smf(None).dial().await.port, 7777);
         }
         assert_eq!(lookups(), 0, "no lookup for a cached instance");
 
         assert_eq!(
-            session_smf(Some("smf-2309-uncached")).dial().await,
+            session_smf(Some("smf-2309-uncached"))
+                .dial()
+                .await
+                .endpoint(),
             ("10.244.0.30".to_string(), 7777)
         );
         assert_eq!(lookups(), 1, "one lookup for an instance the cache lacks");
@@ -9177,6 +9575,7 @@ mod tests_session_smf_2309 {
                 endpoint: (host.to_string(), port),
                 instance: None,
                 shared,
+                ..Default::default()
             };
             async move { smf.dial_checked().await.verified }
         };
@@ -9240,11 +9639,15 @@ mod tests_session_smf_2309 {
             port: 7777,
             instance: instance.map(str::to_string),
             verified,
+            ..Default::default()
         };
         let (named, port) = refusing_smf_as(Some("54804518-4191-46B3-955C-AC631F953ED8")).await;
-        let e = call_smf_deactivate_up_connection("127.0.0.1", port, "gone")
-            .await
-            .expect_err("404");
+        let e = call_smf_deactivate_up_connection(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "gone",
+        )
+        .await
+        .expect_err("404");
         assert!(sm_context_not_found(&e), "{e}");
         assert!(
             sm_context_lost_at(&e, &at(Some("54804518-4191-46b3-955c-ac631f953ed8"), false)),
@@ -9262,9 +9665,12 @@ mod tests_session_smf_2309 {
             !sm_context_lost_at(&e, &at(None, false)),
             "unverified, no instance"
         );
-        let bare = call_smf_deactivate_up_connection("127.0.0.1", port, "bare")
-            .await
-            .expect_err("404");
+        let bare = call_smf_deactivate_up_connection(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "bare",
+        )
+        .await
+        .expect_err("404");
         assert!(
             !sm_context_lost_at(&bare, &at(None, true)),
             "no CONTEXT_NOT_FOUND"
@@ -9272,9 +9678,12 @@ mod tests_session_smf_2309 {
         named.stop().await.expect("stop");
 
         let (quiet, port) = refusing_smf_as(None).await;
-        let e = call_smf_deactivate_up_connection("127.0.0.1", port, "gone")
-            .await
-            .expect_err("404");
+        let e = call_smf_deactivate_up_connection(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "gone",
+        )
+        .await
+        .expect_err("404");
         assert!(
             !sm_context_lost_at(&e, &at(Some("54804518-4191-46b3-955c-ac631f953ed8"), true)),
             "no producer, at a verified endpoint"
@@ -9337,17 +9746,37 @@ mod tests_session_smf_2309 {
         let (server, port) = refusing_smf().await;
         let lost = |r: SbiResult<()>| r.err().is_some_and(|e| sm_context_not_found(&e));
 
-        let activated = call_smf_activate_up_connection("127.0.0.1", port, "gone").await;
+        let activated = call_smf_activate_up_connection(
+            &DialledSmf::at(("127.0.0.1".to_string(), port)),
+            "gone",
+        )
+        .await;
         assert!(lost(activated.map(drop)), "ACTIVATING, CONTEXT_NOT_FOUND");
         assert!(
-            lost(call_smf_deactivate_up_connection("127.0.0.1", port, "gone").await),
+            lost(
+                call_smf_deactivate_up_connection(
+                    &DialledSmf::at(("127.0.0.1".to_string(), port)),
+                    "gone"
+                )
+                .await
+            ),
             "DEACTIVATED, CONTEXT_NOT_FOUND"
         );
         for sm_ref in ["bare", "boom"] {
-            let activated = call_smf_activate_up_connection("127.0.0.1", port, sm_ref).await;
+            let activated = call_smf_activate_up_connection(
+                &DialledSmf::at(("127.0.0.1".to_string(), port)),
+                sm_ref,
+            )
+            .await;
             assert!(!lost(activated.map(drop)), "ACTIVATING, {sm_ref}");
             assert!(
-                !lost(call_smf_deactivate_up_connection("127.0.0.1", port, sm_ref).await),
+                !lost(
+                    call_smf_deactivate_up_connection(
+                        &DialledSmf::at(("127.0.0.1".to_string(), port)),
+                        sm_ref
+                    )
+                    .await
+                ),
                 "DEACTIVATED, {sm_ref}"
             );
         }
@@ -9442,5 +9871,392 @@ mod tests_session_smf_2309 {
             ("127.0.0.34", 23_304, true),
             "an ID the NRF lists in upper case"
         );
+    }
+
+    /// #2385, TS 29.502 Table 6.1.3.2.3.1-4: a 201's Location is
+    /// `{apiRoot}/nsmf-pdusession/<apiVersion>/sm-contexts/{smContextRef}`, and its apiRoot
+    /// (TS 29.501 §4.4.1: scheme, authority, optional prefix) is where the context's
+    /// later requests go. A Location of another structure, or naming another context,
+    /// gives none; so does a relative one without a prefix, which is where the context
+    /// was created anyway.
+    #[test]
+    fn a_location_gives_the_contexts_api_root_2385() {
+        let of = SmContextApiRoot::of_location;
+        let root = of(
+            "https://smf.example:8443/pfx/a/nsmf-pdusession/v1/sm-contexts/r1",
+            "r1",
+            None,
+        )
+        .expect("an absolute Location with a prefix");
+        assert_eq!(
+            root,
+            SmContextApiRoot {
+                scheme: "https".to_string(),
+                host: "smf.example".to_string(),
+                port: 8443,
+                prefix: "/pfx/a".to_string(),
+            }
+        );
+        assert_eq!(
+            root.resource_uri("r1"),
+            "https://smf.example:8443/pfx/a/nsmf-pdusession/v1/sm-contexts/r1"
+        );
+        let port_and_prefix = |l: &str, answered| of(l, "r1", answered).map(|r| (r.port, r.prefix));
+        assert_eq!(
+            port_and_prefix("http://smf/nsmf-pdusession/v1/sm-contexts/r1", None),
+            Some((80, String::new())),
+            "no port: http's"
+        );
+        assert_eq!(
+            port_and_prefix("HTTPS://smf/nsmf-pdusession/v1/sm-contexts/r1", None),
+            Some((443, String::new())),
+            "no port: https's"
+        );
+        let v6 = of(
+            "http://[fd00::5]:7777/nsmf-pdusession/v1/sm-contexts/r1",
+            "r1",
+            None,
+        )
+        .expect("IPv6");
+        assert_eq!((v6.host.as_str(), v6.port), ("fd00::5", 7777));
+        assert_eq!(
+            v6.resource_uri("r1"),
+            "http://[fd00::5]:7777/nsmf-pdusession/v1/sm-contexts/r1"
+        );
+        let relative = of(
+            "/pfx/nsmf-pdusession/v1/sm-contexts/r1",
+            "r1",
+            Some("10.0.0.5:7777"),
+        )
+        .expect("a relative Location with a prefix, at the authority that answered");
+        assert_eq!(
+            (
+                relative.host.as_str(),
+                relative.port,
+                relative.prefix.as_str()
+            ),
+            ("10.0.0.5", 7777, "/pfx")
+        );
+        assert_eq!(
+            port_and_prefix("http://smf/nsmf-pdusession/v1/sm-contexts/r1?x=1", None),
+            Some((80, String::new())),
+            "a query is not part of the reference"
+        );
+        for (location, answered, why) in [
+            (
+                "/nsmf-pdusession/v1/sm-contexts/r1",
+                Some("10.0.0.5:7777"),
+                "relative, no prefix",
+            ),
+            (
+                "/pfx/nsmf-pdusession/v1/sm-contexts/r1",
+                None,
+                "relative, nothing answered",
+            ),
+            (
+                "http://smf/nsmf-pdusession/v1/pdu-sessions/r1",
+                None,
+                "another resource",
+            ),
+            (
+                "http://smf/nsmf-pdusession/v1/sm-contexts/r2",
+                None,
+                "another context",
+            ),
+            (
+                "http://smf/nsmf-pdusession/v1/sm-contexts/r1/modify",
+                None,
+                "not the context",
+            ),
+            (
+                "ftp://smf/nsmf-pdusession/v1/sm-contexts/r1",
+                None,
+                "another scheme",
+            ),
+            (
+                "http://smf:x/nsmf-pdusession/v1/sm-contexts/r1",
+                None,
+                "no port number",
+            ),
+            ("http:///nsmf-pdusession/v1/sm-contexts/r1", None, "no host"),
+            ("sm-contexts/r1", None, "not a URI"),
+        ] {
+            assert_eq!(of(location, "r1", answered), None, "{why}");
+        }
+    }
+
+    /// #2385: a 201's Location and `3gpp-Sbi-Binding` are what the session records
+    /// of where its requests go (TS 29.500 §6.12), for a Create and an EPS→5GS create
+    /// alike ([`created_location`]).
+    #[test]
+    fn a_201_gives_the_contexts_location_and_binding_2385() {
+        let created = SbiResponse::with_status(201)
+            .with_header(
+                "location",
+                "http://10.0.0.7:7777/pfx/nsmf-pdusession/v1/sm-contexts/c1",
+            )
+            .with_body("{}".to_string(), "application/json");
+        let mut created = created;
+        created.http.set_binding("bl=nf-instance; nfinst=smf-a");
+        let (root, binding) = created_location(&created, "c1", Some("10.0.0.9:7777"));
+        assert_eq!(
+            root.map(|r| (r.host, r.prefix)),
+            Some(("10.0.0.7".to_string(), "/pfx".to_string()))
+        );
+        assert_eq!(binding.as_deref(), Some("bl=nf-instance; nfinst=smf-a"));
+        let bare = SbiResponse::with_status(201);
+        assert_eq!(
+            created_location(&bare, "c1", Some("10.0.0.9:7777")),
+            (None, None)
+        );
+    }
+
+    /// #2385, TS 29.500 §6.12.1: with no move, the exchange goes to the context's
+    /// Location, its authority and prefix, with the SMF's endpoint as the fallback
+    /// and the context's Routing Binding. A move the cache shows is a producer change
+    /// (§6.5.3.3 bullet 3): the new endpoint replaces the apiRoot (bullet 5), with no
+    /// prefix and no fallback. An instance-less session goes to the Location too, and
+    /// is trusted there only as the configured SMF_SBI_ADDR target (#2312).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exchange_goes_to_the_contexts_location_first_2385() {
+        let _cache = nf_cache_test_lock().lock().await;
+        let _cached = Cached(&["smf-2385-loc"]);
+        cache_smf("smf-2385-loc", "10.244.0.30", 7777).await;
+        let root = SmContextApiRoot {
+            scheme: "http".to_string(),
+            host: "127.0.0.40".to_string(),
+            port: 23_850,
+            prefix: "/pfx".to_string(),
+        };
+        let located = SessionSmf {
+            api_root: Some(root.clone()),
+            binding: Some(
+                "bl=nf-instance; nfinst=smf-2385-loc, bl=nf-set; nfset=s1; scope=callback"
+                    .to_string(),
+            ),
+            ..session_smf(Some("smf-2385-loc"))
+        };
+        let at = located.dial_checked().await;
+        assert_eq!(
+            at,
+            DialledSmf {
+                host: "127.0.0.40".to_string(),
+                port: 23_850,
+                instance: Some("smf-2385-loc".to_string()),
+                verified: true,
+                prefix: "/pfx".to_string(),
+                routing_binding: Some("bl=nf-instance; nfinst=smf-2385-loc".to_string()),
+                fallback: Some(("10.244.0.30".to_string(), 7777)),
+            },
+            "the Location first, the instance's endpoint as the fallback"
+        );
+        assert_eq!(
+            at.path("ctx-1", "modify"),
+            "/pfx/nsmf-pdusession/v1/sm-contexts/ctx-1/modify"
+        );
+
+        cache_smf("smf-2385-loc", "127.0.0.41", 23_851).await;
+        let moved = located.dial_checked().await;
+        assert_eq!(
+            (
+                moved.endpoint(),
+                moved.prefix.as_str(),
+                moved.fallback.clone()
+            ),
+            (("127.0.0.41".to_string(), 23_851), "", None),
+            "moved: the new endpoint replaces the apiRoot"
+        );
+        assert_eq!(
+            moved.routing_binding.as_deref(),
+            Some("bl=nf-instance; nfinst=smf-2385-loc"),
+            "the binding still routes"
+        );
+
+        let bare = SessionSmf {
+            api_root: Some(root),
+            ..session_smf(None)
+        };
+        let at = bare.dial_checked().await;
+        assert_eq!(
+            (
+                at.endpoint(),
+                at.prefix.as_str(),
+                at.fallback.clone(),
+                at.verified
+            ),
+            (
+                ("127.0.0.40".to_string(), 23_850),
+                "/pfx",
+                Some(("10.244.0.30".to_string(), 7777)),
+                false
+            ),
+            "instance-less: the Location, not the SMF_SBI_ADDR target"
+        );
+    }
+
+    /// A stand-in SMF that records every request's `(uri, 3gpp-Sbi-Routing-Binding)`
+    /// and answers 204 with `binding` as its `3gpp-Sbi-Binding`, if any.
+    async fn binding_smf(
+        binding: Option<&'static str>,
+    ) -> (
+        nextgcore_sbi::server::SbiServer,
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    ) {
+        use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        server
+            .start(move |req: SReq| {
+                let sink = std::sync::Arc::clone(&sink);
+                async move {
+                    sink.lock()
+                        .unwrap()
+                        .push((req.header.uri.clone(), req.http.routing_binding().cloned()));
+                    let mut response = SResp::no_content();
+                    if let Some(binding) = binding {
+                        response.http.set_binding(binding);
+                    }
+                    response
+                }
+            })
+            .await
+            .expect("stand-in SMF starts");
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (server, addr.port(), seen)
+    }
+
+    /// #2385: a request for an SM context goes to its resource URI, the Location's
+    /// prefix included, with the context's Routing Binding (TS 29.500 §6.12.2). A
+    /// Binding Indication on the answer is noted for the session (§6.12.1), and one
+    /// equal to what the request carried is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_goes_to_the_location_with_the_routing_binding_2385() {
+        let (server, port, seen) = binding_smf(Some("bl=nf-set; nfset=set-2385")).await;
+        let smf = DialledSmf {
+            routing_binding: Some("bl=nf-instance; nfinst=smf-2385-req".to_string()),
+            prefix: "/pfx".to_string(),
+            instance: Some("smf-2385-req".to_string()),
+            ..DialledSmf::at(("127.0.0.1".to_string(), port))
+        };
+        let since = sm_context_bindings_since(u64::MAX).0;
+        call_smf_deactivate_up_connection(&smf, "ctx-2385-req")
+            .await
+            .expect("deactivated");
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            [(
+                "/pfx/nsmf-pdusession/v1/sm-contexts/ctx-2385-req/modify".to_string(),
+                Some("bl=nf-instance; nfinst=smf-2385-req".to_string())
+            )]
+        );
+        let noted: Vec<_> = sm_context_bindings_since(since)
+            .1
+            .into_iter()
+            .filter(
+                |b| matches!(&b.of, BindingOf::Context { sm_ref, .. } if sm_ref == "ctx-2385-req"),
+            )
+            .collect();
+        assert_eq!(
+            noted,
+            [SmContextBinding {
+                of: BindingOf::Context {
+                    sm_ref: "ctx-2385-req".to_string(),
+                    smf: "smf-2385-req".to_string(),
+                },
+                binding: "bl=nf-set; nfset=set-2385".to_string(),
+            }],
+            "the new binding is noted for the context"
+        );
+
+        let same = DialledSmf {
+            routing_binding: Some("bl=nf-set; nfset=set-2385".to_string()),
+            ..smf
+        };
+        let since = sm_context_bindings_since(u64::MAX).0;
+        call_smf_deactivate_up_connection(&same, "ctx-2385-req")
+            .await
+            .expect("deactivated");
+        assert!(
+            !sm_context_bindings_since(since).1.iter().any(
+                |b| matches!(&b.of, BindingOf::Context { sm_ref, .. } if sm_ref == "ctx-2385-req")
+            ),
+            "an unchanged binding is not noted"
+        );
+        server.stop().await.expect("stop");
+    }
+
+    /// #2385, TS 29.500 §6.12.1: when the context's Location is not reachable, the
+    /// request is resent once to the binding entity, the session's SMF, at the
+    /// standard resource path (the new producer's apiRoot, §6.5.3.3 bullet 5). The
+    /// instance answering there is noted as found away from that Location, so the
+    /// NGAP task drops it. Without a fallback the failure stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_location_falls_back_to_the_smf_2385() {
+        let (server, port, seen) = binding_smf(None).await;
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let smf = DialledSmf {
+            routing_binding: Some("bl=nf-instance; nfinst=smf-2385-fallback".to_string()),
+            prefix: "/pfx".to_string(),
+            instance: Some("smf-2385-fallback".to_string()),
+            fallback: Some(("127.0.0.1".to_string(), port)),
+            ..DialledSmf::at(("127.0.0.1".to_string(), dead))
+        };
+        let since = smf_moves_since(u64::MAX).0;
+        call_smf_deactivate_up_connection(&smf, "ctx-2385-fb")
+            .await
+            .expect("delivered to the fallback");
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            [(
+                "/nsmf-pdusession/v1/sm-contexts/ctx-2385-fb/modify".to_string(),
+                Some("bl=nf-instance; nfinst=smf-2385-fallback".to_string())
+            )],
+            "resent once, at the standard path"
+        );
+        let found: Vec<_> = smf_moves_since(since)
+            .1
+            .into_iter()
+            .filter(|m| m.instance == "smf-2385-fallback")
+            .collect();
+        assert_eq!(
+            found,
+            [SmfMove {
+                instance: "smf-2385-fallback".to_string(),
+                endpoint: ("127.0.0.1".to_string(), port),
+                unreachable_location: Some(("127.0.0.1".to_string(), dead)),
+            }]
+        );
+
+        let unaided = DialledSmf {
+            fallback: None,
+            ..smf
+        };
+        assert!(
+            call_smf_deactivate_up_connection(&unaided, "ctx-2385-fb")
+                .await
+                .is_err(),
+            "no fallback: the failure stands"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "nothing more reached the SMF"
+        );
+        server.stop().await.expect("stop");
     }
 }

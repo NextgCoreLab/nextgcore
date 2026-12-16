@@ -293,6 +293,10 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
 /// IP; so is the mark of an endpoint several SMFs shared at Create (R1 M1 on #2311).
 /// A record written before #2309 has neither and restores with neither.
 ///
+/// #2385: so are the context's Location and Binding Indication (TS 29.500 §6.12),
+/// and the restored session's record names its resource URI for a UE context
+/// transfer. A record written before #2385 restores with neither.
+///
 /// REVERT-VERIFIED: without `smf_instance` in the record, and without `smf_shared`,
 /// this fails at "stored".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -308,6 +312,7 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
                 endpoint: ("10.244.0.30".to_string(), 7777),
                 instance: Some("6b1d7e3c-0000-4000-8000-0000000005f0".to_string()),
                 shared: false,
+                ..Default::default()
             },
         ),
         (
@@ -316,6 +321,22 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
                 endpoint: ("10.244.0.31".to_string(), 7777),
                 instance: None,
                 shared: true,
+                ..Default::default()
+            },
+        ),
+        (
+            (23_090_103, 0x2309_0103, "imsi-001010002309103"),
+            SessionSmf {
+                endpoint: ("10.244.0.32".to_string(), 7777),
+                instance: Some("6b1d7e3c-0000-4000-8000-000000002385".to_string()),
+                shared: false,
+                api_root: Some(crate::sbi_path::SmContextApiRoot {
+                    scheme: "http".to_string(),
+                    host: "smf-lb.example".to_string(),
+                    port: 80,
+                    prefix: "/pfx".to_string(),
+                }),
+                binding: Some("bl=nf-set; nfset=set-2385".to_string()),
             },
         ),
     ];
@@ -329,9 +350,11 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
         assert_eq!(
             (
                 &stored.sessions[0].smf_instance,
-                stored.sessions[0].smf_shared
+                stored.sessions[0].smf_shared,
+                &stored.sessions[0].smf_api_root,
+                &stored.sessions[0].smf_binding
             ),
-            (&smf.instance, smf.shared),
+            (&smf.instance, smf.shared, &smf.api_root, &smf.binding),
             "stored"
         );
         crash(&mut before, old_id);
@@ -353,6 +376,16 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
             Some(&smf),
             "restored"
         );
+        let named = crate::context::amf_self()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sess_find_by_psi(new_id, 5)
+            .and_then(|s| s.sm_context_resource_uri);
+        assert_eq!(
+            named,
+            Some(smf.resource_uri("ref-2309-a")),
+            "the record names the resource URI"
+        );
         crash(&mut after, new_id);
     }
 
@@ -368,6 +401,7 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
         }))
         .expect("a pre-#2309 session reads");
     assert_eq!((old.smf_instance, old.smf_shared), (None, false));
+    assert_eq!((old.smf_api_root, old.smf_binding), (None, None));
 }
 
 /// #2312: the record of UE `supi`, with PDU session 5 at the SMF on `smf_port`, as an
