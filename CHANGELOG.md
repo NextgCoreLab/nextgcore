@@ -24,6 +24,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **upfd checks the `demo:` block of its config file** (nextgsim#458, #2322). upfd registers no
+  demo, so a UPF config with any `demo.<key>` entry, or a config that is not YAML but has a
+  top-level `demo:` key, now fails startup with a named error; before, upfd ignored the file. No
+  shipped UPF or PGW-U config has a `demo:` block.
 
 ## [0.2.0] — 2026-12-10
 

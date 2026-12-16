@@ -37,6 +37,8 @@
 
 use nextgcore_upfd::*;
 
+mod demo_config;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -349,6 +351,15 @@ async fn main() -> Result<()> {
         return Err(nextgcore_core::signal::kill_unsupported().into());
     }
 
+    // #2322 (nextgsim#458): the config file's demo: block, checked against the
+    // demos this build was compiled with (none), so a demo block fails start-up
+    // with a named error instead of being ignored. Before the NRF registration
+    // and the PFCP and GTP-U listeners below. upfd's other settings come from
+    // its command line.
+    let config_root = demo_config::config_root(&args.config).map_err(|e| anyhow::anyhow!(e))?;
+    nextgcore_demo::init_from_root(&config_root, &demo_config::demo_registry())
+        .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
+
     // Set up signal handlers
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone())?;
@@ -414,21 +425,6 @@ async fn main() -> Result<()> {
 
     // Initialize PFCP path context
     let mut pfcp_ctx = PfcpPathContext::new();
-
-    // Parse configuration (if file exists)
-    if std::path::Path::new(&args.config).exists() {
-        log::info!("Loading configuration from {}", args.config);
-        match std::fs::read_to_string(&args.config) {
-            Ok(content) => {
-                log::debug!("Configuration file loaded ({} bytes)", content.len());
-            }
-            Err(e) => {
-                log::warn!("Failed to read configuration file: {e}");
-            }
-        }
-    } else {
-        log::debug!("Configuration file not found: {}", args.config);
-    }
 
     // Parse PFCP and GTP-U addresses
     let pfcp_addr: SocketAddr = format!("{}:{}", args.pfcp_addr, args.pfcp_port)
