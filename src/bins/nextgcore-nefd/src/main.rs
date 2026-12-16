@@ -59,6 +59,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod context;
+mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod nnef_ueid;
 mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried until delivered
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
@@ -498,6 +499,10 @@ async fn main() -> Result<()> {
     let config_root = config_root(&args.config).map_err(|e| anyhow::anyhow!("{e}"))?;
     nextgcore_demo::init_from_root(&config_root, &demo_registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
+    // #2323: the AFs allowed cell-level location reports; a malformed list fails
+    // start-up rather than grant or withhold cell level by accident.
+    let cell_location_afs = location_accuracy::cell_location_afs_from_root(&config_root)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -575,6 +580,20 @@ async fn main() -> Result<()> {
             context.set_udm_sdm_uri(args.udm_sdm_uri.clone());
             // #2260: where AF-provisioned UE ID mappings are stored.
             context.set_udr_uri(args.udr_uri.clone());
+            // #2323: TS 29.122 §4.4.2.2.1 operator policy for location accuracy.
+            if cell_location_afs.is_empty() {
+                log::info!(
+                    "nef.cell_location_afs is empty: a LOCATION_REPORTING request for CGI_ECGI \
+                     is mapped to TA_RA (TA-level reports)"
+                );
+            } else {
+                log::info!(
+                    "nef.cell_location_afs: {} AF(s) may have cell-level (CGI_ECGI) location \
+                     reports: {cell_location_afs:?}",
+                    cell_location_afs.len()
+                );
+            }
+            context.set_cell_location_afs(cell_location_afs.clone());
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -584,6 +603,16 @@ async fn main() -> Result<()> {
                 );
             }
         };
+    }
+
+    // #2323: a restored cell-level grant the allow-list no longer permits is
+    // revoked now, not extended by the next refresh.
+    let revoked = revoke_withdrawn_cell_grants(&cell_location_afs);
+    if revoked > 0 {
+        log::warn!(
+            "{revoked} restored subscription(s) lost their cell-level location grant and were \
+             removed"
+        );
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1292,16 +1321,45 @@ async fn handle_monitoring_subscription_create_inner(
     // Snapshot endpoint config out of the context so no lock is held across
     // the southbound await.
     let ctx = nef_self();
-    let (notify_base, amf_uri, udm_uri, udm_sdm_uri, nf_instance_id) = match ctx.read() {
-        Ok(c) => (
-            c.notify_base(),
-            c.amf_uri(),
-            c.udm_uri(),
-            c.udm_sdm_uri(),
-            c.nf_instance_id(),
-        ),
-        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    let (notify_base, amf_uri, udm_uri, udm_sdm_uri, nf_instance_id, cell_location_afs) =
+        match ctx.read() {
+            Ok(c) => (
+                c.notify_base(),
+                c.amf_uri(),
+                c.udm_uri(),
+                c.udm_sdm_uri(),
+                c.nf_instance_id(),
+                c.cell_location_afs(),
+            ),
+            Err(_) => return send_internal_error("NEF context lock poisoned"),
+        };
+
+    // #2323: the location accuracy this caller is granted (TS 29.122 §4.4.2.2.1:
+    // the NEF maps `accuracy` into the granularity operator policy permits).
+    // Decided before any southbound call, on the identity this NEF verified.
+    let grant = match location_accuracy::grant(
+        &data,
+        &monitoring_type,
+        owner_id.as_deref(),
+        &cell_location_afs,
+    ) {
+        Ok(grant) => grant,
+        Err(detail) => return send_bad_request(&detail, Some("OPTIONAL_IE_INCORRECT")),
     };
+    // The subscription as granted: a mapped accuracy is what the AF is told (the
+    // 201 body) and what is stored, never the finer one it asked for.
+    let mut raw = body.clone();
+    if let Some(mapped) = grant.mapped_to {
+        log::info!(
+            "monitoring subscription for scsAsId={scs_as_id}: accuracy {} is not permitted for \
+             caller {owner_id:?} (not on nef.{}); mapped to {mapped}",
+            location_accuracy::CELL_LEVEL,
+            location_accuracy::CELL_LOCATION_AFS_KEY,
+        );
+        let mut granted = data.clone();
+        granted["accuracy"] = serde_json::json!(mapped);
+        raw = granted.to_string();
+    }
 
     // Issue #110: resolve the target to exactly one UE, or refuse.
     //
@@ -1349,16 +1407,15 @@ async fn handle_monitoring_subscription_create_inner(
         },
     };
 
-    let sub = NefMonitoringSubscription::new(
-        scs_as_id,
-        &monitoring_type,
-        &notification_destination,
-        body.clone(),
-    )
-    .with_af_target(af_target)
-    .with_owner_id(owner_id)
-    // #2154: notifications go out in the shape of the API it was made on.
-    .with_northbound_api(api);
+    let sub =
+        NefMonitoringSubscription::new(scs_as_id, &monitoring_type, &notification_destination, raw)
+            .with_af_target(af_target)
+            .with_owner_id(owner_id)
+            // #2154: notifications go out in the shape of the API it was made on.
+            .with_northbound_api(api)
+            // #2323: recorded, so a grant withdrawn from nef.cell_location_afs is
+            // revoked at the next start (`revoke_withdrawn_cell_grants`).
+            .with_cell_location(grant.cell);
 
     let notify_base = notify_base.unwrap_or_else(|| "http://127.0.0.1:7817".to_string());
     let nf_instance_id = nf_instance_id.unwrap_or_else(|| "nef-unregistered".to_string());
@@ -1374,6 +1431,7 @@ async fn handle_monitoring_subscription_create_inner(
         &nef_notify_uri,
         &sub.id,
         &nf_instance_id,
+        grant.location_filters(),
     );
     let (southbound, pending) = match &built {
         Some(req) => {
@@ -1448,6 +1506,9 @@ async fn handle_monitoring_subscription_create_inner(
     // TS 29.122: 201 echoes the created MonitoringEventSubscription with its
     // `self` link.
     let mut echoed = data;
+    if let Some(mapped) = grant.mapped_to {
+        echoed["accuracy"] = serde_json::json!(mapped);
+    }
     if let Some(obj) = echoed.as_object_mut() {
         obj.insert("self".to_string(), serde_json::json!(location));
     }
@@ -2445,6 +2506,43 @@ pub async fn refresh_live_subscriptions_at(now: u64) -> RefreshReport {
     refresh_live_subscriptions_with(Arc::new(move || now)).await
 }
 
+/// #2323: at startup, after the state file is restored and the allow-list is
+/// set, remove every subscription granted cell-level location whose owner is no
+/// longer on `nef.cell_location_afs` (`allowed`): its producer leg is
+/// unsubscribed and the AF is told (`cancelInd`), as for a lapsed leg. Without
+/// this a refresh would extend a withdrawn grant for as long as the AF keeps the
+/// subscription. The AF may subscribe again and gets what the policy permits now.
+/// Returns how many were removed.
+fn revoke_withdrawn_cell_grants(allowed: &[String]) -> usize {
+    let (live, pending) = match nef_self().read() {
+        Ok(c) => (c.subscriptions_live(), c.subscriptions_pending()),
+        Err(_) => return 0,
+    };
+    let mut revoked = 0;
+    for sub in live.into_iter().chain(pending) {
+        let still_allowed = sub
+            .owner_id
+            .as_deref()
+            .is_some_and(|id| allowed.iter().any(|a| a == id));
+        if !sub.cell_location || still_allowed {
+            continue;
+        }
+        log::warn!(
+            "monitoring subscription {} (owner {:?}): cell-level location is no longer granted \
+             (not on nef.{}); removed, the AF is told",
+            sub.id,
+            sub.owner_id,
+            location_accuracy::CELL_LOCATION_AFS_KEY,
+        );
+        match &sub.southbound {
+            Some(southbound) => remove_lapsed_leg(&sub.id, southbound),
+            None => remove_and_tell_af(&sub.id),
+        }
+        revoked += 1;
+    }
+    revoked
+}
+
 /// #2128 (R42): remove `sub_id`, whose leg `southbound` lapsed, owing its DELETE
 /// first (#2086): the snapshot that drops the subscription carries the owed
 /// unsubscribe, so a restart in between still sends it.
@@ -2862,6 +2960,7 @@ fn build_southbound_subscribe(
     nef_notify_uri: &str,
     nef_correlation_id: &str,
     nf_instance_id: &str,
+    location_filters: Option<&[&str]>,
 ) -> Option<SouthboundSubscribe> {
     match monitoring_type {
         "LOCATION_REPORTING" | "UE_REACHABILITY" => {
@@ -2870,8 +2969,15 @@ fn build_southbound_subscribe(
             } else {
                 "REACHABILITY_REPORT"
             };
+            let mut event = serde_json::json!({ "type": event_type });
+            // #2323: TS 29.518 Table 6.2.6.2.3-1 `locationFilterList`, only on a
+            // LOCATION_REPORT and only when the grant asks for one; absent, the
+            // AMF reports TA changes only (the body as before).
+            if let Some(filters) = location_filters.filter(|_| event_type == "LOCATION_REPORT") {
+                event["locationFilterList"] = serde_json::json!(filters);
+            }
             let mut subscription = serde_json::json!({
-                "eventList": [ { "type": event_type } ],
+                "eventList": [ event ],
                 "eventNotifyUri": nef_notify_uri,
                 "notifyCorrelationId": nef_correlation_id,
                 "nfId": nf_instance_id,
@@ -3874,6 +3980,7 @@ mod tests {
             c.set_endpoints(None, None, None, None);
             c.set_udm_sdm_uri(None);
             c.set_udr_uri(None);
+            c.set_cell_location_afs(Vec::new());
         }
     }
 
@@ -4431,6 +4538,7 @@ mod tests {
             "http://10.0.0.9:7817/nnef-eventexposure/v1/notify/sub-1",
             "sub-1",
             "nef-instance-1",
+            None,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Amf);
@@ -4455,6 +4563,7 @@ mod tests {
             "http://10.0.0.9:7817/nnef-eventexposure/v1/notify/sub-2",
             "sub-2",
             "nef-instance-1",
+            None,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Amf);
@@ -4473,6 +4582,7 @@ mod tests {
             "http://10.0.0.9:7817/nnef-eventexposure/v1/notify/sub-3",
             "sub-3",
             "nef-instance-1",
+            None,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Udm);
@@ -4508,6 +4618,7 @@ mod tests {
             "http://n/cb",
             "s",
             "nef",
+            None,
         )
         .expect("supported type");
         assert_eq!(
@@ -4523,6 +4634,7 @@ mod tests {
             "http://n/cb",
             "s",
             "nef",
+            None,
         )
         .expect("supported type");
         assert_eq!(req.path, "/nudm-ee/v1/anyUE/ee-subscriptions");
@@ -4535,7 +4647,8 @@ mod tests {
             &SouthboundTarget::Supi("imsi-1".to_string()),
             "http://n/cb",
             "s",
-            "nef"
+            "nef",
+            None
         )
         .is_none());
     }
@@ -5047,6 +5160,302 @@ mod tests {
             .filter(|(m, _, _)| m == method)
             .map(|(_, u, b)| (u.clone(), b.clone()))
             .collect()
+    }
+
+    /// #2323: create a LOCATION_REPORTING subscription with `accuracy` (when
+    /// given) as the caller `caller` verified under OAuth2 (`None`: a request
+    /// with no verified identity), with `nef.cell_location_afs` = `allowed`,
+    /// against a stand-in AMF. Returns the response status, its body, the
+    /// subscribe bodies the AMF saw, and the stored subscription's raw body with
+    /// its `cell_location` flag (`<raw> cell_location=<bool>`).
+    fn create_with_accuracy_2323(
+        accuracy: Option<serde_json::Value>,
+        caller: Option<&str>,
+        allowed: &[&str],
+    ) -> (
+        u16,
+        serde_json::Value,
+        Vec<serde_json::Value>,
+        Option<String>,
+    ) {
+        let _guard = lock_globals();
+        southbound_reconcile::clear_for_test();
+        reset_context();
+        if let Ok(mut c) = nef_self().write() {
+            c.set_cell_location_afs(allowed.iter().map(|a| a.to_string()).collect());
+        }
+        let mut body = valid_monitoring_body();
+        if let Some(accuracy) = accuracy {
+            body["accuracy"] = accuracy;
+        }
+        let mut request = monitoring_request(body);
+        if let Some(caller) = caller {
+            request = verified(request, caller);
+        }
+        let out = as_scs_as(async {
+            let (amf, uri, seen) = producer_2102(
+                SouthboundProducer::Amf,
+                Duration::ZERO,
+                Arc::new(std::sync::atomic::AtomicU16::new(200)),
+            )
+            .await;
+            set_producers(Some(&uri), None);
+            let resp = handle_monitoring_subscription_create(
+                "af1",
+                &request,
+                NorthboundApi::T8MonitoringEvent,
+            )
+            .await;
+            let posts: Vec<serde_json::Value> = requests_2102(&seen, "POST")
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect();
+            amf.stop().await.ok();
+            let echoed: serde_json::Value = resp
+                .http
+                .content
+                .as_deref()
+                .and_then(|c| serde_json::from_str(c).ok())
+                .unwrap_or_default();
+            let stored = echoed["self"]
+                .as_str()
+                .and_then(|l| l.rsplit('/').next())
+                .and_then(|id| nef_self().read().unwrap().subscription_find(id))
+                .map(|sub| format!("{} cell_location={}", sub.raw, sub.cell_location));
+            (resp.status, echoed, posts, stored)
+        });
+        southbound_reconcile::clear_for_test();
+        reset_context();
+        out
+    }
+
+    /// #2323, TS 29.122 Table 5.3.2.1.2-1 `accuracy` = CGI_ECGI from an AF on
+    /// `nef.cell_location_afs`: the AMF subscribe asks for cell changes
+    /// (TS 29.518 Table 6.2.6.2.3-1 `locationFilterList`), so an intra-TA
+    /// handover is reported to it.
+    #[test]
+    fn a_listed_af_gets_the_cell_id_filter_2323() {
+        let (status, echoed, posts, stored) = create_with_accuracy_2323(
+            Some(serde_json::json!("CGI_ECGI")),
+            Some("af-cell"),
+            &["af-cell"],
+        );
+        assert_eq!(status, 201, "{echoed}");
+        assert_eq!(posts.len(), 1);
+        let event = &posts[0]["subscription"]["eventList"][0];
+        assert_eq!(event["type"], "LOCATION_REPORT");
+        assert_eq!(
+            event["locationFilterList"],
+            serde_json::json!(["TAI", "CELL_ID"])
+        );
+        assert_eq!(echoed["accuracy"], "CGI_ECGI");
+        let stored = stored.expect("stored");
+        assert!(
+            stored.contains("CGI_ECGI") && stored.ends_with("cell_location=true"),
+            "{stored}"
+        );
+    }
+
+    /// #2323, TS 29.122 §4.4.2.2.1: CGI_ECGI from a verified AF that is not on
+    /// the list is mapped to TA_RA. The AMF subscribe is the TA-level one, and the
+    /// 201 body and the stored subscription say TA_RA, so the AF is told.
+    #[test]
+    fn an_unlisted_af_is_mapped_to_ta_level_and_told_2323() {
+        for allowed in [&["af-cell"][..], &[]] {
+            let (status, echoed, posts, stored) = create_with_accuracy_2323(
+                Some(serde_json::json!("CGI_ECGI")),
+                Some("af-other"),
+                allowed,
+            );
+            assert_eq!(status, 201, "{echoed}");
+            assert_eq!(posts.len(), 1);
+            let event = &posts[0]["subscription"]["eventList"][0];
+            assert_eq!(event["type"], "LOCATION_REPORT");
+            assert!(event.get("locationFilterList").is_none(), "{event}");
+            assert_eq!(echoed["accuracy"], "TA_RA");
+            let stored = stored.expect("stored");
+            assert!(
+                stored.contains("TA_RA")
+                    && !stored.contains("CGI_ECGI")
+                    && stored.ends_with("cell_location=false"),
+                "{stored}"
+            );
+        }
+    }
+
+    /// #2323: with no verified identity (no northbound auth), the `{scsAsId}`
+    /// path segment is no identity, so even a listed scsAsId gets TA level.
+    #[test]
+    fn an_unverified_caller_is_never_granted_cell_level_2323() {
+        let (status, echoed, posts, _) =
+            create_with_accuracy_2323(Some(serde_json::json!("CGI_ECGI")), None, &["af1"]);
+        assert_eq!(status, 201, "{echoed}");
+        assert!(posts[0]["subscription"]["eventList"][0]
+            .get("locationFilterList")
+            .is_none());
+        assert_eq!(echoed["accuracy"], "TA_RA");
+    }
+
+    /// #2323: without `accuracy`, or with TA_RA, the AMF subscribe body is the
+    /// one before #2323 (no filter: TA changes), even for a listed AF.
+    #[test]
+    fn the_default_subscribe_body_is_unchanged_2323() {
+        for accuracy in [None, Some(serde_json::json!("TA_RA"))] {
+            let (status, echoed, posts, _) =
+                create_with_accuracy_2323(accuracy.clone(), Some("af-cell"), &["af-cell"]);
+            assert_eq!(status, 201, "{echoed}");
+            assert_eq!(
+                posts[0]["subscription"]["eventList"],
+                serde_json::json!([{ "type": "LOCATION_REPORT" }]),
+                "{accuracy:?}"
+            );
+            assert_eq!(echoed.get("accuracy"), accuracy.as_ref());
+        }
+    }
+
+    /// #2323: an `accuracy` that is not a string is refused with 400 before any
+    /// southbound call.
+    #[test]
+    fn a_malformed_accuracy_is_refused_before_the_amf_2323() {
+        let (status, echoed, posts, _) =
+            create_with_accuracy_2323(Some(serde_json::json!(7)), Some("af-cell"), &["af-cell"]);
+        assert_eq!(status, 400, "{echoed}");
+        assert_eq!(echoed["cause"], "OPTIONAL_IE_INCORRECT");
+        assert!(posts.is_empty(), "{posts:?}");
+    }
+
+    /// #2323: a grant withdrawn from `nef.cell_location_afs` is revoked at the
+    /// next start: the subscription is removed, its live leg's DELETE owed, the
+    /// AF told. A still-listed owner keeps its grant, and a TA-level subscription
+    /// (including one from before #2323 whose body asked for CGI_ECGI) is untouched.
+    #[test]
+    fn a_withdrawn_cell_grant_is_revoked_at_start_2323() {
+        let _guard = lock_globals();
+        southbound_reconcile::clear_for_test();
+        reset_context();
+        let add = |owner: &str, cell: bool, leg: Option<&str>| {
+            let mut sub = NefMonitoringSubscription::new(
+                "af1",
+                "LOCATION_REPORTING",
+                "http://127.0.0.1:9/af-2323",
+                r#"{"accuracy":"CGI_ECGI"}"#,
+            )
+            .with_owner_id(Some(owner.to_string()))
+            .with_cell_location(cell);
+            match leg {
+                Some(leg) => {
+                    sub.southbound = Some(SouthboundRef {
+                        producer: SouthboundProducer::Amf,
+                        subscription_id: leg.to_string(),
+                        delete_path: format!("/namf-evts/v1/subscriptions/{leg}"),
+                        producer_base: Some("http://127.0.0.1:9".to_string()),
+                    });
+                    sub.southbound_expiry = Some(now_unix_secs() + 600);
+                }
+                None => {
+                    sub.pending = Some(PendingSouthbound {
+                        producer: SouthboundProducer::Amf,
+                        path: "/namf-evts/v1/subscriptions".to_string(),
+                        body: serde_json::json!({}),
+                        since: now_unix_secs(),
+                    })
+                }
+            }
+            let id = sub.id.clone();
+            nef_self()
+                .read()
+                .unwrap()
+                .subscription_insert(sub)
+                .expect("insert");
+            id
+        };
+        let (kept, revoked) = block_on(async {
+            let kept = [
+                add("af-cell", true, Some("s-kept")),
+                add("af-gone", false, Some("s-ta")),
+            ];
+            let revoked = [
+                add("af-gone", true, Some("s-gone")),
+                add("af-gone", true, None),
+            ];
+            let n = revoke_withdrawn_cell_grants(&["af-cell".to_string()]);
+            assert_eq!(n, 2);
+            (kept, revoked)
+        });
+        let ctx = nef_self();
+        let c = ctx.read().unwrap();
+        for id in &kept {
+            assert!(c.subscription_find(id).is_some(), "{id} kept");
+        }
+        for id in &revoked {
+            assert!(c.subscription_find(id).is_none(), "{id} revoked");
+        }
+        drop(c);
+        let owed: Vec<String> = southbound_reconcile::snapshot()
+            .into_iter()
+            .map(|r| r.subscription_id)
+            .collect();
+        assert_eq!(
+            owed,
+            vec!["s-gone".to_string()],
+            "the live leg's DELETE is owed"
+        );
+        // An empty list revokes the listed owner's grant as well.
+        let n = block_on(async { revoke_withdrawn_cell_grants(&[]) });
+        assert_eq!(n, 1);
+        assert!(nef_self()
+            .read()
+            .unwrap()
+            .subscription_find(&kept[0])
+            .is_none());
+        southbound_reconcile::clear_for_test();
+        reset_context();
+    }
+
+    /// #2323: a subscription persisted before #2323 has no `cell_location` and
+    /// reads as TA level; the flag round-trips.
+    #[test]
+    fn the_cell_grant_persists_and_defaults_to_ta_level_2323() {
+        let sub = NefMonitoringSubscription::new("af1", "LOCATION_REPORTING", "http://a/n", "{}")
+            .with_cell_location(true);
+        let mut json = serde_json::to_value(&sub).unwrap();
+        let back: NefMonitoringSubscription = serde_json::from_value(json.clone()).unwrap();
+        assert!(back.cell_location);
+        json.as_object_mut().unwrap().remove("cell_location");
+        let old: NefMonitoringSubscription = serde_json::from_value(json).unwrap();
+        assert!(!old.cell_location);
+    }
+
+    /// #2323: the filter goes only on a LOCATION_REPORT event.
+    #[test]
+    fn the_filter_is_only_on_a_location_report_2323() {
+        let target = SouthboundTarget::Supi("imsi-001010000000001".to_string());
+        let filters: &[&str] = &["TAI", "CELL_ID"];
+        let loc = build_southbound_subscribe(
+            "LOCATION_REPORTING",
+            &target,
+            "http://n/cb",
+            "s",
+            "nef",
+            Some(filters),
+        )
+        .expect("supported");
+        assert_eq!(
+            loc.body["subscription"]["eventList"][0]["locationFilterList"],
+            serde_json::json!(["TAI", "CELL_ID"])
+        );
+        let reach = build_southbound_subscribe(
+            "UE_REACHABILITY",
+            &target,
+            "http://n/cb",
+            "s",
+            "nef",
+            Some(filters),
+        )
+        .expect("supported");
+        assert!(reach.body["subscription"]["eventList"][0]
+            .get("locationFilterList")
+            .is_none());
     }
 
     fn epoch_2102(v: &serde_json::Value) -> u64 {
@@ -8331,6 +8740,7 @@ mod tests {
                 "http://n/cb",
                 "s",
                 "nef",
+                None,
             )
             .expect("supported type");
             // Path AND body: the AMF carries the identity in the body
