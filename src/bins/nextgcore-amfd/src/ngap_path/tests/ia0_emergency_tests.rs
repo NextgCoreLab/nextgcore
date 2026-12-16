@@ -227,10 +227,21 @@ impl Drop for IntegrityOrder {
 ///
 /// Before #2380 `nia0_permitted` read the registration type alone, and the first UE was
 /// sent a SECURITY MODE COMMAND selecting 5G-IA0.
+///
+/// #2410: the REGISTRATION REJECT #24 is also what a UE with no integrity algorithm in
+/// common with the AMF gets, so the test first pins that NIA0 IS the common algorithm
+/// here: without the order above the first UE would be rejected for an empty
+/// intersection, and the authenticated-session guard would go untested.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_authenticated_emergency_registration_is_not_given_ia0() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
     let _order = IntegrityOrder::set(&[2, 1, 3, 0]);
+    // The AMF's integrity mask, computed as the SECURITY MODE COMMAND path computes it.
+    let amf_int_mask = {
+        let ctx = crate::context::amf_self();
+        let c = ctx.read().unwrap_or_else(|e| e.into_inner());
+        super::super::algorithm_order_to_mask(&c.integrity_order, 0x0E)
+    };
     let supi = "imsi-999700000002380";
     let (_ausf, ausf_port) = confirming_ausf("AUTHENTICATION_SUCCESS", supi).await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
@@ -256,6 +267,14 @@ async fn an_authenticated_emergency_registration_is_not_given_ia0() {
             s.amf_ue.ue_security_capability.ea = 0x80; // 5G-EA0
             s.amf_ue.ue_security_capability.ia = ue_ia;
         });
+        assert_eq!(
+            nas_security::select_integrity_algorithm(
+                super::super::wire_caps_to_mask(ue_ia),
+                amf_int_mask
+            ),
+            Some(smc_algorithms.map_or(0, |a| a & 0x0F)),
+            "{what}: precondition, the integrity algorithm the AMF's selector picks"
+        );
         // As `handle_registration_request_nas` records an emergency registration: not
         // authenticated until the AUSF confirms.
         server.emergency.handle_emergency_registration(id, false);
