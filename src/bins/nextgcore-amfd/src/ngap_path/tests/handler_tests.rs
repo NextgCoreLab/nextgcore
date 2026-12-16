@@ -5171,7 +5171,9 @@ fn deciphered_registration_accept(
 }
 
 /// The decoded REGISTRATION ACCEPT of a plain 5GMM message.
-fn registration_accept_of_plain(plain: &[u8]) -> nextgcore_nas::fiveg::message::RegistrationAccept {
+pub(super) fn registration_accept_of_plain(
+    plain: &[u8],
+) -> nextgcore_nas::fiveg::message::RegistrationAccept {
     use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
     match parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(plain)) {
         Ok(FiveGmmMessage::RegistrationAccept(a)) => a,

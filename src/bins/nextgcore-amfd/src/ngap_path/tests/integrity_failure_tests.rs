@@ -179,7 +179,7 @@ fn authentication_response() -> Vec<u8> {
     nas
 }
 
-fn protect_uplink(ue: &AmfUe, plain: &[u8], sht: u8, count: u32) -> Vec<u8> {
+pub(super) fn protect_uplink(ue: &AmfUe, plain: &[u8], sht: u8, count: u32) -> Vec<u8> {
     let ciphered = matches!(
         sht,
         security_header::INTEGRITY_PROTECTED_AND_CIPHERED
@@ -214,7 +214,7 @@ fn protect_uplink(ue: &AmfUe, plain: &[u8], sht: u8, count: u32) -> Vec<u8> {
     out
 }
 
-fn ue_reads(ue: &AmfUe, nas: &[u8]) -> Vec<u8> {
+pub(super) fn ue_reads(ue: &AmfUe, nas: &[u8]) -> Vec<u8> {
     match nas[1] {
         security_header::PLAIN_NAS_MESSAGE => nas.to_vec(),
         security_header::INTEGRITY_PROTECTED
@@ -2038,7 +2038,7 @@ fn emergency_only_session_ies_keep_the_emergency_session_at_most() {
 /// them -- the UECM registration, the am-data (one S-NSSAI), an SDM subscription
 /// `sub-new`, an AM policy association `am-new` and a UE policy association `ue-new` --
 /// and records `METHOD URI` of every request in arrival order.
-async fn registering_udm_and_pcf() -> (
+pub(super) async fn registering_udm_and_pcf() -> (
     nextgcore_sbi::server::SbiServer,
     u16,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -2112,10 +2112,10 @@ async fn registering_udm_and_pcf_refusing(
 
 /// Points the AMF's PCF calls at a stand-in while held. The variables are
 /// `SMF_ENV_LOCK`'s (#1933), so it is taken under `SmfEnvGuard`.
-struct PcfEnv;
+pub(super) struct PcfEnv;
 
 impl PcfEnv {
-    fn set(port: u16) -> Self {
+    pub(super) fn set(port: u16) -> Self {
         std::env::set_var("PCF_SBI_ADDR", "127.0.0.1");
         std::env::set_var("PCF_SBI_PORT", port.to_string());
         Self

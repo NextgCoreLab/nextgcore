@@ -6581,6 +6581,14 @@ impl NgapServer {
         // "In case of authentication success the AMF will send a NAS SMC selecting algorithms
         // with a non-NULL integrity algorithm". Returns false for a non-emergency
         // registration, which is the overwhelming majority and needs no branch.
+        //
+        // #2391: and the NAS context is no longer an unauthenticated emergency one. A UE
+        // whose emergency registration went on unauthenticated can authenticate later on
+        // the same context (it registers again on its connection, or its 5GMM-IDLE
+        // request fails its integrity check, #2370). Left set, the flag kept the
+        // Allowed NSSAI out of its Accept, its registration away from the UDM, PCF and
+        // NSACF, and its NGAP UE security capabilities null.
+        state.amf_ue.unauthenticated_emergency = false;
         if self.emergency.mark_authenticated(amf_ue_ngap_id) {
             log::info!(
                 "EMERGENCY registration for UE {amf_ue_ngap_id} is AUTHENTICATED: it keeps the \

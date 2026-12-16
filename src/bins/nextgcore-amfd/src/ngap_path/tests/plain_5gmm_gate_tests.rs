@@ -42,7 +42,7 @@ fn hxres_star() -> [u8; 16] {
 /// and AUTHENTICATION_SUCCESS for each confirmation. The confirmation names no SUPI, so
 /// the AMF takes it from the null-scheme SUCI and every UE here keeps its own. Keep the
 /// server alive.
-async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, u16) {
+pub(super) async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, u16) {
     use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     let vector = serde_json::json!({
@@ -137,7 +137,7 @@ fn suci(n: u8) -> [u8; 13] {
 /// A plain initial REGISTRATION REQUEST (TS 24.501 §8.2.6) identified by [`suci`]`(n)`:
 /// 5GS registration type "initial registration" with follow-on request, ngKSI 7 (no
 /// key available), the UE security capability 5G-EA0..3 / 5G-IA0..3.
-fn registration_request(n: u8) -> Vec<u8> {
+pub(super) fn registration_request(n: u8) -> Vec<u8> {
     let mut nas = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
@@ -164,7 +164,7 @@ fn initial_ue_message(ran_ue_ngap_id: u32, nas: Vec<u8>) -> Vec<u8> {
 }
 
 /// The AUTHENTICATION RESPONSE carrying [`RES_STAR`] (IEI 0x2D, TLV).
-fn authentication_response() -> Vec<u8> {
+pub(super) fn authentication_response() -> Vec<u8> {
     let mut nas = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,

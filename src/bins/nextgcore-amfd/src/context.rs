@@ -5179,7 +5179,8 @@ pub struct AmfUe {
     /// This UE is EMERGENCY REGISTERED without a successful primary authentication run
     /// (#361, TS 33.501 §10.2.2).
     ///
-    /// Set only by `ngap_path::continue_unauthenticated_emergency_registration`. Everything
+    /// Set only by `ngap_path::continue_unauthenticated_emergency_registration`, and cleared
+    /// when 5G-AKA succeeds on the context (#2391). Everything
     /// that must behave differently for such a session reads THIS field: the Registration
     /// Accept sets "Emergency registered" and omits the Allowed NSSAI (TS 23.502 §4.12.2.3),
     /// `complete_registration` skips the UDM/PCF/NSACF calls (same clause: "the AMF shall not

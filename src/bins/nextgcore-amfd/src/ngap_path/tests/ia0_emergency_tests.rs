@@ -293,3 +293,202 @@ async fn an_authenticated_emergency_registration_is_not_given_ia0() {
         server.forget_ue(id);
     }
 }
+
+/// The 5GMM message type of the downlink NAS message `nas`, plain or under 5G-EA0.
+fn downlink_type(nas: &[u8]) -> u8 {
+    if nas[1] == security_header::PLAIN_NAS_MESSAGE {
+        nas[2]
+    } else {
+        nas[9]
+    }
+}
+
+/// **#2391.** A UE whose emergency registration went on unauthenticated (TS 33.501
+/// §10.2.2.2) later authenticates on the same NAS context: it registers for normal
+/// services on its connection, with its SUCI, and the AMF runs 5G-AKA, which succeeds now
+/// that the AUSF answers. That context is no longer an
+/// unauthenticated emergency one, so nothing keyed on `AmfUe::unauthenticated_emergency`
+/// applies to it: the SECURITY MODE COMMAND selects a non-null integrity algorithm, the
+/// registration goes to the UDM and the PCF, and the Registration Accept's Initial Context
+/// Setup carries an Allowed NSSAI.
+///
+/// Before #2391 the flag was set by the unauthenticated registration and never cleared,
+/// so this registration skipped the UDM, the PCF and the NSACF and got no Allowed NSSAI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_context_that_authenticates_is_no_longer_unauthenticated() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guami = ServeOneGuami::install();
+    // SmfEnvGuard before the AUSF lock, the documented order.
+    let (_nf, nf_port, seen) = super::integrity_failure_tests::registering_udm_and_pcf().await;
+    let _env = super::SmfEnvGuard::acquire(nf_port).await;
+    let _pcf = super::integrity_failure_tests::PcfEnv::set(nf_port);
+    // Held with no AUSF set first: "cannot obtain authentication vector".
+    let _ausf_lock = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    let (_ausf, ausf_port) = super::plain_5gmm_gate_tests::authenticating_ausf().await;
+    let mut server = capturing_ngap_server().await;
+    server
+        .emergency
+        .set_policy(crate::emergency::allow_unauthenticated_emergency());
+    server.udm_override = Some(("127.0.0.1".to_string(), nf_port));
+
+    let (id, ran) = (23_910_001u64, 2_391_001u32);
+    // Phase 1: the unauthenticated emergency registration, as in the test above.
+    let mut request = vec![
+        0x7E,
+        0x00,
+        message_type::REGISTRATION_REQUEST,
+        crate::gmm_build::registration_type::EMERGENCY,
+    ];
+    let suci = [
+        0x01, 0x99, 0xF9, 0x07, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x91,
+    ];
+    request.extend_from_slice(&(suci.len() as u16).to_be_bytes());
+    request.extend_from_slice(&suci);
+    let mut ue = UeNasContext::new(id, ran, ASSOC, false);
+    ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
+    server.ue_auth_state.insert(id, ue);
+    server
+        .handle_registration_request_nas(ASSOC, id, ran, &request, false)
+        .await
+        .expect("Registration Request handled");
+    let mut complete = vec![0x7E, 0x00, message_type::SECURITY_MODE_COMPLETE, 0x77];
+    complete.extend_from_slice(&(IMEISV.len() as u16).to_be_bytes());
+    complete.extend_from_slice(&IMEISV);
+    for nas in [
+        under_ia0(
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            0,
+            &complete,
+        ),
+        under_ia0(
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            1,
+            &[0x7E, 0x00, message_type::REGISTRATION_COMPLETE],
+        ),
+    ] {
+        server
+            .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, &nas))
+            .await
+            .expect("handled");
+    }
+    let state = server.ue_auth_state.get(id).expect("the UE");
+    assert!(
+        state.registered && state.amf_ue.unauthenticated_emergency,
+        "precondition: registered for emergency services, unauthenticated"
+    );
+    assert!(server.emergency.is_unauthenticated_emergency(id));
+    take_sent_ngap(&mut server);
+    seen.lock().expect("seen").clear();
+
+    // Phase 2: the AUSF answers now. The UE registers for normal services on its
+    // connection, under its current (5G-IA0) context.
+    std::env::set_var("AUSF_SBI_ADDR", "127.0.0.1");
+    std::env::set_var("AUSF_SBI_PORT", ausf_port.to_string());
+    let initial = super::plain_5gmm_gate_tests::registration_request(91);
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(
+                id,
+                ran,
+                &under_ia0(
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                    2,
+                    &initial,
+                ),
+            ),
+        )
+        .await
+        .expect("handled");
+    let sent = downlink_nas(&mut server);
+    assert_eq!(
+        sent.iter().map(|n| downlink_type(n)).collect::<Vec<_>>(),
+        vec![message_type::AUTHENTICATION_REQUEST],
+        "the AMF authenticates the UE: {sent:02x?}"
+    );
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(
+                id,
+                ran,
+                &under_ia0(
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                    3,
+                    &super::plain_5gmm_gate_tests::authentication_response(),
+                ),
+            ),
+        )
+        .await
+        .expect("handled");
+    let sent = downlink_nas(&mut server);
+    let [smc] = sent.as_slice() else {
+        panic!("one SECURITY MODE COMMAND: {sent:02x?}");
+    };
+    assert_eq!(downlink_type(smc), message_type::SECURITY_MODE_COMMAND);
+    assert_ne!(
+        smc[10] & 0x0F,
+        0,
+        "a non-null integrity algorithm: {smc:02x?}"
+    );
+    let state = server.ue_auth_state.get(id).expect("the UE");
+    assert!(
+        !state.amf_ue.unauthenticated_emergency,
+        "5G-AKA succeeded: the context is authenticated"
+    );
+    assert!(!server.emergency.is_unauthenticated_emergency(id));
+
+    let secured = state.amf_ue;
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(
+                id,
+                ran,
+                &super::integrity_failure_tests::protect_uplink(
+                    &secured,
+                    &complete,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                    0,
+                ),
+            ),
+        )
+        .await
+        .expect("handled");
+    let calls = seen.lock().expect("seen").clone();
+    for step in [
+        "/nudm-uecm/",
+        "/nudm-sdm/",
+        "POST /npcf-am-policy-control/v1/policies",
+    ] {
+        assert!(
+            calls.iter().any(|c| c.contains(step)),
+            "the registration reaches {step}: {calls:?}"
+        );
+    }
+    // The gNB holds the UE's context from the emergency registration, so the Accept
+    // goes in a Downlink NAS Transport; in an Initial Context Setup otherwise.
+    let accepts: Vec<Vec<u8>> = take_sent_ngap(&mut server)
+        .iter()
+        .filter_map(|(_, pdu)| match decode_sent(pdu) {
+            Sent::DownlinkNas { nas_pdu, .. } => Some(nas_pdu),
+            _ => super::handler_tests::decode_ics(pdu).and_then(|ics| ics.nas_pdu),
+        })
+        .collect();
+    let [accept] = accepts.as_slice() else {
+        panic!("one Registration Accept: {accepts:02x?}");
+    };
+    let plain = super::integrity_failure_tests::ue_reads(&secured, accept);
+    assert_eq!(plain[2], message_type::REGISTRATION_ACCEPT, "{plain:02x?}");
+    assert!(
+        super::handler_tests::registration_accept_of_plain(&plain)
+            .allowed_nssai
+            .is_some(),
+        "the Registration Accept carries the Allowed NSSAI: {plain:02x?}"
+    );
+    std::env::remove_var("AUSF_SBI_ADDR");
+    std::env::remove_var("AUSF_SBI_PORT");
+    server.forget_ue(id);
+}
