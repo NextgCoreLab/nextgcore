@@ -1399,10 +1399,11 @@ pub struct UeNasContext {
     /// clear, so until the UE has authenticated nothing ties the request to that context:
     /// the stored context, its sessions and its emergency context stay where they are, and
     /// this copy is hidden from every lookup by SUPI, 5G-GUTI, 5G-S-TMSI, GPSI or PEI
-    /// ([`UeNasContext::is_provisional`]). Once the AUSF confirms the subscriber, the stored
-    /// context's sessions move here and it is removed ([`NgapServer::adopt_idle_context`]);
-    /// if the authentication fails, this copy is discarded
-    /// ([`NgapServer::discard_provisional_context`]).
+    /// ([`UeNasContext::is_provisional`]). Once the UE has authenticated AND completed
+    /// the security mode control on this connection, the stored context's sessions move
+    /// here and it is removed ([`NgapServer::commit_provisional_context`]); if either
+    /// procedure fails or times out, or the connection ends first, this copy is
+    /// discarded ([`NgapServer::discard_provisional_context`]).
     pending_idle_move: Option<u64>,
 }
 
@@ -1542,6 +1543,126 @@ pub(crate) fn ue_census(store: &crate::ue_store::UeStore<UeNasContext>) -> (usiz
     (registered, connected)
 }
 
+/// #2370 review R2 B1 (coordinator round 3): the commit of a provisional copy onto the
+/// LIVE stored context `live`. From `copy` comes only what belongs to the new connection
+/// and to the procedure that ran on it:
+/// - the connection: AMF and RAN UE NGAP IDs, association, CM state, location, the
+///   Initial Context Setup and reachability state, and the gNB-side RAN UE entry;
+/// - the procedure: the authentication and security mode control state (timers,
+///   counters, the 5GMM state machine, the secure exchange, the request being served);
+/// - what this request presented in clear (TS 24.501 §4.4.6): the registration type, the
+///   UE security capability, the 5GMM capability, the UE network capability, the SUCI;
+/// - the new 5G NAS security context: KAMF, the NAS keys and algorithms, the COUNTs and
+///   their replay state, ngKSI, ABBA, the authentication vector, K_gNB and NH.
+///
+/// Everything else is the live context's: the subscription data, the policy
+/// associations and SDM subscription, the 5G-GUTIs, PEI/IMEISV (read again from the
+/// SECURITY MODE COMPLETE after the commit), the takeover and RACS state. The
+/// rollback snapshot and the provisional marker are cleared.
+fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
+    let UeNasContext {
+        amf_ue: c,
+        auth_ctx_id,
+        ran_ue_ngap_id,
+        association_id,
+        suci,
+        autn,
+        pei_requested,
+        auth_failure_count,
+        retx,
+        reachability,
+        mobile_reachable_expired,
+        cm_idle,
+        left_cm_idle,
+        gmm_fsm,
+        initial_context_setup_request_sent,
+        initial_context_setup_response_received,
+        ics_requested_psis,
+        registration_accept_sent,
+        registration_session_ies,
+        registration_follow_on,
+        release_after_registration,
+        location_evaluated,
+        secure_exchange,
+        emergency_service_request,
+        ..
+    } = copy;
+    live.auth_ctx_id = auth_ctx_id;
+    live.ran_ue_ngap_id = ran_ue_ngap_id;
+    live.association_id = association_id;
+    live.suci = suci;
+    live.autn = autn;
+    live.pei_requested = pei_requested;
+    live.auth_failure_count = auth_failure_count;
+    live.retx = retx;
+    live.reachability = reachability;
+    live.mobile_reachable_expired = mobile_reachable_expired;
+    live.cm_idle = cm_idle;
+    live.left_cm_idle = left_cm_idle;
+    live.gmm_fsm = gmm_fsm;
+    live.initial_context_setup_request_sent = initial_context_setup_request_sent;
+    live.initial_context_setup_response_received = initial_context_setup_response_received;
+    live.ics_requested_psis = ics_requested_psis;
+    live.registration_accept_sent = registration_accept_sent;
+    live.registration_session_ies = registration_session_ies;
+    live.registration_follow_on = registration_follow_on;
+    live.release_after_registration = release_after_registration;
+    live.location_evaluated = location_evaluated;
+    live.secure_exchange = secure_exchange;
+    live.emergency_service_request = emergency_service_request;
+    live.reauth_rollback = None;
+    live.pending_idle_move = None;
+
+    let u = &mut live.amf_ue;
+    // The connection.
+    u.id = c.id;
+    u.nas = c.nas.clone();
+    u.gnb_ostream_id = c.gnb_ostream_id;
+    u.nr_tai = c.nr_tai.clone();
+    u.nr_cgi = c.nr_cgi.clone();
+    u.ue_location_timestamp = c.ue_location_timestamp;
+    u.ran_ue_id = c.ran_ue_id;
+    u.ran_ue_holding_id = c.ran_ue_holding_id;
+    u.t3560_running = c.t3560_running;
+    // What this request presented in clear.
+    u.suci = c.suci.clone();
+    u.registration_type = c.registration_type;
+    u.nas_message_type = c.nas_message_type;
+    u.ue_security_capability = c.ue_security_capability.clone();
+    u.ue_network_capability = c.ue_network_capability.clone();
+    u.gmm_capability = c.gmm_capability.clone();
+    u.requested_nssai = c.requested_nssai.clone();
+    // The new 5G NAS security context.
+    u.security_context_available = c.security_context_available;
+    u.mac_failed = c.mac_failed;
+    u.can_restore_context = c.can_restore_context;
+    u.memento = c.memento.clone();
+    u.confirmation_for_5g_aka = c.confirmation_for_5g_aka.clone();
+    u.rand = c.rand;
+    u.autn = c.autn.clone();
+    u.xres_star = c.xres_star;
+    u.hxres_star = c.hxres_star;
+    u.abba = c.abba;
+    u.abba_len = c.abba_len;
+    u.kamf = c.kamf;
+    u.auth_result = c.auth_result;
+    u.knas_int = c.knas_int;
+    u.knas_enc = c.knas_enc;
+    u.dl_count = c.dl_count;
+    u.ul_count = c.ul_count;
+    u.use_nextgcore_nas_security = c.use_nextgcore_nas_security;
+    u.ul_count_established = c.ul_count_established;
+    u.kgnb = c.kgnb;
+    u.nhcc = c.nhcc;
+    u.nh = c.nh;
+    u.selected_enc_algorithm = c.selected_enc_algorithm;
+    u.selected_int_algorithm = c.selected_int_algorithm;
+    u.nas_tsc = c.nas_tsc;
+    u.nas_ksi = c.nas_ksi;
+    u.nas_ue_tsc = c.nas_ue_tsc;
+    u.nas_ue_ksi = c.nas_ue_ksi;
+}
+
 impl crate::ue_store::UeIdentity for UeNasContext {
     fn amf_ue(&self) -> &AmfUe {
         &self.amf_ue
@@ -1559,8 +1680,9 @@ impl crate::ue_store::UeIdentity for UeNasContext {
 impl UeNasContext {
     /// #2370 review R2 B1: a provisional copy made for an authentication on a new
     /// connection ([`UeNasContext::pending_idle_move`]). It carries the identity of the
-    /// context it stands in for, so it is not the UE until the authentication succeeds:
-    /// identity lookups, event reports, the census and the context store skip it.
+    /// context it stands in for, so it is not the UE until the authentication and the
+    /// security mode control succeed: identity lookups, event reports, the census and
+    /// the context store skip it.
     pub(crate) fn is_provisional(&self) -> bool {
         self.pending_idle_move.is_some()
     }
@@ -6479,29 +6601,10 @@ impl NgapServer {
         };
         state.amf_ue.supi = Some(supi.clone());
 
-        // #2370 review R2 B1: the UE authenticated as the subscriber of the context its
-        // provisional copy stood in for, so that context is the UE's now and moves here.
-        if let Some(old_id) = state.pending_idle_move.take() {
-            if !self.adopt_idle_context(old_id, amf_ue_ngap_id, &supi) {
-                // Nothing left to resume: the UE registers afresh (#9, TS 24.501
-                // §5.5.1.2.5 / §5.6.1.5), and the copy is discarded.
-                let reject = if state.emergency_service_request.is_some() {
-                    gmm_build::build_service_reject(
-                        GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
-                        None,
-                    )
-                } else {
-                    gmm_build::build_registration_reject(
-                        GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
-                    )
-                };
-                state.pending_idle_move = Some(old_id);
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
-                return Ok(());
-            }
-        }
+        // #2370 review R2 B1: a provisional copy stays one until the security mode control
+        // on this connection completes (`commit_provisional_context`); a SECURITY MODE
+        // REJECT or T3560 until then discards it like a failed authentication. The #774
+        // supersede below waits for that commit too.
 
         // #774: an initial registration of a GENUINE UE supersedes whatever this AMF
         // still holds for the subscriber. Done here, at the first point the UE is proven
@@ -6509,7 +6612,9 @@ impl NgapServer {
         // costs the real subscriber its sessions. Authentication is started only from a
         // registration, and `registration_type` is written from each request, so this
         // test is "this authentication belongs to an initial registration".
-        if state.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL {
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL
+            && !state.is_provisional()
+        {
             self.supersede_earlier_registration(
                 association_id,
                 amf_ue_ngap_id,
@@ -6902,6 +7007,17 @@ impl NgapServer {
             let registration = extract_nas_message_container(nas)
                 .is_some_and(|m| m.get(2) == Some(&message_type::REGISTRATION_REQUEST));
             if !registration {
+                if !self
+                    .commit_provisional_context(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        true,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
                 return self
                     .resume_emergency_service_request(
                         association_id,
@@ -7024,6 +7140,15 @@ impl NgapServer {
                      parseable RegistrationRequest for UE {amf_ue_ngap_id}"
                 );
             }
+        }
+
+        // #2370 review R2 B1: past the anti-bidding-down check, the security mode control
+        // has completed; a provisional copy's context is the UE's from here.
+        if !self
+            .commit_provisional_context(association_id, amf_ue_ngap_id, ran_ue_ngap_id, false)
+            .await?
+        {
+            return Ok(());
         }
 
         // Applied IN PLACE (#570): this used `ue_auth_state.get`, which returns a
@@ -8891,8 +9016,8 @@ impl NgapServer {
             log::warn!(
                 "Registration Request from CM-IDLE (UE {old_id}): integrity check failed; \
                  the UE is authenticated as {amf_ue_ngap_id} on a provisional copy of that \
-                 context, which is left untouched until the authentication succeeds \
-                 (TS 24.501 §4.4.4.3, §4.4.6)"
+                 context, which is left untouched until the authentication and the \
+                 security mode control succeed (TS 24.501 §4.4.4.3, §4.4.6)"
             );
             self.hold_provisional_idle_context(
                 old_id,
@@ -9054,39 +9179,183 @@ impl NgapServer {
     }
 
     /// #2370 review R2 B1: the provisional copy on `amf_ue_ngap_id` authenticated as
-    /// `supi`. The context it stood in for, `old_id`, is that subscriber's, so it is the
-    /// UE's: it is removed and its sessions and emergency context move to this
-    /// connection, as for a verified request (`move_idle_context`). False, with nothing
-    /// changed, when `old_id` no longer holds a registered context of `supi` (it was
-    /// deregistered while the authentication ran).
-    fn adopt_idle_context(&mut self, old_id: u64, amf_ue_ngap_id: u64, supi: &str) -> bool {
-        let held = self
+    /// `supi` and completed the security mode control on its connection. The context it
+    /// stood in for, `old_id`, is that subscriber's, so it is the UE's: it is removed and
+    /// its sessions and emergency context move to this connection, as for a verified
+    /// request (`move_idle_context`). Its own N2 connection, if it was CM-CONNECTED on
+    /// another one, is released now and not before (TS 38.413 §8.3.3.1: "release of the
+    /// old UE-associated logical NG-connection when the UE has initiated the
+    /// establishment of a new UE-associated logical NG-connection"). False, with nothing
+    /// changed, when `old_id` no longer holds a registered context of `supi`: it was
+    /// deregistered, or another connection's copy took it over, while this one ran.
+    ///
+    /// `answers_page`: a REGISTRATION REQUEST answers a page running for the context as
+    /// a verified one does (#1102, TS 24.501 §5.6.2.2.1), marked before the sessions
+    /// move. A SERVICE REQUEST takes its page where it is served.
+    async fn adopt_idle_context(
+        &mut self,
+        old_id: u64,
+        amf_ue_ngap_id: u64,
+        supi: &str,
+        answers_page: bool,
+    ) -> bool {
+        let Some(old) = self
             .ue_auth_state
             .get(old_id)
-            .is_some_and(|s| s.registered && s.amf_ue.supi.as_deref() == Some(supi));
-        if !held {
+            .filter(|s| s.registered && s.amf_ue.supi.as_deref() == Some(supi))
+        else {
             log::warn!(
                 "UE {amf_ue_ngap_id} authenticated as {supi}, but UE {old_id}, whose context \
                  it stood in for, no longer holds a registered context of that subscriber"
             );
             return false;
+        };
+        if answers_page {
+            let g = &old.amf_ue.current_guti;
+            let answered = {
+                let ctx = crate::context::amf_self();
+                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+                guard.paging_mark_answered_by_s_tmsi(
+                    g.amf_set_id,
+                    g.amf_pointer,
+                    g.tmsi,
+                    amf_ue_ngap_id,
+                )
+            };
+            if let Some(p) = &answered {
+                clear_session_paging(p);
+                log::info!(
+                    "UE {old_id}: the Registration Request answers its page (PSI {:?}), PAGING \
+                     stopped",
+                    p.pdu_session_id
+                );
+            }
         }
+        let Some(copy) = self.ue_auth_state.get(amf_ue_ngap_id) else {
+            return false;
+        };
+        // The LIVE stored context is the UE's: what changed in it while the UE
+        // authenticated (an SDM data change, a PCF's termination, a GUTI, an
+        // association) stays. Only this connection's state and the security context
+        // the procedure established come from the copy (`take_connection_and_security`).
+        let mut live = old.clone();
+        take_connection_and_security(&mut live, copy);
         self.ue_auth_state.remove(old_id);
+        self.ue_auth_state.insert(amf_ue_ngap_id, live);
         self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
         log::info!(
-            "[{supi}] authenticated: the context of UE {old_id} moves to UE {amf_ue_ngap_id} \
-             (TS 24.501 §4.4.4.3)"
+            "[{supi}] authenticated and secured: the context of UE {old_id} moves to UE \
+             {amf_ue_ngap_id} (TS 24.501 §4.4.4.3)"
         );
+        let new_leg = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
+        // The gNB reuses a RAN UE NGAP ID once it has dropped the connection that held
+        // it; then the old connection is already gone there (as in #774's supersede).
+        if !old.cm_idle && new_leg != Some((old.association_id, old.ran_ue_ngap_id)) {
+            match crate::ngap_asn1::build_ue_context_release_command_asn1(
+                old_id,
+                old.ran_ue_ngap_id,
+                ngap_handler::cause_group::RADIO_NETWORK,
+                ngap_handler::radio_network_cause::RELEASE_DUE_TO_5GC_GENERATED_REASON,
+            ) {
+                Some(cmd) => {
+                    self.note_release_command(old.association_id, old_id, old.ran_ue_ngap_id);
+                    match self.send_to_association(old.association_id, &cmd).await {
+                        Ok(()) => log::info!(
+                            "[{supi}] the old N2 connection of UE {old_id} is released \
+                             (TS 38.413 §8.3.3.1)"
+                        ),
+                        Err(e) => log::warn!(
+                            "[{supi}] UE Context Release Command for the old connection of \
+                             UE {old_id} not sent: {e}"
+                        ),
+                    }
+                }
+                None => log::warn!(
+                    "[{supi}] UE Context Release Command for UE {old_id} could not be built"
+                ),
+            }
+        }
         true
+    }
+
+    /// #2370 review R2 B1: a SECURITY MODE COMPLETE on `amf_ue_ngap_id` that passed the
+    /// integrity check under the security context the authentication created. If the
+    /// context there is a provisional copy, the UE has now authenticated and secured
+    /// this connection, so the context the copy stood in for becomes the UE's here
+    /// ([`Self::adopt_idle_context`]); an INITIAL registration then supersedes what
+    /// else this AMF holds for the subscriber (#774), as a verified one does at
+    /// authentication. If that context is gone, nothing is resumed: the UE is rejected
+    /// with #9 (TS 24.501 §5.5.1.2.5, §5.6.1.5) and the copy discarded. True when the
+    /// procedure goes on.
+    async fn commit_provisional_context(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        service_request: bool,
+    ) -> Result<bool> {
+        let Some((old_id, supi, initial)) = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.pending_idle_move.map(|old| {
+                    (
+                        old,
+                        s.amf_ue.supi.clone().unwrap_or_default(),
+                        s.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL,
+                    )
+                })
+            })
+            .flatten()
+        else {
+            return Ok(true);
+        };
+        if self
+            .adopt_idle_context(old_id, amf_ue_ngap_id, &supi, !service_request)
+            .await
+        {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.pending_idle_move = None);
+            // #686 PR 2: as on the verified path, a taken-over UE's peers learn of this
+            // AMF before the update goes on (a SERVICE REQUEST does this where served).
+            if !service_request {
+                self.complete_takeover(
+                    amf_ue_ngap_id,
+                    ue_context_takeover::TakeoverVia::Registration,
+                );
+            }
+            if initial && !service_request {
+                self.supersede_earlier_registration(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    &supi,
+                )
+                .await;
+            }
+            return Ok(true);
+        }
+        let reject = if service_request {
+            gmm_build::build_service_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork, None)
+        } else {
+            gmm_build::build_registration_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork)
+        };
+        self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
+            .await?;
+        Ok(false)
     }
 
     /// #2370 review R2 B1: true when `amf_ue_ngap_id` holds a provisional copy and the
     /// uplink 5GMM message `message_type` is to be discarded. The copy exists only for
-    /// the authentication ([`UeNasContext::pending_idle_move`]), so its connection is
-    /// answered with nothing but that procedure's AUTHENTICATION RESPONSE or
-    /// AUTHENTICATION FAILURE. Anything else (a DEREGISTRATION REQUEST, say) would act
-    /// on the identity and associations of the context the copy stands in for, on the
-    /// word of a sender that has not authenticated.
+    /// the authentication and the security mode control that commit it
+    /// ([`UeNasContext::pending_idle_move`]), so its connection is answered with
+    /// nothing but those procedures' AUTHENTICATION RESPONSE, AUTHENTICATION FAILURE,
+    /// SECURITY MODE REJECT and SECURITY MODE COMPLETE (one failing the integrity check
+    /// never gets further: the plain gate and `handle_integrity_check_failure` discard
+    /// it). Anything else (a DEREGISTRATION REQUEST, say) would act on
+    /// the identity and associations of the context the copy stands in for, on the word
+    /// of a sender that has not authenticated.
     fn provisional_discards(&self, amf_ue_ngap_id: u64, message_type: u8) -> bool {
         let provisional = self
             .ue_auth_state
@@ -9095,7 +9364,10 @@ impl NgapServer {
         if !provisional
             || matches!(
                 message_type,
-                message_type::AUTHENTICATION_RESPONSE | message_type::AUTHENTICATION_FAILURE
+                message_type::AUTHENTICATION_RESPONSE
+                    | message_type::AUTHENTICATION_FAILURE
+                    | message_type::SECURITY_MODE_REJECT
+                    | message_type::SECURITY_MODE_COMPLETE
             )
         {
             return false;
@@ -9103,12 +9375,13 @@ impl NgapServer {
         log::warn!(
             "NAS message (type 0x{message_type:02x}) from UE {amf_ue_ngap_id} while it \
              authenticates on a provisional context: discarded, only the authentication's \
-             answer is processed until it succeeds"
+             and the security mode control's answers are processed until they succeed"
         );
         true
     }
 
-    /// #2370 review R2 B1: end a provisional copy whose authentication did not succeed.
+    /// #2370 review R2 B1: end a provisional copy whose authentication or security mode
+    /// control did not succeed (a reject, T3560, the connection's release).
     /// The context it stood in for was never touched, so nothing is put back: the copy
     /// is dropped (with an emergency context an EMERGENCY request created for it), and
     /// its connection's id is kept as contextless for the release that follows (#758).
@@ -9125,8 +9398,8 @@ impl NgapServer {
         self.emergency.release_emergency(amf_ue_ngap_id);
         self.remember_contextless_ue_id(state.association_id, amf_ue_ngap_id, state.ran_ue_ngap_id);
         log::info!(
-            "UE {amf_ue_ngap_id}: the authentication did not succeed; UE {}, whose context it \
-             stood in for, is unchanged (TS 24.501 §4.4.4.3)",
+            "UE {amf_ue_ngap_id}: the authentication or security mode control did not \
+             succeed; UE {}, whose context it stood in for, is unchanged (TS 24.501 §4.4.4.3)",
             state.pending_idle_move.unwrap_or_default()
         );
         true
@@ -9312,7 +9585,8 @@ impl NgapServer {
     /// failed the integrity check and was served after security mode control
     /// ([`Self::resume_emergency_service_request`]). Only that session is set up from a
     /// page; `sr_ies` already release every other one. Its context and sessions moved to
-    /// this connection when the request arrived, so the move below finds nothing left
+    /// this connection when the SECURITY MODE COMPLETE committed it
+    /// ([`Self::commit_provisional_context`]), so the move below finds nothing left
     /// under `old_id`; and K_gNB comes from the uplink NAS COUNT of the SECURITY MODE
     /// COMPLETE, the most recent one (TS 33.501 §6.8.1.2.2).
     #[allow(clippy::too_many_arguments)]

@@ -887,6 +887,7 @@ async fn smc_bad_mac_discarded_and_registration_request_recovers_through_new_smc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
     crate::context::amf_context_init(64, 1024, 4096);
@@ -909,8 +910,32 @@ async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
             canary,
             true,
         );
-        server.ue_auth_state.with_mut(old_id, |s| s.cm_idle = true);
+        server.ue_auth_state.with_mut(old_id, |s| {
+            s.cm_idle = true;
+            // #686: a context taken over from another AMF completes the takeover when it
+            // resumes, on this path as on the verified one.
+            s.taken_over = canary;
+        });
         let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+        // A page runs for the stored context (#1102): only the UE that answers it,
+        // authenticated and secured, marks it answered.
+        crate::context::amf_self()
+            .read()
+            .expect("ctx")
+            .paging_add(crate::context::PagingContext {
+                amf_ue_ngap_id: old_id,
+                tmsi: ue.current_guti.tmsi,
+                amf_set_id: ue.current_guti.amf_set_id,
+                amf_pointer: ue.current_guti.amf_pointer,
+                ..Default::default()
+            });
+        let page_answered_by = || {
+            crate::context::amf_self()
+                .read()
+                .expect("ctx")
+                .paging_find(old_id)
+                .and_then(|p| p.answered_by)
+        };
         let rr = local_guti_registration_request(
             crate::gmm_build::registration_type::PERIODIC_UPDATING,
             tmsi,
@@ -925,17 +950,17 @@ async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
             .expect("INITIAL UE MESSAGE handled");
         server.forced_amf_ue_ngap_id = None;
 
-        let sent = downlink_nas(&mut server);
-        assert_eq!(sent.len(), 1, "canary={canary}: {sent:02x?}");
+        let auth = downlink_nas(&mut server);
+        assert_eq!(auth.len(), 1, "canary={canary}: {auth:02x?}");
         assert_eq!(
-            &sent[0][..3],
+            &auth[0][..3],
             &[
                 0x7E,
                 security_header::PLAIN_NAS_MESSAGE,
                 message_type::AUTHENTICATION_REQUEST
             ],
             "canary={canary}: a MAC-failed periodic update from CM-IDLE must be \
-             authenticated, not rejected #9: {sent:02x?}"
+             authenticated, not rejected #9: {auth:02x?}"
         );
         // R2 B1: the stored context is not touched before the UE authenticates.
         assert!(
@@ -947,8 +972,33 @@ async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
         );
         assert!(!secure_exchange(&server, new_id), "canary={canary}: R2 M1");
         // R2 M1: the real UE's plain AUTHENTICATION RESPONSE is processed, and the
-        // procedure goes on to the SECURITY MODE COMMAND; then the context is the UE's.
+        // procedure goes on to the SECURITY MODE COMMAND.
         authenticate_to_rinmr_smc(&mut server, new_id, new_ran, &format!("canary={canary}")).await;
+        // R2 B1: authenticated, not yet secured: still nothing moves.
+        assert!(server.ue_auth_state.contains(old_id), "canary={canary}");
+        assert_eq!(
+            server
+                .ue_auth_state
+                .get(new_id)
+                .and_then(|s| s.pending_idle_move),
+            Some(old_id),
+            "canary={canary}"
+        );
+        assert_eq!(
+            page_answered_by(),
+            None,
+            "canary={canary}: not answered yet"
+        );
+        // The SECURITY MODE COMPLETE commits it: the context is the UE's, here.
+        let secured = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
+        uplink(
+            &mut server,
+            new_id,
+            new_ran,
+            &security_mode_complete_with(&secured, &rr),
+        )
+        .await;
+        let _ = sent(&mut server);
         assert!(!server.ue_auth_state.contains(old_id), "canary={canary}");
         assert_eq!(
             server
@@ -958,6 +1008,19 @@ async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
             Some((true, None)),
             "canary={canary}"
         );
+        assert!(
+            !server.ue_auth_state.get(new_id).expect("UE").taken_over,
+            "canary={canary}: the takeover completes at the commit"
+        );
+        assert_eq!(
+            page_answered_by(),
+            Some(new_id),
+            "canary={canary}: the page is answered by the new connection"
+        );
+        crate::context::amf_self()
+            .read()
+            .expect("ctx")
+            .paging_remove(old_id);
         server.ue_auth_state.remove(old_id);
         server.ue_auth_state.remove(new_id);
     }
@@ -1784,6 +1847,7 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
@@ -1812,6 +1876,24 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         });
         hold_emergency_and_ordinary_sessions(&mut server, old_id, "emi2370");
         let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+        // A page runs for the stored context: the UE reachable again on the new
+        // connection ends it there, and not before it is secured.
+        crate::context::amf_self()
+            .read()
+            .expect("ctx")
+            .paging_add(crate::context::PagingContext {
+                amf_ue_ngap_id: old_id,
+                tmsi: ue.current_guti.tmsi,
+                amf_set_id: ue.current_guti.amf_set_id,
+                amf_pointer: ue.current_guti.amf_pointer,
+                ..Default::default()
+            });
+        let page = || {
+            crate::context::amf_self()
+                .read()
+                .expect("ctx")
+                .paging_find(old_id)
+        };
         let sr = service_request_for(tmsi, &[]);
         let mut nas = protect_uplink(&ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
         nas[2] ^= 0xFF;
@@ -1855,8 +1937,24 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         );
 
         authenticate_to_rinmr_smc(&mut server, new_id, new_ran, &format!("canary={canary}")).await;
-        // Authenticated as the stored context's subscriber: the context, its sessions and
-        // its emergency context are the UE's, and move to this connection.
+        // Authenticated, not yet secured: still nothing moves, and the page runs on.
+        assert!(
+            page().is_some_and(|p| p.answered_by.is_none()),
+            "canary={canary}"
+        );
+        assert_eq!(held_psis(&server, old_id), vec![5, 6], "canary={canary}");
+        assert!(server.emergency.emergency_context(new_id).is_none());
+        let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
+        let sr_full = service_request_for(tmsi, &STATUS_PSI_5_6);
+        uplink(
+            &mut server,
+            new_id,
+            new_ran,
+            &security_mode_complete_with(&ue, &sr_full),
+        )
+        .await;
+        // Secured as the stored context's subscriber: the context, its sessions and its
+        // emergency context are the UE's, and moved to this connection.
         assert!(!server.ue_auth_state.contains(old_id), "canary={canary}");
         assert_eq!(
             server
@@ -1867,16 +1965,10 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
             "canary={canary}: the emergency context follows the UE"
         );
         assert!(server.emergency.emergency_context(old_id).is_none());
-        assert_eq!(held_psis(&server, new_id), vec![5, 6]);
-        let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
-        let sr_full = service_request_for(tmsi, &STATUS_PSI_5_6);
-        uplink(
-            &mut server,
-            new_id,
-            new_ran,
-            &security_mode_complete_with(&ue, &sr_full),
-        )
-        .await;
+        assert!(
+            page().is_none(),
+            "canary={canary}: the page ends with the SERVICE REQUEST that answered it"
+        );
 
         assert_eq!(
             sent(&mut server),
@@ -1941,6 +2033,19 @@ async fn registering_udm_and_pcf() -> (
     u16,
     Arc<std::sync::Mutex<Vec<String>>>,
 ) {
+    registering_udm_and_pcf_refusing("").await
+}
+
+/// [`registering_udm_and_pcf`] answering 500 to one create: `"sdm"` (the SDM
+/// subscription), `"am"` (the AM policy association) or `"ue"` (the UE policy
+/// association); `""` refuses nothing.
+async fn registering_udm_and_pcf_refusing(
+    refuse: &'static str,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
     use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
     use nextgcore_sbi::server::{SbiServer as NSbiServer, SbiServerConfig as NSbiCfg};
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -1955,6 +2060,15 @@ async fn registering_udm_and_pcf() -> (
                 sink.lock().expect("sink").push(format!("{method} {uri}"));
                 let created =
                     |location: String| SResp::with_status(201).with_header("Location", location);
+                let refused = match (method.as_str(), uri.as_str()) {
+                    ("POST", u) if u.ends_with("/sdm-subscriptions") => refuse == "sdm",
+                    ("POST", "/npcf-am-policy-control/v1/policies") => refuse == "am",
+                    ("POST", "/npcf-ue-policy-control/v1/policies") => refuse == "ue",
+                    _ => false,
+                };
+                if refused {
+                    return SResp::with_status(500);
+                }
                 match (method.as_str(), uri.as_str()) {
                     ("GET", u) if u.ends_with("/am-data") => SResp::with_status(200)
                         .with_json_body(&serde_json::json!({
@@ -2419,7 +2533,8 @@ async fn the_secure_exchange_ends_with_the_connection() {
 }
 
 /// **#2370 review R2 B1.** The stored context a provisional copy stood in for can go
-/// while the UE authenticates (a deregistration on another connection, say). Then there
+/// while the UE authenticates and secures the connection (a deregistration on another
+/// connection, or another connection's copy committed first). Then there
 /// is nothing to resume: the UE is rejected with #9, "UE identity cannot be derived by
 /// the network" (TS 24.501 §5.5.1.2.5), so it registers afresh, and the copy is
 /// discarded rather than becoming a context of its own.
@@ -2454,8 +2569,16 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
         message_type::AUTHENTICATION_REQUEST
     );
 
+    authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "gone").await;
     server.ue_auth_state.remove(old_id);
-    uplink(&mut server, new_id, new_ran, &authentication_response()).await;
+    let secured = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
+    uplink(
+        &mut server,
+        new_id,
+        new_ran,
+        &security_mode_complete_with(&secured, &rr),
+    )
+    .await;
 
     let out = sent(&mut server);
     assert!(
@@ -2580,4 +2703,667 @@ async fn a_provisional_context_ends_with_its_connection_and_is_never_unauthentic
             .contextless_ue_ids
             .retain(|c| c.amf_ue_ngap_id != attacker);
     }
+}
+
+/// T3560 on `id` has run out of retransmissions; the next timer pass aborts.
+async fn exhaust_t3560(server: &mut NgapServer, id: u64) {
+    server.ue_auth_state.with_mut(id, |s| {
+        let retx = s.retx.as_mut().expect("a NAS timer runs");
+        assert_eq!(retx.timer, NasProcTimer::T3560);
+        retx.retries = 100;
+        retx.deadline = Instant::now() - Duration::from_secs(1);
+    });
+    server.process_nas_timers().await.expect("timers");
+}
+
+/// The genuine UE's initial message from 5GMM-IDLE, failing its integrity check: a
+/// REGISTRATION REQUEST (periodic) or a SERVICE REQUEST, under `ue`'s keys with the MAC
+/// corrupted. Also the plain message, for the SECURITY MODE COMPLETE's container.
+fn mac_failed_initial(ue: &AmfUe, tmsi: u32, service_request: bool) -> (Vec<u8>, Vec<u8>) {
+    if service_request {
+        let sr = service_request_for(tmsi, &STATUS_PSI_5_6);
+        let mut nas = protect_uplink(ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
+        nas[2] ^= 0xFF;
+        (nas, sr)
+    } else {
+        let rr = local_guti_registration_request(
+            crate::gmm_build::registration_type::PERIODIC_UPDATING,
+            tmsi,
+        );
+        let mut nas = protected_initial_registration(ue, &rr, &rr, 5);
+        nas[2] ^= 0xFF;
+        (nas, rr)
+    }
+}
+
+/// **#2370 review R2 B1, the commit point.** The stored context moves only once the
+/// UE has authenticated AND completed the security mode control on the new connection
+/// (TS 33.501 §6.4.6, TS 24.501 §4.4.4.3): authentication alone leaves a window in
+/// which the SMC can still fail. Every way the procedure ends short of a SECURITY MODE
+/// COMPLETE that passes the integrity check leaves the stored context exactly as it
+/// was and discards the provisional copy, the connection released:
+/// - T3560 running out on the AUTHENTICATION REQUEST;
+/// - a SECURITY MODE REJECT;
+/// - a SECURITY MODE COMPLETE that fails the integrity check (discarded, T3560 keeps
+///   running), then T3560 running out on the SECURITY MODE COMMAND.
+///
+/// For a REGISTRATION REQUEST and for the emergency SERVICE REQUEST.
+///
+/// REVERT-VERIFIED: committed at the AUSF confirmation instead, the stored context is
+/// gone after a SECURITY MODE REJECT or the SMC's T3560.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_context_moves_only_when_the_security_mode_control_completes() {
+    // #1974: the NAS-timer sweep walks the whole process-global UE store; its lock is
+    // taken before CONTEXT_GUARD, as the other sweeping tests take it.
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let mut k = 0u64;
+    for service_request in [false, true] {
+        for ending in ["auth_timeout", "smc_reject", "smc_bad_mac_then_timeout"] {
+            let label = format!("service_request={service_request} {ending}");
+            let (old_id, new_id) = (23_707_101 + k, 23_707_151 + k);
+            let (old_ran, new_ran) = (2_377_101 + k as u32, 2_377_151 + k as u32);
+            let tmsi = 0x2370_7101 + k as u32;
+            seed_secured_ue(
+                &mut server,
+                old_id,
+                old_ran,
+                tmsi,
+                (170 + k) as u8,
+                false,
+                true,
+            );
+            server.ue_auth_state.with_mut(old_id, |s| {
+                s.cm_idle = true;
+                s.secure_exchange = false;
+            });
+            hold_emergency_and_ordinary_sessions(&mut server, old_id, &format!("smc-{k}"));
+            let before = whereabouts(&server, old_id).expect("stored");
+            let ue = server.ue_auth_state.get(old_id).expect("stored").amf_ue;
+            let (nas, plain) = mac_failed_initial(&ue, tmsi, service_request);
+            server.forced_amf_ue_ngap_id = Some(new_id);
+            server
+                .handle_initial_ue_message(ASSOC, &initial_ue_message(new_ran, nas))
+                .await
+                .expect("INITIAL UE MESSAGE handled");
+            server.forced_amf_ue_ngap_id = None;
+            let auth = downlink_nas(&mut server);
+            assert_eq!(auth[0][2], message_type::AUTHENTICATION_REQUEST, "{label}");
+
+            if ending == "auth_timeout" {
+                exhaust_t3560(&mut server, new_id).await;
+            } else {
+                authenticate_to_rinmr_smc(&mut server, new_id, new_ran, &label).await;
+                assert_eq!(
+                    whereabouts(&server, old_id).as_ref(),
+                    Some(&before),
+                    "{label}: authenticated, not yet secured: nothing moved"
+                );
+                if ending == "smc_reject" {
+                    uplink(
+                        &mut server,
+                        new_id,
+                        new_ran,
+                        &[0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 0x18],
+                    )
+                    .await;
+                } else {
+                    let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
+                    let mut complete = security_mode_complete_with(&secured, &plain);
+                    complete[2] ^= 0xFF;
+                    uplink(&mut server, new_id, new_ran, &complete).await;
+                    assert!(
+                        sent(&mut server).is_empty(),
+                        "{label}: a SECURITY MODE COMPLETE failing its check is discarded"
+                    );
+                    assert_eq!(
+                        running_timer(&server, new_id),
+                        Some(NasProcTimer::T3560),
+                        "{label}"
+                    );
+                    exhaust_t3560(&mut server, new_id).await;
+                }
+            }
+            assert!(
+                sent(&mut server).contains(&Sent::Other(Some(41))),
+                "{label}: the new connection is released"
+            );
+            assert!(
+                !server.ue_auth_state.contains(new_id),
+                "{label}: the copy is discarded"
+            );
+            assert_eq!(
+                whereabouts(&server, old_id).as_ref(),
+                Some(&before),
+                "{label}: the stored context is exactly as it was"
+            );
+            forget_ue(&mut server, old_id);
+            server
+                .contextless_ue_ids
+                .retain(|c| c.amf_ue_ngap_id != new_id);
+            server
+                .outstanding_releases
+                .retain(|(_, ue), _| *ue != new_id);
+            k += 1;
+        }
+    }
+}
+
+/// **#2370 review R2 B1.** The UE comes back on a new connection while its context is
+/// still CM-CONNECTED on the old one (a radio link failure the gNB has not reported
+/// yet, say). The old connection is released when the context moves, at the SECURITY
+/// MODE COMPLETE, and not before: until then the old connection keeps serving
+/// (TS 38.413 §8.3.3.1). The old connection's UE Context Release Complete then finds
+/// nothing of the UE there, and the moved context is untouched by it.
+///
+/// REVERT-VERIFIED: without the release at commit no UE Context Release Command goes
+/// to the old connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let (old_id, new_id) = (23_708_101u64, 23_708_102u64);
+    let (old_ran, new_ran, tmsi) = (2_378_101u32, 2_378_102u32, 0x2370_8101u32);
+    seed_secured_ue(&mut server, old_id, old_ran, tmsi, 180, false, true);
+    let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+    let (nas, rr) = mac_failed_initial(&ue, tmsi, false);
+    server.forced_amf_ue_ngap_id = Some(new_id);
+    server
+        .handle_initial_ue_message(ASSOC, &initial_ue_message(new_ran, nas))
+        .await
+        .expect("INITIAL UE MESSAGE handled");
+    server.forced_amf_ue_ngap_id = None;
+    let _ = sent(&mut server);
+    authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "connected").await;
+    assert!(
+        !server.outstanding_releases.contains_key(&(ASSOC, old_id)),
+        "the old connection is not released before the commit"
+    );
+    assert!(server
+        .ue_auth_state
+        .get(old_id)
+        .is_some_and(|s| !s.cm_idle && s.ran_ue_ngap_id == old_ran));
+
+    let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
+    uplink(
+        &mut server,
+        new_id,
+        new_ran,
+        &security_mode_complete_with(&secured, &rr),
+    )
+    .await;
+    let out = sent(&mut server);
+    assert!(out.contains(&Sent::Other(Some(41))), "{out:?}");
+    assert_eq!(
+        server
+            .outstanding_releases
+            .get(&(ASSOC, old_id))
+            .map(|r| r.ran_ue_ngap_id),
+        Some(old_ran),
+        "the UE Context Release Command went to the old connection"
+    );
+    assert!(!server.ue_auth_state.contains(old_id));
+
+    server
+        .apply_release_complete(ASSOC, Some(old_id), Some(old_ran), None)
+        .await
+        .expect("release complete handled");
+    let moved = server.ue_auth_state.get(new_id).expect("the moved context");
+    assert!(moved.registered && !moved.cm_idle && !moved.is_provisional());
+    assert_eq!(moved.ran_ue_ngap_id, new_ran);
+    assert!(!server.ue_auth_state.contains(old_id));
+    server.ue_auth_state.remove(new_id);
+    server
+        .outstanding_releases
+        .retain(|(_, ue), _| *ue != old_id);
+}
+
+/// **#2370 review R2 B1, two connections name one 5G-GUTI.** Each request gets its own
+/// provisional copy, and neither touches the stored context. An attacker's copy on one
+/// connection fails while the genuine UE's on the other completes; the context moves
+/// to the genuine UE's connection. When two copies both complete (the UE retried on a
+/// second connection), the first SECURITY MODE COMPLETE takes the context, and the
+/// second finds it gone: rejected #9 and discarded, the first untouched.
+///
+/// REVERT-VERIFIED: without the check that the stored context is still held at commit,
+/// the second copy becomes a second context of the subscriber.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    for (k, both_genuine) in [(0u64, false), (1, true)] {
+        let label = format!("both_genuine={both_genuine}");
+        let old_id = 23_709_101 + k;
+        let (first, second) = (23_709_111 + k, 23_709_121 + k);
+        let (old_ran, first_ran, second_ran) = (
+            2_379_101 + k as u32,
+            2_379_111 + k as u32,
+            2_379_121 + k as u32,
+        );
+        let tmsi = 0x2370_9101 + k as u32;
+        seed_secured_ue(
+            &mut server,
+            old_id,
+            old_ran,
+            tmsi,
+            (190 + k) as u8,
+            false,
+            true,
+        );
+        server.ue_auth_state.with_mut(old_id, |s| {
+            s.cm_idle = true;
+            s.secure_exchange = false;
+        });
+        hold_emergency_and_ordinary_sessions(&mut server, old_id, &format!("two-{k}"));
+        let before = whereabouts(&server, old_id).expect("stored");
+        let ue = server.ue_auth_state.get(old_id).expect("stored").amf_ue;
+        let (genuine_nas, rr) = mac_failed_initial(&ue, tmsi, false);
+        let second_nas = if both_genuine {
+            genuine_nas.clone()
+        } else {
+            let mut forged = ue.clone();
+            forged.knas_int = [0x7A; 16];
+            protected_initial_registration(&forged, &rr, &rr, 5)
+        };
+        for (id, ran, nas) in [
+            (first, first_ran, genuine_nas),
+            (second, second_ran, second_nas),
+        ] {
+            server.forced_amf_ue_ngap_id = Some(id);
+            server
+                .handle_initial_ue_message(ASSOC, &initial_ue_message(ran, nas))
+                .await
+                .expect("INITIAL UE MESSAGE handled");
+            server.forced_amf_ue_ngap_id = None;
+            let auth = downlink_nas(&mut server);
+            assert_eq!(auth[0][2], message_type::AUTHENTICATION_REQUEST, "{label}");
+        }
+        assert_eq!(
+            whereabouts(&server, old_id).as_ref(),
+            Some(&before),
+            "{label}"
+        );
+
+        authenticate_to_rinmr_smc(&mut server, first, first_ran, &label).await;
+        if both_genuine {
+            authenticate_to_rinmr_smc(&mut server, second, second_ran, &label).await;
+        } else {
+            uplink(
+                &mut server,
+                second,
+                second_ran,
+                &authentication_response_with([0xA5; 16]),
+            )
+            .await;
+            let _ = sent(&mut server);
+            assert!(!server.ue_auth_state.contains(second), "{label}");
+            assert_eq!(
+                whereabouts(&server, old_id).as_ref(),
+                Some(&before),
+                "{label}"
+            );
+        }
+
+        let secured = server.ue_auth_state.get(first).expect("first").amf_ue;
+        uplink(
+            &mut server,
+            first,
+            first_ran,
+            &security_mode_complete_with(&secured, &rr),
+        )
+        .await;
+        let _ = sent(&mut server);
+        assert!(!server.ue_auth_state.contains(old_id), "{label}: moved");
+        assert_eq!(held_psis(&server, first), vec![5, 6], "{label}");
+        let committed = whereabouts(&server, first).expect("first");
+
+        if both_genuine {
+            let secured = server.ue_auth_state.get(second).expect("second").amf_ue;
+            uplink(
+                &mut server,
+                second,
+                second_ran,
+                &security_mode_complete_with(&secured, &rr),
+            )
+            .await;
+            let out = sent(&mut server);
+            assert!(
+                out.iter()
+                    .any(|s| matches!(s, Sent::DownlinkNas { nas_pdu, .. }
+                    if nas_pdu.get(2) == Some(&message_type::REGISTRATION_REJECT)
+                        && nas_pdu.last() == Some(&9))),
+                "{label}: the second is rejected #9: {out:?}"
+            );
+            assert!(!server.ue_auth_state.contains(second), "{label}");
+            assert_eq!(
+                whereabouts(&server, first).as_ref(),
+                Some(&committed),
+                "{label}: the first is untouched"
+            );
+        }
+        forget_ue(&mut server, first);
+        for id in [first, second] {
+            server.contextless_ue_ids.retain(|c| c.amf_ue_ngap_id != id);
+            server.outstanding_releases.retain(|(_, ue), _| *ue != id);
+        }
+    }
+}
+
+/// **#2370 review R2 M2 (coordinator scope (a) to (c)).** A replacement that cannot be
+/// made leaves the UE what it had: the old SDM subscription, AM policy association or
+/// UE policy association is ended only once its replacement exists (TS 23.502
+/// §4.16.11.1: the old association is deleted "after the new is created"). Checked
+/// with the old holder A and a selected NF B that refuses one create:
+/// - B refuses the SDM subscription: nothing is deleted at A.
+/// - B refuses the AM policy association: the SDM subscription is replaced (sub-old
+///   ended at A), am-old is not deleted.
+/// - B refuses the UE policy association: AM policy and SDM are replaced, and ue-old is
+///   kept, still recorded at A.
+///
+/// REVERT-VERIFIED: with the old UE policy association deleted before (or whatever
+/// the outcome of) the create, A sees `DELETE .../ue-old` in the third case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_old_nf, old_port, old_seen) = registering_udm_and_pcf().await;
+    let old_nf = ("127.0.0.1".to_string(), old_port);
+
+    for (k, refuse) in [(0u64, "sdm"), (1, "am"), (2, "ue")] {
+        let (_new_nf, new_port, new_seen) = registering_udm_and_pcf_refusing(refuse).await;
+        let _env = super::SmfEnvGuard::acquire(new_port).await;
+        let _pcf = PcfEnv::set(new_port);
+        crate::context::amf_context_init(64, 1024, 4096);
+        let _guamis = super::serve_only_local_guami();
+        let mut server = capturing_ngap_server().await;
+        server.udm_override = Some(("127.0.0.1".to_string(), new_port));
+        old_seen.lock().expect("seen").clear();
+
+        let (id, ran, tmsi) = (23_702_301 + k, 2_372_301 + k as u32, 0x2370_2301 + k as u32);
+        seed_secured_ue(&mut server, id, ran, tmsi, (200 + k) as u8, false, true);
+        let supi = server
+            .ue_auth_state
+            .get(id)
+            .and_then(|s| s.amf_ue.supi.clone())
+            .expect("SUPI");
+        server.ue_auth_state.with_mut(id, |s| {
+            s.policy_association_id = Some("am-old".to_string());
+            s.amf_ue.policy_association.id = Some("am-old".to_string());
+            s.amf_ue.policy_association.pcf = Some(old_nf.clone());
+            s.sdm_subscription_id = Some("sub-old".to_string());
+            s.sdm_subscription_udm = Some(old_nf.clone());
+            s.ue_policy_association_id = Some("ue-old".to_string());
+            s.amf_ue.ue_policy_association.id = Some("ue-old".to_string());
+            s.amf_ue.ue_policy_association.pcf = Some(old_nf.clone());
+        });
+
+        let _ = server.complete_registration(ASSOC, id, ran).await;
+
+        let at_old = old_seen.lock().expect("seen").clone();
+        let expected: Vec<String> = match refuse {
+            "sdm" => vec![],
+            "am" => vec![format!(
+                "DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"
+            )],
+            _ => {
+                let mut v = vec![
+                    "DELETE /npcf-am-policy-control/v1/policies/am-old".to_string(),
+                    format!("DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"),
+                ];
+                v.sort();
+                v
+            }
+        };
+        let mut at_old_sorted = at_old.clone();
+        at_old_sorted.sort();
+        assert_eq!(at_old_sorted, expected, "refuse={refuse}: {at_old:?}");
+        assert!(
+            !new_seen
+                .lock()
+                .expect("seen")
+                .iter()
+                .any(|c| c.starts_with("DELETE ")),
+            "refuse={refuse}: nothing is deleted at the selected NF"
+        );
+        if refuse == "ue" {
+            let state = server.ue_auth_state.get(id).expect("registered");
+            assert!(state.registration_accept_sent, "the Accept went out");
+            assert_eq!(state.ue_policy_association_id.as_deref(), Some("ue-old"));
+            assert_eq!(
+                state.amf_ue.ue_policy_association.pcf.as_ref(),
+                Some(&old_nf),
+                "the UE keeps the UE policy association it had, where it is"
+            );
+        }
+        let _ = sent(&mut server);
+        forget_ue(&mut server, id);
+        server.outstanding_releases.retain(|(_, ue), _| *ue != id);
+    }
+}
+
+/// **#2370 review R2 B1 with #774.** An INITIAL registration naming a stored context by
+/// its 5G-GUTI that fails the integrity check: once the genuine UE has authenticated and
+/// secured the connection, the stored context's PDU sessions are released, as for a
+/// verified initial registration (TS 24.501 §5.5.1.2.8 f), TS 23.502 §4.2.2.2.2 step
+/// 14d). Not before: authentication alone does not supersede anything, so a UE that then
+/// fails the security mode control costs the subscriber nothing.
+///
+/// REVERT-VERIFIED: with the supersede left at the AUSF confirmation for a provisional
+/// copy, the stored context is gone before the SECURITY MODE COMPLETE; without it at the
+/// commit, the sessions are still held after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_registration_supersedes_only_once_secured() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let (old_id, new_id) = (23_710_101u64, 23_710_102u64);
+    let (old_ran, new_ran, tmsi) = (2_380_101u32, 2_380_102u32, 0x2371_0101u32);
+    seed_secured_ue(&mut server, old_id, old_ran, tmsi, 210, false, true);
+    server.ue_auth_state.with_mut(old_id, |s| {
+        s.cm_idle = true;
+        s.secure_exchange = false;
+    });
+    super::handler_tests::hold_session(&mut server, old_id, 5, "sup-5", 1);
+    super::handler_tests::hold_session(&mut server, old_id, 6, "sup-6", 1);
+    let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+    let rr = local_guti_registration_request(crate::gmm_build::registration_type::INITIAL, tmsi);
+    let mut nas = protected_initial_registration(&ue, &rr, &rr, 5);
+    nas[2] ^= 0xFF;
+    server.forced_amf_ue_ngap_id = Some(new_id);
+    server
+        .handle_initial_ue_message(ASSOC, &initial_ue_message(new_ran, nas))
+        .await
+        .expect("INITIAL UE MESSAGE handled");
+    server.forced_amf_ue_ngap_id = None;
+    let _ = sent(&mut server);
+    authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "initial").await;
+    assert!(
+        server.ue_auth_state.contains(old_id),
+        "authenticated, not yet secured: nothing superseded"
+    );
+    assert_eq!(held_psis(&server, old_id), vec![5, 6]);
+
+    let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
+    uplink(
+        &mut server,
+        new_id,
+        new_ran,
+        &security_mode_complete_with(&secured, &rr),
+    )
+    .await;
+    let _ = sent(&mut server);
+    assert!(!server.ue_auth_state.contains(old_id));
+    assert!(
+        held_psis(&server, new_id).is_empty() && held_psis(&server, old_id).is_empty(),
+        "the initial registration released the sessions it carried"
+    );
+    forget_ue(&mut server, new_id);
+}
+
+/// **#2370 coordinator round 3: the commit keeps the live context.** While the UE
+/// authenticates on its provisional copy, the stored context goes on living: here a
+/// UDM data change notification replaces its GPSI (Nudm_SDM, TS 29.503 §5.2.2.5.2) and
+/// the PCF terminates its UE policy association (TS 29.525 §4.2.4.3), each through the
+/// real callback route. The copy was taken before both. At the commit the stored
+/// context keeps both changes and takes from the copy only the new connection and the
+/// new NAS security context: the new GPSI, no UE policy association, and the
+/// connection, keys and algorithms of the procedure that just ran.
+///
+/// REVERT-VERIFIED: with the copy adopted whole, the old GPSI and the terminated UE
+/// policy association come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updates_to_the_stored_context_during_the_authentication_are_kept() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let (_pcf_nf, pcf_port, pcf_seen) = registering_udm_and_pcf().await;
+    let _smf = super::SmfEnvGuard::acquire(pcf_port).await;
+    let _pcf = PcfEnv::set(pcf_port);
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let (old_id, new_id) = (23_711_101u64, 23_711_102u64);
+    let (old_ran, new_ran, tmsi) = (2_381_101u32, 2_381_102u32, 0x2371_1101u32);
+    seed_secured_ue(&mut server, old_id, old_ran, tmsi, 220, false, true);
+    let supi = server
+        .ue_auth_state
+        .get(old_id)
+        .and_then(|s| s.amf_ue.supi.clone())
+        .expect("SUPI");
+    server.ue_auth_state.with_mut(old_id, |s| {
+        s.cm_idle = true;
+        s.secure_exchange = false;
+        s.sdm_subscription_id = Some("sub-mid".to_string());
+        s.amf_ue.sdm_notify_token = Some("tok-sdm-2370".to_string());
+        s.amf_ue.gpsi = Some("msisdn-491237010000".to_string());
+        s.amf_ue.am_data = Some(serde_json::json!({ "gpsis": ["msisdn-491237010000"] }));
+        s.ue_policy_association_id = Some("ue-mid".to_string());
+        s.amf_ue.ue_policy_association.id = Some("ue-mid".to_string());
+        s.amf_ue.ue_policy_association.notify_token = Some("tok-ue-2370".to_string());
+    });
+    let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+    let (nas, rr) = mac_failed_initial(&ue, tmsi, false);
+    server.forced_amf_ue_ngap_id = Some(new_id);
+    server
+        .handle_initial_ue_message(ASSOC, &initial_ue_message(new_ran, nas))
+        .await
+        .expect("INITIAL UE MESSAGE handled");
+    server.forced_amf_ue_ngap_id = None;
+    let _ = sent(&mut server);
+    authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "mid").await;
+
+    // Mid-procedure: the UDM changes the GPSI, the PCF ends the UE policy association.
+    let sdm = crate::namf_server::test_namf_request_handler(
+        nextgcore_sbi::message::SbiRequest::post(format!(
+            "/namf-callback/v1/{supi}/sdmsubscription-notify/tok-sdm-2370"
+        ))
+        .with_json_body(&serde_json::json!({
+            "notifyItems": [{
+                "resourceId": format!("http://udm.example.org/nudm-sdm/v2/{supi}/am-data"),
+                "changes": [
+                    {"op": "REPLACE", "path": "/gpsis", "newValue": ["msisdn-491237023700"]}
+                ],
+            }],
+        }))
+        .expect("json"),
+    )
+    .await;
+    assert_eq!(sdm.status, 204, "{:?}", sdm.http.content);
+    let pcf = crate::namf_server::test_namf_request_handler(
+        nextgcore_sbi::message::SbiRequest::post(format!(
+            "/namf-callback/v1/{supi}/ue-policy-notify/tok-ue-2370/terminate"
+        ))
+        .with_json_body(&serde_json::json!({
+            "resourceUri": "http://pcf.example.org/npcf-ue-policy-control/v1/policies/ue-mid",
+            "cause": "UE_SUBSCRIPTION",
+        }))
+        .expect("json"),
+    )
+    .await;
+    assert_eq!(pcf.status, 204, "{:?}", pcf.http.content);
+    let stored = server.ue_auth_state.get(old_id).expect("stored");
+    assert_eq!(stored.amf_ue.gpsi.as_deref(), Some("msisdn-491237023700"));
+    assert_eq!(stored.ue_policy_association_id, None);
+    let copy = server.ue_auth_state.get(new_id).expect("copy");
+    assert_eq!(
+        copy.amf_ue.gpsi.as_deref(),
+        Some("msisdn-491237010000"),
+        "the copy is older"
+    );
+    let new_kamf = copy.amf_ue.kamf;
+
+    let secured = copy.amf_ue;
+    uplink(
+        &mut server,
+        new_id,
+        new_ran,
+        &security_mode_complete_with(&secured, &rr),
+    )
+    .await;
+    let _ = sent(&mut server);
+
+    let moved = server.ue_auth_state.get(new_id).expect("the UE's context");
+    assert!(!server.ue_auth_state.contains(old_id));
+    assert_eq!(
+        moved.amf_ue.gpsi.as_deref(),
+        Some("msisdn-491237023700"),
+        "the UDM's change"
+    );
+    assert_eq!(
+        moved.ue_policy_association_id, None,
+        "the PCF's termination"
+    );
+    assert_eq!(moved.amf_ue.ue_policy_association.id, None);
+    assert_eq!(moved.amf_ue.kamf, new_kamf, "the new NAS security context");
+    assert_eq!(
+        (moved.association_id, moved.ran_ue_ngap_id, moved.amf_ue.id),
+        (ASSOC, new_ran, new_id),
+        "the new connection"
+    );
+    assert!(!moved.cm_idle && !moved.is_provisional() && moved.reauth_rollback.is_none());
+    // The termination's Delete is spawned off the callback (#1247); it arrives.
+    let deleted = || {
+        pcf_seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|c| c == "DELETE /npcf-ue-policy-control/v1/policies/ue-mid")
+    };
+    for _ in 0..200 {
+        if deleted() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        deleted(),
+        "the terminated association was deleted at the PCF"
+    );
+    server.ue_auth_state.remove(new_id);
 }
