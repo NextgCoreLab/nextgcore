@@ -370,21 +370,25 @@ impl Http3Client {
             .body(())
             .map_err(|e| SbiError::InvalidUri(format!("{uri}: {e}")))?;
 
+        // #2385: from here on the request may have reached the server: `send_request`
+        // writes the HEADERS frame. A failure is `SentButFailed`, never the
+        // `ConnectionError` that tells a resend path the request never left
+        // (`SbiError::is_undelivered`).
         let mut stream = self
             .send_request
             .clone()
             .send_request(request)
             .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 send_request: {e}")))?;
+            .map_err(|e| SbiError::SentButFailed(format!("h3 send_request: {e}")))?;
         stream
             .finish()
             .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 finish: {e}")))?;
+            .map_err(|e| SbiError::SentButFailed(format!("h3 finish: {e}")))?;
 
         let response = stream
             .recv_response()
             .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 recv_response: {e}")))?;
+            .map_err(|e| SbiError::SentButFailed(format!("h3 recv_response: {e}")))?;
         let status = response.status().as_u16();
         let mut headers = HashMap::new();
         for (name, value) in response.headers() {
@@ -397,7 +401,7 @@ impl Http3Client {
         while let Some(mut chunk) = stream
             .recv_data()
             .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 recv_data: {e}")))?
+            .map_err(|e| SbiError::SentButFailed(format!("h3 recv_data: {e}")))?
         {
             let bytes = chunk.copy_to_bytes(chunk.remaining());
             body.extend_from_slice(&bytes);
@@ -487,6 +491,61 @@ mod tests {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
         SEEN_1939.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move { SbiResponse::ok() })
+    }
+
+    static SEEN_2385: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Notes the request, then never answers.
+    fn stalling_handler(
+        _request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SEEN_2385.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            SbiResponse::ok()
+        })
+    }
+
+    /// #2385: a request that reached the server and was then cut off is
+    /// `SentButFailed`, not the `ConnectionError` a resend path takes as "never
+    /// sent", so neither the #664 failover nor amfd's SM context fallback resends it.
+    #[tokio::test]
+    async fn an_h3_failure_after_send_is_not_undelivered_2385() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Duration;
+        let (server, cert_der) = start_http3(stalling_handler).await;
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        let before = SEEN_2385.load(SeqCst);
+        let pending = tokio::spawn(async move { client.get_raw("/nbench/v1/stall").await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while SEEN_2385.load(SeqCst) == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request reached the server");
+        server.stop().await;
+        let err = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .expect("the request ends once the server is gone")
+            .expect("join")
+            .expect_err("cut off before an answer");
+        assert!(matches!(err, SbiError::SentButFailed(_)), "{err:?}");
+        assert!(!err.is_undelivered());
+    }
+
+    /// #2385: a connection that cannot be set up is still undelivered.
+    #[tokio::test]
+    async fn an_h3_connect_failure_is_undelivered_2385() {
+        let (cert_der, _) = self_signed();
+        let unreachable = SocketAddr::from(([127, 0, 0, 1], 0));
+        let Err(err) = Http3Client::connect(unreachable, &cert_der).await else {
+            panic!("port 0 cannot be dialled");
+        };
+        assert!(matches!(err, SbiError::ConnectionError(_)), "{err:?}");
+        assert!(err.is_undelivered());
     }
 
     /// #1939 item 2: the HTTP/3 transport refuses the malformed paths the HTTP/2

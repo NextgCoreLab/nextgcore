@@ -1656,10 +1656,14 @@ pub(crate) fn sm_context_bindings_since(after: u64) -> (u64, Vec<SmContextBindin
 ///
 /// - It carries the context's Routing Binding (TS 29.500 §6.12.2).
 /// - It goes to the context's Location first (§6.12.1). When that is not reachable,
-///   the request provably undelivered (the #664 rule), it is resent once to the
-///   binding entity, the session's SMF at `smf.fallback`, at the standard resource
-///   path. An instance that answers there is noted as moved from the Location, so the
-///   NGAP task drops the stale Location and later exchanges go there directly.
+///   the request provably undelivered ([`SbiError::is_undelivered`], the #664 rule),
+///   it is resent once to the binding entity, the session's SMF at `smf.fallback`, at
+///   the standard resource path. An instance that answers there is noted as moved from
+///   the Location, so the NGAP task drops the stale Location and later exchanges go
+///   there directly. A failure after the request was sent (a reset stream, a request
+///   timeout) is returned as is: the SMF may have processed it (TS 29.500 §5.2.8).
+///
+/// [`SbiError::is_undelivered`]: nextgcore_sbi::error::SbiError::is_undelivered
 /// - A Binding Indication on the answer is noted for the session (§6.12.1).
 async fn send_sm_context_request(
     smf: &DialledSmf,
@@ -1679,9 +1683,14 @@ async fn send_sm_context_request(
     let retry = smf.fallback.clone().map(|ep| (ep, request.clone()));
     let mut result = smf_client(&smf.host, smf.port).send_request(request).await;
     let mut answered = (smf.host.clone(), smf.port);
-    if let (Err(nextgcore_sbi::error::SbiError::ConnectionError(e)), Some((ep, mut request))) =
-        (&result, retry)
-    {
+    // Only a request that never left (`is_undelivered`: the connection to the Location
+    // was not set up) is resent: one the SMF may have processed is not (TS 29.500 §5.2.8).
+    let retry = retry.filter(|_| {
+        result
+            .as_ref()
+            .is_err_and(nextgcore_sbi::error::SbiError::is_undelivered)
+    });
+    if let (Err(e), Some((ep, mut request))) = (&result, retry) {
         log::warn!(
             "SM context {sm_ref}: its Location {} is not reachable ({e}); resending once \
              to its SMF at {} (TS 29.500 §6.12.1)",
@@ -10256,6 +10265,41 @@ mod tests_session_smf_2309 {
             seen.lock().unwrap().len(),
             1,
             "nothing more reached the SMF"
+        );
+        server.stop().await.expect("stop");
+    }
+
+    /// #2385 F1: a Location that received the request and then reset it is not
+    /// resent to the SMF: the request may have been processed (TS 29.500 §5.2.8).
+    /// Only an unreachable Location falls back (the test above).
+    #[tokio::test]
+    async fn a_failure_after_send_is_not_resent_to_the_smf_2385() {
+        let (server, port, seen) = binding_smf(None).await;
+        let (location, received) = nextgcore_sbi::test_support::reset_after_receipt().await;
+        let smf = DialledSmf {
+            routing_binding: Some("bl=nf-instance; nfinst=smf-2385-sent".to_string()),
+            prefix: "/pfx".to_string(),
+            instance: Some("smf-2385-sent".to_string()),
+            fallback: Some(("127.0.0.1".to_string(), port)),
+            ..DialledSmf::at(("127.0.0.1".to_string(), location.port()))
+        };
+        let since = smf_moves_since(u64::MAX).0;
+        let err = call_smf_deactivate_up_connection(&smf, "ctx-2385-sent")
+            .await
+            .expect_err("the Location reset the request");
+        assert!(matches!(err, SbiError::RequestFailed(_)), "{err:?}");
+        assert_eq!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the Location received it once"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "not resent to the SMF");
+        assert!(
+            smf_moves_since(since)
+                .1
+                .iter()
+                .all(|m| m.instance != "smf-2385-sent"),
+            "no move noted"
         );
         server.stop().await.expect("stop");
     }

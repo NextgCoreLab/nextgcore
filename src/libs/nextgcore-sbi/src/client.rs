@@ -1160,9 +1160,12 @@ impl SbiClient {
         if let Err(err) = &result {
             if matches!(
                 err,
-                SbiError::ConnectionError(_) | SbiError::Timeout | SbiError::HyperError(_)
+                SbiError::ConnectionError(_)
+                    | SbiError::Timeout
+                    | SbiError::HyperError(_)
+                    | SbiError::SentButFailed(_)
             ) {
-                let undelivered = matches!(err, SbiError::ConnectionError(_));
+                let undelivered = err.is_undelivered();
                 let ctx = crate::context::global_context();
                 ctx.note_endpoint_failure(&target_host, target_port, undelivered);
                 let evicted = ctx
@@ -1194,12 +1197,13 @@ impl SbiClient {
                                 Err(
                                     e @ (SbiError::ConnectionError(_)
                                     | SbiError::Timeout
-                                    | SbiError::HyperError(_)),
+                                    | SbiError::HyperError(_)
+                                    | SbiError::SentButFailed(_)),
                                 ) => {
                                     ctx.note_endpoint_failure(
                                         &alt_host,
                                         alt_port,
-                                        matches!(e, SbiError::ConnectionError(_)),
+                                        e.is_undelivered(),
                                     );
                                     ctx.take_nf_instances_at_endpoint(&alt_host, alt_port).await;
                                 }
@@ -1530,7 +1534,7 @@ impl SbiClient {
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if !last && e.is_retryable() {
+                    if !last && e.is_retryable_for(&request.header.method) {
                         if let Some(delay) = self.retry_delay(None) {
                             tokio::time::sleep(delay).await;
                         }
@@ -1657,8 +1661,10 @@ impl SbiClient {
         // later request on the slot waited out the full request timeout until
         // the kernel gave up on the TCP connection, and a hostname-keyed pool
         // (the NRF, an env-var Service name) never re-resolved its target.
-        if let (Some(slot), Err(SbiError::Timeout | SbiError::HyperError(_))) =
-            (pooled_slot, &result)
+        if let (
+            Some(slot),
+            Err(SbiError::Timeout | SbiError::HyperError(_) | SbiError::SentButFailed(_)),
+        ) = (pooled_slot, &result)
         {
             *self.pool[slot].lock().await = None;
         }
@@ -2675,6 +2681,107 @@ mod tests {
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// #2385 condition 3: without a usable `3gpp-Sbi-Routing-Binding` the #664 resend
+    /// is exactly as before #2385: to the first cached instance of the service that
+    /// is not held down, with no binding filter. A binding that does not parse
+    /// restricts nothing either.
+    #[tokio::test]
+    async fn without_a_routing_binding_the_resend_is_unrestricted_2385() {
+        use crate::context::global_context;
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let other = serve_fixed(200, vec![], "{}", other_hits.clone()).await;
+
+        for binding in [None, Some("not a binding")] {
+            let old = dead_port();
+            ctx.replace_nf_instances(
+                NfType::Smf,
+                vec![
+                    smf_profile("smf-2385-old", old.port()),
+                    smf_profile("smf-2385-any", other.port()),
+                ],
+                ttl,
+            )
+            .await;
+            let client = SbiClient::new(
+                SbiClientConfig::new("127.0.0.1", old.port())
+                    .with_connect_timeout(Duration::from_millis(500)),
+            );
+            let mut request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts/r1/modify")
+                .with_body("{}".to_string(), "application/json");
+            if let Some(binding) = binding {
+                request.http.set_routing_binding(binding);
+            }
+            let before = other_hits.load(Ordering::SeqCst);
+            let resp = client
+                .send_request(request)
+                .await
+                .expect("resent to the other instance");
+            assert_eq!(resp.status, 200, "{binding:?}");
+            assert_eq!(
+                resp.header.authority.as_deref(),
+                Some(format!("127.0.0.1:{}", other.port()).as_str()),
+                "{binding:?}"
+            );
+            assert_eq!(other_hits.load(Ordering::SeqCst), before + 1, "{binding:?}");
+            ctx.clear_endpoint_failure("127.0.0.1", old.port());
+        }
+
+        ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// #2385 F1: a request the peer received and then reset (a failure after
+    /// send, not a refused connection) is never resent to another instance: the
+    /// peer may have processed it (TS 29.500 §5.2.8).
+    #[tokio::test]
+    async fn a_request_reset_after_receipt_is_not_resent_to_another_peer_2385() {
+        use crate::context::global_context;
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+
+        let (reset, received) = crate::test_support::reset_after_receipt().await;
+        let alt_hits = Arc::new(AtomicUsize::new(0));
+        let alt = serve_fixed(201, vec![], "{}", alt_hits.clone()).await;
+        ctx.replace_nf_instances(
+            NfType::Smf,
+            vec![
+                smf_profile("smf-2385-reset", reset.port()),
+                smf_profile("smf-2385-alt", alt.port()),
+            ],
+            ttl,
+        )
+        .await;
+
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", reset.port()));
+        let err = client
+            .send_request(
+                SbiRequest::post("/nsmf-pdusession/v1/sm-contexts")
+                    .with_body("{}".to_string(), "application/json"),
+            )
+            .await
+            .expect_err("the peer reset the stream");
+        assert!(!err.is_undelivered(), "got {err:?}");
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1,
+            "the peer received it once"
+        );
+        assert_eq!(
+            alt_hits.load(Ordering::SeqCst),
+            0,
+            "no resend after a failure after send"
+        );
+
+        ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
+        ctx.clear_endpoint_failure("127.0.0.1", reset.port());
     }
 
     /// #664: a request that may have been processed (a REQUEST timeout, not a

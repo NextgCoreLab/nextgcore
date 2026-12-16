@@ -24,6 +24,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
+  session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
+  TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
+  reference and appends it to its SMF's `sm-contexts` path, so its later requests for the session
+  go to a resource that does not exist and fail. An upgraded amfd reads both forms. Upgrade every
+  AMF that can take UE contexts from an upgraded one (in practice, every AMF of the set) in one
+  step.
 - **upfd checks the `demo:` block of its config file** (nextgsim#458, #2322). upfd registers no
   demo, so a UPF config with any `demo.<key>` entry, or a config that is not YAML but has a
   top-level `demo:` key, now fails startup with a named error; before, upfd ignored the file. No
