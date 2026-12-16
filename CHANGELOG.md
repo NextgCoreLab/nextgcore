@@ -12,6 +12,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **smfd refuses to start with an instance ID that is not a UUID** (#2331 → PR #2386, #2412). An
+  smfd whose `NEXTGCORE_SMF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID` is set to anything but a UUID
+  version 4 (TS 29.571 §5.3.2 `NfInstanceId`), such as `smf-1`, now exits at startup, naming the
+  value and the variable. Before, it registered that value and sent it as its producer ID. Set a
+  UUID v4, or unset both variables to let smfd generate one, before upgrading; otherwise the SMF
+  crash-loops.
+- **The first EKS deploy of PROFILE=6g or demo after this change restarts every NF in the
+  namespace** (#2331 → PR #2386, #2412). Each namespace's SMF now has its own instance ID, so the
+  first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
+  certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
+  onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+
 ## [0.2.0] — 2026-12-10
 
 Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when
