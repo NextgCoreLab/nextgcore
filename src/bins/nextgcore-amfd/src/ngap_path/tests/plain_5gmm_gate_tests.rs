@@ -491,7 +491,7 @@ async fn a_plain_configuration_update_complete_is_discarded_at_every_stage() {
             s.amf_ue.current_guti.tmsi = 0x2373_0001;
             s.amf_ue.next_guti.tmsi = 0x2373_0002;
         });
-        server.arm_retx(id, NasProcTimer::T3555, Vec::new());
+        server.arm_retx(id, NasProcTimer::T3555, Vec::new(), RetxNas::Plain);
 
         uplink(
             &mut server,

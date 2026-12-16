@@ -743,7 +743,7 @@ async fn non_allow_listed_mac_failed_messages_are_discarded_before_secure_exchan
         let ran = 2_370_400 + idx as u32;
         let tmsi = 0x2370_0400 + idx as u32;
         seed_secured_ue(&mut server, id, ran, tmsi, (40 + idx) as u8, canary, false);
-        server.arm_retx(id, NasProcTimer::T3555, Vec::new());
+        server.arm_retx(id, NasProcTimer::T3555, Vec::new(), RetxNas::Plain);
         let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
 
         for (name, plain) in [
@@ -3543,4 +3543,316 @@ async fn a_new_connection_without_an_smc_takes_the_k_gnb_from_its_request() {
     );
     forget_ue(&mut server, new_id);
     server.ue_auth_state.remove(old_id);
+}
+
+/// Expire the NAS timer running for `id` and return the NGAP PDUs the timer pass sent.
+async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer) -> Vec<Vec<u8>> {
+    let _ = take_sent_ngap(server);
+    server.ue_auth_state.with_mut(id, |s| {
+        let retx = s.retx.as_mut().expect("a NAS timer runs");
+        assert_eq!(retx.timer, timer);
+        retx.deadline = Instant::now() - Duration::from_secs(1);
+    });
+    server.process_nas_timers().await.expect("timers");
+    take_sent_ngap(server)
+        .into_iter()
+        .map(|(_, pdu)| pdu)
+        .collect()
+}
+
+/// Whether `nas`, a downlink NAS message, carries the MAC the UE computes over its
+/// sequence number and message at downlink NAS COUNT `count` (TS 24.501 §4.4.3.3).
+fn downlink_mac_verifies(ue: &AmfUe, nas: &[u8], count: u32) -> bool {
+    let mac = nas_security::nas_mac_calculate(
+        ue.selected_int_algorithm,
+        &ue.knas_int,
+        count,
+        ue.access_type,
+        nas_security::direction::DOWNLINK,
+        &nas[6..],
+    );
+    nas[2..6] == mac[..]
+}
+
+/// The NAS-PDU of the Downlink NAS Transport `pdu`.
+fn downlink_nas_pdu(pdu: &[u8]) -> Vec<u8> {
+    match decode_sent(pdu) {
+        Sent::DownlinkNas { nas_pdu, .. } => nas_pdu,
+        other => panic!("a Downlink NAS Transport: {other:?}"),
+    }
+}
+
+/// **#2405, TS 24.501 §4.4.3.1.** "After each new or retransmitted outbound SECURITY
+/// PROTECTED 5GS NAS MESSAGE message, the sender shall increase the NAS COUNT number by
+/// one." A T3560 expiry re-sends the SECURITY MODE COMMAND at downlink COUNT 1, then 2,
+/// each with the "new 5G NAS security context" header, a MAC that verifies at that
+/// COUNT, and the same message. The counts are not reset again: the UE's SECURITY MODE
+/// COMPLETE is accepted, and the next downlink message goes at COUNT 3.
+///
+/// Before #2405 the stored PDU went again byte for byte, at COUNT 0, which a UE enforcing
+/// replay protection (§4.4.3.2) rejects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retransmitted_security_mode_command_goes_at_the_next_downlink_count() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+
+    for (idx, canary) in [false, true].into_iter().enumerate() {
+        let (id, ran) = (24_050_001 + idx as u64, 2_405_001 + idx as u32);
+        drive_to_smc(&mut server, (90 + idx) as u8, id, ran, canary, false).await;
+        let state = server.ue_auth_state.get(id).expect("UE");
+        let ue = state.amf_ue;
+        let first = downlink_nas_pdu(&state.retx.as_ref().expect("T3560").ngap_pdu);
+        assert_eq!(first[6], 0, "canary={canary}: the first copy at COUNT 0");
+
+        for count in [1u32, 2] {
+            let sent = expire_nas_timer(&mut server, id, NasProcTimer::T3560).await;
+            let [pdu] = sent.as_slice() else {
+                panic!("canary={canary}: one retransmission: {sent:02x?}");
+            };
+            let smc = downlink_nas_pdu(pdu);
+            assert_eq!(
+                smc[1],
+                security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                "canary={canary}"
+            );
+            assert_eq!(
+                smc[6], count as u8,
+                "canary={canary}: SQN {count}: {smc:02x?}"
+            );
+            assert!(
+                downlink_mac_verifies(&ue, &smc, count),
+                "canary={canary}: the MAC of COUNT {count}"
+            );
+            assert_eq!(smc[7..], first[7..], "canary={canary}: the same message");
+        }
+
+        let complete = protect_uplink(
+            &ue,
+            &[
+                0x7E,
+                security_header::PLAIN_NAS_MESSAGE,
+                message_type::SECURITY_MODE_COMPLETE,
+            ],
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            0,
+        );
+        uplink(&mut server, id, ran, &complete).await;
+        assert!(secure_exchange(&server, id), "canary={canary}");
+        let id_req = downlink_nas(&mut server);
+        let [id_req] = id_req.as_slice() else {
+            panic!("canary={canary}: the IDENTITY REQUEST: {id_req:02x?}");
+        };
+        assert_eq!(id_req[6], 3, "canary={canary}: the next downlink COUNT");
+        assert!(downlink_mac_verifies(&ue, id_req, 3), "canary={canary}");
+        assert_eq!(ue_reads(&ue, id_req)[2], message_type::IDENTITY_REQUEST);
+        forget_ue(&mut server, id);
+        let _ = take_sent_ngap(&mut server);
+    }
+}
+
+/// **#2405.** A T3550 expiry re-sends the Registration Accept that rode the Initial
+/// Context Setup Request in a new Initial Context Setup Request: every other IE as it
+/// was (the K_gNB, the Allowed NSSAI), the Accept protected and ciphered afresh at the
+/// next downlink COUNT, and the same Accept once the UE deciphers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retransmitted_registration_accept_goes_at_the_next_downlink_count() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    // The documented order: SmfEnvGuard, then the AUSF lock, then the paging
+    // strategy last.
+    let (_nf, nf_port, _seen) = registering_udm_and_pcf().await;
+    let _env = super::SmfEnvGuard::acquire(nf_port).await;
+    let _pcf = PcfEnv::set(nf_port);
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), nf_port));
+
+    for (idx, canary) in [false, true].into_iter().enumerate() {
+        let (id, ran) = (24_050_101 + idx as u64, 2_405_101 + idx as u32);
+        drive_to_smc(&mut server, (92 + idx) as u8, id, ran, canary, true).await;
+        // NEA2: the Accept is ciphered, so a stale copy would also reuse a keystream.
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.selected_enc_algorithm = 2;
+        });
+        let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
+        let response = protect_uplink(
+            &ue,
+            &super::no_security_context_tests::identity_response(
+                &super::no_security_context_tests::IMEISV,
+            ),
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            1,
+        );
+        uplink(&mut server, id, ran, &response).await;
+        let sent = take_sent_ngap(&mut server);
+        let first: Vec<_> = sent
+            .iter()
+            .filter_map(|(_, pdu)| super::handler_tests::decode_ics(pdu))
+            .collect();
+        let [first] = first.as_slice() else {
+            panic!("canary={canary}: the Accept in an Initial Context Setup: {sent:02x?}");
+        };
+        let first_nas = first.nas_pdu.clone().expect("the Accept");
+        let first_count = u32::from(first_nas[6]);
+        let accept = ue_reads(&ue, &first_nas);
+        assert_eq!(
+            accept[2],
+            message_type::REGISTRATION_ACCEPT,
+            "canary={canary}"
+        );
+
+        for retry in 1..=2u32 {
+            let sent = expire_nas_timer(&mut server, id, NasProcTimer::T3550).await;
+            let again: Vec<_> = sent
+                .iter()
+                .filter_map(|pdu| super::handler_tests::decode_ics(pdu))
+                .collect();
+            let [again] = again.as_slice() else {
+                panic!("canary={canary}: one Initial Context Setup: {sent:02x?}");
+            };
+            let nas = again.nas_pdu.clone().expect("the Accept");
+            let count = first_count + retry;
+            assert_eq!(nas[1], security_header::INTEGRITY_PROTECTED_AND_CIPHERED);
+            assert_eq!(u32::from(nas[6]), count, "canary={canary}: {nas:02x?}");
+            assert!(downlink_mac_verifies(&ue, &nas, count), "canary={canary}");
+            assert_ne!(
+                nas[7..],
+                first_nas[7..],
+                "canary={canary}: a fresh keystream"
+            );
+            assert_eq!(
+                ue_reads(&ue, &nas),
+                accept,
+                "canary={canary}: the same Accept"
+            );
+            assert_eq!(
+                (&again.security_key, &again.allowed_nssai),
+                (&first.security_key, &first.allowed_nssai),
+                "canary={canary}: the other IEs as they were"
+            );
+        }
+        forget_ue(&mut server, id);
+        let _ = take_sent_ngap(&mut server);
+    }
+}
+
+/// **#2405.** The Downlink NAS Transport case, ciphered: a T3522 expiry re-sends the
+/// network-initiated DEREGISTRATION REQUEST at the next downlink COUNT. A plain message
+/// (the AUTHENTICATION REQUEST under T3560) carries no COUNT and goes again as it was.
+/// And when the NAS security context is gone by the expiry, nothing is re-sent and no
+/// COUNT is spent: the stale copy would be a replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retransmitted_downlink_nas_transport_goes_at_the_next_downlink_count() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+
+    for (idx, canary) in [false, true].into_iter().enumerate() {
+        let (id, ran) = (24_050_201 + idx as u64, 2_405_201 + idx as u32);
+        super::handler_tests::secured_registered_ue(&mut server, id, ran);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.use_nextgcore_nas_security = canary;
+            s.amf_ue.selected_enc_algorithm = 2;
+            s.amf_ue.knas_enc = [0x5A; 16];
+            s.amf_ue.dl_count = 0x1FE;
+        });
+        let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
+        server
+            .send_network_initiated_deregistration(id, false, None)
+            .await
+            .expect("sent");
+        let first = downlink_nas(&mut server);
+        let [first] = first.as_slice() else {
+            panic!("canary={canary}: the DEREGISTRATION REQUEST: {first:02x?}");
+        };
+        assert_eq!(first[6], 0xFE, "canary={canary}");
+        assert!(downlink_mac_verifies(&ue, first, 0x1FE), "canary={canary}");
+        let deciphered = |nas: &[u8], count: u32| {
+            let mut body = nas[7..].to_vec();
+            nas_security::nas_encrypt(
+                2,
+                &ue.knas_enc,
+                count,
+                ue.access_type,
+                nas_security::direction::DOWNLINK,
+                &mut body,
+            );
+            body
+        };
+        let request = deciphered(first, 0x1FE);
+        assert_eq!(
+            request[2],
+            message_type::DEREGISTRATION_REQUEST_TO_UE,
+            "canary={canary}"
+        );
+
+        // COUNT 0x1FF, then 0x200: across the overflow, the SQN wraps to 0.
+        for count in [0x1FFu32, 0x200] {
+            let sent = expire_nas_timer(&mut server, id, NasProcTimer::T3522).await;
+            let [pdu] = sent.as_slice() else {
+                panic!("canary={canary}: one retransmission: {sent:02x?}");
+            };
+            let nas = downlink_nas_pdu(pdu);
+            assert_eq!(nas[6], (count & 0xFF) as u8, "canary={canary}: {nas:02x?}");
+            assert!(downlink_mac_verifies(&ue, &nas, count), "canary={canary}");
+            assert_eq!(
+                deciphered(&nas, count),
+                request,
+                "canary={canary}: the same request"
+            );
+        }
+
+        // The context goes (a local release, say) before the next expiry.
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.security_context_available = false;
+        });
+        let sent = expire_nas_timer(&mut server, id, NasProcTimer::T3522).await;
+        assert!(
+            sent.is_empty(),
+            "canary={canary}: nothing re-sent: {sent:02x?}"
+        );
+        assert_eq!(
+            server.ue_auth_state.get(id).map(|s| s.amf_ue.dl_count),
+            Some(0x201),
+            "canary={canary}: no COUNT spent"
+        );
+        forget_ue(&mut server, id);
+    }
+
+    // The plain AUTHENTICATION REQUEST: the same bytes again.
+    let (id, ran) = (24_050_211u64, 2_405_211u32);
+    crate::context::amf_context_init(64, 1024, 4096);
+    server.forced_amf_ue_ngap_id = Some(id);
+    server
+        .handle_initial_ue_message(
+            ASSOC,
+            &initial_ue_message(ran, initial_registration_request(94)),
+        )
+        .await
+        .expect("INITIAL UE MESSAGE handled");
+    server.forced_amf_ue_ngap_id = None;
+    let first = downlink_nas(&mut server);
+    let [first] = first.as_slice() else {
+        panic!("the AUTHENTICATION REQUEST: {first:02x?}");
+    };
+    assert_eq!(first[2], message_type::AUTHENTICATION_REQUEST);
+    let sent = expire_nas_timer(&mut server, id, NasProcTimer::T3560).await;
+    let [pdu] = sent.as_slice() else {
+        panic!("one retransmission: {sent:02x?}");
+    };
+    assert_eq!(
+        &downlink_nas_pdu(pdu),
+        first,
+        "a plain message goes again as it was"
+    );
+    forget_ue(&mut server, id);
 }

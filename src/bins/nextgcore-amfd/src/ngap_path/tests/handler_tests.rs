@@ -6251,6 +6251,7 @@ async fn abort_with_sessions(
                     deadline: Instant::now() - Duration::from_secs(1),
                     retries: 100,
                     ngap_pdu: vec![0x00],
+                    nas: RetxNas::Plain,
                 });
             });
             server.process_nas_timers().await.expect("timers");
@@ -6264,6 +6265,7 @@ async fn abort_with_sessions(
                     deadline: Instant::now() - Duration::from_secs(1),
                     retries: 100,
                     ngap_pdu: vec![0x00],
+                    nas: RetxNas::Plain,
                 });
             });
             server.process_nas_timers().await.expect("timers");
