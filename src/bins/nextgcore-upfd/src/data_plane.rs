@@ -3246,10 +3246,13 @@ impl SessionManager {
             }
 
             // Remove from IP map: the address the session holds NOW, which an
-            // Update PDR may have moved (#1682).
+            // Update PDR may have moved (#1682). #2424: and only while it is this
+            // session's: a re-establishment may have taken it over since.
             if let Some(ip) = sess.ue_ipv4() {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
-                ip_map.remove(&ip);
+                if ip_map.get(&ip).is_some_and(|s| s.upf_seid == seid) {
+                    ip_map.remove(&ip);
+                }
             }
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, seid);
@@ -3277,10 +3280,12 @@ impl SessionManager {
                 seid_map.remove(&sess.upf_seid);
             }
 
-            // Remove from IP map
+            // Remove from IP map, while the address is this session's (#2424)
             if let Some(ip) = sess.ue_ipv4() {
                 let mut ip_map = self.ue_ip_map.write().unwrap();
-                ip_map.remove(&ip);
+                if ip_map.get(&ip).is_some_and(|s| s.upf_seid == sess.upf_seid) {
+                    ip_map.remove(&ip);
+                }
             }
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, sess.upf_seid);
@@ -7319,6 +7324,30 @@ mod tests {
         );
         assert!(mgr.remove_session_by_seid(0xA));
         assert_eq!(found("2001:db8:1:3::1"), None);
+    }
+
+    /// #2424: a session that took over a UE IPv4 address (a re-establishment
+    /// with its CP F-SEID) keeps it when the session it replaced is removed
+    /// afterwards; removal used to drop the address whoever held it.
+    #[test]
+    fn a_removed_session_leaves_its_successors_ipv4_address_routed_2424() {
+        let mgr = SessionManager::new();
+        let gnb: SocketAddr = "127.0.0.1:2152".parse().unwrap();
+        let v4 = Ipv4Addr::new(10, 45, 24, 7);
+        let session = |seid: u64| {
+            DataPlaneSession::new_empty(seid, seid, Some(v4), seid as u32, 1, gnb, None, None)
+        };
+        mgr.add_session(session(0xD));
+        mgr.add_session(session(0xE));
+        assert!(mgr.remove_session_by_seid(0xD));
+        assert_eq!(mgr.find_by_ue_ip(v4).map(|s| s.upf_seid), Some(0xE));
+        assert!(mgr.remove_session_by_seid(0xE));
+        assert!(mgr.find_by_ue_ip(v4).is_none());
+        // The legacy removal by UL TEID too.
+        mgr.add_session(session(0xD));
+        mgr.add_session(session(0xE));
+        mgr.remove_session(0xD);
+        assert_eq!(mgr.find_by_ue_ip(v4).map(|s| s.upf_seid), Some(0xE));
     }
 
     #[test]
