@@ -363,6 +363,55 @@ async fn a_future_period_is_a_transition_count_prediction() {
     assert_eq!(m["duration"], json!(600));
 }
 
+/// #2332: a repeated report from the same cell is no transition, so the
+/// prediction is never "stays in the current cell". A→B, A→C, then A reported
+/// twice: C (the more recent of the tie), 50; before, A→A was the most recent
+/// transition and the answer was A itself. A UE only ever seen in one cell gets
+/// no prediction: 204.
+#[tokio::test]
+async fn a_repeated_report_never_predicts_the_current_cell_2332() {
+    let _serving = ServingOnThisThread::new();
+    let ctx = fresh_ctx("predict-2332");
+    let still = "imsi-001010000466332";
+    let base = 1_794_391_200u64;
+    for (i, cell) in ["010", "020", "010", "030", "010", "010"]
+        .iter()
+        .enumerate()
+    {
+        let ts = rfc3339(base + 10 * i as u64);
+        let r = notify(
+            &ctx,
+            callback_token(),
+            &amf_notification(SUPI, &format!("000000{cell}"), "000001", &ts),
+        );
+        assert_eq!(r.status, 204);
+        let r = notify(
+            &ctx,
+            callback_token(),
+            &amf_notification(still, "000000010", "000001", &ts),
+        );
+        assert_eq!(r.status, 204);
+    }
+    let start = chrono::Utc::now() + chrono::Duration::seconds(60);
+    let end = start + chrono::Duration::seconds(600);
+    let ana = json!({ "startTs": start.to_rfc3339(), "endTs": end.to_rfc3339() }).to_string();
+    let extra = format!(
+        "&ana-req={}",
+        nextgcore_sbi::uri_encode::encode_query_value(&ana)
+    );
+    let resp = handle_analytics_info_query_with_ctx(&ctx, &ue_mobility_get(&[SUPI], &extra)).await;
+    assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+    let body: Value =
+        serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");
+    let m = &body["ueMobs"][0];
+    assert_valid_ue_mobility(m);
+    assert_eq!(cell_ids(m), ["000000030"]);
+    assert_eq!(m["locInfos"][0]["confidence"], json!(50));
+
+    let resp = handle_analytics_info_query_with_ctx(&ctx, &ue_mobility_get(&[still], &extra)).await;
+    assert_eq!(resp.status, 204, "{:?}", resp.http.content);
+}
+
 /// TS 29.520 §4.3.2.2.2: UE_MOBILITY needs `tgt-ue` with `supis` or
 /// `intGroupIds`. Without: 400. Groups only: 204 (no membership is resolved).
 #[tokio::test]

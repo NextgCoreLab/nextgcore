@@ -40,7 +40,9 @@
 //! The cell history is whatever the simulator's gNBs report. The prediction is a
 //! first-order transition count (`AnalyticsEngine::predict_mobility`), not a
 //! learned model, and its `confidence` is the share of observed transitions out of
-//! the current cell that went to the predicted one.
+//! the current cell that went to the predicted one. Only a change of cell is a
+//! transition (#2332): the prediction is the most likely different next cell, never
+//! "stays in the current cell", and a UE seen in one cell only gets no prediction.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
