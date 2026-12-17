@@ -49,7 +49,7 @@ pub const DEMO_SPEC: nextgcore_demo::DemoSpec = nextgcore_demo::DemoSpec {
 pub const VENDOR_MEMBER: &str = "vendorSpecific-032473";
 
 /// Whether the demo is on in this process. Set once at startup from the installed
-/// demo state; tests set it under [`TEST_LOCK`].
+/// demo state; tests set it under `TEST_LOCK`.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Serialises the tests that set [`ACTIVE`]. Declared beside it (one lock per
