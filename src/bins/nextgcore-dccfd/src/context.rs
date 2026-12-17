@@ -142,7 +142,7 @@ pub fn dccf_context_add_subscription(sub_id: String) -> bool {
 ///
 /// Kept for the `Ndccf_ContextDocument` side and the pre-#112 tests. A
 /// subscription registered this way has an EMPTY scope, so it receives nothing
-/// from the keyed fan-out — see [`dccf_context_fanout_notify`].
+/// from the keyed fan-out — see `dccf_context_fanout_notify`.
 pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String) -> bool {
     dccf_context_store_subscription(DccfSubscription {
         id: sub_id,

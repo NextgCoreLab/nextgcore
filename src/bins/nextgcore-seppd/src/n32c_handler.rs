@@ -494,7 +494,7 @@ fn exporter_secret_store() -> &'static std::sync::RwLock<std::collections::HashM
 
 /// Deposit the RFC 5705 exporter secret derived from the N32-c TLS
 /// connection with `peer_fqdn`. Called by the TLS layer once nextgcore-sbi
-/// surfaces the connection; see [`export_n32f_exporter_secret`].
+/// surfaces the connection; see `export_n32f_exporter_secret`.
 pub fn set_n32c_tls_exporter_secret(peer_fqdn: &str, secret: Vec<u8>) {
     if let Ok(mut store) = exporter_secret_store().write() {
         store.insert(peer_fqdn.to_string(), secret);

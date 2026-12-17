@@ -20,7 +20,7 @@
 //!   query is decoded by [`dns_wire`] (RFC 1035 + EDNS(0)), scoped to a PDU
 //!   session by the query's **source address**, answered with `A`/`AAAA`
 //!   records, forwarded verbatim to the configured upstream on a miss, or
-//!   answered `NXDOMAIN` when no upstream is configured. See [`dns_udp`] for
+//!   answered `NXDOMAIN` when no upstream is configured. See `dns_udp` for
 //!   why this half is a cargo feature while the codec is not.
 //!
 //! Off by default: the NF exits immediately unless enabled via `--enabled`
@@ -716,7 +716,7 @@ async fn handle_dns_context_delete(ctx_id: &str, request: &SbiRequest) -> SbiRes
     }
 }
 
-/// GET /neasdf-dnscontext/v1/dns-queries?fqdn=<name> — resolve an FQDN
+/// GET `/neasdf-dnscontext/v1/dns-queries?fqdn=<name>` — resolve an FQDN
 /// against the static EAS map. Hit → 200 RESOLVE with the EAS addresses;
 /// miss → 200 FORWARD with the configured upstream, or 404 FQDN_NOT_FOUND.
 async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {

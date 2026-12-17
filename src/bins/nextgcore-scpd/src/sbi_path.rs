@@ -519,7 +519,7 @@ pub struct DiscoveryCache {
     max_entries: usize,
 }
 
-/// Default ceiling for the discovery cache when constructed with [`new`].
+/// Default ceiling for the discovery cache when constructed with `new`.
 const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 4096;
 
 impl DiscoveryCache {

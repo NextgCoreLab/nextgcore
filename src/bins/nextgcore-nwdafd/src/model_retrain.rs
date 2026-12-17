@@ -41,7 +41,7 @@
 //! Models are fetched only from the subscribed MTLF: the same port, and the same
 //! host or a resolved address in common (a configured hostname against the
 //! MTLF's IP-based URLs). Each GET
-//! (body included) within [`FETCH_TIMEOUT`] and [`MAX_MODEL_BYTES`]. Loads apply
+//! (body included) within `FETCH_TIMEOUT` and `MAX_MODEL_BYTES`. Loads apply
 //! in Notify order: a fetch finished after a later Notify's is dropped.
 //!
 //! # Honesty
