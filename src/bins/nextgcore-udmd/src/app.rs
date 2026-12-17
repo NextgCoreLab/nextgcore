@@ -3351,7 +3351,7 @@ fn record_ack(
 /// Mandatory IE: `provisioningTime`. When the UDM holds a temporarily-stored
 /// expected SoR/UPU-XMAC-I_UE for this SUPI (pinned at injection time by
 /// F-04/F-05), the UE-supplied SoR/UPU-MAC-I_UE is REQUIRED and compared
-/// **constant-time** ([`ct_compare`]) against that XMAC:
+/// **constant-time** (`ct_compare`) against that XMAC:
 /// - match → 204, record the ack, and CLEAR the expected XMAC — single-use, so a
 ///   replayed ack is subsequently rejected;
 /// - mismatch / absent MAC → 400 and the ack is NOT recorded (an attacker in the

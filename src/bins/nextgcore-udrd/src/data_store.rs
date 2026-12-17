@@ -1095,7 +1095,7 @@ fn resource_segments(uri: &str) -> Option<(Option<&str>, Vec<&str>)> {
 /// Whether a monitored resource URI covers a changed resource path (#1814).
 ///
 /// Whole segments are compared on the apiRoot-relative resource
-/// ([`resource_segments`]). The URI covers the change when it names the same
+/// (`resource_segments`). The URI covers the change when it names the same
 /// resource or an ancestor of it (a collection such as `/policy-data/ues`, or one
 /// UE's `/subscription-data/{ueId}`), or when the change replaced an ancestor of
 /// what it monitors. Both URIs must name the same Nudr service when both name one.
@@ -1332,7 +1332,7 @@ pub fn subscription_data_change_notify(
 }
 
 /// TS 29.505 DataChangeNotify to the subscription-data subscribers that monitor the
-/// changed resource ([`subscription_data_sub_covers`]), built by
+/// changed resource (`subscription_data_sub_covers`), built by
 /// [`subscription_data_change_notify`].
 pub fn notify_subscription_data_change(ue_id: &str, changed_path: &str, new_value: Option<&Value>) {
     let subs = store().subs_matching(SubKind::SubscriptionData, |s| {

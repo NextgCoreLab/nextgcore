@@ -659,20 +659,20 @@ pub fn clear_parked_unsubscribes_for_test() {
 }
 
 /// One reconcile pass over the parked AMF unsubscribes, in turn order, for at most
-/// [`UNSUBSCRIBE_MAX_PASS`]. Returns how many ended.
+/// `UNSUBSCRIBE_MAX_PASS`. Returns how many ended.
 ///
 /// R30: no AMF can starve the others. Once a DELETE to an AMF (its authority)
 /// fails in a pass, its other parked unsubscribes wait for the next pass instead of
 /// each costing a timeout; and an unsubscribe that was tried goes to the BACK of
 /// the queue, while one this pass did not reach keeps its place at the front.
 ///
-/// #1987: each AMF is its own lane, and up to [`UNSUBSCRIBE_MAX_LANES`] lanes send
+/// #1987: each AMF is its own lane, and up to `UNSUBSCRIBE_MAX_LANES` lanes send
 /// at once, so a healthy AMF's unsubscribe is not queued behind the timeouts of
 /// dead AMFs ahead of it: it was, by about one pass per six dead AMFs.
 ///
 /// #2029: an AMF whose DELETE failed backs off ([`UNSUBSCRIBE_BACKOFF_BASE`],
 /// doubling to [`UNSUBSCRIBE_BACKOFF_MAX`]) and takes no slot while it does. So
-/// with more than [`UNSUBSCRIBE_MAX_LANES`] dead AMFs, a healthy one waits for a
+/// with more than `UNSUBSCRIBE_MAX_LANES` dead AMFs, a healthy one waits for a
 /// slot in the first pass at most, not in every pass.
 pub async fn reconcile_unsubscribes_once() -> usize {
     let batch: Vec<ParkedUnsubscribe> = lock_parked().drain(..).collect();
@@ -1051,7 +1051,7 @@ pub fn on_amf_registered(supi: &str) {
 
 /// #2156 (R42 on #2155): renew every AMF leg whose granted expiry is within
 /// [`LEG_RENEW_MARGIN_SECS`] of `now` and earlier than the leg needs
-/// ([`leg_expiry_target`]): an AMF that granted less than asked stops
+/// (`leg_expiry_target`): an AMF that granted less than asked stops
 /// reporting at its own time, and a leg of a subscription with no expiry is
 /// bounded. Renewed by Namf modify, recording what the AMF grants. A leg the
 /// AMF refuses (404: it no longer holds it) is dropped and subscribed afresh.
@@ -1203,7 +1203,7 @@ fn renew_soon_if_short(id: &str, granted: u64, target: u64, now: u64) {
 /// lets the AMF shorten `options.expiry`, so a grant of a second (or none at
 /// all, an expiry already reached) cannot be chased with renewals: the AMF would
 /// set the request rate. A grant under this, and short of what the leg needs,
-/// is taken as the AMF declining to keep the leg ([`refuse_short_grant`]).
+/// is taken as the AMF declining to keep the leg (`refuse_short_grant`).
 pub const MIN_LEG_GRANT_SECS: u64 = LEG_RENEW_TICK.as_secs();
 
 /// #2182: the soonest a short grant's own timer renews it.
