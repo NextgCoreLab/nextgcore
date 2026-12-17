@@ -2832,6 +2832,32 @@ mod tests {
         ctx.clear_endpoint_failure("127.0.0.1", silent.port());
     }
 
+    /// #2442: with retry enabled (`max_attempts > 1`), a request that timed out may
+    /// have been processed, so a POST is not resent (TS 29.500 §5.2.8); a GET,
+    /// idempotent, still is.
+    #[tokio::test]
+    async fn a_timed_out_post_is_not_retried_and_a_get_is_2442() {
+        for (request, sent) in [
+            (SbiRequest::post("/nsmf-pdusession/v1/sm-contexts"), 1),
+            (SbiRequest::get("/nudm-sdm/v1/x"), 2),
+        ] {
+            let method = request.header.method.clone();
+            let (silent, hits) = serve_silent().await;
+            let client = SbiClient::new(
+                SbiClientConfig::new("127.0.0.1", silent.port())
+                    .with_request_timeout(Duration::from_millis(200)),
+            )
+            .with_retry_policy(RetryPolicy::with_max_attempts(2));
+            let err = client
+                .send_request(request)
+                .await
+                .expect_err("the silent peer never answers");
+            assert!(matches!(err, SbiError::Timeout), "{method}: {err:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), sent, "{method}");
+            crate::context::global_context().clear_endpoint_failure("127.0.0.1", silent.port());
+        }
+    }
+
     /// An HTTP/2 server that accepts requests and never responds.
     async fn serve_silent() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));

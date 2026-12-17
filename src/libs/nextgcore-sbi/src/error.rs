@@ -146,13 +146,14 @@ impl SbiError {
         matches!(self, Self::ConnectionError(_))
     }
 
-    /// [`Self::is_retryable`] for a request with this HTTP method: a request that
-    /// failed after it was sent ([`Self::SentButFailed`]) is retried only when the
-    /// method is idempotent (TS 29.500 §5.2.8, RFC 9110 §9.2.2), since the peer may
-    /// have processed it.
+    /// [`Self::is_retryable`] for a request with this HTTP method. A request that
+    /// was sent and got no answer ([`Self::Timeout`]) or failed after it was sent
+    /// ([`Self::SentButFailed`]) may have been processed, so it is retried only when
+    /// the method is idempotent (TS 29.500 §5.2.8, RFC 9110 §9.2.2; #2442). A
+    /// connection that was never set up, a 503 or a 429 is retryable for any method.
     pub fn is_retryable_for(&self, method: &str) -> bool {
         match self {
-            Self::SentButFailed(_) => ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
+            Self::Timeout | Self::SentButFailed(_) => ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(method)),
             _ => self.is_retryable(),
@@ -216,7 +217,12 @@ mod tests {
         for method in ["POST", "PATCH"] {
             assert!(!sent().is_retryable_for(method), "{method}");
         }
-        assert!(SbiError::Timeout.is_retryable_for("POST"), "unchanged");
+        // #2442: a timed-out request may have been processed too.
+        assert!(!SbiError::Timeout.is_retryable_for("POST"));
+        assert!(!SbiError::Timeout.is_retryable_for("PATCH"));
+        assert!(SbiError::Timeout.is_retryable_for("GET"));
+        assert!(SbiError::ConnectionError("refused".to_string()).is_retryable_for("POST"));
+        assert!(SbiError::from_status(503, "busy").is_retryable_for("POST"));
         assert!(!SbiError::NotFound("x".to_string()).is_retryable_for("GET"));
     }
 }
