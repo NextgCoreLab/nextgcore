@@ -102,8 +102,8 @@ pub struct DiameterConfigFlags {
 
     /// Refuse SCTP even when the `kernel-sctp` feature is compiled in.
     ///
-    /// Honoured by [`crate::transport::SctpDiameterTransport::connect_checked`]
-    /// and [`crate::transport::SctpDiameterListener::bind_checked`], which is
+    /// Honoured by `crate::transport::SctpDiameterTransport::connect_checked`
+    /// and `crate::transport::SctpDiameterListener::bind_checked`, which is
     /// what a caller selecting a transport from config should use. It has no
     /// effect on the TCP path, and none on a build without `kernel-sctp` (where
     /// there is no SCTP to disable).

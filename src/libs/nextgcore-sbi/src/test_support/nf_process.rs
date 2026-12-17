@@ -272,7 +272,7 @@ impl Drop for NfProcess {
     }
 }
 
-/// How to spawn an NF binary and when it is ready. See the [module docs](self).
+/// How to spawn an NF binary and when it is ready. See the module docs.
 ///
 /// ```ignore
 /// let nf = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-pcfd"), "pcfd-1458")

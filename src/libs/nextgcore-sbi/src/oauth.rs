@@ -386,7 +386,7 @@ fn publish_cca_public_jwk_if_configured(key: &p256::ecdsa::SigningKey, nf_instan
 /// Returns whether a signing key is now configured. A *key* failure propagates,
 /// because a malformed key file needs a human (see
 /// [`load_or_create_es256_key`]); a publish failure does not, for the reason
-/// given on [`publish_cca_public_jwk_if_configured`].
+/// given on `publish_cca_public_jwk_if_configured`.
 ///
 /// `OAuth2Client::new` publishes too, so an NF that only constructs a client is
 /// already covered. Call this when the NF wants the key resolved EAGERLY at
@@ -517,7 +517,7 @@ pub fn mint_cca(
 /// certifies this NF's CCA signing key (issue #393), leaf first. Emitted as
 /// `x5c` in every CCA this NF mints (TS 33.501 §13.3.8.2).
 ///
-/// **This is NOT the NF's TLS certificate.** [`SbiSecurityConfig::CERT_ENV`]
+/// **This is NOT the NF's TLS certificate.** [`TlsPaths::CERT_ENV`]
 /// certifies the TLS key pair; the CCA is signed with the separate ES256 key at
 /// [`CCA_SIGNING_KEY_FILE_ENV`]. A chain over the TLS key would assert a binding
 /// that does not exist — the NRF validates the chain and then verifies the JWS
@@ -531,7 +531,7 @@ pub fn mint_cca(
 /// Unset ⇒ no `x5c` is emitted and the NRF falls back to its `cca_trusted_keys`
 /// store, which is the no-PKI path.
 ///
-/// [`SbiSecurityConfig::CERT_ENV`]: crate::security::SbiSecurityConfig::CERT_ENV
+/// [`TlsPaths::CERT_ENV`]: crate::security::TlsPaths::CERT_ENV
 pub const CCA_CERT_CHAIN_FILE_ENV: &str = "NEXTGCORE_SBI_CCA_CERT_FILE";
 
 /// Process-wide CCA certificate chain, resolved once from

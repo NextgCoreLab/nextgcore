@@ -160,11 +160,11 @@ pub fn verified_consumer_id(request: &SbiRequest) -> Result<Option<String>, Stri
     verified_consumer_id_with(request, identity_required())
 }
 
-/// How often [`warn_untyped_certificate`] may log (R32 on #2089, #2082).
+/// How often `warn_untyped_certificate` may log (R32 on #2089, #2082).
 pub const UNTYPED_CERTIFICATE_WARN_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
-/// The most distinct certificate IDs [`UntypedCertificateWarnings`] remembers
+/// The most distinct certificate IDs `UntypedCertificateWarnings` remembers
 /// per interval; past it the WARN says "at least" this many (#2210). Bounds the
 /// memory a peer presenting fresh IDs can make it hold.
 pub const UNTYPED_CERTIFICATE_DISTINCT_MAX: usize = 1024;

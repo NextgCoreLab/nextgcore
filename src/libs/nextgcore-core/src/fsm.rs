@@ -9,7 +9,7 @@
 //!
 //! New code should implement the [`StateMachine`] trait instead of using
 //! [`NextgcoreFsm`].  The trait uses enum-based states which are idiomatic Rust and
-//! avoid the unreliable function-pointer comparison required by [`NextgcoreFsm::check`].
+//! avoid the unreliable function-pointer comparison required by `NextgcoreFsm::check`.
 //!
 //! ## Quick start
 //!
@@ -25,7 +25,7 @@
 //!
 //!     fn state(&self) -> &MyState { &self.state }
 //!     fn transition(&mut self, s: MyState) { self.state = s; }
-//!     fn dispatch(&mut self, ev: &MyEvent) -> FsmResult<MyState> { … }
+//!     fn dispatch(&mut self, ev: &MyEvent) -> FsmResult<MyState> { todo!() }
 //! }
 //! ```
 
@@ -93,7 +93,7 @@ pub type NextgcoreFsmHandler<S, E> = fn(&mut S, &mut E);
 ///
 /// # Deprecation
 ///
-/// This type uses function-pointer comparison in [`NextgcoreFsm::check`], which
+/// This type uses function-pointer comparison in `NextgcoreFsm::check`, which
 /// requires `#[allow(unpredictable_function_pointer_comparisons)]` and is
 /// unreliable in optimised builds.  Implement the [`StateMachine`] trait with
 /// an enum state instead.

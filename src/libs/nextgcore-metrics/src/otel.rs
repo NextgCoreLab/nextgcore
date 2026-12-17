@@ -263,7 +263,7 @@ impl OtelSpanContext {
     }
 
     /// Parse from W3C traceparent header
-    /// Format: 00-<trace-id>-<span-id>-<flags>
+    /// Format: `00-<trace-id>-<span-id>-<flags>`
     pub fn from_traceparent(header: &str) -> Result<Self, OtelError> {
         let parts: Vec<&str> = header.split('-').collect();
         if parts.len() != 4 {

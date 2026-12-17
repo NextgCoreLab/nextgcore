@@ -1107,7 +1107,7 @@ fn render_process_macos(out: &mut String) -> Option<f64> {
 }
 
 /// Render the `process_*` families (Linux from `/proc`, macOS through
-/// [`render_process_macos`]; elsewhere only what is portable) and
+/// `render_process_macos`; elsewhere only what is portable) and
 /// `nextgcore_uptime_seconds`.
 pub fn render_process(out: &mut String) {
     #[cfg(target_os = "macos")]

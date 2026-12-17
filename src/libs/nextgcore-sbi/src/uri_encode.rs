@@ -20,7 +20,7 @@
 //!
 //! The two copies were therefore not duplication — they were two different
 //! encodings that resembled each other. This module keeps both, names them for
-//! the surface they belong to, and [`tests::query_and_form_encoders_differ_on_space`]
+//! the surface they belong to, and `tests::query_and_form_encoders_differ_on_space`
 //! pins the difference so a later tidy-up cannot merge them.
 //!
 //! Both share the RFC 3986 *unreserved* set (`ALPHA / DIGIT / "-" / "." / "_" /

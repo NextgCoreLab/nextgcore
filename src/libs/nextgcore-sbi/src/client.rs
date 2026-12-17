@@ -937,9 +937,9 @@ impl SbiClient {
     ///
     /// Layering (all dormant by default):
     /// * Outbound headers (OAuth2 Bearer, `User-Agent`, `x-request-id`,
-    ///   `traceparent`) are stamped once in [`prepare_request`](Self::prepare_request).
+    ///   `traceparent`) are stamped once in `prepare_request`.
     /// * **sbi-04**: 307/308 responses are followed (bounded by
-    ///   [`MAX_REDIRECTS`]) in [`send_following_redirects`](Self::send_following_redirects).
+    ///   `MAX_REDIRECTS`) in `send_following_redirects`.
     /// * **sbi-05**: retryable failures are retried per the
     ///   [`RetryPolicy`]; with the default `max_attempts == 1` the retry loop is
     ///   skipped entirely (fast path), so a normal request is byte-for-byte and
@@ -954,7 +954,7 @@ impl SbiClient {
     ///   `Authorization` are left alone.
     /// * **#1986**: when the fresh token is refused with `invalid_token` too,
     ///   the refusal is taken as persistent for that target and scope for
-    ///   [`TOKEN_REFUSAL_BACKOFF`]: its `invalid_token` answers are returned
+    ///   `TOKEN_REFUSAL_BACKOFF`: its `invalid_token` answers are returned
     ///   without an eviction or a resend until then.
     pub async fn send_request(&self, mut request: SbiRequest) -> SbiResult<SbiResponse> {
         // The token is ours to replace only when this client attaches it: OAuth2

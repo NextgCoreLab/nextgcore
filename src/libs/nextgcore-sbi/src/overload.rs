@@ -249,7 +249,7 @@ pub enum ShedPolicy {
     /// nothing to expire, so one erroneous `Overload-Reduction-Metric: 100` from
     /// a peer that then goes quiet is the only way a peer's header can wedge
     /// this consumer off a healthy NF. A local ceiling
-    /// ([`DEFAULT_OCI_VALIDITY`]) bounds the *record*, but the ceiling is this
+    /// (`DEFAULT_OCI_VALIDITY`) bounds the *record*, but the ceiling is this
     /// consumer's invention, not the producer's declaration, and inventing a
     /// number is not a basis for dropping traffic. Such an OCI is still recorded
     /// and still drives reselection, which loses nothing.
@@ -260,7 +260,7 @@ pub enum ShedPolicy {
     /// The literal reading of §6.4.3.4.4 ("valid ... until another OCI ... is
     /// received"), for an operator who trusts their producers and would rather
     /// abate against a malformed OCI than send into a declared overload. The
-    /// [`DEFAULT_OCI_VALIDITY`] ceiling still bounds how long a validity-less
+    /// `DEFAULT_OCI_VALIDITY` ceiling still bounds how long a validity-less
     /// OCI is believed.
     Always,
     /// Never shed: record and reselect only. The pre-#273 default.
@@ -971,7 +971,7 @@ pub(crate) fn lock_self_reporter() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// This process's own overload reporter (see [`SELF_OVERLOAD_REPORTER`]).
+/// This process's own overload reporter (see `SELF_OVERLOAD_REPORTER`).
 pub fn self_overload_reporter() -> &'static std::sync::Arc<OverloadReporter> {
     SELF_OVERLOAD_REPORTER.get_or_init(|| std::sync::Arc::new(OverloadReporter::new()))
 }
