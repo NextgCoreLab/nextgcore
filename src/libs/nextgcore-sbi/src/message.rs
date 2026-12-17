@@ -615,6 +615,17 @@ pub struct SbiRequest {
     /// an SCP, TS 29.509 `nausf-auth:ue-authentications`). `None` means no token
     /// was verified, never "no scope".
     pub oauth2_scope: Option<String>,
+    /// #2321: the transport address of the client that connected: the TCP peer of
+    /// the HTTP/2 connection (plaintext or TLS), or the QUIC peer for HTTP/3.
+    /// `None` for requests built in code (builders, tests, outbound requests).
+    ///
+    /// **Unauthenticated.** A NAT, a load balancer or an SCP between the consumer
+    /// and this NF replaces it with its own address, and nothing proves it. It may
+    /// feed local policy only (for example the EES choosing an EAS by the UPF
+    /// whose N6 the request came through), never an authorisation decision: that
+    /// is what [`Self::peer_cert_nf_instance_id`] and [`Self::oauth2_subject`] are
+    /// for.
+    pub peer_addr: Option<std::net::SocketAddr>,
 }
 
 impl SbiRequest {

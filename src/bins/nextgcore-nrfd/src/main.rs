@@ -2479,7 +2479,11 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
             nrf_policy().require_oauth2_server,
             &nrf_jwks_json(),
         ) {
-            Err(rejection) => return *rejection,
+            Err(rejection) => {
+                // #2320: counted and logged like the shared server gate's refusals.
+                nextgcore_sbi::server::note_refused_response(&request, &rejection);
+                return *rejection;
+            }
             Ok(Some(sub)) => request.oauth2_subject = Some(sub),
             Ok(None) => {}
         }
@@ -11871,6 +11875,39 @@ mod tests {
             "not required: nothing verified, nothing recorded"
         );
         assert!(oauth2_gate("/nnrf-nfm/v1/nf-instances/x", None, true, &jwks).is_err());
+    }
+
+    /// #2320: each of the gate's refusals reads as its reason for the shared refusal
+    /// counter (`nextgcore_sbi::server::refusal_of`), which the handler records.
+    #[test]
+    fn the_oauth2_gate_s_refusals_read_as_their_reasons_2320() {
+        use nextgcore_metrics::nf::SbiRefusal;
+        use serde_json::json;
+        let jwks = nrf_jwks_json();
+        let nfm = "/nnrf-nfm/v1/nf-instances/x";
+        let refused = |auth: Option<String>| {
+            let r = *oauth2_gate(nfm, auth.as_deref(), true, &jwks).expect_err("refused");
+            nextgcore_sbi::server::refusal_of(&r)
+        };
+        let bearer = |aud: serde_json::Value, scope: &str| {
+            Some(format!(
+                "Bearer {}",
+                mint_nrf_token_with("nf-2320", &aud, scope, 3600)
+            ))
+        };
+        assert_eq!(refused(None), Some(SbiRefusal::NoToken));
+        assert_eq!(
+            refused(Some("Bearer not-a-jwt".into())),
+            Some(SbiRefusal::InvalidToken)
+        );
+        assert_eq!(
+            refused(bearer(json!("NRF"), "nnrf-disc")),
+            Some(SbiRefusal::Scope)
+        );
+        assert_eq!(
+            refused(bearer(json!("AMF"), "nnrf-nfm")),
+            Some(SbiRefusal::Forbidden)
+        );
     }
 
     /// #1634: the gate accepts only a token for this API on this NRF.

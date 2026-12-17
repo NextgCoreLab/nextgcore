@@ -5,7 +5,9 @@
 //! - **SBI server traffic** ([`record_sbi_request`]): `nextgcore_sbi_request_total`
 //!   and `nextgcore_sbi_error_total` by `service`, `operation` and `status`, and the
 //!   `nextgcore_sbi_request_duration_seconds` histogram by `service`. Recorded by the
-//!   shared SBI server (`nextgcore-sbi`), so every NF that serves SBI gets them.
+//!   shared SBI server (`nextgcore-sbi`), so every NF that serves SBI gets them. The
+//!   requests its OAuth2 gate refused, by `service` and `reason`
+//!   ([`record_sbi_refusal`], #2320): `nextgcore_sbi_requests_refused_total`.
 //! - **NRF client state** ([`nrf_registered`], [`nrf_heartbeat`]): whether this NF holds
 //!   a registration at the NRF (`nextgcore_nrf_registered`), its registrations and its
 //!   heartbeats by result. Recorded by the shared NRF heartbeat worker.
@@ -701,6 +703,61 @@ pub fn record_sbi_request(method: &str, path: &str, status: u16, elapsed: Durati
     }
 }
 
+/// #2320: why this NF's SBI OAuth2 gate refused a request (TS 29.500 §6.7.3), the
+/// `reason` label of `nextgcore_sbi_requests_refused_total`. A fixed set, so no
+/// client's text becomes a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SbiRefusal {
+    /// No Bearer token: 401, challenge without `error`.
+    NoToken,
+    /// A token that does not verify (malformed, forged, unknown key, expired): 401
+    /// `invalid_token`.
+    InvalidToken,
+    /// A valid token whose scope lacks the invoked service or resource: 403
+    /// `insufficient_scope`.
+    Scope,
+    /// A valid token minted for another producer (a claim mismatch): 403.
+    Forbidden,
+}
+
+impl SbiRefusal {
+    /// The `reason` label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoToken => "no_token",
+            Self::InvalidToken => "invalid_token",
+            Self::Scope => "scope",
+            Self::Forbidden => "forbidden",
+        }
+    }
+}
+
+type RefusalKey = (&'static str, SbiRefusal);
+
+fn sbi_refusal_registry() -> &'static std::sync::Mutex<HashMap<RefusalKey, u64>> {
+    static REFUSALS: OnceLock<std::sync::Mutex<HashMap<RefusalKey, u64>>> = OnceLock::new();
+    REFUSALS.get_or_init(Default::default)
+}
+
+/// #2320: count one request this NF's SBI OAuth2 gate refused, by the service of
+/// its `path` ([`sbi_service`], a bounded set) and `reason`.
+pub fn record_sbi_refusal(path: &str, reason: SbiRefusal) {
+    let mut refusals = sbi_refusal_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *refusals.entry((sbi_service(path), reason)).or_default() += 1;
+}
+
+/// The `nextgcore_sbi_requests_refused_total` count for `service` and `reason`.
+pub fn sbi_refusals(service: &str, reason: SbiRefusal) -> u64 {
+    sbi_refusal_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|((s, r), _)| *s == service && *r == reason)
+        .map_or(0, |(_, n)| *n)
+}
+
 /// Render the SBI request families.
 pub fn render_sbi(out: &mut String) {
     let reg = sbi_registry();
@@ -743,6 +800,21 @@ pub fn render_sbi(out: &mut String) {
             ("status", &status),
         ]);
         let _ = writeln!(out, "nextgcore_sbi_error_total{l} {v}");
+    }
+    write_header(
+        out,
+        "nextgcore_sbi_requests_refused_total",
+        "counter",
+        "SBI requests this NF's OAuth2 gate refused (401/403), by service and reason: no_token, invalid_token, scope or forbidden",
+    );
+    let mut refusals: Vec<(RefusalKey, u64)> = sbi_refusal_registry()
+        .lock()
+        .map(|r| r.iter().map(|(k, v)| (*k, *v)).collect())
+        .unwrap_or_default();
+    refusals.sort();
+    for ((service, reason), v) in &refusals {
+        let l = labels(&[("service", service), ("reason", reason.label())]);
+        let _ = writeln!(out, "nextgcore_sbi_requests_refused_total{l} {v}");
     }
     write_header(
         out,
@@ -1317,6 +1389,40 @@ mod tests {
             assert!(!op.contains("10.45"), "{op}");
             assert!(!op.contains("5717"), "{op}");
         }
+    }
+
+    /// #2320: each refusal is counted under its service and reason, and a path that
+    /// names no known service is `other`, so a client cannot mint label values.
+    #[test]
+    fn a_refusal_is_counted_by_service_and_reason_2320() {
+        let base = |reason| sbi_refusals("nbsf-management", reason);
+        let before = [
+            SbiRefusal::NoToken,
+            SbiRefusal::InvalidToken,
+            SbiRefusal::Scope,
+            SbiRefusal::Forbidden,
+        ]
+        .map(base);
+        record_sbi_refusal("/nbsf-management/v1/pcfBindings", SbiRefusal::NoToken);
+        record_sbi_refusal("/nbsf-management/v1/pcfBindings?x=1", SbiRefusal::NoToken);
+        record_sbi_refusal("/nbsf-management/v1/pcfBindings", SbiRefusal::Scope);
+        assert_eq!(base(SbiRefusal::NoToken), before[0] + 2);
+        assert_eq!(base(SbiRefusal::InvalidToken), before[1]);
+        assert_eq!(base(SbiRefusal::Scope), before[2] + 1);
+        assert_eq!(base(SbiRefusal::Forbidden), before[3]);
+
+        record_sbi_refusal("/attacker-chosen-2320/v1/x", SbiRefusal::Forbidden);
+        assert!(sbi_refusals("other", SbiRefusal::Forbidden) >= 1);
+
+        let mut out = String::new();
+        render_sbi(&mut out);
+        assert!(out.contains("# TYPE nextgcore_sbi_requests_refused_total counter"));
+        let line = format!(
+            r#"nextgcore_sbi_requests_refused_total{{service="nbsf-management",reason="no_token"}} {}"#,
+            base(SbiRefusal::NoToken)
+        );
+        assert!(out.contains(&line), "{out}");
+        assert!(!out.contains("attacker-chosen-2320"), "{out}");
     }
 
     #[test]

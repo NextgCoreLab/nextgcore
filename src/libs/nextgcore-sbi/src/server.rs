@@ -544,6 +544,27 @@ pub enum BearerRefusal {
 }
 
 impl BearerRefusal {
+    /// #2320: the caller's refusal this is, for the refusal counter and log line.
+    /// `None` for [`Self::KeysUnavailable`]: a 503 for this NF's own failure to
+    /// obtain keys, not a refusal of the caller.
+    pub fn reason(&self) -> Option<nextgcore_metrics::nf::SbiRefusal> {
+        use nextgcore_metrics::nf::SbiRefusal;
+        match self {
+            Self::Absent(_) => Some(SbiRefusal::NoToken),
+            Self::InvalidToken(_) => Some(SbiRefusal::InvalidToken),
+            Self::InsufficientScope { .. } => Some(SbiRefusal::Scope),
+            Self::ClaimMismatch { .. } => Some(SbiRefusal::Forbidden),
+            Self::KeysUnavailable(_) => None,
+        }
+    }
+
+    /// #2320: count and log this refusal of `request` ([`note_refusal`]).
+    pub fn note(&self, request: &SbiRequest) {
+        if let Some(reason) = self.reason() {
+            note_refusal(request, reason);
+        }
+    }
+
     /// The response TS 29.500 §6.7.3 prescribes for this refusal.
     pub fn into_response(self) -> SbiResponse {
         let challenge = |error: Option<&str>, extra: Option<String>| {
@@ -592,6 +613,64 @@ impl BearerRefusal {
     }
 }
 
+/// #2320: which refusal a 401 or 403 answer of an OAuth2 gate is, read from its
+/// status and its `WWW-Authenticate` challenge (TS 29.500 §6.7.3, RFC 6750 §3.1),
+/// for a gate that does not use [`BearerRefusal`] (nrfd's). `None` for any other
+/// answer.
+pub fn refusal_of(response: &SbiResponse) -> Option<nextgcore_metrics::nf::SbiRefusal> {
+    use nextgcore_metrics::nf::SbiRefusal;
+    let challenge = response
+        .http
+        .get_header("www-authenticate")
+        .map(|c| c.to_ascii_lowercase())
+        .unwrap_or_default();
+    match response.status {
+        401 if challenge.contains("error=\"invalid_token\"") => Some(SbiRefusal::InvalidToken),
+        401 => Some(SbiRefusal::NoToken),
+        403 if challenge.contains("error=\"insufficient_scope\"") => Some(SbiRefusal::Scope),
+        403 => Some(SbiRefusal::Forbidden),
+        _ => None,
+    }
+}
+
+/// #2320: count and log `response` when it is an OAuth2 gate's refusal of
+/// `request` ([`refusal_of`]).
+pub fn note_refused_response(request: &SbiRequest, response: &SbiResponse) {
+    if let Some(reason) = refusal_of(response) {
+        note_refusal(request, reason);
+    }
+}
+
+/// #2320: count a refusal of `request` (`nextgcore_sbi_requests_refused_total`)
+/// and log it at DEBUG with the service, the reason, the caller's NF instance when
+/// a verified client certificate named one, and the peer address. The token and
+/// the verifier's detail are never logged.
+fn note_refusal(request: &SbiRequest, reason: nextgcore_metrics::nf::SbiRefusal) {
+    use nextgcore_metrics::nf::SbiRefusal;
+    nextgcore_metrics::nf::record_sbi_refusal(&request.header.uri, reason);
+    let status = match reason {
+        SbiRefusal::NoToken | SbiRefusal::InvalidToken => 401,
+        SbiRefusal::Scope | SbiRefusal::Forbidden => 403,
+    };
+    // Logged redacted (#1018); the service is the first path segment, which the
+    // redaction keeps.
+    let path = crate::log_redact::redact_callback_tokens(&request.header.uri);
+    log::debug!(
+        "cid={} {} {path} refused {status} {}: service={} caller={} peer={}",
+        request.correlation_id,
+        request.header.method,
+        reason.label(),
+        nextgcore_metrics::nf::sbi_service(&path),
+        request
+            .peer_cert_nf_instance_id
+            .as_deref()
+            .unwrap_or("unknown"),
+        request
+            .peer_addr
+            .map_or_else(|| "unknown".to_string(), |a| a.to_string()),
+    );
+}
+
 /// `text` restricted to what an RFC 6750 §3 challenge attribute may carry
 /// (%x20-21 / %x23-5B / %x5D-7E): a double quote or backslash would end or
 /// escape the quoted string, so each becomes a single quote. A token's `aud`
@@ -636,6 +715,9 @@ struct SbiService<H: SbiRequestHandler> {
     peer_cert_dns_sans: Vec<String>,
     /// #2080: [`SbiRequest::peer_cert_der`] of that certificate.
     peer_cert_der: Option<Arc<Vec<u8>>>,
+    /// #2321: the connection's TCP peer, copied onto every request as
+    /// [`SbiRequest::peer_addr`].
+    peer_addr: SocketAddr,
     /// This NF's `(NfType, id)` identity for the `Server` response header
     /// (sbi-02). `None` emits no `Server` header.
     server_identity: Option<(NfType, String)>,
@@ -656,6 +738,7 @@ impl<H: SbiRequestHandler> Clone for SbiService<H> {
             peer_cert_uri_sans: self.peer_cert_uri_sans.clone(),
             peer_cert_dns_sans: self.peer_cert_dns_sans.clone(),
             peer_cert_der: self.peer_cert_der.clone(),
+            peer_addr: self.peer_addr,
             server_identity: self.server_identity.clone(),
             overload_reporter: self.overload_reporter.clone(),
         }
@@ -678,6 +761,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
         let peer_cert_uri_sans = self.peer_cert_uri_sans.clone();
         let peer_cert_dns_sans = self.peer_cert_dns_sans.clone();
         let peer_cert_der = self.peer_cert_der.clone();
+        let peer_addr = self.peer_addr;
         let server_identity = self.server_identity.clone();
         let overload_reporter = self.overload_reporter.clone();
         let path = req.uri().path().to_string();
@@ -714,6 +798,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                         request.peer_cert_uri_sans = peer_cert_uri_sans.clone();
                         request.peer_cert_dns_sans = peer_cert_dns_sans.clone();
                         request.peer_cert_der = peer_cert_der.clone();
+                        request.peer_addr = Some(peer_addr);
                         request
                     }
                     Err(ConvertRequestError::BodyTooLarge) => {
@@ -854,6 +939,9 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                         sbi_request.oauth2_scope = Some(scope);
                     }
                     Err(refusal) => {
+                        // #2320: counted and logged, so a producer keeps a trace of
+                        // the access it denied.
+                        refusal.note(&sbi_request);
                         // #1766: TS 29.500 §6.7.3 / RFC 6750 §3.1 -- 401 with no
                         // `error` for no token, 401 invalid_token for a bad one,
                         // 403 for a good token that is not for this request.
@@ -1226,6 +1314,8 @@ async fn convert_request(
         peer_cert_uri_sans: Vec::new(),
         peer_cert_dns_sans: Vec::new(),
         peer_cert_der: None,
+        // #2321: set by the caller from the accepted connection.
+        peer_addr: None,
     })
 }
 
@@ -1752,6 +1842,7 @@ impl SbiServer {
                                                     peer_cert_uri_sans,
                                                     peer_cert_dns_sans,
                                                     peer_cert_der,
+                                                    peer_addr: peer,
                                                     server_identity: server_identity_ref,
                                                     overload_reporter:
                                                         overload_reporter_ref,
@@ -1794,6 +1885,7 @@ impl SbiServer {
                                         peer_cert_uri_sans: Vec::new(),
                                         peer_cert_dns_sans: Vec::new(),
                                         peer_cert_der: None,
+                                        peer_addr: peer,
                                         server_identity: server_identity_ref,
                                         overload_reporter: overload_reporter_ref,
                                     };
@@ -3369,6 +3461,156 @@ mod tests {
         server.stop().await.expect("stop");
     }
 
+    /// #2320: [`refusal_of`] reads each of the server gate's own answers as the
+    /// refusal it is, and nothing else as a refusal.
+    #[test]
+    fn a_gate_answer_is_read_as_its_refusal_2320() {
+        for refusal in [
+            BearerRefusal::Absent("x".into()),
+            BearerRefusal::InvalidToken("x".into()),
+            BearerRefusal::ClaimMismatch {
+                claim: "aud",
+                detail: "x".into(),
+            },
+            BearerRefusal::InsufficientScope {
+                scope: "nudm-sdm".into(),
+                detail: "x".into(),
+            },
+            BearerRefusal::KeysUnavailable("x".into()),
+        ] {
+            let reason = refusal.reason();
+            assert_eq!(refusal_of(&refusal.into_response()), reason);
+        }
+        assert_eq!(refusal_of(&SbiResponse::with_status(404)), None);
+        assert_eq!(refusal_of(&SbiResponse::ok()), None);
+    }
+
+    /// #2320: every refusal by the OAuth2 gate is counted under its service and
+    /// reason and logged at DEBUG with the peer address, never the token; an
+    /// admitted request is not counted.
+    #[tokio::test]
+    async fn each_refusal_is_counted_and_logged_and_an_admission_is_not_2320() {
+        use nextgcore_metrics::nf::{sbi_refusals, SbiRefusal};
+        assert!(
+            nextgcore_core::test_log::init(),
+            "premise: the capture logger"
+        );
+        // Services no other test in this binary refuses on, so the deltas are exact.
+        const SVC: &str = "nudm-niddau";
+        const OTHER: &str = "nudm-rsds";
+        let counts = || {
+            [
+                sbi_refusals(SVC, SbiRefusal::NoToken),
+                sbi_refusals(SVC, SbiRefusal::InvalidToken),
+                sbi_refusals(OTHER, SbiRefusal::Scope),
+                sbi_refusals(SVC, SbiRefusal::Forbidden),
+            ]
+        };
+        let start = |aud: &str| {
+            let (token, jwks) = token_jwks_with_scope(aud, SVC);
+            async move {
+                let (listener, addr) = crate::test_support::bound_listener().into_parts();
+                let mut cfg = SbiServerConfig::new(addr);
+                cfg.require_oauth2 = true;
+                cfg.oauth2_jwks = Some(jwks);
+                cfg.oauth2_expected_audience = Some("UDM".into());
+                let server = SbiServer::on_listener(cfg, listener);
+                server
+                    .start(|_req: SbiRequest| async { SbiResponse::with_status(204) })
+                    .await
+                    .expect("server starts");
+                (server, addr, token)
+            }
+        };
+        let send = |addr: SocketAddr, path: &str, cid: &str, auth: Option<String>| {
+            let mut req = SbiRequest::get(path).with_header("x-request-id", cid);
+            if let Some(a) = auth {
+                req = req.with_header("authorization", a);
+            }
+            async move {
+                crate::client::SbiClient::new(crate::client::SbiClientConfig::new(
+                    "127.0.0.1",
+                    addr.port(),
+                ))
+                .send_request(req)
+                .await
+                .expect("response")
+                .status
+            }
+        };
+
+        let before = counts();
+        let (server, addr, token) = start("UDM").await;
+        let watch = nextgcore_core::test_log::watch("cid=cid-2320-");
+        let path = format!("/{SVC}/v1/x");
+        assert_eq!(send(addr, &path, "cid-2320-none", None).await, 401);
+        let bad = "Bearer not-a-jwt-2320".to_string();
+        assert_eq!(send(addr, &path, "cid-2320-bad", Some(bad)).await, 401);
+        let bearer = format!("Bearer {token}");
+        let other = format!("/{OTHER}/v1/x");
+        assert_eq!(
+            send(addr, &other, "cid-2320-scope", Some(bearer.clone())).await,
+            403
+        );
+        assert_eq!(
+            send(addr, &path, "cid-2320-ok", Some(bearer.clone())).await,
+            204
+        );
+        server.stop().await.expect("stop");
+        let (server, addr, foreign_token) = start("AMF").await;
+        let foreign = format!("Bearer {foreign_token}");
+        assert_eq!(
+            send(addr, &path, "cid-2320-aud", Some(foreign.clone())).await,
+            403
+        );
+        server.stop().await.expect("stop");
+
+        let after = counts();
+        assert_eq!(
+            after,
+            [before[0] + 1, before[1] + 1, before[2] + 1, before[3] + 1],
+            "one per refusal, none for the admitted request"
+        );
+
+        let records = crate::test_support::poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || {
+                let found = watch.records();
+                async move { (found.len() >= 4).then_some(found) }
+            },
+        )
+        .await
+        .unwrap_or_else(|| watch.records());
+        for (cid, status, reason, service) in [
+            ("cid-2320-none", 401, "no_token", SVC),
+            ("cid-2320-bad", 401, "invalid_token", SVC),
+            ("cid-2320-scope", 403, "scope", OTHER),
+            ("cid-2320-aud", 403, "forbidden", SVC),
+        ] {
+            let line = records
+                .iter()
+                .find(|r| r.contains(&format!("cid={cid} ")))
+                .unwrap_or_else(|| panic!("{cid} logged: {records:?}"));
+            assert!(line.starts_with("DEBUG "), "{line}");
+            assert!(
+                line.contains(&format!("refused {status} {reason}: service={service}")),
+                "{line}"
+            );
+            assert!(line.contains("caller=unknown peer=127.0.0.1:"), "{line}");
+        }
+        assert!(
+            !records.iter().any(|r| r.contains("cid=cid-2320-ok ")),
+            "an admitted request logs no refusal: {records:?}"
+        );
+        for r in &records {
+            assert!(
+                !r.contains(&token) && !r.contains(&foreign_token) && !r.contains("not-a-jwt-2320"),
+                "no token in the log: {r}"
+            );
+        }
+    }
+
     /// #1766: a challenge attribute never carries a raw double quote or
     /// backslash, which would end the quoted string early.
     #[test]
@@ -4338,5 +4580,127 @@ mod oauth2_callback_exemption_tests {
             401
         );
         server.stop().await.expect("stop");
+    }
+}
+
+/// #2321: a handler sees the transport address of the client that connected.
+#[cfg(test)]
+mod tests_peer_addr_2321 {
+    use super::*;
+
+    type Seen = Arc<std::sync::Mutex<Vec<Option<SocketAddr>>>>;
+
+    /// A server, TLS when `tls` gives `(key_path, cert_path)`, that records each
+    /// request's `peer_addr` and answers 204.
+    async fn recording_server(tls: Option<(String, String)>) -> (SbiServer, SocketAddr, Seen) {
+        let seen: Seen = Arc::default();
+        let sink = Arc::clone(&seen);
+        let (listener, addr) = crate::test_support::bound_listener().into_parts();
+        let mut cfg = SbiServerConfig::new(addr);
+        if let Some((key, cert)) = tls {
+            cfg = cfg.with_tls(key, cert);
+        }
+        let server = SbiServer::on_listener(cfg, listener);
+        server
+            .start(move |req: SbiRequest| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(req.peer_addr);
+                    SbiResponse::with_status(204)
+                }
+            })
+            .await
+            .expect("server starts");
+        (server, addr, seen)
+    }
+
+    /// One HTTP/2 GET of `uri` over `io`; its status.
+    async fn get_over<I>(io: I, uri: &str) -> u16
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                .await
+                .expect("h2 handshake");
+        tokio::spawn(conn);
+        let request = hyper::Request::get(uri)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        sender
+            .send_request(request)
+            .await
+            .expect("answered")
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn a_handler_sees_the_clients_address_2321() {
+        let (server, addr, seen) = recording_server(None).await;
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let client = stream.local_addr().expect("client address");
+        let uri = format!("http://{addr}/nnef-test/v1/x");
+        assert_eq!(get_over(TokioIo::new(stream), &uri).await, 204);
+        assert_eq!(*seen.lock().unwrap(), [Some(client)]);
+        server.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn a_handler_sees_the_clients_address_over_tls_2321() {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("params")
+            .self_signed(&key)
+            .expect("self-signed cert");
+        let dir = tempfile::Builder::new()
+            .prefix("sbi-2321-tls-")
+            .tempdir()
+            .expect("temp dir");
+        let (key_path, cert_path) = (dir.path().join("key.pem"), dir.path().join("cert.pem"));
+        std::fs::write(&key_path, key.serialize_pem()).expect("write key");
+        std::fs::write(&cert_path, cert.pem()).expect("write cert");
+        let (server, addr, seen) = recording_server(Some((
+            key_path.to_string_lossy().into_owned(),
+            cert_path.to_string_lossy().into_owned(),
+        )))
+        .await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("trust anchor");
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let client = stream.local_addr().expect("client address");
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name, stream)
+            .await
+            .expect("TLS handshake");
+        let uri = format!("https://localhost:{}/nnef-test/v1/x", addr.port());
+        assert_eq!(get_over(TokioIo::new(stream), &uri).await, 204);
+        assert_eq!(*seen.lock().unwrap(), [Some(client)]);
+        server.stop().await.expect("stop");
+    }
+
+    /// A request built in code (a builder, a test, an outbound request) has no
+    /// peer address.
+    #[test]
+    fn a_request_built_in_code_has_no_peer_address_2321() {
+        for request in [
+            SbiRequest::new(),
+            SbiRequest::get("/x"),
+            SbiRequest::post("/x"),
+            SbiRequest::put("/x"),
+            SbiRequest::delete("/x"),
+        ] {
+            assert_eq!(request.peer_addr, None);
+        }
     }
 }
