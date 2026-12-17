@@ -454,6 +454,45 @@ impl Deadline {
     }
 }
 
+/// #2385: an HTTP/2 peer that receives each request and then resets its stream
+/// (`RST_STREAM` INTERNAL_ERROR) without answering. The request reached the
+/// peer, which may have processed it, so a client sees a failure after send,
+/// never the `ConnectionError` its resend paths take as "never sent". Counts the
+/// requests it received.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn reset_after_receipt() -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let received = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    let count = Arc::clone(&received);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |_request: hyper::Request<hyper::body::Incoming>| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Err::<hyper::Response<http_body_util::Full<bytes::Bytes>>, _>(
+                                std::io::Error::other("reset after receipt"),
+                            )
+                        }
+                    },
+                );
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

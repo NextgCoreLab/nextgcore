@@ -7,9 +7,24 @@ use thiserror::Error;
 /// SBI Error type
 #[derive(Error, Debug)]
 pub enum SbiError {
-    /// HTTP/2 connection error
+    /// The connection could not be set up, so **no part of the request was sent**:
+    /// connect refused or timed out, DNS failure, the HTTP/2 or QUIC handshake
+    /// failed, or a dead pooled connection could not be redialled.
+    ///
+    /// A client raises this only before the request is handed to the peer. The
+    /// resend paths rely on that ([`Self::is_undelivered`]): a request that failed
+    /// this way may be sent to another producer even when it is not idempotent
+    /// (TS 29.500 §5.2.8). A failure after the request was handed over
+    /// is [`Self::SentButFailed`], [`Self::HyperError`] or [`Self::Timeout`].
     #[error("HTTP/2 connection error: {0}")]
     ConnectionError(String),
+
+    /// The request was handed to the peer and the exchange then failed: the
+    /// stream or connection was reset, or the response was cut off. The peer may
+    /// have processed the request, so it is not resent to another producer, and it
+    /// is retried only when its method is idempotent ([`Self::is_retryable_for`]).
+    #[error("request sent, then failed: {0}")]
+    SentButFailed(String),
 
     /// Request timeout
     #[error("Request timeout")]
@@ -123,6 +138,28 @@ impl SbiError {
         }
     }
 
+    /// True when the request provably never left this NF, so it may be resent to
+    /// another producer whatever its method (#664, #2385; TS 29.500 §5.2.8,
+    /// RFC 9110 §9.2.2). Only [`Self::ConnectionError`]: every other failure either reached
+    /// the peer or may have.
+    pub fn is_undelivered(&self) -> bool {
+        matches!(self, Self::ConnectionError(_))
+    }
+
+    /// [`Self::is_retryable`] for a request with this HTTP method. A request that
+    /// was sent and got no answer ([`Self::Timeout`]) or failed after it was sent
+    /// ([`Self::SentButFailed`]) may have been processed, so it is retried only when
+    /// the method is idempotent (TS 29.500 §5.2.8, RFC 9110 §9.2.2; #2442). A
+    /// connection that was never set up, a 503 or a 429 is retryable for any method.
+    pub fn is_retryable_for(&self, method: &str) -> bool {
+        match self {
+            Self::Timeout | Self::SentButFailed(_) => ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(method)),
+            _ => self.is_retryable(),
+        }
+    }
+
     /// Check if this is a retryable error
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -157,5 +194,35 @@ mod tests {
         assert!(SbiError::Timeout.is_retryable());
         assert!(SbiError::ServiceUnavailable("test".to_string()).is_retryable());
         assert!(!SbiError::NotFound("test".to_string()).is_retryable());
+    }
+
+    /// #2385: only a connection that was never set up counts as undelivered; a
+    /// failure after send is retried only for an idempotent method.
+    #[test]
+    fn only_a_failed_connection_is_undelivered_2385() {
+        let sent = || SbiError::SentButFailed("h3 recv_response: reset".to_string());
+        assert!(SbiError::ConnectionError("refused".to_string()).is_undelivered());
+        for err in [
+            sent(),
+            SbiError::Timeout,
+            SbiError::HyperError("stream reset".to_string()),
+            SbiError::TlsError("handshake".to_string()),
+        ] {
+            assert!(!err.is_undelivered(), "{err:?}");
+        }
+        assert!(!sent().is_retryable());
+        for method in ["GET", "put", "DELETE", "HEAD", "OPTIONS"] {
+            assert!(sent().is_retryable_for(method), "{method}");
+        }
+        for method in ["POST", "PATCH"] {
+            assert!(!sent().is_retryable_for(method), "{method}");
+        }
+        // #2442: a timed-out request may have been processed too.
+        assert!(!SbiError::Timeout.is_retryable_for("POST"));
+        assert!(!SbiError::Timeout.is_retryable_for("PATCH"));
+        assert!(SbiError::Timeout.is_retryable_for("GET"));
+        assert!(SbiError::ConnectionError("refused".to_string()).is_retryable_for("POST"));
+        assert!(SbiError::from_status(503, "busy").is_retryable_for("POST"));
+        assert!(!SbiError::NotFound("x".to_string()).is_retryable_for("GET"));
     }
 }
