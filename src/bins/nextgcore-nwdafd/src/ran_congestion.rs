@@ -495,6 +495,8 @@ pub async fn ingest_report(
     let sub = match verify_token(jwks, request).await {
         Ok(sub) => sub,
         Err(refusal) => {
+            // #2320: in the shared refusal counter too, like the server gate's.
+            refusal.note(request);
             let summary = format!("{refusal:?}");
             let resp = refusal.into_response();
             let counter = match resp.status {

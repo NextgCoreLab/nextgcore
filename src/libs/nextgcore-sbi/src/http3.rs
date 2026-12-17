@@ -136,6 +136,8 @@ impl Http3LoopbackServer {
 /// Serve one QUIC connection: resolve HTTP/3 request streams and dispatch
 /// each to the handler on its own task (streams multiplex like HTTP/2).
 async fn serve_connection<H: SbiRequestHandler>(connection: quinn::Connection, handler: Arc<H>) {
+    // #2321: the QUIC peer, for `SbiRequest::peer_addr`.
+    let peer = connection.remote_address();
     let mut h3_conn = match h3::server::Connection::new(h3_quinn::Connection::new(connection)).await
     {
         Ok(conn) => conn,
@@ -147,7 +149,7 @@ async fn serve_connection<H: SbiRequestHandler>(connection: quinn::Connection, h
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
                     if let Ok((request, stream)) = resolver.resolve_request().await {
-                        let _ = serve_request(request, stream, handler).await;
+                        let _ = serve_request(request, stream, handler, peer).await;
                     }
                 });
             }
@@ -164,6 +166,7 @@ async fn serve_request<H, S>(
     request: http::Request<()>,
     mut stream: h3::server::RequestStream<S, Bytes>,
     handler: Arc<H>,
+    peer: SocketAddr,
 ) -> SbiResult<()>
 where
     H: SbiRequestHandler,
@@ -266,6 +269,7 @@ where
         peer_cert_der: None,
         oauth2_subject: None,
         oauth2_scope: None,
+        peer_addr: Some(peer),
     };
 
     let sbi_response = handler.handle(sbi_request).await;
@@ -546,6 +550,30 @@ mod tests {
         };
         assert!(matches!(err, SbiError::ConnectionError(_)), "{err:?}");
         assert!(err.is_undelivered());
+    }
+
+    static PEER_2321: std::sync::Mutex<Vec<Option<SocketAddr>>> = std::sync::Mutex::new(Vec::new());
+
+    fn peer_recording_handler(
+        request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        PEER_2321.lock().unwrap().push(request.peer_addr);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// #2321: an HTTP/3 handler sees the QUIC peer's address.
+    #[tokio::test]
+    async fn an_h3_handler_sees_the_clients_address_2321() {
+        let (server, cert_der) = start_http3(peer_recording_handler).await;
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        let local = client.endpoint.local_addr().expect("client address");
+        let (status, _, _) = client.get_raw("/nbench/v1/peer").await.expect("answered");
+        assert_eq!(status, 200);
+        assert_eq!(*PEER_2321.lock().unwrap(), [Some(local)]);
+        client.close().await;
+        server.stop().await;
     }
 
     /// #1939 item 2: the HTTP/3 transport refuses the malformed paths the HTTP/2
