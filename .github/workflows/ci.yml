@@ -436,6 +436,36 @@ jobs:
           node webui/server/lib/insecure-dev.check.js
           node webui/server/lib/mongoose-debug.check.js
 
+  rustdoc:
+    name: Rustdoc
+    # #2448: nothing ran rustdoc, and 31 of the 53 crates had stopped
+    # documenting (212 errors): links from public docs to private items,
+    # intra-doc links to names not in scope, spec-quote brackets such as `[45]`
+    # read as links, and bare `<file>` read as an unclosed HTML tag. Warnings
+    # are errors, so a new one fails here. The second line documents the
+    # feature-gated modules too (kernel-sctp, http3, the demo and research
+    # features), which the default build never sees: 23 of the 212 errors, and
+    # all of nefd's, showed only there. Like Check, it compiles to metadata and
+    # does not link, so libsctp is not needed. Mirrors nextgsim's Rustdoc job
+    # (#728).
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-20
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src
+      - name: cargo doc (warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cd src
+          cargo doc --workspace --no-deps
+          cargo doc --workspace --no-deps --all-features
+
   book:
     # #2168: the book is built from docs-book/ at publish time (pages.yml), so a
     # PR that breaks it is caught here, with the same pinned mdBook.

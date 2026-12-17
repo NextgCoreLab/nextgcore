@@ -224,7 +224,7 @@ pub(crate) async fn inject_sor_info(
 /// F-04 entry point called from `handle_get_am_data`: reads the udmd `sor`
 /// config + this UE's authenticating AUSF from the process-global context (in a
 /// short guard scope, never held across the AUSF await — the
-/// nf-context-lock-deadlocks learning), then delegates to [`inject_sor_info`].
+/// nf-context-lock-deadlocks learning), then delegates to `inject_sor_info`.
 pub async fn maybe_inject_sor_info(supi: &str, raw: String) -> String {
     let (config, ausf_instance_id) = {
         let ctx = udm_self();

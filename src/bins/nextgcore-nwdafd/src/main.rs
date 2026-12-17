@@ -1335,7 +1335,7 @@ fn render_prometheus() -> String {
 /// Whether this NWDAF offers `nnwdaf-mlmodelprovision`, and if not, why.
 ///
 /// TS 29.520 §4.5.1.2 (`29520-k00.txt:6722-6724`): the service "is part of the
-/// Nnwdaf service-based interface exhibited by the [NWDAF] containing Model
+/// Nnwdaf service-based interface exhibited by the \[NWDAF\] containing Model
 /// Training Logical Function (MTLF)". So an AnLF-only role never offers it, which
 /// is configuration, not a fault. An MTLF whose active predictor cannot be
 /// exported (issue #109) could serve no model artefact, which is a fault.

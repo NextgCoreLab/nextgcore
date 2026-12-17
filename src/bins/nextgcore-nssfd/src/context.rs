@@ -1175,7 +1175,7 @@ pub fn nssf_context_init_with_state(state_path: Option<PathBuf>) -> bool {
 /// So calling this a second time is a no-op, and it can never be used to give a
 /// caller a fresh context. Production wants exactly that (the restore at
 /// [`nssf_context_init_with_state`] runs first and must survive this call);
-/// tests that need isolation must use [`nssf_test_guard`].
+/// tests that need isolation must use `nssf_test_guard`.
 pub fn nssf_context_init(max_nf: usize) {
     let ctx = nssf_self();
     if let Ok(mut context) = ctx.write() {

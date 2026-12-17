@@ -31,7 +31,7 @@
 //! ## What is deliberately not read here
 //!
 //! `sgwc.gtpc.server` is declared in the same file and is also unread — see
-//! [`GtpcYaml`] for why folding it in here would trade a loud misconfiguration for
+//! `GtpcYaml` for why folding it in here would trade a loud misconfiguration for
 //! a silent one.
 
 use std::net::{Ipv4Addr, SocketAddr};

@@ -48,7 +48,7 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 3;
 /// held now; any other path, or a stale or forged token, still needs a bearer.
 ///
 /// `dereg-notify/{token}` is admitted on its token only together with the sender's
-/// verified mutual-TLS identity (#1522, [`dereg_notify_from_the_udm`]). The token
+/// verified mutual-TLS identity (#1522, `dereg_notify_from_the_udm`). The token
 /// travels in the UECM registration's `deregCallbackUri`, which any Nudm_UECM Get
 /// consumer can read, so it does not by itself show that the sender is the UDM.
 /// Without a verified UDM client certificate it stays bearer-protected.
@@ -68,7 +68,7 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 3;
 ///   `PolicyAssociation.request`; the SMF's SM context retrieval returns
 ///   `smContextStatusUri`). They are admitted only together with the verified
 ///   mutual-TLS certificate of a PCF, resp. an SMF (RFC 9310 NFTypes, TS 33.310
-///   §6.1.3c.3), as [`dereg_notify_from_the_udm`] is.
+///   §6.1.3c.3), as `dereg_notify_from_the_udm` is.
 ///
 /// The token-less URIs of associations and sessions made before #1518 stay
 /// bearer-protected.
@@ -4332,7 +4332,7 @@ fn event_area_json(area: &EventArea, presence_state: &str) -> Value {
 /// IE shall be present with the value true and IEs indicating UE IDs (Supi, Gpsi, Pei
 /// and ueIdExtList) shall not be present; the areaList IE shall be present including the
 /// subscribed AOI with the Presence Status set to 'IN', i.e. no UE is 'IN' the AOI."*
-/// That is handled by [`fire_empty_any_ue_aoi_report`], not here: this function reports
+/// That is handled by `fire_empty_any_ue_aoi_report`, not here: this function reports
 /// a UE, and NOTE 3's case is the absence of one.
 ///
 /// # What is NOT reported, and why each omission is conformant
@@ -4344,7 +4344,7 @@ fn event_area_json(area: &EventArea, presence_state: &str) -> Value {
 /// * **`additionalPraId`** — feature `APRA` (`:24672-24688`), the "Set of Core Network
 ///   predefined PRAs" case. It needs the AMF to know the set's individual members,
 ///   which is the same local configuration the bare-`praId` arm of
-///   [`evaluate_presence`] lacks. Reporting an invented member PRA would be worse than
+///   `evaluate_presence` lacks. Reporting an invented member PRA would be worse than
 ///   the `UNKNOWN` the set's own identifier gets.
 pub fn fire_presence_in_aoi_report(ue: &AmfUe) {
     let Some(supi) = ue.supi.as_deref() else {
@@ -5290,7 +5290,7 @@ pub(crate) fn build_n2_info_notify_request(
 
 /// Build the NonUeN2InfoNotify for an uplink non-UE-associated NRPPa PDU (#807,
 /// TS 29.518 §5.2.2.4.4.2): the `N2InformationNotification` of
-/// [`build_n2_info_notify_request`], without an `lcsCorrelationId` (the PDU belongs
+/// `build_n2_info_notify_request`, without an `lcsCorrelationId` (the PDU belongs
 /// to no UE) and with `ranNodeId`, the node that answered. An LMF that measured
 /// several nodes needs it to tell their answers apart.
 pub fn build_non_ue_nrppa_info_notify_request(

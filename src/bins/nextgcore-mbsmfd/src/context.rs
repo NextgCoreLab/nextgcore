@@ -855,7 +855,7 @@ pub struct MbSmfContext {
     amf_notify_base: RwLock<Option<String>>,
     /// #2266: this context's [`MAX_AMF_NOTIFY_TOKENS`] and
     /// [`MAX_PENDING_NOTIFY_TOKENS`]. Always those constants, except in a test
-    /// that builds its context with [`Self::with_notify_token_caps_for_test`]:
+    /// that builds its context with `Self::with_notify_token_caps_for_test`:
     /// the cap rules do not depend on the bound's size, and filling 4096 + 4096
     /// tokens one record at a time costs a debug build half a minute.
     notify_token_cap: usize,

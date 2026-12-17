@@ -78,7 +78,7 @@ pub const CALLBACK_SEGMENT: &str = "amf-location-notify";
 pub const NOTIFY_CORRELATION_ID: &str = "nwdaf-ue-mobility";
 
 /// Whether UE_MOBILITY is served by this process. Set once at start-up by
-/// [`install`]; never written by a test (tests use [`ServingOnThisThread`]).
+/// [`install`]; never written by a test (tests use `ServingOnThisThread`).
 static SERVING: AtomicBool = AtomicBool::new(false);
 
 /// The callback token of this process's subscription.

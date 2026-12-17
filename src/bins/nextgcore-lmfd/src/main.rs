@@ -2555,7 +2555,7 @@ fn periodic_report_interval(params: &PeriodicReporting) -> Duration {
 }
 
 /// A8: spawn the EventNotify trigger scheduler for a PERIODIC LDR and register
-/// its [`AbortHandle`] on the context (keyed by `ldrReference`) so
+/// its `AbortHandle` on the context (keyed by `ldrReference`) so
 /// `cancel-location` / shutdown can stop it. Must be called from within the
 /// tokio runtime (the SBI handler is async).
 fn spawn_periodic_ldr(

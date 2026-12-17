@@ -26,7 +26,7 @@
 //!    names, and an ERROR of any other cause answers nothing an ABORT would improve.
 //! 8. Anything else is answered with an ABORT, T bit set.
 //!
-//! The answers are rate-limited ([`OotbLimiter`]): each is sent to the packet's
+//! The answers are rate-limited (`OotbLimiter`): each is sent to the packet's
 //! source address, which a flood can spoof, so unlimited answers would make the
 //! endpoint a reflector.
 

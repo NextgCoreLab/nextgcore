@@ -1342,7 +1342,7 @@ pub fn default_wire_rules() -> Vec<UrspRule> {
 const URSP_RULES_PROVISIONING_KEY: &str = "urspRules";
 
 /// Map a provisioned TS 29.519 UePolicySet document to pcfd URSP rules by
-/// reading the [`URSP_RULES_PROVISIONING_KEY`] extension array. Returns:
+/// reading the `URSP_RULES_PROVISIONING_KEY` extension array. Returns:
 /// - `Ok(Some(rules))` when the doc carries a valid, non-empty `urspRules`;
 /// - `Ok(None)` when the doc has no `urspRules` (caller falls back to static);
 /// - `Err(msg)` when `urspRules` is present but malformed / unrepresentable /

@@ -1918,7 +1918,7 @@ pub async fn handle_ml_prov_subscription_update(
 /// TS 29.520 §4.5.2.2.2 (`29520-k00.txt:6916-6933`, Subscribe) and §4.5.2.2.3
 /// (l.6985-7003, Update): when not all events are accepted the NWDAF answers
 /// 201/200 with `failEventReports`; "If there is no associated ML model
-/// available for all the listed "mLEvent" attribute[s] ... the NWDAF which
+/// available for all the listed "mLEvent" attribute\[s\] ... the NWDAF which
 /// contains MTLF shall send a "500 Internal Server Error" ... "cause" attribute
 /// set to "UNAVAILABLE_ML_MODEL_FOR_ALLEVENTS"", and then no subscription is
 /// created or changed.

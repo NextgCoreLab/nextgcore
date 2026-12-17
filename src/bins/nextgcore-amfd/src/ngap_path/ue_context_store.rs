@@ -16,16 +16,16 @@
 //!
 //! # What this module does
 //!
-//! - The storage entity is a MongoDB collection, [`COLLECTION`], used as secondary
+//! - The storage entity is a MongoDB collection, `COLLECTION`, used as secondary
 //!   storage. It sits in the same database (and driver) the UDR's subscriber data uses.
 //! - Each registered UE in a stable state (registered, no NAS procedure in flight, with a
-//!   security context) is a [`StoredUeContext`] keyed by SUPI.
-//! - [`NgapServer::persist_ue_contexts`] compares every stable UE with what it last
-//!   wrote, about once a second ([`PERSIST_INTERVAL`]). It hands only the changes to a
+//!   security context) is a `StoredUeContext` keyed by SUPI.
+//! - `NgapServer::persist_ue_contexts` compares every stable UE with what it last
+//!   wrote, about once a second (`PERSIST_INTERVAL`). It hands only the changes to a
 //!   writer thread, so no database round trip ever runs on the NGAP task.
 //! - A UE that is no longer held at all (deregistered, or released as unregistered)
 //!   has its record deleted.
-//! - At startup, [`NgapServer::restore_ue_contexts`] turns this AMF's records back into
+//! - At startup, `NgapServer::restore_ue_contexts` turns this AMF's records back into
 //!   registered UEs before any NG association is accepted:
 //!   - they are CM-IDLE, with their 5G-GUTI, NSSAI, NAS security context and PDU
 //!     sessions;
@@ -46,7 +46,7 @@
 //!   - A mobility or periodic REGISTRATION REQUEST that fails gets authentication and SMC.
 //! - **Downlink:** the stored value is the next COUNT to use. The UE takes the smallest
 //!   COUNT above the largest it has verified that has the received SN. So on restore the
-//!   AMF moves forward by [`DL_COUNT_RESTORE_MARGIN`] (127):
+//!   AMF moves forward by `DL_COUNT_RESTORE_MARGIN` (127):
 //!   - no COUNT is ever used twice with K_AMF, as long as at most 127 downlink messages
 //!     went unrecorded (the store is written about once a second);
 //!   - a conformant UE estimates the new COUNT correctly however many of those (0..=127)
@@ -66,7 +66,7 @@
 //! A record of another AMF instance belongs to the AMF Set takeover of §5.21.2.3, which
 //! has to update the UDM and the peers first. It is left in the store.
 //!
-//! Off unless [`DB_URI_ENV`] names a MongoDB. Without it nothing is written or restored.
+//! Off unless `DB_URI_ENV` names a MongoDB. Without it nothing is written or restored.
 //!
 //! # Key material
 //!
@@ -667,7 +667,7 @@ impl UeContextStore {
     }
 }
 
-/// What [`NgapServer::persist_ue_contexts`] did, for tests and the log.
+/// What `NgapServer::persist_ue_contexts` did, for tests and the log.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PersistSummary {
     pub written: usize,
@@ -677,7 +677,7 @@ pub struct PersistSummary {
     pub lost: Vec<String>,
 }
 
-/// What [`NgapServer::restore_ue_contexts`] did.
+/// What `NgapServer::restore_ue_contexts` did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RestoreSummary {
     /// The restored UEs, by their new AMF UE NGAP IDs.

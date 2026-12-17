@@ -2201,7 +2201,7 @@ fn profile_range_patterns(profile: &serde_json::Value) -> Vec<(String, String)> 
 
 /// Why a profile's range patterns are refused at NFRegister/NFUpdate (R32 on
 /// #1957), as (`invalidParams` pointer, reason): too many patterns, or one
-/// longer than [`MAX_RANGE_PATTERN_LEN`]. A pattern this NRF cannot evaluate
+/// longer than `MAX_RANGE_PATTERN_LEN`. A pattern this NRF cannot evaluate
 /// is still accepted (it excludes the candidate at discovery).
 pub fn range_pattern_violation(profile: &serde_json::Value) -> Option<(String, String)> {
     let patterns = profile_range_patterns(profile);

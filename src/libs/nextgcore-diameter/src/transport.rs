@@ -10,7 +10,7 @@
 //! uses.
 //!
 //! **SCTP** requires the default-off `kernel-sctp` feature, which delegates to
-//! [`nextgcore_sctp`]'s kernel backend (native `IPPROTO_SCTP` sockets, PPID 46).
+//! `nextgcore_sctp`'s kernel backend (native `IPPROTO_SCTP` sockets, PPID 46).
 //! RFC 6733 §2.1 says a Diameter *server* must support both TCP and SCTP, so
 //! TCP-only is a conformance gap; the feature closes it where `libsctp` exists.
 //!

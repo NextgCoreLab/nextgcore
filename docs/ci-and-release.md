@@ -18,6 +18,7 @@ cannot authorise a release.
 | **Check** | `cargo check --workspace`, then `cargo check --workspace --all-features --all-targets` (every cargo feature of every crate must compile) | every push/PR |
 | **Format** | `cargo fmt --all -- --check` | every push/PR |
 | **Clippy** | `cargo clippy --workspace`, plus `-p nextgcore-easdfd --features dns-udp --all-targets` | every push/PR (errors gate; warnings are shown) |
+| **Rustdoc** | `cargo doc --workspace --no-deps`, then the same with `--all-features`, both with `RUSTDOCFLAGS=-D warnings`: a broken or private intra-doc link, or a stray HTML tag, fails (#2448) | every push/PR |
 | **Test** | `cargo test --workspace`, plus `cargo test -p nextgcore-easdfd --features dns-udp`. No retry: a red run is a real failure. The job adds swap and disables test debuginfo because the generated RRC codec crates need a lot of rustc memory | every push/PR |
 | **Fuzz targets build** | `src/fuzz` is its own workspace: `cargo fmt -- --check` and `cargo clippy --locked --bins -- -D warnings` there | every push/PR |
 | **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the other steps, the same way: the dispatch and input checks and the validating-run check (#2365, #2400), the release notes (#2364), the publish gate and `latest` (#2367, #2399) | every push/PR |
@@ -26,7 +27,7 @@ cannot authorise a release.
 | **Docker E2E (EPC)** | brings up `docker-compose-epc.yml` (hss, pcrf, sgwc, sgwu, pgwc, pgwu, mme), waits for the Sxa and Sxb PFCP associations, then attaches a real LTE UE through nextgsim's eNB (`docker/rust/epc-attach-check.sh`) and pings through the default bearer with 0% loss. Dedicated bearers, handover, idle mode/paging and IPv6 PDN are not asserted | nightly + dispatch |
 | **Record the validated commit pair** | runs only if Docker Build and both E2E jobs passed; uploads `validated-pair.json` naming the nextgcore and nextgsim commits that passed together, and the ref each was taken from (`nextgcore_ref`, `nextgsim_ref`). Skipped for a dispatch whose `nextgsim_ref` is not `main` (#2446) | nightly + dispatch |
 
-`Test`/`Clippy` depend on `Check`; the Docker E2E jobs depend on `Docker Build`.
+`Test`/`Clippy`/`Rustdoc` depend on `Check`; the Docker E2E jobs depend on `Docker Build`.
 
 Tests that touch process-global NF state (a `<nf>_context_init` or `std::env::set_var`) must
 serialize on the lock declared beside that global, or they race under the default parallelism.
@@ -235,6 +236,7 @@ Run from `src/` before pushing:
 cargo fmt --all -- --check                                  # Format
 cargo check --workspace --all-features --all-targets        # Check
 cargo clippy --workspace                                    # Clippy
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # Rustdoc (CI adds --all-features)
 cargo test --workspace                                      # Test
 (cd fuzz && cargo clippy --locked --bins -- -D warnings)    # Fuzz targets build
 ```

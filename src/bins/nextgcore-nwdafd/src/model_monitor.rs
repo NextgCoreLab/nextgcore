@@ -24,7 +24,7 @@
 //!    (the `FeedbackCollector` definition, not the §5C.1 methods), and
 //!    `accuMeetInd`.
 //! 4. **MTLF feedback.** Each report feeds the MTLF's `FeedbackRegistry`
-//!    (rolling over [`FEEDBACK_WINDOW`] reports). When the rolling accuracy
+//!    (rolling over `FEEDBACK_WINDOW` reports). When the rolling accuracy
 //!    first drops below the threshold the MTLF logs `retrain requested` in
 //!    mode `retrain`, or that it will not retrain in mode `no-retrain`. The
 //!    refit and the re-provisioning of the new version are `model_refit`
@@ -32,13 +32,13 @@
 //!
 //! **Bounds and peer restarts** (review of #1473):
 //!
-//! - Each producer map holds at most [`MAX_REGISTRATIONS`] /
-//!   [`MAX_SUBSCRIPTIONS`] entries; past that a create is refused with 500
+//! - Each producer map holds at most `MAX_REGISTRATIONS` /
+//!   `MAX_SUBSCRIPTIONS` entries; past that a create is refused with 500
 //!   `INSUFFICIENT_RESOURCES` (TS 29.500 Table 5.2.7.2-1). A registration from
 //!   the same `consumerId` for the same `modelId` replaces the older one.
-//! - `repPeriod` is raised to at least [`MIN_REPORT_PERIOD_SECS`].
+//! - `repPeriod` is raised to at least `MIN_REPORT_PERIOD_SECS`.
 //! - The AnLF sends every due Notify of a tick concurrently, at most the
-//!   subscription cap at once, each time-boxed to [`NOTIFY_BUDGET`], so a dead
+//!   subscription cap at once, each time-boxed to `NOTIFY_BUDGET`, so a dead
 //!   `notificationUri` costs a tick at most one budget and never delays the
 //!   others.
 //! - A Notify answered 404 means the resource is gone (TS 29.500 §5.2.7.2): the
@@ -46,11 +46,11 @@
 //!   AnLF holds, registers again. The MTLF answers 404 for an unknown token
 //!   (it restarted) and for a `notifCorrId` that is not a live registration.
 //!   The AnLF also registers again when its registration has had no
-//!   subscription for [`ORPHAN_GRACE_SECS`].
-//! - The MTLF audits a registration idle for [`AUDIT_AFTER_SECS`] by
+//!   subscription for `ORPHAN_GRACE_SECS`.
+//! - The MTLF audits a registration idle for `AUDIT_AFTER_SECS` by
 //!   re-sending its subscription (`PUT`, §4.7.2.4.3): 404 means the AnLF lost it
 //!   (it restarted) and the registration is dropped. A registration with no
-//!   report and no successful audit for [`REGISTRATION_EXPIRY_SECS`] expires.
+//!   report and no successful audit for `REGISTRATION_EXPIRY_SECS` expires.
 //!
 //! **Owner binding** (#1937, the rule of #1865 via `nextgcore_sbi::owner_binding`;
 //! TS 33.501 §13.4.1: a producer authorizes on the identity it authenticated,
@@ -78,12 +78,12 @@
 //! §5.2.3.3.12, 29500-j70.txt l.4144-4151, l.4223-4226, l.5302-5331):
 //!
 //! - A Register or Subscribe carrying a key, retransmitted by the same owner
-//!   with the same body inside [`IDEMPOTENCY_WINDOW_SECS`], is answered 201 with
+//!   with the same body inside `IDEMPOTENCY_WINDOW_SECS`, is answered 201 with
 //!   the Location of what it created and its current representation; nothing is
 //!   created, replaced, subscribed, logged as new or counted. The check and the
 //!   insert share one lock and no await, so a retry while the MTLF's Subscribe
 //!   for that registration is still in flight finds the registration too.
-//! - The key lives on the record it created ([`CreateKey`]): bounded by the
+//! - The key lives on the record it created (`CreateKey`): bounded by the
 //!   map's cap, gone with the record (a deleted one is not resurrected), and a
 //!   replay is answered before the cap is checked.
 //! - A create without a key is never merged (the detection is optional). Both
@@ -687,7 +687,7 @@ pub fn route(
     )
 }
 
-/// [`route`] with an explicit `required` (`true` = the `production` rule: an
+/// `route` with an explicit `required` (`true` = the `production` rule: an
 /// anonymous create is refused and an ownerless record is frozen).
 pub fn route_with(
     monitor: Option<&'static Monitor>,

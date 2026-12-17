@@ -290,7 +290,7 @@ enum ResponseSink {
 /// What changes for the running SGW-U: nothing. `main` opens exactly one node and runs
 /// it once, so replace-on-install and set-once are the same behaviour there.
 ///
-/// [`SXA_TEST_LOCK`] serialises the tests that depend on which node is installed.
+/// `SXA_TEST_LOCK` serialises the tests that depend on which node is installed.
 static OUTBOUND: std::sync::RwLock<Option<mpsc::UnboundedSender<QueuedRequest>>> =
     std::sync::RwLock::new(None);
 

@@ -562,7 +562,7 @@ pub struct LmfContext {
     /// Registered deferred/periodic/triggered LDR sessions (ldrReference -> ctx). lmfd#1.
     ldr_sessions: RwLock<HashMap<String, LdrContext>>,
     /// A8: running EventNotify trigger tasks (ldrReference -> abort handle). A
-    /// PERIODIC LDR spawns a tokio interval task whose [`AbortHandle`] is stored
+    /// PERIODIC LDR spawns a tokio interval task whose `AbortHandle` is stored
     /// here so `cancel-location` and `fini` can stop it (no task leaks on
     /// cancel or shutdown). Only ever taken alone (no lock-order inversion).
     ldr_tasks: RwLock<HashMap<String, tokio::task::AbortHandle>>,
@@ -1173,7 +1173,7 @@ impl LmfContext {
         self.ldr_sessions.read().ok()?.get(ldr_reference).cloned()
     }
 
-    /// A8: register the [`AbortHandle`] of a PERIODIC LDR's trigger task,
+    /// A8: register the `AbortHandle` of a PERIODIC LDR's trigger task,
     /// keyed by `ldrReference`. Aborts and replaces any prior task for the same
     /// reference (last-writer-wins; a re-registration supersedes the old task).
     pub fn ldr_task_register(&self, ldr_reference: &str, handle: tokio::task::AbortHandle) {

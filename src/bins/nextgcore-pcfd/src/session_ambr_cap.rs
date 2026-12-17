@@ -10,7 +10,7 @@
 //! - `subscribed` (the default): per direction, `min(policy, subsSessAmbr)`;
 //! - `none`: the policy value, unbounded by the subscription.
 //!
-//! One setting, applied by [`apply`] on every path that authorises a
+//! One setting, applied by `apply` on every path that authorises a
 //! Session-AMBR: the SM policy create, the UpdateNotify (and the GET that answers
 //! the decision in force), and the `SE_AMBR_CH` update. Before #1402 only the
 //! `SE_AMBR_CH` arm applied the cap, so the three paths disagreed.
@@ -65,7 +65,7 @@ impl SessionAmbrCap {
 /// authorisation.
 static SESSION_AMBR_CAP: AtomicU8 = AtomicU8::new(0);
 
-/// Serialises tests that change [`SESSION_AMBR_CAP`] or whose assertions depend on
+/// Serialises tests that change `SESSION_AMBR_CAP` or whose assertions depend on
 /// it. Taken through [`crate::test_support::session_ambr_cap`].
 pub static SESSION_AMBR_CAP_LOCK: Mutex<()> = Mutex::new(());
 

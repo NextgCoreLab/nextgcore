@@ -110,7 +110,7 @@ struct Args {
     max_nf: usize,
 
     /// Target AMF Set ID for AMF re-selection
-    /// (format <MCC>-<MNC>-<RegionId>-<SetId>, TS 29.531 targetAmfSet)
+    /// (format `<MCC>-<MNC>-<RegionId>-<SetId>`, TS 29.531 targetAmfSet)
     #[arg(long)]
     target_amf_set: Option<String>,
 

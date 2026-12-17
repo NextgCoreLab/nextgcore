@@ -200,25 +200,25 @@ pub struct ReceivedMessage {
 // Helper functions for pkbuf SCTP parameters
 // ============================================================================
 
-/// Get PPID from packet buffer param[0]
+/// Get PPID from packet buffer param\[0\]
 #[inline]
 pub fn nextgcore_sctp_ppid_in_pkbuf(pkbuf: &NextgcorePkbuf) -> u32 {
     pkbuf.param[0] as u32
 }
 
-/// Get stream number from packet buffer param[1]
+/// Get stream number from packet buffer param\[1\]
 #[inline]
 pub fn nextgcore_sctp_stream_no_in_pkbuf(pkbuf: &NextgcorePkbuf) -> u16 {
     pkbuf.param[1] as u16
 }
 
-/// Set PPID in packet buffer param[0]
+/// Set PPID in packet buffer param\[0\]
 #[inline]
 pub fn nextgcore_sctp_set_ppid_in_pkbuf(pkbuf: &mut NextgcorePkbuf, ppid: u32) {
     pkbuf.param[0] = ppid as u64;
 }
 
-/// Set stream number in packet buffer param[1]
+/// Set stream number in packet buffer param\[1\]
 #[inline]
 pub fn nextgcore_sctp_set_stream_no_in_pkbuf(pkbuf: &mut NextgcorePkbuf, stream_no: u16) {
     pkbuf.param[1] = stream_no as u64;

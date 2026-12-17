@@ -830,12 +830,12 @@ fn make_room(
 ///
 /// - Sending: the LMF "shall include a sequence number in all SLPP messages
 ///   sent for a particular location session", distinct per message, and
-///   [`next_sequence`] increases it per UE and session.
+///   `next_sequence` increases it per UE and session.
 /// - Receiving: a message whose sequence number equals the last one received
 ///   "for the same pair of endpoints and the associated location session ...
-///   shall be discarded" ([`is_duplicate`]).
+///   shall be discarded" (`is_duplicate`).
 /// - Both "shall be deleted in a server when the associated location session
-///   is terminated" ([`end_session`]).
+///   is terminated" (`end_session`).
 ///
 /// A session is named by (UE, LCS correlation identifier). Each map holds at
 /// most [`MAX_PENDING_EXCHANGES`] sessions besides live ones (see

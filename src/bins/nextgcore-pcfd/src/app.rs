@@ -2713,7 +2713,7 @@ async fn route_ue_policy_callback(parts: &[&str], request: &SbiRequest) -> SbiRe
 /// `CONNECTIVITY_STATE_REPORT` callback (#92, TS 29.518 §6.2.6.2.4): the serving
 /// AMF POSTs an `AmfEventNotification` here when the UE's CM state changes, because
 /// a UE-policy delivery failed while the UE was CM-IDLE and
-/// [`arm_ue_policy_reachability_retry`] subscribed to be told when that stopped
+/// `arm_ue_policy_reachability_retry` subscribed to be told when that stopped
 /// being true (TS 23.502 §4.2.4.3).
 ///
 /// A report whose `cmState` is `CONNECTED` retries the parked delivery; `IDLE` (the
@@ -4018,8 +4018,8 @@ fn take_terminated_app_session(app_session_id: &str) -> bool {
 /// **#1261: the UE's AM and UE policy associations are re-evaluated as well**
 /// (TS 29.513 §5.1.2.2 and §5.6.2.2.2, step 1 of each). A changed AM policy is
 /// pushed to the AMF with Npcf_AMPolicyControl_UpdateNotify carrying only the
-/// changed members ([`reevaluate_am_policy`]). A changed UE policy is delivered to
-/// the UE over Namf N1N2 ([`reevaluate_ue_policy`]). Before, nothing in pcfd sent
+/// changed members (`reevaluate_am_policy`). A changed UE policy is delivered to
+/// the UE over Namf N1N2 (`reevaluate_ue_policy`). Before, nothing in pcfd sent
 /// either: the AMF's own Update is answered in its response (#1257).
 pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiResponse {
     let Some(content) = request.http.content.as_deref() else {

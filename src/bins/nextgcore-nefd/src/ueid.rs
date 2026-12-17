@@ -32,7 +32,7 @@
 //!   TS 33.122 put it behind CAPIF). `nnef-ueid` is the NF-facing Nnef_UEId
 //!   service (TS 29.591 §5.6, #2271), offered to the GMLC and the LMF; while
 //!   this route is served the NEF's NF profile offers it to AF consumers too
-//!   ([`admit_af`]), so the NRF mints the scope for an AF-typed consumer (TS
+//!   (`admit_af`), so the NRF mints the scope for an AF-typed consumer (TS
 //!   29.510 §6.1.6.2.3, `authorize_access_token`).
 //! - **TS 29.522 is not vendored.** The shapes follow the Rel-18 OpenAPI
 //!   `TS29522_UEId.yaml` (3gpp-ueid 1.1.1): `UeIdReq` has `afId` (required) and

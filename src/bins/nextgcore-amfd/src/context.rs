@@ -246,7 +246,7 @@ impl Guti5gs {
     /// bits + Set 10 + Pointer 6 = 24 bits = 6 hex digits, and the 5G-TMSI 32
     /// bits = 8 hex digits.
     ///
-    /// The AMF Identifier is packed by [`crate::sbi_path::amf_id_hex`] rather
+    /// The AMF Identifier is packed by `crate::sbi_path::amf_id_hex` rather
     /// than by a local `format!`, so this rendering and the `amfInfo.guamiList`
     /// this AMF registers with the NRF cannot disagree about what its own AMF ID
     /// is — the #92 defect, which was two independent packings of one value.

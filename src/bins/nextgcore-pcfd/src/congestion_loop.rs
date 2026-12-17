@@ -12,7 +12,7 @@
 //!    = the configured cells; mode `prediction` asks for a future period
 //!    (`ana-req.offsetPeriod`), the other modes for statistics. The level is the
 //!    highest `nsi.congLevel` of the answer. A 204 or a failure is no data.
-//! 2. **Decide** ([`Controller::step`]), with guardrails: only sessions on the
+//! 2. **Decide** (`Controller::step`), with guardrails: only sessions on the
 //!    configured slice and DNN, never a `protected_supis` UE, only the
 //!    `best_effort_supis` UEs when that list is set, at most `max_sessions`
 //!    throttled, a cap never below `floor_kbps` nor above the subscribed AMBR.

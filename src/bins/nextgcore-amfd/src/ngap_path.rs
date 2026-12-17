@@ -50,7 +50,7 @@ use nextgcore_ngap_gen::generated as ngap_gen;
 /// that is wire-compatible with the nextgsim gNB. `Kernel` is native Linux
 /// kernel SCTP, which lets an **independent RAN** (e.g. UERANSIM) connect over
 /// standard SCTP — it requires building amfd with the `kernel-sctp` feature
-/// (Linux + libsctp). See [`NgapTransport`].
+/// (Linux + libsctp). See `NgapTransport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SctpBackend {
     /// sctp-proto over UDP (matched nextgsim gNB).
@@ -25323,7 +25323,7 @@ fn inter_system_handover_refusal(
 ///
 /// Returned as the DECISION rather than being built inline, so it is assertable without an
 /// SCTP-connected gNB — the same decision/transmission split
-/// [`inter_system_handover_refusal`] uses.
+/// `inter_system_handover_refusal` uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterSystemHandoverCommand {
     /// The Target-to-Source transparent container, relayed byte for byte.

@@ -210,7 +210,7 @@ pub(crate) async fn inject_upu_info(
 /// F-05 entry point called from `handle_get_am_data`: reads the udmd `upu`
 /// config + this UE's authenticating AUSF from the process-global context (in a
 /// short guard scope, never held across the AUSF await — the
-/// nf-context-lock-deadlocks learning), then delegates to [`inject_upu_info`].
+/// nf-context-lock-deadlocks learning), then delegates to `inject_upu_info`.
 ///
 /// HONESTY MARKER: only the am-data-attribute UPU delivery is implemented;
 /// notification-driven UPU (Nudm_SDM_Notification post-registration, TS 33.501

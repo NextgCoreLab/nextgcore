@@ -133,7 +133,7 @@ pub enum SbiError {
     /// A peer answered a serving-AMF update (#1329: the SMF, UECM and PCF updates of a
     /// takeover or a restart restore) with a non-success `status`, and the
     /// `Retry-After` it sent, if any (delta-seconds, RFC 9110 §10.2.3). Kept
-    /// structured so [`retry_peer_update`] can tell a definitive 4xx from a 5xx, a
+    /// structured so `retry_peer_update` can tell a definitive 4xx from a 5xx, a
     /// 429 or a 503 (#1329 review). Displayed exactly as the `RequestFailed` text it
     /// replaced: "Request failed: {what} returned status {status}".
     PeerStatus {
@@ -1122,7 +1122,7 @@ pub struct SmContextCreateResponse {
     /// session (TS 23.502 §4.3.2.2.1 step 2). #2330: the one the 201's
     /// `3gpp-Sbi-Producer-Id` names. For an SMF that names none, the one SMF the
     /// discovery cache holds at `smf_authority`, and `None` for an SMF reached
-    /// through `SMF_SBI_ADDR`, which no profile describes ([`sm_context_creator`]).
+    /// through `SMF_SBI_ADDR`, which no profile describes (`sm_context_creator`).
     pub smf_instance_id: Option<String>,
     /// #2309 (R1 M1 on #2311): the 201 named no producer, and two or more
     /// discovered SMFs were at `smf_authority`, so which one holds the context is
@@ -1311,7 +1311,7 @@ pub struct DialledSmf {
     pub port: u16,
     /// #2312: the SMF instance recorded for the session, if any. A 404
     /// CONTEXT_NOT_FOUND means its context is lost only when the answer's
-    /// `3gpp-Sbi-Producer-Id` names this instance ([`sm_context_lost_at`]).
+    /// `3gpp-Sbi-Producer-Id` names this instance (`sm_context_lost_at`).
     pub instance: Option<String>,
     /// R1 M1 on #2311: the endpoint is the session's own SMF. Either its instance
     /// was found there, in the discovery cache or at the NRF, or no instance is
@@ -1320,7 +1320,7 @@ pub struct DialledSmf {
     /// (#2312, R1's n1 on #2311). A fallback to the recorded endpoint of an
     /// instance nobody lists is not verified: another SMF may have the IP by now.
     /// Only an instance-less session's 404 is decided by this; a session with an
-    /// instance is decided by the answer's producer ([`sm_context_lost_at`]).
+    /// instance is decided by the answer's producer (`sm_context_lost_at`).
     pub verified: bool,
     /// #2385: the path before `/nsmf-pdusession`, the context's apiRoot prefix when
     /// `host:port` is its Location's authority (TS 29.500 §6.12.1); `""` otherwise.
@@ -4304,7 +4304,7 @@ impl LmfDefaultNotification {
 /// the NRF again.
 pub const LMF_UNKNOWN_TO_NRF_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The most LMF ids [`LMF_UNKNOWN_TO_NRF`] holds; past it, a new one is not
+/// The most LMF ids `LMF_UNKNOWN_TO_NRF` holds; past it, a new one is not
 /// remembered (its lookups reach the NRF, as before), never evicting one.
 pub const LMF_UNKNOWN_TO_NRF_MAX: usize = 1024;
 
@@ -4347,11 +4347,11 @@ pub fn forget_lmfs_unknown_to_nrf_for_test() {
 }
 
 /// #2256, TS 29.518 §5.2.2.3.5.3 / §5.2.2.3.6.3 step 1: "If the corresponding
-/// N1 [N2] notification URI is not available, the AMF shall retrieve the NF
+/// N1 \[N2\] notification URI is not available, the AMF shall retrieve the NF
 /// profile of the NF Service Consumer (e.g. the LMF) from the NRF using the NF
 /// Instance Identifier received during corresponding N1N2MessageTransfer ...
 /// and further identify the corresponding service instance if Service Instance
-/// Identifier was also received, and fetch [the] Notification URI from the
+/// Identifier was also received, and fetch \[the\] Notification URI from the
 /// default notification subscription" of that kind.
 ///
 /// With `service_instance_id`, that NFService's default comes first, then the
@@ -4914,7 +4914,7 @@ pub struct AmDataResponse {
 }
 
 /// #1748: the `AccessAndMobilitySubscriptionData` members (TS 29.503 §6.1.6.2.4) this
-/// AMF acts on, i.e. the ones [`parse_am_data`] reads. A data change notification
+/// AMF acts on, i.e. the ones `parse_am_data` reads. A data change notification
 /// (TS 29.503 §5.2.2.5.2) that changes any other member is refused as a whole, so
 /// the UDM is never told a change was applied that the AMF ignored.
 pub const AM_DATA_APPLIED_MEMBERS: [&str; 5] = [
@@ -6044,7 +6044,7 @@ pub struct EpsHandoverCreated {
     pub smf_authority: Option<String>,
     /// #2375: the SMF ID step 7 has the AMF store with the PDU session (TS 23.502
     /// §4.11.1.2.2.2): the instance the 201's `3gpp-Sbi-Producer-Id` names, else the
-    /// one the discovery cache has at `smf_authority` ([`sm_context_creator`], #2330).
+    /// one the discovery cache has at `smf_authority` (`sm_context_creator`, #2330).
     pub smf_instance_id: Option<String>,
     /// #2375: the 201 named no producer, and several cached SMFs are at
     /// `smf_authority` ([`SmContextCreateResponse::smf_shared`]).

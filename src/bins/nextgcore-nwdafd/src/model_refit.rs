@@ -14,13 +14,13 @@
 //!
 //! The MTLF's upkeep (every 5 s) then:
 //!
-//! 1. takes the newest [`REFIT_WINDOW`] points of its own series (the monitor's
+//! 1. takes the newest `REFIT_WINDOW` points of its own series (the monitor's
 //!    `series` instance, else the NF series with the most samples). The data is
 //!    the MTLF's own collection (§6.2E.2 step 8: the MTLF "may collect new
 //!    data ... from the data source NFs"); it does not fetch the AnLF's data;
 //! 2. splits the lagged rows in time order: the oldest three quarters train,
 //!    the newest quarter is held out;
-//! 3. fits AR([`AR_ORDER`]) by least squares (a tiny ridge term keeps a
+//! 3. fits AR(`AR_ORDER`) by least squares (a tiny ridge term keeps a
 //!    periodic series' collinear lags solvable) on the training rows. The
 //!    order is the window v1 was exported with, so the artefact keeps its
 //!    `[N, 5]` input;

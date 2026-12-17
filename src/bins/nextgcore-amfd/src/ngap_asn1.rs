@@ -188,7 +188,7 @@ pub fn build_ng_setup_response_with_diagnostics_asn1(
 /// The message follows 3GPP TS 38.413 Section 9.2.6.3.
 ///
 /// #417 stage 2: encoded by the generated codec, like the Response above. The
-/// (group, value) -> Cause mapping is still [`build_cause`], shared with the
+/// (group, value) -> Cause mapping is still `build_cause`, shared with the
 /// UE Context Release Command, so both messages clamp an out-of-range value the
 /// same way; only the encoding moved. Every cause, extension values such as
 /// radioNetwork 45/46 included, goes through the generated codec (nextgsim #213).
@@ -3286,7 +3286,7 @@ pub fn extract_ran_ue_ngap_id(data: &[u8]) -> Option<u32> {
 /// (0=RadioNetwork, 1=Transport, 2=NAS, 3=Protocol, 4=Misc).
 ///
 /// #417 stage 4: encoded by the generated codec. The (group, value) -> Cause
-/// mapping is still [`build_cause`], shared with NG Setup Failure, so an
+/// mapping is still `build_cause`, shared with NG Setup Failure, so an
 /// out-of-range value clamps exactly as before; the bytes are unchanged --
 /// `ue_context_release_command_is_the_derived_octets` pins that.
 pub fn build_ue_context_release_command_asn1(

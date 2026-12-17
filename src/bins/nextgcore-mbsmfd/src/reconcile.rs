@@ -61,7 +61,7 @@ struct Parked {
 
 /// The parked ContextDeletes, oldest first.
 ///
-/// Tests that read or write it hold [`PENDING_TEST_LOCK`], declared beside it.
+/// Tests that read or write it hold `PENDING_TEST_LOCK`, declared beside it.
 fn pending() -> &'static Mutex<VecDeque<Parked>> {
     static PENDING: Mutex<VecDeque<Parked>> = Mutex::new(VecDeque::new());
     &PENDING

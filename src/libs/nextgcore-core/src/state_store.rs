@@ -510,7 +510,7 @@ fn write_atomic_locked(path: &Path, doc: &serde_json::Value) -> std::io::Result<
 /// persist), and the state file itself stays intact.
 pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// #2170: remove the temporaries of `path` ([`write_atomic`]'s
+/// #2170: remove the temporaries of `path` (`write_atomic`'s
 /// `.<name>.<pid>.<seq>.tmp`, and the `.<name>.tmp` of before #2148) that are
 /// older than `older_than`. Only this file's own temp-name pattern is matched,
 /// never another file's. Returns how many were removed. Failures are logged

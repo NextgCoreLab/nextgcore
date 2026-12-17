@@ -128,7 +128,7 @@ pub async fn token_nrf(sk: p256::ecdsa::SigningKey) -> (SbiServer, u16) {
 ///
 /// It touches no process-wide CCA state: no signing key, no `x5c` chain, and
 /// nothing published to the CCA public-JWK directory
-/// ([`OAuth2Client::isolated_for_test`]). `OAuth2Client::new` would resolve both
+/// (`OAuth2Client::isolated_for_test`). `OAuth2Client::new` would resolve both
 /// from the process-wide override or environment, which a sibling test may have
 /// set, and could publish a key file. The stand-in NRF needs no assertion.
 pub fn oauth2_client_for(nrf_port: u16, consumer: NfType) -> Arc<OAuth2Client> {

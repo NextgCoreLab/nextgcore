@@ -1117,7 +1117,7 @@ pub(crate) fn build_pcscf_restoration_notification(
 }
 
 /// Ask the SMF to restore the P-CSCF for a session: POST `{notificationUri}/update`
-/// with [`build_pcscf_restoration_notification`] (#1398, TS 29.512 §4.2.3.18).
+/// with `build_pcscf_restoration_notification` (#1398, TS 29.512 §4.2.3.18).
 pub fn pcf_sbi_send_pcscf_restoration_notify(sess_id: u64) -> bool {
     let sess = crate::context::pcf_self()
         .read()
@@ -2758,7 +2758,7 @@ pub fn extract_sm_policy_dnn_data(
 /// returning the SmPolicyDnnData object for `dnn` when provisioned. `Ok(None)`
 /// when nothing is provisioned or no UDR is deployed (the caller falls back to
 /// local defaults); `Err` when the discovered UDR answered a 5xx (#1597) or gave
-/// no answer (#1613) ([`bounded_udr_read`]).
+/// no answer (#1613) (`bounded_udr_read`).
 pub async fn pcf_udr_sm_policy_dnn_data(
     supi: &str,
     sst: u8,
@@ -3056,7 +3056,7 @@ pub fn build_ue_policy_n1n2_request(
 /// (TS 29.525 §4.2.2.2), not by NF type alone. The E4 risk note this doc used to
 /// carry — "for multi-AMF, the PolicyAssociationRequest `guami`/`servingNfId` must
 /// be honoured … that is flagged, not solved here" — is now solved; see
-/// [`resolve_serving_amf`] for the selection rule and the logged fallback.
+/// `resolve_serving_amf` for the selection rule and the logged fallback.
 pub async fn pcf_deliver_ue_policy(
     pol_asso_id: &str,
     supi: &str,

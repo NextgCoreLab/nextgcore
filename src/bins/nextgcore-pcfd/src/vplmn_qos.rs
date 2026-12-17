@@ -9,7 +9,7 @@
 //! constraints provided "the H-PCF considers that no QoS constraints apply"
 //! (TS 29.512 §4.2.2.5 NOTE 2).
 //!
-//! [`apply`] is that bound. It runs in `sbi_path::decision_session_data`, the one
+//! `apply` is that bound. It runs in `sbi_path::decision_session_data`, the one
 //! step the create, the UpdateNotify and the GET build their decision through, and
 //! in the `SE_AMBR_CH` / `VPLMN_QOS_CH` update arms, after the
 //! `pcf.policy.session_ambr_cap` cap (#1402) and regardless of it.

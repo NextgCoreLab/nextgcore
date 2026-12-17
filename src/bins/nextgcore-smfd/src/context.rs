@@ -28,7 +28,7 @@ pub(crate) use merge_changed;
 
 /// #2291: a deterministic interleaving point. Each handler that holds a working copy
 /// across an await calls this right before it writes its changes back, so a test can
-/// run "another task's" update exactly there ([`set_interleave`]). Nothing outside
+/// run "another task's" update exactly there (`set_interleave`). Nothing outside
 /// tests. Called with no context lock held, so a hook may use the context.
 #[inline]
 pub(crate) fn interleave(site: &'static str) {
