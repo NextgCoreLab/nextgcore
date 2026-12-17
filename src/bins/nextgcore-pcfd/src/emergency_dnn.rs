@@ -23,7 +23,7 @@ pub const DEFAULT: &[&str] = &["sos"];
 /// The list in force. Written once at start-up ([`set`]), read on every create.
 static EMERGENCY_DNNS: RwLock<Option<Vec<String>>> = RwLock::new(None);
 
-/// Serialises tests that change [`EMERGENCY_DNNS`] or whose assertions depend on
+/// Serialises tests that change `EMERGENCY_DNNS` or whose assertions depend on
 /// it. Taken through [`crate::test_support::emergency_dnns`].
 pub static EMERGENCY_DNNS_LOCK: Mutex<()> = Mutex::new(());
 

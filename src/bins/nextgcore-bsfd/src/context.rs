@@ -28,7 +28,7 @@
 //!
 //! Consumers must therefore re-register their bindings and re-subscribe after a
 //! restart. `docs-book/src/configuration/bsf.md` states this for interop partners,
-//! and [`tests::bsfd_is_declared_memory_only`] fails if a future change initialises
+//! and `tests::bsfd_is_declared_memory_only` fails if a future change initialises
 //! the DBI layer without updating that page — so the posture cannot quietly stop
 //! being true. The same page records what would have to change to make it durable,
 //! bindings first and subscriptions with them.

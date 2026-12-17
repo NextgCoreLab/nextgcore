@@ -992,7 +992,7 @@ pub struct PcrfYaml {
 /// # Why this exists
 ///
 /// This function used to `return Ok(())` without reading the file, while
-/// `main()` logged "Loading configuration from <file>". The only source of the
+/// `main()` logged "Loading configuration from `<file>`". The only source of the
 /// Diameter identity was therefore the CLI, whose defaults are
 /// `pcrf.localdomain` / `localdomain` -- well-formed but matching no real
 /// deployment, so Gx/Rx peers fail realm-based routing (RFC 6733 §6.1) until

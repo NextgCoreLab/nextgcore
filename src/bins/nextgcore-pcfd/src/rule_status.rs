@@ -59,7 +59,7 @@ pub struct RuleStatus {
 pub struct FailedRule {
     pub rule_status: String,
     pub failure_code: Option<String>,
-    /// The rule as last sent when the SMF failed it ([`content_after`]).
+    /// The rule as last sent when the SMF failed it (`content_after`).
     pub sent: serde_json::Value,
     /// The session rules as last sent when the SMF failed it.
     #[serde(default)]

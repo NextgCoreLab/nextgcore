@@ -70,7 +70,7 @@ fn parse_uri_host_port(uri_str: &str) -> Result<(String, u16), String> {
 /// Every service this BSF serves, with the NF types allowed to consume it
 /// (TS 29.510 §6.1.6.2.3 `NFService.allowedNfTypes`).
 ///
-/// ONE table, consumed by [`build_bsf_nf_instance`] here and by
+/// ONE table, consumed by `build_bsf_nf_instance` here and by
 /// `lib.rs`'s `bsf_nf_profile_json`, so the self instance and the registered
 /// NFProfile cannot disagree (#392).
 ///

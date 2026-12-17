@@ -2471,7 +2471,7 @@ impl PcfContext {
         self.ue_sm_remove_with_apps(id).map(|(ue_sm, _apps)| ue_sm)
     }
 
-    /// [`Self::ue_sm_remove`], also returning the AF app sessions of the UE's
+    /// `Self::ue_sm_remove`, also returning the AF app sessions of the UE's
     /// sessions, which the caller must terminate toward their AFs (TS 29.514
     /// §4.2.5.3; `app::remove_ue_sm`).
     #[must_use = "the removed app sessions must be terminated toward their AFs (TS 29.514 §4.2.5.3)"]
@@ -2546,7 +2546,7 @@ impl PcfContext {
 
     /// Add the session `(pcf_ue_sm_id, psi)`, or return the existing one. `None`
     /// when the UE SM is gone (it goes with its last session, #892) or the
-    /// session limit is reached. The SBI create uses [`Self::sess_add_for_supi`].
+    /// session limit is reached. The SBI create uses `Self::sess_add_for_supi`.
     pub fn sess_add(&self, pcf_ue_sm_id: u64, psi: u8) -> Option<PcfSess> {
         let mut sess_list = write_through_poison(&self.sess_list);
         let mut sm_policy_id_hash = write_through_poison(&self.sm_policy_id_hash);
@@ -2869,7 +2869,7 @@ impl PcfContext {
         self.sess_remove_with_apps(id).map(|(sess, _apps)| sess)
     }
 
-    /// [`Self::sess_remove`], also returning the AF app sessions removed with
+    /// `Self::sess_remove`, also returning the AF app sessions removed with
     /// it. Only the caller whose removal succeeded gets them, so two concurrent
     /// removals of one session cannot both notify its AFs (#767 review).
     #[must_use = "the removed app sessions must be terminated toward their AFs (TS 29.514 §4.2.5.3)"]

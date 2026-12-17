@@ -538,7 +538,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
 }
 
 /// #2384: the ARP of `sess`'s authorized default QoS, the `authDefQos.arp` of the
-/// decision the SMF holds: [`crate::sbi_path::decision_session_data`] on the session
+/// decision the SMF holds: `crate::sbi_path::decision_session_data` on the session
 /// data that decision was built from (`PcfSess::authorised_session_data`, which
 /// the create and each UpdateNotify store), or on the create's local default when
 /// none is stored.

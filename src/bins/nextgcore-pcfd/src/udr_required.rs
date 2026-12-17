@@ -33,7 +33,7 @@ pub const DEFAULT: bool = false;
 /// create-path UDR read.
 static UDR_REQUIRED: AtomicBool = AtomicBool::new(DEFAULT);
 
-/// Serialises tests that change [`UDR_REQUIRED`] or whose assertions depend on
+/// Serialises tests that change `UDR_REQUIRED` or whose assertions depend on
 /// it. Taken through [`crate::test_support::udr_required`].
 pub static UDR_REQUIRED_LOCK: Mutex<()> = Mutex::new(());
 
