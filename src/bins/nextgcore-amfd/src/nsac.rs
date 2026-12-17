@@ -239,7 +239,7 @@ fn ops() -> &'static Mutex<Ops> {
 pub const DECREASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DECREASE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// #2005 (R32 on #2002): the whole DECREASE call, its OAuth2 token fetch
-/// included, finishes within this, so an INCREASE's [`DECREASE_WAIT`] covers it.
+/// included, finishes within this, so an INCREASE's `DECREASE_WAIT` covers it.
 pub const DECREASE_BOUND: Duration =
     Duration::from_secs(DECREASE_CONNECT_TIMEOUT.as_secs() + DECREASE_REQUEST_TIMEOUT.as_secs());
 

@@ -309,7 +309,7 @@ pub fn build_forward_relocation_request(
 /// # Why the IE is omitted rather than sent with DFI clear
 ///
 /// Table 7.3.1-1's Indication row (`29274-j60.txt:17874`) is *"shall be included if any one of
-/// the applicable flags [is] set to 1"*. With DFI clear and no other applicable flag, a
+/// the applicable flags \[is\] set to 1"*. With DFI clear and no other applicable flag, a
 /// present-but-zero Indication would claim the AMF evaluated every applicable flag and none
 /// applied — a different and stronger statement than having nothing to say. #347 drew the same
 /// distinction for MSV in the Context Request.

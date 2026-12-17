@@ -118,7 +118,7 @@ pub struct NrfSubscription {
 impl NrfSubscription {
     /// Whether the subscription should be renewed at `now`: within a quarter
     /// of its lifetime of expiring, and never later than
-    /// [`MIN_RENEW_LEAD_SECS`] before it.
+    /// `MIN_RENEW_LEAD_SECS` before it.
     pub fn renew_due(&self, now: u64) -> bool {
         let Some(expires_at) = self.expires_at else {
             return false;

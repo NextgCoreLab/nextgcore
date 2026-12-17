@@ -230,7 +230,7 @@ impl Default for AmfMetrics {
 }
 
 /// The process's metrics registry: what the AMF counts, and what
-/// [`AmfMetrics::export_prometheus`] renders.
+/// `AmfMetrics::export_prometheus` renders.
 pub fn global() -> &'static AmfMetrics {
     static GLOBAL: std::sync::OnceLock<AmfMetrics> = std::sync::OnceLock::new();
     GLOBAL.get_or_init(AmfMetrics::new)

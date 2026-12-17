@@ -228,7 +228,7 @@ pub mod test_support {
     /// assert never runs (`an_ausf_failure_whose_reject_cannot_be_sent_still_releases_the_ue`),
     /// and the sibling's stand-in sees a request it did not expect
     /// (`a_callback_while_the_ausf_confirms_is_kept_1774`'s "the UE").
-    /// [`assert_ausf_env_lock_held`] enforces it at the resolution sites.
+    /// `assert_ausf_env_lock_held` enforces it at the resolution sites.
     pub static AUSF_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     /// Test-only enforcement of [`AUSF_ENV_LOCK`] (#1974), as

@@ -40,7 +40,7 @@
 //!     `implicitUnsubscribe` the UDM may already have dropped it, so a 404 is fine.
 //!   - (#1210) points the PCF's AM and UE policy associations at itself:
 //!     `notificationUri` and `guami` (TS 29.507 §4.2.3.1), and `notificationUri`,
-//!     `guami` and `servingNfId` (TS 29.525 §4.2.3.1). Both clauses let "an AMF [that]
+//!     `guami` and `servingNfId` (TS 29.525 §4.2.3.1). Both clauses let "an AMF \[that\]
 //!     knows by implementation specific means that the UE context has been transferred
 //!     to an AMF with another GUAMI within the AMF set" update them, and §5.21.2.3 has
 //!     "the new AMF update[] the peer NFs ... with the new AMF information".
