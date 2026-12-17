@@ -647,19 +647,20 @@ pub fn note_refused_response(request: &SbiRequest, response: &SbiResponse) {
 /// the verifier's detail are never logged.
 fn note_refusal(request: &SbiRequest, reason: nextgcore_metrics::nf::SbiRefusal) {
     use nextgcore_metrics::nf::SbiRefusal;
-    let uri = &request.header.uri;
-    nextgcore_metrics::nf::record_sbi_refusal(uri, reason);
+    nextgcore_metrics::nf::record_sbi_refusal(&request.header.uri, reason);
     let status = match reason {
         SbiRefusal::NoToken | SbiRefusal::InvalidToken => 401,
         SbiRefusal::Scope | SbiRefusal::Forbidden => 403,
     };
+    // Logged redacted (#1018); the service is the first path segment, which the
+    // redaction keeps.
+    let path = crate::log_redact::redact_callback_tokens(&request.header.uri);
     log::debug!(
-        "cid={} {} {} refused {status} {}: service={} caller={} peer={}",
+        "cid={} {} {path} refused {status} {}: service={} caller={} peer={}",
         request.correlation_id,
         request.header.method,
-        crate::log_redact::redact_callback_tokens(uri),
         reason.label(),
-        nextgcore_metrics::nf::sbi_service(uri),
+        nextgcore_metrics::nf::sbi_service(&path),
         request
             .peer_cert_nf_instance_id
             .as_deref()
