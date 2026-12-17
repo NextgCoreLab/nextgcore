@@ -266,10 +266,10 @@ impl NasSecurityHeader {
 /// 4 `ngap_path.rs` call sites already use, so they route through the gate
 /// transparently with zero textual change. With the canary
 /// `amf_ue.use_nextgcore_nas_security` OFF (the DEFAULT) it calls the unchanged
-/// hand-rolled [`nas_5gs_security_encode_legacy`] — byte-for-byte and
+/// hand-rolled `nas_5gs_security_encode_legacy` — byte-for-byte and
 /// behavior-for-behavior identical to the pre-Phase-6 code. With the canary ON
 /// it delegates to the conformant nextgcore-nas-backed adapter
-/// [`nas_5gs_security_encode_nextgcore`] (byte-identical for 3GPP-access frames).
+/// `nas_5gs_security_encode_nextgcore` (byte-identical for 3GPP-access frames).
 pub fn nas_5gs_security_encode(
     amf_ue: &mut AmfUe,
     message: &[u8],
@@ -388,8 +388,8 @@ fn nas_5gs_security_encode_legacy(
 /// nas-06 Phase-6 C2: single security-decode entry point used by the
 /// `ngap_path.rs` uplink call site. With the canary `amf_ue.use_nextgcore_nas_security`
 /// OFF (the DEFAULT, LIVE path) it calls the hand-rolled
-/// [`nas_5gs_security_decode_legacy`]. With the canary ON it delegates to the
-/// nextgcore-nas-backed adapter [`nas_5gs_security_decode_nextgcore`].
+/// `nas_5gs_security_decode_legacy`. With the canary ON it delegates to the
+/// nextgcore-nas-backed adapter `nas_5gs_security_decode_nextgcore`.
 ///
 /// amfd-03/amfd-04: BOTH paths are now fail-closed and verify-then-commit. A MAC
 /// mismatch returns `Err(MacVerificationFailed)` (the tampered plaintext is never

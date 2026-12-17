@@ -78,7 +78,7 @@ fn peer_of(amf: &DiscoveredAmf) -> String {
 
 /// The parked unsubscribes, in the order they get their next turn.
 ///
-/// Tests that read or write it hold [`TEST_LOCK`], declared beside it.
+/// Tests that read or write it hold `TEST_LOCK`, declared beside it.
 fn parked() -> std::sync::MutexGuard<'static, VecDeque<Parked>> {
     static PARKED: Mutex<VecDeque<Parked>> = Mutex::new(VecDeque::new());
     PARKED.lock().unwrap_or_else(|e| e.into_inner())

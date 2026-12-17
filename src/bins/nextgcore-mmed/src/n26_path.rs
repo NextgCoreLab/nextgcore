@@ -1367,7 +1367,7 @@ fn send_response_from(inner: &Arc<N26Inner>, peer: SocketAddr, msg: &Gtp2Message
 ///
 /// # Production caller
 ///
-/// [`crate::nas_dispatch::emm_tau_request`], reached from
+/// `crate::nas_dispatch::emm_tau_request`, reached from
 /// `nas_dispatch::emm_message_dispatch`'s `emm_type::TAU_REQUEST` arm — a live S1AP NAS
 /// path, not a test-only function. "Correct but unreachable" is this tree's commonest
 /// defect, so this is stated where a reader will look for it.

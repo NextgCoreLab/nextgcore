@@ -6985,7 +6985,7 @@ fn begin_network_paging(
     begin_network_paging_toward(sm_context_ref, arp_priority_level, None, None)
 }
 
-/// [`begin_network_paging`], recording the transfer's `qfi` and the AMF it goes to,
+/// `begin_network_paging`, recording the transfer's `qfi` and the AMF it goes to,
 /// which a re-invocation toward a new AMF needs (#1705).
 fn begin_network_paging_toward(
     sm_context_ref: &str,
@@ -8866,7 +8866,7 @@ impl GsmN2 {
 /// per PDU session at a time, so a second armed timer for the same context would
 /// mean the SMF had started a procedure it should have queued.
 ///
-/// Tests: guarded by [`crate::context::PROCESS_STATE_TEST_LOCK`], not a lock of its
+/// Tests: guarded by `crate::context::PROCESS_STATE_TEST_LOCK`, not a lock of its
 /// own (#723, #761). `expire_gsm_timers` walks EVERY entry, so a test that drives it
 /// to exhaustion drops any sibling's T3591/T3592 armed in that window. Every access
 /// goes through [`gsm_procedure_timers`], which checks the lock under `cfg(test)`.

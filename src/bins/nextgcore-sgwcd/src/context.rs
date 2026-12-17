@@ -393,7 +393,7 @@ pub struct SgwcTunnel {
     pub bearer_id: u64,
     /// GTP node ID
     pub gnode_id: Option<u64>,
-    /// Bumped by [`SgwcContext::tunnel_update`] whenever the remote endpoint
+    /// Bumped by `SgwcContext::tunnel_update` whenever the remote endpoint
     /// (TEID or IP) changes, whoever changes it (#987 review): a pending
     /// Modify Bearer rolls back only the endpoint it wrote itself, even if a
     /// later writer happens to put the same values back.
@@ -1032,7 +1032,7 @@ impl SgwcContext {
 
     /// Change UE `id` in place, under the UE list's write lock (#2288).
     ///
-    /// Prefer this to [`Self::ue_find_by_id`] + [`Self::ue_update`]: that pair writes
+    /// Prefer this to [`Self::ue_find_by_id`] + `Self::ue_update`: that pair writes
     /// back a whole copy, so anything another task changed in between is reverted. The
     /// Downlink Data Notification path did exactly that to the MME's Data Notification
     /// Delay, when the acknowledge was handled while it held a copy. `f` must not call
@@ -1441,7 +1441,7 @@ impl SgwcContext {
     }
 
     /// Change tunnel `id` in place, under the tunnel list's write lock (#2288), keeping
-    /// the generation and the downlink peer index as [`Self::tunnel_update`] does: a
+    /// the generation and the downlink peer index as `Self::tunnel_update` does: a
     /// changed remote endpoint, or a generation `f` advanced, is a new generation. A
     /// no-op (`None`) when the tunnel is gone.
     ///

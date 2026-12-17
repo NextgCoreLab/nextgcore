@@ -647,7 +647,7 @@ pub struct HssYaml {
 /// # Why this exists
 ///
 /// This function used to `return Ok(())` without reading the file, while
-/// `main()` logged "Loading configuration from <file>". Because hssd exposes no
+/// `main()` logged "Loading configuration from `<file>`". Because hssd exposes no
 /// `--diameter-id`/`--diameter-realm` CLI flag either, the daemon was
 /// hard-locked to the `unwrap_or_else` fallbacks in `main.rs`
 /// (`hss.epc.mnc001.mcc001.3gppnetwork.org` / `epc.mnc001.mcc001...`). RFC 6733

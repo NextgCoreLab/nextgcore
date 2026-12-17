@@ -1375,7 +1375,7 @@ pub const MM_CONTEXT_NH_LEN: usize = 32;
 ///
 /// Not a free choice. TS 33.501 §8.3.2 step 2 (`33501-k20.txt:11370-11375`) is explicit:
 /// *"The source AMF subsequently derives NH **two times** as specified in clause A.4 of
-/// TS 33.401 [10]. The **{NH, NCC=2}** pair is provided to the target MME as a part of UE
+/// TS 33.401 \[10\]. The **{NH, NCC=2}** pair is provided to the target MME as a part of UE
 /// security context in the Forward Relocation Request message."* Step 4 then has the target
 /// MME put that pair in its S1 HANDOVER REQUEST, and step 9 has the UE derive the same pair
 /// independently — so an NCC of anything else makes the UE and the eNB compute different
@@ -1443,7 +1443,7 @@ pub const MM_CONTEXT_NCC_AT_HANDOVER: u8 = 2;
 /// restriction, APN rate control, core network restrictions) is present *"only if
 /// explicitly specified"*. This type emits `DRXI = 0`, `SAMBRI = 0`, `UAMBRI = 0` and
 /// `OSCI = 0` and omits every corresponding field, which is both legal and truthful:
-/// §8.38 says the old AMF *"shall set [UAMBRI] to 0"* (`:28259`), and `OSCI = 0` is
+/// §8.38 says the old AMF *"shall set \[UAMBRI\] to 0"* (`:28259`), and `OSCI = 0` is
 /// required here because the old EPS security context *"may be present only in S10
 /// Forward Relocation Request"* (`:28234-28236`) — not in a Context Response over
 /// N26. Emitting them as zeroes-with-meaning would assert values this core does not

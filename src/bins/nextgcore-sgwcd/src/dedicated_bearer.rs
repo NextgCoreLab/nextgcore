@@ -254,7 +254,7 @@ const HOLD_PER_SESSION: usize = 15;
 /// hold walks the list to prune expired entries.
 const HOLD_TOTAL: usize = 4096;
 
-/// Create Bearer Requests refused at once at [`HOLD_PER_SESSION`] or [`HOLD_TOTAL`]
+/// Create Bearer Requests refused at once at `HOLD_PER_SESSION` or `HOLD_TOTAL`
 /// (#2360 review R1, m4): "No resources available", or "Context not found" for a
 /// session gone meanwhile.
 pub static HOLD_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);

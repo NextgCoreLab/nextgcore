@@ -39,7 +39,7 @@
 //! - 404: the subscription is gone at the consumer; it is removed here, and the leg
 //!   reconciled;
 //! - 408, 429, any 5xx, or no answer: resent to that consumer with backoff (#1836,
-//!   [`retry_backoff`]), for at most [`retry_window`]; then given up and logged;
+//!   `retry_backoff`), for at most `retry_window`; then given up and logged;
 //! - any other 4xx: a refusal, not resent. amfd answers 400 for a change it cannot
 //!   apply (DECISIONS 2026-11-18-030000), and resending it would only be refused
 //!   again.
@@ -53,7 +53,7 @@
 //! deduplicate on (TS 29.503 §6.1.6.2.21).
 //!
 //! Each SUPI has one queue and at most one worker draining it
-//! ([`enqueue_locked`]), so the notifications of one SUPI are delivered one at a
+//! (`enqueue_locked`), so the notifications of one SUPI are delivered one at a
 //! time, in the order the UDR sent them: a later change cannot overtake an earlier
 //! one, and that includes a resent one (#1836): the next change waits until every
 //! consumer of the head one has answered or been given up. The consumers of one
@@ -69,15 +69,15 @@
 //!
 //! With a state file (`--state-file` / `NEXTGCORE_UDM_STATE_FILE`) every SDM
 //! subscription, every leg (path, token, callback, expiry), every SUPI's queue
-//! (with each head's pending consumers) and every SUPI's [`Told`] am-data is written
-//! before the operation that changed it is answered ([`STATE_LOCK`]), and restored at
+//! (with each head's pending consumers) and every SUPI's `Told` am-data is written
+//! before the operation that changed it is answered (`STATE_LOCK`), and restored at
 //! start ([`init_state`]). So after a restart the UDR's notifications on a leg are
 //! still admitted, an accepted change is still delivered, and the AMF's SDM
 //! subscription is still served. Without a state file all of it is memory-only, as
 //! before.
 //!
 //! The file is an append-only log (#1896, [`crate::state_log`]): a write appends
-//! only the records it names ([`Rec`]: one SDM subscription, one SUPI's leg, queue
+//! only the records it names (`Rec`: one SDM subscription, one SUPI's leg, queue
 //! or told am-data) as one checksummed line, `fdatasync`ed before the answer, and
 //! the log is compacted once it outgrows twice its live size. A write therefore
 //! costs the same at 10 000 subscribers as at 100. A #1836 snapshot file is
@@ -87,8 +87,8 @@
 //! this UDM suggests and refreshes by PATCH, §5.2.2.6.2 last paragraph), or after an
 //! hour of failed notifications. [`refresh_legs`] PATCHes each leg periodically; a
 //! 404 means it is gone, and the leg is made again. What the AMF missed while it
-//! was gone is re-derived ([`resync`]): this UDM keeps the am-data as the UDR last
-//! told it ([`Told`]), reads the am-data again after the new leg is made, and tells
+//! was gone is re-derived (`resync`): this UDM keeps the am-data as the UDR last
+//! told it (`Told`), reads the am-data again after the new leg is made, and tells
 //! the AMF the member-by-member difference.
 
 use crate::context::{udm_self, UdmSdmSubscription};
@@ -523,7 +523,7 @@ pub(crate) async fn persist_locked(
 }
 
 /// Open the state log `path` (`None`: memory-only) and restore what it holds:
-/// the SDM subscriptions, the legs, the queues and the [`Told`] am-data. Each
+/// the SDM subscriptions, the legs, the queues and the `Told` am-data. Each
 /// restored queue's worker is started. A damaged log is an error and nothing is
 /// restored (the caller fails the start, and the file is kept); a torn last write
 /// is cut off ([`crate::state_log`]). A #1836 snapshot at `path` is restored and
@@ -920,7 +920,7 @@ pub async fn reconcile(supi: &str, generation: u64) -> bool {
 
 /// The members of a TS 29.505 `AuthenticationSubscription` that are key material
 /// (#1797 / #1812). am-data holds none, but every value this UDM tells the AMF from
-/// its own diff passes [`without_key_material`], as the UDR's notifier does
+/// its own diff passes `without_key_material`, as the UDR's notifier does
 /// (udrd `KEY_MATERIAL_MEMBERS`, which a test keeps equal to this).
 pub const KEY_MATERIAL_MEMBERS: [&str; 3] = ["encPermanentKey", "encOpcKey", "encTopcKey"];
 
@@ -1196,8 +1196,8 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
     }
 }
 
-/// One refresh of every leg (#1836), at most 32 at once: [`refresh_leg`] each, and
-/// the due [`resync`]s. A SUPI whose leg is wanted but missing (its reconciles gave
+/// One refresh of every leg (#1836), at most 32 at once: `refresh_leg` each, and
+/// the due `resync`s. A SUPI whose leg is wanted but missing (its reconciles gave
 /// up) is reconciled again. Returns each SUPI's outcome.
 pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
     let legs: Vec<(String, UdrLeg)> = lock(&LEGS)

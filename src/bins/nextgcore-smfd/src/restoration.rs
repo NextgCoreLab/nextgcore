@@ -53,7 +53,7 @@
 //! #193's criterion 4 asks that an NF with no durable store "behaves as today"
 //! and that this issue "must not make the memory-only path chattier". Boot
 //! satisfies that exactly: with no store there is nothing restored and nothing
-//! is emitted, which [`crate::tests`] asserts.
+//! is emitted, which `crate::tests` asserts.
 //!
 //! A live UPF restart is treated differently, deliberately. The AMF's stale view
 //! does not depend on whether the SMF wrote a file — a memory-only SMF with 200

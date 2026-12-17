@@ -2,13 +2,13 @@
 //!
 //! Test-only backend (`cfg(any(test, feature = "test-helpers"))`) that lets NF
 //! crates exercise their **real** Nudr handlers without a MongoDB instance.
-//! When [`enable`]d, the `subscription` module's authentication-data
+//! When `enable`d, the `subscription` module's authentication-data
 //! functions (`nextgcore_dbi_auth_info`, `nextgcore_dbi_update_sqn`,
 //! `nextgcore_dbi_increment_sqn`, `nextgcore_dbi_provision_auth_info`)
 //! operate on this store instead of the global MongoDB singleton.
 //!
 //! The store is a **faithful mirror** of the MongoDB semantics — in
-//! particular [`inc_sqn`] reproduces `nextgcore_dbi_increment_sqn`'s
+//! particular `inc_sqn` reproduces `nextgcore_dbi_increment_sqn`'s
 //! `+32` (one IND-aware SEQ step, indLength = 5) followed by the 48-bit
 //! mask.  This faithfulness is what makes the WSB-6 PATCH-exactness test
 //! falsifiable: reintroducing a UDR-side `increment_sqn` side effect makes

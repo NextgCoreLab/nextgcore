@@ -1077,7 +1077,7 @@ impl SbiDiscoveryOption {
 ///
 /// Wire shape is TS 29.571 §5.4.4.2: `{"sst": 1, "sd": "000001"}` — `sd` is a
 /// **6-hexadecimal-character string**, not the three raw bytes that a derived
-/// `Serialize` on `[u8; 3]` produces (`[0, 0, 1]`). See [`hex3_opt`] for why the
+/// `Serialize` on `[u8; 3]` produces (`[0, 0, 1]`). See `hex3_opt` for why the
 /// in-memory type stays a byte triple.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct SNssai {

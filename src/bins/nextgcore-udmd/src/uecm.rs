@@ -870,7 +870,7 @@ pub async fn process_smf_registration(
 /// Process an AMF deregistration for `access` (udmd-01): purge the UDR
 /// context-data resource for that access, then return 204.
 ///
-/// #2109: only once the UDR took the DELETE ([`udr_write_outcome`]). A DELETE
+/// #2109: only once the UDR took the DELETE (`udr_write_outcome`). A DELETE
 /// it did not take is answered with the mapped error, and nothing local
 /// changes: no cache slot cleared, no notification.
 ///
@@ -917,7 +917,7 @@ pub async fn process_amf_deregistration(
 
 /// Process an SMF deregistration DELETE (udmd-01): purge the per-PDU-session UDR
 /// context-data, then return 204; a DELETE the UDR did not take is answered
-/// with the mapped error and notifies nobody (#2109, [`udr_write_outcome`]).
+/// with the mapped error and notifies nobody (#2109, `udr_write_outcome`).
 pub async fn process_smf_deregistration(
     supi: &str,
     pdu_session_id: &str,

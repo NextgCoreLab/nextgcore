@@ -391,7 +391,7 @@ impl Drop for S6aTestTw {
 /// starts in RFC 3539 §3.4.1 REOPEN (#729 review M1). Process-global because the
 /// supervisor redials through the same path as the first connect; cleared by
 /// [`mme_fd_final_async`], since a connection after an orderly close follows no
-/// failure. Tests that start sessions hold [`S6A_TEST_LOCK`], and every session
+/// failure. Tests that start sessions hold `S6A_TEST_LOCK`, and every session
 /// after the first in the process starts in REOPEN (#816 review m-g).
 static S6A_WAS_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

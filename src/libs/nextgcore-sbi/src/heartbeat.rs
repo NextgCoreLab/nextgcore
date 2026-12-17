@@ -549,7 +549,7 @@ static REGISTERED_PROFILE: std::sync::Mutex<Option<serde_json::Value>> =
 /// test module would serialise nothing against the first.
 static REGISTRATION_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Take [`REGISTRATION_STATE_TEST_LOCK`], recovering a poisoned guard so one
+/// Take `REGISTRATION_STATE_TEST_LOCK`, recovering a poisoned guard so one
 /// failing test does not cascade into every other holder.
 pub fn lock_registration_state_for_test() -> std::sync::MutexGuard<'static, ()> {
     REGISTRATION_STATE_TEST_LOCK
@@ -812,7 +812,7 @@ pub fn clear_registration_abandoned() {
 /// runs is waited for (bounded), and what it registered is DELETEd by
 /// `deregister_self` itself, before the process can exit (#1574 review).
 ///
-/// A rejection (3xx/4xx but 408/429, see [`is_rejection`]) is logged as an
+/// A rejection (3xx/4xx but 408/429, see `is_rejection`) is logged as an
 /// error and retried only at the cap: the same PUT will not fix it.
 ///
 /// `nf` names the daemon in the log lines (e.g. `"PCF"`).

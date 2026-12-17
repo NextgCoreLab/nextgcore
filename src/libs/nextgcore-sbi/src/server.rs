@@ -83,7 +83,7 @@ pub struct SbiServerConfig {
     pub oauth2_jwks: Option<serde_json::Value>,
     /// URI of the NRF's JWKS endpoint (`http://<nrf>/nnrf-oauth2/v1/jwks`).
     /// When `require_oauth2` is enabled and `oauth2_jwks` is unset, keys are
-    /// fetched from here on first use and cached (see [`JwksCache`]).
+    /// fetched from here on first use and cached (see `JwksCache`).
     pub oauth2_jwks_uri: Option<String>,
     /// Expected OAuth2 `aud` (audience) claim, per RFC 7519 §4.1.3 and
     /// TS 33.501 §13.4.1.2. When `Some`, a verified access token is rejected
@@ -558,7 +558,7 @@ impl BearerRefusal {
         }
     }
 
-    /// #2320: count and log this refusal of `request` ([`note_refusal`]).
+    /// #2320: count and log this refusal of `request` (`note_refusal`).
     pub fn note(&self, request: &SbiRequest) {
         if let Some(reason) = self.reason() {
             note_refusal(request, reason);
@@ -1938,7 +1938,7 @@ impl SbiServer {
     /// 1. break the accept loop, so no new connection is taken;
     /// 2. tell every live connection to send GOAWAY and finish its in-flight
     ///    streams;
-    /// 3. wait — bounded by [`GRACEFUL_DRAIN_TIMEOUT`] — for those streams to
+    /// 3. wait — bounded by `GRACEFUL_DRAIN_TIMEOUT` — for those streams to
     ///    complete.
     ///
     /// Step 2 and step 3 are what this used to skip. Firing the accept-loop

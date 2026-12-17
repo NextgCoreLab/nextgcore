@@ -6,7 +6,7 @@
 //! TS 33.501 §13.3.8.2 is unconditional (`6g_docs/specs/33501-k20.txt:14370`):
 //!
 //! > The NF Service Consumer shall digitally sign the generated CCA based on its
-//! > private key as described in RFC 7515 [45]. The signed CCA **shall include
+//! > private key as described in RFC 7515 \[45\]. The signed CCA **shall include
 //! > one of the following fields**: the X.509 URL (x5u) to refer to a resource
 //! > for the X.509 public key certificate or certificate chain used for signing
 //! > the client authentication assertion, **or** the X.509 Certificate Chain

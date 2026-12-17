@@ -59,7 +59,7 @@ impl SNssai {
 
     /// Canonical string key for this S-NSSAI: `{sst}` or `{sst}-{sd-hex}`.
     /// Used as the `eacModeList` map key (TS 29.536 §6.1.6.2.4) and as the
-    /// per-access membership-map key. Round-trips with [`from_path_segment`].
+    /// per-access membership-map key. Round-trips with `from_path_segment`.
     pub fn to_key(&self) -> String {
         match self.sd {
             Some(sd) => format!("{}-{sd:06x}", self.sst),
@@ -779,7 +779,7 @@ impl NsacfContext {
 
     /// Add a slice quota carrying optional per-access-type ceilings (nsacf-05).
     /// `AccessLimits::default()` (all `None`) yields the legacy aggregate-only
-    /// quota, so [`quota_add`] is just the no-per-access spelling of this.
+    /// quota, so `quota_add` is just the no-per-access spelling of this.
     pub fn quota_add_with_limits(
         &self,
         s_nssai: SNssai,
@@ -1122,7 +1122,7 @@ impl NsacfContext {
         result
     }
 
-    /// Release a PDU session (DECREASE). Mirrors [`release_ue`] (nsacf-10):
+    /// Release a PDU session (DECREASE). Mirrors `release_ue` (nsacf-10):
     /// clean release vs idempotent member-absent vs slice-not-NSAC-subject.
     pub fn release_pdu_session(&self, s_nssai: &SNssai, session_key: &str) -> ReleaseOutcome {
         let Some(id) = self.quota_id_for(s_nssai) else {

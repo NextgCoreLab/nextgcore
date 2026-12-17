@@ -1351,7 +1351,7 @@ fn reported_inactive(
 ///
 /// # Called from the N26 response path, which is reached from a live socket
 ///
-/// [`crate::n26_path::handle_context_response`], reached from `N26Server::handle_datagram`,
+/// `crate::n26_path::handle_context_response`, reached from `N26Server::handle_datagram`,
 /// which the receive thread `N26Server::open` spawns drives — installed by `main.rs` at
 /// startup when the switch is on. Stated here because "correct but unreachable" is this
 /// tree's commonest defect and a reader should not have to trace it.

@@ -165,7 +165,7 @@ pub fn init_mme_peers_from_env() -> usize {
 ///
 /// The three inputs are read here and evaluated by [`is_forward_relocation_drivable`], which
 /// is the pure function the truth table is asserted against — the same decision/transmission
-/// split `inter_system_handover_refusal` itself uses, and necessary here because [`N26_SERVER`]
+/// split `inter_system_handover_refusal` itself uses, and necessary here because `N26_SERVER`
 /// is a `OnceLock` that a test cannot toggle back to empty.
 pub fn forward_relocation_drivable() -> bool {
     is_forward_relocation_drivable(enabled(), server().is_some(), !mme_n26_peers().is_empty())
@@ -495,7 +495,7 @@ pub fn clear_forward_relocation_state_for_test() {
 #[derive(Debug, Clone)]
 pub struct EpsHoSession {
     /// The SMF that holds this SM context: the one that answered the CreateSMContext
-    /// ([`eps_ho_session_smf`]), else the SMF+PGW-C's `nsmf-pdusession` endpoint resolved
+    /// (`eps_ho_session_smf`), else the SMF+PGW-C's `nsmf-pdusession` endpoint resolved
     /// by its S5/S8 FQDN (step 3). Kept per session: different PDN connections may anchor
     /// on different SMFs, and every later Update (PREPARED, COMPLETED, CANCELLED) must
     /// reach the one that holds this context.
@@ -774,7 +774,7 @@ pub enum CancelOnN26 {
 }
 
 /// Route a Relocation Cancel Request (#592): mark a preparation still running on the N26
-/// leg, or queue the cancel for the NGAP layer. One lock, see [`PREPARATIONS_IN_PROGRESS`].
+/// leg, or queue the cancel for the NGAP layer. One lock, see `PREPARATIONS_IN_PROGRESS`.
 pub fn route_relocation_cancel(cancel: EpsToFivegsCancel) -> CancelOnN26 {
     let mut in_progress = preparations_in_progress();
     if let Some(p) = cancel.supi.as_ref().and_then(|s| in_progress.get_mut(s)) {
@@ -1978,7 +1978,7 @@ impl N26Server {
 ///
 /// # Production caller
 ///
-/// [`crate::ngap_path::NgapServer::handle_handover_required`], reached from the NGAP receive
+/// `crate::ngap_path::NgapServer::handle_handover_required`, reached from the NGAP receive
 /// loop's `HANDOVER_PREPARATION` arm — a live SCTP path, not a test-only function. Stated here
 /// because "correct but unreachable" is this tree's commonest defect.
 ///

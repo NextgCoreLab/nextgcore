@@ -215,8 +215,8 @@ impl Snow3gState {
     }
 
     /// Initialization.
-    /// Input k[4]: Four 32-bit words making up 128-bit key.
-    /// Input IV[4]: Four 32-bit words making 128-bit initialization variable.
+    /// Input k\[4\]: Four 32-bit words making up 128-bit key.
+    /// Input IV\[4\]: Four 32-bit words making 128-bit initialization variable.
     /// Output: All the LFSRs and FSM are initialized for key generation.
     /// See Section 4.1.
     pub fn initialize(&mut self, k: &[u32; 4], iv: &[u32; 4]) {

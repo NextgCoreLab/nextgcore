@@ -323,7 +323,7 @@ async fn establish(
 }
 
 /// The holds in progress, by their record's token: what a test reads to see a hold
-/// end with its record ([`hold_running`]).
+/// end with its record (`hold_running`).
 static HOLDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// One record's hold in progress, listed in [`HOLDS`] until dropped.

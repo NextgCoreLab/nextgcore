@@ -295,7 +295,7 @@ impl Cache {
 /// Whether asking the UCMF about `id` again is pointless right now: it is
 /// recorded deleted (a UCMF notification, or an authoritative 404 for a
 /// PLMN-assigned ID), or a manufacturer-assigned ID whose 404 is still within
-/// [`UNRESOLVED_TTL`].
+/// `UNRESOLVED_TTL`.
 ///
 /// Unlike [`is_retired`], an ID under an old Version ID is not included: the UCMF
 /// may still map it until it purges.
@@ -1009,7 +1009,7 @@ pub fn holds_ucmf_notify_token(token: &str) -> bool {
 }
 
 /// The callback the UCMF notifies (TS 29.673 §5.2.2.4), ending in
-/// [`UCMF_NOTIFY_TOKEN`] (#1518). Routed by `namf_server` at
+/// `UCMF_NOTIFY_TOKEN` (#1518). Routed by `namf_server` at
 /// `POST /namf-callback/v1/ucmf-notify/{token}`.
 pub fn notification_uri() -> String {
     format!(

@@ -2,7 +2,7 @@
 //!
 //! The second standardised algorithm set for the 3GPP f1, f1*, f2, f3, f4, f5 and f5*
 //! functions, alongside MILENAGE ([`crate::milenage`]). Where MILENAGE is built on AES,
-//! TUAK is built on the Keccak-f[1600] permutation.
+//! TUAK is built on the Keccak-f\[1600\] permutation.
 //!
 //! # Why this exists (#115)
 //!
@@ -24,12 +24,12 @@
 //! `TOPc = bd04…40cccbff`, that document shows `IN` beginning `ff cb cc 40 …`, and
 //! `ALGONAME` = "TUAK1.0" appearing as `30 2e 31 4b 41 55 54` — "0.1KAUT". Every
 //! placement and extraction below therefore reverses bytes, and
-//! [`tests::keccak_permutation_matches_ts_35_233_test_set_1`] plus the f1/f2345 vector
+//! `tests::keccak_permutation_matches_ts_35_233_test_set_1` plus the f1/f2345 vector
 //! tests pin the result.
 //!
 //! The `INSTANCE` octet is the one place a genuine bit reversal remains, because
 //! `IN[256] .. IN[263] = INSTANCE[7] .. INSTANCE[0]` reverses an 8-bit string inside a
-//! single byte, so there is no second reversal to cancel it. See [`Instance::to_byte`].
+//! single byte, so there is no second reversal to cancel it. See `Instance::to_byte`.
 
 /// What can go wrong in TUAK.
 ///

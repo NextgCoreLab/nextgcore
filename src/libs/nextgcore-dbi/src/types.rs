@@ -546,7 +546,7 @@ pub const NEXTGCORE_UE_ID_TYPES: [&str; 4] = [
 /// Every subscriber lookup and provisioning path resolves its identifier here.
 /// The type must be one of [`NEXTGCORE_UE_ID_TYPES`], matched exactly; any other
 /// prefix (empty, unknown, or not a plain field name) is
-/// [`DbiError::UnsupportedUeIdType`]. The value is only ever used as a string
+/// `DbiError::UnsupportedUeIdType`. The value is only ever used as a string
 /// value of the lookup, never as a field name.
 pub fn nextgcore_ue_id_key(id: &str) -> Result<(&'static str, String), crate::mongoc::DbiError> {
     let Some((ty, value)) = id.split_once('-') else {

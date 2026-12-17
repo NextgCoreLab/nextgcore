@@ -9,7 +9,7 @@
 //!
 //! S1AP is carried over SCTP on port 36412 with PPID 18 (TS 36.412), and the
 //! MME is the passive side that accepts eNB-initiated associations. The
-//! transport reuses [`nextgcore_sctp::KernelSctpServer`] — the same native
+//! transport reuses `nextgcore_sctp::KernelSctpServer` — the same native
 //! one-to-one kernel-SCTP listener amfd uses for NGAP — configured with the
 //! S1AP PPID instead of NGAP's.
 //!
