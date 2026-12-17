@@ -422,6 +422,152 @@ pub async fn send_notification_post(
     suffix: &str,
     body: &serde_json::Value,
 ) -> Result<u16, String> {
+    send_notification_post_answer(notification_uri, suffix, body)
+        .await
+        .map(|(status, _)| status)
+}
+
+/// #2315: a TS 29.512 `RuleReport` (§5.6.2.15) as the SMF sends it: the PCC rules,
+/// their status (`ACTIVE` or `INACTIVE`) and why (`failureCode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleReport {
+    pub pcc_rule_ids: Vec<String>,
+    pub rule_status: String,
+    pub failure_code: Option<String>,
+}
+
+/// #2315: the `RuleReport`s of `reports` (`ruleReports`: an array of them, in a
+/// `SmPolicyUpdateContextData` or a `PartialSuccessReport`). An entry that is not
+/// one (no `pccRuleIds`, or no `ruleStatus`) is skipped with a WARN.
+pub fn parse_rule_reports(reports: &serde_json::Value) -> Vec<RuleReport> {
+    let Some(list) = reports.as_array() else {
+        log::warn!("ruleReports is not an array: {reports}");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in list {
+        let ids: Vec<String> = r
+            .get("pccRuleIds")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match r.get("ruleStatus").and_then(|v| v.as_str()) {
+            Some(status) if !ids.is_empty() => out.push(RuleReport {
+                pcc_rule_ids: ids,
+                rule_status: status.to_string(),
+                failure_code: r
+                    .get("failureCode")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string),
+            }),
+            _ => log::warn!("not a RuleReport, skipped: {r}"),
+        }
+    }
+    out
+}
+
+/// #2315: log the SMF's `reports` for `sm_policy_id`, received in `what`: a rule the
+/// SMF does not enforce (`INACTIVE`, or `ACTIVE` with a failure: a modification not
+/// taken) at WARN, with why (TS 29.512 §4.2.3.16, §4.2.4.15). What this PCF does
+/// with them is [`record_rule_reports`]'s ([`crate::rule_status`]).
+pub(crate) fn log_rule_reports(sm_policy_id: &str, reports: &[RuleReport], what: &str) {
+    for r in reports {
+        let code = r.failure_code.as_deref().unwrap_or("no failureCode");
+        if r.rule_status == "INACTIVE" || r.failure_code.is_some() {
+            log::warn!(
+                "[sm_policy_id={sm_policy_id}] {what}: the SMF reports PCC rule(s) {:?} {} \
+                 ({code})",
+                r.pcc_rule_ids,
+                r.rule_status
+            );
+        } else {
+            log::info!(
+                "[sm_policy_id={sm_policy_id}] {what}: the SMF reports PCC rule(s) {:?} {}",
+                r.pcc_rule_ids,
+                r.rule_status
+            );
+        }
+    }
+}
+
+/// #2315: [`log_rule_reports`], and record them on the SM policy `sm_policy_id`
+/// ([`crate::rule_status::RuleStatus::record`]), so a rule the SMF failed is not
+/// sent to it again unchanged.
+pub(crate) fn record_rule_reports(sm_policy_id: &str, reports: &[RuleReport], what: &str) {
+    log_rule_reports(sm_policy_id, reports, what);
+    if reports.is_empty() {
+        return;
+    }
+    let pcf = crate::context::pcf_self();
+    let Ok(ctx) = pcf.read() else {
+        return;
+    };
+    let Some(id) = ctx.sess_find_by_sm_policy_id(sm_policy_id).map(|s| s.id) else {
+        log::warn!("[sm_policy_id={sm_policy_id}] {what}: rule reports for no session");
+        return;
+    };
+    ctx.sess_modify(id, |sess| sess.rule_status.record(reports));
+}
+
+/// #2315: take the PCC rules the SMF failed, and that are unchanged since, out of
+/// the `smPolicyDecision` of `body` about to be sent for `sess`, put back those that
+/// have changed, and record what is sent ([`crate::rule_status::RuleStatus::hold`]).
+pub(crate) fn hold_reported_rules(
+    sess: &mut crate::context::PcfSess,
+    body: &mut serde_json::Value,
+) {
+    let Some(decision) = body.get_mut("smPolicyDecision") else {
+        return;
+    };
+    let (held, put_back) = sess.rule_status.hold(decision);
+    if !held.is_empty() {
+        log::info!(
+            "[sm_policy_id={}] PCC rule(s) {held:?} not sent again: the SMF reported them \
+             not enforced and they are unchanged (TS 29.512 §4.2.4.15)",
+            sess.sm_policy_id
+        );
+    }
+    if !put_back.is_empty() {
+        log::info!(
+            "[sm_policy_id={}] PCC rule(s) {put_back:?}, which the SMF reported not \
+             enforced, sent again: what it enforces them by has changed (TS 29.512 \
+             §4.2.4.15)",
+            sess.sm_policy_id
+        );
+    }
+}
+
+/// [`hold_reported_rules`] for the session `sess_id` in the context.
+fn hold_reported_rules_of(sess_id: u64, body: &mut serde_json::Value) {
+    if let Ok(ctx) = crate::context::pcf_self().read() {
+        ctx.sess_modify(sess_id, |sess| hold_reported_rules(sess, body));
+    }
+}
+
+/// #2315: the `ruleReports` of the `PartialSuccessReport`s in `answer`, a 200 OK
+/// answer to an UpdateNotify (TS 29.512 §4.2.3.2: an array of them, minItems 1).
+/// None for any other answer.
+pub fn partial_success_rule_reports(answer: &str) -> Vec<RuleReport> {
+    let Ok(serde_json::Value::Array(reports)) = serde_json::from_str(answer) else {
+        return Vec::new();
+    };
+    reports
+        .iter()
+        .filter_map(|r| r.get("ruleReports"))
+        .flat_map(parse_rule_reports)
+        .collect()
+}
+
+/// [`send_notification_post`], with the answer's body.
+async fn send_notification_post_answer(
+    notification_uri: &str,
+    suffix: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, Option<String>), String> {
     use nextgcore_sbi::client::SbiClient;
     use std::time::Duration;
 
@@ -436,7 +582,7 @@ pub async fn send_notification_post(
         .post_json(&path, body)
         .await
         .map_err(|e| format!("notification POST {path} failed: {e}"))?;
-    Ok(resp.status)
+    Ok((resp.status, resp.http.content))
 }
 
 /// How many times one notification endpoint is attempted before the delivery
@@ -476,21 +622,36 @@ async fn deliver_notification(
             if !backoff.is_zero() {
                 tokio::time::sleep(backoff).await;
             }
-            match send_notification_post(notify_uri, suffix, body).await {
-                Ok(status) if (200..300).contains(&status) => {
+            match send_notification_post_answer(notify_uri, suffix, body).await {
+                Ok((status, answer)) if (200..300).contains(&status) => {
                     log::info!(
                         "{what} notification delivered ({status}) to {notify_uri}{suffix} \
                          (notify_uri {endpoint_idx}, attempt {attempt})", notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
                     );
+                    // #2315 review R2: an SM policy UpdateNotify answered 200 OK with
+                    // PartialSuccessReports (TS 29.512 §4.2.3.2) carries the rules the
+                    // SMF does not enforce.
+                    let reports = answer
+                        .as_deref()
+                        .map(partial_success_rule_reports)
+                        .unwrap_or_default();
+                    if !reports.is_empty() {
+                        let resource = body
+                            .get("resourceUri")
+                            .and_then(|u| u.as_str())
+                            .and_then(|u| u.rsplit('/').next())
+                            .unwrap_or("?");
+                        record_rule_reports(resource, &reports, what);
+                    }
                     return true;
                 }
-                Ok(status) if (400..500).contains(&status) => {
+                Ok((status, _)) if (400..500).contains(&status) => {
                     log::warn!(
                         "{what} notification rejected ({status}) by {notify_uri}{suffix}; not retrying", notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
                     );
                     break;
                 }
-                Ok(status) => log::warn!(
+                Ok((status, _)) => log::warn!(
                     "{what} notification got {status} from {notify_uri}{suffix} (attempt {attempt})", notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
                 ),
                 Err(e) => {
@@ -919,7 +1080,7 @@ pub fn pcf_sbi_send_smpolicycontrol_update_notify(sess_id: u64) -> bool {
         log::warn!("[sess_id={sess_id}] SM policy update notify: no notification URI stored");
         return false;
     };
-    let Some((body, sd, arp)) = build_sm_policy_notification(&sess) else {
+    let Some((mut body, sd, arp)) = build_sm_policy_notification(&sess) else {
         return false;
     };
     // What the SMF is about to hold is what a later re-evaluation falls back to.
@@ -927,14 +1088,17 @@ pub fn pcf_sbi_send_smpolicycontrol_update_notify(sess_id: u64) -> bool {
     // (TS 29.500 §6.10), so a notify whose answer was lost may well have been
     // applied, and a re-send of the same decision is harmless where a stale
     // fallback would not be.
+    // In place (`sess_modify`), so a rule report recorded meanwhile is not
+    // overwritten by a stale copy of the session.
     if let Ok(ctx) = crate::context::pcf_self().read() {
-        if let Some(mut stored) = ctx.sess_find_by_id(sess_id) {
+        ctx.sess_modify(sess_id, |stored| {
             stored.authorised_session_data = Some(sd);
             // #2384 review m8: and the AF rules with the ARP the notify sends them.
             stored.af_pcc_rules =
                 crate::npcf_handler::af_rules_with_default_arp(&stored.af_pcc_rules, arp).0;
-            ctx.sess_update(&stored);
-        }
+            // #2315: less the rules the SMF failed, unchanged.
+            hold_reported_rules(stored, &mut body);
+        });
     }
     spawn_notification(uri, "/update", body, "SM policy update")
 }
@@ -1005,6 +1169,7 @@ pub fn pcf_sbi_send_af_smpolicycontrol_update_notify_removing(
         d["pccRules"][&r.pcc_rule_id] = serde_json::Value::Null;
         d["qosDecs"][&r.qos_data.qos_id] = serde_json::Value::Null;
     }
+    hold_reported_rules_of(sess_id, &mut body);
     spawn_notification(uri, "/update", body, "AF SM policy update")
 }
 
@@ -1037,6 +1202,7 @@ pub fn pcf_sbi_send_smpolicycontrol_delete_notify(
         "/npcf-smpolicycontrol/v1/sm-policies/{}",
         sess.sm_policy_id
     )));
+    hold_reported_rules_of(sess_id, &mut body);
     spawn_notification(uri, "/update", body, "SM policy delete")
 }
 
@@ -1131,14 +1297,22 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
             );
             return RestoreOutcome::Failed;
         };
-        let Some((body, sd, arp)) = build_sm_policy_notification(&sess) else {
+        let Some((mut body, sd, arp)) = build_sm_policy_notification(&sess) else {
             continue;
         };
-        let status = send_notification_post(&uri, "/update", &body).await;
+        hold_reported_rules_of(sess_id, &mut body);
+        let status = send_notification_post_answer(&uri, "/update", &body).await;
         let outcome = match status {
-            Ok(s) if (200..300).contains(&s) => RestoreOutcome::Delivered,
-            Ok(404) => RestoreOutcome::Gone,
-            Ok(s) => {
+            Ok((s, answer)) if (200..300).contains(&s) => {
+                let reports = answer
+                    .as_deref()
+                    .map(partial_success_rule_reports)
+                    .unwrap_or_default();
+                record_rule_reports(&sess.sm_policy_id, &reports, "demo cap restore");
+                RestoreOutcome::Delivered
+            }
+            Ok((404, _)) => RestoreOutcome::Gone,
+            Ok((s, _)) => {
                 log::warn!(
                     "[sm_policy_id={}] demo cap restore: the SMF answered {s} (round {round})",
                     sess.sm_policy_id
@@ -3892,6 +4066,88 @@ mod tests {
             "/nsmf-callback/v1/sm-policy-notify/3"
         );
         assert_eq!(uri_path("http://1.2.3.4:7777"), "");
+    }
+
+    /// #2315 review R2: the SMF's `ruleReports` (TS 29.512 `RuleReport`) as smfd
+    /// sends them: in an Update, an array; in an UpdateNotify's 200 OK, an array of
+    /// PartialSuccessReports each with one. An entry that is not a RuleReport is
+    /// skipped; any other answer has none.
+    #[test]
+    fn the_smf_s_rule_reports_are_read_as_ts_29512_gives_them_2315() {
+        let reports = serde_json::json!([
+            { "pccRuleIds": ["A", "B"], "ruleStatus": "INACTIVE", "failureCode": "NO_QOS_FLOW_BOUND" },
+            { "pccRuleIds": ["C"], "ruleStatus": "ACTIVE" },
+            { "pccRuleIds": [], "ruleStatus": "INACTIVE" },
+            { "ruleStatus": "INACTIVE" },
+        ]);
+        let want = vec![
+            RuleReport {
+                pcc_rule_ids: vec!["A".into(), "B".into()],
+                rule_status: "INACTIVE".into(),
+                failure_code: Some("NO_QOS_FLOW_BOUND".into()),
+            },
+            RuleReport {
+                pcc_rule_ids: vec!["C".into()],
+                rule_status: "ACTIVE".into(),
+                failure_code: None,
+            },
+        ];
+        assert_eq!(parse_rule_reports(&reports), want);
+        assert!(parse_rule_reports(&serde_json::json!({ "A": {} })).is_empty());
+        let answer = serde_json::json!([
+            { "failureCause": "PCC_RULE_EVENT", "ruleReports": reports },
+            { "failureCause": "POL_DEC_ERROR", "policyDecFailureReports": ["QOS_DECISION_ERROR"] },
+        ]);
+        assert_eq!(partial_success_rule_reports(&answer.to_string()), want);
+        assert!(partial_success_rule_reports("").is_empty());
+        assert!(partial_success_rule_reports("{}").is_empty());
+    }
+
+    /// #2315 review R2: an UpdateNotify the SMF answers 200 OK with a
+    /// PartialSuccessReport (a rule it does not enforce) is delivered, and the report
+    /// is logged at WARN with the rule, its status and why.
+    ///
+    /// REVERT-VERIFIED: with `deliver_notification` reading the status alone again
+    /// (no `partial_success_rule_reports`), the WARN is not logged.
+    #[tokio::test]
+    async fn an_update_notify_s_partial_success_report_is_logged_2315() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        use nextgcore_sbi::message::{SbiRequest as Req, SbiResponse as Resp};
+        use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+        nextgcore_core::test_log::init();
+        let watch = nextgcore_core::test_log::watch(
+            "[sm_policy_id=pol-2315-r] SM policy update: the SMF reports PCC rule(s) [\"AF-1\"] \
+             INACTIVE (NO_QOS_FLOW_BOUND)",
+        );
+        async fn stub_smf(_req: Req) -> Resp {
+            Resp::with_status(200)
+                .with_json_body(&serde_json::json!([{
+                    "failureCause": "PCC_RULE_EVENT",
+                    "ruleReports": [{
+                        "pccRuleIds": ["AF-1"],
+                        "ruleStatus": "INACTIVE",
+                        "failureCode": "NO_QOS_FLOW_BOUND",
+                    }],
+                }]))
+                .unwrap()
+        }
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = SbiServer::on_listener(
+            SbiServerConfig::new(std::net::SocketAddr::from(([127, 0, 0, 1], addr.port()))),
+            listener,
+        );
+        server.start(stub_smf).await.expect("start stub SMF");
+        let uri = format!(
+            "http://127.0.0.1:{}/nsmf-callback/v1/sm-policy-notify/7",
+            addr.port()
+        );
+        let body = serde_json::json!({
+            "resourceUri": "http://pcf/npcf-smpolicycontrol/v1/sm-policies/pol-2315-r",
+            "smPolicyDecision": {},
+        });
+        assert!(deliver_notification(&uri, &[], "/update", &body, "SM policy update").await);
+        server.stop().await.ok();
+        assert_eq!(watch.records().len(), 1, "{:?}", watch.records());
     }
 
     /// The notify callbacks are real HTTP POSTs: a stub "SMF" server on an

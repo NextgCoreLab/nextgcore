@@ -1753,6 +1753,19 @@ pub struct PolicyBinding {
     /// #2315: the PCF's PCC rules the UPF enforces on this session, as it accepted
     /// them. Empty with `smf.policy.pcc_sdf_enforcement` off, and in an older snapshot.
     pub pcc_sdf: Vec<crate::pcc_sdf::SdfRule>,
+    /// #2315: the authorized default QoS flow's whole ARP (`authDefQos.arp`), merged
+    /// decision by decision like the rest, to which a PCC rule binds by 5QI and ARP
+    /// (TS 23.503 §6.1.3.2.4). `arp_priority_level` is its level alone. `None` when
+    /// the PCF gave none, for a session without a PCF, and in an older snapshot.
+    pub def_arp: Option<crate::policy::Arp>,
+    /// #2315: the default QoS flow's QER and QFI at the UPF, which the PDRs and QERs
+    /// of the PCC rules an UpdateNotify adds name. Set by the establishment; `None`
+    /// for a session moved from EPS and in an older snapshot, which an UpdateNotify
+    /// then adds no rule to.
+    pub pcc_sdf_flow: Option<crate::pcc_sdf::FlowRefs>,
+    /// #2315 review R2 m7: the SDF PDR and QER IDs a Session Modification that timed
+    /// out was to create, which the next one removes. Empty in an older snapshot.
+    pub pcc_sdf_unconfirmed: crate::pcc_sdf::Unconfirmed,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2039,6 +2052,9 @@ impl PolicyBinding {
             pcc_decisions: crate::policy::PccDecisions::default(),
             // #2315: written before it existed, when the UPF enforced none.
             pcc_sdf: Vec::new(),
+            def_arp: None,
+            pcc_sdf_flow: None,
+            pcc_sdf_unconfirmed: Default::default(),
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,

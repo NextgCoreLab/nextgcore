@@ -1294,6 +1294,15 @@ impl PfcpClient {
         self
     }
 
+    /// Test-only: shorten Session Establishment / Modification's T1/N1 so a silent
+    /// peer times out fast.
+    #[cfg(test)]
+    pub(crate) fn with_establishment_timer_for_test(mut self, t1: Duration, n1: u32) -> Self {
+        self.timers.pfcp_no_establishment_response.duration = t1;
+        self.timers.pfcp_no_establishment_response.max_count = n1;
+        self
+    }
+
     /// The UPF endpoint this client talks to.
     pub fn peer(&self) -> SocketAddr {
         *self.peer.read().unwrap_or_else(|e| e.into_inner())

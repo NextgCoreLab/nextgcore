@@ -3682,6 +3682,13 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     stored.authorised_session_data = session_data.clone();
                     // #2221: restated when a QoS monitoring policy adds QOS_MONITORING.
                     stored.policy_triggers = decision.triggers.clone();
+                    // #2315: the rules as the SMF is sent them, for its rule reports.
+                    stored.rule_status.hold(&mut serde_json::json!({
+                        "pccRules": decision.pcc_rules,
+                        "qosDecs": decision.qos_decs,
+                        "chgDecs": decision.chg_decs,
+                        "traffContDecs": decision.traff_cont_decs,
+                    }));
                     ctx.sess_update(&stored);
                 }
             }
@@ -4579,20 +4586,17 @@ pub async fn handle_sm_policy_update_notify(
                 }
             }
 
-            // Process PCC rule reports from SMF (rule status changes)
-            let mut rule_reports = Vec::new();
-            if let Some(reports) = update_data
-                .get("repPccRuleStatusList")
-                .and_then(|v| v.as_object())
-            {
-                for (rule_id, report) in reports {
-                    let status = report
-                        .get("ruleStatus")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("ACTIVE");
-                    log::debug!("PCC rule {rule_id} status: {status}");
-                    rule_reports.push((rule_id.clone(), status.to_string()));
-                }
+            // #2315 review R2: the SMF's PCC rule reports (TS 29.512 §4.2.4.15,
+            // `SmPolicyUpdateContextData.ruleReports`), as smfd sends them. Before, this
+            // read a `repPccRuleStatusList` map no TS 29.512 data type has, so every
+            // report was dropped unread. Recorded, so a rule the SMF failed is not sent
+            // to it again unchanged ([`crate::rule_status`]).
+            if let Some(reports) = update_data.get("ruleReports") {
+                sbi_path::record_rule_reports(
+                    &sess.sm_policy_id,
+                    &sbi_path::parse_rule_reports(reports),
+                    "Npcf_SMPolicyControl_Update",
+                );
             }
 
             // Build updated policy decision based on triggers
@@ -4854,6 +4858,24 @@ pub async fn handle_sm_policy_update_notify(
                 serde_json::json!({})
             };
 
+            // #2315: the default match-all rule's QosData is derived from the session
+            // rule (its MBR is the Session-AMBR), so a session rule re-authorised here
+            // restates it; without it the SMF holds that rule at the old MBR under a
+            // raised Session-AMBR and reports it INACTIVE (TS 29.512 §4.2.6.1,
+            // §4.2.4.15). Only for a session whose decision has that rule: one with
+            // subscription PCC rules has no default rule.
+            let has_default_rule = sess
+                .authorised_session_data
+                .as_ref()
+                .is_some_and(|sd| sd.pcc_rules.is_empty());
+            if has_default_rule {
+                if let Some((id, delta)) =
+                    crate::sm_policy_build::default_rule_qos_delta(&sess.sm_policy_id, &sess_rules)
+                {
+                    qos_decs.insert(id, delta);
+                }
+            }
+
             // #2384 review m8: a re-derived default QoS takes the AF rules' QosData
             // with it, so they keep binding to the default QoS flow (TS 23.503
             // §6.1.3.2.4); only those whose ARP changes are sent (§4.2.6.1).
@@ -4874,16 +4896,33 @@ pub async fn handle_sm_policy_update_notify(
                 }
             }
 
-            SbiResponse::with_status(200)
-                .with_json_body(&serde_json::json!({
-                    "smPolicyId": sess.sm_policy_id,
-                    "pduSessionId": sess.psi,
-                    "sessRules": sess_rules,
+            let mut answer = serde_json::json!({
+                "smPolicyDecision": {
                     "pccRules": serde_json::Value::Object(pcc_rules),
                     "qosDecs": serde_json::Value::Object(qos_decs),
                     "chgDecs": serde_json::Value::Object(chg_decs),
                     "traffContDecs": serde_json::Value::Object(tc_decs),
-                }))
+                },
+            });
+            // #2315: less the rules the SMF failed, unchanged.
+            if let Ok(context) = ctx.read() {
+                context.sess_modify(sess.id, |stored| {
+                    sbi_path::hold_reported_rules(stored, &mut answer)
+                });
+            }
+            let mut body = serde_json::json!({
+                "smPolicyId": sess.sm_policy_id,
+                "pduSessionId": sess.psi,
+                "sessRules": sess_rules,
+            });
+            if let (Some(b), Some(d)) = (
+                body.as_object_mut(),
+                answer["smPolicyDecision"].as_object().cloned(),
+            ) {
+                b.extend(d);
+            }
+            SbiResponse::with_status(200)
+                .with_json_body(&body)
                 .unwrap_or_else(|_| SbiResponse::with_status(200))
         }
         None => send_not_found(
@@ -15228,6 +15267,578 @@ mod tests {
         .await;
         let (_, _, ul, dl) = sess_rule_1541(&got["sessRules"]);
         assert_eq!((ul.as_str(), dl.as_str()), ("3 Mbps", "4 Mbps"), "{got}");
+    }
+
+    /// #2315 review R2 (TS 29.512 §4.2.4.15, `SmPolicyUpdateContextData.ruleReports`):
+    /// the rule reports of an Npcf_SMPolicyControl_Update are read as smfd sends
+    /// them, and a rule the SMF does not enforce is logged at WARN with why.
+    ///
+    /// It also checks two things about the rules this PCF sends:
+    /// - the create answer's rules are recorded as sent, so a report can be checked
+    ///   against them;
+    /// - a UE-requested rule (`ueInitResReq`) that is reported failed is left out of
+    ///   the answer to the same request, along with the decisions only it refers to
+    ///   ([`crate::rule_status`]).
+    ///
+    /// REVERT-VERIFIED: with the handler reading `repPccRuleStatusList` again, the
+    /// WARN is not logged; with the create not recording its rules, "the create
+    /// answer's rule is on record as sent" fails; with the update answer not holding
+    /// rules back, the repeated request's answer carries `pccRules`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn an_update_s_rule_reports_are_read_2315() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        nextgcore_core::test_log::init();
+        let (status, body, id) = sm_create_1541("imsi-001010000023151", "0", None).await;
+        assert_eq!(status, 201, "{body}");
+        let watch = nextgcore_core::test_log::watch(format!(
+            "[sm_policy_id={id}] Npcf_SMPolicyControl_Update: the SMF reports PCC rule(s) \
+             [\"AF-1\", \"AF-2\"] INACTIVE (RES_LIM)"
+        ));
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            &format!("/npcf-smpolicycontrol/v1/sm-policies/{id}/update"),
+            Some(serde_json::json!({
+                "ruleReports": [{
+                    "pccRuleIds": ["AF-1", "AF-2"],
+                    "ruleStatus": "INACTIVE",
+                    "failureCode": "RES_LIM",
+                }],
+            })),
+        ))
+        .await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        assert_eq!(watch.records().len(), 1, "{:?}", watch.records());
+
+        // The create answer's rule is on record as sent, so a report of it can be
+        // held against it ([`crate::rule_status`]).
+        let update = |body: serde_json::Value| {
+            let id = id.clone();
+            async move {
+                let resp = pcf_sbi_request_handler(make_request(
+                    "POST",
+                    &format!("/npcf-smpolicycontrol/v1/sm-policies/{id}/update"),
+                    Some(body),
+                ))
+                .await;
+                assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+                serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref().unwrap())
+                    .unwrap()
+            }
+        };
+        let failed = |rule: &str| {
+            pcf_self()
+                .read()
+                .unwrap()
+                .sess_find_by_sm_policy_id(&id)
+                .and_then(|s| s.rule_status.failed(rule).cloned())
+        };
+        let reported = |rule: &str| {
+            serde_json::json!({ "ruleReports": [{
+                "pccRuleIds": [rule],
+                "ruleStatus": "INACTIVE",
+                "failureCode": "NF_MAL",
+            }] })
+        };
+        let default = format!("PccRule-default-{id}");
+        assert!(body["pccRules"].get(&default).is_some(), "control: {body}");
+        update(reported(&default)).await;
+        assert!(
+            failed(&default).is_some(),
+            "the create answer's rule is on record as sent"
+        );
+
+        // A UE-requested rule, reported failed, is not answered again to the same
+        // request, nor are the decisions only it refers to.
+        let ue_req = serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["RES_MO_RE"],
+            "ueInitResReq": { "ruleOp": "CREATE_PCC_RULE", "reqQos": { "5qi": 9 } },
+        });
+        let ue_rule = format!("PccRule-ue-{id}");
+        let first = update(ue_req.clone()).await;
+        assert!(
+            first["pccRules"].get(&ue_rule).is_some(),
+            "control: {first}"
+        );
+        update(reported(&ue_rule)).await;
+        let again = update(ue_req).await;
+        assert!(again.get("pccRules").is_none(), "{again}");
+        assert!(again.get("qosDecs").is_none(), "{again}");
+    }
+
+    /// #2315 (rule status): the session's default PCC rule, whether the latest
+    /// notification `got` sends it, and the PCF's record of the SMF's report of it.
+    fn default_rule_2315(
+        pol: &str,
+        decision: &serde_json::Value,
+    ) -> (bool, Option<crate::rule_status::FailedRule>) {
+        let rule = format!("PccRule-default-{pol}");
+        let sent = decision
+            .get("pccRules")
+            .and_then(|r| r.get(&rule))
+            .is_some();
+        let failed = pcf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_sm_policy_id(pol)
+            .and_then(|s| s.rule_status.failed(&rule).cloned());
+        (sent, failed)
+    }
+
+    /// #2315 (TS 29.512 §4.2.4.15): a PCC rule the SMF reports it does not enforce,
+    /// in an Npcf_SMPolicyControl_Update, is recorded with its status and failureCode;
+    /// the next UpdateNotify does not send it again while it is unchanged (the
+    /// session rule and QosData still are), and once its QosData changes (a VPLMN
+    /// Session-AMBR bound lowers the default MBR) it is sent again and the record is
+    /// dropped.
+    ///
+    /// REVERT-VERIFIED: with the UpdateNotify not holding the reported rules back
+    /// (`hold_reported_rules` not called in `pcf_sbi_send_smpolicycontrol_update_notify`),
+    /// "not sent again while unchanged" fails; with the Update handler logging the
+    /// reports without recording them, "recorded" fails; with `restore_demo_cap` not
+    /// holding them back, "nor by the demo-cap restore" fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_rule_the_smf_failed_is_not_sent_again_until_it_changes_2315() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000023152";
+        seed_subscriber_1383(supi);
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(
+            "\"sst\":1".to_string(),
+            sm_policy_body(1, "internet", true, false),
+        );
+        let peers = start_policy_data_peers(answers).await;
+        let pol = seed_sm_policy_session(supi, 25, 1, "internet", peers.smf_port, None);
+        let id = pcf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_sm_policy_id(&pol)
+            .unwrap()
+            .id;
+        let notify = || async {
+            peers.notified.lock().unwrap().clear();
+            assert!(sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(id));
+            let got = await_notifications(&peers, 1).await;
+            assert_eq!(got.len(), 1, "{got:?}");
+            got[0].1["smPolicyDecision"].clone()
+        };
+
+        let first = notify().await;
+        assert_eq!(
+            default_rule_2315(&pol, &first),
+            (true, None),
+            "control: {first}"
+        );
+
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            &format!("/npcf-smpolicycontrol/v1/sm-policies/{pol}/update"),
+            Some(serde_json::json!({
+                "ruleReports": [{
+                    "pccRuleIds": [format!("PccRule-default-{pol}")],
+                    "ruleStatus": "INACTIVE",
+                    "failureCode": "NO_QOS_FLOW_BOUND",
+                }],
+            })),
+        ))
+        .await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        let (_, failed) = default_rule_2315(&pol, &first);
+        let failed = failed.expect("recorded");
+        assert_eq!(
+            (failed.rule_status.as_str(), failed.failure_code.as_deref()),
+            ("INACTIVE", Some("NO_QOS_FLOW_BOUND"))
+        );
+
+        let second = notify().await;
+        assert!(
+            !default_rule_2315(&pol, &second).0,
+            "not sent again while unchanged: {second}"
+        );
+        assert!(second["sessRules"].is_object(), "the rest is: {second}");
+
+        // Nor does the demo-cap restore's notify.
+        pcf_self().read().unwrap().sess_modify(id, |sess| {
+            sess.demo_ambr_cap = Some(crate::context::DemoAmbrCap {
+                writer: "test-2315".into(),
+                uplink_bps: 1_000_000,
+                downlink_bps: 2_000_000,
+                generation: 0,
+            })
+        });
+        peers.notified.lock().unwrap().clear();
+        let quick = sbi_path::RestoreRetry {
+            rounds: 1,
+            first: Duration::from_millis(10),
+            max: Duration::from_millis(10),
+        };
+        assert_eq!(
+            sbi_path::restore_demo_cap(id, quick).await,
+            sbi_path::RestoreOutcome::Delivered
+        );
+        let restored = await_notifications(&peers, 1).await;
+        let restored = &restored[0].1["smPolicyDecision"];
+        assert!(
+            !default_rule_2315(&pol, restored).0,
+            "nor by the demo-cap restore: {restored}"
+        );
+
+        pcf_self().read().unwrap().sess_modify(id, |sess| {
+            sess.vplmn_qos = Some(crate::vplmn_qos::VplmnQosBound {
+                session_ambr: Some((1_000_000, 2_000_000)),
+                ..Default::default()
+            })
+        });
+        let third = notify().await;
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+        assert_eq!(
+            default_rule_2315(&pol, &third),
+            (true, None),
+            "a changed QosData sends it again: {third}"
+        );
+        assert_eq!(
+            third["qosDecs"][&format!("QosDec-{pol}")]["maxbrDl"],
+            "2 Mbps",
+            "{third}"
+        );
+    }
+
+    /// #2315 (TS 29.512 §4.2.3.16): the same for a rule the SMF reports in the 200 OK
+    /// answering an UpdateNotify (`PartialSuccessReport`): the report is recorded on
+    /// the session, and the next UpdateNotify does not send the rule again. The
+    /// answer to a demo-cap restore's notify is recorded too.
+    ///
+    /// REVERT-VERIFIED: with `deliver_notification` logging the answer's reports
+    /// without recording them, "the answer's report is recorded" fails; with
+    /// `restore_demo_cap` not recording its answer's, "the restore's answer is
+    /// recorded" fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_rule_an_update_notify_s_answer_reports_failed_is_not_sent_again_2315() {
+        use nextgcore_sbi::message::{SbiRequest as Req, SbiResponse as Resp};
+        use nextgcore_sbi::server::{SbiServer as Server, SbiServerConfig as Config};
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000023153";
+        seed_subscriber_1383(supi);
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(
+            "\"sst\":1".to_string(),
+            sm_policy_body(1, "internet", true, false),
+        );
+        let peers = start_policy_data_peers(answers).await;
+
+        // The SMF: every PCC rule a notify carries is reported INACTIVE.
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let smf = Server::on_listener(Config::new(addr), listener);
+        let sink = seen.clone();
+        smf.start(move |req: Req| {
+            let sink = sink.clone();
+            async move {
+                let body: serde_json::Value =
+                    serde_json::from_str(req.http.content.as_deref().unwrap_or("null"))
+                        .unwrap_or_default();
+                let rules: Vec<String> = body["smPolicyDecision"]["pccRules"]
+                    .as_object()
+                    .map(|r| r.keys().cloned().collect())
+                    .unwrap_or_default();
+                sink.lock().unwrap().push(body);
+                if rules.is_empty() {
+                    return Resp::with_status(204);
+                }
+                Resp::with_status(200)
+                    .with_json_body(&serde_json::json!([{
+                        "failureCause": "PCC_RULE_EVENT",
+                        "ruleReports": [{
+                            "pccRuleIds": rules,
+                            "ruleStatus": "INACTIVE",
+                            "failureCode": "RES_LIM",
+                        }],
+                    }]))
+                    .unwrap()
+            }
+        })
+        .await
+        .expect("stub SMF starts");
+        let session = |psi: u8| {
+            let pol = seed_sm_policy_session(supi, psi, 1, "internet", addr.port(), None);
+            let id = pcf_self()
+                .read()
+                .unwrap()
+                .sess_find_by_sm_policy_id(&pol)
+                .unwrap()
+                .id;
+            (pol, id)
+        };
+        let failed = |pol: &str| default_rule_2315(pol, &serde_json::json!({})).1;
+
+        let (pol, id) = session(26);
+        assert!(sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(id));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while failed(&pol).is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let f = failed(&pol).expect("the answer's report is recorded");
+        assert_eq!(f.failure_code.as_deref(), Some("RES_LIM"));
+        assert!(
+            default_rule_2315(&pol, &seen.lock().unwrap()[0]["smPolicyDecision"]).0,
+            "control: the first notify sent it"
+        );
+
+        assert!(sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(id));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let second = seen
+            .lock()
+            .unwrap()
+            .get(1)
+            .cloned()
+            .expect("a second notify");
+        assert!(
+            !default_rule_2315(&pol, &second["smPolicyDecision"]).0,
+            "not sent again: {second}"
+        );
+
+        // A demo-cap restore's notify, answered the same.
+        let (pol, id) = session(28);
+        pcf_self().read().unwrap().sess_modify(id, |sess| {
+            sess.demo_ambr_cap = Some(crate::context::DemoAmbrCap {
+                writer: "test-2315".into(),
+                uplink_bps: 1_000_000,
+                downlink_bps: 2_000_000,
+                generation: 0,
+            })
+        });
+        let quick = sbi_path::RestoreRetry {
+            rounds: 1,
+            first: Duration::from_millis(10),
+            max: Duration::from_millis(10),
+        };
+        assert_eq!(
+            sbi_path::restore_demo_cap(id, quick).await,
+            sbi_path::RestoreOutcome::Delivered
+        );
+        smf.stop().await.ok();
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+        assert_eq!(
+            failed(&pol).and_then(|f| f.failure_code),
+            Some("RES_LIM".to_string()),
+            "the restore's answer is recorded"
+        );
+    }
+
+    /// #2315: an AF rule the SMF reports it does not enforce is not sent again by the
+    /// next AF notify (`build_af_sm_policy_notification` restates every AF rule), nor
+    /// is its QosData; the app session's deletion removes it at the SMF and ends the
+    /// record.
+    ///
+    /// REVERT-VERIFIED: with the AF notify not holding the reported rules back, "not
+    /// sent again" fails; with the delete notify not passing through
+    /// `hold_reported_rules`, "the removal ends the record" fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn an_af_rule_the_smf_failed_is_not_sent_again_until_removed_2315() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000023154";
+        seed_subscriber_1383(supi);
+        let peers = start_policy_data_peers(std::collections::HashMap::new()).await;
+        let pol = seed_sm_policy_session(supi, 27, 1, "internet", peers.smf_port, None);
+        let (qos_id, _) = add_af_rule_2384(&pol);
+        let sess = || {
+            pcf_self()
+                .read()
+                .unwrap()
+                .sess_find_by_sm_policy_id(&pol)
+                .unwrap()
+        };
+        let (id, af) = (sess().id, sess().af_pcc_rules[0].pcc_rule_id.clone());
+        let af_notify = || async {
+            peers.notified.lock().unwrap().clear();
+            assert!(sbi_path::pcf_sbi_send_af_smpolicycontrol_update_notify(id));
+            let got = await_notifications(&peers, 1).await;
+            got[0].1["smPolicyDecision"].clone()
+        };
+
+        let first = af_notify().await;
+        assert!(first["pccRules"].get(&af).is_some(), "control: {first}");
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            &format!("/npcf-smpolicycontrol/v1/sm-policies/{pol}/update"),
+            Some(serde_json::json!({ "ruleReports": [{
+                "pccRuleIds": [&af],
+                "ruleStatus": "INACTIVE",
+                "failureCode": "RES_LIM",
+            }] })),
+        ))
+        .await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+
+        let second = af_notify().await;
+        assert!(
+            second.get("pccRules").and_then(|r| r.get(&af)).is_none(),
+            "not sent again: {second}"
+        );
+        assert!(
+            second.get("qosDecs").and_then(|q| q.get(&qos_id)).is_none(),
+            "nor its QosData: {second}"
+        );
+
+        peers.notified.lock().unwrap().clear();
+        let removed = sess().af_pcc_rules.clone();
+        assert!(sbi_path::pcf_sbi_send_smpolicycontrol_delete_notify(
+            id, &removed, None
+        ));
+        let gone = await_notifications(&peers, 1).await;
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+        assert!(
+            gone[0].1["smPolicyDecision"]["pccRules"][&af].is_null(),
+            "the removal is sent: {gone:?}"
+        );
+        assert_eq!(
+            sess().rule_status.failed(&af),
+            None,
+            "the removal ends the record"
+        );
+    }
+
+    /// #2315 (TS 29.512 §4.2.6.1): an update answer that re-authorises the session rule
+    /// as a delta (VPLMN_QOS_CH, SE_AMBR_CH) restates the default match-all rule's
+    /// QosData, which `build_sm_policy_decision` derives from it (MBR = Session-AMBR,
+    /// 5QI and ARP = the default QoS). Without it, a raised Session-AMBR left the SMF
+    /// holding the rule at the old MBR, below the Session-AMBR, and it reported the rule
+    /// INACTIVE. A session whose decision has subscription PCC rules, and so no default
+    /// rule, gets no such QosData.
+    ///
+    /// REVERT-VERIFIED: without the restatement, the first answer's QosData is
+    /// `(Null, Null, Null)`; with it for every session, "no default rule" fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
+    async fn a_session_rule_update_restates_the_default_rule_s_qos_data_2315() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cap =
+            crate::test_support::session_ambr_cap(crate::session_ambr_cap::SessionAmbrCap::None);
+        crate::test_support::init_context();
+        let (status, body, id) =
+            sm_create_1541("imsi-001010000023155", VPLMN_QOS_FEAT_1541, None).await;
+        assert_eq!(status, 201, "{body}");
+        let qos = format!("QosDec-{id}");
+        assert_eq!(
+            body["qosDecs"][&qos]["maxbrDl"], "22 Mbps",
+            "control: {body}"
+        );
+
+        let update = |body: serde_json::Value| {
+            let id = id.clone();
+            async move {
+                let resp = pcf_sbi_request_handler(make_request(
+                    "POST",
+                    &format!("/npcf-smpolicycontrol/v1/sm-policies/{id}/update"),
+                    Some(body),
+                ))
+                .await;
+                assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+                serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref().unwrap())
+                    .unwrap()
+            }
+        };
+        let restated = |got: &serde_json::Value| {
+            let q = &got["qosDecs"][&qos];
+            (q["maxbrUl"].clone(), q["maxbrDl"].clone(), q["5qi"].clone())
+        };
+
+        let lowered = update(serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["VPLMN_QOS_CH"],
+            "vplmnQos": { "sessionAmbr": { "uplink": "1 Mbps", "downlink": "2 Mbps" }, "5qi": 7 }
+        }))
+        .await;
+        assert_eq!(
+            restated(&lowered),
+            (
+                serde_json::json!("1 Mbps"),
+                serde_json::json!("2 Mbps"),
+                serde_json::json!(7)
+            ),
+            "{lowered}"
+        );
+        let raised = update(serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["VPLMN_QOS_CH"],
+            "vplmnQosNotApp": true
+        }))
+        .await;
+        assert_eq!(
+            restated(&raised).1,
+            "22 Mbps",
+            "the raise restates it: {raised}"
+        );
+        let se_ambr = update(serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["SE_AMBR_CH"],
+            "subsSessAmbr": { "uplink": "100 Mbps", "downlink": "100 Mbps" }
+        }))
+        .await;
+        let (_, _, ul, dl) = sess_rule_1541(&se_ambr["sessRules"]);
+        assert_eq!(
+            (restated(&se_ambr).0, restated(&se_ambr).1),
+            (serde_json::json!(ul), serde_json::json!(dl)),
+            "SE_AMBR_CH restates it as answered: {se_ambr}"
+        );
+        assert!(
+            se_ambr["qosDecs"][&qos].get("5qi").is_none(),
+            "only what changed: {se_ambr}"
+        );
+
+        // A decision with subscription PCC rules has no default rule.
+        pcf_self().read().unwrap().sess_modify(
+            pcf_self()
+                .read()
+                .unwrap()
+                .sess_find_by_sm_policy_id(&id)
+                .unwrap()
+                .id,
+            |sess| {
+                if let Some(sd) = sess.authorised_session_data.as_mut() {
+                    sd.pcc_rules = vec![nudr_handler::PccRule {
+                        id: "rule-1".to_string(),
+                        precedence: 50,
+                        qos_index: 5,
+                        flow_status: npcf_handler::FlowStatus::Enabled,
+                        flows: vec![],
+                    }];
+                }
+            },
+        );
+        let with_rules = update(serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["VPLMN_QOS_CH"],
+            "vplmnQos": { "sessionAmbr": { "uplink": "1 Mbps", "downlink": "2 Mbps" } }
+        }))
+        .await;
+        assert!(with_rules["sessRules"].is_object(), "control: {with_rules}");
+        assert!(
+            with_rules
+                .get("qosDecs")
+                .and_then(|q| q.get(&qos))
+                .is_none(),
+            "no default rule: {with_rules}"
+        );
     }
 
     // ---- #2384 review m8: the AF rules' ARP follows the authorized default ARP ----

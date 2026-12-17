@@ -1307,6 +1307,11 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         // No SM policy association, so no PCF PCC rule (#2313).
                         pcc_decisions: crate::policy::PccDecisions::default(),
                         pcc_sdf: Vec::new(),
+                        // No authorized default from a PCF; and the EPS bearers' rules,
+                        // not QER 1, are this session's at the UPF (#2315).
+                        def_arp: None,
+                        pcc_sdf_flow: None,
+                        pcc_sdf_unconfirmed: Default::default(),
                         sm_context_status_uri: sess.sm_context_status_uri.clone(),
                         serving_amf: None,
                         serving_amf_writer: 0,
