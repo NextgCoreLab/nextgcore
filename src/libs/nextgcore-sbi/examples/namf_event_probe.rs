@@ -62,10 +62,13 @@
 //!
 //! ## What the service-request phase asserts, and why (#1734)
 //!
-//! The gNB suspends the UE to RRC_INACTIVE, which is RAN-local: the AMF keeps the NG
-//! connection, and the Service Request comes back on it, from the cell the UE
-//! registered in, through `handle_service_request_nas`. Per TS 29.518, that Service
-//! Request owes this subscriber NO notification:
+//! The Service Request is one from 5GMM-CONNECTED, for a PDU session whose user
+//! plane is down (TS 24.501 §5.6.1.1; the CI step reaches that state with
+//! nextgsim's `up-setup-fail` test fault, #2446). It comes on the live NG
+//! connection, from the cell the UE registered in, through
+//! `handle_service_request_nas`. Until #2446 it was the Service Request a suspended
+//! UE sent at resume, which TS 24.501 §5.3.1.4 does not have it send. Per TS 29.518,
+//! that Service Request owes this subscriber NO notification:
 //!
 //! * **LOCATION_REPORT** reports "when AMF becomes aware of a location change of the
 //!   UE" (§5.3.1, `29518-k00.txt:4832-4835`), and a same-cell Service Request is no
@@ -73,6 +76,12 @@
 //! * **CONNECTIVITY_STATE_REPORT / REACHABILITY_REPORT** report an updated state
 //!   (§6.2, `:24011-24017`; §5.3.1, `:5042-5057`), and a Service Request on a live NG
 //!   connection changes neither (#1593: `handle_service_request_nas` fires neither).
+//!
+//! The same window also holds the Service Request from CM-IDLE that sets that state
+//! up. It comes from the same cell and gNB, so it changes no TA and owes no
+//! LOCATION_REPORT either (#1424: the location baseline survives CM-IDLE). The
+//! REACHABILITY_REPORT it fires for its CM-IDLE to CM-CONNECTED transition comes
+//! after the subscription's first one, which is the one asserted below.
 //!
 //! So this phase asserts what the spec does require, positively, plus the absence the
 //! spec requires, made meaningful:

@@ -8,6 +8,10 @@ Three workflows live in `.github/workflows/`: `ci.yml`, `release.yml` and `pages
 
 Triggers: push and pull request to `main` (and the legacy `initial_commit` branch),
 a nightly `schedule` (`cron: "0 4 * * *"`, 04:00 UTC), and manual `workflow_dispatch`.
+A dispatch can set `nextgsim_ref` (a nextgsim branch, tag or sha; default `main`) to run
+the Docker jobs against a nextgsim change before it merges (#2446). The schedule always
+uses `main`. A run with any other `nextgsim_ref` writes no validated-pair manifest, so it
+cannot authorise a release.
 
 | Job | What it runs | When |
 |-----|--------------|------|
@@ -18,9 +22,9 @@ a nightly `schedule` (`cron: "0 4 * * *"`, 04:00 UTC), and manual `workflow_disp
 | **Fuzz targets build** | `src/fuzz` is its own workspace: `cargo fmt -- --check` and `cargo clippy --locked --bins -- -D warnings` there | every push/PR |
 | **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the other steps, the same way: the dispatch and input checks and the validating-run check (#2365, #2400), the release notes (#2364), the publish gate and `latest` (#2367, #2399) | every push/PR |
 | **Docker Build** | checks out the sibling `nextgsim`, records the (nextgcore, nextgsim) commit pair, builds `Dockerfile.builder` → binaries → `Dockerfile.core` + per-NF `Dockerfile.nf` images, and fails if any expected image is missing | nightly + dispatch |
-| **Docker E2E** | brings up the 5GC (mongodb, nrf, ausf/udm/udr/pcf/nssf/bsf, amf/smf/upf), registers a real nextgsim UE over N2, asserts the Namf event notifications, drives a CM-IDLE → Service Request cycle and a gNB-initiated UE Context Release, then runs the **0.2.0 UE-flow gate** (`docker/rust/ue-flow-check.sh`): downlink paging of an idle UE, uplink from CM-IDLE, a page after a Service Request, UE-initiated de-registration + re-registration, and UDM `REREGISTRATION_REQUIRED` re-registration, each ending in a 0%-loss ping. A second stage brings up the OAuth2 overlay and asserts authenticated token exchange | nightly + dispatch |
+| **Docker E2E** | brings up the 5GC (mongodb, nrf, ausf/udm/udr/pcf/nssf/bsf, amf/smf/upf), registers a real nextgsim UE over N2, asserts the Namf event notifications, suspends the UE to RRC_INACTIVE and resumes it with uplink data, drives a Service Request from CM-CONNECTED for a PDU session whose user plane is down (set up with nextgsim's `up-setup-fail` test fault, #2446) and a gNB-initiated UE Context Release, then runs the **0.2.0 UE-flow gate** (`docker/rust/ue-flow-check.sh`): downlink paging of an idle UE, uplink from CM-IDLE, a page after a Service Request, UE-initiated de-registration + re-registration, and UDM `REREGISTRATION_REQUIRED` re-registration, each ending in a 0%-loss ping. A second stage brings up the OAuth2 overlay and asserts authenticated token exchange | nightly + dispatch |
 | **Docker E2E (EPC)** | brings up `docker-compose-epc.yml` (hss, pcrf, sgwc, sgwu, pgwc, pgwu, mme), waits for the Sxa and Sxb PFCP associations, then attaches a real LTE UE through nextgsim's eNB (`docker/rust/epc-attach-check.sh`) and pings through the default bearer with 0% loss. Dedicated bearers, handover, idle mode/paging and IPv6 PDN are not asserted | nightly + dispatch |
-| **Record the validated commit pair** | runs only if Docker Build and both E2E jobs passed; uploads `validated-pair.json` naming the nextgcore and nextgsim commits that passed together, and the branch each was taken from (`nextgcore_ref`, `nextgsim_ref`) | nightly + dispatch |
+| **Record the validated commit pair** | runs only if Docker Build and both E2E jobs passed; uploads `validated-pair.json` naming the nextgcore and nextgsim commits that passed together, and the ref each was taken from (`nextgcore_ref`, `nextgsim_ref`). Skipped for a dispatch whose `nextgsim_ref` is not `main` (#2446) | nightly + dispatch |
 
 `Test`/`Clippy` depend on `Check`; the Docker E2E jobs depend on `Docker Build`.
 
