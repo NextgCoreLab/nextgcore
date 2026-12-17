@@ -816,15 +816,15 @@ pub fn build_gtpu_end_marker(teid: u32) -> Vec<u8> {
 /// used (still correct on the wire).
 ///
 /// Wire layout (14 bytes):
-///   [0]    flags = 0x32 (V=1, PT=1, S=1)
-///   [1]    msg type = 2 (ECHO_RESPONSE)
+///   \[0\]    flags = 0x32 (V=1, PT=1, S=1)
+///   \[1\]    msg type = 2 (ECHO_RESPONSE)
 ///   [2..4] length = 6  (4 optional-header bytes + 2 Recovery IE bytes)
 ///   [4..8] TEID = 0
 ///   [8..10] sequence number
-///   [10]   N-PDU = 0
-///   [11]   next-ext = 0
-///   [12]   IE type = 14 (Recovery)
-///   [13]   restart counter = 0
+///   \[10\]   N-PDU = 0
+///   \[11\]   next-ext = 0
+///   \[12\]   IE type = 14 (Recovery)
+///   \[13\]   restart counter = 0
 pub fn build_gtpu_echo_response(seq: Option<u16>) -> Vec<u8> {
     let seq_num = seq.unwrap_or(0);
     let mut pkt = vec![0u8; 14];
@@ -4269,7 +4269,7 @@ impl DataPlaneStats {
     /// ones at debug, at most once per [`DROP_DEBUG_LOG_INTERVAL_MS`] per reason.
     /// `detail` (the 5-tuple, TEID or endpoint) is subscriber data: it appears on
     /// debug lines only, and is built only when debug is enabled. See
-    /// [`drop_log_lines`].
+    /// `drop_log_lines`.
     pub fn record_drop(&self, reason: DropReason, detail: impl FnOnce() -> String) {
         self.dropped_packets.fetch_add(1, Ordering::Relaxed);
         match reason {

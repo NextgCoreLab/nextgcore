@@ -149,7 +149,7 @@ impl SessionMon {
 }
 
 /// Monitored sessions, by SM context reference. Its lock is the mutex itself;
-/// tests that touch it hold [`TEST_LOCK`], declared beside it.
+/// tests that touch it hold `TEST_LOCK`, declared beside it.
 static SESSIONS: Mutex<Option<HashMap<String, SessionMon>>> = Mutex::new(None);
 
 /// Serialises tests that touch [`SESSIONS`] (one lock per process-global).

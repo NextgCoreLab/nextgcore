@@ -451,7 +451,7 @@ pub fn parse_context_response(msg: &Gtp2Message) -> Result<ContextResponseData, 
 /// Decode a TBCD-encoded identity (TS 29.274 §8.3) to digits.
 ///
 /// Low nibble first, and `0xF` terminates — the same convention
-/// [`nextgcore_dbi::types::nextgcore_bcd_to_buffer`] encodes with, read in the opposite
+/// `nextgcore_dbi::types::nextgcore_bcd_to_buffer` encodes with, read in the opposite
 /// direction. Written here rather than reused because that function is an encoder with
 /// no inverse in the tree, and its crate is not in mmed's dependency graph for this
 /// purpose.
@@ -734,7 +734,7 @@ pub fn parse_forward_relocation_request(
 /// |---|---|---|
 /// | Cause (2/0) | **M** | `29274-j60.txt:19145` |
 /// | Sender's F-TEID for Control Plane (87/0) | C — *"If the Cause IE contains the value 'Request accepted'"* | `:19147` |
-/// | List of Set-up Bearers (93/**0**) | C — *"shall contain the EPS bearer [identifiers]"* | `:19167` |
+/// | List of Set-up Bearers (93/**0**) | C — *"shall contain the EPS bearer \[identifiers\]"* | `:19167` |
 /// | E-UTRAN Transparent Container (118/0) | C — the **Target-to-Source** container | `:19258` |
 ///
 /// # The Bearer Contexts follow Table 7.3.2-2, not Table 7.3.1-3

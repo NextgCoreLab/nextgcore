@@ -1467,7 +1467,7 @@ pub struct ParsedUpdatePdr {
     pub urr_ids: Option<Vec<u32>>,
     /// The new list; empty when a null QER ID removed them all.
     pub qer_ids: Option<Vec<u32>>,
-    /// #1450: Transport Delay Reporting, "present if [it] needs to be changed (e.g.
+    /// #1450: Transport Delay Reporting, "present if \[it\] needs to be changed (e.g.
     /// activated or deactivated)" (Table 7.5.4.2-1). `Some(None)`: deactivated
     /// (null length, §5.6.3).
     pub transport_delay_reporting: Option<Option<Vec<u8>>>,
@@ -1802,7 +1802,7 @@ pub fn parse_create_qer(data: &[u8]) -> Result<ParsedCreateQer, &'static str> {
 /// The IEs a Create or Update QER carries, each `None` when absent (#1478).
 ///
 /// TS 29.244 Table 7.5.4.5-1: in an Update QER, Gate Status, MBR, GBR, QFI, RQI and
-/// PPI are each present only "if [it] needs to be modified", so an absent one keeps
+/// PPI are each present only "if \[it\] needs to be modified", so an absent one keeps
 /// the value the QER has. Only [`parse_create_qer`] applies the defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedUpdateQer {

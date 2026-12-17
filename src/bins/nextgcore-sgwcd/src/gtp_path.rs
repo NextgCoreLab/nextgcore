@@ -2137,7 +2137,7 @@ fn push_abandoned_s5c(
     list.push(entry);
 }
 
-/// Abandoned Creates forgotten at [`ABANDONED_S5C_CAP`]: a late PGW answer to
+/// Abandoned Creates forgotten at `ABANDONED_S5C_CAP`: a late PGW answer to
 /// one of them is dropped and its PDN connection stays at the PGW (#1218 review).
 pub static ABANDONED_S5C_EVICTED_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);

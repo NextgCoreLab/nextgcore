@@ -2502,7 +2502,7 @@ impl PfcpClient {
 /// teardown started off the receive or the association task. A graceful shutdown
 /// drains them, bounded, before the runtime goes; their sessions are already flushed,
 /// so nothing else would tell those UEs. Tests that track or drain them hold
-/// [`N4_TEST_LOCK`].
+/// `N4_TEST_LOCK`.
 fn restart_fanouts() -> &'static std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
     static FANOUTS: OnceLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = OnceLock::new();
     FANOUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -2822,7 +2822,7 @@ impl SessionRouting {
             .is_some_and(|peer| self.members.iter().any(|(_, p)| p == peer))
     }
 
-    /// [`session_served_by`], answered from this read.
+    /// `session_served_by`, answered from this read.
     fn served_by(&self, seid: u64, client: &PfcpClient) -> bool {
         let is_default = || self.default == Some(client as *const PfcpClient);
         // #1031, #1059 round 2 m2: the identity first, as `recorded_client` does.
@@ -2874,7 +2874,7 @@ fn holds_pfcp_sessions_on(client: &PfcpClient) -> bool {
 
 impl PfcpClient {
     /// The sessions whose PFCP session lives on this client's UPF (#720), by the
-    /// routing [`session_served_by`] applies. Computed with no guard held across
+    /// routing `session_served_by` applies. Computed with no guard held across
     /// the ownership check, which takes the N4 maps' own locks.
     pub(crate) fn session_scope(&self) -> crate::restoration::SessionScope {
         // #2225: the I-UPF's sessions are the legs of PSA sessions.
