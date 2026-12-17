@@ -2913,6 +2913,9 @@ jobs:
     # tests a nextgsim change before it merges; its pair is no release
     # candidate, so no manifest is written for it at all. (nextgcore's
     # release.yml checks only nextgcore_ref, by design, #2365.)
+    # KEEP THIS GATE. Without it a dispatch on nextgcore main with a nextgsim
+    # branch would write a manifest that nextgcore's release.yml accepts, and
+    # a release would name an unmerged nextgsim commit as its validated pair.
     needs: [docker-build, docker-e2e, docker-e2e-epc]
     if: ${{ success() && needs.docker-build.outputs.nextgsim_ref == 'main' }}
     steps:
