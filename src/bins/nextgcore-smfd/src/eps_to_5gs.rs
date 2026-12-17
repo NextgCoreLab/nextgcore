@@ -1385,13 +1385,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             content_type::APPLICATION_NGAP,
             bytes::Bytes::from(n2),
         ))
-        .with_header(
-            "Location",
-            format!(
-                "{}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}",
-                crate::self_sbi_uri()
-            ),
-        )
+        .with_header("Location", crate::sm_context_resource_uri(&sm_context_ref))
 }
 
 /// TS 29.502 §5.2.2.3.4.2 step 3 → 4a: the target NG-RAN's acknowledge, relayed in a
@@ -3144,6 +3138,18 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_string();
+        // #2436: the 201's Location is the context's absolute resource URI (TS 29.502
+        // Table 6.1.3.2.3.1-4), as the normal create's.
+        assert_eq!(
+            created.http.get_header("Location").map(String::as_str),
+            Some(
+                format!(
+                    "{}/nsmf-pdusession/v1/sm-contexts/{reference}",
+                    crate::self_sbi_uri()
+                )
+                .as_str()
+            )
+        );
         upf.clear_seen();
 
         let erab = |ebi: u8, teid: u32| g::DataForwardingResponseERABListItem {

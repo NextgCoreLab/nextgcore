@@ -487,6 +487,29 @@ fn self_sbi_uri() -> String {
         .unwrap_or_else(|| "http://127.0.0.1:7777".to_string())
 }
 
+/// #2436: the resource URI of SM context `sm_context_ref`, the Location of the 201
+/// that creates it: `{apiRoot}/nsmf-pdusession/v1/sm-contexts/{smContextRef}` (TS
+/// 29.502 Table 6.1.3.2.3.1-4; the apiRoot, TS 29.501 §4.4.1, is this SMF's
+/// advertised SBI URI). The consumer sends every later request for the context
+/// there first (TS 29.500 §6.12.1).
+fn sm_context_resource_uri(sm_context_ref: &str) -> String {
+    format!(
+        "{}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}",
+        self_sbi_uri()
+    )
+}
+
+/// #2443: the resource URI of event subscription `sub_id`, the Location of the 201
+/// that creates it: `{apiRoot}/nsmf-event-exposure/v1/subscriptions/{subId}` (TS
+/// 29.508 Table 5.3.2.3.1-4), under this SMF's advertised SBI URI as the apiRoot.
+fn event_subscription_resource_uri(sub_id: &str) -> String {
+    format!(
+        "{}{}",
+        self_sbi_uri(),
+        event_exposure::resource_path(sub_id)
+    )
+}
+
 /// This SMF's NF instance id, used as the `nfId` in Nnsacf_NSAC requests
 /// (TS 29.536). Falls back to a fixed label when the self-instance has not
 /// been registered (e.g. NRF-less dev runs).
@@ -6632,7 +6655,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // `ebiQfiMapping`/`epsBearerInfo`, members TS 29.502 does not define, on a session it
     // had just established afresh rather than found.
 
-    let location = format!("/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}");
+    // #2436: absolute, `{apiRoot}/...` (TS 29.502 Table 6.1.3.2.3.1-4), not relative.
+    let location = sm_context_resource_uri(&sm_context_ref);
 
     log::info!(
         "SM Context Created: ref={}, 5QI={}, QFI={}, AMBR UL/DL={}/{} bps, UPF TEID=0x{:08x}",
@@ -12896,7 +12920,8 @@ async fn handle_event_subscribe(request: &SbiRequest) -> SbiResponse {
     // after the 201 (the N4 and N2 legs are their own transactions).
     tokio::spawn(async move { qos_mon::subscribed(&qos_mon_sub).await });
     SbiResponse::with_status(201)
-        .with_header("Location", event_exposure::resource_path(&id))
+        // #2443: absolute, `{apiRoot}/...` (TS 29.508 Table 5.3.2.3.1-4).
+        .with_header("Location", event_subscription_resource_uri(&id))
         .with_json_body(&document)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
@@ -29578,6 +29603,64 @@ mod tests {
         pd["detail"].as_str().unwrap_or_default().to_string()
     }
 
+    /// #2436, TS 29.502 Table 6.1.3.2.3.1-4: a CreateSMContext's 201 Location is the
+    /// context's resource URI, `{apiRoot}/nsmf-pdusession/v1/sm-contexts/{smContextRef}`,
+    /// absolute, with this SMF's advertised SBI URI as the apiRoot (TS 29.501 §4.4.1).
+    /// amfd's own parser (#2385) takes that apiRoot from it with no authority to
+    /// resolve it against, and its last segment is still the reference of the context
+    /// created.
+    ///
+    /// REVERT-VERIFIED: with the relative Location again, the equality fails and
+    /// amfd's parser finds no apiRoot.
+    #[tokio::test]
+    async fn the_create_s_location_is_the_context_s_absolute_resource_uri_2436() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _upf = pfcp_path::stand_in::associated_upf().await;
+        smf_context_init(64, 256, 512);
+        let n1_msg = n1(
+            5,
+            1,
+            gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST,
+            &[0x91, 0x00],
+        );
+        // From an AMF with a verified identity, which the create binds the context to
+        // (#1860).
+        let resp = smf_sbi_request_handler(as_nf_1860(
+            create_request("imsi-001010000002436", 5, &n1_msg),
+            Some(AMF_A_1860),
+        ))
+        .await;
+        assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        let location = resp.http.get_header("Location").expect("Location").clone();
+        let reference = location.rsplit('/').next().unwrap().to_string();
+        assert!(
+            lookup_policy_binding(&reference).is_some(),
+            "the last segment is the context created: {location}"
+        );
+        assert_eq!(
+            location,
+            format!(
+                "{}/nsmf-pdusession/v1/sm-contexts/{reference}",
+                self_sbi_uri()
+            )
+        );
+
+        // As amfd reads it: no answered authority, so only an absolute Location
+        // gives an apiRoot; it is this SMF's, with no prefix.
+        let root =
+            nextgcore_amfd::sbi_path::SmContextApiRoot::of_location(&location, &reference, None)
+                .expect("amfd takes an apiRoot from the Location");
+        assert_eq!(
+            format!(
+                "{}://{}:{}{}",
+                root.scheme, root.host, root.port, root.prefix
+            ),
+            self_sbi_uri()
+        );
+        assert_eq!(root.resource_uri(&reference), location);
+    }
+
     /// #1860, TS 29.502 §5.2.2.3-§5.2.2.5: the SM context is bound to the
     /// verified identity of the AMF that created it. Another NF holding an
     /// nsmf-pdusession token is refused 403 on modify, release and retrieve with
@@ -30510,6 +30593,9 @@ mod tests {
 
     /// #79 criterion 4: create → get → delete, and `404` on an unknown id.
     ///
+    /// #2443: the 201's Location is the absolute resource URI. REVERT-VERIFIED: with
+    /// the relative path again, the Location equality fails.
+    ///
     /// Driven through the ROUTER, because half of what was missing was routing: no
     /// `GET` and no `PUT` arm existed at all, so a test calling the handlers
     /// directly would pass against a service a consumer cannot reach.
@@ -30546,10 +30632,19 @@ mod tests {
             body["eventSubs"][0]["event"],
             serde_json::json!("PDU_SES_REL")
         );
+        // #2443: the absolute resource URI (TS 29.508 Table 5.3.2.3.1-4); the requests
+        // below go to its path.
         assert_eq!(
             location,
-            format!("/nsmf-event-exposure/v1/subscriptions/{sub_id}")
+            format!(
+                "{}/nsmf-event-exposure/v1/subscriptions/{sub_id}",
+                self_sbi_uri()
+            )
         );
+        let location = location
+            .strip_prefix(&self_sbi_uri())
+            .expect("under this SMF's apiRoot")
+            .to_string();
 
         // Get.
         let resp = smf_sbi_request_handler(events_request("GET", &location, None)).await;
@@ -30659,6 +30754,11 @@ mod tests {
             .http
             .get_header("location")
             .expect("Location")
+            .to_string();
+        // #2443: absolute; the requests below go to its path.
+        let location = location
+            .strip_prefix(&self_sbi_uri())
+            .expect("under this SMF's apiRoot")
             .to_string();
         let id = location.rsplit('/').next().unwrap().to_string();
         assert_eq!(
