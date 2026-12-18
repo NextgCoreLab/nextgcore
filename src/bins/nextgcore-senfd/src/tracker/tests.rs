@@ -218,19 +218,42 @@ fn confirmation_is_three_of_four_opportunities() {
     assert_eq!(tr.stats().tracks_confirmed, 0);
 }
 
-/// An object flying past due south of a SenE, where the bearing wraps from
-/// −180° to 180°: the azimuth innovation wraps too, so one track follows it.
+/// An object drifting slowly past due south of a SenE, where the bearing
+/// wraps from −180° to 180°: with noise, the measured and the predicted
+/// bearings fall on opposite sides of the wrap again and again, and the
+/// azimuth innovation must wrap too, in the gate and in the update, for one
+/// track to follow it.
 #[test]
 fn the_azimuth_innovation_wraps_due_south_of_a_sene() {
     let s = sene("s", [0.0, 0.0, 10.0], 90.0);
-    let mut tr = Tracker::new(TrackerConfig::default());
-    for k in 0..=40u64 {
-        let truth = [-20.0 + k as f64, -40.0, 30.0];
-        let out = tr.process(&report(&s, k, T0 + 1000 * k, vec![det(&s, truth, None)]));
-        assert!(out.lost.is_empty(), "k {k}: lost");
+    for seed in 0..20 {
+        let mut rng = Rng(300 + seed);
+        let mut tr = Tracker::new(TrackerConfig::default());
+        for k in 0..=40u64 {
+            // 0.2 m/s across e = 0 at 40 m: σ_az of 0.3° is 0.2 m across.
+            let truth = [-4.0 + 0.2 * k as f64, -40.0, 30.0];
+            let out = tr.process(&report(
+                &s,
+                k,
+                T0 + 1000 * k,
+                vec![det(&s, truth, Some(&mut rng))],
+            ));
+            assert!(out.lost.is_empty(), "seed {seed} k {k}: lost");
+        }
+        assert_eq!(
+            tr.stats().tracks_started,
+            1,
+            "seed {seed}: {:?}",
+            tr.stats()
+        );
+        let o = tr.objects(T0 + 40_000);
+        assert_eq!(o.len(), 1);
+        assert!(
+            close(o[0].position_enu_m[0], 4.0, 1.0),
+            "seed {seed}: {:?}",
+            o[0].position_enu_m
+        );
     }
-    assert_eq!(tr.stats().tracks_started, 1, "{:?}", tr.stats());
-    assert_eq!(tr.objects(T0 + 40_000).len(), 1);
 }
 
 /// A new track's velocity is unknown (σ 5 m/s per axis), so an object at
