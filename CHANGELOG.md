@@ -54,6 +54,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`hSpeed`, `bearing`). amfd passes the LMF's `LocationData` through unchanged in Namf_Location
   ProvidePosInfo, so a GMLC or other consumer that scaled lmfd's `hSpeed` by 3.6, or read
   `velocityType`, must stop doing so.
+- **lmfd reads `velocityRequested` where TS 29.572 puts it** (#2471). It is a top-level
+  DetermineLocation `InputData` member holding the `VelocityRequested` enumeration (§6.1.6.3.11):
+  `"VELOCITY_IS_REQUESTED"` asks for a `velocityEstimate`, and `"VELOCITY_IS_NOT_REQUESTED"`, any
+  other string, or no member does not. Before, lmfd read a boolean inside `locationQoS`, which has
+  no such member, so a request in the TS 29.572 form never got a velocity. A boolean inside
+  `locationQoS` is now ignored like any other unknown member; a top-level boolean is answered 400
+  `INVALID_MSG_FORMAT`. A consumer that sent `"locationQoS": {"velocityRequested": true}` must
+  send `"velocityRequested": "VELOCITY_IS_REQUESTED"` instead.
 
 ### Demos (feature-gated, off by default)
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's
