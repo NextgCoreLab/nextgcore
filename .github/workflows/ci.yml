@@ -362,6 +362,7 @@ jobs:
         nextgcore-nsacfd:sla-observe
         nextgcore-smfd:compute-aware-upf
         nextgcore-smfd:demo-d443a-edge-budget
+        nextgcore-smfd:demo-d443f-compute-upf
         nextgcore-eesd:demo-d443a-edge-budget
         nextgcore-eesd:demo-d443f-compute-upf
         nextgcore-upfd:compute-aware-upf
