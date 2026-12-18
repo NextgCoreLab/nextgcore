@@ -1007,6 +1007,17 @@ mod tests {
             max_sessions_setting(None, Some("0".into())),
             Ok((0, "UPF_MAX_SESSIONS"))
         );
+        // An EXPLICIT --max-sessions wins even when it is 0 or the old default: the flag has
+        // no clap default, so "given" is never confused with "defaulted".
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "0"]), Some("10".into())),
+            Ok((0, "--max-sessions"))
+        );
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "1024"]), Some("10".into())),
+            Ok((1024, "--max-sessions"))
+        );
+        assert_eq!(flag(&[]), None);
     }
 
     /// nextgsim#476: an env value that is not a session count refuses to start, naming
