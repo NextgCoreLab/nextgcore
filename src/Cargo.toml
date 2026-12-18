@@ -68,6 +68,8 @@ members = [
 
     # Rel-20 (6G) NFs
     "bins/nextgcore-nwdafd",
+    # Rel-20 ISAC Sensing Function (TS 23.137; #2438)
+    "bins/nextgcore-senfd",
 
     # Integration tests
     "tests",

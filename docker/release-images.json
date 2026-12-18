@@ -202,6 +202,10 @@
     {
       "path": "deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a",
       "reason": "demo image for devtest1 only, never published: the D443A UE/EAS-sidecar image (nextgsim#471) built and pushed by that overlay's build-images.sh"
+    },
+    {
+      "path": "src/bins/nextgcore-senfd",
+      "reason": "no image yet: the SenF (TS 23.137, #2438) is off by default and runs in no compose or Helm profile; its image and compose service come with nextgsim#469 C7"
     }
   ]
 }
