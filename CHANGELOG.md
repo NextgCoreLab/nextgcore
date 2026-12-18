@@ -74,7 +74,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and the non-normative SEN2 stand-in (TS 23.137 §4.3.2 leaves SEN2 to RAN WG3) follow. The
   `demo-d442a-senf-tracking` feature registers the `d442a-senf-tracking` demo (modes `honest`,
   `per-sene`, `static-selection`, `hold`, `one-of-one`) and gates only the demo's own behaviour.
-- **senfd: `Nsenf_SensingService` subscriptions** (#2438, part C3b1 of NextgCoreLab/nextgsim#469).
+- **senfd: `Nsenf_SensingService` subscriptions** (#2438 → PR #2482, part C3b1 of NextgCoreLab/nextgsim#469).
   - **Operations:** Subscribe (`POST /nsenf-sensing/v1/subscriptions`, 201 and `Location`), Modify
     (`PUT …/{id}`) and Unsubscribe (`DELETE …/{id}`), as TS 23.137 §7.3.2 describes.
   - **Validation:** each request is checked against the parameters of Table 5.4.2-1: sensing type,
