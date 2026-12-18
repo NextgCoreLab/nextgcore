@@ -6,8 +6,9 @@
 //! build with the feature) the banner names the mode. An unknown mode fails
 //! start-up.
 
-use std::process::Command;
-use std::time::Duration;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nextgcore_sbi::test_support::{NfProcess, NfSpawn};
 
@@ -80,18 +81,38 @@ fn a_bogus_demo_block_fails_start_up() {
         "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: bogus}}\n",
     )
     .unwrap();
-    let out = Command::new(BIN)
+    // A regression that ignores the block would leave senfd running: wait at
+    // most 30 s, then kill it and fail, rather than hang the test run.
+    let mut child = Command::new(BIN)
         .arg("-c")
         .arg(&config)
         .args(["--sbi-addr", "127.0.0.1", "--sbi-port", "0"])
         .args(["--nrf-uri", "http://127.0.0.1:1"])
         .env("NEXTGCORE_SBI_PROFILE", "dev")
         .env("SENF_METRICS_PORT", "0")
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("senfd runs");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
+    let status = status.unwrap_or_else(|| panic!("senfd kept running:\n{stderr}"));
+    assert!(!status.success(), "{stderr}");
     let why = if cfg!(feature = "demo-d442a-senf-tracking") {
         "UnknownMode"
     } else {

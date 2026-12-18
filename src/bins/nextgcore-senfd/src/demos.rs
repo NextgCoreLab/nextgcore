@@ -100,7 +100,17 @@ mod tests {
     #[test]
     fn the_d442a_build_registers_it_with_the_plan_modes() {
         assert_eq!(registry().keys(), vec![crate::sensing_demo::DEMO_KEY]);
-        for mode in crate::sensing_demo::MODES {
+        // The plan's list (§5 "Toggle"), written out, so a mode dropped from or
+        // added to `MODES` fails here.
+        let plan = [
+            "honest",
+            "per-sene",
+            "static-selection",
+            "hold",
+            "one-of-one",
+        ];
+        assert_eq!(crate::sensing_demo::MODES, plan);
+        for mode in plan {
             let active = validate(&format!(
                 "demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: {mode}}}}}"
             ))
