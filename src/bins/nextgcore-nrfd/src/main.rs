@@ -660,8 +660,13 @@ struct NrfPolicy {
     cca_verify_signature: bool,
     /// I1: `nfInstanceId` -> trusted ES256 verifying key used to check the CCA
     /// signature. Populated from `nrf.sbi.oauth2.cca_trusted_keys` and, when
-    /// configured, from `cca_trusted_keys_dir` at startup.
+    /// configured, from `cca_trusted_keys_dir` at startup. A key replaced since,
+    /// because its NF rotated it in the directory, is in `cca_rotation` and wins
+    /// over the entry here (#2463).
     cca_trusted_keys: std::collections::HashMap<String, p256::ecdsa::VerifyingKey>,
+    /// #2463: the trust store's runtime state. Shared by every clone of the
+    /// policy, so a replaced key holds whichever copy answers the next request.
+    cca_rotation: std::sync::Arc<std::sync::Mutex<CcaRotation>>,
     /// #1633: canonical NF IDs whose trust-store entries conflicted at load
     /// (case variants with different keys). Trusted with no key, from any source,
     /// for the NRF's life: the on-disk lookup refuses them too.
@@ -725,6 +730,7 @@ impl Default for NrfPolicy {
             require_subscriber_identity: true,
             require_registrant_nf_types: true,
             cca_trusted_keys: std::collections::HashMap::new(),
+            cca_rotation: Default::default(),
             cca_conflicted: std::collections::HashSet::new(),
             cca_trusted_keys_dir: None,
             // Issue #393: no PKI by default. An NF that presents `x5c` against
@@ -4837,11 +4843,8 @@ fn resolve_cca_verifying_key(
         CcaCertReference::Absent => {
             // No certificate reference: the pre-#393 trust-store path (issue #187).
             // Fail-closed, unchanged — an issuer with no trusted key is refused.
-            match policy
-                .cca_trusted_keys
-                .get(&canonical_nf_instance_id(nf_instance_id))
-            {
-                Some(k) => Ok(*k),
+            match stored_trusted_key(policy, &canonical_nf_instance_id(nf_instance_id)) {
+                Some(k) => Ok(k),
                 // The file as the request spells the ID, then in the registry's
                 // spelling (#1633).
                 None => match lazy_trusted_key(policy, nf_instance_id) {
@@ -4862,7 +4865,9 @@ fn resolve_cca_verifying_key(
 /// A key published in `cca_trusted_keys_dir` after start for `nf_instance_id`
 /// (issue #187): the NRF is the first NF up, and each NF publishes its own public
 /// JWK as it starts, so an NF that registers after the NRF cannot have been in
-/// the startup read. Deliberately not cached, so a rotated key is picked up.
+/// the startup read. Deliberately not cached, so a rotated key is picked up. A
+/// key that IS in the store is re-read only when it fails to verify
+/// ([`reread_rotated_trusted_key`], #2463).
 /// `None`, and so a refusal, when no directory is configured or no usable key
 /// is there.
 ///
@@ -4871,7 +4876,30 @@ fn resolve_cca_verifying_key(
 /// So is an NF whose entries conflicted at load: the request's case, or a file
 /// published later, cannot bring a key back for it.
 fn lazy_trusted_key(policy: &NrfPolicy, nf_instance_id: &str) -> Option<p256::ecdsa::VerifyingKey> {
+    let key = read_trusted_key_file(policy, nf_instance_id)?;
+    log::info!(
+        "nrfd-187: picked up the CCA trusted key for nfInstanceId {} from {} \
+         (published after this NRF started)",
+        canonical_nf_instance_id(nf_instance_id),
+        policy
+            .cca_trusted_keys_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new(""))
+            .display()
+    );
+    Some(key)
+}
+
+/// The key `cca_trusted_keys_dir` holds for `nf_instance_id` now, read from disk
+/// under the #1633 rules [`lazy_trusted_key`] describes. Logs nothing: the
+/// callers say what the key is used for.
+fn read_trusted_key_file(
+    policy: &NrfPolicy,
+    nf_instance_id: &str,
+) -> Option<p256::ecdsa::VerifyingKey> {
     let dir = policy.cca_trusted_keys_dir.as_ref()?;
+    #[cfg(test)]
+    tests::CCA_KEY_FILE_READS.with(|n| n.set(n.get() + 1));
     // Kept from the single-file lookup: an ID that could not be a file name is
     // not looked up at all.
     if nf_instance_id.is_empty()
@@ -4887,13 +4915,108 @@ fn lazy_trusted_key(policy: &NrfPolicy, nf_instance_id: &str) -> Option<p256::ec
     }
     // A conflict among the files leaves the NF out of `keys` (TrustedKeySet).
     let found = TrustedKeySet::read_dir(dir, Some(&canonical)).ok()?;
-    let key = found.keys.get(&canonical).copied()?;
+    found.keys.get(&canonical).copied()
+}
+
+/// #2463: the runtime state of the CCA trust store.
+#[derive(Debug, Default)]
+struct CcaRotation {
+    /// Canonical NF ID -> the key that replaced its startup entry, because the
+    /// NF rotated its key in `cca_trusted_keys_dir` under the same ID.
+    replaced: std::collections::HashMap<String, p256::ecdsa::VerifyingKey>,
+    /// Canonical NF ID -> when (unix seconds) its file was last re-read after its
+    /// stored key failed to verify. Only IDs with a stored key get here, so the
+    /// map is bounded by the trust store.
+    last_reread: std::collections::HashMap<String, u64>,
+}
+
+/// #2463: an NF's file is re-read at most once per this many seconds after its
+/// stored key fails to verify, so a stream of bad signatures cannot turn every
+/// token request into a disk read.
+const CCA_REREAD_INTERVAL_SECS: u64 = 1;
+
+/// The trust store's key for the canonical NF ID `canonical`: the one that
+/// replaced its startup entry (#2463), else the startup entry.
+fn stored_trusted_key(policy: &NrfPolicy, canonical: &str) -> Option<p256::ecdsa::VerifyingKey> {
+    let replaced = policy
+        .cca_rotation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replaced
+        .get(canonical)
+        .copied();
+    replaced.or_else(|| policy.cca_trusted_keys.get(canonical).copied())
+}
+
+/// #2463: the NF's key from `cca_trusted_keys_dir` when the CCA failed to verify
+/// against `failed`, the key the trust store holds for it, because the NF has
+/// since rotated its key under the same nfInstanceId (a recreated container
+/// generates a new one). The new key replaces the stored one, so the old key
+/// stops verifying. `None`, and the original refusal, when:
+/// - the CCA carries a certificate reference, or `failed` is not the store's key
+///   (a key read from the directory just now: re-reading it again says nothing new);
+/// - the NF's file was re-read less than [`CCA_REREAD_INTERVAL_SECS`] ago;
+/// - the file is missing, unreadable or conflicted ([`read_trusted_key_file`]):
+///   the stored key stays;
+/// - the file holds the same key, or a key the CCA does not verify against either:
+///   the stored key stays.
+///
+/// The trust anchor is unchanged: the directory is already trusted for every NF
+/// not in the store ([`lazy_trusted_key`]).
+fn reread_rotated_trusted_key(
+    policy: &NrfPolicy,
+    cca_jwt: &str,
+    nf_instance_id: &str,
+    failed: &p256::ecdsa::VerifyingKey,
+    now: u64,
+) -> Option<p256::ecdsa::VerifyingKey> {
+    use nextgcore_sbi::cca_x5c::{cert_reference_from_jose_header, CcaCertReference};
+
+    let header = decode_cca_jose_header(cca_jwt).ok()?;
+    if !matches!(
+        cert_reference_from_jose_header(&header),
+        Ok(CcaCertReference::Absent)
+    ) {
+        return None;
+    }
+    let canonical = canonical_nf_instance_id(nf_instance_id);
+    if stored_trusted_key(policy, &canonical) != Some(*failed) {
+        return None;
+    }
+    {
+        let mut rotation = policy
+            .cca_rotation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if rotation
+            .last_reread
+            .get(&canonical)
+            .is_some_and(|last| now.abs_diff(*last) < CCA_REREAD_INTERVAL_SECS)
+        {
+            return None;
+        }
+        rotation.last_reread.insert(canonical.clone(), now);
+    }
+    let fresh = read_trusted_key_file(policy, nf_instance_id)?;
+    if fresh == *failed || verify_cca_signature(cca_jwt, &fresh).is_err() {
+        return None;
+    }
+    policy
+        .cca_rotation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replaced
+        .insert(canonical.clone(), fresh);
     log::info!(
-        "nrfd-187: picked up the CCA trusted key for nfInstanceId {canonical} from {} \
-         (published after this NRF started)",
-        dir.display()
+        "nrfd-2463: the CCA trusted key of nfInstanceId {canonical} changed in {} since it \
+         was loaded; the new key replaces the old one, which no longer verifies",
+        policy
+            .cca_trusted_keys_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new(""))
+            .display()
     );
-    Some(key)
+    Some(fresh)
 }
 
 /// NF IDs whose CCA key conflict has been reported (#1633); one lock, beside its
@@ -5662,7 +5785,13 @@ fn authenticate_token_client(
             // including why an `x5c`-bearing CCA is never downgraded to the trust
             // store.
             let key = resolve_cca_verifying_key(policy, cca, nf_instance_id, now)?;
-            verify_cca_signature(cca, &key)?;
+            if let Err(refused) = verify_cca_signature(cca, &key) {
+                // #2463: the NF may have rotated its key under the same ID; the
+                // re-read key has verified the signature when it is returned.
+                if reread_rotated_trusted_key(policy, cca, nf_instance_id, &key, now).is_none() {
+                    return Err(refused);
+                }
+            }
             // Signature verified: the assertion now proves the identity. When a
             // certificate identity was also present both bind to the same
             // nfInstanceId, so this does not overwrite it with anything different.
@@ -6550,6 +6679,13 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// #2463: how many times this test's thread read a CCA key file at runtime
+        /// (`read_trusted_key_file`). Per thread, so parallel tests do not mix.
+        pub(super) static CCA_KEY_FILE_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     /// A policy with the documented client-authentication opt-out applied, for
     /// tests whose subject is something OTHER than authentication (target
@@ -11285,6 +11421,223 @@ mod tests {
         );
         // ...and a contradictory one is still refused outright.
         assert!(authenticate_token_client(&unchecked, &bare, "nf-2", &cca, now).is_err());
+    }
+
+    /// #2463: a policy reading `dir` as `cca_trusted_keys_dir`, and a request.
+    fn rotation_policy(dir: &std::path::Path) -> NrfPolicy {
+        let yaml = format!(
+            "nrf:\n  sbi:\n    oauth2:\n      cca_trusted_keys_dir: {}\n",
+            dir.display()
+        );
+        NrfPolicy::from_yaml(&serde_yaml::from_str::<NrfYaml>(&yaml).expect("yaml"))
+    }
+
+    fn rotation_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nrfd2463-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    fn cca_reads() -> usize {
+        CCA_KEY_FILE_READS.with(|n| n.get())
+    }
+
+    /// #2463 cause 2: an NF in the startup store that rotates its key under the
+    /// same nfInstanceId (a recreated EAS) is accepted with the new key and no NRF
+    /// restart, and its old key is refused from then on.
+    #[test]
+    fn a_rotated_cca_key_is_picked_up_without_a_restart_2463() {
+        let now = 1_700_000_000u64;
+        let id = "24630000-0000-4000-8000-0000000000a1";
+        let dir = rotation_dir("rotate");
+        let old = nextgcore_sbi::oauth::generate_es256_key();
+        let new = nextgcore_sbi::oauth::generate_es256_key();
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&old, id, &dir).expect("publish");
+        let policy = rotation_policy(&dir);
+        assert!(
+            policy.cca_trusted_keys.contains_key(id),
+            "loaded at startup"
+        );
+        let bare = SbiRequest::post("/x");
+        let cca = |key: &p256::ecdsa::SigningKey, at: u64| {
+            nextgcore_sbi::oauth::mint_cca(key, id, "NRF", at, 60, &[])
+        };
+        let auth = |c: &str, at: u64| authenticate_token_client(&policy, &bare, id, c, at);
+
+        assert!(
+            auth(&cca(&old, now), now).is_ok(),
+            "the startup key verifies"
+        );
+        // The NF is recreated: a new key under the same ID.
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&new, id, &dir).expect("rotate");
+        let reads = cca_reads();
+        let accepted = auth(&cca(&new, now), now);
+        assert_eq!(cca_reads(), reads + 1, "one re-read of the NF's file");
+        assert_eq!(
+            accepted
+                .expect("the rotated key verifies")
+                .identity
+                .as_deref(),
+            Some(id)
+        );
+        // From now on the new key is the stored one: no more disk reads for it...
+        let reads = cca_reads();
+        assert!(auth(&cca(&new, now + 5), now + 5).is_ok());
+        assert_eq!(cca_reads(), reads, "the replaced key is cached");
+        // ...and the old key is refused, as today's invalid_client.
+        let refusal = (
+            "invalid_client",
+            "Client Credentials Assertion signature verification failed".to_string(),
+        );
+        assert_eq!(auth(&cca(&old, now + 10), now + 10).unwrap_err(), refusal);
+        // A changed file whose key does not verify the CCA is neither used nor
+        // cached: a forged CCA is refused, and the stored key still verifies.
+        let third = nextgcore_sbi::oauth::generate_es256_key();
+        let forger = nextgcore_sbi::oauth::generate_es256_key();
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&third, id, &dir).expect("rotate again");
+        let reads = cca_reads();
+        let forged = auth(&cca(&forger, now + 20), now + 20);
+        assert_eq!(cca_reads(), reads + 1, "the changed file was read");
+        let still = auth(&cca(&new, now + 20), now + 20);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(forged.unwrap_err(), refusal);
+        assert!(
+            still.is_ok(),
+            "the stored key was not replaced by an unverified one"
+        );
+    }
+
+    /// #2463: a bad signature with the NF's file unchanged stays invalid_client,
+    /// and re-reads the file at most once per second, so bad signatures cannot
+    /// force a disk read on every request. A key rotated inside the window is
+    /// therefore picked up only once the window has passed.
+    #[test]
+    fn a_bad_signature_rereads_at_most_once_per_second_2463() {
+        let now = 1_700_000_000u64;
+        let id = "24630000-0000-4000-8000-0000000000b2";
+        let dir = rotation_dir("ratelimit");
+        let trusted = nextgcore_sbi::oauth::generate_es256_key();
+        let forger = nextgcore_sbi::oauth::generate_es256_key();
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&trusted, id, &dir).expect("publish");
+        let policy = rotation_policy(&dir);
+        let bare = SbiRequest::post("/x");
+        let forged = nextgcore_sbi::oauth::mint_cca(&forger, id, "NRF", now, 60, &[]);
+        let refusal = (
+            "invalid_client",
+            "Client Credentials Assertion signature verification failed".to_string(),
+        );
+
+        let reads = cca_reads();
+        for _ in 0..5 {
+            assert_eq!(
+                authenticate_token_client(&policy, &bare, id, &forged, now).unwrap_err(),
+                refusal
+            );
+        }
+        assert_eq!(
+            cca_reads(),
+            reads + 1,
+            "one disk read in the window, not five"
+        );
+
+        // The NF rotates inside the window: its new key is not read yet...
+        let rotated = nextgcore_sbi::oauth::generate_es256_key();
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&rotated, id, &dir).expect("rotate");
+        let fresh = nextgcore_sbi::oauth::mint_cca(&rotated, id, "NRF", now, 60, &[]);
+        assert_eq!(
+            authenticate_token_client(&policy, &bare, id, &fresh, now).unwrap_err(),
+            refusal
+        );
+        assert_eq!(cca_reads(), reads + 1, "still no second read in the window");
+        // ...and is, one second later.
+        let later = authenticate_token_client(&policy, &bare, id, &fresh, now + 1);
+        assert_eq!(cca_reads(), reads + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(later.expect("rotated key").identity.as_deref(), Some(id));
+    }
+
+    /// #2463: a missing, unreadable or unusable file keeps the stored key: the
+    /// NF's CCA still verifies with it, and a forged one is still refused.
+    #[test]
+    fn a_missing_or_unusable_file_keeps_the_stored_key_2463() {
+        let now = 1_700_000_000u64;
+        let id = "24630000-0000-4000-8000-0000000000c3";
+        let dir = rotation_dir("keep");
+        let trusted = nextgcore_sbi::oauth::generate_es256_key();
+        let forger = nextgcore_sbi::oauth::generate_es256_key();
+        let path =
+            nextgcore_sbi::oauth::publish_cca_public_jwk(&trusted, id, &dir).expect("publish");
+        let policy = rotation_policy(&dir);
+        let bare = SbiRequest::post("/x");
+        let mint = |key: &p256::ecdsa::SigningKey, at: u64| {
+            nextgcore_sbi::oauth::mint_cca(key, id, "NRF", at, 60, &[])
+        };
+        // Each step a second apart, so each forged CCA does re-read the file.
+        for (step, case) in (0u64..).zip(["missing", "not JSON", "not a key"]) {
+            match case {
+                "missing" => std::fs::remove_file(&path).expect("rm"),
+                "not JSON" => std::fs::write(&path, "not json").expect("write"),
+                _ => std::fs::write(&path, "{}").expect("write"),
+            }
+            let at = now + step;
+            let reads = cca_reads();
+            assert!(
+                authenticate_token_client(&policy, &bare, id, &mint(&forger, at), at).is_err(),
+                "{case}: a forged CCA is still refused"
+            );
+            assert_eq!(cca_reads(), reads + 1, "{case}: the file was re-read");
+            assert!(
+                authenticate_token_client(&policy, &bare, id, &mint(&trusted, at), at).is_ok(),
+                "{case}: the stored key still verifies"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2463: an NF not in the startup store is unchanged (#187): its key is read
+    /// from the directory on every request, never cached, so it rotates freely,
+    /// and with no file it is refused.
+    #[test]
+    fn an_unknown_nf_is_read_from_the_directory_as_before_2463() {
+        let now = 1_700_000_000u64;
+        let id = "24630000-0000-4000-8000-0000000000d4";
+        let dir = rotation_dir("unknown");
+        let policy = rotation_policy(&dir);
+        let bare = SbiRequest::post("/x");
+        let first = nextgcore_sbi::oauth::generate_es256_key();
+        let second = nextgcore_sbi::oauth::generate_es256_key();
+        let mint = |key: &p256::ecdsa::SigningKey| {
+            nextgcore_sbi::oauth::mint_cca(key, id, "NRF", now, 60, &[])
+        };
+
+        assert_eq!(
+            authenticate_token_client(&policy, &bare, id, &mint(&first), now)
+                .unwrap_err()
+                .0,
+            "invalid_client",
+            "no file, no key"
+        );
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&first, id, &dir).expect("publish");
+        let reads = cca_reads();
+        assert!(authenticate_token_client(&policy, &bare, id, &mint(&first), now).is_ok());
+        assert!(authenticate_token_client(&policy, &bare, id, &mint(&first), now).is_ok());
+        assert_eq!(cca_reads(), reads + 2, "read on every request, not cached");
+        nextgcore_sbi::oauth::publish_cca_public_jwk(&second, id, &dir).expect("rotate");
+        assert!(authenticate_token_client(&policy, &bare, id, &mint(&second), now).is_ok());
+        let reads = cca_reads();
+        let old = authenticate_token_client(&policy, &bare, id, &mint(&first), now);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(old.is_err(), "the replaced file's old key is refused");
+        assert_eq!(
+            cca_reads(),
+            reads + 1,
+            "one read, the #187 lookup: a key read just now is not re-read on failure"
+        );
+        assert!(
+            policy.cca_rotation.lock().unwrap().replaced.is_empty(),
+            "nothing is cached for an NF outside the store"
+        );
     }
 
     // -----------------------------------------------------------------
