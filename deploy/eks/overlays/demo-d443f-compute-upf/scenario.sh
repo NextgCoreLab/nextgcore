@@ -14,9 +14,15 @@
 #   sessions         sessions: the same acts; upf-a's load stays 0 (sessions
 #                    only), so the demo UE goes to upf-a and its jobs to eas-a,
 #                    which is busy: >= 8/10 deadline-miss with compute=20ms.
-#   off              off: no demo: block anywhere; the d443f NFs log no d443f
-#                    line and export no d443f series, eas-a writes no load
-#                    file, both UEs get a session and the 10 jobs end.
+#   off              off: no demo: block anywhere (the overlay's toggles add
+#                    D443A's static block only when the mode is not off, so
+#                    unlike compose's off arm D443A is off too). demo-check
+#                    asserts no DEMO MODE line, no [demo: line and no
+#                    nextg_demo_enabled series; the scenario adds: both UEs get
+#                    a session, an EAS sidecar cannot start without the demo
+#                    (nr-she-eas is demo-only), smf/upf-a/upf-b/ees log no
+#                    d443f line and export no d443f series, eas-a writes no
+#                    load file, and the UE runs no EEC.
 #   colocated-eas +  upf-pod-restart: main's phase, then upf-b's pod is
 #   upf-pod-restart  deleted. Its new pod IP must be re-resolved by eesd within
 #                    one 10 s re-resolve (compute_upf.rs RESOLVE_INTERVAL) of
@@ -139,14 +145,15 @@ d443f_main() {
   # (on upf-b, by tie-break at load 0). That session is occupancy on a UPF and
   # its address would be the demo UE's again: deregistered (the AMF releases the
   # PDU session, smfd deletes it at the UPF), then the pod scaled to 0.
+  # (The off arm keeps it: there is no load to skew.)
   local t
-  t="$(now)"
-  ue_cli ue "deregister normal" >"${S}/deregister.txt"
-  if [[ "${DEMO_MODE}" != off ]]; then
+  if [[ "${ARM}" != off ]]; then
+    t="$(now)"
+    ue_cli ue "deregister normal" >"${S}/deregister.txt"
     gate "${t}" smf smf "LCI peer=$(d443f_ere "$(peer b)") metric=0 seq=" 60 "upf-b's occupancy back to 0 after the deploy-time UE's deregistration"
+    "${K[@]}" scale deploy/ue --replicas=0 >/dev/null || sbad "scale ue 0"
+    wait_for 120 pods_are app.kubernetes.io/name=ue 0 || sbad "the deploy-time UE pod did not go within 120 s"
   fi
-  "${K[@]}" scale deploy/ue --replicas=0 >/dev/null || sbad "scale ue 0"
-  wait_for 120 pods_are app.kubernetes.io/name=ue 0 || sbad "the deploy-time UE pod did not go within 120 s"
 
   # --- 2. the EEC's CCA key ---------------------------------------------------------
   # Generated here, outside $OUT (D443A's cca.py): its public JWK goes to the
@@ -166,7 +173,6 @@ d443f_main() {
     --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null || sbad "eesd JWKS ConfigMap"
   "${K[@]}" scale deploy/ees --replicas=1 >/dev/null || sbad "scale ees"
   "${K[@]}" rollout status deploy/ees --timeout=180s >/dev/null || sbad "ees rollout"
-  wait_for 60 has_in ees nrf-standin 'PUT -> 20[01]' || sbad "the stand-in EES profile was not registered"
 
   # --- 4. the EAS sidecars, their keys trusted, registered ------------------------------
   # eas_start DEPLOY EAS ARGS: hand the sidecar its start file once its dn is up.
@@ -176,6 +182,12 @@ d443f_main() {
     printf '%s: %s\n' "$2" "$3" \
       | "${K[@]}" exec -i "deploy/$1" -c she-eas -- sh -c 'cat >/tmp/d443f/start.tmp && mv /tmp/d443f/start.tmp /tmp/d443f/start' || sbad "$2 start"
   }
+  if [[ "${ARM}" == off ]]; then
+    off_arm
+    say "${FAILS} failure(s)"
+    return $(( FAILS > 0 ))
+  fi
+  wait_for 60 has_in ees nrf-standin 'PUT -> 20[01]' || sbad "the stand-in EES profile was not registered"
   # trust: every public JWK in $keys into the NRF's trusted-key ConfigMap; wait
   # until the NRF's mounted directory shows ID.
   trust() {
@@ -202,22 +214,17 @@ d443f_main() {
     gate "${t}" "${D443F_EAS_DEPLOYS[$i]}" she-eas "EAS-REG eas=${D443F_EAS_NAMES[$i]} registrationId=" 240 \
       "${D443F_EAS_NAMES[$i]} registered at eesd"
   done
-  if [[ "${DEMO_MODE}" != off ]]; then
-    for i in a b; do
-      # Logged on a change only: the first one may predate t.
-      gate "" smf smf "LCI peer=$(d443f_ere "$(peer "${i}")") metric=[0-9]+ seq=" 30 "smfd has upf-${i}'s LCI"
-    done
-  fi
+  for i in a b; do
+    # Logged on a change only: the first one may predate t.
+    gate "" smf smf "LCI peer=$(d443f_ere "$(peer "${i}")") metric=[0-9]+ seq=" 30 "smfd has upf-${i}'s LCI"
+  done
   "${K[@]}" get deploy/upf deploy/upf-b deploy/ees deploy/ue deploy/ue-tenant deploy/smf -o json \
     >"${S}/pod-specs.json" 2>/dev/null || sbad "pod specs"
 
   local tp
   tp="$(now)"
   phase "${S}/phase1" "${tp}" p1
-  case "${ARM}" in
-    off) off_checks "${S}/phase1" ;;
-    *) verdict "${S}/phase1" ;;
-  esac
+  verdict "${S}/phase1"
   [[ "${ARM}" == upf-pod-restart ]] && upf_pod_restart
   say "${FAILS} failure(s)"
   return $(( FAILS > 0 ))
@@ -262,7 +269,7 @@ phase() {
     t="$(now)"
     "${K[@]}" exec deploy/upf -c she-eas -- sh -c 'p=$(cat /tmp/d443f/eas-a.pid); exec setpriv --reuid=65531 --regid=65531 --clear-groups sh -c "kill -USR1 $p"' || sbad "SIGUSR1 to eas-a"
     gate "${t}" upf she-eas 'LOAD eas=eas-a avlComp 50 -> 5' 30 "eas-a avlComp 50 -> 5"
-    if [[ "${KIND}" == sessions || "${DEMO_MODE}" == off ]]; then
+    if [[ "${KIND}" == sessions ]]; then
       # No LCI change to wait for: one heartbeat (10 s) and a margin.
       sleep 12
     else
@@ -276,9 +283,7 @@ phase() {
   t="$(now)"
   "${K[@]}" scale deploy/ue-tenant --replicas=1 >/dev/null || sbad "scale ue-tenant 1"
   gate "${t}" ue-tenant ue 'PDU Session [0-9]+ established with IP' 120 "the tenant has a PDU session"
-  if [[ "${DEMO_MODE}" != off ]]; then
-    gate "${t}" smf smf "LCI peer=$(d443f_ere "$(peer b)") metric=10 seq=[0-9]+" 30 "smfd LCI peer=upf-b metric=10 (the tenant's session)"
-  fi
+  gate "${t}" smf smf "LCI peer=$(d443f_ere "$(peer b)") metric=10 seq=[0-9]+" 30 "smfd LCI peer=upf-b metric=10 (the tenant's session)"
   say "${tag} demo UE"
   t="$(now)"
   "${K[@]}" scale deploy/ue --replicas=1 >/dev/null || sbad "scale ue 1"
@@ -328,29 +333,51 @@ verdict() {
   cat "${dir}/verdict.log"
 }
 
-# The compose check's off arm, on the phase's captures.
-off_checks() {
-  local dir="$1" s n m ip out
-  for s in smf upf-a upf-b ees eas-a eas-b; do
+# The off arm (D443A's d443a_off on this overlay): no demo: block anywhere.
+off_arm() {
+  local dir="${S}/off" t s n m ip out pair d c f
+  mkdir -p "${dir}"
+  # Both UEs get a session: the deploy-time UE, and the tenant scaled up.
+  t="$(now)"
+  "${K[@]}" scale deploy/ue-tenant --replicas=1 >/dev/null || sbad "scale ue-tenant 1"
+  gate "${t}" ue-tenant ue 'PDU Session [0-9]+ established with IP' 120 "off: the tenant has a PDU session"
+  gate "" ue ue 'PDU Session [0-9]+ established with IP' 120 "off: the UE has a PDU session"
+  # An EAS sidecar cannot start without the demo: nr-she-eas is demo-only.
+  t="$(now)"
+  eas_start upf eas-a "--load 5"
+  gate "${t}" upf she-eas 'nr-she-eas runs only with demo d443a-edge-budget enabled' 60 \
+    "off: eas-a's nr-she-eas refuses to run without the demo"
+  sleep 12   # one heartbeat and a margin
+  for pair in smf:smf:smf upf:upf:upf-a upf-b:upf:upf-b ees:ees:ees upf:she-eas:eas-a \
+    ue:ue:ue ue-tenant:ue:ue-tenant; do
+    IFS=: read -r d c f <<<"${pair}"
+    logs_of "${d}" "${c}" >"${dir}/${f}.log"
+  done
+  scrape smf smf >"${dir}/metrics-smf.txt"
+  scrape upf upf >"${dir}/metrics-upf-a.txt"
+  scrape upf-b upf >"${dir}/metrics-upf-b.txt"
+  scrape ees ees >"${dir}/metrics-ees.txt"
+  "${K[@]}" get pods -o wide >"${dir}/pods.txt" 2>&1
+  for s in smf upf-a upf-b ees; do
     n="$(d443f_count 'd443f-compute-upf' "${dir}/${s}.log")"
     if [[ "${n}" -eq 0 ]]; then sok "off: ${s} logged 0 d443f-compute-upf lines"; else sbad "off: ${s} logged ${n} d443f-compute-upf line(s)"; fi
-  done
-  for s in smf upf-a upf-b ees; do
     n="$(d443f_count 'd443f' "${dir}/metrics-${s}.txt")"
     m="$(d443f_count '' "${dir}/metrics-${s}.txt")"
-    if [[ "${n}" -eq 0 && "${m}" -gt 0 ]]; then sok "off: ${s}'s /metrics (${m} lines) has 0 d443f series"
+    if [[ "${s}" == ees ]]; then
+      # eesd serves /metrics only while a demo is on (X3, main.rs): no listener.
+      if [[ "${m}" -eq 0 ]]; then sok "off: eesd serves no /metrics with every demo off"
+      else sbad "off: eesd serves /metrics (${m} lines, ${n} d443f) with every demo off"; fi
+    elif [[ "${n}" -eq 0 && "${m}" -gt 0 ]]; then sok "off: ${s}'s /metrics (${m} lines) has 0 d443f series"
     else sbad "off: ${s}'s /metrics (${m} lines) has ${n} d443f series"; fi
   done
   out="$("${K[@]}" exec deploy/upf -c she-eas -- sh -c 'test -e /run/d443f/eas/eas-load && echo present || echo absent' 2>&1)"
   if [[ "${out}" == absent ]]; then sok "off: eas-a writes no load file"; else sbad "off: eas-a writes a load file (${out})"; fi
-  n="$(d443f_count 'DEMO MODE ACTIVE: d443a-edge-budget=static$' "${dir}/ees.log")"
-  if [[ "${n}" -ge 1 ]]; then sok "off: eesd keeps D443A's static mode alone"; else sbad "off: eesd does not run D443A's static mode alone"; fi
+  n="$(d443f_count 'EEC ' "${dir}/ue.log")"
+  if [[ "${n}" -eq 0 ]]; then sok "off: the UE runs no EEC"; else sbad "off: the UE logged ${n} EEC line(s)"; fi
   for s in ue ue-tenant; do
     ip="$(d443f_ue_ip "${dir}/${s}.log")"
     if [[ -n "${ip}" ]]; then sok "off: ${s} has a PDU session (${ip})"; else sbad "off: ${s} has no PDU session"; fi
   done
-  n="$(d443f_count 'JOB job=10 ' "${dir}/ue.log")"
-  if [[ "${n}" -ge 1 ]]; then sok "off: the demo UE's 10 jobs ended"; else sbad "off: the demo UE's 10 jobs did not end"; fi
 }
 
 # The upf-pod-restart variant: upf-b's pod deleted after phase 1, its new
