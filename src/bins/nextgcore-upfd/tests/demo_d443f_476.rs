@@ -3,6 +3,7 @@
 //! socket or device.
 #![cfg(feature = "demo-d443f-compute-upf")]
 
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -104,6 +105,14 @@ fn colocated_eas_checks_the_upf_max_sessions_ceiling_476() {
         &[("UPF_MAX_SESSIONS", "0")],
         &["needs a --max-sessions / UPF_MAX_SESSIONS ceiling"],
     );
+    // An explicit --max-sessions 0 wins over the environment.
+    refused_env(
+        "flag-0-env-10",
+        &text,
+        &["--max-sessions", "0"],
+        &[("UPF_MAX_SESSIONS", "10")],
+        &["needs a --max-sessions / UPF_MAX_SESSIONS ceiling"],
+    );
     // A bad value is refused before the demo is looked at.
     refused_env(
         "env-bad",
@@ -112,6 +121,67 @@ fn colocated_eas_checks_the_upf_max_sessions_ceiling_476() {
         &[("UPF_MAX_SESSIONS", "ten")],
         &["UPF_MAX_SESSIONS=\"ten\" is not a session count"],
     );
+}
+
+/// The d443f overlay's case: `UPF_MAX_SESSIONS=10` and no flag satisfies colocated-eas's
+/// ceiling check, and the same 10 is the UPF context's ceiling. Both lines are logged
+/// before upfd opens any socket; the run is killed once both are seen.
+#[test]
+fn upf_max_sessions_10_satisfies_the_colocated_eas_ceiling_476() {
+    let path = config(
+        "env-10",
+        &format!(
+            "upf:\n  d443f:\n    eas_load_file: /run/d443f/eas-load\n{ON}    mode: colocated-eas\n"
+        ),
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nextgcore-upfd"))
+        .env("UPF_MAX_SESSIONS", "10")
+        .arg("-c")
+        .arg(&path)
+        .arg("--no-dataplane")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn upfd");
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wanted = [
+        "max(occupancy of 10,",
+        "UPF context initialized (max_sessions=10, from UPF_MAX_SESSIONS)",
+    ];
+    let mut seen = [false; 2];
+    let mut log = String::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.iter().all(|s| *s) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                for (i, w) in wanted.iter().enumerate() {
+                    seen[i] |= line.contains(w);
+                }
+                log.push_str(&line);
+                log.push('\n');
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // upfd exited (stderr closed) before both lines.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&path);
+    for (w, s) in wanted.iter().zip(seen) {
+        assert!(s, "no {w:?} in:\n{log}");
+    }
+    assert!(!log.contains("needs a --max-sessions"), "refused:\n{log}");
 }
 
 /// `colocated-eas` without the load file.
