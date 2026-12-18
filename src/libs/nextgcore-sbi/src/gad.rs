@@ -9,9 +9,9 @@
 //!   `PointUncertaintyCircle`, `PointUncertaintyEllipse`, `Polygon`,
 //!   `PointAltitude`, `PointAltitudeUncertainty` and `EllipsoidArc`
 //!   (§6.1.6.2.6-§6.1.6.2.12);
-//! - `HorizontalWithVerticalVelocity` (§6.1.6.2.19), one of the
-//!   `VelocityEstimate` alternatives (§6.1.6.2.17), with `VerticalDirection`
-//!   (§6.1.6.3.13).
+//! - `HorizontalVelocity` (§6.1.6.2.18) and `HorizontalWithVerticalVelocity`
+//!   (§6.1.6.2.19), two of the `VelocityEstimate` alternatives (§6.1.6.2.17),
+//!   with `VerticalDirection` (§6.1.6.3.13). Their speeds are in km/h.
 //!
 //! lmfd's location responses and notifications use these types (it re-exports
 //! them), so their JSON is lmfd's wire format, pinned by golden tests here and
@@ -139,6 +139,19 @@ pub enum VerticalDirection {
     Downward,
 }
 
+/// `HorizontalVelocity` (TS 29.572 §6.1.6.2.18), both members mandatory: a
+/// `VelocityEstimate` alternative for a fix with no vertical velocity.
+///
+/// `hSpeed` is in **kilometres per hour** (`HorizontalSpeed` 0..2047) and
+/// `bearing` in whole degrees clockwise from North (`Angle` 0..360). Build one
+/// from a velocity in metres per second with [`HorizontalVelocity::from_en_mps`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct HorizontalVelocity {
+    #[serde(rename = "hSpeed")]
+    pub h_speed: f64,
+    pub bearing: u16,
+}
+
 /// `HorizontalWithVerticalVelocity` (TS 29.572 §6.1.6.2.19), all four members
 /// mandatory.
 ///
@@ -162,26 +175,24 @@ pub const MAX_HORIZONTAL_SPEED_KMH: f64 = 2047.0;
 /// `VerticalSpeed` maximum, km/h (TS 29.572 §6.1.6.3.2).
 pub const MAX_VERTICAL_SPEED_KMH: f64 = 255.0;
 
-impl HorizontalWithVerticalVelocity {
-    /// The velocity whose local east, north and up components are `east`,
-    /// `north` and `up` metres per second.
+const KMH_PER_MPS: f64 = 3.6;
+
+impl HorizontalVelocity {
+    /// The horizontal velocity whose local east and north components are
+    /// `east` and `north` metres per second.
     ///
-    /// - The speeds are converted to km/h and capped at the type maxima, since
-    ///   a value above them cannot be sent.
-    /// - `bearing` is the horizontal direction of travel, clockwise from North,
-    ///   rounded to a whole degree in 0..=359. It is 0 when there is no
-    ///   horizontal motion.
-    /// - `vDirection` is `UPWARD` for `up >= 0` (so a level target reports
-    ///   `vSpeed` 0 and `UPWARD`), `DOWNWARD` otherwise.
+    /// - `hSpeed` is converted to km/h and capped at 2047, since a value above
+    ///   it cannot be sent.
+    /// - `bearing` is the direction of travel, clockwise from North, rounded to
+    ///   a whole degree in 0..=359. It is 0 when there is no motion.
     ///
     /// `None` when a component is not finite: there is no velocity to report.
-    pub fn from_enu_mps(east: f64, north: f64, up: f64) -> Option<Self> {
-        if !(east.is_finite() && north.is_finite() && up.is_finite()) {
+    pub fn from_en_mps(east: f64, north: f64) -> Option<Self> {
+        if !(east.is_finite() && north.is_finite()) {
             return None;
         }
-        const KMH_PER_MPS: f64 = 3.6;
-        let horizontal = east.hypot(north);
-        let bearing = if horizontal == 0.0 {
+        let speed = east.hypot(north);
+        let bearing = if speed == 0.0 {
             0
         } else {
             let deg = east.atan2(north).to_degrees().rem_euclid(360.0).round();
@@ -189,7 +200,29 @@ impl HorizontalWithVerticalVelocity {
             (deg as u16) % 360
         };
         Some(Self {
-            h_speed: (horizontal * KMH_PER_MPS).min(MAX_HORIZONTAL_SPEED_KMH),
+            h_speed: (speed * KMH_PER_MPS).min(MAX_HORIZONTAL_SPEED_KMH),
+            bearing,
+        })
+    }
+}
+
+impl HorizontalWithVerticalVelocity {
+    /// The velocity whose local east, north and up components are `east`,
+    /// `north` and `up` metres per second.
+    ///
+    /// - `hSpeed` and `bearing` are [`HorizontalVelocity::from_en_mps`]'s.
+    /// - `vSpeed` is converted to km/h and capped at 255.
+    /// - `vDirection` is `UPWARD` for `up >= 0` (so a level target reports
+    ///   `vSpeed` 0 and `UPWARD`), `DOWNWARD` otherwise.
+    ///
+    /// `None` when a component is not finite: there is no velocity to report.
+    pub fn from_enu_mps(east: f64, north: f64, up: f64) -> Option<Self> {
+        if !up.is_finite() {
+            return None;
+        }
+        let HorizontalVelocity { h_speed, bearing } = HorizontalVelocity::from_en_mps(east, north)?;
+        Some(Self {
+            h_speed,
             bearing,
             v_speed: (up.abs() * KMH_PER_MPS).min(MAX_VERTICAL_SPEED_KMH),
             v_direction: if up >= 0.0 {

@@ -208,18 +208,21 @@ pub mod lcs_qos_class {
     pub const ASSURED: &str = "ASSURED";
 }
 
-/// Derive a TS 29.571 `VelocityEstimate` (`HorizontalVelocity`) from two
-/// successive fixes (#104).
+/// Derive a TS 29.572 `VelocityEstimate` (§6.1.6.2.17), as a
+/// `HorizontalVelocity` (§6.1.6.2.18), from two successive fixes (#104).
 ///
 /// Returns `None` when it is **not derivable** — no previous fix, a non-positive
 /// time delta, or an implausible speed — which is the honest answer for a single
 /// position fix. The solvers here produce position only (no Doppler), so two
 /// fixes are the sole basis for a velocity in this LMF, and saying so is better
-/// than reporting a fabricated zero.
+/// than reporting a fabricated zero. The fixes carry no altitude, so there is
+/// no vertical velocity to report and the horizontal alternative is the honest
+/// one.
 ///
-/// `hSpeed` is metres per second over the great-circle distance; `bearing` is the
-/// initial azimuth in degrees clockwise from true north, which is what
-/// `HorizontalVelocity` means.
+/// #2467: `hSpeed` is in **kilometres per hour**, as TS 29.572 defines it (it was
+/// metres per second, 3.6 times too low), rounded to 0.1 km/h; `bearing` is the
+/// initial azimuth in whole degrees clockwise from true north. Nothing else is
+/// sent: the `velocityType` member lmfd used to add is not in the schema.
 pub fn derive_velocity(
     prev_lat: f64,
     prev_lon: f64,
@@ -227,14 +230,14 @@ pub fn derive_velocity(
     lat: f64,
     lon: f64,
     ts: u64,
-) -> Option<serde_json::Value> {
+) -> Option<nextgcore_sbi::gad::HorizontalVelocity> {
     let dt = ts.checked_sub(prev_ts)? as f64;
     if dt <= 0.0 {
         return None;
     }
     // Great-circle distance (haversine) on a spherical earth. The error against
     // WGS-84 is well under a percent, and a velocity reported to the nearest
-    // 0.1 m/s does not need an ellipsoidal geodesic.
+    // 0.1 km/h does not need an ellipsoidal geodesic.
     const EARTH_RADIUS_M: f64 = 6_371_000.0;
     let (phi1, phi2) = (prev_lat.to_radians(), lat.to_radians());
     let dphi = phi2 - phi1;
@@ -246,17 +249,19 @@ pub fn derive_velocity(
     if !speed.is_finite() || speed > 280.0 {
         return None;
     }
-    // Initial bearing, normalised to 0..360.
+    // Initial bearing (radians clockwise from north), split into the east and
+    // north components the shared conversion takes.
     let y = dlambda.sin() * phi2.cos();
     let x = phi1
         .sin()
         .mul_add(-(phi2.cos() * dlambda.cos()), phi1.cos() * phi2.sin());
-    let bearing = (y.atan2(x).to_degrees() + 360.0) % 360.0;
-    Some(serde_json::json!({
-        "hSpeed": (speed * 10.0).round() / 10.0,
-        "bearing": bearing.round() as u32,
-        "velocityType": "HORIZONTAL",
-    }))
+    let bearing = y.atan2(x);
+    let mut v = nextgcore_sbi::gad::HorizontalVelocity::from_en_mps(
+        speed * bearing.sin(),
+        speed * bearing.cos(),
+    )?;
+    v.h_speed = (v.h_speed * 10.0).round() / 10.0;
+    Some(v)
 }
 
 /// `PlmnId` (TS 29.571).
