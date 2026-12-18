@@ -15,6 +15,8 @@ fn specs() -> &'static [DemoSpec] {
     &[
         #[cfg(feature = "demo-d443a-edge-budget")]
         crate::edge_budget::DEMO_SPEC,
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        crate::compute_upf::DEMO_SPEC,
     ]
 }
 
@@ -42,6 +44,10 @@ pub fn render_with(active: &ActiveDemos) -> String {
     #[cfg(feature = "demo-d443a-edge-budget")]
     if active.is_active(crate::edge_budget::DEMO_KEY) {
         out.push_str(&crate::edge_budget::render_metrics());
+    }
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    if active.is_active(crate::compute_upf::DEMO_KEY) {
+        out.push_str(&crate::compute_upf::render_metrics());
     }
     out
 }
@@ -82,7 +88,41 @@ mod tests {
     #[cfg(feature = "demo-d443a-edge-budget")]
     #[test]
     fn the_d443a_build_registers_it() {
+        #[cfg(not(feature = "demo-d443f-compute-upf"))]
         assert_eq!(registry().keys(), vec![crate::edge_budget::DEMO_KEY]);
+        // nextgsim#476: d443f builds on d443a, so its build registers both.
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        assert_eq!(
+            registry().keys(),
+            vec![crate::edge_budget::DEMO_KEY, crate::compute_upf::DEMO_KEY]
+        );
+    }
+
+    /// nextgsim#476: with d443a and d443f on, the shared family names both, then
+    /// each demo's families follow, d443a's first.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[test]
+    fn active_d443a_and_d443f_get_one_shared_family_then_each_their_own() {
+        let _l = crate::edge_budget::lock_for_test();
+        let on = active(
+            "demo: {enabled: true, d443a-edge-budget: {enabled: true, mode: static}, \
+             d443f-compute-upf: {enabled: true, mode: colocated-eas}}",
+        );
+        let body = render_with(&on);
+        assert_eq!(body.matches("# TYPE nextg_demo_enabled").count(), 1);
+        assert!(body
+            .contains("nextg_demo_enabled{demo=\"d443f-compute-upf\",mode=\"colocated-eas\"} 1"));
+        let a = body
+            .find("# TYPE eees_d443a_qos_mon_subscribed")
+            .expect("d443a's families");
+        let f = body
+            .find("# TYPE eees_d443f_edn_total")
+            .expect("d443f's family");
+        assert!(a < f, "{body}");
+        // d443a alone: no d443f family.
+        let a_only =
+            active("demo: {enabled: true, d443a-edge-budget: {enabled: true, mode: static}}");
+        assert!(!render_with(&a_only).contains("eees_d443f_edn_total"));
     }
 
     /// The body is the shared family followed by the demo's own, which is what
