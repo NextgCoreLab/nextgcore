@@ -1,0 +1,81 @@
+# Demo d443f-compute-upf (nextgsim#476): smfd picks the UPF of a new PDU session
+# by its Load Control Information, into which each upfd folds the compute load
+# of the EAS co-located behind it; eesd keeps the EEC's EAS on the data network
+# of the UPF the session took. Over the demo-OFF base. Run with
+#   k8s/demo-check.sh d443f-compute-upf colocated-eas
+#   k8s/demo-check.sh d443f-compute-upf sessions
+#   k8s/demo-check.sh d443f-compute-upf off
+#
+#   Deployment  UPF  data network (in the pod)  EAS (sidecar)        load file
+#   upf         A    dn-a 10.61.0.0/24          eas-a 10.61.0.11     emptyDir
+#   upf-b       B    dn-b 10.62.0.0/24          eas-b 10.62.0.11     emptyDir
+#
+#   toggles.yaml          upf.yaml smf.yaml ees.yaml eas.yaml get the run's
+#                         mode; ees.yaml eas.yaml ue.yaml also get D443A's
+#                         `static` (the plan: eesd requires d443a-edge-budget).
+#   core-configs.yaml     nrf.yaml (CCA trust) and upf.yaml with upf.d443f (the
+#                         load file each upfd reads, read-only).
+#   upf-b.yaml            UPF B: the base UPF Deployment as the 5G profile
+#                         renders it, under its own name and label.
+#   upf-pods.yaml         headless upf-a-pods / upf-b-pods: the UPF pod IPs,
+#                         which eesd's edn_policy resolves (every 10 s) to map a
+#                         request's source to its data network, and smfd's pool.
+#   eas.yaml, patches/upf-eas.yaml  the one-EAS she-eas sidecar of each UPF pod
+#                         (the dn bridge, one network namespace, nr-she-eas as
+#                         its own uid writing the load file) and the read-only
+#                         load mount of each upfd.
+#   patches/upf-a.yaml, patches/upf-b.yaml  each UPF's EAS line and
+#                         certificate files; UPF A's NAT exclusion and
+#                         certificate volume (upf-b.yaml has UPF B's).
+#   patches/smf-upf-pool.yaml  smfd's UPF pool, B first (UPF_PFCP_ADDR).
+#   ees.yaml              eesd (static ranking, no smf_uri, edn_policy) and the
+#                         labelled stand-in EES profile at the NRF.
+#   ue-eec.yaml, patches/ue-eec.yaml  the demo UE's eec: block (eass eas-a,
+#                         eas-b) and RUST_LOG=info, so nr-ue's own
+#                         "PDU Session ... established with IP" line is logged.
+#   ue-tenant.yaml        the tenant UE (IMSI 999700000000002, seeded with the
+#                         default UE's K/OPc), scaled from 0 by the scenario.
+#   nrf-cca*.yaml         the NRF's CCA trusted-key directory.
+#
+# Both UPFs share nextgcore-configs' upf.yaml: they bind 0.0.0.0 and the load
+# file is at the same path in each pod. With ENABLE_DATAPLANE=true the profile
+# swaps both (PROFILE_DATAPLANE_DEPLOYMENT="upf upf-b").
+#
+# ClusterIP only: the ees Service and the two headless UPF Services are the
+# additions. The EASes publish nothing: each is reachable from UEs through its
+# own UPF only (its dn is a bridge inside that UPF's pod).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - toggles.yaml
+  - ees.yaml
+  - eas.yaml
+  - upf-b.yaml
+  - upf-pods.yaml
+  - ue-eec.yaml
+  - ue-tenant.yaml
+  - nrf-cca.yaml
+patches:
+  - path: core-configs.yaml
+  - path: nrf-cca-mount.yaml
+  - path: patches/smf-upf-pool.yaml
+  # Both UPF Deployments (a regex on the name, anchored by kustomize); first,
+  # so the per-UPF patches below merge into the she-eas container it adds.
+  - path: patches/upf-eas.yaml
+    target:
+      kind: Deployment
+      name: upf|upf-b
+  - path: patches/upf-a.yaml
+    target:
+      kind: Deployment
+      name: upf
+  - path: patches/upf-b.yaml
+    target:
+      kind: Deployment
+      name: upf-b
+  - path: patches/ue-eec.yaml
+    target:
+      kind: Deployment
+      name: ue

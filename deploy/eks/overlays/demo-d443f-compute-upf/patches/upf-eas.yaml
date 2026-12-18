@@ -1,0 +1,96 @@
+# The one-EAS she-eas sidecar of each UPF pod (nextgsim#476; eas.yaml says
+# what it builds), applied to both `upf` and `upf-b`. Appended (JSON patch
+# `/-`) so the UPF stays containers[0], which deploy-eks.sh's data-plane swap
+# and demo-check.sh's /metrics scrape address by index. What differs per UPF
+# (its EAS's line and certificate files, the NAT exclusion, the nf-tls-eas
+# volume) is in patches/upf-a.yaml and patches/upf-b.yaml, applied after this.
+#
+# The load file: the EAS writes /run/d443f/eas/eas-load (nr-she-eas
+# --load-file) on an emptyDir of the pod; upfd mounts the same emptyDir
+# read-only and reads the file (upf.yaml upf.d443f.eas_load_file). The EAS makes
+# the `eas` directory itself, as its own uid, and refuses to start if it
+# exists already. The data-plane swap keeps this mount (deploy-eks.sh).
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: d443f-load
+    mountPath: /run/d443f
+    readOnly: true
+# No service-account token in the pod: nothing in it calls the API server.
+- op: add
+  path: /spec/template/spec/automountServiceAccountToken
+  value: false
+- op: add
+  path: /spec/template/spec/containers/-
+  value:
+    name: she-eas
+    # The demo UE image: nr-she-eas, iproute2 (ip), iptables, setpriv.
+    # deploy-eks.sh rewrites the name.
+    image: nextgsim-ue:latest
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - printf '%s\n' "${D443F_SIDECAR_SH}" >/tmp/d443f-sidecar.sh && exec sh /tmp/d443f-sidecar.sh
+    env:
+      - name: D443F_SIDECAR_SH
+        valueFrom:
+          configMapKeyRef:
+            name: d443f-eas
+            key: sidecar.sh
+      - name: D443F_EAS_YAML
+        valueFrom:
+          configMapKeyRef:
+            name: d443f-eas
+            key: eas.yaml
+      - name: RUST_LOG
+        value: info
+      # Plain log lines (tracing-subscriber honours NO_COLOR; it survives
+      # ip netns exec and setpriv).
+      - name: NO_COLOR
+        value: "1"
+      # The EAS dials the NRF (eas.yaml oauth2.nrf) over TLS (#1617) at its
+      # cluster FQDN; nrf.crt names DNS:nrf.
+      - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+        value: nrf
+    # Not privileged: every capability dropped, then the four D443A's sidecar
+    # holds (operator-approved 2026-11-16) for its root shell:
+    #   NET_ADMIN  the bridge, veth, addresses, routes, iptables;
+    #   SYS_ADMIN  `ip netns add` / `ip netns exec` (the EAS's namespace);
+    #   SETUID, SETGID  setpriv's drop to the EAS's own uid (65531 / 65532).
+    # No CHOWN: the EAS makes its own key, JWK and load directories as itself.
+    # nr-she-eas runs as its own uid with no capabilities and no_new_privs; its
+    # listeners bind 8620 and 9471 (>= 1024).
+    securityContext:
+      privileged: false
+      allowPrivilegeEscalation: false
+      runAsUser: 0
+      seccompProfile:
+        type: RuntimeDefault
+      capabilities:
+        drop: [ALL]
+        add:
+          - NET_ADMIN
+          - SYS_ADMIN
+          - SETUID
+          - SETGID
+    volumeMounts:
+      - name: nf-tls-eas
+        mountPath: /etc/nextgcore/certs
+        readOnly: true
+      - name: d443f-load
+        mountPath: /run/d443f
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 1000m
+        memory: 256Mi
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: d443f-load
+    emptyDir:
+      medium: Memory
+      sizeLimit: 1Mi

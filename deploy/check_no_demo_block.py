@@ -62,6 +62,9 @@ REF_ALLOW = [
     # them (CI only); they ship nothing.
     'docker/rust/check-demo-nets.sh',
     'docker/rust/test-compose-render-configs.sh',
+    # nextgsim#476: reads the D443F stack's UE log filters to check them (CI
+    # only); ships nothing.
+    'docker/rust/check-d443f-ue-log.py',
 ]
 
 # `demo:` as a YAML mapping key (optionally quoted) at the start of a line, or

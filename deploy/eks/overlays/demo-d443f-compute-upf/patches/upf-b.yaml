@@ -1,0 +1,28 @@
+# UPF B's EAS of demo d443f-compute-upf (nextgsim#476), as patches/upf-a.yaml
+# sets UPF A's. Applied after patches/upf-eas.yaml, which adds the she-eas
+# container; upf-b.yaml holds the rest of UPF B.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf-b
+spec:
+  template:
+    spec:
+      containers:
+        # Listed first, unchanged: a strategic merge orders the list as the
+        # patch does, and the UPF must stay containers[0] (deploy-eks.sh's
+        # data-plane swap, demo-check.sh's /metrics scrape).
+        - name: upf
+        # Its EAS (eas.yaml's sidecar.sh) and that EAS's certificate files: the
+        # sidecar's shell hands the key to the EAS on stdin, so the EAS's own
+        # NEXTGCORE_NRF_TLS_CLIENT_KEY is its 0700 copy (sidecar.sh).
+        - name: she-eas
+          env:
+            - name: D443F_EAS_LINE
+              value: "eas-b 10.62.0.11 10.62.0 10 50 6b1d7e3c-0000-4000-8000-0000000476a2 65532"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/eas-b.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/eas-b.key

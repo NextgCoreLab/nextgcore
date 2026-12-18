@@ -1,0 +1,37 @@
+# The two UPFs' pod IPs by name (nextgsim#476). Headless, so a lookup returns
+# the Ready pod's own address, never a VIP: eesd's edn_policy maps the source
+# address of an EEC request (the UPF pod, which masquerades the UE's traffic
+# toward the pod network) to that UPF's data network, and refuses a source that
+# resolves to a VIP. smfd's pool (patches/smf-upf-pool.yaml) names them too.
+# No port is published; the ports are named for readability only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: upf-a-pods
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: upf
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: upf-b-pods
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: upf-b
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP

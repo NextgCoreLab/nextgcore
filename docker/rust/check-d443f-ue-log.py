@@ -20,6 +20,12 @@ the way tracing-subscriber's EnvFilter (and env_logger) do:
 Each target in TARGETS must be enabled at INFO. --self-test evaluates planted
 filters first (D443A's among them), so a check that silently stopped
 matching fails.
+
+--render FILE checks the kind overlay instead (deploy/eks/overlays/
+demo-d443f-compute-upf rendered by kubectl kustomize): the RUST_LOG of the
+`ue` container of the Deployments ue and ue-tenant.
+
+Usage: check-d443f-ue-log.py [--self-test | --render FILE]
 """
 import json
 import os
@@ -29,6 +35,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMPOSE = 'docker-compose.demo-d443f.yml'
 UE_SERVICES = ('ue', 'ue-tenant')
+UE_DEPLOYMENTS = ('ue', 'ue-tenant')
 # The targets whose INFO lines the demo reads from the UEs: nr-ue's own
 # `PDU Session ... established with IP` line and the EEC client's job lines.
 TARGETS = ('nr_ue', 'nextgsim_ue')
@@ -113,11 +120,44 @@ def self_test():
     return 0
 
 
+def judge(where, spec):
+    """Print the verdict on one UE's RUST_LOG; 0 when it admits every target."""
+    if spec is None:
+        print('check-d443f-ue-log: %s: RUST_LOG is not set' % where)
+        return 1
+    why = problems(spec)
+    if why:
+        print('check-d443f-ue-log: %s: RUST_LOG=%r: %s' % (where, spec, '; '.join(why)))
+        return 1
+    print('check-d443f-ue-log: %s: RUST_LOG=%r admits %s at info'
+          % (where, spec, ', '.join(TARGETS)))
+    return 0
+
+
+def check_render(path):
+    import yaml  # only here: the compose check needs no PyYAML
+    deps = {d['metadata']['name']: d for d in yaml.safe_load_all(open(path))
+            if isinstance(d, dict) and d.get('kind') == 'Deployment'}
+    rc = 0
+    for name in UE_DEPLOYMENTS:
+        cs = [c for c in (((deps.get(name) or {}).get('spec') or {}).get('template') or {})
+              .get('spec', {}).get('containers') or [] if c.get('name') == 'ue']
+        if len(cs) != 1:
+            print('check-d443f-ue-log: %s: no Deployment %s with one container ue' % (path, name))
+            rc = 1
+            continue
+        env = {e.get('name'): e.get('value') for e in cs[0].get('env') or []}
+        rc |= judge('Deployment/%s' % name, env.get('RUST_LOG'))
+    return rc
+
+
 def main(argv):
     if argv[1:] == ['--self-test']:
         return self_test()
+    if len(argv) == 3 and argv[1] == '--render':
+        return check_render(argv[2])
     if argv[1:]:
-        print('usage: check-d443f-ue-log.py [--self-test]', file=sys.stderr)
+        print('usage: check-d443f-ue-log.py [--self-test | --render FILE]', file=sys.stderr)
         return 2
     env = dict(os.environ, COMPOSE_PROFILES='*')
     model = json.loads(subprocess.run(
@@ -130,18 +170,7 @@ def main(argv):
             print('check-d443f-ue-log: %s: no service %s' % (COMPOSE, name))
             rc = 1
             continue
-        spec = (services[name].get('environment') or {}).get('RUST_LOG')
-        if spec is None:
-            print('check-d443f-ue-log: %s: RUST_LOG is not set' % name)
-            rc = 1
-            continue
-        why = problems(spec)
-        if why:
-            print('check-d443f-ue-log: %s: RUST_LOG=%r: %s' % (name, spec, '; '.join(why)))
-            rc = 1
-        else:
-            print('check-d443f-ue-log: %s: RUST_LOG=%r admits %s at info'
-                  % (name, spec, ', '.join(TARGETS)))
+        rc |= judge(name, (services[name].get('environment') or {}).get('RUST_LOG'))
     return rc
 
 

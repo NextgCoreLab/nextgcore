@@ -21,13 +21,25 @@ the YAML lines it adds at the config root):
     >     enabled: true
     >     mode: <DEMO_MODE>
 
+A demo built on another one (nextgsim#476's d443f-compute-upf runs D443A's EES
+ranking, EAS and EEC client in D443A's `static` mode) names it in an optional
+`requires` entry, one line per required demo:
+
+    requires: |
+      d443a-edge-budget=static ees.yaml eas.yaml ue.yaml
+
+Each listed target also gets `<required key>: {enabled: true, mode: <mode>}`
+under the same `demo:` (a target may be in `requires` only, as ue.yaml is). The
+required mode is fixed by the overlay; the run's mode is the demo's own.
+
 The mode is a run parameter, not part of the overlay, so one overlay serves every
 mode (k8s/demo-check.sh <key> <mode>). The toggles ConfigMap itself is removed
 from the render: it is input to this step, not something the cluster needs.
 
 DEMO_MODE=off (k8s/demo-check.sh <key> off) is the demo's own demo-off arm: the
 overlay's topology and images, but no target gets a block, so the run is the
-base core on that topology. The render must then hold no `demo:` key anywhere,
+base core on that topology (no required demo either). The render must then hold
+no `demo:` key anywhere,
 as for the demo-off base overlay. No demo can register a mode named
 `off`: nextgcore-demo's and nextgsim-demo's DemoRegistry refuse it.
 
@@ -106,19 +118,42 @@ def apply(docs, overlay, key, mode):
         fail(f'DEMO_MODE={mode!r} must be set and [a-z0-9-]+')
     if not targets:
         fail(f'{TOGGLES} names no targets')
-    extra = set(data) - {'key', 'targets'}
+    extra = set(data) - {'key', 'targets', 'requires'}
     if extra:
-        fail(f'{TOGGLES} has unknown data keys {sorted(extra)} (expected key, targets)')
+        fail(f'{TOGGLES} has unknown data keys {sorted(extra)} '
+             f'(expected key, targets, requires)')
+    # target -> {demo key: mode}, the run's demo first.
+    blocks = {t: {tkey: mode} for t in targets}
+    for line in str(data.get('requires', '')).splitlines():
+        words = line.split()
+        if not words:
+            continue
+        rkey, sep, rmode = words[0].partition('=')
+        if not sep or not NAME.match(rkey) or not NAME.match(rmode):
+            fail(f'{TOGGLES} requires line {line.strip()!r} is not '
+                 f'<key>=<mode> <target>...')
+        if rkey == tkey:
+            fail(f'{TOGGLES} requires the overlay\'s own key {tkey!r}')
+        if rmode == 'off':
+            fail(f'{TOGGLES} requires {rkey} in mode off: drop the line instead')
+        if len(words) < 2:
+            fail(f'{TOGGLES} requires {rkey} for no target')
+        for t in words[1:]:
+            if rkey in blocks.setdefault(t, {}):
+                fail(f'{TOGGLES} requires {rkey} twice for {t}')
+            blocks[t][rkey] = rmode
 
     if mode == 'off':
-        for target in targets:
+        for target in blocks:
             if sum(target in (cm.get('data') or {}) for cm in configmaps) != 1:
                 fail(f'target {target} is not in exactly 1 ConfigMap')
         assert_no_demo_block(configmaps, f'{overlay} DEMO_MODE=off')
         return [d for d in docs if d not in toggles]
 
-    block = {'enabled': True, tkey: {'enabled': True, 'mode': mode}}
-    for target in targets:
+    for target, demos in blocks.items():
+        block = {'enabled': True}
+        for k, m in demos.items():
+            block[k] = {'enabled': True, 'mode': m}
         owners = [cm for cm in configmaps if target in (cm.get('data') or {})]
         if len(owners) != 1:
             fail(f'target {target} is in {len(owners)} ConfigMaps, expected exactly 1')
@@ -191,6 +226,34 @@ def self_test():
     refused(planted + [tog], 'demo-d1-x', 'd1-x', 'off', 'DEMO_MODE=off render has a demo: block')
     refused(fresh(bad_target), 'demo-d1-x', 'd1-x', 'off', 'not in exactly 1 ConfigMap')
     refused(fresh(tog), 'demo-d1-x', 'd1-y', 'off', 'does not match')
+
+    # requires (nextgsim#476): fixed blocks of another demo, on its own targets
+    # too (smf.yaml gets only the required one), never in DEMO_MODE=off.
+    req = dict(tog, data={'key': 'd1-x', 'targets': 'amf.yaml gnb.yaml',
+                          'requires': 'd0-base=static amf.yaml smf.yaml\n'})
+    out = apply(fresh(req), 'demo-d1-x', 'd1-x', 'closed-loop')
+    cfg = {d['metadata']['name']: d['data'] for d in out}
+    assert yaml.safe_load(cfg['nextgcore-configs']['amf.yaml'])['demo'] == {
+        'enabled': True, 'd1-x': {'enabled': True, 'mode': 'closed-loop'},
+        'd0-base': {'enabled': True, 'mode': 'static'}}
+    assert yaml.safe_load(cfg['nextgcore-configs']['smf.yaml'])['demo'] == {
+        'enabled': True, 'd0-base': {'enabled': True, 'mode': 'static'}}
+    assert yaml.safe_load(cfg['nextgsim-configs']['gnb.yaml'])['demo'] == want
+    assert apply(fresh(req), 'demo-d1-x', 'd1-x', 'off') == fresh(), \
+        'DEMO_MODE=off must not add a required demo either'
+
+    def req_tog(line):
+        return dict(tog, data={'key': 'd1-x', 'targets': 'amf.yaml', 'requires': line})
+    refused(fresh(req_tog('d0-base amf.yaml')), 'demo-d1-x', 'd1-x', 'a', 'is not <key>=<mode>')
+    refused(fresh(req_tog('d0-base=Static amf.yaml')), 'demo-d1-x', 'd1-x', 'a', 'is not <key>=<mode>')
+    refused(fresh(req_tog('d1-x=static smf.yaml')), 'demo-d1-x', 'd1-x', 'a', "overlay's own key")
+    refused(fresh(req_tog('d0-base=off smf.yaml')), 'demo-d1-x', 'd1-x', 'a', 'in mode off')
+    refused(fresh(req_tog('d0-base=static')), 'demo-d1-x', 'd1-x', 'a', 'for no target')
+    refused(fresh(req_tog('d0-base=static smf.yaml\nd0-base=dyn smf.yaml')),
+            'demo-d1-x', 'd1-x', 'a', 'twice for smf.yaml')
+    refused(fresh(req_tog('d0-base=static nope.yaml')), 'demo-d1-x', 'd1-x', 'a', 'in 0 ConfigMaps')
+    refused(fresh(req_tog('d0-base=static nope.yaml')), 'demo-d1-x', 'd1-x', 'off',
+            'not in exactly 1 ConfigMap')
     print('demo_toggles self-test ok')
     return 0
 

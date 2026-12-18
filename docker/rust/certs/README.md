@@ -104,8 +104,9 @@ service pins the same value (#2331). An AMF releases a PDU session on its SMF's
 word (the `3gpp-Sbi-Producer-Id`, #2312), so no two stacks run their SMF under
 one ID: `docker-compose.yml` (and its overlays) uses the `smf` row's,
 `docker-compose.demo-n2ho.yml` `6b1d7e3c-0456-...`, `docker-compose.demo-d443a.yml`
-`6b1d7e3c-d443-...` and `docker-compose.demo-d445a.yml` `6b1d7e3c-d445-...`
-(each `-4000-8000-0000000005f0`). `check-nf-identities.py` refuses a pin that is
+`6b1d7e3c-d443-...`, `docker-compose.demo-d445a.yml` `6b1d7e3c-d445-...` and
+`docker-compose.demo-d443f.yml` `6b1d7e3c-d44f-...` (each
+`-4000-8000-0000000005f0`). `check-nf-identities.py` refuses a pin that is
 not the stack's ID for its row, and two stacks with one SMF ID. At run time
 `compose-tls-init.sh` refuses, before it issues anything, an `SBI_TLS_IDS` that
 names a row twice or no row, or gives a row an ID another row holds (#2412):

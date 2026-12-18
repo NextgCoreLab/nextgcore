@@ -1,0 +1,46 @@
+# UPF A of demo d443f-compute-upf (nextgsim#476): the base `upf` Deployment,
+# with what upf-b.yaml sets for UPF B. Kept the base name: deploy-eks.sh's
+# data-plane swap and demo-check.sh's /metrics scrape address `upf`. Applied
+# after patches/upf-eas.yaml, which adds the she-eas container.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf
+spec:
+  template:
+    spec:
+      containers:
+        - name: upf
+          env:
+            # No source NAT toward its own dn (#1455): eas-a sees the UE's
+            # 10.45.0.0/16 address.
+            - name: UPF_NAT_EXCLUDE
+              value: 10.61.0.0/24
+            # The session ceiling the LCI occupancy is a share of (the plan's
+            # 10). An env setting, not --max-sessions: the data-plane swap runs
+            # wrapper.sh, which takes no flags.
+            - name: UPF_MAX_SESSIONS
+              value: "10"
+        # Its EAS (eas.yaml's sidecar.sh) and that EAS's certificate files: the
+        # sidecar's shell hands the key to the EAS on stdin, so the EAS's own
+        # NEXTGCORE_NRF_TLS_CLIENT_KEY is its 0700 copy (sidecar.sh).
+        - name: she-eas
+          env:
+            - name: D443F_EAS_LINE
+              value: "eas-a 10.61.0.11 10.61.0 10 50 6b1d7e3c-0000-4000-8000-0000000476a1 65531"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/eas-a.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/eas-a.key
+      volumes:
+        # eas-a's own certificate (#1617), Secret nf-tls-eas-a: the key 0400 to
+        # the sidecar's root shell, which hands it to the EAS on stdin.
+        - name: nf-tls-eas
+          secret:
+            secretName: nf-tls-eas-a
+            items:
+              - {key: ca.crt, path: ca.crt, mode: 0444}
+              - {key: eas-a.crt, path: eas-a.crt, mode: 0444}
+              - {key: eas-a.key, path: eas-a.key, mode: 0400}

@@ -1073,17 +1073,20 @@ jobs:
       - name: The D443F UEs log their PDU session at info (nextgsim#476)
         # The demo's evidence names the UE's address from nr-ue's own INFO line
         # (target nr_ue), which D443A's UE filter (info,nr_ue=warn,...) hides.
-        # This evaluates each D443F UE's RUST_LOG as EnvFilter does; the
-        # self-test judges planted filters (D443A's among them) first.
+        # This evaluates each D443F UE's RUST_LOG as EnvFilter does, in the
+        # compose stack and in the kind overlay's render; the self-test judges
+        # planted filters (D443A's among them) first.
         working-directory: nextgcore/docker/rust
         run: |
           set -euo pipefail
           python3 check-d443f-ue-log.py --self-test
           python3 check-d443f-ue-log.py
+          kubectl kustomize ../../deploy/eks/overlays/demo-d443f-compute-upf > "$RUNNER_TEMP/d443f.yaml"
+          python3 check-d443f-ue-log.py --render "$RUNNER_TEMP/d443f.yaml"
       - name: Each demo stack runs on /24s of its own (#2337)
-        # docker-compose.demo-{n2ho,d443a,d445a}.yml take their /24s from
+        # docker-compose.demo-{n2ho,d443a,d445a,d443f}.yml take their /24s from
         # variables (DEMO_N2HO_NET; DEMO_D443A_NET and _DN_NET; DEMO_D445A_NET
-        # and _FL_NET; unset, today's). check-demo-nets.sh models two copies of
+        # and _FL_NET; DEMO_D443F_NET, _DN_A_NET and _DN_B_NET; unset, today's). check-demo-nets.sh models two copies of
         # each at once, with their own project names, /24s and tags: no shared
         # name, subnet or tag; no default /24 address in a model, in what its
         # `configs` service renders, or in a file it bind-mounts; every rendered

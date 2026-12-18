@@ -154,15 +154,18 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   kubectl get statefulset mongodb -n "${NAMESPACE}" -o json > "${LIVE_STS_JSON}" 2>/dev/null \
     || : > "${LIVE_STS_JSON}"
   : > "${LIVE_DP_JSON}"
-  if [[ -n "${PROFILE_DATAPLANE_DEPLOYMENT}" ]]; then
-    kubectl get deployment "${PROFILE_DATAPLANE_DEPLOYMENT}" -n "${NAMESPACE}" -o json \
+  # PROFILE_DATAPLANE_DEPLOYMENT may name several UPFs (nextgsim#476's two);
+  # the first one's live mode stands for all of them.
+  DATAPLANE_PRIMARY="${PROFILE_DATAPLANE_DEPLOYMENT%% *}"
+  if [[ -n "${DATAPLANE_PRIMARY}" ]]; then
+    kubectl get deployment "${DATAPLANE_PRIMARY}" -n "${NAMESPACE}" -o json \
       > "${LIVE_DP_JSON}" 2>/dev/null || : > "${LIVE_DP_JSON}"
   fi
   kubectl get deployment udm -n "${NAMESPACE}" -o json > "${LIVE_UDM_JSON}" 2>/dev/null \
     || : > "${LIVE_UDM_JSON}"
   LIVE_STORAGE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" storage "${LIVE_STS_JSON}")"
   LIVE_DATAPLANE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" dataplane "${LIVE_DP_JSON}" \
-    "${PROFILE_DATAPLANE_DEPLOYMENT:-upf}")"
+    "${DATAPLANE_PRIMARY:-upf}")"
   STORAGE_NOTE=""
   if [[ "${EPHEMERAL_STORAGE}" == "auto" ]]; then
     case "${LIVE_STORAGE}" in
@@ -183,8 +186,8 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   DATAPLANE_NOTE=""
   if [[ "${ENABLE_DATAPLANE}" == "auto" ]]; then
     case "${LIVE_DATAPLANE}" in
-      true)  ENABLE_DATAPLANE=true;  DATAPLANE_NOTE=" (auto: kept from the live ${PROFILE_DATAPLANE_DEPLOYMENT})" ;;
-      false) ENABLE_DATAPLANE=false; DATAPLANE_NOTE=" (auto: kept from the live ${PROFILE_DATAPLANE_DEPLOYMENT})" ;;
+      true)  ENABLE_DATAPLANE=true;  DATAPLANE_NOTE=" (auto: kept from the live ${DATAPLANE_PRIMARY})" ;;
+      false) ENABLE_DATAPLANE=false; DATAPLANE_NOTE=" (auto: kept from the live ${DATAPLANE_PRIMARY})" ;;
       *)     ENABLE_DATAPLANE=false; DATAPLANE_NOTE=" (auto: fresh install)" ;;
     esac
   fi
@@ -481,7 +484,8 @@ fi
 
 # Swap the control-plane-only UPF for the privileged variant. Done here rather
 # than in kustomization.yaml so the default stays safe and the opt-in is a
-# single explicit env var.
+# single explicit env var. PROFILE_DATAPLANE_DEPLOYMENT is a space-separated
+# list (demo d443f-compute-upf has two UPFs); each must be in the render.
 if [[ "${ENABLE_DATAPLANE}" == "true" && -n "${PROFILE_DATAPLANE_DEPLOYMENT}" ]]; then
   warn "data plane enabled: the UPF will run privileged with hostPath /dev/net/tun."
   warn "this requires a namespace at pod-security enforce=privileged and nodes"
@@ -498,10 +502,13 @@ patch = yaml.safe_load(open(sys.argv[1]))
 ps = patch['spec']['template']['spec']
 pc = ps['containers'][0]
 out = []
+names = sys.argv[3].split()
+swapped = set()
 for d in yaml.safe_load_all(open(sys.argv[2])):
     if not d:
         continue
-    if d.get('kind') == 'Deployment' and d['metadata']['name'] == sys.argv[3]:
+    if d.get('kind') == 'Deployment' and d['metadata']['name'] in names:
+        swapped.add(d['metadata']['name'])
         spec = d['spec']['template']['spec']
         spec['nodeSelector'] = ps['nodeSelector']
         # The variant's volumes win by name; the rest stay, because another
@@ -511,15 +518,27 @@ for d in yaml.safe_load_all(open(sys.argv[2])):
         spec['volumes'] = ps['volumes'] + [v for v in spec.get('volumes', [])
                                            if v['name'] not in own]
         c = spec['containers'][0]
+        # By index, so a patch that reordered the containers (a demo sidecar
+        # merged ahead of the UPF) must fail here, not swap the sidecar.
+        if c.get('name') != pc['name']:
+            sys.exit('%s: containers[0] is %r, not %r' % (d['metadata']['name'],
+                                                         c.get('name'), pc['name']))
         c['command'] = pc['command']
         # wrapper.sh takes no args; leaving the --no-dataplane args in place
         # would defeat the whole point of this variant.
         c.pop('args', None)
         c['securityContext'] = pc['securityContext']
-        c['volumeMounts'] = pc['volumeMounts']
+        # Likewise the mounts: the variant's win by path, the rest stay (demo
+        # d443f's read-only EAS load file, nextgsim#476).
+        mine = {m['mountPath'] for m in pc['volumeMounts']}
+        c['volumeMounts'] = pc['volumeMounts'] + [m for m in c.get('volumeMounts', [])
+                                                  if m['mountPath'] not in mine]
         c['readinessProbe'] = pc['readinessProbe']
         c.pop('livenessProbe', None)
     out.append(d)
+missing = [n for n in names if n not in swapped]
+if missing:
+    sys.exit('no Deployment %s in the render to swap' % ' '.join(missing))
 yaml.safe_dump_all(out, sys.stdout, default_flow_style=False)
 PY
   python3 "${SWAP_PY}" "${SCRIPT_DIR}/${PROFILE_DATAPLANE_PATCH}" "${RENDERED}" \

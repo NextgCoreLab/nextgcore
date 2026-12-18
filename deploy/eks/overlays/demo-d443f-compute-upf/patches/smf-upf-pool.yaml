@@ -1,0 +1,17 @@
+# smfd's UPF pool of demo d443f-compute-upf (nextgsim#476): both UPFs by their
+# headless Services (upf-pods.yaml), in the plan's order, B then A, as the
+# compose stack's D443F_UPF_ORDER default. A comma list of names smfd resolves
+# itself (UPF_PFCP_ADDR, #658).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf
+  namespace: nextg-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: smf
+          env:
+            - name: UPF_PFCP_ADDR
+              value: upf-b-pods.nextg-system.svc.cluster.local,upf-a-pods.nextg-system.svc.cluster.local

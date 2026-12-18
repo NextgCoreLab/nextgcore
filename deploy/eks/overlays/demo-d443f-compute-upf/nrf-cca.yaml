@@ -1,0 +1,11 @@
+# The NRF's CCA trusted-key directory (nextgsim#476). Empty at deploy: the
+# scenario generates no key here; each EAS sidecar and the UE's EEC make their
+# own CCA key pair, and only the public JWKs are put here; the kubelet syncs
+# them into the mounted directory, and the NRF re-reads it on an unknown issuer
+# (#187). No private key is in git.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443f-cca-trusted
+  namespace: nextg-system
+data: {}
