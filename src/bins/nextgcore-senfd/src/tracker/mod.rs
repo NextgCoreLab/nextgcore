@@ -1,0 +1,473 @@
+//! The SenF's multi-SenE object tracker (TS 23.137 §5.4.3; nextgsim#469 plan
+//! §5 item 5, §6 row C4, C4a1 of its split).
+//!
+//! TS 23.137 has the SenF aggregate the sensing data of several SenEs into
+//! per-object results with one Object Id (§5.4.3, `23137-k00.txt` l.315). This
+//! module is that aggregation, as platform code (#2438): it is not behind the
+//! demo feature. It has no HTTP and no clock of its own. Its input is the
+//! detections of sen2/v0 reports (`docs/sen2-v0.md`), already validated and
+//! converted to the plain types below by the SEN2 routes (C3c); its output is
+//! the confirmed objects, with their Object Ids, positions, velocities and 95 %
+//! ellipsoids, which Nsenf's notifications carry (C4b).
+//!
+//! **Design** (the plan's, unchanged; plan §11 q11 keeps it):
+//! - a constant-velocity extended Kalman filter per track in the shared ENU
+//!   frame, updated with each SenE's polar measurement (range, azimuth,
+//!   elevation) through the linearised model ([`ekf`]);
+//! - **one track set for every SenE**: a report is one scan, and a track keeps
+//!   its Object Id when the object moves from one SenE's coverage to another's;
+//! - global nearest neighbour association with a χ² gate of 25 on the 3-dof
+//!   innovation ([`assign`]), confirmed tracks first, then tentative ones;
+//! - confirmation on 3 hits in the last 4 opportunities, where an opportunity
+//!   is a report from a SenE whose sensing range covers the track;
+//! - the 200 ms reorder buffer ([`reorder`]) in front of it, so arrival order
+//!   never changes the result;
+//! - the joint 3-D 95 % ellipsoid ([`ellipsoid`]).
+//!
+//! Nothing calls it yet: C4b wires it to SEN2 and Nsenf.
+
+#![cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C4b wires the tracker
+
+pub mod assign;
+pub mod ekf;
+pub mod ellipsoid;
+pub mod linalg;
+pub mod reorder;
+
+#[cfg(test)]
+mod tests;
+
+use ekf::Estimate;
+use ellipsoid::Ellipsoid95;
+use linalg::{M3, M6, V3};
+
+/// A Sensing Entity as its setup described it (`docs/sen2-v0.md` §3.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SenE {
+    /// `seneId`.
+    pub id: String,
+    /// `positionEnuM` as `[e, n, u]`, metres.
+    pub position_enu_m: V3,
+    /// `sensingRangeM`.
+    pub sensing_range_m: f64,
+}
+
+/// A detection's 1-σ values (`docs/sen2-v0.md` §4.2 `sigma`, the same shape as
+/// the setup's nominal `sigma`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sigma {
+    pub range_m: f64,
+    pub az_deg: f64,
+    pub el_deg: f64,
+    pub doppler_mps: Option<f64>,
+}
+
+/// One detection (`docs/sen2-v0.md` §4.2). `detectionId` is not carried: it
+/// is an index within its report and means nothing to the tracker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detection {
+    pub range_m: f64,
+    /// The bearing from north towards east, degrees.
+    pub az_deg: f64,
+    /// The elevation above the e-n plane, degrees.
+    pub el_deg: f64,
+    /// Carried for a later Doppler-aided gate; v0's tracker does not use it.
+    pub doppler_mps: Option<f64>,
+    pub sigma: Sigma,
+}
+
+/// One accepted report of an **active** SenE (`docs/sen2-v0.md` §4.1). An
+/// empty `detections` means "sensed nothing" and counts as a miss for every
+/// track in the SenE's coverage, so the caller must never pass an IDLE poll.
+/// The SenE is the session's description when the report was accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub sene: SenE,
+    pub seq: u64,
+    /// `tMs`: the measurement time, Unix-epoch ms.
+    pub t_ms: u64,
+    pub detections: Vec<Detection>,
+}
+
+/// The tracker's parameters. The defaults are the plan's (§5 item 5); C4a2's
+/// calibration records the values it ran with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackerConfig {
+    /// The association gate on the squared Mahalanobis distance (3 dof).
+    pub gate_d2: f64,
+    /// Confirm on `confirm_hits` hits in the last `confirm_window`
+    /// opportunities (3 of 4; `one-of-one` is 1 of 1).
+    pub confirm_hits: u32,
+    pub confirm_window: u32,
+    /// The white-noise acceleration spectral density on each axis, m²/s³.
+    /// 0.05 trades crossing-object swaps against coverage just after the
+    /// story's hover-to-cruise step (spec note's q sweep); C4a2's calibration
+    /// may re-tune it.
+    pub q_accel: f64,
+    /// The 1-σ velocity of a new track on each axis, m/s.
+    pub sigma_v_init: f64,
+    /// A confirmed track is deleted after this many consecutive misses.
+    pub max_misses: u32,
+    /// Any track is deleted when it had no detection for this long, ms.
+    pub max_coast_ms: u64,
+    /// The most tracks held (plan §7 item 10).
+    pub max_tracks: usize,
+}
+
+impl Default for TrackerConfig {
+    fn default() -> Self {
+        Self {
+            gate_d2: 25.0,
+            confirm_hits: 3,
+            confirm_window: 4,
+            q_accel: 0.05,
+            sigma_v_init: 5.0,
+            max_misses: 4,
+            max_coast_ms: 5_000,
+            max_tracks: 256,
+        }
+    }
+}
+
+/// The tracker's counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackerStats {
+    pub reports: u64,
+    /// Reports older than the last one processed (the reorder buffer prevents
+    /// them; this is the defensive count).
+    pub out_of_order: u64,
+    /// Reports whose SenE has a non-finite position or a non-positive or
+    /// non-finite sensing range (C3c refuses such a setup; this is the
+    /// defensive count).
+    pub invalid_reports: u64,
+    pub detections: u64,
+    /// Detections with a non-finite value or a non-positive range or σ.
+    pub invalid_detections: u64,
+    /// Detections that would have started a track beyond `max_tracks`.
+    pub tracks_refused: u64,
+    pub tracks_started: u64,
+    pub tracks_confirmed: u64,
+    pub tracks_deleted: u64,
+}
+
+/// What one report changed, for the caller's log lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportOutcome {
+    /// Object Ids confirmed by this report.
+    pub confirmed: Vec<u64>,
+    /// Object Ids whose tracks were deleted by this report.
+    pub lost: Vec<u64>,
+}
+
+/// A confirmed object's estimate at a given time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectEstimate {
+    pub object_id: u64,
+    /// The time of the estimate, Unix-epoch ms.
+    pub t_ms: u64,
+    /// The measurement time of the last detection the track used.
+    pub last_detection_ms: u64,
+    pub position_enu_m: V3,
+    pub velocity_enu_mps: V3,
+    /// The full state covariance (`[e, n, u, ve, vn, vu]`).
+    pub cov: M6,
+    pub ellipsoid: Ellipsoid95,
+}
+
+#[derive(Debug, Clone)]
+struct Track {
+    est: Estimate,
+    /// The time `est` is at.
+    t_ms: u64,
+    last_hit_ms: u64,
+    /// The last opportunities, newest in bit 0: 1 for a hit.
+    history: u32,
+    /// How many opportunities `history` holds (up to `confirm_window`).
+    opportunities: u32,
+    consecutive_misses: u32,
+    object_id: Option<u64>,
+}
+
+impl Track {
+    fn record(&mut self, hit: bool, window: u32) {
+        let mask = if window >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << window) - 1
+        };
+        self.history = ((self.history << 1) | u32::from(hit)) & mask;
+        self.opportunities = (self.opportunities + 1).min(window);
+        self.consecutive_misses = if hit { 0 } else { self.consecutive_misses + 1 };
+    }
+
+    fn hits(&self) -> u32 {
+        self.history.count_ones()
+    }
+
+    fn misses(&self) -> u32 {
+        self.opportunities - self.hits()
+    }
+}
+
+/// The multi-SenE tracker.
+#[derive(Debug)]
+pub struct Tracker {
+    cfg: TrackerConfig,
+    tracks: Vec<Track>,
+    next_object_id: u64,
+    last_t_ms: Option<u64>,
+    stats: TrackerStats,
+}
+
+fn valid(d: &Detection) -> bool {
+    let finite = [
+        d.range_m,
+        d.az_deg,
+        d.el_deg,
+        d.sigma.range_m,
+        d.sigma.az_deg,
+        d.sigma.el_deg,
+    ]
+    .iter()
+    .all(|x| x.is_finite());
+    finite
+        && d.range_m > 0.0
+        && d.sigma.range_m > 0.0
+        && d.sigma.az_deg > 0.0
+        && d.sigma.el_deg > 0.0
+}
+
+fn pos(est: &Estimate) -> V3 {
+    [est.x[0], est.x[1], est.x[2]]
+}
+
+fn dist(a: &V3, b: &V3) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+impl Tracker {
+    pub fn new(cfg: TrackerConfig) -> Self {
+        Self {
+            cfg,
+            tracks: Vec::new(),
+            next_object_id: 1,
+            last_t_ms: None,
+            stats: TrackerStats::default(),
+        }
+    }
+
+    pub fn config(&self) -> &TrackerConfig {
+        &self.cfg
+    }
+
+    pub fn stats(&self) -> TrackerStats {
+        self.stats
+    }
+
+    /// How many tracks are held, tentative and confirmed.
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Processes one report. Reports must come in non-decreasing `t_ms`, as the
+    /// reorder buffer releases them; an older one is counted and ignored.
+    pub fn process(&mut self, report: &Report) -> ReportOutcome {
+        let mut outcome = ReportOutcome::default();
+        if self.last_t_ms.is_some_and(|t| report.t_ms < t) {
+            self.stats.out_of_order += 1;
+            return outcome;
+        }
+        let s = &report.sene;
+        if !(s.position_enu_m.iter().all(|x| x.is_finite())
+            && s.sensing_range_m.is_finite()
+            && s.sensing_range_m > 0.0)
+        {
+            self.stats.invalid_reports += 1;
+            return outcome;
+        }
+        self.last_t_ms = Some(report.t_ms);
+        self.stats.reports += 1;
+        let t = report.t_ms;
+        let sene = report.sene.position_enu_m;
+
+        // 1. Tracks that coasted too long go.
+        let max_coast = self.cfg.max_coast_ms;
+        self.drop_tracks(&mut outcome, |tr| {
+            tr.last_hit_ms.saturating_add(max_coast) < t
+        });
+
+        // 2. Every track to the report's time.
+        for tr in &mut self.tracks {
+            let dt = (t - tr.t_ms) as f64 / 1000.0;
+            tr.est = ekf::predict(&tr.est, dt, self.cfg.q_accel);
+            tr.t_ms = t;
+        }
+
+        // 3. The report's usable measurements.
+        let mut meas: Vec<(V3, M3)> = Vec::with_capacity(report.detections.len());
+        for d in &report.detections {
+            self.stats.detections += 1;
+            if valid(d) {
+                meas.push(ekf::measurement(d));
+            } else {
+                self.stats.invalid_detections += 1;
+            }
+        }
+
+        // 4. Association: confirmed tracks first, then tentative ones, each
+        //    stage a global nearest neighbour over what is left.
+        let mut used = vec![false; meas.len()];
+        let mut hit = vec![false; self.tracks.len()];
+        for confirmed_stage in [true, false] {
+            let rows: Vec<usize> = (0..self.tracks.len())
+                .filter(|&i| self.tracks[i].object_id.is_some() == confirmed_stage)
+                .collect();
+            let cols: Vec<usize> = (0..meas.len()).filter(|&j| !used[j]).collect();
+            let mut inns = Vec::with_capacity(rows.len());
+            let mut cost = Vec::with_capacity(rows.len());
+            for &i in &rows {
+                let mut row_inn = Vec::with_capacity(cols.len());
+                let mut row_cost = Vec::with_capacity(cols.len());
+                for &j in &cols {
+                    let inn = ekf::innovation(&self.tracks[i].est, &meas[j].0, &meas[j].1, &sene);
+                    let c = inn
+                        .as_ref()
+                        .map(|n| n.d2)
+                        .filter(|&d2| d2 <= self.cfg.gate_d2);
+                    row_cost.push(c);
+                    row_inn.push(inn);
+                }
+                cost.push(row_cost);
+                inns.push(row_inn);
+            }
+            for (ri, ci) in assign::assign(&cost, cols.len()) {
+                let (i, j) = (rows[ri], cols[ci]);
+                if let Some(inn) = &inns[ri][ci] {
+                    let tr = &mut self.tracks[i];
+                    tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
+                    tr.last_hit_ms = t;
+                    hit[i] = true;
+                    used[j] = true;
+                }
+            }
+        }
+
+        // 5. Opportunities: a track inside this SenE's coverage was either hit
+        //    or missed; one outside it, or straight above the SenE, was not
+        //    looked for.
+        let window = self.cfg.confirm_window.max(1);
+        for (i, tr) in self.tracks.iter_mut().enumerate() {
+            let p = pos(&tr.est);
+            let covered = dist(&p, &sene) <= report.sene.sensing_range_m
+                && ((p[0] - sene[0]).powi(2) + (p[1] - sene[1]).powi(2)).sqrt()
+                    >= ekf::MIN_HORIZONTAL_M;
+            if hit[i] || covered {
+                tr.record(hit[i], window);
+            }
+        }
+        self.confirm_and_prune(&mut outcome);
+
+        // 6. Every detection left starts a tentative track.
+        for (j, (z, r)) in meas.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            if self.tracks.len() >= self.cfg.max_tracks {
+                self.stats.tracks_refused += 1;
+                continue;
+            }
+            let mut tr = Track {
+                est: ekf::initiate(z, r, &sene, self.cfg.sigma_v_init),
+                t_ms: t,
+                last_hit_ms: t,
+                history: 0,
+                opportunities: 0,
+                consecutive_misses: 0,
+                object_id: None,
+            };
+            tr.record(true, window);
+            self.tracks.push(tr);
+            self.stats.tracks_started += 1;
+        }
+        self.confirm_and_prune(&mut outcome);
+        outcome
+    }
+
+    fn confirm_and_prune(&mut self, outcome: &mut ReportOutcome) {
+        let (hits_needed, window) = (self.cfg.confirm_hits.max(1), self.cfg.confirm_window.max(1));
+        for tr in &mut self.tracks {
+            if tr.object_id.is_none() && tr.hits() >= hits_needed {
+                tr.object_id = Some(self.next_object_id);
+                outcome.confirmed.push(self.next_object_id);
+                self.next_object_id += 1;
+                self.stats.tracks_confirmed += 1;
+            }
+        }
+        let max_misses = self.cfg.max_misses;
+        // A tentative track goes once it can no longer reach the hits it needs
+        // inside its window; a confirmed one after `max_misses` misses in a row.
+        self.drop_tracks(outcome, |tr| match tr.object_id {
+            None => tr.misses() > window.saturating_sub(hits_needed),
+            Some(_) => tr.consecutive_misses >= max_misses,
+        });
+    }
+
+    fn drop_tracks(&mut self, outcome: &mut ReportOutcome, gone: impl Fn(&Track) -> bool) {
+        let before = self.tracks.len();
+        let mut lost = Vec::new();
+        self.tracks.retain(|tr| {
+            let g = gone(tr);
+            if g {
+                lost.extend(tr.object_id);
+            }
+            !g
+        });
+        self.stats.tracks_deleted += (before - self.tracks.len()) as u64;
+        outcome.lost.extend(lost);
+    }
+
+    fn estimate(&self, tr: &Track, oid: u64, t_ms: u64) -> ObjectEstimate {
+        let est = if t_ms > tr.t_ms {
+            ekf::predict(&tr.est, (t_ms - tr.t_ms) as f64 / 1000.0, self.cfg.q_accel)
+        } else {
+            tr.est
+        };
+        let mut cov3 = [[0.0; 3]; 3];
+        for (i, row) in cov3.iter_mut().enumerate() {
+            row.copy_from_slice(&est.p[i][..3]);
+        }
+        ObjectEstimate {
+            object_id: oid,
+            t_ms: t_ms.max(tr.t_ms),
+            last_detection_ms: tr.last_hit_ms,
+            position_enu_m: pos(&est),
+            velocity_enu_mps: [est.x[3], est.x[4], est.x[5]],
+            cov: est.p,
+            ellipsoid: Ellipsoid95 {
+                center: pos(&est),
+                cov: cov3,
+            },
+        }
+    }
+
+    /// Every confirmed object, predicted to `t_ms` (or at its own time if that
+    /// is later), in Object Id order.
+    pub fn objects(&self, t_ms: u64) -> Vec<ObjectEstimate> {
+        let mut out: Vec<ObjectEstimate> = self
+            .tracks
+            .iter()
+            .filter_map(|tr| tr.object_id.map(|oid| self.estimate(tr, oid, t_ms)))
+            .collect();
+        out.sort_by_key(|o| o.object_id);
+        out
+    }
+
+    /// One confirmed object predicted to `t_ms` (the plan's +5 s prediction is
+    /// `t_ms` = now + 5 000).
+    pub fn object(&self, object_id: u64, t_ms: u64) -> Option<ObjectEstimate> {
+        self.tracks
+            .iter()
+            .find(|tr| tr.object_id == Some(object_id))
+            .map(|tr| self.estimate(tr, object_id, t_ms))
+    }
+}

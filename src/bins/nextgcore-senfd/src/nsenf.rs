@@ -17,16 +17,32 @@
 //! and a modification may not change the `afId`. senfd holds at most
 //! [`MAX_SUBSCRIPTIONS`].
 //!
-//! Notify (§7.3.2.4) is not sent yet (C3b2 of the nextgsim#469 plan). A
-//! subscription whose sensing time window has ended is dropped at the next
-//! Subscribe, so it no longer counts against the bound.
+//! **Notify (§7.3.2.4)**, through [`crate::notify`]; [`Nsenf::tick`] runs every
+//! [`TICK`]:
+//! - `PERIODIC`: a report every `periodMs` from the window start, at most
+//!   `maxReports` of them. A late tick skips the missed periods rather than send
+//!   a burst. Until the tracker (C4) is wired, `objects` is empty, which is
+//!   a valid result (TS 23.137 l.330).
+//! - `ONE_TIME`: one report at `reportTime`, or at the window start.
+//! - `EVENT_TRIGGERED`: nothing yet; the area events come with C5.
+//! - At the end of the sensing time window senfd removes the subscription and
+//!   sends a termination Notify with `terminationCause`
+//!   [`TERMINATION_CAUSE`] (non-normative). This also runs at each Subscribe, so
+//!   an ended subscription never counts against the bound. Authorisation
+//!   requires the window to lie inside the AF's allowed period and that data is
+//!   static, so the allowed period cannot lapse first.
+//! - A Modify restarts the schedule (and the `maxReports` count) from the new
+//!   request; `reportId` keeps counting. An Unsubscribe discards the
+//!   subscription's waiting notifications.
 
 use crate::authz::{Authorizer, Denied};
-use crate::subscription::{self, Subscription};
+use crate::notify::{Notification, Notifier};
+use crate::subscription::{self, ReportingMode, Subscription};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +50,11 @@ use std::time::{Duration, Instant};
 pub const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
 /// The most subscriptions senfd holds (nextgsim#469 plan §7.10).
 pub const MAX_SUBSCRIPTIONS: usize = 16;
+/// How often [`Nsenf::tick`] runs: the jitter of a report's send time.
+pub const TICK: Duration = Duration::from_millis(50);
+/// The termination cause at the end of the sensing time window (non-normative;
+/// §7.3.2.4 asks for "a failure/termination cause" without naming any).
+pub const TERMINATION_CAUSE: &str = "SENSING_TIME_WINDOW_ENDED";
 /// One INFO summary per refusal cause per this interval; the rest at DEBUG.
 const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -62,14 +83,98 @@ pub struct Stored {
     pub subject: Option<String>,
     /// The body as the AF sent it, returned on Subscribe and Modify.
     pub body: Value,
+    /// When the next report is due (epoch ms); `None` when none is scheduled.
+    pub next_report_ms: Option<i64>,
+    /// The `reportId` of the next report: 0, 1, ... for the subscription's life.
+    pub next_report_id: u64,
+    /// Reports scheduled since the Subscribe or the last Modify (`maxReports`).
+    pub reports: u64,
 }
 
-/// The clock, in epoch seconds; a test sets its own.
+impl Stored {
+    fn new(sub: Subscription, subject: Option<String>, body: Value, now_ms: i64) -> Self {
+        Self {
+            next_report_ms: first_report_ms(&sub, now_ms),
+            sub,
+            subject,
+            body,
+            next_report_id: 0,
+            reports: 0,
+        }
+    }
+
+    fn report(&self) -> Notification {
+        Notification {
+            notification_uri: self.sub.notification_target_address.clone(),
+            body: json!({
+                "notificationCorrelationId": self.sub.notification_correlation_id,
+                "reportId": self.next_report_id,
+                "objects": [],
+            }),
+            what: "report",
+        }
+    }
+
+    fn termination(&self) -> Notification {
+        Notification {
+            notification_uri: self.sub.notification_target_address.clone(),
+            body: json!({
+                "notificationCorrelationId": self.sub.notification_correlation_id,
+                "terminationCause": TERMINATION_CAUSE,
+            }),
+            what: "termination",
+        }
+    }
+
+    /// Move the schedule past a report that was due at `due`.
+    fn advance(&mut self, due: i64, now_ms: i64) {
+        self.next_report_id += 1;
+        self.reports += 1;
+        self.next_report_ms = match self.sub.mode {
+            ReportingMode::Periodic {
+                period_ms,
+                max_reports,
+            } if max_reports.is_none_or(|m| self.reports < m) => {
+                let period = i64::try_from(period_ms).unwrap_or(i64::MAX).max(1);
+                // The next slot on the grid after now: no burst after a late tick.
+                let missed = now_ms.saturating_sub(due) / period;
+                Some(due.saturating_add(period.saturating_mul(missed + 1)))
+            }
+            _ => None,
+        };
+    }
+}
+
+/// When a subscription's first report is due: the window start (or now, if
+/// later); `reportTime` for a one-time report; none for an event-triggered one.
+fn first_report_ms(sub: &Subscription, now_ms: i64) -> Option<i64> {
+    let start = sub.window_s.0.saturating_mul(1000).max(now_ms);
+    match sub.mode {
+        ReportingMode::Periodic { .. }
+        | ReportingMode::OneTime {
+            report_time_s: None,
+        } => Some(start),
+        ReportingMode::OneTime {
+            report_time_s: Some(t),
+        } => Some(t.saturating_mul(1000).max(now_ms)),
+        ReportingMode::EventTriggered { .. } => None,
+    }
+}
+
+/// The clock, in epoch milliseconds; a test sets its own.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
-    Arc::new(|| nextgcore_sbi::datetime::now_epoch_secs() as i64)
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    })
 }
+
+/// Notifications to queue, while the subscription lock is held (lock order:
+/// subscriptions, then the notifier's queues).
+type Outbox = Vec<(String, Notification)>;
 
 /// The Nsenf service state.
 pub struct Nsenf {
@@ -77,6 +182,8 @@ pub struct Nsenf {
     clock: Clock,
     subs: Mutex<HashMap<String, Stored>>,
     rejected: Mutex<BTreeMap<&'static str, Rejections>>,
+    notifier: Arc<Notifier>,
+    terminated: AtomicU64,
 }
 
 #[derive(Default)]
@@ -140,13 +247,57 @@ fn title(status: u16) -> &'static str {
 }
 
 impl Nsenf {
-    pub fn new(authz: Authorizer, clock: Clock) -> Self {
+    pub fn new(authz: Authorizer, clock: Clock, notifier: Arc<Notifier>) -> Self {
         let rejected = CAUSES.iter().map(|c| (*c, Rejections::default())).collect();
         Self {
             authz,
             clock,
             subs: Mutex::new(HashMap::new()),
             rejected: Mutex::new(rejected),
+            notifier,
+            terminated: AtomicU64::new(0),
+        }
+    }
+
+    /// Send what is due: reports, and terminations of ended windows. Must run
+    /// inside a Tokio runtime; senfd calls it every [`TICK`].
+    pub fn tick(&self) {
+        let now = (self.clock)();
+        let mut out = Outbox::new();
+        let mut subs = self.subs();
+        self.expire(&mut subs, now, &mut out);
+        for (id, s) in subs.iter_mut() {
+            let Some(due) = s.next_report_ms.filter(|due| *due <= now) else {
+                continue;
+            };
+            out.push((id.clone(), s.report()));
+            s.advance(due, now);
+        }
+        // Queued under the lock, so an Unsubscribe that takes it next discards
+        // these reports and none reaches the AF after its 204.
+        self.send(out);
+    }
+
+    /// Remove the subscriptions whose window has ended, queueing a termination
+    /// Notify for each.
+    fn expire(&self, subs: &mut HashMap<String, Stored>, now_ms: i64, out: &mut Outbox) {
+        subs.retain(|id, s| {
+            let live = s.sub.window_s.1.saturating_mul(1000) > now_ms;
+            if !live {
+                log::info!(
+                    "Nsenf subscription {id} ended: its sensing time window is over \
+                     (termination Notify {TERMINATION_CAUSE} queued)"
+                );
+                self.terminated.fetch_add(1, Ordering::Relaxed);
+                out.push((id.clone(), s.termination()));
+            }
+            live
+        });
+    }
+
+    fn send(&self, out: Outbox) {
+        for (id, n) in out {
+            self.notifier.enqueue(&id, n);
         }
     }
 
@@ -230,7 +381,7 @@ impl Nsenf {
     /// Validate a Subscribe or Modify body.
     fn validate(&self, req: &SbiRequest) -> Result<(Subscription, Value), Refusal> {
         let body = Self::body(req)?;
-        let sub = subscription::parse(&body, (self.clock)())?;
+        let sub = subscription::parse(&body, (self.clock)().div_euclid(1000))?;
         Ok((sub, body))
     }
 
@@ -261,15 +412,11 @@ impl Nsenf {
             Err(r) => return self.refuse(r),
         };
         let now = (self.clock)();
+        let mut out = Outbox::new();
         let id = {
             let mut subs = self.subs();
-            subs.retain(|id, s| {
-                let live = s.sub.window_s.1 > now;
-                if !live {
-                    log::info!("Nsenf subscription {id} ended: its sensing time window is over");
-                }
-                live
-            });
+            self.expire(&mut subs, now, &mut out);
+            self.send(out);
             if subs.len() >= MAX_SUBSCRIPTIONS {
                 drop(subs);
                 return self.refuse(Refusal::new(
@@ -292,11 +439,7 @@ impl Nsenf {
             );
             subs.insert(
                 id.clone(),
-                Stored {
-                    sub,
-                    subject: req.oauth2_subject.clone(),
-                    body: body.clone(),
-                },
+                Stored::new(sub, req.oauth2_subject.clone(), body.clone(), now),
             );
             id
         };
@@ -351,6 +494,8 @@ impl Nsenf {
                 sub.sensing_type.as_str(),
                 sub.mode.label()
             );
+            slot.next_report_ms = first_report_ms(&sub, (self.clock)());
+            slot.reports = 0;
             slot.sub = sub;
             slot.body = body.clone();
         }
@@ -370,6 +515,9 @@ impl Nsenf {
             return self.refuse(r);
         }
         subs.remove(id);
+        // Under the lock: no tick can queue a report for it after this.
+        self.notifier.forget(id);
+        drop(subs);
         log::info!("Nsenf subscription {id} deleted");
         SbiResponse::with_status(204)
     }
@@ -388,14 +536,25 @@ impl Nsenf {
             "# HELP senf_nsenf_rejected_total Nsenf requests refused, by cause.\n\
              # TYPE senf_nsenf_rejected_total counter\n",
         );
-        let map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
-        for (cause, n) in map.iter() {
-            let _ = writeln!(
-                out,
-                "senf_nsenf_rejected_total{{cause=\"{cause}\"}} {}",
-                n.total
-            );
+        {
+            let map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+            for (cause, n) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "senf_nsenf_rejected_total{{cause=\"{cause}\"}} {}",
+                    n.total
+                );
+            }
         }
+        let _ = writeln!(
+            out,
+            "# HELP senf_nsenf_terminated_total Nsenf subscriptions ended by senfd, \
+             with a termination Notify.\n\
+             # TYPE senf_nsenf_terminated_total counter\n\
+             senf_nsenf_terminated_total {}",
+            self.terminated.load(Ordering::Relaxed)
+        );
+        self.notifier.render_metrics(out);
     }
 }
 
@@ -403,16 +562,47 @@ impl Nsenf {
 mod tests {
     use super::*;
     use crate::authz::tests::authorizer;
+    use crate::notify::tests::{black_hole, recording, until};
+    use crate::notify::Transport;
     use crate::subscription::tests::{s_e, s_p, square, NOW_S};
     use serde_json::json;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::AtomicI64;
 
-    fn nsenf_at(now: Arc<AtomicI64>) -> Nsenf {
-        Nsenf::new(authorizer(), Arc::new(move || now.load(Ordering::SeqCst)))
+    const NOW_MS: i64 = NOW_S * 1000;
+
+    /// What the AF received: (URI, body).
+    type Inbox = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn nsenf_with(now: Arc<AtomicI64>, transport: Transport) -> Nsenf {
+        Nsenf::new(
+            authorizer(),
+            Arc::new(move || now.load(Ordering::SeqCst)),
+            Notifier::with_timeout(transport, Duration::from_millis(20)),
+        )
+    }
+
+    fn nsenf_at(now: Arc<AtomicI64>) -> (Nsenf, Inbox) {
+        let (t, got) = recording(204);
+        (nsenf_with(now, t), got)
     }
 
     fn nsenf() -> Nsenf {
-        nsenf_at(Arc::new(AtomicI64::new(NOW_S)))
+        nsenf_at(Arc::new(AtomicI64::new(NOW_MS))).0
+    }
+
+    fn metric(n: &Nsenf, name: &str) -> String {
+        let mut m = String::new();
+        n.render_metrics(&mut m);
+        m.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")).map(str::to_string))
+            .unwrap_or_else(|| panic!("{name} missing: {m}"))
+    }
+
+    /// Wait for `count` deliveries, then return them all.
+    async fn delivered(got: &Inbox, count: usize) -> Vec<(String, Value)> {
+        until(2000, || got.lock().unwrap().len() >= count).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        got.lock().unwrap().clone()
     }
 
     fn req(method: &str, path: &str, body: Option<&Value>, subject: Option<&str>) -> SbiRequest {
@@ -520,20 +710,196 @@ mod tests {
         assert_eq!(n.len(), MAX_SUBSCRIPTIONS);
     }
 
-    #[test]
-    fn an_ended_window_frees_its_slot_at_the_next_subscribe() {
-        let now = Arc::new(AtomicI64::new(NOW_S));
-        let n = nsenf_at(now.clone());
+    #[tokio::test]
+    async fn an_ended_window_frees_its_slot_at_the_next_subscribe_with_a_termination() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (n, got) = nsenf_at(now.clone());
         for _ in 0..MAX_SUBSCRIPTIONS {
             create(&n, &s_p(), None);
         }
         // The S-P window ends at NOW_S + 3600.
-        now.store(NOW_S + 3600, Ordering::SeqCst);
+        now.store((NOW_S + 3600) * 1000, Ordering::SeqCst);
         let mut v = s_p();
         v["sensingTimeWindow"] =
             json!({"start": "2026-12-18T13:00:00Z", "end": "2026-12-18T14:00:00Z"});
         create(&n, &v, None);
         assert_eq!(n.len(), 1, "the 16 ended subscriptions are gone");
+        let got = delivered(&got, MAX_SUBSCRIPTIONS).await;
+        assert_eq!(got.len(), MAX_SUBSCRIPTIONS);
+        for (uri, body) in got {
+            assert_eq!(uri, "http://af.local:8080/sensing/notify");
+            assert_eq!(
+                body,
+                json!({"notificationCorrelationId": "s-p-1", "terminationCause": TERMINATION_CAUSE})
+            );
+        }
+        assert_eq!(metric(&n, "senf_nsenf_terminated_total"), "16");
+    }
+
+    #[tokio::test]
+    async fn periodic_reports_start_at_the_window_and_keep_to_the_period_grid() {
+        // Subscribed 5 s before its window starts.
+        let now = Arc::new(AtomicI64::new(NOW_MS - 5000));
+        let (n, got) = nsenf_at(now.clone());
+        create(&n, &s_p(), None);
+        let at = |ms: i64| {
+            now.store(ms, Ordering::SeqCst);
+            n.tick();
+        };
+        at(NOW_MS - 1); // before the window: nothing
+        at(NOW_MS); // report 0
+        at(NOW_MS + 999); // not yet
+        at(NOW_MS + 1000); // report 1
+        at(NOW_MS + 6500); // a late tick: one report (2), not five
+        at(NOW_MS + 6999); // the grid continues at +7000
+        at(NOW_MS + 7000); // report 3
+        let got = delivered(&got, 4).await;
+        let ids: Vec<u64> = got
+            .iter()
+            .map(|(_, b)| b["reportId"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        assert_eq!(
+            got[0].1,
+            json!({"notificationCorrelationId": "s-p-1", "reportId": 0, "objects": []}),
+            "the correlation id is echoed; no objects before the tracker"
+        );
+        assert_eq!(got[0].0, "http://af.local:8080/sensing/notify");
+    }
+
+    #[tokio::test]
+    async fn max_reports_ends_periodic_reporting_and_one_time_reports_once() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (n, got) = nsenf_at(now.clone());
+        let mut p = s_p();
+        p["reportingMode"] = json!({"type": "PERIODIC", "periodMs": 1000, "maxReports": 2});
+        create(&n, &p, None);
+        let mut o = s_p();
+        o["notificationCorrelationId"] = json!("one-time");
+        o["reportingMode"] = json!({"type": "ONE_TIME", "reportTime": "2026-12-18T12:00:03Z"});
+        create(&n, &o, None);
+        for s in 0..10 {
+            now.store(NOW_MS + s * 1000, Ordering::SeqCst);
+            n.tick();
+        }
+        let got = delivered(&got, 3).await;
+        let by = |c: &str| {
+            got.iter()
+                .filter(|(_, b)| b["notificationCorrelationId"] == c)
+                .count()
+        };
+        assert_eq!((by("s-p-1"), by("one-time")), (2, 1));
+        assert_eq!(n.len(), 2, "both live until their window ends");
+    }
+
+    #[tokio::test]
+    async fn event_triggered_sends_nothing_until_its_window_ends() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (n, got) = nsenf_at(now.clone());
+        create(&n, &s_e(), None);
+        now.store(NOW_MS + 3_599_999, Ordering::SeqCst);
+        n.tick();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(got.lock().unwrap().is_empty(), "no area events before C5");
+        now.store(NOW_MS + 3_600_000, Ordering::SeqCst);
+        n.tick();
+        n.tick(); // a second tick finds nothing left to end
+        let got = delivered(&got, 1).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["notificationCorrelationId"], "s-e-1");
+        assert_eq!(got[0].1["terminationCause"], TERMINATION_CAUSE);
+        assert_eq!(n.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_window_end_terminates_instead_of_a_report_due_at_the_same_time() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (n, got) = nsenf_at(now.clone());
+        create(&n, &s_p(), None);
+        // Never ticked during the window: the end wins over the overdue report.
+        now.store(NOW_MS + 3_600_000, Ordering::SeqCst);
+        n.tick();
+        let got = delivered(&got, 1).await;
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.get("reportId").is_none(), "{:?}", got[0].1);
+    }
+
+    #[tokio::test]
+    async fn modify_restarts_the_schedule_and_report_ids_keep_counting() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (n, got) = nsenf_at(now.clone());
+        let loc = create(&n, &s_p(), None);
+        n.tick(); // report 0
+        now.store(NOW_MS + 300, Ordering::SeqCst);
+        let mut v = s_p();
+        v["reportingMode"] = json!({"type": "PERIODIC", "periodMs": 500});
+        assert_eq!(call(&n, "PUT", &loc, Some(&v), None).status, 200);
+        n.tick(); // due at once: report 1
+        now.store(NOW_MS + 799, Ordering::SeqCst);
+        n.tick();
+        now.store(NOW_MS + 800, Ordering::SeqCst);
+        n.tick(); // report 2, on the new 500 ms grid
+        let got = delivered(&got, 3).await;
+        let ids: Vec<u64> = got
+            .iter()
+            .map(|(_, b)| b["reportId"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_discards_waiting_reports_and_none_follow_the_204() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (t, calls) = black_hole();
+        let n = Nsenf::new(
+            authorizer(),
+            {
+                let now = now.clone();
+                Arc::new(move || now.load(Ordering::SeqCst))
+            },
+            Notifier::with_timeout(t, Duration::from_secs(60)),
+        );
+        let loc = create(&n, &s_p(), None);
+        for s in 0..10 {
+            now.store(NOW_MS + s * 1000, Ordering::SeqCst);
+            n.tick();
+        }
+        until(2000, || calls.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(n.notifier.queued(), 9, "one in flight, nine waiting");
+        assert_eq!(call(&n, "DELETE", &loc, None, None).status, 204);
+        assert_eq!(n.notifier.queued(), 0);
+        now.store(NOW_MS + 20_000, Ordering::SeqCst);
+        n.tick();
+        assert_eq!(n.notifier.queued(), 0, "nothing queued after the 204");
+        assert_eq!(
+            metric(&n, "senf_nsenf_terminated_total"),
+            "0",
+            "deleted, not ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_black_hole_af_keeps_its_subscription_and_bounded_memory() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let (t, _) = black_hole();
+        let n = nsenf_with(now.clone(), t); // 20 ms Notify timeout
+        let mut v = s_p();
+        v["reportingMode"] = json!({"type": "PERIODIC", "periodMs": 100});
+        create(&n, &v, None);
+        for s in 0..500 {
+            now.store(NOW_MS + s * 100, Ordering::SeqCst);
+            n.tick();
+            assert!(n.notifier.queued() <= crate::notify::QUEUE_PER_SUBSCRIPTION);
+        }
+        until(2000, || metric(&n, "senf_notify_failed_total") != "0").await;
+        assert_eq!(n.len(), 1, "the subscription is kept");
+        assert_eq!(metric(&n, "senf_notify_sent_total"), "0");
+        assert!(
+            metric(&n, "senf_notify_dropped_total")
+                .parse::<u64>()
+                .unwrap()
+                > 400
+        );
     }
 
     #[test]

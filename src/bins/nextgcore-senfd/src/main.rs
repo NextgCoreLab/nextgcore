@@ -9,8 +9,9 @@
 //! shared SBI security policy (TLS and OAuth2 by profile, the token's audience
 //! checked as `SENF`) and caps request bodies at 64 KiB (C3a of the nextgsim#469
 //! plan). It serves the Nsenf_SensingService subscription resource, with the AF
-//! authorisation of §5.1.2 ([`nsenf`], C3b). Notify (C3b2) and SEN2 (C3c) are
-//! still to come; every other path answers 404.
+//! authorisation of §5.1.2 ([`nsenf`], C3b1), and sends its Notify reports and
+//! terminations ([`notify`], C3b2). SEN2 (C3c) is still to come; every other
+//! path answers 404.
 //!
 //! **SEN2 is non-normative here.** TS 23.137 names the SEN2 reference point but
 //! leaves its definition to RAN WG3: §4.3.2 (`23137-k00.txt` l.173-175: "The
@@ -46,11 +47,13 @@ use std::time::Duration;
 mod area; // TS 29.572 polygons for sensing areas
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
+mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 #[cfg(feature = "demo-d442a-senf-tracking")]
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
+mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4)
 mod validation; // nextgsim#469 C5: verdicts on sensing results against truth
 
 /// The largest request body senfd accepts; a larger one is refused with 413
@@ -229,7 +232,11 @@ async fn main() -> Result<()> {
         0 => log::info!("Nsenf: no AF is authorised (no senf.af_authorization entries)"),
         n => log::info!("Nsenf: {n} AF(s) authorised"),
     }
-    let nsenf = Arc::new(nsenf::Nsenf::new(authorizer, nsenf::system_clock()));
+    let nsenf = Arc::new(nsenf::Nsenf::new(
+        authorizer,
+        nsenf::system_clock(),
+        notify::Notifier::new(notify::sbi_transport()),
+    ));
 
     // Issue #187: the flag seeds the shared resolver.
     if let Some(id) = args.nf_instance_id.as_deref() {
@@ -290,6 +297,18 @@ async fn main() -> Result<()> {
         .start(move |request| senf_sbi_request_handler(served.clone(), request))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
+
+    // TS 23.137 §7.3.2.4: the reports and terminations that are due go out
+    // on every tick.
+    let ticking = nsenf.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(nsenf::TICK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            every.tick().await;
+            ticking.tick();
+        }
+    });
 
     // Register with the NRF as nfType SENF (non-fatal: retried in the
     // background, the heartbeat starting after the attempt that succeeds).

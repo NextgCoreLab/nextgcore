@@ -105,8 +105,70 @@ async fn send(client: &SbiClient, path: &str, bearer: Option<&str>) -> u16 {
 fn test_nsenf() -> Arc<nsenf::Nsenf> {
     Arc::new(nsenf::Nsenf::new(
         authz::tests::authorizer(),
-        Arc::new(|| subscription::tests::NOW_S),
+        Arc::new(|| subscription::tests::NOW_S * 1000),
+        notify::Notifier::new(notify::tests::recording(204).0),
     ))
+}
+
+/// The SBI transport `main` uses delivers a Notify to the URI's host, port and
+/// path, counts an AF that refuses the connection as a failure, and never
+/// retries it.
+#[tokio::test]
+async fn the_sbi_transport_posts_the_notify_to_the_target_uri() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (tcp, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let sink = SbiServer::on_listener(base_listener_config(addr), tcp);
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let g = got.clone();
+    sink.start(move |r: SbiRequest| {
+        let g = g.clone();
+        async move {
+            let body = r.http.content.clone().unwrap_or_default();
+            g.lock().unwrap().push((r.header.uri.clone(), body));
+            SbiResponse::with_status(204)
+        }
+    })
+    .await
+    .expect("the AF sink starts");
+
+    let notifier = notify::Notifier::new(notify::sbi_transport());
+    let body =
+        serde_json::json!({"notificationCorrelationId": "s-p-1", "reportId": 0, "objects": []});
+    notifier.enqueue(
+        "s1",
+        notify::Notification {
+            notification_uri: format!("http://127.0.0.1:{}/af/cb/notify", addr.port()),
+            body: body.clone(),
+            what: "report",
+        },
+    );
+    // A port nobody listens on: the closed side of a fresh listener.
+    let closed = nextgcore_sbi::test_support::bound_listener().into_parts().1;
+    notifier.enqueue(
+        "s2",
+        notify::Notification {
+            notification_uri: format!("http://127.0.0.1:{}/n", closed.port()),
+            body: body.clone(),
+            what: "report",
+        },
+    );
+    let metrics = || {
+        let mut m = String::new();
+        notifier.render_metrics(&mut m);
+        m
+    };
+    notify::tests::until(5000, || {
+        let m = metrics();
+        m.contains("senf_notify_sent_total 1") && m.contains("senf_notify_failed_total 1")
+    })
+    .await;
+    let got = got.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "posted once");
+    assert_eq!(got[0].0, "/af/cb/notify");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&got[0].1).unwrap(),
+        body
+    );
 }
 
 /// The body cap: one byte over 64 KiB is refused 413 before any handler; a body

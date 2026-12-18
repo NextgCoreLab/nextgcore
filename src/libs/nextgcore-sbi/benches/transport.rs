@@ -165,11 +165,11 @@ fn bench_transports(c: &mut Criterion) {
             let cert_der = cert.cert.der().to_vec();
             let (server, client) = rt.block_on(async {
                 let server = Http3LoopbackServer::start(
-                    Http3ServerConfig {
-                        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-                        cert_der: cert_der.clone(),
-                        key_der: cert.key_pair.serialize_der(),
-                    },
+                    Http3ServerConfig::new(
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        cert_der.clone(),
+                        cert.key_pair.serialize_der(),
+                    ),
                     handler.clone(),
                 )
                 .await

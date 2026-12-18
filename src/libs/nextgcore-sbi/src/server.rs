@@ -28,6 +28,39 @@ use crate::overload::OverloadReporter;
 use crate::tls;
 use crate::types::{NfType, UriScheme};
 
+/// The answer to a request whose body is over `max_body` bytes, on every SBI
+/// transport: 413 with a ProblemDetails of cause [`MAX_JSON_SIZE_EXCEEDED`],
+/// title "Content Too Large" (TS 29.500 Table 5.2.7.2-1, #2481). The HTTP/2
+/// server and the HTTP/3 one (#2483) both build it here, so they cannot drift.
+pub(crate) fn body_too_large_response(max_body: usize) -> SbiResponse {
+    let body = serde_json::json!({
+        "title": "Content Too Large",
+        "status": 413,
+        "detail": format!("request body exceeds the maximum of {max_body} bytes"),
+        "cause": MAX_JSON_SIZE_EXCEEDED,
+    })
+    .to_string();
+    SbiResponse::with_status(413).with_body(body, "application/problem+json")
+}
+
+/// The answer to a request whose path fails [`path_segment_refusal`] (#1934),
+/// on every SBI transport. It is a 400 with a ProblemDetails whose cause is
+/// `INVALID_MSG_FORMAT`, the TS 29.500 Table 5.2.7.2-1 row for "The HTTP
+/// request has an invalid format". `defect` is what `path_segment_refusal`
+/// returned. It names the kind of defect only, never path text, so a callback
+/// token in the path cannot reach the body. The HTTP/2 server and the HTTP/3
+/// one (#2490) both build the answer here, so they cannot drift.
+pub(crate) fn malformed_path_response(defect: &str) -> SbiResponse {
+    let body = serde_json::json!({
+        "title": "Bad Request",
+        "status": 400,
+        "detail": format!("the request path has {defect}"),
+        "cause": "INVALID_MSG_FORMAT",
+    })
+    .to_string();
+    SbiResponse::with_status(400).with_body(body, "application/problem+json")
+}
+
 /// Default maximum size, in bytes, of a request body the server will buffer
 /// before rejecting with 413 Content Too Large. 1 MiB comfortably covers
 /// every JSON / multipart SBI body (TS 29.500) while bounding the memory a
@@ -807,19 +840,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                         request
                     }
                     Err(ConvertRequestError::BodyTooLarge) => {
-                        let body = serde_json::json!({
-                            // TS 29.500 Table 5.2.7.2-1: 413 Content Too Large,
-                            // cause MAX_JSON_SIZE_EXCEEDED (#2481).
-                            "title": "Content Too Large",
-                            "status": 413,
-                            "detail": format!(
-                                "request body exceeds the maximum of {max_body} bytes"
-                            ),
-                            "cause": MAX_JSON_SIZE_EXCEEDED,
-                        })
-                        .to_string();
-                        let resp = SbiResponse::with_status(413)
-                            .with_body(body, "application/problem+json");
+                        let resp = body_too_large_response(max_body);
                         return Ok(convert_response_with_identity(
                             resp,
                             server_identity.as_ref(),
@@ -862,15 +883,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                     sbi_request.header.method,
                     crate::log_redact::redact_callback_tokens(&sbi_request.header.uri)
                 );
-                let body = serde_json::json!({
-                    "title": "Bad Request",
-                    "status": 400,
-                    "detail": format!("the request path has {defect}"),
-                    "cause": "INVALID_MSG_FORMAT",
-                })
-                .to_string();
-                let resp =
-                    SbiResponse::with_status(400).with_body(body, "application/problem+json");
+                let resp = malformed_path_response(&defect);
                 return Ok(convert_response_with_identity(
                     resp,
                     server_identity.as_ref(),
@@ -2910,6 +2923,60 @@ mod tests {
                 .is_some_and(|d| d.contains("64 bytes")),
             "{body}"
         );
+        assert!(!ran.load(Ordering::SeqCst), "the handler must not run");
+
+        server.stop().await.expect("stop");
+    }
+
+    /// #2490: the HTTP/2 server answers a malformed path (#1934) with the body
+    /// [`malformed_path_response`] builds: 400, `application/problem+json`,
+    /// cause `INVALID_MSG_FORMAT` (TS 29.500 Table 5.2.7.2-1). The HTTP/3 test
+    /// checks its answer against the same builder, so the two transports
+    /// send the same bytes. The handler never runs.
+    #[tokio::test]
+    async fn the_malformed_path_answer_is_the_shared_problem_details_2490() {
+        use crate::client::SbiClient;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_handler = ran.clone();
+        let (server, port) =
+            start_test_server(SbiServerConfig::default(), move |_req: SbiRequest| {
+                let ran = ran_in_handler.clone();
+                async move {
+                    ran.store(true, Ordering::SeqCst);
+                    SbiResponse::ok()
+                }
+            })
+            .await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+
+        for (bad, defect) in [
+            ("/ntest/v1//echo", "an empty segment"),
+            ("/ntest/v1/echo/", "an empty segment"),
+            ("/ntest/v1/../echo", "a dot segment"),
+        ] {
+            let response = client
+                .send_request(SbiRequest::get(bad))
+                .await
+                .expect("an answer");
+            assert_eq!(response.status, 400, "{bad}");
+            assert_eq!(
+                response.http.get_header("content-type").map(String::as_str),
+                Some("application/problem+json"),
+                "{bad}"
+            );
+            let content = response.http.content.as_deref().expect("a body");
+            let body: serde_json::Value =
+                serde_json::from_str(content).expect("ProblemDetails JSON");
+            assert_eq!(body["cause"], "INVALID_MSG_FORMAT", "{bad}: {body}");
+            assert_eq!(
+                Some(content.to_string()),
+                malformed_path_response(defect).http.content,
+                "{bad}"
+            );
+        }
         assert!(!ran.load(Ordering::SeqCst), "the handler must not run");
 
         server.stop().await.expect("stop");
