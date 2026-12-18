@@ -60,8 +60,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   other string, or no member does not. Before, lmfd read a boolean inside `locationQoS`, which has
   no such member, so a request in the TS 29.572 form never got a velocity. A boolean inside
   `locationQoS` is now ignored like any other unknown member; a top-level boolean is answered 400
-  `INVALID_MSG_FORMAT`. A consumer that sent `"locationQoS": {"velocityRequested": true}` must
-  send `"velocityRequested": "VELOCITY_IS_REQUESTED"` instead.
+  `INVALID_MSG_FORMAT`. The boolean form was never in a tagged release: it came with #104, after
+  0.1.0. A consumer that sent `"locationQoS": {"velocityRequested": true}` must send
+  `"velocityRequested": "VELOCITY_IS_REQUESTED"` instead.
 
 ### Demos (feature-gated, off by default)
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's
