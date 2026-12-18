@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+data:
+  key: d443f-compute-upf
+  # upfd (the LCI from the EAS load), smfd (the LCI-ranked UPF choice), eesd
+  # (the EDN filter) and the EAS sidecars (the load file).
+  targets: upf.yaml smf.yaml ees.yaml eas.yaml
+  # D443A's EES ranking, EAS and EEC client, in its `static` mode: eesd
+  # requires d443a-edge-budget, the EASes log its LOAD line, the UE runs its
+  # EEC client. Not added when the run's mode is off.
+  requires: |
+    d443a-edge-budget=static ees.yaml eas.yaml ue.yaml

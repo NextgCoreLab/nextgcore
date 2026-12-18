@@ -1008,7 +1008,11 @@ jobs:
         # stack with `docker compose config`, the exact model `up` would run, and
         # fails on any published port or host networking. A planted stack with
         # one port runs first, so a check that silently stopped matching fails.
+        # Every profile is on, so a service `up` starts only when named (the
+        # D443F UEs, D445A's poisoned client) is checked too.
         working-directory: nextgcore/docker/rust
+        env:
+          COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
           exposed() { # <compose file> -> prints "service: why" per exposure
@@ -1037,8 +1041,11 @@ jobs:
         # that checkout's images, not whatever another one last tagged :latest.
         # Rendered with both set to ci-pinned: any other tag (:latest, one
         # written into the file) or none fails. Planted images run first, so a
-        # check that silently stopped matching fails.
+        # check that silently stopped matching fails. Every profile is on, as in
+        # the step above.
         working-directory: nextgcore/docker/rust
+        env:
+          COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
           latest() { # <compose file> -> each nextgcore/nextgsim image not at :ci-pinned
@@ -1063,10 +1070,23 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -gt 0 ] || { echo "::error::no demo compose stack found"; exit 1; }
+      - name: The D443F UEs log their PDU session at info (nextgsim#476)
+        # The demo's evidence names the UE's address from nr-ue's own INFO line
+        # (target nr_ue), which D443A's UE filter (info,nr_ue=warn,...) hides.
+        # This evaluates each D443F UE's RUST_LOG as EnvFilter does, in the
+        # compose stack and in the kind overlay's render; the self-test judges
+        # planted filters (D443A's among them) first.
+        working-directory: nextgcore/docker/rust
+        run: |
+          set -euo pipefail
+          python3 check-d443f-ue-log.py --self-test
+          python3 check-d443f-ue-log.py
+          kubectl kustomize ../../deploy/eks/overlays/demo-d443f-compute-upf > "$RUNNER_TEMP/d443f.yaml"
+          python3 check-d443f-ue-log.py --render "$RUNNER_TEMP/d443f.yaml"
       - name: Each demo stack runs on /24s of its own (#2337)
-        # docker-compose.demo-{n2ho,d443a,d445a}.yml take their /24s from
+        # docker-compose.demo-{n2ho,d443a,d445a,d443f}.yml take their /24s from
         # variables (DEMO_N2HO_NET; DEMO_D443A_NET and _DN_NET; DEMO_D445A_NET
-        # and _FL_NET; unset, today's). check-demo-nets.sh models two copies of
+        # and _FL_NET; DEMO_D443F_NET, _DN_A_NET and _DN_B_NET; unset, today's). check-demo-nets.sh models two copies of
         # each at once, with their own project names, /24s and tags: no shared
         # name, subnet or tag; no default /24 address in a model, in what its
         # `configs` service renders, or in a file it bind-mounts; every rendered

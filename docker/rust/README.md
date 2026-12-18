@@ -169,6 +169,7 @@ flags.
 | `docker-compose.demo-n2ho.yml` | **Standalone** (never `-f` with the base): two-gNB N2 handover stack, no published ports (nextgsim#456; run by nextgsim's nightly `demo-n2ho` job). `DEMO_N2HO_NET=<a.b.c>` moves it to its own /24, configs and certificates included, so it runs beside the base stack or another copy (#2337) |
 | `docker-compose.demo-d443a.yml` | **Standalone**: D443A edge budget stack (nextgsim#471), no published ports. `DEMO_D443A_NET=<a.b.c>` and `DEMO_D443A_DN_NET=<a.b.c>` move its core and dn networks, configs and certificates included (#2337) |
 | `docker-compose.demo-d445a.yml` | **Standalone**: D445A federated learning stack (nextgsim#480), no published ports. `DEMO_D445A_NET=<a.b.c>` and `DEMO_D445A_FL_NET=<a.b.c>` move its core and fl-dn networks, configs and certificates included (#2337) |
+| `docker-compose.demo-d443f.yml` | **Standalone**: D443F compute-aware UPF selection stack (nextgsim#476): two UPFs, each with an EAS on its own data network, no published ports. Its UEs are in the `ues` profile and start only when named (`d443f-check.sh` starts them). `DEMO_D443F_NET=<a.b.c>`, `DEMO_D443F_DN_A_NET=<a.b.c>` and `DEMO_D443F_DN_B_NET=<a.b.c>` move its core and two dn networks, configs and certificates included (#2337) |
 
 Each demo stack's `configs` service renders the configs its services read onto
 its /24s (`compose-render-configs.sh`); `check-demo-nets.sh` (CI) models two
@@ -241,8 +242,9 @@ NFTypes are the identity it binds NFRegister / NFUpdate / NFDeregister to.
 - **What has run.** The base stack's NRF registration over TLS is checked by
   CI (Docker E2E, `Every NF registers at the NRF over TLS with its
   certificate`), and nextgsim's `demo-n2ho` job runs the n2ho stack. The
-  `docker-compose.demo-d443a.yml` and `docker-compose.demo-d445a.yml` stacks
-  are **config-only and unverified at runtime**: no CI job brings them up.
+  `docker-compose.demo-d443a.yml`, `docker-compose.demo-d445a.yml` and
+  `docker-compose.demo-d443f.yml` stacks are **config-only and unverified at
+  runtime**: no CI job brings them up.
   Their TLS configuration is checked statically (`check-nf-identities.py`),
   but no run has registered their NFs at the NRF over TLS. The OAuth2 overlay
   over TLS is in the same position until the deferred end-of-wave E2E pass.

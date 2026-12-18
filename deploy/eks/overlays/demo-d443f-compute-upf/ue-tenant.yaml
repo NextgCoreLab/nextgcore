@@ -1,0 +1,144 @@
+# The tenant UE of demo d443f-compute-upf (nextgsim#476): imsi-999700000000002,
+# the base UE's config with -i (as demo-d441a-congestion-loop/ue-b.yaml). Its
+# session is the other UPF's occupancy in the demo (the plan's gates); it runs
+# no EEC (its ue.yaml has D443A's demo block but no eec: block, so nr-ue logs
+# that no EEC client runs).
+#
+# The subscriber: the base init Job seeds only ...001, so the Job below clones
+# ...001's subscription (same K/OPc, as docker/rust's mongo-init.js seeds
+# ...002) under ...002 with its own MSISDN, once ...001 is there. An upsert, so a
+# re-deploy re-runs it harmlessly. A Job of its own, not a script added to
+# mongodb-init: a Job's template is immutable, and another demo overlay in this
+# namespace applies the base one.
+#
+# replicas 0: the scenario scales it to 1 at its gate, after the seed. No
+# Service: nothing connects to a UE.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443f-tenant-seed
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  seed.js: |
+    db = db.getSiblingDB('nextgcore');
+    let base = null;
+    for (let i = 0; i < 60 && base === null; i++) {
+      base = db.subscribers.findOne({ imsi: "999700000000001" }, { _id: 0 });
+      if (base === null) { print("[d443f-tenant-seed] waiting for 999700000000001"); sleep(2000); }
+    }
+    if (base === null) { throw new Error("[d443f-tenant-seed] 999700000000001 never seeded"); }
+    base.imsi = "999700000000002";
+    base.msisdn = ["821000000002"];
+    db.subscribers.updateOne({ imsi: base.imsi }, { $set: base }, { upsert: true });
+    print("[d443f-tenant-seed] seeded " + base.imsi + " (999700000000001's subscription)");
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: d443f-tenant-seed
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      initContainers:
+        - name: wait-mongodb
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 mongodb.nextg-system.svc.cluster.local 27017; do echo waiting for mongodb; sleep 2; done']
+      containers:
+        - name: seed
+          image: mongo:6.0
+          command: ["mongosh", "mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore", "/scripts/seed.js"]
+          volumeMounts:
+            - name: seed
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: seed
+          configMap:
+            name: d443f-tenant-seed
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue-tenant
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: ue-tenant
+    app.kubernetes.io/part-of: nextgsim
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ue-tenant
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ue-tenant
+        app.kubernetes.io/part-of: nextgsim
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: wait-gnb
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              i=0
+              until nslookup gnb.nextg-system.svc.cluster.local >/dev/null 2>&1; do
+                i=$((i+1))
+                [ "$i" -ge 60 ] && { echo "[wait-gnb] FATAL: gNB DNS never resolved"; exit 1; }
+                sleep 2
+              done
+              sleep 3
+      containers:
+        - name: ue
+          image: nextgsim-ue:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgsim/ue.yaml", "-i", "999700000000002"]
+          env:
+            # nr-ue's "PDU Session <n> established with IP <addr>" (target
+            # nr_ue, INFO) names the tenant's address; checked by
+            # docker/rust/check-d443f-ue-log.py --render.
+            - name: RUST_LOG
+              value: info
+            - name: NO_COLOR
+              value: "1"
+          securityContext:
+            privileged: true
+            capabilities:
+              add:
+                - NET_ADMIN
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgsim/ue.yaml
+              subPath: ue.yaml
+              readOnly: true
+            - name: dev-tun
+              mountPath: /dev/net/tun
+      volumes:
+        - name: config
+          configMap:
+            name: nextgsim-configs
+        - name: dev-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice

@@ -43,6 +43,9 @@
 #   eec, eas-*        docker-compose.demo-d443a.yml: the UE's EEC (ue-entry.sh)
 #                     and the three nr-she-eas sidecars (EAS_NF_ID), nextgsim
 #                     AFs that register at the NRF
+#   eas-a, eas-b      docker-compose.demo-d443f.yml (nextgsim#476): the two
+#                     nr-she-eas sidecars, one behind each UPF (EAS_NF_ID);
+#                     the stack reuses ees-standin and eec as D443A runs them
 #   fl-af             docker-compose.demo-d445a.yml: nr-fl-server, the FL AF
 #                     (configs/demo-d445a/af.yaml)
 # Kubernetes only (k8s/nf-tls-secrets.sh issues Secret nf-tls-<cert name>):
@@ -85,6 +88,8 @@ eec           AF      6b1d7e3c-0000-4000-8000-0000000471ec  -
 eas-local     AF      6b1d7e3c-0000-4000-8000-0000000471a1  -
 eas-regional  AF      6b1d7e3c-0000-4000-8000-0000000471a2  -
 eas-cloud     AF      6b1d7e3c-0000-4000-8000-0000000471a3  -
+eas-a         AF      6b1d7e3c-0000-4000-8000-0000000476a1  -
+eas-b         AF      6b1d7e3c-0000-4000-8000-0000000476a2  -
 fl-af         AF      6b1d7e3c-0000-4000-8000-00000000480a  -
 gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -

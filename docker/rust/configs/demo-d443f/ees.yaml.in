@@ -1,0 +1,38 @@
+# eesd of the D443F compose stack (nextgsim#476), built with --features
+# demo-d443a-edge-budget,demo-d443f-compute-upf. D443A's `static` ranking (the
+# AC profile's order, stable on maxRespTime), so no smf_uri and no QOS_MON.
+# @MODE@ (D443F_MODE) is set by ees-entry.sh.
+#
+# #476 P5, NON-NORMATIVE (labelled): an EES local policy keyed on the request's
+# peer address (nextgcore#2321). The EEC's calls cross the UPF of its PDU
+# session and are masqueraded to that UPF's core address, so the address names
+# the UPF, and the policy names the data network (EDN) behind it and the EASes
+# on it. It stands in for UE location through core capabilities (TS 23.558
+# §8.10.3), N6 tunnel information via the NEF and DNAIs in appLocs. A source
+# is a name eesd re-resolves every 10 s (the last good address kept on a DNS
+# failure) or an address; a request from no listed source is answered
+# unfiltered, with a WARN.
+logger:
+  level: info
+ees:
+  sbi:
+    server:
+      - address: 172.23.0.31
+        port: 7777
+  edge_budget:
+    deadline_ms: 15
+    rep_period_s: 2
+  edn_policy:
+    edns:
+      dn-a: {sources: [upf-a], eas: [eas-a]}
+      dn-b: {sources: [upf-b], eas: [eas-b]}
+demo:
+  enabled: true
+  d443a-edge-budget:
+    enabled: true
+    mode: static
+# d443f: begin (dropped by d443f-mode.sh with D443F_MODE=off)
+  d443f-compute-upf:
+    enabled: true
+    mode: @MODE@
+# d443f: end

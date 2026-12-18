@@ -1,0 +1,137 @@
+# The EAS sidecars of demo d443f-compute-upf (nextgsim#476): one per UPF pod,
+# each in a network namespace of its own behind a bridge in that UPF's
+# namespace. No Service, no port.
+#
+#     UE --GTP-U--> upfd A --ogstun--> [upf pod]   eas-br 10.61.0.1/24 -- [eas-a] 10.61.0.11
+#     UE --GTP-U--> upfd B --ogstun--> [upf-b pod] eas-br 10.62.0.1/24 -- [eas-b] 10.62.0.11
+#
+# In each: nr-she-eas, as its own uid (eas-a 65531, eas-b 65532) with no
+# capabilities (setpriv), with
+#   - the job listener on <ip>:9471 (the UE's jobs, through the PDU session),
+#   - its EDGE-3 registration at eesd (endPt ipv4Addrs [<ip>]),
+#   - its compute load written to /run/d443f/eas/eas-load every --refresh-s,
+#     which its UPF folds into the LCI it reports to smfd.
+# UE traffic to a dn keeps its 10.45.0.0/16 source (each UPF's
+# UPF_NAT_EXCLUDE), so EAS-EXEC logs the UE's address; the EAS's own calls
+# (eesd, the NRF, DNS) leave masqueraded to the pod IP. An EAS is reachable from
+# UEs through its own UPF only: a UE on UPF A cannot reach eas-b, which is the
+# point of eesd's EDN filter. No netem: both EASes are one hop behind their UPF,
+# and both state one max_resp_time_ms, so only the UPF choice and the EDN filter
+# tell them apart.
+#
+# The sidecar (sidecar.sh) builds the dn and waits: the scenario hands it the
+# start file naming the EAS's extra flags (eas-a's `--load 5`). eas.yaml is the
+# common part of each EAS's config, and a toggle target: the demo: block is
+# merged in at render time (with D443A's `static`, toggles.yaml). Each pod's
+# own EAS line (D443F_EAS_LINE: eas_id address dn(a.b.c) max_resp_time_ms
+# avl_comp nf_instance_id uid) is set by patches/upf-a.yaml / upf-b.yaml, so a
+# sidecar configures its own EAS's ID only (check-nf-identities.py rule 6):
+#
+#   eas-a 10.61.0.11 10.61.0 10 50 6b1d7e3c-0000-4000-8000-0000000476a1 65531
+#   eas-b 10.62.0.11 10.62.0 10 50 6b1d7e3c-0000-4000-8000-0000000476a2 65532
+#
+# One max_resp_time_ms for both (the compose stack's eas.yaml.in), so D443A's
+# `static` ranking cannot prefer one. The IDs are the eas-a / eas-b rows of
+# docker/rust/certs/nf-identities.txt (Secrets nf-tls-eas-a / -b).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443f-eas
+  labels:
+    app.kubernetes.io/part-of: nextgsim
+data:
+  eas.yaml: |
+    ees:
+      api_root: "http://ees.nextg-system.svc.cluster.local:7777"
+      # The EES stand-in's nfInstanceId (ees.yaml): the eees-easregistration
+      # token is requested for it (targetNfInstanceId, nextgsim#596).
+      nf_instance_id: "6b1d7e3c-0000-4000-8000-00000000471e"
+      oauth2:
+        nrf: "https://nrf.nextg-system.svc.cluster.local:7777"
+        nf_instance_id: "@ID@"
+        # Made by nr-she-eas itself, as its own uid, in a 0700 directory it
+        # made itself; the private key never leaves the pod. The scenario reads
+        # only the public JWK, from the EAS's own 0755 directory, into the
+        # NRF's trust ConfigMap.
+        cca_key_file: "/tmp/d443f-key-@EAS@/cca.key"
+        public_jwk_dir: "/tmp/d443f-jwk-@EAS@"
+        register: true
+    stamp_port: 8620
+    job_port: 9471
+    check_interval_s: 2
+  sidecar.sh: |
+    set -eu
+    # Overridable only so a self-test can point them at a scratch directory.
+    D="${D443F_DIR:-/tmp/d443f}"; T="${D443F_TMP:-/tmp}"; L="${D443F_LOAD_DIR:-/run/d443f}"
+    say() { echo "$(date -u +%FT%TZ) [d443f-sidecar] $*"; }
+    # shellcheck disable=SC2086  # the line is a word list
+    set -- ${D443F_EAS_LINE:-}
+    if [ "$#" -ne 7 ]; then
+      say "FATAL: D443F_EAS_LINE '${D443F_EAS_LINE:-}' is not: eas_id address dn max_resp_time_ms avl_comp nf_instance_id uid"
+      exec sleep infinity
+    fi
+    id="$1"; ip="$2"; net="$3"; mr="$4"; av="$5"; nf="$6"; uid="$7"
+    # A restarted container finds the pod's network namespace as it left it.
+    if ip link show eas-br >/dev/null 2>&1; then
+      say "FATAL: the dn already exists (this container restarted); the pod must be recreated"
+      exec sleep infinity
+    fi
+    mkdir -p "$D"
+    # $D: the config and pid, readable by the EAS uid. The EAS makes its own key,
+    # JWK and load directories as itself (below): no chown, no CHOWN.
+    chmod 0755 "$D"
+    # The dn: a bridge in the UPF's namespace, the EAS in a namespace of its own.
+    ip link add eas-br type bridge
+    ip addr add "$net.1/24" dev eas-br
+    ip link set eas-br up
+    ip netns add "$id"
+    ip link add "${id#eas-}-up" type veth peer name eth0 netns "$id"
+    ip link set "${id#eas-}-up" master eas-br up
+    ip -n "$id" addr add "$ip/24" dev eth0
+    ip -n "$id" link set lo up
+    ip -n "$id" link set eth0 up
+    ip -n "$id" route add default via "$net.1"
+    say "$id: namespace $id, $ip/24 via eas-br ($net.0/24)"
+    # The EAS's own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
+    # UE traffic into the dn is not touched (upfd excludes it from its NAT).
+    iptables -t nat -A POSTROUTING -s "$net.0/24" ! -d "$net.0/24" -j MASQUERADE
+    touch "$D/ready"
+    say "dn ready; waiting for $D/start"
+    while [ ! -e "$D/start" ]; do sleep 1; done
+    cfg="$D/$id.yaml"
+    { printf '%s\n' "${D443F_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
+      printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
+    } >"$cfg"
+    chmod 0644 "$cfg"
+    args="$(sed -n "s/^$id: *//p" "$D/start")"
+    # nr-she-eas refuses --load-file unless the d443f demo is on (#476 P4): with
+    # DEMO_MODE=off the toggles add no demo: block, and the EAS exports no load.
+    load=""
+    if printf '%s\n' "${D443F_EAS_YAML}" | grep -q '^  d443f-compute-upf:'; then
+      load="--load-file $L/eas/eas-load --refresh-s 5"
+    fi
+    say "$id: starting nr-she-eas -c $cfg $load $args"
+    # As its own uid: it makes its 0700 key and TLS directories, its 0755 JWK
+    # directory and its 0755 load directory itself, and refuses to start if any
+    # exists already (a name another uid took first would otherwise be used).
+    # Toward the NRF over TLS (#1617) with its own certificate (Secret
+    # nf-tls-$id at $c): ca.crt and $id.crt 0444, $id.key 0400 to root. Its own
+    # uid cannot read the key (--clear-groups), so this shell opens it and the EAS
+    # copies it from stdin into its 0700 TLS directory, which its
+    # NEXTGCORE_NRF_TLS_CLIENT_KEY then names (the container's names $c's).
+    c=/etc/nextgcore/certs
+    ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
+        --clear-groups --inh-caps=-all --no-new-privs \
+        sh -c 'mkdir -m 0700 $T/d443f-key-$id && mkdir -m 0755 $T/d443f-jwk-$id \
+          && mkdir -m 0755 $L/eas && mkdir -m 0700 $T/d443f-tls-$id \
+          && cat >$T/d443f-tls-$id/$id.key \
+          && NEXTGCORE_NRF_TLS_CA=$c/ca.crt NEXTGCORE_NRF_TLS_CLIENT_CERT=$c/$id.crt \
+             NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443f-tls-$id/$id.key \
+             exec nr-she-eas -c $cfg $load $args'" \
+        <"$c/$id.key" 2>&1 | sed -u "s/^/[$id] /"
+      say "$id: nr-she-eas exited" ) &
+    # An EAS that exits is logged, never a container restart (which would find
+    # the dn already built): the scenario's checks see it gone.
+    wait
+    say "nr-she-eas has exited; idling"
+    exec sleep infinity

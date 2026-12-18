@@ -1,0 +1,57 @@
+# One UPF of the D443F compose stack (nextgsim#476): upf-a and upf-b both run
+# this file, rendered by their entrypoint (@ADDR@ is the UPF's core address,
+# @MODE@ D443F_MODE). configs/5gc/upf.yaml plus the d443f block and the demo:
+# block. Built with --features demo-d443f-compute-upf (compute-aware-upf).
+#
+# The load file is the co-located EAS's (nr-she-eas --load-file, #476 P4), on a
+# volume the EAS writes (its uid) and this UPF mounts read-only. upfd reads it
+# off the heartbeat path and folds the EAS's busy share into the Load Control
+# Information it sends (the demo's labelled, implementation-defined Load Metric,
+# TS 29.244 §6.2.3.3.2.2). In `sessions` mode it is not read: the metric is the
+# session occupancy of --max-sessions (10, so one session is 10 %).
+
+logger:
+  file:
+    path: /var/log/nextgcore/upf.log
+  level: info
+
+global:
+  max:
+    ue: 1024
+    peer: 64
+
+upf:
+  pfcp:
+    server:
+      - address: @ADDR@
+        port: 8805
+  gtpu:
+    server:
+      - address: @ADDR@
+        port: 2152
+  session:
+    - subnet: 10.45.0.0/16
+      gateway: 10.45.0.1
+      dev: ogstun
+    - subnet: 2001:db8:cafe::/48
+      gateway: 2001:db8:cafe::1
+      dev: ogstun
+  tls:
+    enabled: false
+    cert: /etc/nextgcore/certs/upf.crt
+    key: /etc/nextgcore/certs/upf.key
+    ca: /etc/nextgcore/certs/ca.crt
+    min_version: "1.2"
+  # #476 P2: the co-located EAS's load (avl_comp=<n> capacity=<n> ts=<unix>).
+  # A ts older than stale_after_s, or any unreadable or malformed file, is a
+  # fallback to occupancy only (a WARN per cause, upf_d443f_lci_fallback_total).
+  d443f:
+    eas_load_file: /run/d443f/eas-load
+    stale_after_s: 30
+# d443f: begin (dropped by d443f-mode.sh with D443F_MODE=off)
+demo:
+  enabled: true
+  d443f-compute-upf:
+    enabled: true
+    mode: @MODE@
+# d443f: end
