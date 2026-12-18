@@ -234,6 +234,11 @@ fn a_velocity_from_east_north_up_469() {
         (sink.bearing, sink.v_direction),
         (0, VerticalDirection::Downward)
     );
+    // No horizontal motion has bearing 0, whatever the signs of the zeros
+    // (atan2(0, -0) alone would say 180).
+    for (e, n) in [(0.0, -0.0), (-0.0, -0.0), (-0.0, 0.0)] {
+        assert_eq!(v(e, n, 1.0).bearing, 0, "({e}, {n})");
+    }
 
     // Capped at the type maxima.
     let fast = v(1000.0, 0.0, -100.0);
