@@ -1642,10 +1642,12 @@ mod tests {
         // Underscored spellings from TS 29.510 must parse too.
         assert_eq!(nf_type_from_str("5G_EIR"), Some(NfType::FiveGEir));
         assert_eq!(nf_type_from_str("SMSF_5G"), Some(NfType::Smsf5G));
+        // nextgsim#469 C1: a SenF subscriber gets a SENF-audience token.
+        assert_eq!(nf_type_from_str("SENF"), Some(NfType::Senf));
         // None of them may resolve to AMF.
         for raw in [
             "SEPP", "UPF", "NWDAF", "CHF", "EASDF", "TSCTSF", "NSACF", "MB_SMF", "MBSMF", "5G_EIR",
-            "SMSF_5G",
+            "SMSF_5G", "SENF",
         ] {
             assert_ne!(
                 nf_type_from_str(raw),
