@@ -1016,6 +1016,9 @@ jobs:
           # #2343: build-and-push.sh pushes to any REGISTRY with docker alone;
           # aws only for ECR (stub docker and aws, no registry).
           deploy/eks/lib/test-build-and-push.sh
+          # #2477: the e2e's ping steps: the in-cluster ping at 0% loss, and
+          # one retry of a lossy internet burst only when it passed.
+          deploy/eks/lib/test-e2e-ping.sh
           # k8s/demo-check.sh against a fake cluster: the private kubeconfig is
           # removed on every exit path, every artefact is scrubbed, and a
           # surviving token fails the run.

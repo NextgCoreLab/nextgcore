@@ -7,7 +7,16 @@
 # What it proves, from INSIDE the UE pod's network namespace, with the UE's own
 # PDU-session address as the source of every packet:
 #
-#   1. ping -I <tun> -c 10 8.8.8.8 has 0% loss
+#  1a. ping -I <tun> -c 10 <the node of each UPF pod> has 0% loss: every hop
+#      the core owns (UE, gNB, N3, UPF, N6 NAT, pod network), both ways, and
+#      nothing outside the cluster (nextgcore#2477). E2E_INCLUSTER_TARGET="<ip>
+#      ..." replaces the targets. On EKS the echoes leave the UPF's N6 with
+#      the UPF pod's address, so the node security groups must allow ICMP from
+#      it to the target node; a target that answers no echo FAILs, saying so.
+#   1. ping -I <tun> -c 10 8.8.8.8 has 0% loss. A lossy burst is run once
+#      more, only when 1a passed, and passes only if the retry loses nothing;
+#      both bursts' loss is printed, tagged #2477 (lib/e2e-ping.sh). Loss
+#      beyond the cluster (a Mac's Wi-Fi under kind) no longer fails the run.
 #   2. DNS through the tunnel: dig @8.8.8.8 -b <UE IP> example.com answers
 #   3. HTTPS through the tunnel: curl --interface <tun> --resolve <dig answer>
 #      returns 200
@@ -57,6 +66,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/profile.sh
 source "${SCRIPT_DIR}/lib/profile.sh"
+# shellcheck source=lib/e2e-ping.sh
+source "${SCRIPT_DIR}/lib/e2e-ping.sh"
 nextg_load_profile "${PROFILE}" || exit 2
 
 case "${PROFILE}" in
@@ -130,6 +141,18 @@ read -r -a UPF_PODS < <("${KUBECTL[@]}" get pods -l "${UPF_SELECTOR}" --field-se
   -o jsonpath='{.items[*].metadata.name}' 2>/dev/null; echo)
 [[ ${#UPF_PODS[@]} -gt 0 ]] || die "no Running UPF pod (${UPF_SELECTOR}) in ${NAMESPACE}"
 echo "profile=${PROFILE} namespace=${NAMESPACE} ue=${UE_POD} upf=${UPF_PODS[*]}"
+# Step 1a's targets: E2E_INCLUSTER_TARGET (space- or comma-separated), else the
+# node (status.hostIP) of each UPF pod, once each.
+INCLUSTER_TARGETS=()
+if [[ -n "${E2E_INCLUSTER_TARGET:-}" ]]; then
+  read -r -a INCLUSTER_TARGETS <<<"${E2E_INCLUSTER_TARGET//,/ }"
+else
+  read -r -a INCLUSTER_TARGETS < <(for pod in "${UPF_PODS[@]}"; do
+      "${KUBECTL[@]}" get pod "${pod}" -o jsonpath='{.status.hostIP}{"\n"}' 2>/dev/null
+    done | grep -E '^[0-9a-fA-F.:]+$' | sort -u | tr '\n' ' '; echo)
+fi
+# ${a[@]+...}: an empty array is "unbound" under set -u in bash before 4.4.
+echo "in-cluster ping target(s): ${INCLUSTER_TARGETS[*]+${INCLUSTER_TARGETS[*]}}"
 
 # ---- EPC signalling ---------------------------------------------------------
 # The attach chain, from the full logs of the running pods, with the patterns of
@@ -242,15 +265,9 @@ dbg sh -c "set -e
   || die "could not install the policy route"
 echo "policy route: from ${UE_IP} lookup ${RT_TABLE}; default dev ${TUN} table ${RT_TABLE}"
 
-# ---- 1. ping --------------------------------------------------------------
-PING_OUT="$(dbg ping -I "${TUN}" -c 10 -W 2 "${PING_TARGET}" 2>&1)"
-LOSS="$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' <<<"${PING_OUT}")"
-if [[ "${LOSS}" == "0" ]]; then
-  pass "ping -I ${TUN} -c 10 ${PING_TARGET}: 0% loss"
-else
-  fail "ping -I ${TUN} -c 10 ${PING_TARGET}: ${LOSS:-?}% loss"
-  echo "${PING_OUT}" | tail -n 4 | sed 's/^/      /'
-fi
+# ---- 1a. ping in the cluster, 1. ping the internet (lib/e2e-ping.sh) ------
+ue_ping() { dbg ping -I "${TUN}" -c 10 -W 2 "$1"; }
+e2e_ping_steps ue_ping "${TUN}" "${PING_TARGET}" ${INCLUSTER_TARGETS[@]+"${INCLUSTER_TARGETS[@]}"}
 
 # ---- 2. DNS through the tunnel ---------------------------------------------
 DIG_OUT="$(dbg dig +short +time=3 +tries=2 "@${DNS_SERVER}" -b "${UE_IP}" "${HTTP_HOST}" A 2>&1)"

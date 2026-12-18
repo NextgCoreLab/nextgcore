@@ -88,6 +88,11 @@
 #                      verdict: every check except a SKIPPED one.
 #                      Unset, empty or false: off, exactly as without it.
 #
+# verdict.txt's e2e_ping_retry= (nextgcore#2477): the e2e's internet ping lost
+# echoes and was run once more (lib/e2e-ping.sh), so the PASS or FAIL line with
+# both bursts' loss; "none" when no retry ran. A PASS after a retry needs the
+# in-cluster ping (every hop of the core) to have lost nothing.
+#
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
 # Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit and
@@ -541,6 +546,9 @@ image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); pr
   [[ -z "${ue_image}" || "${ue_image}" == "$(image_of gnb | sed 's#/gnb:#/ue:#')" ]] \
     || echo "ue_image=${ue_image}"
   echo "deploy=${DEPLOY_OK} e2e_rc=${E2E_RC} scenario_rc=${SCEN_RC} scrapes=${scrapes}"
+  # nextgcore#2477: the e2e's internet ping retried a lossy burst (PASS or
+  # FAIL, both bursts' loss on the line), or none.
+  echo "e2e_ping_retry=$(grep -m1 -E '^(PASS|FAIL)  ping .*\(#2477\)$' "${OUT}/e2e-internet.log" 2>/dev/null || echo none)"
   echo "demo_banner_lines=${banner_hits} demo_prefix_lines=${prefix_hits} nextg_demo_enabled_series=${metric_hits}"
   if [[ "${SKIP_INET}" == true ]]; then
     # One line, chosen by the rule's result: SKIPPED only when it held.
