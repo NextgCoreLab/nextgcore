@@ -186,6 +186,16 @@ expect half-map compute upf-b,upf-a "d443f_verdict: ${work}/half-map/upf-map.txt
 timeline "${work}/dots" compute
 edit "${work}/dots/smf.log" "s/chosen=${qb} mode=colocated-eas reason=least-loaded\$/chosen=upf-b-podsXnextg-demo.svc.cluster.local mode=colocated-eas reason=least-loaded/"
 expect dots compute upf-b,upf-a "[C4] step 1/2 missing"
+# ... and so in the candidate list (C4) and in the tenant's LCI line (C3).
+timeline "${work}/dots-cands" compute
+edit "${work}/dots-cands/smf.log" "s/candidates=\\[${qb} load=10 assoc=true, ${qa} load=90/candidates=[upf-b-podsXnextg-demo.svc.cluster.local load=10 assoc=true, upf-aXpods.nextg-demo.svc.cluster.local load=90/"
+expect dots-cands compute upf-b,upf-a "[C4] step 1/2 missing"
+timeline "${work}/dots-lci" compute
+edit "${work}/dots-lci/smf.log" "s/LCI peer=${qb} metric=10 /LCI peer=upf-b-pods.nextg-demoXsvc.cluster.local metric=10 /"
+expect dots-lci compute upf-b,upf-a "[C3] step 2/2 missing"
+timeline "${work}/dots-lci-a" compute
+edit "${work}/dots-lci-a/smf.log" "s/LCI peer=${qa} metric=90 /LCI peer=upf-a-pods.nextg-demo.svcXcluster.local metric=90 /"
+expect dots-lci-a compute upf-b,upf-a "C2: no smf 'LCI peer=upf-a metric=90 seq=<s>' with upfd-a's lci_seq"
 # Pod IPs where one is a prefix of the other (10.244.0.2 and 10.244.0.25).
 timeline "${work}/ip-prefix" compute
 edit "${work}/ip-prefix/upf-map.txt" "s/^upf-a ${qia} /upf-a 10.244.0.2 /"
