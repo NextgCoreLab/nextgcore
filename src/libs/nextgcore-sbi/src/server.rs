@@ -28,6 +28,21 @@ use crate::overload::OverloadReporter;
 use crate::tls;
 use crate::types::{NfType, UriScheme};
 
+/// The answer to a request whose body is over `max_body` bytes, on every SBI
+/// transport: 413 with a ProblemDetails of cause [`MAX_JSON_SIZE_EXCEEDED`],
+/// title "Content Too Large" (TS 29.500 Table 5.2.7.2-1, #2481). The HTTP/2
+/// server and the HTTP/3 one (#2483) both build it here, so they cannot drift.
+pub(crate) fn body_too_large_response(max_body: usize) -> SbiResponse {
+    let body = serde_json::json!({
+        "title": "Content Too Large",
+        "status": 413,
+        "detail": format!("request body exceeds the maximum of {max_body} bytes"),
+        "cause": MAX_JSON_SIZE_EXCEEDED,
+    })
+    .to_string();
+    SbiResponse::with_status(413).with_body(body, "application/problem+json")
+}
+
 /// Default maximum size, in bytes, of a request body the server will buffer
 /// before rejecting with 413 Content Too Large. 1 MiB comfortably covers
 /// every JSON / multipart SBI body (TS 29.500) while bounding the memory a
@@ -807,19 +822,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                         request
                     }
                     Err(ConvertRequestError::BodyTooLarge) => {
-                        let body = serde_json::json!({
-                            // TS 29.500 Table 5.2.7.2-1: 413 Content Too Large,
-                            // cause MAX_JSON_SIZE_EXCEEDED (#2481).
-                            "title": "Content Too Large",
-                            "status": 413,
-                            "detail": format!(
-                                "request body exceeds the maximum of {max_body} bytes"
-                            ),
-                            "cause": MAX_JSON_SIZE_EXCEEDED,
-                        })
-                        .to_string();
-                        let resp = SbiResponse::with_status(413)
-                            .with_body(body, "application/problem+json");
+                        let resp = body_too_large_response(max_body);
                         return Ok(convert_response_with_identity(
                             resp,
                             server_identity.as_ref(),
