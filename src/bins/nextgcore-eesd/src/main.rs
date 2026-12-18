@@ -113,6 +113,7 @@ mod acrevents;
 mod auth;
 mod capabilities;
 mod context;
+mod demos; // X3 (nextgsim#472, #476): the demos this build registers, and their /metrics
 mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
 #[cfg(feature = "demo-d443a-edge-budget")]
@@ -275,15 +276,6 @@ fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
     .expect("value expected");
 }
 
-/// The demos this build can run: `d443a-edge-budget` under its feature, none
-/// otherwise.
-fn demo_registry() -> nextgcore_demo::DemoRegistry {
-    #[cfg(feature = "demo-d443a-edge-budget")]
-    return nextgcore_demo::DemoRegistry::new(&[edge_budget::DEMO_SPEC]);
-    #[cfg(not(feature = "demo-d443a-edge-budget"))]
-    nextgcore_demo::DemoRegistry::default()
-}
-
 /// The config file's root, for the `demo:` block. A missing file is no block.
 fn config_root(config_path: &str) -> Result<serde_yaml::Value> {
     match std::fs::read_to_string(config_path) {
@@ -423,7 +415,7 @@ async fn main() -> Result<()> {
     // compiled with, so an unknown key or mode, or a demo whose cargo feature is
     // not built, fails start-up. With no demo active nothing below changes.
     let config_root = config_root(&args.config)?;
-    nextgcore_demo::init_from_root(&config_root, &demo_registry())
+    nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
     // so a typo fails start-up even with the demo off; it is used only with it on.
@@ -504,10 +496,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    // nextgsim#471: the demo's /metrics and its QOS_MON subscription, only with
-    // the demo on. The subscription's notifUri uses the advertised host.
+    // nextgsim#471: the demo's QOS_MON subscription, only with the demo on. The
+    // subscription's notifUri uses the advertised host.
     #[cfg(feature = "demo-d443a-edge-budget")]
-    let _metrics = if edge_budget::serving() {
+    if edge_budget::serving() {
         match sbi.registration_host() {
             Ok(host) => edge_budget::spawn_subscriber(serves_tls, host, sbi_port),
             Err(why) => nextgcore_demo::demo_log!(
@@ -516,10 +508,14 @@ async fn main() -> Result<()> {
                 "{why} (no QOS_MON subscription: the SMF needs a notifUri it can reach)"
             ),
         }
+    }
+    // X3 (nextgsim#472, #476): /metrics while any demo is active, whichever it
+    // is; with every demo off there is no listener.
+    let _metrics = if demos::serves_metrics(nextgcore_demo::installed()) {
         nextgcore_metrics::nf::serve_nf_metrics(
             "EES",
             "EES_METRICS_PORT",
-            Arc::new(edge_budget::render_metrics),
+            Arc::new(demos::render_metrics),
         )
         .await
     } else {
