@@ -101,3 +101,9 @@ workspace = true
 [[bench]]
 name = "transport"
 harness = false
+
+# The probe's presence-aoi verdict has unit tests, its self-test (nextgsim #451 N1).
+# `cargo test` builds examples but runs their tests only when this is set.
+[[example]]
+name = "namf_event_probe"
+test = true
