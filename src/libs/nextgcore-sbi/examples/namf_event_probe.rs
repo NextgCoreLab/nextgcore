@@ -106,17 +106,64 @@
 //! The immediate LOCATION_REPORT comes back in the 201 BODY, never POSTed to the
 //! callback, so it cannot be mistaken for a notification.
 //!
+//! ## What the presence-aoi phase asserts, and why (nextgsim #451 N1)
+//!
+//! The sense-to-connect demo (NextgCoreLab/nextgsim#451) needs a network-side fact
+//! that the UE moved INTO a given cell. A log line would only say the AMF thought
+//! so. The phase subscribes `PRESENCE_IN_AOI_REPORT` with an Area of Interest of
+//! that one cell: `areaList[0].presenceInfo.ncgiList`, the UE-dedicated PRA that the
+//! subscription itself carries (TS 29.518 `AmfEvent.areaList`, `29518-k00.txt:21391`).
+//! It also sets `immediateFlag`. The AMF fires this report where it learns the UE's
+//! location:
+//!
+//! * `send_registration_accept` gives the first notification;
+//! * `handle_handover_notify` gives the move into the target cell.
+//!
+//! Every fire point reports only a presence that CHANGED (§5.3.1,
+//! `29518-k00.txt:4895-4897`).
+//!
+//! It requires, positively, a **move into the area**: a report saying `OUT_OF_AREA`,
+//! and after it a notification saying `IN_AREA`, both for this SUPI and both
+//! echoing the subscribed cell. The `OUT_OF_AREA` can come from either source:
+//!
+//! * the 201 body's immediate report, when the UE is already registered (§5.3.1 NOTE 3,
+//!   `:4960-4971`: the AMF can determine it, so it reports it);
+//! * the registration's first notification, when the probe subscribed first.
+//!
+//! The `IN_AREA` must be a notification. So:
+//!
+//! * a UE that never moves fails: it stays `OUT_OF_AREA`, and the change rule sends
+//!   nothing more;
+//! * so does a UE that registered inside the cell: `IN_AREA` with no `OUT_OF_AREA`
+//!   before it shows presence, not movement;
+//! * so does an AMF that reports `IN_AREA` for a cell the UE has not reached.
+//!
+//! The control subscription targets a SUPI that never registers, with the same area.
+//! It must get no immediate report and no notification.
+//!
+//! The decision is [`presence_verdict`], a pure function over the states in the
+//! order they arrived. Its unit tests are this phase's self-test.
+//!
 //! # Usage
 //!
 //! ```text
 //! namf_event_probe <phase> <amf-host:port> <sink-bind-port> <sink-advertise-host> \
 //!                  <supi> <control-supi> <expect-mcc> <expect-mnc> <expect-tac-hex> \
 //!                  <timeout-secs>
+//! namf_event_probe presence-aoi <nr-cell-id> <amf-host:port> ... <timeout-secs>
 //! ```
 //!
-//! `<phase>` is `registration` (`REGISTRATION_STATE_REPORT`, `LOCATION_REPORT`,
-//! `ACCESS_TYPE_REPORT`) or `service-request`
-//! (`REACHABILITY_REPORT`, and `LOCATION_REPORT` with the `immediateFlag`).
+//! The phases:
+//!
+//! * `registration`: `REGISTRATION_STATE_REPORT`, `LOCATION_REPORT` and
+//!   `ACCESS_TYPE_REPORT`;
+//! * `service-request`: `REACHABILITY_REPORT`, and `LOCATION_REPORT` with the
+//!   `immediateFlag`;
+//! * `presence-aoi <nr-cell-id>`: `PRESENCE_IN_AOI_REPORT` with the `immediateFlag`,
+//!   for the cell whose 36-bit NR Cell Identity `<nr-cell-id>` gives in 9 hex digits
+//!   (TS 29.571 `NrCellId`), in the PLMN `<expect-mcc>`/`<expect-mnc>`. It takes the
+//!   same nine arguments after `<nr-cell-id>`. `<expect-tac-hex>` is not read: the
+//!   area is the cell, not the TA.
 //!
 //! It prints `SUBSCRIBED` once both subscriptions exist, and only then may the
 //! caller start the gNB and UE — the AMF delivers nothing to a subscription that
@@ -154,12 +201,17 @@ enum Phase {
     Registration,
     /// `handle_service_request_nas` (#403).
     ServiceRequest,
+    /// `PRESENCE_IN_AOI_REPORT` for one cell (nextgsim #451 N1).
+    PresenceAoi,
 }
 
 impl Phase {
     /// The `eventList` to subscribe with, and no other types: subscribing to a type
     /// fired elsewhere would make a timeout ambiguous about which site failed.
-    fn event_list(self) -> Vec<Value> {
+    ///
+    /// `aoi` is the presence-aoi phase's `AmfEventArea` ([`cell_area`]); the other
+    /// phases take no area.
+    fn event_list(self, aoi: Option<&Value>) -> Vec<Value> {
         match self {
             Phase::Registration => vec![
                 json!({ "type": "REGISTRATION_STATE_REPORT" }),
@@ -171,6 +223,12 @@ impl Phase {
                 json!({ "type": "REACHABILITY_REPORT" }),
                 json!({ "type": "LOCATION_REPORT", "immediateFlag": true }),
             ],
+            // See "What the presence-aoi phase asserts" above.
+            Phase::PresenceAoi => vec![json!({
+                "type": "PRESENCE_IN_AOI_REPORT",
+                "immediateFlag": true,
+                "areaList": [aoi.cloned().unwrap_or(Value::Null)],
+            })],
         }
     }
 
@@ -180,6 +238,7 @@ impl Phase {
         match self {
             Phase::Registration => "397",
             Phase::ServiceRequest => "403",
+            Phase::PresenceAoi => "451",
         }
     }
 }
@@ -255,36 +314,166 @@ fn expect_str(report: &Value, pointer: &str, want: &str, why: &str) {
     println!("  ok {pointer} == {want:?}");
 }
 
+/// `PresenceState` values (TS 29.571 §5.4.3.20) that the presence-aoi phase reads.
+const IN_AREA: &str = "IN_AREA";
+const OUT_OF_AREA: &str = "OUT_OF_AREA";
+
+/// Parse the presence-aoi phase's `<nr-cell-id>`: a TS 29.571 `NrCellId`, 9 hex
+/// digits, returned in the upper case the AMF echoes back.
+///
+/// Zero is refused. The AMF refuses it too (`parse_ncgi`), because it cannot be told
+/// apart from a cell identity that was never learned. A probe that sent one would get
+/// a subscription with no evaluable area.
+fn parse_nr_cell_id(arg: &str) -> Result<String, String> {
+    if arg.len() != 9 || !arg.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "nr-cell-id {arg:?} is not 9 hex digits (TS 29.571 NrCellId, 36 bits)"
+        ));
+    }
+    if arg.chars().all(|c| c == '0') {
+        return Err("nr-cell-id 000000000 names no cell; the AMF refuses it".to_string());
+    }
+    Ok(arg.to_ascii_uppercase())
+}
+
+/// The Area of Interest: one `AmfEventArea` whose `presenceInfo.ncgiList` is the
+/// one cell (`TS29518_Namf_EventExposure.yaml:1011-1024`; `Ncgi` needs both `plmnId`
+/// and `nrCellId`, `TS29571_CommonData.yaml:2342-2354`).
+fn cell_area(mcc: &str, mnc: &str, nr_cell_id: &str) -> Value {
+    json!({
+        "presenceInfo": {
+            "ncgiList": [{ "plmnId": { "mcc": mcc, "mnc": mnc }, "nrCellId": nr_cell_id }],
+        }
+    })
+}
+
+/// The `presenceState` that one `PRESENCE_IN_AOI_REPORT` gives for the subscribed
+/// cell. It is an error if the report is for another UE, or if no `areaList` entry
+/// echoes the cell. A verdict about some other area says nothing about this one.
+fn presence_state(report: &Value, supi: &str, nr_cell_id: &str) -> Result<String, String> {
+    if report["type"] != "PRESENCE_IN_AOI_REPORT" {
+        return Err(format!("not a PRESENCE_IN_AOI_REPORT: {report}"));
+    }
+    if report["supi"].as_str() != Some(supi) {
+        return Err(format!(
+            "a PRESENCE_IN_AOI_REPORT names supi {:?}, expected {supi:?}: {report}",
+            report["supi"]
+        ));
+    }
+    let areas = report["areaList"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let names_the_cell = |area: &&Value| {
+        area.pointer("/presenceInfo/ncgiList")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().any(|ncgi| {
+                    ncgi["nrCellId"]
+                        .as_str()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(nr_cell_id))
+                })
+            })
+    };
+    let Some(area) = areas.iter().find(names_the_cell) else {
+        return Err(format!(
+            "a PRESENCE_IN_AOI_REPORT for {supi} has no areaList entry echoing cell \
+             {nr_cell_id} (the report's AmfEventArea is the subscription's own, \
+             `TS29518_Namf_EventExposure.yaml:740-744`): {report}"
+        ));
+    };
+    match area
+        .pointer("/presenceInfo/presenceState")
+        .and_then(Value::as_str)
+    {
+        Some(state) => Ok(state.to_string()),
+        None => Err(format!(
+            "the areaList entry for cell {nr_cell_id} carries no presenceState: {report}"
+        )),
+    }
+}
+
+/// The presence-aoi verdict over the states for the subscribed UE and cell, in the
+/// order they arrived: the immediate report first, then each notification. Passes
+/// only on a MOVE into the area, which is an `OUT_OF_AREA` with an `IN_AREA` after it.
+///
+/// `notified_from` is the index of the first state that came from a notification
+/// rather than the 201 body. The `IN_AREA` has to be one of those. An immediate
+/// `IN_AREA` describes where the UE already was.
+fn presence_verdict(states: &[String], notified_from: usize) -> Result<(), String> {
+    let first_out = states.iter().position(|s| s == OUT_OF_AREA);
+    let entered = first_out.is_some_and(|out| {
+        states
+            .iter()
+            .skip(out.max(notified_from))
+            .any(|s| s == IN_AREA)
+    });
+    if entered {
+        return Ok(());
+    }
+    match first_out {
+        _ if states.is_empty() => Err(
+            "no presence state at all: the UE was not registered when the probe \
+             subscribed, and no registration delivered a first notification"
+                .to_string(),
+        ),
+        None if states.iter().any(|s| s == IN_AREA) => Err(format!(
+            "the UE was IN the area from the start ({states:?}) and never OUT of it, which \
+             shows presence, not a move into the area"
+        )),
+        None => Err(format!(
+            "the UE was never reported OUT_OF_AREA ({states:?}), so no move can be shown"
+        )),
+        Some(_) => Err(format!(
+            "the UE was OUT_OF_AREA and no IN_AREA notification followed ({states:?}): \
+             it never moved into the cell, or the AMF did not report it \
+             (`handle_handover_notify` fires the transition)"
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() != 11 {
-        eprintln!(
-            "usage: {} <registration|service-request> <amf-host:port> <sink-bind-port> \
-             <sink-advertise-host> <supi> <control-supi> <expect-mcc> <expect-mnc> \
-             <expect-tac-hex> <timeout-secs>",
-            args[0]
-        );
-        std::process::exit(2);
-    }
-    let phase = match args[1].as_str() {
-        "registration" => Phase::Registration,
-        "service-request" => Phase::ServiceRequest,
+    let all_args: Vec<String> = std::env::args().collect();
+    // `presence-aoi` takes its cell before the nine arguments every phase shares.
+    let (phase, nr_cell_id, args) = match all_args.get(1).map(String::as_str) {
+        Some("registration") => (Phase::Registration, None, &all_args[1..]),
+        Some("service-request") => (Phase::ServiceRequest, None, &all_args[1..]),
+        Some("presence-aoi") if all_args.len() > 2 => match parse_nr_cell_id(&all_args[2]) {
+            Ok(id) => (Phase::PresenceAoi, Some(id), &all_args[2..]),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        },
         other => {
-            eprintln!("phase must be `registration` or `service-request`, not {other:?}");
+            eprintln!(
+                "phase must be `registration`, `service-request` or \
+                 `presence-aoi <nr-cell-id>`, not {other:?}"
+            );
             std::process::exit(2);
         }
     };
-    let amf = &args[2];
-    let sink_port: u16 = args[3].parse().unwrap_or_else(|e| {
+    // `args[0]` is the phase (or the cell), so the shared arguments are 1..=9.
+    if args.len() != 10 {
+        eprintln!(
+            "usage: {} <registration|service-request|presence-aoi <nr-cell-id>> \
+             <amf-host:port> <sink-bind-port> <sink-advertise-host> <supi> <control-supi> \
+             <expect-mcc> <expect-mnc> <expect-tac-hex> <timeout-secs>",
+            all_args[0]
+        );
+        std::process::exit(2);
+    }
+    let amf = &args[1];
+    let sink_port: u16 = args[2].parse().unwrap_or_else(|e| {
         eprintln!("sink-bind-port: {e}");
         std::process::exit(2);
     });
-    let sink_host = &args[4];
-    let supi = &args[5];
-    let control_supi = &args[6];
-    let (expect_mcc, expect_mnc, expect_tac) = (&args[7], &args[8], &args[9]);
-    let timeout_secs: u64 = args[10].parse().unwrap_or_else(|e| {
+    let sink_host = &args[3];
+    let supi = &args[4];
+    let control_supi = &args[5];
+    let (expect_mcc, expect_mnc, expect_tac) = (&args[6], &args[7], &args[8]);
+    let timeout_secs: u64 = args[9].parse().unwrap_or_else(|e| {
         eprintln!("timeout-secs: {e}");
         std::process::exit(2);
     });
@@ -340,7 +529,10 @@ async fn main() {
             .with_request_timeout(Duration::from_secs(10)),
     );
 
-    let event_list = phase.event_list();
+    let aoi = nr_cell_id
+        .as_deref()
+        .map(|id| cell_area(expect_mcc, expect_mnc, id));
+    let event_list = phase.event_list(aoi.as_ref());
     let main_correlation = &format!("corr-{}-e2e-main", phase.correlation_tag());
     let control_correlation = &format!("corr-{}-e2e-control", phase.correlation_tag());
 
@@ -374,6 +566,11 @@ async fn main() {
             "listening {timeout_secs}s: {supi}'s first REACHABILITY_REPORT must arrive, \
              and its same-cell Service Request must deliver no LOCATION_REPORT"
         ),
+        Phase::PresenceAoi => println!(
+            "waiting up to {timeout_secs}s for {supi} to be reported OUT_OF_AREA and then \
+             IN_AREA for cell {}",
+            nr_cell_id.as_deref().unwrap_or_default()
+        ),
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
@@ -392,8 +589,30 @@ async fn main() {
     let mut collected: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut location_notifications: Vec<Value> = Vec::new();
     let mut control_hits: Vec<Value> = Vec::new();
+    // presence-aoi: the immediate report's state first, then each notification's.
+    let cell = nr_cell_id.as_deref().unwrap_or_default();
+    let mut presence_states: Vec<String> = Vec::new();
+    if phase == Phase::PresenceAoi {
+        if let Some(r) = main_immediate
+            .iter()
+            .find(|r| r["type"] == "PRESENCE_IN_AOI_REPORT")
+        {
+            match presence_state(r, supi, cell) {
+                Ok(state) => {
+                    println!("immediate PRESENCE_IN_AOI_REPORT: {state}");
+                    presence_states.push(state);
+                }
+                Err(e) => fail(&e),
+            }
+        }
+    }
+    let notified_from = presence_states.len();
     loop {
         if phase == Phase::Registration && collected.len() == registration_types.len() {
+            break;
+        }
+        if phase == Phase::PresenceAoi && presence_verdict(&presence_states, notified_from).is_ok()
+        {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -430,6 +649,16 @@ async fn main() {
             ));
         };
         println!("received {ty}");
+        if phase == Phase::PresenceAoi {
+            match presence_state(&report, supi, cell) {
+                Ok(state) => {
+                    println!("  presenceState {state}");
+                    presence_states.push(state);
+                }
+                Err(e) => fail(&e),
+            }
+            continue;
+        }
         if phase == Phase::ServiceRequest && ty == "LOCATION_REPORT" {
             location_notifications.push(report);
             continue;
@@ -596,6 +825,25 @@ async fn main() {
             }
             println!("  ok no LOCATION_REPORT notification in {timeout_secs}s");
         }
+        Phase::PresenceAoi => {
+            if let Err(e) = presence_verdict(&presence_states, notified_from) {
+                fail(&format!(
+                    "after {timeout_secs}s, PRESENCE_IN_AOI_REPORT for {supi} in cell {cell}: \
+                     {e}"
+                ));
+            }
+            println!("  ok {supi} moved into cell {cell}: {presence_states:?}");
+            if let Some(r) = control_immediate
+                .iter()
+                .find(|r| r["type"] == "PRESENCE_IN_AOI_REPORT")
+            {
+                fail(&format!(
+                    "the control subscription for {control_supi}, a UE that never \
+                     registers, got an immediate PRESENCE_IN_AOI_REPORT: the AMF reported \
+                     a presence it cannot know. Report: {r}"
+                ));
+            }
+        }
     }
 
     // The negative control. Checked last so its diagnostic can name what the
@@ -627,6 +875,149 @@ async fn main() {
              same-cell Service Request, and delivered NOTHING to the control \
              subscription for {control_supi}"
         ),
+        Phase::PresenceAoi => println!(
+            "PASS: the AMF reported {supi} OUT_OF_AREA and then notified IN_AREA for the \
+             Area of Interest of cell {cell} (mcc {expect_mcc} mnc {expect_mnc}), and \
+             delivered NOTHING to the control subscription for {control_supi}"
+        ),
     }
     let _ = sink.stop().await;
+}
+
+/// The presence-aoi phase's self-test (nextgsim #451 N1). These tests run under
+/// `cargo test -p nextgcore-sbi` because `Cargo.toml` sets `test = true` for this
+/// example. The live half needs an AMF and an NG-RAN, so it runs in the demo.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUPI: &str = "imsi-999700000000001";
+    const CELL: &str = "000000020";
+
+    fn states(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A report as `fire_presence_in_aoi_report` builds it: the subscription's own
+    /// area echoed back, with `presenceState` added.
+    fn report(supi: &str, nr_cell_id: &str, state: &str) -> Value {
+        let mut area = cell_area("999", "70", nr_cell_id);
+        area["presenceInfo"]["presenceState"] = json!(state);
+        json!({
+            "type": "PRESENCE_IN_AOI_REPORT",
+            "state": { "active": true },
+            "supi": supi,
+            "areaList": [area],
+        })
+    }
+
+    #[test]
+    fn a_ue_that_moves_into_the_cell_passes_451() {
+        // Subscribed after registration: the immediate report says OUT_OF_AREA, and
+        // then the handover notifies IN_AREA.
+        assert_eq!(
+            presence_verdict(&states(&[OUT_OF_AREA, IN_AREA]), 1),
+            Ok(())
+        );
+        // Subscribed before registration: nothing immediate, then the registration's
+        // first notification and the handover's.
+        assert_eq!(
+            presence_verdict(&states(&[OUT_OF_AREA, IN_AREA]), 0),
+            Ok(())
+        );
+        // An UNKNOWN on the way changes nothing.
+        assert_eq!(
+            presence_verdict(&states(&["UNKNOWN", OUT_OF_AREA, "UNKNOWN", IN_AREA]), 0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_ue_that_never_moves_fails_451() {
+        let err = presence_verdict(&states(&[OUT_OF_AREA]), 1).unwrap_err();
+        assert!(err.contains("never moved"), "{err}");
+        assert!(
+            presence_verdict(&states(&[]), 0).is_err(),
+            "nothing arrived"
+        );
+        assert!(
+            presence_verdict(&states(&["UNKNOWN"]), 0).is_err(),
+            "UNKNOWN is no move"
+        );
+    }
+
+    /// A UE registered inside the cell is present, but it did not move there. An
+    /// IN_AREA before any OUT_OF_AREA does not count, and neither does an IN_AREA
+    /// that came in the 201 body rather than as a notification.
+    #[test]
+    fn presence_from_the_start_is_not_a_move_451() {
+        let err = presence_verdict(&states(&[IN_AREA]), 1).unwrap_err();
+        assert!(err.contains("from the start"), "{err}");
+        // Subscribed before a registration inside the cell: its first notification.
+        let err = presence_verdict(&states(&[IN_AREA]), 0).unwrap_err();
+        assert!(err.contains("from the start"), "{err}");
+        assert!(presence_verdict(&states(&[IN_AREA, OUT_OF_AREA]), 0).is_err());
+        // Both immediate: the 201 body cannot hold a move.
+        assert!(presence_verdict(&states(&[OUT_OF_AREA, IN_AREA]), 2).is_err());
+    }
+
+    #[test]
+    fn a_report_is_read_only_for_this_ue_and_this_cell_451() {
+        assert_eq!(
+            presence_state(&report(SUPI, CELL, IN_AREA), SUPI, CELL),
+            Ok(IN_AREA.to_string())
+        );
+        // The AMF echoes NrCellId in upper case (`ncgi_json`); a lower-case echo is
+        // the same cell.
+        assert_eq!(
+            presence_state(&report(SUPI, "00000002a", OUT_OF_AREA), SUPI, "00000002A"),
+            Ok(OUT_OF_AREA.to_string())
+        );
+        let other_ue = presence_state(&report("imsi-999700000000002", CELL, IN_AREA), SUPI, CELL);
+        assert!(other_ue.unwrap_err().contains("names supi"));
+        let other_cell = presence_state(&report(SUPI, "000000010", IN_AREA), SUPI, CELL);
+        assert!(other_cell.unwrap_err().contains("no areaList entry"));
+        let mut wrong_type = report(SUPI, CELL, IN_AREA);
+        wrong_type["type"] = json!("LOCATION_REPORT");
+        assert!(presence_state(&wrong_type, SUPI, CELL).is_err());
+        let mut no_state = report(SUPI, CELL, IN_AREA);
+        no_state["areaList"][0]["presenceInfo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("presenceState");
+        assert!(presence_state(&no_state, SUPI, CELL)
+            .unwrap_err()
+            .contains("no presenceState"));
+    }
+
+    /// The subscription carries the cell as a UE-dedicated PRA, with the immediate
+    /// flag, and no other event type.
+    #[test]
+    fn the_subscription_names_one_cell_with_the_immediate_flag_451() {
+        let area = cell_area("999", "70", CELL);
+        assert_eq!(
+            Phase::PresenceAoi.event_list(Some(&area)),
+            vec![json!({
+                "type": "PRESENCE_IN_AOI_REPORT",
+                "immediateFlag": true,
+                "areaList": [{
+                    "presenceInfo": {
+                        "ncgiList": [{
+                            "plmnId": { "mcc": "999", "mnc": "70" },
+                            "nrCellId": CELL,
+                        }],
+                    }
+                }],
+            })]
+        );
+        assert_eq!(Phase::PresenceAoi.correlation_tag(), "451");
+    }
+
+    #[test]
+    fn the_cell_argument_is_a_nonzero_36_bit_nr_cell_id_451() {
+        assert_eq!(parse_nr_cell_id("00000002a"), Ok("00000002A".to_string()));
+        assert!(parse_nr_cell_id("000000000").is_err(), "the AMF refuses 0");
+        assert!(parse_nr_cell_id("20").is_err(), "not 9 digits");
+        assert!(parse_nr_cell_id("00000002g").is_err(), "not hex");
+    }
 }
