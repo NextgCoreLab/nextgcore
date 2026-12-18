@@ -58,6 +58,30 @@ pub struct Http3ServerConfig {
     pub cert_der: Vec<u8>,
     /// DER-encoded private key (PKCS#8 or SEC1).
     pub key_der: Vec<u8>,
+    /// The largest request body, in bytes, the server buffers; a larger one is
+    /// answered 413 `MAX_JSON_SIZE_EXCEEDED` before the handler runs, as on the
+    /// HTTP/2 server's `max_request_body_size` (#2483).
+    /// [`Http3ServerConfig::new`] sets [`crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE`].
+    pub max_request_body_size: usize,
+}
+
+impl Http3ServerConfig {
+    /// A config for `addr` with this certificate and key, and the default body
+    /// cap ([`crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE`]).
+    pub fn new(addr: SocketAddr, cert_der: Vec<u8>, key_der: Vec<u8>) -> Self {
+        Self {
+            addr,
+            cert_der,
+            key_der,
+            max_request_body_size: crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE,
+        }
+    }
+
+    /// The same config with a body cap of `bytes` (#2483).
+    pub fn with_max_request_body_size(mut self, bytes: usize) -> Self {
+        self.max_request_body_size = bytes;
+        self
+    }
 }
 
 /// Loopback HTTP/3 server driving an [`SbiRequestHandler`].
@@ -103,13 +127,14 @@ impl Http3LoopbackServer {
         let local_addr = endpoint.local_addr()?;
 
         let handler = Arc::new(handler);
+        let max_body = config.max_request_body_size;
         let accept_endpoint = endpoint.clone();
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
                     if let Ok(connection) = incoming.await {
-                        serve_connection(connection, handler).await;
+                        serve_connection(connection, handler, max_body).await;
                     }
                 });
             }
@@ -135,7 +160,11 @@ impl Http3LoopbackServer {
 
 /// Serve one QUIC connection: resolve HTTP/3 request streams and dispatch
 /// each to the handler on its own task (streams multiplex like HTTP/2).
-async fn serve_connection<H: SbiRequestHandler>(connection: quinn::Connection, handler: Arc<H>) {
+async fn serve_connection<H: SbiRequestHandler>(
+    connection: quinn::Connection,
+    handler: Arc<H>,
+    max_body: usize,
+) {
     // #2321: the QUIC peer, for `SbiRequest::peer_addr`.
     let peer = connection.remote_address();
     let mut h3_conn = match h3::server::Connection::new(h3_quinn::Connection::new(connection)).await
@@ -149,7 +178,7 @@ async fn serve_connection<H: SbiRequestHandler>(connection: quinn::Connection, h
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
                     if let Ok((request, stream)) = resolver.resolve_request().await {
-                        let _ = serve_request(request, stream, handler, peer).await;
+                        let _ = serve_request(request, stream, handler, peer, max_body).await;
                     }
                 });
             }
@@ -167,6 +196,7 @@ async fn serve_request<H, S>(
     mut stream: h3::server::RequestStream<S, Bytes>,
     handler: Arc<H>,
     peer: SocketAddr,
+    max_body: usize,
 ) -> SbiResult<()>
 where
     H: SbiRequestHandler,
@@ -176,21 +206,18 @@ where
 
     // #1939 item 2: the same path check the HTTP/2 server makes before routing
     // (#1934), so this transport cannot reintroduce a router / scope-check
-    // disagreement once it is wired.
-    if crate::server::path_segment_refusal(parts.uri.path()).is_some() {
-        let response = http::Response::builder()
-            .status(http::StatusCode::BAD_REQUEST)
-            .body(())
-            .map_err(|e| SbiError::ServerError(format!("h3 400 build: {e}")))?;
-        stream
-            .send_response(response)
-            .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 send_response: {e}")))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 finish: {e}")))?;
-        return Ok(());
+    // disagreement once it is wired. #2490: the same answer too (400,
+    // ProblemDetails, cause INVALID_MSG_FORMAT), not a bare 400.
+    if let Some(defect) = crate::server::path_segment_refusal(parts.uri.path()) {
+        // #940: the path may carry a callback token, so it is logged redacted,
+        // as on the HTTP/2 server.
+        log::debug!(
+            "{} {} refused 400: malformed path (HTTP/3)",
+            parts.method,
+            crate::log_redact::redact_callback_tokens(parts.uri.path())
+        );
+        return send_sbi_response(&mut stream, crate::server::malformed_path_response(&defect))
+            .await;
     }
 
     // Mirror the HTTP/2 server's convert_request: headers into the message
@@ -219,21 +246,23 @@ where
     {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         body.extend_from_slice(&bytes);
-        if body.len() > crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE {
-            // Same cap the HTTP/2 server enforces via Limited.
-            let response = http::Response::builder()
-                .status(http::StatusCode::PAYLOAD_TOO_LARGE)
-                .body(())
-                .map_err(|e| SbiError::ServerError(format!("h3 413 build: {e}")))?;
-            stream
-                .send_response(response)
-                .await
-                .map_err(|e| SbiError::ConnectionError(format!("h3 send_response: {e}")))?;
-            stream
-                .finish()
-                .await
-                .map_err(|e| SbiError::ConnectionError(format!("h3 finish: {e}")))?;
-            return Ok(());
+        if body.len() > max_body {
+            // #2483: the configured cap and the same answer as the HTTP/2 server
+            // (413, ProblemDetails, cause MAX_JSON_SIZE_EXCEEDED), not a bare 413
+            // against the default cap.
+            // #940: the path may carry a callback token, so it is logged redacted,
+            // as on the HTTP/2 server.
+            let logged_uri = crate::log_redact::redact_callback_tokens(parts.uri.path());
+            log::warn!(
+                "cid={correlation_id} method={} path={logged_uri} \
+                 reason=MAX_JSON_SIZE_EXCEEDED: body exceeds {max_body}-byte limit (HTTP/3)",
+                parts.method
+            );
+            return send_sbi_response(
+                &mut stream,
+                crate::server::body_too_large_response(max_body),
+            )
+            .await;
         }
     }
     if !body.is_empty() {
@@ -273,7 +302,18 @@ where
     };
 
     let sbi_response = handler.handle(sbi_request).await;
+    send_sbi_response(&mut stream, sbi_response).await
+}
 
+/// Write `sbi_response` on an HTTP/3 request stream: status, headers, body,
+/// then FIN.
+async fn send_sbi_response<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    sbi_response: SbiResponse,
+) -> SbiResult<()>
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
     let mut response = http::Response::builder().status(
         http::StatusCode::from_u16(sbi_response.status)
             .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -367,10 +407,33 @@ impl Http3Client {
     /// `SendRequest` handle and opens its own request stream on the shared
     /// QUIC connection.
     pub async fn get_raw(&self, path: &str) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
+        self.request_raw(http::Method::GET, path, None).await
+    }
+
+    /// Issue a POST of `body` (with `content_type`) and return the raw response,
+    /// as [`get_raw`](Self::get_raw) does (#2483).
+    pub async fn post_raw(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
+        self.request_raw(http::Method::POST, path, Some((content_type, body)))
+            .await
+    }
+
+    async fn request_raw(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<(&str, Bytes)>,
+    ) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
         let uri = format!("https://{}{}", self.authority, path);
-        let request = http::Request::builder()
-            .method(http::Method::GET)
-            .uri(&uri)
+        let mut builder = http::Request::builder().method(method).uri(&uri);
+        if let Some((content_type, _)) = &body {
+            builder = builder.header(http::header::CONTENT_TYPE, *content_type);
+        }
+        let request = builder
             .body(())
             .map_err(|e| SbiError::InvalidUri(format!("{uri}: {e}")))?;
 
@@ -384,15 +447,28 @@ impl Http3Client {
             .send_request(request)
             .await
             .map_err(|e| SbiError::SentButFailed(format!("h3 send_request: {e}")))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| SbiError::SentButFailed(format!("h3 finish: {e}")))?;
+        // A server may answer before it has read the whole body (a 413 does) and
+        // then stop reading, so a failure to send the rest is kept and returned
+        // only if no response arrives.
+        let mut send_failure = None;
+        if let Some((_, data)) = body {
+            if let Err(e) = stream.send_data(data).await {
+                send_failure = Some(SbiError::SentButFailed(format!("h3 send_data: {e}")));
+            }
+        }
+        if send_failure.is_none() {
+            if let Err(e) = stream.finish().await {
+                send_failure = Some(SbiError::SentButFailed(format!("h3 finish: {e}")));
+            }
+        }
 
-        let response = stream
-            .recv_response()
-            .await
-            .map_err(|e| SbiError::SentButFailed(format!("h3 recv_response: {e}")))?;
+        let response = match stream.recv_response().await {
+            Ok(response) => response,
+            Err(e) => {
+                return Err(send_failure
+                    .unwrap_or_else(|| SbiError::SentButFailed(format!("h3 recv_response: {e}"))))
+            }
+        };
         let status = response.status().as_u16();
         let mut headers = HashMap::new();
         for (name, value) in response.headers() {
@@ -476,11 +552,11 @@ mod tests {
     ) -> (Http3LoopbackServer, Vec<u8>) {
         let (cert_der, key_der) = self_signed();
         let server = Http3LoopbackServer::start(
-            Http3ServerConfig {
-                addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-                cert_der: cert_der.clone(),
+            Http3ServerConfig::new(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                cert_der.clone(),
                 key_der,
-            },
+            ),
             handler,
         )
         .await
@@ -597,6 +673,191 @@ mod tests {
         assert_eq!(SEEN_1939.load(std::sync::atomic::Ordering::SeqCst), before);
         let (status, _, _) = client.get_raw("/nbench/v1/fixed").await.expect("answered");
         assert_eq!(status, 200);
+        client.close().await;
+        server.stop().await;
+    }
+
+    /// Counts only the #2490 test's requests (the tests run in parallel).
+    static SEEN_2490: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_handler_2490(
+        _request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SEEN_2490.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// #2490: a malformed HTTP/3 path gets the HTTP/2 server's answer. That is
+    /// 400, `application/problem+json`, cause `INVALID_MSG_FORMAT` (TS 29.500
+    /// Table 5.2.7.2-1), a detail naming the defect, and the same body byte for
+    /// byte. Before, it was a bare 400 with no body. The handler never runs.
+    #[tokio::test]
+    async fn http3_malformed_path_is_the_http2_problem_details_2490() {
+        let (server, cert_der) = start_http3(counting_handler_2490).await;
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        let before = SEEN_2490.load(std::sync::atomic::Ordering::SeqCst);
+        for (bad, defect) in [
+            ("/nbench/v1//fixed", "an empty segment"),
+            ("/nbench/v1/fixed/", "an empty segment"),
+            ("/nbench/v1/../fixed", "a dot segment"),
+            ("/nbench/v1/%2E%2E/fixed", "a dot segment"),
+        ] {
+            let (status, headers, body) = client.get_raw(bad).await.expect("answered");
+            assert_eq!(status, 400, "{bad}");
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("application/problem+json"),
+                "{bad}"
+            );
+            let problem: serde_json::Value = serde_json::from_slice(&body).expect("ProblemDetails");
+            assert_eq!(problem["cause"], "INVALID_MSG_FORMAT", "{bad}: {problem}");
+            assert_eq!(problem["status"], 400, "{bad}: {problem}");
+            assert_eq!(problem["title"], "Bad Request", "{bad}: {problem}");
+            assert_eq!(
+                problem["detail"],
+                format!("the request path has {defect}"),
+                "{bad}: {problem}"
+            );
+            assert_eq!(
+                Some(String::from_utf8_lossy(&body).to_string()),
+                crate::server::malformed_path_response(defect).http.content,
+                "{bad}: the HTTP/2 server's body"
+            );
+        }
+        assert_eq!(
+            SEEN_2490.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the handler must not run"
+        );
+        client.close().await;
+        server.stop().await;
+    }
+
+    static SEEN_2483: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_post_handler_2483(
+        _request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SEEN_2483.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// Counts only the 413 test's requests: the tests run in parallel, so a
+    /// counter shared with the cap test would move under it.
+    static SEEN_2483_413: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_post_handler_2483_413(
+        _request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SEEN_2483_413.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// An HTTP/3 server on `max_body` bytes (`None`: [`Http3ServerConfig::new`]'s
+    /// default) serving `handler`.
+    async fn start_http3_capped(
+        max_body: Option<usize>,
+        handler: fn(
+            SbiRequest,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>>,
+    ) -> (Http3LoopbackServer, Http3Client) {
+        let (cert_der, key_der) = self_signed();
+        let mut config = Http3ServerConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            cert_der.clone(),
+            key_der,
+        );
+        if let Some(bytes) = max_body {
+            config = config.with_max_request_body_size(bytes);
+        }
+        let server = Http3LoopbackServer::start(config, handler)
+            .await
+            .expect("http3 server");
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        (server, client)
+    }
+
+    /// #2483: an HTTP/3 body over the cap gets the HTTP/2 server's answer: 413,
+    /// `application/problem+json`, cause `MAX_JSON_SIZE_EXCEEDED`, title "Content
+    /// Too Large", the same body byte for byte. It was a bare 413 with no body. The
+    /// handler never runs.
+    #[tokio::test]
+    async fn http3_413_is_the_http2_problem_details_2483() {
+        let (server, client) = start_http3_capped(Some(64), counting_post_handler_2483_413).await;
+        let before = SEEN_2483_413.load(std::sync::atomic::Ordering::SeqCst);
+        let json = serde_json::json!({ "pad": "x".repeat(1_000) }).to_string();
+        let (status, headers, body) = client
+            .post_raw("/nbench/v1/fixed", "application/json", Bytes::from(json))
+            .await
+            .expect("answered");
+        assert_eq!(status, 413);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/problem+json")
+        );
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("ProblemDetails");
+        assert_eq!(problem["cause"], "MAX_JSON_SIZE_EXCEEDED", "{problem}");
+        assert_eq!(problem["status"], 413, "{problem}");
+        assert_eq!(problem["title"], "Content Too Large", "{problem}");
+        assert_eq!(
+            Some(String::from_utf8_lossy(&body).to_string()),
+            crate::server::body_too_large_response(64).http.content,
+            "the HTTP/2 server's body"
+        );
+        assert_eq!(
+            SEEN_2483_413.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the handler must not run"
+        );
+        client.close().await;
+        server.stop().await;
+    }
+
+    /// POST `len` bytes over HTTP/3 and return the status.
+    async fn post_len_2483(client: &Http3Client, len: usize) -> u16 {
+        client
+            .post_raw(
+                "/nbench/v1/fixed",
+                "text/plain",
+                Bytes::from("x".repeat(len)),
+            )
+            .await
+            .expect("answered")
+            .0
+    }
+
+    /// #2483: the HTTP/3 server enforces the cap it is configured with, not the
+    /// 1 MiB default: at 64 bytes a 64-byte body is served and a 65-byte one is
+    /// refused, while the default config serves both.
+    #[tokio::test]
+    async fn http3_enforces_the_configured_body_cap_2483() {
+        let (server, client) = start_http3_capped(Some(64), counting_post_handler_2483).await;
+        assert_eq!(post_len_2483(&client, 64).await, 200, "at the cap");
+        assert_eq!(
+            post_len_2483(&client, 65).await,
+            413,
+            "one byte over the cap"
+        );
+        client.close().await;
+        server.stop().await;
+
+        assert_eq!(
+            Http3ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), vec![], vec![])
+                .max_request_body_size,
+            crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE
+        );
+        let (server, client) = start_http3_capped(None, counting_post_handler_2483).await;
+        assert_eq!(
+            post_len_2483(&client, 65).await,
+            200,
+            "the default cap is 1 MiB"
+        );
+        assert_eq!(post_len_2483(&client, 10_000).await, 200);
         client.close().await;
         server.stop().await;
     }

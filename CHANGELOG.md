@@ -122,6 +122,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
   the cause was `PAYLOAD_TOO_LARGE`, which TS 29.500 does not define. The server's WARN line says
   `reason=MAX_JSON_SIZE_EXCEEDED` to match. No NF and no nextgsim client read the old cause.
+- **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
+  feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
+  and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2
+  server (cause `MAX_JSON_SIZE_EXCEEDED`), built by the same function, logs the same WARN, and
+  enforces `Http3ServerConfig::max_request_body_size`. That field is new: build the config with
+  `Http3ServerConfig::new`, which sets the default, and `with_max_request_body_size`.
+- **The HTTP/3 SBI transport answers a malformed path as HTTP/2 does** (#2490; feature `http3`).
+  Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
+  It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
+  (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's
