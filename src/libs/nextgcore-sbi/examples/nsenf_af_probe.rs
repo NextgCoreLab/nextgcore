@@ -133,6 +133,18 @@ fn truth_enu(p: &TruthPoint) -> Value {
 }
 
 /// One assistance entry (C5a2).
+///
+/// **The assistance shape is pinned** (team-lead decision, 2026-12-18; C5a2
+/// matches it). It is `POST {apiRoot}/nsenf-sensing/v1/subscriptions/{S-P
+/// id}/assistance` with `{"truth":[{"tMs":<u64>,"positionEnuM":{"e","n","u"}}]}`,
+/// using the SEN2 position object (docs/sen2-v0.md l.107). The rules:
+/// - success is 204;
+/// - 1-1000 entries per POST;
+/// - `tMs` ascending;
+/// - over the bound, 500 `INSUFFICIENT_RESOURCES`;
+/// - owner only, else 403 `NOT_SUBSCRIPTION_OWNER`.
+///
+/// Every non-2xx answer drops that batch, counted and not retried.
 fn assistance_entry(p: &TruthPoint) -> Value {
     json!({"tMs": p.t_ms, "positionEnuM": truth_enu(p)})
 }
@@ -204,7 +216,12 @@ fn subscription_body(
     body
 }
 
-/// What a Notify is (senfd `nsenf.rs`; the event members come with C5).
+/// What a Notify is (senfd `nsenf.rs`). A report has `reportId` (from 0 per
+/// subscription) and `objects`. A termination has `terminationCause`
+/// (`SENSING_TIME_WINDOW_ENDED`). senfd counts any 2xx as delivered.
+/// **Provisional:** the `objects[]` entry and the S-E event members are not
+/// defined on main yet (C4b, C5b). C5b pins them and updates [`event_of`] and
+/// [`object_id_text`] in its PR.
 #[derive(Debug, Clone, PartialEq)]
 enum NotifyKind {
     /// A result: `reportId` and `objects`.
@@ -221,6 +238,7 @@ enum NotifyKind {
 }
 
 /// Read an S-E Notify's event: `event.type` and `event.objectId`.
+/// **Provisional** until C5b defines the event members.
 fn event_of(body: &Value) -> Option<(&'static str, String)> {
     let event = body.get("event")?;
     let direction = match event.get("type")?.as_str()? {
@@ -231,7 +249,8 @@ fn event_of(body: &Value) -> Option<(&'static str, String)> {
     Some((direction, object_id_text(event.get("objectId")?)?))
 }
 
-/// An objectId as text, whether senfd sends a string or a number.
+/// An objectId as text, whether senfd sends a string or a number. The Notify
+/// itself is recorded verbatim. **Provisional** until C4b fixes the type.
 fn object_id_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
