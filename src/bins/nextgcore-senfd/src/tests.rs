@@ -111,15 +111,10 @@ async fn a_body_over_64_kib_is_refused_413() {
         .await
         .expect("answered");
     assert_eq!(over.status, 413);
-    assert!(
-        over.http
-            .content
-            .as_deref()
-            .unwrap_or("")
-            .contains("PAYLOAD_TOO_LARGE"),
-        "{:?}",
-        over.http.content
-    );
+    // TS 29.500 Table 5.2.7.2-1: 413's cause is MAX_JSON_SIZE_EXCEEDED (#2481).
+    let problem: serde_json::Value =
+        serde_json::from_str(over.http.content.as_deref().unwrap_or("")).expect("ProblemDetails");
+    assert_eq!(problem["cause"], "MAX_JSON_SIZE_EXCEEDED", "{problem}");
     let at = client
         .send_request(post(
             "/nsenf-sensing/v1/subscriptions",
