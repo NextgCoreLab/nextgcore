@@ -47,6 +47,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `GEO_AREA` and `CIVIC_ADDR` are still subscribed, and the 201 now says the accuracy applied
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
+- **lmfd reports `velocityEstimate` speeds in km/h** (#2467). The `hSpeed` of the velocity lmfd
+  derives from two fixes (DetermineLocation with `velocityRequested`) is now in kilometres per hour,
+  as TS 29.572 §6.1.6.2.18 defines it; before, it was metres per second, so 3.6 times too low. The
+  non-standard `velocityType` member is gone: the estimate is a plain `HorizontalVelocity`
+  (`hSpeed`, `bearing`). amfd passes the LMF's `LocationData` through unchanged in Namf_Location
+  ProvidePosInfo, so a GMLC or other consumer that scaled lmfd's `hSpeed` by 3.6, or read
+  `velocityType`, must stop doing so.
 
 ### Demos (feature-gated, off by default)
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's

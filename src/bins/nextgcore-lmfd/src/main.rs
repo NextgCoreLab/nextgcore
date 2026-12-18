@@ -2881,6 +2881,7 @@ fn encode_location_response(
                 est.longitude,
                 est.timestamp,
             )
+            .and_then(|v| serde_json::to_value(v).ok())
         })
         .flatten();
     if velocity_estimate.is_none()
@@ -4902,12 +4903,17 @@ mod tests {
             .location_data
             .velocity_estimate
             .expect("velocityRequested with two timestamped fixes must produce a velocityEstimate");
+        // #2467: `HorizontalVelocity` (TS 29.572 §6.1.6.2.18), `hSpeed` in km/h,
+        // and only its two members.
         let speed = velocity["hSpeed"].as_f64().expect("hSpeed");
         assert!(
-            (10.0..13.0).contains(&speed),
-            "~111 m in 10 s is ~11 m/s, got {speed}"
+            (36.0..47.0).contains(&speed),
+            "~111 m in 10 s is ~40 km/h, got {speed}"
         );
         assert_eq!(velocity["bearing"], 0, "due north");
+        let mut members: Vec<&String> = velocity.as_object().expect("an object").keys().collect();
+        members.sort();
+        assert_eq!(members, ["bearing", "hSpeed"], "{velocity}");
 
         // Not requested => omitted, so an existing consumer's body is unchanged.
         let no_velocity = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
@@ -6493,21 +6499,26 @@ mod tests {
     /// `None` when it is not derivable — never a fabricated zero.
     #[test]
     fn test_velocity_derivation() {
-        // ~111 m north in 10 s => ~11 m/s, bearing 0 (due north).
+        // ~111 m north in 10 s => ~11 m/s => ~40 km/h (#2467: TS 29.572
+        // §6.1.6.2.18 `hSpeed` is km/h), bearing 0 (due north).
         let v = nlmf::derive_velocity(52.5000, 13.4000, 1000, 52.5010, 13.4000, 1010)
             .expect("two fixes with a positive dt are derivable");
-        let speed = v["hSpeed"].as_f64().expect("hSpeed");
         assert!(
-            (10.0..13.0).contains(&speed),
-            "expected ~11 m/s for 111 m in 10 s, got {speed}"
+            (36.0..47.0).contains(&v.h_speed),
+            "expected ~40 km/h for 111 m in 10 s, got {}",
+            v.h_speed
         );
-        assert_eq!(v["bearing"], 0, "due north");
-        assert_eq!(v["velocityType"], "HORIZONTAL");
+        assert_eq!(v.bearing, 0, "due north");
 
-        // Eastward movement bears 090.
+        // #2467, the wire changed on purpose: 0.001 degree of longitude on the
+        // equator (111.19 m) east in 10 s is 11.119 m/s = 40.03 km/h, sent as
+        // 40.0 and bearing 090, with no other member (no `velocityType`).
         assert_eq!(
-            nlmf::derive_velocity(0.0, 0.0, 0, 0.0, 0.001, 10).expect("derivable")["bearing"],
-            90
+            serde_json::to_string(
+                &nlmf::derive_velocity(0.0, 0.0, 0, 0.0, 0.001, 10).expect("derivable")
+            )
+            .unwrap(),
+            r#"{"hSpeed":40.0,"bearing":90}"#
         );
 
         // Not derivable: no time passed, time going backwards, or an implausible

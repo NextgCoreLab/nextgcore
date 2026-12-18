@@ -256,3 +256,52 @@ fn a_velocity_from_east_north_up_469() {
         assert_eq!(HorizontalWithVerticalVelocity::from_enu_mps(e, n, u), None);
     }
 }
+
+/// TS 29.572 §6.1.6.2.18: `hSpeed`, `bearing`, both M, and nothing else.
+#[test]
+fn horizontal_velocity_2467() {
+    golden(
+        &HorizontalVelocity {
+            h_speed: 40.0,
+            bearing: 90,
+        },
+        r#"{"hSpeed":40.0,"bearing":90}"#,
+    );
+    for missing in [r#"{"bearing":90}"#, r#"{"hSpeed":40.0}"#] {
+        assert!(
+            serde_json::from_str::<HorizontalVelocity>(missing).is_err(),
+            "{missing}"
+        );
+    }
+}
+
+/// From local east/north m/s: km/h and a clockwise-from-North bearing, the
+/// same conversion as the horizontal part of `from_enu_mps`.
+#[test]
+fn a_horizontal_velocity_from_east_north_2467() {
+    let h = |e, n| HorizontalVelocity::from_en_mps(e, n).unwrap();
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let v = h(3.0, 4.0);
+    assert!(close(v.h_speed, 18.0), "{v:?}");
+    assert_eq!(v.bearing, 37);
+    for ((e, n), bearing) in [
+        ((0.0, 1.0), 0),
+        ((1.0, 0.0), 90),
+        ((0.0, -1.0), 180),
+        ((-1.0, 0.0), 270),
+        ((-0.005_236, 1.0), 0),
+        ((0.0, -0.0), 0),
+    ] {
+        assert_eq!(h(e, n).bearing, bearing, "({e}, {n})");
+    }
+    assert_eq!(h(1000.0, 0.0).h_speed, MAX_HORIZONTAL_SPEED_KMH);
+    assert_eq!(HorizontalVelocity::from_en_mps(f64::NAN, 0.0), None);
+    assert_eq!(HorizontalVelocity::from_en_mps(0.0, f64::INFINITY), None);
+    for (e, n) in [(1.0, 2.0), (-3.5, 0.25), (0.0, 0.0)] {
+        let full = HorizontalWithVerticalVelocity::from_enu_mps(e, n, 1.0).unwrap();
+        assert_eq!(
+            (full.h_speed, full.bearing),
+            (h(e, n).h_speed, h(e, n).bearing)
+        );
+    }
+}
