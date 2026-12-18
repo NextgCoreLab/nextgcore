@@ -96,7 +96,7 @@ check "re-rendered on 10.77.4: the file gone from the source is gone, the rest m
   '[[ ${rc} == 0 && ! -e ${T}/e/blob.bin ]] && grep -q "^d: 10.77.4.0/24$" "${T}/e/edge.yaml"'
 
 # #2463: a re-run on a filled DEST touches only what changed.
-ino() { ls -di "$1" | awk '{print $1}'; }
+ino() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
 inodes() { local p; for p in "$@"; do printf '%s=%s ' "${p#"${T}"/}" "$(ino "$p")"; done; }
 mkdir -p "${T}/src5"; cp "${srcs[@]}" "${T}/src5/"
 fresh r
