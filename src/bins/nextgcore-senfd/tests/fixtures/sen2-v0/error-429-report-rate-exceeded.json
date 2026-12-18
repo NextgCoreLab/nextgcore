@@ -1,0 +1,6 @@
+{
+  "title": "Too Many Requests",
+  "status": 429,
+  "detail": "more than 20 SEN2 requests per second from seneId gnb-west",
+  "cause": "REPORT_RATE_EXCEEDED"
+}

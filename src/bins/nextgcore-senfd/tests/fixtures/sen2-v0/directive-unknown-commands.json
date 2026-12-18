@@ -1,0 +1,23 @@
+{
+  "state": "ACTIVE",
+  "reportPeriodMs": 100,
+  "commands": [
+    {
+      "type": "HINT",
+      "reservedFor": "nextgsim-451"
+    },
+    {
+      "type": "FUTURE_COMMAND",
+      "anything": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "type": "ACTIVATE",
+      "reportPeriodMs": 100,
+      "futureMember": true
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "title": "Conflict",
+  "status": 409,
+  "detail": "no SEN2 session for seneId gnb-west",
+  "cause": "SETUP_REQUIRED"
+}

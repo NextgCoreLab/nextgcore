@@ -1,0 +1,11 @@
+{
+  "state": "ACTIVE",
+  "reportPeriodMs": 200,
+  "commands": [
+    {
+      "type": "PARAMS",
+      "reportPeriodMs": 200,
+      "maxDetections": 16
+    }
+  ]
+}

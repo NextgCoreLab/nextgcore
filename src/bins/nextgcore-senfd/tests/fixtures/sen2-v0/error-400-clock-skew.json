@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "tMs is 5001 ms from the SenF clock, at most 5000",
+  "cause": "CLOCK_SKEW",
+  "invalidParams": [
+    {
+      "param": "/tMs",
+      "reason": "clock skew"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "title": "Content Too Large",
+  "status": 413,
+  "detail": "request body exceeds the maximum of 65536 bytes",
+  "cause": "MAX_JSON_SIZE_EXCEEDED"
+}

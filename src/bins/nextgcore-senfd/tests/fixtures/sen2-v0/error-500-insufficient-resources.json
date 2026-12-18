@@ -1,0 +1,6 @@
+{
+  "title": "Internal Server Error",
+  "status": 500,
+  "detail": "32 SEN2 sessions already exist",
+  "cause": "INSUFFICIENT_RESOURCES"
+}

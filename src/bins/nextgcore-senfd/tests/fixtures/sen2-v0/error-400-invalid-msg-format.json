@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "unknown member supi",
+  "cause": "INVALID_MSG_FORMAT",
+  "invalidParams": [
+    {
+      "param": "/supi",
+      "reason": "unknown member"
+    }
+  ]
+}

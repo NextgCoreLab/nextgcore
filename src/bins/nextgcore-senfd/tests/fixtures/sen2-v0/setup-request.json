@@ -1,0 +1,16 @@
+{
+  "seneId": "gnb-west",
+  "nci": "000000010",
+  "positionEnuM": {
+    "e": -60.0,
+    "n": 0.0,
+    "u": 10.0
+  },
+  "sensingRangeM": 90.0,
+  "sigma": {
+    "rangeM": 0.5,
+    "azDeg": 0.3,
+    "elDeg": 0.3,
+    "dopplerMps": 0.2
+  }
+}
