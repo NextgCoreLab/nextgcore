@@ -1,6 +1,10 @@
 # D443F core configs (nextgsim#476). A ConfigMap value is one string, so each
-# file is replaced whole: kept line for line with k8s/manifests/configmap.yaml
-# apart from nrf.sbi.oauth2 and upf.d443f.
+# file is replaced whole: keep it in step with k8s/manifests/configmap.yaml.
+#
+# deploy/check_overlay_config_copies.py (CI) holds each copy to the base, but
+# for the paths declared here (#2453):
+# base-diff: nrf.yaml nrf.sbi.oauth2.cca_trusted_keys_dir
+# base-diff: upf.yaml upf.d443f
 #
 #   nrf.yaml  trusts the CCA public keys in /etc/nextgcore/cca-trusted
 #             (nrf-cca.yaml), where the scenario publishes the JWKs of the two
