@@ -44,6 +44,11 @@
 #        demo banner missing: FAIL;
 #      - true on kind with every step passing: PASS, "internet TCP: PASS", the
 #        raw PASS line kept;
+#      - #2477, the stub's ping step printing the in-cluster ping and a retry
+#        line: a PASS after a retry is VERDICT: PASS with the line as
+#        e2e_ping_retry=; loss on both bursts FAILs with it; a failing
+#        in-cluster ping is never the skipped curl fault; e2e_ping_retry=none
+#        with no retry;
 #      - true against an EKS node, a mixed kind and EKS node list or no node:
 #        exit 2, "is not a kind cluster"; an unreadable node list: exit 2
 #        naming kubectl's error, scrubbed, or saying the retry printed none;
@@ -143,14 +148,21 @@ echo "token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
 # not printed at all), FAKE_E2E_STOP (die after that step: no summary, then
 # FAKE_E2E_TAIL as a last line), FAKE_E2E_COUNT (the summary's count),
 # FAKE_E2E_RC (the exit code), FAKE_CURL_CODE (the curl FAIL's result) and
-# FAKE_CURL_NEXT (the line after it; "none" for no line).
+# FAKE_CURL_NEXT (the line after it; "none" for no line). FAKE_PING_LINES
+# ("|"-separated) replaces the ping step's output, its FAIL lines counted
+# (#2477: the in-cluster ping and the internet ping's retry line).
 case "${FAKE_E2E:-}" in
   "") echo "e2e PASS"; exit 0 ;;
   die) echo "ERROR no Running UE pod (app.kubernetes.io/name=ue) in nextg-demo" >&2; exit 2 ;;
 esac
 n=0
 step() {
-  if [[ ",${FAKE_E2E_OMIT:-}," != *",$1,"* ]]; then
+  if [[ "$1" == ping && -n "${FAKE_PING_LINES:-}" ]]; then
+    local l
+    while IFS= read -r l; do
+      echo "${l}"; if [[ "${l}" == FAIL* ]]; then n=$((n + 1)); fi
+    done < <(tr '|' '\n' <<<"${FAKE_PING_LINES}")
+  elif [[ ",${FAKE_E2E_OMIT:-}," != *",$1,"* ]]; then
     if [[ ",${FAKE_E2E}," == *",$1,"* ]]; then
       echo "FAIL  $3"; n=$((n + 1))
       # The curl FAIL as on Docker Desktop kind (#1346): kubectl exec's own line follows.
@@ -292,6 +304,7 @@ check "scrubbed run: sim= is the passed SIM_SHA, not a checkout's HEAD" \
 check "scrubbed run: the deployed images are recorded" \
   'grep -qx "core_image=reg/nextg/amf:core-tag sim_image=reg/nextg/gnb:sim-tag" "${L}/verdict.txt"'
 check "scrubbed run: no ue_image= without a ue pod" '! grep -q "^ue_image=" "${L}/verdict.txt"'
+check "scrubbed run: e2e_ping_retry=none with no #2477 retry line" 'grep -qx "e2e_ping_retry=none" "${L}/verdict.txt"'
 check "scrubbed run: VERDICT: PASS, teardown=ok" 'grep -q "VERDICT: PASS" "${L}/verdict.txt" && grep -q "teardown=ok" "${L}/verdict.txt"'
 check "scrubbed run: one VERDICT line, PASS, the last line, after teardown=" \
   'one_verdict "VERDICT: PASS" && [[ "$(tail -n 1 "${L}/verdict.txt")" == "VERDICT: PASS" && "$(tail -n 2 "${L}/verdict.txt" | head -n 1)" == teardown=ok ]]'
@@ -455,6 +468,23 @@ check "flag on, the e2e exits 2: FAIL, no curl line to report, NOT SKIPPED" \
 YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=all-pass FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "flag on, every e2e step passes: PASS, internet TCP: PASS, the raw PASS line kept" \
   '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: PASS (KIND_SKIP_INTERNET_TCP=true, nothing skipped)" ]] && grep -qx "internet_tcp_raw=PASS  curl --interface uesimtun0 https://example.com (93.184.215.14): 200" "${L}/verdict.txt" && grep -qx "e2e_internet_tcp_only=no e2e_other_fail_lines=0" "${L}/verdict.txt"'
+
+# #2477: the in-cluster ping and the internet ping's retry line. A PASS after a
+# retry shows in verdict.txt; a failing in-cluster ping is not the known
+# curl fault, so KIND_SKIP_INTERNET_TCP never hides it.
+P1A="PASS  ping -I uesimtun0 -c 10 172.19.0.2 (in-cluster): 0% loss"
+RETRY_OK="PASS  ping -I uesimtun0 -c 10 8.8.8.8: 0% loss on the retry; the first burst lost 10% beyond the cluster, the in-cluster ping lost none (#2477)"
+RETRY_BAD="FAIL  ping -I uesimtun0 -c 10 8.8.8.8: 10% loss, then 10% on the retry (#2477)"
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_PING_LINES="${P1A}|${RETRY_OK}" FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "#2477: a PASS after a retry, curl skipped on kind: VERDICT: PASS, the retry line in verdict.txt" \
+  '[[ ${rc} == 0 ]] && grep -qx "VERDICT: PASS" "${L}/verdict.txt" && grep -qxF "e2e_ping_retry=${RETRY_OK}" "${L}/verdict.txt" && grep -qx "e2e_internet_tcp_only=yes e2e_other_fail_lines=0" "${L}/verdict.txt"'
+YES=true FAKE_E2E=all-pass FAKE_PING_LINES="${P1A}|${RETRY_BAD}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "#2477: loss on both bursts: VERDICT: FAIL, both losses in verdict.txt" \
+  '[[ ${rc} == 1 ]] && grep -qx "FAIL: base e2e (rc 1)" "${L}/verdict.txt" && grep -qxF "e2e_ping_retry=${RETRY_BAD}" "${L}/verdict.txt"'
+YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_PING_LINES="FAIL  ping -I uesimtun0 -c 10 172.19.0.2 (in-cluster): 10% loss on the core's own hops (UE, gNB, N3, UPF, N6)|PASS  ping -I uesimtun0 -c 10 8.8.8.8: 0% loss" \
+  FAKE_NODES="${KIND_NODE}" run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+check "#2477: the in-cluster ping fails with the curl on kind: FAIL, NOT SKIPPED" \
+  '[[ ${rc} == 1 ]] && grep -qx "VERDICT: FAIL" "${L}/verdict.txt" && [[ "$(inetline)" == "internet TCP: NOT SKIPPED (rule not met: 2 FAIL lines, 1 of them not the curl https)" ]] && grep -qx "e2e_ping_retry=none" "${L}/verdict.txt"'
 
 L="${T}/out/k1/on/latest"
 YES=true KIND_SKIP_INTERNET_TCP=true FAKE_E2E=curl FAKE_NODES="${KIND_NODE}" FAKE_DEMO=k1=on run "${T}/k8s/demo-check.sh" k1 on >/dev/null 2>&1; rc=$?

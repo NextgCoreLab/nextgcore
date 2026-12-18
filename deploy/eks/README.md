@@ -520,12 +520,23 @@ It runs from an ephemeral `kubectl debug --target=ue --profile=netadmin`
 netshoot container (no image change). It finds the UE's PDU-session interface
 (`<tun>`: the first `uesimtun*` with an IPv4 address, since nextgsim names
 them `<tun_name><N>`; `TUN=<name>` pins one) and prints PASS/FAIL for `ping -I
-<tun> -c 10 8.8.8.8` (0% loss), `dig @8.8.8.8 -b <UE IP>` (DNS through the
+<tun> -c 10 <the node of each UPF pod>` (0% loss: every hop of the core, both
+ways, nothing outside the cluster; `E2E_INCLUSTER_TARGET="<ip> ..."` replaces
+the targets), `ping -I <tun> -c 10 8.8.8.8` (0% loss; a lossy burst is run once
+more, only when the in-cluster ping passed, and both bursts' loss is printed,
+tagged #2477), `dig @8.8.8.8 -b <UE IP>` (DNS through the
 tunnel), `curl --interface <tun>` to the dig answer (200), and the UPF's
 "Data plane stats" UL/DL counters (both must increase). A temporary policy
 route (`from <UE IP> lookup 145`, `default dev <tun> table 145`) keeps every
 UE-sourced packet, DNS included, in the tunnel; it is removed on exit. Exit 0
 only when every step passes.
+
+The in-cluster ping leaves the UPF's N6 with the UPF pod's address. On EKS
+the node security groups must allow ICMP from it to the target node; when no
+echo comes back, the step FAILs and says so. Point `E2E_INCLUSTER_TARGET` at
+another in-cluster address that answers if they do not. The internet ping's
+retry exists because loss beyond the cluster is not ours: under kind on a
+Mac, the host's Wi-Fi drops about 1% of echoes (nextgcore#2477).
 
 ## The user plane does not work by default
 
