@@ -104,7 +104,13 @@ data:
     } >"$cfg"
     chmod 0644 "$cfg"
     args="$(sed -n "s/^$id: *//p" "$D/start")"
-    say "$id: starting nr-she-eas -c $cfg --load-file $L/eas/eas-load --refresh-s 5 $args"
+    # nr-she-eas refuses --load-file unless the d443f demo is on (#476 P4): with
+    # DEMO_MODE=off the toggles add no demo: block, and the EAS exports no load.
+    load=""
+    if printf '%s\n' "${D443F_EAS_YAML}" | grep -q '^  d443f-compute-upf:'; then
+      load="--load-file $L/eas/eas-load --refresh-s 5"
+    fi
+    say "$id: starting nr-she-eas -c $cfg $load $args"
     # As its own uid: it makes its 0700 key and TLS directories, its 0755 JWK
     # directory and its 0755 load directory itself, and refuses to start if any
     # exists already (a name another uid took first would otherwise be used).
@@ -121,7 +127,7 @@ data:
           && cat >$T/d443f-tls-$id/$id.key \
           && NEXTGCORE_NRF_TLS_CA=$c/ca.crt NEXTGCORE_NRF_TLS_CLIENT_CERT=$c/$id.crt \
              NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443f-tls-$id/$id.key \
-             exec nr-she-eas -c $cfg --load-file $L/eas/eas-load --refresh-s 5 $args'" \
+             exec nr-she-eas -c $cfg $load $args'" \
         <"$c/$id.key" 2>&1 | sed -u "s/^/[$id] /"
       say "$id: nr-she-eas exited" ) &
     # An EAS that exits is logged, never a container restart (which would find

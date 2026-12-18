@@ -50,9 +50,10 @@
 #   load  docker compose -f docker-compose.demo-d443f.yml kill -s USR1 eas-a   (EAS_A_ARGS="--load 5": avlComp 50 -> 5)
 #   jobs  docker compose -f docker-compose.demo-d443f.yml exec ue sh -c 'nr-cli $(nr-cli --dump | head -1) -e "she-offload job count=10"'
 #
-# Mode: D443F_MODE=colocated-eas (default) or sessions. EAS_A_ARGS / EAS_B_ARGS
-# add an EAS's flags. Every demo: block is in this file's configs
-# (configs/demo-d443f/), none in the shared ones.
+# Mode: D443F_MODE=colocated-eas (default), sessions, or off (no d443f block
+# anywhere and no EAS load file; D443A's static stays: configs/demo-d443f/
+# d443f-mode.sh). EAS_A_ARGS / EAS_B_ARGS add an EAS's flags. Every demo: block
+# is in this file's configs (configs/demo-d443f/), none in the shared ones.
 #
 # Images: the core NFs with the 6G profile's features; smfd and upfd with
 # --features demo-d443f-compute-upf; eesd with --features
@@ -457,10 +458,11 @@ services:
     entrypoint: ["sh", "-c"]
     command:
       - >-
-        sed "s/@MODE@/$$D443F_MODE/" /etc/nextgcore/smf.yaml.in >/tmp/smf.yaml &&
+        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/smf.yaml.in >/tmp/smf.yaml &&
         exec nf-binary -c /tmp/smf.yaml
     volumes:
       - configs-5gc:/etc/nextgcore:ro
+      - ./configs/demo-d443f/d443f-mode.sh:/etc/d443f/d443f-mode.sh:ro
       - tls-smf:/etc/nextgcore/certs:ro
     networks:
       core:
@@ -502,12 +504,14 @@ services:
       - >-
         iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_A_NET:-10.61.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
         sh /etc/d443f/dn-isolate.sh upf-a ${DEMO_D443F_DN_A_NET:-10.61.0}.1 &&
-        sed -e "s/@MODE@/$$D443F_MODE/" -e "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.7/" /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
+        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml.mode &&
+        sed "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.7/" /tmp/upf.yaml.mode >/tmp/upf.yaml &&
         exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.7 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.7
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
     volumes:
       - configs-5gc:/etc/nextgcore:ro
       - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/d443f-mode.sh:/etc/d443f/d443f-mode.sh:ro
       # eas-a's load file: written by eas-a, read-only here.
       - eas-load-a:/run/d443f:ro
     networks:
@@ -552,12 +556,14 @@ services:
       - >-
         iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_B_NET:-10.62.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
         sh /etc/d443f/dn-isolate.sh upf-b ${DEMO_D443F_DN_B_NET:-10.62.0}.1 &&
-        sed -e "s/@MODE@/$$D443F_MODE/" -e "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.8/" /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
+        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml.mode &&
+        sed "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.8/" /tmp/upf.yaml.mode >/tmp/upf.yaml &&
         exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.8 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.8
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
     volumes:
       - configs-5gc:/etc/nextgcore:ro
       - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/d443f-mode.sh:/etc/d443f/d443f-mode.sh:ro
       # eas-b's load file: written by eas-b, read-only here.
       - eas-load-b:/run/d443f:ro
     networks:
@@ -645,6 +651,7 @@ services:
     volumes:
       - ./configs/demo-d443f/eas-entry.sh:/etc/d443f/eas-entry.sh:ro
       - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/d443f-mode.sh:/etc/d443f/d443f-mode.sh:ro
       - ./configs/demo-d443f/eas.yaml.in:/etc/d443f/eas.yaml.in:ro
       - d443f_cca:/var/lib/d443f/cca
       - tls-eas-a:/etc/nextgcore/certs:ro
@@ -698,6 +705,7 @@ services:
     volumes:
       - ./configs/demo-d443f/eas-entry.sh:/etc/d443f/eas-entry.sh:ro
       - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/d443f-mode.sh:/etc/d443f/d443f-mode.sh:ro
       - ./configs/demo-d443f/eas.yaml.in:/etc/d443f/eas.yaml.in:ro
       - d443f_cca:/var/lib/d443f/cca
       - tls-eas-b:/etc/nextgcore/certs:ro

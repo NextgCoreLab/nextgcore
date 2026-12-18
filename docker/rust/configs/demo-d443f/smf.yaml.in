@@ -47,8 +47,10 @@ smf:
     - 2001:4860:4860::8888
     - 2001:4860:4860::8844
   mtu: 1400
+# d443f: begin (dropped by d443f-mode.sh with D443F_MODE=off)
 demo:
   enabled: true
   d443f-compute-upf:
     enabled: true
     mode: @MODE@
+# d443f: end

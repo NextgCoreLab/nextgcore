@@ -35,11 +35,17 @@ if [ "${owner}" != "${EAS_UID}" ]; then
   exit 1
 fi
 chmod 1777 /var/lib/d443f/cca
+sh /etc/d443f/d443f-mode.sh /etc/d443f/eas.yaml.in >/tmp/eas.yaml.mode
 sed -e "s/@EAS@/$EAS_ID/g" -e "s/@IP@/$EAS_IP/" -e "s/@AVL@/$EAS_AVL/" \
-    -e "s/@ID@/$EAS_NF_ID/" -e "s/@MODE@/$D443F_MODE/" -e "s/@CORE@/$EAS_CORE_NET/g" \
-    /etc/d443f/eas.yaml.in >/tmp/eas.yaml
+    -e "s/@ID@/$EAS_NF_ID/" -e "s/@CORE@/$EAS_CORE_NET/g" \
+    /tmp/eas.yaml.mode >/tmp/eas.yaml
+# nr-she-eas refuses --load-file unless the d443f demo is on (#476 P4): with
+# D443F_MODE=off the EAS is D443A's alone and exports no load.
+load_args=""
+if [ "${D443F_MODE}" != off ]; then
+  load_args="--load-file ${load_dir}/eas-load --refresh-s 5"
+fi
 echo $$ >/tmp/eas.pid
-# shellcheck disable=SC2086  # EAS_ARGS is a flag list (--load 5)
+# shellcheck disable=SC2086  # load_args and EAS_ARGS are flag lists (--load 5)
 exec setpriv --reuid="${EAS_UID}" --regid="${EAS_UID}" --clear-groups --inh-caps=-all \
-  --no-new-privs nr-she-eas -c /tmp/eas.yaml \
-  --load-file "${load_dir}/eas-load" --refresh-s 5 ${EAS_ARGS:-}
+  --no-new-privs nr-she-eas -c /tmp/eas.yaml ${load_args} ${EAS_ARGS:-}

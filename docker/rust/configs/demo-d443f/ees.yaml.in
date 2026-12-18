@@ -31,6 +31,8 @@ demo:
   d443a-edge-budget:
     enabled: true
     mode: static
+# d443f: begin (dropped by d443f-mode.sh with D443F_MODE=off)
   d443f-compute-upf:
     enabled: true
     mode: @MODE@
+# d443f: end

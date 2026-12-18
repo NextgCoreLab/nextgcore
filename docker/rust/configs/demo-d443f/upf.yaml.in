@@ -48,8 +48,10 @@ upf:
   d443f:
     eas_load_file: /run/d443f/eas-load
     stale_after_s: 30
+# d443f: begin (dropped by d443f-mode.sh with D443F_MODE=off)
 demo:
   enabled: true
   d443f-compute-upf:
     enabled: true
     mode: @MODE@
+# d443f: end

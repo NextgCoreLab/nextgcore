@@ -28,5 +28,6 @@ body="{\"nfInstanceId\":\"$id\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\
     echo "$(date -u +%FT%TZ) [d443f nrf-standin] stand-in EES profile $id (nfType EES, eees-easregistration, eees-eecregistration) PUT -> $code"
     sleep 30
   done ) &
-sed "s/@MODE@/$D443F_MODE/" /etc/nextgcore/ees.yaml.in >/tmp/ees.yaml
+# D443F_MODE=off drops the d443f entry (d443f-mode.sh); D443A's static stays.
+sh /etc/d443f/d443f-mode.sh /etc/nextgcore/ees.yaml.in >/tmp/ees.yaml
 exec nf-binary -c /tmp/ees.yaml --oauth2-jwks-file /tmp/jwks.json
