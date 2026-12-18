@@ -49,8 +49,8 @@ mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 #[cfg(feature = "demo-d442a-senf-tracking")]
-mod sensing_demo;
-mod subscription; // TS 23.137 §5.4.2: the sensing service request // nextgsim#469: demo d442a-senf-tracking (Act 1)
+mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
+mod subscription; // TS 23.137 §5.4.2: the sensing service request
 
 /// The largest request body senfd accepts; a larger one is refused with 413
 /// `PAYLOAD_TOO_LARGE` before any handler runs (nextgsim#469 plan §5 "Bodies").
