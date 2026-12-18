@@ -63,6 +63,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `INVALID_MSG_FORMAT`. The boolean form was never in a tagged release: it came with #104, after
   0.1.0. A consumer that sent `"locationQoS": {"velocityRequested": true}` must send
   `"velocityRequested": "VELOCITY_IS_REQUESTED"` instead.
+- **amfd reads a GMLC's ProvidePositioningInfo under the TS 29.518 names** (#2474). The
+  DetermineLocation amfd sends the LMF now takes its QoS from `RequestPosInfo.lcsQoS`, its shapes
+  from `lcsSupportedGADShapes` followed by `additionalLcsSuppGADShapes`, and, new,
+  `velocityRequested`, so a GMLC can now get a velocity through the AMF. Before, amfd read
+  `locationQoS` and `supportedGADShapes` (the LMF's `InputData` names) and `lcsCorrelationId`,
+  none of which `RequestPosInfo` defines. A conformant GMLC's QoS and shapes therefore never
+  reached the LMF. Those names were never in a tagged release (amfd started calling the LMF with
+  #74, after 0.1.0). They are no longer read: amfd logs a WARN naming them, and the LMF uses its
+  defaults. A GMLC that sent them must use the TS 29.518 names.
 
 ### Added
 - **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438 → PR #2478, part C3a
