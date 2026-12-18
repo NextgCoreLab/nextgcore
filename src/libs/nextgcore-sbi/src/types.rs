@@ -312,6 +312,9 @@ pub enum NfType {
     Pkmf,
     Mnpf,
     Smsf5G,
+    /// The Sensing Function, TS 23.137 (Rel-19 ISAC); TS 29.510 §6.1.6.3.3
+    /// `SENF` (nextgsim#469).
+    Senf,
 }
 
 impl NfType {
@@ -359,6 +362,7 @@ impl NfType {
             "PKMF" => Some(Self::Pkmf),
             "MNPF" => Some(Self::Mnpf),
             "SMSF_5G" => Some(Self::Smsf5G),
+            "SENF" => Some(Self::Senf),
             _ => None,
         }
     }
@@ -404,6 +408,7 @@ impl NfType {
             Self::Pkmf => "PKMF",
             Self::Mnpf => "MNPF",
             Self::Smsf5G => "SMSF_5G",
+            Self::Senf => "SENF",
         }
     }
 
@@ -470,6 +475,7 @@ impl NfType {
             "PKMF" => Self::Pkmf,
             "MNPF" => Self::Mnpf,
             "SMSF_5G" => Self::Smsf5G,
+            "SENF" => Self::Senf,
             _ => return None,
         })
     }
@@ -721,6 +727,7 @@ mod tests {
             NfType::Pkmf,
             NfType::Mnpf,
             NfType::Smsf5G,
+            NfType::Senf,
         ];
 
         for nf in ALL {
@@ -742,6 +749,86 @@ mod tests {
         // Unrecognised values must stay None rather than resolving to anything.
         assert_eq!(NfType::from_nf_type_str("NOT_AN_NF"), None);
         assert_eq!(NfType::from_nf_type_str(""), None);
+    }
+
+    /// nextgsim#469 C1: the SenF is `SENF` (TS 29.510 §6.1.6.3.3, TS 23.137) in
+    /// all three parsers, in `to_str` and on the wire (serde).
+    #[test]
+    fn the_senf_is_spelled_senf_469() {
+        assert_eq!(NfType::Senf.to_str(), "SENF");
+        assert_eq!(NfType::from_name("SENF"), Some(NfType::Senf));
+        for spelling in ["SENF", "senf", "SenF"] {
+            assert_eq!(
+                NfType::from_nf_type_str(spelling),
+                Some(NfType::Senf),
+                "{spelling}"
+            );
+        }
+        assert_eq!(serde_json::to_string(&NfType::Senf).unwrap(), "\"SENF\"");
+        assert_eq!(
+            serde_json::from_str::<NfType>("\"SENF\"").unwrap(),
+            NfType::Senf
+        );
+        // Not to be confused with the old research sensing name.
+        assert_eq!(NfType::from_nf_type_str("SEN"), None);
+    }
+
+    /// nextgsim#469 C1: adding `Senf` changes no existing NF type's spelling,
+    /// in `to_str` (registration, discovery, token scopes, the `Server` header)
+    /// or in serde (profiles). Pinned from main before the variant was added;
+    /// the three serde spellings that differ from `to_str` are as they were.
+    #[test]
+    fn the_existing_nf_types_are_spelled_as_before_469() {
+        const PINNED: &[(NfType, &str, &str)] = &[
+            (NfType::Nrf, "NRF", "NRF"),
+            (NfType::Udm, "UDM", "UDM"),
+            (NfType::Amf, "AMF", "AMF"),
+            (NfType::Smf, "SMF", "SMF"),
+            (NfType::Ausf, "AUSF", "AUSF"),
+            (NfType::Nef, "NEF", "NEF"),
+            (NfType::Pcf, "PCF", "PCF"),
+            (NfType::Smsf, "SMSF", "SMSF"),
+            (NfType::Nssf, "NSSF", "NSSF"),
+            (NfType::Udr, "UDR", "UDR"),
+            (NfType::Lmf, "LMF", "LMF"),
+            (NfType::Gmlc, "GMLC", "GMLC"),
+            (NfType::FiveGEir, "5G_EIR", "FIVE_G_EIR"),
+            (NfType::Sepp, "SEPP", "SEPP"),
+            (NfType::Upf, "UPF", "UPF"),
+            (NfType::N3iwf, "N3IWF", "N3IWF"),
+            (NfType::Af, "AF", "AF"),
+            (NfType::Udsf, "UDSF", "UDSF"),
+            (NfType::Bsf, "BSF", "BSF"),
+            (NfType::Chf, "CHF", "CHF"),
+            (NfType::Nwdaf, "NWDAF", "NWDAF"),
+            (NfType::Pcscf, "PCSCF", "PCSCF"),
+            (NfType::Cbcf, "CBCF", "CBCF"),
+            (NfType::Hss, "HSS", "HSS"),
+            (NfType::Ucmf, "UCMF", "UCMF"),
+            (NfType::Scp, "SCP", "SCP"),
+            (NfType::Nssaaf, "NSSAAF", "NSSAAF"),
+            (NfType::Mfaf, "MFAF", "MFAF"),
+            (NfType::Mbsmf, "MB_SMF", "MBSMF"),
+            (NfType::Mbstf, "MBSTF", "MBSTF"),
+            (NfType::Panf, "PANF", "PANF"),
+            (NfType::Tsctsf, "TSCTSF", "TSCTSF"),
+            (NfType::Easdf, "EASDF", "EASDF"),
+            (NfType::Ees, "EES", "EES"),
+            (NfType::Dccf, "DCCF", "DCCF"),
+            (NfType::Nsacf, "NSACF", "NSACF"),
+            (NfType::Pkmf, "PKMF", "PKMF"),
+            (NfType::Mnpf, "MNPF", "MNPF"),
+            (NfType::Smsf5G, "SMSF_5G", "SMSF5_G"),
+        ];
+        for (t, name, wire) in PINNED {
+            assert_eq!(t.to_str(), *name, "{t:?}");
+            assert_eq!(
+                serde_json::to_string(t).unwrap(),
+                format!("\"{wire}\""),
+                "{t:?}"
+            );
+            assert_ne!(*t, NfType::Senf);
+        }
     }
 
     /// #1680: the MB-SMF's NFType is `MB_SMF` (TS 29.510 §6.1.6.3.3,

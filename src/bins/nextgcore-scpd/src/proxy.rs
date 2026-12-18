@@ -359,6 +359,7 @@ fn nf_type_from_str(s: &str) -> Option<NfType> {
         "PKMF" => NfType::Pkmf,
         "MNPF" => NfType::Mnpf,
         "SMSF_5G" => NfType::Smsf5G,
+        "SENF" => NfType::Senf,
         _ => return None,
     };
     Some(nf)
@@ -2448,6 +2449,24 @@ mod tests {
             assert_eq!(nf_type_from_str(raw), Some(NfType::Mbsmf), "{raw}");
         }
         assert_eq!(NfType::Mbsmf.to_str(), "MB_SMF");
+    }
+
+    /// nextgsim#469 C1: this table mirrors the library's parser for every
+    /// TS 29.510 spelling the library emits, `SENF` included, so a request
+    /// routed to a SenF gets a SENF-audience token.
+    #[test]
+    fn the_scp_parses_every_library_nf_type_469() {
+        for raw in [
+            "NRF", "UDM", "AMF", "SMF", "AUSF", "NEF", "PCF", "SMSF", "NSSF", "UDR", "LMF", "GMLC",
+            "5G_EIR", "SEPP", "UPF", "N3IWF", "AF", "UDSF", "BSF", "CHF", "NWDAF", "PCSCF", "CBCF",
+            "HSS", "UCMF", "SCP", "NSSAAF", "MFAF", "MB_SMF", "MBSTF", "PANF", "TSCTSF", "EASDF",
+            "EES", "DCCF", "NSACF", "PKMF", "MNPF", "SMSF_5G", "SENF",
+        ] {
+            let nf = NfType::from_nf_type_str(raw).expect(raw);
+            assert_eq!(nf.to_str(), raw);
+            assert_eq!(nf_type_from_str(raw), Some(nf), "{raw}");
+        }
+        assert_eq!(nf_type_from_str("senf"), Some(NfType::Senf));
     }
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -105,9 +105,11 @@ const KNOWN_NF_TYPES: [&str; 40] = [
     "IMS_AS", "AANF", "5G_DDNMF", "NSACF", "MFAF",
 ];
 
-/// Further `NFType` values (Rel-17/18) this tree registers.
-const MORE_NF_TYPES: [&str; 10] = [
+/// Further `NFType` values (Rel-17 to 19) this tree registers; `SENF` is the
+/// TS 23.137 Sensing Function (nextgsim#469).
+const MORE_NF_TYPES: [&str; 11] = [
     "EASDF", "DCCF", "MB_SMF", "TSCTSF", "ADRF", "GBA_BSF", "CEF", "MB_UPF", "NSWOF", "PKMF",
+    "SENF",
 ];
 
 fn nf_type_label(t: &str) -> &str {
@@ -292,5 +294,89 @@ mod tests {
         );
         assert_eq!(v("nrf_subscriptions"), Some(3.0));
         assert!(!out.contains("imsi"), "{out}");
+    }
+
+    /// The census of every NF type a base or demo stack registers, rendered
+    /// before `SENF` got its label (main 8118cbce). nextgsim#469 C1 changes no
+    /// line of it: SENF is labelled only when a SENF registers.
+    const BASE_TYPES: [&str; 19] = [
+        "NRF",
+        "AMF",
+        "SMF",
+        "UPF",
+        "AUSF",
+        "UDM",
+        "UDR",
+        "PCF",
+        "NSSF",
+        "BSF",
+        "NEF",
+        "NWDAF",
+        "LMF",
+        "EES",
+        "EASDF",
+        "SCP",
+        "SEPP",
+        "AF",
+        "NOT_AN_NF",
+    ];
+
+    fn instances(census: &[&str]) -> Vec<String> {
+        let census: Vec<(String, String, usize)> = census
+            .iter()
+            .map(|t| (t.to_string(), "REGISTERED".to_string(), 1))
+            .collect();
+        let mut out = String::new();
+        render_nrf_families(&mut out, &census, 0);
+        out.lines()
+            .filter(|l| l.starts_with("nrf_registered_nf_instances{"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_base_census_is_labelled_as_before_469() {
+        let pinned = [
+            r#"nrf_registered_nf_instances{nf_type="AF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="AMF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="AUSF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="BSF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="EASDF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="EES",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="LMF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="NEF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="NRF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="NSSF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="NWDAF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="PCF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="SCP",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="SEPP",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="SMF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="UDM",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="UDR",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="UPF",nf_status="REGISTERED"} 1"#,
+            r#"nrf_registered_nf_instances{nf_type="other",nf_status="REGISTERED"} 1"#,
+        ];
+        assert_eq!(instances(&BASE_TYPES), pinned);
+    }
+
+    /// nextgsim#469 C1: a registered SenF is counted under `SENF` (TS 29.510
+    /// §6.1.6.3.3), no longer under `other`; an unknown type still is.
+    #[test]
+    fn a_senf_is_labelled_senf_469() {
+        let lines = instances(&["SENF", "NOT_AN_NF"]);
+        assert_eq!(
+            lines,
+            [
+                r#"nrf_registered_nf_instances{nf_type="SENF",nf_status="REGISTERED"} 1"#,
+                r#"nrf_registered_nf_instances{nf_type="other",nf_status="REGISTERED"} 1"#,
+            ]
+        );
+        assert_eq!(nf_type_label("SENF"), "SENF");
+        assert_eq!(
+            nf_type_label("senf"),
+            "other",
+            "labels are exact, as for every type"
+        );
     }
 }
