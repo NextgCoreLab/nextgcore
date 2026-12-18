@@ -13,6 +13,9 @@
 #      returns 200
 #   4. the UPF's "Data plane stats" UL and DL packet counters both increased,
 #      so the traffic really crossed the UPF and was not leaked out of eth0
+#      (summed over every Running pod UPF_SELECTOR matches: an overlay with a
+#      UPF pool, demo d443f-compute-upf's upf and upf-b, puts the session on
+#      either, nextgcore#2466)
 #
 # No image change is needed: the tools come from an ephemeral
 # `kubectl debug --target=<ue> --profile=netadmin` netshoot container. The pod
@@ -63,6 +66,12 @@ case "${PROFILE}" in
     NAMESPACE="${NAMESPACE:-${PROFILE_NAMESPACE}}"
     UE_SELECTOR="${UE_SELECTOR:-app.kubernetes.io/name=ue}"
     UE_CONTAINER="${UE_CONTAINER:-ue}"
+    # PROFILE=demo: demo d443f-compute-upf runs a two-UPF pool, upf (UPF A) and
+    # upf-b, and smfd puts the session on either; the counters below are summed
+    # over both. Every other overlay has no upf-b pod: upf alone, as before.
+    if [[ "${PROFILE}" == demo ]]; then
+      UPF_SELECTOR="${UPF_SELECTOR:-app.kubernetes.io/name in (upf,upf-b)}"
+    fi
     UPF_SELECTOR="${UPF_SELECTOR:-app.kubernetes.io/name=upf}"
     UPF_CONTAINER="${UPF_CONTAINER:-upf}"
     # nextgsim's UE names each PDU session's interface <tun_name><N> (nextgsim
@@ -115,9 +124,12 @@ running_pod() {
 
 UE_POD="$(running_pod "${UE_SELECTOR}")"
 [[ -n "${UE_POD}" ]] || die "no Running UE pod (${UE_SELECTOR}) in ${NAMESPACE}"
-UPF_POD="$(running_pod "${UPF_SELECTOR}")"
-[[ -n "${UPF_POD}" ]] || die "no Running UPF pod (${UPF_SELECTOR}) in ${NAMESPACE}"
-echo "profile=${PROFILE} namespace=${NAMESPACE} ue=${UE_POD} upf=${UPF_POD}"
+# Every Running UPF pod the selector matches (a pool overlay has two).
+UPF_PODS=()
+read -r -a UPF_PODS < <("${KUBECTL[@]}" get pods -l "${UPF_SELECTOR}" --field-selector=status.phase=Running \
+  -o jsonpath='{.items[*].metadata.name}' 2>/dev/null; echo)
+[[ ${#UPF_PODS[@]} -gt 0 ]] || die "no Running UPF pod (${UPF_SELECTOR}) in ${NAMESPACE}"
+echo "profile=${PROFILE} namespace=${NAMESPACE} ue=${UE_POD} upf=${UPF_PODS[*]}"
 
 # ---- EPC signalling ---------------------------------------------------------
 # The attach chain, from the full logs of the running pods, with the patterns of
@@ -154,11 +166,17 @@ fi
 
 # ---- UPF counters ---------------------------------------------------------
 # "Data plane stats: UL=47 pkts/4590 B, DL=44 pkts/13675 B, dropped=9 ..."
-# Prints "<ul_pkts> <dl_pkts>" from the newest stats line, "0 0" when none yet.
+# Prints "<ul_pkts> <dl_pkts>": each UPF pod's newest stats line ("0 0" for a
+# pod with none yet), summed over the pods.
 upf_counters() {
-  "${KUBECTL[@]}" logs "${UPF_POD}" -c "${UPF_CONTAINER}" --tail=400 2>/dev/null \
-    | sed -n 's/.*Data plane stats: UL=\([0-9]*\) pkts.*DL=\([0-9]*\) pkts.*/\1 \2/p' \
-    | tail -n 1 | grep . || echo "0 0"
+  local pod ul dl sum_ul=0 sum_dl=0
+  for pod in "${UPF_PODS[@]}"; do
+    read -r ul dl < <("${KUBECTL[@]}" logs "${pod}" -c "${UPF_CONTAINER}" --tail=400 2>/dev/null \
+      | sed -n 's/.*Data plane stats: UL=\([0-9]*\) pkts.*DL=\([0-9]*\) pkts.*/\1 \2/p' \
+      | tail -n 1 | grep . || echo "0 0")
+    sum_ul=$((sum_ul + ul)); sum_dl=$((sum_dl + dl))
+  done
+  echo "${sum_ul} ${sum_dl}"
 }
 read -r UL0 DL0 < <(upf_counters)
 echo "UPF counters before: UL=${UL0} DL=${DL0} pkts"
