@@ -7609,16 +7609,25 @@ lmf:
         ue.supi = Some(supi.to_string());
         ue.nr_cgi.plmn_id = nextgcore_amfd::context::PlmnId::new("001", "01");
         ue.nr_cgi.cell_id = 0x0_0223_7001;
-        // A GMLC RequestPosInfo, as amfd's ProvidePositioningInfo receives it.
+        // A GMLC RequestPosInfo, as amfd's ProvidePositioningInfo receives it, with
+        // its TS 29.518 member names (#2474).
         let request_pos_info = serde_json::json!({
             "lcsClientType": "EMERGENCY_SERVICES",
-            "locationQoS": { "hAccuracy": 50.0 },
-            "supportedGADShapes": ["POINT", "POINT_UNCERTAINTY_CIRCLE"],
+            "lcsLocation": "CURRENT_LOCATION",
+            "lcsQoS": { "hAccuracy": 50.0 },
+            "lcsSupportedGADShapes": "POINT",
+            "additionalLcsSuppGADShapes": ["POINT_UNCERTAINTY_CIRCLE"],
         });
         let input =
             nextgcore_amfd::sbi_path::determine_location_input(&ue, supi, &request_pos_info);
         assert_eq!(input["supi"], supi, "the fixture is amfd's body");
         assert!(input["ncgi"]["nrCellId"].is_string());
+        assert_eq!(input["locationQoS"]["hAccuracy"], 50.0, "{input}");
+        assert_eq!(
+            input["supportedGADShapes"],
+            serde_json::json!(["POINT", "POINT_UNCERTAINTY_CIRCLE"]),
+            "{input}"
+        );
         let amfds = |cert: bool| {
             let mut r = SbiRequest::post("/nlmf-loc/v1/determine-location")
                 .with_json_body(&input)
@@ -7650,6 +7659,58 @@ lmf:
                 );
             }
         }
+    }
+
+    /// **#2474**: a GMLC's `velocityRequested` reaches lmfd through amfd. The body is
+    /// amfd's own `determine_location_input` on a TS 29.518 `RequestPosInfo`, so
+    /// this fails if amfd drops the member, renames it, or lmfd stops reading it
+    /// where amfd puts it (#2471). With two fixes the velocity is derivable, so
+    /// only the request decides whether it is sent.
+    #[tokio::test]
+    async fn amfds_velocity_request_reaches_lmfd_2474() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let supi = "imsi-001010000024740";
+        let mut ue = nextgcore_amfd::context::AmfUe::new(2474, 2474);
+        ue.supi = Some(supi.to_string());
+        ue.nr_cgi.plmn_id = nextgcore_amfd::context::PlmnId::new("001", "01");
+        ue.nr_cgi.cell_id = 0x0_0247_4001;
+        let velocity_for = |velocity: Option<&str>| {
+            let mut request_pos_info = serde_json::json!({
+                "lcsClientType": "EMERGENCY_SERVICES",
+                "lcsLocation": "CURRENT_LOCATION",
+                "lcsQoS": { "hAccuracy": 100.0 },
+                "lcsSupportedGADShapes": "POINT_UNCERTAINTY_CIRCLE",
+            });
+            if let Some(v) = velocity {
+                request_pos_info["velocityRequested"] = serde_json::json!(v);
+            }
+            let input =
+                nextgcore_amfd::sbi_path::determine_location_input(&ue, supi, &request_pos_info);
+            async move {
+                seed_fix_displaced(supi, 37.5000, -122.3, 1_000);
+                seed_fix_displaced(supi, 37.5010, -122.3, 1_010);
+                let resp = handle_determine_location(
+                    &SbiRequest::post("/nlmf-loc/v1/determine-location")
+                        .with_json_body(&input)
+                        .expect("json"),
+                )
+                .await;
+                assert_eq!(resp.status, 200, "{input}: {:?}", resp.http.content);
+                let ext: nlmf::LocationDataExt =
+                    serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+                ext.location_data.velocity_estimate
+            }
+        };
+        let velocity = velocity_for(Some(nlmf::velocity_requested::VELOCITY_IS_REQUESTED))
+            .await
+            .expect("a GMLC's VELOCITY_IS_REQUESTED, through amfd, gets a velocityEstimate");
+        let speed = velocity["hSpeed"].as_f64().expect("hSpeed");
+        assert!((36.0..47.0).contains(&speed), "~40 km/h, got {speed}");
+        assert_eq!(
+            velocity_for(Some(nlmf::velocity_requested::VELOCITY_IS_NOT_REQUESTED)).await,
+            None
+        );
+        assert_eq!(velocity_for(None).await, None, "not asked for");
     }
 
     /// **#2214** (R44 on #2190): anonymous callers at the handler, until now

@@ -1,0 +1,20 @@
+{
+  "seneId": "gnb-west",
+  "seq": 47,
+  "tMs": 1797595201400,
+  "detections": [
+    {
+      "detectionId": 0,
+      "rangeM": 61.9,
+      "azDeg": 46.7,
+      "elDeg": 12.9,
+      "dopplerMps": -4.0,
+      "sigma": {
+        "rangeM": 0.5,
+        "azDeg": 0.3,
+        "elDeg": 0.3,
+        "dopplerMps": 0.2
+      }
+    }
+  ]
+}

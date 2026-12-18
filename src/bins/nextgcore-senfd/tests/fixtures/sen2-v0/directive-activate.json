@@ -1,0 +1,10 @@
+{
+  "state": "ACTIVE",
+  "reportPeriodMs": 100,
+  "commands": [
+    {
+      "type": "ACTIVATE",
+      "reportPeriodMs": 100
+    }
+  ]
+}

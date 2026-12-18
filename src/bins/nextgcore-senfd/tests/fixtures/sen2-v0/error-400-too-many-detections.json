@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "65 detections, at most 64",
+  "cause": "TOO_MANY_DETECTIONS",
+  "invalidParams": [
+    {
+      "param": "/detections",
+      "reason": "more than 64 items"
+    }
+  ]
+}

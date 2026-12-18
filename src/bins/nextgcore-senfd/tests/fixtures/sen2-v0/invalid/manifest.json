@@ -1,0 +1,155 @@
+{
+  "precondition": "Each report fixture is sent after ../setup-request.json was accepted (sensingRangeM 90), with the SenF clock at 1797595200000 (2026-12-18T12:00:00Z). Each refusal is the first failure in docs/sen2-v0.md §4.4 order; param is the JSON pointer of the first offending member, or null when the body is not JSON.",
+  "cases": {
+    "report-65-detections.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "TOO_MANY_DETECTIONS",
+      "param": "/detections"
+    },
+    "report-az-180.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/1/azDeg"
+    },
+    "report-clock-skew.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "CLOCK_SKEW",
+      "param": "/tMs"
+    },
+    "report-detection-unknown-member-rnti.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/detections/0/rnti"
+    },
+    "report-doppler-sigma-without-doppler.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/detections/1/sigma/dopplerMps"
+    },
+    "report-doppler-too-fast.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/dopplerMps"
+    },
+    "report-doppler-without-sigma.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/detections/0/sigma/dopplerMps"
+    },
+    "report-duplicate-detection-id.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "DUPLICATE_DETECTION_ID",
+      "param": "/detections/1/detectionId"
+    },
+    "report-el-above-90.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/elDeg"
+    },
+    "report-missing-tms.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/tMs"
+    },
+    "report-not-json-nan.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": null
+    },
+    "report-range-beyond-sensing-range.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/1/rangeM"
+    },
+    "report-range-negative.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/rangeM"
+    },
+    "report-range-zero.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/rangeM"
+    },
+    "report-seq-negative.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/seq"
+    },
+    "report-sigma-negative.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/sigma/azDeg"
+    },
+    "report-sigma-zero.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/detections/0/sigma/rangeM"
+    },
+    "report-track-unknown-member.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/tracks/0/ueId"
+    },
+    "report-unknown-member-supi.json": {
+      "endpoint": "/sen2/v0/reports",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/supi"
+    },
+    "setup-nci-not-hex.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/nci"
+    },
+    "setup-position-too-far.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/positionEnuM/e"
+    },
+    "setup-seneid-bad-char.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/seneId"
+    },
+    "setup-seneid-too-long.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/seneId"
+    },
+    "setup-sensing-range-zero.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "VALUE_OUT_OF_RANGE",
+      "param": "/sensingRangeM"
+    },
+    "setup-sigma-missing-el.json": {
+      "endpoint": "/sen2/v0/setup",
+      "status": 400,
+      "cause": "INVALID_MSG_FORMAT",
+      "param": "/sigma/elDeg"
+    }
+  }
+}

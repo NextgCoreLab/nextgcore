@@ -5,11 +5,12 @@
 //! selects gNBs acting as Sensing Entities (SenE, §5.2.2), collects their sensing
 //! data over SEN2 (§4.3.2, §5.3) and returns sensing results (§5.4.3).
 //!
-//! **This is the skeleton (C3a of the nextgsim#469 plan):** the NF itself, with
-//! no service yet. It registers with the NRF as nfType `SENF`, serves `/metrics`,
-//! applies the shared SBI security policy (TLS and OAuth2 by profile, the token's
-//! audience checked as `SENF`) and caps request bodies at 64 KiB. Every request
-//! path answers 404 until its service lands: Nsenf in C3b, SEN2 in C3c.
+//! It registers with the NRF as nfType `SENF`, serves `/metrics`, applies the
+//! shared SBI security policy (TLS and OAuth2 by profile, the token's audience
+//! checked as `SENF`) and caps request bodies at 64 KiB (C3a of the nextgsim#469
+//! plan). It serves the Nsenf_SensingService subscription resource, with the AF
+//! authorisation of §5.1.2 ([`nsenf`], C3b). Notify (C3b2) and SEN2 (C3c) are
+//! still to come; every other path answers 404.
 //!
 //! **SEN2 is non-normative here.** TS 23.137 names the SEN2 reference point but
 //! leaves its definition to RAN WG3: §4.3.2 (`23137-k00.txt` l.173-175: "The
@@ -42,14 +43,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod area; // TS 29.572 polygons for sensing areas
+mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
+mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 #[cfg(feature = "demo-d442a-senf-tracking")]
-mod sensing_demo;
-mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4) // nextgsim#469: demo d442a-senf-tracking (Act 1)
+mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
+mod subscription; // TS 23.137 §5.4.2: the sensing service request
+mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4)
 
 /// The largest request body senfd accepts; a larger one is refused with 413
-/// `PAYLOAD_TOO_LARGE` before any handler runs (nextgsim#469 plan §5 "Bodies").
+/// `MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1, #2481) before any handler
+/// runs (nextgsim#469 plan §5 "Bodies").
 /// A SEN2 report of the plan's 64 detections is well under it.
 pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 
@@ -216,6 +222,14 @@ async fn main() -> Result<()> {
     let config_root = config_root(&args.config)?;
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
+    // TS 23.137 §5.1.2: the AF authorisation data; a malformed entry fails
+    // start-up, and none at all authorises no AF.
+    let authorizer = authz::Authorizer::from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
+    match authorizer.entries.len() {
+        0 => log::info!("Nsenf: no AF is authorised (no senf.af_authorization entries)"),
+        n => log::info!("Nsenf: {n} AF(s) authorised"),
+    }
+    let nsenf = Arc::new(nsenf::Nsenf::new(authorizer, nsenf::system_clock()));
 
     // Issue #187: the flag seeds the shared resolver.
     if let Some(id) = args.nf_instance_id.as_deref() {
@@ -267,10 +281,13 @@ async fn main() -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("SBI security profile: {e}"))?;
 
+    // #1791: the scheme the listener serves, advertised in the NF profile.
+    let sbi_scheme = sbi_server_config.scheme;
     let sbi_server = SbiServer::new(sbi_server_config);
     log::info!("Starting SENF SBI server on {addr}");
+    let served = nsenf.clone();
     sbi_server
-        .start(senf_sbi_request_handler)
+        .start(move |request| senf_sbi_request_handler(served.clone(), request))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
@@ -288,13 +305,14 @@ async fn main() -> Result<()> {
     ) {
         Ok(host) => {
             let id = nf_instance_id.clone();
+            let sbi_port = args.sbi_port;
             nextgcore_sbi::heartbeat::register_or_retry(
                 "SENF",
                 Default::default(),
                 move || {
                     let (ctx, host, id) = (sbi_ctx.clone(), host.clone(), id.clone());
                     async move {
-                        nrf::register_with_nrf(ctx, &host, &id)
+                        nrf::register_with_nrf(ctx, &host, sbi_port, &id, sbi_scheme)
                             .await
                             .map(|()| Some(id))
                     }
@@ -310,10 +328,15 @@ async fn main() -> Result<()> {
 
     // The Prometheus endpoint on NEXTGCORE_METRICS_BIND (loopback by default)
     // and SENF_METRICS_PORT (9090). Non-fatal, like every NF's.
+    let metered = nsenf.clone();
     let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
         "SENF",
         "SENF_METRICS_PORT",
-        Arc::new(demos::render_metrics),
+        Arc::new(move || {
+            let mut out = demos::render_metrics();
+            metered.render_metrics(&mut out);
+            out
+        }),
     )
     .await;
 
@@ -334,15 +357,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The SBI request handler. C3a serves no resource yet: Nsenf (C3b) and the
-/// non-normative SEN2 stand-in (C3c) add their routes here.
-async fn senf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
+/// The SBI request handler: Nsenf, then 404. The non-normative SEN2 stand-in
+/// (C3c) adds its routes here.
+async fn senf_sbi_request_handler(nsenf: Arc<nsenf::Nsenf>, request: SbiRequest) -> SbiResponse {
     let uri = &request.header.uri;
     log::debug!(
         "SENF SBI: {} {}",
         request.header.method,
         nextgcore_sbi::log_redact::redact_callback_tokens(uri)
     );
+    if let Some(resp) = nsenf.handle(&request) {
+        return resp;
+    }
     send_not_found("no such SENF resource", Some("RESOURCE_NOT_FOUND"))
 }
 

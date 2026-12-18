@@ -1,10 +1,10 @@
 //! NRF registration of the SenF (TS 23.137 §5.2.1: "the SenF registers to the
 //! NRF"; TS 29.510 NFType `SENF`).
 //!
-//! The profile advertises no service yet. A profile lists only the services the
-//! router serves (the tsctsf #113 rule), and this skeleton (C3a) serves none:
-//! `nsenf-sensing` joins the list with the Nsenf routes (C3b), and the
-//! non-normative `sen2` stand-in with the SEN2 routes (C3c).
+//! The profile lists only the services the router serves (the tsctsf #113
+//! rule): `nsenf-sensing` (TS 23.137 §7.3.2, served since C3b of the
+//! nextgsim#469 plan). The non-normative `sen2` stand-in joins it with the SEN2
+//! routes (C3c). Each service advertises the listener's scheme (#1791).
 
 use nextgcore_sbi::context::SbiContext;
 use std::sync::Arc;
@@ -14,8 +14,17 @@ use std::sync::Arc;
 /// for delegated discovery.
 pub const ALLOWED_NF_TYPES: &[&str] = &["AF", "NEF", "SCP"];
 
+/// The Nsenf service name (TS 23.137 §7.3.1 Table 7.3.1-1 lists
+/// Nsenf_SensingService; the name in URIs is this tree's, TS 29.501 style).
+pub const NSENF_SERVICE: &str = "nsenf-sensing";
+
 /// The NFProfile senfd registers with the NRF.
-pub fn build_nf_profile(nf_instance_id: &str, sbi_addr: &str) -> serde_json::Value {
+pub fn build_nf_profile(
+    nf_instance_id: &str,
+    sbi_addr: &str,
+    sbi_port: u16,
+    scheme: nextgcore_sbi::types::UriScheme,
+) -> serde_json::Value {
     nextgcore_sbi::nf_addressing::classify_profile_host(
         serde_json::json!({
             "nfInstanceId": nf_instance_id,
@@ -23,7 +32,18 @@ pub fn build_nf_profile(nf_instance_id: &str, sbi_addr: &str) -> serde_json::Val
             "nfStatus": "REGISTERED",
             "ipv4Addresses": [sbi_addr],
             "allowedNfTypes": ALLOWED_NF_TYPES,
-            "heartBeatTimer": 10
+            "heartBeatTimer": 10,
+            "nfServices": [
+                {
+                    "serviceInstanceId": format!("{nf_instance_id}-{NSENF_SERVICE}"),
+                    "serviceName": NSENF_SERVICE,
+                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                    "scheme": scheme.as_str(),
+                    "nfServiceStatus": "REGISTERED",
+                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
+                    "allowedNfTypes": ALLOWED_NF_TYPES
+                }
+            ]
         }),
         sbi_addr,
     )
@@ -57,7 +77,9 @@ pub fn nrf_registration_host(
 pub async fn register_with_nrf(
     sbi_ctx: Arc<SbiContext>,
     sbi_addr: &str,
+    sbi_port: u16,
     nf_instance_id: &str,
+    scheme: nextgcore_sbi::types::UriScheme,
 ) -> Result<(), String> {
     let Some(nrf_uri) = sbi_ctx.get_nrf_uri().await else {
         log::debug!("No NRF URI configured, skipping NRF registration");
@@ -66,7 +88,7 @@ pub async fn register_with_nrf(
     log::info!("Registering SENF with NRF at {nrf_uri}");
     let (nrf_host, nrf_port) = parse_host_port(&nrf_uri).ok_or("Invalid NRF URI")?;
     let client = sbi_ctx.get_client(&nrf_host, nrf_port).await;
-    let nf_profile = build_nf_profile(nf_instance_id, sbi_addr);
+    let nf_profile = build_nf_profile(nf_instance_id, sbi_addr, sbi_port, scheme);
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
     let response = client
         .put_json(&path, &nf_profile)
@@ -111,11 +133,13 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
 mod tests {
     use super::*;
 
+    use nextgcore_sbi::types::UriScheme;
+
     /// The profile, field by field: nfType SENF (TS 29.510 §6.1.6.3.3, C1), and
-    /// no service until a route serves one.
+    /// the one service the router serves, `nsenf-sensing`.
     #[test]
-    fn the_profile_registers_nf_type_senf_and_no_service_yet() {
-        let profile = build_nf_profile("senf-1", "10.0.0.5");
+    fn the_profile_registers_nf_type_senf_with_the_nsenf_service() {
+        let profile = build_nf_profile("senf-1", "10.0.0.5", 7820, UriScheme::Http);
         assert_eq!(
             profile,
             serde_json::json!({
@@ -124,16 +148,51 @@ mod tests {
                 "nfStatus": "REGISTERED",
                 "ipv4Addresses": ["10.0.0.5"],
                 "allowedNfTypes": ["AF", "NEF", "SCP"],
-                "heartBeatTimer": 10
+                "heartBeatTimer": 10,
+                "nfServices": [{
+                    "serviceInstanceId": "senf-1-nsenf-sensing",
+                    "serviceName": "nsenf-sensing",
+                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                    "scheme": "http",
+                    "nfServiceStatus": "REGISTERED",
+                    "ipEndPoints": [{"ipv4Address": "10.0.0.5", "port": 7820}],
+                    "allowedNfTypes": ["AF", "NEF", "SCP"]
+                }]
             })
         );
+    }
+
+    /// The service the profile advertises is the one the router serves: its
+    /// name is the first segment of the Nsenf collection path.
+    #[test]
+    fn the_advertised_service_is_the_served_one() {
+        assert_eq!(
+            crate::nsenf::COLLECTION.split('/').nth(1),
+            Some(NSENF_SERVICE)
+        );
+    }
+
+    /// #1791: every service advertises the listener's scheme.
+    #[test]
+    fn the_nf_profile_advertises_the_listener_scheme_1791() {
+        let addr: std::net::SocketAddr = "127.0.0.1:7820".parse().unwrap();
+        let plain = nextgcore_sbi::server::SbiServerConfig::new(addr);
+        let tls = nextgcore_sbi::server::SbiServerConfig::new(addr).with_tls("tls.key", "tls.crt");
+        for (cfg, want) in [(plain, "http"), (tls, "https")] {
+            let profile = build_nf_profile("senf-1791", "10.0.0.1", 7820, cfg.scheme);
+            let services = profile["nfServices"].as_array().expect("nfServices");
+            assert!(!services.is_empty(), "the profile offers services");
+            for svc in services {
+                assert_eq!(svc["scheme"], want, "{}", svc["serviceName"]);
+            }
+        }
     }
 
     /// #1324: the host goes where its type belongs.
     #[test]
     fn the_profile_carries_its_host_by_type() {
         for host in nextgcore_sbi::nf_addressing::SAMPLE_HOSTS {
-            let profile = build_nf_profile("id", host);
+            let profile = build_nf_profile("id", host, 7820, UriScheme::Http);
             let problems =
                 nextgcore_sbi::nf_addressing::profile_addressing_problems(&profile, host);
             assert!(problems.is_empty(), "{host}: {problems:?}\n{profile}");

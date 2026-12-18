@@ -2639,6 +2639,11 @@ mod audience_binding_guards {
                 "smf_nrf_register(&host, port, sbi_scheme)",
             ),
             (
+                "nextgcore-senfd/src/main.rs",
+                "sbi_server_config",
+                "register_with_nrf(ctx, &host, sbi_port, &id, sbi_scheme)",
+            ),
+            (
                 "nextgcore-tsctsf/src/main.rs",
                 "sbi_server_config",
                 "register_with_nrf(ctx, &host, port, &id, sbi_scheme)",
@@ -2732,6 +2737,7 @@ mod audience_binding_guards {
                 "pub fn nf_service(",
             ),
             ("nextgcore-smfd/src/main.rs", "fn build_smf_nf_profile("),
+            ("nextgcore-senfd/src/nrf.rs", "pub fn build_nf_profile("),
             ("nextgcore-tsctsf/src/main.rs", "fn build_nf_profile("),
             (
                 "nextgcore-udmd/src/sbi_path.rs",

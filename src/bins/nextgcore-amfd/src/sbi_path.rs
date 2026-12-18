@@ -4128,12 +4128,18 @@ pub fn determine_location_input(
     }
     // Carried through from the GMLC's request: these are the members that change what
     // the LMF computes, and dropping them would answer a different question than the
-    // one asked.
-    if let Some(qos) = request_pos_info.get("locationQoS") {
+    // one asked. They are read under their TS 29.518 `RequestPosInfo` names
+    // (`TS29518_Namf_Location.yaml` l.254-357) and written under the TS 29.572
+    // `InputData` ones (#2474). The values go through as they are: the LMF checks
+    // them, as it does for every member it is sent.
+    if let Some(qos) = request_pos_info.get("lcsQoS") {
         input["locationQoS"] = qos.clone();
     }
-    if let Some(shapes) = request_pos_info.get("supportedGADShapes") {
-        input["supportedGADShapes"] = shapes.clone();
+    if let Some(velocity) = request_pos_info.get("velocityRequested") {
+        input["velocityRequested"] = velocity.clone();
+    }
+    if let Some(shapes) = supported_gad_shapes(request_pos_info) {
+        input["supportedGADShapes"] = shapes;
     }
     if let Some(client_type) = request_pos_info.get("lcsClientType") {
         input["externalClientType"] = client_type.clone();
@@ -4141,10 +4147,55 @@ pub fn determine_location_input(
     if let Some(priority) = request_pos_info.get("priority") {
         input["priority"] = priority.clone();
     }
-    if let Some(corr) = request_pos_info.get("lcsCorrelationId") {
-        input["correlationID"] = corr.clone();
+    // The Nlmf names are not read from a RequestPosInfo: no tagged release read them,
+    // and TS 29.518 has its own members for what they mean. A GMLC that still sends
+    // them gets a WARN here, once per request, so its QoS or shapes are not ignored
+    // without a trace.
+    let nlmf_named = non_request_pos_info_members(request_pos_info);
+    if !nlmf_named.is_empty() {
+        log::warn!(
+            "ProvidePositioningInfo: RequestPosInfo carries {nlmf_named:?}, which TS 29.518 \
+             does not define (lcsQoS, lcsSupportedGADShapes and additionalLcsSuppGADShapes are \
+             its members); not forwarded to the LMF"
+        );
     }
     input
+}
+
+/// The members of `request_pos_info` that amfd read before #2474 but that TS 29.518
+/// `RequestPosInfo` does not define: the Nlmf `InputData` names `locationQoS` and
+/// `supportedGADShapes`, and `lcsCorrelationId`. None of them is forwarded.
+fn non_request_pos_info_members(request_pos_info: &serde_json::Value) -> Vec<&'static str> {
+    ["locationQoS", "supportedGADShapes", "lcsCorrelationId"]
+        .into_iter()
+        .filter(|m| request_pos_info.get(*m).is_some())
+        .collect()
+}
+
+/// `InputData.supportedGADShapes` (TS 29.572 §6.1.6.2.2, an array) from a
+/// `RequestPosInfo` (TS 29.518 §6.4.6.2.2), which splits it in two:
+/// `lcsSupportedGADShapes`, one shape, and `additionalLcsSuppGADShapes`, the
+/// others when the client supports more than one (#2474).
+///
+/// The shapes keep their order, primary first, and a repeated one is sent once.
+/// A value that is not of the spec's type goes into the array as it is, so the LMF
+/// refuses it as it would any malformed member, instead of the AMF dropping it.
+/// `None` when the request names no shape.
+fn supported_gad_shapes(request_pos_info: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut shapes: Vec<serde_json::Value> = Vec::new();
+    for member in ["lcsSupportedGADShapes", "additionalLcsSuppGADShapes"] {
+        let values = match request_pos_info.get(member) {
+            Some(serde_json::Value::Array(items)) => items.clone(),
+            Some(value) => vec![value.clone()],
+            None => continue,
+        };
+        for value in values {
+            if !shapes.contains(&value) {
+                shapes.push(value);
+            }
+        }
+    }
+    (!shapes.is_empty()).then_some(serde_json::Value::Array(shapes))
 }
 
 /// `Nlmf_Location_DetermineLocation`: POST /nlmf-loc/v1/determine-location
@@ -10302,5 +10353,166 @@ mod tests_session_smf_2309 {
             "no move noted"
         );
         server.stop().await.expect("stop");
+    }
+}
+
+#[cfg(test)]
+mod determine_location_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ue() -> AmfUe {
+        let mut ue = AmfUe::new(2474, 2474);
+        ue.nr_cgi.plmn_id = crate::context::PlmnId::new("001", "01");
+        ue.nr_cgi.cell_id = 0x0_0247_4001;
+        ue
+    }
+
+    /// #2474: the RequestPosInfo members (TS 29.518 §6.4.6.2.2) go to the LMF under
+    /// their InputData names (TS 29.572 §6.1.6.2.2), velocityRequested included.
+    #[test]
+    fn request_pos_info_members_go_under_their_input_data_names_2474() {
+        let input = determine_location_input(
+            &ue(),
+            "imsi-001010000024740",
+            &json!({
+                "lcsClientType": "EMERGENCY_SERVICES",
+                "lcsLocation": "CURRENT_LOCATION",
+                "lcsQoS": { "hAccuracy": 20.0, "lcsQosClass": "ASSURED" },
+                "velocityRequested": "VELOCITY_IS_REQUESTED",
+                "lcsSupportedGADShapes": "POINT",
+                "additionalLcsSuppGADShapes": ["POINT_UNCERTAINTY_CIRCLE", "POLYGON"],
+                "priority": "HIGHEST_PRIORITY",
+            }),
+        );
+        assert_eq!(
+            input["locationQoS"],
+            json!({ "hAccuracy": 20.0, "lcsQosClass": "ASSURED" })
+        );
+        assert_eq!(input["velocityRequested"], "VELOCITY_IS_REQUESTED");
+        assert_eq!(
+            input["supportedGADShapes"],
+            json!(["POINT", "POINT_UNCERTAINTY_CIRCLE", "POLYGON"])
+        );
+        assert_eq!(input["externalClientType"], "EMERGENCY_SERVICES");
+        assert_eq!(input["priority"], "HIGHEST_PRIORITY");
+        for not_input_data in [
+            "lcsQoS",
+            "lcsSupportedGADShapes",
+            "additionalLcsSuppGADShapes",
+            "lcsClientType",
+            "lcsLocation",
+        ] {
+            assert!(
+                input.get(not_input_data).is_none(),
+                "{not_input_data}: {input}"
+            );
+        }
+
+        // Each value goes through as it is: VELOCITY_IS_NOT_REQUESTED, or a value
+        // the AMF does not know (the LMF decides what it means).
+        for value in ["VELOCITY_IS_NOT_REQUESTED", "SOME_LATER_VALUE"] {
+            let input = determine_location_input(
+                &ue(),
+                "imsi-001010000024740",
+                &json!({ "velocityRequested": value }),
+            );
+            assert_eq!(input["velocityRequested"], value);
+        }
+
+        // Nothing asked, nothing sent.
+        let input = determine_location_input(&ue(), "imsi-001010000024740", &json!({}));
+        for member in [
+            "locationQoS",
+            "velocityRequested",
+            "supportedGADShapes",
+            "externalClientType",
+            "priority",
+            "correlationID",
+        ] {
+            assert!(input.get(member).is_none(), "{member}: {input}");
+        }
+    }
+
+    /// #2474: the Nlmf names that amfd used to read from a RequestPosInfo are not
+    /// read, and not forwarded, even alongside the TS 29.518 ones. Each is named for
+    /// the WARN.
+    #[test]
+    fn the_nlmf_names_are_not_read_from_a_request_pos_info_2474() {
+        let request_pos_info = json!({
+            "locationQoS": { "hAccuracy": 1.0 },
+            "supportedGADShapes": ["POLYGON"],
+            "lcsCorrelationId": "corr-2474",
+        });
+        let input = determine_location_input(&ue(), "imsi-001010000024740", &request_pos_info);
+        for member in ["locationQoS", "supportedGADShapes", "correlationID"] {
+            assert!(input.get(member).is_none(), "{member}: {input}");
+        }
+        assert_eq!(
+            non_request_pos_info_members(&request_pos_info),
+            ["locationQoS", "supportedGADShapes", "lcsCorrelationId"]
+        );
+
+        // With both, the TS 29.518 member is the one sent.
+        let input = determine_location_input(
+            &ue(),
+            "imsi-001010000024740",
+            &json!({
+                "lcsQoS": { "hAccuracy": 20.0 },
+                "locationQoS": { "hAccuracy": 1.0 },
+                "lcsSupportedGADShapes": "POINT",
+                "supportedGADShapes": ["POLYGON"],
+            }),
+        );
+        assert_eq!(input["locationQoS"], json!({ "hAccuracy": 20.0 }));
+        assert_eq!(input["supportedGADShapes"], json!(["POINT"]));
+
+        assert!(non_request_pos_info_members(&json!({
+            "lcsQoS": {}, "lcsSupportedGADShapes": "POINT", "velocityRequested": "VELOCITY_IS_REQUESTED"
+        }))
+        .is_empty());
+    }
+
+    /// #2474: `lcsSupportedGADShapes` (one shape) and `additionalLcsSuppGADShapes`
+    /// (the others) become the one `supportedGADShapes` array, primary first.
+    #[test]
+    fn supported_gad_shapes_are_joined_primary_first_2474() {
+        let shapes = |v: serde_json::Value| supported_gad_shapes(&v);
+        assert_eq!(
+            shapes(json!({ "lcsSupportedGADShapes": "POINT" })),
+            Some(json!(["POINT"]))
+        );
+        assert_eq!(
+            shapes(json!({
+                "lcsSupportedGADShapes": "POLYGON",
+                "additionalLcsSuppGADShapes": ["POINT", "ELLIPSOID_ARC"],
+            })),
+            Some(json!(["POLYGON", "POINT", "ELLIPSOID_ARC"])),
+            "the primary first, then the others in order"
+        );
+        assert_eq!(
+            shapes(json!({
+                "lcsSupportedGADShapes": "POINT",
+                "additionalLcsSuppGADShapes": ["POINT", "POLYGON", "POLYGON"],
+            })),
+            Some(json!(["POINT", "POLYGON"])),
+            "a repeated shape is sent once"
+        );
+        // Additional without the primary breaks TS 29.518's "shall be absent", but
+        // the shapes are still the client's, so they go.
+        assert_eq!(
+            shapes(json!({ "additionalLcsSuppGADShapes": ["POLYGON"] })),
+            Some(json!(["POLYGON"]))
+        );
+        assert_eq!(shapes(json!({})), None);
+        // Not of the spec's type: forwarded as it is, for the LMF to refuse.
+        assert_eq!(
+            shapes(json!({ "lcsSupportedGADShapes": 7 })),
+            Some(json!([7]))
+        );
+        assert_eq!(
+            shapes(json!({ "lcsSupportedGADShapes": ["POINT", "POLYGON"] })),
+            Some(json!(["POINT", "POLYGON"]))
+        );
     }
 }

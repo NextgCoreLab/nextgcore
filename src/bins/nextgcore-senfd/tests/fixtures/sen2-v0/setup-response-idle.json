@@ -1,0 +1,5 @@
+{
+  "state": "IDLE",
+  "reportPeriodMs": 1000,
+  "commands": []
+}

@@ -1,0 +1,6 @@
+{
+  "title": "Forbidden",
+  "status": 403,
+  "detail": "seneId gnb-north may not set up",
+  "cause": "SENE_NOT_ALLOWED"
+}

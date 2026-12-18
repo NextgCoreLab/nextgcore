@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "detectionId 0 appears twice",
+  "cause": "DUPLICATE_DETECTION_ID",
+  "invalidParams": [
+    {
+      "param": "/detections/1/detectionId",
+      "reason": "duplicate"
+    }
+  ]
+}

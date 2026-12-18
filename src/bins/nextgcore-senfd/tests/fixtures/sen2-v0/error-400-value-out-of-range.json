@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "azDeg must be in [-180, 180)",
+  "cause": "VALUE_OUT_OF_RANGE",
+  "invalidParams": [
+    {
+      "param": "/detections/1/azDeg",
+      "reason": "out of range"
+    }
+  ]
+}
