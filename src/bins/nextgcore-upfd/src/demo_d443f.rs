@@ -9,7 +9,7 @@
 //! comes from the demo's mode:
 //!
 //! - `colocated-eas`: `max(occupancy %, EAS busy %)`. Occupancy is the N4
-//!   session count against `--max-sessions` (a ceiling is required: without
+//!   session count against `--max-sessions` / `UPF_MAX_SESSIONS` (a ceiling is required: without
 //!   one the metric would be a raw count and could not be compared with a
 //!   percentage). EAS busy is `100 - avl_comp * 100 / capacity`, from the file
 //!   the co-located EAS writes (`upf.d443f.eas_load_file`, one line
@@ -435,7 +435,8 @@ fn active() -> Option<Arc<Active>> {
 
 /// Startup: validate `upf.d443f` (always, when built) and, when the demo is on
 /// in `mode`, install it. `colocated-eas` needs `eas_load_file` and a
-/// `--max-sessions` ceiling (`max_sessions` > 0). An error must fail startup.
+/// `--max-sessions` / `UPF_MAX_SESSIONS` ceiling (`max_sessions` > 0). An error must fail
+/// startup.
 pub fn configure(
     mode: Option<&str>,
     root: &Value,
@@ -455,7 +456,8 @@ pub fn configure(
         }
         if max_sessions == 0 {
             return Err(format!(
-                "{DEMO_KEY} mode=colocated-eas needs a --max-sessions ceiling: without one \
+                "{DEMO_KEY} mode=colocated-eas needs a --max-sessions / UPF_MAX_SESSIONS ceiling \
+                 above 0: without one \
                  the occupancy is a raw session count, which cannot be compared with the \
                  EAS's busy percentage"
             ));

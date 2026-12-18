@@ -15,7 +15,18 @@ fn config(tag: &str, text: &str) -> std::path::PathBuf {
 
 /// Run upfd on `config` with `args` to its exit: (success, stderr).
 fn run_to_exit(config: &std::path::Path, args: &[&str]) -> (bool, String) {
+    run_to_exit_env(config, args, &[])
+}
+
+/// [`run_to_exit`] with `env` set (and `UPF_MAX_SESSIONS` unset unless `env` sets it).
+fn run_to_exit_env(
+    config: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nextgcore-upfd"))
+        .env_remove("UPF_MAX_SESSIONS")
+        .envs(env.iter().copied())
         .arg("-c")
         .arg(config)
         .arg("--no-dataplane")
@@ -46,8 +57,12 @@ fn run_to_exit(config: &std::path::Path, args: &[&str]) -> (bool, String) {
 }
 
 fn refused(tag: &str, text: &str, args: &[&str], expect: &[&str]) {
+    refused_env(tag, text, args, &[], expect);
+}
+
+fn refused_env(tag: &str, text: &str, args: &[&str], env: &[(&str, &str)], expect: &[&str]) {
     let path = config(tag, text);
-    let (ok, err) = run_to_exit(&path, args);
+    let (ok, err) = run_to_exit_env(&path, args, env);
     let _ = std::fs::remove_file(&path);
     assert!(!ok, "{tag}: upfd started:\n{err}");
     for e in expect {
@@ -71,7 +86,31 @@ fn colocated_eas_without_a_ceiling_fails_startup_476() {
             "upf:\n  d443f:\n    eas_load_file: /run/d443f/eas-load\n{ON}    mode: colocated-eas\n"
         ),
         &["--max-sessions", "0"],
-        &["needs a --max-sessions ceiling"],
+        &["needs a --max-sessions / UPF_MAX_SESSIONS ceiling"],
+    );
+}
+
+/// The ceiling the demo checks is the resolved one: `UPF_MAX_SESSIONS` when the flag
+/// is not given (the kind wrapper can't pass the flag; the d443f overlay sets the env).
+#[test]
+fn colocated_eas_checks_the_upf_max_sessions_ceiling_476() {
+    let text = format!(
+        "upf:\n  d443f:\n    eas_load_file: /run/d443f/eas-load\n{ON}    mode: colocated-eas\n"
+    );
+    refused_env(
+        "env-no-ceiling",
+        &text,
+        &[],
+        &[("UPF_MAX_SESSIONS", "0")],
+        &["needs a --max-sessions / UPF_MAX_SESSIONS ceiling"],
+    );
+    // A bad value is refused before the demo is looked at.
+    refused_env(
+        "env-bad",
+        &text,
+        &[],
+        &[("UPF_MAX_SESSIONS", "ten")],
+        &["UPF_MAX_SESSIONS=\"ten\" is not a session count"],
     );
 }
 
