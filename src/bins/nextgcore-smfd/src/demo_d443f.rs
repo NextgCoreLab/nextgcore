@@ -51,7 +51,7 @@ pub const DEMO_SPEC: nextgcore_demo::DemoSpec = nextgcore_demo::DemoSpec {
 };
 
 /// The active mode: 0 when the demo is off, `i + 1` for `MODES[i]`. Set once at
-/// startup; tests set it under [`TEST_LOCK`].
+/// startup; tests set it under `TEST_LOCK`.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// The stored load of each UPF that has reported one, by name: the gauge.
