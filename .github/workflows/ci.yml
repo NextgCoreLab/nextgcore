@@ -367,6 +367,8 @@ jobs:
         nextgcore-eesd:demo-d443f-compute-upf
         nextgcore-upfd:compute-aware-upf
         nextgcore-upfd:compute-aware-upf,test-support
+        nextgcore-upfd:demo-d443f-compute-upf
+        nextgcore-upfd:demo-d443f-compute-upf,test-support
         nextgcore-udmd:nes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -897,6 +899,19 @@ jobs:
           set -euo pipefail
           python3 deploy/check_no_demo_block.py --self-test
           python3 deploy/check_no_demo_block.py
+      - name: Overlay copies of the base NF configs keep the base (#2453)
+        # A ConfigMap value is one string, so an overlay that patches
+        # nextgcore-configs replaces each NF config whole, and its copy must be
+        # redone by hand at every base change: three demo overlays missed #2052's
+        # nrf.nf_set_allowlist that way. Each copy must equal
+        # k8s/manifests/configmap.yaml but for the paths the overlay declares
+        # with a "# base-diff: <file> <path>" line. The self-test plants a
+        # drifted, an undeclared, a stale and a malformed copy first.
+        working-directory: nextgcore
+        run: |
+          set -euo pipefail
+          python3 deploy/check_overlay_config_copies.py --self-test
+          python3 deploy/check_overlay_config_copies.py
       - name: Every service on a route-guarded compose network runs its guard (nextgsim#580)
         # The D443A stack's dn cannot be `internal` (Docker drops routed traffic
         # on an internal bridge), so its "no route off the host" is enforced by
