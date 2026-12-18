@@ -28,7 +28,7 @@ impl Rng {
     }
 }
 
-const SIG: Sigmas = Sigmas {
+const SIG: Sigma = Sigma {
     range_m: 0.5,
     az_deg: 0.3,
     el_deg: 0.3,
@@ -57,7 +57,7 @@ fn det(s: &SenE, truth: V3, rng: Option<&mut Rng>) -> Detection {
         az_deg: az,
         el_deg: el,
         doppler_mps: None,
-        sigmas: SIG,
+        sigma: SIG,
     }
 }
 
@@ -385,7 +385,7 @@ fn invalid_detections_are_counted_and_ignored() {
     let mut nan = good;
     nan.az_deg = f64::NAN;
     let mut zero_sigma = good;
-    zero_sigma.sigmas.range_m = 0.0;
+    zero_sigma.sigma.range_m = 0.0;
     let mut zero_range = good;
     zero_range.range_m = 0.0;
     tr.process(&report(&w, 0, T0, vec![nan, zero_sigma, zero_range]));

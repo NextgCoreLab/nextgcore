@@ -50,9 +50,9 @@ pub fn enu_of(z: &V3, sene: &V3) -> V3 {
 pub fn measurement(d: &Detection) -> (V3, M3) {
     let z = [d.range_m, d.az_deg.to_radians(), d.el_deg.to_radians()];
     let s = [
-        d.sigmas.range_m,
-        d.sigmas.az_deg.to_radians(),
-        d.sigmas.el_deg.to_radians(),
+        d.sigma.range_m,
+        d.sigma.az_deg.to_radians(),
+        d.sigma.el_deg.to_radians(),
     ];
     let mut r = [[0.0; 3]; 3];
     for i in 0..3 {

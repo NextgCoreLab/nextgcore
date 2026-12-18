@@ -52,9 +52,10 @@ pub struct SenE {
     pub sensing_range_m: f64,
 }
 
-/// A detection's 1-σ values (`docs/sen2-v0.md` §4.2 `sigmas`).
+/// A detection's 1-σ values (`docs/sen2-v0.md` §4.2 `sigma`, the same shape as
+/// the setup's nominal `sigma`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sigmas {
+pub struct Sigma {
     pub range_m: f64,
     pub az_deg: f64,
     pub el_deg: f64,
@@ -72,7 +73,7 @@ pub struct Detection {
     pub el_deg: f64,
     /// Carried for a later Doppler-aided gate; v0's tracker does not use it.
     pub doppler_mps: Option<f64>,
-    pub sigmas: Sigmas,
+    pub sigma: Sigma,
 }
 
 /// One accepted report of an **active** SenE (`docs/sen2-v0.md` §4.1). An
@@ -223,17 +224,17 @@ fn valid(d: &Detection) -> bool {
         d.range_m,
         d.az_deg,
         d.el_deg,
-        d.sigmas.range_m,
-        d.sigmas.az_deg,
-        d.sigmas.el_deg,
+        d.sigma.range_m,
+        d.sigma.az_deg,
+        d.sigma.el_deg,
     ]
     .iter()
     .all(|x| x.is_finite());
     finite
         && d.range_m > 0.0
-        && d.sigmas.range_m > 0.0
-        && d.sigmas.az_deg > 0.0
-        && d.sigmas.el_deg > 0.0
+        && d.sigma.range_m > 0.0
+        && d.sigma.az_deg > 0.0
+        && d.sigma.el_deg > 0.0
 }
 
 fn pos(est: &Estimate) -> V3 {
