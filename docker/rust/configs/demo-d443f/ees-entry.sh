@@ -21,12 +21,23 @@ until curl -s $tls --max-time 5 -o /tmp/jwks.json "$nrf/nnrf-oauth2/v1/jwks" \
 id=6b1d7e3c-0000-4000-8000-00000000471e
 svc() { printf '{"serviceInstanceId":"%s","serviceName":"%s","versions":[{"apiVersionInUri":"v1","apiFullVersion":"1.0.0"}],"scheme":"http","nfServiceStatus":"REGISTERED"}' "$1" "$1"; }
 body="{\"nfInstanceId\":\"$id\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":60,\"ipv4Addresses\":[\"172.23.0.31\"],\"nfServices\":[$(svc eees-easregistration),$(svc eees-eecregistration)]}"
+# A failed PUT (the NRF restarting, the certificate unreadable) is logged as a
+# WARN and retried in 5 s. Under set -e an unguarded curl ended this loop with
+# no log line, the profile then lapsed, and every eees-* token was refused with
+# invalid_scope (#2463).
 ( while :; do
+    rc=0
     # shellcheck disable=SC2086
     code="$(curl -s $tls --max-time 5 -o /dev/null -w '%{http_code}' -X PUT \
-      -H 'Content-Type: application/json' -d "$body" "$nrf/nnrf-nfm/v1/nf-instances/$id")"
-    echo "$(date -u +%FT%TZ) [d443f nrf-standin] stand-in EES profile $id (nfType EES, eees-easregistration, eees-eecregistration) PUT -> $code"
-    sleep 30
+      -H 'Content-Type: application/json' -d "$body" "$nrf/nnrf-nfm/v1/nf-instances/$id")" || rc=$?
+    case "$rc:$code" in
+      0:2??)
+        echo "$(date -u +%FT%TZ) [d443f nrf-standin] stand-in EES profile $id (nfType EES, eees-easregistration, eees-eecregistration) PUT -> $code"
+        sleep 30 ;;
+      *)
+        echo "$(date -u +%FT%TZ) WARN [d443f nrf-standin] stand-in EES profile $id PUT -> ${code:-000} (curl exit $rc); retrying in 5 s"
+        sleep 5 ;;
+    esac
   done ) &
 # D443F_MODE=off drops the d443f entry (d443f-mode.sh); D443A's static stays.
 sh /etc/d443f/d443f-mode.sh /etc/nextgcore/ees.yaml.in >/tmp/ees.yaml

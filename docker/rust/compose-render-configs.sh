@@ -18,9 +18,15 @@
 #           All moves are made at once, so one /24 moved onto another's old
 #           one is not moved twice. Two /24s moved onto one are refused.
 #   DEST    the directory to fill. What was in it goes first, so a stack
-#           re-rendered on another NET keeps no stale file.
+#           re-rendered on another NET keeps no stale file; but each mkdir:DIR
+#           directory itself stays (its contents go), see below.
 #   mkdir:DIR  an empty DEST/DIR: a mount point another volume is mounted on
-#           (certs, hnet) inside a read-only one.
+#           (certs, hnet, cca-trusted) inside a read-only one. DIR is one path
+#           component. A re-render (`docker compose up` without --no-deps
+#           re-runs the one-shot under running NFs) keeps the directory, its
+#           inode, because removing a mount point detaches the volume mounted
+#           on it in every running container: the NRF then saw an empty
+#           cca-trusted and the EES stand-in lost its certificate (#2463).
 #   SOURCE  a file (copied to DEST/<its name>) or a directory (its contents
 #           copied into DEST, recursively).
 #
@@ -75,13 +81,28 @@ done
 
 # render DEST ITEM...: fill DEST from the ITEMs (mkdir:DIR or SOURCE).
 render() {
-    local dest="$1" item n=0 f; shift
+    local dest="$1" item n=0 f entry keep="/"; shift
     [[ -d "$dest" ]] || die "$dest is not a directory (the volume to fill)"
     [[ $# -gt 0 ]] || die "$dest: nothing to render into it"
     for item in "$@"; do
-        [[ "$item" == mkdir:* || -e "$item" ]] || die "$item does not exist"
+        case "$item" in
+            mkdir:*)
+                f="${item#mkdir:}"
+                [[ -n "$f" && "$f" != */* && "$f" != . && "$f" != .. ]] \
+                    || die "'$item': DIR is one path component (a mount point directly in DEST)"
+                keep="$keep$f/" ;;
+            *) [[ -e "$item" ]] || die "$item does not exist" ;;
+        esac
     done
-    find "$dest" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    # Everything in DEST goes but the mkdir: directories, which are emptied in
+    # place: each is a mount point in the running NFs (#2463).
+    while IFS= read -r -d '' entry; do
+        if [[ "$keep" == */"${entry##*/}"/* && -d "$entry" && ! -L "$entry" ]]; then
+            find "$entry" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        else
+            rm -rf "$entry"
+        fi
+    done < <(find "$dest" -mindepth 1 -maxdepth 1 -print0)
     for item in "$@"; do
         case "$item" in
             mkdir:*) mkdir -p "$dest/${item#mkdir:}" ;;
