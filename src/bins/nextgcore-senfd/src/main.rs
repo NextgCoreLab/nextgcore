@@ -45,7 +45,8 @@ use std::time::Duration;
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 #[cfg(feature = "demo-d442a-senf-tracking")]
-mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
+mod sensing_demo;
+mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4) // nextgsim#469: demo d442a-senf-tracking (Act 1)
 
 /// The largest request body senfd accepts; a larger one is refused with 413
 /// `PAYLOAD_TOO_LARGE` before any handler runs (nextgsim#469 plan §5 "Bodies").
