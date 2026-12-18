@@ -3255,6 +3255,7 @@ dependencies = [
  "nextgcore-core",
  "nextgcore-demo",
  "nextgcore-metrics",
+ "nextgcore-nrfd",
  "nextgcore-sbi",
  "p256",
  "rand 0.9.2",

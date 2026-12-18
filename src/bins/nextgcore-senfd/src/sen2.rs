@@ -1,0 +1,1050 @@
+//! SEN2 `/sen2/v0`: the gNB Sensing Entity to SenF interface, a non-normative
+//! stand-in for the SEN2 reference point TS 23.137 §4.3.2 leaves to RAN WG3
+//! (see the crate doc). The wire schema is `docs/sen2-v0.md`; this module serves
+//! it (C3c of the nextgsim#469 plan).
+//!
+//! - `POST /sen2/v0/setup` (§3) creates or replaces the SenE's session.
+//! - `POST /sen2/v0/reports` (§4) carries its detections, or a poll.
+//! - Every `200` carries the directive (§5): `ACTIVE` while some Nsenf
+//!   subscription's sensing time window is open ([`Wanted`]), `IDLE`
+//!   otherwise. Each change is sent once as an `ACTIVATE` or `DEACTIVATE`
+//!   command, in the answer to the SenE's next request; `state` and
+//!   `reportPeriodMs` are authoritative, so a lost answer costs nothing.
+//!   Every SenE is activated: choosing the SenEs that cover a subscription's
+//!   area is SenE selection (TS 23.137 §5.2.2), a later step of the plan.
+//! - A request is checked in the §4.4 order ([`crate::sen2_check`] for the
+//!   stateless steps) and a refused one changes no session state: no `seq` is
+//!   consumed and the session's idle timer does not restart. It does spend a
+//!   rate token once its `seneId` is known (step 4 counts requests).
+//! - An accepted report in an `ACTIVE` session reaches [`Sen2::accept`], the
+//!   seam the tracker is wired to next; until then its detections are counted.
+//!   Detections that arrive while the session is `IDLE` are dropped and
+//!   counted, and `tracks` are always ignored (§4.3).
+
+use crate::notify::Warned;
+use crate::nsenf::Clock;
+use crate::refusals::Refusals;
+use crate::sen2_check::{self, Refusal};
+use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
+use nextgcore_sbi::server::send_method_not_allowed;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+pub const SETUP: &str = "/sen2/v0/setup";
+pub const REPORTS: &str = "/sen2/v0/reports";
+/// §7: sessions held at most.
+pub const MAX_SESSIONS: usize = 32;
+/// §3.3: a session expires after `max(this, 3 × reportPeriodMs)` ms without
+/// an accepted request.
+pub const MIN_IDLE_EXPIRY_MS: i64 = 10_000;
+/// The `reportPeriodMs` of an `ACTIVE` SenE (ten reports a second).
+pub const ACTIVE_PERIOD_MS: u64 = 100;
+/// The `reportPeriodMs` of an `IDLE` SenE's polls (§5.2: "a long period").
+pub const IDLE_PERIOD_MS: u64 = 1_000;
+/// §7: a token bucket of this many requests per SenE, refilled at this many
+/// per second, shared by setup and reports.
+pub const RATE_PER_S: f64 = 20.0;
+/// Rate buckets held at most. A bucket is created for any well-formed
+/// `seneId`, so this bounds the map; a full bucket is the same as none and is
+/// dropped to make room. Beyond it a new `seneId` is refused as over the rate.
+const MAX_BUCKETS: usize = 4 * MAX_SESSIONS;
+/// The accepted `seq`s a session remembers for `DUPLICATE_SEQ`, the newest
+/// kept. At 20 reports/s this is 51 s, ten times the clock-skew limit, so a
+/// replayed report older than the window fails `CLOCK_SKEW` first unless the
+/// SenE re-stamps it.
+const SEQ_WINDOW: usize = 1024;
+
+/// The refusal causes SEN2 answers with, rendered at 0 until used.
+pub const CAUSES: [&str; 10] = [
+    "INVALID_MSG_FORMAT",
+    "VALUE_OUT_OF_RANGE",
+    "TOO_MANY_DETECTIONS",
+    "DUPLICATE_DETECTION_ID",
+    "CLOCK_SKEW",
+    "DUPLICATE_SEQ",
+    "SENE_NOT_ALLOWED",
+    "SETUP_REQUIRED",
+    "REPORT_RATE_EXCEEDED",
+    "INSUFFICIENT_RESOURCES",
+];
+
+/// Whether the SenF wants sensing data at a time (ms since the epoch).
+pub type Wanted = Arc<dyn Fn(i64) -> bool + Send + Sync>;
+
+/// §3.3: the idle expiry for a session reporting every `period_ms`.
+pub fn idle_expiry_ms(period_ms: u64) -> i64 {
+    MIN_IDLE_EXPIRY_MS.max(i64::try_from(period_ms.saturating_mul(3)).unwrap_or(i64::MAX))
+}
+
+/// The `senf.sen2.sene_ids` allow-list: `None` (every SenE may set up) when it
+/// is absent. An entry that is not a valid `seneId`, or an unknown key under
+/// `senf.sen2`, fails start-up.
+pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<String>>, String> {
+    let Some(sen2) = root.get("senf").and_then(|s| s.get("sen2")) else {
+        return Ok(None);
+    };
+    let sen2 = sen2.as_mapping().ok_or("senf.sen2 must be a mapping")?;
+    if let Some(k) = sen2.keys().find(|k| k.as_str() != Some("sene_ids")) {
+        return Err(format!("senf.sen2: unknown key {k:?}"));
+    }
+    let Some(list) = sen2.get("sene_ids") else {
+        return Ok(None);
+    };
+    let list = list
+        .as_sequence()
+        .ok_or("senf.sen2.sene_ids must be a list")?;
+    let mut ids = HashSet::with_capacity(list.len());
+    for (i, v) in list.iter().enumerate() {
+        match v.as_str() {
+            Some(s) if sen2_check::is_sene_id(s) => {
+                ids.insert(s.to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "senf.sen2.sene_ids[{i}]: not a seneId (1-64 of [A-Za-z0-9._-])"
+                ))
+            }
+        }
+    }
+    Ok(Some(ids))
+}
+
+struct Session {
+    sensing_range_m: f64,
+    /// The last accepted request.
+    last_ms: i64,
+    /// The state the SenE was last told.
+    active: bool,
+    /// The newest accepted `seq`s, at most [`SEQ_WINDOW`].
+    accepted: BTreeSet<u64>,
+}
+
+impl Session {
+    fn period_ms(&self) -> u64 {
+        if self.active {
+            ACTIVE_PERIOD_MS
+        } else {
+            IDLE_PERIOD_MS
+        }
+    }
+
+    fn expired(&self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.last_ms) >= idle_expiry_ms(self.period_ms())
+    }
+}
+
+struct Bucket {
+    tokens: f64,
+    at_ms: i64,
+}
+
+impl Bucket {
+    fn refill(&mut self, now_ms: i64) {
+        // A clock that steps back refills nothing; the bucket waits for it.
+        if now_ms > self.at_ms {
+            let elapsed_s = (now_ms - self.at_ms) as f64 / 1000.0;
+            self.tokens = (self.tokens + elapsed_s * RATE_PER_S).min(RATE_PER_S);
+            self.at_ms = now_ms;
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, Session>,
+    buckets: HashMap<String, Bucket>,
+}
+
+pub struct Sen2 {
+    clock: Clock,
+    wanted: Wanted,
+    allowed: Option<HashSet<String>>,
+    state: Mutex<State>,
+    refusals: Refusals,
+    setups: AtomicU64,
+    expired: AtomicU64,
+    reports_active: AtomicU64,
+    reports_idle: AtomicU64,
+    detections: AtomicU64,
+    idle_dropped: AtomicU64,
+    tracks_ignored: AtomicU64,
+    replaced: Mutex<Warned>,
+}
+
+impl Sen2 {
+    pub fn new(clock: Clock, wanted: Wanted, allowed: Option<HashSet<String>>) -> Self {
+        Self {
+            clock,
+            wanted,
+            allowed,
+            state: Mutex::default(),
+            refusals: Refusals::new("SEN2", &CAUSES),
+            setups: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            reports_active: AtomicU64::new(0),
+            reports_idle: AtomicU64::new(0),
+            detections: AtomicU64::new(0),
+            idle_dropped: AtomicU64::new(0),
+            tracks_ignored: AtomicU64::new(0),
+            replaced: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answer `req` if it is a SEN2 request; `None` for any other path.
+    pub fn handle(&self, req: &SbiRequest) -> Option<SbiResponse> {
+        let path = req.header.uri.split('?').next().unwrap_or_default();
+        let method = req.header.method.as_str();
+        let (route, name): (fn(&Self, &SbiRequest) -> Result<Value, Refusal>, _) = match path {
+            SETUP => (Self::setup, "setup"),
+            REPORTS => (Self::report, "reports"),
+            _ => return None,
+        };
+        if method != "POST" {
+            return Some(send_method_not_allowed(method, name));
+        }
+        Some(match route(self, req) {
+            Ok(directive) => SbiResponse::with_status(200)
+                .with_json_body(&directive)
+                .unwrap_or_else(|_| SbiResponse::with_status(500)),
+            Err(r) => self.refuse(r),
+        })
+    }
+
+    fn refuse(&self, r: Refusal) -> SbiResponse {
+        self.refusals.count(r.cause, &r.detail);
+        let title = match r.status {
+            400 => "Bad Request",
+            403 => "Forbidden",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            _ => "Internal Server Error",
+        };
+        let mut problem = ProblemDetails::with_status(i32::from(r.status))
+            .with_title(title)
+            .with_detail(&r.detail)
+            .with_cause(r.cause);
+        if let Some((param, reason)) = r.param {
+            problem.invalid_params = Some(vec![InvalidParam {
+                param,
+                reason: Some(reason.to_string()),
+            }]);
+        }
+        let resp = SbiResponse::with_status(r.status).with_problem(&problem);
+        if r.status == 429 {
+            resp.with_header("Retry-After", "1")
+        } else {
+            resp
+        }
+    }
+
+    fn body(req: &SbiRequest) -> Result<Value, Refusal> {
+        req.http
+            .content
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .ok_or_else(|| Refusal::new(400, "INVALID_MSG_FORMAT", "the body is not JSON"))
+    }
+
+    /// Drop the sessions that have expired at `now_ms` (§3.3).
+    fn expire(&self, st: &mut State, now_ms: i64) {
+        st.sessions.retain(|id, s| {
+            let keep = !s.expired(now_ms);
+            if !keep {
+                self.expired.fetch_add(1, Ordering::Relaxed);
+                log::info!(
+                    "SEN2 session of seneId {id} expired: no request for {} ms",
+                    idle_expiry_ms(s.period_ms())
+                );
+            }
+            keep
+        });
+    }
+
+    /// Step 4: take a token from `sene_id`'s bucket.
+    fn rate(&self, st: &mut State, sene_id: &str, now_ms: i64) -> Result<(), Refusal> {
+        if !st.buckets.contains_key(sene_id) && st.buckets.len() >= MAX_BUCKETS {
+            st.buckets.retain(|_, b| {
+                b.refill(now_ms);
+                b.tokens < RATE_PER_S
+            });
+        }
+        let over = || {
+            Refusal::new(
+                429,
+                "REPORT_RATE_EXCEEDED",
+                format!("more than {RATE_PER_S} SEN2 requests per second from seneId {sene_id}"),
+            )
+        };
+        if !st.buckets.contains_key(sene_id) && st.buckets.len() >= MAX_BUCKETS {
+            return Err(over());
+        }
+        let b = st.buckets.entry(sene_id.to_string()).or_insert(Bucket {
+            tokens: RATE_PER_S,
+            at_ms: now_ms,
+        });
+        b.refill(now_ms);
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(over())
+        }
+    }
+
+    /// The directive for `s` at `now_ms` (§5.1), sending a command when the
+    /// SenF's decision differs from what the SenE was last told.
+    fn directive(&self, s: &mut Session, now_ms: i64) -> Value {
+        let want = (self.wanted)(now_ms);
+        let mut commands = Vec::new();
+        if want != s.active {
+            s.active = want;
+            commands.push(if want {
+                json!({ "type": "ACTIVATE", "reportPeriodMs": ACTIVE_PERIOD_MS })
+            } else {
+                json!({ "type": "DEACTIVATE" })
+            });
+        }
+        json!({
+            "state": if s.active { "ACTIVE" } else { "IDLE" },
+            "reportPeriodMs": s.period_ms(),
+            "commands": commands,
+        })
+    }
+
+    /// §3: create or replace the SenE's session.
+    fn setup(&self, req: &SbiRequest) -> Result<Value, Refusal> {
+        let now = (self.clock)();
+        let body = Self::body(req)?;
+        let msg = sen2_check::parse_setup(&body)?;
+        let id = msg.sene_id;
+        let mut st = self.state();
+        self.expire(&mut st, now);
+        self.rate(&mut st, id, now)?;
+        if self.allowed.as_ref().is_some_and(|a| !a.contains(id)) {
+            return Err(Refusal::new(
+                403,
+                "SENE_NOT_ALLOWED",
+                format!("seneId {id} may not set up"),
+            ));
+        }
+        msg.check_ranges()?;
+        match st.sessions.get(id) {
+            None if st.sessions.len() >= MAX_SESSIONS => {
+                return Err(Refusal::new(
+                    500,
+                    "INSUFFICIENT_RESOURCES",
+                    format!("{MAX_SESSIONS} SEN2 sessions already exist"),
+                ));
+            }
+            None => log::info!(
+                "SEN2 session set up: seneId {id}, nci {}, position {:?} m, range {} m",
+                msg.nci,
+                msg.position_enu_m,
+                msg.sensing_range_m
+            ),
+            Some(old) => {
+                // Two gNBs configured with one seneId replace each other's
+                // session at every request.
+                let recent = now.saturating_sub(old.last_ms)
+                    < i64::try_from(old.period_ms()).unwrap_or(i64::MAX);
+                let warn = recent
+                    .then(|| {
+                        self.replaced
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .due(Instant::now())
+                    })
+                    .flatten();
+                if let Some(n) = warn {
+                    log::warn!(
+                        "SEN2 setup replaced the session of seneId {id} within one report \
+                         period ({n} time(s) since the last warning): two SenEs with one seneId?"
+                    );
+                } else {
+                    log::debug!("SEN2 setup replaced the session of seneId {id}");
+                }
+            }
+        }
+        self.setups.fetch_add(1, Ordering::Relaxed);
+        let mut session = Session {
+            sensing_range_m: msg.sensing_range_m,
+            last_ms: now,
+            active: false,
+            accepted: BTreeSet::new(),
+        };
+        let directive = self.directive(&mut session, now);
+        st.sessions.insert(id.to_string(), session);
+        Ok(directive)
+    }
+
+    /// §4: a report, or a poll.
+    fn report(&self, req: &SbiRequest) -> Result<Value, Refusal> {
+        let now = (self.clock)();
+        let body = Self::body(req)?;
+        let msg = sen2_check::parse_report(&body)?;
+        let id = msg.sene_id;
+        let mut st = self.state();
+        self.expire(&mut st, now);
+        self.rate(&mut st, id, now)?;
+        let s = st.sessions.get_mut(id).ok_or_else(|| {
+            Refusal::new(
+                409,
+                "SETUP_REQUIRED",
+                format!("no SEN2 session for seneId {id}"),
+            )
+        })?;
+        msg.check(s.sensing_range_m, now)?;
+        if s.accepted.contains(&msg.seq) {
+            return Err(Refusal::at(
+                400,
+                "DUPLICATE_SEQ",
+                ("/seq".into(), "duplicate"),
+                format!("seq {} was already accepted in this session", msg.seq),
+            ));
+        }
+        s.accepted.insert(msg.seq);
+        if s.accepted.len() > SEQ_WINDOW {
+            s.accepted.pop_first();
+        }
+        s.last_ms = now;
+        let was_active = s.active;
+        let directive = self.directive(s, now);
+        let active = was_active && s.active;
+        drop(st);
+        let n = msg.detections.len() as u64;
+        if active {
+            self.reports_active.fetch_add(1, Ordering::Relaxed);
+            self.accept(&msg);
+        } else {
+            self.reports_idle.fetch_add(1, Ordering::Relaxed);
+            self.idle_dropped.fetch_add(n, Ordering::Relaxed);
+        }
+        self.tracks_ignored
+            .fetch_add(msg.tracks.len() as u64, Ordering::Relaxed);
+        Ok(directive)
+    }
+
+    /// An accepted report of an `ACTIVE` SenE: the tracker's input (the
+    /// reorder buffer, next). Until it is wired, the detections are counted.
+    fn accept(&self, report: &sen2_check::Report<'_>) {
+        self.detections
+            .fetch_add(report.detections.len() as u64, Ordering::Relaxed);
+    }
+
+    /// The sessions live at `now_ms`.
+    fn live(&self, now_ms: i64) -> usize {
+        self.state()
+            .sessions
+            .values()
+            .filter(|s| !s.expired(now_ms))
+            .count()
+    }
+
+    pub fn render_metrics(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let live = self.live((self.clock)());
+        let _ = writeln!(
+            out,
+            "# HELP senf_sen2_sessions SEN2 sessions held (SenEs set up and not expired).\n\
+             # TYPE senf_sen2_sessions gauge\n\
+             senf_sen2_sessions {live}"
+        );
+        let counters: [(&str, &str, &AtomicU64); 4] = [
+            (
+                "senf_sen2_setups_total",
+                "SEN2 setups accepted, new sessions and replacements.",
+                &self.setups,
+            ),
+            (
+                "senf_sen2_sessions_expired_total",
+                "SEN2 sessions ended by the idle expiry.",
+                &self.expired,
+            ),
+            (
+                "senf_sen2_idle_dropped_total",
+                "Detections in reports accepted while the SenE was IDLE, dropped.",
+                &self.idle_dropped,
+            ),
+            (
+                "senf_sen2_tracks_ignored_total",
+                "SenE-local tracks received and ignored (sen2/v0 section 4.3).",
+                &self.tracks_ignored,
+            ),
+        ];
+        for (name, help, v) in counters {
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+                v.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP senf_sen2_reports_total SEN2 reports accepted, by the SenE's state.\n\
+             # TYPE senf_sen2_reports_total counter\n\
+             senf_sen2_reports_total{{state=\"active\"}} {}\n\
+             senf_sen2_reports_total{{state=\"idle\"}} {}",
+            self.reports_active.load(Ordering::Relaxed),
+            self.reports_idle.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP senf_sen2_detections_total Detections accepted from ACTIVE SenEs.\n\
+             # TYPE senf_sen2_detections_total counter\n\
+             senf_sen2_detections_total {}",
+            self.detections.load(Ordering::Relaxed)
+        );
+        self.refusals.render(
+            out,
+            "senf_sen2_rejected_total",
+            "SEN2 requests refused, by cause.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicI64};
+
+    /// 2026-12-18T12:00:00Z, the fixtures' clock.
+    const NOW_MS: i64 = crate::subscription::tests::NOW_S * 1000;
+
+    /// A SEN2 with a settable clock and decision.
+    struct Rig {
+        sen2: Sen2,
+        now: Arc<AtomicI64>,
+        want: Arc<AtomicBool>,
+    }
+
+    fn rig_with(allowed: Option<HashSet<String>>) -> Rig {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let want = Arc::new(AtomicBool::new(false));
+        let (n, w) = (now.clone(), want.clone());
+        let sen2 = Sen2::new(
+            Arc::new(move || n.load(Ordering::SeqCst)),
+            Arc::new(move |_| w.load(Ordering::SeqCst)),
+            allowed,
+        );
+        Rig { sen2, now, want }
+    }
+
+    fn rig() -> Rig {
+        rig_with(None)
+    }
+
+    impl Rig {
+        fn post(&self, path: &str, body: &str) -> SbiResponse {
+            let req = SbiRequest::post(path).with_body(body.to_string(), "application/json");
+            self.sen2.handle(&req).expect("a SEN2 path")
+        }
+
+        fn setup(&self, v: &Value) -> SbiResponse {
+            self.post(SETUP, &v.to_string())
+        }
+
+        fn report(&self, v: &Value) -> SbiResponse {
+            self.post(REPORTS, &v.to_string())
+        }
+
+        fn advance(&self, ms: i64) {
+            self.now.fetch_add(ms, Ordering::SeqCst);
+        }
+
+        fn metrics(&self) -> String {
+            let mut m = String::new();
+            self.sen2.render_metrics(&mut m);
+            m
+        }
+    }
+
+    fn fixture(rel: &str) -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sen2-v0")
+            .join(rel);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    fn json(r: &SbiResponse) -> Value {
+        serde_json::from_str(r.http.content.as_deref().unwrap_or("null")).unwrap()
+    }
+
+    fn ok(r: &SbiResponse) -> Value {
+        assert_eq!(r.status, 200, "{:?}", r.http.content);
+        json(r)
+    }
+
+    /// (status, cause, the first invalidParams param).
+    fn refusal(r: &SbiResponse) -> (u16, String, Option<String>) {
+        let p = json(r);
+        (
+            r.status,
+            p["cause"].as_str().unwrap_or_default().to_string(),
+            p["invalidParams"][0]["param"].as_str().map(String::from),
+        )
+    }
+
+    /// A report for the fixture SenE at `seq`, stamped now, with `n`
+    /// detections.
+    fn report(seq: u64, n: usize) -> Value {
+        let mut v = fixture("report.json");
+        v["seq"] = json!(seq);
+        v["tMs"] = json!(NOW_MS);
+        let d = v["detections"][1].clone();
+        v["detections"] = Value::Array(
+            (0..n)
+                .map(|i| {
+                    let mut d = d.clone();
+                    d["detectionId"] = json!(i);
+                    d
+                })
+                .collect(),
+        );
+        v
+    }
+
+    fn set_up(r: &Rig) {
+        ok(&r.setup(&fixture("setup-request.json")));
+    }
+
+    /// Every invalid fixture is refused with its manifest's status, cause and
+    /// JSON pointer, sent after an accepted setup with the SenF clock at the
+    /// fixtures' time; the refusal is counted and consumes no `seq`.
+    #[test]
+    fn every_invalid_fixture_gets_the_refusal_its_manifest_gives() {
+        let manifest = fixture("invalid/manifest.json");
+        let cases = manifest["cases"].as_object().unwrap();
+        assert!(cases.len() >= 25);
+        for (name, want) in cases {
+            let r = rig();
+            set_up(&r);
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sen2-v0/invalid")
+                .join(name);
+            let body = std::fs::read_to_string(p).unwrap();
+            let resp = r.post(want["endpoint"].as_str().unwrap(), &body);
+            let got = refusal(&resp);
+            let expected = (
+                u16::try_from(want["status"].as_u64().unwrap()).unwrap(),
+                want["cause"].as_str().unwrap().to_string(),
+                want["param"].as_str().map(String::from),
+            );
+            assert_eq!(got, expected, "{name}");
+            assert_eq!(
+                resp.http.get_header("Content-Type").map(String::as_str),
+                Some("application/problem+json"),
+                "{name}"
+            );
+            let counted = format!("senf_sen2_rejected_total{{cause=\"{}\"}} 1", expected.1);
+            assert!(r.metrics().contains(&counted), "{name}: {}", r.metrics());
+            // No state changed: the fixtures' seq (and seq 0) is still new.
+            if name.starts_with("report-") {
+                ok(&r.report(&report(0, 1)));
+            }
+        }
+    }
+
+    /// The valid fixtures are accepted in order, with the fixture directives:
+    /// IDLE after the setup, and the ACTIVATE once the SenF wants data.
+    #[test]
+    fn the_valid_fixtures_are_accepted_with_the_fixture_directives() {
+        let r = rig();
+        let d = ok(&r.setup(&fixture("setup-request.json")));
+        assert_eq!(d, fixture("setup-response-idle.json"));
+        assert_eq!(
+            ok(&r.report(&fixture("report.json"))),
+            d,
+            "IDLE, no command"
+        );
+        r.want.store(true, Ordering::SeqCst);
+        let d = ok(&r.report(&fixture("report-poll.json")));
+        assert_eq!(d, fixture("directive-activate.json"));
+        let steady = ok(&r.report(&fixture("report-with-tracks.json")));
+        assert_eq!(steady["state"], "ACTIVE");
+        assert_eq!(steady["commands"], json!([]), "a command is sent once");
+        ok(&r.report(&fixture("report-after-gap.json")));
+        let m = r.metrics();
+        assert!(
+            m.contains("senf_sen2_reports_total{state=\"active\"} 2"),
+            "{m}"
+        );
+        assert!(
+            m.contains("senf_sen2_reports_total{state=\"idle\"} 2"),
+            "{m}"
+        );
+        let active_dets = fixture("report-with-tracks.json")["detections"]
+            .as_array()
+            .unwrap()
+            .len()
+            + fixture("report-after-gap.json")["detections"]
+                .as_array()
+                .unwrap()
+                .len();
+        let idle_dets = fixture("report.json")["detections"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(
+            m.contains(&format!("senf_sen2_detections_total {active_dets}")),
+            "{m}"
+        );
+        assert!(
+            m.contains(&format!("senf_sen2_idle_dropped_total {idle_dets}")),
+            "{m}"
+        );
+        let tracks = fixture("report-with-tracks.json")["tracks"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(tracks > 0);
+        assert!(
+            m.contains(&format!("senf_sen2_tracks_ignored_total {tracks}")),
+            "{m}"
+        );
+        assert!(m.contains("senf_sen2_sessions 1"), "{m}");
+        assert!(m.contains("senf_sen2_setups_total 1"), "{m}");
+        assert!(
+            m.contains("senf_sen2_rejected_total{cause=\"CLOCK_SKEW\"} 0"),
+            "{m}"
+        );
+    }
+
+    /// §5.1: the decision changes are sent once each, and the setup of a SenE
+    /// the SenF wants active carries the ACTIVATE (a restarted gNB resumes at
+    /// once).
+    #[test]
+    fn each_decision_is_sent_once_and_a_setup_resumes_an_active_sene() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        let d = ok(&r.setup(&fixture("setup-request.json")));
+        assert_eq!(d, fixture("setup-response-restart-active.json"));
+        assert_eq!(ok(&r.report(&report(0, 0)))["commands"], json!([]));
+        r.want.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ok(&r.report(&report(1, 2))),
+            fixture("directive-deactivate.json")
+        );
+        let d = ok(&r.report(&report(2, 0)));
+        assert_eq!(
+            (d["state"].as_str(), d["commands"].clone()),
+            (Some("IDLE"), json!([]))
+        );
+        let m = r.metrics();
+        assert!(
+            m.contains("senf_sen2_idle_dropped_total 2"),
+            "the DEACTIVATE turn's detections: {m}"
+        );
+        assert!(m.contains("senf_sen2_detections_total 0"), "{m}");
+    }
+
+    /// §4.1: only a repeat is refused; a gap, and a lower `seq` that is new,
+    /// are valid. A setup restarts the session's `seq`.
+    #[test]
+    fn only_a_repeated_seq_is_refused_until_the_next_setup() {
+        let r = rig();
+        set_up(&r);
+        ok(&r.report(&report(5, 1)));
+        let dup = r.report(&report(5, 1));
+        assert_eq!(
+            refusal(&dup),
+            (400, "DUPLICATE_SEQ".into(), Some("/seq".into()))
+        );
+        ok(&r.report(&report(9, 1)));
+        ok(&r.report(&report(7, 1)));
+        // A refusal at step 9 does not consume its seq.
+        let mut skewed = report(8, 1);
+        skewed["tMs"] = json!(NOW_MS + 5_001);
+        assert_eq!(refusal(&r.report(&skewed)).1, "CLOCK_SKEW");
+        let mut edge = report(8, 1);
+        edge["tMs"] = json!(NOW_MS - 5_000);
+        ok(&r.report(&edge));
+        set_up(&r);
+        ok(&r.report(&report(5, 1)));
+    }
+
+    /// The session remembers the newest [`SEQ_WINDOW`] seqs.
+    #[test]
+    fn the_seq_window_keeps_the_newest_seqs() {
+        let r = rig();
+        set_up(&r);
+        for seq in 0..=SEQ_WINDOW as u64 {
+            // Stay under the rate.
+            r.advance(50);
+            let mut v = report(seq, 0);
+            v["tMs"] = json!(r.now.load(Ordering::SeqCst));
+            ok(&r.report(&v));
+        }
+        r.advance(50);
+        let mut v = report(SEQ_WINDOW as u64, 0);
+        v["tMs"] = json!(r.now.load(Ordering::SeqCst));
+        assert_eq!(
+            refusal(&r.report(&v)).1,
+            "DUPLICATE_SEQ",
+            "the newest is kept"
+        );
+        r.advance(50);
+        let mut v = report(0, 0);
+        v["tMs"] = json!(r.now.load(Ordering::SeqCst));
+        ok(&r.report(&v));
+    }
+
+    /// §3.3: a session expires `max(10 s, 3 × reportPeriodMs)` after its last
+    /// accepted request; the next report gets `409 SETUP_REQUIRED`, as does
+    /// a report with no setup at all. A refused report does not keep the
+    /// session alive.
+    #[test]
+    fn a_session_expires_after_its_idle_time_and_then_needs_a_setup() {
+        assert_eq!(idle_expiry_ms(ACTIVE_PERIOD_MS), 10_000);
+        assert_eq!(idle_expiry_ms(IDLE_PERIOD_MS), 10_000);
+        assert_eq!(idle_expiry_ms(5_000), 15_000);
+        assert_eq!(idle_expiry_ms(u64::MAX), i64::MAX);
+
+        let r = rig();
+        let none = r.report(&report(0, 0));
+        assert_eq!(refusal(&none), (409, "SETUP_REQUIRED".into(), None));
+        assert_eq!(json(&none)["detail"], "no SEN2 session for seneId gnb-west");
+        set_up(&r);
+        r.advance(9_999);
+        let mut v = report(0, 0);
+        v["tMs"] = json!(NOW_MS + 9_999);
+        ok(&r.report(&v));
+        r.advance(9_999);
+        let mut bad = report(1, 0);
+        bad["tMs"] = json!(0);
+        assert_eq!(refusal(&r.report(&bad)).1, "CLOCK_SKEW");
+        r.advance(1);
+        assert!(r.metrics().contains("senf_sen2_sessions 0"));
+        let mut v = report(1, 0);
+        v["tMs"] = json!(NOW_MS + 9_999 * 2 + 1);
+        assert_eq!(refusal(&r.report(&v)).0, 409);
+        assert!(r.metrics().contains("senf_sen2_sessions_expired_total 1"));
+    }
+
+    /// §7: 32 sessions; the 33rd `seneId` gets `500 INSUFFICIENT_RESOURCES`,
+    /// a held one may still set up again, and an expired one makes room.
+    #[test]
+    fn the_33rd_session_is_refused_until_one_expires() {
+        let r = rig();
+        let setup_of = |i: usize| {
+            let mut v = fixture("setup-request.json");
+            v["seneId"] = json!(format!("gnb-{i}"));
+            v
+        };
+        for i in 0..MAX_SESSIONS {
+            ok(&r.setup(&setup_of(i)));
+        }
+        let full = r.setup(&setup_of(MAX_SESSIONS));
+        assert_eq!(refusal(&full), (500, "INSUFFICIENT_RESOURCES".into(), None));
+        assert_eq!(json(&full)["title"], "Internal Server Error");
+        ok(&r.setup(&setup_of(0)));
+        r.advance(5_000);
+        for i in 1..MAX_SESSIONS {
+            let mut v = report(0, 0);
+            v["seneId"] = json!(format!("gnb-{i}"));
+            v["tMs"] = json!(NOW_MS + 5_000);
+            ok(&r.report(&v));
+        }
+        r.advance(5_000);
+        // gnb-0 (set up again at the start) has now expired.
+        ok(&r.setup(&setup_of(MAX_SESSIONS)));
+        assert!(r
+            .metrics()
+            .contains(&format!("senf_sen2_sessions {MAX_SESSIONS}")));
+    }
+
+    /// §3.3: `403 SENE_NOT_ALLOWED` for a `seneId` off the allow-list, after
+    /// the format and rate steps and before the value ranges.
+    #[test]
+    fn a_sene_off_the_allow_list_is_refused() {
+        let r = rig_with(Some(HashSet::from(["gnb-west".to_string()])));
+        set_up(&r);
+        let mut v = fixture("setup-request.json");
+        v["seneId"] = json!("gnb-north");
+        v["sensingRangeM"] = json!(0);
+        let resp = r.setup(&v);
+        assert_eq!(refusal(&resp), (403, "SENE_NOT_ALLOWED".into(), None));
+        let want = fixture("error-403-sene-not-allowed.json");
+        assert_eq!(json(&resp)["detail"], want["detail"]);
+        assert_eq!(json(&resp)["title"], want["title"]);
+        v["seneId"] = json!("gnb north");
+        assert_eq!(
+            refusal(&r.setup(&v)).1,
+            "INVALID_MSG_FORMAT",
+            "format first"
+        );
+    }
+
+    /// The allow-list from `senf.sen2.sene_ids`.
+    #[test]
+    fn the_allow_list_is_read_from_the_config_root() {
+        let root = |y: &str| serde_yaml::from_str::<serde_yaml::Value>(y).unwrap();
+        assert_eq!(allow_list_from_root(&serde_yaml::Value::Null), Ok(None));
+        assert_eq!(allow_list_from_root(&root("senf: {}")), Ok(None));
+        assert_eq!(allow_list_from_root(&root("senf:\n  sen2: {}")), Ok(None));
+        assert_eq!(
+            allow_list_from_root(&root("senf:\n  sen2:\n    sene_ids: [gnb-west, gnb.2]")),
+            Ok(Some(HashSet::from(["gnb-west".into(), "gnb.2".into()])))
+        );
+        assert_eq!(
+            allow_list_from_root(&root("senf:\n  sen2:\n    sene_ids: []")),
+            Ok(Some(HashSet::new())),
+            "an empty list allows no SenE"
+        );
+        for bad in [
+            "senf:\n  sen2:\n    sene_ids: [\"gnb west\"]",
+            "senf:\n  sen2:\n    sene_ids: [7]",
+            "senf:\n  sen2:\n    sene_ids: gnb-west",
+            "senf:\n  sen2:\n    sene_id: [gnb-west]",
+            "senf:\n  sen2: [gnb-west]",
+        ] {
+            assert!(allow_list_from_root(&root(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// §7: 20 requests at once per SenE, setup and reports together, then
+    /// `429 REPORT_RATE_EXCEEDED` with `Retry-After: 1`, ahead of the session
+    /// step; a token returns every 50 ms. A body refused at step 3 spends no
+    /// token, and one SenE's rate is not another's.
+    #[test]
+    fn twenty_requests_a_second_per_sene_then_429() {
+        let r = rig();
+        set_up(&r);
+        for seq in 0..19 {
+            ok(&r.report(&report(seq, 0)));
+        }
+        let mut junk = report(100, 0);
+        junk["supi"] = json!("imsi-001010000000001");
+        assert_eq!(refusal(&r.report(&junk)).1, "INVALID_MSG_FORMAT");
+        let over = r.report(&report(19, 0));
+        assert_eq!(refusal(&over), (429, "REPORT_RATE_EXCEEDED".into(), None));
+        assert_eq!(
+            over.http.get_header("Retry-After").map(String::as_str),
+            Some("1")
+        );
+        let want = fixture("error-429-report-rate-exceeded.json");
+        assert_eq!(json(&over)["detail"], want["detail"]);
+        let mut other = fixture("setup-request.json");
+        other["seneId"] = json!("gnb-east");
+        ok(&r.setup(&other));
+        r.advance(49);
+        assert_eq!(refusal(&r.report(&report(19, 0))).0, 429);
+        r.advance(1);
+        ok(&r.report(&report(19, 0)));
+        assert_eq!(refusal(&r.report(&report(20, 0))).0, 429);
+        // Over the rate comes before the session step.
+        let mut nobody = report(0, 0);
+        nobody["seneId"] = json!("gnb-none");
+        for _ in 0..20 {
+            assert_eq!(refusal(&r.report(&nobody)).0, 409);
+        }
+        assert_eq!(refusal(&r.report(&nobody)).0, 429);
+        // A clock that steps back refills nothing.
+        r.advance(-10_000);
+        assert_eq!(refusal(&r.report(&report(21, 0))).0, 429);
+    }
+
+    /// The rate buckets are bounded: full ones make room for a new `seneId`;
+    /// with every bucket in use, a new `seneId` is refused as over the rate.
+    #[test]
+    fn the_rate_buckets_are_bounded() {
+        let r = rig();
+        let poll = |i: usize| {
+            let mut v = report(0, 0);
+            v["seneId"] = json!(format!("x-{i}"));
+            v
+        };
+        for i in 0..MAX_BUCKETS {
+            assert_eq!(refusal(&r.report(&poll(i))).0, 409, "{i}");
+        }
+        assert_eq!(refusal(&r.report(&poll(MAX_BUCKETS))).0, 429, "all in use");
+        r.advance(1_000);
+        for i in MAX_BUCKETS..2 * MAX_BUCKETS {
+            assert_eq!(refusal(&r.report(&poll(i))).0, 409, "{i}: room made");
+        }
+        assert_eq!(r.sen2.state().buckets.len(), MAX_BUCKETS);
+    }
+
+    /// The error bodies carry the fixtures' status, cause, title and
+    /// invalidParams for each refusal the server produces here (`detail` is
+    /// human text, §6).
+    #[test]
+    fn the_error_bodies_match_the_error_fixtures() {
+        let r = rig();
+        set_up(&r);
+        ok(&r.report(&report(42, 1)));
+        let cases = [
+            ("error-400-duplicate-seq.json", r.report(&report(42, 1))),
+            (
+                "error-400-too-many-detections.json",
+                r.report(&report(43, 65)),
+            ),
+            ("error-400-clock-skew.json", {
+                let mut v = report(44, 0);
+                v["tMs"] = json!(NOW_MS - 5_001);
+                r.report(&v)
+            }),
+            ("error-400-duplicate-detection-id.json", {
+                let mut v = report(45, 2);
+                v["detections"][1]["detectionId"] = json!(0);
+                r.report(&v)
+            }),
+            ("error-400-value-out-of-range.json", {
+                let mut v = report(46, 2);
+                v["detections"][1]["azDeg"] = json!(180);
+                r.report(&v)
+            }),
+            ("error-400-invalid-msg-format.json", {
+                let mut v = report(47, 0);
+                v["supi"] = json!("imsi-001010000000001");
+                r.report(&v)
+            }),
+            ("error-409-setup-required.json", {
+                r.sen2.state().sessions.clear();
+                r.report(&report(48, 0))
+            }),
+        ];
+        for (name, resp) in cases {
+            let (got, want) = (json(&resp), fixture(name));
+            for k in ["title", "status", "cause"] {
+                assert_eq!(got[k], want[k], "{name}: {k}");
+            }
+            assert_eq!(
+                got["invalidParams"], want["invalidParams"],
+                "{name}: invalidParams"
+            );
+        }
+    }
+
+    /// Only POST is served; another path under `/sen2` is not SEN2's.
+    #[test]
+    fn only_post_on_the_two_routes() {
+        let r = rig();
+        for path in [SETUP, REPORTS] {
+            let get = r.sen2.handle(&SbiRequest::get(path)).expect("SEN2's");
+            assert_eq!(get.status, 405, "{path}");
+        }
+        let q = r.post(&format!("{SETUP}?x=1"), "{}");
+        assert_eq!(
+            refusal(&q).1,
+            "INVALID_MSG_FORMAT",
+            "the query is not part of the path"
+        );
+        for path in [
+            "/sen2/v0",
+            "/sen2/v0/",
+            "/sen2/v1/setup",
+            "/sen2/v0/reports/1",
+        ] {
+            assert!(r.sen2.handle(&SbiRequest::post(path)).is_none(), "{path}");
+        }
+    }
+}

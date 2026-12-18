@@ -67,7 +67,7 @@ fn config_root_tolerates_a_missing_file_and_refuses_a_broken_one() {
 /// A senfd listener on a fresh loopback port, built by `main`'s own functions
 /// (`base_listener_config`, then `apply_oauth2_enforcement` when `jwks` is
 /// given, with that JWKS inline instead of the NRF's), serving `main`'s handler
-/// over an Nsenf with the test AF authorisation and the clock at
+/// over an Nsenf with the test AF authorisation and its SEN2, the clock at
 /// 2026-12-18T12:00:00Z.
 async fn listener(jwks: Option<serde_json::Value>) -> (SbiServer, SbiClient) {
     let (tcp, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -78,8 +78,9 @@ async fn listener(jwks: Option<serde_json::Value>) -> (SbiServer, SbiClient) {
     }
     let server = SbiServer::on_listener(cfg, tcp);
     let nsenf = test_nsenf();
+    let sen2 = test_sen2(&nsenf);
     server
-        .start(move |r| senf_sbi_request_handler(nsenf.clone(), r))
+        .start(move |r| senf_sbi_request_handler(nsenf.clone(), sen2.clone(), r))
         .await
         .expect("senfd listener starts");
     let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", addr.port()));
@@ -100,6 +101,16 @@ async fn send(client: &SbiClient, path: &str, bearer: Option<&str>) -> u16 {
         .await
         .expect("answered")
         .status
+}
+
+/// The SEN2 of `main`: its SenEs ACTIVE while an Nsenf sensing window is open.
+fn test_sen2(nsenf: &Arc<nsenf::Nsenf>) -> Arc<sen2::Sen2> {
+    let n = nsenf.clone();
+    Arc::new(sen2::Sen2::new(
+        Arc::new(|| subscription::tests::NOW_S * 1000),
+        Arc::new(move |now_ms| n.sensing_wanted(now_ms)),
+        None,
+    ))
 }
 
 fn test_nsenf() -> Arc<nsenf::Nsenf> {
@@ -206,8 +217,8 @@ async fn a_body_over_64_kib_is_refused_413() {
 /// - a token minted for another producer: 403;
 /// - a SENF token whose scope is another service: 403 (`insufficient_scope`);
 ///   so an Nsenf token cannot drive SEN2, nor a SEN2 token Nsenf;
-/// - a SENF token for the path's own service passes: 400 on Nsenf (the probe
-///   body is not JSON), 404 on the paths not served yet.
+/// - a SENF token for the path's own service passes: 400 on Nsenf and SEN2
+///   (the probe body is not JSON), 404 on an unknown path.
 ///
 /// Probed on the future Nsenf and SEN2 paths and on an unknown one, since the
 /// gate is in front of every route.
@@ -222,8 +233,8 @@ async fn under_oauth2_no_token_is_401_and_a_wrong_audience_or_scope_403_on_every
             "sen2",
             400,
         ),
-        ("/sen2/v0/setup", "sen2", "nsenf-sensing", 404),
-        ("/sen2/v0/reports", "sen2", "nsenf-sensing", 404),
+        ("/sen2/v0/setup", "sen2", "nsenf-sensing", 400),
+        ("/sen2/v0/reports", "sen2", "nsenf-sensing", 400),
         ("/no/such/path", "no", "nsenf-sensing", 404),
     ] {
         let token = |aud: &str, scope: &str| es256_access_token(&sk, TEST_NRF_KID, aud, scope);
@@ -255,19 +266,53 @@ async fn under_oauth2_no_token_is_401_and_a_wrong_audience_or_scope_403_on_every
     server.stop().await.unwrap();
 }
 
-/// The handler routes Nsenf and answers 404 for every other path.
+/// The handler routes Nsenf and SEN2, and answers 404 for every other path.
+/// The two meet in the directive: a SenE set up before any subscription is
+/// IDLE, the AF's subscription (its sensing window open now) activates it at
+/// its next report, and the unsubscription deactivates it.
 #[tokio::test]
-async fn the_handler_routes_nsenf_and_answers_404_elsewhere() {
+async fn the_handler_routes_nsenf_and_sen2_and_answers_404_elsewhere() {
     let n = test_nsenf();
-    let created = senf_sbi_request_handler(
-        n.clone(),
-        SbiRequest::post(nsenf::COLLECTION)
-            .with_body(subscription::tests::s_p().to_string(), "application/json"),
-    )
-    .await;
+    let s = test_sen2(&n);
+    let fixture = |name: &str| -> serde_json::Value {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sen2-v0")
+            .join(name);
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let call = |path: &str, body: serde_json::Value| {
+        senf_sbi_request_handler(
+            n.clone(),
+            s.clone(),
+            SbiRequest::post(path).with_body(body.to_string(), "application/json"),
+        )
+    };
+    let json = |r: SbiResponse| -> serde_json::Value {
+        assert_eq!(r.status, 200, "{:?}", r.http.content);
+        serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap()
+    };
+    let setup = json(call(sen2::SETUP, fixture("setup-request.json")).await);
+    assert_eq!(setup, fixture("setup-response-idle.json"));
+
+    let created = call(nsenf::COLLECTION, subscription::tests::s_p()).await;
     assert_eq!(created.status, 201);
-    for path in ["/sen2/v0/setup", "/nsenf-sensing/v2/subscriptions", "/"] {
-        let r = senf_sbi_request_handler(n.clone(), SbiRequest::post(path)).await;
+    let report = json(call(sen2::REPORTS, fixture("report-poll.json")).await);
+    assert_eq!(report, fixture("directive-activate.json"));
+
+    let loc = created.http.get_header("Location").unwrap().clone();
+    let deleted = senf_sbi_request_handler(n.clone(), s.clone(), SbiRequest::delete(&loc)).await;
+    assert_eq!(deleted.status, 204);
+    let report = json(call(sen2::REPORTS, fixture("report.json")).await);
+    assert_eq!(report, fixture("directive-deactivate.json"));
+
+    for path in [
+        "/sen2/v1/setup",
+        "/sen2/v0",
+        "/sen2/v0/setup/x",
+        "/nsenf-sensing/v2/subscriptions",
+        "/",
+    ] {
+        let r = senf_sbi_request_handler(n.clone(), s.clone(), SbiRequest::post(path)).await;
         assert_eq!(r.status, 404, "{path}");
     }
 }

@@ -37,14 +37,15 @@
 
 use crate::authz::{Authorizer, Denied};
 use crate::notify::{Notification, Notifier};
+use crate::refusals::Refusals;
 use crate::subscription::{self, ReportingMode, Subscription};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The subscriptions collection.
 pub const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
@@ -55,9 +56,6 @@ pub const TICK: Duration = Duration::from_millis(50);
 /// The termination cause at the end of the sensing time window (non-normative;
 /// §7.3.2.4 asks for "a failure/termination cause" without naming any).
 pub const TERMINATION_CAUSE: &str = "SENSING_TIME_WINDOW_ENDED";
-/// One INFO summary per refusal cause per this interval; the rest at DEBUG.
-const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(10);
-
 /// Every cause a request can be refused with, for the rejection counter's
 /// stable series.
 const CAUSES: [&str; 12] = [
@@ -181,16 +179,9 @@ pub struct Nsenf {
     authz: Authorizer,
     clock: Clock,
     subs: Mutex<HashMap<String, Stored>>,
-    rejected: Mutex<BTreeMap<&'static str, Rejections>>,
+    refusals: Refusals,
     notifier: Arc<Notifier>,
     terminated: AtomicU64,
-}
-
-#[derive(Default)]
-struct Rejections {
-    total: u64,
-    since_info: u64,
-    last_info: Option<Instant>,
 }
 
 /// A refusal: status, cause, detail, and the offending member if any.
@@ -248,12 +239,11 @@ fn title(status: u16) -> &'static str {
 
 impl Nsenf {
     pub fn new(authz: Authorizer, clock: Clock, notifier: Arc<Notifier>) -> Self {
-        let rejected = CAUSES.iter().map(|c| (*c, Rejections::default())).collect();
         Self {
             authz,
             clock,
             subs: Mutex::new(HashMap::new()),
-            rejected: Mutex::new(rejected),
+            refusals: Refusals::new("Nsenf", &CAUSES),
             notifier,
             terminated: AtomicU64::new(0),
         }
@@ -310,6 +300,15 @@ impl Nsenf {
         self.subs().len()
     }
 
+    /// Whether the SenF wants sensing data at `now_ms`: some subscription's
+    /// sensing time window is open. SEN2 turns its SenEs ACTIVE on it.
+    pub fn sensing_wanted(&self, now_ms: i64) -> bool {
+        self.subs().values().any(|s| {
+            let (start, end) = s.sub.window_s;
+            start.saturating_mul(1000) <= now_ms && now_ms < end.saturating_mul(1000)
+        })
+    }
+
     /// Answer `req` if it is an Nsenf request; `None` for any other path.
     pub fn handle(&self, req: &SbiRequest) -> Option<SbiResponse> {
         let path = req.header.uri.split('?').next().unwrap_or_default();
@@ -335,28 +334,7 @@ impl Nsenf {
     }
 
     fn refuse(&self, r: Refusal) -> SbiResponse {
-        {
-            let mut map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = map.get_mut(r.cause) {
-                n.total += 1;
-                n.since_info += 1;
-                let due = n
-                    .last_info
-                    .is_none_or(|t| t.elapsed() >= REJECT_LOG_INTERVAL);
-                if due {
-                    log::info!(
-                        "Nsenf refused {} request(s) with {} since the last summary (latest: {})",
-                        n.since_info,
-                        r.cause,
-                        r.detail
-                    );
-                    n.since_info = 0;
-                    n.last_info = Some(Instant::now());
-                } else {
-                    log::debug!("Nsenf refused a request: {} ({})", r.cause, r.detail);
-                }
-            }
-        }
+        self.refusals.count(r.cause, &r.detail);
         let mut problem = ProblemDetails::with_status(i32::from(r.status))
             .with_title(title(r.status))
             .with_detail(r.detail)
@@ -532,20 +510,11 @@ impl Nsenf {
              senf_nsenf_subscriptions {}",
             self.len()
         );
-        out.push_str(
-            "# HELP senf_nsenf_rejected_total Nsenf requests refused, by cause.\n\
-             # TYPE senf_nsenf_rejected_total counter\n",
+        self.refusals.render(
+            out,
+            "senf_nsenf_rejected_total",
+            "Nsenf requests refused, by cause.",
         );
-        {
-            let map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
-            for (cause, n) in map.iter() {
-                let _ = writeln!(
-                    out,
-                    "senf_nsenf_rejected_total{{cause=\"{cause}\"}} {}",
-                    n.total
-                );
-            }
-        }
         let _ = writeln!(
             out,
             "# HELP senf_nsenf_terminated_total Nsenf subscriptions ended by senfd, \
@@ -1005,13 +974,10 @@ mod tests {
         for _ in 0..5 {
             call(&n, "POST", COLLECTION, Some(&v), None);
         }
-        let map = n.rejected.lock().unwrap();
-        let af = &map["AF_NOT_ALLOWED"];
-        assert_eq!(af.total, 5);
         assert_eq!(
-            af.since_info, 4,
+            n.refusals.get("AF_NOT_ALLOWED"),
+            (5, 4, true),
             "one INFO summary, four suppressed to DEBUG"
         );
-        assert!(af.last_info.is_some());
     }
 }

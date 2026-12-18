@@ -133,8 +133,8 @@ A **directive** (§5), the same shape every SEN2 success response has:
   same result.
 - senfd holds at most 32 sessions. A setup for a 33rd `seneId` gets
   `500 INSUFFICIENT_RESOURCES` (the TS 29.500 Table 5.2.7.2-1 pairing).
-- senfd may restrict which `seneId`s may set up (configuration). A
-  refused `seneId` gets `403 SENE_NOT_ALLOWED`.
+- senfd may restrict which `seneId`s may set up (`senf.sen2.sene_ids`
+  in its configuration). A refused `seneId` gets `403 SENE_NOT_ALLOWED`.
 
 ## 4. `POST /sen2/v0/reports`
 
