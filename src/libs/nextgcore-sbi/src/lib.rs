@@ -46,6 +46,7 @@ pub mod constants;
 pub mod context;
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
 pub mod error;
+pub mod gad; // TS 29.572 GAD shapes and typed velocity, shared by lmfd and senfd (nextgsim#469)
 #[cfg(feature = "6g-extensions")]
 pub mod grpc; // SBI 2.0 gRPC support (B6.1)
 pub mod heartbeat;

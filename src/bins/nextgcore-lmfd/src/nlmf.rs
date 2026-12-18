@@ -49,20 +49,10 @@ pub mod cause {
 }
 
 // ---------------------------------------------------------------------------
-// SupportedGADShapes enum string values (TS 29.572 §6.1.6.3.x).
+// SupportedGADShapes string values (TS 29.572 §6.1.6.3.4): shared with senfd in
+// `nextgcore_sbi::gad` since nextgsim#469 C2.
 // ---------------------------------------------------------------------------
-/// `SupportedGADShapes` string values (TS 29.572). Kept as `&str` constants so
-/// the (extensible) shape list on `InputData` can be matched without forcing a
-/// closed enum on the wire.
-pub mod gad_shape {
-    pub const POINT: &str = "POINT";
-    pub const POINT_UNCERTAINTY_CIRCLE: &str = "POINT_UNCERTAINTY_CIRCLE";
-    pub const POINT_UNCERTAINTY_ELLIPSE: &str = "POINT_UNCERTAINTY_ELLIPSE";
-    pub const POLYGON: &str = "POLYGON";
-    pub const POINT_ALTITUDE: &str = "POINT_ALTITUDE";
-    pub const POINT_ALTITUDE_UNCERTAINTY: &str = "POINT_ALTITUDE_UNCERTAINTY";
-    pub const ELLIPSOID_ARC: &str = "ELLIPSOID_ARC";
-}
+pub use nextgcore_sbi::gad::shape as gad_shape;
 
 /// `AccuracyFulfilmentIndicator` string values (TS 29.572 §6.1.6.3.x).
 pub mod accuracy_fulfilment {
@@ -478,101 +468,12 @@ pub struct UpSubscription {
 }
 
 // ---------------------------------------------------------------------------
-// GeographicArea (TS 29.572 §6.1.6.2.x) — an internally-tagged enum on the
-// `shape` discriminator (GADShape, TS 29.572 §6.1.6.2.6) over the TS 23.032
-// shapes. Coordinates are the SBI JSON representation (decimal degrees);
-// `encode_gad_*` below give the underlying TS 23.032 octet encoding.
+// GeographicArea (TS 29.572 §6.1.6.2.5) and its parts: the SBI JSON forms of the
+// TS 23.032 shapes, shared with senfd in `nextgcore_sbi::gad` since
+// nextgsim#469 C2 (same types, same wire JSON). `encode_gad_*` below give the
+// underlying TS 23.032 octet encoding.
 // ---------------------------------------------------------------------------
-
-/// `GeographicalCoordinates` (TS 29.572) — decimal-degree lat/lon.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
-pub struct GeographicalCoordinates {
-    pub lon: f64,
-    pub lat: f64,
-}
-
-/// `UncertaintyEllipse` (TS 29.572).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
-pub struct UncertaintyEllipse {
-    #[serde(rename = "semiMajor")]
-    pub semi_major: f64,
-    #[serde(rename = "semiMinor")]
-    pub semi_minor: f64,
-    #[serde(rename = "orientationMajor")]
-    pub orientation_major: u16,
-}
-
-/// `GeographicArea` — TS 23.032 GAD shape, tagged on `shape` (TS 29.572).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "shape")]
-pub enum GeographicArea {
-    #[serde(rename = "POINT")]
-    Point { point: GeographicalCoordinates },
-    #[serde(rename = "POINT_UNCERTAINTY_CIRCLE")]
-    PointUncertaintyCircle {
-        point: GeographicalCoordinates,
-        uncertainty: f64,
-    },
-    #[serde(rename = "POINT_UNCERTAINTY_ELLIPSE")]
-    PointUncertaintyEllipse {
-        point: GeographicalCoordinates,
-        #[serde(rename = "uncertaintyEllipse")]
-        uncertainty_ellipse: UncertaintyEllipse,
-        confidence: u8,
-    },
-    #[serde(rename = "POLYGON")]
-    Polygon {
-        #[serde(rename = "pointList")]
-        point_list: Vec<GeographicalCoordinates>,
-    },
-    #[serde(rename = "POINT_ALTITUDE")]
-    PointAltitude {
-        point: GeographicalCoordinates,
-        altitude: f64,
-    },
-    #[serde(rename = "POINT_ALTITUDE_UNCERTAINTY")]
-    PointAltitudeUncertainty {
-        point: GeographicalCoordinates,
-        altitude: f64,
-        #[serde(rename = "uncertaintyEllipse")]
-        uncertainty_ellipse: UncertaintyEllipse,
-        #[serde(rename = "uncertaintyAltitude")]
-        uncertainty_altitude: f64,
-        confidence: u8,
-        #[serde(rename = "vConfidence", skip_serializing_if = "Option::is_none")]
-        v_confidence: Option<u8>,
-    },
-    #[serde(rename = "ELLIPSOID_ARC")]
-    EllipsoidArc {
-        point: GeographicalCoordinates,
-        #[serde(rename = "innerRadius")]
-        inner_radius: u32,
-        #[serde(rename = "uncertaintyRadius")]
-        uncertainty_radius: f64,
-        #[serde(rename = "offsetAngle")]
-        offset_angle: u16,
-        #[serde(rename = "includedAngle")]
-        included_angle: u16,
-        confidence: u8,
-    },
-}
-
-impl GeographicArea {
-    /// The `shape` discriminator value carried on the wire.
-    pub fn shape(&self) -> &'static str {
-        match self {
-            GeographicArea::Point { .. } => gad_shape::POINT,
-            GeographicArea::PointUncertaintyCircle { .. } => gad_shape::POINT_UNCERTAINTY_CIRCLE,
-            GeographicArea::PointUncertaintyEllipse { .. } => gad_shape::POINT_UNCERTAINTY_ELLIPSE,
-            GeographicArea::Polygon { .. } => gad_shape::POLYGON,
-            GeographicArea::PointAltitude { .. } => gad_shape::POINT_ALTITUDE,
-            GeographicArea::PointAltitudeUncertainty { .. } => {
-                gad_shape::POINT_ALTITUDE_UNCERTAINTY
-            }
-            GeographicArea::EllipsoidArc { .. } => gad_shape::ELLIPSOID_ARC,
-        }
-    }
-}
+pub use nextgcore_sbi::gad::{GeographicArea, GeographicalCoordinates, UncertaintyEllipse};
 
 /// `PositioningMethodAndUsage` (TS 29.572 §6.1.6.2.x).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
