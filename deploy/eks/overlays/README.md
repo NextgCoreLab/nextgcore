@@ -169,6 +169,14 @@ It then drops the toggles ConfigMap. So one overlay serves every mode.
 - **ClusterIP only.** CI renders every `demo*` overlay through
   `deploy/check_no_exposure.py`. A NodePort, LoadBalancer, hostPort,
   hostNetwork or Ingress fails it.
+- **A copied NF config declares what it changes (#2453).** A ConfigMap value is
+  one string, so a patch of `nextgcore-configs` replaces each NF config it names
+  whole. Copy the file from `k8s/manifests/configmap.yaml` and name every path
+  you change in the overlay file's header, one line each:
+  `# base-diff: nrf.yaml nrf.sbi.oauth2.cca_trusted_keys_dir`. CI
+  (`deploy/check_overlay_config_copies.py`) fails on any other difference from
+  the base, and on a declared path that no longer differs. So when the base
+  changes, the copies have to be redone in the same PR.
 - **No new runtime endpoint on a nextgcore NF.** Modes switch by config plus
   restart, which is a new `demo-check.sh` run.
 - **`scenario.sh` contract.** It gets `NAMESPACE`, `DEMO_KEY`, `DEMO_MODE`,
