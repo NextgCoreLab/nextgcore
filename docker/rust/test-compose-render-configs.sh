@@ -12,6 +12,15 @@
 #   boundaries                   1172.23.0.5 and 10.172.23.0.5 stay; a binary
 #                                file stays
 #   re-render on another NET     a file gone from the source goes from DEST
+#   re-run on a filled DEST      (#2463: compose re-runs `configs` while the
+#                                NFs run, and their nested mounts sit on DEST's
+#                                paths) DEST itself, every mkdir: directory and
+#                                every unchanged file keep their inode, and a
+#                                mkdir: directory keeps its contents; a changed
+#                                source replaces only its file; a re-render on
+#                                another NET keeps the directories' inodes; a
+#                                path that changed kind is replaced; a failed
+#                                render leaves no scratch directory
 #   two groups (--)              both filled
 #   FROM=TO moves (d443a's dn)   configs/demo-d443a with 172.23.0 and 10.60.0
 #                                moved: neither left, each file its source with
@@ -85,6 +94,44 @@ rm "${T}/src/blob.bin"
 render 10.77.4 "${T}/e" "${T}/src"
 check "re-rendered on 10.77.4: the file gone from the source is gone, the rest moved" \
   '[[ ${rc} == 0 && ! -e ${T}/e/blob.bin ]] && grep -q "^d: 10.77.4.0/24$" "${T}/e/edge.yaml"'
+
+# #2463: a re-run on a filled DEST touches only what changed.
+ino() { ls -di "$1" | awk '{print $1}'; }
+inodes() { local p; for p in "$@"; do printf '%s=%s ' "${p#"${T}"/}" "$(ino "$p")"; done; }
+mkdir -p "${T}/src5"; cp "${srcs[@]}" "${T}/src5/"
+fresh r
+render 10.77.3 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+echo planted >"${T}/r/certs/ca.crt"   # what a running NF sees there is another volume
+keep_paths=("${T}/r" "${T}/r/certs" "${T}/r/hnet" "${T}/r/amf.yaml" "${T}/r/nrf.yaml")
+before="$(inodes "${keep_paths[@]}")"
+render 10.77.3 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+check "re-run, nothing changed: DEST, certs/, hnet/ and every file keep their inode; 0 written" \
+  '[[ ${rc} == 0 && "$(inodes "${keep_paths[@]}")" == "${before}" ]] && grep -q "; 0 written, 10 unchanged$" "${T}/out"'
+check "re-run: a mkdir: directory keeps what is in it" '[[ "$(cat "${T}/r/certs/ca.crt")" == planted ]]'
+printf '# changed\n' >>"${T}/src5/amf.yaml"
+keep_paths=("${T}/r" "${T}/r/certs" "${T}/r/hnet" "${T}/r/nrf.yaml")
+before="$(inodes "${keep_paths[@]}")"
+render 10.77.3 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+check "re-run, amf.yaml changed: amf.yaml re-rendered, the rest keep their inode; 1 written" \
+  '[[ ${rc} == 0 && "$(inodes "${keep_paths[@]}")" == "${before}" && "$(tail -1 "${T}/r/amf.yaml")" == "# changed" ]] && grep -q "^amf:" "${T}/r/amf.yaml" && ! grep -q "172\.23\.0\." "${T}/r/amf.yaml" && grep -q "; 1 written, 9 unchanged$" "${T}/out"'
+keep_paths=("${T}/r" "${T}/r/certs" "${T}/r/hnet")
+before="$(inodes "${keep_paths[@]}")"
+render 10.77.4 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+check "re-run on another NET: every file rewritten, the directories keep their inode" \
+  '[[ ${rc} == 0 && "$(inodes "${keep_paths[@]}")" == "${before}" && -z "$(grep -rl "10\.77\.3\." "${T}/r")" ]] && grep -q "; 10 written, 0 unchanged$" "${T}/out"'
+rm "${T}/r/nrf.yaml"; mkdir "${T}/r/nrf.yaml"; touch "${T}/r/stale.yaml"; rm -rf "${T}/r/hnet"; touch "${T}/r/hnet"
+render 10.77.4 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+check "re-run: a path of the wrong kind is replaced, a stale file removed, a lost mount point made again" \
+  '[[ ${rc} == 0 && -f ${T}/r/nrf.yaml && ! -e ${T}/r/stale.yaml && -d ${T}/r/hnet ]]'
+scratch="${T}/scratch"; mkdir -p "${scratch}"
+TMPDIR="${scratch}" render 10.77.3 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5"
+good=${rc}
+# A copy that fails half-way (an unreadable source; root reads it anyway).
+printf 'x: 1\n' >"${T}/unreadable.yaml"; chmod 000 "${T}/unreadable.yaml"
+TMPDIR="${scratch}" render 10.77.3 "${T}/r" mkdir:certs mkdir:hnet "${T}/src5" "${T}/unreadable.yaml"
+bad_rc=${rc}; chmod 644 "${T}/unreadable.yaml"
+check "scratch directories are removed, after a good render and one that failed half-way" \
+  '[[ ${good} == 0 && ( ${bad_rc} != 0 || $(id -u) == 0 ) && -z "$(ls -A "${scratch}")" ]]'
 
 fresh g1; fresh g2
 render 10.77.3 "${T}/g1" "${HERE}/configs/5gc/amf.yaml" -- "${T}/g2" mkdir:certs "${HERE}/configs/5gc/smf.yaml"
