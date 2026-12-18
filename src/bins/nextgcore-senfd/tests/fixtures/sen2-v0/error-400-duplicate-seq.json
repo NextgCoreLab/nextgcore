@@ -1,0 +1,12 @@
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "seq 42 was already accepted in this session",
+  "cause": "DUPLICATE_SEQ",
+  "invalidParams": [
+    {
+      "param": "/seq",
+      "reason": "duplicate"
+    }
+  ]
+}

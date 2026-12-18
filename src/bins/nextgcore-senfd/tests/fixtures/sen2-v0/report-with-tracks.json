@@ -1,0 +1,46 @@
+{
+  "seneId": "gnb-west",
+  "seq": 44,
+  "tMs": 1797595201100,
+  "detections": [
+    {
+      "detectionId": 0,
+      "rangeM": 63.21,
+      "azDeg": 47.9,
+      "elDeg": 12.4,
+      "dopplerMps": -4.1,
+      "sigmas": {
+        "rangeM": 0.5,
+        "azDeg": 0.3,
+        "elDeg": 0.3,
+        "dopplerMps": 0.2
+      }
+    },
+    {
+      "detectionId": 1,
+      "rangeM": 81.7,
+      "azDeg": -133.0,
+      "elDeg": 2.1,
+      "sigmas": {
+        "rangeM": 0.5,
+        "azDeg": 0.3,
+        "elDeg": 0.3
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "localTrackId": 7,
+      "positionEnuM": {
+        "e": -18.1,
+        "n": 41.0,
+        "u": 23.5
+      },
+      "velocityEnuMps": {
+        "e": 3.0,
+        "n": -1.5,
+        "u": 0.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "title": "Payload Too Large",
+  "status": 413,
+  "detail": "request body exceeds the maximum of 65536 bytes",
+  "cause": "PAYLOAD_TOO_LARGE"
+}
