@@ -781,15 +781,25 @@ jobs:
           # Deployment, a sidecar ahead of the UPF and a flag wrapper.sh would
           # drop. Then the real renders with the data plane on, which must swap.
           python3 lib/upf_dataplane_swap.py --self-test
-          for p in 5g 6g; do
-            echo "::group::PROFILE=$p ENABLE_DATAPLANE=true"
-            DRY_RUN=true ENABLE_DATAPLANE=true PROFILE="$p" ./deploy-eks.sh
+          # The Deployments whose UPF runs wrapper.sh must be exactly these.
+          swapped() {
+            python3 -c 'import sys, yaml
+          print(" ".join(sorted(d["metadata"]["name"] for d in yaml.safe_load_all(open(sys.argv[1]))
+                  if d and d["kind"] == "Deployment"
+                  and d["spec"]["template"]["spec"]["containers"][0].get("command") == ["/bin/sh", "/scripts/wrapper.sh"])))' "$1"
+          }
+          check() {
+            local want="$1" file="$2"; shift 2
+            echo "::group::$* DRY_RUN=true ENABLE_DATAPLANE=true"
+            env "$@" DRY_RUN=true ENABLE_DATAPLANE=true ./deploy-eks.sh
+            got="$(swapped "$file")"
             echo "::endgroup::"
-          done
-          echo "::group::PROFILE=demo DEMO_OVERLAY=demo-d443f-compute-upf ENABLE_DATAPLANE=true"
-          DRY_RUN=true ENABLE_DATAPLANE=true PROFILE=demo DEMO_OVERLAY=demo-d443f-compute-upf \
-            DEMO_KEY=d443f-compute-upf DEMO_MODE=colocated-eas ./deploy-eks.sh
-          echo "::endgroup::"
+            [ "$got" = "$want" ] || { echo "$*: swapped [$got], want [$want]"; exit 1; }
+          }
+          check "upf" rendered.dryrun.yaml PROFILE=5g
+          check "upf" rendered.dryrun.6g.yaml PROFILE=6g
+          check "upf upf-b" rendered.dryrun.demo.yaml PROFILE=demo DEMO_OVERLAY=demo-d443f-compute-upf \
+            DEMO_KEY=d443f-compute-upf DEMO_MODE=colocated-eas
       - name: deploy-eks.sh refuses another namespace's SMF instance ID (#2412 m2)
         # Every namespace shares the pod network, so SMF_INSTANCE_ID set to the
         # ID another profile's SMF runs under is refused before anything is
