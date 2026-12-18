@@ -43,6 +43,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
 
+### Demos (feature-gated, off by default)
+- **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
+  new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
+  `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd
+  logs at INFO each change of the load a UPF reports on its heartbeat (`LCI peer=<name>
+  metric=<v> seq=<s>`, with the seq as received) and every UPF selection with its candidates
+  (`select_upf pool=<n> candidates=[...] chosen=<name> mode=<mode> reason=<why>`, or `(single UPF:
+  default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
+  `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
+  are no lines and no families.
+
 ## [0.2.0] — 2026-12-10
 
 Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when

@@ -973,7 +973,11 @@ pub async fn select_upf() -> Option<Arc<PfcpClient>> {
     }
     let pool = global_pool();
     if pool.len() <= 1 {
-        return global_client();
+        let client = global_client();
+        // nextgsim#476: the demo names the default peer even for a pool of one.
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        crate::demo_d443f::on_single(&pool, client.as_deref()).await;
+        return client;
     }
     match select_upf_from(&pool).await {
         Some(client) => Some(client),
@@ -1003,13 +1007,32 @@ pub fn session_upf_associated() -> bool {
 /// Deliberately NOT feature-gated so the default CI build compiles and
 /// tests the full selection path; [`select_upf`] gates whether session
 /// establishment actually uses it.
+///
+/// nextgsim#476: with the demo on, the choice is logged from the same snapshot of
+/// the pool's state it is made from, so the line names exactly what was chosen.
 pub async fn select_upf_from(pool: &[Arc<PfcpClient>]) -> Option<Arc<PfcpClient>> {
+    let candidates = upf_candidates(pool).await;
+    let picked = select_least_loaded(&candidates);
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    crate::demo_d443f::on_selection(pool, &candidates, picked);
+    picked.map(|idx| pool[idx].clone())
+}
+
+/// The selection input of each pool member, in pool order: `(associated, reported
+/// load)`.
+pub(crate) async fn upf_candidates(pool: &[Arc<PfcpClient>]) -> Vec<(bool, Option<u8>)> {
     let mut candidates = Vec::with_capacity(pool.len());
     for client in pool {
         let assoc = client.association().await;
         candidates.push((assoc.associated, assoc.peer_load));
     }
-    select_least_loaded(&candidates).map(|idx| pool[idx].clone())
+    candidates
+}
+
+/// The rank [`select_least_loaded`] orders associated candidates by: the reported
+/// load, with an unknown load after every known one.
+pub fn load_rank(load: Option<u8>) -> u16 {
+    load.map(u16::from).unwrap_or(u16::MAX)
 }
 
 /// Pure selection core: index of the least-loaded associated candidate.
@@ -1024,7 +1047,7 @@ pub fn select_least_loaded(candidates: &[(bool, Option<u8>)]) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, (associated, _))| *associated)
-        .min_by_key(|(_, (_, load))| load.map(u16::from).unwrap_or(u16::MAX))
+        .min_by_key(|(_, (_, load))| load_rank(*load))
         .map(|(idx, _)| idx)
 }
 
@@ -1958,8 +1981,18 @@ impl PfcpClient {
                                 None => true,
                             };
                             if newer {
+                                #[cfg(feature = "demo-d443f-compute-upf")]
+                                let previous = assoc.peer_load;
                                 assoc.peer_load = Some(lci.metric.min(100));
                                 assoc.peer_load_seq = Some(lci.sequence_number);
+                                // nextgsim#476: a change of the stored load, logged.
+                                #[cfg(feature = "demo-d443f-compute-upf")]
+                                crate::demo_d443f::on_lci_accepted(
+                                    self,
+                                    previous,
+                                    lci.metric.min(100),
+                                    lci.sequence_number,
+                                );
                             }
                         }
                     }
@@ -2262,6 +2295,8 @@ impl PfcpClient {
             assoc.peer_recovery_time_stamp = None;
             assoc.peer_load = None;
             assoc.peer_load_seq = None;
+            #[cfg(feature = "demo-d443f-compute-upf")]
+            crate::demo_d443f::on_load_cleared(self);
             self.publish_associated(&assoc);
             return releases;
         }
@@ -2288,6 +2323,8 @@ impl PfcpClient {
             // post-restart report (peer_load_seq == None) is accepted.
             assoc.peer_load = None;
             assoc.peer_load_seq = None;
+            #[cfg(feature = "demo-d443f-compute-upf")]
+            crate::demo_d443f::on_load_cleared(self);
             self.publish_associated(&assoc);
         }
         let cleared = clear_pfcp_sessions_in(&scope);
@@ -5475,6 +5512,261 @@ mod tests {
         assert_eq!(
             h.msg_type,
             pfcp_message_type::VERSION_NOT_SUPPORTED_RESPONSE
+        );
+    }
+
+    // ── nextgsim#476: demo d443f-compute-upf, the SMF's lines ──────────────
+
+    /// The lines logged since `start` that name `name`.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    fn d443f_lines_since(start: usize, name: &str) -> Vec<String> {
+        let logged = crate::demo_d443f::LOGGED.lock().unwrap();
+        logged[start..]
+            .iter()
+            .filter(|l| l.contains(name))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    fn d443f_logged_len() -> usize {
+        crate::demo_d443f::LOGGED.lock().unwrap().len()
+    }
+
+    /// A pool member named `name`, never contacted.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    async fn d443f_named_client(name: &str) -> Arc<PfcpClient> {
+        let local = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = local.local_addr().unwrap().port();
+        Arc::new(
+            PfcpClient::new(
+                local,
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                [127, 0, 0, 1],
+            )
+            .with_peer_hostname(name, port),
+        )
+    }
+
+    /// nextgsim#476: with the demo on, every `select_upf` over a pool of two logs one
+    /// line, and its `chosen=` is the UPF `select_upf` returned: least loaded, a tie
+    /// to the lowest index, an unknown load ranked worst, an un-associated peer never
+    /// chosen, and the default peer when none is associated. The counter follows.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[tokio::test]
+    async fn the_select_upf_line_names_the_upf_select_upf_returns_476() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _map_guard = N4_TEST_LOCK.lock().await;
+        let held = crate::demo_d443f::TEST_LOCK.lock().await;
+        let _mode = crate::demo_d443f::ModeRestore::new(&held);
+        crate::demo_d443f::set_mode_for_test(Some("colocated-eas"));
+        let (b_name, a_name) = ("upf-b-476s", "upf-a-476s");
+        let b = d443f_named_client(b_name).await;
+        let a = d443f_named_client(a_name).await;
+        let _pool = InstalledPool::new(vec![b.clone(), a.clone()]);
+
+        let cases: &[((bool, Option<u8>), (bool, Option<u8>), &str, &str)] = &[
+            (
+                (true, Some(10)),
+                (true, Some(90)),
+                b_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=10 assoc=true, upf-a-476s load=90 assoc=true] chosen=upf-b-476s mode=colocated-eas reason=least-loaded",
+            ),
+            (
+                (true, Some(10)),
+                (true, Some(0)),
+                a_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=10 assoc=true, upf-a-476s load=0 assoc=true] chosen=upf-a-476s mode=colocated-eas reason=least-loaded",
+            ),
+            (
+                (true, Some(40)),
+                (true, Some(40)),
+                b_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=40 assoc=true, upf-a-476s load=40 assoc=true] chosen=upf-b-476s mode=colocated-eas reason=tie-break",
+            ),
+            (
+                (true, None),
+                (true, Some(100)),
+                a_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=none assoc=true, upf-a-476s load=100 assoc=true] chosen=upf-a-476s mode=colocated-eas reason=least-loaded",
+            ),
+            (
+                (false, Some(0)),
+                (true, Some(90)),
+                a_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=0 assoc=false, upf-a-476s load=90 assoc=true] chosen=upf-a-476s mode=colocated-eas reason=only-associated",
+            ),
+            (
+                (false, Some(0)),
+                (false, None),
+                b_name,
+                "select_upf pool=2 candidates=[upf-b-476s load=0 assoc=false, upf-a-476s load=none assoc=false] chosen=upf-b-476s mode=colocated-eas reason=none-associated (no associated UPF: default peer)",
+            ),
+        ];
+        let (b0, a0) = (
+            crate::demo_d443f::selections_of(b_name),
+            crate::demo_d443f::selections_of(a_name),
+        );
+        for (sb, sa, want_chosen, want_line) in cases {
+            b.set_assoc_state_for_test(sb.0, sb.1, sb.1.map(|_| 1))
+                .await;
+            a.set_assoc_state_for_test(sa.0, sa.1, sa.1.map(|_| 1))
+                .await;
+            let start = d443f_logged_len();
+            let got = select_upf().await.expect("a default peer at least");
+            assert_eq!(
+                crate::demo_d443f::peer_name(&got),
+                *want_chosen,
+                "select_upf returned {want_chosen}"
+            );
+            assert_eq!(
+                d443f_lines_since(start, b_name),
+                vec![want_line.to_string()]
+            );
+        }
+        assert_eq!(crate::demo_d443f::selections_of(b_name) - b0, 3);
+        assert_eq!(crate::demo_d443f::selections_of(a_name) - a0, 3);
+        let mut out = String::new();
+        crate::demo_d443f::render(&mut out);
+        assert!(
+            out.contains("# TYPE smf_d443f_select_total counter"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "smf_d443f_select_total{{chosen=\"{b_name}\"}} {}",
+                b0 + 3
+            )),
+            "{out}"
+        );
+    }
+
+    /// nextgsim#476: a pool of one logs the default peer, whatever its state.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[tokio::test]
+    async fn a_pool_of_one_logs_its_default_peer_476() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _map_guard = N4_TEST_LOCK.lock().await;
+        let held = crate::demo_d443f::TEST_LOCK.lock().await;
+        let _mode = crate::demo_d443f::ModeRestore::new(&held);
+        crate::demo_d443f::set_mode_for_test(Some("sessions"));
+        let name = "upf-a-476p";
+        let a = d443f_named_client(name).await;
+        a.set_assoc_state_for_test(false, Some(90), Some(1)).await;
+        let _pool = InstalledPool::new(vec![a.clone()]);
+        let n0 = crate::demo_d443f::selections_of(name);
+        let start = d443f_logged_len();
+        let got = select_upf().await.expect("the default peer");
+        assert_eq!(got.peer(), a.peer());
+        assert_eq!(
+            d443f_lines_since(start, name),
+            vec![
+                "select_upf pool=1 candidates=[upf-a-476p load=90 assoc=false] chosen=upf-a-476p mode=sessions (single UPF: default peer)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(crate::demo_d443f::selections_of(name), n0 + 1);
+    }
+
+    /// nextgsim#476: the demo off (the feature built), `select_upf` and the LCI path
+    /// log no line, count nothing and render no family; the choice is the same.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[tokio::test]
+    async fn the_demo_off_logs_and_renders_nothing_476() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _map_guard = N4_TEST_LOCK.lock().await;
+        let held = crate::demo_d443f::TEST_LOCK.lock().await;
+        let _mode = crate::demo_d443f::ModeRestore::new(&held);
+        crate::demo_d443f::set_mode_for_test(None);
+        let (b_name, a_name) = ("upf-b-476o", "upf-a-476o");
+        let b = d443f_named_client(b_name).await;
+        let a = d443f_named_client(a_name).await;
+        b.set_assoc_state_for_test(true, Some(10), Some(1)).await;
+        a.set_assoc_state_for_test(true, Some(90), Some(1)).await;
+        let pool = InstalledPool::new(vec![b.clone(), a.clone()]);
+        let start = d443f_logged_len();
+        assert_eq!(select_upf().await.unwrap().peer(), b.peer());
+        drop(pool);
+        let _pool = InstalledPool::new(vec![a.clone()]);
+        assert_eq!(select_upf().await.unwrap().peer(), a.peer());
+        crate::demo_d443f::on_lci_accepted(&a, None, 90, 3);
+
+        assert!(d443f_lines_since(start, b_name).is_empty());
+        assert!(d443f_lines_since(start, a_name).is_empty());
+        assert_eq!(crate::demo_d443f::selections_of(b_name), 0);
+        assert_eq!(crate::demo_d443f::selections_of(a_name), 0);
+        assert_eq!(crate::demo_d443f::load_of(a_name), None);
+        let mut out = String::new();
+        crate::demo_d443f::render(&mut out);
+        assert_eq!(out, "");
+    }
+
+    /// nextgsim#476: over the wire, an accepted Load Control Information logs
+    /// `LCI peer= metric= seq=` only when the stored load changes, with the seq as
+    /// received and the metric as stored (clamped); a stale report logs nothing. The
+    /// gauge follows, and goes with the association.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[tokio::test]
+    async fn an_lci_change_is_logged_with_its_seq_476() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _map_guard = N4_TEST_LOCK.lock().await;
+        let held = crate::demo_d443f::TEST_LOCK.lock().await;
+        let _mode = crate::demo_d443f::ModeRestore::new(&held);
+        crate::demo_d443f::set_mode_for_test(Some("colocated-eas"));
+        let (client, upf) = make_client_with_peer().await;
+        let local_addr = client.socket.local_addr().unwrap();
+        let name = crate::demo_d443f::peer_name(&client);
+        assert_eq!(name, client.peer().to_string());
+
+        let hb = |seq: u32, lci_seq: u32, metric: u8| {
+            let mut req = HeartbeatRequest::new(1111);
+            req.load_control_information = Some(
+                nextgcore_pfcp::types::LoadControlInformation::new(lci_seq, metric),
+            );
+            build_message(&PfcpMessage::HeartbeatRequest(req), seq, None)
+        };
+        async fn exchange(upf: &UdpSocket, to: SocketAddr, pkt: &[u8]) {
+            upf.send_to(pkt, to).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            tokio::time::timeout(Duration::from_secs(2), upf.recv_from(&mut buf))
+                .await
+                .expect("heartbeat response expected")
+                .unwrap();
+        }
+        let peer = format!("peer={name} ");
+        let start = d443f_logged_len();
+        exchange(&upf, local_addr, &hb(1, 10, 30)).await; // first: logged
+        exchange(&upf, local_addr, &hb(2, 11, 30)).await; // unchanged: not
+        exchange(&upf, local_addr, &hb(3, 5, 90)).await; // stale: not
+        exchange(&upf, local_addr, &hb(4, 12, 55)).await; // changed: logged
+        exchange(&upf, local_addr, &hb(5, 13, 150)).await; // clamped to 100
+        assert_eq!(
+            d443f_lines_since(start, &peer),
+            vec![
+                format!("LCI peer={name} metric=30 seq=10"),
+                format!("LCI peer={name} metric=55 seq=12"),
+                format!("LCI peer={name} metric=100 seq=13"),
+            ]
+        );
+        assert_eq!(crate::demo_d443f::load_of(&name), Some(100));
+        let mut out = String::new();
+        crate::demo_d443f::render(&mut out);
+        assert!(
+            out.contains(&format!("smf_d443f_upf_load{{peer=\"{name}\"}} 100")),
+            "{out}"
+        );
+
+        // The association goes: so does the gauge, and the first report after it is
+        // logged again even at the same load.
+        client
+            .teardown_association("test: d443f peer restarted")
+            .await;
+        assert_eq!(crate::demo_d443f::load_of(&name), None);
+        let start = d443f_logged_len();
+        exchange(&upf, local_addr, &hb(6, 1, 100)).await;
+        assert_eq!(
+            d443f_lines_since(start, &peer),
+            vec![format!("LCI peer={name} metric=100 seq=1")]
         );
     }
 
