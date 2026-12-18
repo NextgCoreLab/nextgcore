@@ -101,7 +101,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     (#1791). `/metrics` adds `senf_nsenf_subscriptions` and `senf_nsenf_rejected_total{cause}`.
   - **Not yet:** Notify is not sent; that is the next part. The JSON is non-normative, because no
     Stage 3 defines Nsenf.
-- **senfd: `Nsenf_SensingService` Notify** (#2438, part C3b2 of NextgCoreLab/nextgsim#469).
+- **senfd: `Nsenf_SensingService` Notify** (#2438 → PR #2489, part C3b2 of NextgCoreLab/nextgsim#469).
   - **Reports (TS 23.137 §7.3.2.4):** a periodic subscription gets a Notify every `periodMs` from
     the start of its sensing time window, up to `maxReports`. A one-time subscription gets one, at
     `reportTime` or at the window start. Each carries the `notificationCorrelationId`, a `reportId`
