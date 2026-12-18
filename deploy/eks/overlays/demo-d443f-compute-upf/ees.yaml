@@ -42,15 +42,12 @@ data:
         deadline_ms: 15
         rep_period_s: 2
       # nextgsim#476 P5, NON-NORMATIVE (labelled): see the header.
+      # A source resolving only to a Service VIP (in service_cidr, default
+      # 10.96.0.0/12, kind's) is never used: a NATed request never comes from one.
       edn_policy:
-        resolve_interval_s: 10
         edns:
-          - edn: dn-a
-            sources: [upf-a-pods.nextg-system.svc.cluster.local]
-            eass: [eas-a]
-          - edn: dn-b
-            sources: [upf-b-pods.nextg-system.svc.cluster.local]
-            eass: [eas-b]
+          dn-a: {sources: [upf-a-pods.nextg-system.svc.cluster.local], eas: [eas-a]}
+          dn-b: {sources: [upf-b-pods.nextg-system.svc.cluster.local], eas: [eas-b]}
   nrf-standin.sh: |
     # The labelled stand-in EES profile at the NRF (see ees.yaml's header).
     set -u

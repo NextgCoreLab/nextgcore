@@ -9,9 +9,9 @@
 # the UPF, and the policy names the data network (EDN) behind it and the EASes
 # on it. It stands in for UE location through core capabilities (TS 23.558
 # §8.10.3), N6 tunnel information via the NEF and DNAIs in appLocs. A source
-# is a name re-resolved every resolve_interval_s (the last good address kept
-# on a DNS failure) or an address; a request from no listed source is
-# answered unfiltered, with a WARN.
+# is a name eesd re-resolves every 10 s (the last good address kept on a DNS
+# failure) or an address; a request from no listed source is answered
+# unfiltered, with a WARN.
 logger:
   level: info
 ees:
@@ -23,14 +23,9 @@ ees:
     deadline_ms: 15
     rep_period_s: 2
   edn_policy:
-    resolve_interval_s: 10
     edns:
-      - edn: dn-a
-        sources: [upf-a]
-        eass: [eas-a]
-      - edn: dn-b
-        sources: [upf-b]
-        eass: [eas-b]
+      dn-a: {sources: [upf-a], eas: [eas-a]}
+      dn-b: {sources: [upf-b], eas: [eas-b]}
 demo:
   enabled: true
   d443a-edge-budget:
