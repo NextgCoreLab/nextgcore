@@ -1,10 +1,11 @@
 //! #2322: the `demo:` block of upfd's `--config` file (nextgsim#458).
 //!
 //! upfd takes its settings from the command line; the config file is read only
-//! for its log level (`nf_log_level`) and for the shared `demo:` block. This
-//! build registers no demo, so any `demo.<key>` block fails start-up with the
-//! named [`nextgcore_demo::DemoConfigError`], as in every other NF with demo
-//! support: a demo block is never ignored without a word.
+//! for its log level (`nf_log_level`), for the shared `demo:` block and, with
+//! the `demo-d443f-compute-upf` feature, for `upf.d443f` (nextgsim#476). A
+//! default build registers no demo, so any `demo.<key>` block fails start-up
+//! with the named [`nextgcore_demo::DemoConfigError`], as in every other NF with
+//! demo support: a demo block is never ignored without a word.
 //!
 //! A file that is not YAML keeps the behaviour upfd always had (one DEBUG line,
 //! start-up continues), unless it has a top-level `demo:` key: that block cannot
@@ -12,8 +13,12 @@
 
 use serde_yaml::Value;
 
-/// The demos this build can run: none.
+/// The demos this build can run: `d443f-compute-upf` under its feature
+/// (nextgsim#476), none otherwise.
 pub(crate) fn demo_registry() -> nextgcore_demo::DemoRegistry {
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    return nextgcore_demo::DemoRegistry::new(&[nextgcore_upfd::demo_d443f::DEMO_SPEC]);
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
     nextgcore_demo::DemoRegistry::new(&[])
 }
 
@@ -188,6 +193,47 @@ mod tests {
             assert!(e.contains("demo:"), "{e}");
         }
         assert!(root_of("upf.yaml", b"\xff [\ndemo:\n").is_err());
+    }
+
+    /// nextgsim#476: a build with the d443f demo knows its key and modes; an
+    /// unknown mode fails start-up with `UnknownMode`.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[test]
+    fn the_d443f_demo_block_476() {
+        for mode in ["colocated-eas", "sessions"] {
+            let r = root(&format!(
+                "demo:\n  enabled: true\n  d443f-compute-upf:\n    enabled: true\n    mode: {mode}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                check(&r).unwrap().mode("d443f-compute-upf"),
+                Some(mode),
+                "{mode}"
+            );
+        }
+        let r = root(
+            "demo:\n  enabled: true\n  d443f-compute-upf:\n    enabled: true\n    mode: bogus\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            check(&r),
+            Err(nextgcore_demo::DemoConfigError::UnknownMode { ref demo, ref mode, .. })
+                if demo == "d443f-compute-upf" && mode == "bogus"
+        ));
+    }
+
+    /// A default build does not know the d443f key.
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
+    #[test]
+    fn a_default_build_refuses_the_d443f_block_476() {
+        let r = root(
+            "demo:\n  enabled: true\n  d443f-compute-upf:\n    enabled: true\n    mode: sessions\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            check(&r),
+            Err(nextgcore_demo::DemoConfigError::UnknownKey { .. })
+        ));
     }
 
     #[test]

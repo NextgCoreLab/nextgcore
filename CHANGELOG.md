@@ -44,6 +44,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   with `TA_RA`, are unchanged.
 
 ### Demos (feature-gated, off by default)
+- **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's
+  new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
+  `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, the Load
+  Control Information on upfd's heartbeat carries `max(session occupancy %, co-located EAS busy %)`
+  (`colocated-eas`, the EAS's load read from `upf.d443f.eas_load_file` off the heartbeat path; an
+  unusable reading falls back to occupancy and counts in `upf_d443f_lci_fallback_total{why}`) or
+  the occupancy alone (`sessions`), with a Load Control Sequence Number of its own that changes only
+  with the metric (TS 29.244 §6.2.3.3.2.1), logged at INFO (`LCI metric=<m> lci_seq=<s>`) and
+  exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` ceiling. With the
+  block off, the heartbeat is the `compute-aware-upf` one, byte for byte.
 - **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd

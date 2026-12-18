@@ -2656,11 +2656,21 @@ impl PfcpServer {
         // updates. Off by default: the wire bytes are unchanged unless the
         // feature is enabled.
         #[cfg(feature = "compute-aware-upf")]
-        let payload = crate::n4_build::build_heartbeat_request_with_load(
-            self.recovery_time_stamp,
-            seq,
-            crate::context::upf_self().get_load(),
-        );
+        let payload = {
+            let occupancy = crate::context::upf_self().get_load();
+            // nextgsim#476: with the d443f demo on, its metric and its dedicated
+            // LCI sequence number; off, the above, unchanged.
+            #[cfg(feature = "demo-d443f-compute-upf")]
+            let (load_seq, load_metric) =
+                crate::demo_d443f::heartbeat_lci(occupancy).unwrap_or((seq, occupancy));
+            #[cfg(not(feature = "demo-d443f-compute-upf"))]
+            let (load_seq, load_metric) = (seq, occupancy);
+            crate::n4_build::build_heartbeat_request_with_load(
+                self.recovery_time_stamp,
+                load_seq,
+                load_metric,
+            )
+        };
         #[cfg(not(feature = "compute-aware-upf"))]
         let payload = crate::n4_build::build_heartbeat_request(self.recovery_time_stamp);
         let message = self.build_response(pfcp_type::HEARTBEAT_REQUEST, 0, seq, &payload, false);
@@ -14955,6 +14965,111 @@ mod tests {
         assert!(server.test_told_failed().is_empty());
         assert!(!server.test_path_resend_now(), "nothing is re-reported");
         assert_eq!(server.test_path_in_flight(), 0);
+    }
+
+    /// The next UPF-initiated Heartbeat Request the test SMF receives: its PFCP
+    /// sequence number and its bytes.
+    #[cfg(feature = "compute-aware-upf")]
+    async fn next_heartbeat_476(smf: &UdpSocket) -> (u32, Vec<u8>) {
+        let mut buf = vec![0u8; 2048];
+        let (len, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), smf.recv_from(&mut buf))
+                .await
+                .expect("a Heartbeat Request arrives")
+                .expect("recv");
+        assert_eq!(buf[1], pfcp_type::HEARTBEAT_REQUEST);
+        let (hdr, _) = ParsedPfcpHeader::parse(&buf[..len]).unwrap();
+        (hdr.sequence_number, buf[..len].to_vec())
+    }
+
+    /// The Load Control Information of a Heartbeat Request: its sequence number
+    /// and its metric.
+    #[cfg(feature = "compute-aware-upf")]
+    fn heartbeat_lci_476(bytes: &[u8]) -> (u32, u8) {
+        let (_, body) = ParsedPfcpHeader::parse(bytes).unwrap();
+        let ies = ParsedIe::parse_all(body);
+        let lci = ParsedIe::find_ie(&ies, pfcp_ie::LOAD_CONTROL_INFORMATION).expect("an LCI");
+        let children = ParsedIe::parse_all(&lci.value);
+        let seq = ParsedIe::find_ie(&children, pfcp_ie::SEQUENCE_NUMBER).unwrap();
+        let metric = ParsedIe::find_ie(&children, pfcp_ie::METRIC).unwrap();
+        (
+            u32::from_be_bytes(seq.value[..4].try_into().unwrap()),
+            metric.value[0],
+        )
+    }
+
+    /// nextgsim#476, the key off test: with the d443f demo built and its block
+    /// off, the Heartbeat Request is the `compute-aware-upf` one, byte for
+    /// byte: the LCI reuses the PFCP sequence number and carries `get_load()`.
+    /// The same test runs in a `compute-aware-upf`-only build, so both builds
+    /// are pinned to one encoding.
+    // A `std::sync::Mutex` guard across awaits, as in
+    // `the_load_gauge_follows_the_live_n4_session_store` (#308): the locks
+    // serialise this test against every sibling that touches the process-global
+    // context and the demo state.
+    #[cfg(feature = "compute-aware-upf")]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn with_the_demo_off_the_heartbeat_is_the_compute_aware_one_476() {
+        let _ctx = crate::context::UPF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        let _demo = crate::demo_d443f::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        associate(&smf, upf, SMF_NODE, 100, None).await;
+        for _ in 0..2 {
+            server.send_heartbeat_request().await.expect("sent");
+            let (seq, bytes) = next_heartbeat_476(&smf).await;
+            let payload = crate::n4_build::build_heartbeat_request_with_load(
+                server.recovery_time_stamp,
+                seq,
+                crate::context::upf_self().get_load(),
+            );
+            assert_eq!(
+                bytes,
+                server.build_response(pfcp_type::HEARTBEAT_REQUEST, 0, seq, &payload, false),
+                "the compute-aware-upf heartbeat"
+            );
+            assert_eq!(
+                heartbeat_lci_476(&bytes).0,
+                seq,
+                "the LCI reuses the PFCP seq"
+            );
+        }
+    }
+
+    /// nextgsim#476: with the d443f demo on, the LCI carries its dedicated
+    /// sequence number (TS 29.244 §6.2.3.3.2.1), not the heartbeat's PFCP one:
+    /// a second heartbeat with the metric unchanged keeps it.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn with_the_demo_on_the_lci_has_its_own_sequence_476() {
+        let _ctx = crate::context::UPF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _demo = crate::demo_d443f::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _on = crate::demo_d443f::Installed::new(
+            crate::demo_d443f::Mode::Sessions,
+            10,
+            Default::default(),
+        );
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        associate(&smf, upf, SMF_NODE, 100, None).await;
+        server.send_heartbeat_request().await.expect("sent");
+        let (seq1, first) = next_heartbeat_476(&smf).await;
+        server.send_heartbeat_request().await.expect("sent");
+        let (seq2, second) = next_heartbeat_476(&smf).await;
+        assert_ne!(seq1, seq2, "two PFCP requests");
+        let (lci1, lci2) = (heartbeat_lci_476(&first), heartbeat_lci_476(&second));
+        assert_eq!(lci1, lci2, "the metric is unchanged, so is the LCI seq");
+        assert_ne!(lci1.0, seq1, "not the PFCP seq");
+        assert_eq!(lci1.1, crate::context::upf_self().get_load());
     }
 
     /// #1513: the ledger. A late acceptance of an older recovery does not clear a
