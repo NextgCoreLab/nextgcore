@@ -44,6 +44,9 @@ data:
       # nextgsim#476 P5, NON-NORMATIVE (labelled): see the header.
       # A source resolving only to a Service VIP (in service_cidr, default
       # 10.96.0.0/12, kind's) is never used: a NATed request never comes from one.
+      # On a cluster whose Service CIDR is not 10.96.0.0/12, set
+      # `service_cidr: <that CIDR>` here: otherwise a VIP there is not refused
+      # and a pod address in 10.96/12 is (nextgcore#2459).
       edn_policy:
         edns:
           dn-a: {sources: [upf-a-pods.nextg-system.svc.cluster.local], eas: [eas-a]}

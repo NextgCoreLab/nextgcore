@@ -491,58 +491,10 @@ if [[ "${ENABLE_DATAPLANE}" == "true" && -n "${PROFILE_DATAPLANE_DEPLOYMENT}" ]]
   warn "this requires a namespace at pod-security enforce=privileged and nodes"
   warn "labelled nextg.io/dataplane=true (CloudFormation EnableDataPlanePrivileges=true)."
 
-  # Written to a temp file rather than heredoc'd into a pipeline: a heredoc on
-  # `cmd | python3 - <<PY` overrides the piped stdin (shellcheck SC2259), so
-  # the transform would read the script instead of the manifests.
-  SWAP_PY="$(mktemp -t nextg-upf-swap-XXXXXX.py)"
-  trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${SWAP_PY}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
-  cat > "${SWAP_PY}" <<'PY'
-import sys, yaml
-patch = yaml.safe_load(open(sys.argv[1]))
-ps = patch['spec']['template']['spec']
-pc = ps['containers'][0]
-out = []
-names = sys.argv[3].split()
-swapped = set()
-for d in yaml.safe_load_all(open(sys.argv[2])):
-    if not d:
-        continue
-    if d.get('kind') == 'Deployment' and d['metadata']['name'] in names:
-        swapped.add(d['metadata']['name'])
-        spec = d['spec']['template']['spec']
-        spec['nodeSelector'] = ps['nodeSelector']
-        # The variant's volumes win by name; the rest stay, because another
-        # container of the pod may mount them (a demo sidecar's nf-tls Secrets,
-        # #1617: replacing the list left its mounts without volumes).
-        own = {v['name'] for v in ps['volumes']}
-        spec['volumes'] = ps['volumes'] + [v for v in spec.get('volumes', [])
-                                           if v['name'] not in own]
-        c = spec['containers'][0]
-        # By index, so a patch that reordered the containers (a demo sidecar
-        # merged ahead of the UPF) must fail here, not swap the sidecar.
-        if c.get('name') != pc['name']:
-            sys.exit('%s: containers[0] is %r, not %r' % (d['metadata']['name'],
-                                                         c.get('name'), pc['name']))
-        c['command'] = pc['command']
-        # wrapper.sh takes no args; leaving the --no-dataplane args in place
-        # would defeat the whole point of this variant.
-        c.pop('args', None)
-        c['securityContext'] = pc['securityContext']
-        # Likewise the mounts: the variant's win by path, the rest stay (demo
-        # d443f's read-only EAS load file, nextgsim#476).
-        mine = {m['mountPath'] for m in pc['volumeMounts']}
-        c['volumeMounts'] = pc['volumeMounts'] + [m for m in c.get('volumeMounts', [])
-                                                  if m['mountPath'] not in mine]
-        c['readinessProbe'] = pc['readinessProbe']
-        c.pop('livenessProbe', None)
-    out.append(d)
-missing = [n for n in names if n not in swapped]
-if missing:
-    sys.exit('no Deployment %s in the render to swap' % ' '.join(missing))
-yaml.safe_dump_all(out, sys.stdout, default_flow_style=False)
-PY
-  python3 "${SWAP_PY}" "${SCRIPT_DIR}/${PROFILE_DATAPLANE_PATCH}" "${RENDERED}" \
-    "${PROFILE_DATAPLANE_DEPLOYMENT}" > "${RENDERED}.tmp" || die "UPF data-plane swap failed"
+  # lib/upf_dataplane_swap.py: what is swapped and what is refused (a missing
+  # Deployment, a sidecar ahead of the UPF, a flag wrapper.sh would drop).
+  python3 "${SCRIPT_DIR}/lib/upf_dataplane_swap.py" "${SCRIPT_DIR}/${PROFILE_DATAPLANE_PATCH}" \
+    "${RENDERED}" "${PROFILE_DATAPLANE_DEPLOYMENT}" > "${RENDERED}.tmp" || die "UPF data-plane swap failed"
   mv "${RENDERED}.tmp" "${RENDERED}"
 fi
 
