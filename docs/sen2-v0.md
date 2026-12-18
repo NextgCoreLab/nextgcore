@@ -217,8 +217,8 @@ tracker sees nothing, and only the refusal counter
 `senf_sen2_rejected_total{cause}` moves.
 
 1. Body size ≤ 64 KiB (the SBI server, before parsing): `413
-   MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1; the shared server
-   says `PAYLOAD_TOO_LARGE` until #2481 is fixed).
+   MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1), from the shared
+   SBI server (#2481).
 2. Security policy: `401` / `403` (§6).
 3. JSON syntax, member types, mandatory and conditional members
    (`sigma.dopplerMps` if and only if `dopplerMps`), string patterns
@@ -331,7 +331,7 @@ the rest of this page:
 | 403 | `insufficient_scope` / (policy) | Wrong audience or scope | Fix configuration; bounded retry |
 | 403 | `SENE_NOT_ALLOWED` | Setup from a `seneId` senfd refuses | Bounded retry of the setup |
 | 409 | `SETUP_REQUIRED` | Report with no live session (never set up, expired, senfd restarted) | Send a setup; `seq` restarts at 0 |
-| 413 | `MAX_JSON_SIZE_EXCEEDED` | Body over 64 KiB (`PAYLOAD_TOO_LARGE` until #2481) | Drop the report |
+| 413 | `MAX_JSON_SIZE_EXCEEDED` | Body over 64 KiB | Drop the report |
 | 429 | `REPORT_RATE_EXCEEDED` | Over the rate in §7; `Retry-After: 1` | Drop the report (sensing data is perishable), resume at the next period |
 | 500 | `INSUFFICIENT_RESOURCES` | Setup beyond 32 sessions | Bounded retry of the setup |
 
