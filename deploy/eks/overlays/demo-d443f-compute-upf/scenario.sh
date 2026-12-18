@@ -226,29 +226,51 @@ d443f_main() {
 # The rest of d443f_main's helpers read its locals (bash's dynamic scope): they
 # run only from inside it.
 
-# DIR SINCE TAG: one phase, the compose check's load_act + ues_and_jobs, then
-# its logs and scrapes in DIR.
+# DIR SINCE TAG [ACT]: one phase, the compose check's load_act + ues_and_jobs,
+# then its logs and scrapes in DIR. ACT=carried (upf-pod-restart's phase 2): no
+# load act, since eas-a's load persists from phase 1 (a second SIGUSR1 is "no
+# --load pending"): the phase checks it still holds, and carries phase 1's
+# load-act lines into its logs (C1, C2) as it carries the DEMO MODE banners.
 phase() {
-  local dir="$1" t0="$2" tag="$3" t
+  local dir="$1" t0="$2" tag="$3" act="${4:-act}" t
   mkdir -p "${dir}"
-  # The load act. eas-a's pid file names nr-she-eas itself (sidecar.sh execs).
-  # It runs as eas-a's own uid (65531, eas.yaml) and the sidecar's root holds
-  # no CAP_KILL, so the signal is sent as that uid (setpriv, SETUID held), by
-  # sh's builtin kill (the image has no kill binary).
-  scrape upf upf >"${dir}/metrics-upf-a.before.txt"
-  scrape ees ees >"${dir}/metrics-ees.before.txt"
-  say "${tag} load: SIGUSR1 to eas-a (--load 5)"
-  t="$(now)"
-  "${K[@]}" exec deploy/upf -c she-eas -- sh -c 'p=$(cat /tmp/d443f/eas-a.pid); exec setpriv --reuid=65531 --regid=65531 --clear-groups sh -c "kill -USR1 $p"' || sbad "SIGUSR1 to eas-a"
-  gate "${t}" upf she-eas 'LOAD eas=eas-a avlComp 50 -> 5' 30 "eas-a avlComp 50 -> 5"
-  if [[ "${KIND}" == sessions || "${DEMO_MODE}" == off ]]; then
-    # No LCI change to wait for: one heartbeat (10 s) and a margin.
-    sleep 12
+  if [[ "${act}" == carried ]]; then
+    scrape upf upf >"${dir}/metrics-upf-a.before.txt"
+    scrape ees ees >"${dir}/metrics-ees.before.txt"
+    "${K[@]}" exec deploy/upf -c she-eas -- cat /run/d443f/eas/eas-load >"${dir}/load-eas-a.txt" 2>&1 || true
+    # The load file's one line: "avl_comp=<n> capacity=<n> ts=<unix s>".
+    if grep -qE '^avl_comp=5 capacity=50 ts=[0-9]+$' "${dir}/load-eas-a.txt"; then
+      sok "${tag} load: eas-a's load file still holds avlComp 5 ($(tr '\n' ' ' <"${dir}/load-eas-a.txt" | cut -c1-120))"
+    else
+      sbad "${tag} load: eas-a's load file no longer holds avlComp 5: $(tr '\n' ' ' <"${dir}/load-eas-a.txt" | cut -c1-200)"
+    fi
+    local g
+    g="$(scrape smf smf)"
+    if grep -qF "smf_d443f_upf_load{peer=\"$(peer a)\"} 90" <<<"${g}"; then
+      sok "${tag} load: smfd still holds upf-a's load at 90"
+    else
+      sbad "${tag} load: smfd's upf-a load is not 90: $(grep -F 'smf_d443f_upf_load' <<<"${g}" | tr '\n' ' ')"
+    fi
   else
-    gate "${t}" upf upf 'LCI metric=90 lci_seq=[0-9]+ \(eas busy 90%' 30 "upfd-a LCI metric=90 (eas busy 90%)"
-    gate "${t}" smf smf "LCI peer=$(d443f_ere "$(peer a)") metric=90 seq=[0-9]+" 30 "smfd LCI peer=upf-a metric=90"
+    # The load act. eas-a's pid file names nr-she-eas itself (sidecar.sh execs).
+    # It runs as eas-a's own uid (65531, eas.yaml) and the sidecar's root holds
+    # no CAP_KILL, so the signal is sent as that uid (setpriv, SETUID held), by
+    # sh's builtin kill (the image has no kill binary).
+    scrape upf upf >"${dir}/metrics-upf-a.before.txt"
+    scrape ees ees >"${dir}/metrics-ees.before.txt"
+    say "${tag} load: SIGUSR1 to eas-a (--load 5)"
+    t="$(now)"
+    "${K[@]}" exec deploy/upf -c she-eas -- sh -c 'p=$(cat /tmp/d443f/eas-a.pid); exec setpriv --reuid=65531 --regid=65531 --clear-groups sh -c "kill -USR1 $p"' || sbad "SIGUSR1 to eas-a"
+    gate "${t}" upf she-eas 'LOAD eas=eas-a avlComp 50 -> 5' 30 "eas-a avlComp 50 -> 5"
+    if [[ "${KIND}" == sessions || "${DEMO_MODE}" == off ]]; then
+      # No LCI change to wait for: one heartbeat (10 s) and a margin.
+      sleep 12
+    else
+      gate "${t}" upf upf 'LCI metric=90 lci_seq=[0-9]+ \(eas busy 90%' 30 "upfd-a LCI metric=90 (eas busy 90%)"
+      gate "${t}" smf smf "LCI peer=$(d443f_ere "$(peer a)") metric=90 seq=[0-9]+" 30 "smfd LCI peer=upf-a metric=90"
+    fi
+    "${K[@]}" exec deploy/upf -c she-eas -- cat /run/d443f/eas/eas-load >"${dir}/load-eas-a.txt" 2>&1 || true
   fi
-  "${K[@]}" exec deploy/upf -c she-eas -- cat /run/d443f/eas/eas-load >"${dir}/load-eas-a.txt" 2>&1 || true
   # The tenant, then the demo UE, then 10 jobs.
   say "${tag} tenant UE"
   t="$(now)"
@@ -273,11 +295,19 @@ phase() {
   # The phase's logs since t0, and the scrapes. The DEMO MODE banners were
   # logged at pod start, before t0: carried in (C7), as the compose check
   # carries an earlier phase's.
-  local pair d c f
+  local pair d c f carry
   for pair in smf:smf:smf upf:upf:upf-a upf-b:upf:upf-b ees:ees:ees upf:she-eas:eas-a upf-b:she-eas:eas-b \
     ue:ue:ue ue-tenant:ue:ue-tenant; do
     IFS=: read -r d c f <<<"${pair}"
-    { logs_of "${d}" "${c}" | grep -h 'DEMO MODE ACTIVE' || true
+    carry='DEMO MODE ACTIVE'
+    if [[ "${act}" == carried ]]; then
+      case "${f}" in
+        eas-a) carry="${carry}|LOAD eas=eas-a avlComp 50 -> 5" ;;
+        upf-a) carry="${carry}|LCI metric=90 lci_seq=[0-9]+ \\(eas busy 90%" ;;
+        smf) carry="${carry}|LCI peer=$(d443f_ere "$(peer a)") metric=90 seq=" ;;
+      esac
+    fi
+    { logs_of "${d}" "${c}" | grep -hE -- "${carry}" || true
       logs_of "${d}" "${c}" "${t0}"; } >"${dir}/${f}.log"
   done
   scrape smf smf >"${dir}/metrics-smf.txt"
@@ -397,7 +427,7 @@ PY
   fb_b_before="$(sample_sum "${dir}/metrics-upf-b.restart-before.txt" upf_d443f_lci_fallback_total)"
   fb_a_before="$(sample_sum "${dir}/metrics-upf-a.restart-before.txt" upf_d443f_lci_fallback_total)"
   t="$(now)"
-  phase "${dir}" "${t}" p2
+  phase "${dir}" "${t}" p2 carried
   verdict "${dir}"
   # Nothing fell back.
   local unm_after fb_a_after fb_b_after
