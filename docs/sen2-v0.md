@@ -48,6 +48,11 @@ must produce JSON that matches them member for member.
    are refused (`INVALID_MSG_FORMAT`), so a leaked identity is rejected,
    not stored, logged or captured. The gNB's `SensingPolicy` consent gate
    runs before encoding (NextgCoreLab/nextgsim#713 item 3).
+   **The consequence:** a gNB cannot add a member to a setup or report on
+   its own. Any new member in a gNB→SenF body needs either a schema
+   version bump (`/sen2/v1`) or a senfd change that accepts it, merged
+   first. The opposite direction is tolerant (§5.3): senfd may add
+   commands and command members without a bump.
 5. **The shared SBI security policy applies**, with no SEN2 exemption.
    The gNB calls senfd like an AF: under `oauth2_required` it presents a
    token whose audience is `SENF` and whose scope is `sen2`. The
