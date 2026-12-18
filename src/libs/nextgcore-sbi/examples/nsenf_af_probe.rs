@@ -1,0 +1,2080 @@
+//! The sensing demo's AF (nextgsim#469 C6, Act 1): subscribe to
+//! Nsenf_SensingService on a live SENF, record every Notify it sends, and feed
+//! it the drone's simulated ground truth as assistance data.
+//!
+//! # What it does
+//!
+//! 1. Finds SENF: through the NRF (`--nrf`, TS 29.510 discovery of nfType
+//!    `SENF` with service `nsenf-sensing`), or at `--senf` directly.
+//! 2. With `--oauth2-key`, gets a Client Credentials token as an AF for the
+//!    `nsenf-sensing` scope and sends it on every SENF request.
+//! 3. Subscribes twice (TS 23.137 §7.3.2.2), both with `afId`,
+//!    `notificationTargetAddress`, `notificationCorrelationId` and
+//!    `sensingTimeWindow`:
+//!    - **S-P**: `OBJECT_TRACKING`, `PERIODIC` every `--period-ms`, over
+//!      `--target-area`;
+//!    - **S-E** (with `--event-area`): `EVENT_TRIGGERED` on
+//!      `OBJECT_ENTERING_AREA` and `OBJECT_LEAVING_AREA` of that area.
+//! 4. Answers each Notify (§7.3.2.4) and writes it to `af-notifies.jsonl`:
+//!    204 for one that names a live subscription, 400 for anything else.
+//! 5. With `--truth`, reads the UE's `sim_truth_log` as it grows and POSTs
+//!    it to the S-P subscription's assistance resource, once a second.
+//! 6. Ends when every subscription has been terminated (the sensing time
+//!    window ended), or on SIGINT/SIGTERM after deleting the live ones.
+//!
+//! **It judges nothing.** Ghost objects, flapping events and empty reports are
+//! recorded as they arrive; the demo's scorer decides what they mean.
+//!
+//! **Non-normative.** No Stage 3 defines Nsenf. The bodies are senfd's own
+//! (`nextgcore-senfd` `subscription.rs`, `nsenf.rs`); the assistance resource
+//! is the demo's validation side channel (plan §5 step 8).
+//!
+//! **Act 1 only.** The plan's Act 2 parts (`--geofence`, binding an ENTERING
+//! to a pcfd app session, the `{notifUri}/terminate` handler) are not built:
+//! the operator chose Act 1.
+//!
+//! # Usage
+//!
+//! ```text
+//! nsenf_af_probe (--nrf <http://host:port> | --senf <http://host:port>) --af-id <id>
+//!     --notify-bind <ip:port> --notify-base <http://host:port>
+//!     --target-area <json|@file> [--event-area <json|@file>]
+//!     (--window-s <n> | --window-start <rfc3339> --window-end <rfc3339>)
+//!     --out-dir <dir> [--truth <truth.jsonl>] [--period-ms <ms>]
+//!     [--oauth2-key <pem> --instance-id <uuid>] [--wait-s <s>] [--grace-s <s>]
+//!     [--verbose]
+//! ```
+//!
+//! # Exit status
+//!
+//! - 0: every subscription terminated, or a signal after deleting the live ones;
+//! - 2: a usage error;
+//! - 3: SENF refused a Subscribe (the `AF: SUBSCRIBE REFUSED` line names the
+//!   cause, e.g. `AREA_NOT_ALLOWED`); any subscription it had accepted is
+//!   deleted first;
+//! - 4: SENF not found, not reachable, or no token;
+//! - 5: no termination Notify by the window end plus `--grace-s`; the live
+//!   subscriptions are deleted first.
+
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::oauth::OAuth2Client;
+use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+use nextgcore_sbi::types::NfType;
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+
+/// The Nsenf subscription collection (senfd `nsenf::COLLECTION`).
+const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
+/// The Nsenf service name and OAuth2 scope.
+const NSENF_SERVICE: &str = "nsenf-sensing";
+/// The most truth points in one assistance POST (C5a2's cap).
+const MAX_TRUTH_PER_POST: usize = 1000;
+/// How often the assistance feed reads the truth log and POSTs.
+const ASSISTANCE_PERIOD: Duration = Duration::from_secs(1);
+/// At most one WARN about failed assistance POSTs per this interval.
+const WARN_INTERVAL: Duration = Duration::from_secs(10);
+/// The longest raw Notify text kept in a `rejected` record.
+const MAX_RAW_KEPT: usize = 4096;
+
+const EXIT_OK: i32 = 0;
+const EXIT_USAGE: i32 = 2;
+const EXIT_REFUSED: i32 = 3;
+const EXIT_UNREACHABLE: i32 = 4;
+const EXIT_NO_TERMINATION: i32 = 5;
+
+// ---------------------------------------------------------------------------
+// The agreed shapes. Each lives in one function, so a change is one edit.
+// ---------------------------------------------------------------------------
+
+/// One line of the UE's `sim_truth_log` (nextgsim#469 S1, `sim_truth.rs`):
+/// `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`, whole metres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TruthPoint {
+    t_ms: u64,
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+/// Parse one complete truth line; `None` for anything else.
+fn parse_truth_line(line: &str) -> Option<TruthPoint> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    Some(TruthPoint {
+        t_ms: v.get("t_ms")?.as_u64()?,
+        x: v.get("x")?.as_i64()?,
+        y: v.get("y")?.as_i64()?,
+        z: v.get("z")?.as_i64()?,
+    })
+}
+
+/// The simulator position in the deployment's ENU frame (docs/sen2-v0.md
+/// l.72): east = x, north = y, up = z, same origin, no rotation.
+fn truth_enu(p: &TruthPoint) -> Value {
+    json!({"e": p.x, "n": p.y, "u": p.z})
+}
+
+/// One assistance entry (C5a2).
+fn assistance_entry(p: &TruthPoint) -> Value {
+    json!({"tMs": p.t_ms, "positionEnuM": truth_enu(p)})
+}
+
+/// One assistance POST body (C5a2).
+fn assistance_body(points: &[TruthPoint]) -> Value {
+    json!({"truth": points.iter().map(assistance_entry).collect::<Vec<_>>()})
+}
+
+/// The assistance resource of subscription `id` (C5a2).
+fn assistance_path(id: &str) -> String {
+    format!("{COLLECTION}/{id}/assistance")
+}
+
+/// Which of the AF's two subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Periodic,
+    Event,
+}
+
+impl Role {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Periodic => "periodic",
+            Self::Event => "event",
+        }
+    }
+    /// The notification path under `--notify-base`.
+    fn notify_path(self) -> &'static str {
+        match self {
+            Self::Periodic => "/s-p",
+            Self::Event => "/s-e",
+        }
+    }
+}
+
+/// The Subscribe body (senfd `subscription::parse`).
+fn subscription_body(
+    role: Role,
+    cfg: &Config,
+    correlation_id: &str,
+    window_s: (i64, i64),
+) -> Value {
+    let mut body = json!({
+        "afId": cfg.af_id,
+        "notificationTargetAddress": format!("{}{}", cfg.notify_base, role.notify_path()),
+        "notificationCorrelationId": correlation_id,
+        "sensingType": "OBJECT_TRACKING",
+        "targetSensingArea": cfg.target_area,
+        "sensingTimeWindow": {
+            "start": nextgcore_sbi::datetime::epoch_to_rfc3339_signed(window_s.0),
+            "end": nextgcore_sbi::datetime::epoch_to_rfc3339_signed(window_s.1),
+        },
+    });
+    body["reportingMode"] = match role {
+        Role::Periodic => json!({"type": "PERIODIC", "periodMs": cfg.period_ms}),
+        Role::Event => {
+            let area = cfg.event_area.clone().unwrap_or(Value::Null);
+            json!({
+                "type": "EVENT_TRIGGERED",
+                "eventConditions": [
+                    {"type": "OBJECT_ENTERING_AREA", "area": area},
+                    {"type": "OBJECT_LEAVING_AREA", "area": area},
+                ],
+            })
+        }
+    };
+    body
+}
+
+/// What a Notify is (senfd `nsenf.rs`; the event members come with C5).
+#[derive(Debug, Clone, PartialEq)]
+enum NotifyKind {
+    /// A result: `reportId` and `objects`.
+    Report,
+    /// An S-E area event: `ENTERING` or `LEAVING`, and the objectId.
+    Event {
+        direction: &'static str,
+        object: String,
+    },
+    /// An S-E Notify whose event members this probe does not read.
+    EventUnparsed,
+    /// The end of the subscription: `terminationCause`.
+    Termination { cause: String },
+}
+
+/// Read an S-E Notify's event: `event.type` and `event.objectId`.
+fn event_of(body: &Value) -> Option<(&'static str, String)> {
+    let event = body.get("event")?;
+    let direction = match event.get("type")?.as_str()? {
+        "OBJECT_ENTERING_AREA" => "ENTERING",
+        "OBJECT_LEAVING_AREA" => "LEAVING",
+        _ => return None,
+    };
+    Some((direction, object_id_text(event.get("objectId")?)?))
+}
+
+/// An objectId as text, whether senfd sends a string or a number.
+fn object_id_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Classify a Notify body for a subscription of `role`. `Err` is the reason
+/// it is refused.
+fn classify(role: Role, body: &Value) -> Result<NotifyKind, &'static str> {
+    if let Some(cause) = body.get("terminationCause") {
+        return match cause.as_str() {
+            Some(c) if !c.is_empty() => Ok(NotifyKind::Termination {
+                cause: c.to_string(),
+            }),
+            _ => Err("terminationCause is not a non-empty string"),
+        };
+    }
+    match role {
+        Role::Periodic => {
+            if !body.get("reportId").is_some_and(Value::is_u64) {
+                return Err("a report needs an integer reportId");
+            }
+            if !body.get("objects").is_some_and(Value::is_array) {
+                return Err("a report needs an objects array");
+            }
+            Ok(NotifyKind::Report)
+        }
+        Role::Event => Ok(match event_of(body) {
+            Some((direction, object)) => NotifyKind::Event { direction, object },
+            None => NotifyKind::EventUnparsed,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// `http://host[:port]` as `(host, port)`. Only h2c: the demo's SBI profile.
+fn parse_http_authority(text: &str) -> Result<(String, u16), String> {
+    let rest = text
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("{text}: only http:// is supported (the demo runs h2c)"))?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6
+            .split_once(']')
+            .ok_or_else(|| format!("{text}: unclosed IPv6 literal"))?;
+        (h.to_string(), after.strip_prefix(':').unwrap_or(""))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p),
+            None => (authority.to_string(), ""),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("{text}: no host"));
+    }
+    let port = if port.is_empty() {
+        80
+    } else {
+        port.parse()
+            .map_err(|_| format!("{text}: the port is not a number"))?
+    };
+    Ok((host, port))
+}
+
+/// A JSON object given inline or as `@file`.
+fn json_arg(flag: &str, text: &str) -> Result<Value, String> {
+    let raw = match text.strip_prefix('@') {
+        Some(path) => {
+            std::fs::read_to_string(path).map_err(|e| format!("{flag}: cannot read {path}: {e}"))?
+        }
+        None => text.to_string(),
+    };
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{flag}: not JSON: {e}"))?;
+    if !v.is_object() {
+        return Err(format!("{flag}: not a JSON object"));
+    }
+    Ok(v)
+}
+
+/// The sensing time window: relative to the start of the run, or fixed.
+#[derive(Debug, Clone, PartialEq)]
+enum Window {
+    FromNow { seconds: i64 },
+    Fixed { start: i64, end: i64 },
+}
+
+impl Window {
+    fn resolve(&self, now_s: i64) -> (i64, i64) {
+        match *self {
+            Self::FromNow { seconds } => (now_s, now_s + seconds),
+            Self::Fixed { start, end } => (start, end),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Config {
+    /// Where SENF is: `Some` with `--senf`, `None` to discover it.
+    senf: Option<(String, u16)>,
+    nrf: Option<String>,
+    af_id: String,
+    /// `(key file, NF instance id)`.
+    oauth2: Option<(PathBuf, String)>,
+    notify_bind: SocketAddr,
+    notify_base: String,
+    target_area: Value,
+    event_area: Option<Value>,
+    period_ms: u64,
+    window: Window,
+    truth: Option<PathBuf>,
+    out_dir: PathBuf,
+    wait: Duration,
+    grace: Duration,
+    verbose: bool,
+}
+
+fn parse_args(argv: &[String]) -> Result<Config, String> {
+    let mut it = argv.iter();
+    let mut get = std::collections::HashMap::<&str, String>::new();
+    let mut verbose = false;
+    const VALUED: &[&str] = &[
+        "--nrf",
+        "--senf",
+        "--af-id",
+        "--oauth2-key",
+        "--instance-id",
+        "--notify-bind",
+        "--notify-base",
+        "--target-area",
+        "--event-area",
+        "--period-ms",
+        "--window-s",
+        "--window-start",
+        "--window-end",
+        "--truth",
+        "--out-dir",
+        "--wait-s",
+        "--grace-s",
+    ];
+    while let Some(flag) = it.next() {
+        if flag == "--verbose" {
+            verbose = true;
+            continue;
+        }
+        let Some(name) = VALUED.iter().find(|f| **f == flag.as_str()) else {
+            return Err(format!("unknown argument {flag}"));
+        };
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if get.insert(name, value.clone()).is_some() {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    let required = |k: &str| {
+        get.get(k)
+            .cloned()
+            .ok_or_else(|| format!("{k} is required"))
+    };
+    let number = |k: &str, default: u64| -> Result<u64, String> {
+        match get.get(k) {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<u64>()
+                .map_err(|_| format!("{k}: not a whole number")),
+        }
+    };
+
+    let senf = get
+        .get("--senf")
+        .map(|s| parse_http_authority(s))
+        .transpose()?;
+    let nrf = get.get("--nrf").cloned();
+    if let Some(n) = &nrf {
+        parse_http_authority(n)?;
+    }
+    if senf.is_none() && nrf.is_none() {
+        return Err("one of --nrf or --senf is required".into());
+    }
+    let af_id = required("--af-id")?;
+    if af_id.is_empty() || af_id.len() > 256 || af_id.chars().any(char::is_control) {
+        return Err("--af-id: 1-256 characters, no control characters".into());
+    }
+    let oauth2 = match (get.get("--oauth2-key"), get.get("--instance-id")) {
+        (Some(k), Some(i)) => {
+            if nrf.is_none() {
+                return Err("--oauth2-key needs --nrf (the token endpoint)".into());
+            }
+            Some((PathBuf::from(k), i.clone()))
+        }
+        (None, None) => None,
+        _ => return Err("--oauth2-key and --instance-id go together".into()),
+    };
+    let notify_bind: SocketAddr = required("--notify-bind")?
+        .parse()
+        .map_err(|_| "--notify-bind: not an ip:port".to_string())?;
+    let notify_base = required("--notify-base")?;
+    parse_http_authority(&notify_base)?;
+    let notify_base = notify_base.trim_end_matches('/').to_string();
+    let target_area = json_arg("--target-area", &required("--target-area")?)?;
+    let event_area = get
+        .get("--event-area")
+        .map(|v| json_arg("--event-area", v))
+        .transpose()?;
+    let period_ms = number("--period-ms", 1000)?;
+    if period_ms == 0 {
+        return Err("--period-ms must be > 0".into());
+    }
+    let window = match (
+        get.get("--window-s"),
+        get.get("--window-start"),
+        get.get("--window-end"),
+    ) {
+        (Some(s), None, None) => {
+            let seconds = s
+                .parse::<i64>()
+                .ok()
+                .filter(|s| *s > 0)
+                .ok_or("--window-s: a whole number > 0")?;
+            Window::FromNow { seconds }
+        }
+        (None, Some(a), Some(b)) => {
+            let time = |flag: &str, t: &str| {
+                nextgcore_sbi::datetime::rfc3339_to_epoch_signed(t)
+                    .ok_or_else(|| format!("{flag}: not an RFC 3339 date-time with a zone"))
+            };
+            let (start, end) = (time("--window-start", a)?, time("--window-end", b)?);
+            if start >= end {
+                return Err("--window-start must be before --window-end".into());
+            }
+            Window::Fixed { start, end }
+        }
+        _ => return Err("give --window-s, or --window-start with --window-end".into()),
+    };
+    Ok(Config {
+        senf,
+        nrf,
+        af_id,
+        oauth2,
+        notify_bind,
+        notify_base,
+        target_area,
+        event_area,
+        period_ms,
+        window,
+        truth: get.get("--truth").map(PathBuf::from),
+        out_dir: PathBuf::from(required("--out-dir")?),
+        wait: Duration::from_secs(number("--wait-s", 60)?),
+        grace: Duration::from_secs(number("--grace-s", 15)?),
+        verbose,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared state, records and log lines
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One subscription as the AF knows it.
+#[derive(Debug, Clone)]
+struct Sub {
+    role: Role,
+    correlation_id: String,
+    /// Set from the 201's `Location`.
+    id: Option<String>,
+    /// Terminated by SENF, or deleted by the AF.
+    ended: bool,
+}
+
+struct Shared {
+    subs: Mutex<Vec<Sub>>,
+    af_log: Mutex<File>,
+    notify_log: Mutex<File>,
+    /// Woken on every termination.
+    changed: tokio::sync::Notify,
+    verbose: bool,
+}
+
+impl Shared {
+    fn record(file: &Mutex<File>, mut v: Value) {
+        v["tMs"] = json!(now_ms());
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{v}");
+        }
+    }
+    fn action(&self, v: Value) {
+        Self::record(&self.af_log, v);
+    }
+    fn debug(&self, msg: &str) {
+        if self.verbose {
+            println!("DEBUG AF: {msg}");
+        }
+    }
+    fn sub_id(&self, role: Role) -> Option<String> {
+        let subs = self.subs.lock().unwrap();
+        subs.iter()
+            .find(|s| s.role == role)
+            .and_then(|s| s.id.clone())
+    }
+    fn ended(&self, role: Role) -> bool {
+        let subs = self.subs.lock().unwrap();
+        subs.iter().find(|s| s.role == role).is_none_or(|s| s.ended)
+    }
+    fn all_ended(&self) -> bool {
+        self.subs.lock().unwrap().iter().all(|s| s.ended)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Notify listener
+// ---------------------------------------------------------------------------
+
+fn bad_request(reason: &str) -> SbiResponse {
+    let body = json!({"title": "Bad Request", "status": 400, "detail": reason,
+                      "cause": "INVALID_MSG_FORMAT"});
+    SbiResponse::with_status(400).with_body(body.to_string(), "application/problem+json")
+}
+
+/// Answer and record one Notify.
+fn on_notify(shared: &Shared, path: &str, content: Option<&str>) -> SbiResponse {
+    let refuse = |reason: &'static str, corr: Option<&str>, body: Value| {
+        Shared::record(
+            &shared.notify_log,
+            json!({"kind": "rejected", "path": path, "correlationId": corr,
+                   "reason": reason, "status": 400, "body": body}),
+        );
+        shared.debug(&format!("Notify refused 400: {reason}"));
+        bad_request(reason)
+    };
+    let raw = content.unwrap_or_default();
+    let Ok(body) = serde_json::from_str::<Value>(raw) else {
+        let kept: String = raw.chars().take(MAX_RAW_KEPT).collect();
+        return refuse("the body is not JSON", None, Value::String(kept));
+    };
+    if !body.is_object() {
+        return refuse("the body is not a JSON object", None, body);
+    }
+    let Some(corr) = body
+        .get("notificationCorrelationId")
+        .and_then(Value::as_str)
+    else {
+        return refuse("no notificationCorrelationId", None, body);
+    };
+    let corr = corr.to_string();
+    // Look the subscription up and, for a termination, end it under one lock,
+    // so two racing terminations end it once.
+    let (role, sub_id, kind) = {
+        let mut subs = shared.subs.lock().unwrap();
+        let Some(sub) = subs.iter_mut().find(|s| s.correlation_id == corr) else {
+            drop(subs);
+            return refuse("unknown notificationCorrelationId", Some(&corr), body);
+        };
+        if path != sub.role.notify_path() {
+            drop(subs);
+            return refuse(
+                "the correlation id belongs to another path",
+                Some(&corr),
+                body,
+            );
+        }
+        if sub.ended {
+            drop(subs);
+            return refuse("the subscription has ended", Some(&corr), body);
+        }
+        let kind = match classify(sub.role, &body) {
+            Ok(k) => k,
+            Err(reason) => {
+                drop(subs);
+                return refuse(reason, Some(&corr), body);
+            }
+        };
+        if matches!(kind, NotifyKind::Termination { .. }) {
+            sub.ended = true;
+        }
+        (sub.role, sub.id.clone(), kind)
+    };
+    let sub = sub_id.as_deref().unwrap_or("?");
+    let label = match &kind {
+        NotifyKind::Report => "report",
+        NotifyKind::Event { .. } | NotifyKind::EventUnparsed => "event",
+        NotifyKind::Termination { .. } => "termination",
+    };
+    Shared::record(
+        &shared.notify_log,
+        json!({"kind": label, "role": role.label(), "sub": sub_id, "correlationId": corr,
+               "status": 204, "body": body}),
+    );
+    match kind {
+        NotifyKind::Report => {
+            let n = body["objects"].as_array().map_or(0, Vec::len);
+            shared.debug(&format!(
+                "report sub={sub} reportId={} objects={n}",
+                body["reportId"]
+            ));
+        }
+        NotifyKind::Event { direction, object } => {
+            println!("AF: EVENT {direction} obj={object} sub={sub}");
+        }
+        NotifyKind::EventUnparsed => {
+            println!("AF: EVENT (members not read) sub={sub}");
+        }
+        NotifyKind::Termination { cause } => {
+            println!("AF: TERMINATED sub={sub} cause={cause}");
+            shared.action(json!({"action": "terminated", "role": role.label(),
+                                 "sub": sub_id, "cause": cause}));
+            shared.changed.notify_waiters();
+        }
+    }
+    SbiResponse::no_content()
+}
+
+// ---------------------------------------------------------------------------
+// SENF: discovery, token, requests
+// ---------------------------------------------------------------------------
+
+/// The `nsenf-sensing` endpoint of the first SENF in a discovery result.
+fn senf_from_discovery(result: &Value) -> Option<(String, u16)> {
+    for profile in result.get("nfInstances")?.as_array()? {
+        let services = profile.get("nfServices").and_then(Value::as_array);
+        for svc in services.into_iter().flatten() {
+            if svc.get("serviceName").and_then(Value::as_str) != Some(NSENF_SERVICE) {
+                continue;
+            }
+            let ep = svc
+                .get("ipEndPoints")
+                .and_then(Value::as_array)
+                .and_then(|e| e.first());
+            let host = ep
+                .and_then(|e| e.get("ipv4Address"))
+                .or_else(|| profile.get("ipv4Addresses").and_then(|a| a.get(0)))
+                .and_then(Value::as_str);
+            let port = ep
+                .and_then(|e| e.get("port"))
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok());
+            if let (Some(h), Some(p)) = (host, port) {
+                return Some((h.to_string(), p));
+            }
+        }
+    }
+    None
+}
+
+fn client(host: &str, port: u16) -> SbiClient {
+    SbiClient::new(
+        SbiClientConfig::new(host, port)
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_request_timeout(Duration::from_secs(10)),
+    )
+}
+
+/// Discover SENF at the NRF, retrying until `wait` runs out.
+async fn discover(nrf: &str, wait: Duration) -> Result<(String, u16), String> {
+    let (host, port) = parse_http_authority(nrf)?;
+    let nrf_client = client(&host, port);
+    let deadline = Instant::now() + wait;
+    loop {
+        let last;
+        let request = SbiRequest::get(format!(
+            "/nnrf-disc/v1/nf-instances?target-nf-type=SENF&requester-nf-type=AF\
+             &service-names={NSENF_SERVICE}"
+        ));
+        match nrf_client.send_request(request).await {
+            Ok(r) if r.status == 200 => {
+                let found = r
+                    .http
+                    .content
+                    .as_deref()
+                    .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                    .as_ref()
+                    .and_then(senf_from_discovery);
+                match found {
+                    Some(ep) => return Ok(ep),
+                    None => last = "no SENF with an nsenf-sensing endpoint".into(),
+                }
+            }
+            Ok(r) => last = format!("status {}", r.status),
+            Err(e) => last = format!("transport: {e}"),
+        }
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Sends requests to SENF, with the bearer token when one is configured.
+struct Senf {
+    client: SbiClient,
+    oauth2: Option<OAuth2Client>,
+}
+
+impl Senf {
+    async fn bearer(&self) -> Result<Option<String>, String> {
+        match &self.oauth2 {
+            None => Ok(None),
+            Some(o) => o
+                .get_token(NfType::Senf, NSENF_SERVICE)
+                .await
+                .map(Some)
+                .map_err(|e| format!("no {NSENF_SERVICE} token: {e}")),
+        }
+    }
+    async fn send(&self, mut request: SbiRequest) -> Result<SbiResponse, String> {
+        if let Some(t) = self.bearer().await? {
+            request = request.with_header("Authorization", format!("Bearer {t}"));
+        }
+        self.client
+            .send_request(request)
+            .await
+            .map_err(|e| format!("transport: {e}"))
+    }
+}
+
+/// A refusal's ProblemDetails cause, or `-`.
+fn cause_of(r: &SbiResponse) -> String {
+    r.http
+        .content
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<Value>(c).ok())
+        .and_then(|v| v.get("cause").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// DELETE every subscription that has an id and has not ended.
+async fn delete_live_subscriptions(senf: &Senf, shared: &Shared) {
+    let live: Vec<(Role, String)> = {
+        let mut subs = shared.subs.lock().unwrap();
+        subs.iter_mut()
+            .filter(|s| !s.ended)
+            .filter_map(|s| {
+                s.ended = true;
+                s.id.clone().map(|id| (s.role, id))
+            })
+            .collect()
+    };
+    for (role, id) in live {
+        let status = match senf
+            .send(SbiRequest::delete(format!("{COLLECTION}/{id}")))
+            .await
+        {
+            Ok(r) => r.status.to_string(),
+            Err(e) => e,
+        };
+        println!("AF: UNSUBSCRIBED sub={id} status={status}");
+        shared.action(
+            json!({"action": "unsubscribed", "role": role.label(), "sub": id,
+                             "status": status}),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Assistance
+// ---------------------------------------------------------------------------
+
+/// Reads the truth log as it grows: only complete lines, each point once, in
+/// ascending `t_ms`.
+struct TruthTail {
+    path: PathBuf,
+    offset: u64,
+    partial: String,
+    last_t_ms: Option<u64>,
+    malformed: u64,
+    out_of_order: u64,
+}
+
+impl TruthTail {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            offset: 0,
+            partial: String::new(),
+            last_t_ms: None,
+            malformed: 0,
+            out_of_order: 0,
+        }
+    }
+
+    /// The new points since the last call.
+    fn read_new(&mut self) -> Vec<TruthPoint> {
+        let Ok(mut file) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            // Truncated: the UE restarted and recreated the log.
+            self.offset = 0;
+            self.partial.clear();
+        }
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut bytes).is_err()
+        {
+            return Vec::new();
+        }
+        self.offset += bytes.len() as u64;
+        // The writer emits ASCII; a stray byte spoils one line, never the feed.
+        self.partial.push_str(&String::from_utf8_lossy(&bytes));
+        let Some(cut) = self.partial.rfind('\n') else {
+            return Vec::new();
+        };
+        let complete: String = self.partial.drain(..=cut).collect();
+        let mut points = Vec::new();
+        for line in complete.lines().filter(|l| !l.trim().is_empty()) {
+            let Some(p) = parse_truth_line(line) else {
+                self.malformed += 1;
+                continue;
+            };
+            if self.last_t_ms.is_some_and(|last| p.t_ms <= last) {
+                self.out_of_order += 1;
+                continue;
+            }
+            self.last_t_ms = Some(p.t_ms);
+            points.push(p);
+        }
+        points
+    }
+}
+
+/// Counters for the assistance feed, and the WARN rate limit.
+#[derive(Default)]
+struct FeedStats {
+    sent_points: u64,
+    dropped_points: u64,
+    first_logged: bool,
+    last_warn: Option<Instant>,
+    failures_since_warn: u64,
+}
+
+impl FeedStats {
+    fn failed(&mut self, n: usize, what: &str) {
+        self.dropped_points += n as u64;
+        self.failures_since_warn += 1;
+        if self.last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL) {
+            eprintln!(
+                "WARN AF: assistance POST failed ({what}); {} failure(s) since the last \
+                 warning, {} point(s) dropped in all",
+                self.failures_since_warn, self.dropped_points
+            );
+            self.last_warn = Some(Instant::now());
+            self.failures_since_warn = 0;
+        }
+    }
+}
+
+/// POST the truth to the S-P subscription once a second until it ends.
+async fn feed_assistance(
+    senf: Arc<Senf>,
+    shared: Arc<Shared>,
+    truth: PathBuf,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut tail = TruthTail::new(&truth);
+    let mut stats = FeedStats::default();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(ASSISTANCE_PERIOD) => {}
+            _ = stop.changed() => break,
+        }
+        if shared.ended(Role::Periodic) {
+            break;
+        }
+        let Some(id) = shared.sub_id(Role::Periodic) else {
+            continue;
+        };
+        let points = tail.read_new();
+        for chunk in points.chunks(MAX_TRUTH_PER_POST) {
+            if shared.ended(Role::Periodic) {
+                break;
+            }
+            let request = SbiRequest::post(assistance_path(&id))
+                .with_body(assistance_body(chunk).to_string(), "application/json");
+            match senf.send(request).await {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    stats.sent_points += chunk.len() as u64;
+                    if !stats.first_logged {
+                        println!(
+                            "AF: assistance sub={id} first batch n={} status={}",
+                            chunk.len(),
+                            r.status
+                        );
+                        stats.first_logged = true;
+                    }
+                    shared.debug(&format!("assistance n={} status={}", chunk.len(), r.status));
+                    shared.action(json!({"action": "assistance", "sub": id,
+                                         "n": chunk.len(), "status": r.status}));
+                }
+                Ok(r) => {
+                    let what = format!("status {} cause {}", r.status, cause_of(&r));
+                    shared.action(json!({"action": "assistance", "sub": id, "n": chunk.len(),
+                                         "status": r.status, "cause": cause_of(&r),
+                                         "dropped": true}));
+                    stats.failed(chunk.len(), &what);
+                }
+                Err(e) => {
+                    shared.action(json!({"action": "assistance", "sub": id, "n": chunk.len(),
+                                         "error": e, "dropped": true}));
+                    stats.failed(chunk.len(), &e);
+                }
+            }
+        }
+    }
+    shared.action(
+        json!({"action": "assistance-ended", "sent": stats.sent_points,
+                         "dropped": stats.dropped_points, "malformed": tail.malformed,
+                         "outOfOrder": tail.out_of_order}),
+    );
+    println!(
+        "AF: assistance ended sent={} dropped={} malformed={} out_of_order={}",
+        stats.sent_points, stats.dropped_points, tail.malformed, tail.out_of_order
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
+
+fn open_log(dir: &Path, name: &str) -> Result<File, String> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(name))
+        .map_err(|e| format!("cannot open {}: {e}", dir.join(name).display()))
+}
+
+/// Run the AF until it ends; returns the exit status. `listener` is the bound
+/// `--notify-bind` socket; `stop` turning `true` is a signal.
+async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Receiver<bool>) -> i32 {
+    if let Err(e) = std::fs::create_dir_all(&cfg.out_dir) {
+        eprintln!("AF: cannot create {}: {e}", cfg.out_dir.display());
+        return EXIT_USAGE;
+    }
+    let (af_log, notify_log) = match (
+        open_log(&cfg.out_dir, "af.jsonl"),
+        open_log(&cfg.out_dir, "af-notifies.jsonl"),
+    ) {
+        (Ok(a), Ok(n)) => (a, n),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("AF: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    let tag = format!("{:x}", now_ms() ^ u64::from(std::process::id()));
+    let mut subs = vec![Sub {
+        role: Role::Periodic,
+        correlation_id: format!("{}-s-p-{tag}", cfg.af_id),
+        id: None,
+        ended: false,
+    }];
+    if cfg.event_area.is_some() {
+        subs.push(Sub {
+            role: Role::Event,
+            correlation_id: format!("{}-s-e-{tag}", cfg.af_id),
+            id: None,
+            ended: false,
+        });
+    }
+    let shared = Arc::new(Shared {
+        subs: Mutex::new(subs),
+        af_log: Mutex::new(af_log),
+        notify_log: Mutex::new(notify_log),
+        changed: tokio::sync::Notify::new(),
+        verbose: cfg.verbose,
+    });
+
+    // The listener first: SENF may notify before its 201 reaches us.
+    let server = SbiServer::on_listener(SbiServerConfig::new(cfg.notify_bind), listener);
+    let handler_state = shared.clone();
+    let started = server
+        .start(move |req: SbiRequest| {
+            let shared = handler_state.clone();
+            async move {
+                let path = req
+                    .header
+                    .uri
+                    .split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if req.header.method != "POST" {
+                    return SbiResponse::with_status(405);
+                }
+                on_notify(&shared, &path, req.http.content.as_deref())
+            }
+        })
+        .await;
+    if let Err(e) = started {
+        eprintln!("AF: the Notify listener could not start: {e}");
+        return EXIT_USAGE;
+    }
+    let code = run_subscribed(&cfg, shared, &mut stop).await;
+    let _ = server.stop().await;
+    code
+}
+
+async fn run_subscribed(
+    cfg: &Config,
+    shared: Arc<Shared>,
+    stop: &mut watch::Receiver<bool>,
+) -> i32 {
+    // Find SENF.
+    let (host, port) = match &cfg.senf {
+        Some(ep) => ep.clone(),
+        None => {
+            let nrf = cfg.nrf.as_deref().unwrap_or_default();
+            match discover(nrf, cfg.wait).await {
+                Ok(ep) => ep,
+                Err(e) => {
+                    println!("AF: SENF NOT FOUND ({e})");
+                    shared.action(json!({"action": "discovery-failed", "reason": e}));
+                    return EXIT_UNREACHABLE;
+                }
+            }
+        }
+    };
+    println!("AF: SENF at {host}:{port}");
+    shared.action(json!({"action": "senf", "host": host, "port": port}));
+
+    let oauth2 = match &cfg.oauth2 {
+        None => None,
+        Some((key_file, instance_id)) => {
+            // Refuse an absent key: the loader would create one the NRF has
+            // never seen, and the failure would look like a refusal.
+            if !key_file.exists() {
+                println!("AF: TOKEN FAILED (the --oauth2-key file does not exist)");
+                return EXIT_UNREACHABLE;
+            }
+            let key = match nextgcore_sbi::oauth::load_or_create_es256_key(key_file) {
+                Ok(k) => Arc::new(k),
+                Err(_) => {
+                    println!("AF: TOKEN FAILED (the --oauth2-key file is not an ES256 key)");
+                    return EXIT_UNREACHABLE;
+                }
+            };
+            let nrf = cfg.nrf.clone().unwrap_or_default();
+            Some(OAuth2Client::new(nrf, instance_id.clone(), NfType::Af).with_cca_signing_key(key))
+        }
+    };
+    let senf = Arc::new(Senf {
+        client: client(&host, port),
+        oauth2,
+    });
+    if senf.oauth2.is_some() {
+        // Fail early, and wait for the NRF to know SENF (#1391).
+        let deadline = Instant::now() + cfg.wait;
+        loop {
+            match senf.bearer().await {
+                Ok(_) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    println!("AF: TOKEN FAILED ({e})");
+                    shared.action(json!({"action": "token-failed"}));
+                    return EXIT_UNREACHABLE;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+        println!("AF: token for scope {NSENF_SERVICE} obtained");
+    }
+
+    // Subscribe, S-P first.
+    let now_s = (now_ms() / 1000) as i64;
+    let window_s = cfg.window.resolve(now_s);
+    let roles: Vec<(Role, String)> = shared
+        .subs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| (s.role, s.correlation_id.clone()))
+        .collect();
+    for (role, corr) in roles {
+        let body = subscription_body(role, cfg, &corr, window_s);
+        let request = SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
+        let outcome = senf.send(request).await;
+        let created = match &outcome {
+            Ok(r) if r.status == 201 => r
+                .http
+                .get_header("Location")
+                .and_then(|l| l.rsplit('/').next())
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            _ => None,
+        };
+        if let Some(id) = created {
+            {
+                let mut subs = shared.subs.lock().unwrap();
+                if let Some(s) = subs.iter_mut().find(|s| s.role == role) {
+                    s.id = Some(id.clone());
+                }
+            }
+            println!("AF: SUBSCRIBED sub={id} mode={}", role.label());
+            shared.action(
+                json!({"action": "subscribed", "role": role.label(), "sub": id,
+                                 "correlationId": corr, "window": [window_s.0, window_s.1]}),
+            );
+            continue;
+        }
+        let (status, cause) = match &outcome {
+            Ok(r) => (r.status.to_string(), cause_of(r)),
+            Err(e) => ("-".to_string(), e.clone()),
+        };
+        println!(
+            "AF: SUBSCRIBE REFUSED mode={} status={status} cause={cause}",
+            role.label()
+        );
+        shared.action(
+            json!({"action": "refused", "role": role.label(), "status": status,
+                             "cause": cause}),
+        );
+        // The refused one never existed; the accepted ones are deleted.
+        {
+            let mut subs = shared.subs.lock().unwrap();
+            if let Some(s) = subs.iter_mut().find(|s| s.role == role) {
+                s.ended = true;
+            }
+        }
+        delete_live_subscriptions(&senf, &shared).await;
+        return if outcome.is_ok() {
+            EXIT_REFUSED
+        } else {
+            EXIT_UNREACHABLE
+        };
+    }
+
+    let feed = cfg.truth.clone().map(|truth| {
+        tokio::spawn(feed_assistance(
+            senf.clone(),
+            shared.clone(),
+            truth,
+            stop.clone(),
+        ))
+    });
+
+    // Wait for the terminations, a signal, or the window end plus grace.
+    let end_ms = u64::try_from(window_s.1).unwrap_or(0) * 1000;
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(end_ms.saturating_sub(now_ms()))
+        + cfg.grace;
+    let code = loop {
+        let changed = shared.changed.notified();
+        if shared.all_ended() {
+            break EXIT_OK;
+        }
+        tokio::select! {
+            _ = changed => {}
+            _ = stop.changed() => {
+                println!("AF: stopping on a signal");
+                delete_live_subscriptions(&senf, &shared).await;
+                break EXIT_OK;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                eprintln!(
+                    "WARN AF: no termination Notify by the window end plus {} s",
+                    cfg.grace.as_secs()
+                );
+                delete_live_subscriptions(&senf, &shared).await;
+                break EXIT_NO_TERMINATION;
+            }
+        }
+    };
+    if let Some(f) = feed {
+        let _ = f.await;
+    }
+    code
+}
+
+#[tokio::main]
+async fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = match parse_args(&argv) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "nsenf_af_probe: {e}\n(see the usage at the top of examples/nsenf_af_probe.rs)"
+            );
+            std::process::exit(EXIT_USAGE);
+        }
+    };
+    let listener = match std::net::TcpListener::bind(cfg.notify_bind) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("nsenf_af_probe: cannot bind {}: {e}", cfg.notify_bind);
+            std::process::exit(EXIT_USAGE);
+        }
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("a SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        let _ = stop_tx.send(true);
+    });
+    std::process::exit(run(cfg, listener, stop_rx).await);
+}
+
+#[cfg(test)]
+mod tests {
+    //! The self-test: the probe against an in-process stub SENF and NRF
+    //! (nextgsim#469 plan §6 C6, §7.27, §7.33).
+
+    use super::*;
+    use std::collections::VecDeque;
+
+    // ---- pure functions --------------------------------------------------
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    const BASE: &str = "--senf http://10.0.0.5:7820 --af-id af-1 --notify-bind 0.0.0.0:9000 \
+                        --notify-base http://10.0.0.9:9000/ --target-area {} --window-s 60 \
+                        --out-dir /tmp/x";
+
+    #[test]
+    fn the_arguments_parse_with_their_defaults() {
+        let c = parse_args(&argv(BASE)).expect("valid");
+        assert_eq!(c.senf, Some(("10.0.0.5".to_string(), 7820)));
+        assert_eq!(
+            c.notify_base, "http://10.0.0.9:9000",
+            "the trailing / is dropped"
+        );
+        assert_eq!(c.period_ms, 1000);
+        assert_eq!(c.window, Window::FromNow { seconds: 60 });
+        assert_eq!((c.wait.as_secs(), c.grace.as_secs()), (60, 15));
+        assert!(c.event_area.is_none() && c.truth.is_none() && c.oauth2.is_none());
+        let c = parse_args(&argv(&format!(
+            "{BASE} --event-area {{\"a\":1}} --period-ms 250 --verbose --truth /t.jsonl"
+        )))
+        .expect("valid");
+        assert_eq!(c.event_area, Some(json!({"a": 1})));
+        assert_eq!(c.period_ms, 250);
+        assert!(c.verbose);
+        let fixed = "--nrf http://nrf:8000 --af-id a --notify-bind 0.0.0.0:1 \
+                     --notify-base http://h:1 --target-area {} --out-dir /o \
+                     --window-start 2026-12-18T10:00:00Z --window-end 2026-12-18T10:02:00Z";
+        let c = parse_args(&argv(fixed)).expect("valid");
+        assert_eq!(c.senf, None);
+        assert_eq!(c.window.resolve(0).1 - c.window.resolve(0).0, 120);
+    }
+
+    #[test]
+    fn a_bad_argument_is_a_usage_error_naming_it() {
+        for (args, needle) in [
+            (
+                BASE.replace("--senf http://10.0.0.5:7820", ""),
+                "--nrf or --senf",
+            ),
+            (
+                BASE.replace("http://10.0.0.5:7820", "https://10.0.0.5:7820"),
+                "only http://",
+            ),
+            (BASE.replace("--af-id af-1", ""), "--af-id is required"),
+            (
+                BASE.replace("--target-area {}", "--target-area []"),
+                "not a JSON object",
+            ),
+            (
+                BASE.replace("--target-area {}", "--target-area {"),
+                "not JSON",
+            ),
+            (BASE.replace("--window-s 60", "--window-s 0"), "--window-s"),
+            (BASE.replace("--window-s 60", ""), "--window-s, or"),
+            (format!("{BASE} --period-ms 0"), "--period-ms"),
+            (format!("{BASE} --oauth2-key /k.pem"), "go together"),
+            (
+                format!("{BASE} --oauth2-key /k.pem --instance-id i"),
+                "needs --nrf",
+            ),
+            (format!("{BASE} --af-id b"), "given twice"),
+            (
+                format!("{BASE} --geofence x"),
+                "unknown argument --geofence",
+            ),
+            (format!("{BASE} --truth"), "needs a value"),
+        ] {
+            let e = parse_args(&argv(&args)).expect_err(&args);
+            assert!(e.contains(needle), "{args}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_truth_line_is_whole_metres_and_epoch_ms() {
+        assert_eq!(
+            parse_truth_line(r#"{"t_ms":1797600000123,"x":15,"y":-2,"z":30}"#),
+            Some(TruthPoint {
+                t_ms: 1_797_600_000_123,
+                x: 15,
+                y: -2,
+                z: 30
+            })
+        );
+        for bad in [
+            "",
+            "{",
+            r#"{"t_ms":1,"x":1,"y":2}"#,
+            r#"{"t_ms":-1,"x":1,"y":2,"z":3}"#,
+            r#"{"t_ms":1,"x":1.5,"y":2,"z":3}"#,
+            r#"[1,2,3]"#,
+        ] {
+            assert_eq!(parse_truth_line(bad), None, "{bad}");
+        }
+    }
+
+    /// The frame (docs/sen2-v0.md l.72): x east, y north, z up, no offset.
+    #[test]
+    fn the_truth_maps_onto_enu_unchanged() {
+        let p = TruthPoint {
+            t_ms: 7,
+            x: 15,
+            y: -2,
+            z: 30,
+        };
+        assert_eq!(truth_enu(&p), json!({"e": 15, "n": -2, "u": 30}));
+        assert_eq!(
+            assistance_body(&[p]),
+            json!({"truth": [{"tMs": 7, "positionEnuM": {"e": 15, "n": -2, "u": 30}}]})
+        );
+        assert_eq!(
+            assistance_path("ab"),
+            "/nsenf-sensing/v1/subscriptions/ab/assistance"
+        );
+    }
+
+    #[test]
+    fn a_notify_is_classified_by_its_members() {
+        let report = json!({"notificationCorrelationId": "c", "reportId": 3, "objects": []});
+        assert_eq!(classify(Role::Periodic, &report), Ok(NotifyKind::Report));
+        let end = json!({"notificationCorrelationId": "c", "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
+        for role in [Role::Periodic, Role::Event] {
+            assert_eq!(
+                classify(role, &end),
+                Ok(NotifyKind::Termination {
+                    cause: "SENSING_TIME_WINDOW_ENDED".into()
+                })
+            );
+        }
+        let entering = json!({"notificationCorrelationId": "c", "event":
+            {"type": "OBJECT_ENTERING_AREA", "objectId": 7}});
+        assert_eq!(
+            classify(Role::Event, &entering),
+            Ok(NotifyKind::Event {
+                direction: "ENTERING",
+                object: "7".into()
+            })
+        );
+        let leaving = json!({"event": {"type": "OBJECT_LEAVING_AREA", "objectId": "o-2"}});
+        assert_eq!(
+            classify(Role::Event, &leaving),
+            Ok(NotifyKind::Event {
+                direction: "LEAVING",
+                object: "o-2".into()
+            })
+        );
+        assert_eq!(
+            classify(Role::Event, &report),
+            Ok(NotifyKind::EventUnparsed)
+        );
+        for bad in [
+            json!({"reportId": "3", "objects": []}),
+            json!({"reportId": 3}),
+            json!({"objects": []}),
+            json!({"terminationCause": ""}),
+            json!({"terminationCause": 1}),
+        ] {
+            assert!(classify(Role::Periodic, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_subscribe_bodies_carry_what_senfd_reads() {
+        let mut c = parse_args(&argv(BASE)).expect("valid");
+        c.target_area = json!({"shape": "POLYGON"});
+        c.event_area = Some(json!({"shape": "POLYGON", "n": 1}));
+        let p = subscription_body(Role::Periodic, &c, "corr-p", (1_797_600_000, 1_797_600_120));
+        assert_eq!(
+            p,
+            json!({
+                "afId": "af-1",
+                "notificationTargetAddress": "http://10.0.0.9:9000/s-p",
+                "notificationCorrelationId": "corr-p",
+                "sensingType": "OBJECT_TRACKING",
+                "targetSensingArea": {"shape": "POLYGON"},
+                "sensingTimeWindow": {"start": "2026-12-18T13:20:00Z", "end": "2026-12-18T13:22:00Z"},
+                "reportingMode": {"type": "PERIODIC", "periodMs": 1000},
+            })
+        );
+        let e = subscription_body(Role::Event, &c, "corr-e", (1_797_600_000, 1_797_600_120));
+        assert_eq!(e["notificationTargetAddress"], "http://10.0.0.9:9000/s-e");
+        assert_eq!(
+            e["reportingMode"],
+            json!({"type": "EVENT_TRIGGERED", "eventConditions": [
+                {"type": "OBJECT_ENTERING_AREA", "area": {"shape": "POLYGON", "n": 1}},
+                {"type": "OBJECT_LEAVING_AREA", "area": {"shape": "POLYGON", "n": 1}},
+            ]})
+        );
+    }
+
+    #[test]
+    fn discovery_takes_the_nsenf_endpoint() {
+        let r = json!({"nfInstances": [
+            {"nfType": "SENF", "nfServices": [{"serviceName": "other",
+                "ipEndPoints": [{"ipv4Address": "10.0.0.1", "port": 1}]}]},
+            {"nfType": "SENF", "ipv4Addresses": ["10.0.0.7"], "nfServices": [
+                {"serviceName": "nsenf-sensing", "ipEndPoints": [{"port": 7820}]}]},
+        ]});
+        assert_eq!(senf_from_discovery(&r), Some(("10.0.0.7".into(), 7820)));
+        let no_port = json!({"nfInstances": [{"ipv4Addresses": ["10.0.0.7"],
+            "nfServices": [{"serviceName": "nsenf-sensing"}]}]});
+        assert_eq!(senf_from_discovery(&no_port), None);
+        assert_eq!(senf_from_discovery(&json!({"nfInstances": []})), None);
+    }
+
+    // ---- the stub SENF and NRF -------------------------------------------
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        bearer: Option<String>,
+        body: Value,
+    }
+
+    /// What the stub SENF answers.
+    #[derive(Default)]
+    struct Script {
+        /// A refusal `(status, cause)` for the S-E Subscribe.
+        refuse_event: Option<(u16, &'static str)>,
+        /// Answers for successive assistance POSTs; 204 once empty.
+        assistance: VecDeque<(u16, &'static str)>,
+    }
+
+    struct Stub {
+        seen: Arc<Mutex<Vec<Seen>>>,
+        port: u16,
+        _server: SbiServer,
+    }
+
+    impl Stub {
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+        fn count(&self, method: &str, path_part: &str) -> usize {
+            self.seen()
+                .iter()
+                .filter(|s| s.method == method && s.path.contains(path_part))
+                .count()
+        }
+    }
+
+    async fn start_stub_senf(script: Script) -> Stub {
+        let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
+        let script = Arc::new(Mutex::new(script));
+        let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let port = listener.local_addr().unwrap().port();
+        let server = SbiServer::on_listener(SbiServerConfig::default(), listener);
+        let (seen2, script2) = (seen.clone(), script.clone());
+        server
+            .start(move |req: SbiRequest| {
+                let (seen, script) = (seen2.clone(), script2.clone());
+                async move {
+                    let body: Value = req
+                        .http
+                        .content
+                        .as_deref()
+                        .and_then(|c| serde_json::from_str(c).ok())
+                        .unwrap_or(Value::Null);
+                    let path = req.header.uri.clone();
+                    seen.lock().unwrap().push(Seen {
+                        method: req.header.method.clone(),
+                        path: path.clone(),
+                        bearer: req.http.get_header("authorization").cloned(),
+                        body: body.clone(),
+                    });
+                    let problem = |status: u16, cause: &str| {
+                        SbiResponse::with_status(status).with_body(
+                            json!({"status": status, "cause": cause}).to_string(),
+                            "application/problem+json",
+                        )
+                    };
+                    match req.header.method.as_str() {
+                        "POST" if path == COLLECTION => {
+                            let event = body["reportingMode"]["type"] == "EVENT_TRIGGERED";
+                            if event {
+                                if let Some((s, c)) = script.lock().unwrap().refuse_event {
+                                    return problem(s, c);
+                                }
+                            }
+                            let id = if event {
+                                "e0000000000000e1"
+                            } else {
+                                "p0000000000000p1"
+                            };
+                            SbiResponse::with_status(201)
+                                .with_header("Location", format!("{COLLECTION}/{id}"))
+                                .with_body(body.to_string(), "application/json")
+                        }
+                        "POST" if path.ends_with("/assistance") => {
+                            match script.lock().unwrap().assistance.pop_front() {
+                                Some((s, c)) if s >= 300 => problem(s, c),
+                                Some((s, _)) => SbiResponse::with_status(s),
+                                None => SbiResponse::no_content(),
+                            }
+                        }
+                        "DELETE" => SbiResponse::no_content(),
+                        _ => SbiResponse::with_status(404),
+                    }
+                }
+            })
+            .await
+            .expect("stub SENF");
+        Stub {
+            seen,
+            port,
+            _server: server,
+        }
+    }
+
+    /// A stub NRF: discovery points at `senf_port` (none with `None`), and
+    /// every token request is granted.
+    async fn start_stub_nrf(senf_port: Option<u16>) -> Stub {
+        let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
+        let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let port = listener.local_addr().unwrap().port();
+        let server = SbiServer::on_listener(SbiServerConfig::default(), listener);
+        let seen2 = seen.clone();
+        server
+            .start(move |req: SbiRequest| {
+                let seen = seen2.clone();
+                async move {
+                    seen.lock().unwrap().push(Seen {
+                        method: req.header.method.clone(),
+                        path: req.header.uri.clone(),
+                        bearer: None,
+                        body: json!(req.http.params),
+                    });
+                    if req.header.uri.starts_with("/nnrf-disc/") {
+                        let instances = match senf_port {
+                            Some(p) => json!([{"nfType": "SENF", "nfServices": [{
+                                "serviceName": "nsenf-sensing",
+                                "ipEndPoints": [{"ipv4Address": "127.0.0.1", "port": p}]}]}]),
+                            None => json!([]),
+                        };
+                        return SbiResponse::ok().with_body(
+                            json!({"nfInstances": instances}).to_string(),
+                            "application/json",
+                        );
+                    }
+                    SbiResponse::ok().with_body(
+                        json!({"access_token": "aGVhZA.Ym9keQ.c2ln", "token_type": "Bearer",
+                               "expires_in": 3600, "scope": NSENF_SERVICE})
+                        .to_string(),
+                        "application/json",
+                    )
+                }
+            })
+            .await
+            .expect("stub NRF");
+        Stub {
+            seen,
+            port,
+            _server: server,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nsenf-af-probe-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A probe config against `senf_port`, with its Notify listener bound.
+    fn probe(dir: &Path, senf_port: u16, extra: &str) -> (Config, std::net::TcpListener, u16) {
+        let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let port = listener.local_addr().unwrap().port();
+        let args = format!(
+            "--senf http://127.0.0.1:{senf_port} --af-id af-1 --notify-bind 127.0.0.1:{port} \
+             --notify-base http://127.0.0.1:{port} --target-area {{\"t\":1}} \
+             --event-area {{\"nofly\":1}} --window-s 600 --out-dir {} --wait-s 2 {extra}",
+            dir.display()
+        );
+        (parse_args(&argv(&args)).expect("valid"), listener, port)
+    }
+
+    fn lines(dir: &Path, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("JSONL"))
+            .collect()
+    }
+
+    async fn until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The correlation id the probe sent for `role`'s Subscribe.
+    fn correlation(stub: &Stub, mode: &str) -> String {
+        stub.seen()
+            .iter()
+            .find(|s| s.path == COLLECTION && s.body["reportingMode"]["type"] == mode)
+            .and_then(|s| {
+                s.body["notificationCorrelationId"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .expect("subscribed")
+    }
+
+    async fn notify(port: u16, path: &str, body: &str) -> u16 {
+        SbiClient::with_host_port("127.0.0.1", port)
+            .send_request(SbiRequest::post(path).with_body(body.to_string(), "application/json"))
+            .await
+            .expect("delivered")
+            .status
+    }
+
+    fn subscribed(dir: &Path) -> usize {
+        lines(dir, "af.jsonl")
+            .iter()
+            .filter(|l| l["action"] == "subscribed")
+            .count()
+    }
+
+    // ---- the self-test -----------------------------------------------------
+
+    /// Discovery, both Subscribes, and every Notify recorded as it came: two
+    /// objectIds in one report (a ghost), flapping ENTERING/LEAVING, garbage
+    /// refused 400, the terminations, and an S-P Notify after its termination
+    /// refused. It ends 0 without a DELETE (SENF ended both).
+    #[tokio::test]
+    async fn the_probe_records_every_notify_and_ends_on_the_terminations() {
+        let senf = start_stub_senf(Script::default()).await;
+        let nrf = start_stub_nrf(Some(senf.port)).await;
+        let dir = temp_dir("story");
+        let (mut cfg, listener, port) = probe(&dir, senf.port, "");
+        cfg.senf = None;
+        cfg.nrf = Some(format!("http://127.0.0.1:{}", nrf.port));
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+
+        let disc: Vec<Seen> = nrf
+            .seen()
+            .into_iter()
+            .filter(|s| s.path == "/nnrf-disc/v1/nf-instances")
+            .collect();
+        assert_eq!(disc.len(), 1);
+        assert_eq!(
+            disc[0].body,
+            json!({"target-nf-type": "SENF", "requester-nf-type": "AF",
+                   "service-names": "nsenf-sensing"})
+        );
+        let subs: Vec<Seen> = senf
+            .seen()
+            .into_iter()
+            .filter(|s| s.path == COLLECTION)
+            .collect();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(
+            subs[0].body["reportingMode"]["type"], "PERIODIC",
+            "S-P first"
+        );
+        assert!(
+            subs.iter().all(|s| s.bearer.is_none()),
+            "no token without --oauth2-key"
+        );
+        let (p, e) = (
+            correlation(&senf, "PERIODIC"),
+            correlation(&senf, "EVENT_TRIGGERED"),
+        );
+        assert_ne!(p, e);
+
+        let report = |id: u64, objects: Value| {
+            json!({"notificationCorrelationId": p, "reportId": id, "objects": objects}).to_string()
+        };
+        let event = |t: &str| {
+            json!({"notificationCorrelationId": e, "reportId": 0,
+                   "event": {"type": t, "objectId": "7"}})
+            .to_string()
+        };
+        assert_eq!(notify(port, "/s-p", &report(0, json!([]))).await, 204);
+        let ghost = json!([{"objectId": "7"}, {"objectId": "9"}]);
+        assert_eq!(notify(port, "/s-p", &report(1, ghost)).await, 204);
+        for t in [
+            "OBJECT_ENTERING_AREA",
+            "OBJECT_LEAVING_AREA",
+            "OBJECT_ENTERING_AREA",
+            "OBJECT_LEAVING_AREA",
+        ] {
+            assert_eq!(notify(port, "/s-e", &event(t)).await, 204, "{t}");
+        }
+        for (path, garbage) in [
+            ("/s-p", "not json".to_string()),
+            ("/s-p", "[1]".to_string()),
+            ("/s-p", json!({"reportId": 2, "objects": []}).to_string()),
+            (
+                "/s-p",
+                json!({"notificationCorrelationId": "other", "reportId": 2, "objects": []})
+                    .to_string(),
+            ),
+            ("/s-e", report(2, json!([]))),
+            (
+                "/s-p",
+                json!({"notificationCorrelationId": p, "reportId": "x", "objects": []}).to_string(),
+            ),
+        ] {
+            assert_eq!(notify(port, path, &garbage).await, 400, "{path} {garbage}");
+        }
+        let end = |c: &str| {
+            json!({"notificationCorrelationId": c, "terminationCause": "SENSING_TIME_WINDOW_ENDED"})
+                .to_string()
+        };
+        assert_eq!(notify(port, "/s-p", &end(&p)).await, 204);
+        assert_eq!(
+            notify(port, "/s-p", &report(3, json!([]))).await,
+            400,
+            "after its end"
+        );
+        assert_eq!(
+            notify(port, "/s-p", &end(&p)).await,
+            400,
+            "a second termination"
+        );
+        assert!(!run.is_finished(), "S-E is still live");
+        assert_eq!(notify(port, "/s-e", &end(&e)).await, 204);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+
+        assert_eq!(
+            senf.count("DELETE", ""),
+            0,
+            "SENF ended both; nothing to delete"
+        );
+        let notifies = lines(&dir, "af-notifies.jsonl");
+        let kinds: Vec<&str> = notifies
+            .iter()
+            .map(|n| n["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "report",
+                "report",
+                "event",
+                "event",
+                "event",
+                "event",
+                "rejected",
+                "rejected",
+                "rejected",
+                "rejected",
+                "rejected",
+                "rejected",
+                "termination",
+                "rejected",
+                "rejected",
+                "termination"
+            ]
+        );
+        assert_eq!(
+            notifies[1]["body"]["objects"].as_array().unwrap().len(),
+            2,
+            "the ghost kept"
+        );
+        assert_eq!(notifies[2]["sub"], "e0000000000000e1");
+        assert_eq!(notifies[6]["body"], "not json");
+        assert_eq!(notifies[13]["reason"], "the subscription has ended");
+        assert!(notifies
+            .iter()
+            .filter(|n| n["kind"] == "rejected")
+            .all(|n| n["status"] == 400));
+        let terminated: Vec<Value> = lines(&dir, "af.jsonl")
+            .into_iter()
+            .filter(|l| l["action"] == "terminated")
+            .collect();
+        assert_eq!(terminated.len(), 2);
+        assert!(terminated
+            .iter()
+            .all(|t| t["cause"] == "SENSING_TIME_WINDOW_ENDED"));
+    }
+
+    /// Plan §7.33: S-E refused 403 AREA_NOT_ALLOWED → exit 3, the cause
+    /// recorded, and the S-P SENF had accepted is deleted.
+    #[tokio::test]
+    async fn a_refused_subscribe_deletes_the_accepted_one_and_exits_3() {
+        let senf = start_stub_senf(Script {
+            refuse_event: Some((403, "AREA_NOT_ALLOWED")),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("refused");
+        let (cfg, listener, _) = probe(&dir, senf.port, "--truth /nonexistent/truth.jsonl");
+        let (_stop_tx, stop) = watch::channel(false);
+        assert_eq!(run(cfg, listener, stop).await, EXIT_REFUSED);
+        let refused: Vec<Value> = lines(&dir, "af.jsonl")
+            .into_iter()
+            .filter(|l| l["action"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["role"], "event");
+        assert_eq!(refused[0]["status"], "403");
+        assert_eq!(refused[0]["cause"], "AREA_NOT_ALLOWED");
+        let deletes: Vec<String> = senf
+            .seen()
+            .into_iter()
+            .filter(|s| s.method == "DELETE")
+            .map(|s| s.path)
+            .collect();
+        assert_eq!(deletes, [format!("{COLLECTION}/p0000000000000p1")]);
+        assert_eq!(
+            senf.count("POST", "/assistance"),
+            0,
+            "no assistance after a refusal"
+        );
+    }
+
+    /// No SENF at the NRF within --wait-s: exit 4. Then, on another run, a
+    /// signal after both Subscribes deletes both and exits 0.
+    #[tokio::test]
+    async fn no_senf_is_exit_4_and_a_signal_deletes_both() {
+        // Discovery finds nothing within --wait-s.
+        let nrf = start_stub_nrf(None).await;
+        let dir = temp_dir("nosenf");
+        let (mut cfg, listener, _) = probe(&dir, 1, "");
+        cfg.senf = None;
+        cfg.nrf = Some(format!("http://127.0.0.1:{}", nrf.port));
+        cfg.wait = Duration::from_millis(300);
+        let (_stop_tx, stop) = watch::channel(false);
+        assert_eq!(run(cfg, listener, stop).await, EXIT_UNREACHABLE);
+
+        // A signal after both subscriptions: DELETE each, exit 0.
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("signal");
+        let (cfg, listener, _) = probe(&dir, senf.port, "");
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        stop_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        let mut deletes: Vec<String> = senf
+            .seen()
+            .into_iter()
+            .filter(|s| s.method == "DELETE")
+            .map(|s| s.path)
+            .collect();
+        deletes.sort();
+        assert_eq!(
+            deletes,
+            [
+                format!("{COLLECTION}/e0000000000000e1"),
+                format!("{COLLECTION}/p0000000000000p1")
+            ]
+        );
+    }
+
+    /// No termination by the window end plus grace: exit 5 after deleting both.
+    #[tokio::test]
+    async fn a_missing_termination_is_exit_5() {
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("noterm");
+        let (mut cfg, listener, _) = probe(&dir, senf.port, "");
+        cfg.window = Window::FromNow { seconds: 1 };
+        cfg.grace = Duration::from_millis(200);
+        let (_stop_tx, stop) = watch::channel(false);
+        let code = tokio::time::timeout(Duration::from_secs(10), run(cfg, listener, stop))
+            .await
+            .expect("ends");
+        assert_eq!(code, EXIT_NO_TERMINATION);
+        assert_eq!(senf.count("DELETE", ""), 2);
+    }
+
+    /// The assistance feed: complete lines only, malformed and out-of-order
+    /// points skipped, ascending tMs within and across batches, a 500
+    /// INSUFFICIENT_RESOURCES batch dropped (not retried), and nothing after
+    /// S-P's termination.
+    #[tokio::test]
+    async fn assistance_sends_the_complete_truth_in_order_until_s_p_ends() {
+        let senf = start_stub_senf(Script {
+            assistance: VecDeque::from([(204, ""), (500, "INSUFFICIENT_RESOURCES")]),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("assist");
+        let truth = dir.join("truth.jsonl");
+        let (cfg, listener, port) = probe(&dir, senf.port, &format!("--truth {}", truth.display()));
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+
+        let line = |t: u64, x: i64| format!("{{\"t_ms\":{t},\"x\":{x},\"y\":0,\"z\":30}}\n");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&truth)
+            .unwrap();
+        // Batch 1 (204): 1000, 1100; a malformed line; 1050 out of order; a partial line.
+        write!(
+            f,
+            "{}not json\n{}{}{{\"t_ms\":1200,",
+            line(1000, 1),
+            line(1100, 2),
+            line(1050, 9)
+        )
+        .unwrap();
+        f.flush().unwrap();
+        until("batch 1", || senf.count("POST", "/assistance") == 1).await;
+        // Batch 2 (500, dropped): the partial line completed, and 1300.
+        write!(f, "\"x\":3,\"y\":0,\"z\":30}}\n{}", line(1300, 4)).unwrap();
+        f.flush().unwrap();
+        until("batch 2", || senf.count("POST", "/assistance") == 2).await;
+        // Batch 3 (204): 1400. The dropped points are not sent again.
+        write!(f, "{}", line(1400, 5)).unwrap();
+        f.flush().unwrap();
+        until("batch 3", || senf.count("POST", "/assistance") == 3).await;
+
+        let p = correlation(&senf, "PERIODIC");
+        let end = json!({"notificationCorrelationId": p, "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
+        assert_eq!(notify(port, "/s-p", &end.to_string()).await, 204);
+        write!(f, "{}", line(1500, 6)).unwrap();
+        f.flush().unwrap();
+        tokio::time::sleep(ASSISTANCE_PERIOD * 2).await;
+
+        let posts: Vec<Seen> = senf
+            .seen()
+            .into_iter()
+            .filter(|s| s.path.ends_with("/assistance"))
+            .collect();
+        assert_eq!(posts.len(), 3, "nothing after S-P ended, and no retry");
+        assert!(posts
+            .iter()
+            .all(|s| s.path == assistance_path("p0000000000000p1")));
+        let times: Vec<Vec<u64>> = posts
+            .iter()
+            .map(|s| {
+                s.body["truth"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["tMs"].as_u64().unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(times, [vec![1000, 1100], vec![1200, 1300], vec![1400]]);
+        assert_eq!(
+            posts[0].body["truth"][1]["positionEnuM"],
+            json!({"e": 2, "n": 0, "u": 30})
+        );
+
+        let actions = lines(&dir, "af.jsonl");
+        let dropped: Vec<&Value> = actions.iter().filter(|a| a["dropped"] == true).collect();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["cause"], "INSUFFICIENT_RESOURCES");
+        assert_eq!(dropped[0]["n"], 2);
+        let ended = actions
+            .iter()
+            .find(|a| a["action"] == "assistance-ended")
+            .expect("ended");
+        assert_eq!(
+            (
+                &ended["sent"],
+                &ended["dropped"],
+                &ended["malformed"],
+                &ended["outOfOrder"]
+            ),
+            (&json!(3), &json!(2), &json!(1), &json!(1))
+        );
+
+        let e = correlation(&senf, "EVENT_TRIGGERED");
+        let end = json!({"notificationCorrelationId": e, "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
+        assert_eq!(notify(port, "/s-e", &end.to_string()).await, 204);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+    }
+
+    /// With --oauth2-key, every SENF request carries the NRF's token.
+    #[tokio::test]
+    async fn the_token_rides_every_senf_request() {
+        let senf = start_stub_senf(Script::default()).await;
+        let nrf = start_stub_nrf(Some(senf.port)).await;
+        let dir = temp_dir("oauth2");
+        let key = dir.join("af-cca.pem");
+        nextgcore_sbi::oauth::load_or_create_es256_key(&key).expect("a key");
+        let truth = dir.join("truth.jsonl");
+        std::fs::write(&truth, "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n").unwrap();
+        let (cfg, listener, _) = probe(
+            &dir,
+            senf.port,
+            &format!(
+                "--nrf http://127.0.0.1:{} --oauth2-key {} \
+                 --instance-id 6f0d5a39-1a2b-4c3d-8e9f-0a1b2c3d4e5f --truth {}",
+                nrf.port,
+                key.display(),
+                truth.display()
+            ),
+        );
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("an assistance POST", || {
+            senf.count("POST", "/assistance") == 1
+        })
+        .await;
+        stop_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        let seen = senf.seen();
+        assert_eq!(
+            seen.len(),
+            5,
+            "two Subscribes, one assistance, two DELETEs: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|s| s.bearer.as_deref() == Some("Bearer aGVhZA.Ym9keQ.c2ln")),
+            "{seen:?}"
+        );
+        assert!(nrf.count("POST", "") >= 1, "the token came from the NRF");
+    }
+}
