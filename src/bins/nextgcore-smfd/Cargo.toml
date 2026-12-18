@@ -26,6 +26,12 @@ compute-aware-upf = []
 ## 29.508 has no N6 member). Active only with the demo: block on as well. Off
 ## by default.
 demo-d443a-edge-budget = []
+## nextgsim#476 (demo d443f-compute-upf): with the demo: block on as well, the
+## SMF logs each change of a UPF's reported load (`LCI peer=`) and every UPF
+## selection with its candidates (`select_upf pool=`), and exports
+## smf_d443f_upf_load{peer} and smf_d443f_select_total{chosen}. The selection
+## itself is compute-aware-upf's, unchanged. Off by default.
+demo-d443f-compute-upf = ["compute-aware-upf"]
 
 [dependencies]
 nextgcore-core = { workspace = true }

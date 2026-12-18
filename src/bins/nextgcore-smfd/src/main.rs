@@ -33,6 +33,8 @@ mod binding;
 mod context;
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
+#[cfg(feature = "demo-d443f-compute-upf")]
+mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
@@ -145,6 +147,8 @@ fn render_metrics() -> String {
     pcc_sdf::render_metrics(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    demo_d443f::render(&mut out);
     out
 }
 
@@ -1064,13 +1068,15 @@ fn epco_config() -> (&'static [std::net::Ipv4Addr], Option<u16>) {
     }
 }
 
-/// The demos this build can run: `d443a-edge-budget` under its feature, none
-/// otherwise.
+/// The demos this build can run: `d443a-edge-budget` and `d443f-compute-upf`,
+/// each under its feature; none in a default build.
 fn demo_registry() -> nextgcore_demo::DemoRegistry {
-    #[cfg(feature = "demo-d443a-edge-budget")]
-    return nextgcore_demo::DemoRegistry::new(&[demo_d443a::DEMO_SPEC]);
-    #[cfg(not(feature = "demo-d443a-edge-budget"))]
-    nextgcore_demo::DemoRegistry::default()
+    nextgcore_demo::DemoRegistry::new(&[
+        #[cfg(feature = "demo-d443a-edge-budget")]
+        demo_d443a::DEMO_SPEC,
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        demo_d443f::DEMO_SPEC,
+    ])
 }
 
 /// The config file's root, for the `demo:` block. A missing file is no block, as
@@ -1093,6 +1099,8 @@ fn init_demos(config_path: &str) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     #[cfg(feature = "demo-d443a-edge-budget")]
     demo_d443a::install(nextgcore_demo::active_mode(demo_d443a::DEMO_KEY));
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    demo_d443f::install(nextgcore_demo::active_mode(demo_d443f::DEMO_KEY));
     Ok(())
 }
 
@@ -43569,6 +43577,58 @@ mod demo_block_tests_471 {
         assert!(err.contains("UnknownMode"), "{err}");
         assert!(err.contains("demo: \"d443a-edge-budget\""), "{err}");
         assert!(err.contains("mode: \"bogus\""), "{err}");
+    }
+
+    /// nextgsim#476: a build without `demo-d443f-compute-upf` refuses its block.
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
+    #[test]
+    fn a_build_without_the_feature_refuses_the_d443f_block_476() {
+        let p = config_file(
+            "demo:\n  enabled: true\n  d443f-compute-upf:\n    enabled: true\n    mode: colocated-eas\n",
+        );
+        let err = super::init_demos(p.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_file(&p).ok();
+        assert!(err.contains("UnknownKey"), "{err}");
+        assert!(err.contains("d443f-compute-upf"), "{err}");
+    }
+
+    /// nextgsim#476: `mode: bogus` fails startup, naming the demo and the mode.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[test]
+    fn an_unknown_d443f_mode_fails_startup_476() {
+        let p = config_file(
+            "demo:\n  enabled: true\n  d443f-compute-upf:\n    enabled: true\n    mode: bogus\n",
+        );
+        let err = super::init_demos(p.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_file(&p).ok();
+        assert!(err.contains("UnknownMode"), "{err}");
+        assert!(err.contains("demo: \"d443f-compute-upf\""), "{err}");
+        assert!(err.contains("mode: \"bogus\""), "{err}");
+    }
+
+    /// nextgsim#476: the registry holds what the build has, both demos included.
+    #[test]
+    fn the_registry_holds_each_built_demo_476() {
+        let keys = super::demo_registry().keys();
+        assert_eq!(
+            keys.contains(&"d443a-edge-budget"),
+            cfg!(feature = "demo-d443a-edge-budget")
+        );
+        assert_eq!(
+            keys.contains(&"d443f-compute-upf"),
+            cfg!(feature = "demo-d443f-compute-upf")
+        );
+        if cfg!(feature = "demo-d443f-compute-upf") {
+            let spec = super::demo_registry().get("d443f-compute-upf").copied();
+            assert_eq!(
+                spec.map(|s| s.modes),
+                Some(&["colocated-eas", "sessions"][..])
+            );
+        }
     }
 }
 
