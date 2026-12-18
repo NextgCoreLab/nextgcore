@@ -2849,19 +2849,17 @@ fn encode_location_response(
         );
     }
 
-    // #104: velocity, when asked for AND derivable. `velocityRequested` was not a
-    // member of `LocationQoS` before, and `velocity_estimate` was hardcoded `None`.
+    // #104: velocity, when asked for AND derivable (`velocity_estimate` was
+    // hardcoded `None` before). Asked for means `InputData.velocityRequested` =
+    // `VELOCITY_IS_REQUESTED` (#2471).
     //
     // Derivable here means a previous stored fix for this UE with an earlier
     // timestamp: these solvers produce position only, so two fixes are the sole
     // basis for a velocity. When there is no previous fix the member is omitted
     // rather than sent as zero — a stationary UE and an unknown velocity are not
     // the same claim.
-    let velocity_estimate = input
-        .location_qos
-        .as_ref()
-        .and_then(|q| q.velocity_requested)
-        .unwrap_or(false)
+    let velocity_requested = input.velocity_is_requested();
+    let velocity_estimate = velocity_requested
         .then(|| {
             // The fix BEFORE the one being reported. `last_location` is the
             // current fix, so deriving against it would give a zero time delta and
@@ -2884,13 +2882,7 @@ fn encode_location_response(
             .and_then(|v| serde_json::to_value(v).ok())
         })
         .flatten();
-    if velocity_estimate.is_none()
-        && input
-            .location_qos
-            .as_ref()
-            .and_then(|q| q.velocity_requested)
-            .unwrap_or(false)
-    {
+    if velocity_estimate.is_none() && velocity_requested {
         log::info!(
             "velocityRequested set but no velocity is derivable (no earlier fix for this UE); \
              omitting velocityEstimate rather than reporting a fabricated zero"
@@ -4880,29 +4872,42 @@ mod tests {
     }
 
     /// #104 acceptance: `velocityRequested` populates `velocityEstimate` when a
-    /// previous fix makes it derivable, and omits it when it does not.
+    /// previous fix makes it derivable. #2471: it is `InputData`'s member, as the
+    /// `VelocityRequested` enumeration string. `VELOCITY_IS_NOT_REQUESTED`, a value
+    /// this LMF does not know, an absent member, and the pre-#2471 boolean inside
+    /// `locationQoS` all leave it out. A boolean `velocityRequested` is refused.
     #[tokio::test]
     async fn test_velocity_requested_populates_the_estimate_when_derivable() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        // TWO fixes for the same UE, 10 s and ~111 m apart. The first is displaced
-        // into `previous_location` by the second, which is the two-fix history the
-        // derivation needs — a single fix has no velocity.
-        seed_fix_displaced("imsi-001010000000103", 37.5000, -122.3, 1_000);
-        seed_fix_displaced("imsi-001010000000103", 37.5010, -122.3, 1_010);
+        const SUPI: &str = "imsi-001010000000103";
+        let ask = |members: &str| {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0}},
+                        "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]{members}}}"#
+                ),
+                "application/json",
+            )
+        };
+        // Every case starts from the same TWO fixes for the UE, 10 s and ~111 m
+        // apart: the first is displaced into `previous_location` by the second,
+        // which is the two-fix history the derivation needs. So velocity is
+        // derivable in every case, and only the request decides whether it is sent.
+        let velocity_for = |request: SbiRequest| async move {
+            seed_fix_displaced(SUPI, 37.5000, -122.3, 1_000);
+            seed_fix_displaced(SUPI, 37.5010, -122.3, 1_010);
+            let resp = handle_determine_location(&request).await;
+            assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+            let ext: nlmf::LocationDataExt =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            ext.location_data.velocity_estimate
+        };
 
-        let request = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
-            r#"{"supi":"imsi-001010000000103","locationQoS":{"hAccuracy":100.0,
-                "velocityRequested":true},"supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}"#,
-            "application/json",
-        );
-        let resp = handle_determine_location(&request).await;
-        assert_eq!(resp.status, 200);
-        let ext: nlmf::LocationDataExt =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let velocity = ext
-            .location_data
-            .velocity_estimate
-            .expect("velocityRequested with two timestamped fixes must produce a velocityEstimate");
+        let velocity = velocity_for(ask(r#","velocityRequested":"VELOCITY_IS_REQUESTED""#))
+            .await
+            .expect(
+                "VELOCITY_IS_REQUESTED with two timestamped fixes must produce a velocityEstimate",
+            );
         // #2467: `HorizontalVelocity` (TS 29.572 §6.1.6.2.18), `hSpeed` in km/h,
         // and only its two members.
         let speed = velocity["hSpeed"].as_f64().expect("hSpeed");
@@ -4916,21 +4921,44 @@ mod tests {
         assert_eq!(members, ["bearing", "hSpeed"], "{velocity}");
 
         // Not requested => omitted, so an existing consumer's body is unchanged.
-        let no_velocity = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
-            r#"{"supi":"imsi-001010000000103","locationQoS":{"hAccuracy":100.0},
-                "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}"#,
+        for (what, members) in [
+            (
+                "VELOCITY_IS_NOT_REQUESTED",
+                r#","velocityRequested":"VELOCITY_IS_NOT_REQUESTED""#,
+            ),
+            (
+                "an unknown value (open enumeration)",
+                r#","velocityRequested":"VELOCITY_IS_MAYBE_REQUESTED""#,
+            ),
+            (
+                "the value in another case",
+                r#","velocityRequested":"velocity_is_requested""#,
+            ),
+            ("null", r#","velocityRequested":null"#),
+            ("no velocityRequested", ""),
+        ] {
+            assert_eq!(velocity_for(ask(members)).await, None, "{what}");
+        }
+        // The pre-#2471 form: a boolean inside `locationQoS`, where the spec has no
+        // such member. It is an unknown `LocationQoS` member now, so it is ignored.
+        let legacy = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+            format!(
+                r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0,"velocityRequested":true}},
+                    "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}}"#
+            ),
             "application/json",
         );
-        let ext: nlmf::LocationDataExt = serde_json::from_str(
-            handle_determine_location(&no_velocity)
-                .await
-                .http
-                .content
-                .as_deref()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(ext.location_data.velocity_estimate.is_none());
+        assert_eq!(
+            velocity_for(legacy).await,
+            None,
+            "locationQoS.velocityRequested"
+        );
+
+        // A boolean where the spec has the enumeration is a malformed IE: 400, not
+        // silently "not requested".
+        let resp = handle_determine_location(&ask(r#","velocityRequested":true"#)).await;
+        assert_eq!(resp.status, 400, "{:?}", resp.http.content);
+        assert_eq!(body_json(&resp)["cause"], nlmf::cause::INVALID_MSG_FORMAT);
     }
 
     // -- lmfd-04: shape negotiation honors supportedGADShapes ----------------
@@ -6469,30 +6497,82 @@ mod tests {
         assert!(lmf_self().read().unwrap().ldr_find("ldr-dummy-2").is_none());
     }
 
-    /// #104 acceptance: `lcsQosClass` and `velocityRequested` deserialise.
+    /// #104 acceptance: `lcsQosClass` deserialises.
     #[test]
-    fn test_location_qos_parses_lcs_qos_class_and_velocity_requested() {
-        let qos: nlmf::LocationQoS = serde_json::from_str(
-            r#"{"hAccuracy":10.0,"lcsQosClass":"ASSURED","velocityRequested":true}"#,
-        )
-        .expect("parses");
+    fn test_location_qos_parses_lcs_qos_class() {
+        let qos: nlmf::LocationQoS =
+            serde_json::from_str(r#"{"hAccuracy":10.0,"lcsQosClass":"ASSURED"}"#).expect("parses");
         assert_eq!(qos.h_accuracy, Some(10.0));
         assert_eq!(
             qos.lcs_qos_class.as_deref(),
             Some(nlmf::lcs_qos_class::ASSURED)
         );
-        assert_eq!(qos.velocity_requested, Some(true));
 
-        // Both absent-tolerant, so a request that names neither is unchanged from
+        // Absent-tolerant, so a request that does not name it is unchanged from
         // before #104.
         let plain: nlmf::LocationQoS = serde_json::from_str(r#"{"hAccuracy":50.0}"#).unwrap();
         assert_eq!(plain.lcs_qos_class, None);
-        assert_eq!(plain.velocity_requested, None);
 
         // The wire spelling round-trips.
         let json = serde_json::to_string(&qos).unwrap();
         assert!(json.contains(r#""lcsQosClass":"ASSURED""#), "got {json}");
-        assert!(json.contains(r#""velocityRequested":true"#), "got {json}");
+    }
+
+    /// #2471: `velocityRequested` is `InputData`'s `VelocityRequested` enumeration
+    /// string (TS 29.572 Table 6.1.6.2.2-1, §6.1.6.3.11), not a `LocationQoS`
+    /// boolean.
+    #[test]
+    fn input_data_velocity_requested_is_the_enumeration_2471() {
+        let parse = |s: &str| serde_json::from_str::<nlmf::InputData>(s);
+        let requested = parse(r#"{"velocityRequested":"VELOCITY_IS_REQUESTED"}"#).unwrap();
+        assert_eq!(
+            requested.velocity_requested.as_deref(),
+            Some(nlmf::velocity_requested::VELOCITY_IS_REQUESTED)
+        );
+        assert!(requested.velocity_is_requested());
+        // The wire spelling round-trips.
+        let json = serde_json::to_string(&requested).unwrap();
+        assert!(
+            json.contains(r#""velocityRequested":"VELOCITY_IS_REQUESTED""#),
+            "got {json}"
+        );
+
+        for (what, body) in [
+            (
+                "VELOCITY_IS_NOT_REQUESTED",
+                r#"{"velocityRequested":"VELOCITY_IS_NOT_REQUESTED"}"#,
+            ),
+            (
+                "an unknown value",
+                r#"{"velocityRequested":"VELOCITY_IS_MAYBE_REQUESTED"}"#,
+            ),
+            (
+                "another case",
+                r#"{"velocityRequested":"velocity_is_requested"}"#,
+            ),
+            ("the empty string", r#"{"velocityRequested":""}"#),
+            ("null", r#"{"velocityRequested":null}"#),
+            ("absent", r#"{}"#),
+            (
+                "the pre-#2471 boolean in locationQoS",
+                r#"{"locationQoS":{"velocityRequested":true}}"#,
+            ),
+        ] {
+            let input = parse(body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!input.velocity_is_requested(), "{what}");
+        }
+        // Absent stays absent on the wire.
+        assert!(!serde_json::to_string(&parse("{}").unwrap())
+            .unwrap()
+            .contains("velocityRequested"));
+
+        // A boolean is not a `VelocityRequested`.
+        for body in [
+            r#"{"velocityRequested":true}"#,
+            r#"{"velocityRequested":false}"#,
+        ] {
+            assert!(parse(body).is_err(), "{body}");
+        }
     }
 
     /// #104 acceptance: velocity is derived from two successive fixes, and is

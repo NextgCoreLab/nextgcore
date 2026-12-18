@@ -108,6 +108,13 @@ pub struct InputData {
     pub gpsi: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// `velocityRequested` (TS 29.572 Table 6.1.6.2.2-1; `VelocityRequested`,
+    /// §6.1.6.3.11), #2471. A member of `InputData`, not of `LocationQoS`, and
+    /// the enumeration string, not a boolean. Kept as a `String` because the
+    /// yaml enumeration is open; read it with [`InputData::velocity_is_requested`].
+    /// A JSON boolean here is a type error, so the request is answered 400.
+    #[serde(rename = "velocityRequested", skip_serializing_if = "Option::is_none")]
+    pub velocity_requested: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ldr_type: Option<String>,
     // lmfd#1: additional LDR / MO-LR IEs (TS 29.572 §6.1.6.2.2).
@@ -193,10 +200,8 @@ pub struct LocationQoS {
     /// forward-compatibility string).
     #[serde(rename = "lcsQosClass", skip_serializing_if = "Option::is_none")]
     pub lcs_qos_class: Option<String>,
-    /// `velocityRequested` (`TS29572_Nlmf_Location.yaml`), #104. Also absent
-    /// before, so velocity could never be asked for.
-    #[serde(rename = "velocityRequested", skip_serializing_if = "Option::is_none")]
-    pub velocity_requested: Option<bool>,
+    // No `velocityRequested` here: it is an `InputData` member
+    // ([`InputData::velocity_requested`]), not a `LocationQoS` one (#2471).
 }
 
 /// `LcsQosClass` values (`TS29572_Nlmf_Location.yaml`).
@@ -206,6 +211,28 @@ pub mod lcs_qos_class {
     /// Assured: an unmet accuracy means the estimate is discarded
     /// (TS 29.572 §6.1.6.2.7).
     pub const ASSURED: &str = "ASSURED";
+}
+
+/// `VelocityRequested` values (TS 29.572 §6.1.6.3.11,
+/// `TS29572_Nlmf_Location.yaml` `VelocityRequested`), #2471.
+pub mod velocity_requested {
+    /// The consumer does not ask for a velocity estimate.
+    pub const VELOCITY_IS_NOT_REQUESTED: &str = "VELOCITY_IS_NOT_REQUESTED";
+    /// The consumer asks for a velocity estimate.
+    pub const VELOCITY_IS_REQUESTED: &str = "VELOCITY_IS_REQUESTED";
+}
+
+impl InputData {
+    /// Whether this request asks for a `velocityEstimate`: true only for
+    /// `velocityRequested` = `VELOCITY_IS_REQUESTED` (#2471).
+    ///
+    /// The yaml enumeration is open (`anyOf` with a free string), so a value
+    /// this LMF does not know is not refused. It is read as not requested,
+    /// like an absent member, which is the usual handling of an unknown
+    /// value of an extensible enumeration.
+    pub fn velocity_is_requested(&self) -> bool {
+        self.velocity_requested.as_deref() == Some(velocity_requested::VELOCITY_IS_REQUESTED)
+    }
 }
 
 /// Derive a TS 29.572 `VelocityEstimate` (§6.1.6.2.17), as a
