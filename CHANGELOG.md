@@ -56,8 +56,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `velocityType`, must stop doing so.
 
 ### Added
-- **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438, part C3a of
-  NextgCoreLab/nextgsim#469). A new NF, `nextgcore-senfd`, off by default: no compose or Helm
+- **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438 → PR #2478, part C3a
+  of NextgCoreLab/nextgsim#469). A new NF, `nextgcore-senfd`, off by default: no compose or Helm
   profile runs it and no image is published yet. It registers with the NRF as nfType `SENF`
   (TS 23.137 §5.2.1), serves `/metrics` (`SENF_METRICS_PORT`, default 9090), applies the shared SBI
   security policy (OAuth2 audience `SENF`; a token scoped for another service is refused 403) and
