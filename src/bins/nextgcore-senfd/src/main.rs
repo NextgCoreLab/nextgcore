@@ -48,7 +48,8 @@ mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 
 /// The largest request body senfd accepts; a larger one is refused with 413
-/// `PAYLOAD_TOO_LARGE` before any handler runs (nextgsim#469 plan §5 "Bodies").
+/// `MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1, #2481) before any handler
+/// runs (nextgsim#469 plan §5 "Bodies").
 /// A SEN2 report of the plan's 64 detections is well under it.
 pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 

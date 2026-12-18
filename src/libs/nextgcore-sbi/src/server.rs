@@ -29,10 +29,15 @@ use crate::tls;
 use crate::types::{NfType, UriScheme};
 
 /// Default maximum size, in bytes, of a request body the server will buffer
-/// before rejecting with 413 Payload Too Large. 1 MiB comfortably covers
+/// before rejecting with 413 Content Too Large. 1 MiB comfortably covers
 /// every JSON / multipart SBI body (TS 29.500) while bounding the memory a
 /// single request can pin, closing the unbounded-`collect()` DoS.
 pub const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
+
+/// The ProblemDetails `cause` of the server's 413 for a body over
+/// `max_request_body_size`: TS 29.500 Table 5.2.7.2-1 gives
+/// `MAX_JSON_SIZE_EXCEEDED` for 413 Content Too Large (#2481).
+pub const MAX_JSON_SIZE_EXCEEDED: &str = "MAX_JSON_SIZE_EXCEEDED";
 
 /// Default cap on concurrent HTTP/2 streams per connection. Bounds the number
 /// of in-flight requests one peer can open and the per-connection state the
@@ -803,12 +808,14 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                     }
                     Err(ConvertRequestError::BodyTooLarge) => {
                         let body = serde_json::json!({
-                            "title": "Payload Too Large",
+                            // TS 29.500 Table 5.2.7.2-1: 413 Content Too Large,
+                            // cause MAX_JSON_SIZE_EXCEEDED (#2481).
+                            "title": "Content Too Large",
                             "status": 413,
                             "detail": format!(
                                 "request body exceeds the maximum of {max_body} bytes"
                             ),
-                            "cause": "PAYLOAD_TOO_LARGE",
+                            "cause": MAX_JSON_SIZE_EXCEEDED,
                         })
                         .to_string();
                         let resp = SbiResponse::with_status(413)
@@ -1277,7 +1284,7 @@ async fn convert_request(
             {
                 log::warn!(
                     "cid={correlation_id} method={method} path={logged_uri} \
-                     reason=PAYLOAD_TOO_LARGE: body exceeds {max_body_size}-byte limit"
+                     reason=MAX_JSON_SIZE_EXCEEDED: body exceeds {max_body_size}-byte limit"
                 );
                 return Err(ConvertRequestError::BodyTooLarge);
             }
@@ -2860,6 +2867,52 @@ mod tests {
         assert_eq!(ok.status, 200);
 
         server.stop().await.expect("value expected");
+    }
+
+    /// #2481: the 413 for an oversize body carries the TS 29.500 Table 5.2.7.2-1
+    /// cause `MAX_JSON_SIZE_EXCEEDED`, title "Content Too Large", as a
+    /// ProblemDetails, and the handler never runs.
+    #[tokio::test]
+    async fn the_413_cause_is_max_json_size_exceeded_2481() {
+        use crate::client::SbiClient;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_handler = ran.clone();
+        let config = SbiServerConfig::default().with_max_request_body_size(64);
+        let (server, port) = start_test_server(config, move |_req: SbiRequest| {
+            let ran = ran_in_handler.clone();
+            async move {
+                ran.store(true, Ordering::SeqCst);
+                SbiResponse::ok()
+            }
+        })
+        .await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+
+        let json = serde_json::json!({ "pad": "x".repeat(1_000) }).to_string();
+        let response = client
+            .send_request(SbiRequest::post("/ntest/v1/echo").with_body(&json, "application/json"))
+            .await
+            .expect("an answer");
+        assert_eq!(response.status, 413);
+        let body: serde_json::Value =
+            serde_json::from_str(response.http.content.as_deref().expect("a body"))
+                .expect("ProblemDetails JSON");
+        assert_eq!(body["cause"], "MAX_JSON_SIZE_EXCEEDED", "{body}");
+        assert_eq!(body["cause"], MAX_JSON_SIZE_EXCEEDED);
+        assert_eq!(body["status"], 413, "{body}");
+        assert_eq!(body["title"], "Content Too Large", "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("64 bytes")),
+            "{body}"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "the handler must not run");
+
+        server.stop().await.expect("stop");
     }
 
     /// #1334: every request the server answers is counted for `/metrics` by service,
