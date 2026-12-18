@@ -12,6 +12,11 @@
 #   boundaries                   1172.23.0.5 and 10.172.23.0.5 stay; a binary
 #                                file stays
 #   re-render on another NET     a file gone from the source goes from DEST
+#   re-render under running NFs  each mkdir: directory is the same directory
+#                                (inode) and emptied, so a volume mounted on it
+#                                stays mounted (#2463); a changed source is
+#                                re-rendered; a stray file goes; a file where a
+#                                mkdir: directory goes becomes the directory
 #   two groups (--)              both filled
 #   FROM=TO moves (d443a's dn)   configs/demo-d443a with 172.23.0 and 10.60.0
 #                                moved: neither left, each file its source with
@@ -19,7 +24,8 @@
 #                                once; a move onto itself is none (byte for byte)
 #   refused                      NET not a.b.c; a missing source (DEST kept);
 #                                a missing DEST; FROM=TO not a.b.c=d.e.f; a /24
-#                                moved twice; two /24s moved onto one
+#                                moved twice; two /24s moved onto one;
+#                                mkdir:DIR not one path component (DEST kept)
 # Needs bash (3.2 or later) and coreutils or BSD userland only.
 # shellcheck disable=SC2016,SC2034,SC2329  # check() evals its single-quoted conditions
 set -uo pipefail
@@ -85,6 +91,26 @@ rm "${T}/src/blob.bin"
 render 10.77.4 "${T}/e" "${T}/src"
 check "re-rendered on 10.77.4: the file gone from the source is gone, the rest moved" \
   '[[ ${rc} == 0 && ! -e ${T}/e/blob.bin ]] && grep -q "^d: 10.77.4.0/24$" "${T}/e/edge.yaml"'
+
+inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
+fresh m
+printf 'nrf: 172.23.0.10\n' >"${T}/src/m.yaml"
+render 10.77.3 "${T}/m" mkdir:certs mkdir:hnet mkdir:cca-trusted "${T}/src/m.yaml"
+i1="$(inode "${T}/m/certs") $(inode "${T}/m/hnet") $(inode "${T}/m/cca-trusted")"
+touch "${T}/m/certs/stray.crt" "${T}/m/stray.yaml"; rm -rf "${T}/m/hnet"; touch "${T}/m/hnet"
+printf 'nrf: 172.23.0.11\n' >"${T}/src/m.yaml"
+render 10.77.3 "${T}/m" mkdir:certs mkdir:hnet mkdir:cca-trusted "${T}/src/m.yaml"
+i2="$(inode "${T}/m/certs") $(inode "${T}/m/hnet") $(inode "${T}/m/cca-trusted")"
+check "re-render: certs/ and cca-trusted/ the same directories (inode), so their mounts stay (#2463)" \
+  '[[ ${rc} == 0 && "${i1%% *}" == "${i2%% *}" && "${i1##* }" == "${i2##* }" ]]'
+check "re-render: the mkdir: directories emptied, a stray file gone, a file at hnet made the directory" \
+  '[[ -z "$(ls -A "${T}/m/certs")" && ! -e ${T}/m/stray.yaml && -d ${T}/m/hnet && -z "$(ls -A "${T}/m/hnet")" ]]'
+check "re-render: a changed source re-rendered" '[[ "$(cat "${T}/m/m.yaml")" == "nrf: 10.77.3.11" ]]'
+for m in mkdir:a/b mkdir:.. mkdir:. mkdir: mkdir:/certs; do
+  render 10.77.3 "${T}/m" "${m}" "${T}/src/m.yaml"
+  check "${m}: refused, DEST kept" \
+    '[[ ${rc} == 1 && -f ${T}/m/m.yaml ]] && grep -qF "'"'"'${m}'"'"': DIR is one path component" "${T}/err"'
+done
 
 fresh g1; fresh g2
 render 10.77.3 "${T}/g1" "${HERE}/configs/5gc/amf.yaml" -- "${T}/g2" mkdir:certs "${HERE}/configs/5gc/smf.yaml"
