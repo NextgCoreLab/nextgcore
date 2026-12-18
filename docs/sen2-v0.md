@@ -132,7 +132,7 @@ A **directive** (§5), the same shape every SEN2 success response has:
   `409 SETUP_REQUIRED`. A senfd restart loses every session, with the
   same result.
 - senfd holds at most 32 sessions. A setup for a 33rd `seneId` gets
-  `503 INSUFFICIENT_RESOURCES`.
+  `500 INSUFFICIENT_RESOURCES` (the TS 29.500 Table 5.2.7.2-1 pairing).
 - senfd may restrict which `seneId`s may set up (configuration). A
   refused `seneId` gets `403 SENE_NOT_ALLOWED`.
 
@@ -207,7 +207,9 @@ answer. A refused report changes no state: no `seq` is consumed, the
 tracker sees nothing, and only the refusal counter
 `senf_sen2_rejected_total{cause}` moves.
 
-1. Body size ≤ 64 KiB (the SBI server, before parsing): `413 PAYLOAD_TOO_LARGE`.
+1. Body size ≤ 64 KiB (the SBI server, before parsing): `413
+   MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1; the shared server
+   says `PAYLOAD_TOO_LARGE` until #2481 is fixed).
 2. Security policy: `401` / `403` (§6).
 3. JSON syntax, member types, mandatory and conditional members
    (`sigmas.dopplerMps` if and only if `dopplerMps`), string patterns
@@ -222,7 +224,7 @@ tracker sees nothing, and only the refusal counter
 
 A setup is checked in the same order, with steps 1-4 and then: the
 `seneId` allow-list (`403 SENE_NOT_ALLOWED`), the value ranges of §3.1
-(`400 VALUE_OUT_OF_RANGE`) and the session cap (`503
+(`400 VALUE_OUT_OF_RANGE`) and the session cap (`500
 INSUFFICIENT_RESOURCES`, only for a `seneId` with no session).
 
 An accepted report gets `200` with the directive. senfd holds it in a
@@ -283,7 +285,11 @@ senfd stays strict about what it receives, for the privacy reason in §1.
 Error bodies are TS 29.571 `ProblemDetails` with `cause` always set.
 `status`, `cause` and each `invalidParams[].param` (an RFC 6901 JSON
 pointer into the request) are pinned by this page; `title` and `detail`
-are human text that a client must not parse:
+are human text that a client must not parse. `INVALID_MSG_FORMAT`,
+`MAX_JSON_SIZE_EXCEEDED` and `INSUFFICIENT_RESOURCES` are TS 29.500
+Table 5.2.7.2-1 causes with that table's status codes (`29500-j70.txt`
+l.4820, l.4837). The other causes are SEN2's own, as non-normative as
+the rest of this page:
 
 ```json
 {
@@ -307,9 +313,9 @@ are human text that a client must not parse:
 | 403 | `insufficient_scope` / (policy) | Wrong audience or scope | Fix configuration; bounded retry |
 | 403 | `SENE_NOT_ALLOWED` | Setup from a `seneId` senfd refuses | Bounded retry of the setup |
 | 409 | `SETUP_REQUIRED` | Report with no live session (never set up, expired, senfd restarted) | Send a setup; `seq` restarts at 0 |
-| 413 | `PAYLOAD_TOO_LARGE` | Body over 64 KiB | Drop the report |
+| 413 | `MAX_JSON_SIZE_EXCEEDED` | Body over 64 KiB (`PAYLOAD_TOO_LARGE` until #2481) | Drop the report |
 | 429 | `REPORT_RATE_EXCEEDED` | Over the rate in §7; `Retry-After: 1` | Drop the report (sensing data is perishable), resume at the next period |
-| 503 | `INSUFFICIENT_RESOURCES` | Setup beyond 32 sessions | Bounded retry of the setup |
+| 500 | `INSUFFICIENT_RESOURCES` | Setup beyond 32 sessions | Bounded retry of the setup |
 
 Unreachable senfd, a timeout or a `5xx`: the gNB drops the report,
 never queues it, and retries the setup with bounded exponential backoff
@@ -319,13 +325,13 @@ never queues it, and retries the setup with bounded exponential backoff
 
 | Limit | Value | Over the limit |
 |---|---|---|
-| Request body | 64 KiB | `413 PAYLOAD_TOO_LARGE` |
+| Request body | 64 KiB | `413 MAX_JSON_SIZE_EXCEEDED` |
 | Detections per report | 64 (or `PARAMS.maxDetections`, which the gNB applies) | `400 TOO_MANY_DETECTIONS` above 64 |
 | Requests per SenE | 20 per second: a token bucket of 20, refilled at 20/s, shared by setup and reports | `429 REPORT_RATE_EXCEEDED` |
 | `tracks` per report | 64 | `400 VALUE_OUT_OF_RANGE` |
 | Clock skew | 5 000 ms | `400 CLOCK_SKEW` |
 | Reorder buffer | 200 ms | `200`, dropped and counted as late |
-| Sessions | 32 | `503 INSUFFICIENT_RESOURCES` |
+| Sessions | 32 | `500 INSUFFICIENT_RESOURCES` |
 | Session idle expiry | `max(10 000, 3 × reportPeriodMs)` ms | next report: `409 SETUP_REQUIRED` |
 | Commands per directive | 8 | (senfd never sends more) |
 | `reportPeriodMs` | [50, 60 000] | (senfd never sends outside it) |
