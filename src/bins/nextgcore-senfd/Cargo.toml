@@ -29,6 +29,7 @@ serde_yaml.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 nextgcore-sbi = { workspace = true, features = ["test-support"] }

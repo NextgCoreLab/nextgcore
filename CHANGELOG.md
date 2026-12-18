@@ -74,6 +74,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and the non-normative SEN2 stand-in (TS 23.137 §4.3.2 leaves SEN2 to RAN WG3) follow. The
   `demo-d442a-senf-tracking` feature registers the `d442a-senf-tracking` demo (modes `honest`,
   `per-sene`, `static-selection`, `hold`, `one-of-one`) and gates only the demo's own behaviour.
+- **senfd: `Nsenf_SensingService` subscriptions** (#2438, part C3b1 of NextgCoreLab/nextgsim#469).
+  - **Operations:** Subscribe (`POST /nsenf-sensing/v1/subscriptions`, 201 and `Location`), Modify
+    (`PUT …/{id}`) and Unsubscribe (`DELETE …/{id}`), as TS 23.137 §7.3.2 describes.
+  - **Validation:** each request is checked against the parameters of Table 5.4.2-1: sensing type,
+    a TS 29.572 polygon target area, the sensing time window, reporting mode (one-time, periodic, or
+    event-triggered on object entering or leaving an area), and SPP. A refusal is a 400 with the
+    TS 29.500 cause and the offending member.
+  - **AF authorisation (§5.1.2):** modelled on the example in Table 5.1.2-1 and read from
+    `senf.af_authorization`. It covers AF ID, sensing types, allowed and not-allowed areas, time
+    period, notification hosts and optional token subjects. Each failed check is a 403 with its own
+    cause. **With no entry, no AF is authorised**, and a malformed entry fails start-up.
+  - **Ownership and limits:** a subscription id is 64 random bits. Only the token subject that
+    created a subscription may modify or delete it, and its `afId` cannot change. senfd holds at
+    most 16 subscriptions.
+  - **NRF and metrics:** the NRF profile now advertises `nsenf-sensing` with the listener's scheme
+    (#1791). `/metrics` adds `senf_nsenf_subscriptions` and `senf_nsenf_rejected_total{cause}`.
+  - **Not yet:** Notify is not sent; that is the next part. The JSON is non-normative, because no
+    Stage 3 defines Nsenf.
 
 ### Demos (feature-gated, off by default)
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's

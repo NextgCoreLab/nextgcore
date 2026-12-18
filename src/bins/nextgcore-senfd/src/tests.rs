@@ -1,8 +1,10 @@
-//! senfd skeleton tests (nextgsim#469 C3a, #2438).
+//! senfd tests (nextgsim#469 C3a and C3b, #2438).
 
 use super::*;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
-use nextgcore_sbi::test_support::oauth2::{es256_access_token, jwks_for, TEST_NRF_KID};
+use nextgcore_sbi::test_support::oauth2::{
+    es256_access_token, es256_access_token_for, jwks_for, TEST_NRF_KID,
+};
 
 /// #1795: the listener `main` builds follows the SBI security profile, with
 /// SENF as the token audience under `production`.
@@ -64,7 +66,9 @@ fn config_root_tolerates_a_missing_file_and_refuses_a_broken_one() {
 
 /// A senfd listener on a fresh loopback port, built by `main`'s own functions
 /// (`base_listener_config`, then `apply_oauth2_enforcement` when `jwks` is
-/// given, with that JWKS inline instead of the NRF's), serving `main`'s handler.
+/// given, with that JWKS inline instead of the NRF's), serving `main`'s handler
+/// over an Nsenf with the test AF authorisation and the clock at
+/// 2026-12-18T12:00:00Z.
 async fn listener(jwks: Option<serde_json::Value>) -> (SbiServer, SbiClient) {
     let (tcp, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
     let mut cfg = base_listener_config(addr);
@@ -73,8 +77,9 @@ async fn listener(jwks: Option<serde_json::Value>) -> (SbiServer, SbiClient) {
         cfg.oauth2_jwks = Some(jwks);
     }
     let server = SbiServer::on_listener(cfg, tcp);
+    let nsenf = test_nsenf();
     server
-        .start(senf_sbi_request_handler)
+        .start(move |r| senf_sbi_request_handler(nsenf.clone(), r))
         .await
         .expect("senfd listener starts");
     let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", addr.port()));
@@ -97,8 +102,15 @@ async fn send(client: &SbiClient, path: &str, bearer: Option<&str>) -> u16 {
         .status
 }
 
+fn test_nsenf() -> Arc<nsenf::Nsenf> {
+    Arc::new(nsenf::Nsenf::new(
+        authz::tests::authorizer(),
+        Arc::new(|| subscription::tests::NOW_S),
+    ))
+}
+
 /// The body cap: one byte over 64 KiB is refused 413 before any handler; a body
-/// of exactly 64 KiB reaches the handler (404 here: no resource yet).
+/// of exactly 64 KiB reaches the handler (400 here: it is not JSON).
 #[tokio::test]
 async fn a_body_over_64_kib_is_refused_413() {
     let (server, client) = listener(None).await;
@@ -128,7 +140,7 @@ async fn a_body_over_64_kib_is_refused_413() {
         ))
         .await
         .expect("answered");
-    assert_eq!(at.status, 404, "the cap is inclusive");
+    assert_eq!(at.status, 400, "the cap is inclusive");
     server.stop().await.unwrap();
 }
 
@@ -137,7 +149,8 @@ async fn a_body_over_64_kib_is_refused_413() {
 /// - a token minted for another producer: 403;
 /// - a SENF token whose scope is another service: 403 (`insufficient_scope`);
 ///   so an Nsenf token cannot drive SEN2, nor a SEN2 token Nsenf;
-/// - a SENF token for the path's own service passes (404 here: no resource yet).
+/// - a SENF token for the path's own service passes: 400 on Nsenf (the probe
+///   body is not JSON), 404 on the paths not served yet.
 ///
 /// Probed on the future Nsenf and SEN2 paths and on an unknown one, since the
 /// gate is in front of every route.
@@ -145,11 +158,16 @@ async fn a_body_over_64_kib_is_refused_413() {
 async fn under_oauth2_no_token_is_401_and_a_wrong_audience_or_scope_403_on_every_path() {
     let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).expect("test key");
     let (server, client) = listener(Some(jwks_for(&sk, TEST_NRF_KID))).await;
-    for (path, service, other) in [
-        ("/nsenf-sensing/v1/subscriptions", "nsenf-sensing", "sen2"),
-        ("/sen2/v0/setup", "sen2", "nsenf-sensing"),
-        ("/sen2/v0/reports", "sen2", "nsenf-sensing"),
-        ("/no/such/path", "no", "nsenf-sensing"),
+    for (path, service, other, through) in [
+        (
+            "/nsenf-sensing/v1/subscriptions",
+            "nsenf-sensing",
+            "sen2",
+            400,
+        ),
+        ("/sen2/v0/setup", "sen2", "nsenf-sensing", 404),
+        ("/sen2/v0/reports", "sen2", "nsenf-sensing", 404),
+        ("/no/such/path", "no", "nsenf-sensing", 404),
     ] {
         let token = |aud: &str, scope: &str| es256_access_token(&sk, TEST_NRF_KID, aud, scope);
         assert_eq!(send(&client, path, None).await, 401, "{path}: no token");
@@ -173,16 +191,96 @@ async fn under_oauth2_no_token_is_401_and_a_wrong_audience_or_scope_403_on_every
         let right = token("SENF", service);
         assert_eq!(
             send(&client, path, Some(&right)).await,
-            404,
+            through,
             "{path}: through the gate"
         );
     }
     server.stop().await.unwrap();
 }
 
-/// Every path answers 404 with a problem body while no service is served.
+/// The handler routes Nsenf and answers 404 for every other path.
 #[tokio::test]
-async fn the_skeleton_serves_no_resource_yet() {
-    let resp = senf_sbi_request_handler(SbiRequest::get("/nsenf-sensing/v1/subscriptions")).await;
-    assert_eq!(resp.status, 404);
+async fn the_handler_routes_nsenf_and_answers_404_elsewhere() {
+    let n = test_nsenf();
+    let created = senf_sbi_request_handler(
+        n.clone(),
+        SbiRequest::post(nsenf::COLLECTION)
+            .with_body(subscription::tests::s_p().to_string(), "application/json"),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    for path in ["/sen2/v0/setup", "/nsenf-sensing/v2/subscriptions", "/"] {
+        let r = senf_sbi_request_handler(n.clone(), SbiRequest::post(path)).await;
+        assert_eq!(r.status, 404, "{path}");
+    }
+}
+
+/// End to end under OAuth2: the token subject the server verified owns the
+/// subscription. Another AF instance's valid token cannot delete it; the
+/// creator's can. A token-bound AF (`af-detect-only`) is refused under any
+/// other subject.
+#[tokio::test]
+async fn under_oauth2_the_verified_token_subject_owns_the_subscription() {
+    let sk = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).expect("test key");
+    let (server, client) = listener(Some(jwks_for(&sk, TEST_NRF_KID))).await;
+    let token = |sub: &str| es256_access_token_for(&sk, TEST_NRF_KID, "SENF", "nsenf-sensing", sub);
+    let bearer = |r: SbiRequest, t: &str| r.with_header("Authorization", format!("Bearer {t}"));
+    let body = subscription::tests::s_p().to_string();
+    let created = client
+        .send_request(bearer(
+            SbiRequest::post(nsenf::COLLECTION).with_body(body, "application/json"),
+            &token("af-instance-a"),
+        ))
+        .await
+        .expect("answered");
+    assert_eq!(created.status, 201, "{:?}", created.http.content);
+    let loc = created
+        .http
+        .get_header("Location")
+        .expect("Location")
+        .clone();
+    let by_b = client
+        .send_request(bearer(SbiRequest::delete(&loc), &token("af-instance-b")))
+        .await
+        .expect("answered");
+    assert_eq!(by_b.status, 403);
+    assert!(by_b
+        .http
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("NOT_SUBSCRIPTION_OWNER"));
+    let by_a = client
+        .send_request(bearer(SbiRequest::delete(&loc), &token("af-instance-a")))
+        .await
+        .expect("answered");
+    assert_eq!(by_a.status, 204);
+
+    let mut bound = subscription::tests::s_p();
+    bound["afId"] = serde_json::json!("af-detect-only");
+    bound["sensingType"] = serde_json::json!("OBJECT_DETECTION");
+    bound["notificationTargetAddress"] = serde_json::json!("http://af.local/n");
+    let post_bound = |t: String| {
+        bearer(
+            SbiRequest::post(nsenf::COLLECTION).with_body(bound.to_string(), "application/json"),
+            &t,
+        )
+    };
+    let refused = client
+        .send_request(post_bound(token("af-instance-a")))
+        .await
+        .expect("answered");
+    assert_eq!(refused.status, 403);
+    assert!(refused
+        .http
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("AF_NOT_ALLOWED"));
+    let admitted = client
+        .send_request(post_bound(token("5a1c0de0-0000-4000-8000-000000000001")))
+        .await
+        .expect("answered");
+    assert_eq!(admitted.status, 201);
+    server.stop().await.unwrap();
 }
