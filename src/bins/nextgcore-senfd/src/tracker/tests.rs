@@ -105,6 +105,58 @@ fn polar_conversion_follows_the_sen2_v0_conventions() {
     }
 }
 
+/// The sen2/v0 conventions fixture (#2486): for each case the tracker's polar
+/// model gives the expected measurement of the truth, the expected measurement
+/// converts back to the truth, and the fixture's Doppler sign is dr/dt
+/// (positive receding) of the truth velocity.
+#[test]
+fn the_polar_model_matches_the_sen2_v0_conventions_fixture() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sen2-v0/conventions/polar-doppler.json"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let enu = |o: &serde_json::Value| -> V3 {
+        [
+            o["e"].as_f64().unwrap(),
+            o["n"].as_f64().unwrap(),
+            o["u"].as_f64().unwrap(),
+        ]
+    };
+    let s = enu(&v["senePositionEnuM"]);
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 6, "{} cases", cases.len());
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let (p, vel, x) = (
+            enu(&c["positionEnuM"]),
+            enu(&c["velocityEnuMps"]),
+            &c["expected"],
+        );
+        let want = [
+            x["rangeM"].as_f64().unwrap(),
+            x["azDeg"].as_f64().unwrap(),
+            x["elDeg"].as_f64().unwrap(),
+        ];
+        let z = ekf::polar_of(&p, &s);
+        let got = [z[0], z[1].to_degrees(), z[2].to_degrees()];
+        for k in 0..3 {
+            assert!(close(got[k], want[k], 1e-6), "{name}: {got:?} vs {want:?}");
+        }
+        let back = ekf::enu_of(&[want[0], want[1].to_radians(), want[2].to_radians()], &s);
+        for k in 0..3 {
+            assert!(close(back[k], p[k], 1e-6), "{name}: {back:?} vs {p:?}");
+        }
+        let d = [p[0] - s[0], p[1] - s[1], p[2] - s[2]];
+        let rdot = (d[0] * vel[0] + d[1] * vel[1] + d[2] * vel[2]) / want[0];
+        assert!(
+            close(rdot, x["dopplerMps"].as_f64().unwrap(), 1e-6),
+            "{name}: dr/dt {rdot}"
+        );
+    }
+}
+
 /// The analytic Jacobian matches finite differences of the polar model.
 #[test]
 fn the_measurement_jacobian_matches_finite_differences() {

@@ -26,12 +26,12 @@ pub fn wrap_pi(a: f64) -> f64 {
 }
 
 /// The polar measurement of an ENU position seen from `sene`, as
-/// `[range m, azimuth rad, elevation rad]`.
+/// `[range m, azimuth rad in [−π, π), elevation rad]`.
 pub fn polar_of(pos: &V3, sene: &V3) -> V3 {
     let d = [pos[0] - sene[0], pos[1] - sene[1], pos[2] - sene[2]];
     let rho = (d[0] * d[0] + d[1] * d[1]).sqrt();
     let r = (rho * rho + d[2] * d[2]).sqrt();
-    [r, d[0].atan2(d[1]), d[2].atan2(rho)]
+    [r, wrap_pi(d[0].atan2(d[1])), d[2].atan2(rho)]
 }
 
 /// The ENU position of a polar measurement `[range m, az rad, el rad]` from
