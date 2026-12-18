@@ -115,7 +115,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
-- **senfd: SEN2 `/sen2/v0`, the gNB interface** (#2438 → PR #TBD, part C3c1 of NextgCoreLab/nextgsim#469).
+- **senfd: SEN2 `/sen2/v0`, the gNB interface** (#2438 → PR #2492, part C3c1 of NextgCoreLab/nextgsim#469).
   Non-normative, like the schema it serves (`docs/sen2-v0.md`): TS 23.137 §4.3.2 leaves SEN2 to RAN WG3.
   - **Routes:** `POST /sen2/v0/setup` and `POST /sen2/v0/reports`, checked in the page's §4.4 order.
     Every invalid fixture gets the status, cause and JSON pointer its manifest gives. A refused
