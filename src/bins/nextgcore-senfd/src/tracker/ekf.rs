@@ -138,23 +138,64 @@ pub fn innovation(est: &Estimate, z: &V3, r: &M3, sene: &V3) -> Option<Innovatio
     Some(Innovation { nu, s_inv, d2, h })
 }
 
-/// The estimate updated with an innovation, in Joseph form so the covariance
-/// stays symmetric positive definite.
-pub fn update(est: &Estimate, inn: &Innovation, r: &M3) -> Estimate {
-    let ht = linalg::t(&inn.h);
-    let k = linalg::mul(&linalg::mul(&est.p, &ht), &inn.s_inv); // 6×3
-    let dx = linalg::mul_v(&k, &inn.nu);
-    let mut x = est.x;
-    for i in 0..6 {
-        x[i] += dx[i];
+/// The most Gauss-Newton steps of the iterated update.
+pub const MAX_ITERATIONS: usize = 10;
+
+/// The estimate updated with measurement `z` (noise `r`) from `sene`, whose
+/// innovation against `est` is `inn`.
+///
+/// The update is the **iterated** EKF (Gauss-Newton on the polar model): it
+/// relinearises at the updated state until the step is below a micrometre,
+/// at most [`MAX_ITERATIONS`] times. One linearisation at the prediction is not
+/// enough while a track is young: with a 5 m/s velocity prior a 10 m/s object
+/// lands ~10 m from its prediction, and a single polar linearisation there
+/// misplaces the update by metres, so the next detection falls outside the
+/// gate. The covariance is the Joseph form at the final linearisation.
+pub fn update(est: &Estimate, inn: &Innovation, z: &V3, r: &M3, sene: &V3) -> Estimate {
+    let (mut h, mut s_inv) = (inn.h, inn.s_inv);
+    let mut xi = est.x;
+    let mut k = [[0.0; 3]; 6];
+    for _ in 0..MAX_ITERATIONS {
+        k = linalg::mul(&linalg::mul(&est.p, &linalg::t(&h)), &s_inv); // 6×3
+                                                                       // z − h(xᵢ) − Hᵢ (x̂ − xᵢ)
+        let zp = polar_of(&[xi[0], xi[1], xi[2]], sene);
+        let mut dxp = [0.0; 6];
+        for n in 0..6 {
+            dxp[n] = est.x[n] - xi[n];
+        }
+        let hd = linalg::mul_v(&h, &dxp);
+        let nu = [
+            z[0] - zp[0] - hd[0],
+            wrap_pi(z[1] - zp[1]) - hd[1],
+            z[2] - zp[2] - hd[2],
+        ];
+        let dx = linalg::mul_v(&k, &nu);
+        let mut next = est.x;
+        for n in 0..6 {
+            next[n] += dx[n];
+        }
+        let step = (0..3).map(|n| (next[n] - xi[n]).abs()).fold(0.0, f64::max);
+        xi = next;
+        if step < 1e-6 {
+            break;
+        }
+        // Relinearise at the new state; if that is impossible (straight above
+        // the SenE, singular S), keep the step just taken.
+        let Some(hn) = jacobian(&xi, sene) else { break };
+        let sn = linalg::add(&linalg::mul(&linalg::mul(&hn, &est.p), &linalg::t(&hn)), r);
+        let Some(sn_inv) = linalg::inv3(&linalg::symmetrize(&sn)) else {
+            break;
+        };
+        h = hn;
+        s_inv = sn_inv;
     }
-    let i_kh = linalg::sub(&linalg::identity::<6>(), &linalg::mul(&k, &inn.h));
+    let i_kh = linalg::sub(&linalg::identity::<6>(), &linalg::mul(&k, &h));
     let p = linalg::add(
         &linalg::mul(&linalg::mul(&i_kh, &est.p), &linalg::t(&i_kh)),
         &linalg::mul(&linalg::mul(&k, r), &linalg::t(&k)),
     );
     Estimate {
-        x,
+        x: xi,
         p: linalg::symmetrize(&p),
     }
 }

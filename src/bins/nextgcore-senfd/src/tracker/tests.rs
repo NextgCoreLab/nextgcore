@@ -122,7 +122,7 @@ fn the_measurement_jacobian_matches_finite_differences() {
         let z = ekf::polar_of(&p2, &s);
         let inn = ekf::innovation(&est, &z, &r, &s).expect("not overhead");
         // The update with a tiny R and P = I moves x by ≈ Hᵀ(HHᵀ)⁻¹ ν = δ.
-        let upd = ekf::update(&est, &inn, &r);
+        let upd = ekf::update(&est, &inn, &z, &r, &s);
         for k in 0..3 {
             let want = est.x[k] + if k == axis { 1e-4 } else { 0.0 };
             assert!(
@@ -216,6 +216,39 @@ fn confirmation_is_three_of_four_opportunities() {
         assert_eq!(tr.track_count(), usize::from(k < 2), "report {k}");
     }
     assert_eq!(tr.stats().tracks_confirmed, 0);
+}
+
+/// An object flying past due south of a SenE, where the bearing wraps from
+/// −180° to 180°: the azimuth innovation wraps too, so one track follows it.
+#[test]
+fn the_azimuth_innovation_wraps_due_south_of_a_sene() {
+    let s = sene("s", [0.0, 0.0, 10.0], 90.0);
+    let mut tr = Tracker::new(TrackerConfig::default());
+    for k in 0..=40u64 {
+        let truth = [-20.0 + k as f64, -40.0, 30.0];
+        let out = tr.process(&report(&s, k, T0 + 1000 * k, vec![det(&s, truth, None)]));
+        assert!(out.lost.is_empty(), "k {k}: lost");
+    }
+    assert_eq!(tr.stats().tracks_started, 1, "{:?}", tr.stats());
+    assert_eq!(tr.objects(T0 + 40_000).len(), 1);
+}
+
+/// A new track's velocity is unknown (σ 5 m/s per axis), so an object at
+/// 10 m/s is confirmed on its first three detections, one second apart.
+#[test]
+fn a_fast_object_is_confirmed_on_its_first_three_detections() {
+    let w = west();
+    let mut tr = Tracker::new(TrackerConfig::default());
+    let mut confirmed = Vec::new();
+    for k in 0..3u64 {
+        let truth = [10.0 + 10.0 * k as f64, 0.0, 30.0];
+        confirmed.extend(
+            tr.process(&report(&w, k, T0 + 1000 * k, vec![det(&w, truth, None)]))
+                .confirmed,
+        );
+    }
+    assert_eq!(confirmed, vec![1], "{:?}", tr.stats());
+    assert_eq!(tr.stats().tracks_started, 1);
 }
 
 /// A report from a SenE whose range does not cover the track is no

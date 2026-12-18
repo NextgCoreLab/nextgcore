@@ -343,7 +343,7 @@ impl Tracker {
                 let (i, j) = (rows[ri], cols[ci]);
                 if let Some(inn) = &inns[ri][ci] {
                     let tr = &mut self.tracks[i];
-                    tr.est = ekf::update(&tr.est, inn, &meas[j].1);
+                    tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
                     tr.last_hit_ms = t;
                     hit[i] = true;
                     used[j] = true;
