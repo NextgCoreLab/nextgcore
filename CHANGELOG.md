@@ -35,6 +35,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   demo, so a UPF config with any `demo.<key>` entry, or a config that is not YAML but has a
   top-level `demo:` key, now fails startup with a named error; before, upfd ignored the file. No
   shipped UPF or PGW-U config has a `demo:` block.
+- **upfd reads `UPF_MAX_SESSIONS` when `--max-sessions` is not given** (nextgsim#476). The flag
+  still wins; with neither, the ceiling is 1024 as before. A value that is not a non-negative
+  integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
+  it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
+  ignore.
 - **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
   subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
   29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
@@ -52,8 +57,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   unusable reading falls back to occupancy and counts in `upf_d443f_lci_fallback_total{why}`) or
   the occupancy alone (`sessions`), with a Load Control Sequence Number of its own that changes only
   with the metric (TS 29.244 §6.2.3.3.2.1), logged at INFO (`LCI metric=<m> lci_seq=<s>`) and
-  exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` ceiling. With the
-  block off, the heartbeat is the `compute-aware-upf` one, byte for byte.
+  exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` (or
+  `UPF_MAX_SESSIONS`) ceiling. With the block off, the heartbeat is the `compute-aware-upf` one,
+  byte for byte.
 - **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd

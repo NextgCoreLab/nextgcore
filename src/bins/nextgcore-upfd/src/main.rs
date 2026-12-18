@@ -124,9 +124,13 @@ struct Args {
     #[arg(long, default_value = "16")]
     tun_prefix: u8,
 
-    /// Maximum number of sessions
-    #[arg(long, default_value = "1024")]
-    max_sessions: usize,
+    /// Maximum number of sessions [default: 1024]. The load this UPF reports (Load
+    /// Control Information, NRF `load`) is the session count as a percentage of it;
+    /// 0 means no ceiling, and the load is then the raw session count.
+    /// `UPF_MAX_SESSIONS` is read when the flag is not given (nextgsim#476: a
+    /// wrapper that execs a fixed command line can still set it).
+    #[arg(long)]
+    max_sessions: Option<usize>,
 
     /// Disable data plane (TUN device) - useful for control plane testing
     #[arg(long, default_value = "false")]
@@ -225,6 +229,34 @@ fn allowed_peers_setting(
         flag.to_string()
     };
     nextgcore_pfcp::peer_policy::PeerAllowlist::parse(&list)
+}
+
+/// `--max-sessions` when it is not given and `UPF_MAX_SESSIONS` is unset or empty.
+const DEFAULT_MAX_SESSIONS: usize = 1024;
+
+/// The session ceiling (nextgsim#476): `--max-sessions`, else `UPF_MAX_SESSIONS`, else
+/// [`DEFAULT_MAX_SESSIONS`], with where it came from. An env value that is not a
+/// non-negative integer is an error, so the UPF refuses to start rather than run
+/// with a ceiling it was not given, as the sibling settings (`UPF_NAT_EXCLUDE`,
+/// `UPF_PFCP_ALLOWED_PEERS`, `UPF_SESSION_METRICS`) do.
+fn max_sessions_setting(
+    flag: Option<usize>,
+    env: Option<String>,
+) -> Result<(usize, &'static str), String> {
+    if let Some(n) = flag {
+        return Ok((n, "--max-sessions"));
+    }
+    match env.as_deref().map(str::trim) {
+        None | Some("") => Ok((DEFAULT_MAX_SESSIONS, "default")),
+        Some(v) => v
+            .parse::<usize>()
+            .map(|n| (n, "UPF_MAX_SESSIONS"))
+            .map_err(|e| {
+                format!(
+                    "UPF_MAX_SESSIONS={v:?} is not a session count (a non-negative integer): {e}"
+                )
+            }),
+    }
 }
 
 /// Global shutdown flag
@@ -354,6 +386,11 @@ async fn main() -> Result<()> {
         return Err(nextgcore_core::signal::kill_unsupported().into());
     }
 
+    // nextgsim#476: the session ceiling, resolved once, before anything that reads it.
+    let (max_sessions, max_sessions_from) =
+        max_sessions_setting(args.max_sessions, std::env::var("UPF_MAX_SESSIONS").ok())
+            .map_err(|e| anyhow::anyhow!("Invalid --max-sessions / UPF_MAX_SESSIONS: {e}"))?;
+
     // #2322 (nextgsim#458): the config file's demo: block, checked against the
     // demos this build was compiled with (none), so a demo block fails start-up
     // with a named error instead of being ignored. Before the NRF registration
@@ -368,7 +405,7 @@ async fn main() -> Result<()> {
     demo_d443f::configure(
         nextgcore_demo::active_mode(demo_d443f::DEMO_KEY),
         &config_root,
-        args.max_sessions,
+        max_sessions,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
 
@@ -380,11 +417,8 @@ async fn main() -> Result<()> {
     demo_d443f::spawn_refresher(shutdown.clone());
 
     // Initialize UPF context
-    process::init(args.max_sessions);
-    log::info!(
-        "UPF context initialized (max_sessions={})",
-        args.max_sessions
-    );
+    process::init(max_sessions);
+    log::info!("UPF context initialized (max_sessions={max_sessions}, from {max_sessions_from})");
 
     // G2-2: opt-in NRF registration + heartbeat `/load` PATCH
     // (TS 29.510 §5.2.2.3.2). This is OFF by default: when `--nrf-uri` is
@@ -886,7 +920,11 @@ mod tests {
         assert_eq!(args.gtpu_addr, "127.0.0.4");
         assert_eq!(args.gtpu_port, 2152);
         assert_eq!(args.tun_ifname, "ogstun");
-        assert_eq!(args.max_sessions, 1024);
+        assert_eq!(args.max_sessions, None);
+        assert_eq!(
+            max_sessions_setting(args.max_sessions, None),
+            Ok((1024, "default"))
+        );
         assert!(!args.kill);
         assert!(!args.no_color);
     }
@@ -919,7 +957,67 @@ mod tests {
         assert_eq!(args.gtpu_addr, "10.0.0.2");
         assert_eq!(args.gtpu_port, 2153);
         assert_eq!(args.tun_ifname, "mytun");
-        assert_eq!(args.max_sessions, 2048);
+        assert_eq!(args.max_sessions, Some(2048));
+    }
+
+    /// nextgsim#476: the ceiling comes from `--max-sessions`, else `UPF_MAX_SESSIONS`,
+    /// else 1024; the flag wins over the environment.
+    #[test]
+    fn the_max_sessions_come_from_the_flag_then_the_environment_476() {
+        let flag = |argv: &[&str]| {
+            let mut v = vec!["nextgcore-upfd"];
+            v.extend_from_slice(argv);
+            Args::parse_from(v).max_sessions
+        };
+        // Flag only.
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "10"]), None),
+            Ok((10, "--max-sessions"))
+        );
+        // Environment only.
+        assert_eq!(
+            max_sessions_setting(flag(&[]), Some("10".into())),
+            Ok((10, "UPF_MAX_SESSIONS"))
+        );
+        assert_eq!(
+            max_sessions_setting(flag(&[]), Some(" 10 ".into())),
+            Ok((10, "UPF_MAX_SESSIONS"))
+        );
+        // Both: the flag wins, even over an env value that would not parse.
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "2048"]), Some("10".into())),
+            Ok((2048, "--max-sessions"))
+        );
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "10"]), Some("ten".into())),
+            Ok((10, "--max-sessions"))
+        );
+        // Neither, or an empty env value: the default.
+        assert_eq!(max_sessions_setting(None, None), Ok((1024, "default")));
+        assert_eq!(
+            max_sessions_setting(None, Some("  ".into())),
+            Ok((1024, "default"))
+        );
+        // 0 is no ceiling, from either source, as before.
+        assert_eq!(
+            max_sessions_setting(flag(&["--max-sessions", "0"]), None),
+            Ok((0, "--max-sessions"))
+        );
+        assert_eq!(
+            max_sessions_setting(None, Some("0".into())),
+            Ok((0, "UPF_MAX_SESSIONS"))
+        );
+    }
+
+    /// nextgsim#476: an env value that is not a session count refuses to start, naming
+    /// the variable and the value, as the sibling env settings do.
+    #[test]
+    fn an_invalid_upf_max_sessions_refuses_to_start_476() {
+        for bad in ["ten", "-1", "10.5", "1e3", "99999999999999999999999"] {
+            let err = max_sessions_setting(None, Some(bad.into())).unwrap_err();
+            assert!(err.contains("UPF_MAX_SESSIONS"), "{err}");
+            assert!(err.contains(&format!("{bad:?}")), "{err}");
+        }
     }
 
     #[test]
