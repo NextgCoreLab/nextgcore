@@ -1,0 +1,124 @@
+{
+  "description": "docs/sen2-v0.md §2: azDeg is the bearing from north, clockwise, in [-180, 180); elDeg is above the e-n plane; dopplerMps is dr/dt, positive receding. Each case gives a truth position and velocity (ENU metres, m/s) and the noise-free measurement a SenE at senePositionEnuM reports.",
+  "senePositionEnuM": {
+    "e": -60.0,
+    "n": 0.0,
+    "u": 10.0
+  },
+  "cases": [
+    {
+      "name": "north, receding",
+      "positionEnuM": {
+        "e": -60.0,
+        "n": 50.0,
+        "u": 10.0
+      },
+      "velocityEnuMps": {
+        "e": 0.0,
+        "n": 5.0,
+        "u": 0.0
+      },
+      "expected": {
+        "rangeM": 50.0,
+        "azDeg": 0.0,
+        "elDeg": 0.0,
+        "dopplerMps": 5.0
+      }
+    },
+    {
+      "name": "east, approaching",
+      "positionEnuM": {
+        "e": -20.0,
+        "n": 0.0,
+        "u": 10.0
+      },
+      "velocityEnuMps": {
+        "e": -3.0,
+        "n": 0.0,
+        "u": 0.0
+      },
+      "expected": {
+        "rangeM": 40.0,
+        "azDeg": 90.0,
+        "elDeg": 0.0,
+        "dopplerMps": -3.0
+      }
+    },
+    {
+      "name": "west and above, climbing",
+      "positionEnuM": {
+        "e": -90.0,
+        "n": 0.0,
+        "u": 50.0
+      },
+      "velocityEnuMps": {
+        "e": 0.0,
+        "n": 0.0,
+        "u": 2.0
+      },
+      "expected": {
+        "rangeM": 50.0,
+        "azDeg": -90.0,
+        "elDeg": 53.130102354,
+        "dopplerMps": 1.6
+      }
+    },
+    {
+      "name": "south-west, approaching",
+      "positionEnuM": {
+        "e": -90.0,
+        "n": -30.0,
+        "u": 10.0
+      },
+      "velocityEnuMps": {
+        "e": 3.0,
+        "n": 3.0,
+        "u": 0.0
+      },
+      "expected": {
+        "rangeM": 42.426406871,
+        "azDeg": -135.0,
+        "elDeg": 0.0,
+        "dopplerMps": -4.242640687
+      }
+    },
+    {
+      "name": "due south: bearing -180, not 180",
+      "positionEnuM": {
+        "e": -60.0,
+        "n": -40.0,
+        "u": 10.0
+      },
+      "velocityEnuMps": {
+        "e": 0.0,
+        "n": 0.0,
+        "u": 0.0
+      },
+      "expected": {
+        "rangeM": 40.0,
+        "azDeg": -180.0,
+        "elDeg": 0.0,
+        "dopplerMps": 0.0
+      }
+    },
+    {
+      "name": "north-east, moving across (zero Doppler)",
+      "positionEnuM": {
+        "e": -30.0,
+        "n": 30.0,
+        "u": 10.0
+      },
+      "velocityEnuMps": {
+        "e": 1.0,
+        "n": -1.0,
+        "u": 0.0
+      },
+      "expected": {
+        "rangeM": 42.426406871,
+        "azDeg": 45.0,
+        "elDeg": 0.0,
+        "dopplerMps": 0.0
+      }
+    }
+  ]
+}

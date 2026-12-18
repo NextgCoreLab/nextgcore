@@ -9,7 +9,7 @@
       "azDeg": 47.9,
       "elDeg": 12.4,
       "dopplerMps": -4.1,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3,
@@ -21,7 +21,7 @@
       "rangeM": 81.7,
       "azDeg": -133.0,
       "elDeg": 2.1,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3,

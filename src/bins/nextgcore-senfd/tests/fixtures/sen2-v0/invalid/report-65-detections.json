@@ -8,7 +8,7 @@
       "rangeM": 10.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -19,7 +19,7 @@
       "rangeM": 11.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -30,7 +30,7 @@
       "rangeM": 12.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -41,7 +41,7 @@
       "rangeM": 13.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -52,7 +52,7 @@
       "rangeM": 14.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -63,7 +63,7 @@
       "rangeM": 15.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -74,7 +74,7 @@
       "rangeM": 16.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -85,7 +85,7 @@
       "rangeM": 17.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -96,7 +96,7 @@
       "rangeM": 18.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -107,7 +107,7 @@
       "rangeM": 19.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -118,7 +118,7 @@
       "rangeM": 20.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -129,7 +129,7 @@
       "rangeM": 21.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -140,7 +140,7 @@
       "rangeM": 22.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -151,7 +151,7 @@
       "rangeM": 23.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -162,7 +162,7 @@
       "rangeM": 24.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -173,7 +173,7 @@
       "rangeM": 25.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -184,7 +184,7 @@
       "rangeM": 26.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -195,7 +195,7 @@
       "rangeM": 27.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -206,7 +206,7 @@
       "rangeM": 28.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -217,7 +217,7 @@
       "rangeM": 29.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -228,7 +228,7 @@
       "rangeM": 30.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -239,7 +239,7 @@
       "rangeM": 31.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -250,7 +250,7 @@
       "rangeM": 32.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -261,7 +261,7 @@
       "rangeM": 33.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -272,7 +272,7 @@
       "rangeM": 34.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -283,7 +283,7 @@
       "rangeM": 35.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -294,7 +294,7 @@
       "rangeM": 36.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -305,7 +305,7 @@
       "rangeM": 37.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -316,7 +316,7 @@
       "rangeM": 38.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -327,7 +327,7 @@
       "rangeM": 39.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -338,7 +338,7 @@
       "rangeM": 40.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -349,7 +349,7 @@
       "rangeM": 41.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -360,7 +360,7 @@
       "rangeM": 42.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -371,7 +371,7 @@
       "rangeM": 43.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -382,7 +382,7 @@
       "rangeM": 44.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -393,7 +393,7 @@
       "rangeM": 45.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -404,7 +404,7 @@
       "rangeM": 46.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -415,7 +415,7 @@
       "rangeM": 47.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -426,7 +426,7 @@
       "rangeM": 48.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -437,7 +437,7 @@
       "rangeM": 49.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -448,7 +448,7 @@
       "rangeM": 50.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -459,7 +459,7 @@
       "rangeM": 51.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -470,7 +470,7 @@
       "rangeM": 52.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -481,7 +481,7 @@
       "rangeM": 53.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -492,7 +492,7 @@
       "rangeM": 54.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -503,7 +503,7 @@
       "rangeM": 55.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -514,7 +514,7 @@
       "rangeM": 56.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -525,7 +525,7 @@
       "rangeM": 57.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -536,7 +536,7 @@
       "rangeM": 58.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -547,7 +547,7 @@
       "rangeM": 59.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -558,7 +558,7 @@
       "rangeM": 60.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -569,7 +569,7 @@
       "rangeM": 61.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -580,7 +580,7 @@
       "rangeM": 62.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -591,7 +591,7 @@
       "rangeM": 63.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -602,7 +602,7 @@
       "rangeM": 64.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -613,7 +613,7 @@
       "rangeM": 65.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -624,7 +624,7 @@
       "rangeM": 66.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -635,7 +635,7 @@
       "rangeM": 67.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -646,7 +646,7 @@
       "rangeM": 68.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -657,7 +657,7 @@
       "rangeM": 69.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -668,7 +668,7 @@
       "rangeM": 70.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -679,7 +679,7 @@
       "rangeM": 71.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -690,7 +690,7 @@
       "rangeM": 72.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -701,7 +701,7 @@
       "rangeM": 73.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3
@@ -712,7 +712,7 @@
       "rangeM": 74.0,
       "azDeg": 0.0,
       "elDeg": 5.0,
-      "sigmas": {
+      "sigma": {
         "rangeM": 0.5,
         "azDeg": 0.3,
         "elDeg": 0.3

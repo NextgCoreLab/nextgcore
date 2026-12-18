@@ -191,7 +191,7 @@ fn check_report(v: &Value, sensing_range_m: f64) -> Result<(), Refusal> {
                 "azDeg",
                 "elDeg",
                 "dopplerMps",
-                "sigmas",
+                "sigma",
             ],
             &at,
         )?;
@@ -200,7 +200,7 @@ fn check_report(v: &Value, sensing_range_m: f64) -> Result<(), Refusal> {
             num(d, k, &at)?;
         }
         let has_doppler = opt_num(d, "dopplerMps", &at)?.is_some();
-        sigma_format(d.get("sigmas"), &format!("{at}/sigmas"), Some(has_doppler))?;
+        sigma_format(d.get("sigma"), &format!("{at}/sigma"), Some(has_doppler))?;
     }
     let tracks = match o.get("tracks") {
         None => &[][..],
@@ -243,7 +243,7 @@ fn check_report(v: &Value, sensing_range_m: f64) -> Result<(), Refusal> {
         if d.contains_key("dopplerMps") && f("dopplerMps").abs() > 300.0 {
             return Err(range(format!("{at}/dopplerMps")));
         }
-        sigma_ranges(d["sigmas"].as_object().unwrap(), &format!("{at}/sigmas"))?;
+        sigma_ranges(d["sigma"].as_object().unwrap(), &format!("{at}/sigma"))?;
     }
     if tracks.len() > MAX_TRACKS {
         return Err(range("/tracks".into()));
@@ -349,7 +349,12 @@ fn setup_range_m() -> f64 {
 fn the_valid_requests_pass_every_rule_on_the_page() {
     check_setup(&load("setup-request.json")).unwrap();
     let r = setup_range_m();
-    for f in ["report.json", "report-poll.json", "report-with-tracks.json"] {
+    for f in [
+        "report.json",
+        "report-poll.json",
+        "report-with-tracks.json",
+        "report-after-gap.json",
+    ] {
         check_report(&load(f), r).unwrap_or_else(|e| panic!("{f}: {e:?}"));
     }
     // The poll is empty; one detection carries Doppler and one does not.
@@ -365,6 +370,76 @@ fn the_valid_requests_pass_every_rule_on_the_page() {
         .map(|d| d.get("dopplerMps").is_some())
         .collect();
     assert_eq!(with, [true, false]);
+}
+
+#[test]
+fn a_report_after_a_seq_gap_is_valid() {
+    // seq advances on every POST, so a refused or lost report leaves a gap
+    // (§4.1); only a repeat is refused. The gap fixture follows the
+    // highest-seq valid report with a gap of at least one.
+    let seq = |f: &str| load(f)["seq"].as_u64().unwrap();
+    let last = ["report.json", "report-poll.json", "report-with-tracks.json"]
+        .map(seq)
+        .into_iter()
+        .max()
+        .unwrap();
+    assert!(seq("report-after-gap.json") > last + 1);
+    check_report(&load("report-after-gap.json"), setup_range_m()).unwrap();
+}
+
+/// §2: the bearing from north, clockwise, in [-180, 180); the elevation
+/// above the e-n plane; Doppler = dr/dt, positive receding.
+fn polar(sene: [f64; 3], pos: [f64; 3], vel: [f64; 3]) -> [f64; 4] {
+    let d = [pos[0] - sene[0], pos[1] - sene[1], pos[2] - sene[2]];
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let mut az = d[0].atan2(d[1]).to_degrees();
+    if az >= 180.0 {
+        az -= 360.0;
+    }
+    let el = (d[2] / r).asin().to_degrees();
+    let doppler = (d[0] * vel[0] + d[1] * vel[1] + d[2] * vel[2]) / r;
+    [r, az, el, doppler]
+}
+
+fn xyz(v: &Value) -> [f64; 3] {
+    ["e", "n", "u"].map(|k| v[k].as_f64().unwrap())
+}
+
+#[test]
+fn the_conventions_fixture_pins_the_bearing_elevation_and_doppler_signs() {
+    let c = load("conventions/polar-doppler.json");
+    let sene = xyz(&c["senePositionEnuM"]);
+    assert_eq!(sene, xyz(&load("setup-request.json")["positionEnuM"]));
+    let cases = c["cases"].as_array().unwrap();
+    let mut seen = (false, false, false);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let got = polar(
+            sene,
+            xyz(&case["positionEnuM"]),
+            xyz(&case["velocityEnuMps"]),
+        );
+        let e = &case["expected"];
+        let want = ["rangeM", "azDeg", "elDeg", "dopplerMps"].map(|k| e[k].as_f64().unwrap());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "{name}: got {got:?}, want {want:?}");
+        }
+        // The page's polar -> ENU formula inverts the measurement.
+        let (r, az, el) = (want[0], want[1].to_radians(), want[2].to_radians());
+        let back = [
+            sene[0] + r * el.cos() * az.sin(),
+            sene[1] + r * el.cos() * az.cos(),
+            sene[2] + r * el.sin(),
+        ];
+        for (b, p) in back.iter().zip(xyz(&case["positionEnuM"])) {
+            assert!((b - p).abs() < 1e-6, "{name}: polar -> ENU gives {back:?}");
+        }
+        assert!((-180.0..180.0).contains(&want[1]), "{name}: azDeg range");
+        seen.0 |= want[3] > 0.0;
+        seen.1 |= want[3] < 0.0;
+        seen.2 |= want[1] == -180.0;
+    }
+    assert_eq!(seen, (true, true, true), "receding, approaching, due south");
 }
 
 #[test]
@@ -484,7 +559,7 @@ fn there_is_one_error_fixture_per_cause_and_each_is_problem_details() {
 
 #[test]
 fn the_not_json_fixture_really_is_not_json_and_the_rest_are() {
-    for sub in ["", "invalid"] {
+    for sub in ["", "invalid", "conventions"] {
         for f in json_files(&dir().join(sub)) {
             let text = std::fs::read_to_string(dir().join(sub).join(&f)).unwrap();
             let parsed = serde_json::from_str::<Value>(&text).is_ok();

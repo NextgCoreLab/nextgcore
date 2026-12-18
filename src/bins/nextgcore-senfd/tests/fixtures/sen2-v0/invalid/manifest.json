@@ -29,7 +29,7 @@
       "endpoint": "/sen2/v0/reports",
       "status": 400,
       "cause": "INVALID_MSG_FORMAT",
-      "param": "/detections/1/sigmas/dopplerMps"
+      "param": "/detections/1/sigma/dopplerMps"
     },
     "report-doppler-too-fast.json": {
       "endpoint": "/sen2/v0/reports",
@@ -41,7 +41,7 @@
       "endpoint": "/sen2/v0/reports",
       "status": 400,
       "cause": "INVALID_MSG_FORMAT",
-      "param": "/detections/0/sigmas/dopplerMps"
+      "param": "/detections/0/sigma/dopplerMps"
     },
     "report-duplicate-detection-id.json": {
       "endpoint": "/sen2/v0/reports",
@@ -95,13 +95,13 @@
       "endpoint": "/sen2/v0/reports",
       "status": 400,
       "cause": "VALUE_OUT_OF_RANGE",
-      "param": "/detections/0/sigmas/azDeg"
+      "param": "/detections/0/sigma/azDeg"
     },
     "report-sigma-zero.json": {
       "endpoint": "/sen2/v0/reports",
       "status": 400,
       "cause": "VALUE_OUT_OF_RANGE",
-      "param": "/detections/0/sigmas/rangeM"
+      "param": "/detections/0/sigma/rangeM"
     },
     "report-track-unknown-member.json": {
       "endpoint": "/sen2/v0/reports",

@@ -71,7 +71,7 @@ must produce JSON that matches them member for member.
 | Time | `tMs` is Unix-epoch milliseconds (UTC), the **measurement** time of the radar frame, not the send time |
 | Frame | The shared local ENU frame of the deployment (east, north, up; metres). Its origin is configuration shared by senfd and the gNBs; v0 carries no geodetic origin |
 | Angles | `azDeg` is the bearing from north (+n) towards east (+e), clockwise, in [−180, 180). `elDeg` is the elevation above the e-n plane, in [−90, 90] |
-| Doppler | `dopplerMps` is the radial velocity dr/dt; positive means the range is growing (the object recedes) |
+| Doppler | `dopplerMps` is the radial velocity dr/dt; **positive means the range is growing (the object recedes)**, negative means it approaches. This is the opposite of the "closing velocity" some radar engines report; a gNB whose engine reports closing speed negates it before sending. `conventions/polar-doppler.json` (§8) pins the sign with worked cases |
 | Uncertainty | Every σ is the 1-σ standard deviation of a zero-mean Gaussian error, in the unit of its member |
 
 A detection at (`rangeM` r, `azDeg` az, `elDeg` el) seen by a SenE at
@@ -106,7 +106,7 @@ at start, after any `409 SETUP_REQUIRED`, and after a lost session.
 | `nci` | string, mandatory | The NR Cell Identity, the TS 29.571 `Nci` pattern `^[A-Fa-f0-9]{9}$` |
 | `positionEnuM` | object, mandatory | `{e, n, u}` in metres; each finite with \|x\| ≤ 100 000 |
 | `sensingRangeM` | number, mandatory | The maximum range the SenE reports, in (0, 10 000] metres. senfd uses it for SenE selection and range-checks every detection against it |
-| `sigma` | object, mandatory | The SenE's **nominal** measurement noise: `rangeM`, `azDeg`, `elDeg` mandatory, `dopplerMps` optional. Each in (0, cap] (§4.2 caps). senfd uses it for SenE selection and consistency checks; the tracker uses the per-detection `sigmas` |
+| `sigma` | object, mandatory | The SenE's **nominal** measurement noise: `rangeM`, `azDeg`, `elDeg` mandatory, `dopplerMps` optional. Each in (0, cap] (§4.2 caps). senfd uses it for SenE selection and consistency checks; the tracker uses the per-detection `sigma` (§4.2), which has the same shape |
 
 ### 3.2 Response `200 OK`
 
@@ -152,14 +152,14 @@ A **directive** (§5), the same shape every SEN2 success response has:
       "azDeg": 47.9,
       "elDeg": 12.4,
       "dopplerMps": -4.1,
-      "sigmas": { "rangeM": 0.5, "azDeg": 0.3, "elDeg": 0.3, "dopplerMps": 0.2 }
+      "sigma": { "rangeM": 0.5, "azDeg": 0.3, "elDeg": 0.3, "dopplerMps": 0.2 }
     },
     {
       "detectionId": 1,
       "rangeM": 81.7,
       "azDeg": -133.0,
       "elDeg": 2.1,
-      "sigmas": { "rangeM": 0.5, "azDeg": 0.3, "elDeg": 0.3 }
+      "sigma": { "rangeM": 0.5, "azDeg": 0.3, "elDeg": 0.3 }
     }
   ]
 }
@@ -168,7 +168,7 @@ A **directive** (§5), the same shape every SEN2 success response has:
 | Member | Type | Rule |
 |---|---|---|
 | `seneId` | string, mandatory | As in setup; must have a live session, else `409 SETUP_REQUIRED` |
-| `seq` | integer, mandatory | 0 for the first report after a setup, +1 per report. A `seq` senfd already accepted in this session gets `400 DUPLICATE_SEQ`. A lower `seq` that is new is valid (late arrival, §4.4) |
+| `seq` | integer, mandatory | 0 for the first report after a setup; the gNB adds 1 for **every report it POSTs**, whatever the answer. Gaps are therefore valid: a report senfd refused, or whose answer was lost, still used its `seq`, so the next one may skip numbers (`report-after-gap.json`). Only a repeat is refused: a `seq` senfd already accepted in this session gets `400 DUPLICATE_SEQ`. A lower `seq` that is new is valid (late arrival, §4.4). senfd never asks for a missing `seq` |
 | `tMs` | integer, mandatory | Measurement time. \|`tMs` − senfd's clock\| ≤ 5 000 ms, else `400 CLOCK_SKEW` |
 | `detections` | array, mandatory | 0-64 detections; more is `400 TOO_MANY_DETECTIONS`. An empty array is valid: "sensed nothing" when ACTIVE, a poll when IDLE (§5.2) |
 | `tracks` | array, optional | §4.3 |
@@ -182,10 +182,19 @@ A **directive** (§5), the same shape every SEN2 success response has:
 | `azDeg` | number, mandatory | [−180, 180) |
 | `elDeg` | number, mandatory | [−90, 90] |
 | `dopplerMps` | number, optional | [−300, 300]. Present only when the engine measured it |
-| `sigmas` | object, mandatory | The 1-σ of this detection: `rangeM` in (0, 1 000], `azDeg` and `elDeg` in (0, 90]; `dopplerMps` in (0, 100], present if and only if `dopplerMps` is present |
+| `sigma` | object, mandatory | The 1-σ of this detection, the same shape as the setup `sigma` (§3.1): `rangeM` in (0, 1 000], `azDeg` and `elDeg` in (0, 90]; `dopplerMps` in (0, 100], present if and only if `dopplerMps` is present |
 
 A value outside its range gets `400 VALUE_OUT_OF_RANGE`, with the JSON
 pointer of the first offending member in `invalidParams` (§6).
+
+**The SenE drops or trims an out-of-range measurement rather than send
+it**, because one bad detection makes senfd refuse the whole report. A
+detection with a range beyond `sensingRangeM` (a sidelobe or a
+multipath ghost) is dropped. A Doppler with |`dopplerMps`| > 300 (an
+ambiguous or aliased bin) is omitted together with `sigma.dopplerMps`,
+and the detection is kept without Doppler. The gNB counts both
+(`sen2_detections_dropped_total{reason}`). `VALUE_OUT_OF_RANGE` from
+senfd therefore means a gNB bug, not a noisy scene.
 
 ### 4.3 `tracks` (optional, ignored)
 
@@ -212,7 +221,7 @@ tracker sees nothing, and only the refusal counter
    says `PAYLOAD_TOO_LARGE` until #2481 is fixed).
 2. Security policy: `401` / `403` (§6).
 3. JSON syntax, member types, mandatory and conditional members
-   (`sigmas.dopplerMps` if and only if `dopplerMps`), string patterns
+   (`sigma.dopplerMps` if and only if `dopplerMps`), string patterns
    (`seneId`, `nci`), no unknown members: `400 INVALID_MSG_FORMAT`.
 4. Rate (§7): `429 REPORT_RATE_EXCEEDED`.
 5. Session: `409 SETUP_REQUIRED`.
@@ -253,6 +262,15 @@ response to the first request after the SenF's decision. If that response
 is lost, the next directive still carries the right `state` and period.
 The gNB logs the commands (`SEN2 ACTIVATE received`) and applies any
 command-only parameters (`PARAMS.maxDetections`).
+
+**`maxDetections` is a random cut.** When the engine produced more
+detections than `maxDetections` for a report, the gNB sends a uniformly
+random subset of that size: it cuts after the shuffle that already
+breaks the engine's range-bin order, so the cut never favours near
+targets or one side of the scene. The gNB counts what it cut
+(`detections_cut`, logged with each cut report and exported as
+`sen2_detections_cut_total`); senfd cannot see the cut and does not
+infer one from the count.
 
 ### 5.2 State behaviour at the gNB
 
@@ -317,9 +335,15 @@ the rest of this page:
 | 429 | `REPORT_RATE_EXCEEDED` | Over the rate in §7; `Retry-After: 1` | Drop the report (sensing data is perishable), resume at the next period |
 | 500 | `INSUFFICIENT_RESOURCES` | Setup beyond 32 sessions | Bounded retry of the setup |
 
-Unreachable senfd, a timeout or a `5xx`: the gNB drops the report,
-never queues it, and retries the setup with bounded exponential backoff
-(NextgCoreLab/nextgsim#713 item 4).
+**Only a `409 SETUP_REQUIRED` or a failed setup starts a new setup.**
+A report that times out, finds senfd unreachable, or gets a `5xx`
+(other than a setup's `500 INSUFFICIENT_RESOURCES`) is dropped, never
+queued or resent, and the session is kept: the gNB sends its next
+report at the next period, with the next `seq` (§4.1). If senfd did
+restart, that next report gets `409` and the gNB sets up again. A setup
+that fails (any non-`200`, a timeout, unreachable senfd) is retried with
+bounded exponential backoff (NextgCoreLab/nextgsim#713 item 4); no
+report is sent until a setup succeeds.
 
 ## 7. Limits
 
@@ -348,10 +372,12 @@ never queues it, and retries the setup with bounded exponential backoff
 | `report.json` | §4.1 |
 | `report-poll.json` | §5.2, an IDLE poll |
 | `report-with-tracks.json` | §4.3 |
+| `report-after-gap.json` | §4.1, a valid report whose `seq` skips the refused or lost ones |
 | `directive-activate.json`, `directive-deactivate.json`, `directive-params.json` | §5.3 |
 | `directive-unknown-commands.json` | §5.3, a `HINT` and an unknown type the gNB must ignore |
 | `error-*.json` | §6, one per row except the security-policy ones |
 | `invalid/*.json` and `invalid/manifest.json` | Requests senfd must refuse, each with the status, `cause` and pointer it must return |
+| `conventions/polar-doppler.json` | §2, not a message: truth positions and velocities with the noise-free (`rangeM`, `azDeg`, `elDeg`, `dopplerMps`) a SenE at the setup position reports. It pins the bearing origin and direction, the −180 end of the azimuth range, and the Doppler sign (positive receding) |
 
 Fixture times are fixed: tests run senfd with its clock at
 `1797595200000` (2026-12-18T12:00:00Z), and the report fixtures assume
