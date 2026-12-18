@@ -1133,10 +1133,10 @@ pub fn spawn_subscriber(tls: bool, host: &str, port: u16) {
 // /metrics
 // ============================================================================
 
-/// The demo's `/metrics` body.
+/// The demo's own `/metrics` families. eesd's body (`demos::render_with`) writes
+/// the shared `nextg_demo_enabled` family before them.
 pub fn render_metrics() -> String {
     let mut out = String::new();
-    nextgcore_demo::render_installed_metrics(&mut out);
     SELECTIONS.render(&mut out);
     NOTIFICATIONS.render(&mut out);
     SUBSCRIBE_FAILURES.render(&mut out);

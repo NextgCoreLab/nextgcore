@@ -289,7 +289,7 @@ fn the_demo_block_is_checked_against_this_build_471() {
     .unwrap();
     let err = nextgcore_demo::DemoConfig::from_root(&root)
         .unwrap()
-        .validate(&demo_registry())
+        .validate(&demos::registry())
         .unwrap_err();
     #[cfg(feature = "demo-d443a-edge-budget")]
     assert!(
@@ -310,7 +310,7 @@ fn the_demo_block_is_checked_against_this_build_471() {
         let root: serde_yaml::Value = serde_yaml::from_str(off).unwrap();
         let parsed = nextgcore_demo::DemoConfig::from_root(&root).unwrap();
         #[cfg(feature = "demo-d443a-edge-budget")]
-        assert!(parsed.validate(&demo_registry()).unwrap().is_empty());
+        assert!(parsed.validate(&demos::registry()).unwrap().is_empty());
         #[cfg(not(feature = "demo-d443a-edge-budget"))]
         let _ = parsed;
     }
