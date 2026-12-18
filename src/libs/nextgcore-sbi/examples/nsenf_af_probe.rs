@@ -33,28 +33,13 @@
 //! to a pcfd app session, the `{notifUri}/terminate` handler) are not built:
 //! the operator chose Act 1.
 //!
-//! # Usage
+//! # Usage and exit status
 //!
-//! ```text
-//! nsenf_af_probe (--nrf <http://host:port> | --senf <http://host:port>) --af-id <id>
-//!     --notify-bind <ip:port> --notify-base <http://host:port>
-//!     --target-area <json|@file> [--event-area <json|@file>]
-//!     (--window-s <n> | --window-start <rfc3339> --window-end <rfc3339>)
-//!     --out-dir <dir> [--truth <truth.jsonl>] [--period-ms <ms>]
-//!     [--oauth2-key <pem> --instance-id <uuid>] [--wait-s <s>] [--grace-s <s>]
-//!     [--verbose]
-//! ```
-//!
-//! # Exit status
-//!
-//! - 0: every subscription terminated, or a signal after deleting the live ones;
-//! - 2: a usage error;
-//! - 3: SENF refused a Subscribe (the `AF: SUBSCRIBE REFUSED` line names the
-//!   cause, e.g. `AREA_NOT_ALLOWED`); any subscription it had accepted is
-//!   deleted first;
-//! - 4: SENF not found, not reachable, or no token;
-//! - 5: no termination Notify by the window end plus `--grace-s`; the live
-//!   subscriptions are deleted first.
+//! `nsenf_af_probe --help` prints both ([`USAGE`]). In short: 0 when every
+//! subscription terminated (or on a signal, after deleting the live ones), 2
+//! for a usage error, 3 when SENF refused a Subscribe, 4 when SENF or a token
+//! cannot be had, and 5 when no termination arrived by the window end plus
+//! `--grace-s`.
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -82,6 +67,25 @@ const ASSISTANCE_PERIOD: Duration = Duration::from_secs(1);
 const WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// The longest raw Notify text kept in a `rejected` record.
 const MAX_RAW_KEPT: usize = 4096;
+
+/// `--help`: the flags and every exit status.
+const USAGE: &str = "\
+usage: nsenf_af_probe (--nrf <http://host:port> | --senf <http://host:port>) --af-id <id>
+    --notify-bind <ip:port> --notify-base <http://host:port>
+    --target-area <json|@file> [--event-area <json|@file>]
+    (--window-s <n> | --window-start <rfc3339> --window-end <rfc3339>)
+    --out-dir <dir> [--truth <truth.jsonl>] [--period-ms <ms>]
+    [--oauth2-key <pem> --instance-id <uuid>] [--wait-s <s>] [--grace-s <s>] [--verbose]
+
+exit status:
+  0  every subscription terminated, or a signal after deleting the live ones
+  2  a usage error
+  3  SENF refused a Subscribe (the AF: SUBSCRIBE REFUSED line names the cause);
+     any subscription it had accepted is deleted first
+  4  SENF not found or not reachable, or no token
+  5  no termination Notify by the window end plus --grace-s; the live
+     subscriptions are deleted first
+";
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 2;
@@ -116,6 +120,14 @@ fn parse_truth_line(line: &str) -> Option<TruthPoint> {
 
 /// The simulator position in the deployment's ENU frame (docs/sen2-v0.md
 /// l.72): east = x, north = y, up = z, same origin, no rotation.
+///
+/// The nextgsim#469 frame agreement (2026-12-18, recorded in the S2a spec
+/// note `sensing-469-s2-gnb-sene.md` §7 "Frame"): the deployment ENU frame is
+/// the simulator frame, and its origin is the simulator origin. The gNB SenE
+/// computes its detections in sim axes, checked against
+/// `conventions/polar-doppler.json`. With d442a on, gNB start-up fails unless
+/// its `sen2.position_enu_m` equals its `sim_position` (S2b). So the truth
+/// maps across unchanged.
 fn truth_enu(p: &TruthPoint) -> Value {
     json!({"e": p.x, "n": p.y, "u": p.z})
 }
@@ -1197,12 +1209,14 @@ async fn run_subscribed(
 #[tokio::main]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        std::process::exit(EXIT_OK);
+    }
     let cfg = match parse_args(&argv) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "nsenf_af_probe: {e}\n(see the usage at the top of examples/nsenf_af_probe.rs)"
-            );
+            eprintln!("nsenf_af_probe: {e}\n{USAGE}");
             std::process::exit(EXIT_USAGE);
         }
     };
@@ -1308,6 +1322,42 @@ mod tests {
         ] {
             let e = parse_args(&argv(&args)).expect_err(&args);
             assert!(e.contains(needle), "{args}: {e}");
+        }
+    }
+
+    /// `--help` lists every exit status and every flag the parser takes.
+    #[test]
+    fn the_usage_lists_every_exit_status_and_flag() {
+        for code in [
+            EXIT_OK,
+            EXIT_USAGE,
+            EXIT_REFUSED,
+            EXIT_UNREACHABLE,
+            EXIT_NO_TERMINATION,
+        ] {
+            assert!(USAGE.contains(&format!("\n  {code}  ")), "exit {code}");
+        }
+        for flag in [
+            "--nrf",
+            "--senf",
+            "--af-id",
+            "--oauth2-key",
+            "--instance-id",
+            "--notify-bind",
+            "--notify-base",
+            "--target-area",
+            "--event-area",
+            "--period-ms",
+            "--window-s",
+            "--window-start",
+            "--window-end",
+            "--truth",
+            "--out-dir",
+            "--wait-s",
+            "--grace-s",
+            "--verbose",
+        ] {
+            assert!(USAGE.contains(flag), "{flag}");
         }
     }
 
