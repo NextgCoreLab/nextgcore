@@ -112,6 +112,8 @@ mod acr;
 mod acrevents;
 mod auth;
 mod capabilities;
+#[cfg(feature = "demo-d443f-compute-upf")]
+mod compute_upf; // nextgsim#476: demo d443f-compute-upf (EDN filter by request source)
 mod context;
 mod demos; // X3 (nextgsim#472, #476): the demos this build registers, and their /metrics
 mod ecs_registration;
@@ -439,6 +441,17 @@ async fn main() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         );
     }
+    // nextgsim#476: `ees.edn_policy` likewise, validated whenever the feature is
+    // built and used only with the demo on.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    {
+        let policy =
+            compute_upf::config_from_root(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
+        compute_upf::install(
+            nextgcore_demo::active_mode(compute_upf::DEMO_KEY)
+                .map(|_| compute_upf::Plan::new(policy)),
+        );
+    }
 
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone());
@@ -509,6 +522,9 @@ async fn main() -> Result<()> {
             ),
         }
     }
+    // nextgsim#476: the edn_policy source names, re-resolved with the demo on.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    let _edn_resolver = compute_upf::spawn_resolver();
     // X3 (nextgsim#472, #476): /metrics while any demo is active, whichever it
     // is; with every demo off there is no listener.
     let _metrics = if demos::serves_metrics(nextgcore_demo::installed()) {
@@ -1719,7 +1735,11 @@ async fn handle_disc_sub_delete(subscription_id: &str, request: &SbiRequest) -> 
 fn apply_ac_profile_matching(
     context: &context::EesContext,
     reg: &mut EecRegistration,
+    peer: Option<SocketAddr>,
 ) -> Result<(), Box<SbiResponse>> {
+    // nextgsim#476: the request's source feeds demo d443f's EDN filter only.
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
+    let _ = peer;
     let profs = reg.ac_profs.clone().unwrap_or_default();
     let outcome = context.match_ac_profiles(&profs);
     if outcome.none_matched() {
@@ -1748,7 +1768,13 @@ fn apply_ac_profile_matching(
         // nextgsim#471: with the demo on, the selection is its local policy
         // (budget ranking and deadline); a 404 when no EAS is within it.
         #[cfg(feature = "demo-d443a-edge-budget")]
-        if let Some(choice) = edge_budget::select(reg, outcome.selected.clone()) {
+        let candidates = outcome.selected.clone();
+        // nextgsim#476: with demo d443f on, only the EASes of the EDN the request
+        // came from are ranked (EES local policy by source address).
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        let candidates = compute_upf::filter(peer, candidates);
+        #[cfg(feature = "demo-d443a-edge-budget")]
+        if let Some(choice) = edge_budget::select(reg, candidates) {
             let sel = choice.map_err(|detail| {
                 Box::new(send_not_found(&detail, Some(cause::RESOURCE_NOT_FOUND)))
             })?;
@@ -1867,7 +1893,7 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     }
     // §5.2.2.2 step 1: match the AC profiles before anything is created.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg) {
+        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
             return *resp;
         }
     }
@@ -1989,7 +2015,7 @@ async fn handle_eec_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     // the same partial-fulfilment report goes in the response. Checked BEFORE the
     // store is touched, so a refused update leaves the existing resource intact.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg) {
+        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
             return *resp;
         }
     }

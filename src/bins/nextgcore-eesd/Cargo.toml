@@ -18,6 +18,13 @@ path = "src/main.rs"
 ## serves the notification route and /metrics. Active only with the demo: block
 ## on as well. Off by default.
 demo-d443a-edge-budget = []
+## nextgsim#476 (demo d443f-compute-upf): with the SMF choosing the UPF by the
+## compute load of its co-located EAS, the EES keeps only the EASes of the edge
+## data network the EEC's request came from (ees.edn_policy, keyed on the
+## request's source address after the UPF's NAT), then ranks them as
+## d443a-edge-budget does, which must be active too. Active only with the demo:
+## block on as well. Off by default.
+demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
 
 [dependencies]
 nextgcore-core = { workspace = true }

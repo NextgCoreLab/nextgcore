@@ -568,3 +568,124 @@ fn a_default_build_registers_no_callback_exemption_1525() {
     assert!(cfg.oauth2_callback_exemptions.is_empty());
     assert!(auth::callback_exemption_routes().is_empty());
 }
+
+/// nextgsim#476 (D443F): through the router, an EEC registration (POST) and its
+/// update (PUT) rank only the EASes of the EDN their source address maps to in
+/// `ees.edn_policy`; a source in no EDN is ranked unfiltered, as with the demo
+/// off. Static ranking: eas-local 10 ms, eas-regional 14 ms, eas-cloud 40 ms.
+#[cfg(feature = "demo-d443f-compute-upf")]
+#[test]
+fn the_selection_ranks_only_the_eases_of_the_request_source_edn_476() {
+    let _g = auth::GLOBAL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _d = edge_budget::lock_for_test();
+    let _f = compute_upf::lock_for_test();
+    ees_context_init(512);
+    let sk = signing_key();
+    auth::set_auth_jwks(jwks_for(&sk));
+    edge_budget::clear_for_test();
+    let regs = register_eases(&sk);
+    edge_budget::install(Some(edge_budget::Plan {
+        mode: edge_budget::Mode::Static,
+        config: edge_budget::Config::default(),
+        token: "fedcba9876543210fedcba9876543210".into(),
+    }));
+    let body = |eec: &str| {
+        let eass: Vec<serde_json::Value> = EASES
+            .iter()
+            .map(|(id, ..)| serde_json::json!({ "easId": id }))
+            .collect();
+        serde_json::json!({
+            "eecId": eec, "easSelReqInd": true,
+            "acProfs": [{ "acId": "ac-476", "eass": eass }],
+        })
+    };
+    let selected = |r: &SbiResponse| -> Vec<String> {
+        let v: serde_json::Value = r
+            .http
+            .content
+            .as_deref()
+            .and_then(|c| serde_json::from_str(c).ok())
+            .unwrap_or_default();
+        v["discoveredEas"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d["eas"]["easId"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let at = |ip: &str| Some(std::net::SocketAddr::new(ip.parse().unwrap(), 40_000));
+    // POST from `src`; returns (status, selected, registration id).
+    let register = |src: Option<std::net::SocketAddr>| {
+        let mut req = SbiRequest::post("/eees-eecregistration/v1/registrations")
+            .with_header("Authorization", bearer(&sk, "eees-eecregistration"))
+            .with_json_body(&body("eec-476"))
+            .unwrap();
+        req.peer_addr = src;
+        let r = block_on(ees_sbi_request_handler(req));
+        let id = r
+            .http
+            .get_header("location")
+            .map(|l| l.rsplit('/').next().unwrap().to_string());
+        (r.status, selected(&r), id)
+    };
+    let drop_reg = |id: Option<String>| {
+        if let (Some(id), Ok(c)) = (id, ees_self().read()) {
+            c.eec_deregister(&id);
+        }
+    };
+
+    // The demo off: the static ranking keeps the two EASes within the deadline.
+    compute_upf::install(None);
+    let (status, baseline, id) = register(at("172.23.0.8"));
+    drop_reg(id);
+    assert_eq!(status, 201);
+    assert_eq!(baseline, ["eas-local-471", "eas-regional-471"]);
+
+    let policy = compute_upf::config_from_root(
+        &serde_yaml::from_str(
+            "ees:\n  edn_policy:\n    edns:\n      \
+             dn-a: {sources: [172.23.0.7], eas: [eas-local-471]}\n      \
+             dn-b: {sources: [172.23.0.8], eas: [eas-regional-471, eas-cloud-471]}\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    compute_upf::install(Some(compute_upf::Plan::new(policy)));
+    let edn_b = compute_upf::EDN.get(&["dn-b"]);
+
+    // From upf-b: eas-local is in dn-a, so dn-b's regional is chosen.
+    let (status, sel, id_b) = register(at("172.23.0.8"));
+    assert_eq!((status, sel), (201, vec!["eas-regional-471".to_string()]));
+    assert_eq!(compute_upf::EDN.get(&["dn-b"]), edn_b + 1);
+    // From upf-a: only eas-local.
+    let (status, sel, id) = register(at("172.23.0.7"));
+    drop_reg(id);
+    assert_eq!((status, sel), (201, vec!["eas-local-471".to_string()]));
+    // From a source in no EDN, or none at all: unfiltered, as with the demo off.
+    for src in [at("172.23.0.101"), None] {
+        let (status, sel, id) = register(src);
+        drop_reg(id);
+        assert_eq!((status, sel), (201, baseline.clone()), "{src:?}");
+    }
+
+    // The update path (PUT) filters by its own request's source: the dn-b
+    // registration, updated from upf-a, now gets eas-local.
+    let id_b = id_b.expect("the dn-b registration");
+    let mut put = SbiRequest::put(format!("/eees-eecregistration/v1/registrations/{id_b}"))
+        .with_header("Authorization", bearer(&sk, "eees-eecregistration"))
+        .with_json_body(&body("eec-476"))
+        .unwrap();
+    put.peer_addr = at("172.23.0.7");
+    let r = block_on(ees_sbi_request_handler(put));
+    assert_eq!(r.status, 200, "{:?}", r.http.content);
+    assert_eq!(selected(&r), ["eas-local-471"]);
+    drop_reg(Some(id_b));
+
+    compute_upf::install(None);
+    edge_budget::install(None);
+    deregister(&sk, &regs);
+    auth::clear_auth_jwks();
+}
