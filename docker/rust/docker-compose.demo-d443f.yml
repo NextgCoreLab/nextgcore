@@ -55,11 +55,18 @@
 # d443f-mode.sh). EAS_A_ARGS / EAS_B_ARGS add an EAS's flags. Every demo: block
 # is in this file's configs (configs/demo-d443f/), none in the shared ones.
 #
-# Images: the core NFs with the 6G profile's features; smfd and upfd with
-# --features demo-d443f-compute-upf; eesd with --features
-# demo-d443a-edge-budget,demo-d443f-compute-upf; the default nr-gnb; the demo UE
-# image (nr-ue with demo-d443a-edge-budget, nr-cli, and nr-she-eas with
-# demo-d443f-compute-upf; deploy/eks/overlays/demo-d443f-compute-upf/build-images.sh).
+# Images (no d443f build script; nextgcore#2461):
+#   core NFs  the 6G profile's features plus the demo profile case's
+#             (deploy/eks/profiles/demo/profile.env, demo-d443f-compute-upf):
+#             nextgcore-smfd/demo-d443f-compute-upf,
+#             nextgcore-upfd/demo-d443f-compute-upf,
+#             nextgcore-eesd/demo-d443a-edge-budget and
+#             nextgcore-eesd/demo-d443f-compute-upf;
+#   gnb       the default nr-gnb;
+#   ue        D443A's deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a,
+#             with nr-ue (--features demo-d443a-edge-budget), nr-cli, and
+#             nr-she-eas (nextgsim-she --features demo-d443f-compute-upf, which
+#             pulls in demo-d443a-edge-budget): it serves both EASes and the UEs.
 # NEXTGCORE_TAG / NEXTGSIM_TAG pick the tags (default latest), NEXTGSIM_DIR the
 # nextgsim checkout.
 #
