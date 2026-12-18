@@ -206,21 +206,18 @@ where
 
     // #1939 item 2: the same path check the HTTP/2 server makes before routing
     // (#1934), so this transport cannot reintroduce a router / scope-check
-    // disagreement once it is wired.
-    if crate::server::path_segment_refusal(parts.uri.path()).is_some() {
-        let response = http::Response::builder()
-            .status(http::StatusCode::BAD_REQUEST)
-            .body(())
-            .map_err(|e| SbiError::ServerError(format!("h3 400 build: {e}")))?;
-        stream
-            .send_response(response)
-            .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 send_response: {e}")))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| SbiError::ConnectionError(format!("h3 finish: {e}")))?;
-        return Ok(());
+    // disagreement once it is wired. #2490: the same answer too (400,
+    // ProblemDetails, cause INVALID_MSG_FORMAT), not a bare 400.
+    if let Some(defect) = crate::server::path_segment_refusal(parts.uri.path()) {
+        // #940: the path may carry a callback token, so it is logged redacted,
+        // as on the HTTP/2 server.
+        log::debug!(
+            "{} {} refused 400: malformed path (HTTP/3)",
+            parts.method,
+            crate::log_redact::redact_callback_tokens(parts.uri.path())
+        );
+        return send_sbi_response(&mut stream, crate::server::malformed_path_response(&defect))
+            .await;
     }
 
     // Mirror the HTTP/2 server's convert_request: headers into the message
@@ -676,6 +673,64 @@ mod tests {
         assert_eq!(SEEN_1939.load(std::sync::atomic::Ordering::SeqCst), before);
         let (status, _, _) = client.get_raw("/nbench/v1/fixed").await.expect("answered");
         assert_eq!(status, 200);
+        client.close().await;
+        server.stop().await;
+    }
+
+    /// Counts only the #2490 test's requests (the tests run in parallel).
+    static SEEN_2490: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_handler_2490(
+        _request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SEEN_2490.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// #2490: a malformed HTTP/3 path gets the HTTP/2 server's answer. That is
+    /// 400, `application/problem+json`, cause `INVALID_MSG_FORMAT` (TS 29.500
+    /// Table 5.2.7.2-1), a detail naming the defect, and the same body byte for
+    /// byte. Before, it was a bare 400 with no body. The handler never runs.
+    #[tokio::test]
+    async fn http3_malformed_path_is_the_http2_problem_details_2490() {
+        let (server, cert_der) = start_http3(counting_handler_2490).await;
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        let before = SEEN_2490.load(std::sync::atomic::Ordering::SeqCst);
+        for (bad, defect) in [
+            ("/nbench/v1//fixed", "an empty segment"),
+            ("/nbench/v1/fixed/", "an empty segment"),
+            ("/nbench/v1/../fixed", "a dot segment"),
+            ("/nbench/v1/%2E%2E/fixed", "a dot segment"),
+        ] {
+            let (status, headers, body) = client.get_raw(bad).await.expect("answered");
+            assert_eq!(status, 400, "{bad}");
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("application/problem+json"),
+                "{bad}"
+            );
+            let problem: serde_json::Value = serde_json::from_slice(&body).expect("ProblemDetails");
+            assert_eq!(problem["cause"], "INVALID_MSG_FORMAT", "{bad}: {problem}");
+            assert_eq!(problem["status"], 400, "{bad}: {problem}");
+            assert_eq!(problem["title"], "Bad Request", "{bad}: {problem}");
+            assert_eq!(
+                problem["detail"],
+                format!("the request path has {defect}"),
+                "{bad}: {problem}"
+            );
+            assert_eq!(
+                Some(String::from_utf8_lossy(&body).to_string()),
+                crate::server::malformed_path_response(defect).http.content,
+                "{bad}: the HTTP/2 server's body"
+            );
+        }
+        assert_eq!(
+            SEEN_2490.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the handler must not run"
+        );
         client.close().await;
         server.stop().await;
     }
