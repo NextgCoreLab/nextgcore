@@ -1,0 +1,38 @@
+[package]
+name = "nextgcore-senfd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "NextGCore SenF (Sensing Function, TS 23.137 Rel-20 ISAC): Nsenf_SensingService and a non-normative SEN2 stand-in"
+
+[[bin]]
+name = "nextgcore-senfd"
+path = "src/main.rs"
+
+[features]
+## nextgsim#469 (Act 1 of the drone sensing story): the demo behaviour only, its
+## modes, and later the SEN2 capture and the assistance (truth) route. Nsenf,
+## SEN2 and the NRF registration are platform code and are not gated (#2438).
+## Enable with: cargo build -p nextgcore-senfd --features demo-d442a-senf-tracking
+demo-d442a-senf-tracking = []
+
+[dependencies]
+nextgcore-core = { workspace = true }
+nextgcore-sbi = { workspace = true }
+nextgcore-metrics = { workspace = true }
+nextgcore-demo = { workspace = true }
+log.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+
+[dev-dependencies]
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
+p256.workspace = true
+
+[lints]
+workspace = true

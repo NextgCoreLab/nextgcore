@@ -3245,6 +3245,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextgcore-senfd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "log",
+ "nextgcore-core",
+ "nextgcore-demo",
+ "nextgcore-metrics",
+ "nextgcore-sbi",
+ "p256",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+]
+
+[[package]]
 name = "nextgcore-seppd"
 version = "0.1.0"
 dependencies = [
