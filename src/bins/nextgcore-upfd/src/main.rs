@@ -322,6 +322,9 @@ fn render_metrics() -> String {
     body.push_str(&apply_wait);
     body.push_str(&dataplane);
     body.push_str(&per_session);
+    // nextgsim#476: nothing unless the d443f demo is on.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    demo_d443f::render_metrics(&mut body);
     body
 }
 
@@ -359,10 +362,22 @@ async fn main() -> Result<()> {
     let config_root = demo_config::config_root(&args.config).map_err(|e| anyhow::anyhow!(e))?;
     nextgcore_demo::init_from_root(&config_root, &demo_config::demo_registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
+    // nextgsim#476: `upf.d443f` is checked whenever the demo is built, and the
+    // demo is installed when its block is on.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    demo_d443f::configure(
+        nextgcore_demo::active_mode(demo_d443f::DEMO_KEY),
+        &config_root,
+        args.max_sessions,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
 
     // Set up signal handlers
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone())?;
+    // nextgsim#476: the EAS load file's refresher, off the heartbeat path.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    demo_d443f::spawn_refresher(shutdown.clone());
 
     // Initialize UPF context
     process::init(args.max_sessions);

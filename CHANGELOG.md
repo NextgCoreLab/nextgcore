@@ -43,6 +43,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
 
+### Demos (feature-gated, off by default)
+- **D443F, compute-aware UPF selection with a co-located EAS** (NextgCoreLab/nextgsim#476)
+  - upfd `demo-d443f-compute-upf` (P2): with the demo's `demo:` block on, the heartbeat Load
+    Control Information carries `max(session occupancy %, co-located EAS busy %)` (mode
+    `colocated-eas`, read from `upf.d443f.eas_load_file` off the heartbeat path, falling back to
+    occupancy with `upf_d443f_lci_fallback_total{why}`) or the occupancy alone (mode `sessions`),
+    with a Load Control Sequence Number of its own that changes only with the metric (TS 29.244
+    §6.2.3.3.2.1). `colocated-eas` needs a `--max-sessions` ceiling. Built with the block off, the
+    heartbeat is the `compute-aware-upf` one, byte for byte.
+
 ## [0.2.0] — 2026-12-10
 
 Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when

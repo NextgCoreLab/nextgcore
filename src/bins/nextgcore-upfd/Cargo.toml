@@ -32,6 +32,12 @@ required-features = ["test-support"]
 ## Rel-19 "Compute-Aware Networking" has no frozen Stage-3 (research knob).
 ## Enable with: cargo build -p nextgcore-upfd --features compute-aware-upf
 compute-aware-upf = []
+## nextgsim#476 (demo d443f-compute-upf, nextgsim#458 convention): with the
+## demo's `demo:` block on, the heartbeat LCI metric follows the co-located
+## EAS's compute load (mode colocated-eas) or the session occupancy (mode
+## sessions), with a dedicated LCI sequence number. Built with the block off,
+## the heartbeat is the `compute-aware-upf` one, byte for byte.
+demo-d443f-compute-upf = ["compute-aware-upf"]
 ## #2208 (R41 on #2231): test-only items of the library (`session_metrics::
 ## MODE_TEST_LOCK`, the data plane's apply and mark delays, the PFCP server's
 ## send stall), for the binary's own tests, this package's in-process test and
