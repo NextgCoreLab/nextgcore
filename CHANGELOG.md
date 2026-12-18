@@ -53,6 +53,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
   `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
   are no lines and no families.
+- **D443F, compute-aware UPF selection: the EES side** (NextgCoreLab/nextgsim#476, part P5, #2454).
+  eesd's new `demo-d443f-compute-upf` feature (it implies `demo-d443a-edge-budget`, and the demo
+  requires the d443a demo on) reads an `ees.edn_policy` map of request sources (IPs or headless
+  names, re-resolved every 10 s, last good addresses kept on a DNS failure) to EDNs and their easIds.
+  An IP inside `service_cidr` (default `10.96.0.0/12`) looks like a Service VIP and is refused at
+  start-up. With the demo on, eesd keeps only the EASes of the source's EDN before d443a ranks them
+  (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
+  no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
+  serves whichever demo is active (X3, #2450). With the block off, nothing changes.
 
 ## [0.2.0] — 2026-12-10
 
