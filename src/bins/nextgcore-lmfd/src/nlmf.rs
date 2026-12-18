@@ -1203,4 +1203,102 @@ mod tests {
             "INTERMEDIATE_EVENT"
         );
     }
+
+    /// nextgsim#469 C2: the exact bytes of every GAD shape lmfd sends, pinned
+    /// before the types moved to `nextgcore_sbi::gad`, so the move cannot
+    /// change lmfd's wire JSON (field order included). Each also reads back.
+    #[test]
+    fn the_gad_wire_json_is_pinned_469() {
+        let p = GeographicalCoordinates {
+            lon: -122.25,
+            lat: 37.5,
+        };
+        let e = UncertaintyEllipse {
+            semi_major: 12.5,
+            semi_minor: 7.0,
+            orientation_major: 45,
+        };
+        let cases: Vec<(GeographicArea, &str)> = vec![
+            (
+                GeographicArea::Point { point: p },
+                r#"{"shape":"POINT","point":{"lon":-122.25,"lat":37.5}}"#,
+            ),
+            (
+                GeographicArea::PointUncertaintyCircle {
+                    point: p,
+                    uncertainty: 50.0,
+                },
+                r#"{"shape":"POINT_UNCERTAINTY_CIRCLE","point":{"lon":-122.25,"lat":37.5},"uncertainty":50.0}"#,
+            ),
+            (
+                GeographicArea::PointUncertaintyEllipse {
+                    point: p,
+                    uncertainty_ellipse: e,
+                    confidence: 95,
+                },
+                r#"{"shape":"POINT_UNCERTAINTY_ELLIPSE","point":{"lon":-122.25,"lat":37.5},"uncertaintyEllipse":{"semiMajor":12.5,"semiMinor":7.0,"orientationMajor":45},"confidence":95}"#,
+            ),
+            (
+                GeographicArea::Polygon {
+                    point_list: vec![
+                        p,
+                        GeographicalCoordinates { lon: 1.0, lat: 2.0 },
+                        GeographicalCoordinates { lon: 3.0, lat: 4.0 },
+                    ],
+                },
+                r#"{"shape":"POLYGON","pointList":[{"lon":-122.25,"lat":37.5},{"lon":1.0,"lat":2.0},{"lon":3.0,"lat":4.0}]}"#,
+            ),
+            (
+                GeographicArea::PointAltitude {
+                    point: p,
+                    altitude: 30.0,
+                },
+                r#"{"shape":"POINT_ALTITUDE","point":{"lon":-122.25,"lat":37.5},"altitude":30.0}"#,
+            ),
+            (
+                GeographicArea::PointAltitudeUncertainty {
+                    point: p,
+                    altitude: -12.5,
+                    uncertainty_ellipse: e,
+                    uncertainty_altitude: 3.5,
+                    confidence: 95,
+                    v_confidence: None,
+                },
+                r#"{"shape":"POINT_ALTITUDE_UNCERTAINTY","point":{"lon":-122.25,"lat":37.5},"altitude":-12.5,"uncertaintyEllipse":{"semiMajor":12.5,"semiMinor":7.0,"orientationMajor":45},"uncertaintyAltitude":3.5,"confidence":95}"#,
+            ),
+            (
+                GeographicArea::PointAltitudeUncertainty {
+                    point: p,
+                    altitude: 30.0,
+                    uncertainty_ellipse: e,
+                    uncertainty_altitude: 3.5,
+                    confidence: 68,
+                    v_confidence: Some(90),
+                },
+                r#"{"shape":"POINT_ALTITUDE_UNCERTAINTY","point":{"lon":-122.25,"lat":37.5},"altitude":30.0,"uncertaintyEllipse":{"semiMajor":12.5,"semiMinor":7.0,"orientationMajor":45},"uncertaintyAltitude":3.5,"confidence":68,"vConfidence":90}"#,
+            ),
+            (
+                GeographicArea::EllipsoidArc {
+                    point: p,
+                    inner_radius: 100,
+                    uncertainty_radius: 20.0,
+                    offset_angle: 10,
+                    included_angle: 90,
+                    confidence: 80,
+                },
+                r#"{"shape":"ELLIPSOID_ARC","point":{"lon":-122.25,"lat":37.5},"innerRadius":100,"uncertaintyRadius":20.0,"offsetAngle":10,"includedAngle":90,"confidence":80}"#,
+            ),
+        ];
+        for (area, wire) in cases {
+            assert_eq!(
+                serde_json::to_string(&area).unwrap(),
+                wire,
+                "{}",
+                area.shape()
+            );
+            let back: GeographicArea = serde_json::from_str(wire).unwrap();
+            assert_eq!(back, area, "{}", area.shape());
+            assert!(wire.starts_with(&format!(r#"{{"shape":"{}""#, area.shape())));
+        }
+    }
 }
