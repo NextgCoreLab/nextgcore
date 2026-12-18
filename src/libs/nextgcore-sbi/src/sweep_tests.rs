@@ -686,6 +686,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         TIMER,
     ),
+    // nextgsim#476: re-reads one local file (the co-located EAS's load) every
+    // 2 s; no peer, no remote call.
+    (
+        "nextgcore-upfd/src/demo_d443f.rs",
+        "spawn_refresher",
+        1,
+        LOCAL,
+    ),
 ];
 
 /// The words that name a pass over peers.
