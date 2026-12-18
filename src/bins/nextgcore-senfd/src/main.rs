@@ -51,6 +51,7 @@ mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 #[cfg(feature = "demo-d442a-senf-tracking")]
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
+mod validation; // nextgsim#469 C5: verdicts on sensing results against truth
 
 /// The largest request body senfd accepts; a larger one is refused with 413
 /// `MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1, #2481) before any handler
