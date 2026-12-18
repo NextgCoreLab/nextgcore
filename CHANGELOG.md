@@ -101,6 +101,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     (#1791). `/metrics` adds `senf_nsenf_subscriptions` and `senf_nsenf_rejected_total{cause}`.
   - **Not yet:** Notify is not sent; that is the next part. The JSON is non-normative, because no
     Stage 3 defines Nsenf.
+- **senfd: `Nsenf_SensingService` Notify** (#2438 → PR #2489, part C3b2 of NextgCoreLab/nextgsim#469).
+  - **Reports (TS 23.137 §7.3.2.4):** a periodic subscription gets a Notify every `periodMs` from
+    the start of its sensing time window, up to `maxReports`. A one-time subscription gets one, at
+    `reportTime` or at the window start. Each carries the `notificationCorrelationId`, a `reportId`
+    and `objects`, which stays empty until the tracker lands. Event-triggered subscriptions send
+    nothing yet.
+  - **Termination:** at the end of the window senfd removes the subscription and sends a Notify
+    with `terminationCause: SENSING_TIME_WINDOW_ENDED`.
+  - **A dead AF costs bounded memory:** each subscription has its own queue of at most 64
+    notifications, dropping the oldest. Each POST has a 2 s timeout and is never retried. Failures
+    log at most one WARN per 10 s, and the subscription is kept. An Unsubscribe discards what is
+    waiting. Notify goes only to the host and port authorised at Subscribe.
+  - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
+    `senf_notify_queued` and `senf_nsenf_terminated_total`.
 
 ### Fixed
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
