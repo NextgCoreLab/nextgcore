@@ -1,0 +1,896 @@
+# D443F compose stack (nextgsim#476): compute-aware UPF selection with a
+# co-located EAS. smfd picks the UPF of a new PDU session by the Load Control
+# Information each UPF reports, and each UPF folds into it the compute load of
+# the EAS behind it; eesd then keeps the EAS on the chosen UPF's data network.
+# Plan: nextgsim#476 (specs/demo-plans/476-compute-aware-upf.md, §5).
+#
+# STANDALONE, NOT AN OVERLAY (the docker-compose.demo-n2ho.yml rule): this file
+# publishes nothing, and nothing in it has a route off the host: core is
+# `internal`; dn-a and dn-b cannot be (#580, docker-compose.demo-d443a.yml), so
+# every container on them runs configs/demo-d443a/dn-isolate.sh first.
+#
+#   network  subnet                    who
+#   core     <core>.0/24 (172.23.0)    the 5GC, upf-a .7, upf-b .8, eesd .31,
+#                                      gNB .100, UE .101, ue-tenant .103
+#   dn-a     <dn-a>.0/24 (10.61.0)     upf-a's N6 leg .2, eas-a .11 (uid 65531)
+#   dn-b     <dn-b>.0/24 (10.62.0)     upf-b's N6 leg .2, eas-b .11 (uid 65532)
+#
+# THE NETWORKS (#2337): <core> is DEMO_D443F_NET, <dn-a> DEMO_D443F_DN_A_NET and
+# <dn-b> DEMO_D443F_DN_B_NET, each the first three octets of a /24 (defaults
+# above). The `configs` service renders the configs onto them and sbi-tls issues
+# the certificates for them (SBI_TLS_NET). A stack beside another takes its own:
+#
+#   DEMO_D443F_NET=10.77.7 DEMO_D443F_DN_A_NET=10.78.7 DEMO_D443F_DN_B_NET=10.79.7 \
+#     NEXTGCORE_TAG=<tag> NEXTGSIM_TAG=<tag> docker compose -p d443f-a -f docker-compose.demo-d443f.yml up -d
+#
+# THE DEMO (#476 §5). One global UE pool (10.45.0.0/16, smfd's allocator), each
+# data network behind one UPF, N3 on the chosen UPF's F-TEID:
+#   - smfd's UPF pool is UPF_PFCP_ADDR=upf-b,upf-a (D443F_UPF_ORDER; the
+#     `order-flip` arm reverses it). A tie goes to the first, so the demo makes
+#     ties impossible: the tenant UE is established first and loads one UPF.
+#   - Each UPF runs --max-sessions 10 (one session is 10 % of its Load Metric)
+#     and reads its EAS's load file (upf.d443f.eas_load_file) from a volume the
+#     EAS writes and it mounts read-only (eas-load-a, eas-load-b).
+#   - UE traffic into a UPF's own dn is not source-NATed (UPF_NAT_EXCLUDE), so
+#     EAS-EXEC logs the UE's address; the EEC's calls to eesd and the NRF are
+#     masqueraded onto core with the UPF's core address, which eesd's edn_policy
+#     maps to that UPF's dn (the request's peer address, nextgcore#2321).
+#   - eesd runs D443A's `static` ranking (no smf_uri). Both EASes state one
+#     maxRespTime, so unfiltered it keeps the AC profile's order: eas-a.
+#
+# THE UEs DO NOT START WITH THE STACK (the profile `ues`): the check starts the
+# tenant, then the demo UE, each after its LCI gate (#476 §7.1):
+#   docker compose -f docker-compose.demo-d443f.yml up -d --no-deps ue-tenant
+#   docker compose -f docker-compose.demo-d443f.yml up -d --no-deps ue
+# The demo UE logs at RUST_LOG=info (its `PDU Session N established with IP`
+# line is the nr_ue target's, which D443A's filter hides); check-d443f-ue-log.py
+# keeps it so.
+#
+# The acts:
+#   load  docker compose -f docker-compose.demo-d443f.yml kill -s USR1 eas-a   (EAS_A_ARGS="--load 5": avlComp 50 -> 5)
+#   jobs  docker compose -f docker-compose.demo-d443f.yml exec ue sh -c 'nr-cli $(nr-cli --dump | head -1) -e "she-offload job count=10"'
+#
+# Mode: D443F_MODE=colocated-eas (default) or sessions. EAS_A_ARGS / EAS_B_ARGS
+# add an EAS's flags. Every demo: block is in this file's configs
+# (configs/demo-d443f/), none in the shared ones.
+#
+# Images: the core NFs with the 6G profile's features; smfd and upfd with
+# --features demo-d443f-compute-upf; eesd with --features
+# demo-d443a-edge-budget,demo-d443f-compute-upf; the default nr-gnb; the demo UE
+# image (nr-ue with demo-d443a-edge-budget, nr-cli, and nr-she-eas with
+# demo-d443f-compute-upf; deploy/eks/overlays/demo-d443f-compute-upf/build-images.sh).
+# NEXTGCORE_TAG / NEXTGSIM_TAG pick the tags (default latest), NEXTGSIM_DIR the
+# nextgsim checkout.
+#
+# Usage:
+#   docker compose -f docker-compose.demo-d443f.yml up -d
+#   docker compose -f docker-compose.demo-d443f.yml logs -f smf upf-a upf-b ees
+#   docker compose -f docker-compose.demo-d443f.yml down -v
+
+name: nextg-demo-d443f
+
+x-common: &common
+  restart: on-failure:5
+  environment: &common-env
+    RUST_LOG: info
+    RUST_BACKTRACE: 1
+    # The local development profile, as in docker-compose.yml: cleartext h2c SBI.
+    NEXTGCORE_SBI_PROFILE: "dev"
+    TLS_ENABLED: "false"
+    SBI_SCHEME: "http"
+    # NF -> NRF over TLS (#1617): the trust anchor every NRF client verifies the
+    # NRF against. Each mounts its own certificate volume tls-<name> at
+    # /etc/nextgcore/certs (the sbi-tls service fills it).
+    NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+
+x-nf-healthcheck: &nf-healthcheck
+  healthcheck:
+    test: ["CMD-SHELL", "kill -0 1"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 5s
+
+services:
+  # The certificate source (#1617), as in docker-compose.demo-d443a.yml.
+  sbi-tls:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["bash", "/opt/sbi-tls/compose-tls-init.sh"]
+    command: []
+    healthcheck:
+      disable: true
+    environment:
+      # This stack's own SMF instance ID, which its smf service pins (#2331).
+      SBI_TLS_IDS: "smf=6b1d7e3c-d44f-4000-8000-0000000005f0"
+      # nextgsim sidecars that drop to their own uid read their key as it.
+      SBI_TLS_OWNERS: "eas-a=65531 eas-b=65532"
+      # The NFs' certificate addresses on this stack's core /24 (#2337).
+      SBI_TLS_NET: ${DEMO_D443F_NET:-172.23.0}
+    volumes:
+      - ./certs:/opt/sbi-tls:ro
+      - sbi_pki:/pki
+      - tls-nrf:/tls/nrf
+      - tls-ausf:/tls/ausf
+      - tls-udm:/tls/udm
+      - tls-udr:/tls/udr
+      - tls-pcf:/tls/pcf
+      - tls-nssf:/tls/nssf
+      - tls-bsf:/tls/bsf
+      - tls-amf:/tls/amf
+      - tls-smf:/tls/smf
+      - tls-ees-standin:/tls/ees-standin
+      - tls-eas-a:/tls/eas-a
+      - tls-eas-b:/tls/eas-b
+      - tls-eec:/tls/eec
+
+  # This stack's configs on its /24s (#2337), as in docker-compose.demo-d443a.yml:
+  # configs-5gc (configs/5gc's NF configs and this demo's nrf.yaml, smf.yaml.in,
+  # upf.yaml.in, ees.yaml.in), configs-d443f (configs/demo-d443f) and
+  # configs-nextgsim (nextgsim's config/). The services on dn-a and dn-b
+  # bind-mount their scripts instead. No network.
+  configs:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["bash", "/opt/render/compose-render-configs.sh"]
+    command:
+      - ${DEMO_D443F_NET:-172.23.0}
+      - 10.61.0=${DEMO_D443F_DN_A_NET:-10.61.0}
+      - 10.62.0=${DEMO_D443F_DN_B_NET:-10.62.0}
+      - /out/5gc
+      - mkdir:certs
+      - mkdir:hnet
+      - mkdir:cca-trusted
+      - /src/d443f/nrf.yaml
+      - /src/5gc/ausf.yaml
+      - /src/5gc/udm.yaml
+      - /src/5gc/udr.yaml
+      - /src/5gc/pcf.yaml
+      - /src/5gc/nssf.yaml
+      - /src/5gc/bsf.yaml
+      - /src/5gc/amf.yaml
+      - /src/d443f/smf.yaml.in
+      - /src/d443f/upf.yaml.in
+      - /src/d443f/ees.yaml.in
+      - --
+      - /out/d443f
+      - /src/d443f
+      - --
+      - /out/nextgsim
+      - /src/nextgsim
+    healthcheck:
+      disable: true
+    volumes:
+      - ./compose-render-configs.sh:/opt/render/compose-render-configs.sh:ro
+      - ./configs/5gc:/src/5gc:ro
+      - ./configs/demo-d443f:/src/d443f:ro
+      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/src/nextgsim:ro
+      - configs-5gc:/out/5gc
+      - configs-d443f:/out/d443f
+      - configs-nextgsim:/out/nextgsim
+
+  # Each EAS's load-file directory, given to that EAS's uid (0755) before either
+  # starts, so only the EAS writes its file and its UPF (which mounts the volume
+  # read-only) only reads it. No network.
+  d443f-load-dirs:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        chown 65531:65531 /load/a && chmod 0755 /load/a &&
+        chown 65532:65532 /load/b && chmod 0755 /load/b
+    healthcheck:
+      disable: true
+    volumes:
+      - eas-load-a:/load/a
+      - eas-load-b:/load/b
+
+  mongodb:
+    image: mongo:6.0
+    <<: *common
+    environment:
+      MONGO_INITDB_DATABASE: nextgcore
+    volumes:
+      - mongodb_data:/data/db
+      - ../../docs/assets/webui/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.2
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  nrf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/nrf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_NRF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000000f0
+    command: ["-c", "/etc/nextgcore/nrf.yaml", "--sbi-addr", "0.0.0.0"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - d443f_cca:/etc/nextgcore/cca-trusted:ro
+      - tls-nrf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.10
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      mongodb:
+        condition: service_healthy
+
+  ausf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/ausf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      UDM_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.12
+      UDM_SBI_PORT: "7777"
+      # Pinned to the URN of certs/ausf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_AUSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-00000000a05f
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/ausf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/ausf.key
+    command: ["-c", "/etc/nextgcore/ausf.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-ausf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.11
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      udm:
+        condition: service_healthy
+
+  udm:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/udm:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      UDR_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.20
+      UDR_SBI_PORT: "7777"
+      # Pinned to the URN of certs/udm.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_UDM_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000d10
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/udm.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udm.key
+    command: ["-c", "/etc/nextgcore/udm.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - ./configs/5gc/hnet:/etc/nextgcore/hnet:ro
+      - tls-udm:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.12
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
+  udr:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/udr:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/udr.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_UDR_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000d00
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/udr.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/udr.key
+    command: ["-c", "/etc/nextgcore/udr.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-udr:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.20
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+
+  pcf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/pcf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/pcf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_PCF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000cf0
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/pcf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/pcf.key
+    command: ["-c", "/etc/nextgcore/pcf.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-pcf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.13
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      # #1457: pcfd opens its subscriber store at startup and refuses to start
+      # without it.
+      mongodb:
+        condition: service_healthy
+
+  nssf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nssf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/nssf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_NSSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000055f0
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/nssf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/nssf.key
+    command: ["-c", "/etc/nextgcore/nssf.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-nssf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.14
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
+  bsf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/bsf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/bsf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_BSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000b0f
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/bsf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/bsf.key
+    command: ["-c", "/etc/nextgcore/bsf.yaml"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-bsf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.15
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
+  amf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/amf:${NEXTGCORE_TAG:-latest}
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      RUST_LOG: info
+      NEXTGCORE_AMF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000000af0
+      AMF_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.5
+      AMF_SBI_PORT: "7777"
+      SMF_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.4
+      SMF_SBI_PORT: "7777"
+      AUSF_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.11
+      AUSF_SBI_PORT: "7777"
+      UDM_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.12
+      UDM_SBI_PORT: "7777"
+      PCF_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.13
+      PCF_SBI_PORT: "7777"
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/amf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/amf.key
+    # Every container interface, inside the private network only: no publish.
+    command: ["-c", "/etc/nextgcore/amf.yaml", "--ngap-addr", "0.0.0.0:38412"]
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-amf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.5
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      ausf:
+        condition: service_healthy
+      udm:
+        condition: service_healthy
+      pcf:
+        condition: service_healthy
+      nssf:
+        condition: service_healthy
+
+  smf:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/smf:${NEXTGCORE_TAG:-latest}
+    stop_grace_period: 45s
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # The UPF pool, in order (#476 G3; order-flip: upf-a,upf-b). Names are
+      # re-resolved on each association attempt (#658).
+      UPF_PFCP_ADDR: ${D443F_UPF_ORDER:-upf-b,upf-a}
+      UPF_PFCP_PORT: "8805"
+      SMF_PFCP_ADDR: ${DEMO_D443F_NET:-172.23.0}.4
+      SMF_SHUTDOWN_BUDGET_SECS: "43"
+      UDM_SBI_ADDR: ${DEMO_D443F_NET:-172.23.0}.12
+      UDM_SBI_PORT: "7777"
+      SMF_METRICS_PORT: "9090"
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      # This stack's own SMF instance ID (#2331): sbi-tls issues certs/smf.crt
+      # for it (SBI_TLS_IDS), and no other stack uses it.
+      NEXTGCORE_SMF_INSTANCE_ID: 6b1d7e3c-d44f-4000-8000-0000000005f0
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/smf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/smf.key
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        sed "s/@MODE@/$$D443F_MODE/" /etc/nextgcore/smf.yaml.in >/tmp/smf.yaml &&
+        exec nf-binary -c /tmp/smf.yaml
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - tls-smf:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.4
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      pcf:
+        condition: service_healthy
+      amf:
+        condition: service_healthy
+
+  upf-a:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/upf:${NEXTGCORE_TAG:-latest}
+    <<: *common
+    privileged: true
+    user: root
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    environment:
+      <<: *common-env
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      # No source NAT toward its own dn (eas-a sees the UE's address, #1455).
+      UPF_NAT_EXCLUDE: ${DEMO_D443F_DN_A_NET:-10.61.0}.0/24
+    # eas-a's calls (eesd, the NRF) cross from dn-a to core through this UPF,
+    # masqueraded to its core address. --max-sessions 10: one session is 10 % of
+    # the Load Metric (#476 G9).
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_A_NET:-10.61.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
+        sh /etc/d443f/dn-isolate.sh upf-a ${DEMO_D443F_DN_A_NET:-10.61.0}.1 &&
+        sed -e "s/@MODE@/$$D443F_MODE/" -e "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.7/" /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
+        exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.7 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.7
+        --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      # eas-a's load file: written by eas-a, read-only here.
+      - eas-load-a:/run/d443f:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.7
+      dn-a:
+        ipv4_address: ${DEMO_D443F_DN_A_NET:-10.61.0}.2
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      d443f-load-dirs:
+        condition: service_completed_successfully
+      smf:
+        condition: service_healthy
+
+  upf-b:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/upf:${NEXTGCORE_TAG:-latest}
+    <<: *common
+    privileged: true
+    user: root
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    environment:
+      <<: *common-env
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      # No source NAT toward its own dn (eas-b sees the UE's address, #1455).
+      UPF_NAT_EXCLUDE: ${DEMO_D443F_DN_B_NET:-10.62.0}.0/24
+    # As upf-a, on dn-b.
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_B_NET:-10.62.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
+        sh /etc/d443f/dn-isolate.sh upf-b ${DEMO_D443F_DN_B_NET:-10.62.0}.1 &&
+        sed -e "s/@MODE@/$$D443F_MODE/" -e "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.8/" /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
+        exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.8 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.8
+        --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      # eas-b's load file: written by eas-b, read-only here.
+      - eas-load-b:/run/d443f:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.8
+      dn-b:
+        ipv4_address: ${DEMO_D443F_DN_B_NET:-10.62.0}.2
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      d443f-load-dirs:
+        condition: service_completed_successfully
+      smf:
+        condition: service_healthy
+
+  ees:
+    image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/ees:${NEXTGCORE_TAG:-latest}
+    <<: *common
+    environment:
+      <<: *common-env
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      EES_METRICS_PORT: "9090"
+      NEXTGCORE_METRICS_BIND: "${DEMO_D443F_NET:-172.23.0}.31"
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/ees-standin.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/ees-standin.key
+    entrypoint: ["sh", "/etc/d443f/ees-entry.sh"]
+    command: []
+    volumes:
+      - configs-5gc:/etc/nextgcore:ro
+      - configs-d443f:/etc/d443f:ro
+      - tls-ees-standin:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.31
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    # The UPFs first: edn_policy names them, and resolves them at start.
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      upf-a:
+        condition: service_healthy
+      upf-b:
+        condition: service_healthy
+
+  eas-a:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
+    <<: *common
+    user: root
+    cap_drop: [ALL]
+    # NET_ADMIN: the routes back to the UEs and to core through upf-a.
+    # SETUID, SETGID: setpriv's drop to this EAS's own uid; nr-she-eas runs with
+    # no capabilities. Its listeners bind 10.61.0.11:8620 and :9471 (>= 1024).
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    environment:
+      RUST_LOG: info
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      EAS_ID: eas-a
+      EAS_UID: "65531"
+      EAS_IP: ${DEMO_D443F_DN_A_NET:-10.61.0}.11
+      EAS_CORE_NET: ${DEMO_D443F_NET:-172.23.0}
+      EAS_DN_NET: ${DEMO_D443F_DN_A_NET:-10.61.0}
+      EAS_AVL: "50"
+      EAS_NF_ID: 6b1d7e3c-0000-4000-8000-0000000476a1
+      EAS_ARGS: ${EAS_A_ARGS:---load 5}
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/eas-a.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/eas-a.key
+      NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+    entrypoint: ["sh", "/etc/d443f/eas-entry.sh"]
+    command: []
+    volumes:
+      - ./configs/demo-d443f/eas-entry.sh:/etc/d443f/eas-entry.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/eas.yaml.in:/etc/d443f/eas.yaml.in:ro
+      - d443f_cca:/var/lib/d443f/cca
+      - tls-eas-a:/etc/nextgcore/certs:ro
+      # Its load file, for upf-a (read-only there).
+      - eas-load-a:/run/d443f
+    networks:
+      dn-a:
+        ipv4_address: ${DEMO_D443F_DN_A_NET:-10.61.0}.11
+    healthcheck:
+      # As D443A's EASes (#580): no CAP_KILL here, so not `kill -0 1`.
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      d443f-load-dirs:
+        condition: service_completed_successfully
+      ees:
+        condition: service_healthy
+      upf-a:
+        condition: service_healthy
+
+  eas-b:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
+    <<: *common
+    user: root
+    cap_drop: [ALL]
+    # NET_ADMIN: the routes back to the UEs and to core through upf-b.
+    # SETUID, SETGID: setpriv's drop to this EAS's own uid; nr-she-eas runs with
+    # no capabilities. Its listeners bind 10.62.0.11:8620 and :9471 (>= 1024).
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    environment:
+      RUST_LOG: info
+      D443F_MODE: ${D443F_MODE:-colocated-eas}
+      EAS_ID: eas-b
+      EAS_UID: "65532"
+      EAS_IP: ${DEMO_D443F_DN_B_NET:-10.62.0}.11
+      EAS_CORE_NET: ${DEMO_D443F_NET:-172.23.0}
+      EAS_DN_NET: ${DEMO_D443F_DN_B_NET:-10.62.0}
+      EAS_AVL: "50"
+      EAS_NF_ID: 6b1d7e3c-0000-4000-8000-0000000476a2
+      EAS_ARGS: ${EAS_B_ARGS:-}
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/eas-b.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/eas-b.key
+      NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+    entrypoint: ["sh", "/etc/d443f/eas-entry.sh"]
+    command: []
+    volumes:
+      - ./configs/demo-d443f/eas-entry.sh:/etc/d443f/eas-entry.sh:ro
+      - ./configs/demo-d443a/dn-isolate.sh:/etc/d443f/dn-isolate.sh:ro
+      - ./configs/demo-d443f/eas.yaml.in:/etc/d443f/eas.yaml.in:ro
+      - d443f_cca:/var/lib/d443f/cca
+      - tls-eas-b:/etc/nextgcore/certs:ro
+      # Its load file, for upf-b (read-only there).
+      - eas-load-b:/run/d443f
+    networks:
+      dn-b:
+        ipv4_address: ${DEMO_D443F_DN_B_NET:-10.62.0}.11
+    healthcheck:
+      # As D443A's EASes (#580): no CAP_KILL here, so not `kill -0 1`.
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      d443f-load-dirs:
+        condition: service_completed_successfully
+      ees:
+        condition: service_healthy
+      upf-b:
+        condition: service_healthy
+
+  gnb:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
+    <<: *common
+    environment:
+      RUST_LOG: info
+    # nextgsim's config/gnb.yaml, rendered onto core: N3 goes to the UPF the
+    # SMF chose (its F-TEID), not to the file's upf_addr.
+    command: ["-c", "/etc/nextgsim/gnb.yaml"]
+    volumes:
+      - configs-nextgsim:/etc/nextgsim:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.100
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      amf:
+        condition: service_healthy
+      upf-a:
+        condition: service_healthy
+      upf-b:
+        condition: service_healthy
+
+  # The tenant UE (#476 G3): established first, so upf-b carries one session
+  # before the demo UE's. Not started with the stack (profile `ues`).
+  ue-tenant:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
+    <<: *common
+    profiles: [ues]
+    environment:
+      RUST_LOG: info
+      UE_ROLE: tenant
+    entrypoint: ["sh", "/etc/d443f/ue-entry.sh"]
+    command: []
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - configs-nextgsim:/etc/nextgsim:ro
+      - configs-d443f:/etc/d443f:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.103
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      gnb:
+        condition: service_healthy
+
+  # The demo UE, with D443A's EEC client. Not started with the stack (profile
+  # `ues`). RUST_LOG is `info` with no per-target override, so the nr_ue
+  # target's `PDU Session N established with IP` line is logged (D443A's filter,
+  # info,nr_ue=warn,..., hides it; check-d443f-ue-log.py).
+  ue:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
+    <<: *common
+    profiles: [ues]
+    environment:
+      RUST_LOG: info
+      UE_ROLE: demo
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/eec.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/eec.key
+      NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+    entrypoint: ["sh", "/etc/d443f/ue-entry.sh"]
+    command: []
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - configs-nextgsim:/etc/nextgsim:ro
+      - configs-d443f:/etc/d443f:ro
+      - d443f_cca:/var/lib/d443f/cca
+      - tls-eec:/etc/nextgcore/certs:ro
+    networks:
+      core:
+        ipv4_address: ${DEMO_D443F_NET:-172.23.0}.101
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      configs:
+        condition: service_completed_successfully
+      sbi-tls:
+        condition: service_completed_successfully
+      gnb:
+        condition: service_healthy
+      eas-a:
+        condition: service_healthy
+      eas-b:
+        condition: service_healthy
+
+networks:
+  core:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: ${DEMO_D443F_NET:-172.23.0}.0/24
+          gateway: ${DEMO_D443F_NET:-172.23.0}.1
+  # The two EAS data networks (N6), each one UPF and its EAS. NOT `internal`, for
+  # D443A's reason (#580): Docker drops routed traffic on an internal bridge. No
+  # route off the host all the same, enforced by the containers: no published
+  # port, no masquerade, no IPv6, and every service on them runs
+  # configs/demo-d443a/dn-isolate.sh before its process
+  # (certs/check-compose-isolation.py asserts it).
+  dn-a:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    labels:
+      nextg.route-guard: configs/demo-d443a/dn-isolate.sh
+    ipam:
+      config:
+        - subnet: ${DEMO_D443F_DN_A_NET:-10.61.0}.0/24
+          gateway: ${DEMO_D443F_DN_A_NET:-10.61.0}.1
+  dn-b:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    labels:
+      nextg.route-guard: configs/demo-d443a/dn-isolate.sh
+    ipam:
+      config:
+        - subnet: ${DEMO_D443F_DN_B_NET:-10.62.0}.0/24
+          gateway: ${DEMO_D443F_DN_B_NET:-10.62.0}.1
+
+volumes:
+  # #1617: the dev SBI PKI, as in docker-compose.demo-d443a.yml.
+  sbi_pki:
+  # #2337: this stack's configs, rendered on its /24s by the configs service.
+  configs-5gc:
+  configs-d443f:
+  configs-nextgsim:
+  tls-nrf:
+  tls-ausf:
+  tls-udm:
+  tls-udr:
+  tls-pcf:
+  tls-nssf:
+  tls-bsf:
+  tls-amf:
+  tls-smf:
+  tls-ees-standin:
+  tls-eas-a:
+  tls-eas-b:
+  tls-eec:
+  mongodb_data:
+  d443f_cca:
+  # #476: each EAS's load file, rw for that EAS's uid, ro for its UPF.
+  eas-load-a:
+  eas-load-b:

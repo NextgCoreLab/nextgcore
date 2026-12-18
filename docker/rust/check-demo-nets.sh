@@ -9,8 +9,9 @@
 # (docker compose -p <stack>-<a|b> config), this fails unless:
 #
 #   1. no model names a default /24 or an address on it (172.23.0.x, or the
-#      stack's other defaults: d443a's 10.60.0.x, d445a's 10.46.0.x), the
-#      configs service's command aside (it names the /24s it moves);
+#      stack's other defaults: d443a's 10.60.0.x, d445a's 10.46.0.x, d443f's
+#      10.61.0.x and 10.62.0.x), the configs service's command aside (it names
+#      the /24s it moves);
 #   2. no two models share a project, network or volume name, or a subnet;
 #      each network is on one of its copy's /24s (<net>.0/24, gateway <net>.1),
 #      and so is every static address;
@@ -28,7 +29,7 @@
 # and, unset, each stack is on its default /24s.
 #
 # Usage: check-demo-nets.sh [--self-test] [--dir DIR] [STACK ...]
-#   STACK   n2ho, d443a or d445a (default: all three)
+#   STACK   n2ho, d443a, d445a or d443f (default: all four)
 #   --dir   the docker/rust directory (default: this script's)
 #   --self-test   run the check on planted mistakes, one at a time, each must
 #                 fail it, then on the files as they are, which must pass
@@ -44,10 +45,11 @@ stack_vars() {
         n2ho) echo "DEMO_N2HO_NET=172.23.0" ;;
         d443a) echo "DEMO_D443A_NET=172.23.0 DEMO_D443A_DN_NET=10.60.0" ;;
         d445a) echo "DEMO_D445A_NET=172.23.0 DEMO_D445A_FL_NET=10.46.0" ;;
+        d443f) echo "DEMO_D443F_NET=172.23.0 DEMO_D443F_DN_A_NET=10.61.0 DEMO_D443F_DN_B_NET=10.62.0" ;;
         *) return 1 ;;
     esac
 }
-ALL_STACKS="n2ho d443a d445a"
+ALL_STACKS="n2ho d443a d445a d443f"
 
 # The default /24s of every stack, as one ERE: an address on one of them, or
 # the /24 itself (a.b.c, as a variable's value).

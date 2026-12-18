@@ -1,0 +1,32 @@
+# One EAS sidecar of the D443F compose stack (nextgsim#476): eas-a behind upf-a
+# on dn-a, eas-b behind upf-b on dn-b. eas-entry.sh fills @EAS@ @IP@ @AVL@ @ID@
+# @MODE@ and @CORE@ (core's /24, a.b.c: EAS_CORE_NET, #2337). Listeners on the
+# EAS's dn address only. Both EASes state one max_resp_time_ms, so D443A's
+# `static` ranking cannot tell them apart: the EDN filter (eesd's edn_policy)
+# and the UPF choice decide (#476 G7).
+eas_id: "@EAS@"
+address: "@IP@"
+stamp_port: 8620
+job_port: 9471
+max_resp_time_ms: 10
+avl_comp: @AVL@
+check_interval_s: 2
+ees:
+  api_root: "http://@CORE@.31:7777"
+  # The EES stand-in's nfInstanceId (ees-entry.sh): the eees-easregistration
+  # token is requested for it (targetNfInstanceId, nextgsim#596).
+  nf_instance_id: "6b1d7e3c-0000-4000-8000-00000000471e"
+  oauth2:
+    nrf: "https://@CORE@.10:7777"
+    nf_instance_id: "@ID@"
+    cca_key_file: "/tmp/@EAS@.cca.key"
+    public_jwk_dir: "/var/lib/d443f/cca"
+    register: true
+demo:
+  enabled: true
+  d443a-edge-budget:
+    enabled: true
+    mode: static
+  d443f-compute-upf:
+    enabled: true
+    mode: @MODE@
