@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# Self-test of demo d442a-senf-tracking's run (nextgsim#469 C8), run by CI with
+# the other overlays' test-scenario.sh. Needs bash and python3 with PyYAML, and
+# nextgsim checked out beside nextgcore (CI does, for the renders).
+#
+#   1. Fixture parity: sim-configs.yaml is nextgsim's config/demo-d442a/
+#      (gnb-west, gnb-east, ue) with only the addresses changed, the demo block
+#      removed and the route parked. Controls: a moved gNB, and a committed
+#      start_after_secs that scenario.sh would not restore.
+#   2. The unpark: scenario.sh's d442a_unpark turns the deployed ConfigMap's one
+#      parked start_after_secs into the committed value and changes nothing
+#      else. Controls: none parked, two parked.
+#   3. The sensing window: the AF's --window-s covers the UE restart budget,
+#      the capture (to 130 s from the UE's start) and a margin, and the capture
+#      covers the committed hover and flight with its 20 s tail. Controls: a
+#      shorter window, a slower drone.
+#   4. Cross-file consistency: the AF's Notify host is senf's allowed
+#      notification host and the af Service's port, its afId senf's; senf's
+#      sene_ids are the gNBs' sene_ids; the AF's areas are C7's compose files
+#      byte for byte; the Job is suspended and runs uid 999 with nothing
+#      granted; the capture, truth and JWK paths sit on the mounts the patches
+#      add. Controls: a moved Notify port, an edited area, an unsuspended Job.
+#   5. The relay's restart point: D442A_AF_TRIM keeps complete lines only and
+#      prints their count. Controls: a partial last line is cut; a whole file is
+#      kept as it is.
+#   6. analyze.py: fixtures.py --self-test (each arm's passing fixture, one
+#      negative control per check, the 1.5 s gap at its limit), and a sweep that
+#      makes each check always-pass in turn: the self-test must then fail.
+# Exit 0 when every case holds.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${HERE}/../../../.." && pwd)"
+SIM="${NEXTGSIM_DIR:-${ROOT}/../nextgsim}"
+T="$(mktemp -d -t d442a-scenario-test-XXXXXX)"
+trap 'rm -rf -- "${T}"' EXIT
+bad=0
+ok()  { echo "ok   $*"; }
+nok() { echo "FAIL $*"; bad=1; }
+# scenario.sh returns at its top level when sourced, which shellcheck reads
+# as the end of this file: its functions are checked with scenario.sh itself.
+# shellcheck source=/dev/null
+. "${HERE}/scenario.sh"
+
+# expect <pass|fail> <label> <command...>: the command's outcome, its last line
+# reported.
+expect() {
+  local want="$1" label="$2" out rc; shift 2
+  out="$("$@" 2>&1)"; rc=$?
+  if { [[ "${want}" == pass ]] && [[ ${rc} == 0 ]]; } || { [[ "${want}" == fail ]] && [[ ${rc} != 0 ]]; }; then
+    ok "${label}: ${out##*$'\n'}"
+  else
+    nok "${label} (want ${want}, rc ${rc}): ${out}"
+  fi
+}
+
+# edit <file> <python statement over s>: rewrite a copied file in place.
+edit() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+p, stmt = sys.argv[1], sys.argv[2]
+s = open(p).read()
+before = s
+exec(stmt)
+assert s != before, "the edit changed nothing: " + stmt
+open(p, "w").write(s)
+PY
+}
+
+# --- 1. fixture parity with nextgsim's committed configs ------------------------------
+# shellcheck disable=SC2329  # called through expect
+parity() {   # <overlay dir> <nextgsim config/demo-d442a dir>
+  python3 - "$1" "$2" <<'PY'
+import re, sys, yaml
+here, src = sys.argv[1], sys.argv[2]
+ns = "nextg-system"
+cm = [d for d in yaml.safe_load_all(open(f"{here}/sim-configs.yaml")) if d][0]["data"]
+for key, name in (("gnb.yaml", "gnb-west.yaml"), ("gnb-east.yaml", "gnb-east.yaml")):
+    ours, theirs = yaml.safe_load(cm[key]), yaml.safe_load(open(f"{src}/{name}"))
+    assert "demo" in theirs, f"{name}: the nextgsim file has no demo block"
+    theirs.pop("demo")
+    assert "demo" not in ours, f"{key}: the overlay copy carries a demo block"
+    theirs["amf_configs"] = [{"address": f"amf.{ns}.svc.cluster.local", "port": 38412}]
+    theirs["upf_addr"] = f"upf.{ns}.svc.cluster.local"
+    for k in ("link_ip", "ngap_ip", "gtp_ip"):
+        theirs[k] = "0.0.0.0"
+    theirs["sen2"]["nrf_uri"] = f"https://nrf.{ns}.svc.cluster.local:7777"
+    theirs["sen2"]["senf_uri"] = f"http://senf.{ns}.svc.cluster.local:7820"
+    if ours != theirs:
+        diff = sorted(k for k in set(ours) | set(theirs) if ours.get(k) != theirs.get(k))
+        raise SystemExit(f"{key} differs from nextgsim's {name} in {diff}")
+ue, theirs = yaml.safe_load(cm["ue.yaml"]), yaml.safe_load(open(f"{src}/ue.yaml"))
+assert ue["sim_route"]["start_after_secs"] == 86400, "the deployed route is not parked at 86400"
+restored = re.search(r"(?m)^ROUTE_START_SECS=(\d+)$", open(f"{here}/scenario.sh").read())
+committed = theirs["sim_route"]["start_after_secs"]
+assert restored and int(restored.group(1)) == committed, (
+    f"scenario.sh restores start_after_secs {restored and restored.group(1)}, nextgsim commits {committed}")
+ue["sim_route"]["start_after_secs"] = committed
+assert len(theirs["gnb_search_list"]) == 2, theirs["gnb_search_list"]
+theirs["gnb_search_list"] = [f"gnb.{ns}.svc.cluster.local", f"gnb-east.{ns}.svc.cluster.local"]
+if ue != theirs:
+    diff = sorted(k for k in set(ue) | set(theirs) if ue.get(k) != theirs.get(k))
+    raise SystemExit(f"ue.yaml differs from nextgsim's in {diff}")
+print(f"parity: gnb-west/east and ue match nextgsim's config/demo-d442a/ "
+      f"(the route parked, scenario.sh restores {committed})")
+PY
+}
+if [[ -d "${SIM}/config/demo-d442a" ]]; then
+  expect pass "parity" parity "${HERE}" "${SIM}/config/demo-d442a"
+  cp -r "${SIM}/config/demo-d442a" "${T}/moved"
+  edit "${T}/moved/gnb-east.yaml" 's = s.replace("y: -22", "y: -23", 1)'
+  expect fail "parity control: gnb-east moved 1 m" parity "${HERE}" "${T}/moved"
+  cp -r "${SIM}/config/demo-d442a" "${T}/later"
+  edit "${T}/later/ue.yaml" 'import re; s = re.sub(r"(?m)^(\s*start_after_secs:)\s*20\b", r"\g<1> 25", s, count=1)'
+  expect fail "parity control: a start_after_secs scenario.sh does not restore" parity "${HERE}" "${T}/later"
+else
+  nok "no nextgsim config/demo-d442a at ${SIM} (set NEXTGSIM_DIR): fixture parity unchecked"
+fi
+
+# --- 2. the unpark -------------------------------------------------------------------------
+cm_json() {   # <sim-configs.yaml> -> the ConfigMap as kubectl get -o json gives it
+  python3 -c '
+import json, sys, yaml
+d = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d][0]
+d["metadata"].update(resourceVersion="1", uid="u")
+json.dump(d, sys.stdout)' "$1"
+}
+# shellcheck disable=SC2329  # called through expect
+unpark_check() {   # <configmap json>
+  d442a_unpark "$1" >"${T}/unparked.json" || return 1
+  python3 - "$1" "${T}/unparked.json" "${ROUTE_START_SECS}" <<'PY'
+import json, sys, yaml
+a, b, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), int(sys.argv[3])
+ua, ub = yaml.safe_load(a["data"]["ue.yaml"]), yaml.safe_load(b["data"]["ue.yaml"])
+assert ub["sim_route"]["start_after_secs"] == want, ub["sim_route"]
+ua["sim_route"]["start_after_secs"] = want
+assert ua == ub, "the unpark changed more than start_after_secs"
+assert {k: v for k, v in a["data"].items() if k != "ue.yaml"} == {
+    k: v for k, v in b["data"].items() if k != "ue.yaml"}, "the unpark changed another key"
+assert "resourceVersion" not in b["metadata"], "resourceVersion kept (kubectl replace would conflict)"
+print(f"unpark: start_after_secs 86400 -> {want}, nothing else")
+PY
+}
+cm_json "${HERE}/sim-configs.yaml" >"${T}/cm.json"
+expect pass "unpark" unpark_check "${T}/cm.json"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["data"]["ue.yaml"]=d["data"]["ue.yaml"].replace("start_after_secs: 86400","start_after_secs: 20"); json.dump(d,open(sys.argv[2],"w"))' "${T}/cm.json" "${T}/cm-none.json"
+expect fail "unpark control: nothing parked" d442a_unpark "${T}/cm-none.json"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["data"]["ue.yaml"]+="  start_after_secs: 86400\n"; json.dump(d,open(sys.argv[2],"w"))' "${T}/cm.json" "${T}/cm-two.json"
+expect fail "unpark control: two parked lines" d442a_unpark "${T}/cm-two.json"
+
+# --- 3. the sensing window ----------------------------------------------------------------
+# shellcheck disable=SC2329  # called through expect
+window_check() {   # <af.yaml> <ue.yaml with the committed route>
+  local w hover flight
+  w="$(d442a_af_window_s "$1")"
+  read -r hover flight < <(d442a_route_s "$2") || return 1
+  python3 - "${w}" "${hover}" "${flight}" "${RESTART_BUDGET_S}" "${CAPTURE_END_S}" "${WINDOW_MARGIN_S}" <<'PY'
+import sys
+w, hover, flight, restart, capture, margin = map(float, sys.argv[1:])
+need = restart + capture + margin
+assert hover + flight + 20 <= capture, (
+    f"the capture ({capture:g} s) does not cover the hover {hover:g} s + flight {flight:g} s + 20 s")
+assert need <= w, (
+    f"--window-s {w:g} < restart {restart:g} + capture {capture:g} + margin {margin:g} = {need:g}")
+print(f"window {w:g} s >= restart {restart:g} + capture {capture:g} (hover {hover:g} + flight "
+      f"{flight:g} + 20) + margin {margin:g} = {need:g} s")
+PY
+}
+if [[ -f "${SIM}/config/demo-d442a/ue.yaml" ]]; then
+  UE_ROUTE="${SIM}/config/demo-d442a/ue.yaml"
+else
+  # Without nextgsim, the deployed route with the committed start (parity is
+  # already FAIL above).
+  python3 -c 'import sys,yaml; d=[d for d in yaml.safe_load_all(open(sys.argv[1])) if d][0]; open(sys.argv[2],"w").write(d["data"]["ue.yaml"].replace("start_after_secs: 86400","start_after_secs: '"${ROUTE_START_SECS}"'"))' "${HERE}/sim-configs.yaml" "${T}/ue-route.yaml"
+  UE_ROUTE="${T}/ue-route.yaml"
+fi
+expect pass "window" window_check "${HERE}/af.yaml" "${UE_ROUTE}"
+cp "${HERE}/af.yaml" "${T}/af-short.yaml"
+edit "${T}/af-short.yaml" 's = s.replace("--window-s 240", "--window-s 220")'
+expect fail "window control: --window-s 220" window_check "${T}/af-short.yaml" "${UE_ROUTE}"
+cp "${UE_ROUTE}" "${T}/ue-slow.yaml"
+edit "${T}/ue-slow.yaml" 'import re; s = re.sub(r"(?m)^(\s*speed_mps:)\s*1(\.0)?\b", r"\g<1> 0.8", s, count=1)'
+expect fail "window control: the drone at 0.8 m/s" window_check "${HERE}/af.yaml" "${T}/ue-slow.yaml"
+gap_a="$(sed -n 's/^TRUTH_GAP_MAX_MS = \([0-9]*\)$/\1/p' "${HERE}/analyze.py")"
+if [[ "${gap_a}" == "${TRUTH_GAP_MAX_MS}" ]]; then ok "the truth gap: ${gap_a} ms in scenario.sh and analyze.py"
+else nok "the truth gap: scenario.sh ${TRUTH_GAP_MAX_MS}, analyze.py ${gap_a:-none}"; fi
+
+# --- 4. cross-file consistency ----------------------------------------------------------------
+# shellcheck disable=SC2329  # called through expect
+consistency() {   # <overlay dir> <compose configs dir>
+  python3 - "$1" "$2" <<'PY'
+import os, re, sys, yaml
+here, compose = sys.argv[1], sys.argv[2]
+def docs(f):
+    return [d for d in yaml.safe_load_all(open(f"{here}/{f}")) if d]
+def one(f, kind, name=None):
+    m = [d for d in docs(f) if d["kind"] == kind and (name is None or d["metadata"]["name"] == name)]
+    assert len(m) == 1, f"{f}: {len(m)} {kind} {name or ''}"
+    return m[0]
+senf_cfg = yaml.safe_load(one("senf.yaml", "ConfigMap")["data"]["senf.yaml"])["senf"]
+auth = senf_cfg["af_authorization"]
+job = one("af.yaml", "Job")
+pod = job["spec"]["template"]["spec"]
+c = pod["containers"][0]
+cmd = " ".join(c["command"] + c.get("args", []))
+arg = lambda k: re.search(rf"--{k} (\S+)", cmd).group(1)
+svc = one("af.yaml", "Service", "af")
+port = svc["spec"]["ports"][0]["port"]
+host = f"af.nextg-system.svc.cluster.local:{port}"
+assert len(auth) == 1 and auth[0]["notification_hosts"] == [host], (auth, host)
+assert arg("af-id") == auth[0]["af_id"], (arg("af-id"), auth[0]["af_id"])
+assert arg("notify-base") == f"http://{host}", arg("notify-base")
+assert arg("notify-bind") == f"0.0.0.0:{port}", arg("notify-bind")
+assert arg("senf") == "http://senf.nextg-system.svc.cluster.local:7820", arg("senf")
+sims = [d for d in docs("sim-configs.yaml")][0]["data"]
+enes = sorted(yaml.safe_load(sims[k])["sen2"]["sene_id"] for k in ("gnb.yaml", "gnb-east.yaml"))
+assert sorted(senf_cfg["sen2"]["sene_ids"]) == enes, (senf_cfg["sen2"]["sene_ids"], enes)
+for f in ("target-area.json", "no-fly-area.json"):
+    a, b = open(f"{here}/areas/{f}", "rb").read(), open(f"{compose}/{f}", "rb").read()
+    assert a == b, f"areas/{f} is not the compose's {f}"
+assert job["spec"]["suspend"] is True, "the AF Job is not suspended"
+sc, csc = pod["securityContext"], c["securityContext"]
+assert (sc.get("runAsUser"), sc.get("runAsNonRoot")) == (999, True), sc
+assert csc.get("capabilities", {}).get("drop") == ["ALL"] and not csc["capabilities"].get("add"), csc
+assert csc.get("allowPrivilegeEscalation") is False and csc.get("readOnlyRootFilesystem") is True, csc
+def mounts(f, name):
+    d = one(f, "Deployment", name)
+    return [m["mountPath"] for x in d["spec"]["template"]["spec"]["containers"] for m in x.get("volumeMounts", [])]
+cap = senf_cfg["sen2"]["capture_path"]
+assert os.path.dirname(cap) in mounts("senf.yaml", "senf"), f"no mount for {cap}"
+compose_cap = yaml.safe_load(open(f"{compose}/senf.yaml"))["senf"]["sen2"]["capture_path"]
+assert cap == compose_cap, (cap, compose_cap)
+truth = yaml.safe_load(sims["ue.yaml"])["sim_truth_log"]
+assert os.path.dirname(truth) in mounts("patches/ue-d442a.yaml", "ue"), f"no mount for {truth}"
+jwk = yaml.safe_load(sims["gnb.yaml"])["sen2"]["cca_public_jwk_dir"]
+assert jwk in mounts("patches/gnb-d442a.yaml", "gnb"), f"no mount for {jwk}"
+assert arg("truth") == "/truth/truth.jsonl" and "/truth" in [m["mountPath"] for m in c["volumeMounts"]]
+print(f"consistency: AF {arg('af-id')} at {host}, SenEs {enes}, areas = compose, Job suspended uid 999, "
+      f"capture {cap}, truth {truth}, JWKs {jwk}")
+PY
+}
+COMPOSE="${ROOT}/docker/rust/configs/demo-d442a"
+expect pass "consistency" consistency "${HERE}" "${COMPOSE}"
+mk_copy() { rm -rf "${T}/ov" && cp -r "${HERE}" "${T}/ov"; }
+mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("port: 8090", "port: 8091", 1)'
+expect fail "consistency control: the af Service on 8091" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/areas/no-fly-area.json" 's = s.replace("126.978282975", "126.978282985", 1)'
+expect fail "consistency control: an edited no-fly area" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("suspend: true", "suspend: false", 1)'
+expect fail "consistency control: the AF Job unsuspended" consistency "${T}/ov" "${COMPOSE}"
+
+# --- 5. the relay's restart point -------------------------------------------------------------
+trim() {   # <file>: D442A_AF_TRIM on a local file; prints "<count> <lines after>"
+  local n
+  n="$(sh -c "${D442A_AF_TRIM//\/truth\/truth.jsonl/$1}")" || return 1
+  echo "${n} $(wc -l <"$1" | tr -d ' ') $(tail -c 1 "$1" | od -An -c | tr -d ' ')"
+}
+printf '{"t_ms":1}\n{"t_ms":2}\n{"t_ms":3}\n{"t_ms":4,"x"' >"${T}/partial.jsonl"
+printf '{"t_ms":1}\n{"t_ms":2}\n' >"${T}/whole.jsonl"
+cp "${T}/whole.jsonl" "${T}/whole.orig"
+got="$(trim "${T}/partial.jsonl")"
+if [[ "${got}" == '3 3 \n' ]]; then ok "relay restart: a partial last line is cut, restart from line 4"
+else nok "relay restart on a partial line: ${got}"; fi
+got="$(trim "${T}/whole.jsonl")"
+if [[ "${got}" == '2 2 \n' ]] && cmp -s "${T}/whole.jsonl" "${T}/whole.orig"; then
+  ok "relay restart: whole lines kept as they are, restart from line 3"
+else nok "relay restart on whole lines: ${got}"; fi
+rm -f "${T}/none.jsonl"
+got="$(trim "${T}/none.jsonl")"
+if [[ "${got%% *}" == 0 ]]; then ok "relay restart: no copy yet, restart from line 1"
+else nok "relay restart with no copy: ${got}"; fi
+
+# --- 6. analyze.py --------------------------------------------------------------------------------
+if out="$(python3 "${HERE}/fixtures.py" --self-test 2>&1)"; then ok "${out##*$'\n'}"
+else nok "fixtures self-test:"; echo "${out}" | grep -v '^ok'; fi
+# Each check made always-pass in turn: the self-test must catch it.
+checks="$(sed -n 's/^def \([a-z0-9_]*\)(r):$/\1/p' "${HERE}/analyze.py")"
+nchecks=0
+missed=0
+for chk in ${checks}; do
+  nchecks=$((nchecks + 1))
+  rm -rf "${T}/sweep" && mkdir "${T}/sweep"
+  cp "${HERE}/analyze.py" "${HERE}/fixtures.py" "${T}/sweep/"
+  python3 - "${T}/sweep/analyze.py" "${chk}" <<'PY'
+import sys
+p, name = sys.argv[1], sys.argv[2]
+s = open(p).read()
+head = f"def {name}(r):\n"
+assert s.count(head) == 1, name
+s = s.replace(head, head + "    return True, 'swept'\n")
+open(p, "w").write(s)
+PY
+  if python3 "${T}/sweep/fixtures.py" --self-test >/dev/null 2>&1; then
+    nok "sweep: ${chk} always-pass and the self-test still passes (no control for it)"
+    missed=$((missed + 1))
+  fi
+done
+if [[ ${missed} -gt 0 ]]; then :
+elif [[ ${nchecks} -ge 14 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
+else nok "sweep found ${nchecks} checks in analyze.py (want 14)"; fi
+
+exit "${bad}"
