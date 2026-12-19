@@ -9,16 +9,21 @@
 //! - SenE `gnb-west` is active for [0, 89.9) s and `gnb-east` for
 //!   [43.5, 130) s, the plan's active sets; C5's selection decides them at
 //!   run time;
-//! - the SenE positions, west (0, 22.3, 10) and east (120, −22.3, 10) with
-//!   R = 90 m, are provisional until S3's `config/demo-d442a` pins them.
+//! - the SenE positions are west (0, 22, 10) and east (120, −22, 10), in whole
+//!   metres as the demo's configs give them (team-lead, 2026-12-19), with
+//!   R = 90 m.
 //!
 //! **Each replay:**
 //! - the UE's heartbeat reaches both gNBs every second. It carries the
 //!   position rounded to whole metres ([`scene`]), which is also what S1's
 //!   `sim_truth_log` writes, so it is the truth the epochs are scored
 //!   against;
-//! - each SenE reports once a second while it is active, with detections from
-//!   its own stage ([`stage`]), seeded `seed ^ nci` as the gNB seeds it;
+//! - each SenE reports every `report_period_ms` while it is active, with
+//!   detections from its own stage ([`stage`]), seeded `seed ^ nci` as the gNB
+//!   seeds it. [`ReplayConfig::story`] reports once a second;
+//!   [`ReplayConfig::story_live`] at SEN2's ACTIVE period (100 ms), as the
+//!   demo runs. Either way the scene gets one heartbeat a second, so between
+//!   heartbeats a report detects the scene extrapolated from the last ones;
 //! - each report arrives 0-150 ms after its `tMs`, and the buffer is released
 //!   every 10 ms;
 //! - one epoch per heartbeat: the confirmed objects predicted to the
@@ -81,13 +86,13 @@ pub fn story_senes() -> Vec<ReplaySene> {
     };
     vec![
         ReplaySene {
-            sene: sene("gnb-west", [0.0, 22.3, 10.0]),
+            sene: sene("gnb-west", [0.0, 22.0, 10.0]),
             nci: 0x10,
             active_ms: (0, 89_900),
             mode: Mode::Honest,
         },
         ReplaySene {
-            sene: sene("gnb-east", [120.0, -22.3, 10.0]),
+            sene: sene("gnb-east", [120.0, -22.0, 10.0]),
             nci: 0x20,
             active_ms: (43_500, STORY_MS),
             mode: Mode::Honest,
@@ -115,6 +120,15 @@ impl ReplayConfig {
             model: Model::d442a(90.0),
             duration_ms: STORY_MS,
             report_period_ms: 1_000,
+        }
+    }
+
+    /// The story at SEN2's ACTIVE report period, the one the demo runs at:
+    /// ten reports a second per active SenE.
+    pub fn story_live() -> Self {
+        Self {
+            report_period_ms: crate::sen2::ACTIVE_PERIOD_MS,
+            ..Self::story()
         }
     }
 }
