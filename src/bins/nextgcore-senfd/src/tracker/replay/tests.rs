@@ -50,7 +50,7 @@ fn dump(
 fn stage_matches_the_gnb_stage() {
     let mut got = Vec::new();
     let mut a = Stage::new(Model::d442a(90.0), 0x5eed, 0x10);
-    dump(&mut got, "A", &mut a, 40, [0.0, 22.3, 10.0], |k| {
+    dump(&mut got, "A", &mut a, 40, [0.0, 22.0, 10.0], |k| {
         vec![ScenePoint {
             position: [15.0 + 0.5 * k as f64, 0.0, 30.0],
             velocity: (k > 0).then_some([0.5, 0.0, 0.0]),
@@ -63,7 +63,7 @@ fn stage_matches_the_gnb_stage() {
         ..Model::d442a(90.0)
     };
     let mut b = Stage::new(mb, 7, 0x20);
-    dump(&mut got, "B", &mut b, 25, [120.0, -22.3, 10.0], |k| {
+    dump(&mut got, "B", &mut b, 25, [120.0, -22.0, 10.0], |k| {
         vec![
             ScenePoint {
                 position: [105.0, 0.0, 30.0],
@@ -74,7 +74,7 @@ fn stage_matches_the_gnb_stage() {
                 velocity: None,
             },
             ScenePoint {
-                position: [120.0, -22.3, 10.0],
+                position: [120.0, -22.0, 10.0],
                 velocity: None,
             },
             ScenePoint {
