@@ -272,7 +272,7 @@ impl Tracking {
     /// An object the tracker does not hold as a confirmed track now (lost,
     /// or never known) records nothing: a late epoch of a dead object would
     /// otherwise re-create its window and, at the [`crate::rolling`] cap,
-    /// could evict a live object's (team-lead, 2026-12-19). The check and the
+    /// could evict a live object's. The check and the
     /// record hold the tracker's lock and then the verdicts', in the order,
     /// so a loss in between cannot slip through: [`Tracking::tick`] forgets
     /// a lost object's verdict only after it released the tracker. So the
