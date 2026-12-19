@@ -1,0 +1,56 @@
+# Demo d442a-senf-tracking (nextgsim#469 C8), Act 1 of the drone sensing story:
+# senfd tracks a drone UE from two gNBs' SEN2 reports and serves an AF's Nsenf
+# subscriptions, over the demo-OFF base. ClusterIP only: nothing here adds a
+# Service port beyond senf's SBI (7820) and metrics, and the AF's Notify sink
+# (8090). Act 2 (the pcfd patch, the sink sidecar) is not here.
+#
+#   senf.yaml           senfd (built with --features demo-d442a-senf-tracking),
+#                       ConfigMap senf-config (a toggle target) and its Service.
+#   core-configs.yaml   nrf.yaml with the CCA trusted-key directory.
+#   nrf-cca*.yaml       the NRF's trusted-key ConfigMap, empty at deploy, and its
+#                       mount; scenario.sh adds the two gNBs' own JWKs.
+#   sim-configs.yaml    gnb.yaml (west), gnb-east.yaml and ue.yaml: nextgsim's
+#                       config/demo-d442a/ with Service names, the route parked.
+#   gnb-east.yaml       the second gNB (SenE east).
+#   af.yaml             the AF (nsenf_af_probe) as a suspended Job, its Notify
+#                       Service, and areas/ as ConfigMap d442a-af-areas.
+#   patches/gnb-d442a.yaml          both gNBs: RUST_LOG=info, the NRF CA, the
+#                       CCA public-key directory, nr-cli from the UE image.
+#   patches/gnb-<west|east>-identity.yaml   each gNB's own nf-tls Secret.
+#   patches/ue-d442a.yaml           the UE's truth-log directory.
+#   scenario.sh / analyze.py        the acceptance run and its verdict;
+#   test-scenario.sh                their self-test (CI).
+#   build-images.sh     the images (senf, afprobe, the d442a gNB, the UE with nr-cli).
+#
+# Images: senf with --features demo-d442a-senf-tracking (profiles/demo/profile.env);
+# the gNB with nextgsim --features demo-d442a-senf-tracking (SIM_IMAGE_TAG), or
+# it fails startup on the demo block; the UE image must carry nr-cli; the AF is
+# nextgcore-rust/afprobe. build-images.sh builds and pushes them all.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - toggles.yaml
+  - senf.yaml
+  - nrf-cca.yaml
+  - gnb-east.yaml
+  - af.yaml
+configMapGenerator:
+  - name: d442a-af-areas
+    files:
+      - areas/target-area.json
+      - areas/no-fly-area.json
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - path: core-configs.yaml
+  - path: nrf-cca-mount.yaml
+  - path: sim-configs.yaml
+  - path: patches/gnb-d442a.yaml
+    target:
+      kind: Deployment
+      name: ^gnb(-east)?$
+  - path: patches/gnb-west-identity.yaml
+  - path: patches/gnb-east-identity.yaml
+  - path: patches/ue-d442a.yaml

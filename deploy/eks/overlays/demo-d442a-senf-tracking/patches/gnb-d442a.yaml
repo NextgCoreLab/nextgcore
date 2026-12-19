@@ -1,0 +1,55 @@
+# Both D442A gNBs (gnb = west, gnb-east): nextgsim#469 C8.
+#   - RUST_LOG=info: every asserted line is INFO or WARN, and at debug the
+#     kubelet rotated the gNB logs within a run on devtest1 (the d441a precedent).
+#   - The NRF's CA and the name its certificate carries (DNS:nrf): each gNB
+#     registers at the NRF as an AF and fetches its SEN2 token over TLS. Its own
+#     certificate is in patches/gnb-<west|east>-identity.yaml.
+#   - sen2.cca_public_jwk_dir on an emptyDir: the gNB publishes its CCA public
+#     JWK there (0644) and scenario.sh copies it into the NRF's trust store
+#     (nrf-cca.yaml). The private key stays at the gNB's default
+#     /tmp/nextgsim-sen2-cca.key and never leaves the pod.
+#   - nr-cli, copied in from the UE image (built into nextgsim/binaries/ by
+#     build-images.sh): scenario.sh reads sen2-status through it and sets
+#     gnb-east's biased/overconfident variants.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: d442a-nr-cli
+          image: nextgsim-ue:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              p="$(command -v nr-cli || true)"
+              [ -n "$p" ] || { echo "[d442a-nr-cli] FATAL: the UE image carries no nr-cli; build it with build-images.sh"; exit 1; }
+              cp "$p" /opt/d442a/nr-cli
+          volumeMounts:
+            - name: d442a-tools
+              mountPath: /opt/d442a
+      containers:
+        - name: gnb
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+          volumeMounts:
+            - name: d442a-tools
+              mountPath: /opt/d442a
+              readOnly: true
+            - name: cca-public
+              mountPath: /var/lib/nextgsim/cca-public
+      volumes:
+        - name: d442a-tools
+          emptyDir: {}
+        - name: cca-public
+          emptyDir: {}

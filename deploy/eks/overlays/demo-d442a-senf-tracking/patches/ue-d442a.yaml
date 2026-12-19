@@ -1,0 +1,28 @@
+# The D442A UE (nextgsim#469 C8): a directory for its sim_truth_log
+# (/var/lib/nextgsim/d442a/truth.jsonl, which nextgsim creates 0600 at start-up
+# and truncates on a restart). An emptyDir: it lives as long as the pod, and
+# scenario.sh relays it to the AF (af.yaml) and copies it into the artefacts.
+# And the d441a UE log level: the base runs nextgsim_ue/nas/rls at debug, and
+# nr_ue (TUN uplink data) and nextgsim_ue::rrc (SIB lines) log per packet or
+# per broadcast even at info; at that rate kubelet rotated UE logs within a run
+# on devtest1. scenario.sh asserts only nextgsim_ue::rls's info line
+# `Simulated motion started`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue
+  namespace: nextg-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: ue
+          env:
+            - name: RUST_LOG
+              value: info,nr_ue=warn,nextgsim_ue::rrc=warn
+          volumeMounts:
+            - name: d442a-truth
+              mountPath: /var/lib/nextgsim/d442a
+      volumes:
+        - name: d442a-truth
+          emptyDir: {}

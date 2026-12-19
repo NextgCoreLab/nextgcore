@@ -1,0 +1,28 @@
+# gNB west's NRF identity (nextgsim#469 C8): Secret nf-tls-gnb-west, issued at
+# deploy time by k8s/nf-tls-secrets.sh from docker/rust/certs/nf-identities.txt
+# row gnb-west, whose urn:uuid is this gNB's sen2.nf_instance_id
+# (sim-configs.yaml). Its own Secret only; mode 0440 (the gNB runs as root).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+  namespace: nextg-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: gnb
+          env:
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/gnb-west.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/gnb-west.key
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-gnb-west
+            defaultMode: 0440

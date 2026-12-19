@@ -1,0 +1,10 @@
+# The NRF's CCA trusted-key directory (nextgsim#469 C8). Empty at deploy:
+# scenario.sh copies the JWKs the two gNBs publish at start-up into this
+# ConfigMap, and the kubelet syncs it into the mounted directory. No private key
+# is in git; each gNB generates its own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d442a-cca-trusted
+  namespace: nextg-system
+data: {}
