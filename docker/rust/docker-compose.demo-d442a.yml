@@ -1,0 +1,181 @@
+# Demo d442a-senf-tracking, Act 1 of the drone sensing story (nextgsim#469 C7):
+# the SenF and the AF that asks it to track the drone, added to the two-gNB
+# docker-compose.demo-n2ho.yml.
+#
+# AN OVERRIDE OF docker-compose.demo-n2ho.yml, NEVER RUN ALONE, and never with
+# docker-compose.yml (the n2ho file's rule: compose merges `ports:` lists):
+#
+#   docker compose -p <name> -f docker-compose.demo-n2ho.yml \
+#     -f docker-compose.demo-d442a.yml [-f <nextgsim's d442a override>] up -d ...
+#
+# The x-nextg-overlay-of key below names the file it overrides. CI's demo
+# stack checks (no published port, image tags) and check-demo-nets.sh render
+# this file merged with that one, so every rule they hold the n2ho stack to
+# holds for the merged stack too. Nothing here is published, and senf and af
+# join only n2ho's `core` network, which is `internal` (no route off the host).
+#
+#   service  what it runs                                      address
+#   senf     nextgcore-senfd with demo-d442a-senf-tracking     <net>.40:7820 (h2c SBI)
+#   af       nsenf_af_probe, the demo's AF (nextgcore-sbi)     <net>.41, Notify sink :8090
+#
+# <net> is DEMO_N2HO_NET, the n2ho stack's /24 (default 172.23.0, #2337). The
+# configs both read (configs/demo-d442a, or D442A_CONFIG_DIR) name hosts, never
+# addresses, so they need no rendering.
+#
+# senf
+#   - SBI: h2c on 7820 under the dev profile, as every n2ho NF, with no OAuth2
+#     (no n2ho NF requires it). Its metrics stay on loopback (9090).
+#   - NRF: senf registers as nfType SENF at https://nrf:7777 with its own
+#     certificate. n2ho's NRF serves TLS only and refuses NFRegister without a
+#     registrant certificate (#1617), so senf is a row of
+#     certs/nf-identities.txt; sbi-tls issues it into tls-senf, and
+#     NEXTGCORE_SENF_INSTANCE_ID pins the ID the certificate names.
+#   - The demo mode is D442A_SENF_MODE (honest, the default; per-sene,
+#     static-selection, hold, one-of-one; or off, which drops the demo: block).
+#     The entrypoint writes it into a copy of senf.yaml, whose demo: block is
+#     last. An unknown mode fails start-up, and restart "no" keeps it failed.
+#   - Healthy once its SBI listener answers, so the AF never subscribes to a
+#     port that is not yet open (the AF's --senf mode does not retry).
+#   - Its SEN2 capture (senf.sen2.capture_path) goes in d442a-senf-state,
+#     mounted on the image's own /var/lib/nextgcore so the volume keeps that
+#     directory's nextgcore owner.
+#
+# af
+#   - Subscribes S-P (OBJECT_TRACKING, PERIODIC 1 s) and S-E (EVENT_TRIGGERED,
+#     entering and leaving the no-fly area) at http://senf:7820 directly, not
+#     through NRF discovery: the probe's --nrf is http:// only and this NRF
+#     serves TLS. NRF discovery is covered by the probe's stub self-test
+#     (nextgcore-sbi example nsenf_af_probe).
+#   - Receives Notify on :8090 (senf.yaml allows only af:8090), writes
+#     af.jsonl and af-notifies.jsonl to d442a-af-out, and feeds the UE's truth
+#     log back to senf as assistance.
+#   - Runs as uid 0 with every capability dropped, no-new-privileges and a
+#     read-only root. The truth log is the UE's sim_truth_log, which nextgsim
+#     writes 0600 (the plan's privacy rule) as the UE container's user, root.
+#     Only its owner can read it, so the AF runs as that uid; with no
+#     capability (no CAP_DAC_OVERRIDE) uid 0 reads only what it owns, and it
+#     mounts the truth volume read-only.
+#   - Its exit code is the run's evidence (0 ok, 2 usage, 3 refused,
+#     4 unreachable, 5 no termination), so restart is "no".
+#
+# Volumes this file adds
+#   d442a-truth       the UE writes /var/lib/nextgsim/d442a/truth.jsonl
+#                     (its sim_truth_log); the AF reads it at /truth, read-only
+#   d442a-af-out      the AF's af.jsonl and af-notifies.jsonl (/out)
+#   d442a-senf-state  senf's /var/lib/nextgcore (the SEN2 capture)
+#   tls-senf          senf's NRF client certificate, filled by sbi-tls
+# A check collects them with `docker compose cp`, which reads a stopped
+# container and ignores the files' modes.
+#
+# WHAT nextgsim's d442a OVERRIDE (S3) MUST MATCH
+#   - Service names: nrf, gnb-west, gnb-east, ue (n2ho's), senf, af (here).
+#   - Each gNB's isac.sen2.senf_uri is http://senf:7820 and its seneId is west
+#     or east (senf.yaml's senf.sen2.sene_ids); its sen2.position_enu_m is its
+#     sim_position (the frame of specs/sensing-469-s2-gnb-sene.md §7).
+#   - The UE's sim_truth_log is /var/lib/nextgsim/d442a/truth.jsonl.
+#   - Staged up (plan §7.1): everything but ue, then both SEN2 setups and both
+#     `AF: SUBSCRIBED sub=<id> mode=periodic|event` lines, then ue.
+#
+# Images: demo builds, never release images (senfd is in no base profile,
+# #2438), at NEXTGCORE_TAG as every image of the stack:
+#   cargo build --release --locked -p nextgcore-senfd --features demo-d442a-senf-tracking
+#   cargo build --release --locked -p nextgcore-sbi --example nsenf_af_probe
+#   cp target/release/nextgcore-senfd target/release/examples/nsenf_af_probe docker/rust/binaries/
+#   docker build -f Dockerfile.nf --build-arg NF_NAME=nextgcore-senfd \
+#     -t nextgcore-demo/senf-d442a:<tag> docker/rust
+#   docker build -f Dockerfile.nf --build-arg NF_NAME=nsenf_af_probe \
+#     -t nextgcore-demo/af-d442a:<tag> docker/rust
+# D442A_SENF_IMAGE / D442A_AF_IMAGE override the names.
+
+x-nextg-overlay-of: docker-compose.demo-n2ho.yml
+
+x-d442a-healthcheck: &d442a-healthcheck
+  test: ["CMD-SHELL", "kill -0 1"]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 5s
+
+services:
+  sbi-tls:
+    volumes:
+      - tls-senf:/tls/senf
+
+  senf:
+    image: ${D442A_SENF_IMAGE:-nextgcore-demo/senf-d442a:${NEXTGCORE_TAG:-latest}}
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      RUST_LOG: info
+      RUST_BACKTRACE: 1
+      NEXTGCORE_SBI_PROFILE: "dev"
+      D442A_SENF_MODE: ${D442A_SENF_MODE:-honest}
+      # Pinned to the URN of certs/senf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_SENF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-00000000442a
+      NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/senf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/senf.key
+    command:
+      - |
+        set -eu
+        if [ "$$D442A_SENF_MODE" = off ]; then
+          sed '/^demo:/,$$d' /etc/d442a/senf.yaml > /tmp/senf.yaml
+        else
+          sed "s/^    mode: honest$$/    mode: $$D442A_SENF_MODE/" /etc/d442a/senf.yaml > /tmp/senf.yaml
+        fi
+        exec /usr/local/bin/nf-binary -c /tmp/senf.yaml --sbi-addr 0.0.0.0 --sbi-port 7820 \
+          --sbi-advertise ${DEMO_N2HO_NET:-172.23.0}.40 --nrf-uri https://nrf:7777
+    volumes:
+      - ${D442A_CONFIG_DIR:-./configs/demo-d442a}:/etc/d442a:ro
+      - tls-senf:/etc/nextgcore/certs:ro
+      - d442a-senf-state:/var/lib/nextgcore
+    networks:
+      core:
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.40
+    healthcheck:
+      <<: *d442a-healthcheck
+      # Any HTTP answer (404 at /) means the SBI listener is up.
+      test: ["CMD-SHELL", "curl -s -o /dev/null --http2-prior-knowledge http://127.0.0.1:7820/"]
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
+  af:
+    image: ${D442A_AF_IMAGE:-nextgcore-demo/af-d442a:${NEXTGCORE_TAG:-latest}}
+    restart: "no"
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      RUST_LOG: info
+    command: ["--senf", "http://senf:7820", "--af-id", "d442a-af",
+              "--notify-bind", "0.0.0.0:8090", "--notify-base", "http://af:8090",
+              "--target-area", "@/etc/d442a/target-area.json",
+              "--event-area", "@/etc/d442a/no-fly-area.json",
+              "--period-ms", "1000", "--window-s", "${D442A_AF_WINDOW_S:-400}",
+              "--truth", "/truth/truth.jsonl", "--out-dir", "/out", "--wait-s", "60"]
+    volumes:
+      - ${D442A_CONFIG_DIR:-./configs/demo-d442a}:/etc/d442a:ro
+      - d442a-truth:/truth:ro
+      - d442a-af-out:/out
+    networks:
+      core:
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.41
+    healthcheck: *d442a-healthcheck
+    depends_on:
+      senf:
+        condition: service_healthy
+
+  ue:
+    volumes:
+      - d442a-truth:/var/lib/nextgsim/d442a
+
+volumes:
+  tls-senf:
+  d442a-truth:
+  d442a-af-out:
+  d442a-senf-state:

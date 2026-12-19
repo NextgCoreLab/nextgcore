@@ -386,3 +386,134 @@ async fn under_oauth2_the_verified_token_subject_owns_the_subscription() {
     assert_eq!(admitted.status, 201);
     server.stop().await.unwrap();
 }
+
+/// nextgsim#469 C7: docker/rust, where the D442A compose override and its
+/// configs live.
+fn d442a_compose_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docker/rust")
+}
+
+fn read_d442a(rel: &str) -> String {
+    let path = d442a_compose_dir().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The one line the compose entrypoint rewrites for D442A_SENF_MODE.
+const D442A_MODE_LINE: &str = "\n    mode: honest\n";
+
+/// configs/demo-d442a/senf.yaml as the compose entrypoint writes it for `mode`
+/// (sed `s/^    mode: honest$/    mode: <mode>/`), or for `off`
+/// (sed `/^demo:/,$d`: the file up to its `demo:` line).
+fn d442a_senf_yaml(mode: &str) -> String {
+    let shipped = read_d442a("configs/demo-d442a/senf.yaml");
+    assert_eq!(
+        shipped.matches(D442A_MODE_LINE).count(),
+        1,
+        "senf.yaml: the entrypoint's sed needs exactly one `    mode: honest` line"
+    );
+    if mode == "off" {
+        let (head, _) = shipped
+            .split_once("\ndemo:")
+            .expect("senf.yaml has a demo: block");
+        return format!("{head}\n");
+    }
+    shipped.replace(D442A_MODE_LINE, &format!("\n    mode: {mode}\n"))
+}
+
+/// nextgsim#469 C7: the config docker-compose.demo-d442a.yml gives senfd
+/// passes the start-up parsers it meets: the AF authorisation admits the
+/// compose file's AF and only its Notify sink, the SEN2 allow-list names the
+/// two gNBs, and with the demo `off` (the block cut) the demo check passes with
+/// nothing active. The compose file and the config agree on the AF's id and
+/// sink, and neither, nor any file beside the config, holds a private key.
+///
+/// REVERT-VERIFIED: each fails it: `notification_hosts` af:8091; a typo'd
+/// seneId in `sene_ids`; a typo'd `--af-id` in the compose file; a file with a
+/// `PRIVATE KEY` line planted in configs/demo-d442a; the `senf:` block moved
+/// below `demo:` (the `off` cut then drops the AF).
+#[test]
+fn the_d442a_compose_config_admits_its_af_and_senes() {
+    let off: serde_yaml::Value =
+        serde_yaml::from_str(&d442a_senf_yaml("off")).expect("off config parses");
+    let active = nextgcore_demo::DemoConfig::from_root(&off)
+        .and_then(|c| c.validate(&demos::registry()))
+        .expect("off: the demo check passes");
+    assert!(active.is_empty(), "off: no demo active");
+    for (what, root) in [
+        (
+            "shipped",
+            serde_yaml::from_str(&read_d442a("configs/demo-d442a/senf.yaml")).expect("parses"),
+        ),
+        ("off", off),
+    ] {
+        let authz = authz::Authorizer::from_root(&root).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(authz.entries.len(), 1, "{what}: one AF");
+        let af = &authz.entries[0];
+        assert_eq!(af.af_id, "d442a-af", "{what}");
+        assert_eq!(
+            af.notification_hosts,
+            vec![("af".to_string(), Some(8090))],
+            "{what}"
+        );
+        assert_eq!(
+            af.allowed_sensing_types,
+            vec![subscription::SensingType::ObjectTracking],
+            "{what}"
+        );
+        assert!(
+            af.token_subjects.is_empty(),
+            "{what}: no OAuth2 in the stack"
+        );
+        let senes = sen2::allow_list_from_root(&root)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .expect("an allow-list");
+        let want: std::collections::HashSet<String> =
+            ["west", "east"].map(String::from).into_iter().collect();
+        assert_eq!(senes, want, "{what}");
+    }
+
+    let compose = read_d442a("docker-compose.demo-d442a.yml");
+    for needle in [
+        r#""--af-id", "d442a-af""#,
+        r#""--notify-bind", "0.0.0.0:8090", "--notify-base", "http://af:8090""#,
+        r#"--sbi-port 7820"#,
+        r#""--senf", "http://senf:7820""#,
+        r#"sed "s/^    mode: honest$$/    mode: $$D442A_SENF_MODE/""#,
+        r#"sed '/^demo:/,$$d'"#,
+    ] {
+        assert!(compose.contains(needle), "the compose file lost {needle}");
+    }
+    let mut files = vec![("docker-compose.demo-d442a.yml".to_string(), compose)];
+    for entry in std::fs::read_dir(d442a_compose_dir().join("configs/demo-d442a")).expect("dir") {
+        let path = entry.expect("entry").path();
+        let text = std::fs::read(&path).expect("readable");
+        files.push((
+            path.display().to_string(),
+            String::from_utf8_lossy(&text).into_owned(),
+        ));
+    }
+    for (name, text) in &files {
+        assert!(!text.contains("PRIVATE KEY"), "{name} holds a private key");
+    }
+}
+
+/// nextgsim#469 C7: every D442A_SENF_MODE the compose entrypoint can write into
+/// senf.yaml passes senfd's demo check with that mode active, and an unknown one
+/// fails start-up (restart "no" keeps senf down: the plan's `invalid` arm).
+///
+/// REVERT-VERIFIED: each fails it: the shipped mode line changed to
+/// `    mode: hold` (the entrypoint's sed would match nothing), and the demo
+/// block's top-level `enabled: false` (no mode would be active).
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn the_d442a_compose_config_starts_senfd_in_every_mode() {
+    let check = |yaml: &str| {
+        let root: serde_yaml::Value = serde_yaml::from_str(yaml).expect("parses");
+        nextgcore_demo::DemoConfig::from_root(&root).and_then(|c| c.validate(&demos::registry()))
+    };
+    for mode in sensing_demo::MODES {
+        let active = check(&d442a_senf_yaml(mode)).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(active.mode(sensing_demo::DEMO_KEY), Some(*mode));
+    }
+    assert!(check(&d442a_senf_yaml("bogus")).is_err(), "an unknown mode");
+}
