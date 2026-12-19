@@ -154,6 +154,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   carry no objects. A Modify keeps the state of the areas it keeps. The demo's AF probe sends
   `areaName: "no-fly"` and now reads only these event members (an S-E Notify without them is
   refused 400).
+- **senfd says it starts with no track state** (#2519, part of NextgCoreLab/nextgsim#469). Once
+  tracking is set up, senfd logs one INFO line, `SENF started with no track state mode=<mode>
+  origin=<set|none>`: a restart drops every track and Object Ids start afresh. Demo D442A's
+  `senf-restart` arm looks for this line after it restarts senf.
 - **senfd: S-P reports validated against the AF's truth** (#2438, part C5b2c of
   NextgCoreLab/nextgsim#469; demo `d442a-senf-tracking` builds only). Each S-P report of a
   subscription holding assistance truth is an epoch. It waits until the AF's truth covers it

@@ -736,3 +736,23 @@ fn the_d442a_compose_areas_are_the_story_polygons() {
         );
     }
 }
+
+/// #2519: the start-up line begins with the text demo d442a's senf-restart
+/// arm matches, and it is true: a new pipeline holds no track.
+#[test]
+fn senfd_says_it_starts_with_no_track_state_2519() {
+    assert_eq!(
+        started_line(tracking::TrackingMode::Honest, true),
+        "SENF started with no track state mode=Honest origin=set"
+    );
+    assert_eq!(
+        started_line(tracking::TrackingMode::PerSene, false),
+        "SENF started with no track state mode=PerSene origin=none"
+    );
+    let t = tracking::Tracking::with_mode(
+        tracker::TrackerConfig::default(),
+        tracking::TrackingMode::Honest,
+        nsenf::system_clock(),
+    );
+    assert!(t.objects(u64::MAX).is_empty());
+}

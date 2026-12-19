@@ -271,6 +271,16 @@ fn demo_capture_active() -> bool {
 
 /// The SEN2 HINT mode: off unless demo `d442s-sense-to-connect` is built and
 /// active (nextgsim#451).
+/// The start-up line, once tracking is set up (#2519). senfd keeps no track
+/// across a restart: the tracker starts empty and Object Ids start afresh.
+/// Demo d442a's `senf-restart` arm matches the text up to "state".
+fn started_line(mode: tracking::TrackingMode, origin: bool) -> String {
+    format!(
+        "SENF started with no track state mode={mode:?} origin={}",
+        if origin { "set" } else { "none" }
+    )
+}
+
 fn hint_mode() -> sen2::HintMode {
     #[cfg(feature = "demo-d442s-sense-to-connect")]
     {
@@ -372,6 +382,7 @@ async fn main() -> Result<()> {
     // nextgsim#469 C4b2: the tracking frame's origin; reports carry objects
     // only with it, and the tracking demo cannot run without it.
     let origin = tracking_origin(&config_root, demo_capture_active())?;
+    log::info!("{}", started_line(mode, origin.is_some()));
     // nextgsim#469 C5b2c: SEN2's published active set, validation's phase.
     let active_set = Arc::new(selection::ActiveSet::default());
     let mut nsenf = nsenf::Nsenf::new(
