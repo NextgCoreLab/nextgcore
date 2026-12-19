@@ -11,6 +11,10 @@ use common::{start, start_fails, READY};
 
 const BANNER: &str = "DEMO MODE ACTIVE";
 
+/// The tracking frame's origin, which the demo requires (nextgsim#469 C4b2).
+#[cfg(feature = "demo-d442a-senf-tracking")]
+const ORIGIN: &str = "  tracking:\n    origin: {lat: 37.5665, lon: 126.978}\n";
+
 #[test]
 fn off_three_ways_senfd_runs_with_no_banner() {
     let mut offs = vec![("none", "senf: {}\n"), ("kill", "demo: {enabled: false}\n")];
@@ -34,12 +38,33 @@ fn off_three_ways_senfd_runs_with_no_banner() {
 fn on_senfd_logs_the_banner_with_its_mode() {
     let nf = start(
         "senfd-on",
-        "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: per-sene}}\n",
+        &format!(
+            "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: per-sene}}}}\n"
+        ),
     );
     let log = nf.log();
     assert!(
         log.contains("DEMO MODE ACTIVE: d442a-senf-tracking=per-sene"),
         "{log}"
+    );
+    assert!(
+        log.contains("Nsenf: reports carry tracked objects"),
+        "{log}"
+    );
+}
+
+/// nextgsim#469 C4b2: the demo's reports need objects, so without
+/// `senf.tracking.origin` start-up fails, naming the key.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn on_without_an_origin_senfd_refuses_to_start() {
+    let stderr = start_fails(
+        "senfd-on-no-origin",
+        "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}}\n",
+    );
+    assert!(
+        stderr.contains("senf.tracking.origin is required while demo d442a-senf-tracking"),
+        "{stderr}"
     );
 }
 
@@ -85,7 +110,7 @@ fn the_sen2_capture_is_opened_only_for_the_active_demo() {
     {
         use std::os::unix::fs::PermissionsExt as _;
         let yaml = format!(
-            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            "{}{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
             senf("on")
         );
         let nf = start("senfd-capture-on", &yaml);
@@ -100,7 +125,7 @@ fn the_sen2_capture_is_opened_only_for_the_active_demo() {
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&victim, path("link")).unwrap();
         let yaml = format!(
-            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            "{}{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
             senf("link")
         );
         let stderr = start_fails("senfd-capture-link", &yaml);
