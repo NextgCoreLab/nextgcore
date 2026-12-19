@@ -69,10 +69,12 @@ mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod lock_order; // the Sen2 → Nsenf → tracker lock order, checked in debug builds
+mod mobility_hint; // nextgsim#451: the d442s mobility HINT (crossing search, SEN2 command)
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 mod refusals; // refusal counters and their rate-limited log
+mod rolling; // nextgsim#451: the HINT's rolling per-object verdict
 mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
 mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
 #[cfg(feature = "demo-d442a-senf-tracking")]
