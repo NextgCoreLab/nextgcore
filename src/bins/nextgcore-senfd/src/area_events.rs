@@ -344,6 +344,20 @@ mod tests {
     }
 
     #[test]
+    fn a_track_seen_only_in_the_band_then_dropped_gives_no_event_469() {
+        let mut w = AreaWatch::new(no_fly());
+        assert_eq!(
+            w.update(&[(5, [25.5, 0.0])]),
+            [],
+            "first sighted 0.5 m inside"
+        );
+        assert_eq!(w.update(&[(5, [24.0, 0.0])]), [], "still in the band");
+        assert_eq!(w.update(&[]), [], "dropped: no event");
+        // Seen again outside, it is a new sighting: still nothing.
+        assert_eq!(w.update(&[(5, [20.0, 0.0])]), []);
+    }
+
+    #[test]
     fn objects_are_independent_469() {
         let mut w = AreaWatch::new(no_fly());
         w.update(&[(1, [35.0, 0.0]), (2, [0.0, 0.0])]);

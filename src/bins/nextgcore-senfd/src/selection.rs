@@ -312,16 +312,17 @@ impl Selection {
 mod tests {
     use super::*;
 
-    /// The story's SenEs (plan §5 "One flight"): R 90 m, gNB west at the
-    /// origin and east 120 m along e, which gives the plan's 33.5/109.2 m.
+    /// The d442a SenEs (team-lead decision 2026-12-19, whole metres as the
+    /// gNB's `sim_position`): west (0, 22, 10) and east (120, −22, 10),
+    /// R 90 m. The drone starts 33.3 m from west and 109.1 m from east.
     fn senes() -> Vec<SenE> {
-        let s = |id: &str, e: f64| SenE {
+        let s = |id: &str, e: f64, n: f64| SenE {
             id: id.into(),
-            position_enu_m: [e, 0.0, 0.0],
+            position_enu_m: [e, n, 10.0],
             sensing_range_m: 90.0,
         };
         // Set up east first: the sets still read west to east.
-        vec![s("east", 120.0), s("west", 0.0)]
+        vec![s("east", 120.0, -22.0), s("west", 0.0, 22.0)]
     }
 
     /// The drone at `t` s from UE start: hover at (15, 0, 30) for 20 s, then
@@ -337,21 +338,36 @@ mod tests {
         }
     }
 
-    /// Fly the story at 1 Hz from `confirm_s`, with `jitter(t)` along e.
-    fn fly(mode: Mode, confirm_s: u64, jitter: impl Fn(u64) -> f64) -> Vec<(u64, Transition)> {
+    /// Fly the story every `step_ms` to 130 s, the track confirmed from
+    /// `confirm_ms`, with `jitter(step)` along e; the changes with their ms.
+    fn fly_every(
+        step_ms: u64,
+        mode: Mode,
+        confirm_ms: u64,
+        jitter: impl Fn(u64) -> f64,
+    ) -> Vec<(u64, Transition)> {
         let mut sel = Selection::new(mode, senes());
         let mut out = Vec::new();
-        for t in 0..=130 {
-            let targets = if t >= confirm_s {
-                vec![drone(t * 1000, jitter(t))]
+        for k in 0..=130_000 / step_ms {
+            let t_ms = k * step_ms;
+            let targets = if t_ms >= confirm_ms {
+                vec![drone(t_ms, jitter(k))]
             } else {
                 vec![]
             };
-            for tr in sel.update(t * 1000, &targets) {
-                out.push((t, tr));
+            for tr in sel.update(t_ms, &targets) {
+                out.push((t_ms, tr));
             }
         }
         out
+    }
+
+    /// The story at 1 Hz, the times in whole seconds.
+    fn fly(mode: Mode, confirm_s: u64, jitter: impl Fn(u64) -> f64) -> Vec<(u64, Transition)> {
+        fly_every(1000, mode, confirm_s * 1000, jitter)
+            .into_iter()
+            .map(|(t, tr)| (t / 1000, tr))
+            .collect()
     }
 
     fn lines(ts: &[(u64, Transition)]) -> Vec<String> {
@@ -369,10 +385,31 @@ mod tests {
                 "active={west,east}->{east} obj=42 reason=exit",
             ]
         );
-        // The plan's boundaries: east selected at 43.5 s (e = 38.5), west
-        // left at 89.9 s (e = 84.85); at 1 Hz, the next whole second.
+        // At 1 Hz, the next whole second after each boundary.
         let at: Vec<u64> = ts.iter().map(|(t, _)| *t).collect();
         assert_eq!(at, [4, 44, 90]);
+    }
+
+    /// The exact transition times, for S3's and the check's windows: east is
+    /// selected when the 2 s-predicted e reaches 118 − √(85² − 22² − 20²) =
+    /// 38.370 m (t = 43.370 s), and west is left when e passes
+    /// √(90² − 22² − 20²) = 84.947 m (t = 89.947 s). Sampled every 10 ms:
+    /// 43.37 s and 89.95 s. (`cargo test ... -- --nocapture` prints them.)
+    #[test]
+    fn the_story_transition_times_to_10_ms_469() {
+        let ts = fly_every(10, Mode::Dynamic, 4_000, |_| 0.0);
+        for (t, tr) in &ts {
+            println!("t={:.2} s SENF selection {}", *t as f64 / 1000.0, tr.line());
+        }
+        let at: Vec<(u64, Reason)> = ts.iter().map(|(t, tr)| (*t, tr.reason)).collect();
+        assert_eq!(
+            at,
+            [
+                (4_000, Reason::TrackConfirmed),
+                (43_370, Reason::PredictedEntry),
+                (89_950, Reason::Exit),
+            ]
+        );
     }
 
     #[test]
@@ -450,7 +487,7 @@ mod tests {
     fn with_no_sene_selected_the_search_ends_on_the_nearest_469() {
         let mut sel = Selection::new(Mode::Dynamic, senes());
         let far = Target {
-            position_enu_m: [100.0, 200.0, 30.0],
+            position_enu_m: [100.0, -200.0, 30.0],
             ..drone(0, 0.0)
         };
         let t = sel.update(0, &[far]);
