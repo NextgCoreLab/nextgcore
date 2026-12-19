@@ -42,14 +42,14 @@
 
 use crate::capture::Capture;
 use crate::lock_order;
-use crate::mobility_hint::{Hint, HintSenE, Queued};
+use crate::mobility_hint::{Association, Hint, HintSenE, Queued};
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
 use crate::selection::{ActiveSet, Mode, Reason, Selection, Target};
 use crate::sen2_check::{self, Refusal};
 use crate::tracker::SenE;
-use crate::tracking::{self, Tracking};
+use crate::tracking::{self, ProcessedReport, Tracking};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_method_not_allowed;
 use serde_json::{json, Value};
@@ -382,9 +382,50 @@ impl Sen2 {
         }
     }
 
+    /// One senfd tick, as `main`'s loop runs it: the tracker releases and
+    /// tracks the reports that are due; with demo d442s the reports that
+    /// updated a confirmed track give their HINTs ([`Self::hint_tick`]);
+    /// SenE selection reads the tracker's objects ([`Self::select`]); `then`
+    /// runs last (Nsenf's reports and terminations). Called with no lock held.
+    pub fn tick(&self, then: impl FnOnce()) {
+        let processed = self.tracking.tick();
+        self.hint_tick(processed);
+        self.select();
+        then();
+    }
+
+    /// Demo d442s, once a tick, right after [`Tracking::tick`] returned
+    /// `processed` (nextgsim#451 N2b): the HINTs for the reports that updated
+    /// a confirmed track. A report that updated none gives no HINT. With the
+    /// demo off it does nothing. Each step takes one lock and releases it:
+    /// SEN2's state for the live SenEs, the tracker for the crossing search,
+    /// then SEN2's state again to queue (the lock order; called with nothing
+    /// held).
+    pub fn hint_tick(&self, processed: Vec<ProcessedReport>) {
+        if self.hint_mode == HintMode::Off {
+            return;
+        }
+        let reports: Vec<Association> = processed
+            .into_iter()
+            .filter(|p| !p.outcome.updated.is_empty())
+            .map(|p| Association {
+                sene_id: p.sene_id,
+                seq: p.seq,
+                t_ms: p.t_ms,
+                updated: p.outcome.updated,
+            })
+            .collect();
+        if reports.is_empty() {
+            return;
+        }
+        let senes = self.hint_senes();
+        let now_ms = tracking::clock_ms((self.clock)());
+        let hints = self.tracking.hints(&senes, &reports, now_ms);
+        self.queue_hints(hints);
+    }
+
     /// The live SenEs a HINT may name, each with its session generation:
     /// none with the demo off. Called after the tick released the tracker.
-    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
     pub fn hint_senes(&self) -> Vec<(HintSenE, u64)> {
         if self.hint_mode == HintMode::Off {
             return Vec::new();
@@ -414,7 +455,6 @@ impl Sen2 {
     /// for a session that has since been replaced, or that is not ACTIVE, is
     /// dropped; a newer HINT for an object replaces the held one. Never call
     /// it under the tracker's lock (lock order; debug builds panic).
-    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
     pub fn queue_hints(&self, hints: Vec<Queued>) {
         if self.hint_mode == HintMode::Off {
             return;
@@ -1829,8 +1869,8 @@ mod tests {
             inside_95: false,
         };
         for i in 0..20 {
-            r.tracking.record_epoch(42, t - 1_000 * i, &good);
-            r.tracking.record_epoch(43, t - 1_000 * i, &bad);
+            r.tracking.record_epoch_untracked(42, t - 1_000 * i, &good);
+            r.tracking.record_epoch_untracked(43, t - 1_000 * i, &bad);
         }
         r.sen2
             .queue_hints(vec![west_hint(&r, 42, 900), west_hint(&r, 43, 950)]);
@@ -2095,6 +2135,192 @@ mod tests {
             r.tracking.verdict(1, t),
             (crate::validation::Verdict::Unknown, 0)
         );
+        // Epochs that settle after the loss (truth lags) record nothing: no
+        // window comes back for the dead object.
+        for i in 0..20 {
+            r.tracking.record_epoch(1, t - 100 * i, &good);
+        }
+        assert_eq!(
+            r.tracking.verdict(1, t),
+            (crate::validation::Verdict::Unknown, 0)
+        );
+    }
+
+    /// An Object Id no tracker has ever held records nothing.
+    #[test]
+    fn an_epoch_of_an_unknown_object_records_nothing_451() {
+        let r = hint_rig(HintMode::Send);
+        let t = now_u(&r);
+        let good = crate::validation::MatchedEpoch {
+            horizontal_err_m: 0.5,
+            vertical_err_m: 0.5,
+            inside_95: true,
+        };
+        for i in 0..20 {
+            r.tracking.record_epoch(99, t - 100 * i, &good);
+        }
+        assert_eq!(
+            r.tracking.verdict(99, t),
+            (crate::validation::Verdict::Unknown, 0)
+        );
+    }
+
+    /// The record holds the tracker's lock: called under the verdicts', or
+    /// under selection's published set, it is an inversion.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Tracking taken while holding")]
+    fn record_epoch_under_the_published_set_panics_451() {
+        let r = hint_rig(HintMode::Send);
+        let m = std::sync::Mutex::new(());
+        let _set = crate::lock_order::lock(&m, crate::lock_order::Rank::Selection);
+        r.tracking.record_epoch(
+            1,
+            now_u(&r),
+            &crate::validation::MatchedEpoch {
+                horizontal_err_m: 0.5,
+                vertical_err_m: 0.5,
+                inside_95: true,
+            },
+        );
+    }
+
+    /// A detection from `gnb-west` (at (-60, 0, 10)) of a point at `p`,
+    /// without Doppler.
+    fn west_detection_of(p: [f64; 3]) -> Value {
+        let d = [p[0] + 60.0, p[1], p[2] - 10.0];
+        let range = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        json!({
+            "detectionId": 0,
+            "rangeM": range,
+            "azDeg": d[0].atan2(d[1]).to_degrees(),
+            "elDeg": (d[2] / range).asin().to_degrees(),
+            "sigma": {"rangeM": 0.5, "azDeg": 0.3, "elDeg": 0.3}
+        })
+    }
+
+    /// Flies a target east at 20 m/s past `gnb-west` toward the boundary
+    /// with `gnb-east` (e = 0, which it reaches at seq 17), one report per
+    /// 100 ms, each followed by one senfd tick as `main` runs it
+    /// ([`Sen2::tick`]). Returns `(seq, HINT)` for every HINT west's answers
+    /// carried, and the time of seq 0.
+    fn fly_east(r: &Rig) -> (Vec<(u64, Value)>, i64) {
+        let start = r.now.load(Ordering::SeqCst);
+        let mut carried = Vec::new();
+        for seq in 0..FLIGHT_REPORTS {
+            let now = r.now.load(Ordering::SeqCst);
+            let p = [-34.0 + 2.0 * seq as f64, 41.0, 24.0];
+            let mut v = report(seq, 0);
+            v["tMs"] = json!(now);
+            v["detections"] = json!([west_detection_of(p)]);
+            let d = ok(&r.report(&v));
+            for c in d["commands"].as_array().unwrap() {
+                if c["type"] == "HINT" {
+                    carried.push((seq, c.clone()));
+                }
+            }
+            r.advance(ACTIVE_PERIOD_MS as i64);
+            r.sen2.tick(|| ());
+        }
+        (carried, start)
+    }
+
+    const FLIGHT_REPORTS: u64 = 10;
+    /// The answer that carries the flight's first HINT, derived:
+    /// - `TrackerConfig::default` confirms on the 3rd hit in 4
+    ///   (`confirm_hits: 3`): the report of seq 2;
+    /// - report k is stamped `start + 100k` and the tick follows its answer
+    ///   by 100 ms; the reorder buffer releases what is at or before
+    ///   `now − 200` (`REORDER_WINDOW_MS`), so seq k is tracked in the tick
+    ///   after seq k+1's answer: seq 2 in the tick after seq 3;
+    /// - that tick computes the HINT and queues it; west's next answer, seq
+    ///   4's, carries it.
+    ///
+    /// This needs the crossing within the 3 s horizon at seq 2: the track's
+    /// speed estimate after three hits must exceed 10 m/s (30 m to go).
+    /// GATE: checked against the first run; any difference is explained in
+    /// the spec before it is pinned.
+    const FIRST_HINT_SEQ: u64 = 4;
+
+    /// The tick's HINT step through a real tracker: the confirmed track
+    /// heading for `gnb-east` gives `gnb-west` a HINT naming east, for Object
+    /// Id 1, in the answer to [`FIRST_HINT_SEQ`], crossing where the target
+    /// does (e = 0, at seq 17's time) within the tracker's velocity error.
+    #[test]
+    fn a_track_heading_for_the_next_sene_is_hinted_by_the_tick_451() {
+        let r = hint_rig(HintMode::Send);
+        let (carried, start) = fly_east(&r);
+        let (seq, h) = carried.first().cloned().expect("no HINT carried");
+        assert_eq!(seq, FIRST_HINT_SEQ, "{carried:?}");
+        assert_eq!(h["objectId"], "1");
+        assert_eq!(
+            h["nextSenE"],
+            json!({"seneId": "gnb-east", "nci": "000000020"})
+        );
+        assert_eq!(h["detectionIds"], json!([0]));
+        // Sent at seq's time; the target is at e = 0 at seq 17's.
+        let send = start + seq as i64 * ACTIVE_PERIOD_MS as i64;
+        let truth_in = start + 17 * ACTIVE_PERIOD_MS as i64 - send;
+        // The HINT is computed from the 3-hit track: its velocity starts at 0
+        // (sigma_v_init 5 m/s) and after three 100 ms updates still lags the
+        // true 20 m/s (about 16 m/s here), so the predicted crossing can only
+        // be late, never early: within 500 ms of the truth (356 ms in the
+        // first run).
+        let got = h["crossingInMs"].as_i64().unwrap();
+        assert!(
+            (truth_in..=truth_in + 500).contains(&got),
+            "crossingInMs {got} vs {truth_in}"
+        );
+        assert!(
+            h["predictedPositionEnuM"]["e"].as_f64().unwrap().abs() <= 1.0,
+            "{h}"
+        );
+        // One per object per second: nothing more within the flight's 1 s.
+        assert_eq!(carried.len(), 1, "{carried:?}");
+    }
+
+    /// With the demo off, the same flight gives no HINT and holds none.
+    #[test]
+    fn the_tick_makes_no_hint_with_the_demo_off_451() {
+        let r = hint_rig(HintMode::Off);
+        assert!(fly_east(&r).0.is_empty());
+        assert!(r.sen2.state().sessions["gnb-west"].pending.is_empty());
+    }
+
+    /// A processed report that updated no confirmed track gives no HINT,
+    /// whatever else it carries.
+    #[test]
+    fn a_report_that_updated_no_track_gives_no_hint_451() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.hint_tick(vec![ProcessedReport {
+            sene_id: "gnb-west".into(),
+            seq: 3,
+            t_ms: now_u(&r),
+            outcome: crate::tracker::ReportOutcome::default(),
+        }]);
+        assert!(r.sen2.state().sessions["gnb-west"].pending.is_empty());
+        assert!(!r
+            .metrics()
+            .contains("senf_mobility_hints_total{validation=\"UNKNOWN\",sent=\"true\"} 1"));
+    }
+
+    /// The tick's HINT step takes SEN2's state: called under the tracker's
+    /// lock it is the inversion the order forbids.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn the_hint_tick_under_the_tracker_panics_451() {
+        let r = hint_rig(HintMode::Send);
+        let _held = r.tracking.inner();
+        r.sen2.hint_tick(vec![ProcessedReport {
+            sene_id: "gnb-west".into(),
+            seq: 3,
+            t_ms: now_u(&r),
+            outcome: crate::tracker::ReportOutcome {
+                updated: vec![(0, 1)],
+                ..Default::default()
+            },
+        }]);
     }
 
     /// Set up `id` at (`e`, 0, 10) with the fixture's range (90 m).

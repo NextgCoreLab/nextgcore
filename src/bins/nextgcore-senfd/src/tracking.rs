@@ -157,6 +157,11 @@ impl Trackers {
         self.each().find_map(|t| t.object(object_id, t_ms))
     }
 
+    /// Whether any tracker holds `object_id` as a confirmed track now.
+    pub(crate) fn has_object(&self, object_id: u64) -> bool {
+        self.each().any(|t| t.has_object(object_id))
+    }
+
     /// Every confirmed object at `t_ms`, in Object Id order.
     pub(crate) fn objects(&self, t_ms: u64) -> Vec<ObjectEstimate> {
         let mut out: Vec<ObjectEstimate> = self.each().flat_map(|t| t.objects(t_ms)).collect();
@@ -259,11 +264,41 @@ impl Tracking {
             .map(|m| lock_order::lock(m, lock_order::Rank::Verdicts))
     }
 
-    /// One matched epoch of `object_id` at `t_ms` (nextgsim#469 C5b2 calls it
-    /// for every reported object with truth). Without demo d442s it does
+    /// One matched epoch of `object_id` at `t_ms`. C5b2c's hook calls it
+    /// when an epoch settles (truth caught up), for every reported object
+    /// with truth, each (object, time) once. Without demo d442s it does
     /// nothing.
-    #[cfg_attr(not(test), allow(dead_code))] // C5b2 calls it
+    ///
+    /// An object the tracker does not hold as a confirmed track now (lost,
+    /// or never known) records nothing: a late epoch of a dead object would
+    /// otherwise re-create its window and, at the [`crate::rolling`] cap,
+    /// could evict a live object's (team-lead, 2026-12-19). The check and the
+    /// record hold the tracker's lock and then the verdicts', in the order,
+    /// so a loss in between cannot slip through: [`Tracking::tick`] forgets
+    /// a lost object's verdict only after it released the tracker. So the
+    /// caller holds no lock ranked at or after `Tracking`.
+    ///
+    /// TODO(nextgsim#469 C5b2c): `epoch` comes from C5b2c's `align` helper
+    /// once it lands (see [`crate::rolling`]).
+    #[cfg_attr(not(test), allow(dead_code))] // C5b2c's settlement hook calls it
     pub fn record_epoch(&self, object_id: u64, t_ms: u64, epoch: &MatchedEpoch) {
+        if self.verdicts.is_none() {
+            return;
+        }
+        let p = self.inner();
+        if !p.trackers.has_object(object_id) {
+            return;
+        }
+        if let Some(mut v) = self.verdicts() {
+            v.record(object_id, t_ms, *epoch);
+        }
+        drop(p);
+    }
+
+    /// [`Self::record_epoch`] without the live-object check, for tests that
+    /// give a verdict to an Object Id no tracker holds.
+    #[cfg(test)]
+    pub fn record_epoch_untracked(&self, object_id: u64, t_ms: u64, epoch: &MatchedEpoch) {
         if let Some(mut v) = self.verdicts() {
             v.record(object_id, t_ms, *epoch);
         }
@@ -280,7 +315,6 @@ impl Tracking {
     /// `senes` (with each session's generation), computed at `now_ms` from
     /// the tracker's predictions. Called with no other lock held; it holds the
     /// pipeline once, for every crossing search.
-    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
     pub fn hints(
         &self,
         senes: &[(HintSenE, u64)],

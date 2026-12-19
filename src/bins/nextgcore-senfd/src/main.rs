@@ -482,17 +482,17 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
     // On every tick: the SEN2 reports whose reorder slot is due go through
-    // the tracker, SenE selection (TS 23.137 §5.2.2) reads its objects, then
+    // the tracker; with demo d442s (nextgsim#451) the reports that updated a
+    // confirmed track give the HINTs, computed after the tracker's lock is
+    // released; SenE selection (TS 23.137 §5.2.2) reads its objects, then
     // the Nsenf reports and terminations that are due go out (§7.3.2.4).
-    let (ticking, tracked, selecting) = (nsenf.clone(), tracking.clone(), sen2.clone());
+    let (ticking, selecting) = (nsenf.clone(), sen2.clone());
     tokio::spawn(async move {
         let mut every = tokio::time::interval(nsenf::TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            let _ = tracked.tick();
-            selecting.select();
-            ticking.tick();
+            selecting.tick(|| ticking.tick());
         }
     });
 

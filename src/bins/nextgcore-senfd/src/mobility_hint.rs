@@ -28,9 +28,6 @@
 //! This module is pure: the crossing search takes a prediction function, so
 //! it never holds the tracker.
 
-// N2b wires it into SEN2 and the tracking pipeline.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::tracker::ellipsoid::CHI2_3_95;
 use crate::tracker::linalg::{M3, V3};
 use crate::tracker::ObjectEstimate;
