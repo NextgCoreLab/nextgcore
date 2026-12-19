@@ -69,6 +69,7 @@ mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
+mod geo; // nextgsim#469 C4b: the tracking frame's WGS-84 origin
 mod lock_order; // the Sen2 → Nsenf → tracker lock order, checked in debug builds
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
