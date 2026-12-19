@@ -1,0 +1,209 @@
+//! The seeded replay harness (nextgsim#469 plan §6 row C4, §7 items 5, 6 and
+//! 16; C4a2 of the C4 split). It runs the #469 story flight through mirrors of
+//! the gNB's scene source and detection stage, then through the reorder
+//! buffer and the tracker.
+//!
+//! **The story** (plan §5 "One flight for both acts"):
+//! - the drone hovers at (15, 0, 30) for 20 s, flies to (105, 0, 30) at
+//!   1 m/s, and stays there; 130 s in all;
+//! - SenE `gnb-west` is active for [0, 89.9) s and `gnb-east` for
+//!   [43.5, 130) s, the plan's active sets; C5's selection decides them at
+//!   run time;
+//! - the SenE positions, west (0, 22.3, 10) and east (120, −22.3, 10) with
+//!   R = 90 m, are provisional until S3's `config/demo-d442a` pins them.
+//!
+//! **Each replay:**
+//! - the UE's heartbeat reaches both gNBs every second. It carries the
+//!   position rounded to whole metres ([`scene`]), which is also what S1's
+//!   `sim_truth_log` writes, so it is the truth the epochs are scored
+//!   against;
+//! - each SenE reports once a second while it is active, with detections from
+//!   its own stage ([`stage`]), seeded `seed ^ nci` as the gNB seeds it;
+//! - each report arrives 0-150 ms after its `tMs`, and the buffer is released
+//!   every 10 ms;
+//! - one epoch per heartbeat: the confirmed objects predicted to the
+//!   heartbeat's time, with that heartbeat's truth;
+//! - the heartbeat and report phases and the network delays come from a
+//!   second stream on the same seed, so they differ between replays as they
+//!   would between runs.
+
+pub mod scene;
+pub mod stage;
+
+#[cfg(test)]
+mod tests;
+
+use rand08::{Rng, SeedableRng};
+use rand_chacha03::ChaCha8Rng;
+
+use super::linalg::V3;
+use super::reorder::{ReorderBuffer, ReorderStats};
+use super::truth::ReportedEpoch;
+use super::{Report, SenE, Tracker, TrackerConfig, TrackerStats};
+use scene::{sim_coord, EchoSource};
+use stage::{encode, Mode, Model, Stage};
+
+/// The replays' time origin, Unix-epoch ms (the sen2/v0 fixtures' clock).
+pub const T0: u64 = 1_797_595_200_000;
+/// The story's length, ms.
+pub const STORY_MS: u64 = 130_000;
+/// The step of the replay clock, ms.
+const STEP_MS: u64 = 10;
+
+/// The story flight's truth `t_ms` after the UE starts.
+pub fn story_truth(t_ms: u64) -> V3 {
+    let t = t_ms as f64 / 1000.0;
+    let x = if t < 20.0 {
+        15.0
+    } else {
+        (15.0 + (t - 20.0)).min(105.0)
+    };
+    [x, 0.0, 30.0]
+}
+
+/// One SenE of a replay.
+#[derive(Debug, Clone)]
+pub struct ReplaySene {
+    pub sene: SenE,
+    pub nci: u64,
+    /// Active over `[from_ms, until_ms)` after the UE starts.
+    pub active_ms: (u64, u64),
+    pub mode: Mode,
+}
+
+/// The story's two SenEs, both honest.
+pub fn story_senes() -> Vec<ReplaySene> {
+    let sene = |id: &str, p: V3| SenE {
+        id: id.into(),
+        position_enu_m: p,
+        sensing_range_m: 90.0,
+    };
+    vec![
+        ReplaySene {
+            sene: sene("gnb-west", [0.0, 22.3, 10.0]),
+            nci: 0x10,
+            active_ms: (0, 89_900),
+            mode: Mode::Honest,
+        },
+        ReplaySene {
+            sene: sene("gnb-east", [120.0, -22.3, 10.0]),
+            nci: 0x20,
+            active_ms: (43_500, STORY_MS),
+            mode: Mode::Honest,
+        },
+    ]
+}
+
+/// A replay's configuration.
+#[derive(Debug, Clone)]
+pub struct ReplayConfig {
+    pub senes: Vec<ReplaySene>,
+    pub tracker: TrackerConfig,
+    /// The stage model; its `max_range_m` is replaced by each SenE's range.
+    pub model: Model,
+    pub duration_ms: u64,
+    pub report_period_ms: u64,
+}
+
+impl ReplayConfig {
+    /// The honest story with the tracker's defaults.
+    pub fn story() -> Self {
+        Self {
+            senes: story_senes(),
+            tracker: TrackerConfig::default(),
+            model: Model::d442a(90.0),
+            duration_ms: STORY_MS,
+            report_period_ms: 1_000,
+        }
+    }
+}
+
+/// A replay's output.
+#[derive(Debug, Clone)]
+pub struct ReplayResult {
+    pub epochs: Vec<ReportedEpoch>,
+    pub tracker: TrackerStats,
+    pub reorder: ReorderStats,
+}
+
+/// One replay of `cfg` with `seed`.
+pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
+    let mut timing = ChaCha8Rng::seed_from_u64(seed ^ 0x7469_6d69_6e67); // "timing"
+    let mut phase = || timing.gen_range(0..100u64) * STEP_MS; // [0, 1000) ms
+    let hb_phase = phase();
+    let report_phase: Vec<u64> = cfg.senes.iter().map(|_| phase()).collect();
+    let mut stages: Vec<Stage> = cfg
+        .senes
+        .iter()
+        .map(|s| {
+            let model = Model {
+                max_range_m: s.sene.sensing_range_m,
+                ..cfg.model
+            };
+            Stage::new(model, seed, s.nci)
+        })
+        .collect();
+    let mut sources: Vec<EchoSource> = vec![EchoSource::default(); cfg.senes.len()];
+    let mut seqs = vec![0u64; cfg.senes.len()];
+    let mut in_flight: Vec<(u64, Report)> = Vec::new();
+    let mut buf = ReorderBuffer::new();
+    let mut tracker = Tracker::new(cfg.tracker);
+    let mut epochs = Vec::new();
+
+    let mut t = 0u64;
+    while t <= cfg.duration_ms {
+        let now = T0 + t;
+        let heartbeat = t % 1000 == hb_phase;
+        if heartbeat {
+            let p = sim_coord(&story_truth(t));
+            for src in &mut sources {
+                src.echo(now, p);
+            }
+        }
+        for (i, s) in cfg.senes.iter().enumerate() {
+            let active = (s.active_ms.0..s.active_ms.1).contains(&t);
+            if !active || t % cfg.report_period_ms != report_phase[i] % cfg.report_period_ms {
+                continue;
+            }
+            let scene = sources[i].scene_at(now);
+            let detections = stages[i]
+                .detect(s.sene.position_enu_m, &scene)
+                .iter()
+                .filter_map(|d| encode(d, cfg.model.carrier_hz, s.sene.sensing_range_m, s.mode))
+                .collect();
+            let delay = timing.gen_range(0..=15u64) * STEP_MS;
+            in_flight.push((
+                now + delay,
+                Report {
+                    sene: s.sene.clone(),
+                    seq: seqs[i],
+                    t_ms: now,
+                    detections,
+                },
+            ));
+            seqs[i] += 1;
+        }
+        // Arrivals due by now, in arrival order (ties in send order).
+        in_flight.sort_by_key(|(at, _)| *at);
+        let due = in_flight.iter().take_while(|(at, _)| *at <= now).count();
+        for (at, r) in in_flight.drain(..due) {
+            buf.push(r, at);
+        }
+        for r in buf.release(now) {
+            tracker.process(&r);
+        }
+        if heartbeat {
+            epochs.push(ReportedEpoch {
+                t_ms: now,
+                objects: tracker.objects(now),
+                truth: Some(sim_coord(&story_truth(t))),
+            });
+        }
+        t += STEP_MS;
+    }
+    ReplayResult {
+        epochs,
+        tracker: tracker.stats(),
+        reorder: buf.stats(),
+    }
+}

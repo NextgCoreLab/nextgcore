@@ -1,0 +1,518 @@
+use super::scene::{sim_coord, EchoSource, SOURCE_TIMEOUT_MS};
+use super::stage::{encode, EngineDetection, Kind, Mode, Model, ScenePoint, Stage};
+use super::*;
+use crate::tracker::ekf::{enu_of, measurement};
+use crate::tracker::truth::{truth_association, TruthAssociation, TRUTH_ASSOCIATION_M};
+
+const C: f64 = 299_792_458.0;
+
+fn golden_line(scenario: &str, call: usize, d: &EngineDetection) -> String {
+    let kind = match d.kind {
+        Kind::Target => "T",
+        Kind::FalseAlarm => "F",
+        Kind::Ghost => "G",
+    };
+    let dop = d
+        .doppler_hz
+        .map_or("-".to_string(), |f| format!("{:016x}", f.to_bits()));
+    format!(
+        "{scenario} {call} {kind} {:016x} {:016x} {:016x} {dop}",
+        d.range_m.to_bits(),
+        d.az_deg.to_bits(),
+        d.el_deg.to_bits()
+    )
+}
+
+fn dump(
+    out: &mut Vec<String>,
+    name: &str,
+    stage: &mut Stage,
+    calls: usize,
+    sensor: V3,
+    scene: impl Fn(usize) -> Vec<ScenePoint>,
+) {
+    for k in 0..calls {
+        for d in stage.detect(sensor, &scene(k)) {
+            out.push(golden_line(name, k, &d));
+        }
+    }
+}
+
+/// The mirror draws exactly what the gNB's stage draws: the fixture is the
+/// stage's own output for three scenarios that reach every branch (misses,
+/// false alarms, ghosts, range drops, a point at the sensor, a point out of
+/// range, and the cut at 64).
+#[test]
+fn stage_matches_the_gnb_stage() {
+    let mut got = Vec::new();
+    let mut a = Stage::new(Model::d442a(90.0), 0x5eed, 0x10);
+    dump(&mut got, "A", &mut a, 40, [0.0, 22.3, 10.0], |k| {
+        vec![ScenePoint {
+            position: [15.0 + 0.5 * k as f64, 0.0, 30.0],
+            velocity: (k > 0).then_some([0.5, 0.0, 0.0]),
+        }]
+    });
+    let mb = Model {
+        pd: 0.7,
+        fa_rate: 3.0,
+        ghost_rate: 0.5,
+        ..Model::d442a(90.0)
+    };
+    let mut b = Stage::new(mb, 7, 0x20);
+    dump(&mut got, "B", &mut b, 25, [120.0, -22.3, 10.0], |k| {
+        vec![
+            ScenePoint {
+                position: [105.0, 0.0, 30.0],
+                velocity: Some([-1.0, 0.0, 0.0]),
+            },
+            ScenePoint {
+                position: [36.0, 0.0, 30.0 + 0.1 * k as f64],
+                velocity: None,
+            },
+            ScenePoint {
+                position: [120.0, -22.3, 10.0],
+                velocity: None,
+            },
+            ScenePoint {
+                position: [0.0, 0.0, 30.0],
+                velocity: None,
+            },
+        ]
+    });
+    let mc = Model {
+        fa_rate: 64.0,
+        ..Model::d442a(50.0)
+    };
+    let mut c = Stage::new(mc, 99, 0);
+    dump(&mut got, "C", &mut c, 3, [0.0, 0.0, 0.0], |_| {
+        vec![ScenePoint {
+            position: [10.0, 10.0, 10.0],
+            velocity: Some([1.0, 2.0, 3.0]),
+        }]
+    });
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/s2-stage/golden.txt"
+    );
+    let want: Vec<String> = std::fs::read_to_string(path)
+        .expect("the S2 stage fixture")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(want.len(), 360, "the fixture's detection count");
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "detection {i}");
+    }
+    assert_eq!(got.len(), want.len());
+}
+
+/// The encoder's conventions: engine azimuth from east counter-clockwise
+/// becomes a bearing from north clockwise, and approaching Doppler in Hz
+/// becomes a negative range rate.
+#[test]
+fn encode_converts_to_sen2_conventions() {
+    let det = |az_deg: f64, doppler_hz: Option<f64>| EngineDetection {
+        range_m: 50.0,
+        az_deg,
+        el_deg: 10.0,
+        doppler_hz,
+        sigma_range_m: 0.5,
+        sigma_az_deg: 0.3,
+        sigma_el_deg: 0.3,
+        sigma_doppler_hz: doppler_hz.map(|_| 4.0),
+        kind: Kind::Target,
+    };
+    let f = 3.5e9;
+    for (engine, bearing) in [
+        (0.0, 90.0),
+        (90.0, 0.0),
+        (180.0, -90.0),
+        (-180.0, -90.0),
+        (-90.0, -180.0),
+        (45.0, 45.0),
+        (135.0, -45.0),
+    ] {
+        let e = encode(&det(engine, None), f, 90.0, Mode::Honest).unwrap();
+        assert!(
+            (e.az_deg - bearing).abs() < 1e-12,
+            "{engine} -> {}",
+            e.az_deg
+        );
+        assert!(e.doppler_mps.is_none() && e.sigma.doppler_mps.is_none());
+    }
+    // Approaching at 1 m/s: f_d = +2 f_c / c; SEN2 has −1 m/s.
+    let e = encode(&det(0.0, Some(2.0 * f / C)), f, 90.0, Mode::Honest).unwrap();
+    assert!((e.doppler_mps.unwrap() + 1.0).abs() < 1e-12);
+    let s = e.sigma.doppler_mps.unwrap();
+    assert!((s - 4.0 * C / (2.0 * f)).abs() < 1e-12);
+
+    let b = encode(&det(0.0, None), f, 90.0, Mode::Biased).unwrap();
+    assert_eq!(b.range_m, 52.0);
+    assert_eq!(b.sigma.range_m, 0.5);
+    assert!(encode(&det(0.0, None), f, 51.9, Mode::Biased).is_none());
+    assert!(encode(&det(0.0, None), f, 52.0, Mode::Biased).is_some());
+    let o = encode(&det(0.0, Some(0.0)), f, 90.0, Mode::Overconfident).unwrap();
+    assert_eq!(o.range_m, 50.0);
+    assert_eq!(
+        (o.sigma.range_m, o.sigma.az_deg, o.sigma.el_deg),
+        (0.25, 0.15, 0.15)
+    );
+    assert!((o.sigma.doppler_mps.unwrap() - 2.0 * C / (2.0 * f)).abs() < 1e-12);
+}
+
+/// Stage, encoder and tracker agree on the frame: a noise-free detection,
+/// encoded, is placed by the tracker's measurement model back on the point.
+#[test]
+fn a_noise_free_detection_lands_on_the_point() {
+    let model = Model {
+        sigma_range_m: 0.0,
+        sigma_az_deg: 0.0,
+        sigma_el_deg: 0.0,
+        sigma_doppler_hz: 0.0,
+        pd: 1.0,
+        fa_rate: 0.0,
+        ghost_rate: 0.0,
+        ..Model::d442a(90.0)
+    };
+    for (s, sensor) in story_senes().iter().map(|s| (s, s.sene.position_enu_m)) {
+        let mut stage = Stage::new(model, 1, s.nci);
+        for p in [
+            // Each in range of both SenEs; one at the SenEs' altitude.
+            [60.0, 0.0, 30.0],
+            [60.0, 40.0, 5.0],
+            [60.0, -40.0, 30.0],
+            [40.0, 10.0, 10.0],
+        ] {
+            let scene = [ScenePoint {
+                position: p,
+                velocity: None,
+            }];
+            let dets = stage.detect(sensor, &scene);
+            assert_eq!(dets.len(), 1, "{} {p:?}", s.sene.id);
+            let d = encode(&dets[0], model.carrier_hz, 90.0, Mode::Honest).unwrap();
+            let (z, _) = measurement(&d);
+            let q = enu_of(&z, &sensor);
+            for k in 0..3 {
+                assert!((q[k] - p[k]).abs() < 1e-9, "{} {p:?} -> {q:?}", s.sene.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn sim_coord_rounds_each_axis_half_away_from_zero() {
+    assert_eq!(sim_coord(&[15.5, -0.5, 29.49]), [16.0, -1.0, 29.0]);
+    assert_eq!(sim_coord(&[104.5, 0.4999, -2.5]), [105.0, 0.0, -3.0]);
+}
+
+#[test]
+fn echo_source_velocity_window_and_timeout() {
+    let mut src = EchoSource::default();
+    assert!(src.scene_at(T0).is_empty(), "no Echo yet");
+    src.echo(T0, [15.0, 0.0, 30.0]);
+    let one = src.scene_at(T0 + 500);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].position, [15.0, 0.0, 30.0], "no velocity: not moved");
+    assert!(one[0].velocity.is_none(), "the first Echo has no Doppler");
+    // Six Echoes at 1 Hz: the window keeps the last 5, so the velocity is
+    // (x5 − x1) / 4 s, not (x5 − x0) / 5 s.
+    for (k, x) in [(1u64, 15.0), (2, 15.0), (3, 16.0), (4, 17.0), (5, 18.0)] {
+        src.echo(T0 + 1000 * k, [x, 0.0, 30.0]);
+    }
+    let v = src.velocity().unwrap();
+    assert!((v[0] - 0.75).abs() < 1e-12, "{v:?}");
+    let s = src.scene_at(T0 + 5_400);
+    assert!((s[0].position[0] - 18.3).abs() < 1e-12, "{s:?}");
+    assert_eq!(src.scene_at(T0 + 5_000 + SOURCE_TIMEOUT_MS).len(), 1);
+    assert!(src.scene_at(T0 + 5_001 + SOURCE_TIMEOUT_MS).is_empty());
+}
+
+#[test]
+fn story_truth_hovers_moves_and_stops() {
+    assert_eq!(story_truth(0), [15.0, 0.0, 30.0]);
+    assert_eq!(story_truth(20_000), [15.0, 0.0, 30.0]);
+    assert_eq!(story_truth(20_500), [15.5, 0.0, 30.0]);
+    assert_eq!(story_truth(110_000), [105.0, 0.0, 30.0]);
+    assert_eq!(story_truth(129_000), [105.0, 0.0, 30.0]);
+}
+
+/// A replay is a pure function of its seed.
+#[test]
+fn a_replay_is_deterministic() {
+    let cfg = ReplayConfig::story();
+    let a = run(&cfg, 11);
+    let b = run(&cfg, 11);
+    assert_eq!(a.epochs, b.epochs);
+    assert_eq!(a.tracker, b.tracker);
+    let c = run(&cfg, 12);
+    assert_ne!(a.epochs, c.epochs);
+}
+
+/// What a set of replays measured.
+#[derive(Debug, Default)]
+struct Tally {
+    replays: u32,
+    /// Replays with exactly one truth-associated Object Id, with none, and
+    /// with more than one (a broken track).
+    one_of_one: u32,
+    none: u32,
+    several: u32,
+    /// Replays with at least one ghost Object Id, all ghosts, and the fewest
+    /// and the most in one replay.
+    with_ghost: u32,
+    ghosts: u64,
+    ghosts_min: Option<usize>,
+    ghosts_max: usize,
+    /// Replays by ghost count, capped at 20.
+    ghost_hist: [u32; 21],
+    /// The most truth-matched epochs of any object other than the drone,
+    /// per replay.
+    ghost_max_matched: Vec<u32>,
+    /// Epochs where the drone was reported, and where its ellipsoid held the
+    /// truth: in total, and in the 10 s after the hover-to-move step.
+    drone_epochs: u64,
+    covered: u64,
+    step_epochs: u64,
+    step_covered: u64,
+    /// Epochs with truth and no drone estimate, after the first 10 s.
+    missing: u64,
+    late_dropped: u64,
+    /// Per active-set phase ({west}, {west,east}, {east}): drone epochs,
+    /// covered, horizontal error ≤ 1 m, vertical error ≤ 1 m.
+    phase: [[u64; 4]; 3],
+}
+
+/// The active-set phases of the story, as C5's validation splits them.
+const PHASES: [&str; 3] = ["{west}", "{west,east}", "{east}"];
+
+impl Tally {
+    fn add(&mut self, r: &ReplayResult, a: &TruthAssociation) {
+        self.replays += 1;
+        self.one_of_one += u32::from(a.associated.len() == 1);
+        self.none += u32::from(a.associated.is_empty());
+        self.several += u32::from(a.associated.len() > 1);
+        self.with_ghost += u32::from(!a.ghosts.is_empty());
+        self.ghosts += a.ghosts.len() as u64;
+        self.ghosts_min = Some(
+            self.ghosts_min
+                .map_or(a.ghosts.len(), |m| m.min(a.ghosts.len())),
+        );
+        self.ghosts_max = self.ghosts_max.max(a.ghosts.len());
+        self.ghost_hist[a.ghosts.len().min(20)] += 1;
+        self.ghost_max_matched.push(
+            a.matched
+                .iter()
+                .filter(|(id, _)| Some(**id) != a.drone)
+                .map(|(_, n)| *n)
+                .max()
+                .unwrap_or(0),
+        );
+        self.late_dropped += r.reorder.late_dropped;
+        for e in &r.epochs {
+            let (Some(t), Some(id)) = (e.truth, a.drone) else {
+                continue;
+            };
+            let since = e.t_ms - T0;
+            let Some(o) = e.objects.iter().find(|o| o.object_id == id) else {
+                if since >= 10_000 {
+                    self.missing += 1;
+                }
+                continue;
+            };
+            let inside = u64::from(o.ellipsoid.contains(&t));
+            self.drone_epochs += 1;
+            self.covered += inside;
+            let ph = match since {
+                ..43_500 => 0,
+                43_500..89_900 => 1,
+                _ => 2,
+            };
+            let p = o.position_enu_m;
+            let h = ((p[0] - t[0]).powi(2) + (p[1] - t[1]).powi(2)).sqrt();
+            self.phase[ph][0] += 1;
+            self.phase[ph][1] += inside;
+            self.phase[ph][2] += u64::from(h <= 1.0);
+            self.phase[ph][3] += u64::from((p[2] - t[2]).abs() <= 1.0);
+            if (20_000..30_000).contains(&since) {
+                self.step_epochs += 1;
+                self.step_covered += inside;
+            }
+        }
+    }
+
+    fn cov95(&self) -> f64 {
+        self.covered as f64 / self.drone_epochs as f64
+    }
+
+    /// Phase `ph`'s fraction for column `col` (1 cov95, 2 acc_h, 3 acc_v).
+    fn phase_rate(&self, ph: usize, col: usize) -> f64 {
+        self.phase[ph][col] as f64 / self.phase[ph][0] as f64
+    }
+
+    /// The smallest M that the ghosts of at most `allowed` replays reach.
+    fn m_for(&self, allowed: usize) -> u32 {
+        let mut v = self.ghost_max_matched.clone();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.get(allowed).map_or(1, |n| n + 1).max(1)
+    }
+
+    fn summary(&self) -> String {
+        let mut top = self.ghost_max_matched.clone();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        top.truncate(5);
+        let phases: Vec<String> = (0..3)
+            .map(|ph| {
+                format!(
+                    "{} n {} cov95 {:.4} acc_h {:.4} acc_v {:.4}",
+                    PHASES[ph],
+                    self.phase[ph][0],
+                    self.phase_rate(ph, 1),
+                    self.phase_rate(ph, 2),
+                    self.phase_rate(ph, 3)
+                )
+            })
+            .collect();
+        format!(
+            "replays {} | one-of-one {} none {} several {} | ghosts: replays {} total {} min {} max {} by count {:?} \
+             | cov95 {:.4} ({} / {}) step {:.4} ({} / {}) | missing {} late-dropped {} \
+             | {} | ghost matched-epochs top {:?} -> M(≤3 of replays) {}",
+            self.replays,
+            self.one_of_one,
+            self.none,
+            self.several,
+            self.with_ghost,
+            self.ghosts,
+            self.ghosts_min.unwrap_or(0),
+            self.ghosts_max,
+            self.ghost_hist,
+            self.cov95(),
+            self.covered,
+            self.drone_epochs,
+            self.step_covered as f64 / self.step_epochs as f64,
+            self.step_covered,
+            self.step_epochs,
+            self.missing,
+            self.late_dropped,
+            phases.join("; "),
+            top,
+            self.m_for(3),
+        )
+    }
+}
+
+fn tally(cfg: &ReplayConfig, seeds: std::ops::Range<u64>) -> Tally {
+    let mut t = Tally::default();
+    for seed in seeds {
+        let r = run(cfg, seed);
+        let a = truth_association(&r.epochs, TRUTH_ASSOCIATION_M);
+        t.add(&r, &a);
+    }
+    t
+}
+
+/// The story with gnb-east in `mode`, as the control arms run it (plan §8).
+fn with_mode(mode: Mode) -> ReplayConfig {
+    let mut cfg = ReplayConfig::story();
+    for s in cfg.senes.iter_mut().filter(|s| s.sene.id == "gnb-east") {
+        s.mode = mode;
+    }
+    cfg
+}
+
+/// The story under the `one-of-one` mode: confirm on 1 of 1.
+fn one_of_one_mode() -> ReplayConfig {
+    let mut cfg = ReplayConfig::story();
+    cfg.tracker.confirm_hits = 1;
+    cfg.tracker.confirm_window = 1;
+    cfg
+}
+
+/// The CI smoke (plan §6 row C4): 1000 honest replays of the story. Every one
+/// has exactly one truth-associated Object Id, the drone is reported at every
+/// epoch after its first 10 s, no ghost reaches M truth-matched epochs, and
+/// the 95 % ellipsoid covers the truth in [0.94, 0.96] of the epochs.
+#[test]
+fn honest_replays_smoke() {
+    let t = tally(&ReplayConfig::story(), 0..1000);
+    eprintln!("honest smoke: {}", t.summary());
+    assert_eq!(t.one_of_one, t.replays, "{}", t.summary());
+    assert_eq!(t.missing, 0, "{}", t.summary());
+    assert!(t.m_for(0) <= TRUTH_ASSOCIATION_M, "{}", t.summary());
+    assert!((0.94..=0.96).contains(&t.cov95()), "{}", t.summary());
+    for ph in 0..3 {
+        assert!(t.phase_rate(ph, 2) > 0.9, "{}: {}", PHASES[ph], t.summary());
+    }
+}
+
+/// The controls fail validation, not tracking (plan §7 item 6): with gnb-east
+/// `biased` or `overconfident`, every replay still has exactly one
+/// truth-associated Object Id, while the {east} phase's accuracy (`biased`)
+/// or coverage (`overconfident`) collapses, which is what C5's checks catch.
+#[test]
+fn control_replays_still_track() {
+    let biased = tally(&with_mode(Mode::Biased), 2000..2200);
+    eprintln!("biased smoke: {}", biased.summary());
+    assert_eq!(biased.one_of_one, biased.replays, "{}", biased.summary());
+    assert!(biased.phase_rate(2, 2) < 0.5, "{}", biased.summary());
+
+    let over = tally(&with_mode(Mode::Overconfident), 3000..3200);
+    eprintln!("overconfident smoke: {}", over.summary());
+    assert_eq!(over.one_of_one, over.replays, "{}", over.summary());
+    assert!(over.phase_rate(2, 1) < 0.8, "{}", over.summary());
+}
+
+/// `one-of-one` (plan §8 arm) confirms every false alarm and ghost, so it
+/// reports more ghosts than the 3-of-4 rule on the same seeds.
+#[test]
+fn one_of_one_reports_more_ghosts() {
+    let base = tally(&ReplayConfig::story(), 4000..4100);
+    let loose = tally(&one_of_one_mode(), 4000..4100);
+    eprintln!("3-of-4: {}\n1-of-1: {}", base.summary(), loose.summary());
+    assert!(
+        loose.ghosts > 10 * base.ghosts.max(1),
+        "{} vs {}",
+        loose.ghosts,
+        base.ghosts
+    );
+    assert_eq!(loose.one_of_one, loose.replays, "{}", loose.summary());
+}
+
+/// The calibration (plan §7 items 5, 6 and 16): 10 000 replays per mode. Run
+/// it with `cargo test -p nextgcore-senfd --release --bin nextgcore-senfd
+/// tracker::replay::tests::calibration -- --ignored --nocapture`; its output
+/// is the evidence for [`TRUTH_ASSOCIATION_M`], the ghost bound and cov95.
+#[test]
+#[ignore = "10 000 replays per mode: run by hand, in release"]
+fn calibration() {
+    let honest = tally(&ReplayConfig::story(), 0..10_000);
+    eprintln!("calibration honest: {}", honest.summary());
+    let loose = tally(&one_of_one_mode(), 300_000..310_000);
+    eprintln!("calibration one-of-one: {}", loose.summary());
+    for (mode, base) in [(Mode::Biased, 100_000), (Mode::Overconfident, 200_000)] {
+        let t = tally(&with_mode(mode), base..base + 10_000);
+        eprintln!("calibration {mode:?}: {}", t.summary());
+        assert!(t.one_of_one >= 9_990, "{mode:?}: {}", t.summary());
+    }
+    assert!(honest.one_of_one >= 9_997, "{}", honest.summary());
+    // The `one-of-one` arm's signature is a ghost count above the honest
+    // bound: how often a replay shows it.
+    let above: u32 = loose.ghost_hist[honest.ghosts_max + 1..].iter().sum();
+    eprintln!(
+        "one-of-one replays with more ghosts than the honest maximum {}: {above}",
+        honest.ghosts_max
+    );
+    assert!(above >= 9_990, "{}", loose.summary());
+    assert_eq!(loose.one_of_one, loose.replays, "{}", loose.summary());
+    assert!(
+        honest.m_for(3) <= TRUTH_ASSOCIATION_M,
+        "{}",
+        honest.summary()
+    );
+    assert!(
+        (0.94..=0.96).contains(&honest.cov95()),
+        "{}",
+        honest.summary()
+    );
+}
