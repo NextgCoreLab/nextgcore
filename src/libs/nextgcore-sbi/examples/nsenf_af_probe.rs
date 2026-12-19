@@ -146,7 +146,7 @@ fn truth_enu(p: &TruthPoint, offset_e_m: Option<f64>) -> Value {
 
 /// One assistance entry (C5a2).
 ///
-/// **The assistance shape is pinned** (team-lead decision, 2026-12-18; C5a2
+/// **The assistance shape is pinned** (fixed for demo d442a; C5a2
 /// matches it). It is `POST {apiRoot}/nsenf-sensing/v1/subscriptions/{S-P
 /// id}/assistance` with `{"truth":[{"tMs":<u64>,"positionEnuM":{"e","n","u"}}]}`,
 /// using the SEN2 position object (docs/sen2-v0.md l.107). The rules:
