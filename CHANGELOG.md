@@ -115,6 +115,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
+  - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
+    a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
+    Nsenf), with the reporting SenE's own detection
+    ids, `reportSeq`, `crossingInMs` from the response's send time, and the object's rolling
+    validation verdict. Fixture `directive-hint.json`. A gNB without the demo ignores it, as
+    before. senfd does not send it yet.
+  - `nsenf_af_probe --truth-offset-m <m>` moves every truth point m metres east: the validation
+    control whose verdict must FAIL.
 - **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #2496, part C5a2 of
   NextgCoreLab/nextgsim#469). With demo `d442a-senf-tracking` built and active, the owner of a
   subscription may `POST .../subscriptions/{id}/assistance` with
@@ -163,6 +172,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     requests that passed the strict schema: no UE identity, though each SenE's `seneId`, NCI and
     position are there. The files are never opened through a symlink or a FIFO (`O_NOFOLLOW`,
     `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
+- **senfd: S-P reports carry the tracked objects** (#2438 → PR #2503, part C4b of
+  NextgCoreLab/nextgsim#469).
+  - **Origin:** a new key `senf.tracking.origin {lat, lon, height}` places the tracker's local
+    east-north-up frame on WGS-84. senfd converts exactly, through ECEF. With no origin, reports
+    keep an empty `objects`. Demo `d442a-senf-tracking` requires the key. A malformed value fails
+    start-up and names the key; there is no 0/0 fallback.
+  - **Objects:** each periodic or one-time report lists the confirmed objects whose position lies
+    inside or on the target area and, when the request gives one, within the `altitudeRange`. Each
+    object has:
+    - `objectId`, the Object Id as a decimal string;
+    - `location`, a TS 29.572 `PointAltitudeUncertainty` from the joint 3-D 95 % ellipsoid, with
+      `confidence: 95`;
+    - `velocity`, `HorizontalWithVerticalVelocity` in km/h;
+    - `detectionTime`, the time of the track's last detection;
+    - `predictedLocation`, the same track 5 s ahead (non-normative);
+    - `reportedSpp`, with the 95 % position and velocity accuracy (non-normative).
+  - **Validation hook:** for the sensing story's validation (C5), senfd calls a hook once per
+    report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the

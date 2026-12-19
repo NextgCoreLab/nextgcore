@@ -37,7 +37,7 @@
 //! against the NRF JWKS with audience `SENF`.
 //!
 //! **Configuration.** Besides the SBI and NRF settings every NF reads, senfd
-//! reads `senf.sen2` (unknown keys fail start-up):
+//! reads `senf.sen2` (unknown keys fail start-up) and `senf.tracking`:
 //!
 //! ```yaml
 //! senf:
@@ -52,6 +52,12 @@
 //!     # through a symlink or a FIFO. No UE identity is in it; each SenE's
 //!     # seneId, NCI and position are.
 //!     capture_path: /var/log/nextgcore/senf-sen2.jsonl
+//!   # The tracking frame's WGS-84 origin (nextgsim#469 C4b; crate::geo). With
+//!   # it, S-P reports carry the tracked objects; without it they carry none.
+//!   # Required while demo d442a-senf-tracking is active; a malformed value
+//!   # fails start-up.
+//!   tracking:
+//!     origin: {lat: 37.5665, lon: 126.978, height: 0.0}
 //! ```
 
 use anyhow::{Context, Result};
@@ -64,15 +70,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod area; // TS 29.572 polygons for sensing areas
+mod area_events; // nextgsim#469 C5: S-E ENTERING/LEAVING with a 1.5 m band
 mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d442a)
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
+mod geo; // nextgsim#469 C4b: the tracking frame's WGS-84 origin
 mod lock_order; // the Sen2 → Nsenf → tracker lock order, checked in debug builds
+mod mobility_hint; // nextgsim#451: the d442s mobility HINT (crossing search, SEN2 command)
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 mod refusals; // refusal counters and their rate-limited log
+mod report; // nextgsim#469 C4b2: an S-P report's objects on the wire
+mod rolling; // nextgsim#451: the HINT's rolling per-object verdict
+mod selection; // TS 23.137 §5.2.2: SenE selection (nextgsim#469 C5)
 mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
 mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
 #[cfg(feature = "demo-d442a-senf-tracking")]
@@ -225,6 +237,20 @@ fn config_root(config_path: &str) -> Result<serde_yaml::Value> {
     }
 }
 
+/// `senf.tracking.origin` (nextgsim#469 C4b2): used whenever it is given, and
+/// required while demo `d442a-senf-tracking` is active, whose story needs
+/// objects in its reports. A malformed value fails start-up either way.
+fn tracking_origin(
+    config_root: &serde_yaml::Value,
+    demo_active: bool,
+) -> Result<Option<geo::GeoOrigin>> {
+    let origin = geo::GeoOrigin::from_config(config_root).map_err(|e| anyhow::anyhow!(e))?;
+    if origin.is_none() && demo_active {
+        anyhow::bail!("senf.tracking.origin is required while demo d442a-senf-tracking is active");
+    }
+    Ok(origin)
+}
+
 /// Whether demo `d442a-senf-tracking`, which owns the SEN2 capture, is built
 /// and active.
 fn demo_capture_active() -> bool {
@@ -273,14 +299,31 @@ async fn main() -> Result<()> {
     }
     // senfd's one clock: Nsenf, SEN2 and the tracker pipeline read it.
     let clock = nsenf::system_clock();
-    let nsenf = Arc::new(
-        nsenf::Nsenf::new(
-            authorizer,
-            clock.clone(),
-            notify::Notifier::new(notify::sbi_transport()),
-        )
-        .with_assistance(assistance_route_enabled()),
-    );
+    let tracking = Arc::new(tracking::Tracking::new(
+        tracker::TrackerConfig::default(),
+        clock.clone(),
+    ));
+    // nextgsim#469 C4b2: the tracking frame's origin; reports carry objects
+    // only with it, and the tracking demo cannot run without it.
+    let origin = tracking_origin(&config_root, demo_capture_active())?;
+    let mut nsenf = nsenf::Nsenf::new(
+        authorizer,
+        clock.clone(),
+        notify::Notifier::new(notify::sbi_transport()),
+    )
+    .with_assistance(assistance_route_enabled());
+    if let Some(origin) = origin {
+        log::info!(
+            "Nsenf: reports carry tracked objects (origin lat {} lon {} height {} m)",
+            origin.lat_deg,
+            origin.lon_deg,
+            origin.height_m
+        );
+        nsenf = nsenf.with_sensing(tracking.clone(), origin);
+    } else {
+        log::info!("Nsenf: reports carry no objects (no senf.tracking.origin)");
+    }
+    let nsenf = Arc::new(nsenf);
     // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
     let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
     match &allowed {
@@ -288,10 +331,6 @@ async fn main() -> Result<()> {
         Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
     }
     let wanting = nsenf.clone();
-    let tracking = Arc::new(tracking::Tracking::new(
-        tracker::TrackerConfig::default(),
-        clock.clone(),
-    ));
     // The SEN2 capture is the demo's: opened only while d442a is active.
     let capture = match capture::wanted(
         sen2::capture_path_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?,

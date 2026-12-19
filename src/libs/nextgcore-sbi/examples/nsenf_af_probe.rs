@@ -74,7 +74,7 @@ usage: nsenf_af_probe (--nrf <http://host:port> | --senf <http://host:port>) --a
     --notify-bind <ip:port> --notify-base <http://host:port>
     --target-area <json|@file> [--event-area <json|@file>]
     (--window-s <n> | --window-start <rfc3339> --window-end <rfc3339>)
-    --out-dir <dir> [--truth <truth.jsonl>] [--period-ms <ms>]
+    --out-dir <dir> [--truth <truth.jsonl> [--truth-offset-m <m>]] [--period-ms <ms>]
     [--oauth2-key <pem> --instance-id <uuid>] [--wait-s <s>] [--grace-s <s>] [--verbose]
 
 exit status:
@@ -128,8 +128,16 @@ fn parse_truth_line(line: &str) -> Option<TruthPoint> {
 /// `conventions/polar-doppler.json`. With d442a on, gNB start-up fails unless
 /// its `sen2.position_enu_m` equals its `sim_position` (S2b). So the truth
 /// maps across unchanged.
-fn truth_enu(p: &TruthPoint) -> Value {
-    json!({"e": p.x, "n": p.y, "u": p.z})
+///
+/// `offset_e_m` is the `--truth-offset-m` control (nextgsim#451 §7.6): every
+/// point moves that many metres east, so the validation verdict must FAIL
+/// while the track, which never sees the truth, stays the same. Without it the
+/// point goes out unchanged, in whole metres.
+fn truth_enu(p: &TruthPoint, offset_e_m: Option<f64>) -> Value {
+    match offset_e_m {
+        None => json!({"e": p.x, "n": p.y, "u": p.z}),
+        Some(m) => json!({"e": p.x as f64 + m, "n": p.y, "u": p.z}),
+    }
 }
 
 /// One assistance entry (C5a2).
@@ -145,13 +153,16 @@ fn truth_enu(p: &TruthPoint) -> Value {
 /// - owner only, else 403 `NOT_SUBSCRIPTION_OWNER`.
 ///
 /// Every non-2xx answer drops that batch, counted and not retried.
-fn assistance_entry(p: &TruthPoint) -> Value {
-    json!({"tMs": p.t_ms, "positionEnuM": truth_enu(p)})
+fn assistance_entry(p: &TruthPoint, offset_e_m: Option<f64>) -> Value {
+    json!({"tMs": p.t_ms, "positionEnuM": truth_enu(p, offset_e_m)})
 }
 
 /// One assistance POST body (C5a2).
-fn assistance_body(points: &[TruthPoint]) -> Value {
-    json!({"truth": points.iter().map(assistance_entry).collect::<Vec<_>>()})
+fn assistance_body(points: &[TruthPoint], offset_e_m: Option<f64>) -> Value {
+    json!({"truth": points
+        .iter()
+        .map(|p| assistance_entry(p, offset_e_m))
+        .collect::<Vec<_>>()})
 }
 
 /// The assistance resource of subscription `id` (C5a2).
@@ -366,6 +377,8 @@ struct Config {
     period_ms: u64,
     window: Window,
     truth: Option<PathBuf>,
+    /// `--truth-offset-m`: metres east added to every truth point.
+    truth_offset_m: Option<f64>,
     out_dir: PathBuf,
     wait: Duration,
     grace: Duration,
@@ -391,6 +404,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         "--window-start",
         "--window-end",
         "--truth",
+        "--truth-offset-m",
         "--out-dir",
         "--wait-s",
         "--grace-s",
@@ -488,6 +502,18 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         }
         _ => return Err("give --window-s, or --window-start with --window-end".into()),
     };
+    let truth_offset_m = match get.get("--truth-offset-m") {
+        None => None,
+        Some(_) if !get.contains_key("--truth") => {
+            return Err("--truth-offset-m needs --truth".into());
+        }
+        Some(v) => Some(
+            v.parse::<f64>()
+                .ok()
+                .filter(|m| m.is_finite() && m.abs() <= 1000.0)
+                .ok_or("--truth-offset-m: metres, a finite number within ±1000")?,
+        ),
+    };
     Ok(Config {
         senf,
         nrf,
@@ -500,6 +526,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         period_ms,
         window,
         truth: get.get("--truth").map(PathBuf::from),
+        truth_offset_m,
         out_dir: PathBuf::from(required("--out-dir")?),
         wait: Duration::from_secs(number("--wait-s", 60)?),
         grace: Duration::from_secs(number("--grace-s", 15)?),
@@ -910,6 +937,7 @@ async fn feed_assistance(
     senf: Arc<Senf>,
     shared: Arc<Shared>,
     truth: PathBuf,
+    offset_e_m: Option<f64>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut tail = TruthTail::new(&truth);
@@ -930,8 +958,10 @@ async fn feed_assistance(
             if shared.ended(Role::Periodic) {
                 break;
             }
-            let request = SbiRequest::post(assistance_path(&id))
-                .with_body(assistance_body(chunk).to_string(), "application/json");
+            let request = SbiRequest::post(assistance_path(&id)).with_body(
+                assistance_body(chunk, offset_e_m).to_string(),
+                "application/json",
+            );
             match senf.send(request).await {
                 Ok(r) if (200..300).contains(&r.status) => {
                     stats.sent_points += chunk.len() as u64;
@@ -1183,11 +1213,15 @@ async fn run_subscribed(
         };
     }
 
+    if let Some(m) = cfg.truth_offset_m {
+        println!("AF: truth offset east={m} m (a control: the validation verdict must FAIL)");
+    }
     let feed = cfg.truth.clone().map(|truth| {
         tokio::spawn(feed_assistance(
             senf.clone(),
             shared.clone(),
             truth,
+            cfg.truth_offset_m,
             stop.clone(),
         ))
     });
@@ -1338,6 +1372,19 @@ mod tests {
                 "unknown argument --geofence",
             ),
             (format!("{BASE} --truth"), "needs a value"),
+            (format!("{BASE} --truth-offset-m 15"), "needs --truth"),
+            (
+                format!("{BASE} --truth /t.jsonl --truth-offset-m x"),
+                "--truth-offset-m: metres",
+            ),
+            (
+                format!("{BASE} --truth /t.jsonl --truth-offset-m NaN"),
+                "--truth-offset-m: metres",
+            ),
+            (
+                format!("{BASE} --truth /t.jsonl --truth-offset-m 1000.5"),
+                "--truth-offset-m: metres",
+            ),
         ] {
             let e = parse_args(&argv(&args)).expect_err(&args);
             assert!(e.contains(needle), "{args}: {e}");
@@ -1412,15 +1459,62 @@ mod tests {
             y: -2,
             z: 30,
         };
-        assert_eq!(truth_enu(&p), json!({"e": 15, "n": -2, "u": 30}));
+        assert_eq!(truth_enu(&p, None), json!({"e": 15, "n": -2, "u": 30}));
         assert_eq!(
-            assistance_body(&[p]),
+            assistance_body(&[p], None),
             json!({"truth": [{"tMs": 7, "positionEnuM": {"e": 15, "n": -2, "u": 30}}]})
         );
         assert_eq!(
             assistance_path("ab"),
             "/nsenf-sensing/v1/subscriptions/ab/assistance"
         );
+    }
+
+    /// `--truth-offset-m` (nextgsim#451 §7.6) moves every point east by
+    /// exactly the offset, once, and nothing else; without it the bytes are
+    /// unchanged.
+    #[test]
+    fn the_truth_offset_moves_each_point_east_once() {
+        let c = parse_args(&argv(&format!(
+            "{BASE} --truth /t.jsonl --truth-offset-m 15"
+        )))
+        .expect("valid");
+        assert_eq!(c.truth_offset_m, Some(15.0));
+        assert_eq!(parse_args(&argv(BASE)).expect("valid").truth_offset_m, None);
+        let neg = parse_args(&argv(&format!(
+            "{BASE} --truth /t.jsonl --truth-offset-m -2.5"
+        )))
+        .expect("valid");
+        assert_eq!(neg.truth_offset_m, Some(-2.5));
+        let pts = [
+            TruthPoint {
+                t_ms: 7,
+                x: 15,
+                y: -2,
+                z: 30,
+            },
+            TruthPoint {
+                t_ms: 8,
+                x: 16,
+                y: -2,
+                z: 30,
+            },
+        ];
+        assert_eq!(
+            assistance_body(&pts, Some(15.0)),
+            json!({"truth": [
+                {"tMs": 7, "positionEnuM": {"e": 30.0, "n": -2, "u": 30}},
+                {"tMs": 8, "positionEnuM": {"e": 31.0, "n": -2, "u": 30}},
+            ]})
+        );
+        assert_eq!(
+            truth_enu(&pts[0], Some(-2.5)),
+            json!({"e": 12.5, "n": -2, "u": 30})
+        );
+        // Without the offset the metres stay whole numbers on the wire.
+        let plain = assistance_body(&pts, None);
+        assert!(plain["truth"][1]["positionEnuM"]["e"].is_i64(), "{plain}");
+        assert_eq!(plain["truth"][1]["positionEnuM"]["e"], 16);
     }
 
     #[test]

@@ -2,9 +2,11 @@
 //!
 //! The three locks that nest are taken in one order only:
 //! [`Rank::Sen2State`] → [`Rank::NsenfSubs`] → [`Rank::Tracking`]. SEN2 asks
-//! Nsenf whether sensing is wanted while holding its state; Nsenf (C4b) may
-//! read the tracker's objects while holding its subscriptions; the tracker's
-//! pipeline calls nothing. A lock taken while one of equal or higher rank is
+//! Nsenf whether sensing is wanted while holding its state; a hook Nsenf calls
+//! under its subscriptions may read the tracker's objects; the tracker's
+//! pipeline calls nothing. Nsenf's own S-P read, `Tracking::report`, is taken
+//! before the subscriptions and never under any of these locks (C4b2): it
+//! checks that with [`assert_none_held`]. A lock taken while one of equal or higher rank is
 //! held on the same thread is the start of a deadlock: in a debug build (every
 //! test) [`lock`] panics there, naming both, instead of waiting for the race
 //! that would hang. Release builds only lock.
@@ -58,6 +60,22 @@ pub fn lock<T>(m: &Mutex<T>, rank: Rank) -> Ordered<'_, T> {
     }
 }
 
+/// Panic in a debug build when this thread holds any ranked lock: `what` is a
+/// call that must not nest under one. Release builds check nothing.
+pub fn assert_none_held(what: &str) {
+    #[cfg(not(debug_assertions))]
+    let _ = what;
+    #[cfg(debug_assertions)]
+    HELD.with(|h| {
+        let held = h.get();
+        assert!(
+            held == 0,
+            "lock order: {what} called while holding {held:#05b} (Sen2State, NsenfSubs, \
+             Tracking from bit 0): see lock_order.rs"
+        );
+    });
+}
+
 impl<T> Drop for Ordered<'_, T> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
@@ -103,6 +121,22 @@ mod tests {
         let (a, c) = (Mutex::new(()), Mutex::new(()));
         let _t = lock(&c, Rank::Tracking);
         let _s = lock(&a, Rank::Sen2State);
+    }
+
+    #[test]
+    fn none_held_passes_with_nothing_held_and_after_a_release() {
+        assert_none_held("nothing");
+        let m = Mutex::new(());
+        drop(lock(&m, Rank::Tracking));
+        assert_none_held("after a release");
+    }
+
+    #[test]
+    #[should_panic(expected = "lock order: x called while holding 0b001")]
+    fn none_held_panics_under_any_lock() {
+        let m = Mutex::new(());
+        let _g = lock(&m, Rank::Sen2State);
+        assert_none_held("x");
     }
 
     #[test]
