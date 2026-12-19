@@ -41,7 +41,11 @@ fn dump(
 /// The mirror draws exactly what the gNB's stage draws: the fixture is the
 /// stage's own output for three scenarios that reach every branch (misses,
 /// false alarms, ghosts, range drops, a point at the sensor, a point out of
-/// range, and the cut at 64).
+/// range, and the cut at 64). Each detection's scenario, call and kind must
+/// match exactly, in order, and each value to 1e-9 relative. The values are
+/// bit for bit on the platform that wrote the fixture (macOS arm64), but
+/// `ln`, `cos`, `atan2`, `asin` and `cbrt` are not correctly rounded, so
+/// another libm (glibc in CI) can differ in the last bit.
 #[test]
 fn stage_matches_the_gnb_stage() {
     let mut got = Vec::new();
@@ -102,10 +106,24 @@ fn stage_matches_the_gnb_stage() {
         .map(str::to_owned)
         .collect();
     assert_eq!(want.len(), 360, "the fixture's detection count");
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(g, w, "detection {i}");
-    }
     assert_eq!(got.len(), want.len());
+    let value = |hex: &str| f64::from_bits(u64::from_str_radix(hex, 16).expect("hex bits"));
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let (gf, wf): (Vec<&str>, Vec<&str>) = (g.split(' ').collect(), w.split(' ').collect());
+        assert_eq!(gf.len(), 7, "detection {i}: {g}");
+        assert_eq!(gf[..3], wf[..3], "detection {i}: {g} vs {w}");
+        for k in 3..7 {
+            if gf[k] == "-" || wf[k] == "-" {
+                assert_eq!(gf[k], wf[k], "detection {i} field {k}: {g} vs {w}");
+                continue;
+            }
+            let (a, b) = (value(gf[k]), value(wf[k]));
+            assert!(
+                (a - b).abs() <= 1e-9 * b.abs().max(1.0),
+                "detection {i} field {k}: {a} vs {b} ({g} vs {w})"
+            );
+        }
+    }
 }
 
 /// The encoder's conventions: engine azimuth from east counter-clockwise

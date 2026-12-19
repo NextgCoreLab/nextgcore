@@ -2,6 +2,7 @@
 # daf6911e1f4748a62ea23e5741ddf1ee75cbbaf2451f31d2ceac659b1ff699ad, builder-663's S2 tree) for the
 # three scenarios of tracker::replay::tests::stage_matches_the_gnb_stage. One detection a line:
 # scenario call kind range_m az_deg el_deg doppler_hz, each f64 as its IEEE-754 bits in hex.
+# Written on macOS arm64; another libm may differ in the last bit (the test allows 1e-9 relative).
 A 0 T 4040c4f41587f966 c04c05d5a091bee8 40421e88caf5a09e -
 A 0 G 4044b53d54cde49e c04c05d5a091bee8 c0421e88caf5a09e -
 A 1 T 404113a3d3c9495b c04b78e5db4c600a 4041de1d19b05ac7 c01ed99f2269be06
