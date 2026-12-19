@@ -16,21 +16,29 @@
 //!   stateless steps) and a refused one changes no session state: no `seq` is
 //!   consumed and the session's idle timer does not restart. It does spend a
 //!   rate token once its `seneId` is known (step 4 counts requests).
-//! - An accepted report in an `ACTIVE` session reaches [`Sen2::accept`], the
-//!   seam the tracker is wired to next; until then its detections are counted.
+//! - An accepted report in an `ACTIVE` session reaches [`Sen2::accept`], which
+//!   hands it to the reorder buffer and the tracker ([`crate::tracking`]).
 //!   Detections that arrive while the session is `IDLE` are dropped and
 //!   counted, and `tracks` are always ignored (§4.3).
+//!
+//! **Lock order.** `Sen2.state` → `Nsenf.subs` → `Tracking.inner`: the
+//! directive asks Nsenf ([`Wanted`]) while the SEN2 state is locked, and a
+//! report reaches the tracker only after the SEN2 lock is released.
 
+use crate::capture::Capture;
+use crate::lock_order;
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
 use crate::sen2_check::{self, Refusal};
+use crate::tracker::SenE;
+use crate::tracking::Tracking;
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_method_not_allowed;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const SETUP: &str = "/sen2/v0/setup";
@@ -79,17 +87,46 @@ pub fn idle_expiry_ms(period_ms: u64) -> i64 {
     MIN_IDLE_EXPIRY_MS.max(i64::try_from(period_ms.saturating_mul(3)).unwrap_or(i64::MAX))
 }
 
-/// The `senf.sen2.sene_ids` allow-list: `None` (every SenE may set up) when it
-/// is absent. An entry that is not a valid `seneId`, or an unknown key under
-/// `senf.sen2`, fails start-up.
-pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<String>>, String> {
+/// The keys of `senf.sen2`.
+const CONFIG_KEYS: [&str; 2] = ["sene_ids", "capture_path"];
+
+/// `senf.sen2`, checked: a mapping of [`CONFIG_KEYS`] only, so a misspelt key
+/// fails start-up.
+fn config(root: &serde_yaml::Value) -> Result<Option<&serde_yaml::Mapping>, String> {
     let Some(sen2) = root.get("senf").and_then(|s| s.get("sen2")) else {
         return Ok(None);
     };
     let sen2 = sen2.as_mapping().ok_or("senf.sen2 must be a mapping")?;
-    if let Some(k) = sen2.keys().find(|k| k.as_str() != Some("sene_ids")) {
+    if let Some(k) = sen2
+        .keys()
+        .find(|k| !k.as_str().is_some_and(|k| CONFIG_KEYS.contains(&k)))
+    {
         return Err(format!("senf.sen2: unknown key {k:?}"));
     }
+    Ok(Some(sen2))
+}
+
+/// `senf.sen2.capture_path`, the demo's SEN2 capture ([`crate::capture`]).
+pub fn capture_path_from_root(
+    root: &serde_yaml::Value,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match config(root)?.and_then(|c| c.get("capture_path")) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.into()))
+            .ok_or_else(|| "senf.sen2.capture_path must be a non-empty path".into()),
+    }
+}
+
+/// The `senf.sen2.sene_ids` allow-list: `None` (every SenE may set up) when it
+/// is absent. An entry that is not a valid `seneId`, or an unknown key under
+/// `senf.sen2`, fails start-up.
+pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<String>>, String> {
+    let Some(sen2) = config(root)? else {
+        return Ok(None);
+    };
     let Some(list) = sen2.get("sene_ids") else {
         return Ok(None);
     };
@@ -113,7 +150,8 @@ pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<S
 }
 
 struct Session {
-    sensing_range_m: f64,
+    /// The SenE as its setup described it: the tracker's view of it.
+    sene: SenE,
     /// The last accepted request.
     last_ms: i64,
     /// The state the SenE was last told.
@@ -172,10 +210,18 @@ pub struct Sen2 {
     idle_dropped: AtomicU64,
     tracks_ignored: AtomicU64,
     replaced: Mutex<Warned>,
+    tracking: Arc<Tracking>,
+    /// The demo's SEN2 capture, when `main` opened one.
+    capture: Option<Arc<Capture>>,
 }
 
 impl Sen2 {
-    pub fn new(clock: Clock, wanted: Wanted, allowed: Option<HashSet<String>>) -> Self {
+    pub fn new(
+        clock: Clock,
+        wanted: Wanted,
+        allowed: Option<HashSet<String>>,
+        tracking: Arc<Tracking>,
+    ) -> Self {
         Self {
             clock,
             wanted,
@@ -190,11 +236,29 @@ impl Sen2 {
             idle_dropped: AtomicU64::new(0),
             tracks_ignored: AtomicU64::new(0),
             replaced: Mutex::default(),
+            tracking,
+            capture: None,
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// Write every accepted request and its answer to `capture`.
+    pub fn with_capture(mut self, capture: Option<Arc<Capture>>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// Capture an accepted request; called with the SEN2 lock released.
+    fn capture(&self, now_ms: i64, endpoint: &str, request: &Value, response: &Value) {
+        if let Some(c) = &self.capture {
+            c.record(now_ms, endpoint, request, response);
+        }
+    }
+
+    /// Lock order: first. [`Self::directive`] calls [`Wanted`] (Nsenf's
+    /// subscriptions lock) while this is held; the tracker is reached only
+    /// after it is released (module doc).
+    fn state(&self) -> lock_order::Ordered<'_, State> {
+        lock_order::lock(&self.state, lock_order::Rank::Sen2State)
     }
 
     /// Answer `req` if it is a SEN2 request; `None` for any other path.
@@ -374,13 +438,19 @@ impl Sen2 {
         }
         self.setups.fetch_add(1, Ordering::Relaxed);
         let mut session = Session {
-            sensing_range_m: msg.sensing_range_m,
+            sene: SenE {
+                id: id.to_string(),
+                position_enu_m: msg.position_enu_m,
+                sensing_range_m: msg.sensing_range_m,
+            },
             last_ms: now,
             active: false,
             accepted: BTreeSet::new(),
         };
         let directive = self.directive(&mut session, now);
         st.sessions.insert(id.to_string(), session);
+        drop(st);
+        self.capture(now, "setup", &body, &directive);
         Ok(directive)
     }
 
@@ -400,7 +470,7 @@ impl Sen2 {
                 format!("no SEN2 session for seneId {id}"),
             )
         })?;
-        msg.check(s.sensing_range_m, now)?;
+        msg.check(s.sene.sensing_range_m, now)?;
         if s.accepted.contains(&msg.seq) {
             return Err(Refusal::at(
                 400,
@@ -416,26 +486,36 @@ impl Sen2 {
         s.last_ms = now;
         let was_active = s.active;
         let directive = self.directive(s, now);
-        let active = was_active && s.active;
+        let active = (was_active && s.active).then(|| s.sene.clone());
         drop(st);
         let n = msg.detections.len() as u64;
-        if active {
+        if let Some(sene) = active {
             self.reports_active.fetch_add(1, Ordering::Relaxed);
-            self.accept(&msg);
+            self.accept(&msg, sene);
         } else {
             self.reports_idle.fetch_add(1, Ordering::Relaxed);
             self.idle_dropped.fetch_add(n, Ordering::Relaxed);
         }
         self.tracks_ignored
             .fetch_add(msg.tracks.len() as u64, Ordering::Relaxed);
+        self.capture(now, "reports", &body, &directive);
         Ok(directive)
     }
 
-    /// An accepted report of an `ACTIVE` SenE: the tracker's input (the
-    /// reorder buffer, next). Until it is wired, the detections are counted.
-    fn accept(&self, report: &sen2_check::Report<'_>) {
+    /// An accepted report of an `ACTIVE` SenE: the tracker's input, through
+    /// the reorder buffer, which stamps its arrival on the shared clock. Never an IDLE poll: the
+    /// tracker counts an empty report as a miss for every track the SenE
+    /// covers. Called with the SEN2 lock released.
+    fn accept(&self, report: &sen2_check::Report<'_>, sene: SenE) {
+        let detections = report.tracker_detections();
         self.detections
-            .fetch_add(report.detections.len() as u64, Ordering::Relaxed);
+            .fetch_add(detections.len() as u64, Ordering::Relaxed);
+        self.tracking.push(crate::tracker::Report {
+            sene,
+            seq: report.seq,
+            t_ms: report.t_ms,
+            detections,
+        });
     }
 
     /// The sessions live at `now_ms`.
@@ -496,7 +576,7 @@ impl Sen2 {
         );
         let _ = writeln!(
             out,
-            "# HELP senf_sen2_detections_total Detections accepted from ACTIVE SenEs.\n\
+            "# HELP senf_sen2_detections_total Detections of ACTIVE SenEs handed to the tracker.\n\
              # TYPE senf_sen2_detections_total counter\n\
              senf_sen2_detections_total {}",
             self.detections.load(Ordering::Relaxed)
@@ -506,6 +586,9 @@ impl Sen2 {
             "senf_sen2_rejected_total",
             "SEN2 requests refused, by cause.",
         );
+        if let Some(c) = &self.capture {
+            c.render_metrics(out);
+        }
     }
 }
 
@@ -523,18 +606,31 @@ mod tests {
         sen2: Sen2,
         now: Arc<AtomicI64>,
         want: Arc<AtomicBool>,
+        tracking: Arc<Tracking>,
     }
 
     fn rig_with(allowed: Option<HashSet<String>>) -> Rig {
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let want = Arc::new(AtomicBool::new(false));
         let (n, w) = (now.clone(), want.clone());
+        // One clock for SEN2 and the tracker pipeline, as in main.
+        let clock: Clock = Arc::new(move || n.load(Ordering::SeqCst));
+        let tracking = Arc::new(Tracking::new(
+            crate::tracker::TrackerConfig::default(),
+            clock.clone(),
+        ));
         let sen2 = Sen2::new(
-            Arc::new(move || n.load(Ordering::SeqCst)),
+            clock,
             Arc::new(move |_| w.load(Ordering::SeqCst)),
             allowed,
+            tracking.clone(),
         );
-        Rig { sen2, now, want }
+        Rig {
+            sen2,
+            now,
+            want,
+            tracking,
+        }
     }
 
     fn rig() -> Rig {
@@ -904,6 +1000,7 @@ mod tests {
             "senf:\n  sen2:\n    sene_ids: [7]",
             "senf:\n  sen2:\n    sene_ids: gnb-west",
             "senf:\n  sen2:\n    sene_id: [gnb-west]",
+            "senf:\n  sen2:\n    capture: /x",
             "senf:\n  sen2: [gnb-west]",
         ] {
             assert!(allow_list_from_root(&root(bad)).is_err(), "{bad}");
@@ -1022,6 +1119,205 @@ mod tests {
                 "{name}: invalidParams"
             );
         }
+    }
+
+    /// `senf.sen2.capture_path`, next to the allow-list.
+    #[test]
+    fn the_capture_path_is_read_from_the_config_root() {
+        let root = |y: &str| serde_yaml::from_str::<serde_yaml::Value>(y).unwrap();
+        assert_eq!(capture_path_from_root(&serde_yaml::Value::Null), Ok(None));
+        assert_eq!(
+            capture_path_from_root(&root(
+                "senf:\n  sen2:\n    sene_ids: [a]\n    capture_path: /var/log/sen2.jsonl"
+            )),
+            Ok(Some("/var/log/sen2.jsonl".into()))
+        );
+        for bad in [
+            "senf:\n  sen2:\n    capture_path: \"\"",
+            "senf:\n  sen2:\n    capture_path: [a]",
+        ] {
+            assert!(capture_path_from_root(&root(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// The capture holds exactly the accepted requests with their answers:
+    /// a refused one (here with a UE identity in an unknown member) is never
+    /// written.
+    #[test]
+    fn the_capture_holds_only_accepted_requests() {
+        let d = std::env::temp_dir().join(format!("senfd-sen2-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("sen2.jsonl");
+        let mut r = rig();
+        let c = Arc::new(Capture::open(&p, crate::capture::MAX_FILE_BYTES).unwrap());
+        r.sen2 = r.sen2.with_capture(Some(c));
+        let setup = fixture("setup-request.json");
+        let answer = ok(&r.setup(&setup));
+        let mut leaky = report(0, 1);
+        leaky["supi"] = json!("imsi-001010000000001");
+        assert_eq!(refusal(&r.report(&leaky)).1, "INVALID_MSG_FORMAT");
+        let poll = fixture("report-poll.json");
+        let answer2 = ok(&r.report(&poll));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("imsi"), "{text}");
+        let got: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                json!({"arrivalMs": NOW_MS, "endpoint": "setup", "request": setup, "response": answer}),
+                json!({"arrivalMs": NOW_MS, "endpoint": "reports", "request": poll, "response": answer2}),
+            ]
+        );
+        assert!(r.metrics().contains("senf_sen2_captured_total 2"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The metric families of the tracker pipeline, from `/metrics`.
+    fn tracker_metric(r: &Rig, name: &str) -> u64 {
+        let mut m = String::new();
+        r.tracking.render_metrics(&mut m);
+        m.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} in {m}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// One report a period from an ACTIVE SenE seeing a still target at
+    /// (63.21 m, 47.9°, 12.4°) from it: after the reorder window the tracker
+    /// confirms it on the third hit (3 of 4) as Object Id 1, which Nsenf can
+    /// read. The SenE handed to the tracker is the setup's.
+    #[test]
+    fn active_reports_reach_the_tracker_and_confirm_an_object() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ok(&r.setup(&fixture("setup-request.json")))["state"],
+            "ACTIVE"
+        );
+        let target = fixture("report.json")["detections"][0].clone();
+        let mut confirmed = Vec::new();
+        for seq in 0..4u64 {
+            let now = NOW_MS + seq as i64 * ACTIVE_PERIOD_MS as i64;
+            r.now.store(now, Ordering::SeqCst);
+            let mut v = report(seq, 0);
+            v["tMs"] = json!(now);
+            v["detections"] = json!([target]);
+            ok(&r.report(&v));
+            let held = r.tracking.tick();
+            assert!(held.confirmed.is_empty(), "held for the reorder window");
+            r.now.store(now + 200, Ordering::SeqCst);
+            confirmed.extend(r.tracking.tick().confirmed);
+            if seq < 2 {
+                assert!(confirmed.is_empty(), "seq {seq}: not yet 3 hits");
+            }
+        }
+        assert_eq!(confirmed, [1]);
+        assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 4);
+        assert_eq!(tracker_metric(&r, "senf_tracker_tracks_confirmed_total"), 1);
+        assert_eq!(tracker_metric(&r, "senf_tracker_tracks"), 1);
+        let t = crate::tracking::clock_ms(r.now.load(Ordering::SeqCst));
+        let objects = r.tracking.objects(t);
+        assert_eq!(objects.len(), 1);
+        // The target is at range 63.21 m from the SenE at (-60, 0, 10): the
+        // object is within a metre of that range from it.
+        let p = objects[0].position_enu_m;
+        let d = ((p[0] + 60.0).powi(2) + p[1].powi(2) + (p[2] - 10.0).powi(2)).sqrt();
+        assert!((d - 63.21).abs() < 1.0, "{p:?} at {d} m");
+        assert!(r.metrics().contains("senf_sen2_detections_total 4"));
+    }
+
+    /// The tracker sees no IDLE poll and no IDLE detection (an empty report
+    /// would count as a miss), nor the report that receives the ACTIVATE.
+    #[test]
+    fn idle_reports_never_reach_the_tracker() {
+        let r = rig();
+        set_up(&r);
+        ok(&r.report(&report(0, 2)));
+        ok(&r.report(&report(1, 0)));
+        r.want.store(true, Ordering::SeqCst);
+        assert_eq!(ok(&r.report(&report(2, 2)))["state"], "ACTIVE");
+        ok(&r.report(&report(3, 0)));
+        r.now.store(NOW_MS + 1_000, Ordering::SeqCst);
+        let _ = r.tracking.tick();
+        assert_eq!(
+            tracker_metric(&r, "senf_tracker_reports_total"),
+            1,
+            "only seq 3, the first report of an ACTIVE SenE (an empty one is a scan)"
+        );
+        assert_eq!(tracker_metric(&r, "senf_sen2_late_dropped_total"), 0);
+    }
+
+    /// §4.4: a report accepted at least 200 ms after its `tMs`, or after its
+    /// slot was released, is answered 200 and counted as late. Arrival and
+    /// release read the one clock SEN2 reads.
+    #[test]
+    fn a_late_report_is_answered_and_counted() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        set_up(&r);
+        let mut old = report(0, 1);
+        old["tMs"] = json!(NOW_MS - 200);
+        assert_eq!(ok(&r.report(&old))["state"], "ACTIVE");
+        assert_eq!(tracker_metric(&r, "senf_sen2_late_dropped_total"), 1);
+        let mut fresh = report(1, 1);
+        fresh["tMs"] = json!(NOW_MS - 199);
+        ok(&r.report(&fresh));
+        assert_eq!(tracker_metric(&r, "senf_sen2_late_dropped_total"), 1);
+        r.now.store(NOW_MS + 1, Ordering::SeqCst);
+        let _ = r.tracking.tick();
+        assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 1);
+        // Not too old on arrival (199 ms), but its slot went out at the tick.
+        r.now.store(NOW_MS, Ordering::SeqCst);
+        let mut behind = report(2, 1);
+        behind["tMs"] = json!(NOW_MS - 199);
+        ok(&r.report(&behind));
+        assert_eq!(
+            tracker_metric(&r, "senf_sen2_late_dropped_total"),
+            2,
+            "its slot was released"
+        );
+    }
+
+    /// The lock order, checked in this (debug) build: a SEN2 request made while
+    /// the tracker's lock is held panics instead of risking the deadlock.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn sen2_under_the_tracker_lock_panics() {
+        let r = rig();
+        let _held = r.tracking.inner();
+        let _ = r.setup(&fixture("setup-request.json"));
+    }
+
+    /// The same for Nsenf calling back into SEN2 from `sensing_wanted`, which
+    /// SEN2 calls under its own lock: a real deadlock in a release build.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn sen2_reentered_from_the_decision_panics() {
+        let me: Arc<std::sync::OnceLock<Arc<Sen2>>> = Arc::default();
+        let back = me.clone();
+        let tracking = Arc::new(Tracking::new(
+            crate::tracker::TrackerConfig::default(),
+            Arc::new(|| NOW_MS),
+        ));
+        let sen2 = Arc::new(Sen2::new(
+            Arc::new(|| NOW_MS),
+            Arc::new(move |_| back.get().is_some_and(|s| s.live(NOW_MS) > 0)),
+            None,
+            tracking,
+        ));
+        let _ = me.set(sen2.clone());
+        let req = SbiRequest::post(SETUP).with_body(
+            fixture("setup-request.json").to_string(),
+            "application/json",
+        );
+        let _ = sen2.handle(&req);
     }
 
     /// Only POST is served; another path under `/sen2` is not SEN2's.

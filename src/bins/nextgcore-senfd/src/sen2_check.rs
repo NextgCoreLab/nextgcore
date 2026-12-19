@@ -322,6 +322,30 @@ fn id(o: &Map<String, Value>, k: &str) -> u64 {
 }
 
 impl Report<'_> {
+    /// The detections as the tracker takes them; call after [`Self::check`].
+    pub fn tracker_detections(&self) -> Vec<crate::tracker::Detection> {
+        let empty = Map::new();
+        self.detections
+            .iter()
+            .map(|d| {
+                let d = d.as_object().unwrap_or(&empty);
+                let s = d.get("sigma").and_then(Value::as_object).unwrap_or(&empty);
+                crate::tracker::Detection {
+                    range_m: f(d, "rangeM"),
+                    az_deg: f(d, "azDeg"),
+                    el_deg: f(d, "elDeg"),
+                    doppler_mps: d.get("dopplerMps").and_then(Value::as_f64),
+                    sigma: crate::tracker::Sigma {
+                        range_m: f(s, "rangeM"),
+                        az_deg: f(s, "azDeg"),
+                        el_deg: f(s, "elDeg"),
+                        doppler_mps: s.get("dopplerMps").and_then(Value::as_f64),
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// Steps 6-9 of §4.4: the detections length, the value ranges (`rangeM`
     /// against the session's `sensing_range_m`), `detectionId` uniqueness and
     /// the clock (`now_ms`, senfd's).

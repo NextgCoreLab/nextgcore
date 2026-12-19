@@ -58,8 +58,9 @@ mod tests {
 
     /// The plan's "off x3" (redefined by #2438 for a platform NF): no block, the
     /// kill switch off, and the demo's own switch off each leave senfd with no
-    /// demo behaviour: no banner and no demo metric. (No capture and no
-    /// assistance route either: neither exists without the demo, see C3c/C3b.)
+    /// demo behaviour: no banner and no demo metric. (No SEN2 capture either:
+    /// `main` opens it only for the active demo, `tests/demo_toggle.rs`; the
+    /// assistance route is still to come.)
     #[test]
     fn off_three_ways_means_no_banner_and_no_demo_metric() {
         let offs: &[&str] = &[

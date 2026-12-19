@@ -1,7 +1,8 @@
 //! Demo `d442a-senf-tracking` (nextgsim#469, Act 1 of the drone sensing story).
 //!
-//! Only the demo's own behaviour is gated: its modes and, as they land, the
-//! SEN2 capture (`sen2_capture_path`) and the assistance (truth) route. Nsenf,
+//! Only the demo's own behaviour is gated: its modes, the SEN2 capture
+//! (`senf.sen2.capture_path`, [`crate::capture`], opened only while this demo
+//! is active) and, as it lands, the assistance (truth) route. Nsenf,
 //! SEN2 and the NRF registration are platform code (#2438) and run in every
 //! build.
 //!

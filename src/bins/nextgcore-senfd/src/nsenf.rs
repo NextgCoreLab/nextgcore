@@ -44,6 +44,7 @@
 
 use crate::assistance::{self, TruthStore};
 use crate::authz::{Authorizer, Denied};
+use crate::lock_order;
 use crate::notify::{Notification, Notifier};
 use crate::refusals::Refusals;
 use crate::subscription::{self, ReportingMode, Subscription};
@@ -317,8 +318,11 @@ impl Nsenf {
         }
     }
 
-    fn subs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Stored>> {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    /// Lock order: after `Sen2.state` (SEN2 asks [`Self::sensing_wanted`]
+    /// while holding it), before `Tracking.inner`. Never call into SEN2 while
+    /// this is held.
+    fn subs(&self) -> lock_order::Ordered<'_, HashMap<String, Stored>> {
+        lock_order::lock(&self.subs, lock_order::Rank::NsenfSubs)
     }
 
     /// The number of subscriptions held.
