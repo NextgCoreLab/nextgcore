@@ -5,6 +5,7 @@
 //! | Subscribe (§7.3.2.2) | `POST /nsenf-sensing/v1/subscriptions` → 201, `Location` |
 //! | Subscribe, modifying (§7.3.2.2; §6.2.2) | `PUT /nsenf-sensing/v1/subscriptions/{id}` → 200 |
 //! | Unsubscribe (§7.3.2.3) | `DELETE /nsenf-sensing/v1/subscriptions/{id}` → 204 |
+//! | Sensing assistance (non-normative, demo d442a only; [`crate::assistance`]) | `POST /nsenf-sensing/v1/subscriptions/{id}/assistance` → 204 |
 //!
 //! **Non-normative resource layout.** No Stage 3 defines Nsenf; the URIs follow
 //! the TS 29.501 subscription pattern. The `{id}` is the TS's "Subscription
@@ -16,6 +17,12 @@
 //! deployment without tokens). Only the same subject may modify or delete it,
 //! and a modification may not change the `afId`. senfd holds at most
 //! [`MAX_SUBSCRIPTIONS`].
+//!
+//! **Assistance** (nextgsim#469 C5a2). While demo `d442a-senf-tracking` is
+//! active ([`Nsenf::with_assistance`]), the owner may post ground truth to a
+//! subscription. It is held on the subscription, so it goes with it, and
+//! survives a Modify (the truth does not change with the request). Otherwise
+//! the path is unknown: `None`, and senfd's generic 404.
 //!
 //! **Notify (§7.3.2.4)**, through [`crate::notify`]; [`Nsenf::tick`] runs every
 //! [`TICK`]:
@@ -35,7 +42,9 @@
 //!   request; `reportId` keeps counting. An Unsubscribe discards the
 //!   subscription's waiting notifications.
 
+use crate::assistance::{self, TruthStore};
 use crate::authz::{Authorizer, Denied};
+use crate::lock_order;
 use crate::notify::{Notification, Notifier};
 use crate::refusals::Refusals;
 use crate::subscription::{self, ReportingMode, Subscription};
@@ -73,8 +82,9 @@ const CAUSES: [&str; 12] = [
     "INSUFFICIENT_RESOURCES",
 ];
 
-/// A held subscription.
-#[derive(Debug, Clone)]
+/// A held subscription. Not `Clone`: its truth store (up to 10 000 samples)
+/// is never copied, only read in place.
+#[derive(Debug)]
 pub struct Stored {
     pub sub: Subscription,
     /// The verified token subject of the request that created it.
@@ -87,6 +97,8 @@ pub struct Stored {
     pub next_report_id: u64,
     /// Reports scheduled since the Subscribe or the last Modify (`maxReports`).
     pub reports: u64,
+    /// The AF's ground truth (assistance), for validation only.
+    pub truth: TruthStore,
 }
 
 impl Stored {
@@ -98,6 +110,7 @@ impl Stored {
             body,
             next_report_id: 0,
             reports: 0,
+            truth: TruthStore::default(),
         }
     }
 
@@ -182,6 +195,10 @@ pub struct Nsenf {
     refusals: Refusals,
     notifier: Arc<Notifier>,
     terminated: AtomicU64,
+    /// Whether the assistance route is served (demo d442a active).
+    assistance: bool,
+    assistance_samples: AtomicU64,
+    assistance_pruned: AtomicU64,
 }
 
 /// A refusal: status, cause, detail, and the offending member if any.
@@ -246,7 +263,17 @@ impl Nsenf {
             refusals: Refusals::new("Nsenf", &CAUSES),
             notifier,
             terminated: AtomicU64::new(0),
+            assistance: false,
+            assistance_samples: AtomicU64::new(0),
+            assistance_pruned: AtomicU64::new(0),
         }
+    }
+
+    /// Serve the assistance route; `main` turns it on only while demo
+    /// `d442a-senf-tracking` is active.
+    pub fn with_assistance(mut self, on: bool) -> Self {
+        self.assistance = on;
+        self
     }
 
     /// Send what is due: reports, and terminations of ended windows. Must run
@@ -291,8 +318,11 @@ impl Nsenf {
         }
     }
 
-    fn subs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Stored>> {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    /// Lock order: after `Sen2.state` (SEN2 asks [`Self::sensing_wanted`]
+    /// while holding it), before `Tracking.inner`. Never call into SEN2 while
+    /// this is held.
+    fn subs(&self) -> lock_order::Ordered<'_, HashMap<String, Stored>> {
+        lock_order::lock(&self.subs, lock_order::Rank::NsenfSubs)
     }
 
     /// The number of subscriptions held.
@@ -320,14 +350,27 @@ impl Nsenf {
                 _ => send_method_not_allowed(method, "subscriptions"),
             }
         } else {
-            let id = rest.strip_prefix('/')?;
-            if id.is_empty() || id.contains('/') {
+            let rest = rest.strip_prefix('/')?;
+            let (id, sub_resource) = match rest.split_once('/') {
+                Some((id, r)) => (id, Some(r)),
+                None => (rest, None),
+            };
+            if id.is_empty() {
                 return None;
             }
-            match method {
-                "PUT" => self.modify(id, req),
-                "DELETE" => self.unsubscribe(id, req),
-                _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
+            match sub_resource {
+                None => match method {
+                    "PUT" => self.modify(id, req),
+                    "DELETE" => self.unsubscribe(id, req),
+                    _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
+                },
+                Some("assistance") if self.assistance => match method {
+                    "POST" => self.assist(id, req),
+                    _ => {
+                        send_method_not_allowed(method, "subscriptions/{subscriptionId}/assistance")
+                    }
+                },
+                Some(_) => return None,
             }
         };
         Some(resp)
@@ -367,11 +410,11 @@ impl Nsenf {
         Ok(self.authz.authorize(sub, req.oauth2_subject.as_deref())?)
     }
 
-    /// The owner check for Modify and Unsubscribe: the request's verified
-    /// token subject must be the one that created the subscription.
-    fn owned<'a>(&self, stored: &'a Stored, req: &SbiRequest) -> Result<&'a Stored, Refusal> {
-        if stored.subject.as_deref() == req.oauth2_subject.as_deref() {
-            Ok(stored)
+    /// The owner check for Modify, Unsubscribe and assistance: the request's
+    /// verified token subject must be the one that created the subscription.
+    fn owned(&self, subject: Option<&str>, req: &SbiRequest) -> Result<(), Refusal> {
+        if subject == req.oauth2_subject.as_deref() {
+            Ok(())
         } else {
             Err(Refusal::new(
                 403,
@@ -438,10 +481,15 @@ impl Nsenf {
     }
 
     fn modify(&self, id: &str, req: &SbiRequest) -> SbiResponse {
-        let Some(stored) = self.subs().get(id).cloned() else {
+        // Only what the checks need: the truth store is never copied.
+        let Some((af_id, subject)) = self
+            .subs()
+            .get(id)
+            .map(|s| (s.sub.af_id.clone(), s.subject.clone()))
+        else {
             return self.not_found();
         };
-        if let Err(r) = self.owned(&stored, req) {
+        if let Err(r) = self.owned(subject.as_deref(), req) {
             return self.refuse(r);
         }
         let (sub, body) = match self.validate(req) {
@@ -450,7 +498,7 @@ impl Nsenf {
         };
         // The afId names the owner, so it is checked before authorising the
         // modified request: a change is refused even toward an authorised AF.
-        if sub.af_id != stored.sub.af_id {
+        if sub.af_id != af_id {
             return self.refuse(Refusal {
                 status: 403,
                 cause: "MODIFICATION_NOT_ALLOWED",
@@ -488,7 +536,7 @@ impl Nsenf {
             drop(subs);
             return self.not_found();
         };
-        if let Err(r) = self.owned(stored, req) {
+        if let Err(r) = self.owned(stored.subject.as_deref(), req) {
             drop(subs);
             return self.refuse(r);
         }
@@ -498,6 +546,63 @@ impl Nsenf {
         drop(subs);
         log::info!("Nsenf subscription {id} deleted");
         SbiResponse::with_status(204)
+    }
+
+    /// Sensing assistance: the owner posts ground truth to the subscription's
+    /// store ([`crate::assistance`]). The owner is checked before the body, as
+    /// for Modify, so another consumer learns nothing about it.
+    fn assist(&self, id: &str, req: &SbiRequest) -> SbiResponse {
+        let Some(subject) = self.subs().get(id).map(|s| s.subject.clone()) else {
+            return self.not_found();
+        };
+        if let Err(r) = self.owned(subject.as_deref(), req) {
+            return self.refuse(r);
+        }
+        let now = (self.clock)();
+        let batch =
+            match Self::body(req).and_then(|b| assistance::parse(&b, now).map_err(Refusal::from)) {
+                Ok(b) => b,
+                Err(r) => return self.refuse(r),
+            };
+        let added = {
+            let mut subs = self.subs();
+            let Some(slot) = subs.get_mut(id) else {
+                drop(subs);
+                return self.not_found(); // unsubscribed meanwhile
+            };
+            let first = slot.truth.is_empty();
+            let added = slot.truth.insert(&batch, now).map_err(|full| {
+                Refusal::new(
+                    500,
+                    "INSUFFICIENT_RESOURCES",
+                    format!(
+                        "the subscription's truth would hold {} samples, over {}",
+                        full.would_hold,
+                        assistance::MAX_SAMPLES
+                    ),
+                )
+            });
+            if first && added.is_ok() {
+                log::info!("Nsenf subscription {id}: sensing assistance (ground truth) received");
+            }
+            added
+        };
+        match added {
+            Ok(a) => {
+                let posted = u64::try_from(a.added + a.replaced).unwrap_or(u64::MAX);
+                let pruned = u64::try_from(a.pruned).unwrap_or(u64::MAX);
+                self.assistance_samples.fetch_add(posted, Ordering::Relaxed);
+                self.assistance_pruned.fetch_add(pruned, Ordering::Relaxed);
+                log::debug!(
+                    "Nsenf subscription {id}: assistance +{} new, {} replaced, {} pruned",
+                    a.added,
+                    a.replaced,
+                    a.pruned
+                );
+                SbiResponse::with_status(204)
+            }
+            Err(r) => self.refuse(r),
+        }
     }
 
     /// The Nsenf metric families.
@@ -523,6 +628,23 @@ impl Nsenf {
              senf_nsenf_terminated_total {}",
             self.terminated.load(Ordering::Relaxed)
         );
+        if self.assistance {
+            let held: usize = self.subs().values().map(|s| s.truth.len()).sum();
+            let _ = writeln!(
+                out,
+                "# HELP senf_assistance_samples Ground-truth samples senfd holds for validation.\n\
+                 # TYPE senf_assistance_samples gauge\n\
+                 senf_assistance_samples {held}\n\
+                 # HELP senf_assistance_samples_total Ground-truth samples accepted, new or replacing.\n\
+                 # TYPE senf_assistance_samples_total counter\n\
+                 senf_assistance_samples_total {}\n\
+                 # HELP senf_assistance_pruned_total Ground-truth samples dropped as older than the window.\n\
+                 # TYPE senf_assistance_pruned_total counter\n\
+                 senf_assistance_pruned_total {}",
+                self.assistance_samples.load(Ordering::Relaxed),
+                self.assistance_pruned.load(Ordering::Relaxed)
+            );
+        }
         self.notifier.render_metrics(out);
     }
 }
@@ -978,6 +1100,247 @@ mod tests {
             n.refusals.get("AF_NOT_ALLOWED"),
             (5, 4, true),
             "one INFO summary, four suppressed to DEBUG"
+        );
+    }
+
+    // ---- Sensing assistance (nextgsim#469 C5a2) ----
+
+    fn assisted_at(now: Arc<AtomicI64>) -> Nsenf {
+        nsenf_at(now).0.with_assistance(true)
+    }
+
+    fn truth(samples: &[(i64, f64)]) -> Value {
+        json!({"truth": samples.iter().map(|(t, e)| json!({
+            "tMs": t, "positionEnuM": {"e": e, "n": -30, "u": 40}
+        })).collect::<Vec<_>>()})
+    }
+
+    fn held(n: &Nsenf, loc: &str) -> Option<usize> {
+        let id = loc.rsplit('/').next().unwrap();
+        n.subs().get(id).map(|s| s.truth.len())
+    }
+
+    fn assist(n: &Nsenf, loc: &str, body: &Value, subject: Option<&str>) -> SbiResponse {
+        call(n, "POST", &format!("{loc}/assistance"), Some(body), subject)
+    }
+
+    #[test]
+    fn without_the_demo_the_assistance_path_is_unknown_469() {
+        let n = nsenf();
+        let loc = create(&n, &s_p(), Some("af-1"));
+        for method in ["POST", "GET", "PUT"] {
+            let r = req(
+                method,
+                &format!("{loc}/assistance"),
+                Some(&truth(&[(NOW_MS, 1.0)])),
+                Some("af-1"),
+            );
+            assert!(
+                n.handle(&r).is_none(),
+                "{method}: senfd's generic 404 answers"
+            );
+        }
+        assert_eq!(held(&n, &loc), Some(0));
+        let mut m = String::new();
+        n.render_metrics(&mut m);
+        assert!(
+            !m.contains("senf_assistance"),
+            "no assistance metric without the demo"
+        );
+    }
+
+    #[test]
+    fn the_owner_posts_truth_and_gets_204_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let r = assist(
+            &n,
+            &loc,
+            &truth(&[(NOW_MS, 35.0), (NOW_MS - 1000, 34.0)]),
+            Some("af-1"),
+        );
+        assert_eq!(r.status, 204, "{:?}", r.http.content);
+        assert_eq!(held(&n, &loc), Some(2));
+        // The same tMs again replaces; one far older than 120 s is pruned.
+        let r = assist(
+            &n,
+            &loc,
+            &truth(&[(NOW_MS, 36.0), (NOW_MS - 200_000, 0.0)]),
+            Some("af-1"),
+        );
+        assert_eq!(r.status, 204);
+        assert_eq!(held(&n, &loc), Some(2));
+        let id = loc.rsplit('/').next().unwrap();
+        assert_eq!(
+            n.subs()[id].truth.truth_at(NOW_MS as u64),
+            Some([36.0, -30.0, 40.0])
+        );
+        assert_eq!(metric(&n, "senf_assistance_samples"), "2");
+        assert_eq!(metric(&n, "senf_assistance_samples_total"), "3");
+        assert_eq!(metric(&n, "senf_assistance_pruned_total"), "1");
+    }
+
+    #[test]
+    fn only_the_owner_may_post_and_the_check_comes_before_the_body_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let good = truth(&[(NOW_MS, 1.0)]);
+        let bad = json!({"truth": []});
+        for (subject, body) in [(Some("af-2"), &good), (None, &good), (Some("af-2"), &bad)] {
+            let r = assist(&n, &loc, body, subject);
+            assert_eq!(r.status, 403, "{subject:?}");
+            assert_eq!(problem(&r)["cause"], "NOT_SUBSCRIPTION_OWNER");
+        }
+        assert_eq!(held(&n, &loc), Some(0));
+        assert_eq!(
+            metric(
+                &n,
+                "senf_nsenf_rejected_total{cause=\"NOT_SUBSCRIPTION_OWNER\"}"
+            ),
+            "3"
+        );
+    }
+
+    #[test]
+    fn an_unknown_id_is_404_another_method_405_and_other_paths_unknown_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let r = assist(
+            &n,
+            &format!("{COLLECTION}/0123456789abcdef"),
+            &truth(&[(NOW_MS, 1.0)]),
+            Some("af-1"),
+        );
+        assert_eq!(r.status, 404);
+        assert_eq!(problem(&r)["cause"], "SUBSCRIPTION_NOT_FOUND");
+        let r = call(&n, "GET", &format!("{loc}/assistance"), None, Some("af-1"));
+        assert_eq!(r.status, 405);
+        for path in [
+            format!("{loc}/assistance/x"),
+            format!("{loc}/other"),
+            format!("{COLLECTION}//assistance"),
+        ] {
+            assert!(
+                n.handle(&req("POST", &path, None, Some("af-1"))).is_none(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_body_is_400_with_its_pointer_and_holds_nothing_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let mut not_json = req("POST", &format!("{loc}/assistance"), None, Some("af-1"));
+        not_json = not_json.with_body("{".to_string(), "application/json");
+        let r = n.handle(&not_json).unwrap();
+        assert_eq!(
+            (r.status, problem(&r)["cause"].clone()),
+            (400, json!("INVALID_MSG_FORMAT"))
+        );
+        // A non-finite coordinate cannot reach the store: JSON has none, and
+        // an out-of-range literal is not JSON to serde_json.
+        let huge =
+            format!(r#"{{"truth":[{{"tMs":{NOW_MS},"positionEnuM":{{"e":1e999,"n":0,"u":0}}}}]}}"#);
+        let r = n
+            .handle(
+                &req("POST", &format!("{loc}/assistance"), None, Some("af-1"))
+                    .with_body(huge, "application/json"),
+            )
+            .unwrap();
+        assert_eq!(
+            (r.status, problem(&r)["cause"].clone()),
+            (400, json!("INVALID_MSG_FORMAT"))
+        );
+        let ahead = truth(&[(NOW_MS, 1.0), (NOW_MS + 5_001, 2.0)]);
+        let r = assist(&n, &loc, &ahead, Some("af-1"));
+        assert_eq!(r.status, 400);
+        let p = problem(&r);
+        assert_eq!(p["cause"], "MANDATORY_IE_INCORRECT");
+        assert_eq!(p["invalidParams"][0]["param"], "/truth/1/tMs");
+        assert_eq!(
+            held(&n, &loc),
+            Some(0),
+            "a refused batch adds nothing, not even its good samples"
+        );
+    }
+
+    #[test]
+    fn a_post_over_10000_samples_is_500_insufficient_resources_and_changes_nothing_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        for k in 0..10 {
+            let batch: Vec<(i64, f64)> =
+                (0..1000).map(|i| (NOW_MS - (k * 1000 + i), 0.0)).collect();
+            assert_eq!(assist(&n, &loc, &truth(&batch), Some("af-1")).status, 204);
+        }
+        assert_eq!(held(&n, &loc), Some(assistance::MAX_SAMPLES));
+        let r = assist(
+            &n,
+            &loc,
+            &truth(&[(NOW_MS - 3, 9.0), (NOW_MS + 1, 9.0)]),
+            Some("af-1"),
+        );
+        assert_eq!(r.status, 500);
+        assert_eq!(problem(&r)["cause"], "INSUFFICIENT_RESOURCES");
+        assert_eq!(held(&n, &loc), Some(assistance::MAX_SAMPLES));
+        let id = loc.rsplit('/').next().unwrap();
+        assert_eq!(
+            n.subs()[id].truth.truth_at((NOW_MS - 3) as u64),
+            Some([0.0, -30.0, 40.0])
+        );
+        assert_eq!(
+            metric(
+                &n,
+                "senf_nsenf_rejected_total{cause=\"INSUFFICIENT_RESOURCES\"}"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn truth_survives_a_modify_and_goes_with_an_unsubscribe_469() {
+        let n = assisted_at(Arc::new(AtomicI64::new(NOW_MS)));
+        let loc = create(&n, &s_p(), Some("af-1"));
+        assert_eq!(
+            assist(&n, &loc, &truth(&[(NOW_MS, 1.0)]), Some("af-1")).status,
+            204
+        );
+        let mut changed = s_p();
+        changed["reportingMode"]["periodMs"] = json!(2000);
+        assert_eq!(
+            call(&n, "PUT", &loc, Some(&changed), Some("af-1")).status,
+            200
+        );
+        assert_eq!(
+            held(&n, &loc),
+            Some(1),
+            "the truth does not change with the request"
+        );
+        assert_eq!(call(&n, "DELETE", &loc, None, Some("af-1")).status, 204);
+        assert_eq!(
+            assist(&n, &loc, &truth(&[(NOW_MS, 1.0)]), Some("af-1")).status,
+            404
+        );
+        assert_eq!(metric(&n, "senf_assistance_samples"), "0");
+    }
+
+    #[tokio::test]
+    async fn truth_goes_with_the_subscription_at_the_end_of_its_window_469() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let n = assisted_at(now.clone());
+        let loc = create(&n, &s_p(), Some("af-1"));
+        assert_eq!(
+            assist(&n, &loc, &truth(&[(NOW_MS, 1.0)]), Some("af-1")).status,
+            204
+        );
+        // The S-P window is 12:00-13:00; one ms past its end the tick ends it.
+        now.store(NOW_MS + 3_600_000, Ordering::SeqCst);
+        n.tick();
+        assert_eq!(held(&n, &loc), None);
+        assert_eq!(
+            assist(&n, &loc, &truth(&[(NOW_MS, 1.0)]), Some("af-1")).status,
+            404
         );
     }
 }

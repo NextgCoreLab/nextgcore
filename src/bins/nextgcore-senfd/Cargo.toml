@@ -30,6 +30,8 @@ serde_json.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 rand.workspace = true
+# O_NOFOLLOW / O_NONBLOCK for the demo's SEN2 capture (capture.rs).
+libc.workspace = true
 
 [dev-dependencies]
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
@@ -37,6 +39,11 @@ nextgcore-sbi = { workspace = true, features = ["test-support"] }
 # registers (the `sen2` service). Dev-only edge; the binary graph is unchanged.
 nextgcore-nrfd = { path = "../nextgcore-nrfd" }
 p256.workspace = true
+# The replay harness (nextgsim#469 C4a2) mirrors the gNB's detection stage,
+# which draws from these exact versions: rand 0.9 samples integer ranges
+# differently, so the shuffle would not match.
+rand08 = { package = "rand", version = "0.8" }
+rand_chacha03 = { package = "rand_chacha", version = "0.3" }
 
 [lints]
 workspace = true
