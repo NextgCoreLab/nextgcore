@@ -128,7 +128,8 @@ async fn send(client: &SbiClient, path: &str, bearer: Option<&str>) -> u16 {
         .status
 }
 
-/// The SEN2 of `main`: its SenEs ACTIVE while an Nsenf sensing window is open.
+/// The SEN2 of `main`: its SenEs ACTIVE while an Nsenf sensing window is open
+/// (selection searching: no object is tracked here).
 fn test_sen2(nsenf: &Arc<nsenf::Nsenf>) -> Arc<sen2::Sen2> {
     let n = nsenf.clone();
     Arc::new(sen2::Sen2::new(
@@ -347,6 +348,36 @@ async fn the_handler_routes_nsenf_and_sen2_and_answers_404_elsewhere() {
 }
 
 /// nextgsim#469 C5a2: the assistance route is the demo's. With demo d442a not
+/// nextgsim#469 C5b2a: dynamic SenE selection is senfd's; only the d442a
+/// demo's `static-selection` mode turns it off.
+#[test]
+fn selection_is_dynamic_unless_the_demo_asks_for_static_469() {
+    use selection::Mode;
+    assert_eq!(
+        selection_mode(),
+        Mode::Dynamic,
+        "no demo is active in tests"
+    );
+    assert_eq!(selection_mode_for(None), Mode::Dynamic);
+    let modes = [
+        "honest",
+        "per-sene",
+        "static-selection",
+        "hold",
+        "one-of-one",
+    ];
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    assert_eq!(sensing_demo::MODES, modes);
+    for mode in &modes {
+        let want = if *mode == "static-selection" {
+            Mode::Static
+        } else {
+            Mode::Dynamic
+        };
+        assert_eq!(selection_mode_for(Some(mode)), want, "{mode}");
+    }
+}
+
 /// active, as here in every build (no test installs a demo), its path gets
 /// senfd's generic 404, not the subscription's; with the route on, the router
 /// hands it to Nsenf.

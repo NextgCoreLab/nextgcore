@@ -945,3 +945,122 @@ fn contains_is_the_exact_ellipsoid_test() {
     };
     assert!(!flat.contains(&[0.0; 3]));
 }
+
+/// nextgsim#451's seam (C4b3): `updated` names the detection each confirmed
+/// track took, by its index in the report as sent (an invalid detection
+/// before it still counts), including the report that confirms the track;
+/// tentative tracks are not listed.
+#[test]
+fn updated_names_the_raw_detection_index_of_confirmed_tracks() {
+    let s = west();
+    let mut t = Tracker::new(TrackerConfig::default());
+    let truth = [40.0, 30.0, 30.0];
+    let mut bad = det(&s, truth, None);
+    bad.range_m = f64::NAN;
+    let mut got = Vec::new();
+    for seq in 0..4u64 {
+        let out = t.process(&report(
+            &s,
+            seq,
+            T0 + 1_000 * seq,
+            vec![bad, det(&s, truth, None)],
+        ));
+        got.push((out.confirmed, out.updated));
+    }
+    assert_eq!(
+        got,
+        [
+            (vec![], vec![]),
+            (vec![], vec![]),
+            (vec![1], vec![(1, 1)]),
+            (vec![], vec![(1, 1)]),
+        ]
+    );
+    // A miss updates nothing.
+    let out = t.process(&report(&s, 4, T0 + 4_000, vec![]));
+    assert!(out.updated.is_empty());
+}
+
+/// On one detection (`one-of-one`) the track that starts is confirmed at
+/// once, and its first detection is its update.
+#[test]
+fn a_track_confirmed_on_its_first_detection_lists_that_detection() {
+    let s = west();
+    let cfg = TrackerConfig {
+        confirm_hits: 1,
+        confirm_window: 1,
+        ..TrackerConfig::default()
+    };
+    let mut t = Tracker::new(cfg);
+    let out = t.process(&report(&s, 0, T0, vec![det(&s, [40.0, 30.0, 30.0], None)]));
+    assert_eq!(out.confirmed, [1]);
+    assert_eq!(out.updated, [(0, 1)]);
+}
+
+/// Trackers sharing an Object Id source never reuse an Id, across them or
+/// within one.
+#[test]
+fn trackers_sharing_object_ids_never_give_the_same_id() {
+    let ids = object_ids();
+    let cfg = TrackerConfig {
+        confirm_hits: 1,
+        confirm_window: 1,
+        ..TrackerConfig::default()
+    };
+    let (w, e) = (west(), east());
+    let mut a = Tracker::with_ids(cfg, ids.clone());
+    let mut b = Tracker::with_ids(cfg, ids.clone());
+    let p = [60.0, 0.0, 30.0];
+    let one = a
+        .process(&report(&w, 0, T0, vec![det(&w, p, None)]))
+        .confirmed;
+    let two = b
+        .process(&report(&e, 0, T0, vec![det(&e, p, None)]))
+        .confirmed;
+    let three = a
+        .process(&report(
+            &w,
+            1,
+            T0 + 1_000,
+            vec![det(&w, [-60.0, 50.0, 30.0], None)],
+        ))
+        .confirmed;
+    assert_eq!((one, two, three), (vec![1], vec![2], vec![3]));
+    assert_eq!(
+        Tracker::new(cfg)
+            .process(&report(&w, 0, T0, vec![det(&w, p, None)]))
+            .confirmed,
+        [1]
+    );
+}
+
+#[test]
+fn stats_add_field_by_field() {
+    let a = TrackerStats {
+        reports: 1,
+        out_of_order: 2,
+        invalid_reports: 3,
+        detections: 4,
+        invalid_detections: 5,
+        tracks_refused: 6,
+        tracks_started: 7,
+        tracks_confirmed: 8,
+        tracks_deleted: 9,
+    };
+    let mut sum = a;
+    sum += a;
+    assert_eq!(
+        sum,
+        TrackerStats {
+            reports: 2,
+            out_of_order: 4,
+            invalid_reports: 6,
+            detections: 8,
+            invalid_detections: 10,
+            tracks_refused: 12,
+            tracks_started: 14,
+            tracks_confirmed: 16,
+            tracks_deleted: 18,
+        }
+    );
+}

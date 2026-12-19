@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn the_flat_form_agrees_within_millimetres_in_the_story_area() {
-        // What builder-amfd may use for polygon vertices: lat0 + n/M,
+        // The flat form a client may use for polygon vertices: lat0 + n/M,
         // lon0 + e/(N cos lat0). Within 150 m it is within 5 mm of exact.
         let lat0 = DEMO.lat_deg.to_radians();
         let s2 = lat0.sin().powi(2);

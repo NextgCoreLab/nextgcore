@@ -115,6 +115,45 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **senfd: SenE selection drives SEN2** (#2438, part C5b2a of NextgCoreLab/nextgsim#469). A SenE
+  is told `ACTIVE` while an Nsenf sensing window is open **and** SenE selection (TS 23.137 §5.2.2)
+  keeps it; with no window open every SenE is `IDLE`, as before. Every SenE is active until the
+  tracker confirms an object (and again once every track is lost); then a SenE is selected when the
+  object's position 2 s ahead is within its range less 5 m, and deselected when no object is within
+  its range, each SenE holding a change for 2 s. The last active SenE is kept while a track lives.
+  A SenE that sets up while a track is confirmed waits for selection; an active SenE whose session
+  expires leaves the set, and the last one leaving restarts the search. Each change is logged at
+  INFO as `SENF selection active=<old>-><new> obj=<id|-> reason=<track-confirmed|predicted-entry|
+  exit|track-lost|sene-lost>`, where a state is a set (`{west,east}`, west to east) or `searching`
+  (every SenE active, none decided), so a line never reads as a no-op:
+  `active=searching->{west} obj=1 reason=track-confirmed`, `active={west}->searching obj=- reason=track-lost`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
+  active. **Metrics:** `senf_selection_transitions_total{reason}`.
+- **senfd sends the SEN2 `HINT`: demo `d442s-sense-to-connect`** (PR #2513, part N2b of
+  NextgCoreLab/nextgsim#451). With the demo built and active (it needs `d442a-senf-tracking`), each
+  tick turns the reports that updated a confirmed track into HINTs: the object's predicted change of
+  nearest SenE within 3 s, for the reporting SenE. An ACTIVE SenE's next report answer carries
+  them, re-based to the send time, with the object's rolling validation verdict; at most one per
+  object per second and 7 per answer, at most 64 held per session; stale (> 1 s), replaced-session
+  and not-ACTIVE HINTs are dropped and counted. Mode `no-hints` makes and counts them but sends
+  none. Without the demo nothing is held. The verdict window takes an epoch only for an object
+  the tracker still holds. **Metrics:** `senf_mobility_hints_total{validation,sent}`,
+  `senf_mobility_hints_dropped_total{reason}`. senfd's debug lock order gains a rank: the rolling
+  verdicts now rank after SenE selection's published set (Sen2State, NsenfSubs, Tracking,
+  Selection, Verdicts), and its panic text shows five bits.
+- **senfd: S-E area events** (#2438, part C5b2b of NextgCoreLab/nextgsim#469). An
+  `EVENT_TRIGGERED` subscription now gets a Notify each time a tracked object enters or leaves one
+  of its event condition areas, while its sensing time window is open:
+  `{notificationCorrelationId, reportId, event: {type, objectId, eventTime}}`, `type` being
+  `OBJECT_ENTERING_AREA` or `OBJECT_LEAVING_AREA` as the condition asks, `objectId` the decimal
+  Object Id an S-P report uses. The area is horizontal, and an object's side of it changes only
+  1.5 m past the edge, so a track jittering on the edge reports one crossing. An object first seen
+  inside is entering. Each event is logged at INFO as `SENF event=<ENTERING|LEAVING> obj=<id>
+  area=<name>`, the name being the condition's new optional `areaName` (non-normative,
+  `[A-Za-z0-9._-]{1,64}`, otherwise 400 `OPTIONAL_IE_INCORRECT`) or else its index. Without
+  `senf.tracking.origin` the subscription is accepted and reports no events, as S-P reports then
+  carry no objects. A Modify keeps the state of the areas it keeps. The demo's AF probe sends
+  `areaName: "no-fly"` and now reads only these event members (an S-E Notify without them is
+  refused 400).
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
@@ -172,6 +211,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     requests that passed the strict schema: no UE identity, though each SenE's `seneId`, NCI and
     position are there. The files are never opened through a symlink or a FIFO (`O_NOFOLLOW`,
     `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
+- **senfd: the tracking arms of demo `d442a-senf-tracking`** (#2438 → PR #2509, part C4b of
+  NextgCoreLab/nextgsim#469). The demo's modes now change how senfd tracks; each arm logs
+  `Tracking: mode <arm> (a demo arm, not the story)` at start-up.
+  - `per-sene`: one tracker per SenE, with Object Ids from one counter, so the drone gets an Object
+    Id from each SenE that sees it.
+  - `hold`: `predictedLocation` is the current estimate, standing still.
+  - `one-of-one`: a track is confirmed on one detection instead of 3 of 4.
+  - `honest` and `static-selection` track as before.
+
+  The tracker also reports, per processed report, which detection each confirmed track took
+  (for nextgsim#451's HINT). Without the demo nothing changes.
 - **senfd: S-P reports carry the tracked objects** (#2438 → PR #2503, part C4b of
   NextgCoreLab/nextgsim#469).
   - **Origin:** a new key `senf.tracking.origin {lat, lon, height}` places the tracker's local

@@ -87,6 +87,8 @@ mod rolling; // nextgsim#451: the HINT's rolling per-object verdict
 mod selection; // TS 23.137 §5.2.2: SenE selection (nextgsim#469 C5)
 mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
 mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+mod sense_to_connect; // nextgsim#451: demo d442s-sense-to-connect (the HINT)
 #[cfg(feature = "demo-d442a-senf-tracking")]
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
@@ -264,6 +266,57 @@ fn demo_capture_active() -> bool {
     }
 }
 
+/// The SEN2 HINT mode: off unless demo `d442s-sense-to-connect` is built and
+/// active (nextgsim#451).
+fn hint_mode() -> sen2::HintMode {
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    {
+        sense_to_connect::hint_mode()
+    }
+    #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+    {
+        sen2::HintMode::Off
+    }
+}
+
+/// How the tracker runs: the active `d442a-senf-tracking` mode's arm, or the
+/// story without the demo (nextgsim#469 C4b3).
+fn tracking_mode() -> Result<tracking::TrackingMode> {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    if let Some(mode) = nextgcore_demo::active_mode(sensing_demo::DEMO_KEY) {
+        return tracking::TrackingMode::from_demo_mode(mode).ok_or_else(|| {
+            anyhow::anyhow!(
+                "demo {} mode {mode} has no tracking mode",
+                sensing_demo::DEMO_KEY
+            )
+        });
+    }
+    Ok(tracking::TrackingMode::Honest)
+}
+
+/// nextgsim#469 C5: SenE selection is senfd's (TS 23.137 §5.2.2, dynamic);
+/// the d442a demo's `static-selection` mode, its control arm, keeps every SenE
+/// active instead.
+fn selection_mode() -> selection::Mode {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    let demo = nextgcore_demo::active_mode(sensing_demo::DEMO_KEY);
+    #[cfg(not(feature = "demo-d442a-senf-tracking"))]
+    let demo = None;
+    let mode = selection_mode_for(demo);
+    if mode == selection::Mode::Static {
+        log::info!("SENF selection mode=static-selection: every SenE stays active");
+    }
+    mode
+}
+
+/// The selection for the d442a demo's senfd mode (`None`: the demo is off).
+fn selection_mode_for(demo_mode: Option<&str>) -> selection::Mode {
+    match demo_mode {
+        Some("static-selection") => selection::Mode::Static,
+        _ => selection::Mode::Dynamic,
+    }
+}
+
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
     ctrlc::set_handler(move || {
         log::info!("Received shutdown signal");
@@ -299,10 +352,20 @@ async fn main() -> Result<()> {
     }
     // senfd's one clock: Nsenf, SEN2 and the tracker pipeline read it.
     let clock = nsenf::system_clock();
-    let tracking = Arc::new(tracking::Tracking::new(
-        tracker::TrackerConfig::default(),
-        clock.clone(),
-    ));
+    let mode = tracking_mode()?;
+    if mode != tracking::TrackingMode::Honest {
+        log::warn!("Tracking: mode {mode:?} (a demo arm, not the story)");
+    }
+    let tracking =
+        tracking::Tracking::with_mode(tracker::TrackerConfig::default(), mode, clock.clone());
+    // Demo d442s (nextgsim#451): the rolling verdicts and the HINTs are held
+    // only while it is active.
+    let hints = hint_mode();
+    let tracking = Arc::new(if hints == sen2::HintMode::Off {
+        tracking
+    } else {
+        tracking.with_verdicts()
+    });
     // nextgsim#469 C4b2: the tracking frame's origin; reports carry objects
     // only with it, and the tracking demo cannot run without it.
     let origin = tracking_origin(&config_root, demo_capture_active())?;
@@ -324,7 +387,9 @@ async fn main() -> Result<()> {
         log::info!("Nsenf: reports carry no objects (no senf.tracking.origin)");
     }
     let nsenf = Arc::new(nsenf);
-    // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
+    // SEN2: a SenE is ACTIVE while an Nsenf sensing window is open and SenE
+    // selection keeps it (TS 23.137 §5.2.2; every SenE until a track is
+    // confirmed).
     let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
     match &allowed {
         None => log::info!("SEN2: any seneId may set up (no senf.sen2.sene_ids)"),
@@ -349,7 +414,9 @@ async fn main() -> Result<()> {
             allowed,
             tracking.clone(),
         )
-        .with_capture(capture),
+        .with_capture(capture)
+        .with_selection_mode(selection_mode())
+        .with_hints(hints),
     );
 
     // Issue #187: the flag seeds the shared resolver.
@@ -415,16 +482,17 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
     // On every tick: the SEN2 reports whose reorder slot is due go through
-    // the tracker, then the Nsenf reports and terminations that are due go out
-    // (TS 23.137 §7.3.2.4).
-    let (ticking, tracked) = (nsenf.clone(), tracking.clone());
+    // the tracker; with demo d442s (nextgsim#451) the reports that updated a
+    // confirmed track give the HINTs, computed after the tracker's lock is
+    // released; SenE selection (TS 23.137 §5.2.2) reads its objects, then
+    // the Nsenf reports and terminations that are due go out (§7.3.2.4).
+    let (ticking, selecting) = (nsenf.clone(), sen2.clone());
     tokio::spawn(async move {
         let mut every = tokio::time::interval(nsenf::TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            let _ = tracked.tick();
-            ticking.tick();
+            selecting.tick(|| ticking.tick());
         }
     });
 

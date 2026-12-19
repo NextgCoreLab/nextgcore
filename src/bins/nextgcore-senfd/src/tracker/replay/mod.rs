@@ -10,7 +10,7 @@
 //!   [43.5, 130) s, the plan's active sets; C5's selection decides them at
 //!   run time;
 //! - the SenE positions are west (0, 22, 10) and east (120, −22, 10), in whole
-//!   metres as the demo's configs give them (team-lead, 2026-12-19), with
+//!   metres as the demo's configs give them (since C4a3), with
 //!   R = 90 m.
 //!
 //! **Each replay:**
@@ -44,7 +44,8 @@ use rand_chacha03::ChaCha8Rng;
 use super::linalg::V3;
 use super::reorder::{ReorderBuffer, ReorderStats};
 use super::truth::ReportedEpoch;
-use super::{Report, SenE, Tracker, TrackerConfig, TrackerStats};
+use super::{Report, SenE, TrackerConfig, TrackerStats};
+use crate::tracking::{Trackers, TrackingMode};
 use scene::{sim_coord, EchoSource};
 use stage::{encode, Kind, Mode, Model, Stage};
 use std::collections::HashMap;
@@ -109,6 +110,9 @@ pub struct ReplayConfig {
     pub model: Model,
     pub duration_ms: u64,
     pub report_period_ms: u64,
+    /// How senfd tracks (the demo's arms, C4b3), through the same
+    /// [`crate::tracking::Trackers`] senfd runs.
+    pub tracking: TrackingMode,
 }
 
 impl ReplayConfig {
@@ -120,6 +124,7 @@ impl ReplayConfig {
             model: Model::d442a(90.0),
             duration_ms: STORY_MS,
             report_period_ms: 1_000,
+            tracking: TrackingMode::Honest,
         }
     }
 
@@ -165,7 +170,7 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut seqs = vec![0u64; cfg.senes.len()];
     let mut in_flight: Vec<(u64, Report)> = Vec::new();
     let mut buf = ReorderBuffer::new();
-    let mut tracker = Tracker::new(cfg.tracker);
+    let mut tracker = Trackers::new(cfg.tracker, cfg.tracking);
     let mut epochs = Vec::new();
     let mut report_kinds: HashMap<(usize, u64), Vec<Kind>> = HashMap::new();
     let mut updates = Vec::new();
@@ -217,7 +222,7 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
             tracker.process(&r);
             let i = cfg.senes.iter().position(|s| s.sene.id == r.sene.id);
             let kinds = i.and_then(|i| report_kinds.remove(&(i, r.seq)));
-            for &(id, k) in tracker.last_updates() {
+            for &(id, k) in tracker.last_updates(&r.sene.id) {
                 if let (Some(id), Some(kinds)) = (id, &kinds) {
                     updates.push((id, kinds[k]));
                 }

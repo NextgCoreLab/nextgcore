@@ -33,7 +33,24 @@
 //!   the frame's origin; without them, or with no object in the area, it is
 //!   empty, which is a valid result (TS 23.137 l.330).
 //! - `ONE_TIME`: one report at `reportTime`, or at the window start.
-//! - `EVENT_TRIGGERED`: nothing yet; the area events come with C5.
+//! - `EVENT_TRIGGERED` (nextgsim#469 C5b2b): one Notify per area event, while
+//!   the window is open. Each event condition watches its area
+//!   ([`crate::area_events`]: horizontal, with a 1.5 m hysteresis band each
+//!   way) over every confirmed object of the tick's tracker read, not only
+//!   those in the target area: the condition's area is authorised in its own
+//!   right. The Notify is
+//!   `{notificationCorrelationId, reportId, event: {type, objectId, eventTime}}`:
+//!   `type` the condition's (`OBJECT_ENTERING_AREA` or
+//!   `OBJECT_LEAVING_AREA`), `objectId` the decimal Object Id an S-P report
+//!   uses, `eventTime` the tick's time; `reportId` is the same counter as a
+//!   report's. senfd logs each as `SENF event=<ENTERING|LEAVING> obj=<id>
+//!   area=<name>`, the name the condition's `areaName` (non-normative,
+//!   [`crate::subscription::EventCondition`]) or else its index in
+//!   `eventConditions`. Without [`Nsenf::with_sensing`] the subscription is
+//!   accepted and reports no events, as an S-P report then carries no
+//!   objects. A Modify keeps the watch state of each area it keeps (so an
+//!   object already inside is not reported again) and starts the others
+//!   afresh; the watches go with the subscription.
 //! - At the end of the sensing time window senfd removes the subscription and
 //!   sends a termination Notify with `terminationCause`
 //!   [`TERMINATION_CAUSE`] (non-normative). This also runs at each Subscribe, so
@@ -59,14 +76,15 @@
 //! subscriptions to find out.
 
 use crate::area::Polygon;
+use crate::area_events::{AreaEnu, AreaWatch, Crossing};
 use crate::assistance::{self, TruthStore};
 use crate::authz::{Authorizer, Denied};
-use crate::geo::GeoOrigin;
+use crate::geo::{polygon_enu, GeoOrigin};
 use crate::lock_order;
 use crate::notify::{Notification, Notifier};
 use crate::refusals::Refusals;
 use crate::report;
-use crate::subscription::{self, ReportingMode, Subscription};
+use crate::subscription::{self, EventKind, ReportingMode, Subscription};
 pub use crate::tracking::ReportedObject;
 use crate::tracking::{self, Tracking};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
@@ -123,6 +141,22 @@ pub struct Stored {
     /// The target area in the tracking frame, set at Subscribe and Modify
     /// when senfd has an origin ([`Nsenf::with_sensing`]).
     pub target_enu: Option<Polygon>,
+    /// An S-E subscription's watches, one per event condition, in order;
+    /// none for any other mode or without an origin.
+    pub watches: Vec<Watch>,
+}
+
+/// One S-E event condition's watch over the tracked objects.
+#[derive(Debug, Clone)]
+pub struct Watch {
+    /// The crossing the condition asks for.
+    pub kind: Crossing,
+    /// The condition's area as the AF sent it: a Modify that keeps it keeps
+    /// the watch's state.
+    pub area: Polygon,
+    /// What the log line calls it: the `areaName`, or the condition's index.
+    pub label: String,
+    watch: AreaWatch,
 }
 
 impl Stored {
@@ -136,6 +170,52 @@ impl Stored {
             reports: 0,
             truth: TruthStore::default(),
             target_enu: None,
+            watches: Vec::new(),
+        }
+    }
+
+    /// An S-E Notify: `crossing` of `object` at `t_ms`.
+    fn event(&self, crossing: Crossing, object: u64, t_ms: u64) -> Notification {
+        Notification {
+            notification_uri: self.sub.notification_target_address.clone(),
+            body: json!({
+                "notificationCorrelationId": self.sub.notification_correlation_id,
+                "reportId": self.next_report_id,
+                "event": {
+                    "type": crossing.wire(),
+                    "objectId": object.to_string(),
+                    "eventTime": report::rfc3339_ms(t_ms),
+                },
+            }),
+            what: "event",
+        }
+    }
+
+    /// Run the watches over `at`, the objects tracked now, queueing a Notify
+    /// for each crossing a condition asks for. Only while the window is open.
+    fn events(
+        &mut self,
+        id: &str,
+        at: &[(u64, [f64; 2])],
+        t_ms: u64,
+        now_ms: i64,
+        out: &mut Outbox,
+    ) {
+        if self.watches.is_empty() || self.sub.window_s.0.saturating_mul(1000) > now_ms {
+            return;
+        }
+        let mut fired = Vec::new();
+        for w in &mut self.watches {
+            for (object, crossing) in w.watch.update(at) {
+                if crossing == w.kind {
+                    fired.push((crossing, object, w.label.clone()));
+                }
+            }
+        }
+        for (crossing, object, label) in fired {
+            log::info!("{}", event_line(crossing, object, &label));
+            out.push((id.to_string(), self.event(crossing, object, t_ms)));
+            self.next_report_id += 1;
         }
     }
 
@@ -191,6 +271,12 @@ impl Stored {
             _ => None,
         };
     }
+}
+
+/// The log line of an S-E event: `SENF event=<ENTERING|LEAVING> obj=<id>
+/// area=<label>`, the label a validated `areaName` or an index.
+fn event_line(crossing: Crossing, object: u64, label: &str) -> String {
+    format!("SENF event={} obj={object} area={label}", crossing.word())
 }
 
 /// When a subscription's first report is due: the window start (or now, if
@@ -359,6 +445,44 @@ impl Nsenf {
         self
     }
 
+    /// `sub`'s watches, if it is an S-E and senfd has an origin. A condition
+    /// whose area is one of `old`'s keeps that watch's state.
+    fn watches(&self, id: &str, sub: &Subscription, old: &[Watch]) -> Vec<Watch> {
+        let (Some(sensing), ReportingMode::EventTriggered { conditions }) =
+            (&self.sensing, &sub.mode)
+        else {
+            return Vec::new();
+        };
+        let mut watches = Vec::with_capacity(conditions.len());
+        for (i, c) in conditions.iter().enumerate() {
+            let watch = match old.iter().find(|w| w.area == c.area) {
+                Some(w) => w.watch.clone(),
+                None => match AreaEnu::new(polygon_enu(&sensing.origin, &c.area)) {
+                    Ok(a) => AreaWatch::new(a),
+                    Err(e) => {
+                        // area.rs refuses a degenerate polygon, so only one too
+                        // small for the frame's precision gets here.
+                        log::warn!(
+                            "Nsenf subscription {id}: event condition {i} has no extent in the \
+                             tracking frame ({e:?}); it reports no events"
+                        );
+                        continue;
+                    }
+                },
+            };
+            watches.push(Watch {
+                kind: match c.kind {
+                    EventKind::ObjectEnteringArea => Crossing::Entering,
+                    EventKind::ObjectLeavingArea => Crossing::Leaving,
+                },
+                area: c.area.clone(),
+                label: c.name.clone().unwrap_or_else(|| i.to_string()),
+                watch,
+            });
+        }
+        watches
+    }
+
     /// `sub`'s target area in the tracking frame, if senfd has an origin.
     fn target_enu(&self, sub: &Subscription) -> Option<Polygon> {
         self.sensing
@@ -381,10 +505,20 @@ impl Nsenf {
         // The tracker first, with no lock held, then the subscriptions: the
         // two never nest here (module doc, "The tracker read").
         let all = self.sensing.as_ref().map(|s| s.tracking.report(t_ms));
+        // The S-E watches' view of it: each object's horizontal position.
+        let at: Vec<(u64, [f64; 2])> = all
+            .iter()
+            .flatten()
+            .map(|o| {
+                let [e, n, _] = o.estimate.position_enu_m;
+                (o.estimate.object_id, [e, n])
+            })
+            .collect();
         let mut out = Outbox::new();
         let mut subs = self.subs();
         self.expire(&mut subs, now, &mut out);
         for (id, s) in subs.iter_mut() {
+            s.events(id, &at, t_ms, now, &mut out);
             let Some(due) = s.next_report_ms.filter(|due| *due <= now) else {
                 continue;
             };
@@ -578,6 +712,7 @@ impl Nsenf {
             );
             let mut stored = Stored::new(sub, req.oauth2_subject.clone(), body.clone(), now);
             stored.target_enu = self.target_enu(&stored.sub);
+            stored.watches = self.watches(&id, &stored.sub, &[]);
             subs.insert(id.clone(), stored);
             id
         };
@@ -640,6 +775,7 @@ impl Nsenf {
             slot.next_report_ms = first_report_ms(&sub, (self.clock)());
             slot.reports = 0;
             slot.target_enu = self.target_enu(&sub);
+            slot.watches = self.watches(id, &sub, &slot.watches);
             slot.sub = sub;
             slot.body = body.clone();
         }
@@ -1004,15 +1140,19 @@ mod tests {
         assert_eq!(n.len(), 2, "both live until their window ends");
     }
 
+    /// Without an origin (no [`Nsenf::with_sensing`]) an S-E is accepted and
+    /// reports no events, as an S-P then reports no objects (C4b's rule).
     #[tokio::test]
-    async fn event_triggered_sends_nothing_until_its_window_ends() {
+    async fn without_an_origin_event_triggered_sends_only_its_termination_469() {
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let (n, got) = nsenf_at(now.clone());
-        create(&n, &s_e(), None);
+        let loc = create(&n, &s_e(), None);
+        assert!(n.subs()[&id_of(&loc)].watches.is_empty());
+        n.tick();
         now.store(NOW_MS + 3_599_999, Ordering::SeqCst);
         n.tick();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(got.lock().unwrap().is_empty(), "no area events before C5");
+        assert!(got.lock().unwrap().is_empty(), "no area events");
         now.store(NOW_MS + 3_600_000, Ordering::SeqCst);
         n.tick();
         n.tick(); // a second tick finds nothing left to end
@@ -1642,7 +1782,7 @@ mod tests {
     /// under the subscriptions panics in a debug build ...
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock order: Tracking::report called while holding 0b010")]
+    #[should_panic(expected = "lock order: Tracking::report called while holding 0b00010")]
     fn the_tracker_report_under_the_subscriptions_panics() {
         let now = Arc::new(AtomicI64::new(0));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1660,7 +1800,7 @@ mod tests {
     /// does not fire first).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock order: NsenfSubs taken while holding 0b100")]
+    #[should_panic(expected = "lock order: NsenfSubs taken while holding 0b00100")]
     fn the_subscriptions_under_the_tracker_panic() {
         let now = Arc::new(AtomicI64::new(0));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1698,5 +1838,204 @@ mod tests {
         create(&n, &s_p(), None);
         n.tick();
         assert_eq!(reads.1.load(Ordering::SeqCst), 1);
+    }
+
+    /// The S-E Notifies in `got`: (reportId, type, objectId, eventTime).
+    fn events_in(got: &[(String, Value)]) -> Vec<(u64, String, String, String)> {
+        got.iter()
+            .filter(|(_, b)| b.get("event").is_some())
+            .map(|(_, b)| {
+                assert_eq!(b["notificationCorrelationId"], "s-e-1", "{b}");
+                let e = &b["event"];
+                assert_eq!(
+                    e.as_object().unwrap().len(),
+                    3,
+                    "exactly three members: {b}"
+                );
+                (
+                    b["reportId"].as_u64().unwrap(),
+                    e["type"].as_str().unwrap().to_string(),
+                    e["objectId"].as_str().unwrap().to_string(),
+                    e["eventTime"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn at(ms: i64) -> String {
+        report::rfc3339_ms(crate::tracking::clock_ms(ms))
+    }
+
+    /// An Nsenf with sensing on `now`, tracking an object moving east at
+    /// 20 m/s that is 11.6 m inside the no-fly area's east edge at `NOW_MS`
+    /// (30 m up), and a still one 2 km east, outside it. `s_e`'s no-fly area
+    /// is centred on [`ORIGIN`]: about ±71.6 m east, ±111 m north.
+    fn crossing_at(now: &Arc<AtomicI64>) -> (Nsenf, Inbox, u64) {
+        let t0 = NOW_MS as f64 / 1000.0;
+        let mover = move |t: f64| [60.0 + 20.0 * (t - t0), 10.0, 30.0];
+        let still = |_t: f64| [2_000.0, 0.0, 30.0];
+        let t = crate::tracking::tests::tracked(now, NOW_MS, &[&mover, &still]);
+        let mover_id = t
+            .report(crate::tracking::clock_ms(NOW_MS))
+            .iter()
+            .find(|o| o.estimate.position_enu_m[0] < 100.0)
+            .unwrap()
+            .estimate
+            .object_id;
+        let (n, got) = nsenf_at(now.clone());
+        (n.with_sensing(t, ORIGIN), got, mover_id)
+    }
+
+    #[tokio::test]
+    async fn an_object_crossing_the_area_gets_one_entering_and_one_leaving_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, mover) = crossing_at(&now);
+        create(&n, &s_e(), None);
+        n.tick(); // inside: ENTERING (first seen inside)
+        now.store(NOW_MS + 50, Ordering::SeqCst);
+        n.tick(); // still inside: nothing
+        now.store(NOW_MS + 3_000, Ordering::SeqCst);
+        n.tick(); // about 48 m past the edge: LEAVING
+        now.store(NOW_MS + 3_050, Ordering::SeqCst);
+        n.tick(); // still outside: nothing
+        let got = delivered(&got, 2).await;
+        let mover = mover.to_string();
+        assert_eq!(
+            events_in(&got),
+            [
+                (0, "OBJECT_ENTERING_AREA".into(), mover.clone(), at(NOW_MS)),
+                (1, "OBJECT_LEAVING_AREA".into(), mover, at(NOW_MS + 3_000)),
+            ],
+            "the still object outside never fires: {got:?}"
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_condition_reports_only_its_own_kind_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, mover) = crossing_at(&now);
+        let mut v = s_e();
+        v["reportingMode"]["eventConditions"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0); // LEAVING only
+        create(&n, &v, None);
+        n.tick();
+        now.store(NOW_MS + 3_000, Ordering::SeqCst);
+        n.tick();
+        let got = delivered(&got, 1).await;
+        assert_eq!(
+            events_in(&got),
+            [(
+                0,
+                "OBJECT_LEAVING_AREA".into(),
+                mover.to_string(),
+                at(NOW_MS + 3_000)
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn events_wait_for_the_window_to_open_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, _seen, t) = sensing_at(&now);
+        let inside = t
+            .report(crate::tracking::clock_ms(NOW_MS))
+            .iter()
+            .find(|o| o.estimate.position_enu_m[0].abs() < 50.0)
+            .unwrap()
+            .estimate
+            .object_id;
+        let mut v = s_e();
+        v["sensingTimeWindow"]["start"] = json!("2026-12-18T12:00:01Z");
+        create(&n, &v, None);
+        n.tick();
+        now.store(NOW_MS + 999, Ordering::SeqCst);
+        n.tick();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(got.lock().unwrap().is_empty(), "the window is not open yet");
+        now.store(NOW_MS + 1_000, Ordering::SeqCst);
+        n.tick();
+        let got = delivered(&got, 1).await;
+        assert_eq!(
+            events_in(&got),
+            [(
+                0,
+                "OBJECT_ENTERING_AREA".into(),
+                inside.to_string(),
+                at(NOW_MS + 1_000)
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_modify_keeps_the_watch_of_an_area_it_keeps_and_restarts_a_new_one_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, _seen, _t) = sensing_at(&now);
+        let loc = create(&n, &s_e(), None);
+        n.tick(); // the still object inside: ENTERING
+                  // The same areas: the object is already known to be inside.
+        let mut v = s_e();
+        v["reportingMode"]["eventConditions"][0]["areaName"] = json!("renamed");
+        assert_eq!(call(&n, "PUT", &loc, Some(&v), None).status, 200);
+        n.tick();
+        // A smaller area, still holding the object: a fresh watch, ENTERING.
+        let mut v = s_e();
+        v["reportingMode"]["eventConditions"][0]["area"] = square(10.0045, 50.0045, 0.001);
+        assert_eq!(call(&n, "PUT", &loc, Some(&v), None).status, 200);
+        n.tick();
+        let got = delivered(&got, 2).await;
+        let kinds: Vec<(u64, String)> = events_in(&got)
+            .into_iter()
+            .map(|(id, kind, _, _)| (id, kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (0, "OBJECT_ENTERING_AREA".into()),
+                (1, "OBJECT_ENTERING_AREA".into())
+            ]
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn each_condition_has_a_watch_named_by_its_area_name_or_index_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, _got, _seen, _t) = sensing_at(&now);
+        let mut v = s_e();
+        v["reportingMode"]["eventConditions"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("areaName");
+        let loc = create(&n, &v, None);
+        let watches: Vec<(Crossing, String)> = n.subs()[&id_of(&loc)]
+            .watches
+            .iter()
+            .map(|w| (w.kind, w.label.clone()))
+            .collect();
+        assert_eq!(
+            watches,
+            [
+                (Crossing::Entering, "no-fly".to_string()),
+                (Crossing::Leaving, "1".to_string())
+            ]
+        );
+        // An S-P has none.
+        let loc = create(&n, &s_p(), None);
+        assert!(n.subs()[&id_of(&loc)].watches.is_empty());
+    }
+
+    #[test]
+    fn the_event_line_names_the_crossing_the_object_and_the_area_469() {
+        assert_eq!(
+            event_line(Crossing::Entering, 7, "no-fly"),
+            "SENF event=ENTERING obj=7 area=no-fly"
+        );
+        assert_eq!(
+            event_line(Crossing::Leaving, 12, "0"),
+            "SENF event=LEAVING obj=12 area=0"
+        );
     }
 }
