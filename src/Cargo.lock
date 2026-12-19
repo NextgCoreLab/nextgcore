@@ -3251,6 +3251,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "libc",
  "log",
  "nextgcore-core",
  "nextgcore-demo",

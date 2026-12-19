@@ -30,6 +30,8 @@ serde_json.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 rand.workspace = true
+# O_NOFOLLOW / O_NONBLOCK for the demo's SEN2 capture (capture.rs).
+libc.workspace = true
 
 [dev-dependencies]
 nextgcore-sbi = { workspace = true, features = ["test-support"] }

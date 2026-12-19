@@ -9,9 +9,18 @@
 //! - **Bounded:** at most two files, the path and `<path>.1`, of at most
 //!   [`MAX_FILE_BYTES`] each. A line that would take the current file past it
 //!   first moves the file to `<path>.1` (replacing the older one).
-//! - **Private:** mode 0600. Only **accepted** requests are written, and SEN2
-//!   refuses any member it does not define (`docs/sen2-v0.md` §1, §4.4 step
-//!   3), so no UE identity can reach the file (plan §7 item 12).
+//! - **Private:** mode 0600 from creation. Only **accepted** requests are
+//!   written, and SEN2 refuses any member it does not define (`docs/sen2-v0.md`
+//!   §1, §4.4 step 3), so no UE identity (SUPI, RNTI, ...) can reach the file
+//!   (plan §7 item 12). The SenE's own identity is there by design: each
+//!   `seneId`, NCI and gNB position, as the gNB sent them.
+//! - **Never through a link:** the files are opened as nextgsim #756's truth
+//!   log is: `O_NOFOLLOW` (a symlink at the path is refused, never followed),
+//!   `O_NONBLOCK` (a FIFO there cannot hang the open), and an fd that is not a
+//!   regular file is refused. The mode is fixed through that fd. Rotation is a
+//!   `rename`, which replaces a link at `<path>.1` rather than following it,
+//!   and the new file goes through the same open. (A symlink in a parent
+//!   directory is the operator's choice of path and is followed.)
 //! - **Never in the way:** a write error is counted
 //!   (`senf_sen2_capture_errors_total`), logged at most once per 10 s, and the
 //!   request is answered as if nothing happened. The file is reopened at the
@@ -64,16 +73,30 @@ pub struct Capture {
     warned: Mutex<Warned>,
 }
 
+/// Open `path` for appending, as a private regular file: created 0600, never
+/// through a symlink, never blocking on a FIFO, refused unless the opened fd
+/// is a regular file (module doc).
 fn open_private(path: &Path) -> std::io::Result<File> {
     let mut o = OpenOptions::new();
     o.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        o.mode(0o600);
+        o.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let f = o.open(path)?;
-        // An existing file keeps its mode on open: make it private too.
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        // An existing file keeps its mode on open: make it private, through
+        // the fd (fchmod), which O_NOFOLLOW made the real file.
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(f)
     }
     #[cfg(not(unix))]
@@ -298,6 +321,110 @@ mod tests {
             .collect();
         assert_eq!(seqs.last(), Some(&29));
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A victim file a planted link points at, with a mode and contents that
+    /// must not change.
+    #[cfg(unix)]
+    fn victim(d: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let v = d.join("victim");
+        std::fs::write(&v, "do not touch\n").unwrap();
+        std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o644)).unwrap();
+        v
+    }
+
+    #[cfg(unix)]
+    fn untouched(v: &Path) {
+        assert_eq!(std::fs::read_to_string(v).unwrap(), "do not touch\n");
+        assert_eq!(mode(v), 0o644, "the target's mode is unchanged");
+    }
+
+    /// A symlink at the capture path is refused at start-up: neither the
+    /// target's mode nor its contents change.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_path_is_refused() {
+        let d = dir("symlink");
+        let v = victim(&d);
+        let p = d.join("sen2.jsonl");
+        std::os::unix::fs::symlink(&v, &p).unwrap();
+        assert!(Capture::open(&p, MAX_FILE_BYTES).is_err());
+        untouched(&v);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A FIFO at the path is refused at once (no reader: the non-blocking
+    /// open fails; the open never waits for one).
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_path_is_refused_without_hanging() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = dir("fifo");
+        let p = d.join("sen2.jsonl");
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo has no other effect.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t = Instant::now();
+        assert!(Capture::open(&p, MAX_FILE_BYTES).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A directory (any non-regular file) at the path is refused.
+    #[test]
+    fn a_directory_at_the_path_is_refused() {
+        let d = dir("isdir");
+        let p = d.join("sen2.jsonl");
+        std::fs::create_dir(&p).unwrap();
+        assert!(Capture::open(&p, MAX_FILE_BYTES).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Links planted while the capture runs: one at `<path>.1` is replaced by
+    /// the rotation's rename, not followed; one at the path while the file
+    /// is closed (after an error) is refused at the reopen and counted. The
+    /// targets never change.
+    #[cfg(unix)]
+    #[test]
+    fn links_planted_while_running_are_never_followed() {
+        let d = dir("planted");
+        let v = victim(&d);
+        let p = d.join("sen2.jsonl");
+        let rotated = d.join("sen2.jsonl.1");
+        std::os::unix::fs::symlink(&v, &rotated).unwrap();
+        let c = Capture::open(&p, 400).unwrap();
+        for i in 0..20 {
+            c.record(
+                i,
+                "reports",
+                &json!({"seq": i, "pad": "x".repeat(40)}),
+                &json!({}),
+            );
+        }
+        untouched(&v);
+        assert!(std::fs::symlink_metadata(&rotated)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(mode(&rotated), 0o600);
+
+        // The file is closed (as after an error) and a link takes its place.
+        c.current.lock().unwrap().file = None;
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&v, &p).unwrap();
+        c.record(99, "reports", &json!({"seq": 99}), &json!({}));
+        let mut m = String::new();
+        c.render_metrics(&mut m);
+        assert!(m.contains("senf_sen2_capture_errors_total 1"), "{m}");
+        untouched(&v);
         let _ = std::fs::remove_dir_all(&d);
     }
 

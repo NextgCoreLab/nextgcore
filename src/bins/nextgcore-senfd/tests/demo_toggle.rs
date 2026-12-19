@@ -93,6 +93,21 @@ fn the_sen2_capture_is_opened_only_for_the_active_demo() {
         assert!(log.contains("SEN2 capture to"), "{log}");
         let mode = std::fs::metadata(path("on")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        // A symlink at the path fails start-up; its target is untouched.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "do not touch\n").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&victim, path("link")).unwrap();
+        let yaml = format!(
+            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            senf("link")
+        );
+        let stderr = start_fails("senfd-capture-link", &yaml);
+        assert!(stderr.contains("cannot open the SEN2 capture"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch\n");
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
