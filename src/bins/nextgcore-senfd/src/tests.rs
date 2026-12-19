@@ -499,15 +499,16 @@ fn d442a_senf_yaml(mode: &str) -> String {
 /// nextgsim#469 C7: the config docker-compose.demo-d442a.yml gives senfd
 /// passes the start-up parsers it meets: the AF authorisation admits the
 /// compose file's AF and only its Notify sink, the SEN2 allow-list names the
-/// two gNBs, the SEN2 capture goes to the senf state volume, and with the demo
-/// `off` (the block cut) the demo check passes with nothing active. The compose file and the config agree on the AF's id and
+/// two gNBs, the SEN2 capture goes to the senf state volume, the tracking
+/// origin is the story's (C4b), and with the demo `off` (the block cut) the
+/// demo check passes with nothing active. The compose file and the config agree on the AF's id and
 /// sink, and neither, nor any file beside the config, holds a private key.
 ///
 /// REVERT-VERIFIED: each fails it: `notification_hosts` af:8091; a typo'd
 /// seneId in `sene_ids`; a typo'd `--af-id` in the compose file; a file with a
 /// `PRIVATE KEY` line planted in configs/demo-d442a; the `senf:` block moved
 /// below `demo:` (the `off` cut then drops the AF); `capture_path` moved to
-/// /var/log/nextgcore/sen2.jsonl.
+/// /var/log/nextgcore/sen2.jsonl; the origin's lat and lon swapped.
 #[test]
 fn the_d442a_compose_config_admits_its_af_and_senes() {
     let off: serde_yaml::Value =
@@ -552,6 +553,14 @@ fn the_d442a_compose_config_admits_its_af_and_senes() {
             Some(std::path::PathBuf::from("/var/lib/nextgcore/sen2.jsonl")),
             "{what}: the SEN2 capture on the senf state volume"
         );
+        let o = tracking_origin(&root, true)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .expect("the origin");
+        assert_eq!(
+            (o.lat_deg, o.lon_deg, o.height_m),
+            (37.5665, 126.978, 0.0),
+            "{what}: the story's origin"
+        );
     }
 
     let compose = read_d442a("docker-compose.demo-d442a.yml");
@@ -594,35 +603,42 @@ fn the_d442a_compose_config_starts_senfd_in_every_mode() {
         nextgcore_demo::DemoConfig::from_root(&root).and_then(|c| c.validate(&demos::registry()))
     };
     for mode in sensing_demo::MODES {
-        let active = check(&d442a_senf_yaml(mode)).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        let yaml = d442a_senf_yaml(mode);
+        let active = check(&yaml).unwrap_or_else(|e| panic!("{mode}: {e}"));
         assert_eq!(active.mode(sensing_demo::DEMO_KEY), Some(*mode));
+        // C4b2: the demo on needs the origin.
+        let root: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parses");
+        assert!(
+            tracking_origin(&root, true)
+                .unwrap_or_else(|e| panic!("{mode}: {e}"))
+                .is_some(),
+            "{mode}: the origin"
+        );
     }
     assert!(check(&d442a_senf_yaml("bogus")).is_err(), "an unknown mode");
 }
 
-/// nextgsim#469 C7: configs/demo-d442a's GAD files, as (lon, lat) for a local
-/// ENU point (metres, x east, y north) about senf.tracking.origin (C4b:
-/// 37.5665 N, 126.9780 E, height 0), by the flat form (WGS-84 meridian and
-/// prime-vertical radii at the origin's latitude). Within 3 mm of the exact
-/// ECEF conversion over the story area, far under the 1 m these files resolve.
-fn d442a_enu_to_lon_lat(x: f64, y: f64) -> (f64, f64) {
-    const A: f64 = 6_378_137.0;
-    const F: f64 = 1.0 / 298.257_223_563;
-    let e2 = F * (2.0 - F);
-    let (lat0, lon0) = (37.5665_f64, 126.9780_f64);
-    let s = lat0.to_radians().sin();
-    let w = 1.0 - e2 * s * s;
-    let m = A * (1.0 - e2) / w.powf(1.5);
-    let n = A / w.sqrt();
-    (
-        lon0 + (x / (n * lat0.to_radians().cos())).to_degrees(),
-        lat0 + (y / m).to_degrees(),
-    )
+/// nextgcore#2499 / C4b2: the tracking origin configs/demo-d442a/senf.yaml
+/// gives senfd, as senfd reads it.
+fn d442a_origin() -> geo::GeoOrigin {
+    let root: serde_yaml::Value =
+        serde_yaml::from_str(&read_d442a("configs/demo-d442a/senf.yaml")).expect("parses");
+    tracking_origin(&root, true)
+        .expect("the origin parses")
+        .expect("the origin is set")
 }
 
-/// The ENU rectangle `x0..x1` by `y0..y1` (metres) the area file `name` must be:
-/// its four vertices, counter-clockwise from (x0, y0), each within 5e-8 degrees
-/// (about 5 mm) of the converted corner.
+/// A local ENU point (metres, x east, y north, on the origin's height) as
+/// (lon, lat), by senfd's own conversion about the compose config's origin.
+fn d442a_enu_to_lon_lat(x: f64, y: f64) -> (f64, f64) {
+    let g = d442a_origin().to_geodetic([x, y, 0.0]);
+    (g.lon_deg, g.lat_deg)
+}
+
+/// The ENU rectangle `x0..x1` by `y0..y1` (metres) the area file `name` must be
+/// about the compose config's origin: its four vertices, counter-clockwise from
+/// (x0, y0), each within 5 mm of the corner in senfd's own ENU (`polygon_enu`,
+/// the frame senfd tests membership in).
 fn d442a_area_is_rectangle(
     name: &str,
     (x0, x1): (f64, f64),
@@ -637,22 +653,22 @@ fn d442a_area_is_rectangle(
         .iter()
         .map(|p| (p["lon"].as_f64().unwrap(), p["lat"].as_f64().unwrap()))
         .collect();
-    let want: Vec<(f64, f64)> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-        .iter()
-        .map(|&(x, y)| d442a_enu_to_lon_lat(x, y))
-        .collect();
     assert_eq!(got.len(), 4, "{name}: four vertices");
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+    let poly = area::Polygon::from_geographic_area(&v).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let enu = geo::polygon_enu(&d442a_origin(), &poly);
+    let want = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (i, (g, w)) in enu.iter().zip(&want).enumerate() {
         assert!(
-            (g.0 - w.0).abs() < 5e-8 && (g.1 - w.1).abs() < 5e-8,
-            "{name} vertex {i}: {g:?}, want {w:?}"
+            (g[0] - w[0]).abs() < 0.005 && (g[1] - w[1]).abs() < 0.005,
+            "{name} vertex {i}: ENU {g:?}, want {w:?}"
         );
     }
-    area::Polygon::from_geographic_area(&v).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    poly
 }
 
-/// nextgsim#469 C7: the AF's two areas are the story's rectangles about the C4b
-/// origin: no-fly-area.json the plan's no-fly zone (x 25..45, y -15..15) and
+/// nextgsim#469 C7: the AF's two areas are the story's rectangles about the
+/// origin the compose config gives senfd (senf.tracking.origin, C4b), in
+/// senfd's own ENU: no-fly-area.json the plan's no-fly zone (x 25..45, y -15..15) and
 /// target-area.json x -40..160, y -60..60. Both pass senfd's GAD parser, the
 /// no-fly zone lies in the target area (else the S-E subscription is refused),
 /// and the story's points fall where the plan puts them: the route's start
@@ -660,8 +676,8 @@ fn d442a_area_is_rectangle(
 /// both gNBs, (0, 22) and (120, -22), in the target area.
 ///
 /// REVERT-VERIFIED: each fails it: no-fly x 25..46 (one vertex moved 1 m east);
-/// the target area's lon and lat swapped in one vertex; the origin moved to
-/// 37.5666 N; target-area.json reduced to three vertices.
+/// the target area's lon and lat swapped in one vertex; senf.yaml's origin
+/// moved to 37.5666 N; target-area.json reduced to three vertices.
 #[test]
 fn the_d442a_compose_areas_are_the_story_polygons() {
     let no_fly = d442a_area_is_rectangle("no-fly-area.json", (25.0, 45.0), (-15.0, 15.0));

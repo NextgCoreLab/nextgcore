@@ -24,6 +24,12 @@ senf:
     # which keeps the image's nextgcore owner. Opened only with the demo on;
     # with it off (the `off` cut) senfd ignores the key with a WARN.
     capture_path: /var/lib/nextgcore/sen2.jsonl
+  # The tracking frame's WGS-84 origin (C4b): ENU (0, 0, 0) of the story, the
+  # frame of the SenE positions, the route and the AF's two areas. Required
+  # while the demo is on; S-P reports carry objects only with it. Kept in the
+  # `off` cut too (unused there, and still checked).
+  tracking:
+    origin: {lat: 37.5665, lon: 126.978, height: 0.0}
 
 # Keep this block last, its mode on the one `    mode: honest` line: the
 # compose entrypoint sets the mode from D442A_SENF_MODE with sed, and for
