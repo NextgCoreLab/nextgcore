@@ -47,6 +47,7 @@ use std::time::Duration;
 
 mod area; // TS 29.572 polygons for sensing areas
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
+mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
@@ -203,6 +204,19 @@ fn config_root(config_path: &str) -> Result<serde_yaml::Value> {
     }
 }
 
+/// Whether demo `d442a-senf-tracking`, which owns the SEN2 capture, is built
+/// and active.
+fn demo_capture_active() -> bool {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    {
+        nextgcore_demo::active_mode(sensing_demo::DEMO_KEY).is_some()
+    }
+    #[cfg(not(feature = "demo-d442a-senf-tracking"))]
+    {
+        false
+    }
+}
+
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
     ctrlc::set_handler(move || {
         log::info!("Received shutdown signal");
@@ -249,12 +263,26 @@ async fn main() -> Result<()> {
     }
     let wanting = nsenf.clone();
     let tracking = Arc::new(tracking::Tracking::new(tracker::TrackerConfig::default()));
-    let sen2 = Arc::new(sen2::Sen2::new(
-        nsenf::system_clock(),
-        Arc::new(move |now_ms| wanting.sensing_wanted(now_ms)),
-        allowed,
-        tracking.clone(),
-    ));
+    // The SEN2 capture is the demo's: opened only while d442a is active.
+    let capture = match capture::wanted(
+        sen2::capture_path_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?,
+        demo_capture_active(),
+    ) {
+        Some(p) => Some(Arc::new(
+            capture::Capture::open(&p, capture::MAX_FILE_BYTES)
+                .with_context(|| format!("cannot open the SEN2 capture {}", p.display()))?,
+        )),
+        None => None,
+    };
+    let sen2 = Arc::new(
+        sen2::Sen2::new(
+            nsenf::system_clock(),
+            Arc::new(move |now_ms| wanting.sensing_wanted(now_ms)),
+            allowed,
+            tracking.clone(),
+        )
+        .with_capture(capture),
+    );
 
     // Issue #187: the flag seeds the shared resolver.
     if let Some(id) = args.nf_instance_id.as_deref() {

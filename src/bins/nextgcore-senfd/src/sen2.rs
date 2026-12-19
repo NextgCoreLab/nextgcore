@@ -25,6 +25,7 @@
 //! directive asks Nsenf ([`Wanted`]) while the SEN2 state is locked, and a
 //! report reaches the tracker only after the SEN2 lock is released.
 
+use crate::capture::Capture;
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
@@ -85,17 +86,46 @@ pub fn idle_expiry_ms(period_ms: u64) -> i64 {
     MIN_IDLE_EXPIRY_MS.max(i64::try_from(period_ms.saturating_mul(3)).unwrap_or(i64::MAX))
 }
 
-/// The `senf.sen2.sene_ids` allow-list: `None` (every SenE may set up) when it
-/// is absent. An entry that is not a valid `seneId`, or an unknown key under
-/// `senf.sen2`, fails start-up.
-pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<String>>, String> {
+/// The keys of `senf.sen2`.
+const CONFIG_KEYS: [&str; 2] = ["sene_ids", "capture_path"];
+
+/// `senf.sen2`, checked: a mapping of [`CONFIG_KEYS`] only, so a misspelt key
+/// fails start-up.
+fn config(root: &serde_yaml::Value) -> Result<Option<&serde_yaml::Mapping>, String> {
     let Some(sen2) = root.get("senf").and_then(|s| s.get("sen2")) else {
         return Ok(None);
     };
     let sen2 = sen2.as_mapping().ok_or("senf.sen2 must be a mapping")?;
-    if let Some(k) = sen2.keys().find(|k| k.as_str() != Some("sene_ids")) {
+    if let Some(k) = sen2
+        .keys()
+        .find(|k| !k.as_str().is_some_and(|k| CONFIG_KEYS.contains(&k)))
+    {
         return Err(format!("senf.sen2: unknown key {k:?}"));
     }
+    Ok(Some(sen2))
+}
+
+/// `senf.sen2.capture_path`, the demo's SEN2 capture ([`crate::capture`]).
+pub fn capture_path_from_root(
+    root: &serde_yaml::Value,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match config(root)?.and_then(|c| c.get("capture_path")) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.into()))
+            .ok_or_else(|| "senf.sen2.capture_path must be a non-empty path".into()),
+    }
+}
+
+/// The `senf.sen2.sene_ids` allow-list: `None` (every SenE may set up) when it
+/// is absent. An entry that is not a valid `seneId`, or an unknown key under
+/// `senf.sen2`, fails start-up.
+pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<String>>, String> {
+    let Some(sen2) = config(root)? else {
+        return Ok(None);
+    };
     let Some(list) = sen2.get("sene_ids") else {
         return Ok(None);
     };
@@ -180,6 +210,8 @@ pub struct Sen2 {
     tracks_ignored: AtomicU64,
     replaced: Mutex<Warned>,
     tracking: Arc<Tracking>,
+    /// The demo's SEN2 capture, when `main` opened one.
+    capture: Option<Arc<Capture>>,
 }
 
 impl Sen2 {
@@ -204,6 +236,20 @@ impl Sen2 {
             tracks_ignored: AtomicU64::new(0),
             replaced: Mutex::default(),
             tracking,
+            capture: None,
+        }
+    }
+
+    /// Write every accepted request and its answer to `capture`.
+    pub fn with_capture(mut self, capture: Option<Arc<Capture>>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// Capture an accepted request; called with the SEN2 lock released.
+    fn capture(&self, now_ms: i64, endpoint: &str, request: &Value, response: &Value) {
+        if let Some(c) = &self.capture {
+            c.record(now_ms, endpoint, request, response);
         }
     }
 
@@ -402,6 +448,8 @@ impl Sen2 {
         };
         let directive = self.directive(&mut session, now);
         st.sessions.insert(id.to_string(), session);
+        drop(st);
+        self.capture(now, "setup", &body, &directive);
         Ok(directive)
     }
 
@@ -449,6 +497,7 @@ impl Sen2 {
         }
         self.tracks_ignored
             .fetch_add(msg.tracks.len() as u64, Ordering::Relaxed);
+        self.capture(now, "reports", &body, &directive);
         Ok(directive)
     }
 
@@ -539,6 +588,9 @@ impl Sen2 {
             "senf_sen2_rejected_total",
             "SEN2 requests refused, by cause.",
         );
+        if let Some(c) = &self.capture {
+            c.render_metrics(out);
+        }
     }
 }
 
@@ -945,6 +997,7 @@ mod tests {
             "senf:\n  sen2:\n    sene_ids: [7]",
             "senf:\n  sen2:\n    sene_ids: gnb-west",
             "senf:\n  sen2:\n    sene_id: [gnb-west]",
+            "senf:\n  sen2:\n    capture: /x",
             "senf:\n  sen2: [gnb-west]",
         ] {
             assert!(allow_list_from_root(&root(bad)).is_err(), "{bad}");
@@ -1063,6 +1116,61 @@ mod tests {
                 "{name}: invalidParams"
             );
         }
+    }
+
+    /// `senf.sen2.capture_path`, next to the allow-list.
+    #[test]
+    fn the_capture_path_is_read_from_the_config_root() {
+        let root = |y: &str| serde_yaml::from_str::<serde_yaml::Value>(y).unwrap();
+        assert_eq!(capture_path_from_root(&serde_yaml::Value::Null), Ok(None));
+        assert_eq!(
+            capture_path_from_root(&root(
+                "senf:\n  sen2:\n    sene_ids: [a]\n    capture_path: /var/log/sen2.jsonl"
+            )),
+            Ok(Some("/var/log/sen2.jsonl".into()))
+        );
+        for bad in [
+            "senf:\n  sen2:\n    capture_path: \"\"",
+            "senf:\n  sen2:\n    capture_path: [a]",
+        ] {
+            assert!(capture_path_from_root(&root(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// The capture holds exactly the accepted requests with their answers:
+    /// a refused one (here with a UE identity in an unknown member) is never
+    /// written.
+    #[test]
+    fn the_capture_holds_only_accepted_requests() {
+        let d = std::env::temp_dir().join(format!("senfd-sen2-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("sen2.jsonl");
+        let mut r = rig();
+        let c = Arc::new(Capture::open(&p, crate::capture::MAX_FILE_BYTES).unwrap());
+        r.sen2 = r.sen2.with_capture(Some(c));
+        let setup = fixture("setup-request.json");
+        let answer = ok(&r.setup(&setup));
+        let mut leaky = report(0, 1);
+        leaky["supi"] = json!("imsi-001010000000001");
+        assert_eq!(refusal(&r.report(&leaky)).1, "INVALID_MSG_FORMAT");
+        let poll = fixture("report-poll.json");
+        let answer2 = ok(&r.report(&poll));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("imsi"), "{text}");
+        let got: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                json!({"arrivalMs": NOW_MS, "endpoint": "setup", "request": setup, "response": answer}),
+                json!({"arrivalMs": NOW_MS, "endpoint": "reports", "request": poll, "response": answer2}),
+            ]
+        );
+        assert!(r.metrics().contains("senf_sen2_captured_total 2"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The metric families of the tracker pipeline, from `/metrics`.
