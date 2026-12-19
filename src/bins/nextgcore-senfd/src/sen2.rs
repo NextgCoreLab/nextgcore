@@ -1890,6 +1890,10 @@ mod tests {
         // hint_senes() names nothing with the demo off; west's setup was the
         // first.
         r.sen2.queue_hints(vec![west_hint_for(&r, 42, 900, 1)]);
+        assert!(
+            r.sen2.state().sessions["gnb-west"].pending.is_empty(),
+            "nothing held"
+        );
         assert!(hints_of(&r, 1, "gnb-west").is_empty());
         assert!(!r.metrics().contains("senf_mobility_hints"));
         assert_eq!(
