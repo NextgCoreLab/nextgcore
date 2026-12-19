@@ -174,6 +174,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
 
 ### Fixed
+- **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
+  that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
+  digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision
+  that changes the PCC rules enforced at the UPF (`smf.policy.pcc_sdf_enforcement`), smfd now logs
+  `Requesting PCF PCC rule <id> on ref=<ref> (SEID=<upf seid>): ...` before the PFCP Session
+  Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
+  SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
+  must change.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

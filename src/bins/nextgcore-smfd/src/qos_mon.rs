@@ -1406,7 +1406,9 @@ pub fn result_of(m: &QosMonitoringMeasurement) -> QosMonResult {
 pub async fn on_session_report(smf_seid: u64, payload: &[u8]) {
     let reports = reports_in(payload);
     if reports.is_empty() {
-        log::warn!("Session Report for SEID 0x{smf_seid:016x} set SESR but carried no QoS Monitoring Report");
+        log::warn!(
+            "Session Report for SEID {smf_seid:#x} set SESR but carried no QoS Monitoring Report"
+        );
         return;
     }
     // The SEID the UPF echoes is the CP F-SEID the PFCP session was established
@@ -1426,7 +1428,7 @@ pub async fn on_session_report(smf_seid: u64, payload: &[u8]) {
         .into_iter()
         .find(|r| crate::smf_n4_seid_for(r) == smf_seid)
     else {
-        log::info!("QoS monitoring report for SEID 0x{smf_seid:016x}: no SM context");
+        log::info!("QoS monitoring report for SEID {smf_seid:#x}: no SM context");
         return;
     };
     let Some(b) = crate::lookup_policy_binding(&r) else {

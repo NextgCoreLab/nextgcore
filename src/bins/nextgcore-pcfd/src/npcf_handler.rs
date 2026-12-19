@@ -525,8 +525,8 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
 
         rules.push(AfPccRule {
             pcc_rule_id,
-            // AF-installed dynamic rules take precedence over the default
-            // match-all rule (precedence 255).
+            // AF-installed dynamic rules take precedence over smfd's default
+            // match-all PDRs (`n4_build::MATCH_ALL_PDR_PRECEDENCE`, u32::MAX, #2314).
             precedence: 100 + mc.med_comp_n,
             flow_infos,
             qos_data,
