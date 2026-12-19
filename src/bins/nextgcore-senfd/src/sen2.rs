@@ -326,7 +326,14 @@ impl Sen2 {
         self
     }
 
-    /// The published active set (validation's phase, nextgsim#469 C5b2c).
+    /// Publish the active set into `set` (`main` shares it with validation,
+    /// whose phase it is, nextgsim#469 C5b2c).
+    pub fn with_active_set(mut self, set: Arc<ActiveSet>) -> Self {
+        self.active_set = set;
+        self
+    }
+
+    /// The published active set.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_set(&self) -> Arc<ActiveSet> {
         self.active_set.clone()

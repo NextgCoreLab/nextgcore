@@ -278,9 +278,8 @@ impl Tracking {
     /// a lost object's verdict only after it released the tracker. So the
     /// caller holds no lock ranked at or after `Tracking`.
     ///
-    /// TODO(nextgsim#469 C5b2c): `epoch` comes from C5b2c's `align` helper
-    /// once it lands (see [`crate::rolling`]).
-    #[cfg_attr(not(test), allow(dead_code))] // C5b2c's settlement hook calls it
+    /// `epoch` is [`crate::alignment::align`]'s, on the object as sent.
+    #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // only the validation hook (demo d442a) calls it
     pub fn record_epoch(&self, object_id: u64, t_ms: u64, epoch: &MatchedEpoch) {
         if self.verdicts.is_none() {
             return;

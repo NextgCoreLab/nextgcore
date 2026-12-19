@@ -82,6 +82,13 @@ pub fn truth_association(epochs: &[ReportedEpoch], m: u32) -> TruthAssociation {
             }
         }
     }
+    association_from(matched, m)
+}
+
+/// The association from each Object Id's truth-matched epoch count, at
+/// threshold `m`: [`truth_association`]'s rule, for a caller that keeps the
+/// counts as epochs arrive (C5's runtime validation) instead of the epochs.
+pub fn association_from(matched: BTreeMap<u64, u32>, m: u32) -> TruthAssociation {
     let associated: Vec<u64> = matched
         .iter()
         .filter(|&(_, &n)| n >= m.max(1))

@@ -61,10 +61,12 @@
 //!   request; `reportId` keeps counting. An Unsubscribe discards the
 //!   subscription's waiting notifications.
 //!
-//! **The per-Notify hook** (C4b2, for C5's validation): [`NotifyHook::on_report`]
+//! **The per-Notify hook** (C4b2; C5b2c's validation, demo d442a, is the
+//! user): [`NotifyHook::on_report`]
 //! runs once for each S-P report as it is built, with exactly the objects it
-//! carries, and [`NotifyHook::on_end`] once when a subscription ends (its
-//! window, or an Unsubscribe). Both run while `Nsenf.subs` is held: a hook
+//! carries, [`NotifyHook::on_end`] once when a subscription ends (its
+//! window, or an Unsubscribe), and [`NotifyHook::on_truth`] after each accepted
+//! assistance POST. All run while `Nsenf.subs` is held: a hook
 //! must not take `Sen2.state` or `Nsenf.subs` ([`crate::lock_order`]), does no
 //! I/O beyond logging, and never blocks.
 //!
@@ -334,7 +336,16 @@ pub trait NotifyHook: Send + Sync {
         objects: &[ReportedObject],
     );
     /// Subscription `sub_id` ended: its window is over, or it was deleted.
-    fn on_end(&self, sub_id: &str);
+    /// `stored` is the subscription as it ended, its truth included (C5b2c
+    /// settles its last epochs against it).
+    fn on_end(&self, sub_id: &str, stored: &Stored);
+    /// Subscription `sub_id` accepted assistance truth at `now_ms` (C5b2c
+    /// settles the epochs it now covers, without waiting for the next report).
+    /// It runs under `Nsenf.subs`, so it must not call `Tracking::report`
+    /// (which panics there in debug builds) or wait on Tracking: a hook that
+    /// needs tracks takes a snapshot before the lock, as the tick does. The
+    /// default does nothing.
+    fn on_truth(&self, _sub_id: &str, _stored: &Stored, _now_ms: u64) {}
 }
 
 /// Where S-P reports' objects come from: the tracker, and the origin of its
@@ -439,7 +450,7 @@ impl Nsenf {
     }
 
     /// Call `hook` at each S-P report and each subscription's end.
-    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b installs the validation hook
+    #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // the validation hook
     pub fn with_notify_hook(mut self, hook: Arc<dyn NotifyHook>) -> Self {
         self.hook = Some(hook);
         self
@@ -557,7 +568,7 @@ impl Nsenf {
                 self.terminated.fetch_add(1, Ordering::Relaxed);
                 out.push((id.clone(), s.termination()));
                 if let Some(hook) = &self.hook {
-                    hook.on_end(id);
+                    hook.on_end(id, s);
                 }
             }
             live
@@ -794,11 +805,11 @@ impl Nsenf {
             drop(subs);
             return self.refuse(r);
         }
-        subs.remove(id);
+        let gone = subs.remove(id);
         // Under the lock: no tick can queue a report for it after this.
         self.notifier.forget(id);
-        if let Some(hook) = &self.hook {
-            hook.on_end(id);
+        if let (Some(hook), Some(gone)) = (&self.hook, &gone) {
+            hook.on_end(id, gone);
         }
         drop(subs);
         log::info!("Nsenf subscription {id} deleted");
@@ -841,6 +852,9 @@ impl Nsenf {
             });
             if first && added.is_ok() {
                 log::info!("Nsenf subscription {id}: sensing assistance (ground truth) received");
+            }
+            if let (Ok(_), Some(hook)) = (&added, &self.hook) {
+                hook.on_truth(id, slot, u64::try_from(now).unwrap_or(0));
             }
             added
         };
@@ -1433,7 +1447,7 @@ mod tests {
         assert_eq!(held(&n, &loc), Some(2));
         let id = loc.rsplit('/').next().unwrap();
         assert_eq!(
-            n.subs()[id].truth.truth_at(NOW_MS as u64),
+            n.subs()[id].truth.truth_at(NOW_MS as u64).map(|t| t.enu),
             Some([36.0, -30.0, 40.0])
         );
         assert_eq!(metric(&n, "senf_assistance_samples"), "2");
@@ -1547,7 +1561,10 @@ mod tests {
         assert_eq!(held(&n, &loc), Some(assistance::MAX_SAMPLES));
         let id = loc.rsplit('/').next().unwrap();
         assert_eq!(
-            n.subs()[id].truth.truth_at((NOW_MS - 3) as u64),
+            n.subs()[id]
+                .truth
+                .truth_at((NOW_MS - 3) as u64)
+                .map(|t| t.enu),
             Some([0.0, -30.0, 40.0])
         );
         assert_eq!(
@@ -1618,6 +1635,12 @@ mod tests {
     struct Seen {
         reports: Mutex<Vec<(String, String, u64, u64, Vec<u64>)>>,
         ends: Mutex<Vec<String>>,
+        truths: Mutex<Vec<(String, usize)>>,
+        /// The ranks held when `on_truth` ran (debug builds).
+        #[cfg_attr(not(debug_assertions), allow(dead_code))]
+        truth_held: Mutex<Vec<u8>>,
+        /// `on_truth` calls what Tracking::report checks: it must panic.
+        report_in_on_truth: bool,
     }
 
     impl NotifyHook for Seen {
@@ -1637,8 +1660,22 @@ mod tests {
                 objects.iter().map(|o| o.estimate.object_id).collect(),
             ));
         }
-        fn on_end(&self, sub_id: &str) {
+        fn on_end(&self, sub_id: &str, _: &Stored) {
             self.ends.lock().unwrap().push(sub_id.to_string());
+        }
+        fn on_truth(&self, sub_id: &str, stored: &Stored, _: u64) {
+            #[cfg(debug_assertions)]
+            self.truth_held
+                .lock()
+                .unwrap()
+                .push(crate::lock_order::held());
+            if self.report_in_on_truth {
+                crate::lock_order::assert_none_held("Tracking::report");
+            }
+            self.truths
+                .lock()
+                .unwrap()
+                .push((sub_id.to_string(), stored.truth.len()));
         }
     }
 
@@ -1824,7 +1861,7 @@ mod tests {
                 self.0.objects(t);
                 self.1.fetch_add(1, Ordering::SeqCst);
             }
-            fn on_end(&self, _: &str) {}
+            fn on_end(&self, _: &str, _: &Stored) {}
         }
         let now = Arc::new(AtomicI64::new(0));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2037,5 +2074,99 @@ mod tests {
             event_line(Crossing::Leaving, 12, "0"),
             "SENF event=LEAVING obj=12 area=0"
         );
+    }
+
+    /// The truth firewall (plan §7.15): the same reports with and without
+    /// validation and posted truth leave the tracks byte-identical.
+    #[tokio::test]
+    async fn validation_and_truth_leave_the_tracks_unchanged_469() {
+        let run = |validate: bool| -> (String, usize) {
+            let now = Arc::new(AtomicI64::new(0));
+            let inside = |_t: f64| [20.0, 10.0, 30.0];
+            let outside = |_t: f64| [2_000.0, 0.0, 30.0];
+            let t = crate::tracking::tests::tracked(&now, NOW_MS, &[&inside, &outside]);
+            let (n, _got) = nsenf_at(now.clone());
+            let mut n = n.with_sensing(t.clone(), ORIGIN).with_assistance(true);
+            let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+            if validate {
+                let sink: crate::validating::Sink = {
+                    let lines = lines.clone();
+                    Arc::new(move |_, l| lines.lock().unwrap().push(l.to_string()))
+                };
+                n = n.with_notify_hook(Arc::new(crate::validating::ValidationHook::with_sink(
+                    ORIGIN,
+                    Arc::default(),
+                    log::Level::Info,
+                    sink,
+                )));
+            }
+            let loc = create(&n, &s_p(), None);
+            if validate {
+                let body = truth(&[(NOW_MS, 20.0), (NOW_MS + 1000, 20.0)]);
+                assert_eq!(assist(&n, &loc, &body, None).status, 204);
+            }
+            for k in 0..20 {
+                now.store(NOW_MS + 300 * k, Ordering::SeqCst);
+                n.tick();
+            }
+            assert_eq!(call(&n, "DELETE", &loc, None, None).status, 204);
+            let tracks = format!("{:?}", t.report(crate::tracking::clock_ms(NOW_MS + 6_000)));
+            let n_lines = lines.lock().unwrap().len();
+            (tracks, n_lines)
+        };
+        let (plain, none) = run(false);
+        let (validated, lines) = run(true);
+        assert_eq!(none, 0);
+        assert!(lines > 0, "the validation ran");
+        assert_eq!(plain, validated);
+    }
+
+    /// Each accepted assistance POST tells the hook, with the truth already
+    /// in; a refused one does not.
+    #[test]
+    fn an_accepted_assistance_post_reaches_the_hook_469() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let seen = Arc::new(Seen::default());
+        let n = assisted_at(now.clone()).with_notify_hook(seen.clone());
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let body = truth(&[(NOW_MS - 1000, 1.0), (NOW_MS, 2.0)]);
+        assert_eq!(assist(&n, &loc, &body, Some("af-1")).status, 204);
+        assert_eq!(
+            assist(&n, &loc, &json!({"truth": 1}), Some("af-1")).status,
+            400
+        );
+        assert_eq!(assist(&n, &loc, &body, Some("af-2")).status, 403);
+        assert_eq!(seen.truths.lock().unwrap().clone(), [(id_of(&loc), 2)]);
+    }
+
+    /// on_truth runs under `Nsenf.subs` and nothing else: a hook
+    /// may read its own state and the posted truth, never tracks. A track read
+    /// would need a snapshot taken before the lock, as the tick does.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_truth_runs_holding_only_the_subscriptions_469() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let seen = Arc::new(Seen::default());
+        let n = assisted_at(now.clone()).with_notify_hook(seen.clone());
+        let loc = create(&n, &s_p(), Some("af-1"));
+        let body = truth(&[(NOW_MS, 2.0)]);
+        assert_eq!(assist(&n, &loc, &body, Some("af-1")).status, 204);
+        let nsenf_subs = 1 << crate::lock_order::Rank::NsenfSubs as u8;
+        assert_eq!(seen.truth_held.lock().unwrap().clone(), [nsenf_subs]);
+    }
+
+    /// So a Tracking::report call added to on_truth fails in tests.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Tracking::report called while holding 0b00010")]
+    fn tracking_report_under_on_truth_panics_469() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let seen = Arc::new(Seen {
+            report_in_on_truth: true,
+            ..Seen::default()
+        });
+        let n = assisted_at(now.clone()).with_notify_hook(seen);
+        let loc = create(&n, &s_p(), Some("af-1"));
+        assist(&n, &loc, &truth(&[(NOW_MS, 2.0)]), Some("af-1"));
     }
 }
