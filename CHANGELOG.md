@@ -124,7 +124,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   A SenE that sets up while a track is confirmed waits for selection; an active SenE whose session
   expires leaves the set, and the last one leaving restarts the search. Each change is logged at
   INFO as `SENF selection active=<old>-><new> obj=<id|-> reason=<track-confirmed|predicted-entry|
-  exit|track-lost|sene-lost>`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
+  exit|track-lost|sene-lost>`, where a state is a set (`{west,east}`, west to east) or `searching`
+  (every SenE active, none decided), so a line never reads as a no-op:
+  `active=searching->{west} obj=1 reason=track-confirmed`, `active={west}->searching obj=- reason=track-lost`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
   active. **Metrics:** `senf_selection_transitions_total{reason}`.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:

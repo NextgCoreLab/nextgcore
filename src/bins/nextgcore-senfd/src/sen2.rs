@@ -14,7 +14,8 @@
 //!   `reportPeriodMs` are authoritative, so a lost answer costs nothing.
 //! - Selection runs once a tick ([`Sen2::select`]): every SenE until a track
 //!   is confirmed, then the SenEs the tracked objects need, each change logged
-//!   as `SENF selection active=<old>-><new> obj=<o> reason=<r>`. The demo's
+//!   as `SENF selection active=<old>-><new> obj=<o> reason=<r>` (a state is a
+//!   set or `searching`). The demo's
 //!   `static-selection` mode keeps every SenE.
 //! - A request is checked in the §4.4 order ([`crate::sen2_check`] for the
 //!   stateless steps) and a refused one changes no session state: no `seq` is
@@ -298,7 +299,7 @@ impl Sen2 {
         changes.extend(st.selection.update(t_ms, &targets));
         // Sen2.state → the published set (a leaf), so sets publish in the
         // order they were decided.
-        self.active_set.set(st.selection.active_set());
+        self.active_set.set(st.selection.state());
         drop(st);
         for c in &changes {
             if let Some(i) = Reason::ALL.iter().position(|r| *r == c.reason) {
@@ -1490,7 +1491,7 @@ mod tests {
         assert_eq!(set_up_at(&r, "gnb-west", -60.0)["state"], "ACTIVE");
         assert_eq!(set_up_at(&r, "gnb-far", 400.0)["state"], "ACTIVE");
         r.sen2.select();
-        assert_eq!(r.sen2.active_set().get(), "{gnb-west,gnb-far}");
+        assert_eq!(r.sen2.active_set().get(), crate::selection::SEARCHING);
         assert_eq!(transitions(&r, "track-confirmed"), 0, "no object yet");
         confirm_from_west(&r);
         r.sen2.select();

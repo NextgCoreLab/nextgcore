@@ -14,9 +14,14 @@
 //!   restart the search.
 //!
 //! Each change is a [`Transition`] with its reason, logged as
-//! `SENF selection active=<old>-><new> obj=<o> reason=<r>`. A set is written
-//! west to east (by e, then n, then id), so the story's sets read `{west}`,
-//! `{west,east}`, `{east}` whatever order the SenEs set up in.
+//! `SENF selection active=<old>-><new> obj=<o> reason=<r>`, where a state is
+//! a set or `searching` (every SenE active, none decided). A set is written
+//! west to east (by e, then n, then id), so the story reads
+//! `active=searching->{west}` (track-confirmed), `{west}->{west,east}`
+//! (predicted-entry), `{west,east}->{east}` (exit) whatever order the SenEs
+//! set up in. A lost track reads `active=<set>->searching reason=track-lost`;
+//! the last active SenE expiring, `active=<set>->searching obj=-
+//! reason=sene-lost`. One line never has the same state on both sides.
 //!
 //! The SenEs are those SEN2 holds a live session for ([`Selection::set_senes`]).
 //! A SenE that sets up while senfd is searching is active at once; one that
@@ -29,8 +34,9 @@
 //! changes.
 //!
 //! SEN2 owns the [`Selection`] under its state lock ([`crate::sen2`]) and
-//! publishes each decided set to an [`ActiveSet`], which readers that may not
-//! take that lock use (validation's phase, nextgsim#469 C5b2c).
+//! publishes its state ([`Selection::state`]: a set, or `searching`) to an
+//! [`ActiveSet`], which readers that may not take that lock use (validation's
+//! phase, nextgsim#469 C5b2c).
 
 use crate::lock_order;
 use crate::tracker::linalg::V3;
@@ -44,6 +50,9 @@ pub const PREDICT_MS: u64 = 2_000;
 pub const SELECT_MARGIN_M: f64 = 5.0;
 /// How long a SenE that changed keeps its state, ms.
 pub const DWELL_MS: u64 = 2_000;
+/// The searching state in a transition line and the published set: every
+/// SenE is active, none decided.
+pub const SEARCHING: &str = "searching";
 
 /// A confirmed object as selection sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,7 +102,8 @@ impl Reason {
 /// One change of the active set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transition {
-    /// The sets before and after, rendered west to east (`{west,east}`).
+    /// The states before and after: a set rendered west to east
+    /// (`{west,east}`), or [`SEARCHING`].
     pub old: String,
     pub new: String,
     /// The object the change is for; none when the search restarts.
@@ -123,7 +133,8 @@ pub enum Mode {
     Static,
 }
 
-/// The active set as last decided, rendered west to east, for readers that
+/// Selection's state as last decided ([`Selection::state`]: a set rendered
+/// west to east, or [`SEARCHING`]; static mode always a set), for readers that
 /// may not take SEN2's state lock. Lock order: a leaf
 /// ([`lock_order::Rank::Selection`]): nothing is taken while it is held.
 #[derive(Debug, Default)]
@@ -211,7 +222,7 @@ impl Selection {
     /// an active SenE is gone.
     pub fn set_senes(&mut self, mut senes: Vec<SenE>) -> Vec<Transition> {
         sort_west_to_east(&mut senes);
-        let old = self.active_set();
+        let old = self.state();
         let ids: BTreeSet<String> = senes.iter().map(|s| s.id.clone()).collect();
         self.senes = senes;
         if self.mode == Mode::Static || self.searching {
@@ -235,7 +246,7 @@ impl Selection {
         }
         vec![Transition {
             old,
-            new: self.active_set(),
+            new: self.state(),
             object_id: None,
             reason: Reason::SeneLost,
         }]
@@ -259,6 +270,17 @@ impl Selection {
     /// The current active set, west to east.
     pub fn active_set(&self) -> String {
         self.render(&self.active)
+    }
+
+    /// The state as transition lines and the published set write it:
+    /// [`SEARCHING`] while dynamic selection searches (every SenE active
+    /// because none is decided), otherwise the active set.
+    pub fn state(&self) -> String {
+        if self.mode == Mode::Dynamic && self.searching {
+            SEARCHING.to_string()
+        } else {
+            self.active_set()
+        }
     }
 
     fn dwelling(&self, id: &str, now_ms: u64) -> bool {
@@ -317,14 +339,14 @@ impl Selection {
         let mut out = Vec::new();
         if targets.is_empty() {
             if !self.searching {
-                let old = self.active_set();
+                let old = self.state();
                 self.searching = true;
                 self.active = self.senes.iter().map(|s| s.id.clone()).collect();
                 self.changed_ms.clear();
                 self.holders.clear();
                 out.push(Transition {
                     old,
-                    new: self.active_set(),
+                    new: self.state(),
                     object_id: None,
                     reason: Reason::TrackLost,
                 });
@@ -348,7 +370,7 @@ impl Selection {
                     set.insert(s.id.clone());
                 }
             }
-            let old = self.active_set();
+            let old = self.state();
             self.searching = false;
             self.active = set;
             for s in &self.senes {
@@ -357,7 +379,7 @@ impl Selection {
             self.note_holders(targets);
             out.push(Transition {
                 old,
-                new: self.active_set(),
+                new: self.state(),
                 object_id: Some(targets[0].object_id),
                 reason: Reason::TrackConfirmed,
             });
@@ -380,13 +402,13 @@ impl Selection {
             if self.active.len() <= 1 {
                 break;
             }
-            let old = self.active_set();
+            let old = self.state();
             self.active.remove(&id);
             let obj = self.holders.remove(&id);
             self.changed_ms.insert(id, now_ms);
             out.push(Transition {
                 old,
-                new: self.active_set(),
+                new: self.state(),
                 object_id: obj,
                 reason: Reason::Exit,
             });
@@ -396,12 +418,12 @@ impl Selection {
             if self.active.contains(&id) || self.dwelling(&id, now_ms) {
                 continue;
             }
-            let old = self.active_set();
+            let old = self.state();
             self.active.insert(id.clone());
             self.changed_ms.insert(id, now_ms);
             out.push(Transition {
                 old,
-                new: self.active_set(),
+                new: self.state(),
                 object_id: Some(obj),
                 reason: Reason::PredictedEntry,
             });
@@ -459,6 +481,8 @@ mod tests {
                 vec![]
             };
             for tr in sel.update(t_ms, &targets) {
+                // A line never reads as a no-op (S3 and C8 pin these).
+                assert_ne!(tr.old, tr.new, "{}", tr.line());
                 out.push((t_ms, tr));
             }
         }
@@ -483,7 +507,7 @@ mod tests {
         assert_eq!(
             lines(&ts),
             [
-                "active={west,east}->{west} obj=42 reason=track-confirmed",
+                "active=searching->{west} obj=42 reason=track-confirmed",
                 "active={west}->{west,east} obj=42 reason=predicted-entry",
                 "active={west,east}->{east} obj=42 reason=exit",
             ]
@@ -568,7 +592,7 @@ mod tests {
         assert_eq!(lost.len(), 1);
         assert_eq!(
             lost[0].line(),
-            "active={west}->{west,east} obj=- reason=track-lost"
+            "active={west}->searching obj=- reason=track-lost"
         );
         assert!(sel.is_searching() && sel.is_active("east"));
     }
@@ -596,7 +620,7 @@ mod tests {
         let t = sel.update(0, &[far]);
         assert_eq!(
             t[0].line(),
-            "active={west,east}->{east} obj=42 reason=track-confirmed"
+            "active=searching->{east} obj=42 reason=track-confirmed"
         );
     }
 
@@ -716,7 +740,7 @@ mod tests {
         let t = sel.update(4_000, &[drone(4_000, 0.0)]);
         assert_eq!(
             t[0].line(),
-            "active={west,east}->{west} obj=42 reason=track-confirmed"
+            "active=searching->{west} obj=42 reason=track-confirmed"
         );
         // The same SenEs again, in another order: nothing changes, and the
         // dwell from the confirmation still holds.
@@ -780,7 +804,10 @@ mod tests {
         sel.update(100_000, &[drone(100_000, 0.0)]);
         assert_eq!(sel.active_set(), "{east}");
         let t = sel.set_senes(west_only);
-        assert_eq!(t[0].line(), "active={east}->{west} obj=- reason=sene-lost");
+        assert_eq!(
+            t[0].line(),
+            "active={east}->searching obj=- reason=sene-lost"
+        );
         assert!(sel.is_searching() && sel.selects("west") && sel.selects("any"));
         assert!(sel.changed_ms.is_empty() && sel.holders.is_empty());
     }
@@ -803,7 +830,7 @@ mod tests {
         let t = sel.update(4_050, &[drone(4_050, 0.0)]);
         assert_eq!(
             t[0].line(),
-            "active={far}->{far} obj=42 reason=track-confirmed"
+            "active=searching->{far} obj=42 reason=track-confirmed"
         );
     }
 
@@ -821,12 +848,21 @@ mod tests {
         assert_eq!(sel.mode(), Mode::Static);
     }
 
-    /// The published set is what [`Selection::active_set`] renders.
+    /// The published state is [`Selection::state`]: `searching` until a
+    /// decision, then the set; static mode publishes its set.
     #[test]
     fn the_active_set_publishes_the_rendered_set_469() {
         let p = ActiveSet::default();
         assert_eq!(p.get(), "");
-        p.set(Selection::new(Mode::Dynamic, senes()).active_set());
+        let mut sel = Selection::new(Mode::Dynamic, senes());
+        assert_eq!(sel.active_set(), "{west,east}");
+        p.set(sel.state());
+        assert_eq!(p.get(), SEARCHING);
+        sel.update(4_000, &[drone(4_000, 0.0)]);
+        p.set(sel.state());
+        assert_eq!(p.get(), "{west}");
+        // Static mode never searches in the published sense: always its set.
+        p.set(Selection::new(Mode::Static, senes()).state());
         assert_eq!(p.get(), "{west,east}");
     }
 }
