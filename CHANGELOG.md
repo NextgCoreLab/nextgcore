@@ -185,6 +185,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     requests that passed the strict schema: no UE identity, though each SenE's `seneId`, NCI and
     position are there. The files are never opened through a symlink or a FIFO (`O_NOFOLLOW`,
     `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
+- **senfd: the tracking arms of demo `d442a-senf-tracking`** (#2438 → PR #2509, part C4b of
+  NextgCoreLab/nextgsim#469). The demo's modes now change how senfd tracks; each arm logs
+  `Tracking: mode <arm> (a demo arm, not the story)` at start-up.
+  - `per-sene`: one tracker per SenE, with Object Ids from one counter, so the drone gets an Object
+    Id from each SenE that sees it.
+  - `hold`: `predictedLocation` is the current estimate, standing still.
+  - `one-of-one`: a track is confirmed on one detection instead of 3 of 4.
+  - `honest` and `static-selection` track as before.
+
+  The tracker also reports, per processed report, which detection each confirmed track took
+  (for nextgsim#451's HINT). Without the demo nothing changes.
 - **senfd: S-P reports carry the tracked objects** (#2438 → PR #2503, part C4b of
   NextgCoreLab/nextgsim#469).
   - **Origin:** a new key `senf.tracking.origin {lat, lon, height}` places the tracker's local

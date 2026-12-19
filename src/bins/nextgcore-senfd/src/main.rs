@@ -264,6 +264,21 @@ fn demo_capture_active() -> bool {
     }
 }
 
+/// How the tracker runs: the active `d442a-senf-tracking` mode's arm, or the
+/// story without the demo (nextgsim#469 C4b3).
+fn tracking_mode() -> Result<tracking::TrackingMode> {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    if let Some(mode) = nextgcore_demo::active_mode(sensing_demo::DEMO_KEY) {
+        return tracking::TrackingMode::from_demo_mode(mode).ok_or_else(|| {
+            anyhow::anyhow!(
+                "demo {} mode {mode} has no tracking mode",
+                sensing_demo::DEMO_KEY
+            )
+        });
+    }
+    Ok(tracking::TrackingMode::Honest)
+}
+
 /// nextgsim#469 C5: SenE selection is senfd's (TS 23.137 §5.2.2, dynamic);
 /// the d442a demo's `static-selection` mode, its control arm, keeps every SenE
 /// active instead.
@@ -322,8 +337,13 @@ async fn main() -> Result<()> {
     }
     // senfd's one clock: Nsenf, SEN2 and the tracker pipeline read it.
     let clock = nsenf::system_clock();
-    let tracking = Arc::new(tracking::Tracking::new(
+    let mode = tracking_mode()?;
+    if mode != tracking::TrackingMode::Honest {
+        log::warn!("Tracking: mode {mode:?} (a demo arm, not the story)");
+    }
+    let tracking = Arc::new(tracking::Tracking::with_mode(
         tracker::TrackerConfig::default(),
+        mode,
         clock.clone(),
     ));
     // nextgsim#469 C4b2: the tracking frame's origin; reports carry objects

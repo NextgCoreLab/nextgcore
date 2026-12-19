@@ -545,6 +545,31 @@ fn one_of_one_reports_more_ghosts() {
     assert_eq!(loose.one_of_one, loose.replays, "{}", loose.summary());
 }
 
+/// The `per-sene` arm (plan §8, C4b3): one tracker per SenE, so the drone
+/// gets an Object Id from each SenE, and each of the two is truth-associated
+/// (it matches truth for at least M epochs), the arm's positive signature.
+#[test]
+fn per_sene_gives_the_drone_two_truth_associated_object_ids() {
+    // At 1 s and at the live 100 ms period the demo runs at.
+    for (mut cfg, seeds) in [
+        (ReplayConfig::story(), 7000..7100),
+        (ReplayConfig::story_live(), 7100..7130),
+    ] {
+        cfg.tracking = crate::tracking::TrackingMode::PerSene;
+        for seed in seeds {
+            let r = run(&cfg, seed);
+            let a = truth_association(&r.epochs, TRUTH_ASSOCIATION_M);
+            assert_eq!(
+                a.associated.len(),
+                2,
+                "{} ms, seed {seed}: {:?}",
+                cfg.report_period_ms,
+                a.associated
+            );
+        }
+    }
+}
+
 /// The calibration (plan §7 items 5, 6 and 16): 10 000 replays per mode. Run
 /// it with `cargo test -p nextgcore-senfd --release --bin nextgcore-senfd
 /// tracker::replay::tests::calibration -- --ignored --nocapture`; its output
