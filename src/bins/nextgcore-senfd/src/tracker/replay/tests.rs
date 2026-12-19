@@ -247,6 +247,27 @@ fn echo_source_velocity_window_and_timeout() {
     assert!(src.scene_at(T0 + 5_001 + SOURCE_TIMEOUT_MS).is_empty());
 }
 
+/// The SenEs stand where the demo's configs put them, in whole metres
+/// (team-lead, 2026-12-19); the calibrations hold for these positions.
+#[test]
+fn story_senes_are_the_demo_positions() {
+    let at: Vec<(String, V3)> = story_senes()
+        .into_iter()
+        .map(|s| (s.sene.id, s.sene.position_enu_m))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("gnb-west".to_string(), [0.0, 22.0, 10.0]),
+            ("gnb-east".to_string(), [120.0, -22.0, 10.0]),
+        ]
+    );
+    let live = ReplayConfig::story_live();
+    assert_eq!(live.report_period_ms, crate::sen2::ACTIVE_PERIOD_MS);
+    assert_eq!(live.report_period_ms, 100);
+    assert_eq!(ReplayConfig::story().report_period_ms, 1_000);
+}
+
 #[test]
 fn story_truth_hovers_moves_and_stops() {
     assert_eq!(story_truth(0), [15.0, 0.0, 30.0]);
@@ -524,6 +545,31 @@ fn one_of_one_reports_more_ghosts() {
     assert_eq!(loose.one_of_one, loose.replays, "{}", loose.summary());
 }
 
+/// The `per-sene` arm (plan §8, C4b3): one tracker per SenE, so the drone
+/// gets an Object Id from each SenE, and each of the two is truth-associated
+/// (it matches truth for at least M epochs), the arm's positive signature.
+#[test]
+fn per_sene_gives_the_drone_two_truth_associated_object_ids() {
+    // At 1 s and at the live 100 ms period the demo runs at.
+    for (mut cfg, seeds) in [
+        (ReplayConfig::story(), 7000..7100),
+        (ReplayConfig::story_live(), 7100..7130),
+    ] {
+        cfg.tracking = crate::tracking::TrackingMode::PerSene;
+        for seed in seeds {
+            let r = run(&cfg, seed);
+            let a = truth_association(&r.epochs, TRUTH_ASSOCIATION_M);
+            assert_eq!(
+                a.associated.len(),
+                2,
+                "{} ms, seed {seed}: {:?}",
+                cfg.report_period_ms,
+                a.associated
+            );
+        }
+    }
+}
+
 /// The calibration (plan §7 items 5, 6 and 16): 10 000 replays per mode. Run
 /// it with `cargo test -p nextgcore-senfd --release --bin nextgcore-senfd
 /// tracker::replay::tests::calibration -- --ignored --nocapture`; its output
@@ -560,6 +606,118 @@ fn calibration() {
         "{}",
         honest.summary()
     );
+}
+
+/// `cfg` at SEN2's live ACTIVE period (100 ms), as the demo runs.
+fn live(mut cfg: ReplayConfig) -> ReplayConfig {
+    cfg.report_period_ms = ReplayConfig::story_live().report_period_ms;
+    cfg
+}
+
+/// The control arms' signatures at the live period (team-lead, 2026-12-19),
+/// which the demo's checks (S3's scorer, C8's analyzer) must expect; `honest`
+/// ran on the same period.
+/// - `biased` gnb-east: still one Object Id; the {east} phase's horizontal
+///   accuracy collapses.
+/// - `overconfident` gnb-east: its too-small covariance pulls the track off
+///   the drone, so most replays *split* the drone into several Object Ids
+///   (at 1 s, every replay kept one); the {east} coverage collapses.
+/// - `one-of-one`: more ghosts than the honest maximum in every replay; a
+///   few replays split the drone too.
+fn assert_live_controls(honest: &Tally, biased: &Tally, over: &Tally, loose: &Tally) {
+    assert_eq!(biased.one_of_one, biased.replays, "{}", biased.summary());
+    assert!(biased.phase_rate(2, 2) < 0.5, "{}", biased.summary());
+
+    assert!(over.several * 2 >= over.replays, "{}", over.summary());
+    assert!(over.phase_rate(2, 1) < 0.8, "{}", over.summary());
+
+    let above: u32 = loose.ghost_hist[honest.ghosts_max + 1..].iter().sum();
+    assert_eq!(above, loose.replays, "{}", loose.summary());
+    assert!(
+        loose.ghosts > 10 * honest.ghosts.max(1),
+        "{}",
+        loose.summary()
+    );
+}
+
+/// The CI smoke at the live period: fewer replays than the 1 s smoke, each
+/// with ten times the reports. [`calibration_live`] is the evidence.
+#[test]
+fn live_period_smoke() {
+    let honest = tally(&ReplayConfig::story_live(), 5000..5100);
+    eprintln!("live honest smoke: {}", honest.summary());
+    // At 100 ms a few honest replays split the drone (2 in 10 000 in
+    // `calibration_live`, 1 of these 100): a track is deleted after
+    // `max_misses` reports, 0.4 s here against 4 s at 1 s (#2504, kept for
+    // the demo by team-lead's decision of 2026-12-19). So this smoke
+    // allows one, and leaves M to the calibration (a split's second Object Id
+    // counts as a truth-matched ghost).
+    assert!(
+        honest.one_of_one + 1 >= honest.replays,
+        "{}",
+        honest.summary()
+    );
+    assert_eq!(
+        honest.drone_updates[1] + honest.drone_updates[2],
+        0,
+        "the drone took a ghost or a false alarm: {}",
+        honest.summary()
+    );
+    for ph in 0..3 {
+        assert!(
+            honest.phase_rate(ph, 2) > 0.9,
+            "{}: {}",
+            PHASES[ph],
+            honest.summary()
+        );
+    }
+    assert!(
+        (0.94..=0.97).contains(&honest.cov95()),
+        "{}",
+        honest.summary()
+    );
+    let biased = tally(&live(with_mode(Mode::Biased)), 5100..5150);
+    let over = tally(&live(with_mode(Mode::Overconfident)), 5150..5200);
+    let loose = tally(&live(one_of_one_mode()), 5000..5050);
+    eprintln!(
+        "live biased smoke: {}\nlive overconfident smoke: {}\nlive one-of-one smoke: {}",
+        biased.summary(),
+        over.summary(),
+        loose.summary()
+    );
+    assert_live_controls(&honest, &biased, &over, &loose);
+}
+
+/// The calibration at SEN2's live ACTIVE period (100 ms), the one the demo
+/// runs at: 10 000 honest replays (the coverage and the ghost bound), and
+/// 1 000 per control arm (their signatures). Run it with `cargo test -p
+/// nextgcore-senfd --release --bin nextgcore-senfd
+/// tracker::replay::tests::calibration_live -- --ignored --nocapture`.
+#[test]
+#[ignore = "13 000 replays at 100 ms: run by hand, in release"]
+fn calibration_live() {
+    let honest = tally(&ReplayConfig::story_live(), 0..10_000);
+    eprintln!("calibration live honest: {}", honest.summary());
+    let biased = tally(&live(with_mode(Mode::Biased)), 100_000..101_000);
+    eprintln!("calibration live Biased: {}", biased.summary());
+    let over = tally(&live(with_mode(Mode::Overconfident)), 200_000..201_000);
+    eprintln!("calibration live Overconfident: {}", over.summary());
+    let loose = tally(&live(one_of_one_mode()), 300_000..301_000);
+    eprintln!("calibration live one-of-one: {}", loose.summary());
+    // The 1 s calibration's bars: at 100 ms a few honest replays (2 in
+    // 10 000) split the drone, within the 3 allowed.
+    assert!(honest.one_of_one >= 9_997, "{}", honest.summary());
+    assert!(
+        honest.m_for(3) <= TRUTH_ASSOCIATION_M,
+        "{}",
+        honest.summary()
+    );
+    assert!(
+        (0.94..=0.96).contains(&honest.cov95()),
+        "{}",
+        honest.summary()
+    );
+    assert_live_controls(&honest, &biased, &over, &loose);
 }
 
 /// The update tags are real: under `one-of-one` with many ghosts, ghost

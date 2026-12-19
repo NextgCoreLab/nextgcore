@@ -218,6 +218,35 @@ pub struct SdfRule {
     pub mbr_dl_bps: u64,
 }
 
+/// The INFO line for `rule` at the UPF: `verb` is `Requesting` (before the PFCP
+/// request), `Installed` or `Changed` (after the UPF accepted it). `upf_seid` is the
+/// UPF's SEID in upfd's own `{:#x}` form, so that this line and upfd's `Installed N
+/// QERs for SEID=…` name one session alike (#2508); `None` before an establishment,
+/// when the UPF has not given it yet.
+pub(crate) fn rule_line(
+    verb: &str,
+    rule: &SdfRule,
+    sm_context_ref: &str,
+    upf_seid: Option<u64>,
+) -> String {
+    let seid = upf_seid.map_or_else(String::new, |s| format!(" (SEID={s:#x})"));
+    format!(
+        "{verb} PCF PCC rule {} on ref={sm_context_ref}{seid}: DL SDF PDRs {:?} at \
+         precedence {}, QER {} MBR UL/DL={}/{} bps",
+        rule.rule_id,
+        rule.dl_pdr_ids,
+        rule.precedence,
+        rule.qer_id,
+        rule.mbr_ul_bps,
+        rule.mbr_dl_bps
+    )
+}
+
+/// The INFO line for a rule the UPF removed, after it accepted the removal (#2508).
+pub(crate) fn removed_line(rule_id: &str, sm_context_ref: &str, upf_seid: u64) -> String {
+    format!("Removed PCF PCC rule {rule_id} on ref={sm_context_ref} (SEID={upf_seid:#x})")
+}
+
 /// A PCC rule of the decision this SMF does not enforce, and the TS 29.512
 /// `FailureCode` it is reported with (#2315 review R2 m6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,6 +494,54 @@ impl SdfUpdate {
             remove_qer_ids: self.remove_qer_ids.clone(),
             ..Default::default()
         }
+    }
+
+    /// The rules enforced before whose MBR, flow descriptions or precedence change:
+    /// those [`Self::rules`] holds that are neither new (a Create QER) nor untouched.
+    pub(crate) fn changed(&self) -> Vec<&SdfRule> {
+        self.rules
+            .iter()
+            .filter(|r| !self.create_qers.iter().any(|c| c.rule_id == r.rule_id))
+            .filter(|r| {
+                self.update_qers.iter().any(|u| u.rule_id == r.rule_id)
+                    || self.create_pdrs.iter().any(|c| c.rule_id == r.rule_id)
+            })
+            .collect()
+    }
+
+    /// The INFO lines of this update on the session of `upf_seid` (#2508): those
+    /// logged before the PFCP Session Modification is sent (`Requesting`, one per rule
+    /// to install or change), and those logged once the UPF accepted it (`Installed`,
+    /// `Changed`, `Removed`).
+    pub(crate) fn log_lines(
+        &self,
+        sm_context_ref: &str,
+        upf_seid: u64,
+    ) -> (Vec<String>, Vec<String>) {
+        let changed = self.changed();
+        let seid = Some(upf_seid);
+        let before = self
+            .create_qers
+            .iter()
+            .chain(changed.iter().copied())
+            .map(|r| rule_line("Requesting", r, sm_context_ref, seid))
+            .collect();
+        let after = self
+            .create_qers
+            .iter()
+            .map(|r| rule_line("Installed", r, sm_context_ref, seid))
+            .chain(
+                changed
+                    .iter()
+                    .map(|r| rule_line("Changed", r, sm_context_ref, seid)),
+            )
+            .chain(
+                self.removed
+                    .iter()
+                    .map(|id| removed_line(id, sm_context_ref, upf_seid)),
+            )
+            .collect();
+        (before, after)
     }
 
     /// The rules the UPF was to install (not enforced before: a Create QER), and those
@@ -1396,6 +1473,117 @@ mod tests {
         assert_eq!(u.remove_pdr_ids, vec![0x201, 0x202, 0x203, 0x204]);
         assert_eq!(u.remove_qer_ids, vec![0x203]);
         assert_eq!(u.removed, vec!["D".to_string()]);
+    }
+
+    /// #2508: the rules an update changes are the held ones with a new MBR, flow
+    /// descriptions or precedence; not a new rule, a gone one or an untouched one.
+    #[test]
+    fn the_changed_rules_are_the_held_ones_with_a_new_mbr_flow_or_precedence_2508() {
+        let installed = vec![
+            rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
+            rule("B", 102, &[B], (1, 20), &[0x201], 0x201),
+            rule("C", 103, &[C], (1, 30), &[0x202], 0x202),
+            rule("D", 104, &[AF], (1, 40), &[0x203], 0x203),
+            rule("F", 106, &[C], (1, 60), &[0x204], 0x204),
+        ];
+        let planned = vec![
+            rule("A", 101, &[AF], (1, 5), &[], 0),
+            rule("B", 102, &[B, C], (1, 20), &[], 0),
+            rule("C", 110, &[C], (1, 30), &[], 0),
+            rule("E", 105, &[AF], (2, 50), &[], 0),
+            rule("F", 106, &[C], (1, 60), &[], 0),
+        ];
+        let u = update(&installed, &Unconfirmed::default(), planned);
+        let changed: Vec<&str> = u.changed().iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(changed, ["A", "B", "C"]);
+        let created: Vec<&str> = u.create_qers.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(created, ["E"]);
+
+        // Before the send, one Requesting line per rule to install or change; once
+        // the UPF accepted it, Installed, Changed and Removed: all on its SEID.
+        let (before, after) = u.log_lines("9", 0x2);
+        let head = |l: &String| l.split(':').next().unwrap_or_default().to_string();
+        assert_eq!(
+            before.iter().map(head).collect::<Vec<_>>(),
+            [
+                "Requesting PCF PCC rule E on ref=9 (SEID=0x2)",
+                "Requesting PCF PCC rule A on ref=9 (SEID=0x2)",
+                "Requesting PCF PCC rule B on ref=9 (SEID=0x2)",
+                "Requesting PCF PCC rule C on ref=9 (SEID=0x2)",
+            ]
+        );
+        assert_eq!(
+            after.iter().map(head).collect::<Vec<_>>(),
+            [
+                "Installed PCF PCC rule E on ref=9 (SEID=0x2)",
+                "Changed PCF PCC rule A on ref=9 (SEID=0x2)",
+                "Changed PCF PCC rule B on ref=9 (SEID=0x2)",
+                "Changed PCF PCC rule C on ref=9 (SEID=0x2)",
+                "Removed PCF PCC rule D on ref=9 (SEID=0x2)",
+            ]
+        );
+        assert_eq!(
+            after[0],
+            "Installed PCF PCC rule E on ref=9 (SEID=0x2): DL SDF PDRs [520] at precedence \
+             105, QER 517 MBR UL/DL=2000000/50000000 bps"
+        );
+    }
+
+    /// #2508: the PCC rule lines name the UPF's SEID in upfd's `{:#x}` form, so the
+    /// SEID of smfd's line is the one in upfd's `Installed N QERs for SEID=…`.
+    #[test]
+    fn the_rule_lines_name_the_upf_seid_as_upfd_does_2508() {
+        let r = rule("PccRule-af-1-7-1", 101, &[AF], (0, 1), &[0x200], 0x200);
+        let upfd = format!("Installed 1 QERs for SEID={:#x}", 0x2u64);
+        assert_eq!(
+            rule_line("Installed", &r, "7", Some(2)),
+            "Installed PCF PCC rule PccRule-af-1-7-1 on ref=7 (SEID=0x2): DL SDF PDRs [512] \
+             at precedence 101, QER 512 MBR UL/DL=0/1000000 bps"
+        );
+        assert!(upfd.ends_with("SEID=0x2"));
+        assert_eq!(
+            rule_line("Requesting", &r, "7", Some(0x1_0000_0000_0002)),
+            "Requesting PCF PCC rule PccRule-af-1-7-1 on ref=7 (SEID=0x1000000000002): DL SDF \
+             PDRs [512] at precedence 101, QER 512 MBR UL/DL=0/1000000 bps"
+        );
+        // Before an establishment the UPF has given no SEID: none is named.
+        assert_eq!(
+            rule_line("Requesting", &r, "7", None),
+            "Requesting PCF PCC rule PccRule-af-1-7-1 on ref=7: DL SDF PDRs [512] at \
+             precedence 101, QER 512 MBR UL/DL=0/1000000 bps"
+        );
+        assert_eq!(
+            removed_line("PccRule-af-1-7-1", "7", 2),
+            "Removed PCF PCC rule PccRule-af-1-7-1 on ref=7 (SEID=0x2)"
+        );
+    }
+
+    /// #2508: no smfd log prints a SEID zero-padded (`0x0000000000000002`), which
+    /// never matches upfd's `0x2` for the same session.
+    #[test]
+    fn no_smfd_source_formats_a_zero_padded_seid_2508() {
+        let needle = concat!(":01", "6x}");
+        let mut hits = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("read source");
+                    for (n, line) in text.lines().enumerate() {
+                        if line.contains(needle) {
+                            hits.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "zero-padded SEID formats: {hits:?}");
     }
 
     /// The IDs a removal freed are taken again by a later decision, so they stay

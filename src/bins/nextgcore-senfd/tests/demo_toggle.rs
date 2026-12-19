@@ -11,6 +11,10 @@ use common::{start, start_fails, READY};
 
 const BANNER: &str = "DEMO MODE ACTIVE";
 
+/// The tracking frame's origin, which the demo requires (nextgsim#469 C4b2).
+#[cfg(feature = "demo-d442a-senf-tracking")]
+const ORIGIN: &str = "  tracking:\n    origin: {lat: 37.5665, lon: 126.978}\n";
+
 #[test]
 fn off_three_ways_senfd_runs_with_no_banner() {
     let mut offs = vec![("none", "senf: {}\n"), ("kill", "demo: {enabled: false}\n")];
@@ -34,12 +38,66 @@ fn off_three_ways_senfd_runs_with_no_banner() {
 fn on_senfd_logs_the_banner_with_its_mode() {
     let nf = start(
         "senfd-on",
-        "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: per-sene}}\n",
+        &format!(
+            "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: per-sene}}}}\n"
+        ),
     );
     let log = nf.log();
     assert!(
         log.contains("DEMO MODE ACTIVE: d442a-senf-tracking=per-sene"),
         "{log}"
+    );
+    assert!(
+        log.contains("Nsenf: reports carry tracked objects"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Tracking: mode PerSene (a demo arm, not the story)"),
+        "{log}"
+    );
+}
+
+/// nextgsim#469 C4b3: each arm that changes the tracker says so at start-up;
+/// the story and `static-selection` (selection's arm) track as the story.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn each_tracking_arm_is_announced_and_the_story_is_not() {
+    for (mode, line) in [
+        ("hold", Some("Tracking: mode Hold")),
+        ("one-of-one", Some("Tracking: mode OneOfOne")),
+        ("static-selection", None),
+        ("honest", None),
+    ] {
+        let nf = start(
+            &format!("senfd-arm-{mode}"),
+            &format!(
+                "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: {mode}}}}}\n"
+            ),
+        );
+        let log = nf.log();
+        assert!(
+            log.contains(&format!("DEMO MODE ACTIVE: d442a-senf-tracking={mode}")),
+            "{mode}: {log}"
+        );
+        match line {
+            Some(l) => assert!(log.contains(l), "{mode}: {log}"),
+            None => assert!(!log.contains("Tracking: mode"), "{mode}: {log}"),
+        }
+    }
+}
+
+/// nextgsim#469 C4b2: the demo's reports need objects, so without
+/// `senf.tracking.origin` start-up fails, naming the key.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn on_without_an_origin_senfd_refuses_to_start() {
+    let stderr = start_fails(
+        "senfd-on-no-origin",
+        "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}}\n",
+    );
+    assert!(
+        stderr.contains("senf.tracking.origin is required while demo d442a-senf-tracking"),
+        "{stderr}"
     );
 }
 
@@ -85,7 +143,7 @@ fn the_sen2_capture_is_opened_only_for_the_active_demo() {
     {
         use std::os::unix::fs::PermissionsExt as _;
         let yaml = format!(
-            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            "{}{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
             senf("on")
         );
         let nf = start("senfd-capture-on", &yaml);
@@ -100,7 +158,7 @@ fn the_sen2_capture_is_opened_only_for_the_active_demo() {
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&victim, path("link")).unwrap();
         let yaml = format!(
-            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            "{}{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
             senf("link")
         );
         let stderr = start_fails("senfd-capture-link", &yaml);
@@ -135,18 +193,23 @@ fn a_bogus_demo_block_fails_start_up() {
 #[cfg(feature = "demo-d442s-sense-to-connect")]
 #[test]
 fn d442s_is_announced_with_d442a_and_refused_without_it() {
-    let on = "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}, \
-              d442s-sense-to-connect: {enabled: true, mode: no-hints}}\n";
-    let log = start("senfd-d442s-on", on).log();
+    // C4b2: d442a needs the tracking origin.
+    let on = format!(
+        "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}, \
+         d442s-sense-to-connect: {{enabled: true, mode: no-hints}}}}\n"
+    );
+    let log = start("senfd-d442s-on", &on).log();
     assert!(
         log.contains(
             "DEMO MODE ACTIVE: d442a-senf-tracking=honest,d442s-sense-to-connect=no-hints"
         ),
         "{log}"
     );
-    let own_off = "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}, \
-                   d442s-sense-to-connect: {enabled: false, mode: hints}}\n";
-    let log = start("senfd-d442s-off", own_off).log();
+    let own_off = format!(
+        "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}, \
+         d442s-sense-to-connect: {{enabled: false, mode: hints}}}}\n"
+    );
+    let log = start("senfd-d442s-off", &own_off).log();
     assert!(log.contains(READY), "{log}");
     assert!(
         log.contains("DEMO MODE ACTIVE: d442a-senf-tracking=honest") && !log.contains("d442s"),

@@ -132,8 +132,8 @@ def build(arm):
 
     # The downlink at 280 s.
     f["smf"].append(core(-310, "smfd", "NextGCore SMF v0.1.0 starting..."))
-    f["smf"].append(core(280.10, "smfd", "PFCP Session Report Request: SEID=0x0000000000000002, seq=7, peer=10.0.4.17:8805"))
-    f["smf"].append(core(280.11, "smfd", "PFCP Session Report Response sent: SEID=0x0000000000000002, seq=7, peer=10.0.4.17:8805"))
+    f["smf"].append(core(280.10, "smfd", "PFCP Session Report Request: SEID=0x2, seq=7, peer=10.0.4.17:8805"))
+    f["smf"].append(core(280.11, "smfd", "PFCP Session Report Response sent: SEID=0x2, seq=7, peer=10.0.4.17:8805"))
     third = {"registration-area": "registration-area", "off": None}.get(arm, "nwdaf")
     if arm == "nwdaf-mobility" or extra == "queried":
         amfn(280.13, "NWDAF UE mobility: ue=%s predicted=(999-70, 0x000000020) confidence=75%%" % SUPI)

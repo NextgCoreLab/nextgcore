@@ -10,7 +10,10 @@
 //!   canonical order, and runs the tracker over them. It logs each Object Id
 //!   that is confirmed or lost: `track obj=<id> confirmed` / `lost` (plan §8,
 //!   Act 1).
-//! - Nsenf reads the confirmed objects through [`Tracking::objects`] (C4b).
+//! - Nsenf reads each S-P report's objects, now and predicted, through
+//!   [`Tracking::report`] (C4b2); selection (C5b) reads [`Tracking::objects`].
+//! - The demo's arms change how it tracks ([`TrackingMode`], C4b3): one
+//!   tracker per SenE, no prediction, or confirmation on one detection.
 //!
 //! - With demo d442s (nextgsim#451) it also holds each object's rolling
 //!   validation verdict ([`Tracking::record_epoch`], [`Tracking::verdict`]),
@@ -27,13 +30,168 @@ use crate::mobility_hint::{self, Association, HintSenE, Queued};
 use crate::nsenf::Clock;
 use crate::rolling::RollingVerdicts;
 use crate::tracker::reorder::{Push, ReorderBuffer};
-use crate::tracker::{ObjectEstimate, Report, ReportOutcome, Tracker, TrackerConfig};
+use crate::tracker::{
+    object_ids, ObjectEstimate, ObjectIds, Report, ReportOutcome, Tracker, TrackerConfig,
+    TrackerStats,
+};
 use crate::validation::{MatchedEpoch, Verdict};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
+
+/// How far ahead an S-P report's `predictedLocation` is (plan §5 item 7: +5 s,
+/// non-normative).
+pub const PREDICTION_MS: u64 = 5_000;
+
+/// One object of an S-P report (C4b2), and what the per-Notify hook sees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReportedObject {
+    /// The track at the report time: `location`, `velocity`, `detectionTime`.
+    pub estimate: ObjectEstimate,
+    /// The same track [`PREDICTION_MS`] later, by the constant-velocity model
+    /// with its covariance grown: `predictedLocation`.
+    pub predicted: ObjectEstimate,
+}
+
+/// How senfd tracks: the story, or one of demo `d442a-senf-tracking`'s arms
+/// (plan §5 "Toggle"; C4b3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingMode {
+    /// One tracker over every SenE: the drone keeps one Object Id across the
+    /// handover between SenEs.
+    Honest,
+    /// One tracker per SenE, sharing one Object Id counter: the drone gets an
+    /// Object Id from each SenE that sees it (the arm's signature: two Object
+    /// Ids, each truth-associated).
+    PerSene,
+    /// No prediction: `predictedLocation` is the current estimate, held still
+    /// (the arm fails C5's prediction check).
+    Hold,
+    /// Confirm a track on one detection instead of 3 of 4 (the arm reports
+    /// more ghosts than the honest bound).
+    OneOfOne,
+}
+
+impl TrackingMode {
+    /// The mode for a demo mode name. `static-selection` tracks as the story
+    /// does (its change is selection's, C5); an unknown name is `None` (the
+    /// demo registry refuses it at start-up first).
+    pub fn from_demo_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "honest" | "static-selection" => Some(Self::Honest),
+            "per-sene" => Some(Self::PerSene),
+            "hold" => Some(Self::Hold),
+            "one-of-one" => Some(Self::OneOfOne),
+            _ => None,
+        }
+    }
+
+    /// `cfg` as this mode runs it.
+    pub fn tracker_config(self, cfg: TrackerConfig) -> TrackerConfig {
+        match self {
+            Self::OneOfOne => TrackerConfig {
+                confirm_hits: 1,
+                confirm_window: 1,
+                ..cfg
+            },
+            _ => cfg,
+        }
+    }
+}
+
+/// The trackers behind the reorder buffer (the C4 replays run the same).
+#[derive(Debug)]
+pub(crate) enum Trackers {
+    One(Tracker),
+    /// One per seneId, made on its first report; all share `ids`.
+    PerSene {
+        cfg: TrackerConfig,
+        ids: ObjectIds,
+        by_sene: BTreeMap<String, Tracker>,
+    },
+}
+
+impl Trackers {
+    /// The trackers `mode` runs, `cfg` adjusted by the mode.
+    pub(crate) fn new(cfg: TrackerConfig, mode: TrackingMode) -> Self {
+        let cfg = mode.tracker_config(cfg);
+        match mode {
+            TrackingMode::PerSene => Self::PerSene {
+                cfg,
+                ids: object_ids(),
+                by_sene: BTreeMap::new(),
+            },
+            _ => Self::One(Tracker::new(cfg)),
+        }
+    }
+
+    pub(crate) fn process(&mut self, report: &Report) -> ReportOutcome {
+        match self {
+            Self::One(t) => t.process(report),
+            Self::PerSene { cfg, ids, by_sene } => by_sene
+                .entry(report.sene.id.clone())
+                .or_insert_with(|| Tracker::with_ids(*cfg, ids.clone()))
+                .process(report),
+        }
+    }
+
+    fn each(&self) -> Box<dyn Iterator<Item = &Tracker> + '_> {
+        match self {
+            Self::One(t) => Box::new(std::iter::once(t)),
+            Self::PerSene { by_sene, .. } => Box::new(by_sene.values()),
+        }
+    }
+
+    /// The last report's updates of the tracker that processed `sene_id`'s
+    /// reports (see [`Tracker::last_updates`]).
+    #[cfg(test)]
+    pub(crate) fn last_updates(&self, sene_id: &str) -> &[(Option<u64>, usize)] {
+        match self {
+            Self::One(t) => t.last_updates(),
+            Self::PerSene { by_sene, .. } => by_sene.get(sene_id).map_or(&[], |t| t.last_updates()),
+        }
+    }
+
+    /// Object `object_id` at `t_ms`, from the tracker that holds it
+    /// (nextgsim#451's crossing search).
+    pub(crate) fn object(&self, object_id: u64, t_ms: u64) -> Option<ObjectEstimate> {
+        self.each().find_map(|t| t.object(object_id, t_ms))
+    }
+
+    /// Every confirmed object at `t_ms`, in Object Id order.
+    pub(crate) fn objects(&self, t_ms: u64) -> Vec<ObjectEstimate> {
+        let mut out: Vec<ObjectEstimate> = self.each().flat_map(|t| t.objects(t_ms)).collect();
+        out.sort_by_key(|o| o.object_id);
+        out
+    }
+
+    pub(crate) fn stats(&self) -> TrackerStats {
+        let mut sum = TrackerStats::default();
+        for t in self.each() {
+            sum += t.stats();
+        }
+        sum
+    }
+
+    fn track_count(&self) -> usize {
+        self.each().map(Tracker::track_count).sum()
+    }
+}
 
 pub(crate) struct Pipeline {
     reorder: ReorderBuffer,
-    tracker: Tracker,
+    trackers: Trackers,
+}
+
+/// One report the tracker processed in a [`Tracking::tick`], and what it
+/// changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedReport {
+    pub sene_id: String,
+    pub seq: u64,
+    /// The report's `tMs`: the time its detections, and the estimates of the
+    /// tracks they updated, are at.
+    pub t_ms: u64,
+    pub outcome: ReportOutcome,
 }
 
 pub struct Tracking {
@@ -46,6 +204,17 @@ pub struct Tracking {
     /// ([`Tracking::with_verdicts`]): otherwise nothing is held. Lock order:
     /// after `inner`.
     verdicts: Option<Mutex<RollingVerdicts>>,
+    mode: TrackingMode,
+}
+
+/// The `hold` arm's prediction: the estimate where it is now, stamped
+/// [`PREDICTION_MS`] later, standing still, with its covariance not grown.
+fn held(estimate: &ObjectEstimate) -> ObjectEstimate {
+    ObjectEstimate {
+        t_ms: estimate.t_ms.saturating_add(PREDICTION_MS),
+        velocity_enu_mps: [0.0; 3],
+        ..*estimate
+    }
 }
 
 /// senfd's clock (ms since the epoch, `i64`) as the tracker's `u64`; a clock
@@ -57,14 +226,25 @@ pub fn clock_ms(now_ms: i64) -> u64 {
 impl Tracking {
     /// The pipeline, with `clock` the one SEN2 and Nsenf read.
     pub fn new(cfg: TrackerConfig, clock: Clock) -> Self {
+        Self::with_mode(cfg, TrackingMode::Honest, clock)
+    }
+
+    /// The pipeline in `mode`; `cfg` is the story's tracker configuration,
+    /// which the mode adjusts.
+    pub fn with_mode(cfg: TrackerConfig, mode: TrackingMode, clock: Clock) -> Self {
         Self {
             inner: Mutex::new(Pipeline {
                 reorder: ReorderBuffer::new(),
-                tracker: Tracker::new(cfg),
+                trackers: Trackers::new(cfg, mode),
             }),
             clock,
+            mode,
             verdicts: None,
         }
+    }
+
+    pub fn mode(&self) -> TrackingMode {
+        self.mode
     }
 
     /// Keep each object's rolling verdict (demo d442s, nextgsim#451).
@@ -111,7 +291,7 @@ impl Tracking {
             return Vec::new();
         }
         let p = self.inner();
-        mobility_hint::compute(senes, reports, now_ms, |id, t| p.tracker.object(id, t))
+        mobility_hint::compute(senes, reports, now_ms, |id, t| p.trackers.object(id, t))
     }
 
     pub(crate) fn inner(&self) -> lock_order::Ordered<'_, Pipeline> {
@@ -136,36 +316,75 @@ impl Tracking {
         push
     }
 
-    /// Release the reports that are due now and track them; returns the
-    /// Object Ids confirmed and lost, in order.
-    pub fn tick(&self) -> ReportOutcome {
+    /// Release the reports that are due now and track them; returns each
+    /// processed report with what it changed, in processing order. The
+    /// caller reads it after the lock is released (nextgsim#451's HINT takes
+    /// SEN2's state for it, which ranks before this lock).
+    pub fn tick(&self) -> Vec<ProcessedReport> {
         let now_ms = self.now();
         let mut p = self.inner();
-        let mut all = ReportOutcome::default();
+        let mut out = Vec::new();
         for report in p.reorder.release(now_ms) {
-            let outcome = p.tracker.process(&report);
+            let outcome = p.trackers.process(&report);
             for id in &outcome.confirmed {
                 log::info!("track obj={id} confirmed (seneId {})", report.sene.id);
             }
             for id in &outcome.lost {
                 log::info!("track obj={id} lost");
             }
-            all.confirmed.extend(outcome.confirmed);
-            all.lost.extend(outcome.lost);
+            out.push(ProcessedReport {
+                sene_id: report.sene.id,
+                seq: report.seq,
+                t_ms: report.t_ms,
+                outcome,
+            });
         }
         drop(p);
         if let Some(mut v) = self.verdicts() {
-            for id in &all.lost {
+            for id in out.iter().flat_map(|r| &r.outcome.lost) {
                 v.forget(*id);
             }
         }
-        all
+        out
     }
 
-    /// The confirmed objects at `t_ms` (Nsenf's `objects`, C4b).
-    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C4b reads it from Nsenf
+    /// The confirmed objects at `t_ms`, for selection (C5b).
+    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b's selection reads it
     pub fn objects(&self, t_ms: u64) -> Vec<ObjectEstimate> {
-        self.inner().tracker.objects(t_ms)
+        self.inner().trackers.objects(t_ms)
+    }
+
+    /// What an S-P report carries (C4b2): every confirmed object at `t_ms`,
+    /// with the same track predicted [`PREDICTION_MS`] ahead, in Object Id
+    /// order. One lock for both, so the two lists hold the same tracks.
+    ///
+    /// Taken with no other senfd lock held, Nsenf's subscriptions included
+    /// (team-lead, C4b2): a debug build panics otherwise.
+    pub fn report(&self, t_ms: u64) -> Vec<ReportedObject> {
+        lock_order::assert_none_held("Tracking::report");
+        let p = self.inner();
+        let now = p.trackers.objects(t_ms);
+        if self.mode == TrackingMode::Hold {
+            return now
+                .into_iter()
+                .map(|estimate| ReportedObject {
+                    estimate,
+                    predicted: held(&estimate),
+                })
+                .collect();
+        }
+        let ahead = p.trackers.objects(t_ms.saturating_add(PREDICTION_MS));
+        debug_assert!(now
+            .iter()
+            .zip(&ahead)
+            .all(|(a, b)| a.object_id == b.object_id));
+        now.into_iter()
+            .zip(ahead)
+            .map(|(estimate, predicted)| ReportedObject {
+                estimate,
+                predicted,
+            })
+            .collect()
     }
 
     pub fn render_metrics(&self, out: &mut String) {
@@ -174,8 +393,8 @@ impl Tracking {
             let p = self.inner();
             (
                 p.reorder.stats(),
-                p.tracker.stats(),
-                p.tracker.track_count(),
+                p.trackers.stats(),
+                p.trackers.track_count(),
             )
         };
         let _ = writeln!(
@@ -242,5 +461,287 @@ impl Tracking {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::tracker::{ekf, Detection, SenE, Sigma};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    const SIG: Sigma = Sigma {
+        range_m: 0.5,
+        az_deg: 0.3,
+        el_deg: 0.3,
+        doppler_mps: None,
+    };
+
+    /// A SenE at the frame's origin, 10 m up, that sees 5 km.
+    pub fn sene() -> SenE {
+        SenE {
+            id: "gnb-1".into(),
+            position_enu_m: [0.0, 0.0, 10.0],
+            sensing_range_m: 5_000.0,
+        }
+    }
+
+    fn detection(s: &SenE, p: [f64; 3]) -> Detection {
+        let z = ekf::polar_of(&p, &s.position_enu_m);
+        Detection {
+            range_m: z[0],
+            az_deg: z[1].to_degrees(),
+            el_deg: z[2].to_degrees(),
+            doppler_mps: None,
+            sigma: SIG,
+        }
+    }
+
+    /// A pipeline on the clock `now` with one confirmed object per path,
+    /// each `path(t_s)` sampled by noise-free reports every 300 ms that end
+    /// before `until_ms`. Leaves `now` at `until_ms`, every report released.
+    pub fn tracked(
+        now: &Arc<AtomicI64>,
+        until_ms: i64,
+        paths: &[&dyn Fn(f64) -> [f64; 3]],
+    ) -> Arc<Tracking> {
+        let clock: Clock = {
+            let now = now.clone();
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let t = Arc::new(Tracking::new(TrackerConfig::default(), clock));
+        let s = sene();
+        for seq in 0..4u64 {
+            let at = until_ms - 1_500 + 300 * i64::try_from(seq).unwrap();
+            now.store(at, Ordering::SeqCst);
+            let t_s = at as f64 / 1000.0;
+            let report = Report {
+                sene: s.clone(),
+                seq,
+                t_ms: clock_ms(at),
+                detections: paths.iter().map(|p| detection(&s, p(t_s))).collect(),
+            };
+            assert_eq!(t.push(report), Push::Buffered);
+            t.tick();
+        }
+        now.store(until_ms, Ordering::SeqCst);
+        t.tick();
+        assert_eq!(
+            t.objects(clock_ms(until_ms)).len(),
+            paths.len(),
+            "confirmed"
+        );
+        t
+    }
+
+    /// `mode`'s pipeline fed noise-free reports of `paths` from each SenE of
+    /// `senes`, every 300 ms for `reports` rounds ending at `until_ms`; every
+    /// tick's processed reports, in order.
+    fn run(
+        mode: TrackingMode,
+        now: &Arc<AtomicI64>,
+        until_ms: i64,
+        senes: &[SenE],
+        reports: u64,
+        paths: &[&dyn Fn(f64) -> [f64; 3]],
+    ) -> (Tracking, Vec<ProcessedReport>) {
+        let clock: Clock = {
+            let now = now.clone();
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let t = Tracking::with_mode(TrackerConfig::default(), mode, clock);
+        let mut processed = Vec::new();
+        for seq in 0..reports {
+            let at = until_ms - 300 * i64::try_from(reports - seq).unwrap();
+            now.store(at, Ordering::SeqCst);
+            let t_s = at as f64 / 1000.0;
+            for s in senes {
+                let report = Report {
+                    sene: s.clone(),
+                    seq,
+                    t_ms: clock_ms(at),
+                    detections: paths.iter().map(|p| detection(s, p(t_s))).collect(),
+                };
+                assert_eq!(t.push(report), Push::Buffered);
+            }
+            processed.extend(t.tick());
+        }
+        now.store(until_ms, Ordering::SeqCst);
+        processed.extend(t.tick());
+        (t, processed)
+    }
+
+    const T0: i64 = 1_797_595_200_000;
+
+    fn sene_at(id: &str, p: [f64; 3]) -> SenE {
+        SenE {
+            id: id.into(),
+            position_enu_m: p,
+            sensing_range_m: 5_000.0,
+        }
+    }
+
+    #[test]
+    fn every_demo_mode_has_a_tracking_mode() {
+        use TrackingMode::*;
+        let plan = [
+            ("honest", Honest),
+            ("per-sene", PerSene),
+            ("static-selection", Honest),
+            ("hold", Hold),
+            ("one-of-one", OneOfOne),
+        ];
+        for (name, mode) in plan {
+            assert_eq!(TrackingMode::from_demo_mode(name), Some(mode), "{name}");
+        }
+        assert_eq!(TrackingMode::from_demo_mode("bogus"), None);
+        assert_eq!(TrackingMode::from_demo_mode("Honest"), None);
+        let cfg = TrackerConfig::default();
+        for mode in [Honest, PerSene, Hold] {
+            assert_eq!(mode.tracker_config(cfg), cfg, "{mode:?}");
+        }
+        let loose = OneOfOne.tracker_config(cfg);
+        assert_eq!((loose.confirm_hits, loose.confirm_window), (1, 1));
+        assert_eq!(
+            TrackerConfig {
+                confirm_hits: cfg.confirm_hits,
+                confirm_window: cfg.confirm_window,
+                ..loose
+            },
+            cfg
+        );
+    }
+
+    /// The seam nextgsim#451's HINT reads: each processed report, in order,
+    /// with the detections confirmed tracks took.
+    #[test]
+    fn a_tick_returns_each_processed_report_with_its_updates() {
+        let now = Arc::new(AtomicI64::new(0));
+        let still = |_t: f64| [300.0, 400.0, 20.0];
+        let (_t, got) = run(TrackingMode::Honest, &now, T0, &[sene()], 4, &[&still]);
+        let times: Vec<u64> = got.iter().map(|p| p.t_ms).collect();
+        let t0 = clock_ms(T0);
+        assert_eq!(times, [t0 - 1_200, t0 - 900, t0 - 600, t0 - 300]);
+        let seen: Vec<(String, u64, Vec<u64>, Vec<(usize, u64)>)> = got
+            .into_iter()
+            .map(|p| (p.sene_id, p.seq, p.outcome.confirmed, p.outcome.updated))
+            .collect();
+        let id = || "gnb-1".to_string();
+        assert_eq!(
+            seen,
+            [
+                (id(), 0, vec![], vec![]),
+                (id(), 1, vec![], vec![]),
+                (id(), 2, vec![1], vec![(0, 1)]),
+                (id(), 3, vec![], vec![(0, 1)]),
+            ]
+        );
+    }
+
+    /// `per-sene`: each SenE that sees the object gives it its own Object Id;
+    /// the story's one tracker gives one.
+    #[test]
+    fn per_sene_gives_each_sene_its_own_object_id() {
+        let now = Arc::new(AtomicI64::new(0));
+        let still = |_t: f64| [60.0, 0.0, 30.0];
+        let senes = [
+            sene_at("gnb-west", [0.0, 22.0, 10.0]),
+            sene_at("gnb-east", [120.0, -22.0, 10.0]),
+        ];
+        let ids = |mode| {
+            let (t, got) = run(mode, &now, T0, &senes, 4, &[&still]);
+            assert_eq!(got.len(), 8, "{mode:?}");
+            assert_eq!(t.inner().trackers.stats().reports, 8, "{mode:?}");
+            let objects: Vec<u64> = t
+                .objects(clock_ms(T0))
+                .iter()
+                .map(|o| o.object_id)
+                .collect();
+            let reported: Vec<u64> = t
+                .report(clock_ms(T0))
+                .iter()
+                .map(|o| o.estimate.object_id)
+                .collect();
+            assert_eq!(objects, reported, "{mode:?}");
+            objects
+        };
+        assert_eq!(ids(TrackingMode::Honest), [1]);
+        assert_eq!(ids(TrackingMode::PerSene), [1, 2]);
+    }
+
+    /// `one-of-one` confirms on the first detection.
+    #[test]
+    fn one_of_one_confirms_on_the_first_detection() {
+        let now = Arc::new(AtomicI64::new(0));
+        let still = |_t: f64| [300.0, 400.0, 20.0];
+        let (_t, got) = run(TrackingMode::OneOfOne, &now, T0, &[sene()], 1, &[&still]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].outcome.confirmed, [1]);
+    }
+
+    /// `hold` reports no motion ahead: the prediction is the estimate, still,
+    /// stamped five seconds on; the story's moves with the object.
+    #[test]
+    fn hold_predicts_the_object_standing_still() {
+        let now = Arc::new(AtomicI64::new(0));
+        let east = |t: f64| [100.0 + 2.0 * (t - 1_797_595_200.0), 50.0, 30.0];
+        let at = clock_ms(T0);
+        let (held, _) = run(TrackingMode::Hold, &now, T0, &[sene()], 4, &[&east]);
+        let (story, _) = run(TrackingMode::Honest, &now, T0, &[sene()], 4, &[&east]);
+        let h = held.report(at);
+        let o = story.report(at);
+        assert_eq!((h.len(), o.len()), (1, 1));
+        let (h, o) = (h[0], o[0]);
+        assert_eq!(h.estimate, o.estimate, "the estimate itself is the story's");
+        assert_eq!(h.predicted.position_enu_m, h.estimate.position_enu_m);
+        assert_eq!(h.predicted.velocity_enu_mps, [0.0; 3]);
+        assert_eq!(h.predicted.cov, h.estimate.cov);
+        assert_eq!(h.predicted.t_ms, at + PREDICTION_MS);
+        assert_eq!(o.predicted.t_ms, at + PREDICTION_MS);
+        // The story's prediction is about 10 m east.
+        assert!((o.predicted.position_enu_m[0] - h.estimate.position_enu_m[0] - 10.0).abs() < 1.0);
+        assert_eq!(held.mode(), TrackingMode::Hold);
+    }
+
+    #[test]
+    fn a_report_pairs_each_object_with_its_prediction_five_seconds_on() {
+        let now = Arc::new(AtomicI64::new(0));
+        let t0 = 1_797_595_200_000_i64;
+        let east = |t: f64| [100.0 + 2.0 * (t - 1_797_595_200.0), 50.0, 30.0];
+        let still = |_t: f64| [-300.0, 400.0, 20.0];
+        let t = tracked(&now, t0, &[&east, &still]);
+        let at = clock_ms(t0);
+        let got = t.report(at);
+        assert_eq!(got.len(), 2);
+        let ids: Vec<u64> = got.iter().map(|o| o.estimate.object_id).collect();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "Object Id order: {ids:?}"
+        );
+        for o in &got {
+            assert_eq!(o.predicted.object_id, o.estimate.object_id);
+            assert_eq!(o.estimate.t_ms, at);
+            assert_eq!(o.predicted.t_ms, at + PREDICTION_MS);
+            // The constant-velocity model: position + 5 s of velocity.
+            for k in 0..3 {
+                let want = o.estimate.position_enu_m[k] + 5.0 * o.estimate.velocity_enu_mps[k];
+                assert!(
+                    (o.predicted.position_enu_m[k] - want).abs() < 1e-6,
+                    "{k}: {} vs {want}",
+                    o.predicted.position_enu_m[k]
+                );
+            }
+            // ... with the covariance grown.
+            assert!(o.predicted.cov[0][0] > o.estimate.cov[0][0]);
+            assert_eq!(o.predicted.last_detection_ms, o.estimate.last_detection_ms);
+        }
+        assert!(
+            t.report(at).iter().zip(&got).all(|(a, b)| a == b),
+            "a read changes nothing"
+        );
+        assert!(Tracking::new(TrackerConfig::default(), Arc::new(|| 0))
+            .report(0)
+            .is_empty());
     }
 }

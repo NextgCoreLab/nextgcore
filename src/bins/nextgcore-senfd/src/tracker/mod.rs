@@ -43,6 +43,8 @@ mod tests;
 use ekf::Estimate;
 use ellipsoid::Ellipsoid95;
 use linalg::{M3, M6, V3};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// A Sensing Entity as its setup described it (`docs/sen2-v0.md` §3.1).
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +169,41 @@ pub struct TrackerStats {
     pub tracks_deleted: u64,
 }
 
+impl std::ops::AddAssign for TrackerStats {
+    /// Sums two trackers' counters (the `per-sene` mode runs one per SenE).
+    fn add_assign(&mut self, o: Self) {
+        let Self {
+            reports,
+            out_of_order,
+            invalid_reports,
+            detections,
+            invalid_detections,
+            tracks_refused,
+            tracks_started,
+            tracks_confirmed,
+            tracks_deleted,
+        } = o;
+        self.reports += reports;
+        self.out_of_order += out_of_order;
+        self.invalid_reports += invalid_reports;
+        self.detections += detections;
+        self.invalid_detections += invalid_detections;
+        self.tracks_refused += tracks_refused;
+        self.tracks_started += tracks_started;
+        self.tracks_confirmed += tracks_confirmed;
+        self.tracks_deleted += tracks_deleted;
+    }
+}
+
+/// Where Object Ids come from: a counter from 1, never reused. Trackers that
+/// share one (the `per-sene` mode) never give two tracks the same Id.
+pub type ObjectIds = Arc<AtomicU64>;
+
+/// A fresh Object Id source, starting at 1.
+pub fn object_ids() -> ObjectIds {
+    Arc::new(AtomicU64::new(1))
+}
+
 /// What one report changed, for the caller's log lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReportOutcome {
@@ -174,6 +211,12 @@ pub struct ReportOutcome {
     pub confirmed: Vec<u64>,
     /// Object Ids whose tracks were deleted by this report.
     pub lost: Vec<u64>,
+    /// The detections that confirmed tracks took in this report: (the
+    /// detection's index in the report's `detections`, as sent, invalid ones
+    /// included; the Object Id), in detection order. A track confirmed by
+    /// this report is listed with the detection that confirmed it; a
+    /// tentative one is not (nextgsim#451's HINT names these detections).
+    pub updated: Vec<(usize, u64)>,
 }
 
 /// A confirmed object's estimate at a given time.
@@ -203,6 +246,9 @@ struct Track {
     opportunities: u32,
     consecutive_misses: u32,
     object_id: Option<u64>,
+    /// The report index of the detection this track took in the current
+    /// report, if any (for [`ReportOutcome::updated`]).
+    took: Option<usize>,
 }
 
 impl Track {
@@ -231,7 +277,7 @@ impl Track {
 pub struct Tracker {
     cfg: TrackerConfig,
     tracks: Vec<Track>,
-    next_object_id: u64,
+    ids: ObjectIds,
     last_t_ms: Option<u64>,
     stats: TrackerStats,
     /// The last report's updates: the track's Object Id (`None` while
@@ -269,10 +315,16 @@ fn dist(a: &V3, b: &V3) -> f64 {
 
 impl Tracker {
     pub fn new(cfg: TrackerConfig) -> Self {
+        Self::with_ids(cfg, object_ids())
+    }
+
+    /// A tracker that takes its Object Ids from `ids`, which other trackers
+    /// may share.
+    pub fn with_ids(cfg: TrackerConfig, ids: ObjectIds) -> Self {
         Self {
             cfg,
             tracks: Vec::new(),
-            next_object_id: 1,
+            ids,
             last_t_ms: None,
             stats: TrackerStats::default(),
             #[cfg(test)]
@@ -306,6 +358,9 @@ impl Tracker {
         let mut outcome = ReportOutcome::default();
         #[cfg(test)]
         self.last_updates.clear();
+        for tr in &mut self.tracks {
+            tr.took = None;
+        }
         if self.last_t_ms.is_some_and(|t| report.t_ms < t) {
             self.stats.out_of_order += 1;
             return outcome;
@@ -338,8 +393,7 @@ impl Tracker {
 
         // 3. The report's usable measurements.
         let mut meas: Vec<(V3, M3)> = Vec::with_capacity(report.detections.len());
-        // The report index of each measurement, for `last_updates`.
-        #[cfg(test)]
+        // The report index of each measurement, for `updated`.
         let meas_src: Vec<usize> = (0..report.detections.len())
             .filter(|&k| valid(&report.detections[k]))
             .collect();
@@ -384,6 +438,7 @@ impl Tracker {
                     let tr = &mut self.tracks[i];
                     tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
                     tr.last_hit_ms = t;
+                    tr.took = Some(meas_src[j]);
                     #[cfg(test)]
                     self.last_updates.push((tr.object_id, meas_src[j]));
                     hit[i] = true;
@@ -425,12 +480,19 @@ impl Tracker {
                 opportunities: 0,
                 consecutive_misses: 0,
                 object_id: None,
+                took: Some(meas_src[j]),
             };
             tr.record(true, window);
             self.tracks.push(tr);
             self.stats.tracks_started += 1;
         }
         self.confirm_and_prune(&mut outcome);
+        outcome.updated = self
+            .tracks
+            .iter()
+            .filter_map(|tr| Some((tr.took?, tr.object_id?)))
+            .collect();
+        outcome.updated.sort_unstable();
         outcome
     }
 
@@ -438,9 +500,9 @@ impl Tracker {
         let (hits_needed, window) = (self.cfg.confirm_hits.max(1), self.cfg.confirm_window.max(1));
         for tr in &mut self.tracks {
             if tr.object_id.is_none() && tr.hits() >= hits_needed {
-                tr.object_id = Some(self.next_object_id);
-                outcome.confirmed.push(self.next_object_id);
-                self.next_object_id += 1;
+                let id = self.ids.fetch_add(1, Ordering::Relaxed);
+                tr.object_id = Some(id);
+                outcome.confirmed.push(id);
                 self.stats.tracks_confirmed += 1;
             }
         }

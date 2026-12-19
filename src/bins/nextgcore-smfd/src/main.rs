@@ -1812,7 +1812,7 @@ async fn handle_pfcp_session_report_from(
     // Sequence number is 3 bytes at offset 12 (big-endian, upper byte = 0)
     let seq = u32::from_be_bytes([0, pkt[12], pkt[13], pkt[14]]);
 
-    log::info!("PFCP Session Report Request: SEID=0x{seid:016x}, seq={seq}, peer={peer}");
+    log::info!("PFCP Session Report Request: SEID={seid:#x}, seq={seq}, peer={peer}");
 
     // #971: a UPF reports only on its own sessions. A report naming a session that
     // lives on another UPF is refused as "Session context not found" (cause 65,
@@ -1825,12 +1825,12 @@ async fn handle_pfcp_session_report_from(
     if !known || !pfcp_path::report_sender_owns_session(seid, peer, admitted) {
         if known {
             pfcp_path::note_unauthorized(
-                format_args!("a Session Report for SEID 0x{seid:016x}, on another UPF (cause 65)"),
+                format_args!("a Session Report for SEID {seid:#x}, on another UPF (cause 65)"),
                 peer,
             );
         } else {
             log::info!(
-                "PFCP Session Report Request from {peer} for SEID 0x{seid:016x}, which this \
+                "PFCP Session Report Request from {peer} for SEID {seid:#x}, which this \
                  SMF does not hold: cause 65"
             );
         }
@@ -1850,7 +1850,7 @@ async fn handle_pfcp_session_report_from(
     // (the cause 65 answer above) and for a peer SEID that is not available.
     let upf_seid = pfcp_path::upf_seid_for_session(seid).unwrap_or_else(|| {
         log::warn!(
-            "Session Report Request for SEID 0x{seid:016x}: no UP F-SEID recorded for the \
+            "Session Report Request for SEID {seid:#x}: no UP F-SEID recorded for the \
              session; the response carries SEID 0 (TS 29.244 §7.2.2.4.2)"
         );
         0
@@ -1874,7 +1874,7 @@ async fn handle_pfcp_session_report_from(
     };
     if !associated {
         log::warn!(
-            "PFCP Session Report Request from {peer} for SEID 0x{seid:016x} refused: \
+            "PFCP Session Report Request from {peer} for SEID {seid:#x} refused: \
              no established PFCP association with this UPF (cause 72)"
         );
         let resp = pfcp_path::encode_wire_message(
@@ -1941,7 +1941,7 @@ async fn handle_pfcp_session_report_from(
                 }
             });
             log::info!(
-                "Downlink Data Report: SEID=0x{seid:016x}, PDR={pdr_id:?}, QFI={qfi:?} — \
+                "Downlink Data Report: SEID={seid:#x}, PDR={pdr_id:?}, QFI={qfi:?} — \
                  triggering UP connection re-activation"
             );
             // #78 / TS 29.244 §7.5.8.2 + TS 23.502 §4.2.3.3: drive the Network
@@ -1968,7 +1968,7 @@ async fn handle_pfcp_session_report_from(
             .and_then(|eir| pfcp_path::find_ie(eir, 21))
             .and_then(fteid_ip);
         log::warn!(
-            "Error Indication Report for SEID=0x{seid:016x}: remote GTP-U endpoint {} \
+            "Error Indication Report for SEID={seid:#x}: remote GTP-U endpoint {} \
              rejected the DL tunnel; deactivating the session's user plane toward it",
             peer.map(|p| p.to_string())
                 .unwrap_or_else(|| "(unnamed)".into())
@@ -1993,13 +1993,13 @@ async fn handle_pfcp_session_report_from(
             // because the alternative reading — "a TSC report arrived and we dropped
             // it" — is the one worth ruling out.
             log::warn!(
-                "Session Report for SEID=0x{seid:016x} set TMIR but carried no TSC \
+                "Session Report for SEID={seid:#x} set TMIR but carried no TSC \
                  Management Information IE (TS 29.244 §7.5.8.5)"
             );
         }
         for tsc in &reports {
             log::info!(
-                "TSC Management Information Report: SEID=0x{seid:016x}, NW-TT port={:?}, \
+                "TSC Management Information Report: SEID={seid:#x}, NW-TT port={:?}, \
                  PMIC={} byte(s), UMIC={} byte(s)",
                 tsc.nw_tt_port_number,
                 tsc.port_management_container
@@ -2013,7 +2013,7 @@ async fn handle_pfcp_session_report_from(
             );
             if !tsc.conditional_holds() {
                 log::warn!(
-                    "TSC report for SEID=0x{seid:016x} carries a PMIC with no NW-TT Port \
+                    "TSC report for SEID={seid:#x} carries a PMIC with no NW-TT Port \
                      Number, so it names no port to attribute the configuration to \
                      (TS 29.244 Table 7.5.8.5-1)"
                 );
@@ -2080,7 +2080,7 @@ async fn handle_pfcp_session_report_from(
                 ur_off = e;
             }
             log::info!(
-                "PFCP Usage Report: SEID=0x{seid:016x}, URR ID={urr_id}, \
+                "PFCP Usage Report: SEID={seid:#x}, URR ID={urr_id}, \
                  UL={vol_ul} bytes, DL={vol_dl} bytes"
             );
         }
@@ -2103,8 +2103,8 @@ async fn handle_pfcp_session_report_from(
         log::warn!("Failed to send PFCP Session Report Response to {peer}: {e}");
     } else {
         log::info!(
-            "PFCP Session Report Response sent: SEID=0x{upf_seid:016x} (the UPF's, for SMF \
-             SEID 0x{seid:016x}), seq={seq}, peer={peer}"
+            "PFCP Session Report Response sent: SEID={upf_seid:#x} (the UPF's, for SMF \
+             SEID {seid:#x}), seq={seq}, peer={peer}"
         );
     }
 }
@@ -3830,7 +3830,7 @@ async fn pfcp_session_establish_with(
                         upf_ip = [ie_value[9], ie_value[10], ie_value[11], ie_value[12]];
                     }
                     log::info!(
-                        "UPF F-SEID: seid=0x{:016x}, ip={}.{}.{}.{}",
+                        "UPF F-SEID: seid={:#x}, ip={}.{}.{}.{}",
                         upf_seid,
                         upf_ip[0],
                         upf_ip[1],
@@ -3904,7 +3904,7 @@ async fn pfcp_session_establish_with(
         anyhow::bail!("PFCP Session Establishment Response missing Created PDR F-TEID");
     }
 
-    log::info!("PFCP Session Established: UPF SEID=0x{upf_seid:016x}, UPF TEID=0x{upf_teid:08x}");
+    log::info!("PFCP Session Established: UPF SEID={upf_seid:#x}, UPF TEID=0x{upf_teid:08x}");
 
     // #321: a TSC-capable UPF answers the BII request with the DS-TT port it
     // allocated and its own 5GS User Plane Node ID (the Bridge ID). Recorded against
@@ -3969,7 +3969,7 @@ async fn pfcp_session_modify(
     }
 
     log::info!(
-        "PFCP Session Modification: UPF SEID=0x{:016x}, gNB TEID=0x{:08x}, gNB addr={}.{}.{}.{}",
+        "PFCP Session Modification: UPF SEID={:#x}, gNB TEID=0x{:08x}, gNB addr={}.{}.{}.{}",
         upf_seid,
         gnb_teid,
         gnb_addr[0],
@@ -4131,7 +4131,7 @@ async fn pfcp_session_delete(smf_n4_seid: u64, upf_seid: u64) -> Result<()> {
         anyhow::bail!("no established PFCP association with {}", client.peer());
     }
 
-    log::info!("PFCP Session Deletion: UPF SEID=0x{upf_seid:016x}");
+    log::info!("PFCP Session Deletion: UPF SEID={upf_seid:#x}");
 
     // Session Deletion Request has no message-body IEs (TS 29.244 7.5.6)
     let payload = n4_build::build_session_deletion_request();
@@ -6171,15 +6171,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         (Vec::new(), Vec::new())
     };
     for r in &sdf_rules {
+        // No SEID yet: the UPF gives its own in the answer (the Installed line).
         log::info!(
-            "Requesting PCF PCC rule {} on ref={sm_context_ref}: DL SDF PDRs {:?} at \
-             precedence {}, QER {} MBR UL/DL={}/{} bps",
-            r.rule_id,
-            r.dl_pdr_ids,
-            r.precedence,
-            r.qer_id,
-            r.mbr_ul_bps,
-            r.mbr_dl_bps
+            "{}",
+            pcc_sdf::rule_line("Requesting", r, &sm_context_ref, None)
         );
     }
 
@@ -6240,7 +6235,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let (upf_teid, upf_addr) = match est_result {
         Ok(result) => {
             log::info!(
-                "PFCP session established: UPF SEID=0x{:016x}, TEID=0x{:08x}, addr={}.{}.{}.{}",
+                "PFCP session established: UPF SEID={:#x}, TEID=0x{:08x}, addr={}.{}.{}.{}",
                 result.upf_seid,
                 result.upf_teid,
                 result.upf_addr[0],
@@ -7758,7 +7753,7 @@ async fn pfcp_send_tsc_containers(
         // TSC configuration and it is NOT being enforced, which an operator reading
         // "policy applied" would otherwise never learn.
         log::warn!(
-            "TSC containers authorised for SEID 0x{smf_n4_seid:016x} but {} did not \
+            "TSC containers authorised for SEID {smf_n4_seid:#x} but {} did not \
              advertise TSCU (TS 29.244 §8.2.25): {} IE(s) NOT sent, so the port and \
              bridge configuration is not enforced",
             client.peer(),
@@ -7800,7 +7795,7 @@ async fn pfcp_send_tsc_containers(
             // nothing reads is the defect #321 was filed about, one message over.
             let echoed = decode_tsc_from_response(&resp_body);
             log::info!(
-                "TSC containers applied on UPF SEID 0x{upf_seid:016x}: {sent} IE(s) sent, \
+                "TSC containers applied on UPF SEID {upf_seid:#x}: {sent} IE(s) sent, \
                  {} echoed back",
                 echoed.len()
             );
@@ -10201,7 +10196,7 @@ pub(crate) async fn deactivate_up_toward_failed_path(a: &up_path::Affected, reas
     };
     if let Err(e) = pfcp_modify_with(a.smf_seid, a.upf_seid, &params).await {
         log::warn!(
-            "{reason}: deactivating FARs {:?} of SEID 0x{:016x} failed: {e}",
+            "{reason}: deactivating FARs {:?} of SEID {:#x} failed: {e}",
             a.fars,
             a.smf_seid
         );
@@ -10278,7 +10273,7 @@ pub(crate) async fn release_after_path_failure(a: &up_path::Affected, reason: &s
     };
     if let Err(e) = pfcp_session_delete(a.smf_seid, a.upf_seid).await {
         log::warn!(
-            "{reason}: EPC PFCP Session Deletion (SEID 0x{:016x}) failed: {e}",
+            "{reason}: EPC PFCP Session Deletion (SEID {:#x}) failed: {e}",
             a.smf_seid
         );
     }
@@ -10684,7 +10679,7 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
         })
     }) else {
         log::warn!(
-            "Downlink Data Report for SEID=0x{seid:016x} matches no SM context: cannot page \
+            "Downlink Data Report for SEID={seid:#x} matches no SM context: cannot page \
              (the packet stays buffered at the UPF)"
         );
         return;
@@ -12314,7 +12309,7 @@ async fn handle_sm_context_release(
     if let Some(seid) = upf_seid {
         match pfcp_session_delete(smf_n4_seid, seid).await {
             Ok(()) => {
-                log::info!("PFCP Session Deleted: UPF SEID=0x{seid:016x} for ref={sm_context_ref}");
+                log::info!("PFCP Session Deleted: UPF SEID={seid:#x} for ref={sm_context_ref}");
                 if let Some(ref mut f) = fsm {
                     // WaitPfcpDeletion → release path
                     f.dispatch(&event::SmfEvent::n4_message(0, 0, Vec::new()));
@@ -13975,42 +13970,17 @@ async fn apply_pcc_sdf(
         return not_enforced;
     }
     let params = update.modification(binding.ue_ip, flow, SESSION_URR_ID);
+    // #2508: each line names the UPF's SEID as upfd does, so a check ties this
+    // modification's upfd `Installed N QERs for SEID=…` to it, and not the
+    // establishment's.
+    let (before, after) = update.log_lines(sm_context_ref, upf_seid);
+    for line in &before {
+        log::info!("{line}");
+    }
     match pfcp_modify_with(smf_n4_seid_for(sm_context_ref), upf_seid, &params).await {
         Ok(_) => {
-            for r in &update.create_qers {
-                log::info!(
-                    "Installed PCF PCC rule {} on ref={sm_context_ref}: DL SDF PDRs {:?} at \
-                     precedence {}, QER {} MBR UL/DL={}/{} bps",
-                    r.rule_id,
-                    r.dl_pdr_ids,
-                    r.precedence,
-                    r.qer_id,
-                    r.mbr_ul_bps,
-                    r.mbr_dl_bps
-                );
-            }
-            for r in update
-                .rules
-                .iter()
-                .filter(|r| !update.create_qers.iter().any(|c| c.rule_id == r.rule_id))
-                .filter(|r| {
-                    update.update_qers.iter().any(|u| u.rule_id == r.rule_id)
-                        || update.create_pdrs.iter().any(|c| c.rule_id == r.rule_id)
-                })
-            {
-                log::info!(
-                    "Changed PCF PCC rule {} on ref={sm_context_ref}: DL SDF PDRs {:?} at \
-                     precedence {}, QER {} MBR UL/DL={}/{} bps",
-                    r.rule_id,
-                    r.dl_pdr_ids,
-                    r.precedence,
-                    r.qer_id,
-                    r.mbr_ul_bps,
-                    r.mbr_dl_bps
-                );
-            }
-            for id in &update.removed {
-                log::info!("Removed PCF PCC rule {id} on ref={sm_context_ref}");
+            for line in &after {
+                log::info!("{line}");
             }
             PccSdfOutcome {
                 installed: Some(update.rules),
@@ -40588,6 +40558,121 @@ mod tests {
             }},
             "policyCtrlReqTriggers": ["QOS_MONITORING"],
         })
+    }
+
+    /// #2501: a RAN-leg task dropped before it ends (cancelled with the runtime of
+    /// a test that panicked) is no longer counted, so `quiesce_for_test` in the
+    /// next test does not wait for it: one failing test stays one failure. It
+    /// was counted down only when `drive_ran` returned, and one CI run turned a
+    /// single failure into 18.
+    ///
+    /// REVERT-VERIFIED: see the PR.
+    #[test]
+    fn a_dropped_ran_leg_task_is_not_counted_2501() {
+        let _q = qos_mon::TEST_LOCK.blocking_lock();
+        let before = qos_mon::drives_for_test();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { qos_mon::spawn_drive_for_test(std::future::pending()) });
+        assert_eq!(
+            qos_mon::drives_for_test(),
+            before + 1,
+            "the task is counted"
+        );
+        drop(rt);
+        assert_eq!(
+            qos_mon::drives_for_test(),
+            before,
+            "the task dropped with its runtime is not counted"
+        );
+    }
+
+    /// #2501: IE 271 stays on the PSA's UL PDR while its GTPUPM SRR is being
+    /// removed, and is deactivated only once the Remove SRR is answered (TS 29.244
+    /// §5.24.5.3; the reverse of the install order, where IE 271 goes first). A
+    /// sync of the leg that ran while the Remove SRR was on its way, as the one the
+    /// policy change itself starts does, deactivated IE 271 first: the PSA then
+    /// held an SRR measuring by GTP-U path with no preceding peer, and under load
+    /// `..._2208` saw the deactivation before the Remove SRR ("Remove SRR").
+    ///
+    /// REVERT-VERIFIED: see the PR.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ie_271_stays_until_its_gtpupm_srr_is_removed_2501() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _q = qos_mon::TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _e = event_exposure::lock_store();
+        event_exposure::clear_for_test();
+        qos_mon::clear_for_test();
+        pcc_qos_mon::clear_for_test();
+        let _pcc = pcc_qos_mon::PccForTest::on();
+        let _method = pcc_qos_mon::MethodForTest::set(pcc_qos_mon::Method::GtpuPath);
+        let supi = "imsi-001010000025011";
+        let (upf, reference, amf, posts) = pcc_qos_mon_session_2208(supi, 5, true).await;
+        notify_2208(&reference, pcc_qos_mon_decision_2208()).await;
+        wait_until(|| {
+            upf.modification_bodies()
+                .iter()
+                .any(|b| !srr_ops_1390(b).0.is_empty())
+        })
+        .await;
+        let srr_id = upf
+            .modification_bodies()
+            .iter()
+            .find_map(|b| srr_ops_1390(b).0.first().map(|c| c.0))
+            .expect("the GTPUPM SRR");
+        await_n1n2_1385(&posts, 2).await;
+
+        // The PCF disables the rule's QoS monitoring; its Remove SRR is held on
+        // its way to the PSA while the leg is synced.
+        upf.clear_seen();
+        cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
+        let deactivated = |bodies: &[Vec<u8>]| {
+            bodies
+                .iter()
+                .position(|b| tdr_updates_2208(b).iter().any(|(_, t)| t.is_none()))
+        };
+        let remove = qos_mon::N4Hold::arm(qos_mon::SrrOp::Remove);
+        tokio::join!(
+            notify_2208(
+                &reference,
+                serde_json::json!({ "pccRules": { "r1": { "refQosMon": null } } }),
+            ),
+            async {
+                remove.reached().await;
+                qos_mon::sync_transport_delay(&reference).await;
+                // And whatever the policy change started meanwhile.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert_eq!(
+                    deactivated(&upf.modification_bodies()),
+                    None,
+                    "IE 271 deactivated while its GTPUPM SRR is still on the PSA"
+                );
+                remove.release();
+            },
+        );
+        wait_until(|| deactivated(&upf.modification_bodies()).is_some()).await;
+        let bodies = upf.modification_bodies();
+        let removed_at = bodies
+            .iter()
+            .position(|b| srr_ops_1390(b).1 == vec![srr_id])
+            .expect("a Remove SRR");
+        assert!(
+            removed_at < deactivated(&bodies).unwrap(),
+            "the Remove SRR before IE 271 is deactivated"
+        );
+        assert!(!qos_mon::active_on(&reference));
+
+        cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
+        qos_mon::quiesce_for_test().await;
+        cancel_gsm_timer_for_test(&reference);
+        forget_seeded_session(&reference);
+        pcc_qos_mon::clear_for_test();
+        amf.stop().await.ok();
     }
 
     /// #2208 steps 1 and 2: a PCC rule with an authorized QoS monitoring policy

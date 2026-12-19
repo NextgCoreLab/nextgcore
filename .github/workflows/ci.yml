@@ -1042,14 +1042,22 @@ jobs:
         # fails on any published port or host networking. A planted stack with
         # one port runs first, so a check that silently stopped matching fails.
         # Every profile is on, so a service `up` starts only when named (the
-        # D443F UEs, D445A's poisoned client) is checked too.
+        # D443F UEs, D445A's poisoned client) is checked too. A file that
+        # overrides another demo stack (`x-nextg-overlay-of: <file>`, D442A on
+        # n2ho, nextgsim#469) is rendered merged with it, as it runs; a planted
+        # override that publishes a port of its base's service runs first.
         working-directory: nextgcore/docker/rust
         env:
           COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
+          files() { # <compose file> -> its -f arguments: an override after the file it overrides
+            local base; base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$1")"
+            if [ -n "$base" ]; then echo "-f $(dirname "$1")/$base -f $1"; else echo "-f $1"; fi
+          }
           exposed() { # <compose file> -> prints "service: why" per exposure
-            docker compose -f "$1" config --format json | jq -r '
+            # shellcheck disable=SC2046  # the -f arguments, one word each
+            docker compose $(files "$1") config --format json | jq -r '
               .services | to_entries[]
               | select(((.value.ports // []) | length) > 0 or .value.network_mode == "host")
               | "\(.key): ports=\(.value.ports // [] | map(.published // "") | join(",")) network_mode=\(.value.network_mode // "")"'
@@ -1057,6 +1065,11 @@ jobs:
           planted="$RUNNER_TEMP/planted.yml"
           printf 'services:\n  x:\n    image: busybox\n    ports: ["127.0.0.1:2152:2152/udp"]\n' > "$planted"
           [ -n "$(exposed "$planted")" ] || { echo "::error::the check missed a planted published port"; exit 1; }
+          printf 'services:\n  x:\n    image: busybox\n' > "$RUNNER_TEMP/planted-base.yml"
+          printf 'x-nextg-overlay-of: planted-base.yml\nservices:\n  x:\n    ports: ["127.0.0.1:2152:2152/udp"]\n' \
+            > "$RUNNER_TEMP/planted-overlay.yml"
+          [ -n "$(exposed "$RUNNER_TEMP/planted-overlay.yml")" ] \
+            || { echo "::error::the check missed a port a planted override publishes"; exit 1; }
           n=0
           for f in docker-compose.demo*.yml; do
             [ -e "$f" ] || continue
@@ -1074,16 +1087,22 @@ jobs:
         # that checkout's images, not whatever another one last tagged :latest.
         # Rendered with both set to ci-pinned: any other tag (:latest, one
         # written into the file) or none fails. Planted images run first, so a
-        # check that silently stopped matching fails. Every profile is on, as in
-        # the step above.
+        # check that silently stopped matching fails. Every profile is on, and
+        # an override is rendered merged with the file it overrides, as in the
+        # step above.
         working-directory: nextgcore/docker/rust
         env:
           COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
+          files() { # <compose file> -> its -f arguments: an override after the file it overrides
+            local base; base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$1")"
+            if [ -n "$base" ]; then echo "-f $(dirname "$1")/$base -f $1"; else echo "-f $1"; fi
+          }
           latest() { # <compose file> -> each nextgcore/nextgsim image not at :ci-pinned
             local m
-            m="$(NEXTGCORE_TAG=ci-pinned NEXTGSIM_TAG=ci-pinned docker compose -f "$1" config --format json)" || return 1
+            # shellcheck disable=SC2046  # the -f arguments, one word each
+            m="$(NEXTGCORE_TAG=ci-pinned NEXTGSIM_TAG=ci-pinned docker compose $(files "$1") config --format json)" || return 1
             printf '%s' "$m" | jq -r '.services[].image // empty' \
               | { grep -E '^(nextgcore-rust/|nextgsim-)' || true; } | { grep -vE ':ci-pinned$' || true; }
           }
@@ -1092,6 +1111,13 @@ jobs:
             printf 'services:\n  x:\n    image: %s\n  y:\n    image: nextgsim-gnb:${NEXTGSIM_TAG}\n' "$img" > "$planted"
             [ "$(latest "$planted")" = "$img" ] || { echo "::error::the check missed a planted $img"; exit 1; }
           done
+          # An override's service on its base's network: it renders only merged.
+          printf 'services:\n  x:\n    image: busybox\n    networks: [n]\nnetworks:\n  n: {}\n' \
+            > "$RUNNER_TEMP/planted-base.yml"
+          printf 'x-nextg-overlay-of: planted-base.yml\nservices:\n  y:\n    image: nextgcore-rust/amf:latest\n    networks: [n]\n' \
+            > "$RUNNER_TEMP/planted-overlay.yml"
+          [ "$(latest "$RUNNER_TEMP/planted-overlay.yml")" = nextgcore-rust/amf:latest ] \
+            || { echo "::error::the check missed a planted override's nextgcore-rust/amf:latest"; exit 1; }
           n=0
           for f in docker-compose.demo*.yml; do
             [ -e "$f" ] || continue

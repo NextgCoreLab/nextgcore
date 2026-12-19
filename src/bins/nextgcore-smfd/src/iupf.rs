@@ -297,7 +297,7 @@ pub(crate) fn queue_deletion(smf_seid: u64, upf_seid: u64) {
             if let Some((s, _)) = p.queue.pop_front() {
                 p.queued.remove(&s);
                 log::warn!(
-                    "I-UPF deletion queue full: the session of SEID 0x{s:016x} is no longer \
+                    "I-UPF deletion queue full: the session of SEID {s:#x} is no longer \
                      retried"
                 );
             }
@@ -363,7 +363,7 @@ async fn delete_on_iupf_within(
         Ok(_) => true,
         Err(e) => {
             log::warn!(
-                "I-UPF session of SEID 0x{smf_seid:016x} not deleted ({e}); retried once the \
+                "I-UPF session of SEID {smf_seid:#x} not deleted ({e}); retried once the \
                  I-UPF is associated again"
             );
             false
@@ -708,7 +708,7 @@ pub async fn insert(psa_seid: u64, dnn: &str, psa_ul: (u32, [u8; 4])) -> Option<
     // SEID that already has it (an EPC epoch past 2^15) gets no I-UPF.
     if is_leg_seid(psa_seid) {
         log::error!(
-            "PSA SEID 0x{psa_seid:016x} has bit 47 set: no I-UPF leg SEID can be derived; \
+            "PSA SEID {psa_seid:#x} has bit 47 set: no I-UPF leg SEID can be derived; \
              served by the PSA alone"
         );
         return None;
@@ -970,7 +970,7 @@ pub fn release_leg(psa_seid: u64) {
     };
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         log::warn!(
-            "I-UPF leg of SEID 0x{psa_seid:016x} forgotten; no runtime to delete its \
+            "I-UPF leg of SEID {psa_seid:#x} forgotten; no runtime to delete its \
              session, queued"
         );
         queue_deletion(leg.smf_seid, leg.upf_seid);
@@ -978,7 +978,7 @@ pub fn release_leg(psa_seid: u64) {
     };
     rt.spawn(async move {
         if delete_on_iupf(&client, leg.smf_seid, leg.upf_seid).await {
-            log::info!("I-UPF session of SEID 0x{psa_seid:016x} deleted: its PSA session is gone");
+            log::info!("I-UPF session of SEID {psa_seid:#x} deleted: its PSA session is gone");
         } else {
             queue_deletion(leg.smf_seid, leg.upf_seid);
         }
