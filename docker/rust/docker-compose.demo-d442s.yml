@@ -49,16 +49,20 @@
 #     arm, nextgsim#451 §7.6: the truth moves <m> metres east, the track does
 #     not, so the HINT's verdict fails). The probe refuses a value that is not
 #     a finite number within ±1000 (exit 2).
-#   - d442s's route, (35,-30) to (85,0), never enters the AF's no-fly area
-#     (x 25..45, y -15..15): its S-E subscription sees no event in this demo.
+#   - d442s's route (S3: a hover at (30,-32,40), then (48,-14), (60,-5),
+#     (72,-1), (85,0)) stays inside the AF's target area (x -40..160,
+#     y -60..60) and never enters its no-fly area (x 25..45, y -15..15; the
+#     first leg reaches y -15 only at x 47): its S-E subscription sees no
+#     event in this demo, and S3's scorer fails on one.
 #
 # WHAT nextgsim's d442s OVERRIDE (S3) MUST MATCH
 #   - Everything docker-compose.demo-d442a.yml lists for d442a's.
 #   - The UE's sim_truth_log is /var/lib/nextgsim/d442a/truth.jsonl, on the
 #     d442a-truth volume the AF reads.
 #
-# The N1 presence-aoi probe is not a service: nextgsim's d442s-check.sh copies
-# namf_event_probe into the smf container and runs it there, as on n2ho.
+# The N1 presence-aoi probe is not a service (agreed with S3): nextgsim's
+# d442s-check.sh copies namf_event_probe into the smf container and runs it
+# there, as on n2ho.
 
 x-nextg-overlay-of: docker-compose.demo-d442a.yml
 
