@@ -40590,6 +40590,121 @@ mod tests {
         })
     }
 
+    /// #2501: a RAN-leg task dropped before it ends (cancelled with the runtime of
+    /// a test that panicked) is no longer counted, so `quiesce_for_test` in the
+    /// next test does not wait for it: one failing test stays one failure. It
+    /// was counted down only when `drive_ran` returned, and one CI run turned a
+    /// single failure into 18.
+    ///
+    /// REVERT-VERIFIED: see the PR.
+    #[test]
+    fn a_dropped_ran_leg_task_is_not_counted_2501() {
+        let _q = qos_mon::TEST_LOCK.blocking_lock();
+        let before = qos_mon::drives_for_test();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { qos_mon::spawn_drive_for_test(std::future::pending()) });
+        assert_eq!(
+            qos_mon::drives_for_test(),
+            before + 1,
+            "the task is counted"
+        );
+        drop(rt);
+        assert_eq!(
+            qos_mon::drives_for_test(),
+            before,
+            "the task dropped with its runtime is not counted"
+        );
+    }
+
+    /// #2501: IE 271 stays on the PSA's UL PDR while its GTPUPM SRR is being
+    /// removed, and is deactivated only once the Remove SRR is answered (TS 29.244
+    /// §5.24.5.3; the reverse of the install order, where IE 271 goes first). A
+    /// sync of the leg that ran while the Remove SRR was on its way, as the one the
+    /// policy change itself starts does, deactivated IE 271 first: the PSA then
+    /// held an SRR measuring by GTP-U path with no preceding peer, and under load
+    /// `..._2208` saw the deactivation before the Remove SRR ("Remove SRR").
+    ///
+    /// REVERT-VERIFIED: see the PR.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ie_271_stays_until_its_gtpupm_srr_is_removed_2501() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _q = qos_mon::TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _e = event_exposure::lock_store();
+        event_exposure::clear_for_test();
+        qos_mon::clear_for_test();
+        pcc_qos_mon::clear_for_test();
+        let _pcc = pcc_qos_mon::PccForTest::on();
+        let _method = pcc_qos_mon::MethodForTest::set(pcc_qos_mon::Method::GtpuPath);
+        let supi = "imsi-001010000025011";
+        let (upf, reference, amf, posts) = pcc_qos_mon_session_2208(supi, 5, true).await;
+        notify_2208(&reference, pcc_qos_mon_decision_2208()).await;
+        wait_until(|| {
+            upf.modification_bodies()
+                .iter()
+                .any(|b| !srr_ops_1390(b).0.is_empty())
+        })
+        .await;
+        let srr_id = upf
+            .modification_bodies()
+            .iter()
+            .find_map(|b| srr_ops_1390(b).0.first().map(|c| c.0))
+            .expect("the GTPUPM SRR");
+        await_n1n2_1385(&posts, 2).await;
+
+        // The PCF disables the rule's QoS monitoring; its Remove SRR is held on
+        // its way to the PSA while the leg is synced.
+        upf.clear_seen();
+        cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
+        let deactivated = |bodies: &[Vec<u8>]| {
+            bodies
+                .iter()
+                .position(|b| tdr_updates_2208(b).iter().any(|(_, t)| t.is_none()))
+        };
+        let remove = qos_mon::N4Hold::arm(qos_mon::SrrOp::Remove);
+        tokio::join!(
+            notify_2208(
+                &reference,
+                serde_json::json!({ "pccRules": { "r1": { "refQosMon": null } } }),
+            ),
+            async {
+                remove.reached().await;
+                qos_mon::sync_transport_delay(&reference).await;
+                // And whatever the policy change started meanwhile.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert_eq!(
+                    deactivated(&upf.modification_bodies()),
+                    None,
+                    "IE 271 deactivated while its GTPUPM SRR is still on the PSA"
+                );
+                remove.release();
+            },
+        );
+        wait_until(|| deactivated(&upf.modification_bodies()).is_some()).await;
+        let bodies = upf.modification_bodies();
+        let removed_at = bodies
+            .iter()
+            .position(|b| srr_ops_1390(b).1 == vec![srr_id])
+            .expect("a Remove SRR");
+        assert!(
+            removed_at < deactivated(&bodies).unwrap(),
+            "the Remove SRR before IE 271 is deactivated"
+        );
+        assert!(!qos_mon::active_on(&reference));
+
+        cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
+        qos_mon::quiesce_for_test().await;
+        cancel_gsm_timer_for_test(&reference);
+        forget_seeded_session(&reference);
+        pcc_qos_mon::clear_for_test();
+        amf.stop().await.ok();
+    }
+
     /// #2208 steps 1 and 2: a PCC rule with an authorized QoS monitoring policy
     /// (TS 29.512 §4.2.3.25.1, an UpdateNotify) has the SMF request QoS monitoring
     /// from the PSA (Create SRR, IE 242) and the NG-RAN (id 181 `both`). With
