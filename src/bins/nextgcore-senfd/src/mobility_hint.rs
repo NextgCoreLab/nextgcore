@@ -770,4 +770,23 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![(10, vec![0]), (11, vec![1])]);
     }
+
+    /// The horizon runs from the compute time, not the report's: a report
+    /// 2.5 s old still finds a crossing 5 s after it.
+    #[test]
+    fn the_horizon_runs_from_the_compute_time() {
+        let slow = |id: u64, t: u64| {
+            (id == 7)
+                .then(|| straight([50.0, 0.0, 40.0], [2.0, 0.0, 0.0], 0.25)(t))
+                .flatten()
+        };
+        let q = compute(
+            &with_gens(),
+            &[assoc("gnb-west", 1, vec![(0, 7)])],
+            T0 + 2_500,
+            slow,
+        );
+        assert_eq!(q.len(), 1);
+        assert!((q[0].hint.crossing_ms - (T0 + 5_000) as f64).abs() < 1.0);
+    }
 }

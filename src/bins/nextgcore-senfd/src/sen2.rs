@@ -1925,4 +1925,80 @@ mod tests {
         let _held = r.tracking.inner();
         r.sen2.queue_hints(Vec::new());
     }
+
+    /// A session that expires takes its held HINTs with it, counted.
+    #[test]
+    fn an_expired_session_drops_its_hints() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+        r.advance(idle_expiry_ms(ACTIVE_PERIOD_MS));
+        set_up(&r); // any request runs the expiry first
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"session\"}"),
+            1
+        );
+    }
+
+    /// A session holds at most 64 HINTs: beyond it the latest crossing goes.
+    #[test]
+    fn a_session_holds_at_most_64_hints() {
+        let r = hint_rig(HintMode::Send);
+        let n = MAX_PENDING_HINTS as u64 + 1;
+        r.sen2
+            .queue_hints((1..=n).map(|id| west_hint(&r, id, 100 + 10 * id)).collect());
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"excess\"}"),
+            1
+        );
+        let st = r.sen2.state();
+        let pending = &st.sessions["gnb-west"].pending;
+        assert_eq!(pending.len(), MAX_PENDING_HINTS);
+        assert!(!pending.contains_key(&n), "the latest crossing was dropped");
+    }
+
+    /// An object the tracker loses loses its verdict too: a new object
+    /// starts from UNKNOWN.
+    #[test]
+    fn a_lost_object_loses_its_verdict() {
+        let r = hint_rig(HintMode::Send);
+        let target = fixture("report.json")["detections"][0].clone();
+        let mut seq = 1;
+        let mut send = |r: &Rig, dets: Value| {
+            let now = r.now.load(Ordering::SeqCst);
+            let mut v = report(seq, 0);
+            v["tMs"] = json!(now);
+            v["detections"] = dets;
+            ok(&r.report(&v));
+            seq += 1;
+            r.advance(ACTIVE_PERIOD_MS as i64);
+            let _ = r.tracking.tick();
+        };
+        for _ in 0..6 {
+            send(&r, json!([target]));
+        }
+        r.advance(300);
+        let _ = r.tracking.tick();
+        let t = now_u(&r);
+        assert_eq!(r.tracking.objects(t).len(), 1, "confirmed");
+        let good = crate::validation::MatchedEpoch {
+            horizontal_err_m: 0.5,
+            vertical_err_m: 0.5,
+            inside_95: true,
+        };
+        for i in 0..20 {
+            r.tracking.record_epoch(1, t - 100 * i, &good);
+        }
+        assert_eq!(r.tracking.verdict(1, t).0, crate::validation::Verdict::Pass);
+        for _ in 0..12 {
+            send(&r, json!([]));
+        }
+        r.advance(300);
+        let _ = r.tracking.tick();
+        let t = now_u(&r);
+        assert!(r.tracking.objects(t).is_empty(), "lost");
+        assert_eq!(
+            r.tracking.verdict(1, t),
+            (crate::validation::Verdict::Unknown, 0)
+        );
+    }
 }

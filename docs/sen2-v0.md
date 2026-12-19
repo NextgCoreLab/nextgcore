@@ -352,10 +352,18 @@ other channel it is only a geometric proxy.
   to this SenE's **next** report, and `reportSeq` names the earlier one.
   `crossingInMs` is measured from the send time of the response that
   carries it.
-- A `HINT` computed more than 1 000 ms before that send time is dropped.
+- A `HINT` computed more than 1 000 ms before that send time is dropped,
+  and so is one whose `crossingInMs` at that time is outside
+  [−1 000, 3 000]. So is every `HINT` held for a session that a setup
+  replaced, that expired, or whose answer is a `DEACTIVATE`: a `HINT` only
+  rides the answer to an `ACTIVE` report.
 - At most one `HINT` per object per response, and one per SenE per
-  object per second. `commands` stays within 8.
-- No `HINT` without a change of the nearest SenE in the next 3 s.
+  object per second. At most 7 `HINT`s in one response, the earliest
+  crossings first, so `commands` stays within 8.
+- No `HINT` without a change of the nearest SenE in the next 3 s, and none
+  whose `nextSenE` is the SenE it is sent to.
+- In mode `no-hints` senfd computes and logs the same `HINT`s, and sends
+  none.
 
 A `HINT` carries no UE identity: the gNB links an object to a UE itself,
 from its own detections, and only for UEs that consented (#451 §5).
