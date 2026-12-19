@@ -891,7 +891,7 @@ impl Drop for UndoOnDrop {
                 )
                 .await;
             log::warn!(
-                "SEID 0x{seid:016x}: a split modification was cancelled between its halves; \
+                "SEID {seid:#x}: a split modification was cancelled between its halves; \
                  the first half undone: {:?}",
                 r.map(|(_, b)| parse_cause(&b))
             );
@@ -918,18 +918,18 @@ async fn iupf_leg_delete(leg: &crate::iupf::IupfLeg, body: &[u8]) {
         .await;
     match r.as_ref().map(|(_, b)| parse_cause(b)) {
         Ok(Some(pfcp_cause::REQUEST_ACCEPTED)) => {
-            log::info!("I-UPF Session Deletion for SEID 0x{psa_seid:016x}: accepted")
+            log::info!("I-UPF Session Deletion for SEID {psa_seid:#x}: accepted")
         }
         // #2225: unanswered, so retried once the I-UPF is associated again.
         Err(e) => {
             log::warn!(
-                "I-UPF Session Deletion for SEID 0x{psa_seid:016x}: {e}; queued, and the \
+                "I-UPF Session Deletion for SEID {psa_seid:#x}: {e}; queued, and the \
                  PSA's goes on"
             );
             crate::iupf::queue_deletion(leg.smf_seid, leg.upf_seid);
         }
         other => log::warn!(
-            "I-UPF Session Deletion for SEID 0x{psa_seid:016x}: {other:?}; the PSA's goes on"
+            "I-UPF Session Deletion for SEID {psa_seid:#x}: {other:?}; the PSA's goes on"
         ),
     }
 }
@@ -1823,13 +1823,13 @@ impl PfcpClient {
         if let Some(((c, s, u), restore)) = guard.0.take() {
             match c.session_request_direct(msg, s, u, &restore).await {
                 Ok(_) => log::warn!(
-                    "SEID 0x{smf_seid:016x}: the {} refused its half of the split; the {} half \
+                    "SEID {smf_seid:#x}: the {} refused its half of the split; the {} half \
                      was undone",
                     if toward_active { "PSA" } else { "I-UPF" },
                     if toward_active { "I-UPF" } else { "PSA" }
                 ),
                 Err(e) => log::error!(
-                    "SEID 0x{smf_seid:016x}: the split failed and its first half could not be \
+                    "SEID {smf_seid:#x}: the split failed and its first half could not be \
                      undone: {e}"
                 ),
             }
