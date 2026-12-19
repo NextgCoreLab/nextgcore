@@ -452,9 +452,11 @@ impl NotifyHook for ValidationHook {
         self.emit(lines);
     }
 
-    /// Settles only `sub_id`'s own pending epochs against `stored.truth`: it
-    /// reads no tracks (Tracking::report or objects would nest under
-    /// `Nsenf.subs`; a snapshot from before the lock would be the way).
+    /// Settles only `sub_id`'s own pending epochs against `stored.truth`. It
+    /// never calls `Tracking::report` or `objects` (under `Nsenf.subs`; a
+    /// snapshot from before the lock would be the way); the Tracking lock it
+    /// reaches is the epoch sink's `record_epoch`, after this hook's own
+    /// state is released.
     fn on_truth(&self, sub_id: &str, stored: &Stored, now_ms: u64) {
         let out = {
             let mut subs = self.state();

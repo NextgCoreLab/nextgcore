@@ -341,10 +341,13 @@ pub trait NotifyHook: Send + Sync {
     fn on_end(&self, sub_id: &str, stored: &Stored);
     /// Subscription `sub_id` accepted assistance truth at `now_ms` (C5b2c
     /// settles the epochs it now covers, without waiting for the next report).
-    /// It runs under `Nsenf.subs`, so it must not call `Tracking::report`
-    /// (which panics there in debug builds) or wait on Tracking: a hook that
-    /// needs tracks takes a snapshot before the lock, as the tick does. The
-    /// default does nothing.
+    /// It runs under `Nsenf.subs` (rank `NsenfSubs`). It must not call
+    /// `Tracking::report` (a debug build panics there) or read tracks with
+    /// `objects`: a hook that needs tracks takes a snapshot before the lock,
+    /// as the tick does. It may reach the Tracking lock (the next rank) only
+    /// through the validation's epoch sink, `Tracking::record_epoch`, so an
+    /// assistance POST can wait for one tracker step. The default does
+    /// nothing.
     fn on_truth(&self, _sub_id: &str, _stored: &Stored, _now_ms: u64) {}
 }
 
@@ -2168,5 +2171,63 @@ mod tests {
         let n = assisted_at(now.clone()).with_notify_hook(seen);
         let loc = create(&n, &s_p(), Some("af-1"));
         assist(&n, &loc, &truth(&[(NOW_MS, 2.0)]), Some("af-1"));
+    }
+
+    /// The production wiring, not a stub: a real ValidationHook whose epoch
+    /// sink is `Tracking::record_epoch` on a real Tracking with verdicts, as
+    /// in main.rs. The assistance POST that covers a report's epoch reaches
+    /// record_epoch holding only `Nsenf.subs`, and the epoch lands in the
+    /// object's rolling verdict.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_assistance_post_records_the_epoch_through_the_real_sink_469() {
+        let now = Arc::new(AtomicI64::new(0));
+        let inside = |_t: f64| [20.0, 10.0, 30.0];
+        let t = crate::tracking::tests::tracked_with_verdicts(&now, NOW_MS, &[&inside]);
+        let id = t.report(crate::tracking::clock_ms(NOW_MS))[0]
+            .estimate
+            .object_id;
+        let sunk = Arc::new(AtomicU64::new(0));
+        let sink: crate::validating::EpochSink = {
+            let (t, sunk) = (t.clone(), sunk.clone());
+            Arc::new(move |object, t_ms, epoch| {
+                assert_eq!(
+                    crate::lock_order::held(),
+                    1 << crate::lock_order::Rank::NsenfSubs as u8
+                );
+                t.record_epoch(object, t_ms, epoch);
+                sunk.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let hook = Arc::new(
+            crate::validating::ValidationHook::new(
+                ORIGIN,
+                Arc::new(crate::selection::ActiveSet::default()),
+                log::Level::Debug,
+            )
+            .with_epoch_sink(sink),
+        );
+        let (n, got) = nsenf_at(now.clone());
+        let n = n
+            .with_assistance(true)
+            .with_sensing(t.clone(), ORIGIN)
+            .with_notify_hook(hook);
+        let loc = create(&n, &s_p(), Some("af-1"));
+        // Truth before the report, so the hook keeps its epoch; it does not
+        // cover it yet (it needs a sample 600 ms past the report).
+        let early = truth(&[(NOW_MS - 1000, 20.0)]);
+        assert_eq!(assist(&n, &loc, &early, Some("af-1")).status, 204);
+        n.tick();
+        delivered(&got, 1).await;
+        assert_eq!(sunk.load(Ordering::SeqCst), 0, "not covered yet");
+        assert_eq!(t.verdict(id, crate::tracking::clock_ms(NOW_MS)).1, 0);
+        let covering = truth(&[(NOW_MS + 600, 20.0)]);
+        assert_eq!(assist(&n, &loc, &covering, Some("af-1")).status, 204);
+        assert_eq!(sunk.load(Ordering::SeqCst), 1, "one object, one epoch");
+        assert_eq!(
+            t.verdict(id, crate::tracking::clock_ms(NOW_MS + 600)).1,
+            1,
+            "the epoch is in the rolling verdict"
+        );
     }
 }
