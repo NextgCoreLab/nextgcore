@@ -44,10 +44,23 @@ impl SensingType {
 /// entering/leaving an area". The other three conditions of the table
 /// (a point in time, an altitude range, an object count) are refused as
 /// `MANDATORY_IE_INCORRECT` until a result path serves them.
+///
+/// **`areaName`** (non-normative, optional): a name for the area in senfd's
+/// `SENF event=` log line, matching `[A-Za-z0-9._-]{1,64}`. Anything else is
+/// refused `OPTIONAL_IE_INCORRECT`, so the log never carries a string the AF
+/// chose freely. Without it the line names the condition's index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventCondition {
     pub kind: EventKind,
     pub area: Polygon,
+    pub name: Option<String>,
+}
+
+/// Whether `s` is a valid `areaName`: 1 to 64 of `[A-Za-z0-9._-]`.
+pub fn is_area_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,7 +383,21 @@ fn parse_mode(v: Option<&Value>, window: (i64, i64)) -> Result<ReportingMode, In
                     }
                 };
                 let area = area(c.get("area"), &format!("{at}/area"))?;
-                conditions.push(EventCondition { kind, area });
+                let name = match c.get("areaName") {
+                    None => None,
+                    Some(n) => Some(
+                        n.as_str()
+                            .filter(|n| is_area_name(n))
+                            .ok_or_else(|| {
+                                optional_incorrect(
+                                    format!("{at}/areaName"),
+                                    "1 to 64 of A-Z a-z 0-9 . _ -",
+                                )
+                            })?
+                            .to_string(),
+                    ),
+                };
+                conditions.push(EventCondition { kind, area, name });
             }
             Ok(ReportingMode::EventTriggered { conditions })
         }
@@ -450,8 +477,8 @@ pub(crate) mod tests {
         let mut v = s_p();
         v["notificationCorrelationId"] = json!("s-e-1");
         v["reportingMode"] = json!({"type": "EVENT_TRIGGERED", "eventConditions": [
-            {"type": "OBJECT_ENTERING_AREA", "area": square(10.004, 50.004, 0.002)},
-            {"type": "OBJECT_LEAVING_AREA", "area": square(10.004, 50.004, 0.002)}
+            {"type": "OBJECT_ENTERING_AREA", "area": square(10.004, 50.004, 0.002), "areaName": "no-fly"},
+            {"type": "OBJECT_LEAVING_AREA", "area": square(10.004, 50.004, 0.002), "areaName": "no-fly"}
         ]});
         v
     }
@@ -479,6 +506,60 @@ pub(crate) mod tests {
         let e = parse(&s_e(), NOW_S).unwrap();
         assert_eq!(e.mode.label(), "EVENT_TRIGGERED");
         assert_eq!(e.areas().count(), 3, "the target area and two event areas");
+        let ReportingMode::EventTriggered { conditions } = &e.mode else {
+            panic!("{:?}", e.mode)
+        };
+        let named: Vec<_> = conditions
+            .iter()
+            .map(|c| (c.kind, c.name.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (EventKind::ObjectEnteringArea, Some("no-fly")),
+                (EventKind::ObjectLeavingArea, Some("no-fly"))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_area_name_is_optional_and_checked_469() {
+        let mut v = s_e();
+        v["reportingMode"]["eventConditions"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("areaName");
+        let ReportingMode::EventTriggered { conditions } = parse(&v, NOW_S).unwrap().mode else {
+            panic!("not S-E")
+        };
+        assert_eq!(conditions[1].name, None);
+        let longest = "a".repeat(64);
+        for good in ["no-fly", "A.z_0-9", "x", longest.as_str()] {
+            let mut v = s_e();
+            v["reportingMode"]["eventConditions"][0]["areaName"] = json!(good);
+            assert!(parse(&v, NOW_S).is_ok(), "{good}");
+        }
+        for bad in [
+            json!(""),
+            json!("a".repeat(65)),
+            json!("no fly"),
+            json!("no-fly\n"),
+            json!("zone/1"),
+            json!("caf\u{e9}"),
+            json!(7),
+            json!(null),
+        ] {
+            let mut v = s_e();
+            v["reportingMode"]["eventConditions"][1]["areaName"] = bad.clone();
+            assert_eq!(
+                refused(&v),
+                (
+                    "OPTIONAL_IE_INCORRECT",
+                    "/reportingMode/eventConditions/1/areaName".into()
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

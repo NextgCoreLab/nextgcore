@@ -17,8 +17,9 @@
 //! nothing until it enters. One first seen inside the band waits until it
 //! leaves the band. A track that ends gives no event and its state goes:
 //! senfd cannot tell a drone that left from one it stopped seeing.
-
-#![cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b2 wires it to S-E
+//!
+//! [`crate::nsenf`] runs one watch per event condition of an S-E subscription,
+//! every tick, while its window is open (C5b2b).
 
 use std::collections::HashMap;
 
