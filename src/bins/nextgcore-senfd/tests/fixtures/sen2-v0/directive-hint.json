@@ -4,7 +4,7 @@
   "commands": [
     {
       "type": "HINT",
-      "objectId": 42,
+      "objectId": "42",
       "reportSeq": 311,
       "detectionIds": [
         0

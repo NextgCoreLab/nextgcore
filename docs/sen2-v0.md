@@ -319,7 +319,7 @@ other channel it is only a geometric proxy.
   "commands": [
     {
       "type": "HINT",
-      "objectId": 42,
+      "objectId": "42",
       "reportSeq": 311,
       "detectionIds": [0],
       "nextSenE": { "seneId": "gnb-east", "nci": "000000020" },
@@ -335,7 +335,7 @@ other channel it is only a geometric proxy.
 
 | Member | Type | Rule |
 |---|---|---|
-| `objectId` | integer, mandatory | senfd's Object Id of the tracked object: the same id Nsenf reports to the AF. Not an identity of a UE |
+| `objectId` | string, mandatory | A decimal u64 ≥ 1 (digits only, no sign, no leading zero): senfd's Object Id of the tracked object, the same string Nsenf gives the AF on S-P and S-E. A JSON integer is an error. Not an identity of a UE |
 | `reportSeq` | integer, mandatory | The `seq` of this SenE's own report whose detections `detectionIds` names. `detectionId` is a per-report index (§4.2), so the pair (`reportSeq`, `detectionId`) is what names a detection |
 | `detectionIds` | array of integers, mandatory | 1-64 entries: the detections of report `reportSeq` that the tracker assigned to the object. Only this SenE's own |
 | `nextSenE` | object, mandatory | The nearest SenE after the change: `seneId` and `nci`, as its setup gave them (§3.1) |

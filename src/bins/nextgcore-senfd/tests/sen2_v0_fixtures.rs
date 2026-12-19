@@ -359,9 +359,16 @@ const HINT_MEMBERS: &[&str] = &[
     "validationN",
 ];
 
+/// A §5.4 `objectId`: a decimal u64 ≥ 1, digits only, no leading zero.
+/// Digits without a leading zero that parse as a u64 are ≥ 1.
+fn object_id_ok(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0') && id.parse::<u64>().is_ok()
+}
+
 /// The §5.4 value rules of a `HINT`.
 fn check_hint(c: &Map<String, Value>) {
-    assert!(c["objectId"].as_u64().is_some_and(|x| x <= MAX_JSON_INT));
+    let id = c["objectId"].as_str().expect("objectId is a string");
+    assert!(object_id_ok(id), "objectId {id}");
     assert!(c["reportSeq"].as_u64().is_some_and(|x| x <= MAX_JSON_INT));
     let ids = c["detectionIds"].as_array().unwrap();
     assert!((1..=MAX_DETECTIONS).contains(&ids.len()));
@@ -642,4 +649,36 @@ fn every_json_example_on_the_page_is_a_fixture() {
         blocks, 5,
         "setup, directive, report, HINT and error examples"
     );
+}
+
+/// A HINT's `objectId` is a decimal string (§5.4): the integer form, which
+/// an earlier draft used, fails a strict check.
+#[test]
+#[should_panic(expected = "objectId is a string")]
+fn a_hint_with_an_integer_object_id_is_rejected() {
+    let mut v = load("directive-hint.json");
+    v["commands"][0]["objectId"] = serde_json::json!(42);
+    check_directive(&v, false);
+}
+
+/// The string forms §5.4 allows, and the ones it does not.
+#[test]
+fn the_hint_object_id_is_a_decimal_u64_from_one() {
+    for ok in ["1", "42", "18446744073709551615"] {
+        assert!(object_id_ok(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "0",
+        "042",
+        "+42",
+        "-1",
+        " 42",
+        "4 2",
+        "4.2",
+        "0x2a",
+        "18446744073709551616",
+    ] {
+        assert!(!object_id_ok(bad), "{bad}");
+    }
 }

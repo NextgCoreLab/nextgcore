@@ -239,7 +239,7 @@ impl Hint {
         let [e, nn, u] = self.predicted_position_enu_m;
         json!({
             "type": "HINT",
-            "objectId": self.object_id,
+            "objectId": self.object_id.to_string(),
             "reportSeq": self.report_seq,
             "detectionIds": self.detection_ids,
             "nextSenE": {"seneId": self.next_sene, "nci": self.next_nci},
@@ -472,7 +472,7 @@ mod tests {
         next.sort();
         assert_eq!(next, ["nci", "seneId"]);
         assert_eq!(v["type"], "HINT");
-        assert_eq!(v["objectId"], 42);
+        assert_eq!(v["objectId"], "42");
         assert_eq!(v["reportSeq"], 311);
         assert_eq!(v["detectionIds"], json!([0]));
         assert_eq!(
