@@ -301,6 +301,9 @@ fn check_directive(v: &Value, tolerant: bool) -> Vec<String> {
             "ACTIVATE" => (&["type", "reportPeriodMs"], &["reportPeriodMs"]),
             "DEACTIVATE" => (&["type"], &[]),
             "PARAMS" => (&["type", "reportPeriodMs", "maxDetections"], &[]),
+            // A gNB without demo d442s ignores a HINT, whatever it holds.
+            "HINT" if tolerant => continue,
+            "HINT" => (HINT_MEMBERS, HINT_MEMBERS),
             _ => {
                 assert!(tolerant, "unknown command {ty} in a strict fixture");
                 continue;
@@ -317,6 +320,9 @@ fn check_directive(v: &Value, tolerant: bool) -> Vec<String> {
         if let Some(p) = c.get("reportPeriodMs") {
             assert!((50..=60_000).contains(&p.as_u64().unwrap()));
         }
+        if ty == "HINT" {
+            check_hint(c);
+        }
         if ty == "PARAMS" {
             assert!(c.contains_key("reportPeriodMs") || c.contains_key("maxDetections"));
             if let Some(m) = c.get("maxDetections") {
@@ -329,7 +335,7 @@ fn check_directive(v: &Value, tolerant: bool) -> Vec<String> {
     match known
         .iter()
         .rev()
-        .find(|t| *t != "PARAMS")
+        .find(|t| *t != "PARAMS" && *t != "HINT")
         .map(String::as_str)
     {
         Some("ACTIVATE") => assert_eq!(state, "ACTIVE"),
@@ -337,6 +343,61 @@ fn check_directive(v: &Value, tolerant: bool) -> Vec<String> {
         _ => {}
     }
     known
+}
+
+/// Every member of a `HINT` (§5.4); all are mandatory.
+const HINT_MEMBERS: &[&str] = &[
+    "type",
+    "objectId",
+    "reportSeq",
+    "detectionIds",
+    "nextSenE",
+    "crossingInMs",
+    "predictedPositionEnuM",
+    "unc95M",
+    "validation",
+    "validationN",
+];
+
+/// A §5.4 `objectId`: a decimal u64 ≥ 1, digits only, no leading zero.
+/// Digits without a leading zero that parse as a u64 are ≥ 1.
+fn object_id_ok(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0') && id.parse::<u64>().is_ok()
+}
+
+/// The §5.4 value rules of a `HINT`.
+fn check_hint(c: &Map<String, Value>) {
+    let id = c["objectId"].as_str().expect("objectId is a string");
+    assert!(object_id_ok(id), "objectId {id}");
+    assert!(c["reportSeq"].as_u64().is_some_and(|x| x <= MAX_JSON_INT));
+    let ids = c["detectionIds"].as_array().unwrap();
+    assert!((1..=MAX_DETECTIONS).contains(&ids.len()));
+    assert!(ids.iter().all(|d| d.as_u64().is_some_and(|d| d <= 65_535)));
+    let next = c["nextSenE"].as_object().unwrap();
+    let mut keys: Vec<_> = next.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["nci", "seneId"]);
+    assert!(sene_id(next, "/nextSenE").is_ok());
+    let nci = next["nci"].as_str().unwrap();
+    assert!(
+        nci.len() == 9 && nci.chars().all(|ch| ch.is_ascii_hexdigit()),
+        "nci {nci}"
+    );
+    let in_ms = c["crossingInMs"].as_i64().unwrap();
+    assert!((-1_000..=3_000).contains(&in_ms), "crossingInMs {in_ms}");
+    let p = obj(&c["predictedPositionEnuM"], "/p").unwrap();
+    let mut keys: Vec<_> = p.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["e", "n", "u"]);
+    assert!(p.values().all(|x| x.as_f64().is_some_and(f64::is_finite)));
+    assert!(c["unc95M"]
+        .as_f64()
+        .is_some_and(|u| u.is_finite() && u >= 0.0));
+    let v = c["validation"].as_str().unwrap();
+    assert!(["PASS", "FAIL", "UNKNOWN"].contains(&v), "validation {v}");
+    let n = c["validationN"].as_u64().unwrap();
+    assert!(n <= 30);
+    assert!(v != "PASS" || n >= 20, "a PASS rests on at least 20 epochs");
 }
 
 fn setup_range_m() -> f64 {
@@ -450,6 +511,7 @@ fn the_directives_are_well_formed_and_the_gnb_ignores_what_it_does_not_know() {
         ("directive-activate.json", vec!["ACTIVATE"]),
         ("directive-deactivate.json", vec!["DEACTIVATE"]),
         ("directive-params.json", vec!["PARAMS"]),
+        ("directive-hint.json", vec!["HINT"]),
     ];
     for (f, want) in strict {
         assert_eq!(check_directive(&load(f), false), want, "{f}");
@@ -583,5 +645,40 @@ fn every_json_example_on_the_page_is_a_fixture() {
         );
         blocks += 1;
     }
-    assert_eq!(blocks, 4, "setup, directive, report and error examples");
+    assert_eq!(
+        blocks, 5,
+        "setup, directive, report, HINT and error examples"
+    );
+}
+
+/// A HINT's `objectId` is a decimal string (§5.4): the integer form, which
+/// an earlier draft used, fails a strict check.
+#[test]
+#[should_panic(expected = "objectId is a string")]
+fn a_hint_with_an_integer_object_id_is_rejected() {
+    let mut v = load("directive-hint.json");
+    v["commands"][0]["objectId"] = serde_json::json!(42);
+    check_directive(&v, false);
+}
+
+/// The string forms §5.4 allows, and the ones it does not.
+#[test]
+fn the_hint_object_id_is_a_decimal_u64_from_one() {
+    for ok in ["1", "42", "18446744073709551615"] {
+        assert!(object_id_ok(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "0",
+        "042",
+        "+42",
+        "-1",
+        " 42",
+        "4 2",
+        "4.2",
+        "0x2a",
+        "18446744073709551616",
+    ] {
+        assert!(!object_id_ok(bad), "{bad}");
+    }
 }

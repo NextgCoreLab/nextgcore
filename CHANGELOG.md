@@ -115,6 +115,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
+  - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
+    a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
+    Nsenf), with the reporting SenE's own detection
+    ids, `reportSeq`, `crossingInMs` from the response's send time, and the object's rolling
+    validation verdict. Fixture `directive-hint.json`. A gNB without the demo ignores it, as
+    before. senfd does not send it yet.
+  - `nsenf_af_probe --truth-offset-m <m>` moves every truth point m metres east: the validation
+    control whose verdict must FAIL.
 - **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #2496, part C5a2 of
   NextgCoreLab/nextgsim#469). With demo `d442a-senf-tracking` built and active, the owner of a
   subscription may `POST .../subscriptions/{id}/assistance` with
