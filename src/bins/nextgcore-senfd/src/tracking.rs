@@ -393,7 +393,7 @@ impl Tracking {
     /// order. One lock for both, so the two lists hold the same tracks.
     ///
     /// Taken with no other senfd lock held, Nsenf's subscriptions included
-    /// (team-lead, C4b2): a debug build panics otherwise.
+    /// (C4b2), so the locks never nest: a debug build panics otherwise.
     pub fn report(&self, t_ms: u64) -> Vec<ReportedObject> {
         lock_order::assert_none_held("Tracking::report");
         let p = self.inner();

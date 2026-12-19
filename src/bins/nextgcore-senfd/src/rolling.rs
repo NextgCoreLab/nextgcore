@@ -177,7 +177,7 @@ mod tests {
         }
     }
 
-    /// team-lead: a truth stall turns PASS into UNKNOWN, never a stale PASS
+    /// A truth stall turns PASS into UNKNOWN, never a stale PASS
     /// (§7.15). 30 epochs at 1 Hz then nothing: PASS while ≥ 20 are within
     /// 30 s, UNKNOWN after.
     #[test]
