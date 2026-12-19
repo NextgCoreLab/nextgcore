@@ -322,6 +322,52 @@ pub fn forget(sm_context_ref: &str) {
 #[cfg(test)]
 static DRIVES_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// One [`drive_ran`] task counted in [`DRIVES_FOR_TEST`], for as long as its
+/// future lives. Counted down when the future is dropped, however it ends
+/// (#2501): a task cancelled with the runtime of a test that panicked kept the
+/// count up, and every later test failed in [`quiesce_for_test`].
+#[cfg(test)]
+struct DriveCounted;
+
+#[cfg(test)]
+impl DriveCounted {
+    fn new() -> Self {
+        DRIVES_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DriveCounted {
+    fn drop(&mut self) {
+        DRIVES_FOR_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Spawn `drive`, a [`drive_ran`] task; under test counted in
+/// [`DRIVES_FOR_TEST`] until it ends or is dropped.
+fn spawn_drive(drive: impl std::future::Future<Output = ()> + Send + 'static) {
+    #[cfg(test)]
+    let counted = DriveCounted::new();
+    tokio::spawn(async move {
+        #[cfg(test)]
+        let _counted = counted;
+        drive.await;
+    });
+}
+
+/// The number of [`drive_ran`] tasks counted now, for tests.
+#[cfg(test)]
+pub(crate) fn drives_for_test() -> usize {
+    DRIVES_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`spawn_drive`], for tests.
+#[cfg(test)]
+pub(crate) fn spawn_drive_for_test(drive: impl std::future::Future<Output = ()> + Send + 'static) {
+    spawn_drive(drive);
+}
+
 /// Wait until no [`drive_ran`] task runs, for tests to call before they
 /// release their locks. Panics after 15 s: a drive that hangs is a failure, not
 /// something to wait out (#1390 review round 4).
@@ -766,13 +812,7 @@ fn claim_ran(r: &str, note: impl FnOnce(&mut SessionMon)) {
     });
     if start {
         let r = r.to_string();
-        #[cfg(test)]
-        DRIVES_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::spawn(async move {
-            drive_ran(&r).await;
-            #[cfg(test)]
-            DRIVES_FOR_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
+        spawn_drive(async move { drive_ran(&r).await });
     }
 }
 
@@ -1173,13 +1213,17 @@ fn preceding_peer(smf_seid: u64) -> Option<std::net::IpAddr> {
 }
 
 /// The Transport Delay Reporting (IE 271) the PSA's UL PDR should hold now
-/// (#2208): its preceding UL GTP-U peer while a GTPUPM SRR is installed or
-/// being installed, else none.
+/// (#2208): its preceding UL GTP-U peer while a GTPUPM SRR is on the PSA or on
+/// its way there, else none. An SRR being removed still counts (#2501): IE 271
+/// goes only once its Remove SRR is answered, the reverse of the install order
+/// ([`transport_delay_in_place`] before the Create SRR), so the PSA never holds
+/// an SRR measuring by GTP-U path without its preceding peer. [`settle`] syncs
+/// the leg again when the removed SRR leaves the session.
 fn transport_delay_wanted(
     s: &SessionMon,
     peer: Option<std::net::IpAddr>,
 ) -> Option<std::net::IpAddr> {
-    (s.gtpupm && s.live()).then_some(peer).flatten()
+    (s.gtpupm && !s.srrs.is_empty()).then_some(peer).flatten()
 }
 
 /// Bring the Transport Delay Reporting (IE 271, TS 29.244 Table 7.5.2.2-6) of
