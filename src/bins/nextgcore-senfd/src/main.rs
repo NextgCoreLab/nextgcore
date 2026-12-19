@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod area; // TS 29.572 polygons for sensing areas
+mod area_events; // nextgsim#469 C5: S-E ENTERING/LEAVING with a 1.5 m band
 mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d442a)
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
@@ -53,6 +54,7 @@ mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
 mod refusals; // refusal counters and their rate-limited log
+mod selection; // TS 23.137 §5.2.2: SenE selection (nextgsim#469 C5)
 mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
 mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
 #[cfg(feature = "demo-d442a-senf-tracking")]
