@@ -115,7 +115,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
-- **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #TBD, part C5a2 of
+- **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #2496, part C5a2 of
   NextgCoreLab/nextgsim#469). With demo `d442a-senf-tracking` built and active, the owner of a
   subscription may `POST .../subscriptions/{id}/assistance` with
   `{"truth":[{"tMs":<epoch ms>,"positionEnuM":{"e","n","u"}}]}`, 1 to 1000 samples, answered 204.
