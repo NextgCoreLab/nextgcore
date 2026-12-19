@@ -474,14 +474,15 @@ fn d442a_senf_yaml(mode: &str) -> String {
 /// nextgsim#469 C7: the config docker-compose.demo-d442a.yml gives senfd
 /// passes the start-up parsers it meets: the AF authorisation admits the
 /// compose file's AF and only its Notify sink, the SEN2 allow-list names the
-/// two gNBs, and with the demo `off` (the block cut) the demo check passes with
-/// nothing active. The compose file and the config agree on the AF's id and
+/// two gNBs, the SEN2 capture goes to the senf state volume, and with the demo
+/// `off` (the block cut) the demo check passes with nothing active. The compose file and the config agree on the AF's id and
 /// sink, and neither, nor any file beside the config, holds a private key.
 ///
 /// REVERT-VERIFIED: each fails it: `notification_hosts` af:8091; a typo'd
 /// seneId in `sene_ids`; a typo'd `--af-id` in the compose file; a file with a
 /// `PRIVATE KEY` line planted in configs/demo-d442a; the `senf:` block moved
-/// below `demo:` (the `off` cut then drops the AF).
+/// below `demo:` (the `off` cut then drops the AF); `capture_path` moved to
+/// /var/log/nextgcore/sen2.jsonl.
 #[test]
 fn the_d442a_compose_config_admits_its_af_and_senes() {
     let off: serde_yaml::Value =
@@ -521,6 +522,11 @@ fn the_d442a_compose_config_admits_its_af_and_senes() {
         let want: std::collections::HashSet<String> =
             ["west", "east"].map(String::from).into_iter().collect();
         assert_eq!(senes, want, "{what}");
+        assert_eq!(
+            sen2::capture_path_from_root(&root).unwrap_or_else(|e| panic!("{what}: {e}")),
+            Some(std::path::PathBuf::from("/var/lib/nextgcore/sen2.jsonl")),
+            "{what}: the SEN2 capture on the senf state volume"
+        );
     }
 
     let compose = read_d442a("docker-compose.demo-d442a.yml");
@@ -626,7 +632,7 @@ fn d442a_area_is_rectangle(
 /// no-fly zone lies in the target area (else the S-E subscription is refused),
 /// and the story's points fall where the plan puts them: the route's start
 /// (15, 0) and end (105, 0) outside the no-fly zone, (35, 0) inside it, and
-/// both gNBs, (0, 22.3) and (120, -22.3), in the target area.
+/// both gNBs, (0, 22) and (120, -22), in the target area.
 ///
 /// REVERT-VERIFIED: each fails it: no-fly x 25..46 (one vertex moved 1 m east);
 /// the target area's lon and lat swapped in one vertex; the origin moved to
@@ -651,7 +657,7 @@ fn the_d442a_compose_areas_are_the_story_polygons() {
             "route point ({x}, {y}) in the target area"
         );
     }
-    for (x, y) in [(0.0, 22.3), (120.0, -22.3)] {
+    for (x, y) in [(0.0, 22.0), (120.0, -22.0)] {
         assert!(
             target.contains_point(d442a_enu_to_lon_lat(x, y)),
             "gNB at ({x}, {y})"

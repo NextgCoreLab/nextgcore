@@ -19,6 +19,11 @@ senf:
     # The two gNBs acting as SenEs (nextgsim's gnb-west and gnb-east); any
     # other seneId gets 403 SENE_NOT_ALLOWED at setup.
     sene_ids: [west, east]
+    # The SEN2 capture (#2495): every accepted SEN2 request, one JSON line,
+    # 0600, rotated at 50 MB to sen2.jsonl.1. On the d442a-senf-state volume,
+    # which keeps the image's nextgcore owner. Opened only with the demo on;
+    # with it off (the `off` cut) senfd ignores the key with a WARN.
+    capture_path: /var/lib/nextgcore/sen2.jsonl
 
 # Keep this block last, its mode on the one `    mode: honest` line: the
 # compose entrypoint sets the mode from D442A_SENF_MODE with sed, and for
