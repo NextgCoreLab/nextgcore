@@ -135,6 +135,10 @@ mod tests {
     fn the_floors_are_the_plans() {
         assert_eq!(POLICY.k(20), 14);
         assert_eq!(POLICY.k(30), 23);
+        // Where α 2.5·10⁻⁴ differs from #469's 10⁻⁴ (17, 18, 19) and from
+        // 5·10⁻⁴ (15 at n = 20, 21 at n = 27): the window's whole range.
+        let ks: Vec<u32> = (20..=30).map(|n| POLICY.k(n)).collect();
+        assert_eq!(ks, [14, 15, 16, 17, 18, 19, 20, 20, 21, 22, 23]);
         assert_eq!(POLICY.n_min, 20);
     }
 
