@@ -565,6 +565,11 @@ impl Tracker {
         out
     }
 
+    /// Whether `object_id` is a confirmed track now (not yet lost).
+    pub fn has_object(&self, object_id: u64) -> bool {
+        self.tracks.iter().any(|tr| tr.object_id == Some(object_id))
+    }
+
     /// One confirmed object predicted to `t_ms` (the plan's +5 s prediction is
     /// `t_ms` = now + 5 000).
     pub fn object(&self, object_id: u64, t_ms: u64) -> Option<ObjectEstimate> {

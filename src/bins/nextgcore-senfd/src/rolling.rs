@@ -14,8 +14,12 @@
 //! PASS (§7.15). A recorded deviation: the plan's "last 30 epochs" alone would
 //! keep the last PASS through any stall.
 
-// N2b feeds it from C5b2's matched epochs.
-#![cfg_attr(not(test), allow(dead_code))]
+// TODO(nextgsim#469 C5b2c): each epoch recorded here is to be built by
+// C5b2c's pub `align(decoded S-P object, truth sample) -> MatchedEpoch`
+// (truth within ±600 ms, nearest; error at the truth time from the wire
+// object). Until C5b2c lands, callers pass a
+// MatchedEpoch computed their way (record_epoch), with no offset allowance and
+// the 1.0 m thresholds unchanged. C5b2 records epochs; nothing in N2b does.
 
 use crate::validation::{Counts, MatchedEpoch, Policy, Verdict, P_KPI};
 use std::collections::{HashMap, VecDeque};

@@ -128,6 +128,18 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (every SenE active, none decided), so a line never reads as a no-op:
   `active=searching->{west} obj=1 reason=track-confirmed`, `active={west}->searching obj=- reason=track-lost`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
   active. **Metrics:** `senf_selection_transitions_total{reason}`.
+- **senfd sends the SEN2 `HINT`: demo `d442s-sense-to-connect`** (PR #2513, part N2b of
+  NextgCoreLab/nextgsim#451). With the demo built and active (it needs `d442a-senf-tracking`), each
+  tick turns the reports that updated a confirmed track into HINTs: the object's predicted change of
+  nearest SenE within 3 s, for the reporting SenE. An ACTIVE SenE's next report answer carries
+  them, re-based to the send time, with the object's rolling validation verdict; at most one per
+  object per second and 7 per answer, at most 64 held per session; stale (> 1 s), replaced-session
+  and not-ACTIVE HINTs are dropped and counted. Mode `no-hints` makes and counts them but sends
+  none. Without the demo nothing is held. The verdict window takes an epoch only for an object
+  the tracker still holds. **Metrics:** `senf_mobility_hints_total{validation,sent}`,
+  `senf_mobility_hints_dropped_total{reason}`. senfd's debug lock order gains a rank: the rolling
+  verdicts now rank after SenE selection's published set (Sen2State, NsenfSubs, Tracking,
+  Selection, Verdicts), and its panic text shows five bits.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on

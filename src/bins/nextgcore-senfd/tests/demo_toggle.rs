@@ -186,3 +186,38 @@ fn a_bogus_demo_block_fails_start_up() {
     };
     assert!(stderr.contains(why), "{stderr}");
 }
+
+/// Demo d442s (nextgsim#451): on, the banner names its mode next to d442a's;
+/// its own switch off leaves d442a alone announced; without d442a active,
+/// start-up fails naming the missing dependency.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[test]
+fn d442s_is_announced_with_d442a_and_refused_without_it() {
+    // C4b2: d442a needs the tracking origin.
+    let on = format!(
+        "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}, \
+         d442s-sense-to-connect: {{enabled: true, mode: no-hints}}}}\n"
+    );
+    let log = start("senfd-d442s-on", &on).log();
+    assert!(
+        log.contains(
+            "DEMO MODE ACTIVE: d442a-senf-tracking=honest,d442s-sense-to-connect=no-hints"
+        ),
+        "{log}"
+    );
+    let own_off = format!(
+        "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}, \
+         d442s-sense-to-connect: {{enabled: false, mode: hints}}}}\n"
+    );
+    let log = start("senfd-d442s-off", &own_off).log();
+    assert!(log.contains(READY), "{log}");
+    assert!(
+        log.contains("DEMO MODE ACTIVE: d442a-senf-tracking=honest") && !log.contains("d442s"),
+        "{log}"
+    );
+    let stderr = start_fails(
+        "senfd-d442s-alone",
+        "demo: {enabled: true, d442s-sense-to-connect: {enabled: true, mode: hints}}\n",
+    );
+    assert!(stderr.contains("MissingDependency"), "{stderr}");
+}

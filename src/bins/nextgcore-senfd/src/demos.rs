@@ -12,6 +12,8 @@ fn specs() -> &'static [DemoSpec] {
     &[
         #[cfg(feature = "demo-d442a-senf-tracking")]
         crate::sensing_demo::DEMO_SPEC,
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        crate::sense_to_connect::DEMO_SPEC,
     ]
 }
 
@@ -100,7 +102,9 @@ mod tests {
     #[cfg(feature = "demo-d442a-senf-tracking")]
     #[test]
     fn the_d442a_build_registers_it_with_the_plan_modes() {
-        assert_eq!(registry().keys(), vec![crate::sensing_demo::DEMO_KEY]);
+        assert_eq!(registry().keys()[0], crate::sensing_demo::DEMO_KEY);
+        #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+        assert_eq!(registry().keys().len(), 1);
         // The plan's list (§5 "Toggle"), written out, so a mode dropped from or
         // added to `MODES` fails here.
         let plan = [
@@ -142,5 +146,67 @@ mod tests {
             matches!(err, nextgcore_demo::DemoConfigError::UnknownMode { .. }),
             "{err:?}"
         );
+    }
+
+    /// The plan's d442s toggle (§5): two modes, both announced with d442a's,
+    /// and refused without d442a active or with an unknown mode.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[test]
+    fn the_d442s_build_registers_it_with_its_modes_and_needs_d442a() {
+        use crate::sense_to_connect::{DEMO_KEY, MODES};
+        assert_eq!(
+            registry().keys(),
+            vec![crate::sensing_demo::DEMO_KEY, DEMO_KEY]
+        );
+        assert_eq!(MODES, ["hints", "no-hints"]);
+        for mode in MODES {
+            let active = validate(&format!(
+                "demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}, \
+                 d442s-sense-to-connect: {{enabled: true, mode: {mode}}}}}"
+            ))
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert_eq!(active.mode(DEMO_KEY), Some(*mode));
+            let banner = active.banner().expect("banner");
+            assert!(
+                banner.contains(&format!("d442s-sense-to-connect={mode}")),
+                "{banner}"
+            );
+            assert!(
+                demo_families(&active).contains(&format!(
+                    "nextg_demo_enabled{{demo=\"d442s-sense-to-connect\",mode=\"{mode}\"}} 1"
+                )),
+                "{mode}"
+            );
+        }
+        for missing in [
+            "demo: {enabled: true, d442s-sense-to-connect: {enabled: true, mode: hints}}",
+            "demo: {enabled: true, d442a-senf-tracking: {enabled: false, mode: honest}, \
+             d442s-sense-to-connect: {enabled: true, mode: hints}}",
+        ] {
+            let err = validate(missing).expect_err(missing);
+            assert!(
+                matches!(
+                    err,
+                    nextgcore_demo::DemoConfigError::MissingDependency { .. }
+                ),
+                "{missing}: {err:?}"
+            );
+        }
+        let err = validate(
+            "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}, \
+             d442s-sense-to-connect: {enabled: true, mode: bogus}}",
+        )
+        .expect_err("bogus");
+        assert!(
+            matches!(err, nextgcore_demo::DemoConfigError::UnknownMode { .. }),
+            "{err:?}"
+        );
+        // Off by its own switch: d442a alone is active.
+        let active = validate(
+            "demo: {enabled: true, d442a-senf-tracking: {enabled: true, mode: honest}, \
+             d442s-sense-to-connect: {enabled: false, mode: hints}}",
+        )
+        .expect("off");
+        assert_eq!(active.mode(DEMO_KEY), None);
     }
 }

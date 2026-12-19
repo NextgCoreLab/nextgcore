@@ -1642,7 +1642,7 @@ mod tests {
     /// under the subscriptions panics in a debug build ...
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock order: Tracking::report called while holding 0b0010")]
+    #[should_panic(expected = "lock order: Tracking::report called while holding 0b00010")]
     fn the_tracker_report_under_the_subscriptions_panics() {
         let now = Arc::new(AtomicI64::new(0));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1660,7 +1660,7 @@ mod tests {
     /// does not fire first).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock order: NsenfSubs taken while holding 0b0100")]
+    #[should_panic(expected = "lock order: NsenfSubs taken while holding 0b00100")]
     fn the_subscriptions_under_the_tracker_panic() {
         let now = Arc::new(AtomicI64::new(0));
         let rt = tokio::runtime::Builder::new_current_thread()
