@@ -115,6 +115,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #2496, part C5a2 of
+  NextgCoreLab/nextgsim#469). With demo `d442a-senf-tracking` built and active, the owner of a
+  subscription may `POST .../subscriptions/{id}/assistance` with
+  `{"truth":[{"tMs":<epoch ms>,"positionEnuM":{"e","n","u"}}]}`, 1 to 1000 samples, answered 204.
+  The route is non-normative (TS 23.137 §4.5.2 lets the AF provide assistance; no API is
+  specified). The truth is kept per subscription for 120 s, keyed by `tMs` so a repeat replaces it,
+  and goes with the subscription. A POST that would hold more than 10 000 samples is refused whole
+  with 500 `INSUFFICIENT_RESOURCES`. A sample more than 5 s ahead of senfd's clock is refused (400).
+  Another consumer gets 403 `NOT_SUBSCRIPTION_OWNER`. Without the demo the path is unknown (404).
+  Only the validation reads it (not wired yet); the tracker cannot. Metrics, with the demo:
+  `senf_assistance_samples`, `senf_assistance_samples_total`, `senf_assistance_pruned_total`.
 - **senfd: SEN2 `/sen2/v0`, the gNB interface** (#2438 → PR #2492, part C3c1 of NextgCoreLab/nextgsim#469).
   Non-normative, like the schema it serves (`docs/sen2-v0.md`): TS 23.137 §4.3.2 leaves SEN2 to RAN WG3.
   - **Routes:** `POST /sen2/v0/setup` and `POST /sen2/v0/reports`, checked in the page's §4.4 order.

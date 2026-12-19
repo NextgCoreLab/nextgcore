@@ -64,6 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod area; // TS 29.572 polygons for sensing areas
+mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d442a)
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
@@ -272,11 +273,14 @@ async fn main() -> Result<()> {
     }
     // senfd's one clock: Nsenf, SEN2 and the tracker pipeline read it.
     let clock = nsenf::system_clock();
-    let nsenf = Arc::new(nsenf::Nsenf::new(
-        authorizer,
-        clock.clone(),
-        notify::Notifier::new(notify::sbi_transport()),
-    ));
+    let nsenf = Arc::new(
+        nsenf::Nsenf::new(
+            authorizer,
+            clock.clone(),
+            notify::Notifier::new(notify::sbi_transport()),
+        )
+        .with_assistance(assistance_route_enabled()),
+    );
     // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
     let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
     match &allowed {
@@ -451,6 +455,20 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to stop SBI server: {e}"))?;
     log::info!("SENF shutdown complete");
     Ok(())
+}
+
+/// nextgsim#469 C5: the assistance (ground truth) route is the demo's own, so
+/// senfd serves it only in a build with `demo-d442a-senf-tracking` whose
+/// `demo:` block turns that demo on. Elsewhere its path is unknown (404).
+fn assistance_route_enabled() -> bool {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    {
+        nextgcore_demo::installed().is_some_and(|a| a.is_active(sensing_demo::DEMO_KEY))
+    }
+    #[cfg(not(feature = "demo-d442a-senf-tracking"))]
+    {
+        false
+    }
 }
 
 /// The SBI request handler: Nsenf, then SEN2, then 404.

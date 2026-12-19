@@ -321,6 +321,53 @@ async fn the_handler_routes_nsenf_and_sen2_and_answers_404_elsewhere() {
     }
 }
 
+/// nextgsim#469 C5a2: the assistance route is the demo's. With demo d442a not
+/// active, as here in every build (no test installs a demo), its path gets
+/// senfd's generic 404, not the subscription's; with the route on, the router
+/// hands it to Nsenf.
+#[tokio::test]
+async fn the_assistance_route_is_served_only_while_the_demo_is_active_469() {
+    assert!(!assistance_route_enabled(), "no demo is active in tests");
+    let truth = serde_json::json!({"truth": [
+        {"tMs": subscription::tests::NOW_S * 1000, "positionEnuM": {"e": 35, "n": -30, "u": 40}}
+    ]});
+    let off = test_nsenf();
+    let on = Arc::new(
+        nsenf::Nsenf::new(
+            authz::tests::authorizer(),
+            Arc::new(|| subscription::tests::NOW_S * 1000),
+            notify::Notifier::new(notify::tests::recording(204).0),
+        )
+        .with_assistance(true),
+    );
+    for (n, status, cause) in [(off, 404, "RESOURCE_NOT_FOUND"), (on, 204, "")] {
+        let s = test_sen2(&n);
+        let post = |path: &str, body: &serde_json::Value| {
+            SbiRequest::post(path).with_body(body.to_string(), "application/json")
+        };
+        let created = senf_sbi_request_handler(
+            n.clone(),
+            s.clone(),
+            post(nsenf::COLLECTION, &subscription::tests::s_p()),
+        )
+        .await;
+        assert_eq!(created.status, 201);
+        let loc = created.http.get_header("Location").unwrap().clone();
+        let r = senf_sbi_request_handler(
+            n.clone(),
+            s.clone(),
+            post(&format!("{loc}/assistance"), &truth),
+        )
+        .await;
+        assert_eq!(r.status, status, "{:?}", r.http.content);
+        if status == 404 {
+            let p: serde_json::Value =
+                serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(p["cause"], cause);
+        }
+    }
+}
+
 /// End to end under OAuth2: the token subject the server verified owns the
 /// subscription. Another AF instance's valid token cannot delete it; the
 /// creator's can. A token-bound AF (`af-detect-only`) is refused under any
