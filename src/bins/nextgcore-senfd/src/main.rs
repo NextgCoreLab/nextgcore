@@ -35,6 +35,24 @@
 //! `dev` profile the `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` override or
 //! `<section>.sbi.oauth2.require: true` in the YAML config; tokens are verified
 //! against the NRF JWKS with audience `SENF`.
+//!
+//! **Configuration.** Besides the SBI and NRF settings every NF reads, senfd
+//! reads `senf.sen2` (unknown keys fail start-up):
+//!
+//! ```yaml
+//! senf:
+//!   sen2:
+//!     # The SenEs that may set up a SEN2 session (docs/sen2-v0.md §3.3); any
+//!     # other gets 403 SENE_NOT_ALLOWED. Absent: every seneId may.
+//!     sene_ids: [gnb-1, gnb-2]
+//!     # The demo's SEN2 capture (nextgsim#469 plan l.194), used only while
+//!     # demo d442a-senf-tracking is built and on; otherwise ignored with a
+//!     # WARN. One JSON line per accepted request and its answer, at most two
+//!     # files of 50 MB (`<path>`, `<path>.1`), mode 0600, never opened
+//!     # through a symlink or a FIFO. No UE identity is in it; each SenE's
+//!     # seneId, NCI and position are.
+//!     capture_path: /var/log/nextgcore/senf-sen2.jsonl
+//! ```
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -49,6 +67,7 @@ mod area; // TS 29.572 polygons for sensing areas
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
+mod lock_order; // the Sen2 → Nsenf → tracker lock order, checked in debug builds
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
@@ -250,9 +269,11 @@ async fn main() -> Result<()> {
         0 => log::info!("Nsenf: no AF is authorised (no senf.af_authorization entries)"),
         n => log::info!("Nsenf: {n} AF(s) authorised"),
     }
+    // senfd's one clock: Nsenf, SEN2 and the tracker pipeline read it.
+    let clock = nsenf::system_clock();
     let nsenf = Arc::new(nsenf::Nsenf::new(
         authorizer,
-        nsenf::system_clock(),
+        clock.clone(),
         notify::Notifier::new(notify::sbi_transport()),
     ));
     // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
@@ -262,7 +283,10 @@ async fn main() -> Result<()> {
         Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
     }
     let wanting = nsenf.clone();
-    let tracking = Arc::new(tracking::Tracking::new(tracker::TrackerConfig::default()));
+    let tracking = Arc::new(tracking::Tracking::new(
+        tracker::TrackerConfig::default(),
+        clock.clone(),
+    ));
     // The SEN2 capture is the demo's: opened only while d442a is active.
     let capture = match capture::wanted(
         sen2::capture_path_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?,
@@ -276,7 +300,7 @@ async fn main() -> Result<()> {
     };
     let sen2 = Arc::new(
         sen2::Sen2::new(
-            nsenf::system_clock(),
+            clock.clone(),
             Arc::new(move |now_ms| wanting.sensing_wanted(now_ms)),
             allowed,
             tracking.clone(),
@@ -350,13 +374,12 @@ async fn main() -> Result<()> {
     // the tracker, then the Nsenf reports and terminations that are due go out
     // (TS 23.137 §7.3.2.4).
     let (ticking, tracked) = (nsenf.clone(), tracking.clone());
-    let clock = nsenf::system_clock();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(nsenf::TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            let _ = tracked.tick(tracking::clock_ms(clock()));
+            let _ = tracked.tick();
             ticking.tick();
         }
     });

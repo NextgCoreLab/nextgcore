@@ -17,18 +17,23 @@
 //! `Sen2.state` → `Nsenf.subs` → `Tracking.inner`; SEN2 pushes only after it
 //! released its own lock.
 
+use crate::lock_order;
+use crate::nsenf::Clock;
 use crate::tracker::reorder::{Push, ReorderBuffer};
 use crate::tracker::{ObjectEstimate, Report, ReportOutcome, Tracker, TrackerConfig};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
-struct Pipeline {
+pub(crate) struct Pipeline {
     reorder: ReorderBuffer,
     tracker: Tracker,
 }
 
 pub struct Tracking {
-    /// Lock order: last (a leaf); see the module doc.
+    /// Lock order: last (a leaf); see the module doc and [`lock_order`].
     inner: Mutex<Pipeline>,
+    /// senfd's one clock: a report's arrival and the release time are read
+    /// from it, so lateness is measured on one time base (the C3c contract).
+    clock: Clock,
 }
 
 /// senfd's clock (ms since the epoch, `i64`) as the tracker's `u64`; a clock
@@ -38,22 +43,29 @@ pub fn clock_ms(now_ms: i64) -> u64 {
 }
 
 impl Tracking {
-    pub fn new(cfg: TrackerConfig) -> Self {
+    /// The pipeline, with `clock` the one SEN2 and Nsenf read.
+    pub fn new(cfg: TrackerConfig, clock: Clock) -> Self {
         Self {
             inner: Mutex::new(Pipeline {
                 reorder: ReorderBuffer::new(),
                 tracker: Tracker::new(cfg),
             }),
+            clock,
         }
     }
 
-    fn inner(&self) -> MutexGuard<'_, Pipeline> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn inner(&self) -> lock_order::Ordered<'_, Pipeline> {
+        lock_order::lock(&self.inner, lock_order::Rank::Tracking)
     }
 
-    /// Hold an accepted ACTIVE report that arrived at `arrival_ms`. A late or
-    /// overflowing one is dropped and counted.
-    pub fn push(&self, report: Report, arrival_ms: u64) -> Push {
+    fn now(&self) -> u64 {
+        clock_ms((self.clock)())
+    }
+
+    /// Hold an accepted ACTIVE report, arriving now. A late or overflowing
+    /// one is dropped and counted.
+    pub fn push(&self, report: Report) -> Push {
+        let arrival_ms = self.now();
         let (seq, sene) = (report.seq, report.sene.id.clone());
         let push = self.inner().reorder.push(report, arrival_ms);
         if push != Push::Buffered {
@@ -64,9 +76,10 @@ impl Tracking {
         push
     }
 
-    /// Release the reports that are due at `now_ms` and track them; returns
-    /// the Object Ids confirmed and lost, in order.
-    pub fn tick(&self, now_ms: u64) -> ReportOutcome {
+    /// Release the reports that are due now and track them; returns the
+    /// Object Ids confirmed and lost, in order.
+    pub fn tick(&self) -> ReportOutcome {
+        let now_ms = self.now();
         let mut p = self.inner();
         let mut all = ReportOutcome::default();
         for report in p.reorder.release(now_ms) {

@@ -26,18 +26,19 @@
 //! report reaches the tracker only after the SEN2 lock is released.
 
 use crate::capture::Capture;
+use crate::lock_order;
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
 use crate::sen2_check::{self, Refusal};
 use crate::tracker::SenE;
-use crate::tracking::{self, Tracking};
+use crate::tracking::Tracking;
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_method_not_allowed;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const SETUP: &str = "/sen2/v0/setup";
@@ -256,8 +257,8 @@ impl Sen2 {
     /// Lock order: first. [`Self::directive`] calls [`Wanted`] (Nsenf's
     /// subscriptions lock) while this is held; the tracker is reached only
     /// after it is released (module doc).
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> lock_order::Ordered<'_, State> {
+        lock_order::lock(&self.state, lock_order::Rank::Sen2State)
     }
 
     /// Answer `req` if it is a SEN2 request; `None` for any other path.
@@ -490,7 +491,7 @@ impl Sen2 {
         let n = msg.detections.len() as u64;
         if let Some(sene) = active {
             self.reports_active.fetch_add(1, Ordering::Relaxed);
-            self.accept(&msg, sene, now);
+            self.accept(&msg, sene);
         } else {
             self.reports_idle.fetch_add(1, Ordering::Relaxed);
             self.idle_dropped.fetch_add(n, Ordering::Relaxed);
@@ -501,23 +502,20 @@ impl Sen2 {
         Ok(directive)
     }
 
-    /// An accepted report of an `ACTIVE` SenE, which arrived at `now_ms`: the
-    /// tracker's input, through the reorder buffer. Never an IDLE poll: the
+    /// An accepted report of an `ACTIVE` SenE: the tracker's input, through
+    /// the reorder buffer, which stamps its arrival on the shared clock. Never an IDLE poll: the
     /// tracker counts an empty report as a miss for every track the SenE
     /// covers. Called with the SEN2 lock released.
-    fn accept(&self, report: &sen2_check::Report<'_>, sene: SenE, now_ms: i64) {
+    fn accept(&self, report: &sen2_check::Report<'_>, sene: SenE) {
         let detections = report.tracker_detections();
         self.detections
             .fetch_add(detections.len() as u64, Ordering::Relaxed);
-        self.tracking.push(
-            crate::tracker::Report {
-                sene,
-                seq: report.seq,
-                t_ms: report.t_ms,
-                detections,
-            },
-            tracking::clock_ms(now_ms),
-        );
+        self.tracking.push(crate::tracker::Report {
+            sene,
+            seq: report.seq,
+            t_ms: report.t_ms,
+            detections,
+        });
     }
 
     /// The sessions live at `now_ms`.
@@ -615,9 +613,14 @@ mod tests {
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let want = Arc::new(AtomicBool::new(false));
         let (n, w) = (now.clone(), want.clone());
-        let tracking = Arc::new(Tracking::new(crate::tracker::TrackerConfig::default()));
+        // One clock for SEN2 and the tracker pipeline, as in main.
+        let clock: Clock = Arc::new(move || n.load(Ordering::SeqCst));
+        let tracking = Arc::new(Tracking::new(
+            crate::tracker::TrackerConfig::default(),
+            clock.clone(),
+        ));
         let sen2 = Sen2::new(
-            Arc::new(move || n.load(Ordering::SeqCst)),
+            clock,
             Arc::new(move |_| w.load(Ordering::SeqCst)),
             allowed,
             tracking.clone(),
@@ -1205,9 +1208,10 @@ mod tests {
             v["tMs"] = json!(now);
             v["detections"] = json!([target]);
             ok(&r.report(&v));
-            let held = r.tracking.tick(tracking::clock_ms(now));
+            let held = r.tracking.tick();
             assert!(held.confirmed.is_empty(), "held for the reorder window");
-            confirmed.extend(r.tracking.tick(tracking::clock_ms(now + 200)).confirmed);
+            r.now.store(now + 200, Ordering::SeqCst);
+            confirmed.extend(r.tracking.tick().confirmed);
             if seq < 2 {
                 assert!(confirmed.is_empty(), "seq {seq}: not yet 3 hits");
             }
@@ -1216,7 +1220,7 @@ mod tests {
         assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 4);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks_confirmed_total"), 1);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks"), 1);
-        let t = tracking::clock_ms(r.now.load(Ordering::SeqCst));
+        let t = crate::tracking::clock_ms(r.now.load(Ordering::SeqCst));
         let objects = r.tracking.objects(t);
         assert_eq!(objects.len(), 1);
         // The target is at range 63.21 m from the SenE at (-60, 0, 10): the
@@ -1238,7 +1242,8 @@ mod tests {
         r.want.store(true, Ordering::SeqCst);
         assert_eq!(ok(&r.report(&report(2, 2)))["state"], "ACTIVE");
         ok(&r.report(&report(3, 0)));
-        let _ = r.tracking.tick(tracking::clock_ms(NOW_MS + 1_000));
+        r.now.store(NOW_MS + 1_000, Ordering::SeqCst);
+        let _ = r.tracking.tick();
         assert_eq!(
             tracker_metric(&r, "senf_tracker_reports_total"),
             1,
@@ -1248,7 +1253,8 @@ mod tests {
     }
 
     /// §4.4: a report accepted at least 200 ms after its `tMs`, or after its
-    /// slot was released, is answered 200 and counted as late.
+    /// slot was released, is answered 200 and counted as late. Arrival and
+    /// release read the one clock SEN2 reads.
     #[test]
     fn a_late_report_is_answered_and_counted() {
         let r = rig();
@@ -1262,8 +1268,11 @@ mod tests {
         fresh["tMs"] = json!(NOW_MS - 199);
         ok(&r.report(&fresh));
         assert_eq!(tracker_metric(&r, "senf_sen2_late_dropped_total"), 1);
-        let _ = r.tracking.tick(tracking::clock_ms(NOW_MS + 1));
+        r.now.store(NOW_MS + 1, Ordering::SeqCst);
+        let _ = r.tracking.tick();
         assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 1);
+        // Not too old on arrival (199 ms), but its slot went out at the tick.
+        r.now.store(NOW_MS, Ordering::SeqCst);
         let mut behind = report(2, 1);
         behind["tMs"] = json!(NOW_MS - 199);
         ok(&r.report(&behind));
@@ -1272,6 +1281,43 @@ mod tests {
             2,
             "its slot was released"
         );
+    }
+
+    /// The lock order, checked in this (debug) build: a SEN2 request made while
+    /// the tracker's lock is held panics instead of risking the deadlock.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn sen2_under_the_tracker_lock_panics() {
+        let r = rig();
+        let _held = r.tracking.inner();
+        let _ = r.setup(&fixture("setup-request.json"));
+    }
+
+    /// The same for Nsenf calling back into SEN2 from `sensing_wanted`, which
+    /// SEN2 calls under its own lock: a real deadlock in a release build.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn sen2_reentered_from_the_decision_panics() {
+        let me: Arc<std::sync::OnceLock<Arc<Sen2>>> = Arc::default();
+        let back = me.clone();
+        let tracking = Arc::new(Tracking::new(
+            crate::tracker::TrackerConfig::default(),
+            Arc::new(|| NOW_MS),
+        ));
+        let sen2 = Arc::new(Sen2::new(
+            Arc::new(|| NOW_MS),
+            Arc::new(move |_| back.get().is_some_and(|s| s.live(NOW_MS) > 0)),
+            None,
+            tracking,
+        ));
+        let _ = me.set(sen2.clone());
+        let req = SbiRequest::post(SETUP).with_body(
+            fixture("setup-request.json").to_string(),
+            "application/json",
+        );
+        let _ = sen2.handle(&req);
     }
 
     /// Only POST is served; another path under `/sen2` is not SEN2's.
