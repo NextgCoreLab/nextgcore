@@ -171,6 +171,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
+  example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
+  senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as
+  an AF for `nsenf-sensing`, and makes the two Nsenf subscriptions: periodic tracking (S-P) and
+  ENTERING/LEAVING events on an area (S-E), each with a sensing time window. Every Notify goes to
+  `af-notifies.jsonl` (204, or 400 for a malformed one or one for an ended subscription), and the
+  AF's own actions go to `af.jsonl`. With `--truth`, it feeds the UE's `sim_truth_log` to the S-P
+  subscription's assistance resource once a second. It exits 3 naming the cause when a Subscribe
+  is refused (e.g. `AREA_NOT_ALLOWED`), after deleting any subscription that was accepted. The
+  plan's Act 2 (`--geofence`, the pcfd binding) is not built. No NF changes.
 - **D443F, compute-aware UPF selection: the UPF side** (NextgCoreLab/nextgsim#476, part P2). upfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, the Load

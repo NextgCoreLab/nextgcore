@@ -79,6 +79,7 @@ mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
 mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4)
 mod tracking; // the reorder buffer and tracker behind SEN2 (nextgsim#469 C3c2)
+mod validation; // nextgsim#469 C5: verdicts on sensing results against truth
 
 /// The largest request body senfd accepts; a larger one is refused with 413
 /// `MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1, #2481) before any handler
