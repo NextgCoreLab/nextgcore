@@ -58,12 +58,39 @@
 #   - Its exit code is the run's evidence (0 ok, 2 usage, 3 refused,
 #     4 unreachable, 5 no termination), so restart is "no".
 #
+# gnb-west, gnb-east (n2ho's services; their d442a configs are nextgsim's)
+#   - Each registers at the NRF as an AF for SEN2 (nextgsim S2: before every
+#     setup, even with senf_uri set) and fetches an NRF token, scope sen2 and
+#     audience SENF, with an ES256 client assertion. So each is a row of
+#     certs/nf-identities.txt (gnb-west, gnb-east; nfType AF), gets its
+#     certificate from sbi-tls in tls-gnb-<x> at /etc/nextgcore/certs, and names
+#     it with NEXTGCORE_NRF_TLS_*. The key is owned by root (SBI_TLS_OWNERS),
+#     the gNB image's user.
+#   - S3 gives each gNB its own sen2.nf_instance_id, the row's ID, which this
+#     file sets as D442A_SEN2_NF_INSTANCE_ID (gnb-west
+#     6b1d7e3c-0000-4000-8000-0000000713a1, gnb-east ...0713a2; the gNB reads no
+#     such variable itself, so S3's entrypoint writes it into its config, and
+#     check-nf-identities holds it to the certificate). S2's default ID is
+#     shared, so two gNBs left on it would register as one AF instance.
+#   - The NRF verifies a client assertion's signature against the public key
+#     the signer published (fail-closed). Each gNB writes <nf_instance_id>.jwk
+#     to sen2.cca_public_jwk_dir, /var/lib/nextgsim/cca-public, on the
+#     d442a-cca-public volume. The NRF reads the same volume at
+#     /var/lib/nextgcore/cca-public: this file starts the NRF on a copy of its
+#     rendered nrf.yaml with nrf.sbi.oauth2.cca_trusted_keys_dir added (the
+#     docker-compose.oauth2.yml scheme, #187). Only public keys go there; each
+#     gNB's signing key stays in its own container (sen2.cca_key_file).
+#
 # Volumes this file adds
 #   d442a-truth       the UE writes /var/lib/nextgsim/d442a/truth.jsonl
 #                     (its sim_truth_log); the AF reads it at /truth, read-only
 #   d442a-af-out      the AF's af.jsonl and af-notifies.jsonl (/out)
 #   d442a-senf-state  senf's /var/lib/nextgcore (the SEN2 capture)
 #   tls-senf          senf's NRF client certificate, filled by sbi-tls
+#   tls-gnb-west,     each gNB's NRF client certificate, filled by sbi-tls
+#   tls-gnb-east
+#   d442a-cca-public  the gNBs' public CCA keys (<nf_instance_id>.jwk), read by
+#                     the NRF
 # A check collects them with `docker compose cp`, which reads a stopped
 # container and ignores the files' modes.
 #
@@ -72,6 +99,9 @@
 #   - Each gNB's isac.sen2.senf_uri is http://senf:7820 and its seneId is west
 #     or east (senf.yaml's senf.sen2.sene_ids); its sen2.position_enu_m is its
 #     sim_position (the frame of specs/sensing-469-s2-gnb-sene.md §7).
+#   - Each gNB's sen2.nrf_uri is https://nrf:7777, its sen2.nf_instance_id
+#     $D442A_SEN2_NF_INSTANCE_ID (above), and its sen2.cca_public_jwk_dir
+#     /var/lib/nextgsim/cca-public.
 #   - The UE's sim_truth_log is /var/lib/nextgsim/d442a/truth.jsonl.
 #   - Staged up (plan §7.1): everything but ue, then both SEN2 setups and both
 #     `AF: SUBSCRIBED sub=<id> mode=periodic|event` lines, then ue.
@@ -96,10 +126,63 @@ x-d442a-healthcheck: &d442a-healthcheck
   retries: 3
   start_period: 5s
 
+x-d442a-gnb-tls: &d442a-gnb-tls
+  NEXTGCORE_NRF_TLS_CA: /etc/nextgcore/certs/ca.crt
+
 services:
   sbi-tls:
+    environment:
+      # The gNB image runs as root: its key's owner.
+      SBI_TLS_OWNERS: "gnb-west=0:0 gnb-east=0:0"
     volumes:
       - tls-senf:/tls/senf
+      - tls-gnb-west:/tls/gnb-west
+      - tls-gnb-east:/tls/gnb-east
+
+  # The rendered nrf.yaml plus nrf.sbi.oauth2.cca_trusted_keys_dir (a YAML
+  # key only), inserted after the one `  sbi:` line under `nrf:`.
+  nrf:
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        awk '{ print } /^  sbi:$$/ { print "    oauth2:"; print "      cca_trusted_keys_dir: /var/lib/nextgcore/cca-public" }' \
+          /etc/nextgcore/nrf.yaml > /tmp/nrf.yaml
+        grep -q '^      cca_trusted_keys_dir: ' /tmp/nrf.yaml
+        exec /usr/local/bin/nf-binary -c /tmp/nrf.yaml --sbi-addr 0.0.0.0
+    volumes:
+      - d442a-cca-public:/var/lib/nextgcore/cca-public:ro
+
+  gnb-west:
+    environment:
+      <<: *d442a-gnb-tls
+      # The row's ID; S3's entrypoint writes it into sen2.nf_instance_id.
+      D442A_SEN2_NF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000713a1
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/gnb-west.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/gnb-west.key
+    volumes:
+      - tls-gnb-west:/etc/nextgcore/certs:ro
+      - d442a-cca-public:/var/lib/nextgsim/cca-public
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
+  gnb-east:
+    environment:
+      <<: *d442a-gnb-tls
+      D442A_SEN2_NF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000713a2
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/gnb-east.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/gnb-east.key
+    volumes:
+      - tls-gnb-east:/etc/nextgcore/certs:ro
+      - d442a-cca-public:/var/lib/nextgsim/cca-public
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
 
   senf:
     image: ${D442A_SENF_IMAGE:-nextgcore-demo/senf-d442a:${NEXTGCORE_TAG:-latest}}
@@ -176,6 +259,9 @@ services:
 
 volumes:
   tls-senf:
+  tls-gnb-west:
+  tls-gnb-east:
+  d442a-cca-public:
   d442a-truth:
   d442a-af-out:
   d442a-senf-state:
