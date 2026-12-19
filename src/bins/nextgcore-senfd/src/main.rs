@@ -80,6 +80,8 @@ mod rolling; // nextgsim#451: the HINT's rolling per-object verdict
 mod selection; // TS 23.137 §5.2.2: SenE selection (nextgsim#469 C5)
 mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
 mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+mod sense_to_connect; // nextgsim#451: demo d442s-sense-to-connect (the HINT)
 #[cfg(feature = "demo-d442a-senf-tracking")]
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
@@ -243,6 +245,19 @@ fn demo_capture_active() -> bool {
     }
 }
 
+/// The SEN2 HINT mode: off unless demo `d442s-sense-to-connect` is built and
+/// active (nextgsim#451).
+fn hint_mode() -> sen2::HintMode {
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    {
+        sense_to_connect::hint_mode()
+    }
+    #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+    {
+        sen2::HintMode::Off
+    }
+}
+
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
     ctrlc::set_handler(move || {
         log::info!("Received shutdown signal");
@@ -293,10 +308,15 @@ async fn main() -> Result<()> {
         Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
     }
     let wanting = nsenf.clone();
-    let tracking = Arc::new(tracking::Tracking::new(
-        tracker::TrackerConfig::default(),
-        clock.clone(),
-    ));
+    // Demo d442s (nextgsim#451): the rolling verdicts and the HINTs are held
+    // only while it is active.
+    let hints = hint_mode();
+    let tracking = tracking::Tracking::new(tracker::TrackerConfig::default(), clock.clone());
+    let tracking = Arc::new(if hints == sen2::HintMode::Off {
+        tracking
+    } else {
+        tracking.with_verdicts()
+    });
     // The SEN2 capture is the demo's: opened only while d442a is active.
     let capture = match capture::wanted(
         sen2::capture_path_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?,
@@ -315,7 +335,8 @@ async fn main() -> Result<()> {
             allowed,
             tracking.clone(),
         )
-        .with_capture(capture),
+        .with_capture(capture)
+        .with_hints(hints),
     );
 
     // Issue #187: the flag seeds the shared resolver.

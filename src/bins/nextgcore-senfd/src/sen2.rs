@@ -21,12 +21,22 @@
 //!   Detections that arrive while the session is `IDLE` are dropped and
 //!   counted, and `tracks` are always ignored (§4.3).
 //!
-//! **Lock order.** `Sen2.state` → `Nsenf.subs` → `Tracking.inner`: the
-//! directive asks Nsenf ([`Wanted`]) while the SEN2 state is locked, and a
-//! report reaches the tracker only after the SEN2 lock is released.
+//! - With demo `d442s-sense-to-connect` (nextgsim#451, [`HintMode`]) the
+//!   answer to an ACTIVE SenE's report also carries the `HINT`s (§5.4) the
+//!   last tracker tick computed from that SenE's earlier reports
+//!   ([`Sen2::queue_hints`]): each re-based to the answer's send time, at
+//!   most one per object per second, and dropped when stale or when the
+//!   session it was computed for has gone.
+//!
+//! **Lock order.** `Sen2.state` → `Nsenf.subs` → `Tracking.inner` →
+//! `Tracking.verdicts`: the directive asks Nsenf ([`Wanted`]) and a HINT's
+//! verdict is read while the SEN2 state is locked; a report reaches the
+//! tracker only after the SEN2 lock is released, and HINTs are queued only
+//! after the tick has released the tracker.
 
 use crate::capture::Capture;
 use crate::lock_order;
+use crate::mobility_hint::{Hint, HintSenE, Queued};
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
@@ -36,7 +46,7 @@ use crate::tracking::Tracking;
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_method_not_allowed;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -78,6 +88,37 @@ pub const CAUSES: [&str; 10] = [
     "REPORT_RATE_EXCEEDED",
     "INSUFFICIENT_RESOURCES",
 ];
+
+/// The SEN2 `HINT` of demo `d442s-sense-to-connect` (nextgsim#451,
+/// `docs/sen2-v0.md` §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintMode {
+    /// The demo is off: nothing is held, logged or sent.
+    Off,
+    /// Mode `hints`: sent and logged.
+    Send,
+    /// Mode `no-hints`: logged with ` not sent (no-hints)`, never sent.
+    LogOnly,
+}
+
+/// The HINTs one answer carries at most: `commands` holds at most 8 (§5.1),
+/// and one may be the state change.
+pub const MAX_HINTS_PER_ANSWER: usize = 7;
+/// A SenE gets at most one HINT per object in this many ms (plan §5).
+pub const HINT_EVERY_MS: u64 = 1_000;
+/// The HINTs one session holds at most (one per object): beyond it the one
+/// with the latest crossing is dropped.
+pub const MAX_PENDING_HINTS: usize = 64;
+/// The prefix of the demo's log lines.
+const HINT_LOG_PREFIX: &str = "[demo:d442s-sense-to-connect]";
+/// Why a HINT was dropped unsent, for `senf_mobility_hints_dropped_total`:
+/// too old or its crossing out of range at send time; its session replaced,
+/// expired or deactivated; over the per-answer or per-session cap.
+const HINT_DROP_REASONS: [&str; 3] = ["stale", "session", "excess"];
+const STALE: usize = 0;
+const SESSION: usize = 1;
+const EXCESS: usize = 2;
+const VERDICTS: [&str; 3] = ["PASS", "FAIL", "UNKNOWN"];
 
 /// Whether the SenF wants sensing data at a time (ms since the epoch).
 pub type Wanted = Arc<dyn Fn(i64) -> bool + Send + Sync>;
@@ -158,6 +199,16 @@ struct Session {
     active: bool,
     /// The newest accepted `seq`s, at most [`SEQ_WINDOW`].
     accepted: BTreeSet<u64>,
+    /// The setup's `nci` (§3.1), which a HINT to another SenE names.
+    nci: String,
+    /// Which setup made this session: a HINT computed for an earlier one is
+    /// dropped.
+    generation: u64,
+    /// The HINTs waiting for this SenE's next report, one per object.
+    pending: BTreeMap<u64, Hint>,
+    /// When each object's last HINT was sent (or logged), within
+    /// [`HINT_EVERY_MS`].
+    hinted: HashMap<u64, u64>,
 }
 
 impl Session {
@@ -194,6 +245,8 @@ impl Bucket {
 struct State {
     sessions: HashMap<String, Session>,
     buckets: HashMap<String, Bucket>,
+    /// The last session generation given out.
+    generation: u64,
 }
 
 pub struct Sen2 {
@@ -213,6 +266,11 @@ pub struct Sen2 {
     tracking: Arc<Tracking>,
     /// The demo's SEN2 capture, when `main` opened one.
     capture: Option<Arc<Capture>>,
+    hint_mode: HintMode,
+    /// HINTs sent or logged, by verdict ([`VERDICTS`]) and whether sent.
+    hints: [[AtomicU64; 2]; 3],
+    /// HINTs dropped unsent, by [`HINT_DROP_REASONS`].
+    hints_dropped: [AtomicU64; 3],
 }
 
 impl Sen2 {
@@ -238,7 +296,139 @@ impl Sen2 {
             replaced: Mutex::default(),
             tracking,
             capture: None,
+            hint_mode: HintMode::Off,
+            hints: Default::default(),
+            hints_dropped: Default::default(),
         }
+    }
+
+    /// Demo d442s: hold, log and (mode `hints`) send the HINTs.
+    pub fn with_hints(mut self, mode: HintMode) -> Self {
+        self.hint_mode = mode;
+        self
+    }
+
+    fn drop_hints(&self, reason: usize, n: usize) {
+        if n > 0 {
+            self.hints_dropped[reason].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The live SenEs a HINT may name, each with its session generation:
+    /// none with the demo off. Called after the tick released the tracker.
+    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
+    pub fn hint_senes(&self) -> Vec<(HintSenE, u64)> {
+        if self.hint_mode == HintMode::Off {
+            return Vec::new();
+        }
+        let now = (self.clock)();
+        let st = self.state();
+        let mut out: Vec<_> = st
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.expired(now))
+            .map(|(id, s)| {
+                (
+                    HintSenE {
+                        id: id.clone(),
+                        nci: s.nci.clone(),
+                        position_enu_m: s.sene.position_enu_m,
+                    },
+                    s.generation,
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        out
+    }
+
+    /// Hold the HINTs a tick computed until their SenE's next report. One
+    /// for a session that has since been replaced, or that is not ACTIVE, is
+    /// dropped; a newer HINT for an object replaces the held one. Never call
+    /// it under the tracker's lock (lock order; debug builds panic).
+    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
+    pub fn queue_hints(&self, hints: Vec<Queued>) {
+        if self.hint_mode == HintMode::Off {
+            return;
+        }
+        let mut st = self.state();
+        for q in hints {
+            let Some(s) = st
+                .sessions
+                .get_mut(&q.sene_id)
+                .filter(|s| s.generation == q.generation && s.active)
+            else {
+                log::debug!(
+                    "SENF mobility-hint obj={} for seneId {} dropped: its session has gone",
+                    q.hint.object_id,
+                    q.sene_id
+                );
+                self.drop_hints(SESSION, 1);
+                continue;
+            };
+            s.pending.insert(q.hint.object_id, q.hint);
+            if s.pending.len() > MAX_PENDING_HINTS {
+                let latest = s
+                    .pending
+                    .iter()
+                    .max_by(|a, b| a.1.crossing_ms.total_cmp(&b.1.crossing_ms))
+                    .map(|(id, _)| *id);
+                if let Some(id) = latest {
+                    s.pending.remove(&id);
+                    self.drop_hints(EXCESS, 1);
+                }
+            }
+        }
+    }
+
+    /// The HINTs for `s`'s answer at `now_ms`, as commands (mode `hints`) and
+    /// log lines: the held ones still sendable, at most one per object per
+    /// [`HINT_EVERY_MS`], the earliest crossings first, at most
+    /// [`MAX_HINTS_PER_ANSWER`]. Every held HINT is used or dropped here.
+    fn take_hints(&self, s: &mut Session, now_ms: u64) -> (Vec<Value>, Vec<String>) {
+        let pending = std::mem::take(&mut s.pending);
+        s.hinted
+            .retain(|_, at| now_ms.saturating_sub(*at) < HINT_EVERY_MS);
+        let mut ready = Vec::new();
+        for (id, h) in pending {
+            if s.hinted.contains_key(&id) {
+                continue; // superseded: this object had its HINT this second
+            }
+            if !h.sendable(now_ms) {
+                log::debug!(
+                    "SENF mobility-hint obj={id} to seneId {} dropped: computed {} ms ago, \
+                     in_ms={}",
+                    s.sene.id,
+                    now_ms.saturating_sub(h.computed_ms),
+                    h.crossing_in_ms(now_ms)
+                );
+                self.drop_hints(STALE, 1);
+                continue;
+            }
+            ready.push(h);
+        }
+        ready.sort_by(|a, b| a.crossing_ms.total_cmp(&b.crossing_ms));
+        self.drop_hints(EXCESS, ready.len().saturating_sub(MAX_HINTS_PER_ANSWER));
+        ready.truncate(MAX_HINTS_PER_ANSWER);
+        let send = self.hint_mode == HintMode::Send;
+        let (mut commands, mut lines) = (Vec::new(), Vec::new());
+        for h in ready {
+            let (verdict, n) = self.tracking.verdict(h.object_id, now_ms);
+            let v = VERDICTS
+                .iter()
+                .position(|x| *x == verdict.as_str())
+                .unwrap_or(2);
+            self.hints[v][usize::from(send)].fetch_add(1, Ordering::Relaxed);
+            s.hinted.insert(h.object_id, now_ms);
+            lines.push(format!(
+                "{HINT_LOG_PREFIX} {}",
+                h.log_line(&s.sene.id, now_ms, verdict, n, send)
+            ));
+            if send {
+                commands.push(h.command(now_ms, verdict, n));
+            }
+        }
+        (commands, lines)
     }
 
     /// Write every accepted request and its answer to `capture`.
@@ -322,6 +512,7 @@ impl Sen2 {
             let keep = !s.expired(now_ms);
             if !keep {
                 self.expired.fetch_add(1, Ordering::Relaxed);
+                self.drop_hints(SESSION, s.pending.len());
                 log::info!(
                     "SEN2 session of seneId {id} expired: no request for {} ms",
                     idle_expiry_ms(s.period_ms())
@@ -437,6 +628,10 @@ impl Sen2 {
             }
         }
         self.setups.fetch_add(1, Ordering::Relaxed);
+        if let Some(old) = st.sessions.get(id) {
+            self.drop_hints(SESSION, old.pending.len());
+        }
+        st.generation += 1;
         let mut session = Session {
             sene: SenE {
                 id: id.to_string(),
@@ -446,6 +641,10 @@ impl Sen2 {
             last_ms: now,
             active: false,
             accepted: BTreeSet::new(),
+            nci: msg.nci.to_string(),
+            generation: st.generation,
+            pending: BTreeMap::new(),
+            hinted: HashMap::new(),
         };
         let directive = self.directive(&mut session, now);
         st.sessions.insert(id.to_string(), session);
@@ -485,9 +684,22 @@ impl Sen2 {
         }
         s.last_ms = now;
         let was_active = s.active;
-        let directive = self.directive(s, now);
+        let mut directive = self.directive(s, now);
         let active = (was_active && s.active).then(|| s.sene.clone());
+        let mut hint_lines = Vec::new();
+        if active.is_some() && self.hint_mode != HintMode::Off {
+            let (commands, lines) = self.take_hints(s, crate::tracking::clock_ms(now));
+            hint_lines = lines;
+            if let Some(Value::Array(c)) = directive.get_mut("commands") {
+                c.extend(commands);
+            }
+        } else {
+            self.drop_hints(SESSION, std::mem::take(&mut s.pending).len());
+        }
         drop(st);
+        for line in hint_lines {
+            log::info!("{line}");
+        }
         let n = msg.detections.len() as u64;
         if let Some(sene) = active {
             self.reports_active.fetch_add(1, Ordering::Relaxed);
@@ -589,6 +801,41 @@ impl Sen2 {
         if let Some(c) = &self.capture {
             c.render_metrics(out);
         }
+        if self.hint_mode != HintMode::Off {
+            self.render_hint_metrics(out);
+        }
+    }
+
+    /// The demo d442s families (nextgsim#451), only while it is active.
+    fn render_hint_metrics(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "# HELP senf_mobility_hints_total SEN2 HINTs (demo d442s-sense-to-connect), by \
+             validation verdict and whether sent (mode no-hints logs them unsent).\n\
+             # TYPE senf_mobility_hints_total counter"
+        );
+        for (v, name) in VERDICTS.iter().enumerate() {
+            for (sent, label) in ["false", "true"].iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "senf_mobility_hints_total{{validation=\"{name}\",sent=\"{label}\"}} {}",
+                    self.hints[v][sent].load(Ordering::Relaxed)
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP senf_mobility_hints_dropped_total SEN2 HINTs dropped unsent, by reason.\n\
+             # TYPE senf_mobility_hints_dropped_total counter"
+        );
+        for (i, reason) in HINT_DROP_REASONS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "senf_mobility_hints_dropped_total{{reason=\"{reason}\"}} {}",
+                self.hints_dropped[i].load(Ordering::Relaxed)
+            );
+        }
     }
 }
 
@@ -610,21 +857,29 @@ mod tests {
     }
 
     fn rig_with(allowed: Option<HashSet<String>>) -> Rig {
+        rig_full(allowed, HintMode::Off)
+    }
+
+    /// As `main` builds them for HINT `mode`: the verdicts only with the demo.
+    fn rig_full(allowed: Option<HashSet<String>>, mode: HintMode) -> Rig {
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let want = Arc::new(AtomicBool::new(false));
         let (n, w) = (now.clone(), want.clone());
         // One clock for SEN2 and the tracker pipeline, as in main.
         let clock: Clock = Arc::new(move || n.load(Ordering::SeqCst));
-        let tracking = Arc::new(Tracking::new(
-            crate::tracker::TrackerConfig::default(),
-            clock.clone(),
-        ));
+        let tracking = Tracking::new(crate::tracker::TrackerConfig::default(), clock.clone());
+        let tracking = Arc::new(if mode == HintMode::Off {
+            tracking
+        } else {
+            tracking.with_verdicts()
+        });
         let sen2 = Sen2::new(
             clock,
             Arc::new(move |_| w.load(Ordering::SeqCst)),
             allowed,
             tracking.clone(),
-        );
+        )
+        .with_hints(mode);
         Rig {
             sen2,
             now,
@@ -1342,5 +1597,332 @@ mod tests {
         ] {
             assert!(r.sen2.handle(&SbiRequest::post(path)).is_none(), "{path}");
         }
+    }
+
+    // ---- demo d442s: the HINT (nextgsim#451 N2b) ----
+
+    /// Two ACTIVE SenEs, west (the fixture's) and east, with HINT `mode`.
+    fn hint_rig(mode: HintMode) -> Rig {
+        let r = rig_full(None, mode);
+        r.want.store(true, Ordering::SeqCst);
+        set_up(&r);
+        let mut east = fixture("setup-request.json");
+        east["seneId"] = json!("gnb-east");
+        east["nci"] = json!("000000020");
+        east["positionEnuM"]["e"] = json!(60.0);
+        ok(&r.setup(&east));
+        // Each session takes its ACTIVATE on the setup; its reports are ACTIVE.
+        r
+    }
+
+    /// The SenF clock as the tracker reads it.
+    fn now_u(r: &Rig) -> u64 {
+        crate::tracking::clock_ms(r.now.load(Ordering::SeqCst))
+    }
+
+    /// A HINT for west about `object_id`, computed now, crossing in
+    /// `in_ms`.
+    fn west_hint(r: &Rig, object_id: u64, in_ms: u64) -> Queued {
+        let senes = r.sen2.hint_senes();
+        let west = senes.iter().find(|(s, _)| s.id == "gnb-west").unwrap();
+        west_hint_for(r, object_id, in_ms, west.1)
+    }
+
+    fn west_hint_for(r: &Rig, object_id: u64, in_ms: u64, generation: u64) -> Queued {
+        let now = now_u(r);
+        Queued {
+            sene_id: "gnb-west".into(),
+            generation,
+            hint: Hint {
+                object_id,
+                report_seq: 7,
+                detection_ids: vec![0, 2],
+                next_sene: "gnb-east".into(),
+                next_nci: "000000020".into(),
+                crossing_ms: (now + in_ms) as f64,
+                predicted_position_enu_m: [0.0, -5.0, 40.0],
+                unc95_m: 1.4,
+                computed_ms: now,
+            },
+        }
+    }
+
+    /// West's next report at `seq`, stamped now: its answer's HINTs.
+    fn hints_of(r: &Rig, seq: u64, sene: &str) -> Vec<Value> {
+        let mut v = report(seq, 0);
+        v["seneId"] = json!(sene);
+        v["tMs"] = json!(r.now.load(Ordering::SeqCst));
+        let d = ok(&r.report(&v));
+        d["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "HINT")
+            .cloned()
+            .collect()
+    }
+
+    fn hint_metric(r: &Rig, series: &str) -> u64 {
+        let m = r.metrics();
+        m.lines()
+            .find_map(|l| l.strip_prefix(series)?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{series} not in\n{m}"))
+    }
+
+    /// The live SenEs a HINT may name come from the setups: id, nci and
+    /// position, each with its session generation, which a re-setup changes.
+    #[test]
+    fn the_hint_senes_are_the_live_sessions_with_their_generation() {
+        let r = hint_rig(HintMode::Send);
+        let senes = r.sen2.hint_senes();
+        let ids: Vec<_> = senes
+            .iter()
+            .map(|(s, _)| (s.id.as_str(), s.nci.as_str(), s.position_enu_m[0]))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("gnb-east", "000000020", 60.0),
+                ("gnb-west", "000000010", -60.0)
+            ]
+        );
+        let west_gen = senes[1].1;
+        set_up(&r);
+        assert_ne!(r.sen2.hint_senes()[1].1, west_gen);
+        // The demo off: nothing to name.
+        assert!(hint_rig(HintMode::Off).sen2.hint_senes().is_empty());
+    }
+
+    /// A HINT rides the SenE's next report, re-based to the answer's send
+    /// time, with the object's verdict at that time; never another SenE's
+    /// answer; and only once.
+    #[test]
+    fn a_hint_rides_the_next_report_re_based_to_the_send_time() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+        r.advance(60);
+        assert!(hints_of(&r, 1, "gnb-east").is_empty(), "not east's");
+        let h = hints_of(&r, 1, "gnb-west");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0]["objectId"], "42");
+        assert_eq!(h[0]["reportSeq"], 7);
+        assert_eq!(h[0]["detectionIds"], json!([0, 2]));
+        assert_eq!(h[0]["crossingInMs"], 840);
+        assert_eq!(h[0]["validation"], "UNKNOWN");
+        assert_eq!(h[0]["validationN"], 0);
+        r.advance(100);
+        assert!(hints_of(&r, 2, "gnb-west").is_empty(), "sent once");
+        assert_eq!(
+            hint_metric(
+                &r,
+                "senf_mobility_hints_total{validation=\"UNKNOWN\",sent=\"true\"}"
+            ),
+            1
+        );
+    }
+
+    /// The verdict is the object's rolling verdict at send time, copied
+    /// whatever it is: PASS after 20 good epochs, FAIL after 20 bad ones.
+    #[test]
+    fn the_hint_carries_the_objects_verdict_at_send_time() {
+        let r = hint_rig(HintMode::Send);
+        let t = now_u(&r);
+        let good = crate::validation::MatchedEpoch {
+            horizontal_err_m: 0.5,
+            vertical_err_m: 0.5,
+            inside_95: true,
+        };
+        let bad = crate::validation::MatchedEpoch {
+            horizontal_err_m: 15.0,
+            vertical_err_m: 15.0,
+            inside_95: false,
+        };
+        for i in 0..20 {
+            r.tracking.record_epoch(42, t - 1_000 * i, &good);
+            r.tracking.record_epoch(43, t - 1_000 * i, &bad);
+        }
+        r.sen2
+            .queue_hints(vec![west_hint(&r, 42, 900), west_hint(&r, 43, 950)]);
+        let h = hints_of(&r, 1, "gnb-west");
+        let got: Vec<_> = h
+            .iter()
+            .map(|c| {
+                (
+                    c["objectId"].clone(),
+                    c["validation"].clone(),
+                    c["validationN"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (json!("42"), json!("PASS"), json!(20)),
+                (json!("43"), json!("FAIL"), json!(20))
+            ]
+        );
+    }
+
+    /// A HINT older than 1 s at the SenE's next report is dropped, and
+    /// counted.
+    #[test]
+    fn a_hint_older_than_a_second_is_dropped() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 2_500)]);
+        r.advance(1_001);
+        assert!(hints_of(&r, 1, "gnb-west").is_empty());
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"stale\"}"),
+            1
+        );
+        // At exactly 1 s it still goes.
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 2_500)]);
+        r.advance(1_000);
+        assert_eq!(hints_of(&r, 2, "gnb-west").len(), 1);
+    }
+
+    /// A HINT computed for a session that a setup has since replaced is
+    /// dropped at queueing; one held when the setup comes is dropped with
+    /// the old session.
+    #[test]
+    fn a_replaced_session_drops_its_hints() {
+        let r = hint_rig(HintMode::Send);
+        let old = west_hint(&r, 42, 900);
+        r.sen2.queue_hints(vec![west_hint(&r, 43, 900)]);
+        set_up(&r);
+        r.sen2.queue_hints(vec![old]);
+        assert!(hints_of(&r, 1, "gnb-west").is_empty());
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"session\"}"),
+            2
+        );
+    }
+
+    /// A SenE told DEACTIVATE gets no HINT in that answer: its held ones
+    /// are dropped.
+    #[test]
+    fn a_deactivated_sene_gets_no_hint() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+        r.want.store(false, Ordering::SeqCst);
+        let mut v = report(1, 0);
+        v["tMs"] = json!(NOW_MS);
+        let d = ok(&r.report(&v));
+        assert_eq!(d["commands"], json!([{"type": "DEACTIVATE"}]));
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"session\"}"),
+            1
+        );
+        // And an IDLE session takes none.
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"session\"}"),
+            2
+        );
+    }
+
+    /// At most one HINT per object per SenE per second: a newer HINT for
+    /// the object within the second is superseded, not sent.
+    #[test]
+    fn at_most_one_hint_per_object_per_second() {
+        let r = hint_rig(HintMode::Send);
+        let mut sent = Vec::new();
+        for seq in 1..=25u64 {
+            r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+            if !hints_of(&r, seq, "gnb-west").is_empty() {
+                sent.push(seq);
+            }
+            r.advance(100);
+        }
+        // Sent at 0 ms, 1 000 ms and 2 000 ms.
+        assert_eq!(sent, [1, 11, 21]);
+    }
+
+    /// At most 7 HINTs in one answer, the earliest crossings first; the rest
+    /// are counted as excess.
+    #[test]
+    fn at_most_seven_hints_per_answer_earliest_first() {
+        let r = hint_rig(HintMode::Send);
+        r.sen2.queue_hints(
+            (1..=9u64)
+                .map(|id| west_hint(&r, id, 1_000 - 50 * id))
+                .collect(),
+        );
+        let ids: Vec<_> = hints_of(&r, 1, "gnb-west")
+            .iter()
+            .map(|c| c["objectId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["9", "8", "7", "6", "5", "4", "3"]);
+        assert_eq!(
+            hint_metric(&r, "senf_mobility_hints_dropped_total{reason=\"excess\"}"),
+            2
+        );
+    }
+
+    /// Mode `no-hints`: the HINT is made and counted unsent, and the answer
+    /// carries none.
+    #[test]
+    fn no_hints_mode_counts_and_sends_nothing() {
+        let r = hint_rig(HintMode::LogOnly);
+        r.sen2.queue_hints(vec![west_hint(&r, 42, 900)]);
+        assert!(hints_of(&r, 1, "gnb-west").is_empty());
+        assert_eq!(
+            hint_metric(
+                &r,
+                "senf_mobility_hints_total{validation=\"UNKNOWN\",sent=\"false\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            hint_metric(
+                &r,
+                "senf_mobility_hints_total{validation=\"UNKNOWN\",sent=\"true\"}"
+            ),
+            0
+        );
+    }
+
+    /// The demo off: nothing is held, the answers carry no HINT, and no HINT
+    /// family is rendered.
+    #[test]
+    fn the_demo_off_holds_and_sends_nothing() {
+        let r = hint_rig(HintMode::Off);
+        // hint_senes() names nothing with the demo off; west's setup was the
+        // first.
+        r.sen2.queue_hints(vec![west_hint_for(&r, 42, 900, 1)]);
+        assert!(hints_of(&r, 1, "gnb-west").is_empty());
+        assert!(!r.metrics().contains("senf_mobility_hints"));
+        assert_eq!(
+            r.tracking.verdict(42, now_u(&r)),
+            (crate::validation::Verdict::Unknown, 0)
+        );
+    }
+
+    /// The tick's order: the tracker computes the HINTs and releases its
+    /// lock; only then does SEN2 take its own to queue them.
+    #[test]
+    fn hints_are_computed_under_the_tracker_and_queued_after_it() {
+        let r = hint_rig(HintMode::Send);
+        let senes = r.sen2.hint_senes();
+        let assoc = crate::mobility_hint::Association {
+            sene_id: "gnb-west".into(),
+            seq: 1,
+            t_ms: now_u(&r),
+            updated: vec![(0, 1)],
+        };
+        let q = r.tracking.hints(&senes, &[assoc], now_u(&r));
+        assert!(q.is_empty(), "no confirmed object 1");
+        r.sen2.queue_hints(q);
+    }
+
+    /// Debug builds: queueing HINTs under the tracker's lock is the
+    /// inversion the lock order forbids.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn queueing_hints_under_the_tracker_panics() {
+        let r = hint_rig(HintMode::Send);
+        let _held = r.tracking.inner();
+        r.sen2.queue_hints(Vec::new());
     }
 }

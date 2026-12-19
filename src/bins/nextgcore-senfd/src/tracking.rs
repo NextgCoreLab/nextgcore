@@ -12,15 +12,23 @@
 //!   Act 1).
 //! - Nsenf reads the confirmed objects through [`Tracking::objects`] (C4b).
 //!
-//! **Lock order.** The pipeline's mutex is a leaf: nothing is called while it
-//! is held except the reorder buffer and the tracker. The order across senfd is
-//! `Sen2.state` → `Nsenf.subs` → `Tracking.inner`; SEN2 pushes only after it
-//! released its own lock.
+//! - With demo d442s (nextgsim#451) it also holds each object's rolling
+//!   validation verdict ([`Tracking::record_epoch`], [`Tracking::verdict`]),
+//!   which the SEN2 `HINT` carries.
+//!
+//! **Lock order.** The pipeline's mutex is a leaf but for the verdicts:
+//! nothing is called while it is held except the reorder buffer and the
+//! tracker. The order across senfd is `Sen2.state` → `Nsenf.subs` →
+//! `Tracking.inner` → `Tracking.verdicts`; SEN2 pushes only after it released
+//! its own lock.
 
 use crate::lock_order;
+use crate::mobility_hint::{self, Association, HintSenE, Queued};
 use crate::nsenf::Clock;
+use crate::rolling::RollingVerdicts;
 use crate::tracker::reorder::{Push, ReorderBuffer};
 use crate::tracker::{ObjectEstimate, Report, ReportOutcome, Tracker, TrackerConfig};
+use crate::validation::{MatchedEpoch, Verdict};
 use std::sync::Mutex;
 
 pub(crate) struct Pipeline {
@@ -34,6 +42,10 @@ pub struct Tracking {
     /// senfd's one clock: a report's arrival and the release time are read
     /// from it, so lateness is measured on one time base (the C3c contract).
     clock: Clock,
+    /// Each object's rolling verdict, only with demo d442s active
+    /// ([`Tracking::with_verdicts`]): otherwise nothing is held. Lock order:
+    /// after `inner`.
+    verdicts: Option<Mutex<RollingVerdicts>>,
 }
 
 /// senfd's clock (ms since the epoch, `i64`) as the tracker's `u64`; a clock
@@ -51,7 +63,55 @@ impl Tracking {
                 tracker: Tracker::new(cfg),
             }),
             clock,
+            verdicts: None,
         }
+    }
+
+    /// Keep each object's rolling verdict (demo d442s, nextgsim#451).
+    pub fn with_verdicts(mut self) -> Self {
+        self.verdicts = Some(Mutex::new(RollingVerdicts::default()));
+        self
+    }
+
+    fn verdicts(&self) -> Option<lock_order::Ordered<'_, RollingVerdicts>> {
+        self.verdicts
+            .as_ref()
+            .map(|m| lock_order::lock(m, lock_order::Rank::Verdicts))
+    }
+
+    /// One matched epoch of `object_id` at `t_ms` (nextgsim#469 C5b2 calls it
+    /// for every reported object with truth). Without demo d442s it does
+    /// nothing.
+    #[cfg_attr(not(test), allow(dead_code))] // C5b2 calls it
+    pub fn record_epoch(&self, object_id: u64, t_ms: u64, epoch: &MatchedEpoch) {
+        if let Some(mut v) = self.verdicts() {
+            v.record(object_id, t_ms, *epoch);
+        }
+    }
+
+    /// `object_id`'s rolling verdict at `now_ms` and the epochs it rests on:
+    /// `UNKNOWN` over 0 without demo d442s.
+    pub fn verdict(&self, object_id: u64, now_ms: u64) -> (Verdict, u32) {
+        self.verdicts()
+            .map_or((Verdict::Unknown, 0), |v| v.verdict(object_id, now_ms))
+    }
+
+    /// The HINTs (nextgsim#451) for the reports the last tick processed, over
+    /// `senes` (with each session's generation), computed at `now_ms` from
+    /// the tracker's predictions. Called with no other lock held; it holds the
+    /// pipeline once, for every crossing search.
+    #[cfg_attr(not(test), allow(dead_code))] // wired with C4b3's associations
+    pub fn hints(
+        &self,
+        senes: &[(HintSenE, u64)],
+        reports: &[Association],
+        now_ms: u64,
+    ) -> Vec<Queued> {
+        if reports.is_empty() || senes.len() < 2 {
+            return Vec::new();
+        }
+        let p = self.inner();
+        mobility_hint::compute(senes, reports, now_ms, |id, t| p.tracker.object(id, t))
     }
 
     pub(crate) fn inner(&self) -> lock_order::Ordered<'_, Pipeline> {
@@ -92,6 +152,12 @@ impl Tracking {
             }
             all.confirmed.extend(outcome.confirmed);
             all.lost.extend(outcome.lost);
+        }
+        drop(p);
+        if let Some(mut v) = self.verdicts() {
+            for id in &all.lost {
+                v.forget(*id);
+            }
         }
         all
     }

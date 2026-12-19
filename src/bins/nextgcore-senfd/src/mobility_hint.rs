@@ -273,6 +273,86 @@ impl Hint {
     }
 }
 
+/// The most `detectionIds` a HINT names (`docs/sen2-v0.md` §5.4, the §4.2
+/// cap on a report's detections).
+pub const MAX_DETECTION_IDS: usize = 64;
+
+/// One report the tracker processed in a tick, and what its detections fed:
+/// (index into the report's `detections`, Object Id), confirmed tracks only
+/// (nextgsim#469 C4b3's `ReportOutcome.updated`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Association {
+    pub sene_id: String,
+    pub seq: u64,
+    pub t_ms: u64,
+    pub updated: Vec<(usize, u64)>,
+}
+
+/// A HINT for the session of `sene_id` that had `generation` when the HINT
+/// was computed: SEN2 keeps it only if the session is still that one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub sene_id: String,
+    pub generation: u64,
+    pub hint: Hint,
+}
+
+/// The HINTs for the reports one tick processed (`reports`), over the live
+/// SenEs (`senes`, each with its session generation), at `now_ms`, with
+/// `predict(object_id, t_ms)` the tracker's prediction.
+///
+/// - One HINT per (report, object), naming the report's detections that fed
+///   the object (at most [`MAX_DETECTION_IDS`], in index order).
+/// - The crossing search starts at the object's estimate for the report's
+///   time (the tracker's own time if that is later) and runs to `now_ms` +
+///   [`HORIZON_MS`].
+/// - No HINT when there is no crossing, when the next SenE is the reporting
+///   SenE itself (the HINT would tell it nothing), or when the reporting
+///   SenE has no session.
+pub fn compute(
+    senes: &[(HintSenE, u64)],
+    reports: &[Association],
+    now_ms: u64,
+    predict: impl Fn(u64, u64) -> Option<ObjectEstimate>,
+) -> Vec<Queued> {
+    let plain: Vec<HintSenE> = senes.iter().map(|(s, _)| s.clone()).collect();
+    let mut out = Vec::new();
+    for r in reports {
+        let Some(x) = plain.iter().position(|s| s.id == r.sene_id) else {
+            continue;
+        };
+        let mut by_object: std::collections::BTreeMap<u64, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for &(idx, object_id) in &r.updated {
+            if let Ok(idx) = u32::try_from(idx) {
+                by_object.entry(object_id).or_default().push(idx);
+            }
+        }
+        for (object_id, mut ids) in by_object {
+            ids.sort_unstable();
+            ids.dedup();
+            ids.truncate(MAX_DETECTION_IDS);
+            let Some(start) = predict(object_id, r.t_ms) else {
+                continue;
+            };
+            let until = now_ms.saturating_add(HORIZON_MS);
+            let Some(c) = find_crossing(&plain, start.t_ms, until, |t| predict(object_id, t))
+            else {
+                continue;
+            };
+            if c.to == x {
+                continue;
+            }
+            out.push(Queued {
+                sene_id: r.sene_id.clone(),
+                generation: senes[x].1,
+                hint: Hint::new(object_id, r.seq, ids, &plain, &c, now_ms),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +645,129 @@ mod tests {
             json!({"e": 60.12, "n": -5.01, "u": 40.0})
         );
         assert_eq!(v["unc95M"], 1.23);
+    }
+
+    fn with_gens() -> Vec<(HintSenE, u64)> {
+        senes().into_iter().zip([5, 9]).collect()
+    }
+
+    fn assoc(sene: &str, seq: u64, updated: Vec<(usize, u64)>) -> Association {
+        Association {
+            sene_id: sene.into(),
+            seq,
+            t_ms: T0,
+            updated,
+        }
+    }
+
+    /// Object 7 flies east through x = 60 one second after T0; object 8
+    /// hovers at x = 10.
+    fn two_objects(id: u64, t: u64) -> Option<ObjectEstimate> {
+        match id {
+            7 => straight([58.0, -5.0, 40.0], [2.0, 0.0, 0.0], 0.25)(t),
+            8 => straight([10.0, 0.0, 40.0], [0.0, 0.0, 0.0], 0.25)(t),
+            _ => None,
+        }
+    }
+
+    /// One HINT per (report, object) with a crossing, for the reporting
+    /// SenE's session generation, naming that report's detections of the
+    /// object once each and in order; none for an object with no crossing.
+    #[test]
+    fn a_hint_per_reported_object_with_a_crossing() {
+        let q = compute(
+            &with_gens(),
+            &[assoc("gnb-west", 311, vec![(2, 7), (1, 8), (0, 7), (2, 7)])],
+            T0 + 250,
+            two_objects,
+        );
+        assert_eq!(q.len(), 1, "{q:?}");
+        let Queued {
+            sene_id,
+            generation,
+            hint,
+        } = &q[0];
+        assert_eq!((sene_id.as_str(), *generation), ("gnb-west", 5));
+        assert_eq!(hint.object_id, 7);
+        assert_eq!(hint.report_seq, 311);
+        assert_eq!(hint.detection_ids, vec![0, 2]);
+        assert_eq!(
+            (hint.next_sene.as_str(), hint.next_nci.as_str()),
+            ("gnb-east", "000000020")
+        );
+        assert_eq!(hint.computed_ms, T0 + 250);
+        assert!((hint.crossing_ms - (T0 + 1_000) as f64).abs() < 1.0);
+        assert_eq!(hint.crossing_in_ms(T0 + 250), 750);
+    }
+
+    /// No HINT tells a SenE that it is itself the next one, none goes to a
+    /// SenE without a session, and none is made for an object the tracker no
+    /// longer holds.
+    #[test]
+    fn no_hint_to_the_next_sene_itself_to_an_unknown_sene_or_for_a_lost_object() {
+        for r in [
+            assoc("gnb-east", 1, vec![(0, 7)]),
+            assoc("gnb-north", 2, vec![(0, 7)]),
+            assoc("gnb-west", 3, vec![(0, 99)]),
+            assoc("gnb-west", 4, vec![]),
+        ] {
+            assert_eq!(
+                compute(&with_gens(), std::slice::from_ref(&r), T0, two_objects),
+                vec![],
+                "{r:?}"
+            );
+        }
+        // One SenE: nothing to cross to.
+        let one = vec![with_gens()[0].clone()];
+        assert_eq!(
+            compute(&one, &[assoc("gnb-west", 5, vec![(0, 7)])], T0, two_objects),
+            vec![]
+        );
+    }
+
+    /// The search ends at the send horizon: a crossing 30 s out is no HINT.
+    #[test]
+    fn a_crossing_beyond_the_horizon_is_no_hint() {
+        let far = |id: u64, t: u64| {
+            (id == 7)
+                .then(|| straight([0.0, 0.0, 40.0], [2.0, 0.0, 0.0], 0.25)(t))
+                .flatten()
+        };
+        assert_eq!(
+            compute(&with_gens(), &[assoc("gnb-west", 1, vec![(0, 7)])], T0, far),
+            vec![]
+        );
+    }
+
+    /// At most 64 detection ids, the lowest.
+    #[test]
+    fn at_most_64_detection_ids() {
+        let updated = (0..70).rev().map(|i| (i, 7)).collect();
+        let q = compute(
+            &with_gens(),
+            &[assoc("gnb-west", 1, updated)],
+            T0,
+            two_objects,
+        );
+        assert_eq!(q[0].hint.detection_ids, (0..64).collect::<Vec<u32>>());
+    }
+
+    /// Two reports in one tick each give their own HINT, in report order.
+    #[test]
+    fn each_report_of_a_tick_gives_its_own_hint() {
+        let q = compute(
+            &with_gens(),
+            &[
+                assoc("gnb-west", 10, vec![(0, 7)]),
+                assoc("gnb-west", 11, vec![(1, 7)]),
+            ],
+            T0,
+            two_objects,
+        );
+        let seqs: Vec<_> = q
+            .iter()
+            .map(|q| (q.hint.report_seq, q.hint.detection_ids.clone()))
+            .collect();
+        assert_eq!(seqs, vec![(10, vec![0]), (11, vec![1])]);
     }
 }

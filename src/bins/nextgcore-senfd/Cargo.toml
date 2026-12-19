@@ -16,6 +16,11 @@ path = "src/main.rs"
 ## SEN2 and the NRF registration are platform code and are not gated (#2438).
 ## Enable with: cargo build -p nextgcore-senfd --features demo-d442a-senf-tracking
 demo-d442a-senf-tracking = []
+## nextgsim#451 (sense to connect): the mobility HINT on SEN2 (docs/sen2-v0.md
+## §5.4), modes `hints` and `no-hints`. Needs demo d442a, which owns the tracker
+## and the AF's truth.
+## Enable with: cargo build -p nextgcore-senfd --features demo-d442s-sense-to-connect
+demo-d442s-sense-to-connect = ["demo-d442a-senf-tracking"]
 
 [dependencies]
 nextgcore-core = { workspace = true }
