@@ -1,5 +1,6 @@
 # The gNB detection stage's output (nextgsim-isac src/detection.rs, sha256
-# daf6911e1f4748a62ea23e5741ddf1ee75cbbaf2451f31d2ceac659b1ff699ad, builder-663's S2 tree) for the
+# daf6911e1f4748a62ea23e5741ddf1ee75cbbaf2451f31d2ceac659b1ff699ad: byte-identical at nextgsim
+# d34bc99b1af30822f1ca0e537ee37a3037164e30, PR nextgsim#761; to be re-pinned to its main SHA) for the
 # three scenarios of tracker::replay::tests::stage_matches_the_gnb_stage. One detection a line:
 # scenario call kind range_m az_deg el_deg doppler_hz, each f64 as its IEEE-754 bits in hex.
 # Written on macOS arm64; another libm may differ in the last bit (the test allows 1e-9 relative).

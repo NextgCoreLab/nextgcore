@@ -235,6 +235,11 @@ pub struct Tracker {
     next_object_id: u64,
     last_t_ms: Option<u64>,
     stats: TrackerStats,
+    /// The last report's updates: the track's Object Id (`None` while
+    /// tentative) and the index of the detection in the report. For the
+    /// C4a2 replays, which know what made each detection.
+    #[cfg(test)]
+    last_updates: Vec<(Option<u64>, usize)>,
 }
 
 fn valid(d: &Detection) -> bool {
@@ -271,7 +276,16 @@ impl Tracker {
             next_object_id: 1,
             last_t_ms: None,
             stats: TrackerStats::default(),
+            #[cfg(test)]
+            last_updates: Vec::new(),
         }
+    }
+
+    /// The last report's track updates: (Object Id or `None` while tentative,
+    /// the detection's index in the report).
+    #[cfg(test)]
+    pub fn last_updates(&self) -> &[(Option<u64>, usize)] {
+        &self.last_updates
     }
 
     pub fn config(&self) -> &TrackerConfig {
@@ -291,6 +305,8 @@ impl Tracker {
     /// reorder buffer releases them; an older one is counted and ignored.
     pub fn process(&mut self, report: &Report) -> ReportOutcome {
         let mut outcome = ReportOutcome::default();
+        #[cfg(test)]
+        self.last_updates.clear();
         if self.last_t_ms.is_some_and(|t| report.t_ms < t) {
             self.stats.out_of_order += 1;
             return outcome;
@@ -323,6 +339,11 @@ impl Tracker {
 
         // 3. The report's usable measurements.
         let mut meas: Vec<(V3, M3)> = Vec::with_capacity(report.detections.len());
+        // The report index of each measurement, for `last_updates`.
+        #[cfg(test)]
+        let meas_src: Vec<usize> = (0..report.detections.len())
+            .filter(|&k| valid(&report.detections[k]))
+            .collect();
         for d in &report.detections {
             self.stats.detections += 1;
             if valid(d) {
@@ -364,6 +385,8 @@ impl Tracker {
                     let tr = &mut self.tracks[i];
                     tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
                     tr.last_hit_ms = t;
+                    #[cfg(test)]
+                    self.last_updates.push((tr.object_id, meas_src[j]));
                     hit[i] = true;
                     used[j] = true;
                 }

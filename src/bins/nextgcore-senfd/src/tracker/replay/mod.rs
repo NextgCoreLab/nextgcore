@@ -41,7 +41,8 @@ use super::reorder::{ReorderBuffer, ReorderStats};
 use super::truth::ReportedEpoch;
 use super::{Report, SenE, Tracker, TrackerConfig, TrackerStats};
 use scene::{sim_coord, EchoSource};
-use stage::{encode, Mode, Model, Stage};
+use stage::{encode, Kind, Mode, Model, Stage};
+use std::collections::HashMap;
 
 /// The replays' time origin, Unix-epoch ms (the sen2/v0 fixtures' clock).
 pub const T0: u64 = 1_797_595_200_000;
@@ -124,6 +125,9 @@ pub struct ReplayResult {
     pub epochs: Vec<ReportedEpoch>,
     pub tracker: TrackerStats,
     pub reorder: ReorderStats,
+    /// Every update of a confirmed track: its Object Id and what made the
+    /// detection it took (the stage's kind, which never reaches the tracker).
+    pub updates: Vec<(u64, Kind)>,
 }
 
 /// One replay of `cfg` with `seed`.
@@ -149,6 +153,8 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut buf = ReorderBuffer::new();
     let mut tracker = Tracker::new(cfg.tracker);
     let mut epochs = Vec::new();
+    let mut report_kinds: HashMap<(usize, u64), Vec<Kind>> = HashMap::new();
+    let mut updates = Vec::new();
 
     let mut t = 0u64;
     while t <= cfg.duration_ms {
@@ -166,11 +172,15 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
                 continue;
             }
             let scene = sources[i].scene_at(now);
-            let detections = stages[i]
+            let (detections, kinds): (Vec<_>, Vec<_>) = stages[i]
                 .detect(s.sene.position_enu_m, &scene)
                 .iter()
-                .filter_map(|d| encode(d, cfg.model.carrier_hz, s.sene.sensing_range_m, s.mode))
-                .collect();
+                .filter_map(|d| {
+                    encode(d, cfg.model.carrier_hz, s.sene.sensing_range_m, s.mode)
+                        .map(|e| (e, d.kind))
+                })
+                .unzip();
+            report_kinds.insert((i, seqs[i]), kinds);
             let delay = timing.gen_range(0..=15u64) * STEP_MS;
             in_flight.push((
                 now + delay,
@@ -191,6 +201,13 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
         }
         for r in buf.release(now) {
             tracker.process(&r);
+            let i = cfg.senes.iter().position(|s| s.sene.id == r.sene.id);
+            let kinds = i.and_then(|i| report_kinds.remove(&(i, r.seq)));
+            for &(id, k) in tracker.last_updates() {
+                if let (Some(id), Some(kinds)) = (id, &kinds) {
+                    updates.push((id, kinds[k]));
+                }
+            }
         }
         if heartbeat {
             epochs.push(ReportedEpoch {
@@ -205,5 +222,6 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
         epochs,
         tracker: tracker.stats(),
         reorder: buf.stats(),
+        updates,
     }
 }

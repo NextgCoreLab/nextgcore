@@ -297,6 +297,10 @@ struct Tally {
     /// Epochs with truth and no drone estimate, after the first 10 s.
     missing: u64,
     late_dropped: u64,
+    /// The drone track's updates: by a target detection, by a ghost, by a
+    /// false alarm; and the replays with any non-target update.
+    drone_updates: [u64; 3],
+    replays_with_capture: u32,
     /// Per active-set phase ({west}, {west,east}, {east}): drone epochs,
     /// covered, horizontal error ≤ 1 m, vertical error ≤ 1 m.
     phase: [[u64; 4]; 3],
@@ -328,6 +332,20 @@ impl Tally {
                 .unwrap_or(0),
         );
         self.late_dropped += r.reorder.late_dropped;
+        let mut captured = false;
+        for &(id, kind) in &r.updates {
+            if Some(id) != a.drone {
+                continue;
+            }
+            let k = match kind {
+                Kind::Target => 0,
+                Kind::Ghost => 1,
+                Kind::FalseAlarm => 2,
+            };
+            self.drone_updates[k] += 1;
+            captured |= k != 0;
+        }
+        self.replays_with_capture += u32::from(captured);
         for e in &r.epochs {
             let (Some(t), Some(id)) = (e.truth, a.drone) else {
                 continue;
@@ -395,6 +413,7 @@ impl Tally {
         format!(
             "replays {} | one-of-one {} none {} several {} | ghosts: replays {} total {} min {} max {} by count {:?} \
              | cov95 {:.4} ({} / {}) step {:.4} ({} / {}) | missing {} late-dropped {} \
+             | drone updates target/ghost/false-alarm {:?} (replays with any non-target {}) \
              | {} | ghost matched-epochs top {:?} -> M(≤3 of replays) {}",
             self.replays,
             self.one_of_one,
@@ -413,6 +432,8 @@ impl Tally {
             self.step_epochs,
             self.missing,
             self.late_dropped,
+            self.drone_updates,
+            self.replays_with_capture,
             phases.join("; "),
             top,
             self.m_for(3),
@@ -457,6 +478,12 @@ fn honest_replays_smoke() {
     eprintln!("honest smoke: {}", t.summary());
     assert_eq!(t.one_of_one, t.replays, "{}", t.summary());
     assert_eq!(t.missing, 0, "{}", t.summary());
+    assert_eq!(
+        t.drone_updates[1] + t.drone_updates[2],
+        0,
+        "the drone took a ghost or a false alarm: {}",
+        t.summary()
+    );
     assert!(t.m_for(0) <= TRUTH_ASSOCIATION_M, "{}", t.summary());
     assert!((0.94..=0.96).contains(&t.cov95()), "{}", t.summary());
     for ph in 0..3 {
@@ -533,4 +560,30 @@ fn calibration() {
         "{}",
         honest.summary()
     );
+}
+
+/// What the wider gate costs (team-lead, 2026-12-19): how often the drone's
+/// track took a ghost or a false alarm instead of a target detection, and
+/// the ghost tracks, at gate 25 and 64, for honest, `one-of-one` and a
+/// ghost-heavy model (ghost rate 0.5, one false alarm per period). Run in
+/// release like `calibration`.
+#[test]
+#[ignore = "10 000 replays per case: run by hand, in release"]
+fn gate_cost() {
+    let heavy = |mut cfg: ReplayConfig| {
+        cfg.model.ghost_rate = 0.5;
+        cfg.model.fa_rate = 1.0;
+        cfg
+    };
+    for gate in [25.0, 64.0] {
+        for (name, mut cfg, base) in [
+            ("honest", ReplayConfig::story(), 0),
+            ("one-of-one", one_of_one_mode(), 300_000),
+            ("ghost-heavy", heavy(ReplayConfig::story()), 400_000),
+        ] {
+            cfg.tracker.gate_d2 = gate;
+            let t = tally(&cfg, base..base + 10_000);
+            eprintln!("gate {gate} {name}: {}", t.summary());
+        }
+    }
 }
