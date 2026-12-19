@@ -115,7 +115,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
-- **SEN2 `HINT` defined; the AF probe's truth offset** (part N2a of NextgCoreLab/nextgsim#451).
+- **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE, with the reporting SenE's own detection
     ids, `reportSeq`, `crossingInMs` from the response's send time, and the object's rolling
