@@ -1,0 +1,73 @@
+//! A mirror of the gNB's S2b scene source (builder-663, 2026-12-18), for one
+//! drone. The gNB never sees the UE's true position: it sees the RLS
+//! heartbeat's `SimCoord`, the position rounded to whole metres per axis.
+//!
+//! - Each heartbeat delivers one Echo at its time, with that rounded position.
+//! - **Velocity** is `(newest − oldest) / Δt` over the last 5 Echoes. One
+//!   Echo alone gives no velocity, so its detections carry no Doppler.
+//! - **At a report's time `tMs`,** the scene point is the last Echo's
+//!   position moved on at that velocity to `tMs`.
+//! - **A source with no Echo for 3 s is dropped:** the scene is empty.
+
+use std::collections::VecDeque;
+
+use super::stage::ScenePoint;
+use crate::tracker::linalg::V3;
+
+/// The Echoes a source keeps for its velocity.
+pub const VELOCITY_WINDOW: usize = 5;
+/// A source with no Echo for this long is dropped, ms.
+pub const SOURCE_TIMEOUT_MS: u64 = 3_000;
+
+/// The UE's heartbeat position: each axis rounded to whole metres (i32).
+pub fn sim_coord(p: &V3) -> V3 {
+    [p[0].round(), p[1].round(), p[2].round()]
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EchoSource {
+    echoes: VecDeque<(u64, V3)>,
+}
+
+impl EchoSource {
+    pub fn echo(&mut self, t_ms: u64, position: V3) {
+        self.echoes.push_back((t_ms, position));
+        while self.echoes.len() > VELOCITY_WINDOW {
+            self.echoes.pop_front();
+        }
+    }
+
+    /// The velocity over the window, m/s; `None` with fewer than two Echoes.
+    pub fn velocity(&self) -> Option<V3> {
+        let (&(t0, p0), &(t1, p1)) = (self.echoes.front()?, self.echoes.back()?);
+        if t1 <= t0 {
+            return None;
+        }
+        let dt = (t1 - t0) as f64 / 1000.0;
+        Some([
+            (p1[0] - p0[0]) / dt,
+            (p1[1] - p0[1]) / dt,
+            (p1[2] - p0[2]) / dt,
+        ])
+    }
+
+    /// The scene at `t_ms`: the one moved-on point, or nothing when there is
+    /// no Echo yet or the source timed out.
+    pub fn scene_at(&self, t_ms: u64) -> Vec<ScenePoint> {
+        let Some(&(t_last, p)) = self.echoes.back() else {
+            return Vec::new();
+        };
+        if t_ms.saturating_sub(t_last) > SOURCE_TIMEOUT_MS {
+            return Vec::new();
+        }
+        let velocity = self.velocity();
+        let position = match velocity {
+            Some(v) => {
+                let dt = (t_ms as f64 - t_last as f64) / 1000.0;
+                [p[0] + v[0] * dt, p[1] + v[1] * dt, p[2] + v[2] * dt]
+            }
+            None => p,
+        };
+        vec![ScenePoint { position, velocity }]
+    }
+}

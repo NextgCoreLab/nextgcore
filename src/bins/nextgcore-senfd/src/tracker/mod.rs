@@ -33,6 +33,10 @@ pub mod ekf;
 pub mod ellipsoid;
 pub mod linalg;
 pub mod reorder;
+#[cfg(test)]
+pub mod replay;
+#[cfg(any(test, feature = "demo-d442a-senf-tracking"))]
+pub mod truth;
 
 #[cfg(test)]
 mod tests;
@@ -94,15 +98,20 @@ pub struct Report {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackerConfig {
     /// The association gate on the squared Mahalanobis distance (3 dof).
+    /// 64 (8σ) keeps one Object Id when a SenE understates its σ (the
+    /// `overconfident` control): at 25 a halved σ pushed its detections out
+    /// of the gate and started a second track in 5.7 % of the C4a2 replays.
+    /// The assignment minimises the summed d², so the wider gate does not
+    /// change which detection a track takes when it has one of its own.
     pub gate_d2: f64,
     /// Confirm on `confirm_hits` hits in the last `confirm_window`
     /// opportunities (3 of 4; `one-of-one` is 1 of 1).
     pub confirm_hits: u32,
     pub confirm_window: u32,
     /// The white-noise acceleration spectral density on each axis, m²/s³.
-    /// 0.05 trades crossing-object swaps against coverage just after the
-    /// story's hover-to-cruise step (spec note's q sweep); C4a2's calibration
-    /// may re-tune it.
+    /// 0.04 is C4a2's calibration: honest replays of the story cover the
+    /// truth with the 95 % ellipsoid at 0.959; 0.05 gave 0.963, above the
+    /// plan's [0.94, 0.96]. Crossing objects swap as at 0.05 (C4a1's table).
     pub q_accel: f64,
     /// The 1-σ velocity of a new track on each axis, m/s.
     pub sigma_v_init: f64,
@@ -110,6 +119,14 @@ pub struct TrackerConfig {
     pub max_misses: u32,
     /// Any track is deleted when it had no detection for this long, ms.
     pub max_coast_ms: u64,
+    /// A report is an opportunity for a track only when the track's
+    /// predicted position is at least this far inside the SenE's range, m.
+    /// A SenE drops a detection whose noisy range lands past its range
+    /// (sen2/v0 §4.2), so at the edge a miss says little. With no margin, a
+    /// SenE's last reports near its range, plus three missed detections from
+    /// the other SenE, deleted the drone's track in about 1 of 1000 C4a2
+    /// replays.
+    pub coverage_margin_m: f64,
     /// The most tracks held (plan §7 item 10).
     pub max_tracks: usize,
 }
@@ -117,13 +134,14 @@ pub struct TrackerConfig {
 impl Default for TrackerConfig {
     fn default() -> Self {
         Self {
-            gate_d2: 25.0,
+            gate_d2: 64.0,
             confirm_hits: 3,
             confirm_window: 4,
-            q_accel: 0.05,
+            q_accel: 0.04,
             sigma_v_init: 5.0,
             max_misses: 4,
             max_coast_ms: 5_000,
+            coverage_margin_m: 2.0,
             max_tracks: 256,
         }
     }
@@ -217,6 +235,11 @@ pub struct Tracker {
     next_object_id: u64,
     last_t_ms: Option<u64>,
     stats: TrackerStats,
+    /// The last report's updates: the track's Object Id (`None` while
+    /// tentative) and the index of the detection in the report. For the
+    /// C4a2 replays, which know what made each detection.
+    #[cfg(test)]
+    last_updates: Vec<(Option<u64>, usize)>,
 }
 
 fn valid(d: &Detection) -> bool {
@@ -253,7 +276,16 @@ impl Tracker {
             next_object_id: 1,
             last_t_ms: None,
             stats: TrackerStats::default(),
+            #[cfg(test)]
+            last_updates: Vec::new(),
         }
+    }
+
+    /// The last report's track updates: (Object Id or `None` while tentative,
+    /// the detection's index in the report).
+    #[cfg(test)]
+    pub fn last_updates(&self) -> &[(Option<u64>, usize)] {
+        &self.last_updates
     }
 
     pub fn config(&self) -> &TrackerConfig {
@@ -273,6 +305,8 @@ impl Tracker {
     /// reorder buffer releases them; an older one is counted and ignored.
     pub fn process(&mut self, report: &Report) -> ReportOutcome {
         let mut outcome = ReportOutcome::default();
+        #[cfg(test)]
+        self.last_updates.clear();
         if self.last_t_ms.is_some_and(|t| report.t_ms < t) {
             self.stats.out_of_order += 1;
             return outcome;
@@ -305,6 +339,11 @@ impl Tracker {
 
         // 3. The report's usable measurements.
         let mut meas: Vec<(V3, M3)> = Vec::with_capacity(report.detections.len());
+        // The report index of each measurement, for `last_updates`.
+        #[cfg(test)]
+        let meas_src: Vec<usize> = (0..report.detections.len())
+            .filter(|&k| valid(&report.detections[k]))
+            .collect();
         for d in &report.detections {
             self.stats.detections += 1;
             if valid(d) {
@@ -346,6 +385,8 @@ impl Tracker {
                     let tr = &mut self.tracks[i];
                     tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
                     tr.last_hit_ms = t;
+                    #[cfg(test)]
+                    self.last_updates.push((tr.object_id, meas_src[j]));
                     hit[i] = true;
                     used[j] = true;
                 }
@@ -358,7 +399,8 @@ impl Tracker {
         let window = self.cfg.confirm_window.max(1);
         for (i, tr) in self.tracks.iter_mut().enumerate() {
             let p = pos(&tr.est);
-            let covered = dist(&p, &sene) <= report.sene.sensing_range_m
+            let covered = dist(&p, &sene)
+                <= report.sene.sensing_range_m - self.cfg.coverage_margin_m
                 && ((p[0] - sene[0]).powi(2) + (p[1] - sene[1]).powi(2)).sqrt()
                     >= ekf::MIN_HORIZONTAL_M;
             if hit[i] || covered {

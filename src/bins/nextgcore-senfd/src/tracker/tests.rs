@@ -348,6 +348,36 @@ fn a_report_from_a_sene_that_cannot_see_the_track_is_no_opportunity() {
 }
 
 /// `one-of-one` (C4b's mode) is the config 1 of 1: a single detection confirms.
+/// A report from a SenE that has the track within `coverage_margin_m` of
+/// its range is no opportunity: the SenE drops a detection whose noisy range
+/// lands past its range, so a miss there says little (C4a2 calibration).
+#[test]
+fn a_report_from_a_sene_with_the_track_at_its_edge_is_no_opportunity() {
+    let w = west();
+    let p = [30.0, 0.0, 30.0];
+    // 89 m from p: inside the 90 m range, but within the 2 m margin.
+    let edge = sene("edge", [30.0, 89.0, 30.0], 90.0);
+    // 87.9 m from p: inside the range by more than the margin.
+    let inner = sene("inner", [30.0, -87.9, 30.0], 90.0);
+    let mut tr = Tracker::new(TrackerConfig::default());
+    for k in 0..3 {
+        tr.process(&report(&w, k, T0 + 1000 * k, vec![det(&w, p, None)]));
+    }
+    assert_eq!(tr.objects(T0 + 2000).len(), 1);
+    for k in 0..6 {
+        let out = tr.process(&report(&edge, k, T0 + 2100 + 100 * k, vec![]));
+        assert!(out.lost.is_empty(), "edge report {k}: no miss");
+    }
+    for k in 0..4 {
+        let out = tr.process(&report(&inner, k, T0 + 2700 + 100 * k, vec![]));
+        assert_eq!(
+            out.lost,
+            if k == 3 { vec![1] } else { vec![] },
+            "inner miss {k}"
+        );
+    }
+}
+
 #[test]
 fn one_of_one_confirms_on_the_first_detection() {
     let w = west();
