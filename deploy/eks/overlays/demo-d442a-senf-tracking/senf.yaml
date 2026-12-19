@@ -5,15 +5,16 @@
 # The image is nextgcore-senfd with --features demo-d442a-senf-tracking
 # (profiles/demo/profile.env adds it for this overlay; build-images.sh builds
 # it). The demo: block is merged into senf.yaml at render time (toggles.yaml),
-# with the run's mode; DEMO_MODE=off leaves it out, and senfd then serves no
-# /sen2 or /nsenf-sensing route and does not register at the NRF.
+# with the run's mode; DEMO_MODE=off leaves it out. senfd then still registers
+# at the NRF and serves Nsenf and SEN2 (platform behaviour, #2438); only the
+# demo's modes, its SEN2 capture and the assistance route are absent.
 #
 # senf.yaml is docker/rust/configs/demo-d442a/senf.yaml's senf: block with the
-# AF's Service FQDN for its sink (test-scenario.sh holds the two together).
-# senf.tracking.origin (C4b) joins both once it is on main: senfd refuses an
-# unknown key under senf. The SEN2 capture (sen2.capture_path, #2495) goes to
-# an emptyDir on the image's /var/lib/nextgcore, which scenario.sh copies out;
-# senfd opens it only with the demo on.
+# AF's Service FQDN for its sink (test-scenario.sh holds the two together):
+# the tracking origin (C4b), which senfd requires with the demo on, and the
+# SEN2 capture (sen2.capture_path, #2495) on an emptyDir on the image's
+# /var/lib/nextgcore, which scenario.sh copies out; senfd opens it only with
+# the demo on.
 #
 # Host names say nextg-system; the 6G post-render rewrites them to this
 # namespace, the AF's --notify-base with them.
@@ -33,6 +34,8 @@ data:
       sen2:
         sene_ids: [west, east]
         capture_path: /var/lib/nextgcore/sen2.jsonl
+      tracking:
+        origin: {lat: 37.5665, lon: 126.978, height: 0.0}
 ---
 apiVersion: v1
 kind: Service

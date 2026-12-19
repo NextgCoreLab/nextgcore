@@ -19,7 +19,11 @@
 #      sene_ids are the gNBs' sene_ids; the AF's areas are C7's compose files
 #      byte for byte; the Job is suspended and runs uid 999 with nothing
 #      granted; the capture, truth and JWK paths sit on the mounts the patches
-#      add. Controls: a moved Notify port, an edited area, an unsuspended Job.
+#      add; senf's tracking origin is the compose senf's and analyze.py's
+#      ORIGIN, and analyze.py's geodesy puts the no-fly area's vertices on the
+#      corners senfd's own ENU puts them (C7's area test, within 5 mm).
+#      Controls: a moved Notify port, an edited area, an unsuspended Job, a
+#      moved origin, analyze.py's origin moved.
 #   5. The relay's restart point: D442A_AF_TRIM keeps complete lines only and
 #      prints their count. Controls: a partial last line is cut; a whole file is
 #      kept as it is.
@@ -74,8 +78,16 @@ import re, sys, yaml
 here, src = sys.argv[1], sys.argv[2]
 ns = "nextg-system"
 cm = [d for d in yaml.safe_load_all(open(f"{here}/sim-configs.yaml")) if d][0]["data"]
+# nextgsim's gnb-start.sh fills the placeholder from D442A_SEN2_NF_INSTANCE_ID;
+# here each gNB's own nf-identities row (gnb-west, gnb-east) stands in it.
+PLACEHOLDER = "@D442A_SEN2_NF_INSTANCE_ID@"
+IDS = {"gnb.yaml": "6b1d7e3c-0000-4000-8000-0000000713a1",
+       "gnb-east.yaml": "6b1d7e3c-0000-4000-8000-0000000713a2"}
 for key, name in (("gnb.yaml", "gnb-west.yaml"), ("gnb-east.yaml", "gnb-east.yaml")):
     ours, theirs = yaml.safe_load(cm[key]), yaml.safe_load(open(f"{src}/{name}"))
+    assert theirs["sen2"]["nf_instance_id"] == PLACEHOLDER, (
+        f"{name}: sen2.nf_instance_id is not gnb-start.sh's placeholder")
+    theirs["sen2"]["nf_instance_id"] = IDS[key]
     assert "demo" in theirs, f"{name}: the nextgsim file has no demo block"
     theirs.pop("demo")
     assert "demo" not in ours, f"{key}: the overlay copy carries a demo block"
@@ -109,6 +121,12 @@ if [[ -d "${SIM}/config/demo-d442a" ]]; then
   cp -r "${SIM}/config/demo-d442a" "${T}/moved"
   edit "${T}/moved/gnb-east.yaml" 's = s.replace("y: -22", "y: -23", 1)'
   expect fail "parity control: gnb-east moved 1 m" parity "${HERE}" "${T}/moved"
+  cp -r "${SIM}/config/demo-d442a" "${T}/filled"
+  edit "${T}/filled/gnb-west.yaml" 's = s.replace("\"@D442A_SEN2_NF_INSTANCE_ID@\"", "6b1d7e3c-0000-4000-8000-0000000713a1", 1)'
+  expect fail "parity control: no gnb-start.sh placeholder in gnb-west" parity "${HERE}" "${T}/filled"
+  cp -r "${SIM}/config/demo-d442a" "${T}/idswap"
+  edit "${T}/idswap/gnb-west.yaml" 's = s.replace("sene_id: west", "sene_id: east", 1)'
+  expect fail "parity control: gnb-west's sene_id east" parity "${HERE}" "${T}/idswap"
   cp -r "${SIM}/config/demo-d442a" "${T}/later"
   edit "${T}/later/ue.yaml" 'import re; s = re.sub(r"(?m)^(\s*start_after_secs:)\s*20\b", r"\g<1> 25", s, count=1)'
   expect fail "parity control: a start_after_secs scenario.sh does not restore" parity "${HERE}" "${T}/later"
@@ -234,8 +252,22 @@ assert os.path.dirname(truth) in mounts("patches/ue-d442a.yaml", "ue"), f"no mou
 jwk = yaml.safe_load(sims["gnb.yaml"])["sen2"]["cca_public_jwk_dir"]
 assert jwk in mounts("patches/gnb-d442a.yaml", "gnb"), f"no mount for {jwk}"
 assert arg("truth") == "/truth/truth.jsonl" and "/truth" in [m["mountPath"] for m in c["volumeMounts"]]
+sys.path.insert(0, here)
+import analyze  # noqa: E402
+o = senf_cfg["tracking"]["origin"]
+compose_o = yaml.safe_load(open(f"{compose}/senf.yaml"))["senf"]["tracking"]["origin"]
+assert o == compose_o, (o, compose_o)
+assert (o["lat"], o["lon"], o["height"]) == analyze.ORIGIN, (o, analyze.ORIGIN)
+# senfd's the_d442a_compose_areas_are_the_story_polygons holds these vertices
+# to x 25..45, y -15..15 in its own ENU; analyze.py must agree within 5 mm
+import json  # noqa: E402
+area = json.load(open(f"{compose}/no-fly-area.json"))
+pts = [analyze.to_enu(p["lat"], p["lon"], 0.0) for p in area["pointList"]]
+want = [(25, -15), (45, -15), (45, 15), (25, 15)]
+assert all(abs(e - w[0]) < 0.005 and abs(n - w[1]) < 0.005 for (e, n, _), w in zip(pts, want)), pts
 print(f"consistency: AF {arg('af-id')} at {host}, SenEs {enes}, areas = compose, Job suspended uid 999, "
-      f"capture {cap}, truth {truth}, JWKs {jwk}")
+      f"capture {cap}, truth {truth}, JWKs {jwk}, origin {o} = compose = analyze.py, "
+      f"no-fly ENU within 5 mm")
 PY
 }
 COMPOSE="${ROOT}/docker/rust/configs/demo-d442a"
@@ -247,6 +279,14 @@ mk_copy; edit "${T}/ov/areas/no-fly-area.json" 's = s.replace("126.978282975", "
 expect fail "consistency control: an edited no-fly area" consistency "${T}/ov" "${COMPOSE}"
 mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("suspend: true", "suspend: false", 1)'
 expect fail "consistency control: the AF Job unsuspended" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/senf.yaml" 's = s.replace("lat: 37.5665,", "lat: 37.5666,", 1)'
+expect fail "consistency control: senf's origin moved" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("ORIGIN = (37.5665, 126.978, 0.0)", "ORIGIN = (37.5665, 126.97801, 0.0)", 1)'
+expect fail "consistency control: analyze.py's origin moved" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("    return e, n, u\n", "    return n, e, u\n", 1)'
+expect fail "consistency control: analyze.py's ENU axes swapped" consistency "${T}/ov" "${COMPOSE}"
+mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("WGS84_F = 1 / 298.257_223_563", "WGS84_F = 0.0", 1)'
+expect fail "consistency control: analyze.py on a sphere" consistency "${T}/ov" "${COMPOSE}"
 
 # --- 5. the relay's restart point -------------------------------------------------------------
 trim() {   # <file>: D442A_AF_TRIM on a local file; prints "<count> <lines after>"
@@ -295,7 +335,7 @@ PY
   fi
 done
 if [[ ${missed} -gt 0 ]]; then :
-elif [[ ${nchecks} -ge 14 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
-else nok "sweep found ${nchecks} checks in analyze.py (want 14)"; fi
+elif [[ ${nchecks} -ge 13 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
+else nok "sweep found ${nchecks} checks in analyze.py (want 13)"; fi
 
 exit "${bad}"

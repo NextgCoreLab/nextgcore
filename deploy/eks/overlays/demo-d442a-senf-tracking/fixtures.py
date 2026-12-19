@@ -8,16 +8,18 @@ A fixture is a run directory as scenario.sh leaves it, built from the agreed
 wire contracts, not from a real run:
   - the AF's records: nsenf_af_probe's af.jsonl and af-notifies.jsonl (C6);
   - S-P Notify {notificationCorrelationId, reportId (consecutive), objects[]}
-    (C3b2), each object's objectId a decimal u64 string from 1, never reused
-    (C4b, builder-627);
+    (C3b2), each object C4b2's (nextgcore report.rs): objectId a decimal u64
+    string from 1, never reused; location a POINT_ALTITUDE_UNCERTAINTY about
+    senf.tracking.origin; timestampOfLocationEstimate RFC 3339 ms. The passing
+    run carries GHOSTS ghost tracks (each a few reports, metres off the drone),
+    as the honest 100 ms tracker leaves up to 3 a run (C4a3 calibration_live);
   - S-E Notify {notificationCorrelationId, reportId from 1, event {type
     OBJECT_ENTERING_AREA | OBJECT_LEAVING_AREA, objectId, eventTime RFC 3339
     ms}}, one event each (C5b2, builder-pcc);
   - the UE's truth {"t_ms","x","y","z"}, one line per 1 s heartbeat round;
   - senfd's `SEN2 capture to <path>` line (#2495) and its WARN naming
-    capture_path when the demo is off.
-The objectId, S-P object and S-E members are re-verified against real output
-when C4b2 and C5b2 merge.
+    capture_path when the demo is off (capture.rs).
+The S-E members are re-verified against real output when C5b2 merges.
 
 The self-test runs analyze.py on the passing fixture of each arm (every check
 must pass), then on each control: a fixture with one fault, which must fail
@@ -26,6 +28,7 @@ the check it names. Positive controls (a gap of exactly the maximum) must pass.
 
 import copy
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -33,11 +36,52 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import analyze as A  # noqa: E402  (the geodesy and the origin)
+
 T0_MS = 1_797_600_000_000
 WINDOW_S = 240
 FLIGHT = range(20, 130)  # the seconds of the run the drone is tracked
 ENTER_S, LEAVE_S = 31, 50  # x 26.5 and 46.5 at 1 m/s from x 15 after 20 s
 CAPTURE = "/var/lib/nextgcore/sen2.jsonl"
+# The ghost tracks of the passing run: (objectId, first report, reports, metres
+# east of the drone). 6 m and more: outside analyze.py's TRACK_GATE_M.
+GHOSTS = [("2", 25, 2, 6.0), ("3", 60, 1, -8.0), ("4", 95, 3, 7.5)]
+
+
+def to_geodetic(e, n, u, origin=A.ORIGIN):
+    """A local ENU point about `origin` as (lat, lon, height): the inverse of
+    analyze.to_enu, through ECEF (Bowring's iteration, converged far below a
+    millimetre)."""
+    la0, lo0 = math.radians(origin[0]), math.radians(origin[1])
+    x0, y0, z0 = A.ecef(*origin)
+    x = x0 - math.sin(lo0) * e - math.sin(la0) * math.cos(lo0) * n + math.cos(la0) * math.cos(lo0) * u
+    y = y0 + math.cos(lo0) * e - math.sin(la0) * math.sin(lo0) * n + math.cos(la0) * math.sin(lo0) * u
+    z = z0 + math.cos(la0) * n + math.sin(la0) * u
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    lat = math.atan2(z, p * (1 - A.WGS84_E2))
+    for _ in range(10):
+        nn = A.WGS84_A / math.sqrt(1 - A.WGS84_E2 * math.sin(lat) ** 2)
+        h = p / math.cos(lat) - nn
+        lat = math.atan2(z, p * (1 - A.WGS84_E2 * nn / (nn + h)))
+    nn = A.WGS84_A / math.sqrt(1 - A.WGS84_E2 * math.sin(lat) ** 2)
+    return math.degrees(lat), math.degrees(lon), p / math.cos(lat) - nn
+
+
+def sp_object(oid, t_ms, e, n, u):
+    """One S-P object as C4b2 writes it, at local ENU (e, n, u) at `t_ms`."""
+    lat, lon, h = to_geodetic(e, n, u)
+    return {"objectId": oid,
+            "location": {"shape": "POINT_ALTITUDE_UNCERTAINTY",
+                         "point": {"lon": lon, "lat": lat}, "altitude": h,
+                         "uncertaintyEllipse": {"semiMajor": 1.2, "semiMinor": 0.8,
+                                                "orientationMajor": 90},
+                         "uncertaintyAltitude": 1.0, "confidence": 95},
+            "velocity": {"hSpeed": 3.6, "bearing": 90, "vSpeed": 0.0,
+                         "vDirection": "UPWARD"},
+            "timestampOfLocationEstimate": rfc3339(t_ms),
+            "detectionTime": rfc3339(t_ms - 40)}
 
 
 def rfc3339(ms):
@@ -66,7 +110,13 @@ def run(mode):
                     "dropped": 0 if on else len(truth), "malformed": 0, "outOfOrder": 0})
     notes = []
     for i in range(WINDOW_S):
-        objs = [{"objectId": "1"}] if on and i in FLIGHT else []
+        objs = []
+        if on and i in FLIGHT:
+            p = truth[i]
+            objs.append(sp_object("1", p["t_ms"], p["x"], p["y"], p["z"]))
+            for oid, first, k, de in GHOSTS:
+                if first <= i < first + k:
+                    objs.append(sp_object(oid, p["t_ms"], p["x"] + de, p["y"], p["z"]))
         notes.append({"kind": "report", "role": "periodic", "sub": "1", "correlationId": "c-p",
                       "status": 204, "tMs": T0_MS + 1000 * i + 3,
                       "body": {"notificationCorrelationId": "c-p", "reportId": i, "objects": objs}})
@@ -86,8 +136,8 @@ def run(mode):
                         "cause": "SENSING_WINDOW_EXPIRED"})
     senf_log = ("2026-12-18T12:00:00Z [INFO] SENF registered with NRF (nfType SENF, id=x)\n"
                 + (f"2026-12-18T12:00:00Z [INFO] SEN2 capture to {CAPTURE}\n" if on else
-                   "2026-12-18T12:00:00Z [WARN] senf.sen2.capture_path is set but demo "
-                   "d442a-senf-tracking is not active; ignored\n"))
+                   f"2026-12-18T12:00:00Z [WARN] senf.sen2.capture_path {CAPTURE} ignored: "
+                   "the SEN2 capture belongs to demo d442a-senf-tracking\n"))
     status = "state: ACTIVE\nreports_sent: 118\nlast_error:\n" if on else ""
     return {"exit": "0\n", "actions": actions, "notes": notes, "truth": truth,
             "truth_af": copy.deepcopy(truth), "senf_log": senf_log,
@@ -204,6 +254,22 @@ def west_silent(f):
     f["status"]["west"] = "state: IDLE\nreports_sent: 0\nlast_error:\n"
 
 
+def drone_reports(f):
+    """The drone's S-P objects (objectId "1"), in report order."""
+    return [o for n in notes_of(f, "report", "periodic") for o in n["body"]["objects"]
+            if o["objectId"] == "1"]
+
+
+def move_drone(f, de):
+    """The drone's S-P locations `de` metres east of the truth."""
+    for o in drone_reports(f):
+        loc = o["location"]
+        e, n, u = A.to_enu(loc["point"]["lat"], loc["point"]["lon"], loc["altitude"])
+        lat, lon, h = to_geodetic(e + de, n, u)
+        loc["point"].update(lat=lat, lon=lon)
+        loc["altitude"] = h
+
+
 def numeric_object_id(f):
     notes_of(f, "report", "periodic")[30]["body"]["objects"][0]["objectId"] = 1
 
@@ -216,13 +282,70 @@ def zero_object_id(f):
         n["body"]["event"]["objectId"] = "0"
 
 
-def second_object(f):
-    notes_of(f, "report", "periodic")[40]["body"]["objects"].append({"objectId": "2"})
+def biased_east(f):
+    # 10 m east of the truth throughout: the honest arm's track is not the drone
+    move_drone(f, 10.0)
+
+
+def within_gate(f):
+    # 4.5 m off: still the drone (TRACK_GATE_M 5)
+    move_drone(f, 4.5)
+
+
+def stale_timestamps(f):
+    # right positions, each stamped 30 s late: compared with the wrong truth
+    for o in drone_reports(f):
+        t = A.rfc3339_ms(o["timestampOfLocationEstimate"]) + 30_000
+        o["timestampOfLocationEstimate"] = rfc3339(t)
+
+
+def late_split(f):
+    # the tracker re-identifies the drone as "9" for the last 30 reports: id 1
+    # keeps 80 matches, a pass
+    for o in drone_reports(f)[80:]:
+        o["objectId"] = "9"
+
+
+def early_split(f):
+    # split after 55 of 110 reports: neither id is the drone for SP_MIN_TRACKED
+    for o in drone_reports(f)[55:]:
+        o["objectId"] = "9"
+
+
+def split_in_area(f):
+    # split inside the no-fly area (report 20, x 35): ENTERING is id 1's and
+    # LEAVING id 9's; both are drone ids, a pass
+    for o in drone_reports(f)[20:]:
+        o["objectId"] = "9"
+    notes_of(f, "event", "event")[1]["body"]["event"]["objectId"] = "9"
+
+
+def ghost_enters_and_leaves(f):
+    # a ghost (3 reports, 6+ m off) given the drone's events: no drone event
+    for n in notes_of(f, "event", "event"):
+        n["body"]["event"]["objectId"] = "4"
 
 
 def no_objects(f):
     for n in notes_of(f, "report", "periodic"):
         n["body"]["objects"] = []
+
+
+def ghost_event(f):
+    # a ghost's ENTERING between the drone's two events: reportIds stay
+    # consecutive across the subscription, a pass
+    ev = notes_of(f, "event", "event")
+    ghost = copy.deepcopy(ev[0])
+    ghost["body"]["event"]["objectId"] = "3"
+    ghost["tMs"] += 1000
+    ghost["body"]["reportId"] = 2
+    ev[1]["body"]["reportId"] = 3
+    f["notes"].insert(f["notes"].index(ev[1]), ghost)
+
+
+def events_for_ghost(f):
+    for n in notes_of(f, "event", "event"):
+        n["body"]["event"]["objectId"] = "2"
 
 
 def leaving_only(f):
@@ -272,8 +395,16 @@ CONTROLS = [
     ("honest", west_silent, "gnb_sen2_status"),
     ("honest", numeric_object_id, "object_ids"),
     ("honest", zero_object_id, "object_ids"),
-    ("honest", second_object, "one_object"),
-    ("honest", no_objects, "sp_objects"),
+    ("honest", biased_east, "truth_track"),
+    ("honest", within_gate, None),
+    ("honest", stale_timestamps, "truth_track"),
+    ("honest", late_split, None),
+    ("honest", early_split, "truth_track"),
+    ("honest", split_in_area, None),
+    ("honest", ghost_enters_and_leaves, "se_enter_leave"),
+    ("honest", no_objects, "truth_track"),
+    ("honest", ghost_event, None),
+    ("honest", events_for_ghost, "se_enter_leave"),
     ("honest", leaving_only, "se_enter_leave"),
     ("honest", swapped_events, "se_enter_leave"),
     ("off", set_exit, "af_exit"),
@@ -284,8 +415,8 @@ CONTROLS = [
 ]
 
 
-def analyze(d, mode):
-    p = subprocess.run([sys.executable, str(HERE / "analyze.py"), str(d), mode, "none"],
+def analyze(d, mode, variant="none"):
+    p = subprocess.run([sys.executable, str(HERE / "analyze.py"), str(d), mode, variant],
                        capture_output=True, text=True, check=False)
     failed = {l.split()[1].rstrip(":") for l in p.stdout.splitlines() if l.startswith("FAIL ")}
     return p.returncode, failed, p.stdout + p.stderr
@@ -321,6 +452,17 @@ def self_test():
             else:
                 print(f"ok   control {mode}/{fault.__name__} -> "
                       f"{check or 'pass'} (failed {sorted(failed)})")
+        # the variant arms skip truth_track and se_enter_leave (they come with (b))
+        f = run("honest")
+        biased_east(f)
+        d = Path(tmp) / "variant-biased"
+        write(d, f)
+        rc, failed, out = analyze(d, "honest", "biased")
+        if rc != 0 or "truth_track" in out or "se_enter_leave" in out:
+            bad += 1
+            print(f"FAIL variant biased: rc {rc}, failed {sorted(failed)}\n{out}")
+        else:
+            print("ok   variant biased: the honest-only checks are not judged")
         rc = subprocess.run([sys.executable, str(HERE / "analyze.py"), tmp, "off", "biased"],
                             capture_output=True, check=False).returncode
         if rc != 2:
@@ -328,7 +470,7 @@ def self_test():
             print(f"FAIL usage: off with a variant gave rc {rc}, want 2")
         else:
             print("ok   usage: off with a variant is refused (2)")
-    print(f"fixtures self-test: {len(CONTROLS) + 3 - bad}/{len(CONTROLS) + 3} ok")
+    print(f"fixtures self-test: {len(CONTROLS) + 4 - bad}/{len(CONTROLS) + 4} ok")
     return 1 if bad else 0
 
 

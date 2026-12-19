@@ -18,25 +18,38 @@ Honest (the demo on):
                         no malformed or out-of-order truth line;
   sen2_capture     senfd opened its SEN2 capture and wrote to it;
   gnb_sen2_status  each gNB sent SEN2 reports and holds no last error;
-  object_ids       every objectId a decimal u64 string >= 1          [C4b2];
-  one_object       exactly one objectId in the run (one drone)       [C4b2];
-  sp_objects       the S-P reports carry the drone                   [C4b2, C5b2];
-  se_enter_leave   S-E: ENTERING then LEAVING the no-fly area, nothing
-                   else, reportIds 1 and 2, one objectId             [C5b2].
+  object_ids       every objectId a decimal u64 string >= 1;
+  truth_track      the truth-associated track: the objectId whose S-P
+                   locations lie within TRACK_GATE_M of the UE's truth (at
+                   timestampOfLocationEstimate) most often, in at least
+                   SP_MIN_TRACKED reports. Ghosts (up to 3 a run at the
+                   100 ms SEN2 period) and a rare split are not failures;
+  se_enter_leave   S-E: the drone ENTERING then LEAVING the no-fly area,
+                   nothing else for it; the drone's events are those of a
+                   drone id (within TRACK_GATE_M of the truth in DRONE_ID_MIN
+                   reports or more: both halves of a split, never a ghost);
+                   reportIds 1, 2, ... across the subscription       [C5b2].
+The variant arms (biased, overconfident) run the honest checks except
+truth_track and se_enter_leave: at 100 ms overconfident splits the drone in
+most runs (C4a3 calibration_live), so their checks come with (b).
 Off (no demo block; senfd's Nsenf and NRF registration are not demo-gated):
   assistance_404   every assistance POST met 404 (the demo's route is absent);
   sen2_no_capture  senfd ignored capture_path (its WARN) and captured nothing.
 
-The checks marked [C4b2] / [C5b2] read members that unmerged code fills in
-(objectIds from the C4b2 tracker, the S-E events from C5b2). They are tested
-against fixtures built from the agreed wire contracts (test-scenario.sh) and
-re-verified against real output when those land. The selection and validation
-checks (which SenE saw the drone, the track's error against the truth, the
-variants' effect) are added against the final log formats once C4b and C5
-merge.
+S-P objects are C4b2's final format (nextgcore report.rs): objectId a decimal
+string, location a TS 29.572 POINT_ALTITUDE_UNCERTAINTY about the WGS-84
+origin ORIGIN (senf.tracking.origin; test-scenario.sh holds them equal), and
+timestampOfLocationEstimate RFC 3339 with milliseconds. The check marked
+[C5b2] reads S-E members C5b2 fills in; it is tested against fixtures built
+from the agreed wire contract and re-verified against real output when C5b2
+lands. The selection and validation checks (which SenE saw the drone, the
+track's error against the truth, the variants' effect) are added once C5
+merges.
 """
 
+import datetime
 import json
+import math
 import re
 import statistics
 import sys
@@ -54,6 +67,17 @@ SP_MIN_SHARE = 0.9
 # S-P reports that must carry the drone: its flight is 90 s at 1 m/s inside
 # both gNBs' range, with the 20 s hover before it.
 SP_MIN_TRACKED = 60
+# The tracking frame's origin (senf.tracking.origin): lat, lon (degrees),
+# height (metres above the WGS-84 ellipsoid).
+ORIGIN = (37.5665, 126.978, 0.0)
+# How far (horizontal metres) an S-P location may be from the truth and still
+# be the drone: well above the honest 95 % accuracy, well below the ghosts'
+# 4 m extra range seen from 80 m and more.
+TRACK_GATE_M = 5.0
+# A drone id: an objectId within TRACK_GATE_M of the truth in at least this many
+# S-P reports. A ghost (a few reports, metres off) is not one; both halves of
+# a split are.
+DRONE_ID_MIN = 5
 ENTERING, LEAVING = "OBJECT_ENTERING_AREA", "OBJECT_LEAVING_AREA"
 U64_MAX = 2**64 - 1
 CAPTURE_PATH = "/var/lib/nextgcore/sen2.jsonl"
@@ -89,6 +113,53 @@ def text(path):
     return path.read_text() if path.exists() else ""
 
 
+# --- WGS-84 (as senfd's geo.rs: exact, through ECEF) ------------------------------
+WGS84_A = 6_378_137.0
+WGS84_F = 1 / 298.257_223_563
+WGS84_E2 = WGS84_F * (2 - WGS84_F)
+
+
+def ecef(lat, lon, h):
+    la, lo = math.radians(lat), math.radians(lon)
+    n = WGS84_A / math.sqrt(1 - WGS84_E2 * math.sin(la) ** 2)
+    return ((n + h) * math.cos(la) * math.cos(lo), (n + h) * math.cos(la) * math.sin(lo),
+            (n * (1 - WGS84_E2) + h) * math.sin(la))
+
+
+def to_enu(lat, lon, h, origin=ORIGIN):
+    """A WGS-84 point as (east, north, up) metres about `origin`."""
+    x, y, z = ecef(lat, lon, h)
+    x0, y0, z0 = ecef(*origin)
+    dx, dy, dz = x - x0, y - y0, z - z0
+    la, lo = math.radians(origin[0]), math.radians(origin[1])
+    e = -math.sin(lo) * dx + math.cos(lo) * dy
+    n = -math.sin(la) * math.cos(lo) * dx - math.sin(la) * math.sin(lo) * dy + math.cos(la) * dz
+    u = math.cos(la) * math.cos(lo) * dx + math.cos(la) * math.sin(lo) * dy + math.sin(la) * dz
+    return e, n, u
+
+
+def rfc3339_ms(t):
+    """An RFC 3339 time with a Z as Unix-epoch milliseconds."""
+    d = datetime.datetime.strptime(t.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z")
+    return round(d.timestamp() * 1000)
+
+
+def truth_at(truth, t_ms):
+    """The truth's (x, y) at `t_ms`, linear between its points; None outside."""
+    if not truth or not truth[0]["t_ms"] <= t_ms <= truth[-1]["t_ms"]:
+        return None
+    lo, hi = 0, len(truth) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if truth[mid]["t_ms"] <= t_ms:
+            lo = mid
+        else:
+            hi = mid
+    a, b = truth[lo], truth[hi]
+    f = 0.0 if b["t_ms"] == a["t_ms"] else (t_ms - a["t_ms"]) / (b["t_ms"] - a["t_ms"])
+    return a["x"] + f * (b["x"] - a["x"]), a["y"] + f * (b["y"] - a["y"])
+
+
 class Run:
     def __init__(self, d):
         self.d = Path(d)
@@ -104,6 +175,27 @@ class Run:
 
     def notes(self, kind, role):
         return [n for n in self.notifies if n.get("kind") == kind and n.get("role") == role]
+
+    def track(self):
+        """(truth-associated objectId, its matched reports, per-id matches):
+        each S-P object's location against the truth at its own time."""
+        if not hasattr(self, "_track"):
+            hits = {}
+            for n in self.notes("report", "periodic"):
+                for o in n.get("body", {}).get("objects") or []:
+                    loc = o.get("location") or {}
+                    pt = loc.get("point") or {}
+                    try:
+                        e, nn, _ = to_enu(pt["lat"], pt["lon"], loc.get("altitude", 0.0))
+                        at = truth_at(self.truth_af, rfc3339_ms(o["timestampOfLocationEstimate"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if at is not None and math.hypot(e - at[0], nn - at[1]) <= TRACK_GATE_M:
+                        oid = str(o.get("objectId"))
+                        hits[oid] = hits.get(oid, 0) + 1
+            best = max(hits, key=hits.get) if hits else None
+            self._track = (best, hits.get(best, 0), hits)
+        return self._track
 
     def object_ids(self):
         """Every objectId the AF was told about, as received."""
@@ -216,24 +308,26 @@ def object_ids(r):
     return bool(ids) and not bad, f"{len(ids)} objectIds, {len(bad)} not decimal u64 >= 1 {bad[:3]}"
 
 
-def one_object(r):
-    ids = set(map(str, r.object_ids()))
-    return len(ids) == 1, f"objectIds {sorted(ids)[:5]}"
-
-
-def sp_objects(r):
-    tracked = sum(1 for n in r.notes("report", "periodic") if n.get("body", {}).get("objects"))
-    return tracked >= SP_MIN_TRACKED, f"{tracked} S-P reports carry an object (min {SP_MIN_TRACKED})"
+def truth_track(r):
+    oid, n, hits = r.track()
+    others = sorted(set(map(str, r.object_ids())) - {oid})
+    return n >= SP_MIN_TRACKED, (
+        f"objectId {oid} within {TRACK_GATE_M:g} m of the truth in {n} S-P reports "
+        f"(min {SP_MIN_TRACKED}); per id {dict(sorted(hits.items()))}; other ids {others[:5]}")
 
 
 def se_enter_leave(r):
+    drone = sorted(i for i, n in r.track()[2].items() if n >= DRONE_ID_MIN)
     evs = [n.get("body", {}) for n in r.notes("event", "event")]
-    types = [(e.get("event") or {}).get("type") for e in evs]
     rids = [e.get("reportId") for e in evs]
-    objs = {(e.get("event") or {}).get("objectId") for e in evs}
-    times = [(e.get("event") or {}).get("eventTime") or "" for e in evs]
-    ok = types == [ENTERING, LEAVING] and rids == [1, 2] and len(objs) == 1 and times[0] < times[1]
-    return ok, f"events {types}, reportIds {rids}, times {times}"
+    mine = [(e.get("event") or {}) for e in evs
+            if str((e.get("event") or {}).get("objectId")) in drone]
+    types = [m.get("type") for m in mine]
+    times = [m.get("eventTime") or "" for m in mine]
+    ok = (types == [ENTERING, LEAVING] and times[0] < times[1]
+          and rids == list(range(1, len(rids) + 1)))
+    return ok, (f"drone ids {drone}: events {types} at {times}; reportIds {rids} "
+                f"({len(evs) - len(mine)} for other objects)")
 
 
 # --- off -------------------------------------------------------------------------------
@@ -253,17 +347,21 @@ def sen2_no_capture(r):
 
 
 EVERY = [af_exit, af_subscribed, af_terminated, sp_period, relay_integrity]
-HONEST = [assistance_accepted, sen2_capture, gnb_sen2_status, object_ids, one_object,
-          sp_objects, se_enter_leave]
+HONEST = [assistance_accepted, sen2_capture, gnb_sen2_status, object_ids, truth_track,
+          se_enter_leave]
+# Not judged in the variant arms until (b) gives them their own checks.
+NOT_IN_VARIANTS = {"truth_track", "se_enter_leave"}
 OFF = [assistance_404, sen2_no_capture]
-CONTRACT = {"object_ids": "C4b2", "one_object": "C4b2", "sp_objects": "C4b2, C5b2",
-            "se_enter_leave": "C5b2"}
+CONTRACT = {"se_enter_leave": "C5b2"}
 
 
-def analyze(d, mode):
+def analyze(d, mode, variant="none"):
     r = Run(d)
     results = []
-    for check in EVERY + (HONEST if mode == "honest" else OFF):
+    checks = EVERY + (HONEST if mode == "honest" else OFF)
+    if variant != "none":
+        checks = [c for c in checks if c.__name__ not in NOT_IN_VARIANTS]
+    for check in checks:
         try:
             ok, detail = check(r)
         except Exception as e:  # a check that cannot read its input fails
@@ -279,7 +377,7 @@ def main(argv):
         print(__doc__.splitlines()[2].strip(), file=sys.stderr)
         return 2
     try:
-        results = analyze(argv[1], argv[2])
+        results = analyze(argv[1], argv[2], argv[3])
     except ValueError as e:
         print(f"FAIL input: {e}")
         return 1
