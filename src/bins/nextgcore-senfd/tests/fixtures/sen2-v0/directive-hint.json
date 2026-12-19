@@ -1,0 +1,27 @@
+{
+  "state": "ACTIVE",
+  "reportPeriodMs": 100,
+  "commands": [
+    {
+      "type": "HINT",
+      "objectId": "42",
+      "reportSeq": 311,
+      "detectionIds": [
+        0
+      ],
+      "nextSenE": {
+        "seneId": "gnb-east",
+        "nci": "000000020"
+      },
+      "crossingInMs": 850,
+      "predictedPositionEnuM": {
+        "e": 60.1,
+        "n": -5.0,
+        "u": 40.0
+      },
+      "unc95M": 1.4,
+      "validation": "PASS",
+      "validationN": 30
+    }
+  ]
+}
