@@ -51,6 +51,39 @@ fn on_senfd_logs_the_banner_with_its_mode() {
         log.contains("Nsenf: reports carry tracked objects"),
         "{log}"
     );
+    assert!(
+        log.contains("Tracking: mode PerSene (a demo arm, not the story)"),
+        "{log}"
+    );
+}
+
+/// nextgsim#469 C4b3: each arm that changes the tracker says so at start-up;
+/// the story and `static-selection` (selection's arm) track as the story.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn each_tracking_arm_is_announced_and_the_story_is_not() {
+    for (mode, line) in [
+        ("hold", Some("Tracking: mode Hold")),
+        ("one-of-one", Some("Tracking: mode OneOfOne")),
+        ("static-selection", None),
+        ("honest", None),
+    ] {
+        let nf = start(
+            &format!("senfd-arm-{mode}"),
+            &format!(
+                "senf:\n{ORIGIN}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: {mode}}}}}\n"
+            ),
+        );
+        let log = nf.log();
+        assert!(
+            log.contains(&format!("DEMO MODE ACTIVE: d442a-senf-tracking={mode}")),
+            "{mode}: {log}"
+        );
+        match line {
+            Some(l) => assert!(log.contains(l), "{mode}: {log}"),
+            None => assert!(!log.contains("Tracking: mode"), "{mode}: {log}"),
+        }
+    }
 }
 
 /// nextgsim#469 C4b2: the demo's reports need objects, so without

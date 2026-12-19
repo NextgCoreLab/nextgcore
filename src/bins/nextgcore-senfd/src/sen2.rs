@@ -1209,9 +1209,11 @@ mod tests {
             v["detections"] = json!([target]);
             ok(&r.report(&v));
             let held = r.tracking.tick();
-            assert!(held.confirmed.is_empty(), "held for the reorder window");
+            assert!(held.is_empty(), "held for the reorder window");
             r.now.store(now + 200, Ordering::SeqCst);
-            confirmed.extend(r.tracking.tick().confirmed);
+            for p in r.tracking.tick() {
+                confirmed.extend(p.outcome.confirmed);
+            }
             if seq < 2 {
                 assert!(confirmed.is_empty(), "seq {seq}: not yet 3 hits");
             }
