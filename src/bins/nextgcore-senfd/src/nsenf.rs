@@ -28,8 +28,10 @@
 //! [`TICK`]:
 //! - `PERIODIC`: a report every `periodMs` from the window start, at most
 //!   `maxReports` of them. A late tick skips the missed periods rather than send
-//!   a burst. Until the tracker (C4) is wired, `objects` is empty, which is
-//!   a valid result (TS 23.137 l.330).
+//!   a burst. `objects` holds the confirmed objects in the target area
+//!   ([`crate::report`]) once [`Nsenf::with_sensing`] gave senfd its tracker and
+//!   the frame's origin; without them, or with no object in the area, it is
+//!   empty, which is a valid result (TS 23.137 l.330).
 //! - `ONE_TIME`: one report at `reportTime`, or at the window start.
 //! - `EVENT_TRIGGERED`: nothing yet; the area events come with C5.
 //! - At the end of the sensing time window senfd removes the subscription and
@@ -41,13 +43,32 @@
 //! - A Modify restarts the schedule (and the `maxReports` count) from the new
 //!   request; `reportId` keeps counting. An Unsubscribe discards the
 //!   subscription's waiting notifications.
+//!
+//! **The per-Notify hook** (C4b2, for C5's validation): [`NotifyHook::on_report`]
+//! runs once for each S-P report as it is built, with exactly the objects it
+//! carries, and [`NotifyHook::on_end`] once when a subscription ends (its
+//! window, or an Unsubscribe). Both run while `Nsenf.subs` is held: a hook
+//! must not take `Sen2.state` or `Nsenf.subs` ([`crate::lock_order`]), does no
+//! I/O beyond logging, and never blocks.
+//!
+//! **The tracker read.** A tick that has a tracker reads it once, with
+//! [`Tracking::report`], *before* it takes `Nsenf.subs`; the two locks never
+//! nest on this path, and `report` panics in a debug build if they do. The
+//! snapshot is taken every tick (50 ms) whether or not a report is due: a few
+//! tracks propagated twice, far cheaper than a second pass over the
+//! subscriptions to find out.
 
+use crate::area::Polygon;
 use crate::assistance::{self, TruthStore};
 use crate::authz::{Authorizer, Denied};
+use crate::geo::GeoOrigin;
 use crate::lock_order;
 use crate::notify::{Notification, Notifier};
 use crate::refusals::Refusals;
+use crate::report;
 use crate::subscription::{self, ReportingMode, Subscription};
+pub use crate::tracking::ReportedObject;
+use crate::tracking::{self, Tracking};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed};
 use serde_json::{json, Value};
@@ -99,6 +120,9 @@ pub struct Stored {
     pub reports: u64,
     /// The AF's ground truth (assistance), for validation only.
     pub truth: TruthStore,
+    /// The target area in the tracking frame, set at Subscribe and Modify
+    /// when senfd has an origin ([`Nsenf::with_sensing`]).
+    pub target_enu: Option<Polygon>,
 }
 
 impl Stored {
@@ -111,19 +135,32 @@ impl Stored {
             next_report_id: 0,
             reports: 0,
             truth: TruthStore::default(),
+            target_enu: None,
         }
     }
 
-    fn report(&self) -> Notification {
+    fn report(&self, objects: Vec<Value>) -> Notification {
         Notification {
             notification_uri: self.sub.notification_target_address.clone(),
             body: json!({
                 "notificationCorrelationId": self.sub.notification_correlation_id,
                 "reportId": self.next_report_id,
-                "objects": [],
+                "objects": objects,
             }),
             what: "report",
         }
+    }
+
+    /// The objects of `all` this subscription reports: none without a target
+    /// area in the tracking frame.
+    fn in_scope(&self, origin: GeoOrigin, all: &[ReportedObject]) -> Vec<ReportedObject> {
+        let Some(target) = &self.target_enu else {
+            return Vec::new();
+        };
+        all.iter()
+            .filter(|o| report::in_scope(origin, target, self.sub.altitude, &o.estimate))
+            .copied()
+            .collect()
     }
 
     fn termination(&self) -> Notification {
@@ -187,6 +224,40 @@ pub fn system_clock() -> Clock {
 /// subscriptions, then the notifier's queues).
 type Outbox = Vec<(String, Notification)>;
 
+/// Called by [`Nsenf`] at each S-P report and at each subscription's end (C5's
+/// validation is the user).
+///
+/// **It runs while `Nsenf.subs` is held**, so every subscription request and
+/// the 50 ms tick wait for it. An implementation:
+/// - must not take `Sen2.state` or `Nsenf.subs` (a debug build panics, see
+///   [`crate::lock_order`]); reading the tracker's objects is allowed;
+/// - does no I/O beyond logging: no sockets, files, or channel sends that can
+///   wait;
+/// - never blocks or awaits, and stays cheap: a map lookup and a few lines of
+///   arithmetic per object, not a search over history.
+pub trait NotifyHook: Send + Sync {
+    /// One S-P report of subscription `sub_id`, as it is built: `report_id` is
+    /// its `reportId`, `t_ms` the time its objects are at, and `objects`
+    /// exactly what it carries (possibly none).
+    fn on_report(
+        &self,
+        sub_id: &str,
+        stored: &Stored,
+        report_id: u64,
+        t_ms: u64,
+        objects: &[ReportedObject],
+    );
+    /// Subscription `sub_id` ended: its window is over, or it was deleted.
+    fn on_end(&self, sub_id: &str);
+}
+
+/// Where S-P reports' objects come from: the tracker, and the origin of its
+/// frame.
+struct Sensing {
+    tracking: Arc<Tracking>,
+    origin: GeoOrigin,
+}
+
 /// The Nsenf service state.
 pub struct Nsenf {
     authz: Authorizer,
@@ -199,6 +270,8 @@ pub struct Nsenf {
     assistance: bool,
     assistance_samples: AtomicU64,
     assistance_pruned: AtomicU64,
+    sensing: Option<Sensing>,
+    hook: Option<Arc<dyn NotifyHook>>,
 }
 
 /// A refusal: status, cause, detail, and the offending member if any.
@@ -266,7 +339,31 @@ impl Nsenf {
             assistance: false,
             assistance_samples: AtomicU64::new(0),
             assistance_pruned: AtomicU64::new(0),
+            sensing: None,
+            hook: None,
         }
+    }
+
+    /// Report the tracker's objects (C4b2): `origin` places the tracking frame,
+    /// so target areas and locations can be converted. Without it reports
+    /// carry no objects.
+    pub fn with_sensing(mut self, tracking: Arc<Tracking>, origin: GeoOrigin) -> Self {
+        self.sensing = Some(Sensing { tracking, origin });
+        self
+    }
+
+    /// Call `hook` at each S-P report and each subscription's end.
+    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b installs the validation hook
+    pub fn with_notify_hook(mut self, hook: Arc<dyn NotifyHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    /// `sub`'s target area in the tracking frame, if senfd has an origin.
+    fn target_enu(&self, sub: &Subscription) -> Option<Polygon> {
+        self.sensing
+            .as_ref()
+            .map(|s| report::target_enu(&s.origin, sub))
     }
 
     /// Serve the assistance route; `main` turns it on only while demo
@@ -280,6 +377,10 @@ impl Nsenf {
     /// inside a Tokio runtime; senfd calls it every [`TICK`].
     pub fn tick(&self) {
         let now = (self.clock)();
+        let t_ms = tracking::clock_ms(now);
+        // The tracker first, with no lock held, then the subscriptions: the
+        // two never nest here (module doc, "The tracker read").
+        let all = self.sensing.as_ref().map(|s| s.tracking.report(t_ms));
         let mut out = Outbox::new();
         let mut subs = self.subs();
         self.expire(&mut subs, now, &mut out);
@@ -287,7 +388,21 @@ impl Nsenf {
             let Some(due) = s.next_report_ms.filter(|due| *due <= now) else {
                 continue;
             };
-            out.push((id.clone(), s.report()));
+            let objects = match (&self.sensing, &all) {
+                (Some(sensing), Some(all)) => s.in_scope(sensing.origin, all),
+                _ => Vec::new(),
+            };
+            if let Some(hook) = &self.hook {
+                hook.on_report(id, s, s.next_report_id, t_ms, &objects);
+            }
+            let json = match &self.sensing {
+                Some(sensing) => objects
+                    .iter()
+                    .map(|o| report::object_json(sensing.origin, o))
+                    .collect(),
+                None => Vec::new(),
+            };
+            out.push((id.clone(), s.report(json)));
             s.advance(due, now);
         }
         // Queued under the lock, so an Unsubscribe that takes it next discards
@@ -307,6 +422,9 @@ impl Nsenf {
                 );
                 self.terminated.fetch_add(1, Ordering::Relaxed);
                 out.push((id.clone(), s.termination()));
+                if let Some(hook) = &self.hook {
+                    hook.on_end(id);
+                }
             }
             live
         });
@@ -458,10 +576,9 @@ impl Nsenf {
                 sub.sensing_type.as_str(),
                 sub.mode.label()
             );
-            subs.insert(
-                id.clone(),
-                Stored::new(sub, req.oauth2_subject.clone(), body.clone(), now),
-            );
+            let mut stored = Stored::new(sub, req.oauth2_subject.clone(), body.clone(), now);
+            stored.target_enu = self.target_enu(&stored.sub);
+            subs.insert(id.clone(), stored);
             id
         };
         SbiResponse::with_status(201)
@@ -522,6 +639,7 @@ impl Nsenf {
             );
             slot.next_report_ms = first_report_ms(&sub, (self.clock)());
             slot.reports = 0;
+            slot.target_enu = self.target_enu(&sub);
             slot.sub = sub;
             slot.body = body.clone();
         }
@@ -543,6 +661,9 @@ impl Nsenf {
         subs.remove(id);
         // Under the lock: no tick can queue a report for it after this.
         self.notifier.forget(id);
+        if let Some(hook) = &self.hook {
+            hook.on_end(id);
+        }
         drop(subs);
         log::info!("Nsenf subscription {id} deleted");
         SbiResponse::with_status(204)
@@ -853,7 +974,7 @@ mod tests {
         assert_eq!(
             got[0].1,
             json!({"notificationCorrelationId": "s-p-1", "reportId": 0, "objects": []}),
-            "the correlation id is echoed; no objects before the tracker"
+            "the correlation id is echoed; no objects without the tracker"
         );
         assert_eq!(got[0].0, "http://af.local:8080/sensing/notify");
     }
@@ -1342,5 +1463,240 @@ mod tests {
             assist(&n, &loc, &truth(&[(NOW_MS, 1.0)]), Some("af-1")).status,
             404
         );
+    }
+
+    /// The origin at the centre of `s_p`'s target square.
+    const ORIGIN: GeoOrigin = GeoOrigin {
+        lat_deg: 50.005,
+        lon_deg: 10.005,
+        height_m: 0.0,
+    };
+
+    /// What a hook saw: each report's (subscription, correlation id, reportId,
+    /// time, Object Ids), and each end.
+    #[derive(Default)]
+    struct Seen {
+        reports: Mutex<Vec<(String, String, u64, u64, Vec<u64>)>>,
+        ends: Mutex<Vec<String>>,
+    }
+
+    impl NotifyHook for Seen {
+        fn on_report(
+            &self,
+            sub_id: &str,
+            stored: &Stored,
+            report_id: u64,
+            t_ms: u64,
+            objects: &[ReportedObject],
+        ) {
+            self.reports.lock().unwrap().push((
+                sub_id.to_string(),
+                stored.sub.notification_correlation_id.clone(),
+                report_id,
+                t_ms,
+                objects.iter().map(|o| o.estimate.object_id).collect(),
+            ));
+        }
+        fn on_end(&self, sub_id: &str) {
+            self.ends.lock().unwrap().push(sub_id.to_string());
+        }
+    }
+
+    fn id_of(loc: &str) -> String {
+        loc.rsplit('/').next().unwrap().to_string()
+    }
+
+    /// An Nsenf with sensing and a hook, on `now`, tracking a still object
+    /// inside `s_p`'s area (30 m up, near the origin; not straight above the
+    /// SenE, which sees no azimuth there) and one 2 km east, outside.
+    fn sensing_at(now: &Arc<AtomicI64>) -> (Nsenf, Inbox, Arc<Seen>, Arc<Tracking>) {
+        let inside = |_t: f64| [20.0, 10.0, 30.0];
+        let outside = |_t: f64| [2_000.0, 0.0, 30.0];
+        let t = crate::tracking::tests::tracked(now, NOW_MS, &[&inside, &outside]);
+        let seen = Arc::new(Seen::default());
+        let (n, got) = nsenf_at(now.clone());
+        let n = n
+            .with_sensing(t.clone(), ORIGIN)
+            .with_notify_hook(seen.clone());
+        (n, got, seen, t)
+    }
+
+    #[tokio::test]
+    async fn a_report_carries_the_objects_in_its_target_area_and_the_hook_sees_the_same() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, seen, t) = sensing_at(&now);
+        let all = t.report(crate::tracking::clock_ms(NOW_MS));
+        assert_eq!(all.len(), 2);
+        let inside_id = all
+            .iter()
+            .find(|o| o.estimate.position_enu_m[0].abs() < 50.0)
+            .unwrap()
+            .estimate
+            .object_id;
+        let loc = create(&n, &s_p(), None);
+        n.tick();
+        let got = delivered(&got, 1).await;
+        let body = &got[0].1;
+        assert_eq!(body["reportId"], 0);
+        let objects = body["objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1, "only the object in the area: {body}");
+        assert_eq!(objects[0]["objectId"], json!(inside_id.to_string()));
+        assert_eq!(
+            objects[0]["location"]["shape"],
+            "POINT_ALTITUDE_UNCERTAINTY"
+        );
+        let lat = objects[0]["location"]["point"]["lat"].as_f64().unwrap();
+        assert!((lat - 50.005).abs() < 1e-4, "{lat}");
+        assert!((objects[0]["location"]["altitude"].as_f64().unwrap() - 30.0).abs() < 1.0);
+        assert!(objects[0]["predictedLocation"].is_object());
+        assert!(objects[0]["detectionTime"].is_string());
+        // The location's time is the tick's, the `t_ms` the hook is given.
+        assert_eq!(
+            objects[0]["timestampOfLocationEstimate"],
+            json!(report::rfc3339_ms(crate::tracking::clock_ms(NOW_MS)))
+        );
+        let reports = seen.reports.lock().unwrap().clone();
+        assert_eq!(
+            reports,
+            [(
+                id_of(&loc),
+                "s-p-1".to_string(),
+                0,
+                crate::tracking::clock_ms(NOW_MS),
+                vec![inside_id]
+            )],
+            "the hook sees exactly the reported objects"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_sensing_a_report_is_empty_and_the_hook_still_runs() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let seen = Arc::new(Seen::default());
+        let (n, got) = nsenf_at(now.clone());
+        let n = n.with_notify_hook(seen.clone());
+        let loc = create(&n, &s_p(), None);
+        n.tick();
+        let got = delivered(&got, 1).await;
+        assert_eq!(got[0].1["objects"], json!([]));
+        let reports = seen.reports.lock().unwrap().clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            (reports[0].0.as_str(), reports[0].4.len()),
+            (id_of(&loc).as_str(), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_modify_moves_the_target_area_and_the_altitude_range_filters() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, got, seen, _t) = sensing_at(&now);
+        // First an area that misses both objects (its corner is 0.001° west
+        // and south of the origin, and it extends west and south).
+        let mut v = s_p();
+        v["targetSensingArea"] = square(10.0, 50.0, 0.004);
+        let loc = create(&n, &v, None);
+        n.tick();
+        // Then the story's area, but only from 40 m up: the object is at 30 m.
+        let mut v = s_p();
+        v["altitudeRange"] = json!({"min": 40.0, "max": 100.0});
+        assert_eq!(call(&n, "PUT", &loc, Some(&v), None).status, 200);
+        n.tick();
+        // Then without the altitude range.
+        assert_eq!(call(&n, "PUT", &loc, Some(&s_p()), None).status, 200);
+        n.tick();
+        let got = delivered(&got, 3).await;
+        let counts: Vec<usize> = got
+            .iter()
+            .map(|(_, b)| b["objects"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(counts, [0, 0, 1]);
+        let ids: Vec<u64> = seen.reports.lock().unwrap().iter().map(|r| r.2).collect();
+        assert_eq!(ids, [0, 1, 2], "reportId keeps counting across a Modify");
+    }
+
+    #[tokio::test]
+    async fn the_hook_hears_each_end_once() {
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let seen = Arc::new(Seen::default());
+        let (n, _got) = nsenf_at(now.clone());
+        let n = n.with_notify_hook(seen.clone());
+        let deleted = create(&n, &s_p(), None);
+        let ended = create(&n, &s_p(), None);
+        assert_eq!(call(&n, "DELETE", &deleted, None, None).status, 204);
+        assert_eq!(seen.ends.lock().unwrap().clone(), [id_of(&deleted)]);
+        // The S-P window ends at 13:00.
+        now.store(NOW_MS + 3_600_000, Ordering::SeqCst);
+        n.tick();
+        n.tick();
+        assert_eq!(
+            seen.ends.lock().unwrap().clone(),
+            [id_of(&deleted), id_of(&ended)]
+        );
+        // A refused delete is no end.
+        assert_eq!(call(&n, "DELETE", &deleted, None, None).status, 404);
+        assert_eq!(seen.ends.lock().unwrap().len(), 2);
+    }
+
+    /// The tick's two locks never nest (team-lead, C4b2): `Tracking::report`
+    /// under the subscriptions panics in a debug build ...
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Tracking::report called while holding 0b010")]
+    fn the_tracker_report_under_the_subscriptions_panics() {
+        let now = Arc::new(AtomicI64::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let (n, _got, _seen, t) = sensing_at(&now);
+        let _subs = n.subs();
+        t.report(0);
+    }
+
+    /// ... and so does the flipped order: the subscriptions taken while the
+    /// tracker is held (a tick without a tracker, so that `report`'s own check
+    /// does not fire first).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: NsenfSubs taken while holding 0b100")]
+    fn the_subscriptions_under_the_tracker_panic() {
+        let now = Arc::new(AtomicI64::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let (_n, _got, _seen, t) = sensing_at(&now);
+        let (n, _got) = nsenf_at(now.clone());
+        let _pipeline = t.inner();
+        n.tick();
+    }
+
+    #[test]
+    fn the_hook_runs_with_the_subscriptions_held_and_the_tracker_free() {
+        // In a debug build lock_order panics on a wrong order: the hook takes
+        // the tracker's lock (ranked after the subscriptions) and must get it.
+        struct Reads(Arc<Tracking>, AtomicU64);
+        impl NotifyHook for Reads {
+            fn on_report(&self, _: &str, _: &Stored, _: u64, t: u64, _: &[ReportedObject]) {
+                self.0.objects(t);
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_end(&self, _: &str) {}
+        }
+        let now = Arc::new(AtomicI64::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let (n, _got, _seen, t) = sensing_at(&now);
+        let reads = Arc::new(Reads(t, AtomicU64::new(0)));
+        let n = n.with_notify_hook(reads.clone());
+        create(&n, &s_p(), None);
+        n.tick();
+        assert_eq!(reads.1.load(Ordering::SeqCst), 1);
     }
 }
