@@ -163,7 +163,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     requests that passed the strict schema: no UE identity, though each SenE's `seneId`, NCI and
     position are there. The files are never opened through a symlink or a FIFO (`O_NOFOLLOW`,
     `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
-- **senfd: S-P reports carry the tracked objects** (#2438 → PR #NEXT, part C4b of
+- **senfd: S-P reports carry the tracked objects** (#2438 → PR #2503, part C4b of
   NextgCoreLab/nextgsim#469).
   - **Origin:** a new key `senf.tracking.origin {lat, lon, height}` places the tracker's local
     east-north-up frame on WGS-84. senfd converts exactly, through ECEF. With no origin, reports
