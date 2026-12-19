@@ -143,7 +143,7 @@ pub struct ActiveSet {
 }
 
 impl ActiveSet {
-    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b2c reads the phase
+    #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // validation's phase
     pub fn get(&self) -> String {
         lock_order::lock(&self.text, lock_order::Rank::Selection).clone()
     }

@@ -69,6 +69,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod alignment; // nextgsim#469 C5b2c: truth alignment on the wire representation
 mod area; // TS 29.572 polygons for sensing areas
 mod area_events; // nextgsim#469 C5: S-E ENTERING/LEAVING with a 1.5 m band
 mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d442a)
@@ -94,6 +95,8 @@ mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
 mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4)
 mod tracking; // the reorder buffer and tracker behind SEN2 (nextgsim#469 C3c2)
+#[cfg(any(test, feature = "demo-d442a-senf-tracking"))]
+mod validating; // nextgsim#469 C5b2c: validating S-P reports against the AF's truth
 mod validation; // nextgsim#469 C5: verdicts on sensing results against truth
 
 /// The largest request body senfd accepts; a larger one is refused with 413
@@ -369,6 +372,8 @@ async fn main() -> Result<()> {
     // nextgsim#469 C4b2: the tracking frame's origin; reports carry objects
     // only with it, and the tracking demo cannot run without it.
     let origin = tracking_origin(&config_root, demo_capture_active())?;
+    // nextgsim#469 C5b2c: SEN2's published active set, validation's phase.
+    let active_set = Arc::new(selection::ActiveSet::default());
     let mut nsenf = nsenf::Nsenf::new(
         authorizer,
         clock.clone(),
@@ -385,6 +390,28 @@ async fn main() -> Result<()> {
         nsenf = nsenf.with_sensing(tracking.clone(), origin);
     } else {
         log::info!("Nsenf: reports carry no objects (no senf.tracking.origin)");
+    }
+    // Validation runs in a build with the demo: truth only ever arrives
+    // through its assistance route, so off the demo it validates nothing.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    let validating = origin.map(|origin| {
+        let level = if demo_capture_active() {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        // Each settled epoch feeds the object's rolling verdict (demo d442s,
+        // nextgsim#451); record_epoch does nothing without it.
+        let rolling = tracking.clone();
+        Arc::new(
+            validating::ValidationHook::new(origin, active_set.clone(), level).with_epoch_sink(
+                Arc::new(move |id, t_ms, epoch| rolling.record_epoch(id, t_ms, epoch)),
+            ),
+        )
+    });
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    if let Some(v) = &validating {
+        nsenf = nsenf.with_notify_hook(v.clone());
     }
     let nsenf = Arc::new(nsenf);
     // SEN2: a SenE is ACTIVE while an Nsenf sensing window is open and SenE
@@ -416,7 +443,8 @@ async fn main() -> Result<()> {
         )
         .with_capture(capture)
         .with_selection_mode(selection_mode())
-        .with_hints(hints),
+        .with_hints(hints)
+        .with_active_set(active_set),
     );
 
     // Issue #187: the flag seeds the shared resolver.
@@ -542,6 +570,10 @@ async fn main() -> Result<()> {
             metered.render_metrics(&mut out);
             sen2.render_metrics(&mut out);
             tracking.render_metrics(&mut out);
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            if let Some(v) = &validating {
+                v.render_metrics(&mut out);
+            }
             out
         }),
     )

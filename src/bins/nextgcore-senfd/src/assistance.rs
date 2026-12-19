@@ -34,6 +34,7 @@
 //! below (no tracker source refers to the store) keeps it that way, alongside
 //! C5b's hash test.
 
+use crate::alignment::TruthSample;
 use crate::subscription::Invalid;
 use crate::validation::TRUTH_MATCH_MS;
 use serde_json::Value;
@@ -190,14 +191,25 @@ impl TruthStore {
     /// interpolation: the truth is whole metres at 1 Hz (the simulator rounds
     /// its positions), so a value between samples would claim a precision the
     /// truth does not have (plan §7.14). On a tie the earlier sample wins.
-    #[cfg_attr(not(test), allow(dead_code))] // C5b's validation is the reader
-    pub fn truth_at(&self, t_ms: u64) -> Option<Enu> {
+    ///
+    /// The sample comes with its own time: the alignment
+    /// ([`crate::alignment::align`]) shifts the estimate by the difference.
+    #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // the validation hook
+    pub fn truth_at(&self, t_ms: u64) -> Option<TruthSample> {
         let lo = t_ms.saturating_sub(TRUTH_MATCH_MS);
         let hi = t_ms.saturating_add(TRUTH_MATCH_MS);
         self.samples
             .range(lo..=hi)
             .min_by_key(|(t, _)| t.abs_diff(t_ms))
-            .map(|(_, enu)| *enu)
+            .map(|(&t_ms, &enu)| TruthSample { t_ms, enu })
+    }
+
+    /// The newest sample's time: the AF posts in time order, so no sample
+    /// nearer than [`Self::truth_at`]'s answer for `t` can still arrive once
+    /// this is at least `t + TRUTH_MATCH_MS`.
+    #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // the validation hook
+    pub fn newest_ms(&self) -> Option<u64> {
+        self.samples.last_key_value().map(|(t, _)| *t)
     }
 }
 
@@ -341,7 +353,7 @@ mod tests {
                 pruned: 1
             }
         );
-        assert_eq!((s.len(), s.truth_at(T - 1000)), (3, Some([9.0; 3])));
+        assert_eq!((s.len(), enu_at(&s, T - 1000)), (3, Some([9.0; 3])));
         // 119.5 s on, the window starts at T - 500: the two older samples go.
         let c = s.insert(&[(T + 120_000, [5.0; 3])], NOW + 119_500).unwrap();
         assert_eq!(
@@ -352,7 +364,7 @@ mod tests {
                 pruned: 2
             }
         );
-        assert_eq!((s.len(), s.truth_at(T)), (2, Some([1.0; 3])));
+        assert_eq!((s.len(), enu_at(&s, T)), (2, Some([1.0; 3])));
     }
 
     #[test]
@@ -390,26 +402,40 @@ mod tests {
         assert_eq!((a.added, a.pruned, s.len()), (1, 1, MAX_SAMPLES));
     }
 
+    fn enu_at(s: &TruthStore, t: u64) -> Option<Enu> {
+        s.truth_at(t).map(|x| x.enu)
+    }
+
     #[test]
-    fn truth_at_is_the_nearest_sample_within_500_ms_without_interpolation_469() {
+    fn truth_at_is_the_nearest_sample_within_600_ms_without_interpolation_469() {
         let mut s = TruthStore::default();
         s.insert(&[(T, [0.0; 3]), (T + 1000, [1.0; 3])], NOW + 2000)
             .unwrap();
-        assert_eq!(s.truth_at(T + 400), Some([0.0; 3]));
+        assert_eq!(enu_at(&s, T + 400), Some([0.0; 3]));
         assert_eq!(
-            s.truth_at(T + 600),
+            enu_at(&s, T + 600),
             Some([1.0; 3]),
             "nearest, not interpolated"
         );
         assert_eq!(
             s.truth_at(T + 500),
-            Some([0.0; 3]),
-            "a tie goes to the earlier sample"
+            Some(TruthSample {
+                t_ms: T,
+                enu: [0.0; 3]
+            }),
+            "a tie goes to the earlier sample, with its own time"
         );
-        assert_eq!(s.truth_at(T - 500), Some([0.0; 3]), "500 ms is inside");
-        assert_eq!(s.truth_at(T - 501), None, "501 ms is outside");
-        assert_eq!(s.truth_at(T + 1501), None);
+        assert_eq!(enu_at(&s, T - 600), Some([0.0; 3]), "600 ms is inside");
+        assert_eq!(enu_at(&s, T - 601), None, "601 ms is outside");
+        assert_eq!(
+            s.truth_at(T + 1600).map(|x| x.t_ms),
+            Some(T + 1000),
+            "600 ms after the last"
+        );
+        assert_eq!(s.truth_at(T + 1601), None);
         assert_eq!(TruthStore::default().truth_at(T), None);
+        assert_eq!(s.newest_ms(), Some(T + 1000));
+        assert_eq!(TruthStore::default().newest_ms(), None);
     }
 
     /// The truth firewall, structurally: no tracker source refers to the
