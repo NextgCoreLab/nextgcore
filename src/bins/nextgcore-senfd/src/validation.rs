@@ -26,7 +26,8 @@
 //! calibration, not this formula, fixes the final thresholds (plan §7.16).
 //! nextgsim#451 reuses [`binomial_floor`] with its own α and n_min.
 
-// The S-P wiring (C5b) is the first caller.
+// The validation hook (demo d442a only) uses most of it; `Counts::failing`
+// and a default build use none.
 #![cfg_attr(not(test), allow(dead_code))]
 
 /// The KPI's success probability: 95 % of epochs within the accuracy.
@@ -45,8 +46,10 @@ pub const PRED_M: f64 = 3.0;
 /// How far ahead the checked prediction looks, ms.
 pub const PRED_AHEAD_MS: u64 = 5_000;
 /// The most an estimate's time and its truth sample's time may differ for the
-/// pair to count as a matched epoch, ms.
-pub const TRUTH_MATCH_MS: u64 = 500;
+/// pair to count as a matched epoch, ms: ±600 covers a late heartbeat round
+/// (a gap of up to 1.2 s between truth samples). The difference itself is
+/// aligned away ([`crate::alignment`]), not allowed for.
+pub const TRUTH_MATCH_MS: u64 = 600;
 
 /// The largest k in `0..=n` with P(Bin(n, p) < k) ≤ `alpha`.
 ///

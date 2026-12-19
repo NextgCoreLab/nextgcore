@@ -86,6 +86,13 @@ pub fn assert_none_held(what: &str) {
     });
 }
 
+/// The ranks this thread holds, bit `rank` each (debug builds; tests use it
+/// to pin what a callback runs under).
+#[cfg(all(test, debug_assertions))]
+pub fn held() -> u8 {
+    HELD.with(|h| h.get())
+}
+
 impl<T> Drop for Ordered<'_, T> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
