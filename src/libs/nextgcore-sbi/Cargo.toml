@@ -107,3 +107,9 @@ harness = false
 [[example]]
 name = "namf_event_probe"
 test = true
+
+# nextgsim#469 C6: the sensing demo's AF; its self-test runs against a stub
+# SENF and NRF.
+[[example]]
+name = "nsenf_af_probe"
+test = true
