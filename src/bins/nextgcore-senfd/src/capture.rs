@@ -361,8 +361,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A FIFO at the path is refused at once (no reader: the non-blocking
-    /// open fails; the open never waits for one).
+    /// A FIFO at the path is refused at once: with no reader the non-blocking
+    /// open fails (it never waits for one); with a reader it opens, and the
+    /// fd is refused as not a regular file.
     #[cfg(unix)]
     #[test]
     fn a_fifo_at_the_path_is_refused_without_hanging() {
@@ -375,6 +376,19 @@ mod tests {
         let t = Instant::now();
         assert!(Capture::open(&p, MAX_FILE_BYTES).is_err());
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let reader = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&p)
+                .unwrap()
+        };
+        let Err(err) = Capture::open(&p, MAX_FILE_BYTES) else {
+            panic!("a FIFO with a reader was opened");
+        };
+        assert!(format!("{err:#}").contains("not a regular file"), "{err:#}");
+        drop(reader);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -410,6 +424,7 @@ mod tests {
             );
         }
         untouched(&v);
+        assert_eq!(mode(&p), 0o600, "the file opened after a rotation");
         assert!(std::fs::symlink_metadata(&rotated)
             .unwrap()
             .file_type()
