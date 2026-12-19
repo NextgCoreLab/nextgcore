@@ -1,0 +1,263 @@
+# D442A configs (nextgsim#469 C8, Act 1): nextgsim's config/demo-d442a/
+# gnb-west.yaml (the base gnb Deployment), gnb-east.yaml (gnb-east.yaml in this
+# overlay) and ue.yaml, with Service names where the compose files have
+# addresses (amf_configs, link_ip/ngap_ip/gtp_ip, which the gNB's init container
+# sets to the pod IP, upf_addr, sen2.nrf_uri and sen2.senf_uri, gnb_search_list)
+# and no demo: block (toggles.yaml has the demo post-render merge it into both
+# gNB configs with the run's mode). test-scenario.sh checks that nothing else
+# differs from the committed nextgsim files.
+#
+# Each gNB's sen2.nf_instance_id is its row of docker/rust/certs/nf-identities.txt
+# (gnb-west, gnb-east), the urn:uuid of the certificate it presents to the NRF;
+# each Deployment reads only its own key (subPath), so it pins only its own ID.
+# sen2.position_enu_m equals sim_position, whole metres (the gNB refuses
+# otherwise): west (0, 22, 10), east (120, -22, 10).
+#
+# The route is deployed PARKED (start_after_secs 86400 instead of 20), so the
+# deploy's UE hovers at its start, (15, 0, 30), through the base e2e. scenario.sh
+# writes the committed 20 back after the AF has subscribed and restarts the UE:
+# a 20 s hover, then 90 s at 1 m/s to (105, 0, 30).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgsim-configs
+  namespace: nextg-system
+data:
+  gnb.yaml: |
+    nci: 16
+    gnb_id_length: 32
+    plmn:
+      mcc: 999
+      mnc: 70
+      long_mnc: false
+    tac: 1
+    nssai:
+    - sst: 1
+      sd: null
+    amf_configs:
+    - address: amf.nextg-system.svc.cluster.local
+      port: 38412
+    sctp_backend: userspace
+    link_ip: 0.0.0.0
+    ngap_ip: 0.0.0.0
+    gtp_ip: 0.0.0.0
+    ignore_stream_ids: false
+    upf_addr: upf.nextg-system.svc.cluster.local
+    upf_port: 2152
+    si_broadcast_period_ms: 80
+    reselection:
+      broadcast: true
+      q_hyst_db: 4
+      t_reselection_s: 1
+      cell_reselection_priority: 4
+      s_intra_search_p: 31
+      thresh_serving_low_p: 4
+      intra_freq_neighbours: []
+      inter_freq_carriers: []
+    accept_raw_nas_on_dcch: false
+    rlc_am_psis: []
+    energy_saving_enabled: false
+    she_enabled: false
+    nwdaf_enabled: false
+    nkef_enabled: false
+    isac_enabled: true
+    agent_enabled: false
+    as_security_enabled: false
+    sim_position:
+      x: 0
+      y: 22
+      z: 10
+    handover_neighbours:
+    - nci: 32
+      tac: 1
+    sen2:
+      nrf_uri: https://nrf.nextg-system.svc.cluster.local:7777
+      senf_uri: http://senf.nextg-system.svc.cluster.local:7820
+      nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000713a1
+      sene_id: west
+      position_enu_m:
+      - 0.0
+      - 22.0
+      - 10.0
+      sensing_range_m: 90.0
+      model:
+        sigma_range_m: 0.5
+        sigma_az_deg: 0.3
+        sigma_el_deg: 0.3
+        sigma_doppler_mps: 0.2
+        carrier_hz: 3.5e9
+        pd: 0.98
+        fa_rate: 0.02
+        ghost_rate: 0.05
+        ghost_extra_range_m: 4.0
+      seed: 1
+      cca_public_jwk_dir: /var/lib/nextgsim/cca-public
+  gnb-east.yaml: |
+    nci: 32
+    gnb_id_length: 32
+    plmn:
+      mcc: 999
+      mnc: 70
+      long_mnc: false
+    tac: 1
+    nssai:
+    - sst: 1
+      sd: null
+    amf_configs:
+    - address: amf.nextg-system.svc.cluster.local
+      port: 38412
+    sctp_backend: userspace
+    link_ip: 0.0.0.0
+    ngap_ip: 0.0.0.0
+    gtp_ip: 0.0.0.0
+    ignore_stream_ids: false
+    upf_addr: upf.nextg-system.svc.cluster.local
+    upf_port: 2152
+    si_broadcast_period_ms: 80
+    reselection:
+      broadcast: true
+      q_hyst_db: 4
+      t_reselection_s: 1
+      cell_reselection_priority: 4
+      s_intra_search_p: 31
+      thresh_serving_low_p: 4
+      intra_freq_neighbours: []
+      inter_freq_carriers: []
+    accept_raw_nas_on_dcch: false
+    rlc_am_psis: []
+    energy_saving_enabled: false
+    she_enabled: false
+    nwdaf_enabled: false
+    nkef_enabled: false
+    isac_enabled: true
+    agent_enabled: false
+    as_security_enabled: false
+    sim_position:
+      x: 120
+      y: -22
+      z: 10
+    handover_neighbours:
+    - nci: 16
+      tac: 1
+    sen2:
+      nrf_uri: https://nrf.nextg-system.svc.cluster.local:7777
+      senf_uri: http://senf.nextg-system.svc.cluster.local:7820
+      nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000713a2
+      sene_id: east
+      position_enu_m:
+      - 120.0
+      - -22.0
+      - 10.0
+      sensing_range_m: 90.0
+      model:
+        sigma_range_m: 0.5
+        sigma_az_deg: 0.3
+        sigma_el_deg: 0.3
+        sigma_doppler_mps: 0.2
+        carrier_hz: 3.5e9
+        pd: 0.98
+        fa_rate: 0.02
+        ghost_rate: 0.05
+        ghost_extra_range_m: 4.0
+      seed: 1
+      cca_public_jwk_dir: /var/lib/nextgsim/cca-public
+  ue.yaml: |
+    supi:
+      supi_type: Imsi
+      value: '999700000000001'
+    protection_scheme: 0
+    home_network_public_key_id: 0
+    home_network_public_key: []
+    routing_indicator: '0000'
+    hplmn:
+      mcc: 999
+      mnc: 70
+      long_mnc: false
+    key:
+    - 70
+    - 91
+    - 92
+    - 232
+    - 177
+    - 153
+    - 180
+    - 159
+    - 170
+    - 95
+    - 10
+    - 46
+    - 226
+    - 56
+    - 166
+    - 188
+    op:
+    - 232
+    - 237
+    - 40
+    - 157
+    - 235
+    - 169
+    - 82
+    - 228
+    - 40
+    - 59
+    - 84
+    - 232
+    - 142
+    - 109
+    - 131
+    - 77
+    op_type: Opc
+    amf:
+    - 128
+    - 0
+    imei: '356938035643803'
+    imei_sv: null
+    supported_algs:
+      nia1: true
+      nia2: true
+      nia3: true
+      nea1: true
+      nea2: true
+      nea3: true
+    pqc:
+      enabled: false
+    gnb_search_list:
+    - gnb.nextg-system.svc.cluster.local
+    - gnb-east.nextg-system.svc.cluster.local
+    sim_position:
+      x: 15
+      y: 0
+      z: 30
+    sim_route:
+      waypoints:
+      - x: 105
+        y: 0
+        z: 30
+      speed_mps: 1.0
+      start_after_secs: 86400
+    sim_truth_log: /var/lib/nextgsim/d442a/truth.jsonl
+    sessions:
+    - type: Ipv4
+      s_nssai:
+        sst: 1
+        sd: null
+      apn: internet
+      is_emergency: false
+    configured_nssai:
+      slices:
+      - sst: 1
+        sd: null
+    tun_name: uesimtun
+    redcap: false
+    racs_store_assigned_id: true
+    require_broadcast_sib1: false
+    rlc_am_psis: []
+    conditional_handover: false
+    eutra_b1_threshold_dbm: -110
+    she_enabled: false
+    ai_ml_enabled: false
+    isac_enabled: false
+    federated_learning_enabled: false
+    semantic_comm_enabled: false
+    as_security_enabled: false
