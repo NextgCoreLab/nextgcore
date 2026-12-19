@@ -562,6 +562,32 @@ fn calibration() {
     );
 }
 
+/// The update tags are real: under `one-of-one` with many ghosts, ghost
+/// tracks confirm and are updated by later ghosts, and the replay tags
+/// those updates `Ghost`, while the drone's are `Target`.
+#[test]
+fn the_replay_tags_each_update_with_its_detection_kind() {
+    let mut cfg = one_of_one_mode();
+    cfg.model.ghost_rate = 0.5;
+    for seed in 6000..6003 {
+        let r = run(&cfg, seed);
+        let a = truth_association(&r.epochs, TRUTH_ASSOCIATION_M);
+        let drone = a.drone.expect("a drone");
+        let kinds = |own: bool, k: Kind| {
+            r.updates
+                .iter()
+                .filter(|&&(id, kind)| (id == drone) == own && kind == k)
+                .count()
+        };
+        assert!(kinds(true, Kind::Target) > 100, "seed {seed}");
+        assert_eq!(kinds(true, Kind::Ghost), 0, "seed {seed}");
+        assert!(
+            kinds(false, Kind::Ghost) > 0,
+            "seed {seed}: no ghost track update"
+        );
+    }
+}
+
 /// What the wider gate costs (team-lead, 2026-12-19): how often the drone's
 /// track took a ghost or a false alarm instead of a target detection, and
 /// the ghost tracks, at gate 25 and 64, for honest, `one-of-one` and a
