@@ -3,7 +3,9 @@
     "The images a release publishes to Docker Hub (#420). release.yml builds and pushes",
     "exactly this list, as <namespace>/<image>:<version> and :latest. ci.yml's release-images job",
     "(docker/check-release-images.sh) fails when a daemon under src/bins/, a Dockerfile, or an",
-    "image a compose file or the Helm chart references is neither here nor in `excluded`."
+    "image a compose file or the Helm chart references is neither here nor in `excluded`; a",
+    "nextgcore-rust/<nf> a deployment references may instead be in `excluded_images`, which",
+    "must name only referenced images."
   ],
   "images": [
     {
@@ -205,7 +207,17 @@
     },
     {
       "path": "src/bins/nextgcore-senfd",
-      "reason": "no image yet: the SenF (TS 23.137, #2438) is off by default and runs in no compose or Helm profile; its image and compose service come with nextgsim#469 C7"
+      "reason": "not published; demo d442a builds it from source, with its cargo feature (docker-compose.demo-d442a.yml, deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh). The SenF (TS 23.137, #2438) is off by default and runs in no base compose or Helm profile"
+    }
+  ],
+  "excluded_images": [
+    {
+      "image": "nextgcore-afprobe",
+      "reason": "not published; demo d442a builds it from source; the nextgcore-sbi example nsenf_af_probe, the demo's AF (deploy/eks/overlays/demo-d442a-senf-tracking), built and pushed by that overlay's build-images.sh for devtest1 only"
+    },
+    {
+      "image": "nextgcore-senf",
+      "reason": "not published; demo d442a builds it from source, with its cargo feature (deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh); whether a release publishes senfd is an open operator decision for 0.2.0"
     }
   ]
 }

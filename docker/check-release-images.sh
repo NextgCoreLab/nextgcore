@@ -9,7 +9,10 @@
 #   - every daemon crate under src/bins/;
 #   - every tracked Dockerfile (Dockerfile, Dockerfile.*; not *.dockerignore);
 #   - every nextgcore-rust/<nf> image a compose file, the Helm chart, the EKS
-#     overlay or k8s/ references (it is published as nextgcore-<nf>).
+#     overlay or k8s/ references (it is published as nextgcore-<nf>), unless
+#     it is in `excluded_images` (with its reason): an image a demo overlay
+#     builds from source and never publishes. An `excluded_images` entry that
+#     nothing references fails too, so the list cannot outlive its overlay.
 # Run from the repo root: docker/check-release-images.sh
 set -euo pipefail
 
@@ -25,6 +28,9 @@ images=$(jq -r '.images[].image' "$manifest")
 nf_names=$(jq -r '.images[] | select(.nf_name) | .nf_name' "$manifest")
 dockerfiles=$(jq -r '.images[].dockerfile' "$manifest" | sort -u)
 excluded=$(jq -r '(.excluded // [])[].path' "$manifest")
+jq -e '(.excluded_images // []) | type == "array" and all(type == "object")' "$manifest" >/dev/null \
+  || { echo "::error::${manifest}: .excluded_images is not an array of {image, reason}"; exit 1; }
+excluded_images=$(jq -r '(.excluded_images // [])[].image' "$manifest")
 
 in_list() { grep -qxF -- "$1" <<<"$2"; }
 
@@ -44,6 +50,15 @@ done < <(jq -r '.images[] | [.image, .dockerfile, .context, (.nf_name // "")] | 
 while IFS= read -r p; do
   [ -z "$p" ] || [ -e "$p" ] || err "${manifest}: excluded path ${p} does not exist"
 done <<<"$excluded"
+while IFS=$'\t' read -r image reason; do
+  [ -n "$image" ] || continue
+  [[ "$image" =~ ^nextgcore-[a-z0-9]+(-[a-z0-9]+)*$ ]] \
+    || err "${manifest}: excluded image ${image} is not nextgcore-<name>"
+  [ -n "$reason" ] || err "${manifest}: excluded image ${image} has no reason"
+  if in_list "$image" "$images"; then err "${manifest}: ${image} is both published and excluded"; fi
+done < <(jq -r '(.excluded_images // [])[] | [(.image // ""), (.reason // "")] | @tsv' "$manifest")
+dups=$(sort <<<"$excluded_images" | uniq -d)
+[ -z "$dups" ] || err "${manifest}: duplicate excluded images: ${dups//$'\n'/ }"
 
 # Every daemon crate.
 for dir in src/bins/*/; do
@@ -61,12 +76,19 @@ while IFS= read -r f; do
 done < <(git ls-files | grep -E '(^|/)Dockerfile(\.[^/]*)?$' || true)
 
 # Every nextgcore-rust/<nf> image the deployments reference.
+referenced=""
 while IFS= read -r ref; do
   [ -n "$ref" ] || continue
   image="nextgcore-${ref#nextgcore-rust/}"
-  in_list "$image" "$images" \
-    || err "${ref} is referenced by a compose file, the Helm chart, deploy/eks or k8s/, but ${image} is not in ${manifest}"
+  referenced+="${image}"$'\n'
+  in_list "$image" "$images" || in_list "$image" "$excluded_images" \
+    || err "${ref} is referenced by a compose file, the Helm chart, deploy/eks or k8s/, but ${image} is not in ${manifest} (.images, or .excluded_images with a reason)"
 done < <(git ls-files docker deploy k8s | grep -E '\.(ya?ml|env|sh)$' | xargs grep -ohE 'nextgcore-rust/[a-z0-9-]+' | sort -u || true)
+while IFS= read -r image; do
+  [ -n "$image" ] || continue
+  in_list "$image" "$referenced" \
+    || err "${manifest}: excluded image ${image} is referenced by no compose file, Helm chart, deploy/eks or k8s/ file: drop it"
+done <<<"$excluded_images"
 
 if [ "$fail" -ne 0 ]; then
   echo "The release publish list is incomplete; see the errors above."
