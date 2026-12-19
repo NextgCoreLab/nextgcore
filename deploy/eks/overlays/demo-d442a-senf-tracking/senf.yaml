@@ -1,0 +1,179 @@
+# senfd for demo d442a-senf-tracking, Act 1 of the drone sensing story
+# (nextgsim#469 C8). ClusterIP only: the SBI (7820, plain HTTP as in the
+# compose override) and /metrics.
+#
+# The image is nextgcore-senfd with --features demo-d442a-senf-tracking
+# (profiles/demo/profile.env adds it for this overlay; build-images.sh builds
+# it). The demo: block is merged into senf.yaml at render time (toggles.yaml),
+# with the run's mode; DEMO_MODE=off leaves it out. senfd then still registers
+# at the NRF and serves Nsenf and SEN2 (platform behaviour, #2438); only the
+# demo's modes, its SEN2 capture and the assistance route are absent.
+#
+# senf.yaml is docker/rust/configs/demo-d442a/senf.yaml's senf: block with the
+# AF's Service FQDN for its sink (test-scenario.sh holds the two together):
+# the tracking origin (C4b), which senfd requires with the demo on, and the
+# SEN2 capture (sen2.capture_path, #2495) on an emptyDir on the image's
+# /var/lib/nextgcore, which scenario.sh copies out; senfd opens it only with
+# the demo on.
+#
+# Host names say nextg-system; the 6G post-render rewrites them to this
+# namespace, the AF's --notify-base with them.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: senf-config
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  senf.yaml: |
+    senf:
+      af_authorization:
+        - af_id: d442a-af
+          allowed_sensing_types: [OBJECT_TRACKING]
+          notification_hosts: ["af.nextg-system.svc.cluster.local:8090"]
+      sen2:
+        sene_ids: [west, east]
+        capture_path: /var/lib/nextgcore/sen2.jsonl
+      tracking:
+        origin: {lat: 37.5665, lon: 126.978, height: 0.0}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: senf
+  labels:
+    app.kubernetes.io/name: senf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: senf
+  ports:
+    - name: sbi
+      port: 7820
+      targetPort: 7820
+    # /metrics, cluster-internal: this Service is ClusterIP.
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: senf
+  labels:
+    app.kubernetes.io/name: senf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # One identity, one certificate (#1617): never two senf pods at once.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: senf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: senf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440, and every container
+      # of the pod runs with fsGroup as a supplementary group, so senfd reads
+      # its key as the image's non-root user (nextgcore, uid 999).
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: senf
+          image: nextgcore-rust/senf:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/etc/nextgcore/senf.yaml"
+            - "--sbi-addr"
+            - "0.0.0.0"
+            - "--sbi-port"
+            - "7820"
+            - "--nrf-uri"
+            - "https://nrf.nextg-system.svc.cluster.local:7777"
+          ports:
+            - containerPort: 7820
+              name: sbi
+            - containerPort: 9090
+              name: metrics
+          env:
+            # #1617: senf -> NRF over TLS with this pod's own certificate
+            # (Secret nf-tls-senf, issued at deploy time by k8s/nf-tls-secrets.sh
+            # from docker/rust/certs/nf-identities.txt). The NRF URI dials the
+            # cluster FQDN; nrf.crt names DNS:nrf, so that is the name checked.
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/senf.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/senf.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of senf.crt (nf-identities.txt row senf).
+            - name: NEXTGCORE_SENF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000000442a"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            # /metrics on the pod IP for demo-check's in-pod scrape; reached
+            # through the ClusterIP Service only.
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+            # Registered with the NRF as the NFProfile's address.
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RUST_BACKTRACE
+              value: "1"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            # Its own Secret only (#1617).
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/senf.yaml
+              subPath: senf.yaml
+              readOnly: true
+            # The SEN2 capture's directory (an emptyDir is world-writable, so
+            # uid 999 creates sen2.jsonl there).
+            - name: state
+              mountPath: /var/lib/nextgcore
+          readinessProbe:
+            tcpSocket:
+              port: 7820
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7820
+            initialDelaySeconds: 15
+            periodSeconds: 30
+      volumes:
+        # #1617: this pod's certificate and key and the CA certificate, mode 0440
+        # to the pod's fsGroup. Never the CA key: it does not leave the deploy host.
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-senf
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: senf-config
+        - name: state
+          emptyDir: {}

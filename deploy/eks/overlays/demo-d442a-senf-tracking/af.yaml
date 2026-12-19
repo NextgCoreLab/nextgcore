@@ -1,0 +1,134 @@
+# The AF of demo d442a-senf-tracking (nextgsim#469 C8, Act 1): the nextgcore-sbi
+# example nsenf_af_probe (C6), as a Job. ClusterIP only: its one port is the
+# Notify sink senf posts to (senf.yaml allows only af...:8090).
+#
+# Deployed SUSPENDED: the base e2e runs first with no AF. scenario.sh clears
+# spec.suspend once both gNBs are registered, waits for the two SUBSCRIBED
+# lines, and only then unparks the route and restarts the UE, so the flight
+# lies inside the sensing time window (--window-s 240 from the subscription;
+# the route ends 110 s after the UE starts and the capture 130 s).
+#
+# The truth: the UE writes its sim_truth_log in its own pod, which another pod
+# cannot mount. scenario.sh relays it (kubectl exec ue -- tail -F, into
+# kubectl exec -i af -- cat >> /truth/truth.jsonl), and the probe tails this
+# copy. So the AF reads a file its own user wrote and runs as uid 999,
+# non-root: the compose override's AF needs uid 0 only because it reads the
+# UE's 0600 root file on a shared volume (docker-compose.demo-d442a.yml).
+#
+# When the probe ends, the container writes its exit status to /out/exit and
+# waits (at most D442A_AF_HOLD_S) for scenario.sh to copy /out and touch
+# /out/.collected: a completed pod can no longer be exec'd or copied from.
+# It then exits with the probe's status. scenario.sh deletes the Job.
+#
+# The two areas (areas/) are copies of docker/rust/configs/demo-d442a/'s, which
+# senfd's tests hold to the story's rectangles about the C4b origin;
+# test-scenario.sh holds the copies byte-equal to them.
+#
+# The image is nextgcore-rust/afprobe: the example built by build-images.sh
+# into Dockerfile.nf (nextgcore user, uid 999). Host names say nextg-system;
+# the 6G post-render rewrites them to this namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: af
+  labels:
+    app.kubernetes.io/name: af
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: af
+  ports:
+    - name: notify
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: af
+  labels:
+    app.kubernetes.io/name: af
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  suspend: true
+  backoffLimit: 0
+  # 60 s to find senf, the 240 s window and its grace, and the hold.
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: af
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: af
+          image: nextgcore-rust/afprobe:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              /usr/local/bin/nf-binary \
+                --senf http://senf.nextg-system.svc.cluster.local:7820 \
+                --af-id d442a-af \
+                --notify-bind 0.0.0.0:8090 \
+                --notify-base http://af.nextg-system.svc.cluster.local:8090 \
+                --target-area @/etc/d442a/target-area.json \
+                --event-area @/etc/d442a/no-fly-area.json \
+                --period-ms 1000 --window-s 240 \
+                --truth /truth/truth.jsonl --out-dir /out --wait-s 60
+              rc=$?
+              echo "${rc}" > /out/exit
+              echo "AF: probe exited ${rc}; holding /out for scenario.sh"
+              i=0
+              while [ ! -e /out/.collected ] && [ "${i}" -lt "${D442A_AF_HOLD_S}" ]; do
+                sleep 1
+                i=$((i + 1))
+              done
+              exit "${rc}"
+          env:
+            - name: D442A_AF_HOLD_S
+              value: "600"
+            - name: RUST_LOG
+              value: info
+          ports:
+            - containerPort: 8090
+              name: notify
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: areas
+              mountPath: /etc/d442a
+              readOnly: true
+            - name: truth
+              mountPath: /truth
+            - name: out
+              mountPath: /out
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: areas
+          configMap:
+            name: d442a-af-areas
+        - name: truth
+          emptyDir: {}
+        - name: out
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# Acceptance run of demo d442a-senf-tracking, Act 1 (nextgsim#469 C8), called by
+# k8s/demo-check.sh with NAMESPACE, DEMO_MODE, DEMO_VARIANT and OUT set.
+#
+#   k8s/demo-check.sh d442a-senf-tracking honest                       the story
+#   DEMO_VARIANT=biased k8s/demo-check.sh d442a-senf-tracking honest   gnb-east biased
+#   DEMO_VARIANT=overconfident k8s/demo-check.sh d442a-senf-tracking honest
+#   k8s/demo-check.sh d442a-senf-tracking off                          no demo block
+#
+# One mode for every target (toggles.yaml): senfd's and the gNB's modes share
+# only `honest`, so the run is honest or off. The gNB's biased and overconfident
+# are run-time switches on gnb-east (`demo d442a-senf-tracking set mode=<m>`
+# through nr-cli), so they come in as DEMO_VARIANT.
+#
+# The verdict is nextgsim's scripts/demo/d442a_score.py, the compose check's
+# own scorer (one scorer for the demo): the run directory is laid out as it
+# reads one (D442A_RUN_FILES), and the arm is d442a_score_args's:
+#   honest -> story, honest+biased -> biased, honest+overconfident ->
+#   overconfident (d442a-check.sh switches those at run time too, after both
+#   setups and before the UE), off -> off --off-side both (the toggles take
+#   the demo block out of senfd's config and both gNBs').
+# D442A_SCORE names it (default ../nextgsim/scripts/demo/d442a_score.py beside
+# nextgcore, or NEXTGSIM_DIR's); d442a_scorer_ok refuses, before anything
+# runs, a scorer that predates C5b2c's validation-prediction line. analyze.py
+# adds the checks only a k8s run has (the AF Job, the truth relay, the
+# collection).
+#
+# The run (the base e2e has run first, with the route parked and no AF):
+#   1. both arms: the two gNBs' CCA JWKs into the NRF's trust store
+#      (d442a-cca-trusted), then each gNB's `SEN2 setup sene=<x>` (SEN2 is base
+#      behaviour, #713: the off arm sets up too). A gNB whose
+#      token request met an unknown key retries its whole setup on a 1 s..30 s
+#      backoff with no cap (#469 S2), so nothing is restarted: the wait covers
+#      the kubelet's ConfigMap sync (~60 s) and one backoff (<= 37.5 s);
+#   2. the AF Job is unsuspended; its two `AF: SUBSCRIBED` lines (S-P, S-E)
+#      open the 240 s sensing window. In both arms: Nsenf and senfd's NRF
+#      registration are not demo-gated (senfd's "Demo gating", #2438), only the
+#      demo's modes, its SEN2 capture and the assistance route are, so off is
+#      the same run with those three absent;
+#   3. the variant, if any, on gnb-east (read back with `show`);
+#   4. the route is unparked (start_after_secs 86400 -> 20) and the UE restarted,
+#      so the whole flight lies inside the window: the UE must start within
+#      RESTART_BUDGET_S of the subscription (test-scenario.sh holds
+#      RESTART_BUDGET_S + the hover + the flight + the capture tail + a margin
+#      to the AF's --window-s);
+#   5. the truth relay (off too: the AF's assistance must meet a 404 there). The UE's sim_truth_log is in its own pod; the AF
+#      reads a copy in its own (af.yaml). `kubectl exec ue -- tail -F` is piped
+#      into `kubectl exec -i af -- cat >>`, in the background, its PID tracked
+#      and killed on every exit. A dropped stream is restarted once from the
+#      first line the AF's copy lacks (a partial last line cut first); a second
+#      drop fails the run;
+#   6. the flight (20 s hover, 90 s at 1 m/s) and the capture tail to 130 s;
+#      the AF's end (its window), at most the window plus 60 s;
+#   7. the artefacts (the UE's truth, the AF's copy and its /out, senfd's SEN2
+#      capture and /metrics, each gNB's deployed config and sen2-status, every
+#      log, run.json), the AF released and its Job deleted; then the scorer
+#      and analyze.py. The exit is the scorer's when it fails (1, or 3: the run
+#      cannot be scored), else analyze.py's.
+#
+# Everything goes through kubectl exec inside the namespace: no port-forward,
+# nothing published. Sourced (test-scenario.sh), it defines its functions and
+# constants and runs nothing.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+KEY=d442a-senf-tracking
+# nextgsim's committed start_after_secs (config/demo-d442a/ue.yaml); the
+# deployed one is 86400 (sim-configs.yaml). test-scenario.sh checks both.
+ROUTE_START_SECS=20
+PARKED_SECS=86400
+# The capture runs to 130 s from the UE's start (plan §5): 20 s past the
+# route's end (a 20 s hover and 90 s of flight).
+CAPTURE_END_S=130
+# The longest the UE restart may take, from the AF's subscription to the new
+# UE's start, and the slack kept at the window's end.
+RESTART_BUDGET_S=90
+# shellcheck disable=SC2034  # read by test-scenario.sh
+WINDOW_MARGIN_S=10
+# The AF's longest gap between two relayed truth points, and its wait for the
+# window's end past the window itself. analyze.py holds the same gap
+# (test-scenario.sh checks they agree).
+# shellcheck disable=SC2034  # read by test-scenario.sh
+TRUTH_GAP_MAX_MS=1500
+AF_END_GRACE_S=60
+
+# d442a_unpark <configmap json>: the nextgsim-configs ConfigMap with ue.yaml's
+# one parked start_after_secs set back to ROUTE_START_SECS, on stdout. Fails
+# unless exactly one line holds the parked value.
+d442a_unpark() {
+  python3 -c '
+import json, re, sys
+cm = json.load(open(sys.argv[1]))
+ue, n = re.subn(r"(?m)^(\s*start_after_secs:)\s*" + sys.argv[3] + r"\b.*$",
+                r"\g<1> " + sys.argv[2], cm["data"]["ue.yaml"])
+assert n == 1, "the deployed route is not parked at %s (%d lines)" % (sys.argv[3], n)
+cm["data"]["ue.yaml"] = ue
+for k in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
+    cm["metadata"].pop(k, None)
+json.dump(cm, sys.stdout)' "$1" "${ROUTE_START_SECS}" "${PARKED_SECS}"
+}
+
+# d442a_route_s <ue.yaml>: "<hover s> <flight s>" of the route in a UE config.
+d442a_route_s() {
+  python3 -c '
+import math, sys, yaml
+u = yaml.safe_load(open(sys.argv[1]))
+r, p = u["sim_route"], u["sim_position"]
+pts = [(p["x"], p["y"], p["z"])] + [(w["x"], w["y"], w["z"]) for w in r["waypoints"]]
+d = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
+print("%g %g" % (r["start_after_secs"], d / r["speed_mps"]))' "$1"
+}
+
+# d442a_af_window_s <af.yaml>: the AF Job's --window-s.
+d442a_af_window_s() {
+  sed -n 's/.*--window-s \([0-9][0-9]*\).*/\1/p' "$1" | head -1
+}
+
+# The scorer: nextgsim's, beside nextgcore unless D442A_SCORE or NEXTGSIM_DIR
+# says otherwise.
+D442A_SCORE="${D442A_SCORE:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/d442a_score.py}"
+# Every file the scorer reads from a run directory (d442a_score.py's Run),
+# each written by step 7; test-scenario.sh holds the two lists equal.
+# shellcheck disable=SC2034  # read by test-scenario.sh
+D442A_RUN_FILES="senf.log gnb-west.log gnb-east.log ue.log af.log amf.log truth.jsonl af-notifies.jsonl af.jsonl sen2 metrics.prom run.json config"
+
+# d442a_score_args <mode> <variant>: the scorer's arm for this run, as its
+# arguments on stdout; fails on a run that has no arm.
+d442a_score_args() {
+  case "$1+$2" in
+    honest+) echo "--arm story" ;;
+    honest+biased) echo "--arm biased" ;;
+    honest+overconfident) echo "--arm overconfident" ;;
+    off+) echo "--arm off --off-side both" ;;
+    *) return 1 ;;
+  esac
+}
+
+# d442a_scorer_ok <scorer>: it is there and reads C5b2c's validation lines and
+# the off arm's sides; an older scorer would refuse every run.
+d442a_scorer_ok() {
+  [[ -f "$1" ]] || { echo "no scorer at $1 (nextgsim checked out beside nextgcore, or D442A_SCORE)"; return 1; }
+  if ! grep -q 'SENF validation-prediction' "$1" || ! grep -q -- '--off-side' "$1"; then
+    echo "$1 predates C5b2c's validation-prediction line or the off sides"; return 1
+  fi
+}
+
+# d442a_score <mode> <variant> <run dir>: the scorer's verdict on the run.
+d442a_score() {
+  local args
+  args="$(d442a_score_args "$1" "$2")" || { echo "no scorer arm for mode=$1 variant=${2:-none}"; return 2; }
+  # shellcheck disable=SC2086  # the arguments are words
+  python3 -I "${D442A_SCORE}" ${args} --dir "$3"
+}
+
+# d442a_run_json <scorer args> <west gnb.yaml> <east gnb.yaml> <ue_up_ms>: the
+# run's facts for the scorer, on stdout: the arm, sen2.seed, the UE's start,
+# the host, and each gNB's deployed sim_position as `sim_positions` (the
+# scorer's frame check compares each SEN2 setup's position with it). Fails
+# when a config has no whole-metre sim_position.
+d442a_run_json() {
+  python3 -c '
+import json, os, sys, yaml
+args, west, east, ue_up = sys.argv[1:5]
+cfg = {"west": yaml.safe_load(open(west)), "east": yaml.safe_load(open(east))}
+pos = {}
+for sene, c in cfg.items():
+    p = c["sim_position"]
+    pos[sene] = [p["x"], p["y"], p["z"]]
+    assert all(isinstance(v, int) for v in pos[sene]), "gnb-%s sim_position %r" % (sene, p)
+json.dump({"arm": args.split()[1], "seed": cfg["west"]["sen2"].get("seed"), "ue_up_ms": int(ue_up),
+           "sim_positions": pos, "cpus": os.cpu_count(),
+           "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}, sys.stdout)' "$@"
+}
+
+# The relay's restart point: the AF copy's complete lines, a partial last line
+# cut first (the AF reads complete lines only, and a restart from line n+1
+# would otherwise glue two points together).
+# shellcheck disable=SC2016  # expanded in the AF's shell, not here
+D442A_AF_TRIM='f=/truth/truth.jsonl; [ -e "$f" ] || : > "$f"; n=$(($(wc -l < "$f"))); if [ -n "$(tail -c 1 "$f")" ]; then head -n "$n" "$f" > /tmp/truth.cut && cat /tmp/truth.cut > "$f"; fi; echo "$n"'
+
+[[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
+
+: "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
+VARIANT="${DEMO_VARIANT:-}"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+mkdir -p "${S}"
+NR_CLI=/opt/d442a/nr-cli
+RELAY_PID=""
+RELAY_DROPS=0
+UE_POD=""
+AF_POD=""
+
+say() { printf '[scenario] %s\n' "$*"; }
+die() { printf '[scenario] FAIL: %s\n' "$*"; echo "FAIL: $*" >>"${S}/scenario-fail.txt"; capture; exit 1; }
+# wait_for <seconds> <command...>: poll until the command succeeds, watching
+# the relay while it runs.
+wait_for() {
+  local t="$1"; shift
+  local end=$(( $(date +%s) + t ))
+  until "$@" >/dev/null 2>&1; do
+    relay_watch
+    [[ $(date +%s) -ge ${end} ]] && return 1
+    sleep 2
+  done
+}
+# The Running, not-terminating pod with this app.kubernetes.io/name.
+pod_of() {
+  "${K[@]}" get pods -l "app.kubernetes.io/name=$1" \
+    -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' \
+    2>/dev/null | awk 'NF == 1 { print $1; exit }'
+}
+logs_of() { "${K[@]}" logs "$1" -c "$2" --timestamps 2>/dev/null; }
+# Through a file, never `logs | grep -q` (a SIGPIPE under pipefail).
+# shellcheck disable=SC2329  # called through wait_for
+grep_log() {
+  local f="${S}/.grep_log.tmp"
+  logs_of "$1" "$2" >"${f}"
+  grep -qE -- "$3" "${f}"
+  local rc=$?
+  rm -f "${f}"
+  return "${rc}"
+}
+cm_key() { "${K[@]}" get configmap "$1" -o "jsonpath={.data.${2//./\\.}}"; }
+yq_get() {   # <file> <python expression on d>
+  python3 -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
+}
+
+relay_start() {   # <first line to send>
+  ( "${K[@]}" exec "${UE_POD}" -c ue -- tail -n "+$1" -F "${TRUTH}" 2>>"${S}/relay.err" \
+      | "${K[@]}" exec -i "${AF_POD}" -c af -- sh -c 'cat >> /truth/truth.jsonl' 2>>"${S}/relay.err" ) &
+  RELAY_PID=$!
+  echo "$(date -u +%FT%TZ) start from line $1 pid ${RELAY_PID}" >>"${S}/relay.txt"
+}
+relay_stop() {
+  [[ -n "${RELAY_PID}" ]] || return 0
+  pkill -P "${RELAY_PID}" 2>/dev/null
+  kill "${RELAY_PID}" 2>/dev/null
+  wait "${RELAY_PID}" 2>/dev/null
+  echo "$(date -u +%FT%TZ) stopped (drops ${RELAY_DROPS})" >>"${S}/relay.txt"
+  RELAY_PID=""
+}
+relay_watch() {
+  [[ -n "${RELAY_PID}" ]] || return 0
+  kill -0 "${RELAY_PID}" 2>/dev/null && return 0
+  RELAY_DROPS=$((RELAY_DROPS + 1))
+  RELAY_PID=""
+  echo "$(date -u +%FT%TZ) dropped (${RELAY_DROPS})" >>"${S}/relay.txt"
+  [[ ${RELAY_DROPS} -ge 2 ]] && die "the truth relay dropped twice (relay.txt, relay.err)"
+  local n
+  n="$("${K[@]}" exec "${AF_POD}" -c af -- sh -c "${D442A_AF_TRIM}" 2>/dev/null | tr -d '\r')"
+  [[ "${n}" =~ ^[0-9]+$ ]] || die "the truth relay dropped and the AF's copy cannot be read"
+  say "the truth relay dropped; restarting it from line $((n + 1))"
+  relay_start $((n + 1))
+}
+trap 'relay_stop' EXIT
+
+CAPTURED=false
+capture() {
+  [[ "${CAPTURED}" == true ]] && return
+  CAPTURED=true
+  relay_stop
+  local p
+  # Each file by name: test-scenario.sh finds every file the scorer reads here.
+  p="$(pod_of senf)"; [[ -n "${p}" ]] && logs_of "${p}" senf >"${S}/senf.log"
+  p="$(pod_of nrf)"; [[ -n "${p}" ]] && logs_of "${p}" nrf >"${S}/nrf.log"
+  p="$(pod_of amf)"; [[ -n "${p}" ]] && logs_of "${p}" amf >"${S}/amf.log"
+  p="$(pod_of gnb)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-west.log"
+  p="$(pod_of gnb-east)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-east.log"
+  [[ -n "${UE_POD}" ]] || UE_POD="$(pod_of ue)"
+  [[ -n "${UE_POD}" ]] && logs_of "${UE_POD}" ue >"${S}/ue.log"
+  [[ -n "${AF_POD}" ]] && "${K[@]}" logs "${AF_POD}" -c af --timestamps >"${S}/af.log" 2>/dev/null
+}
+
+SCORE_ARGS="$(d442a_score_args "${DEMO_MODE}" "${VARIANT}")" \
+  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident] or off)"; exit 1; }
+why="$(d442a_scorer_ok "${D442A_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
+say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}, scored ${SCORE_ARGS} by ${D442A_SCORE}"
+
+# The deployed configs: each gNB's identity and JWK directory, the UE's truth log.
+for k in gnb.yaml gnb-east.yaml ue.yaml; do cm_key nextgsim-configs "${k}" >"${S}/deployed-${k}" || die "cannot read nextgsim-configs ${k}"; done
+TRUTH="$(yq_get "${S}/deployed-ue.yaml" 'd["sim_truth_log"]')" || die "no sim_truth_log in the deployed ue.yaml"
+
+# --- 1. the gNBs' CCA keys and their SEN2 setups ---------------------------------
+GNB_WEST="$(pod_of gnb)"; GNB_EAST="$(pod_of gnb-east)"
+[[ -n "${GNB_WEST}" && -n "${GNB_EAST}" ]] || die "a gNB pod is missing (west '${GNB_WEST}', east '${GNB_EAST}')"
+# SEN2 is base behaviour (#713): the off arm's gNBs set up as well.
+from_file=()
+for g in west east; do
+  pod="${GNB_WEST}"; cfg="${S}/deployed-gnb.yaml"
+  [[ "${g}" == east ]] && { pod="${GNB_EAST}"; cfg="${S}/deployed-gnb-east.yaml"; }
+  id="$(yq_get "${cfg}" 'd["sen2"]["nf_instance_id"]')" || die "no sen2.nf_instance_id for ${g}"
+  dir="$(yq_get "${cfg}" 'd["sen2"]["cca_public_jwk_dir"]')" || die "no sen2.cca_public_jwk_dir for ${g}"
+  wait_for 180 "${K[@]}" exec "${pod}" -c gnb -- test -s "${dir}/${id}.jwk" \
+    || die "gNB ${g} published no CCA JWK at ${dir}/${id}.jwk within 180 s"
+  "${K[@]}" exec "${pod}" -c gnb -- cat "${dir}/${id}.jwk" >"${S}/${id}.jwk" 2>/dev/null
+  grep -q 'PRIVATE' "${S}/${id}.jwk" && die "gNB ${g}'s published JWK holds private material"
+  from_file+=(--from-file="${id}.jwk=${S}/${id}.jwk")
+  echo "${g} ${id}" >>"${S}/gnb-ids.txt"
+done
+"${K[@]}" create configmap d442a-cca-trusted "${from_file[@]}" --dry-run=client -o yaml \
+  | "${K[@]}" replace -f - >/dev/null || die "cannot write the NRF's trust store d442a-cca-trusted"
+say "both gNBs' JWKs are in the NRF's trust store; waiting for the kubelet sync"
+NRF_POD="$(pod_of nrf)"
+while read -r g id; do
+  wait_for 120 "${K[@]}" exec "${NRF_POD}" -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
+    || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
+done <"${S}/gnb-ids.txt"
+# No restart: each gNB retries its setup (and its token) on its backoff.
+wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
+wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
+SENF_POD="$(pod_of senf)"
+wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
+
+# --- 2. the AF -------------------------------------------------------------------
+"${K[@]}" patch job af --type=merge -p '{"spec":{"suspend":false}}' >/dev/null || die "cannot unsuspend the AF Job"
+wait_for 120 sh -c "[ -n \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
+  || die "the AF pod never ran"
+AF_POD="$(pod_of af)"
+wait_for 90 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=periodic' || die "the AF's S-P Subscribe never succeeded"
+wait_for 30 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=event' || die "the AF's S-E Subscribe never succeeded"
+T_SUB="$(date +%s)"
+say "AF subscribed at $(date -u +%FT%TZ)"
+
+# --- 3. the variant ----------------------------------------------------------------
+if [[ -n "${VARIANT}" ]]; then
+  node="$("${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
+  [[ -n "${node}" ]] || die "nr-cli --dump lists no node in gnb-east"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "demo ${KEY} set mode=${VARIANT}" >"${S}/variant-set.txt" 2>&1 \
+    || die "nr-cli could not set ${VARIANT} on gnb-east ($(tr '\n' ' ' <"${S}/variant-set.txt"))"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "demo ${KEY} show" >"${S}/variant-show.txt" 2>&1
+  grep -q "${VARIANT}" "${S}/variant-show.txt" || die "gnb-east does not show mode ${VARIANT} ($(tr '\n' ' ' <"${S}/variant-show.txt"))"
+  say "gnb-east set to ${VARIANT}"
+fi
+
+# --- 4. unpark the route, restart the UE -----------------------------------------------
+say "unparking the route (start_after_secs ${ROUTE_START_SECS}) and restarting the UE"
+"${K[@]}" get configmap nextgsim-configs -o json >"${S}/nextgsim-configs.json" || die "cannot read nextgsim-configs"
+d442a_unpark "${S}/nextgsim-configs.json" >"${S}/nextgsim-configs-unparked.json" || die "cannot unpark the route"
+"${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die "cannot replace nextgsim-configs"
+UE_UP_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+"${K[@]}" rollout restart deployment/ue >/dev/null
+"${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
+for _ in $(seq 1 30); do
+  UE_POD="$(pod_of ue)"
+  [[ -n "${UE_POD}" ]] && [[ "$("${K[@]}" get pods -l app.kubernetes.io/name=ue --no-headers 2>/dev/null | wc -l)" -eq 1 ]] && break
+  sleep 2
+done
+[[ -n "${UE_POD}" ]] || die "no restarted UE pod"
+wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"
+T_UE="$(date +%s)"
+echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${RESTART_BUDGET_S}" >"${S}/scenario-times.txt"
+[[ $((T_UE - T_SUB)) -le ${RESTART_BUDGET_S} ]] \
+  || die "the UE started $((T_UE - T_SUB)) s after the subscription (budget ${RESTART_BUDGET_S} s): the flight would leave the sensing window"
+say "UE pod ${UE_POD}, $((T_UE - T_SUB)) s after the subscription"
+
+# --- 5. the truth relay ------------------------------------------------------------------
+relay_start 1
+
+# --- 6. the flight, and the AF's end ------------------------------------------------------
+wait_for 60 grep_log "${UE_POD}" ue 'Simulated motion started' || say "no 'Simulated motion started' yet (analyze.py decides)"
+END_AT=$(( T_UE + CAPTURE_END_S ))
+while [[ $(date +%s) -lt ${END_AT} ]]; do relay_watch; sleep 2; done
+say "the capture window (${CAPTURE_END_S} s from the UE's start) is over"
+WINDOW_S="$(d442a_af_window_s "${HERE}/af.yaml")"
+left=$(( T_SUB + WINDOW_S + AF_END_GRACE_S - $(date +%s) ))
+[[ ${left} -lt 1 ]] && left=1
+wait_for "${left}" "${K[@]}" exec "${AF_POD}" -c af -- test -s /out/exit || say "the AF had not ended by its window plus ${AF_END_GRACE_S} s (analyze.py decides)"
+
+# --- 7. artefacts, release, verdict -----------------------------------------------------
+relay_stop
+"${K[@]}" exec "${UE_POD}" -c ue -- cat "${TRUTH}" >"${S}/truth.jsonl" 2>/dev/null
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /truth/truth.jsonl 2>/dev/null' >"${S}/truth-af.jsonl"
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af.jsonl 2>/dev/null' >"${S}/af.jsonl"
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af-notifies.jsonl 2>/dev/null' >"${S}/af-notifies.jsonl"
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/exit 2>/dev/null' >"${S}/af-exit"
+"${K[@]}" exec "${AF_POD}" -c af -- touch /out/.collected >/dev/null 2>&1
+SENF_POD="$(pod_of senf)"
+mkdir -p "${S}/sen2" "${S}/config"
+if [[ -n "${SENF_POD}" ]]; then
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2.jsonl"
+  # The capture rotates to sen2.jsonl.1 (capture.rs, two files): the older half
+  # as sen2-1.jsonl, which the scorer's sorted sen2/*.jsonl reads first.
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl.1 2>/dev/null' >"${S}/sen2/sen2-1.jsonl"
+  [[ -s "${S}/sen2/sen2-1.jsonl" ]] || rm -f "${S}/sen2/sen2-1.jsonl"
+  # /metrics, from inside the pod; a failed scrape leaves no metrics.prom,
+  # which the scorer reports as a harness error.
+  if "${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics >"${S}/metrics.prom.tmp" 2>/dev/null; then
+    mv "${S}/metrics.prom.tmp" "${S}/metrics.prom"
+  else
+    rm -f "${S}/metrics.prom.tmp"; say "senf metrics: not scraped"
+  fi
+fi
+cp "${S}/deployed-gnb.yaml" "${S}/config/gnb-west.yaml"
+cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
+d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" >"${S}/run.json" \
+  || { rm -f "${S}/run.json"; say "run.json not written: the scorer falls back to the UE's log and its own gNB positions"; }
+for g in west east; do
+  pod="${GNB_WEST}"; [[ "${g}" == east ]] && pod="${GNB_EAST}"
+  node="$("${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
+  [[ -n "${node}" ]] && "${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" "${node}" --exec sen2-status >"${S}/sen2-status-${g}.txt" 2>&1
+done
+echo "relay_drops ${RELAY_DROPS}" >>"${S}/scenario-times.txt"
+capture
+wait_for 60 sh -c "[ -z \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
+  || say "the AF pod is still running after its release"
+"${K[@]}" delete job af --wait=false >/dev/null 2>&1
+d442a_score "${DEMO_MODE}" "${VARIANT}" "${S}" >"${S}/score.txt" 2>&1
+score_rc=$?
+cat "${S}/score.txt"
+[[ -f "${S}/phases.txt" ]] && cat "${S}/phases.txt"
+python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" | tee "${S}/analyze.txt"
+analyze_rc="${PIPESTATUS[0]}"
+say "scorer rc ${score_rc} (${SCORE_ARGS}), k8s checks rc ${analyze_rc}"
+[[ "${score_rc}" == 0 ]] || exit "${score_rc}"
+exit "${analyze_rc}"
