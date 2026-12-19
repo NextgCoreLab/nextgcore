@@ -10,7 +10,7 @@
 //!   [43.5, 130) s, the plan's active sets; C5's selection decides them at
 //!   run time;
 //! - the SenE positions are west (0, 22, 10) and east (120, −22, 10), in whole
-//!   metres as the demo's configs give them (team-lead, 2026-12-19), with
+//!   metres as the demo's configs give them (since C4a3), with
 //!   R = 90 m.
 //!
 //! **Each replay:**

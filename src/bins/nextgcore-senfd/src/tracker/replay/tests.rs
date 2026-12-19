@@ -247,8 +247,8 @@ fn echo_source_velocity_window_and_timeout() {
     assert!(src.scene_at(T0 + 5_001 + SOURCE_TIMEOUT_MS).is_empty());
 }
 
-/// The SenEs stand where the demo's configs put them, in whole metres
-/// (team-lead, 2026-12-19); the calibrations hold for these positions.
+/// The SenEs stand where the demo's configs put them, in whole metres;
+/// the calibrations hold for these positions.
 #[test]
 fn story_senes_are_the_demo_positions() {
     let at: Vec<(String, V3)> = story_senes()
@@ -614,7 +614,7 @@ fn live(mut cfg: ReplayConfig) -> ReplayConfig {
     cfg
 }
 
-/// The control arms' signatures at the live period (team-lead, 2026-12-19),
+/// The control arms' signatures at the live period,
 /// which the demo's checks (S3's scorer, C8's analyzer) must expect; `honest`
 /// ran on the same period.
 /// - `biased` gnb-east: still one Object Id; the {east} phase's horizontal
@@ -648,8 +648,8 @@ fn live_period_smoke() {
     eprintln!("live honest smoke: {}", honest.summary());
     // At 100 ms a few honest replays split the drone (2 in 10 000 in
     // `calibration_live`, 1 of these 100): a track is deleted after
-    // `max_misses` reports, 0.4 s here against 4 s at 1 s (#2504, kept for
-    // the demo by team-lead's decision of 2026-12-19). So this smoke
+    // `max_misses` reports, 0.4 s here against 4 s at 1 s (#2504; kept for
+    // the demo, since a longer count doubles the ghosts). So this smoke
     // allows one, and leaves M to the calibration (a split's second Object Id
     // counts as a truth-matched ghost).
     assert!(
@@ -746,7 +746,7 @@ fn the_replay_tags_each_update_with_its_detection_kind() {
     }
 }
 
-/// What the wider gate costs (team-lead, 2026-12-19): how often the drone's
+/// What the wider gate costs: how often the drone's
 /// track took a ghost or a false alarm instead of a target detection, and
 /// the ghost tracks, at gate 25 and 64, for honest, `one-of-one` and a
 /// ghost-heavy model (ghost rate 0.5, one false alarm per period). Run in

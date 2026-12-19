@@ -1,5 +1,5 @@
 //! A mirror of the gNB's seeded detection stage, `nextgsim-isac`
-//! `DetectionStage` (nextgsim#713, #469 S2; builder-663's
+//! `DetectionStage` (nextgsim#713, #469 S2; the S2 design note
 //! `specs/sensing-469-s2-gnb-sene.md` §6), and of the gNB's SEN2 encoding of
 //! its output.
 //!
@@ -77,8 +77,8 @@ impl Model {
     ///   3.5 GHz;
     /// - Pd 0.98 and a false-alarm rate of 0.02 per period (the gNB's
     ///   defaults);
-    /// - ghosts at 0.05 per target detection and 4.0 m (agreed with
-    ///   builder-663 for S2b's d442a config).
+    /// - ghosts at 0.05 per target detection and 4.0 m (the values S2b's
+    ///   d442a config uses).
     pub fn d442a(max_range_m: f64) -> Self {
         let carrier_hz = 3.5e9;
         Self {

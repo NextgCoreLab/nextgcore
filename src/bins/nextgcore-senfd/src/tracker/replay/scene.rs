@@ -1,4 +1,4 @@
-//! A mirror of the gNB's S2b scene source (builder-663, 2026-12-18), for one
+//! A mirror of the gNB's S2b scene source (nextgsim#469 S2b), for one
 //! drone. The gNB never sees the UE's true position: it sees the RLS
 //! heartbeat's `SimCoord`, the position rounded to whole metres per axis.
 //!
