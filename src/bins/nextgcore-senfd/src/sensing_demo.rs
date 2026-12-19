@@ -6,9 +6,10 @@
 //! SEN2 and the NRF registration are platform code (#2438) and run in every
 //! build.
 //!
-//! In this skeleton (C3a) the modes are accepted and announced (banner, the
-//! `nextg_demo_enabled` series), and nothing reads them yet: the tracker and
-//! selection that act on them are C4 and C5 of the plan.
+//! The modes are accepted and announced (banner, the `nextg_demo_enabled`
+//! series). `static-selection` turns SenE selection's re-selection off
+//! (`main`'s `selection_mode`, nextgsim#469 C5); the tracker's modes are read
+//! as C4 of the plan lands them.
 
 /// The demo's key under `demo:`.
 pub const DEMO_KEY: &str = "d442a-senf-tracking";

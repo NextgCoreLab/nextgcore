@@ -6,12 +6,16 @@
 //! - `POST /sen2/v0/setup` (§3) creates or replaces the SenE's session.
 //! - `POST /sen2/v0/reports` (§4) carries its detections, or a poll.
 //! - Every `200` carries the directive (§5): `ACTIVE` while some Nsenf
-//!   subscription's sensing time window is open ([`Wanted`]), `IDLE`
-//!   otherwise. Each change is sent once as an `ACTIVATE` or `DEACTIVATE`
+//!   subscription's sensing time window is open ([`Wanted`]) **and** SenE
+//!   selection keeps this SenE ([`crate::selection`], TS 23.137 §5.2.2),
+//!   `IDLE` otherwise. With no window open every SenE is `IDLE`, as before
+//!   selection. Each change is sent once as an `ACTIVATE` or `DEACTIVATE`
 //!   command, in the answer to the SenE's next request; `state` and
 //!   `reportPeriodMs` are authoritative, so a lost answer costs nothing.
-//!   Every SenE is activated: choosing the SenEs that cover a subscription's
-//!   area is SenE selection (TS 23.137 §5.2.2), a later step of the plan.
+//! - Selection runs once a tick ([`Sen2::select`]): every SenE until a track
+//!   is confirmed, then the SenEs the tracked objects need, each change logged
+//!   as `SENF selection active=<old>-><new> obj=<o> reason=<r>`. The demo's
+//!   `static-selection` mode keeps every SenE.
 //! - A request is checked in the §4.4 order ([`crate::sen2_check`] for the
 //!   stateless steps) and a refused one changes no session state: no `seq` is
 //!   consumed and the session's idle timer does not restart. It does spend a
@@ -21,18 +25,20 @@
 //!   Detections that arrive while the session is `IDLE` are dropped and
 //!   counted, and `tracks` are always ignored (§4.3).
 //!
-//! **Lock order.** `Sen2.state` → `Nsenf.subs` → `Tracking.inner`: the
-//! directive asks Nsenf ([`Wanted`]) while the SEN2 state is locked, and a
-//! report reaches the tracker only after the SEN2 lock is released.
+//! **Lock order.** `Sen2.state` → `Nsenf.subs` → `Tracking.inner` → the
+//! published active set: the directive asks Nsenf ([`Wanted`]) while the SEN2
+//! state is locked, selection reads the tracker's objects there, and a report
+//! reaches the tracker only after the SEN2 lock is released.
 
 use crate::capture::Capture;
 use crate::lock_order;
 use crate::notify::Warned;
 use crate::nsenf::Clock;
 use crate::refusals::Refusals;
+use crate::selection::{ActiveSet, Mode, Reason, Selection, Target};
 use crate::sen2_check::{self, Refusal};
 use crate::tracker::SenE;
-use crate::tracking::Tracking;
+use crate::tracking::{self, Tracking};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_method_not_allowed;
 use serde_json::{json, Value};
@@ -194,6 +200,7 @@ impl Bucket {
 struct State {
     sessions: HashMap<String, Session>,
     buckets: HashMap<String, Bucket>,
+    selection: Selection,
 }
 
 pub struct Sen2 {
@@ -213,6 +220,10 @@ pub struct Sen2 {
     tracking: Arc<Tracking>,
     /// The demo's SEN2 capture, when `main` opened one.
     capture: Option<Arc<Capture>>,
+    /// The active set as last decided, for readers outside the SEN2 lock.
+    active_set: Arc<ActiveSet>,
+    /// Selection changes, by [`Reason`] (in [`Reason::ALL`] order).
+    transitions: [AtomicU64; 5],
 }
 
 impl Sen2 {
@@ -238,6 +249,62 @@ impl Sen2 {
             replaced: Mutex::default(),
             tracking,
             capture: None,
+            active_set: Arc::default(),
+            transitions: Default::default(),
+        }
+    }
+
+    /// Select SenEs in `mode` (`main`: [`Mode::Static`] for the demo's
+    /// `static-selection`, [`Mode::Dynamic`] otherwise).
+    pub fn with_selection_mode(mut self, mode: Mode) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .selection = Selection::new(mode, Vec::new());
+        self
+    }
+
+    /// The published active set (validation's phase, nextgsim#469 C5b2c).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn active_set(&self) -> Arc<ActiveSet> {
+        self.active_set.clone()
+    }
+
+    /// SenE selection (TS 23.137 §5.2.2, [`crate::selection`]), once a tick:
+    /// the live sessions' SenEs and the tracker's confirmed objects decide
+    /// which SenEs are told `ACTIVE` at their next request.
+    pub fn select(&self) {
+        let now = (self.clock)();
+        let t_ms = tracking::clock_ms(now);
+        let mut st = self.state();
+        let senes: Vec<SenE> = st
+            .sessions
+            .values()
+            .filter(|s| !s.expired(now))
+            .map(|s| s.sene.clone())
+            .collect();
+        let mut changes = st.selection.set_senes(senes);
+        // Sen2.state → Tracking.inner, in the order.
+        let targets: Vec<Target> = self
+            .tracking
+            .objects(t_ms)
+            .into_iter()
+            .map(|o| Target {
+                object_id: o.object_id,
+                position_enu_m: o.position_enu_m,
+                velocity_enu_mps: o.velocity_enu_mps,
+            })
+            .collect();
+        changes.extend(st.selection.update(t_ms, &targets));
+        // Sen2.state → the published set (a leaf), so sets publish in the
+        // order they were decided.
+        self.active_set.set(st.selection.active_set());
+        drop(st);
+        for c in &changes {
+            if let Some(i) = Reason::ALL.iter().position(|r| *r == c.reason) {
+                self.transitions[i].fetch_add(1, Ordering::Relaxed);
+            }
+            log::info!("SENF selection {}", c.line());
         }
     }
 
@@ -364,8 +431,8 @@ impl Sen2 {
 
     /// The directive for `s` at `now_ms` (§5.1), sending a command when the
     /// SenF's decision differs from what the SenE was last told.
-    fn directive(&self, s: &mut Session, now_ms: i64) -> Value {
-        let want = (self.wanted)(now_ms);
+    fn directive(&self, s: &mut Session, now_ms: i64, selected: bool) -> Value {
+        let want = (self.wanted)(now_ms) && selected;
         let mut commands = Vec::new();
         if want != s.active {
             s.active = want;
@@ -447,7 +514,8 @@ impl Sen2 {
             active: false,
             accepted: BTreeSet::new(),
         };
-        let directive = self.directive(&mut session, now);
+        let selected = st.selection.selects(id);
+        let directive = self.directive(&mut session, now, selected);
         st.sessions.insert(id.to_string(), session);
         drop(st);
         self.capture(now, "setup", &body, &directive);
@@ -463,6 +531,7 @@ impl Sen2 {
         let mut st = self.state();
         self.expire(&mut st, now);
         self.rate(&mut st, id, now)?;
+        let selected = st.selection.selects(id);
         let s = st.sessions.get_mut(id).ok_or_else(|| {
             Refusal::new(
                 409,
@@ -485,7 +554,7 @@ impl Sen2 {
         }
         s.last_ms = now;
         let was_active = s.active;
-        let directive = self.directive(s, now);
+        let directive = self.directive(s, now, selected);
         let active = (was_active && s.active).then(|| s.sene.clone());
         drop(st);
         let n = msg.detections.len() as u64;
@@ -581,6 +650,19 @@ impl Sen2 {
              senf_sen2_detections_total {}",
             self.detections.load(Ordering::Relaxed)
         );
+        let _ = writeln!(
+            out,
+            "# HELP senf_selection_transitions_total SenE selection changes, by reason.\n\
+             # TYPE senf_selection_transitions_total counter"
+        );
+        for (r, v) in Reason::ALL.iter().zip(&self.transitions) {
+            let _ = writeln!(
+                out,
+                "senf_selection_transitions_total{{reason=\"{}\"}} {}",
+                r.as_str(),
+                v.load(Ordering::Relaxed)
+            );
+        }
         self.refusals.render(
             out,
             "senf_sen2_rejected_total",
@@ -610,6 +692,10 @@ mod tests {
     }
 
     fn rig_with(allowed: Option<HashSet<String>>) -> Rig {
+        rig_mode(allowed, Mode::Dynamic)
+    }
+
+    fn rig_mode(allowed: Option<HashSet<String>>, mode: Mode) -> Rig {
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let want = Arc::new(AtomicBool::new(false));
         let (n, w) = (now.clone(), want.clone());
@@ -624,7 +710,8 @@ mod tests {
             Arc::new(move |_| w.load(Ordering::SeqCst)),
             allowed,
             tracking.clone(),
-        );
+        )
+        .with_selection_mode(mode);
         Rig {
             sen2,
             now,
@@ -1342,5 +1429,161 @@ mod tests {
         ] {
             assert!(r.sen2.handle(&SbiRequest::post(path)).is_none(), "{path}");
         }
+    }
+
+    /// Set up `id` at (`e`, 0, 10) with the fixture's range (90 m).
+    fn set_up_at(r: &Rig, id: &str, e: f64) -> Value {
+        let mut v = fixture("setup-request.json");
+        v["seneId"] = json!(id);
+        v["positionEnuM"]["e"] = json!(e);
+        ok(&r.setup(&v))
+    }
+
+    /// A poll from `id` at `seq`, stamped now.
+    fn poll(r: &Rig, id: &str, seq: u64) -> Value {
+        let mut v = report(seq, 0);
+        v["seneId"] = json!(id);
+        v["tMs"] = json!(r.now.load(Ordering::SeqCst));
+        ok(&r.report(&v))
+    }
+
+    /// `gnb-west` (ACTIVE) sees the fixture's still target four times; the
+    /// tracker confirms it as Object Id 1, about 63 m from `gnb-west`.
+    fn confirm_from_west(r: &Rig) {
+        let target = fixture("report.json")["detections"][0].clone();
+        let start = r.now.load(Ordering::SeqCst);
+        for seq in 0..4u64 {
+            let now = start + seq as i64 * ACTIVE_PERIOD_MS as i64;
+            r.now.store(now, Ordering::SeqCst);
+            let mut v = report(seq, 0);
+            v["tMs"] = json!(now);
+            v["detections"] = json!([target]);
+            ok(&r.report(&v));
+            r.tracking.tick();
+            r.now.store(now + 200, Ordering::SeqCst);
+            r.tracking.tick();
+        }
+        let t = crate::tracking::clock_ms(r.now.load(Ordering::SeqCst));
+        assert_eq!(r.tracking.objects(t).len(), 1, "confirmed");
+    }
+
+    fn transitions(r: &Rig, reason: &str) -> u64 {
+        let m = r.metrics();
+        let key = format!("senf_selection_transitions_total{{reason=\"{reason}\"}} ");
+        m.lines()
+            .find_map(|l| l.strip_prefix(key.as_str()))
+            .unwrap_or_else(|| panic!("{key}: {m}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// nextgsim#469 C5b2a: every SenE is ACTIVE while senfd searches; once
+    /// the tracker confirms an object, only the SenEs it needs stay ACTIVE and
+    /// the others get one `DEACTIVATE`. The change is counted and published.
+    #[test]
+    fn a_confirmed_track_keeps_only_the_senes_it_needs_469() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        for reason in Reason::ALL {
+            assert_eq!(transitions(&r, reason.as_str()), 0, "{reason:?}");
+        }
+        assert_eq!(set_up_at(&r, "gnb-west", -60.0)["state"], "ACTIVE");
+        assert_eq!(set_up_at(&r, "gnb-far", 400.0)["state"], "ACTIVE");
+        r.sen2.select();
+        assert_eq!(r.sen2.active_set().get(), "{gnb-west,gnb-far}");
+        assert_eq!(transitions(&r, "track-confirmed"), 0, "no object yet");
+        confirm_from_west(&r);
+        r.sen2.select();
+        assert_eq!(r.sen2.active_set().get(), "{gnb-west}");
+        assert_eq!(transitions(&r, "track-confirmed"), 1);
+        assert_eq!(poll(&r, "gnb-far", 0), fixture("directive-deactivate.json"));
+        assert_eq!(poll(&r, "gnb-far", 1)["state"], "IDLE");
+        let west = poll(&r, "gnb-west", 10);
+        assert_eq!(
+            (&west["state"], &west["commands"]),
+            (&json!("ACTIVE"), &json!([]))
+        );
+        // Nothing changed: the next tick decides nothing.
+        r.sen2.select();
+        assert_eq!(transitions(&r, "track-confirmed"), 1);
+        // No window open: every SenE IDLE, the selected one too.
+        r.want.store(false, Ordering::SeqCst);
+        assert_eq!(
+            poll(&r, "gnb-west", 11),
+            fixture("directive-deactivate.json")
+        );
+    }
+
+    /// A SenE that sets up while a track is confirmed is IDLE until selection
+    /// takes it: at once for one the object needs, never for a far one.
+    #[test]
+    fn a_sene_set_up_while_tracking_waits_for_selection_469() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        set_up(&r);
+        confirm_from_west(&r);
+        r.sen2.select();
+        assert_eq!(
+            set_up_at(&r, "gnb-near", -40.0),
+            fixture("setup-response-idle.json")
+        );
+        assert_eq!(set_up_at(&r, "gnb-far", 400.0)["state"], "IDLE");
+        r.sen2.select();
+        assert_eq!(r.sen2.active_set().get(), "{gnb-west,gnb-near}");
+        assert_eq!(transitions(&r, "predicted-entry"), 1);
+        assert_eq!(poll(&r, "gnb-near", 0), fixture("directive-activate.json"));
+        assert_eq!(poll(&r, "gnb-far", 0)["state"], "IDLE");
+    }
+
+    /// The only active SenE's session expiring is `sene-lost` and restarts
+    /// the search: the SenE left is told `ACTIVATE`.
+    #[test]
+    fn the_last_active_sene_expiring_restarts_the_search_469() {
+        let r = rig();
+        r.want.store(true, Ordering::SeqCst);
+        set_up(&r);
+        set_up_at(&r, "gnb-far", 400.0);
+        confirm_from_west(&r);
+        r.sen2.select();
+        assert_eq!(poll(&r, "gnb-far", 0)["state"], "IDLE");
+        // gnb-far polls; gnb-west goes silent past its idle expiry.
+        r.advance(9_000);
+        poll(&r, "gnb-far", 1);
+        r.advance(1_500);
+        r.sen2.select();
+        assert_eq!(transitions(&r, "sene-lost"), 1);
+        assert_eq!(r.sen2.active_set().get(), "{gnb-far}");
+        assert_eq!(poll(&r, "gnb-far", 2), fixture("directive-activate.json"));
+    }
+
+    /// The demo's `static-selection`: a confirmed track deselects nothing.
+    #[test]
+    fn static_selection_keeps_every_sene_active_469() {
+        let r = rig_mode(None, Mode::Static);
+        r.want.store(true, Ordering::SeqCst);
+        set_up(&r);
+        set_up_at(&r, "gnb-far", 400.0);
+        confirm_from_west(&r);
+        r.sen2.select();
+        assert_eq!(r.sen2.active_set().get(), "{gnb-west,gnb-far}");
+        let far = poll(&r, "gnb-far", 0);
+        assert_eq!(
+            (&far["state"], &far["commands"]),
+            (&json!("ACTIVE"), &json!([]))
+        );
+        for reason in Reason::ALL {
+            assert_eq!(transitions(&r, reason.as_str()), 0, "{reason:?}");
+        }
+    }
+
+    /// Selection reads the tracker under the SEN2 lock, in the order: a
+    /// caller holding the tracker's lock cannot select.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn select_under_the_tracker_lock_panics_469() {
+        let r = rig();
+        let _held = r.tracking.inner();
+        r.sen2.select();
     }
 }

@@ -1,10 +1,14 @@
 //! senfd's lock order, checked in debug builds.
 //!
-//! The three locks that nest are taken in one order only:
-//! [`Rank::Sen2State`] → [`Rank::NsenfSubs`] → [`Rank::Tracking`]. SEN2 asks
-//! Nsenf whether sensing is wanted while holding its state; Nsenf (C4b) may
-//! read the tracker's objects while holding its subscriptions; the tracker's
-//! pipeline calls nothing. A lock taken while one of equal or higher rank is
+//! The locks that nest are taken in one order only:
+//! [`Rank::Sen2State`] → [`Rank::NsenfSubs`] → [`Rank::Tracking`] →
+//! [`Rank::Selection`]. SEN2 asks Nsenf whether sensing is wanted while
+//! holding its state, and reads the tracker's objects there for SenE
+//! selection; Nsenf (C4b) may read the tracker's objects while holding its
+//! subscriptions; the tracker's pipeline calls nothing. The published active
+//! set ([`crate::selection::ActiveSet`]) is a leaf: SEN2 writes it under its
+//! state, validation reads it under Nsenf's subscriptions, and nothing is
+//! taken while it is held. A lock taken while one of equal or higher rank is
 //! held on the same thread is the start of a deadlock: in a debug build (every
 //! test) [`lock`] panics there, naming both, instead of waiting for the race
 //! that would hang. Release builds only lock.
@@ -21,6 +25,7 @@ pub enum Rank {
     Sen2State = 0,
     NsenfSubs = 1,
     Tracking = 2,
+    Selection = 3,
 }
 
 #[cfg(debug_assertions)]
@@ -46,8 +51,8 @@ pub fn lock<T>(m: &Mutex<T>, rank: Rank) -> Ordered<'_, T> {
         let held = h.get();
         assert!(
             held >> (rank as u8) == 0,
-            "lock order: {rank:?} taken while holding {held:#05b} (Sen2State, NsenfSubs, \
-             Tracking from bit 0): see lock_order.rs"
+            "lock order: {rank:?} taken while holding {held:#06b} (Sen2State, NsenfSubs, \
+             Tracking, Selection from bit 0): see lock_order.rs"
         );
         h.set(held | 1 << (rank as u8));
     });
@@ -103,6 +108,36 @@ mod tests {
         let (a, c) = (Mutex::new(()), Mutex::new(()));
         let _t = lock(&c, Rank::Tracking);
         let _s = lock(&a, Rank::Sen2State);
+    }
+
+    #[test]
+    fn the_published_active_set_is_a_leaf_below_every_other_lock_469() {
+        let (a, b, c, d) = (
+            Mutex::new(()),
+            Mutex::new(()),
+            Mutex::new(()),
+            Mutex::new(()),
+        );
+        let _s = lock(&a, Rank::Sen2State);
+        let _n = lock(&b, Rank::NsenfSubs);
+        let _t = lock(&c, Rank::Tracking);
+        let _p = lock(&d, Rank::Selection);
+    }
+
+    #[test]
+    #[should_panic(expected = "lock order: Sen2State taken while holding")]
+    fn sen2_under_the_published_active_set_panics_469() {
+        let (a, d) = (Mutex::new(()), Mutex::new(()));
+        let _p = lock(&d, Rank::Selection);
+        let _s = lock(&a, Rank::Sen2State);
+    }
+
+    #[test]
+    #[should_panic(expected = "lock order: NsenfSubs taken while holding")]
+    fn nsenf_under_the_published_active_set_panics_469() {
+        let (b, d) = (Mutex::new(()), Mutex::new(()));
+        let _p = lock(&d, Rank::Selection);
+        let _n = lock(&b, Rank::NsenfSubs);
     }
 
     #[test]

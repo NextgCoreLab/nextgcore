@@ -115,6 +115,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **senfd: SenE selection drives SEN2** (#2438, part C5b2a of NextgCoreLab/nextgsim#469). A SenE
+  is told `ACTIVE` while an Nsenf sensing window is open **and** SenE selection (TS 23.137 §5.2.2)
+  keeps it; with no window open every SenE is `IDLE`, as before. Every SenE is active until the
+  tracker confirms an object (and again once every track is lost); then a SenE is selected when the
+  object's position 2 s ahead is within its range less 5 m, and deselected when no object is within
+  its range, each SenE holding a change for 2 s. The last active SenE is kept while a track lives.
+  A SenE that sets up while a track is confirmed waits for selection; an active SenE whose session
+  expires leaves the set, and the last one leaving restarts the search. Each change is logged at
+  INFO as `SENF selection active=<old>-><new> obj=<id|-> reason=<track-confirmed|predicted-entry|
+  exit|track-lost|sene-lost>`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
+  active. **Metrics:** `senf_selection_transitions_total{reason}`.
 - **senfd: sensing assistance, the AF's ground truth** (#2438 → PR #2496, part C5a2 of
   NextgCoreLab/nextgsim#469). With demo `d442a-senf-tracking` built and active, the owner of a
   subscription may `POST .../subscriptions/{id}/assistance` with

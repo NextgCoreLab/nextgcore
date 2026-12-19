@@ -18,14 +18,25 @@
 //! west to east (by e, then n, then id), so the story's sets read `{west}`,
 //! `{west,east}`, `{east}` whatever order the SenEs set up in.
 //!
+//! The SenEs are those SEN2 holds a live session for ([`Selection::set_senes`]).
+//! A SenE that sets up while senfd is searching is active at once; one that
+//! sets up while a track is confirmed waits for the select test; an active
+//! SenE whose session expires leaves the set (`reason=sene-lost`), and if it
+//! was the last one the search restarts. A SenE that sets up again under its
+//! `seneId` (a restarted gNB) keeps its place.
+//!
 //! Mode `static-selection` (a demo control) keeps every SenE active and never
 //! changes.
+//!
+//! SEN2 owns the [`Selection`] under its state lock ([`crate::sen2`]) and
+//! publishes each decided set to an [`ActiveSet`], which readers that may not
+//! take that lock use (validation's phase, nextgsim#469 C5b2c).
 
-#![cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b2 wires it to SEN2
-
+use crate::lock_order;
 use crate::tracker::linalg::V3;
 use crate::tracker::SenE;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// How far ahead the select test looks, ms.
 pub const PREDICT_MS: u64 = 2_000;
@@ -53,6 +64,9 @@ pub enum Reason {
     Exit,
     /// Every confirmed track ended: the search restarts.
     TrackLost,
+    /// An active SenE's session expired (and, if it was the last, the search
+    /// restarts).
+    SeneLost,
 }
 
 impl Reason {
@@ -62,8 +76,18 @@ impl Reason {
             Self::PredictedEntry => "predicted-entry",
             Self::Exit => "exit",
             Self::TrackLost => "track-lost",
+            Self::SeneLost => "sene-lost",
         }
     }
+
+    /// Every reason, for the metric labels.
+    pub const ALL: [Reason; 5] = [
+        Self::TrackConfirmed,
+        Self::PredictedEntry,
+        Self::Exit,
+        Self::TrackLost,
+        Self::SeneLost,
+    ];
 }
 
 /// One change of the active set.
@@ -99,6 +123,34 @@ pub enum Mode {
     Static,
 }
 
+/// The active set as last decided, rendered west to east, for readers that
+/// may not take SEN2's state lock. Lock order: a leaf
+/// ([`lock_order::Rank::Selection`]): nothing is taken while it is held.
+#[derive(Debug, Default)]
+pub struct ActiveSet {
+    text: Mutex<String>,
+}
+
+impl ActiveSet {
+    #[cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C5b2c reads the phase
+    pub fn get(&self) -> String {
+        lock_order::lock(&self.text, lock_order::Rank::Selection).clone()
+    }
+
+    pub fn set(&self, set: String) {
+        *lock_order::lock(&self.text, lock_order::Rank::Selection) = set;
+    }
+}
+
+fn sort_west_to_east(senes: &mut [SenE]) {
+    senes.sort_by(|a, b| {
+        a.position_enu_m[0]
+            .total_cmp(&b.position_enu_m[0])
+            .then(a.position_enu_m[1].total_cmp(&b.position_enu_m[1]))
+            .then(a.id.cmp(&b.id))
+    });
+}
+
 /// The selection state over the SenEs set up.
 #[derive(Debug, Clone)]
 pub struct Selection {
@@ -118,15 +170,17 @@ fn range(a: V3, b: V3) -> f64 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
+impl Default for Selection {
+    /// Dynamic, with no SenE yet.
+    fn default() -> Self {
+        Self::new(Mode::Dynamic, Vec::new())
+    }
+}
+
 impl Selection {
     /// Searching, every SenE active.
     pub fn new(mode: Mode, mut senes: Vec<SenE>) -> Self {
-        senes.sort_by(|a, b| {
-            a.position_enu_m[0]
-                .total_cmp(&b.position_enu_m[0])
-                .then(a.position_enu_m[1].total_cmp(&b.position_enu_m[1]))
-                .then(a.id.cmp(&b.id))
-        });
+        sort_west_to_east(&mut senes);
         let active = senes.iter().map(|s| s.id.clone()).collect();
         Self {
             mode,
@@ -140,6 +194,51 @@ impl Selection {
 
     pub fn is_active(&self, sene_id: &str) -> bool {
         self.active.contains(sene_id)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Whether SEN2 should keep `sene_id` ACTIVE: every SenE while searching
+    /// or in static mode, including one not yet in the list (it is setting up
+    /// now); otherwise the active set.
+    pub fn selects(&self, sene_id: &str) -> bool {
+        self.mode == Mode::Static || self.searching || self.active.contains(sene_id)
+    }
+
+    /// Replace the SenE list with the live sessions'. Returns the change when
+    /// an active SenE is gone.
+    pub fn set_senes(&mut self, mut senes: Vec<SenE>) -> Vec<Transition> {
+        sort_west_to_east(&mut senes);
+        let old = self.active_set();
+        let ids: BTreeSet<String> = senes.iter().map(|s| s.id.clone()).collect();
+        self.senes = senes;
+        if self.mode == Mode::Static || self.searching {
+            self.active = ids;
+            return Vec::new();
+        }
+        let lost: Vec<String> = self.active.difference(&ids).cloned().collect();
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        for id in &lost {
+            self.active.remove(id);
+            self.changed_ms.remove(id);
+            self.holders.remove(id);
+        }
+        if self.active.is_empty() {
+            self.searching = true;
+            self.active = ids;
+            self.changed_ms.clear();
+            self.holders.clear();
+        }
+        vec![Transition {
+            old,
+            new: self.active_set(),
+            object_id: None,
+            reason: Reason::SeneLost,
+        }]
     }
 
     pub fn is_searching(&self) -> bool {
@@ -230,6 +329,10 @@ impl Selection {
                     reason: Reason::TrackLost,
                 });
             }
+            return out;
+        }
+        if self.senes.is_empty() {
+            // No SenE to select from (every session gone): keep searching.
             return out;
         }
         let wanted = self.wanted(targets);
@@ -595,5 +698,135 @@ mod tests {
         let mut sel = Selection::new(Mode::Static, senes());
         sel.update(0, &[drone(100_000, 0.0)]);
         assert_eq!(sel.active_set(), "{west,east}");
+    }
+
+    /// C5b2a: SEN2 hands over the live sessions' SenEs every tick. A SenE
+    /// that sets up again keeps its state (the dwell too); a new one is
+    /// active only while searching; one that expires leaves the set.
+    #[test]
+    fn the_sene_list_follows_the_sessions_469() {
+        let all = senes();
+        let mut sel = Selection::default();
+        assert!(
+            sel.selects("west"),
+            "searching: a SenE setting up is active"
+        );
+        assert!(sel.set_senes(all.clone()).is_empty());
+        assert_eq!(sel.active_set(), "{west,east}");
+        let t = sel.update(4_000, &[drone(4_000, 0.0)]);
+        assert_eq!(
+            t[0].line(),
+            "active={west,east}->{west} obj=42 reason=track-confirmed"
+        );
+        // The same SenEs again, in another order: nothing changes, and the
+        // dwell from the confirmation still holds.
+        assert!(sel
+            .set_senes(all.iter().rev().cloned().collect())
+            .is_empty());
+        assert_eq!(sel.active_set(), "{west}");
+        assert!(sel.dwelling("east", 5_999) && !sel.dwelling("east", 6_000));
+        // A new SenE while tracking waits for the select test.
+        let mut more = all.clone();
+        more.push(SenE {
+            id: "north".into(),
+            position_enu_m: [15.0, 500.0, 10.0],
+            sensing_range_m: 90.0,
+        });
+        assert!(sel.set_senes(more.clone()).is_empty());
+        assert!(!sel.selects("north") && !sel.selects("gnb-new"));
+        assert!(sel.selects("west"));
+        assert!(sel.update(6_000, &[drone(6_000, 0.0)]).is_empty());
+        assert_eq!(sel.active_set(), "{west}");
+        // An inactive SenE expiring changes nothing.
+        assert!(sel.set_senes(all.clone()).is_empty());
+        assert_eq!(sel.active_set(), "{west}");
+    }
+
+    /// An active SenE expiring leaves the set (`sene-lost`); the last one
+    /// expiring restarts the search over the SenEs left.
+    #[test]
+    fn an_active_sene_expiring_is_sene_lost_and_the_last_restarts_the_search_469() {
+        let all = senes();
+        let mut sel = Selection::new(Mode::Dynamic, all.clone());
+        sel.update(4_000, &[drone(4_000, 0.0)]);
+        // The drone between them: both active.
+        let mid = Target {
+            object_id: 42,
+            position_enu_m: [60.0, 0.0, 30.0],
+            velocity_enu_mps: [1.0, 0.0, 0.0],
+        };
+        sel.update(60_000, &[mid]);
+        assert_eq!(sel.active_set(), "{west,east}");
+        let east_only: Vec<SenE> = all.iter().filter(|s| s.id == "east").cloned().collect();
+        let t = sel.set_senes(east_only);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].line(),
+            "active={west,east}->{east} obj=- reason=sene-lost"
+        );
+        assert!(!sel.is_searching());
+        assert!(!sel.holders.contains_key("west") && !sel.changed_ms.contains_key("west"));
+        // West sets up again while tracking: it waits for the select test,
+        // which it passes at once (no dwell left from before it expired).
+        sel.set_senes(all.clone());
+        assert!(!sel.selects("west"));
+        let t = sel.update(60_100, &[mid]);
+        assert_eq!(
+            t[0].line(),
+            "active={east}->{west,east} obj=42 reason=predicted-entry"
+        );
+        // Only west left, then none: the search restarts over the SenEs left.
+        let west_only: Vec<SenE> = all.iter().filter(|s| s.id == "west").cloned().collect();
+        sel.update(100_000, &[drone(100_000, 0.0)]);
+        assert_eq!(sel.active_set(), "{east}");
+        let t = sel.set_senes(west_only);
+        assert_eq!(t[0].line(), "active={east}->{west} obj=- reason=sene-lost");
+        assert!(sel.is_searching() && sel.selects("west") && sel.selects("any"));
+        assert!(sel.changed_ms.is_empty() && sel.holders.is_empty());
+    }
+
+    /// Every session gone while a track is still confirmed: senfd keeps
+    /// searching (an empty set is never decided), and the first SenE that
+    /// sets up is active at once.
+    #[test]
+    fn with_no_sene_a_confirmed_track_keeps_the_search_469() {
+        let mut sel = Selection::default();
+        assert!(sel.update(4_000, &[drone(4_000, 0.0)]).is_empty());
+        assert!(sel.is_searching());
+        let far = SenE {
+            id: "far".into(),
+            position_enu_m: [900.0, 0.0, 10.0],
+            sensing_range_m: 90.0,
+        };
+        assert!(sel.set_senes(vec![far]).is_empty());
+        assert!(sel.is_active("far"));
+        let t = sel.update(4_050, &[drone(4_050, 0.0)]);
+        assert_eq!(
+            t[0].line(),
+            "active={far}->{far} obj=42 reason=track-confirmed"
+        );
+    }
+
+    /// Static selection: whatever sets up is active, and nothing changes.
+    #[test]
+    fn static_selection_takes_every_sene_and_never_changes_469() {
+        let all = senes();
+        let mut sel = Selection::new(Mode::Static, Vec::new());
+        assert!(sel.set_senes(all.clone()).is_empty());
+        assert!(sel.update(4_000, &[drone(4_000, 0.0)]).is_empty());
+        assert_eq!(sel.active_set(), "{west,east}");
+        assert!(sel.selects("west") && sel.selects("new"));
+        assert!(sel.set_senes(all[..1].to_vec()).is_empty());
+        assert_eq!(sel.active_set(), "{east}");
+        assert_eq!(sel.mode(), Mode::Static);
+    }
+
+    /// The published set is what [`Selection::active_set`] renders.
+    #[test]
+    fn the_active_set_publishes_the_rendered_set_469() {
+        let p = ActiveSet::default();
+        assert_eq!(p.get(), "");
+        p.set(Selection::new(Mode::Dynamic, senes()).active_set());
+        assert_eq!(p.get(), "{west,east}");
     }
 }
