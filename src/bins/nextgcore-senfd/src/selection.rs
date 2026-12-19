@@ -437,8 +437,8 @@ impl Selection {
 mod tests {
     use super::*;
 
-    /// The d442a SenEs (team-lead decision 2026-12-19, whole metres as the
-    /// gNB's `sim_position`): west (0, 22, 10) and east (120, −22, 10),
+    /// The d442a SenEs (in whole metres, as the gNB's `sim_position` gives
+    /// them): west (0, 22, 10) and east (120, −22, 10),
     /// R 90 m. The drone starts 33.3 m from west and 109.1 m from east.
     fn senes() -> Vec<SenE> {
         let s = |id: &str, e: f64, n: f64| SenE {

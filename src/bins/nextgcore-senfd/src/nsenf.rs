@@ -1818,7 +1818,7 @@ mod tests {
         assert_eq!(seen.ends.lock().unwrap().len(), 2);
     }
 
-    /// The tick's two locks never nest (team-lead, C4b2): `Tracking::report`
+    /// The tick's two locks never nest (C4b2): `Tracking::report`
     /// under the subscriptions panics in a debug build ...
     #[cfg(debug_assertions)]
     #[test]
