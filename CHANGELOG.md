@@ -128,7 +128,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (every SenE active, none decided), so a line never reads as a no-op:
   `active=searching->{west} obj=1 reason=track-confirmed`, `active={west}->searching obj=- reason=track-lost`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
   active. **Metrics:** `senf_selection_transitions_total{reason}`.
-- **senfd sends the SEN2 `HINT`: demo `d442s-sense-to-connect`** (part N2b of
+- **senfd sends the SEN2 `HINT`: demo `d442s-sense-to-connect`** (PR #2513, part N2b of
   NextgCoreLab/nextgsim#451). With the demo built and active (it needs `d442a-senf-tracking`), each
   tick turns the reports that updated a confirmed track into HINTs: the object's predicted change of
   nearest SenE within 3 s, for the reporting SenE. An ACTIVE SenE's next report answer carries
