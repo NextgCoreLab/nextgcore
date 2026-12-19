@@ -290,13 +290,75 @@ infer one from the count.
 | `ACTIVATE` | `reportPeriodMs` (integer, mandatory) | Start periodic reporting |
 | `DEACTIVATE` | none | Stop reporting sensing data; poll only |
 | `PARAMS` | `reportPeriodMs` (optional), `maxDetections` (integer 1-64, optional); at least one | Update the sensing parameters without a state change |
-| `HINT` | reserved | Reserved for NextgCoreLab/nextgsim#451. senfd v0 never sends it |
+| `HINT` | §5.4 | A predicted change of a tracked object's nearest SenE (NextgCoreLab/nextgsim#451, demo `d442s-sense-to-connect` only). Not a sensing parameter: §5.4 |
 
-The gNB **ignores** (DEBUG log) a `HINT` and any command `type` it does
-not know, together with any member it does not know inside a command.
+The gNB **ignores** (DEBUG log) any command `type` it does not know,
+together with any member it does not know inside a command. A gNB that
+does not run demo `d442s-sense-to-connect` ignores a `HINT` the same way.
 This is the one place SEN2 tolerates unknown content: it lets senfd add
 commands without breaking older gNBs. The asymmetry is deliberate;
 senfd stays strict about what it receives, for the privacy reason in §1.
+
+### 5.4 `HINT` (demo `d442s-sense-to-connect`)
+
+senfd sends a `HINT` only with demo `d442s-sense-to-connect` on, in mode
+`hints` (NextgCoreLab/nextgsim#451). **It goes beyond TS 23.137**, which
+gives a gNB acting as SenE sensing parameters only (§4.5.2, §5.5) and sends
+sensing results to the NEF or an AF (§5.4.1). It is this page's research
+extension, like the rest of SEN2 v0.
+
+senfd predicts each confirmed object up to 3 s ahead and finds when its
+nearest SenE (3-D distance between `positionEnuM`s) changes. In the
+simulator's channel (RSRP = −distance) that is the radio crossing; in any
+other channel it is only a geometric proxy.
+
+```json
+{
+  "state": "ACTIVE",
+  "reportPeriodMs": 100,
+  "commands": [
+    {
+      "type": "HINT",
+      "objectId": "42",
+      "reportSeq": 311,
+      "detectionIds": [0],
+      "nextSenE": { "seneId": "gnb-east", "nci": "000000020" },
+      "crossingInMs": 850,
+      "predictedPositionEnuM": { "e": 60.1, "n": -5.0, "u": 40.0 },
+      "unc95M": 1.4,
+      "validation": "PASS",
+      "validationN": 30
+    }
+  ]
+}
+```
+
+| Member | Type | Rule |
+|---|---|---|
+| `objectId` | string, mandatory | A decimal u64 ≥ 1 (digits only, no sign, no leading zero): senfd's Object Id of the tracked object, the same string Nsenf gives the AF on S-P and S-E. A JSON integer is an error. Not an identity of a UE |
+| `reportSeq` | integer, mandatory | The `seq` of this SenE's own report whose detections `detectionIds` names. `detectionId` is a per-report index (§4.2), so the pair (`reportSeq`, `detectionId`) is what names a detection |
+| `detectionIds` | array of integers, mandatory | 1-64 entries: the detections of report `reportSeq` that the tracker assigned to the object. Only this SenE's own |
+| `nextSenE` | object, mandatory | The nearest SenE after the change: `seneId` and `nci`, as its setup gave them (§3.1) |
+| `crossingInMs` | integer, mandatory | [−1 000, 3 000]: when the nearest SenE changes, in ms after senfd **sent this response**. Negative when it has just passed |
+| `predictedPositionEnuM` | object, mandatory | `{e, n, u}`, metres: the object's predicted position at the change |
+| `unc95M` | number, mandatory | ≥ 0: the largest semi-axis of the joint 3-D 95 % ellipsoid at the change, metres |
+| `validation` | string, mandatory | `PASS`, `FAIL` or `UNKNOWN`: the object's rolling validation verdict against the AF's ground truth when senfd sent this response. senfd sends all three; acting on anything but `PASS` is the gNB's error |
+| `validationN` | integer, mandatory | 0-30: the matched epochs the verdict rests on. Below 20 it is `UNKNOWN` |
+
+**When senfd sends it.**
+- A `HINT` is computed when a report of this SenE that hit the object
+  reaches the tracker, after the 200 ms reorder buffer (§4.4). By then
+  senfd has already answered that report, so the `HINT` rides the answer
+  to this SenE's **next** report, and `reportSeq` names the earlier one.
+  `crossingInMs` is measured from the send time of the response that
+  carries it.
+- A `HINT` computed more than 1 000 ms before that send time is dropped.
+- At most one `HINT` per object per response, and one per SenE per
+  object per second. `commands` stays within 8.
+- No `HINT` without a change of the nearest SenE in the next 3 s.
+
+A `HINT` carries no UE identity: the gNB links an object to a UE itself,
+from its own detections, and only for UEs that consented (#451 §5).
 
 ## 6. Errors
 
@@ -374,7 +436,8 @@ report is sent until a setup succeeds.
 | `report-with-tracks.json` | §4.3 |
 | `report-after-gap.json` | §4.1, a valid report whose `seq` skips the refused or lost ones |
 | `directive-activate.json`, `directive-deactivate.json`, `directive-params.json` | §5.3 |
-| `directive-unknown-commands.json` | §5.3, a `HINT` and an unknown type the gNB must ignore |
+| `directive-unknown-commands.json` | §5.3, a malformed `HINT` and an unknown type a gNB without demo d442s must ignore |
+| `directive-hint.json` | §5.4 |
 | `error-*.json` | §6, one per row except the security-policy ones |
 | `invalid/*.json` and `invalid/manifest.json` | Requests senfd must refuse, each with the status, `cause` and pointer it must return |
 | `conventions/polar-doppler.json` | §2, not a message: truth positions and velocities with the noise-free (`rangeM`, `azDeg`, `elDeg`, `dopplerMps`) a SenE at the setup position reports. It pins the bearing origin and direction, the −180 end of the azimuth range, and the Doppler sign (positive receding) |
