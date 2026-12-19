@@ -344,8 +344,8 @@ impl Drop for DriveCounted {
     }
 }
 
-/// Spawn `drive`, a [`drive_ran`] task; under test counted in
-/// [`DRIVES_FOR_TEST`] until it ends or is dropped.
+/// Spawn `drive`, a [`drive_ran`] task. Under test it is counted (for
+/// `quiesce_for_test`) until it ends or is dropped.
 fn spawn_drive(drive: impl std::future::Future<Output = ()> + Send + 'static) {
     #[cfg(test)]
     let counted = DriveCounted::new();
