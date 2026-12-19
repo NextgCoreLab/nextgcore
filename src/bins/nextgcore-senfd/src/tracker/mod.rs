@@ -24,9 +24,8 @@
 //!   never changes the result;
 //! - the joint 3-D 95 % ellipsoid ([`ellipsoid`]).
 //!
-//! Nothing calls it yet: C4b wires it to SEN2 and Nsenf.
-
-#![cfg_attr(not(test), allow(dead_code))] // nextgsim#469 C4b wires the tracker
+//! SEN2 feeds it through [`crate::tracking`] (C3c2); Nsenf's notifications
+//! read its objects (C4b).
 
 pub mod assign;
 pub mod ekf;

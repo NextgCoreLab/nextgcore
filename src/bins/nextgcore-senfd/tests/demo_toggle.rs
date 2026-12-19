@@ -43,6 +43,75 @@ fn on_senfd_logs_the_banner_with_its_mode() {
     );
 }
 
+/// The SEN2 capture (`senf.sen2.capture_path`) is the demo's: with the demo
+/// off (three ways, or not built) the path is ignored with a WARN and no file
+/// is made; with it on, start-up opens the file at mode 0600.
+#[test]
+fn the_sen2_capture_is_opened_only_for_the_active_demo() {
+    let dir = std::env::temp_dir().join(format!("senfd-capture-toggle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(format!("{name}.jsonl"));
+    let senf = |name: &str| {
+        format!(
+            "senf:\n  sen2:\n    capture_path: {}\n",
+            path(name).display()
+        )
+    };
+    let mut offs = vec![
+        ("none", senf("none")),
+        (
+            "kill",
+            format!("{}demo: {{enabled: false}}\n", senf("kill")),
+        ),
+    ];
+    if cfg!(feature = "demo-d442a-senf-tracking") {
+        offs.push((
+            "own",
+            format!(
+                "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: false, mode: honest}}}}\n",
+                senf("own")
+            ),
+        ));
+    }
+    for (name, yaml) in offs {
+        let nf = start(&format!("senfd-capture-off-{name}"), &yaml);
+        let log = nf.log();
+        assert!(log.contains(READY), "{name}: {log}");
+        assert!(log.contains("capture_path"), "{name}: the WARN: {log}");
+        assert!(!path(name).exists(), "{name}: no capture file");
+    }
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let yaml = format!(
+            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            senf("on")
+        );
+        let nf = start("senfd-capture-on", &yaml);
+        let log = nf.log();
+        assert!(log.contains("SEN2 capture to"), "{log}");
+        let mode = std::fs::metadata(path("on")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // A symlink at the path fails start-up; its target is untouched.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "do not touch\n").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&victim, path("link")).unwrap();
+        let yaml = format!(
+            "{}demo: {{enabled: true, d442a-senf-tracking: {{enabled: true, mode: honest}}}}\n",
+            senf("link")
+        );
+        let stderr = start_fails("senfd-capture-link", &yaml);
+        assert!(stderr.contains("cannot open the SEN2 capture"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch\n");
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The block names the demo in every build: a default build does not know the
 /// key, a demo build does not know the mode. Either way start-up fails before
 /// any listener, naming the reason.

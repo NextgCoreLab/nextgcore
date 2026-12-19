@@ -147,6 +147,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - **Metrics:** `senf_sen2_sessions`, `senf_sen2_setups_total`, `senf_sen2_sessions_expired_total`,
     `senf_sen2_reports_total{state}`, `senf_sen2_detections_total`, `senf_sen2_idle_dropped_total`,
     `senf_sen2_tracks_ignored_total` and `senf_sen2_rejected_total{cause}`.
+- **senfd: SEN2 reports feed the tracker; the demo's SEN2 capture** (#2438 → PR #2495, part C3c2 of
+  NextgCoreLab/nextgsim#469).
+  - **Tracker:** each accepted report from an `ACTIVE` SenE goes through the 200 ms reorder buffer to
+    the multi-SenE tracker (#2485) on senfd's 50 ms tick. It carries the SenE as its setup described
+    it. IDLE polls never reach the tracker. senfd logs `track obj=<id> confirmed` and
+    `track obj=<id> lost`. Arrival and release times come from senfd's one clock.
+  - **Lock order:** SEN2 state, then Nsenf subscriptions, then the tracker. Debug builds (every test)
+    panic on a lock taken out of that order.
+  - **Metrics:** `senf_sen2_late_dropped_total`, `senf_sen2_overflow_dropped_total`,
+    `senf_tracker_tracks` and the `senf_tracker_*_total` counters.
+  - **Capture:** `senf.sen2.capture_path` writes each accepted SEN2 request and its answer as one JSON
+    line. It is opened only while demo `d442a-senf-tracking` is built and active; otherwise the path
+    is ignored with a WARN. It keeps at most two files of 50 MB at mode 0600 and holds only
+    requests that passed the strict schema: no UE identity, though each SenE's `seneId`, NCI and
+    position are there. The files are never opened through a symlink or a FIFO (`O_NOFOLLOW`,
+    `O_NONBLOCK`, regular files only). A write error is counted and never changes an answer.
 
 ### Fixed
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
