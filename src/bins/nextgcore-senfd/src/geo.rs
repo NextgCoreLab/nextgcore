@@ -36,6 +36,16 @@ const F: f64 = 1.0 / 298.257_223_563;
 /// First eccentricity squared, f(2 - f).
 const E2: f64 = F * (2.0 - F);
 
+/// A WGS-84 point. Latitude and longitude are always named, never positional:
+/// both are `f64`, so a swapped pair would compile and be kilometres off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Geodetic {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    /// Metres above the WGS-84 ellipsoid.
+    pub height_m: f64,
+}
+
 /// The origin of the tracking frame: ENU (0, 0, 0) is this point, east along
 /// its parallel, north along its meridian, up along its ellipsoid normal.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,7 +99,12 @@ fn from_ecef(p: V3) -> (f64, f64, f64) {
 impl GeoOrigin {
     /// A checked origin: latitude within ±90, longitude within ±180, every
     /// value finite.
-    pub fn new(lat_deg: f64, lon_deg: f64, height_m: f64) -> Result<Self, String> {
+    pub fn new(at: Geodetic) -> Result<Self, String> {
+        let Geodetic {
+            lat_deg,
+            lon_deg,
+            height_m,
+        } = at;
         if !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
             return Err(format!("lat {lat_deg} is not within -90..=90"));
         }
@@ -140,9 +155,13 @@ impl GeoOrigin {
         let lat = number("lat")?.ok_or_else(|| format!("{KEY}.lat is required"))?;
         let lon = number("lon")?.ok_or_else(|| format!("{KEY}.lon is required"))?;
         let height = number("height")?.unwrap_or(0.0);
-        Self::new(lat, lon, height)
-            .map(Some)
-            .map_err(|e| format!("{KEY}: {e}"))
+        Self::new(Geodetic {
+            lat_deg: lat,
+            lon_deg: lon,
+            height_m: height,
+        })
+        .map(Some)
+        .map_err(|e| format!("{KEY}: {e}"))
     }
 
     /// The rotation's sines and cosines at the origin.
@@ -152,8 +171,8 @@ impl GeoOrigin {
     }
 
     /// A WGS-84 point in the tracking frame (east, north, up metres).
-    pub fn to_enu(self, lon_deg: f64, lat_deg: f64, height_m: f64) -> V3 {
-        let p = to_ecef(lat_deg, lon_deg, height_m);
+    pub fn to_enu(self, at: Geodetic) -> V3 {
+        let p = to_ecef(at.lat_deg, at.lon_deg, at.height_m);
         let o = to_ecef(self.lat_deg, self.lon_deg, self.height_m);
         let d = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
         let (sl, cl, so, co) = self.trig();
@@ -164,9 +183,8 @@ impl GeoOrigin {
         ]
     }
 
-    /// A point of the tracking frame as (longitude°, latitude°, height m above
-    /// the ellipsoid).
-    pub fn to_geodetic(self, enu: V3) -> (f64, f64, f64) {
+    /// A point of the tracking frame as a WGS-84 point.
+    pub fn to_geodetic(self, enu: V3) -> Geodetic {
         let [e, n, u] = enu;
         let (sl, cl, so, co) = self.trig();
         let o = to_ecef(self.lat_deg, self.lon_deg, self.height_m);
@@ -175,8 +193,12 @@ impl GeoOrigin {
             o[1] + co * e - sl * so * n + cl * so * u,
             o[2] + cl * n + sl * u,
         ];
-        let (lat, lon, h) = from_ecef(p);
-        (lon, lat, h)
+        let (lat_deg, lon_deg, height_m) = from_ecef(p);
+        Geodetic {
+            lat_deg,
+            lon_deg,
+            height_m,
+        }
     }
 }
 
@@ -186,7 +208,11 @@ pub fn polygon_enu(origin: &GeoOrigin, poly: &Polygon) -> Vec<[f64; 2]> {
     poly.points
         .iter()
         .map(|&(lon, lat)| {
-            let [e, n, _] = origin.to_enu(lon, lat, origin.height_m);
+            let [e, n, _] = origin.to_enu(Geodetic {
+                lat_deg: lat,
+                lon_deg: lon,
+                height_m: origin.height_m,
+            });
             [e, n]
         })
         .collect()
@@ -224,9 +250,17 @@ mod tests {
 
     #[test]
     fn the_origin_is_enu_zero() {
-        let e = DEMO.to_enu(DEMO.lon_deg, DEMO.lat_deg, DEMO.height_m);
+        let e = DEMO.to_enu(Geodetic {
+            lon_deg: DEMO.lon_deg,
+            lat_deg: DEMO.lat_deg,
+            height_m: DEMO.height_m,
+        });
         assert!(e.iter().all(|c| c.abs() < 1e-9), "{e:?}");
-        let (lon, lat, h) = DEMO.to_geodetic([0.0; 3]);
+        let Geodetic {
+            lon_deg: lon,
+            lat_deg: lat,
+            height_m: h,
+        } = DEMO.to_geodetic([0.0; 3]);
         assert!((lon - DEMO.lon_deg).abs() < 1e-12 && (lat - DEMO.lat_deg).abs() < 1e-12);
         assert!(h.abs() < 1e-6, "{h}");
     }
@@ -234,13 +268,21 @@ mod tests {
     #[test]
     fn the_story_points_match_the_reference_vectors() {
         for (enu, lat, lon, h) in VECTORS {
-            let (glon, glat, gh) = DEMO.to_geodetic(enu);
+            let Geodetic {
+                lon_deg: glon,
+                lat_deg: glat,
+                height_m: gh,
+            } = DEMO.to_geodetic(enu);
             // 1e-9° is about 0.1 mm; the vectors carry 9 decimals.
             assert!((glat - lat).abs() < 1e-9, "{enu:?}: lat {glat} vs {lat}");
             assert!((glon - lon).abs() < 1e-9, "{enu:?}: lon {glon} vs {lon}");
             // Up is along the origin's normal, so h grows with the distance.
             assert!((gh - h).abs() < 1e-4, "{enu:?}: h {gh} vs {h}");
-            let back = DEMO.to_enu(glon, glat, gh);
+            let back = DEMO.to_enu(Geodetic {
+                lon_deg: glon,
+                lat_deg: glat,
+                height_m: gh,
+            });
             for k in 0..3 {
                 assert!((back[k] - enu[k]).abs() < 1e-6, "{enu:?} -> {back:?}");
             }
@@ -248,14 +290,55 @@ mod tests {
     }
 
     #[test]
+    fn latitude_and_longitude_keep_their_names_end_to_end() {
+        // The demo origin has lat 37.6 and lon 127.0: a swap anywhere would be
+        // out of range or thousands of kilometres off.
+        let o = GeoOrigin::from_config(&yaml(
+            "senf: {tracking: {origin: {lat: 37.5665, lon: 126.978}}}",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!((o.lat_deg, o.lon_deg), (37.5665, 126.978));
+        let p = o.to_geodetic([0.0; 3]);
+        assert!((p.lat_deg - 37.5665).abs() < 1e-12, "{p:?}");
+        assert!((p.lon_deg - 126.978).abs() < 1e-12, "{p:?}");
+        // A thousandth of a degree north is about 111 m north and nothing east.
+        let [e, n, _] = o.to_enu(Geodetic {
+            lat_deg: 37.5675,
+            lon_deg: 126.978,
+            height_m: 0.0,
+        });
+        assert!(e.abs() < 1e-6 && (n - 111.0).abs() < 0.5, "{e} {n}");
+        // ... and a thousandth east about 88 m east and nothing north.
+        let [e, n, _] = o.to_enu(Geodetic {
+            lat_deg: 37.5665,
+            lon_deg: 126.979,
+            height_m: 0.0,
+        });
+        assert!((e - 88.3).abs() < 0.5 && n.abs() < 0.01, "{e} {n}");
+    }
+
+    #[test]
     fn axes_point_east_north_and_up() {
         // A metre east is a larger longitude, a metre north a larger latitude,
         // a metre up a larger height, each nearly alone.
-        let (lon, lat, _) = DEMO.to_geodetic([1.0, 0.0, 0.0]);
+        let Geodetic {
+            lon_deg: lon,
+            lat_deg: lat,
+            height_m: _,
+        } = DEMO.to_geodetic([1.0, 0.0, 0.0]);
         assert!(lon > DEMO.lon_deg && (lat - DEMO.lat_deg).abs() < 1e-10);
-        let (lon, lat, _) = DEMO.to_geodetic([0.0, 1.0, 0.0]);
+        let Geodetic {
+            lon_deg: lon,
+            lat_deg: lat,
+            height_m: _,
+        } = DEMO.to_geodetic([0.0, 1.0, 0.0]);
         assert!(lat > DEMO.lat_deg && (lon - DEMO.lon_deg).abs() < 1e-12);
-        let (lon, lat, h) = DEMO.to_geodetic([0.0, 0.0, 1.0]);
+        let Geodetic {
+            lon_deg: lon,
+            lat_deg: lat,
+            height_m: h,
+        } = DEMO.to_geodetic([0.0, 0.0, 1.0]);
         assert!((h - 1.0).abs() < 1e-9 && (lon - DEMO.lon_deg).abs() < 1e-12);
         assert!((lat - DEMO.lat_deg).abs() < 1e-12);
     }
@@ -264,12 +347,25 @@ mod tests {
     fn a_degree_of_latitude_is_the_meridian_arc() {
         // At the equator the meridian radius is a(1 - e²), so 1e-3° north is
         // a(1 - e²)·π/180·1e-3 m, a value independent of this module's code.
-        let eq = GeoOrigin::new(0.0, 0.0, 0.0).unwrap();
-        let n = eq.to_enu(0.0, 1e-3, 0.0)[1];
+        let eq = GeoOrigin::new(Geodetic {
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+            height_m: 0.0,
+        })
+        .unwrap();
+        let n = eq.to_enu(Geodetic {
+            lon_deg: 0.0,
+            lat_deg: 1e-3,
+            height_m: 0.0,
+        })[1];
         let expect = A * (1.0 - E2) * 1e-3_f64.to_radians();
         assert!((n - expect).abs() < 1e-6, "{n} vs {expect}");
         // ... and 1e-3° east is a·π/180·1e-3 m (the equator is a circle).
-        let e = eq.to_enu(1e-3, 0.0, 0.0)[0];
+        let e = eq.to_enu(Geodetic {
+            lon_deg: 1e-3,
+            lat_deg: 0.0,
+            height_m: 0.0,
+        })[0];
         assert!((e - A * 1e-3_f64.to_radians()).abs() < 1e-6, "{e}");
     }
 
@@ -277,12 +373,42 @@ mod tests {
     fn round_trips_hold_far_from_the_origin_and_at_hard_places() {
         let origins = [
             DEMO,
-            GeoOrigin::new(0.0, 0.0, 0.0).unwrap(),
-            GeoOrigin::new(-33.8688, 151.2093, 58.0).unwrap(),
-            GeoOrigin::new(51.4778, -0.0015, 45.0).unwrap(),
-            GeoOrigin::new(0.0, 180.0, 0.0).unwrap(),
-            GeoOrigin::new(89.9999, 10.0, 0.0).unwrap(),
-            GeoOrigin::new(-90.0, 0.0, 0.0).unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                height_m: 0.0,
+            })
+            .unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: -33.8688,
+                lon_deg: 151.2093,
+                height_m: 58.0,
+            })
+            .unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: 51.4778,
+                lon_deg: -0.0015,
+                height_m: 45.0,
+            })
+            .unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: 0.0,
+                lon_deg: 180.0,
+                height_m: 0.0,
+            })
+            .unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: 89.9999,
+                lon_deg: 10.0,
+                height_m: 0.0,
+            })
+            .unwrap(),
+            GeoOrigin::new(Geodetic {
+                lat_deg: -90.0,
+                lon_deg: 0.0,
+                height_m: 0.0,
+            })
+            .unwrap(),
         ];
         let points = [
             [0.0, 0.0, 0.0],
@@ -292,9 +418,17 @@ mod tests {
         ];
         for o in origins {
             for p in points {
-                let (lon, lat, h) = o.to_geodetic(p);
+                let Geodetic {
+                    lon_deg: lon,
+                    lat_deg: lat,
+                    height_m: h,
+                } = o.to_geodetic(p);
                 assert!((-90.0..=90.0).contains(&lat), "{o:?} {p:?}: lat {lat}");
-                let back = o.to_enu(lon, lat, h);
+                let back = o.to_enu(Geodetic {
+                    lon_deg: lon,
+                    lat_deg: lat,
+                    height_m: h,
+                });
                 for k in 0..3 {
                     assert!((back[k] - p[k]).abs() < 1e-6, "{o:?} {p:?} -> {back:?}");
                 }
@@ -306,7 +440,12 @@ mod tests {
     fn polygon_enu_keeps_order_and_puts_vertices_at_the_origin_height() {
         // The demo origin, and one 2 km up with a 1 km polygon: there a vertex
         // put at height 0 instead of the origin's lands about 0.3 m off.
-        let high = GeoOrigin::new(37.5665, 126.978, 2000.0).unwrap();
+        let high = GeoOrigin::new(Geodetic {
+            lat_deg: 37.5665,
+            lon_deg: 126.978,
+            height_m: 2000.0,
+        })
+        .unwrap();
         for (origin, scale) in [(DEMO, 1.0), (high, 10.0)] {
             let corners = [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]]
                 .map(|[e, n]| [e * scale, n * scale]);
@@ -314,7 +453,11 @@ mod tests {
                 points: corners
                     .iter()
                     .map(|&[e, n]| {
-                        let (lon, lat, _) = origin.to_geodetic([e, n, 0.0]);
+                        let Geodetic {
+                            lon_deg: lon,
+                            lat_deg: lat,
+                            height_m: _,
+                        } = origin.to_geodetic([e, n, 0.0]);
                         (lon, lat)
                     })
                     .collect(),
@@ -341,12 +484,26 @@ mod tests {
         let full = yaml("senf: {tracking: {origin: {lat: 37.5665, lon: 126.978, height: 12.5}}}");
         assert_eq!(
             GeoOrigin::from_config(&full),
-            Ok(Some(GeoOrigin::new(37.5665, 126.978, 12.5).unwrap()))
+            Ok(Some(
+                GeoOrigin::new(Geodetic {
+                    lat_deg: 37.5665,
+                    lon_deg: 126.978,
+                    height_m: 12.5
+                })
+                .unwrap()
+            ))
         );
         let no_height = yaml("senf: {tracking: {origin: {lat: 1, lon: -2}}}");
         assert_eq!(
             GeoOrigin::from_config(&no_height),
-            Ok(Some(GeoOrigin::new(1.0, -2.0, 0.0).unwrap()))
+            Ok(Some(
+                GeoOrigin::new(Geodetic {
+                    lat_deg: 1.0,
+                    lon_deg: -2.0,
+                    height_m: 0.0
+                })
+                .unwrap()
+            ))
         );
 
         let refused = [
@@ -412,7 +569,11 @@ mod tests {
         for (enu, ..) in VECTORS {
             let flat_lat = DEMO.lat_deg + (enu[1] / m).to_degrees();
             let flat_lon = DEMO.lon_deg + (enu[0] / (n * lat0.cos())).to_degrees();
-            let back = DEMO.to_enu(flat_lon, flat_lat, enu[2]);
+            let back = DEMO.to_enu(Geodetic {
+                lon_deg: flat_lon,
+                lat_deg: flat_lat,
+                height_m: enu[2],
+            });
             let err = (back[0] - enu[0]).hypot(back[1] - enu[1]);
             assert!(err < 5e-3, "{enu:?}: {err} m");
         }
