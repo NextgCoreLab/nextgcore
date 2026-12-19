@@ -110,6 +110,7 @@ fn test_sen2(nsenf: &Arc<nsenf::Nsenf>) -> Arc<sen2::Sen2> {
         Arc::new(|| subscription::tests::NOW_S * 1000),
         Arc::new(move |now_ms| n.sensing_wanted(now_ms)),
         None,
+        Arc::new(tracking::Tracking::new(tracker::TrackerConfig::default())),
     ))
 }
 

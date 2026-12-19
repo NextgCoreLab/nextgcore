@@ -291,6 +291,9 @@ impl Nsenf {
         }
     }
 
+    /// Lock order: after `Sen2.state` (SEN2 asks [`Self::sensing_wanted`]
+    /// while holding it), before `Tracking.inner`. Never call into SEN2 while
+    /// this is held.
     fn subs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Stored>> {
         self.subs.lock().unwrap_or_else(|e| e.into_inner())
     }

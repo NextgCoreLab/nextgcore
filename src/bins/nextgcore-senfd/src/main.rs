@@ -58,6 +58,7 @@ mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
 mod tracker; // TS 23.137 §5.4.3: the multi-SenE object tracker (nextgsim#469 C4)
+mod tracking; // the reorder buffer and tracker behind SEN2 (nextgsim#469 C3c2)
 
 /// The largest request body senfd accepts; a larger one is refused with 413
 /// `MAX_JSON_SIZE_EXCEEDED` (TS 29.500 Table 5.2.7.2-1, #2481) before any handler
@@ -247,10 +248,12 @@ async fn main() -> Result<()> {
         Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
     }
     let wanting = nsenf.clone();
+    let tracking = Arc::new(tracking::Tracking::new(tracker::TrackerConfig::default()));
     let sen2 = Arc::new(sen2::Sen2::new(
         nsenf::system_clock(),
         Arc::new(move |now_ms| wanting.sensing_wanted(now_ms)),
         allowed,
+        tracking.clone(),
     ));
 
     // Issue #187: the flag seeds the shared resolver.
@@ -315,14 +318,17 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
-    // TS 23.137 §7.3.2.4: the reports and terminations that are due go out
-    // on every tick.
-    let ticking = nsenf.clone();
+    // On every tick: the SEN2 reports whose reorder slot is due go through
+    // the tracker, then the Nsenf reports and terminations that are due go out
+    // (TS 23.137 §7.3.2.4).
+    let (ticking, tracked) = (nsenf.clone(), tracking.clone());
+    let clock = nsenf::system_clock();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(nsenf::TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
+            let _ = tracked.tick(tracking::clock_ms(clock()));
             ticking.tick();
         }
     });
@@ -372,6 +378,7 @@ async fn main() -> Result<()> {
             let mut out = demos::render_metrics();
             metered.render_metrics(&mut out);
             sen2.render_metrics(&mut out);
+            tracking.render_metrics(&mut out);
             out
         }),
     )
