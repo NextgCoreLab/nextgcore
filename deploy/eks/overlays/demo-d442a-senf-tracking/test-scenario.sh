@@ -19,17 +19,30 @@
 #      sene_ids are the gNBs' sene_ids; the AF's areas are C7's compose files
 #      byte for byte; the Job is suspended and runs uid 999 with nothing
 #      granted; the capture, truth and JWK paths sit on the mounts the patches
-#      add; senf's tracking origin is the compose senf's and analyze.py's
-#      ORIGIN, and analyze.py's geodesy puts the no-fly area's vertices on the
+#      add; senf's tracking origin is the compose senf's and the scorer's
+#      ORIGIN, and the scorer's geodesy puts the no-fly area's vertices on the
 #      corners senfd's own ENU puts them (C7's area test, within 5 mm).
 #      Controls: a moved Notify port, an edited area, an unsuspended Job, a
-#      moved origin, analyze.py's origin moved.
+#      moved origin, the scorer's origin moved, its ENU axes swapped, a sphere.
 #   5. The relay's restart point: D442A_AF_TRIM keeps complete lines only and
 #      prints their count. Controls: a partial last line is cut; a whole file is
 #      kept as it is.
-#   6. analyze.py: fixtures.py --self-test (each arm's passing fixture, one
-#      negative control per check, the 1.5 s gap at its limit), and a sweep that
-#      makes each check always-pass in turn: the self-test must then fail.
+#   6. analyze.py (the k8s-only checks): fixtures.py --self-test (each arm's
+#      passing fixture, one negative control per check, the 1.5 s gap at its
+#      limit), and a sweep that makes each check always-pass in turn: the
+#      self-test must then fail.
+#   7. The scorer, nextgsim's scripts/demo/d442a_score.py: d442a_scorer_ok
+#      takes it and refuses one without C5b2c's prediction line; its own
+#      self-test passes; the files it reads are D442A_RUN_FILES, each written
+#      by scenario.sh; the gNB stands it falls back to are the deployed
+#      sim_positions; and each arm's run, built by nextgsim's fixtures in
+#      kubectl's log format, scores through d442a_score as its arm. Controls:
+#      a scorer reading another file, a run-file list without metrics.prom,
+#      a scenario.sh that collects no metrics, a moved stand, and per arm a
+#      run without its signature: story with a FAIL phase, no prediction line
+#      and a phase line off its epochs; biased and overconfident each scored
+#      as the other arm and as story; the story scored as off; and a variant
+#      with the demo off, which has no arm.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -204,10 +217,10 @@ else nok "the truth gap: scenario.sh ${TRUTH_GAP_MAX_MS}, analyze.py ${gap_a:-no
 
 # --- 4. cross-file consistency ----------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
-consistency() {   # <overlay dir> <compose configs dir>
-  python3 - "$1" "$2" <<'PY'
-import os, re, sys, yaml
-here, compose = sys.argv[1], sys.argv[2]
+consistency() {   # <overlay dir> <compose configs dir> <scorer>
+  python3 - "$1" "$2" "$3" <<'PY'
+import importlib.util, os, re, sys, yaml
+here, compose, scorer = sys.argv[1], sys.argv[2], sys.argv[3]
 def docs(f):
     return [d for d in yaml.safe_load_all(open(f"{here}/{f}")) if d]
 def one(f, kind, name=None):
@@ -252,41 +265,48 @@ assert os.path.dirname(truth) in mounts("patches/ue-d442a.yaml", "ue"), f"no mou
 jwk = yaml.safe_load(sims["gnb.yaml"])["sen2"]["cca_public_jwk_dir"]
 assert jwk in mounts("patches/gnb-d442a.yaml", "gnb"), f"no mount for {jwk}"
 assert arg("truth") == "/truth/truth.jsonl" and "/truth" in [m["mountPath"] for m in c["volumeMounts"]]
-sys.path.insert(0, here)
-import analyze  # noqa: E402
+spec = importlib.util.spec_from_file_location("d442a_score", scorer)
+score = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(score)
 o = senf_cfg["tracking"]["origin"]
 compose_o = yaml.safe_load(open(f"{compose}/senf.yaml"))["senf"]["tracking"]["origin"]
 assert o == compose_o, (o, compose_o)
-assert (o["lat"], o["lon"], o["height"]) == analyze.ORIGIN, (o, analyze.ORIGIN)
+assert (o["lat"], o["lon"], o["height"]) == score.ORIGIN, (o, score.ORIGIN)
 # senfd's the_d442a_compose_areas_are_the_story_polygons holds these vertices
-# to x 25..45, y -15..15 in its own ENU; analyze.py must agree within 5 mm
+# to x 25..45, y -15..15 in its own ENU; the scorer must agree within 5 mm
 import json  # noqa: E402
 area = json.load(open(f"{compose}/no-fly-area.json"))
-pts = [analyze.to_enu(p["lat"], p["lon"], 0.0) for p in area["pointList"]]
+pts = [score.geodetic_to_enu(p["lat"], p["lon"], 0.0) for p in area["pointList"]]
 want = [(25, -15), (45, -15), (45, 15), (25, 15)]
 assert all(abs(e - w[0]) < 0.005 and abs(n - w[1]) < 0.005 for (e, n, _), w in zip(pts, want)), pts
 print(f"consistency: AF {arg('af-id')} at {host}, SenEs {enes}, areas = compose, Job suspended uid 999, "
-      f"capture {cap}, truth {truth}, JWKs {jwk}, origin {o} = compose = analyze.py, "
+      f"capture {cap}, truth {truth}, JWKs {jwk}, origin {o} = compose = the scorer, "
       f"no-fly ENU within 5 mm")
 PY
 }
 COMPOSE="${ROOT}/docker/rust/configs/demo-d442a"
-expect pass "consistency" consistency "${HERE}" "${COMPOSE}"
+SCORER="${SIM}/scripts/demo/d442a_score.py"
 mk_copy() { rm -rf "${T}/ov" && cp -r "${HERE}" "${T}/ov"; }
-mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("port: 8090", "port: 8091", 1)'
-expect fail "consistency control: the af Service on 8091" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/areas/no-fly-area.json" 's = s.replace("126.978282975", "126.978282985", 1)'
-expect fail "consistency control: an edited no-fly area" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("suspend: true", "suspend: false", 1)'
-expect fail "consistency control: the AF Job unsuspended" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/senf.yaml" 's = s.replace("lat: 37.5665,", "lat: 37.5666,", 1)'
-expect fail "consistency control: senf's origin moved" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("ORIGIN = (37.5665, 126.978, 0.0)", "ORIGIN = (37.5665, 126.97801, 0.0)", 1)'
-expect fail "consistency control: analyze.py's origin moved" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("    return e, n, u\n", "    return n, e, u\n", 1)'
-expect fail "consistency control: analyze.py's ENU axes swapped" consistency "${T}/ov" "${COMPOSE}"
-mk_copy; edit "${T}/ov/analyze.py" 's = s.replace("WGS84_F = 1 / 298.257_223_563", "WGS84_F = 0.0", 1)'
-expect fail "consistency control: analyze.py on a sphere" consistency "${T}/ov" "${COMPOSE}"
+sc_copy() { rm -rf "${T}/sc" && mkdir "${T}/sc" && cp "${SCORER}" "${T}/sc/d442a_score.py"; }
+if [[ -f "${SCORER}" ]]; then
+  expect pass "consistency" consistency "${HERE}" "${COMPOSE}" "${SCORER}"
+  mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("port: 8090", "port: 8091", 1)'
+  expect fail "consistency control: the af Service on 8091" consistency "${T}/ov" "${COMPOSE}" "${SCORER}"
+  mk_copy; edit "${T}/ov/areas/no-fly-area.json" 's = s.replace("126.978282975", "126.978282985", 1)'
+  expect fail "consistency control: an edited no-fly area" consistency "${T}/ov" "${COMPOSE}" "${SCORER}"
+  mk_copy; edit "${T}/ov/af.yaml" 's = s.replace("suspend: true", "suspend: false", 1)'
+  expect fail "consistency control: the AF Job unsuspended" consistency "${T}/ov" "${COMPOSE}" "${SCORER}"
+  mk_copy; edit "${T}/ov/senf.yaml" 's = s.replace("lat: 37.5665,", "lat: 37.5666,", 1)'
+  expect fail "consistency control: senf's origin moved" consistency "${T}/ov" "${COMPOSE}" "${SCORER}"
+  sc_copy; edit "${T}/sc/d442a_score.py" 's = s.replace("ORIGIN = (37.5665, 126.9780, 0.0)", "ORIGIN = (37.5665, 126.97801, 0.0)", 1)'
+  expect fail "consistency control: the scorer's origin moved" consistency "${HERE}" "${COMPOSE}" "${T}/sc/d442a_score.py"
+  sc_copy; edit "${T}/sc/d442a_score.py" 's = s.replace("    return e, n, u\n", "    return n, e, u\n", 1)'
+  expect fail "consistency control: the scorer's ENU axes swapped" consistency "${HERE}" "${COMPOSE}" "${T}/sc/d442a_score.py"
+  sc_copy; edit "${T}/sc/d442a_score.py" 's = s.replace("_F = 1 / 298.257223563", "_F = 0.0", 1)'
+  expect fail "consistency control: the scorer on a sphere" consistency "${HERE}" "${COMPOSE}" "${T}/sc/d442a_score.py"
+else
+  nok "no scorer at ${SCORER} (set NEXTGSIM_DIR): consistency unchecked"
+fi
 
 # --- 5. the relay's restart point -------------------------------------------------------------
 trim() {   # <file>: D442A_AF_TRIM on a local file; prints "<count> <lines after>"
@@ -335,7 +355,87 @@ PY
   fi
 done
 if [[ ${missed} -gt 0 ]]; then :
-elif [[ ${nchecks} -ge 13 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
-else nok "sweep found ${nchecks} checks in analyze.py (want 13)"; fi
+elif [[ ${nchecks} -ge 8 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
+else nok "sweep found ${nchecks} checks in analyze.py (want 8)"; fi
+
+# --- 7. the scorer --------------------------------------------------------------------------------
+# shellcheck disable=SC2329  # called through expect
+layout() {   # <scorer> <run files> <scenario.sh>
+  python3 - "$1" "$2" "$3" <<'PY'
+import re, sys
+src, files, scen = open(sys.argv[1]).read(), sys.argv[2].split(), open(sys.argv[3]).read()
+reads = set(re.findall(r'os\.path\.join\((?:d|run\.dir|self\.dir), "([^"]+)"', src))
+reads -= {"score.json", "phases.txt"}  # what it writes
+assert reads == set(files), f"the scorer reads {sorted(reads)}, scenario.sh collects {sorted(files)}"
+unwritten = [f for f in files if not re.search(r'\$\{S\}/' + re.escape(f) + r'[/"]', scen)]
+assert not unwritten, f"scenario.sh writes no {unwritten}"
+print(f"layout: the scorer reads the {len(files)} entries scenario.sh collects")
+PY
+}
+# shellcheck disable=SC2329  # called through expect
+stands() {   # <scorer> <sim-configs.yaml>
+  python3 - "$1" "$2" <<'PY'
+import importlib.util, sys, yaml
+spec = importlib.util.spec_from_file_location("d442a_score", sys.argv[1])
+score = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(score)
+cm = [d for d in yaml.safe_load_all(open(sys.argv[2])) if d][0]["data"]
+for key, sene in (("gnb.yaml", "west"), ("gnb-east.yaml", "east")):
+    p = yaml.safe_load(cm[key])["sim_position"]
+    got = (float(p["x"]), float(p["y"]), float(p["z"]))
+    assert got == score.SENES[sene], f"{key} stands at {got}, the scorer's {sene} at {score.SENES[sene]}"
+print(f"stands: the deployed gNBs stand where the scorer's SENES put them {score.SENES}")
+PY
+}
+# scored <want rc> <text or -> <label> <case> <mode> <variant>: nextgsim's
+# fixture run <case>, in kubectl's log format, through d442a_score.
+scored() {
+  local want="$1" text="$2" label="$3" d="${T}/score-$4-$5-${6:-none}" out rc
+  rm -rf "${d}"
+  if ! python3 -I "${HERE}/score_fixtures.py" "${SIM}" "$4" "${d}" >"${T}/fx.err" 2>&1; then
+    nok "${label}: no fixture ($(tail -1 "${T}/fx.err"))"; return
+  fi
+  out="$(d442a_score "$5" "$6" "${d}" 2>&1)"; rc=$?
+  if [[ ${rc} == "${want}" ]] && { [[ "${text}" == - ]] || grep -qF -- "${text}" <<<"${out}"; }; then
+    ok "${label}: rc ${rc}${text:+ $(grep -F -m1 -- "${text#-}" <<<"${out}")}"
+  else
+    nok "${label} (want rc ${want}${text:+ and ${text}}, rc ${rc}): $(grep -E 'FAILED|harness' <<<"${out}" | head -5)"
+  fi
+}
+if [[ -f "${SCORER}" ]]; then
+  # shellcheck disable=SC2034  # read by scenario.sh's d442a_score
+  D442A_SCORE="${SCORER}"
+  expect pass "scorer present" d442a_scorer_ok "${SCORER}"
+  sed '/SENF validation-prediction/d' "${SCORER}" >"${T}/old_score.py"
+  expect fail "scorer control: one without the prediction line" d442a_scorer_ok "${T}/old_score.py"
+  expect fail "scorer control: none there" d442a_scorer_ok "${T}/no_score.py"
+  expect pass "scorer self-test (nextgsim's)" python3 -I "${SIM}/scripts/demo/test_d442a_score.py"
+  expect pass "layout" layout "${SCORER}" "${D442A_RUN_FILES}" "${HERE}/scenario.sh"
+  sc_copy; edit "${T}/sc/d442a_score.py" 's = s.replace("os.path.join(d, \"amf.log\")", "os.path.join(d, \"amf.log\")); self.north = read_log(os.path.join(d, \"gnb-north.log\")", 1)'
+  expect fail "layout control: the scorer reads gnb-north.log" layout "${T}/sc/d442a_score.py" "${D442A_RUN_FILES}" "${HERE}/scenario.sh"
+  expect fail "layout control: no metrics.prom in the list" layout "${SCORER}" "${D442A_RUN_FILES/metrics.prom /}" "${HERE}/scenario.sh"
+  mk_copy
+  # shellcheck disable=SC2016  # the edit's text, not an expansion
+  edit "${T}/ov/scenario.sh" 's = s.replace("mv \"${S}/metrics.prom.tmp\" \"${S}/metrics.prom\"", "mv \"${S}/metrics.prom.tmp\" \"${S}/metrics.txt\"", 1)'
+  expect fail "layout control: scenario.sh collects no metrics.prom" layout "${SCORER}" "${D442A_RUN_FILES}" "${T}/ov/scenario.sh"
+  expect pass "stands" stands "${SCORER}" "${HERE}/sim-configs.yaml"
+  mk_copy; edit "${T}/ov/sim-configs.yaml" 'import re; s = re.sub(r"(?m)^(\s*sim_position:\s*\n\s*x:)\s*120\b", r"\g<1> 121", s, count=1)'
+  expect fail "stands control: gnb-east moved 1 m" stands "${SCORER}" "${T}/ov/sim-configs.yaml"
+  scored 0 - "score story" story honest ""
+  scored 0 - "score biased" biased honest biased
+  scored 0 - "score overconfident" overconfident honest overconfident
+  scored 0 - "score off (both sides)" off off ""
+  scored 1 "validation {east}: FAIL" "score control: story with {east} FAIL" story-phase-fail honest ""
+  scored 1 "no SENF validation-prediction line" "score control: story without a prediction line" story-no-prediction honest ""
+  scored 1 "phase line and epoch lines disagree" "score control: story with a phase line off its epochs" story-sums-off honest ""
+  scored 1 "biased control not caught" "score control: the story scored as biased" story honest biased
+  scored 1 "validation {east}: FAIL" "score control: biased scored as the story" biased honest ""
+  scored 1 "overconfident control not caught" "score control: biased scored as overconfident" biased honest overconfident
+  scored 1 "biased control not caught" "score control: overconfident scored as biased" overconfident honest biased
+  scored 1 "with its demo off" "score control: the story scored as off" story off ""
+  scored 2 "no scorer arm" "score control: off with a variant has no arm" off off biased
+else
+  nok "no scorer at ${SCORER} (set NEXTGSIM_DIR): the scorer's arms unchecked"
+fi
 
 exit "${bad}"

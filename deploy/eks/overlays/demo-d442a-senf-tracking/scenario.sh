@@ -12,9 +12,23 @@
 # are run-time switches on gnb-east (`demo d442a-senf-tracking set mode=<m>`
 # through nr-cli), so they come in as DEMO_VARIANT.
 #
+# The verdict is nextgsim's scripts/demo/d442a_score.py, the compose check's
+# own scorer (one scorer for the demo): the run directory is laid out as it
+# reads one (D442A_RUN_FILES), and the arm is d442a_score_args's:
+#   honest -> story, honest+biased -> biased, honest+overconfident ->
+#   overconfident (d442a-check.sh switches those at run time too, after both
+#   setups and before the UE), off -> off --off-side both (the toggles take
+#   the demo block out of senfd's config and both gNBs').
+# D442A_SCORE names it (default ../nextgsim/scripts/demo/d442a_score.py beside
+# nextgcore, or NEXTGSIM_DIR's); d442a_scorer_ok refuses, before anything
+# runs, a scorer that predates C5b2c's validation-prediction line. analyze.py
+# adds the checks only a k8s run has (the AF Job, the truth relay, the
+# collection).
+#
 # The run (the base e2e has run first, with the route parked and no AF):
-#   1. honest: the two gNBs' CCA JWKs into the NRF's trust store
-#      (d442a-cca-trusted), then each gNB's `SEN2 setup sene=<x>`. A gNB whose
+#   1. both arms: the two gNBs' CCA JWKs into the NRF's trust store
+#      (d442a-cca-trusted), then each gNB's `SEN2 setup sene=<x>` (SEN2 is base
+#      behaviour, #713: the off arm sets up too). A gNB whose
 #      token request met an unknown key retries its whole setup on a 1 s..30 s
 #      backoff with no cap (#469 S2), so nothing is restarted: the wait covers
 #      the kubelet's ConfigMap sync (~60 s) and one backoff (<= 37.5 s);
@@ -38,8 +52,10 @@
 #   6. the flight (20 s hover, 90 s at 1 m/s) and the capture tail to 130 s;
 #      the AF's end (its window), at most the window plus 60 s;
 #   7. the artefacts (the UE's truth, the AF's copy and its /out, senfd's SEN2
-#      capture, each gNB's sen2-status, every log), the AF released and its Job
-#      deleted; analyze.py gives the verdict (its header lists the checks).
+#      capture and /metrics, each gNB's deployed config and sen2-status, every
+#      log, run.json), the AF released and its Job deleted; then the scorer
+#      and analyze.py. The exit is the scorer's when it fails (1, or 3: the run
+#      cannot be scored), else analyze.py's.
 #
 # Everything goes through kubectl exec inside the namespace: no port-forward,
 # nothing published. Sourced (test-scenario.sh), it defines its functions and
@@ -97,6 +113,43 @@ print("%g %g" % (r["start_after_secs"], d / r["speed_mps"]))' "$1"
 # d442a_af_window_s <af.yaml>: the AF Job's --window-s.
 d442a_af_window_s() {
   sed -n 's/.*--window-s \([0-9][0-9]*\).*/\1/p' "$1" | head -1
+}
+
+# The scorer: nextgsim's, beside nextgcore unless D442A_SCORE or NEXTGSIM_DIR
+# says otherwise.
+D442A_SCORE="${D442A_SCORE:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/d442a_score.py}"
+# Every file the scorer reads from a run directory (d442a_score.py's Run),
+# each written by step 7; test-scenario.sh holds the two lists equal.
+# shellcheck disable=SC2034  # read by test-scenario.sh
+D442A_RUN_FILES="senf.log gnb-west.log gnb-east.log ue.log af.log amf.log truth.jsonl af-notifies.jsonl af.jsonl sen2 metrics.prom run.json config"
+
+# d442a_score_args <mode> <variant>: the scorer's arm for this run, as its
+# arguments on stdout; fails on a run that has no arm.
+d442a_score_args() {
+  case "$1+$2" in
+    honest+) echo "--arm story" ;;
+    honest+biased) echo "--arm biased" ;;
+    honest+overconfident) echo "--arm overconfident" ;;
+    off+) echo "--arm off --off-side both" ;;
+    *) return 1 ;;
+  esac
+}
+
+# d442a_scorer_ok <scorer>: it is there and reads C5b2c's validation lines and
+# the off arm's sides; an older scorer would refuse every run.
+d442a_scorer_ok() {
+  [[ -f "$1" ]] || { echo "no scorer at $1 (nextgsim checked out beside nextgcore, or D442A_SCORE)"; return 1; }
+  if ! grep -q 'SENF validation-prediction' "$1" || ! grep -q -- '--off-side' "$1"; then
+    echo "$1 predates C5b2c's validation-prediction line or the off sides"; return 1
+  fi
+}
+
+# d442a_score <mode> <variant> <run dir>: the scorer's verdict on the run.
+d442a_score() {
+  local args
+  args="$(d442a_score_args "$1" "$2")" || { echo "no scorer arm for mode=$1 variant=${2:-none}"; return 2; }
+  # shellcheck disable=SC2086  # the arguments are words
+  python3 -I "${D442A_SCORE}" ${args} --dir "$3"
 }
 
 # The relay's restart point: the AF copy's complete lines, a partial last line
@@ -187,10 +240,11 @@ capture() {
   [[ "${CAPTURED}" == true ]] && return
   CAPTURED=true
   relay_stop
-  local d p
-  for d in senf nrf amf; do
-    p="$(pod_of "${d}")"; [[ -n "${p}" ]] && logs_of "${p}" "${d}" >"${S}/${d}.log"
-  done
+  local p
+  # Each file by name: test-scenario.sh finds every file the scorer reads here.
+  p="$(pod_of senf)"; [[ -n "${p}" ]] && logs_of "${p}" senf >"${S}/senf.log"
+  p="$(pod_of nrf)"; [[ -n "${p}" ]] && logs_of "${p}" nrf >"${S}/nrf.log"
+  p="$(pod_of amf)"; [[ -n "${p}" ]] && logs_of "${p}" amf >"${S}/amf.log"
   p="$(pod_of gnb)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-west.log"
   p="$(pod_of gnb-east)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-east.log"
   [[ -n "${UE_POD}" ]] || UE_POD="$(pod_of ue)"
@@ -198,11 +252,10 @@ capture() {
   [[ -n "${AF_POD}" ]] && "${K[@]}" logs "${AF_POD}" -c af --timestamps >"${S}/af.log" 2>/dev/null
 }
 
-case "${DEMO_MODE}+${VARIANT}" in
-  honest+|honest+biased|honest+overconfident|off+) ;;
-  *) say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident] or off)"; exit 1 ;;
-esac
-say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}"
+SCORE_ARGS="$(d442a_score_args "${DEMO_MODE}" "${VARIANT}")" \
+  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident] or off)"; exit 1; }
+why="$(d442a_scorer_ok "${D442A_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
+say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}, scored ${SCORE_ARGS} by ${D442A_SCORE}"
 
 # The deployed configs: each gNB's identity and JWK directory, the UE's truth log.
 for k in gnb.yaml gnb-east.yaml ue.yaml; do cm_key nextgsim-configs "${k}" >"${S}/deployed-${k}" || die "cannot read nextgsim-configs ${k}"; done
@@ -211,34 +264,33 @@ TRUTH="$(yq_get "${S}/deployed-ue.yaml" 'd["sim_truth_log"]')" || die "no sim_tr
 # --- 1. the gNBs' CCA keys and their SEN2 setups ---------------------------------
 GNB_WEST="$(pod_of gnb)"; GNB_EAST="$(pod_of gnb-east)"
 [[ -n "${GNB_WEST}" && -n "${GNB_EAST}" ]] || die "a gNB pod is missing (west '${GNB_WEST}', east '${GNB_EAST}')"
-if [[ "${DEMO_MODE}" == honest ]]; then
-  from_file=()
-  for g in west east; do
-    pod="${GNB_WEST}"; cfg="${S}/deployed-gnb.yaml"
-    [[ "${g}" == east ]] && { pod="${GNB_EAST}"; cfg="${S}/deployed-gnb-east.yaml"; }
-    id="$(yq_get "${cfg}" 'd["sen2"]["nf_instance_id"]')" || die "no sen2.nf_instance_id for ${g}"
-    dir="$(yq_get "${cfg}" 'd["sen2"]["cca_public_jwk_dir"]')" || die "no sen2.cca_public_jwk_dir for ${g}"
-    wait_for 180 "${K[@]}" exec "${pod}" -c gnb -- test -s "${dir}/${id}.jwk" \
-      || die "gNB ${g} published no CCA JWK at ${dir}/${id}.jwk within 180 s"
-    "${K[@]}" exec "${pod}" -c gnb -- cat "${dir}/${id}.jwk" >"${S}/${id}.jwk" 2>/dev/null
-    grep -q 'PRIVATE' "${S}/${id}.jwk" && die "gNB ${g}'s published JWK holds private material"
-    from_file+=(--from-file="${id}.jwk=${S}/${id}.jwk")
-    echo "${g} ${id}" >>"${S}/gnb-ids.txt"
-  done
-  "${K[@]}" create configmap d442a-cca-trusted "${from_file[@]}" --dry-run=client -o yaml \
-    | "${K[@]}" replace -f - >/dev/null || die "cannot write the NRF's trust store d442a-cca-trusted"
-  say "both gNBs' JWKs are in the NRF's trust store; waiting for the kubelet sync"
-  NRF_POD="$(pod_of nrf)"
-  while read -r g id; do
-    wait_for 120 "${K[@]}" exec "${NRF_POD}" -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
-      || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
-  done <"${S}/gnb-ids.txt"
-  # No restart: each gNB retries its setup (and its token) on its backoff.
-  wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
-  wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
-  SENF_POD="$(pod_of senf)"
-  wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
-fi
+# SEN2 is base behaviour (#713): the off arm's gNBs set up as well.
+from_file=()
+for g in west east; do
+  pod="${GNB_WEST}"; cfg="${S}/deployed-gnb.yaml"
+  [[ "${g}" == east ]] && { pod="${GNB_EAST}"; cfg="${S}/deployed-gnb-east.yaml"; }
+  id="$(yq_get "${cfg}" 'd["sen2"]["nf_instance_id"]')" || die "no sen2.nf_instance_id for ${g}"
+  dir="$(yq_get "${cfg}" 'd["sen2"]["cca_public_jwk_dir"]')" || die "no sen2.cca_public_jwk_dir for ${g}"
+  wait_for 180 "${K[@]}" exec "${pod}" -c gnb -- test -s "${dir}/${id}.jwk" \
+    || die "gNB ${g} published no CCA JWK at ${dir}/${id}.jwk within 180 s"
+  "${K[@]}" exec "${pod}" -c gnb -- cat "${dir}/${id}.jwk" >"${S}/${id}.jwk" 2>/dev/null
+  grep -q 'PRIVATE' "${S}/${id}.jwk" && die "gNB ${g}'s published JWK holds private material"
+  from_file+=(--from-file="${id}.jwk=${S}/${id}.jwk")
+  echo "${g} ${id}" >>"${S}/gnb-ids.txt"
+done
+"${K[@]}" create configmap d442a-cca-trusted "${from_file[@]}" --dry-run=client -o yaml \
+  | "${K[@]}" replace -f - >/dev/null || die "cannot write the NRF's trust store d442a-cca-trusted"
+say "both gNBs' JWKs are in the NRF's trust store; waiting for the kubelet sync"
+NRF_POD="$(pod_of nrf)"
+while read -r g id; do
+  wait_for 120 "${K[@]}" exec "${NRF_POD}" -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
+    || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
+done <"${S}/gnb-ids.txt"
+# No restart: each gNB retries its setup (and its token) on its backoff.
+wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
+wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
+SENF_POD="$(pod_of senf)"
+wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
 
 # --- 2. the AF -------------------------------------------------------------------
 "${K[@]}" patch job af --type=merge -p '{"spec":{"suspend":false}}' >/dev/null || die "cannot unsuspend the AF Job"
@@ -266,6 +318,7 @@ say "unparking the route (start_after_secs ${ROUTE_START_SECS}) and restarting t
 "${K[@]}" get configmap nextgsim-configs -o json >"${S}/nextgsim-configs.json" || die "cannot read nextgsim-configs"
 d442a_unpark "${S}/nextgsim-configs.json" >"${S}/nextgsim-configs-unparked.json" || die "cannot unpark the route"
 "${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die "cannot replace nextgsim-configs"
+UE_UP_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 "${K[@]}" rollout restart deployment/ue >/dev/null
 "${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
 for _ in $(seq 1 30); do
@@ -276,7 +329,7 @@ done
 [[ -n "${UE_POD}" ]] || die "no restarted UE pod"
 wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"
 T_UE="$(date +%s)"
-echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${RESTART_BUDGET_S}" >"${S}/phases.txt"
+echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${RESTART_BUDGET_S}" >"${S}/scenario-times.txt"
 [[ $((T_UE - T_SUB)) -le ${RESTART_BUDGET_S} ]] \
   || die "the UE started $((T_UE - T_SUB)) s after the subscription (budget ${RESTART_BUDGET_S} s): the flight would leave the sensing window"
 say "UE pod ${UE_POD}, $((T_UE - T_SUB)) s after the subscription"
@@ -298,22 +351,49 @@ wait_for "${left}" "${K[@]}" exec "${AF_POD}" -c af -- test -s /out/exit || say 
 relay_stop
 "${K[@]}" exec "${UE_POD}" -c ue -- cat "${TRUTH}" >"${S}/truth.jsonl" 2>/dev/null
 "${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /truth/truth.jsonl 2>/dev/null' >"${S}/truth-af.jsonl"
-mkdir -p "${S}/af"
-for f in exit af.jsonl af-notifies.jsonl; do
-  "${K[@]}" exec "${AF_POD}" -c af -- sh -c "cat /out/${f} 2>/dev/null" >"${S}/af/${f}"
-done
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af.jsonl 2>/dev/null' >"${S}/af.jsonl"
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af-notifies.jsonl 2>/dev/null' >"${S}/af-notifies.jsonl"
+"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/exit 2>/dev/null' >"${S}/af-exit"
 "${K[@]}" exec "${AF_POD}" -c af -- touch /out/.collected >/dev/null 2>&1
 SENF_POD="$(pod_of senf)"
-[[ -n "${SENF_POD}" ]] && "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2.jsonl"
+mkdir -p "${S}/sen2" "${S}/config"
+if [[ -n "${SENF_POD}" ]]; then
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2.jsonl"
+  # /metrics, from inside the pod; a failed scrape leaves no metrics.prom,
+  # which the scorer reports as a harness error.
+  if "${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics >"${S}/metrics.prom.tmp" 2>/dev/null; then
+    mv "${S}/metrics.prom.tmp" "${S}/metrics.prom"
+  else
+    rm -f "${S}/metrics.prom.tmp"; say "senf metrics: not scraped"
+  fi
+fi
+cp "${S}/deployed-gnb.yaml" "${S}/config/gnb-west.yaml"
+cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
+python3 -c '
+import json, os, sys, yaml
+args, seed_cfg, ue_up, out = sys.argv[1:5]
+arm = args.split()[1]
+seed = yaml.safe_load(open(seed_cfg))["sen2"].get("seed")
+json.dump({"arm": arm, "seed": seed, "ue_up_ms": int(ue_up), "cpus": os.cpu_count(),
+           "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}, open(out, "w"))' \
+  "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${UE_UP_MS}" "${S}/run.json" \
+  || say "run.json not written (the scorer reads the UE's log instead)"
 for g in west east; do
   pod="${GNB_WEST}"; [[ "${g}" == east ]] && pod="${GNB_EAST}"
   node="$("${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
   [[ -n "${node}" ]] && "${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" "${node}" --exec sen2-status >"${S}/sen2-status-${g}.txt" 2>&1
 done
-echo "relay_drops ${RELAY_DROPS}" >>"${S}/phases.txt"
+echo "relay_drops ${RELAY_DROPS}" >>"${S}/scenario-times.txt"
 capture
 wait_for 60 sh -c "[ -z \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
   || say "the AF pod is still running after its release"
 "${K[@]}" delete job af --wait=false >/dev/null 2>&1
-python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}" | tee "${S}/analyze.txt"
-exit "${PIPESTATUS[0]}"
+d442a_score "${DEMO_MODE}" "${VARIANT}" "${S}" >"${S}/score.txt" 2>&1
+score_rc=$?
+cat "${S}/score.txt"
+[[ -f "${S}/phases.txt" ]] && cat "${S}/phases.txt"
+python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" | tee "${S}/analyze.txt"
+analyze_rc="${PIPESTATUS[0]}"
+say "scorer rc ${score_rc} (${SCORE_ARGS}), k8s checks rc ${analyze_rc}"
+[[ "${score_rc}" == 0 ]] || exit "${score_rc}"
+exit "${analyze_rc}"
