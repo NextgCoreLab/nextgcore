@@ -64,6 +64,31 @@ fn config_root_tolerates_a_missing_file_and_refuses_a_broken_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// nextgsim#469 C4b2: the origin is used whenever it is given, required while
+/// the tracking demo is active, and a malformed one fails start-up either way.
+#[test]
+fn the_tracking_origin_is_required_only_with_the_demo() {
+    let none = serde_yaml::Value::Null;
+    assert!(tracking_origin(&none, false).unwrap().is_none());
+    let err = tracking_origin(&none, true).unwrap_err().to_string();
+    assert!(
+        err.contains("senf.tracking.origin is required while demo d442a-senf-tracking"),
+        "{err}"
+    );
+    let given: serde_yaml::Value =
+        serde_yaml::from_str("senf: {tracking: {origin: {lat: 37.5665, lon: 126.978}}}").unwrap();
+    for demo in [false, true] {
+        let o = tracking_origin(&given, demo).unwrap().expect("used");
+        assert_eq!((o.lat_deg, o.lon_deg, o.height_m), (37.5665, 126.978, 0.0));
+    }
+    let bad: serde_yaml::Value =
+        serde_yaml::from_str("senf: {tracking: {origin: {lat: 91, lon: 0}}}").unwrap();
+    for demo in [false, true] {
+        let err = tracking_origin(&bad, demo).unwrap_err().to_string();
+        assert!(err.starts_with("senf.tracking.origin: lat 91"), "{err}");
+    }
+}
+
 /// A senfd listener on a fresh loopback port, built by `main`'s own functions
 /// (`base_listener_config`, then `apply_oauth2_enforcement` when `jwks` is
 /// given, with that JWKS inline instead of the NRF's), serving `main`'s handler

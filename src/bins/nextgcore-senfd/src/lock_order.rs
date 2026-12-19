@@ -4,11 +4,13 @@
 //! [`Rank::Sen2State`] → [`Rank::NsenfSubs`] → [`Rank::Tracking`] →
 //! [`Rank::Selection`]. SEN2 asks Nsenf whether sensing is wanted while
 //! holding its state, and reads the tracker's objects there for SenE
-//! selection; Nsenf (C4b) may read the tracker's objects while holding its
-//! subscriptions; the tracker's pipeline calls nothing. The published active
-//! set ([`crate::selection::ActiveSet`]) is a leaf: SEN2 writes it under its
-//! state, validation reads it under Nsenf's subscriptions, and nothing is
-//! taken while it is held. A lock taken while one of equal or higher rank is
+//! selection; a hook Nsenf calls under its subscriptions may read the
+//! tracker's objects; the tracker's pipeline calls nothing. Nsenf's own S-P
+//! read, `Tracking::report`, is taken before the subscriptions and never under
+//! any of these locks (C4b2): it checks that with [`assert_none_held`]. The
+//! published active set ([`crate::selection::ActiveSet`]) is a leaf: SEN2
+//! writes it under its state, validation reads it under Nsenf's subscriptions,
+//! and nothing is taken while it is held. A lock taken while one of equal or higher rank is
 //! held on the same thread is the start of a deadlock: in a debug build (every
 //! test) [`lock`] panics there, naming both, instead of waiting for the race
 //! that would hang. Release builds only lock.
@@ -61,6 +63,22 @@ pub fn lock<T>(m: &Mutex<T>, rank: Rank) -> Ordered<'_, T> {
         #[cfg(debug_assertions)]
         rank,
     }
+}
+
+/// Panic in a debug build when this thread holds any ranked lock: `what` is a
+/// call that must not nest under one. Release builds check nothing.
+pub fn assert_none_held(what: &str) {
+    #[cfg(not(debug_assertions))]
+    let _ = what;
+    #[cfg(debug_assertions)]
+    HELD.with(|h| {
+        let held = h.get();
+        assert!(
+            held == 0,
+            "lock order: {what} called while holding {held:#06b} (Sen2State, NsenfSubs, \
+             Tracking, Selection from bit 0): see lock_order.rs"
+        );
+    });
 }
 
 impl<T> Drop for Ordered<'_, T> {
@@ -138,6 +156,32 @@ mod tests {
         let (b, d) = (Mutex::new(()), Mutex::new(()));
         let _p = lock(&d, Rank::Selection);
         let _n = lock(&b, Rank::NsenfSubs);
+    }
+
+    #[test]
+    fn none_held_passes_with_nothing_held_and_after_a_release() {
+        assert_none_held("nothing");
+        let m = Mutex::new(());
+        drop(lock(&m, Rank::Tracking));
+        assert_none_held("after a release");
+    }
+
+    #[test]
+    #[should_panic(expected = "lock order: x called while holding 0b0001")]
+    fn none_held_panics_under_any_lock() {
+        let m = Mutex::new(());
+        let _g = lock(&m, Rank::Sen2State);
+        assert_none_held("x");
+    }
+
+    /// The published active set too: `Tracking::report` is never read while
+    /// selection's state is held.
+    #[test]
+    #[should_panic(expected = "lock order: report called while holding 0b1000")]
+    fn none_held_panics_under_the_published_active_set_469() {
+        let m = Mutex::new(());
+        let _g = lock(&m, Rank::Selection);
+        assert_none_held("report");
     }
 
     #[test]
