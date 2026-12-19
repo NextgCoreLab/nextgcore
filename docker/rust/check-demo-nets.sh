@@ -31,10 +31,12 @@
 # and, unset, each stack is on its default /24s.
 #
 # A file that overrides another stack's (`x-nextg-overlay-of: <file>`: d442a on
-# n2ho, nextgsim#469) is modelled merged with it, with that stack's variables.
+# n2ho, nextgsim#469; d442s on d442a, nextgsim#451) is modelled merged with the
+# whole chain, bottom first, with the bottom stack's variables. A chain that
+# names a missing file or loops fails the check.
 #
 # Usage: check-demo-nets.sh [--self-test] [--dir DIR] [STACK ...]
-#   STACK   n2ho, d443a, d445a, d443f or d442a (default: all five)
+#   STACK   n2ho, d443a, d445a, d443f, d442a or d442s (default: all six)
 #   --dir   the docker/rust directory (default: this script's)
 #   --self-test   run the check on planted mistakes, one at a time, each must
 #                 fail it, then on the files as they are, which must pass
@@ -48,14 +50,32 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack_vars() {
     case "$1" in
         n2ho) echo "DEMO_N2HO_NET=172.23.0" ;;
-        d442a) echo "DEMO_N2HO_NET=172.23.0" ;;
+        d442a | d442s) echo "DEMO_N2HO_NET=172.23.0" ;;
         d443a) echo "DEMO_D443A_NET=172.23.0 DEMO_D443A_DN_NET=10.60.0" ;;
         d445a) echo "DEMO_D445A_NET=172.23.0 DEMO_D445A_FL_NET=10.46.0" ;;
         d443f) echo "DEMO_D443F_NET=172.23.0 DEMO_D443F_DN_A_NET=10.61.0 DEMO_D443F_DN_B_NET=10.62.0" ;;
         *) return 1 ;;
     esac
 }
-ALL_STACKS="n2ho d443a d445a d443f d442a"
+ALL_STACKS="n2ho d443a d445a d443f d442a d442s"
+
+# overlay_chain <dir> <file>: the files `docker compose -f` takes for <file>,
+# the bottom of its x-nextg-overlay-of chain first, one a line. Fails, naming
+# the file, on a missing file or a loop.
+overlay_chain() {
+    local dir="$1" f="$2" chain="" seen="|" base
+    while :; do
+        [[ -f "${dir}/${f}" ]] || { echo "x-nextg-overlay-of names a missing ${f}" >&2; return 1; }
+        case "${seen}" in *"|${f}|"*) echo "x-nextg-overlay-of loops at ${f}" >&2; return 1 ;; esac
+        seen="${seen}${f}|"
+        chain="${f}${chain:+
+${chain}}"
+        base="$(sed -n 's/^x-nextg-overlay-of: *//p' "${dir}/${f}")"
+        [[ -n "${base}" ]] || break
+        f="${base}"
+    done
+    printf '%s\n' "${chain}"
+}
 
 # The default /24s of every stack, as one ERE: an address on one of them, or
 # the /24 itself (a.b.c, as a variable's value).
@@ -85,12 +105,11 @@ check() {
 
     for s in ${stacks}; do
         k=$((k + 1))
-        local file="${dir}/docker-compose.demo-${s}.yml" fargs=() base
+        local file="${dir}/docker-compose.demo-${s}.yml" fargs=() chain f
         [[ -f "${file}" ]] || { err "${s}: no ${file}"; continue; }
-        # An override after the file it overrides (x-nextg-overlay-of).
-        base="$(sed -n 's/^x-nextg-overlay-of: *//p' "${file}")"
-        [[ -z "${base}" ]] || fargs=(-f "${dir}/${base}")
-        fargs+=(-f "${file}")
+        # An override after the files it overrides (x-nextg-overlay-of, followed).
+        chain="$(overlay_chain "${dir}" "${file##*/}" 2>&1)" || { err "${s}: ${chain}"; continue; }
+        while IFS= read -r f; do fargs+=(-f "${dir}/${f}"); done <<<"${chain}"
         local profiles=()
         while IFS= read -r p; do [[ -z "${p}" ]] || profiles+=(--profile "${p}"); done \
             < <(NEXTGSIM_DIR="${sim}" docker compose "${fargs[@]}" config --profiles)
@@ -205,8 +224,8 @@ check() {
                 fi
             done < <(jq -r '.services | to_entries[] | select(.key != "configs" and .key != "sbi-tls") | .key as $s
                             | .value.volumes[]? | select(.type == "bind") | "\($s) \(.source)"' "${model}" | sort -u)
-            # 7. an override's networks
-            if [[ -n "${base}" ]]; then
+            # 7. an override's networks (a chain of more than one file)
+            if [[ ${#fargs[@]} -gt 2 ]]; then
                 jq -r '.networks // {} | to_entries[] | select(.value.internal != true) | .key' "${model}" >"${T}/hits"
                 [[ ! -s "${T}/hits" ]] \
                     || err "${s}-${copy}: networks not internal (a route off the host): $(tr '\n' ' ' <"${T}/hits")"
@@ -278,6 +297,12 @@ open(p, "w").write(n)' "${f}" "${expr}" || { echo "FAIL ${name}: could not plant
         "still names a default /24's address" "d442a's senf at a literal 172.23.0.40"
     plant d442a 's + "\nnetworks:\n  core:\n    internal: false\n"' \
         "networks not internal" "d442a making n2ho's core network routable"
+    plant d442s 's.replace("x-nextg-overlay-of: docker-compose.demo-d442a.yml\n", "", 1)' \
+        "docker compose config failed" "d442s without its x-nextg-overlay-of line (rendered alone)"
+    plant d442s 's.replace("x-nextg-overlay-of: docker-compose.demo-d442a.yml\n", "x-nextg-overlay-of: docker-compose.demo-d442s.yml\n", 1)' \
+        "x-nextg-overlay-of loops at docker-compose.demo-d442s.yml" "d442s naming itself as its base"
+    plant d442s 's + "\nnetworks:\n  core:\n    internal: false\n"' \
+        "networks not internal" "d442s making n2ho's core network routable, two files down"
     reset
     rc=0
     # shellcheck disable=SC2086  # the stack list

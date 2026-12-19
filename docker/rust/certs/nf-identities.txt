@@ -49,7 +49,8 @@
 #   fl-af             docker-compose.demo-d445a.yml: nr-fl-server, the FL AF
 #                     (configs/demo-d445a/af.yaml)
 #   senf              docker-compose.demo-d442a.yml (nextgsim#469): senfd, the
-#                     SenF (NEXTGCORE_SENF_INSTANCE_ID)
+#                     SenF (NEXTGCORE_SENF_INSTANCE_ID); also its d442s image
+#                     under docker-compose.demo-d442s.yml (nextgsim#451)
 #   gnb-west,         docker-compose.demo-d442a.yml (nextgsim#469): the two
 #   gnb-east          gNBs acting as SenEs, which register at the NRF as AFs
 #                     for SEN2; nextgsim's d442a configs pin each in

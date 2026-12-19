@@ -32,8 +32,10 @@
 #     NEXTGCORE_SENF_INSTANCE_ID pins the ID the certificate names.
 #   - The demo mode is D442A_SENF_MODE (honest, the default; per-sene,
 #     static-selection, hold, one-of-one; or off, which drops the demo: block).
-#     The entrypoint writes it into a copy of senf.yaml, whose demo: block is
-#     last. An unknown mode fails start-up, and restart "no" keeps it failed.
+#     The entrypoint renders a copy of senf.yaml, whose demo: block is last,
+#     with configs/demo-d442a/senf-config.sh (shared with the d442s override,
+#     nextgsim#451 N3, which also sets D442S_SENF_MODE; unset here). An
+#     unknown mode fails start-up, and restart "no" keeps it failed.
 #   - Healthy once its SBI listener answers, so the AF never subscribes to a
 #     port that is not yet open (the AF's --senf mode does not retry).
 #   - Its SEN2 capture (senf.sen2.capture_path) goes in d442a-senf-state,
@@ -208,15 +210,13 @@ services:
     command:
       - |
         set -eu
-        if [ "$$D442A_SENF_MODE" = off ]; then
-          sed '/^demo:/,$$d' /etc/d442a/senf.yaml > /tmp/senf.yaml
-        else
-          sed "s/^    mode: honest$$/    mode: $$D442A_SENF_MODE/" /etc/d442a/senf.yaml > /tmp/senf.yaml
-        fi
+        sh /usr/local/lib/nextgcore-demo/senf-config.sh /etc/d442a/senf.yaml > /tmp/senf.yaml
         exec /usr/local/bin/nf-binary -c /tmp/senf.yaml --sbi-addr 0.0.0.0 --sbi-port 7820 \
           --sbi-advertise ${DEMO_N2HO_NET:-172.23.0}.40 --nrf-uri https://nrf:7777
     volumes:
       - ${D442A_CONFIG_DIR:-./configs/demo-d442a}:/etc/d442a:ro
+      # The renderer is this tree's, whatever D442A_CONFIG_DIR names.
+      - ./configs/demo-d442a/senf-config.sh:/usr/local/lib/nextgcore-demo/senf-config.sh:ro
       - tls-senf:/etc/nextgcore/certs:ro
       - d442a-senf-state:/var/lib/nextgcore
     networks:

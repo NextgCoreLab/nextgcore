@@ -1044,20 +1044,33 @@ jobs:
         # Every profile is on, so a service `up` starts only when named (the
         # D443F UEs, D445A's poisoned client) is checked too. A file that
         # overrides another demo stack (`x-nextg-overlay-of: <file>`, D442A on
-        # n2ho, nextgsim#469) is rendered merged with it, as it runs; a planted
-        # override that publishes a port of its base's service runs first.
+        # n2ho, nextgsim#469; D442S on D442A, nextgsim#451) is rendered merged
+        # with its whole chain, as it runs; planted overrides one and two files
+        # above a base that publish a port of its service run first, and a
+        # planted chain that loops must fail.
         working-directory: nextgcore/docker/rust
         env:
           COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
-          files() { # <compose file> -> its -f arguments: an override after the file it overrides
-            local base; base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$1")"
-            if [ -n "$base" ]; then echo "-f $(dirname "$1")/$base -f $1"; else echo "-f $1"; fi
+          files() { # <compose file> -> its -f arguments: the bottom of its x-nextg-overlay-of chain first
+            local f="$1" d out="" seen=" " base
+            d="$(dirname "$1")"
+            while :; do
+              case "$seen" in *" $f "*) echo "::error::x-nextg-overlay-of loops at $f" >&2; return 1 ;; esac
+              [ -f "$f" ] || { echo "::error::x-nextg-overlay-of names a missing $f" >&2; return 1; }
+              seen="$seen$f "
+              out="-f $f${out:+ $out}"
+              base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$f")"
+              [ -n "$base" ] || break
+              f="$d/$base"
+            done
+            echo "$out"
           }
           exposed() { # <compose file> -> prints "service: why" per exposure
-            # shellcheck disable=SC2046  # the -f arguments, one word each
-            docker compose $(files "$1") config --format json | jq -r '
+            local fa; fa="$(files "$1")" || return 1
+            # shellcheck disable=SC2086  # the -f arguments, one word each
+            docker compose $fa config --format json | jq -r '
               .services | to_entries[]
               | select(((.value.ports // []) | length) > 0 or .value.network_mode == "host")
               | "\(.key): ports=\(.value.ports // [] | map(.published // "") | join(",")) network_mode=\(.value.network_mode // "")"'
@@ -1070,6 +1083,19 @@ jobs:
             > "$RUNNER_TEMP/planted-overlay.yml"
           [ -n "$(exposed "$RUNNER_TEMP/planted-overlay.yml")" ] \
             || { echo "::error::the check missed a port a planted override publishes"; exit 1; }
+          # Two files down (D442S on D442A on n2ho, nextgsim#451): the top
+          # publishes a port of the bottom's service.
+          printf 'x-nextg-overlay-of: planted-base.yml\nservices:\n  x:\n    environment: {A: "1"}\n' \
+            > "$RUNNER_TEMP/planted-mid.yml"
+          printf 'x-nextg-overlay-of: planted-mid.yml\nservices:\n  x:\n    ports: ["127.0.0.1:2152:2152/udp"]\n' \
+            > "$RUNNER_TEMP/planted-top.yml"
+          [ -n "$(exposed "$RUNNER_TEMP/planted-top.yml")" ] \
+            || { echo "::error::the check missed a port a planted two-level override publishes"; exit 1; }
+          printf 'x-nextg-overlay-of: planted-loop.yml\nservices:\n  x:\n    image: busybox\n' \
+            > "$RUNNER_TEMP/planted-loop.yml"
+          if (exposed "$RUNNER_TEMP/planted-loop.yml") 2>/dev/null; then
+            echo "::error::the check followed a planted x-nextg-overlay-of loop"; exit 1
+          fi
           n=0
           for f in docker-compose.demo*.yml; do
             [ -e "$f" ] || continue
@@ -1095,14 +1121,25 @@ jobs:
           COMPOSE_PROFILES: "*"
         run: |
           set -euo pipefail
-          files() { # <compose file> -> its -f arguments: an override after the file it overrides
-            local base; base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$1")"
-            if [ -n "$base" ]; then echo "-f $(dirname "$1")/$base -f $1"; else echo "-f $1"; fi
+          files() { # <compose file> -> its -f arguments: the bottom of its x-nextg-overlay-of chain first
+            local f="$1" d out="" seen=" " base
+            d="$(dirname "$1")"
+            while :; do
+              case "$seen" in *" $f "*) echo "::error::x-nextg-overlay-of loops at $f" >&2; return 1 ;; esac
+              [ -f "$f" ] || { echo "::error::x-nextg-overlay-of names a missing $f" >&2; return 1; }
+              seen="$seen$f "
+              out="-f $f${out:+ $out}"
+              base="$(sed -n 's/^x-nextg-overlay-of: *//p' "$f")"
+              [ -n "$base" ] || break
+              f="$d/$base"
+            done
+            echo "$out"
           }
           latest() { # <compose file> -> each nextgcore/nextgsim image not at :ci-pinned
-            local m
-            # shellcheck disable=SC2046  # the -f arguments, one word each
-            m="$(NEXTGCORE_TAG=ci-pinned NEXTGSIM_TAG=ci-pinned docker compose $(files "$1") config --format json)" || return 1
+            local m fa
+            fa="$(files "$1")" || return 1
+            # shellcheck disable=SC2086  # the -f arguments, one word each
+            m="$(NEXTGCORE_TAG=ci-pinned NEXTGSIM_TAG=ci-pinned docker compose $fa config --format json)" || return 1
             printf '%s' "$m" | jq -r '.services[].image // empty' \
               | { grep -E '^(nextgcore-rust/|nextgsim-)' || true; } | { grep -vE ':ci-pinned$' || true; }
           }
@@ -1118,6 +1155,13 @@ jobs:
             > "$RUNNER_TEMP/planted-overlay.yml"
           [ "$(latest "$RUNNER_TEMP/planted-overlay.yml")" = nextgcore-rust/amf:latest ] \
             || { echo "::error::the check missed a planted override's nextgcore-rust/amf:latest"; exit 1; }
+          # Two files down: the top's service is on the bottom's network.
+          printf 'x-nextg-overlay-of: planted-base.yml\nservices:\n  x:\n    environment: {A: "1"}\n' \
+            > "$RUNNER_TEMP/planted-mid.yml"
+          printf 'x-nextg-overlay-of: planted-mid.yml\nservices:\n  y:\n    image: nextgcore-rust/amf:latest\n    networks: [n]\n' \
+            > "$RUNNER_TEMP/planted-top.yml"
+          [ "$(latest "$RUNNER_TEMP/planted-top.yml")" = nextgcore-rust/amf:latest ] \
+            || { echo "::error::the check missed a planted two-level override's nextgcore-rust/amf:latest"; exit 1; }
           n=0
           for f in docker-compose.demo*.yml; do
             [ -e "$f" ] || continue
