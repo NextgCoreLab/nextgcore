@@ -46,6 +46,13 @@
 #     through NRF discovery: the probe's --nrf is http:// only and this NRF
 #     serves TLS. NRF discovery is covered by the probe's stub self-test
 #     (nextgcore-sbi example nsenf_af_probe).
+#   - The two areas are GAD polygons (lon, lat), the story's local ENU
+#     rectangles (metres, x east, y north) converted exactly (WGS-84 through
+#     ECEF) about senf.tracking.origin 37.5665 N, 126.9780 E, height 0
+#     (nextgsim#469 C4b): configs/demo-d442a/no-fly-area.json is the plan's
+#     no-fly zone, x 25..45, y -15..15 (S-E); target-area.json is x -40..160,
+#     y -60..60, around both gNBs and the whole route (S-P). senfd's tests
+#     hold both files to those rectangles.
 #   - Receives Notify on :8090 (senf.yaml allows only af:8090), writes
 #     af.jsonl and af-notifies.jsonl to d442a-af-out, and feeds the UE's truth
 #     log back to senf as assistance.
