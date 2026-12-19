@@ -71,8 +71,10 @@ pub struct Notifier {
     warned: Mutex<Warned>,
 }
 
+/// A rate-limited WARN: one per [`WARN_INTERVAL`], carrying the count since the
+/// last one. SEN2 uses it too.
 #[derive(Default)]
-struct Warned {
+pub(crate) struct Warned {
     last: Option<Instant>,
     since: u64,
 }
@@ -80,7 +82,7 @@ struct Warned {
 impl Warned {
     /// Count a failure at `now`; `Some(n)` when a WARN is due, `n` being the
     /// failures since the last one (this one included).
-    fn due(&mut self, now: Instant) -> Option<u64> {
+    pub(crate) fn due(&mut self, now: Instant) -> Option<u64> {
         self.since += 1;
         if self
             .last

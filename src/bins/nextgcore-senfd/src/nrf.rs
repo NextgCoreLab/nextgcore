@@ -3,8 +3,9 @@
 //!
 //! The profile lists only the services the router serves (the tsctsf #113
 //! rule): `nsenf-sensing` (TS 23.137 §7.3.2, served since C3b of the
-//! nextgsim#469 plan). The non-normative `sen2` stand-in joins it with the SEN2
-//! routes (C3c). Each service advertises the listener's scheme (#1791).
+//! nextgsim#469 plan), and `sen2`, the non-normative SEN2 stand-in
+//! (`docs/sen2-v0.md`, C3c), which the gNBs discover and get their token for.
+//! Each service advertises the listener's scheme (#1791).
 
 use nextgcore_sbi::context::SbiContext;
 use std::sync::Arc;
@@ -17,6 +18,19 @@ pub const ALLOWED_NF_TYPES: &[&str] = &["AF", "NEF", "SCP"];
 /// The Nsenf service name (TS 23.137 §7.3.1 Table 7.3.1-1 lists
 /// Nsenf_SensingService; the name in URIs is this tree's, TS 29.501 style).
 pub const NSENF_SERVICE: &str = "nsenf-sensing";
+
+/// The SEN2 service name: this tree's own (TS 23.137 §4.3.2 leaves SEN2 to
+/// RAN WG3). A gNB acting as SenE discovers it with
+/// `target-nf-type=SENF&requester-nf-type=AF&service-names=sen2` and asks for
+/// an access token with scope `sen2`; TS 29.510 has no NF type for a gNB, so
+/// it is the AF, the only consumer type the service allows.
+pub const SEN2_SERVICE: &str = "sen2";
+
+/// The consumers of [`SEN2_SERVICE`].
+pub const SEN2_ALLOWED_NF_TYPES: &[&str] = &["AF"];
+
+/// The `customInfo` label of the `sen2` service.
+const SEN2_NOTE: &str = "SEN2 stand-in, not 3GPP: docs/sen2-v0.md";
 
 /// The NFProfile senfd registers with the NRF.
 pub fn build_nf_profile(
@@ -42,6 +56,16 @@ pub fn build_nf_profile(
                     "nfServiceStatus": "REGISTERED",
                     "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
                     "allowedNfTypes": ALLOWED_NF_TYPES
+                },
+                {
+                    "serviceInstanceId": format!("{nf_instance_id}-{SEN2_SERVICE}"),
+                    "serviceName": SEN2_SERVICE,
+                    "versions": [{"apiVersionInUri": "v0", "apiFullVersion": "0.1.0"}],
+                    "scheme": scheme.as_str(),
+                    "nfServiceStatus": "REGISTERED",
+                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
+                    "allowedNfTypes": SEN2_ALLOWED_NF_TYPES,
+                    "customInfo": {"nonNormative": SEN2_NOTE}
                 }
             ]
         }),
@@ -136,9 +160,9 @@ mod tests {
     use nextgcore_sbi::types::UriScheme;
 
     /// The profile, field by field: nfType SENF (TS 29.510 §6.1.6.3.3, C1), and
-    /// the one service the router serves, `nsenf-sensing`.
+    /// the services the router serves, `nsenf-sensing` and `sen2`.
     #[test]
-    fn the_profile_registers_nf_type_senf_with_the_nsenf_service() {
+    fn the_profile_registers_nf_type_senf_with_the_nsenf_and_sen2_services() {
         let profile = build_nf_profile("senf-1", "10.0.0.5", 7820, UriScheme::Http);
         assert_eq!(
             profile,
@@ -157,19 +181,87 @@ mod tests {
                     "nfServiceStatus": "REGISTERED",
                     "ipEndPoints": [{"ipv4Address": "10.0.0.5", "port": 7820}],
                     "allowedNfTypes": ["AF", "NEF", "SCP"]
+                }, {
+                    "serviceInstanceId": "senf-1-sen2",
+                    "serviceName": "sen2",
+                    "versions": [{"apiVersionInUri": "v0", "apiFullVersion": "0.1.0"}],
+                    "scheme": "http",
+                    "nfServiceStatus": "REGISTERED",
+                    "ipEndPoints": [{"ipv4Address": "10.0.0.5", "port": 7820}],
+                    "allowedNfTypes": ["AF"],
+                    "customInfo": {"nonNormative": "SEN2 stand-in, not 3GPP: docs/sen2-v0.md"}
                 }]
             })
         );
     }
 
-    /// The service the profile advertises is the one the router serves: its
-    /// name is the first segment of the Nsenf collection path.
+    /// The services the profile advertises are the ones the router serves:
+    /// each name and version is the start of its paths.
     #[test]
-    fn the_advertised_service_is_the_served_one() {
+    fn the_advertised_services_are_the_served_ones() {
         assert_eq!(
             crate::nsenf::COLLECTION.split('/').nth(1),
             Some(NSENF_SERVICE)
         );
+        for path in [crate::sen2::SETUP, crate::sen2::REPORTS] {
+            assert!(path.starts_with(&format!("/{SEN2_SERVICE}/v0/")), "{path}");
+        }
+    }
+
+    /// The NRF's own decisions over this profile (nrfd's code, a dev-only
+    /// edge): a gNB's discovery query finds the SENF by its `sen2` service,
+    /// and the NRF grants an AF (the gNB's type) a `sen2` token but not the
+    /// NEF or the SCP, while Nsenf keeps its three consumers. (nrfd's
+    /// discovery filters on the profile-level `allowedNfTypes`, so a NEF still
+    /// finds the profile; the token grant is the per-service gate.) A `sen2` token
+    /// does not open Nsenf, nor the reverse: the listener's scope check, in
+    /// `tests.rs`.
+    #[test]
+    fn the_nrf_finds_the_sen2_service_and_grants_it_to_the_af_only() {
+        use nextgcore_nrfd::{discover_profiles, nf_manager, DiscoveryQuery, NfProfile};
+        let id = "5e2f0000-0000-4000-8000-00000000c3c1";
+        let doc = build_nf_profile(id, "10.0.0.5", 7820, UriScheme::Http);
+        let nrf_view = NfProfile::from_json(&doc).expect("the NRF accepts the profile");
+        assert_eq!(
+            nrf_view.authorizes_scope("AF", "gnb-1", "sen2"),
+            (true, true)
+        );
+        for t in ["NEF", "SCP"] {
+            assert_eq!(
+                nrf_view.authorizes_scope(t, "x", "sen2"),
+                (true, false),
+                "{t}"
+            );
+        }
+        for t in ["AF", "NEF", "SCP"] {
+            let got = nrf_view.authorizes_scope(t, "x", "nsenf-sensing");
+            assert_eq!(got, (true, true), "{t}");
+        }
+        assert_eq!(nrf_view.authorizes_scope("AMF", "x", "sen2"), (true, false));
+
+        nf_manager().register(nrf_view).expect("registered at nrfd");
+        let found = |requester: &str, service: &str| -> bool {
+            discover_profiles(&DiscoveryQuery {
+                target_nf_type: "SENF".to_string(),
+                requester_nf_type: requester.to_string(),
+                service_names: vec![service.to_string()],
+                ..Default::default()
+            })
+            .iter()
+            .any(|p| p["nfInstanceId"] == id)
+        };
+        let (gnb, amf, af_nsenf) = (
+            found("AF", "sen2"),
+            found("AMF", "sen2"),
+            found("AF", "nsenf-sensing"),
+        );
+        let _ = nf_manager().deregister(id);
+        assert!(
+            gnb,
+            "target-nf-type=SENF&requester-nf-type=AF&service-names=sen2"
+        );
+        assert!(!amf, "the profile does not allow the AMF");
+        assert!(af_nsenf, "control: Nsenf is still found");
     }
 
     /// #1791: every service advertises the listener's scheme.

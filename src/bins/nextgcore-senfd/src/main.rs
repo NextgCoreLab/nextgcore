@@ -10,8 +10,9 @@
 //! checked as `SENF`) and caps request bodies at 64 KiB (C3a of the nextgsim#469
 //! plan). It serves the Nsenf_SensingService subscription resource, with the AF
 //! authorisation of §5.1.2 ([`nsenf`], C3b1), and sends its Notify reports and
-//! terminations ([`notify`], C3b2). SEN2 (C3c) is still to come; every other
-//! path answers 404.
+//! terminations ([`notify`], C3b2). It serves SEN2 `/sen2/v0` to the gNBs
+//! ([`sen2`], C3c), and registers it as the `sen2` service of its NF profile;
+//! every other path answers 404.
 //!
 //! **SEN2 is non-normative here.** TS 23.137 names the SEN2 reference point but
 //! leaves its definition to RAN WG3: §4.3.2 (`23137-k00.txt` l.173-175: "The
@@ -20,7 +21,7 @@
 //! coordinated with RAN WG3."), and §5.3 (l.281-283: "How the gNB acting as
 //! Sensing Entity establishes the direct connection with SenF for sensing data
 //! will be in alignment with RAN."). No Stage 3 exists. The SEN2 interface this
-//! NF will serve (`/sen2/v0`, C3c) is therefore this tree's own, versioned
+//! NF serves (`/sen2/v0`, `docs/sen2-v0.md`) is therefore this tree's own, versioned
 //! stand-in, shaped so the RAN3 definition can replace it without changing Nsenf.
 //!
 //! **Demo gating (#2438).** senfd is a platform NF, off by default in the sense
@@ -50,6 +51,9 @@ mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod notify; // TS 23.137 §7.3.2.4: Nsenf Notify delivery
 mod nrf; // TS 23.137 §5.2.1: NRF registration as nfType SENF
 mod nsenf; // TS 23.137 §7.3.2: Nsenf_SensingService subscriptions
+mod refusals; // refusal counters and their rate-limited log
+mod sen2; // TS 23.137 §4.3.2: SEN2 /sen2/v0 (non-normative, docs/sen2-v0.md)
+mod sen2_check; // docs/sen2-v0.md §4.4: the stateless SEN2 checks
 #[cfg(feature = "demo-d442a-senf-tracking")]
 mod sensing_demo; // nextgsim#469: demo d442a-senf-tracking (Act 1)
 mod subscription; // TS 23.137 §5.4.2: the sensing service request
@@ -236,6 +240,18 @@ async fn main() -> Result<()> {
         nsenf::system_clock(),
         notify::Notifier::new(notify::sbi_transport()),
     ));
+    // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
+    let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
+    match &allowed {
+        None => log::info!("SEN2: any seneId may set up (no senf.sen2.sene_ids)"),
+        Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
+    }
+    let wanting = nsenf.clone();
+    let sen2 = Arc::new(sen2::Sen2::new(
+        nsenf::system_clock(),
+        Arc::new(move |now_ms| wanting.sensing_wanted(now_ms)),
+        allowed,
+    ));
 
     // Issue #187: the flag seeds the shared resolver.
     if let Some(id) = args.nf_instance_id.as_deref() {
@@ -291,9 +307,11 @@ async fn main() -> Result<()> {
     let sbi_scheme = sbi_server_config.scheme;
     let sbi_server = SbiServer::new(sbi_server_config);
     log::info!("Starting SENF SBI server on {addr}");
-    let served = nsenf.clone();
+    let (served, served_sen2) = (nsenf.clone(), sen2.clone());
     sbi_server
-        .start(move |request| senf_sbi_request_handler(served.clone(), request))
+        .start(move |request| {
+            senf_sbi_request_handler(served.clone(), served_sen2.clone(), request)
+        })
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
@@ -353,6 +371,7 @@ async fn main() -> Result<()> {
         Arc::new(move || {
             let mut out = demos::render_metrics();
             metered.render_metrics(&mut out);
+            sen2.render_metrics(&mut out);
             out
         }),
     )
@@ -375,9 +394,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The SBI request handler: Nsenf, then 404. The non-normative SEN2 stand-in
-/// (C3c) adds its routes here.
-async fn senf_sbi_request_handler(nsenf: Arc<nsenf::Nsenf>, request: SbiRequest) -> SbiResponse {
+/// The SBI request handler: Nsenf, then SEN2, then 404.
+async fn senf_sbi_request_handler(
+    nsenf: Arc<nsenf::Nsenf>,
+    sen2: Arc<sen2::Sen2>,
+    request: SbiRequest,
+) -> SbiResponse {
     let uri = &request.header.uri;
     log::debug!(
         "SENF SBI: {} {}",
@@ -385,6 +407,9 @@ async fn senf_sbi_request_handler(nsenf: Arc<nsenf::Nsenf>, request: SbiRequest)
         nextgcore_sbi::log_redact::redact_callback_tokens(uri)
     );
     if let Some(resp) = nsenf.handle(&request) {
+        return resp;
+    }
+    if let Some(resp) = sen2.handle(&request) {
         return resp;
     }
     send_not_found("no such SENF resource", Some("RESOURCE_NOT_FOUND"))

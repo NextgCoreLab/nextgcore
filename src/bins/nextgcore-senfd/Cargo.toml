@@ -33,6 +33,9 @@ rand.workspace = true
 
 [dev-dependencies]
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
+# The NRF's own discovery and token-grant decisions over the profile senfd
+# registers (the `sen2` service). Dev-only edge; the binary graph is unchanged.
+nextgcore-nrfd = { path = "../nextgcore-nrfd" }
 p256.workspace = true
 
 [lints]

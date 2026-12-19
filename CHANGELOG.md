@@ -115,6 +115,27 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **senfd: SEN2 `/sen2/v0`, the gNB interface** (#2438 → PR #2492, part C3c1 of NextgCoreLab/nextgsim#469).
+  Non-normative, like the schema it serves (`docs/sen2-v0.md`): TS 23.137 §4.3.2 leaves SEN2 to RAN WG3.
+  - **Routes:** `POST /sen2/v0/setup` and `POST /sen2/v0/reports`, checked in the page's §4.4 order.
+    Every invalid fixture gets the status, cause and JSON pointer its manifest gives. A refused
+    request changes no session state.
+  - **Sessions:** at most 32 (`500 INSUFFICIENT_RESOURCES`). A setup replaces the SenE's session and
+    restarts its `seq`. A session expires after `max(10 s, 3 × reportPeriodMs)` with no accepted
+    request (then `409 SETUP_REQUIRED`). Only a repeated `seq` is refused (`DUPLICATE_SEQ`). Each SenE
+    gets 20 requests a second (`429 REPORT_RATE_EXCEEDED`, `Retry-After: 1`). `senf.sen2.sene_ids`
+    optionally limits which SenEs may set up (`403 SENE_NOT_ALLOWED`).
+  - **Directive:** a SenE is `ACTIVE` (100 ms reports) while some Nsenf subscription's sensing time
+    window is open, and `IDLE` (1 s polls) otherwise. Each change is sent once as `ACTIVATE` or
+    `DEACTIVATE`. Every SenE is activated: SenE selection by area comes later. Detections from an
+    `IDLE` SenE are dropped and counted; `tracks` are ignored. Accepted detections are counted until
+    the tracker is wired in.
+  - **NRF:** the profile adds a `sen2` service (version `v0`, labelled non-normative in `customInfo`)
+    that only the AF type may consume. A gNB discovers it as an AF and gets a `sen2` token; an
+    `nsenf-sensing` token is refused on `/sen2`.
+  - **Metrics:** `senf_sen2_sessions`, `senf_sen2_setups_total`, `senf_sen2_sessions_expired_total`,
+    `senf_sen2_reports_total{state}`, `senf_sen2_detections_total`, `senf_sen2_idle_dropped_total`,
+    `senf_sen2_tracks_ignored_total` and `senf_sen2_rejected_total{cause}`.
 
 ### Fixed
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
