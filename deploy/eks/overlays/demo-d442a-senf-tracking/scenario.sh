@@ -152,6 +152,26 @@ d442a_score() {
   python3 -I "${D442A_SCORE}" ${args} --dir "$3"
 }
 
+# d442a_run_json <scorer args> <west gnb.yaml> <east gnb.yaml> <ue_up_ms>: the
+# run's facts for the scorer, on stdout: the arm, sen2.seed, the UE's start,
+# the host, and each gNB's deployed sim_position as `sim_positions` (the
+# scorer's frame check compares each SEN2 setup's position with it). Fails
+# when a config has no whole-metre sim_position.
+d442a_run_json() {
+  python3 -c '
+import json, os, sys, yaml
+args, west, east, ue_up = sys.argv[1:5]
+cfg = {"west": yaml.safe_load(open(west)), "east": yaml.safe_load(open(east))}
+pos = {}
+for sene, c in cfg.items():
+    p = c["sim_position"]
+    pos[sene] = [p["x"], p["y"], p["z"]]
+    assert all(isinstance(v, int) for v in pos[sene]), "gnb-%s sim_position %r" % (sene, p)
+json.dump({"arm": args.split()[1], "seed": cfg["west"]["sen2"].get("seed"), "ue_up_ms": int(ue_up),
+           "sim_positions": pos, "cpus": os.cpu_count(),
+           "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}, sys.stdout)' "$@"
+}
+
 # The relay's restart point: the AF copy's complete lines, a partial last line
 # cut first (the AF reads complete lines only, and a restart from line n+1
 # would otherwise glue two points together).
@@ -359,6 +379,10 @@ SENF_POD="$(pod_of senf)"
 mkdir -p "${S}/sen2" "${S}/config"
 if [[ -n "${SENF_POD}" ]]; then
   "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2.jsonl"
+  # The capture rotates to sen2.jsonl.1 (capture.rs, two files): the older half
+  # as sen2-1.jsonl, which the scorer's sorted sen2/*.jsonl reads first.
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl.1 2>/dev/null' >"${S}/sen2/sen2-1.jsonl"
+  [[ -s "${S}/sen2/sen2-1.jsonl" ]] || rm -f "${S}/sen2/sen2-1.jsonl"
   # /metrics, from inside the pod; a failed scrape leaves no metrics.prom,
   # which the scorer reports as a harness error.
   if "${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics >"${S}/metrics.prom.tmp" 2>/dev/null; then
@@ -369,15 +393,8 @@ if [[ -n "${SENF_POD}" ]]; then
 fi
 cp "${S}/deployed-gnb.yaml" "${S}/config/gnb-west.yaml"
 cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
-python3 -c '
-import json, os, sys, yaml
-args, seed_cfg, ue_up, out = sys.argv[1:5]
-arm = args.split()[1]
-seed = yaml.safe_load(open(seed_cfg))["sen2"].get("seed")
-json.dump({"arm": arm, "seed": seed, "ue_up_ms": int(ue_up), "cpus": os.cpu_count(),
-           "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}, open(out, "w"))' \
-  "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${UE_UP_MS}" "${S}/run.json" \
-  || say "run.json not written (the scorer reads the UE's log instead)"
+d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" >"${S}/run.json" \
+  || { rm -f "${S}/run.json"; say "run.json not written: the scorer falls back to the UE's log and its own gNB positions"; }
 for g in west east; do
   pod="${GNB_WEST}"; [[ "${g}" == east ]] && pod="${GNB_EAST}"
   node="$("${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"

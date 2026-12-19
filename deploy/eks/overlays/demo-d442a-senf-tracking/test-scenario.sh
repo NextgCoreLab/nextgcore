@@ -34,11 +34,13 @@
 #   7. The scorer, nextgsim's scripts/demo/d442a_score.py: d442a_scorer_ok
 #      takes it and refuses one without C5b2c's prediction line; its own
 #      self-test passes; the files it reads are D442A_RUN_FILES, each written
-#      by scenario.sh; the gNB stands it falls back to are the deployed
-#      sim_positions; and each arm's run, built by nextgsim's fixtures in
+#      by scenario.sh; run.json carries the deployed sim_positions (the
+#      scorer's frame check), and its built-in stands equal them (a parity
+#      test); and each arm's run, built by nextgsim's fixtures in
 #      kubectl's log format, scores through d442a_score as its arm. Controls:
 #      a scorer reading another file, a run-file list without metrics.prom,
-#      a scenario.sh that collects no metrics, a moved stand, and per arm a
+#      a scenario.sh that collects no metrics, a moved stand, a gNB config
+#      without a whole-metre sim_position, and per arm a
 #      run without its signature: story with a FAIL phase, no prediction line
 #      and a phase line off its epochs; biased and overconfident each scored
 #      as the other arm and as story; the story scored as off; and a variant
@@ -421,6 +423,32 @@ if [[ -f "${SCORER}" ]]; then
   expect pass "stands" stands "${SCORER}" "${HERE}/sim-configs.yaml"
   mk_copy; edit "${T}/ov/sim-configs.yaml" 'import re; s = re.sub(r"(?m)^(\s*sim_position:\s*\n\s*x:)\s*120\b", r"\g<1> 121", s, count=1)'
   expect fail "stands control: gnb-east moved 1 m" stands "${SCORER}" "${T}/ov/sim-configs.yaml"
+  # run.json carries the deployed positions the scorer's frame check uses.
+  cm_data() {   # <sim-configs.yaml> <key> -> the key's YAML
+    python3 -c 'import sys, yaml; print([d for d in yaml.safe_load_all(open(sys.argv[1])) if d][0]["data"][sys.argv[2]], end="")' "$1" "$2"
+  }
+  cm_data "${HERE}/sim-configs.yaml" gnb.yaml >"${T}/west.yaml"
+  cm_data "${HERE}/sim-configs.yaml" gnb-east.yaml >"${T}/east.yaml"
+  # shellcheck disable=SC2329  # called through expect
+  run_json_check() {   # <scorer args> <want arm> <west> <east>
+    d442a_run_json "$1" "$3" "$4" 1797595200000 >"${T}/run.json" || return 1
+    python3 - "${T}/run.json" "$2" "${HERE}/sim-configs.yaml" <<'PY'
+import json, sys, yaml
+r, want = json.load(open(sys.argv[1])), sys.argv[2]
+cm = [d for d in yaml.safe_load_all(open(sys.argv[3])) if d][0]["data"]
+pos = {s: [yaml.safe_load(cm[k])["sim_position"][a] for a in "xyz"]
+       for s, k in (("west", "gnb.yaml"), ("east", "gnb-east.yaml"))}
+assert r["arm"] == want and r["ue_up_ms"] == 1797595200000 and isinstance(r["seed"], int), r
+assert r["sim_positions"] == pos, (r["sim_positions"], pos)
+print(f"run.json: arm {r['arm']}, seed {r['seed']}, sim_positions {r['sim_positions']}")
+PY
+  }
+  expect pass "run.json (story)" run_json_check "--arm story" story "${T}/west.yaml" "${T}/east.yaml"
+  expect pass "run.json (off)" run_json_check "--arm off --off-side both" off "${T}/west.yaml" "${T}/east.yaml"
+  sed '/^sim_position:/,/^  z:/d' "${T}/east.yaml" >"${T}/east-nopos.yaml"
+  expect fail "run.json control: gnb-east without sim_position" run_json_check "--arm story" story "${T}/west.yaml" "${T}/east-nopos.yaml"
+  sed 's/^  x: 120$/  x: 120.5/' "${T}/east.yaml" >"${T}/east-frac.yaml"
+  expect fail "run.json control: a fractional position" run_json_check "--arm story" story "${T}/west.yaml" "${T}/east-frac.yaml"
   scored 0 - "score story" story honest ""
   scored 0 - "score biased" biased honest biased
   scored 0 - "score overconfident" overconfident honest overconfident
