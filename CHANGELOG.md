@@ -115,6 +115,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     waiting. Notify goes only to the host and port authorised at Subscribe.
   - **Metrics:** `senf_notify_sent_total`, `senf_notify_failed_total`, `senf_notify_dropped_total`,
     `senf_notify_queued` and `senf_nsenf_terminated_total`.
+- **senfd: SenE selection drives SEN2** (#2438, part C5b2a of NextgCoreLab/nextgsim#469). A SenE
+  is told `ACTIVE` while an Nsenf sensing window is open **and** SenE selection (TS 23.137 §5.2.2)
+  keeps it; with no window open every SenE is `IDLE`, as before. Every SenE is active until the
+  tracker confirms an object (and again once every track is lost); then a SenE is selected when the
+  object's position 2 s ahead is within its range less 5 m, and deselected when no object is within
+  its range, each SenE holding a change for 2 s. The last active SenE is kept while a track lives.
+  A SenE that sets up while a track is confirmed waits for selection; an active SenE whose session
+  expires leaves the set, and the last one leaving restarts the search. Each change is logged at
+  INFO as `SENF selection active=<old>-><new> obj=<id|-> reason=<track-confirmed|predicted-entry|
+  exit|track-lost|sene-lost>`, where a state is a set (`{west,east}`, west to east) or `searching`
+  (every SenE active, none decided), so a line never reads as a no-op:
+  `active=searching->{west} obj=1 reason=track-confirmed`, `active={west}->searching obj=- reason=track-lost`. Demo `d442a-senf-tracking` mode `static-selection` keeps every SenE
+  active. **Metrics:** `senf_selection_transitions_total{reason}`.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
@@ -203,6 +216,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
+  that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
+  digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision
+  that changes the PCC rules enforced at the UPF (`smf.policy.pcc_sdf_enforcement`), smfd now logs
+  `Requesting PCF PCC rule <id> on ref=<ref> (SEID=<upf seid>): ...` before the PFCP Session
+  Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
+  SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
+  must change.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

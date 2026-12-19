@@ -279,6 +279,29 @@ fn tracking_mode() -> Result<tracking::TrackingMode> {
     Ok(tracking::TrackingMode::Honest)
 }
 
+/// nextgsim#469 C5: SenE selection is senfd's (TS 23.137 §5.2.2, dynamic);
+/// the d442a demo's `static-selection` mode, its control arm, keeps every SenE
+/// active instead.
+fn selection_mode() -> selection::Mode {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    let demo = nextgcore_demo::active_mode(sensing_demo::DEMO_KEY);
+    #[cfg(not(feature = "demo-d442a-senf-tracking"))]
+    let demo = None;
+    let mode = selection_mode_for(demo);
+    if mode == selection::Mode::Static {
+        log::info!("SENF selection mode=static-selection: every SenE stays active");
+    }
+    mode
+}
+
+/// The selection for the d442a demo's senfd mode (`None`: the demo is off).
+fn selection_mode_for(demo_mode: Option<&str>) -> selection::Mode {
+    match demo_mode {
+        Some("static-selection") => selection::Mode::Static,
+        _ => selection::Mode::Dynamic,
+    }
+}
+
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
     ctrlc::set_handler(move || {
         log::info!("Received shutdown signal");
@@ -344,7 +367,9 @@ async fn main() -> Result<()> {
         log::info!("Nsenf: reports carry no objects (no senf.tracking.origin)");
     }
     let nsenf = Arc::new(nsenf);
-    // SEN2: the SenEs are ACTIVE while an Nsenf sensing window is open.
+    // SEN2: a SenE is ACTIVE while an Nsenf sensing window is open and SenE
+    // selection keeps it (TS 23.137 §5.2.2; every SenE until a track is
+    // confirmed).
     let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
     match &allowed {
         None => log::info!("SEN2: any seneId may set up (no senf.sen2.sene_ids)"),
@@ -369,7 +394,8 @@ async fn main() -> Result<()> {
             allowed,
             tracking.clone(),
         )
-        .with_capture(capture),
+        .with_capture(capture)
+        .with_selection_mode(selection_mode()),
     );
 
     // Issue #187: the flag seeds the shared resolver.
@@ -435,15 +461,16 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
     // On every tick: the SEN2 reports whose reorder slot is due go through
-    // the tracker, then the Nsenf reports and terminations that are due go out
-    // (TS 23.137 §7.3.2.4).
-    let (ticking, tracked) = (nsenf.clone(), tracking.clone());
+    // the tracker, SenE selection (TS 23.137 §5.2.2) reads its objects, then
+    // the Nsenf reports and terminations that are due go out (§7.3.2.4).
+    let (ticking, tracked, selecting) = (nsenf.clone(), tracking.clone(), sen2.clone());
     tokio::spawn(async move {
         let mut every = tokio::time::interval(nsenf::TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
             let _ = tracked.tick();
+            selecting.select();
             ticking.tick();
         }
     });

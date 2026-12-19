@@ -128,7 +128,8 @@ async fn send(client: &SbiClient, path: &str, bearer: Option<&str>) -> u16 {
         .status
 }
 
-/// The SEN2 of `main`: its SenEs ACTIVE while an Nsenf sensing window is open.
+/// The SEN2 of `main`: its SenEs ACTIVE while an Nsenf sensing window is open
+/// (selection searching: no object is tracked here).
 fn test_sen2(nsenf: &Arc<nsenf::Nsenf>) -> Arc<sen2::Sen2> {
     let n = nsenf.clone();
     Arc::new(sen2::Sen2::new(
@@ -347,6 +348,36 @@ async fn the_handler_routes_nsenf_and_sen2_and_answers_404_elsewhere() {
 }
 
 /// nextgsim#469 C5a2: the assistance route is the demo's. With demo d442a not
+/// nextgsim#469 C5b2a: dynamic SenE selection is senfd's; only the d442a
+/// demo's `static-selection` mode turns it off.
+#[test]
+fn selection_is_dynamic_unless_the_demo_asks_for_static_469() {
+    use selection::Mode;
+    assert_eq!(
+        selection_mode(),
+        Mode::Dynamic,
+        "no demo is active in tests"
+    );
+    assert_eq!(selection_mode_for(None), Mode::Dynamic);
+    let modes = [
+        "honest",
+        "per-sene",
+        "static-selection",
+        "hold",
+        "one-of-one",
+    ];
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    assert_eq!(sensing_demo::MODES, modes);
+    for mode in &modes {
+        let want = if *mode == "static-selection" {
+            Mode::Static
+        } else {
+            Mode::Dynamic
+        };
+        assert_eq!(selection_mode_for(Some(mode)), want, "{mode}");
+    }
+}
+
 /// active, as here in every build (no test installs a demo), its path gets
 /// senfd's generic 404, not the subscription's; with the route on, the router
 /// hands it to Nsenf.
@@ -461,4 +492,247 @@ async fn under_oauth2_the_verified_token_subject_owns_the_subscription() {
         .expect("answered");
     assert_eq!(admitted.status, 201);
     server.stop().await.unwrap();
+}
+
+/// nextgsim#469 C7: docker/rust, where the D442A compose override and its
+/// configs live.
+fn d442a_compose_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docker/rust")
+}
+
+fn read_d442a(rel: &str) -> String {
+    let path = d442a_compose_dir().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The one line the compose entrypoint rewrites for D442A_SENF_MODE.
+const D442A_MODE_LINE: &str = "\n    mode: honest\n";
+
+/// configs/demo-d442a/senf.yaml as the compose entrypoint writes it for `mode`
+/// (sed `s/^    mode: honest$/    mode: <mode>/`), or for `off`
+/// (sed `/^demo:/,$d`: the file up to its `demo:` line).
+fn d442a_senf_yaml(mode: &str) -> String {
+    let shipped = read_d442a("configs/demo-d442a/senf.yaml");
+    assert_eq!(
+        shipped.matches(D442A_MODE_LINE).count(),
+        1,
+        "senf.yaml: the entrypoint's sed needs exactly one `    mode: honest` line"
+    );
+    if mode == "off" {
+        let (head, _) = shipped
+            .split_once("\ndemo:")
+            .expect("senf.yaml has a demo: block");
+        return format!("{head}\n");
+    }
+    shipped.replace(D442A_MODE_LINE, &format!("\n    mode: {mode}\n"))
+}
+
+/// nextgsim#469 C7: the config docker-compose.demo-d442a.yml gives senfd
+/// passes the start-up parsers it meets: the AF authorisation admits the
+/// compose file's AF and only its Notify sink, the SEN2 allow-list names the
+/// two gNBs, the SEN2 capture goes to the senf state volume, the tracking
+/// origin is the story's (C4b), and with the demo `off` (the block cut) the
+/// demo check passes with nothing active. The compose file and the config agree on the AF's id and
+/// sink, and neither, nor any file beside the config, holds a private key.
+///
+/// REVERT-VERIFIED: each fails it: `notification_hosts` af:8091; a typo'd
+/// seneId in `sene_ids`; a typo'd `--af-id` in the compose file; a file with a
+/// `PRIVATE KEY` line planted in configs/demo-d442a; the `senf:` block moved
+/// below `demo:` (the `off` cut then drops the AF); `capture_path` moved to
+/// /var/log/nextgcore/sen2.jsonl; the origin's lat and lon swapped.
+#[test]
+fn the_d442a_compose_config_admits_its_af_and_senes() {
+    let off: serde_yaml::Value =
+        serde_yaml::from_str(&d442a_senf_yaml("off")).expect("off config parses");
+    let active = nextgcore_demo::DemoConfig::from_root(&off)
+        .and_then(|c| c.validate(&demos::registry()))
+        .expect("off: the demo check passes");
+    assert!(active.is_empty(), "off: no demo active");
+    for (what, root) in [
+        (
+            "shipped",
+            serde_yaml::from_str(&read_d442a("configs/demo-d442a/senf.yaml")).expect("parses"),
+        ),
+        ("off", off),
+    ] {
+        let authz = authz::Authorizer::from_root(&root).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(authz.entries.len(), 1, "{what}: one AF");
+        let af = &authz.entries[0];
+        assert_eq!(af.af_id, "d442a-af", "{what}");
+        assert_eq!(
+            af.notification_hosts,
+            vec![("af".to_string(), Some(8090))],
+            "{what}"
+        );
+        assert_eq!(
+            af.allowed_sensing_types,
+            vec![subscription::SensingType::ObjectTracking],
+            "{what}"
+        );
+        assert!(
+            af.token_subjects.is_empty(),
+            "{what}: no OAuth2 in the stack"
+        );
+        let senes = sen2::allow_list_from_root(&root)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .expect("an allow-list");
+        let want: std::collections::HashSet<String> =
+            ["west", "east"].map(String::from).into_iter().collect();
+        assert_eq!(senes, want, "{what}");
+        assert_eq!(
+            sen2::capture_path_from_root(&root).unwrap_or_else(|e| panic!("{what}: {e}")),
+            Some(std::path::PathBuf::from("/var/lib/nextgcore/sen2.jsonl")),
+            "{what}: the SEN2 capture on the senf state volume"
+        );
+        let o = tracking_origin(&root, true)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .expect("the origin");
+        assert_eq!(
+            (o.lat_deg, o.lon_deg, o.height_m),
+            (37.5665, 126.978, 0.0),
+            "{what}: the story's origin"
+        );
+    }
+
+    let compose = read_d442a("docker-compose.demo-d442a.yml");
+    for needle in [
+        r#""--af-id", "d442a-af""#,
+        r#""--notify-bind", "0.0.0.0:8090", "--notify-base", "http://af:8090""#,
+        r#"--sbi-port 7820"#,
+        r#""--senf", "http://senf:7820""#,
+        r#"sed "s/^    mode: honest$$/    mode: $$D442A_SENF_MODE/""#,
+        r#"sed '/^demo:/,$$d'"#,
+    ] {
+        assert!(compose.contains(needle), "the compose file lost {needle}");
+    }
+    let mut files = vec![("docker-compose.demo-d442a.yml".to_string(), compose)];
+    for entry in std::fs::read_dir(d442a_compose_dir().join("configs/demo-d442a")).expect("dir") {
+        let path = entry.expect("entry").path();
+        let text = std::fs::read(&path).expect("readable");
+        files.push((
+            path.display().to_string(),
+            String::from_utf8_lossy(&text).into_owned(),
+        ));
+    }
+    for (name, text) in &files {
+        assert!(!text.contains("PRIVATE KEY"), "{name} holds a private key");
+    }
+}
+
+/// nextgsim#469 C7: every D442A_SENF_MODE the compose entrypoint can write into
+/// senf.yaml passes senfd's demo check with that mode active, and an unknown one
+/// fails start-up (restart "no" keeps senf down: the plan's `invalid` arm).
+///
+/// REVERT-VERIFIED: each fails it: the shipped mode line changed to
+/// `    mode: hold` (the entrypoint's sed would match nothing), and the demo
+/// block's top-level `enabled: false` (no mode would be active).
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[test]
+fn the_d442a_compose_config_starts_senfd_in_every_mode() {
+    let check = |yaml: &str| {
+        let root: serde_yaml::Value = serde_yaml::from_str(yaml).expect("parses");
+        nextgcore_demo::DemoConfig::from_root(&root).and_then(|c| c.validate(&demos::registry()))
+    };
+    for mode in sensing_demo::MODES {
+        let yaml = d442a_senf_yaml(mode);
+        let active = check(&yaml).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(active.mode(sensing_demo::DEMO_KEY), Some(*mode));
+        // C4b2: the demo on needs the origin.
+        let root: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parses");
+        assert!(
+            tracking_origin(&root, true)
+                .unwrap_or_else(|e| panic!("{mode}: {e}"))
+                .is_some(),
+            "{mode}: the origin"
+        );
+    }
+    assert!(check(&d442a_senf_yaml("bogus")).is_err(), "an unknown mode");
+}
+
+/// nextgcore#2499 / C4b2: the tracking origin configs/demo-d442a/senf.yaml
+/// gives senfd, as senfd reads it.
+fn d442a_origin() -> geo::GeoOrigin {
+    let root: serde_yaml::Value =
+        serde_yaml::from_str(&read_d442a("configs/demo-d442a/senf.yaml")).expect("parses");
+    tracking_origin(&root, true)
+        .expect("the origin parses")
+        .expect("the origin is set")
+}
+
+/// A local ENU point (metres, x east, y north, on the origin's height) as
+/// (lon, lat), by senfd's own conversion about the compose config's origin.
+fn d442a_enu_to_lon_lat(x: f64, y: f64) -> (f64, f64) {
+    let g = d442a_origin().to_geodetic([x, y, 0.0]);
+    (g.lon_deg, g.lat_deg)
+}
+
+/// The ENU rectangle `x0..x1` by `y0..y1` (metres) the area file `name` must be
+/// about the compose config's origin: its four vertices, counter-clockwise from
+/// (x0, y0), each within 5 mm of the corner in senfd's own ENU (`polygon_enu`,
+/// the frame senfd tests membership in).
+fn d442a_area_is_rectangle(
+    name: &str,
+    (x0, x1): (f64, f64),
+    (y0, y1): (f64, f64),
+) -> area::Polygon {
+    let v: serde_json::Value =
+        serde_json::from_str(&read_d442a(&format!("configs/demo-d442a/{name}")))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got: Vec<(f64, f64)> = v["pointList"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{name}: no pointList"))
+        .iter()
+        .map(|p| (p["lon"].as_f64().unwrap(), p["lat"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(got.len(), 4, "{name}: four vertices");
+    let poly = area::Polygon::from_geographic_area(&v).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let enu = geo::polygon_enu(&d442a_origin(), &poly);
+    let want = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (i, (g, w)) in enu.iter().zip(&want).enumerate() {
+        assert!(
+            (g[0] - w[0]).abs() < 0.005 && (g[1] - w[1]).abs() < 0.005,
+            "{name} vertex {i}: ENU {g:?}, want {w:?}"
+        );
+    }
+    poly
+}
+
+/// nextgsim#469 C7: the AF's two areas are the story's rectangles about the
+/// origin the compose config gives senfd (senf.tracking.origin, C4b), in
+/// senfd's own ENU: no-fly-area.json the plan's no-fly zone (x 25..45, y -15..15) and
+/// target-area.json x -40..160, y -60..60. Both pass senfd's GAD parser, the
+/// no-fly zone lies in the target area (else the S-E subscription is refused),
+/// and the story's points fall where the plan puts them: the route's start
+/// (15, 0) and end (105, 0) outside the no-fly zone, (35, 0) inside it, and
+/// both gNBs, (0, 22) and (120, -22), in the target area.
+///
+/// REVERT-VERIFIED: each fails it: no-fly x 25..46 (one vertex moved 1 m east);
+/// the target area's lon and lat swapped in one vertex; senf.yaml's origin
+/// moved to 37.5666 N; target-area.json reduced to three vertices.
+#[test]
+fn the_d442a_compose_areas_are_the_story_polygons() {
+    let no_fly = d442a_area_is_rectangle("no-fly-area.json", (25.0, 45.0), (-15.0, 15.0));
+    let target = d442a_area_is_rectangle("target-area.json", (-40.0, 160.0), (-60.0, 60.0));
+    assert!(
+        no_fly.within(&target),
+        "the no-fly zone is in the target area"
+    );
+    for (x, y, in_no_fly) in [(15.0, 0.0, false), (35.0, 0.0, true), (105.0, 0.0, false)] {
+        let p = d442a_enu_to_lon_lat(x, y);
+        assert_eq!(
+            no_fly.contains_point(p),
+            in_no_fly,
+            "route point ({x}, {y})"
+        );
+        assert!(
+            target.contains_point(p),
+            "route point ({x}, {y}) in the target area"
+        );
+    }
+    for (x, y) in [(0.0, 22.0), (120.0, -22.0)] {
+        assert!(
+            target.contains_point(d442a_enu_to_lon_lat(x, y)),
+            "gNB at ({x}, {y})"
+        );
+    }
 }

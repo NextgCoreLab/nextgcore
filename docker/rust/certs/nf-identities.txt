@@ -48,6 +48,12 @@
 #                     the stack reuses ees-standin and eec as D443A runs them
 #   fl-af             docker-compose.demo-d445a.yml: nr-fl-server, the FL AF
 #                     (configs/demo-d445a/af.yaml)
+#   senf              docker-compose.demo-d442a.yml (nextgsim#469): senfd, the
+#                     SenF (NEXTGCORE_SENF_INSTANCE_ID)
+#   gnb-west,         docker-compose.demo-d442a.yml (nextgsim#469): the two
+#   gnb-east          gNBs acting as SenEs, which register at the NRF as AFs
+#                     for SEN2; nextgsim's d442a configs pin each in
+#                     sen2.nf_instance_id
 # Kubernetes only (k8s/nf-tls-secrets.sh issues Secret nf-tls-<cert name>):
 #   gnb-exporter      deploy/eks/overlays/demo-d441a-congestion-loop: the gNB's
 #                     congestion exporter, an AF (gnb-config.yaml nf_instance_id)
@@ -91,6 +97,9 @@ eas-cloud     AF      6b1d7e3c-0000-4000-8000-0000000471a3  -
 eas-a         AF      6b1d7e3c-0000-4000-8000-0000000476a1  -
 eas-b         AF      6b1d7e3c-0000-4000-8000-0000000476a2  -
 fl-af         AF      6b1d7e3c-0000-4000-8000-00000000480a  -
+senf          SENF    6b1d7e3c-0000-4000-8000-00000000442a  -
+gnb-west      AF      6b1d7e3c-0000-4000-8000-0000000713a1  -
+gnb-east      AF      6b1d7e3c-0000-4000-8000-0000000713a2  -
 gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -
 probe-nwdaf   NWDAF   6b1d7e3c-0000-4000-8000-0000000480bb  -
