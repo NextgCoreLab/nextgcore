@@ -136,7 +136,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - **Metrics:** `senf_sen2_sessions`, `senf_sen2_setups_total`, `senf_sen2_sessions_expired_total`,
     `senf_sen2_reports_total{state}`, `senf_sen2_detections_total`, `senf_sen2_idle_dropped_total`,
     `senf_sen2_tracks_ignored_total` and `senf_sen2_rejected_total{cause}`.
-- **senfd: SEN2 reports feed the tracker; the demo's SEN2 capture** (#2438 → PR #TBD, part C3c2 of
+- **senfd: SEN2 reports feed the tracker; the demo's SEN2 capture** (#2438 → PR #2495, part C3c2 of
   NextgCoreLab/nextgsim#469).
   - **Tracker:** each accepted report from an `ACTIVE` SenE goes through the 200 ms reorder buffer to
     the multi-SenE tracker (#2485) on senfd's 50 ms tick. It carries the SenE as its setup described
