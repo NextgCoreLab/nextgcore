@@ -140,6 +140,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `senf_mobility_hints_dropped_total{reason}`. senfd's debug lock order gains a rank: the rolling
   verdicts now rank after SenE selection's published set (Sen2State, NsenfSubs, Tracking,
   Selection, Verdicts), and its panic text shows five bits.
+- **senfd: S-E area events** (#2438, part C5b2b of NextgCoreLab/nextgsim#469). An
+  `EVENT_TRIGGERED` subscription now gets a Notify each time a tracked object enters or leaves one
+  of its event condition areas, while its sensing time window is open:
+  `{notificationCorrelationId, reportId, event: {type, objectId, eventTime}}`, `type` being
+  `OBJECT_ENTERING_AREA` or `OBJECT_LEAVING_AREA` as the condition asks, `objectId` the decimal
+  Object Id an S-P report uses. The area is horizontal, and an object's side of it changes only
+  1.5 m past the edge, so a track jittering on the edge reports one crossing. An object first seen
+  inside is entering. Each event is logged at INFO as `SENF event=<ENTERING|LEAVING> obj=<id>
+  area=<name>`, the name being the condition's new optional `areaName` (non-normative,
+  `[A-Za-z0-9._-]{1,64}`, otherwise 400 `OPTIONAL_IE_INCORRECT`) or else its index. Without
+  `senf.tracking.origin` the subscription is accepted and reports no events, as S-P reports then
+  carry no objects. A Modify keeps the state of the areas it keeps. The demo's AF probe sends
+  `areaName: "no-fly"` and now reads only these event members (an S-E Notify without them is
+  refused 400).
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on

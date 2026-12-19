@@ -14,7 +14,8 @@
 //!    - **S-P**: `OBJECT_TRACKING`, `PERIODIC` every `--period-ms`, over
 //!      `--target-area`;
 //!    - **S-E** (with `--event-area`): `EVENT_TRIGGERED` on
-//!      `OBJECT_ENTERING_AREA` and `OBJECT_LEAVING_AREA` of that area.
+//!      `OBJECT_ENTERING_AREA` and `OBJECT_LEAVING_AREA` of that area, named
+//!      [`EVENT_AREA_NAME`] for senfd's log.
 //! 4. Answers each Notify (§7.3.2.4) and writes it to `af-notifies.jsonl`:
 //!    204 for one that names a live subscription, 400 for anything else.
 //! 5. With `--truth`, reads the UE's `sim_truth_log` as it grows and POSTs
@@ -57,6 +58,9 @@ use tokio::sync::watch;
 
 /// The Nsenf subscription collection (senfd `nsenf::COLLECTION`).
 const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
+/// The S-E area's `areaName` (senfd `subscription.rs`, non-normative): the
+/// demo's no-fly area, named in senfd's `SENF event=` log line.
+const EVENT_AREA_NAME: &str = "no-fly";
 /// The Nsenf service name and OAuth2 scope.
 const NSENF_SERVICE: &str = "nsenf-sensing";
 /// The most truth points in one assistance POST (C5a2's cap).
@@ -218,8 +222,8 @@ fn subscription_body(
             json!({
                 "type": "EVENT_TRIGGERED",
                 "eventConditions": [
-                    {"type": "OBJECT_ENTERING_AREA", "area": area},
-                    {"type": "OBJECT_LEAVING_AREA", "area": area},
+                    {"type": "OBJECT_ENTERING_AREA", "area": area, "areaName": EVENT_AREA_NAME},
+                    {"type": "OBJECT_LEAVING_AREA", "area": area, "areaName": EVENT_AREA_NAME},
                 ],
             })
         }
@@ -228,11 +232,9 @@ fn subscription_body(
 }
 
 /// What a Notify is (senfd `nsenf.rs`). A report has `reportId` (from 0 per
-/// subscription) and `objects`. A termination has `terminationCause`
+/// subscription) and `objects`. An S-E event has `reportId` and
+/// `event: {type, objectId, eventTime}`. A termination has `terminationCause`
 /// (`SENSING_TIME_WINDOW_ENDED`). senfd counts any 2xx as delivered.
-/// **Provisional:** the `objects[]` entry and the S-E event members are not
-/// defined on main yet (C4b, C5b). C5b pins them and updates [`event_of`] and
-/// [`object_id_text`] in its PR.
 #[derive(Debug, Clone, PartialEq)]
 enum NotifyKind {
     /// A result: `reportId` and `objects`.
@@ -242,14 +244,14 @@ enum NotifyKind {
         direction: &'static str,
         object: String,
     },
-    /// An S-E Notify whose event members this probe does not read.
-    EventUnparsed,
     /// The end of the subscription: `terminationCause`.
     Termination { cause: String },
 }
 
-/// Read an S-E Notify's event: `event.type` and `event.objectId`.
-/// **Provisional** until C5b defines the event members.
+/// Read an S-E Notify's event (senfd `nsenf.rs`, nextgsim#469 C5b2b):
+/// `event.type` and `event.objectId`, a decimal string as in an S-P report's
+/// `objects[]`, and an `eventTime` string, which the probe records but does not
+/// read. `None` if any is missing or of another shape.
 fn event_of(body: &Value) -> Option<(&'static str, String)> {
     let event = body.get("event")?;
     let direction = match event.get("type")?.as_str()? {
@@ -257,17 +259,12 @@ fn event_of(body: &Value) -> Option<(&'static str, String)> {
         "OBJECT_LEAVING_AREA" => "LEAVING",
         _ => return None,
     };
-    Some((direction, object_id_text(event.get("objectId")?)?))
-}
-
-/// An objectId as text, whether senfd sends a string or a number. The Notify
-/// itself is recorded verbatim. **Provisional** until C4b fixes the type.
-fn object_id_text(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
+    event.get("eventTime")?.as_str()?;
+    let object = event.get("objectId")?.as_str()?;
+    if object.is_empty() || !object.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    Some((direction, object.to_string()))
 }
 
 /// Classify a Notify body for a subscription of `role`. `Err` is the reason
@@ -291,10 +288,10 @@ fn classify(role: Role, body: &Value) -> Result<NotifyKind, &'static str> {
             }
             Ok(NotifyKind::Report)
         }
-        Role::Event => Ok(match event_of(body) {
-            Some((direction, object)) => NotifyKind::Event { direction, object },
-            None => NotifyKind::EventUnparsed,
-        }),
+        Role::Event => match event_of(body) {
+            Some((direction, object)) => Ok(NotifyKind::Event { direction, object }),
+            None => Err("an event needs event.type, a decimal event.objectId and event.eventTime"),
+        },
     }
 }
 
@@ -666,7 +663,7 @@ fn on_notify(shared: &Shared, path: &str, content: Option<&str>) -> SbiResponse 
     let sub = sub_id.as_deref().unwrap_or("?");
     let label = match &kind {
         NotifyKind::Report => "report",
-        NotifyKind::Event { .. } | NotifyKind::EventUnparsed => "event",
+        NotifyKind::Event { .. } => "event",
         NotifyKind::Termination { .. } => "termination",
     };
     Shared::record(
@@ -684,9 +681,6 @@ fn on_notify(shared: &Shared, path: &str, content: Option<&str>) -> SbiResponse 
         }
         NotifyKind::Event { direction, object } => {
             println!("AF: EVENT {direction} obj={object} sub={sub}");
-        }
-        NotifyKind::EventUnparsed => {
-            println!("AF: EVENT (members not read) sub={sub}");
         }
         NotifyKind::Termination { cause } => {
             println!("AF: TERMINATED sub={sub} cause={cause}");
@@ -1530,27 +1524,40 @@ mod tests {
                 })
             );
         }
-        let entering = json!({"notificationCorrelationId": "c", "event":
-            {"type": "OBJECT_ENTERING_AREA", "objectId": 7}});
+        // senfd's S-E Notify (nsenf.rs `Stored::event`).
+        let event = |t: &str, o: Value| {
+            json!({"notificationCorrelationId": "c", "reportId": 4, "event":
+                {"type": t, "objectId": o, "eventTime": "2026-12-18T12:00:01.250Z"}})
+        };
         assert_eq!(
-            classify(Role::Event, &entering),
+            classify(Role::Event, &event("OBJECT_ENTERING_AREA", json!("7"))),
             Ok(NotifyKind::Event {
                 direction: "ENTERING",
                 object: "7".into()
             })
         );
-        let leaving = json!({"event": {"type": "OBJECT_LEAVING_AREA", "objectId": "o-2"}});
         assert_eq!(
-            classify(Role::Event, &leaving),
+            classify(Role::Event, &event("OBJECT_LEAVING_AREA", json!("12"))),
             Ok(NotifyKind::Event {
                 direction: "LEAVING",
-                object: "o-2".into()
+                object: "12".into()
             })
         );
-        assert_eq!(
-            classify(Role::Event, &report),
-            Ok(NotifyKind::EventUnparsed)
-        );
+        let mut no_time = event("OBJECT_LEAVING_AREA", json!("12"));
+        no_time["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("eventTime");
+        for bad in [
+            report.clone(),
+            no_time,
+            event("OBJECT_ENTERING_AREA", json!(7)),
+            event("OBJECT_ENTERING_AREA", json!("o-2")),
+            event("OBJECT_ENTERING_AREA", json!("")),
+            event("OBJECT_COUNT_EXCEEDED", json!("7")),
+        ] {
+            assert!(classify(Role::Event, &bad).is_err(), "{bad}");
+        }
         for bad in [
             json!({"reportId": "3", "objects": []}),
             json!({"reportId": 3}),
@@ -1585,8 +1592,8 @@ mod tests {
         assert_eq!(
             e["reportingMode"],
             json!({"type": "EVENT_TRIGGERED", "eventConditions": [
-                {"type": "OBJECT_ENTERING_AREA", "area": {"shape": "POLYGON", "n": 1}},
-                {"type": "OBJECT_LEAVING_AREA", "area": {"shape": "POLYGON", "n": 1}},
+                {"type": "OBJECT_ENTERING_AREA", "area": {"shape": "POLYGON", "n": 1}, "areaName": "no-fly"},
+                {"type": "OBJECT_LEAVING_AREA", "area": {"shape": "POLYGON", "n": 1}, "areaName": "no-fly"},
             ]})
         );
     }
@@ -1879,7 +1886,7 @@ mod tests {
         };
         let event = |t: &str| {
             json!({"notificationCorrelationId": e, "reportId": 0,
-                   "event": {"type": t, "objectId": "7"}})
+                   "event": {"type": t, "objectId": "7", "eventTime": "2026-12-18T13:20:01.000Z"}})
             .to_string()
         };
         assert_eq!(notify(port, "/s-p", &report(0, json!([]))).await, 204);
