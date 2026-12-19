@@ -26,10 +26,15 @@
 #   6. every host file a service bind-mounts names no default /24's address
 #      outside a comment (a script the stack does not render takes its
 #      addresses from the environment);
+#   7. an override adds no route off the host: every network of its merged
+#      model is `internal`;
 # and, unset, each stack is on its default /24s.
 #
+# A file that overrides another stack's (`x-nextg-overlay-of: <file>`: d442a on
+# n2ho, nextgsim#469) is modelled merged with it, with that stack's variables.
+#
 # Usage: check-demo-nets.sh [--self-test] [--dir DIR] [STACK ...]
-#   STACK   n2ho, d443a, d445a or d443f (default: all four)
+#   STACK   n2ho, d443a, d445a, d443f or d442a (default: all five)
 #   --dir   the docker/rust directory (default: this script's)
 #   --self-test   run the check on planted mistakes, one at a time, each must
 #                 fail it, then on the files as they are, which must pass
@@ -43,13 +48,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack_vars() {
     case "$1" in
         n2ho) echo "DEMO_N2HO_NET=172.23.0" ;;
+        d442a) echo "DEMO_N2HO_NET=172.23.0" ;;
         d443a) echo "DEMO_D443A_NET=172.23.0 DEMO_D443A_DN_NET=10.60.0" ;;
         d445a) echo "DEMO_D445A_NET=172.23.0 DEMO_D445A_FL_NET=10.46.0" ;;
         d443f) echo "DEMO_D443F_NET=172.23.0 DEMO_D443F_DN_A_NET=10.61.0 DEMO_D443F_DN_B_NET=10.62.0" ;;
         *) return 1 ;;
     esac
 }
-ALL_STACKS="n2ho d443a d445a d443f"
+ALL_STACKS="n2ho d443a d445a d443f d442a"
 
 # The default /24s of every stack, as one ERE: an address on one of them, or
 # the /24 itself (a.b.c, as a variable's value).
@@ -79,11 +85,15 @@ check() {
 
     for s in ${stacks}; do
         k=$((k + 1))
-        local file="${dir}/docker-compose.demo-${s}.yml"
+        local file="${dir}/docker-compose.demo-${s}.yml" fargs=() base
         [[ -f "${file}" ]] || { err "${s}: no ${file}"; continue; }
+        # An override after the file it overrides (x-nextg-overlay-of).
+        base="$(sed -n 's/^x-nextg-overlay-of: *//p' "${file}")"
+        [[ -z "${base}" ]] || fargs=(-f "${dir}/${base}")
+        fargs+=(-f "${file}")
         local profiles=()
         while IFS= read -r p; do [[ -z "${p}" ]] || profiles+=(--profile "${p}"); done \
-            < <(NEXTGSIM_DIR="${sim}" docker compose -f "${file}" config --profiles)
+            < <(NEXTGSIM_DIR="${sim}" docker compose "${fargs[@]}" config --profiles)
         for copy in a b d; do
             # Each copy's /24s: 10.(77+i).(10k+1 or 2) for its i-th variable; d unset.
             nets="" ; local envs=() unset=() i=0
@@ -96,7 +106,7 @@ check() {
             done
             model="${T}/${s}-${copy}.json"
             if [[ "${copy}" == d ]]; then
-                env "${unset[@]}" NEXTGSIM_DIR="${sim}" docker compose -f "${file}" \
+                env "${unset[@]}" NEXTGSIM_DIR="${sim}" docker compose "${fargs[@]}" \
                     ${profiles[@]+"${profiles[@]}"} config --format json >"${model}" \
                     || { err "${s}: docker compose config failed (unset)"; continue; }
                 subnets="$(jq -r '[.networks[].ipam.config[]? | .subnet] | sort | join(" ")' "${model}")"
@@ -107,7 +117,7 @@ check() {
                 continue
             fi
             env "${envs[@]}" NEXTGCORE_TAG="t${copy}${k}" NEXTGSIM_TAG="t${copy}${k}" \
-                NEXTGSIM_DIR="${sim}" docker compose -p "${s}-${copy}" -f "${file}" \
+                NEXTGSIM_DIR="${sim}" docker compose -p "${s}-${copy}" "${fargs[@]}" \
                 ${profiles[@]+"${profiles[@]}"} config --format json >"${model}" \
                 || { err "${s}-${copy}: docker compose config failed"; continue; }
             echo "${s}-${copy}: ${envs[*]}" >>"${T}/copies"
@@ -195,6 +205,12 @@ check() {
                 fi
             done < <(jq -r '.services | to_entries[] | select(.key != "configs" and .key != "sbi-tls") | .key as $s
                             | .value.volumes[]? | select(.type == "bind") | "\($s) \(.source)"' "${model}" | sort -u)
+            # 7. an override's networks
+            if [[ -n "${base}" ]]; then
+                jq -r '.networks // {} | to_entries[] | select(.value.internal != true) | .key' "${model}" >"${T}/hits"
+                [[ ! -s "${T}/hits" ]] \
+                    || err "${s}-${copy}: networks not internal (a route off the host): $(tr '\n' ' ' <"${T}/hits")"
+            fi
         done
     done
     local dup
@@ -256,6 +272,12 @@ open(p, "w").write(n)' "${f}" "${expr}" || { echo "FAIL ${name}: could not plant
         "its rendered configs still name a default /24's address" "n2ho's configs service rendering onto 172.23.0"
     plant d443a 's.replace("      EAS_CORE_NET: ${DEMO_D443A_NET:-172.23.0}\n", "      EAS_CORE_NET: 172.23.0\n", 1)' \
         "still names a default /24's address" "an EAS's core /24 pinned to 172.23.0"
+    plant d442a 's.replace("x-nextg-overlay-of: docker-compose.demo-n2ho.yml\n", "", 1)' \
+        "docker compose config failed" "d442a without its x-nextg-overlay-of line (rendered alone)"
+    plant d442a 's.replace("        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.40", "        ipv4_address: 172.23.0.40", 1)' \
+        "still names a default /24's address" "d442a's senf at a literal 172.23.0.40"
+    plant d442a 's + "\nnetworks:\n  core:\n    internal: false\n"' \
+        "networks not internal" "d442a making n2ho's core network routable"
     reset
     rc=0
     # shellcheck disable=SC2086  # the stack list

@@ -1,0 +1,41 @@
+# senfd for demo d442a-senf-tracking, Act 1 of the drone sensing story
+# (nextgsim#469 C7), as docker-compose.demo-d442a.yml runs it. Its listener
+# and NRF come from the command line there; this file holds what senfd reads
+# from its config. Hosts, never addresses: the file is not rendered onto the
+# stack's /24 (DEMO_N2HO_NET, #2337).
+#
+# senfd's unit test the_d442a_compose_config_starts_senfd parses this file
+# with senfd's own start-up parsers, in every mode the compose file can set.
+
+senf:
+  # TS 23.137 §5.1.2 (Table 5.1.2-1 modelled, authz.rs): the one AF the demo
+  # runs. No token subjects: the n2ho stack runs without OAuth2. Its Notify
+  # may go only to the AF service's sink.
+  af_authorization:
+    - af_id: d442a-af
+      allowed_sensing_types: [OBJECT_TRACKING]
+      notification_hosts: ["af:8090"]
+  sen2:
+    # The two gNBs acting as SenEs (nextgsim's gnb-west and gnb-east); any
+    # other seneId gets 403 SENE_NOT_ALLOWED at setup.
+    sene_ids: [west, east]
+    # The SEN2 capture (#2495): every accepted SEN2 request, one JSON line,
+    # 0600, rotated at 50 MB to sen2.jsonl.1. On the d442a-senf-state volume,
+    # which keeps the image's nextgcore owner. Opened only with the demo on;
+    # with it off (the `off` cut) senfd ignores the key with a WARN.
+    capture_path: /var/lib/nextgcore/sen2.jsonl
+  # The tracking frame's WGS-84 origin (C4b): ENU (0, 0, 0) of the story, the
+  # frame of the SenE positions, the route and the AF's two areas. Required
+  # while the demo is on; S-P reports carry objects only with it. Kept in the
+  # `off` cut too (unused there, and still checked).
+  tracking:
+    origin: {lat: 37.5665, lon: 126.978, height: 0.0}
+
+# Keep this block last, its mode on the one `    mode: honest` line: the
+# compose entrypoint sets the mode from D442A_SENF_MODE with sed, and for
+# `off` cuts the file from `demo:` to the end.
+demo:
+  enabled: true
+  d442a-senf-tracking:
+    enabled: true
+    mode: honest
