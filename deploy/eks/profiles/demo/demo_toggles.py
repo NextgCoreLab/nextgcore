@@ -32,6 +32,17 @@ Each listed target also gets `<required key>: {enabled: true, mode: <mode>}`
 under the same `demo:` (a target may be in `requires` only, as ue.yaml is). The
 required mode is fixed by the overlay; the run's mode is the demo's own.
 
+A target may pin the demo's own mode, as `<file>=<mode>` in `targets`, when its
+NF registers other modes than the rest (nextgsim#451's d442s-sense-to-connect:
+senfd runs `hints` or `no-hints`, the gNBs always `act`):
+
+    targets: senf.yaml gnb.yaml=act gnb-east.yaml=act
+
+A pinned target gets the overlay's key in its pinned mode, every other target
+the run's. The pin never outlives DEMO_MODE=off, which still renders no block
+anywhere. A pin must be [a-z0-9-]+ and not `off` (drop the target instead), and
+a target may be named once.
+
 The mode is a run parameter, not part of the overlay, so one overlay serves every
 mode (k8s/demo-check.sh <key> <mode>). The toggles ConfigMap itself is removed
 from the render: it is input to this step, not something the cluster needs.
@@ -122,8 +133,20 @@ def apply(docs, overlay, key, mode):
     if extra:
         fail(f'{TOGGLES} has unknown data keys {sorted(extra)} '
              f'(expected key, targets, requires)')
-    # target -> {demo key: mode}, the run's demo first.
-    blocks = {t: {tkey: mode} for t in targets}
+    # target -> {demo key: mode}, the run's demo first, in its pinned mode if
+    # the target pins one.
+    blocks = {}
+    for entry in targets:
+        target, sep, pin = entry.partition('=')
+        if not target:
+            fail(f'{TOGGLES} target {entry!r} names no file')
+        if sep and not NAME.match(pin):
+            fail(f'{TOGGLES} target {entry!r} pins no mode (<file>=<mode>, [a-z0-9-]+)')
+        if pin == 'off':
+            fail(f'{TOGGLES} target {target} is pinned to mode off: drop it from targets instead')
+        if target in blocks:
+            fail(f'{TOGGLES} names target {target} twice')
+        blocks[target] = {tkey: pin if sep else mode}
     for line in str(data.get('requires', '')).splitlines():
         words = line.split()
         if not words:
@@ -254,6 +277,44 @@ def self_test():
     refused(fresh(req_tog('d0-base=static nope.yaml')), 'demo-d1-x', 'd1-x', 'a', 'in 0 ConfigMaps')
     refused(fresh(req_tog('d0-base=static nope.yaml')), 'demo-d1-x', 'd1-x', 'off',
             'not in exactly 1 ConfigMap')
+
+    # A pinned target (nextgsim#451): the overlay's key in the pinned mode
+    # there, the run's mode on the others, the required demo beside both;
+    # DEMO_MODE=off still renders nothing, pin or not.
+    pin = dict(tog, data={'key': 'd1-x', 'targets': 'amf.yaml gnb.yaml=act',
+                          'requires': 'd0-base=static amf.yaml gnb.yaml\n'})
+    out = apply(fresh(pin), 'demo-d1-x', 'd1-x', 'hints')
+    cfg = {d['metadata']['name']: d['data'] for d in out}
+    assert yaml.safe_load(cfg['nextgcore-configs']['amf.yaml'])['demo'] == {
+        'enabled': True, 'd1-x': {'enabled': True, 'mode': 'hints'},
+        'd0-base': {'enabled': True, 'mode': 'static'}}
+    assert yaml.safe_load(cfg['nextgsim-configs']['gnb.yaml'])['demo'] == {
+        'enabled': True, 'd1-x': {'enabled': True, 'mode': 'act'},
+        'd0-base': {'enabled': True, 'mode': 'static'}}
+    assert 'demo' not in yaml.safe_load(cfg['nextgcore-configs']['smf.yaml'])
+    assert not any(d['metadata']['name'] == TOGGLES for d in out)
+    out = apply(fresh(pin), 'demo-d1-x', 'd1-x', 'act')
+    cfg = {d['metadata']['name']: d['data'] for d in out}
+    assert yaml.safe_load(cfg['nextgcore-configs']['amf.yaml'])['demo']['d1-x']['mode'] == 'act'
+    assert apply(fresh(pin), 'demo-d1-x', 'd1-x', 'off') == fresh(), \
+        'DEMO_MODE=off must clear a pinned target too'
+
+    def pin_tog(targets):
+        return dict(tog, data={'key': 'd1-x', 'targets': targets})
+    for mode in ('a', 'off'):
+        refused(fresh(pin_tog('amf.yaml gnb.yaml=Act')), 'demo-d1-x', 'd1-x', mode, 'pins no mode')
+        refused(fresh(pin_tog('amf.yaml gnb.yaml=')), 'demo-d1-x', 'd1-x', mode, 'pins no mode')
+        refused(fresh(pin_tog('amf.yaml gnb.yaml=a=b')), 'demo-d1-x', 'd1-x', mode, 'pins no mode')
+        refused(fresh(pin_tog('amf.yaml =act')), 'demo-d1-x', 'd1-x', mode, 'names no file')
+        refused(fresh(pin_tog('amf.yaml gnb.yaml=off')), 'demo-d1-x', 'd1-x', mode, 'pinned to mode off')
+        refused(fresh(pin_tog('gnb.yaml gnb.yaml=act')), 'demo-d1-x', 'd1-x', mode, 'target gnb.yaml twice')
+        refused(fresh(pin_tog('amf.yaml amf.yaml')), 'demo-d1-x', 'd1-x', mode, 'target amf.yaml twice')
+    refused(fresh(pin_tog('amf.yaml nope.yaml=act')), 'demo-d1-x', 'd1-x', 'a', 'in 0 ConfigMaps')
+    refused(fresh(pin_tog('amf.yaml nope.yaml=act')), 'demo-d1-x', 'd1-x', 'off',
+            'not in exactly 1 ConfigMap')
+    refused(fresh(dict(tog, data={'key': 'd1-x', 'targets': 'amf.yaml gnb.yaml=act',
+                                  'requires': 'd1-x=act gnb.yaml\n'})),
+            'demo-d1-x', 'd1-x', 'a', "overlay's own key")
     print('demo_toggles self-test ok')
     return 0
 
