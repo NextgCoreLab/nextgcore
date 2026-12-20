@@ -178,19 +178,10 @@ json.dump({"arm": args.split()[1], "seed": cfg["west"]["sen2"].get("seed"), "ue_
 # shellcheck disable=SC2016  # expanded in the AF's shell, not here
 D442A_AF_TRIM='f=/truth/truth.jsonl; [ -e "$f" ] || : > "$f"; n=$(($(wc -l < "$f"))); if [ -n "$(tail -c 1 "$f")" ]; then head -n "$n" "$f" > /tmp/truth.cut && cat /tmp/truth.cut > "$f"; fi; echo "$n"'
 
-[[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
-
-: "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
-VARIANT="${DEMO_VARIANT:-}"
-K=(kubectl -n "${NAMESPACE}")
-S="${OUT}/scenario"
-mkdir -p "${S}"
-NR_CLI=/opt/d442a/nr-cli
-RELAY_PID=""
-RELAY_DROPS=0
-UE_POD=""
-AF_POD=""
-
+# The run's helpers, defined when sourced too (the D442S overlay's scenario.sh
+# runs on them). They read the run's globals (K, S, TRUTH, UE_POD, AF_POD,
+# RELAY_PID, RELAY_DROPS) only when called; die calls the sourcing script's
+# capture.
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; echo "FAIL: $*" >>"${S}/scenario-fail.txt"; capture; exit 1; }
 # wait_for <seconds> <command...>: poll until the command succeeds, watching
@@ -253,6 +244,96 @@ relay_watch() {
   say "the truth relay dropped; restarting it from line $((n + 1))"
   relay_start $((n + 1))
 }
+
+# d442a_sen2_up: step 1 below, the gNBs' CCA keys into the NRF's trust store
+# and both SEN2 setups, then senfd's NRF registration. Sets GNB_WEST,
+# GNB_EAST, NRF_POD and SENF_POD; reads S's deployed-gnb*.yaml.
+d442a_sen2_up() {
+  GNB_WEST="$(pod_of gnb)"; GNB_EAST="$(pod_of gnb-east)"
+  [[ -n "${GNB_WEST}" && -n "${GNB_EAST}" ]] || die "a gNB pod is missing (west '${GNB_WEST}', east '${GNB_EAST}')"
+  # SEN2 is base behaviour (#713): the off arm's gNBs set up as well.
+  from_file=()
+  for g in west east; do
+    pod="${GNB_WEST}"; cfg="${S}/deployed-gnb.yaml"
+    [[ "${g}" == east ]] && { pod="${GNB_EAST}"; cfg="${S}/deployed-gnb-east.yaml"; }
+    id="$(yq_get "${cfg}" 'd["sen2"]["nf_instance_id"]')" || die "no sen2.nf_instance_id for ${g}"
+    dir="$(yq_get "${cfg}" 'd["sen2"]["cca_public_jwk_dir"]')" || die "no sen2.cca_public_jwk_dir for ${g}"
+    wait_for 180 "${K[@]}" exec "${pod}" -c gnb -- test -s "${dir}/${id}.jwk" \
+      || die "gNB ${g} published no CCA JWK at ${dir}/${id}.jwk within 180 s"
+    "${K[@]}" exec "${pod}" -c gnb -- cat "${dir}/${id}.jwk" >"${S}/${id}.jwk" 2>/dev/null
+    grep -q 'PRIVATE' "${S}/${id}.jwk" && die "gNB ${g}'s published JWK holds private material"
+    from_file+=(--from-file="${id}.jwk=${S}/${id}.jwk")
+    echo "${g} ${id}" >>"${S}/gnb-ids.txt"
+  done
+  "${K[@]}" create configmap d442a-cca-trusted "${from_file[@]}" --dry-run=client -o yaml \
+    | "${K[@]}" replace -f - >/dev/null || die "cannot write the NRF's trust store d442a-cca-trusted"
+  say "both gNBs' JWKs are in the NRF's trust store; waiting for the kubelet sync"
+  NRF_POD="$(pod_of nrf)"
+  while read -r g id; do
+    wait_for 120 "${K[@]}" exec "${NRF_POD}" -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
+      || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
+  done <"${S}/gnb-ids.txt"
+  # No restart: each gNB retries its setup (and its token) on its backoff.
+  wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
+  wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
+  SENF_POD="$(pod_of senf)"
+  wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
+}
+
+# d442a_af_up: step 2 below, the AF Job unsuspended and both its subscriptions
+# made. Sets AF_POD and T_SUB.
+d442a_af_up() {
+  "${K[@]}" patch job af --type=merge -p '{"spec":{"suspend":false}}' >/dev/null || die "cannot unsuspend the AF Job"
+  wait_for 120 sh -c "[ -n \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
+    || die "the AF pod never ran"
+  AF_POD="$(pod_of af)"
+  wait_for 90 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=periodic' || die "the AF's S-P Subscribe never succeeded"
+  wait_for 30 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=event' || die "the AF's S-E Subscribe never succeeded"
+  T_SUB="$(date +%s)"
+  say "AF subscribed at $(date -u +%FT%TZ)"
+}
+
+# d442a_collect: step 7's AF and senfd artefacts (the relay stopped first): the
+# UE's truth and the AF's copy, the AF's /out (released after), senfd's SEN2
+# capture and /metrics. Sets SENF_POD.
+d442a_collect() {
+  relay_stop
+  "${K[@]}" exec "${UE_POD}" -c ue -- cat "${TRUTH}" >"${S}/truth.jsonl" 2>/dev/null
+  "${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /truth/truth.jsonl 2>/dev/null' >"${S}/truth-af.jsonl"
+  "${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af.jsonl 2>/dev/null' >"${S}/af.jsonl"
+  "${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af-notifies.jsonl 2>/dev/null' >"${S}/af-notifies.jsonl"
+  "${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/exit 2>/dev/null' >"${S}/af-exit"
+  "${K[@]}" exec "${AF_POD}" -c af -- touch /out/.collected >/dev/null 2>&1
+  SENF_POD="$(pod_of senf)"
+  mkdir -p "${S}/sen2" "${S}/config"
+  if [[ -n "${SENF_POD}" ]]; then
+    "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2.jsonl"
+    # The capture rotates to sen2.jsonl.1 (capture.rs, two files): the older half
+    # as sen2-1.jsonl, which the scorer's sorted sen2/*.jsonl reads first.
+    "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl.1 2>/dev/null' >"${S}/sen2/sen2-1.jsonl"
+    [[ -s "${S}/sen2/sen2-1.jsonl" ]] || rm -f "${S}/sen2/sen2-1.jsonl"
+    # /metrics, from inside the pod; a failed scrape leaves no metrics.prom,
+    # which the scorer reports as a harness error.
+    if "${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics >"${S}/metrics.prom.tmp" 2>/dev/null; then
+      mv "${S}/metrics.prom.tmp" "${S}/metrics.prom"
+    else
+      rm -f "${S}/metrics.prom.tmp"; say "senf metrics: not scraped"
+    fi
+  fi
+}
+
+[[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
+
+: "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
+VARIANT="${DEMO_VARIANT:-}"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+mkdir -p "${S}"
+NR_CLI=/opt/d442a/nr-cli
+RELAY_PID=""
+RELAY_DROPS=0
+UE_POD=""
+AF_POD=""
 trap 'relay_stop' EXIT
 
 CAPTURED=false
@@ -282,45 +363,10 @@ for k in gnb.yaml gnb-east.yaml ue.yaml; do cm_key nextgsim-configs "${k}" >"${S
 TRUTH="$(yq_get "${S}/deployed-ue.yaml" 'd["sim_truth_log"]')" || die "no sim_truth_log in the deployed ue.yaml"
 
 # --- 1. the gNBs' CCA keys and their SEN2 setups ---------------------------------
-GNB_WEST="$(pod_of gnb)"; GNB_EAST="$(pod_of gnb-east)"
-[[ -n "${GNB_WEST}" && -n "${GNB_EAST}" ]] || die "a gNB pod is missing (west '${GNB_WEST}', east '${GNB_EAST}')"
-# SEN2 is base behaviour (#713): the off arm's gNBs set up as well.
-from_file=()
-for g in west east; do
-  pod="${GNB_WEST}"; cfg="${S}/deployed-gnb.yaml"
-  [[ "${g}" == east ]] && { pod="${GNB_EAST}"; cfg="${S}/deployed-gnb-east.yaml"; }
-  id="$(yq_get "${cfg}" 'd["sen2"]["nf_instance_id"]')" || die "no sen2.nf_instance_id for ${g}"
-  dir="$(yq_get "${cfg}" 'd["sen2"]["cca_public_jwk_dir"]')" || die "no sen2.cca_public_jwk_dir for ${g}"
-  wait_for 180 "${K[@]}" exec "${pod}" -c gnb -- test -s "${dir}/${id}.jwk" \
-    || die "gNB ${g} published no CCA JWK at ${dir}/${id}.jwk within 180 s"
-  "${K[@]}" exec "${pod}" -c gnb -- cat "${dir}/${id}.jwk" >"${S}/${id}.jwk" 2>/dev/null
-  grep -q 'PRIVATE' "${S}/${id}.jwk" && die "gNB ${g}'s published JWK holds private material"
-  from_file+=(--from-file="${id}.jwk=${S}/${id}.jwk")
-  echo "${g} ${id}" >>"${S}/gnb-ids.txt"
-done
-"${K[@]}" create configmap d442a-cca-trusted "${from_file[@]}" --dry-run=client -o yaml \
-  | "${K[@]}" replace -f - >/dev/null || die "cannot write the NRF's trust store d442a-cca-trusted"
-say "both gNBs' JWKs are in the NRF's trust store; waiting for the kubelet sync"
-NRF_POD="$(pod_of nrf)"
-while read -r g id; do
-  wait_for 120 "${K[@]}" exec "${NRF_POD}" -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
-    || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
-done <"${S}/gnb-ids.txt"
-# No restart: each gNB retries its setup (and its token) on its backoff.
-wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
-wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
-SENF_POD="$(pod_of senf)"
-wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
+d442a_sen2_up
 
 # --- 2. the AF -------------------------------------------------------------------
-"${K[@]}" patch job af --type=merge -p '{"spec":{"suspend":false}}' >/dev/null || die "cannot unsuspend the AF Job"
-wait_for 120 sh -c "[ -n \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
-  || die "the AF pod never ran"
-AF_POD="$(pod_of af)"
-wait_for 90 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=periodic' || die "the AF's S-P Subscribe never succeeded"
-wait_for 30 grep_log "${AF_POD}" af 'AF: SUBSCRIBED sub=.* mode=event' || die "the AF's S-E Subscribe never succeeded"
-T_SUB="$(date +%s)"
-say "AF subscribed at $(date -u +%FT%TZ)"
+d442a_af_up
 
 # --- 3. the variant ----------------------------------------------------------------
 if [[ -n "${VARIANT}" ]]; then
@@ -368,29 +414,7 @@ left=$(( T_SUB + WINDOW_S + AF_END_GRACE_S - $(date +%s) ))
 wait_for "${left}" "${K[@]}" exec "${AF_POD}" -c af -- test -s /out/exit || say "the AF had not ended by its window plus ${AF_END_GRACE_S} s (analyze.py decides)"
 
 # --- 7. artefacts, release, verdict -----------------------------------------------------
-relay_stop
-"${K[@]}" exec "${UE_POD}" -c ue -- cat "${TRUTH}" >"${S}/truth.jsonl" 2>/dev/null
-"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /truth/truth.jsonl 2>/dev/null' >"${S}/truth-af.jsonl"
-"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af.jsonl 2>/dev/null' >"${S}/af.jsonl"
-"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/af-notifies.jsonl 2>/dev/null' >"${S}/af-notifies.jsonl"
-"${K[@]}" exec "${AF_POD}" -c af -- sh -c 'cat /out/exit 2>/dev/null' >"${S}/af-exit"
-"${K[@]}" exec "${AF_POD}" -c af -- touch /out/.collected >/dev/null 2>&1
-SENF_POD="$(pod_of senf)"
-mkdir -p "${S}/sen2" "${S}/config"
-if [[ -n "${SENF_POD}" ]]; then
-  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2.jsonl"
-  # The capture rotates to sen2.jsonl.1 (capture.rs, two files): the older half
-  # as sen2-1.jsonl, which the scorer's sorted sen2/*.jsonl reads first.
-  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl.1 2>/dev/null' >"${S}/sen2/sen2-1.jsonl"
-  [[ -s "${S}/sen2/sen2-1.jsonl" ]] || rm -f "${S}/sen2/sen2-1.jsonl"
-  # /metrics, from inside the pod; a failed scrape leaves no metrics.prom,
-  # which the scorer reports as a harness error.
-  if "${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics >"${S}/metrics.prom.tmp" 2>/dev/null; then
-    mv "${S}/metrics.prom.tmp" "${S}/metrics.prom"
-  else
-    rm -f "${S}/metrics.prom.tmp"; say "senf metrics: not scraped"
-  fi
-fi
+d442a_collect
 cp "${S}/deployed-gnb.yaml" "${S}/config/gnb-west.yaml"
 cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
 d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" >"${S}/run.json" \
