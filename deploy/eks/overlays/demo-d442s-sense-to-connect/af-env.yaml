@@ -1,0 +1,15 @@
+# The AF's D442S settings (nextgsim#451 K), read into the AF Job's environment
+# when scenario.sh unsuspends it (patches/af-d442s.yaml). A ConfigMap because a
+# Job's pod template cannot change, even while suspended: scenario.sh writes
+# truth_offset_m here before the unsuspend instead.
+#   truth_offset_m  empty: the AF relays the truth as it is. Otherwise the AF
+#                   gets --truth-offset-m <m> and moves every truth point <m>
+#                   metres east (the truth-offset variant, 15): the track does
+#                   not move, so senfd's HINT verdict must FAIL. N3's
+#                   D442S_AF_TRUTH_OFFSET_M on compose.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d442s-af-env
+data:
+  truth_offset_m: ""

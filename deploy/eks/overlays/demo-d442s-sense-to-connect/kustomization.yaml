@@ -1,0 +1,46 @@
+# Demo d442s-sense-to-connect (nextgsim#451 K): senfd predicts that the drone
+# UE is about to cross into gnb-east's cell and sends gnb-west a SEN2 HINT;
+# gnb-west hands the UE over on it, ahead of A3. A patch on D442A's overlay
+# (C8, ../demo-d442a-senf-tracking), whose track and validation the HINT
+# needs; nothing of C8's is copied. ClusterIP only, no port added.
+#
+#   toggles.yaml        the demo key on senfd (the run's mode) and both gNBs
+#                       (pinned to act), with d442a-senf-tracking=honest on all
+#                       three (profiles/demo/demo_toggles.py's targets pin).
+#   sim-configs.yaml    both gNBs with sen2.link_consent, the D442S route (p1)
+#                       and its 1.5 m/s twin ue-p2.yaml, both parked.
+#   af-env.yaml         ConfigMap d442s-af-env: the truth-offset variant's
+#                       offset, read by the AF Job at its unsuspend.
+#   patches/af-d442s.yaml        the AF's command with --truth-offset-m.
+#   patches/ue-d442s.yaml        the UE's rrc measurement and task lines at info.
+#   patches/colocate*.yaml       ue, gnb, gnb-east, amf, senf and the AF on one
+#                                node: one clock for the handover window.
+#   scenario.sh / analyze.py     the acceptance run and its k8s-only checks;
+#   fixtures.py / score_fixtures.py / test-scenario.sh   their self-test (CI).
+#   build-images.sh     C8's, for this overlay.
+#
+# Arms (DEMO_MODE, DEMO_VARIANT, DEMO_PATH): hints (main, p1 or p2), no-hints,
+# hints with observe, truth-offset, consent-off or senf-restart, and off (no
+# demo anywhere). The verdict is nextgsim's scripts/demo/d442s_score.py, run
+# layout d442s-run/1 (specs/451-k8s-d442s.md §10 in the workspace).
+#
+# Images: senf with --features demo-d442s-sense-to-connect (profiles/demo/
+# profile.env), the gNB with nextgsim's demo-d442s-sense-to-connect (it fails
+# start-up on the d442s block otherwise), the UE carrying nr-cli, the AF
+# nextgcore-rust/afprobe. build-images.sh builds and pushes them all.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo-d442a-senf-tracking
+  - af-env.yaml
+patches:
+  - path: toggles.yaml
+  - path: sim-configs.yaml
+  - path: patches/af-d442s.yaml
+  - path: patches/ue-d442s.yaml
+  - path: patches/colocate.yaml
+    target:
+      kind: Deployment
+      name: ^(amf|gnb|gnb-east|ue|senf)$
+  - path: patches/colocate-af.yaml
