@@ -508,10 +508,42 @@ fn read_d442a(rel: &str) -> String {
 /// The one line the compose entrypoint rewrites for D442A_SENF_MODE.
 const D442A_MODE_LINE: &str = "\n    mode: honest\n";
 
-/// configs/demo-d442a/senf.yaml as the compose entrypoint writes it for `mode`
-/// (sed `s/^    mode: honest$/    mode: <mode>/`), or for `off`
-/// (sed `/^demo:/,$d`: the file up to its `demo:` line).
+/// configs/demo-d442a/senf.yaml as the senf entrypoint renders it: the
+/// compose stacks' renderer, configs/demo-d442a/senf-config.sh, run under `sh`
+/// with D442A_SENF_MODE and D442S_SENF_MODE set as given (`None`: unset).
+fn render_senf_yaml(d442a: Option<&str>, d442s: Option<&str>) -> String {
+    let dir = d442a_compose_dir().join("configs/demo-d442a");
+    let mut sh = std::process::Command::new("sh");
+    sh.arg(dir.join("senf-config.sh"))
+        .arg(dir.join("senf.yaml"))
+        .env_remove("D442A_SENF_MODE")
+        .env_remove("D442S_SENF_MODE");
+    if let Some(m) = d442a {
+        sh.env("D442A_SENF_MODE", m);
+    }
+    if let Some(m) = d442s {
+        sh.env("D442S_SENF_MODE", m);
+    }
+    let out = sh.output().expect("sh runs senf-config.sh");
+    assert!(
+        out.status.success(),
+        "senf-config.sh (D442A {d442a:?}, D442S {d442s:?}): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// configs/demo-d442a/senf.yaml as the d442a stack's senf entrypoint writes it
+/// for `mode` (D442S_SENF_MODE unset).
 fn d442a_senf_yaml(mode: &str) -> String {
+    render_senf_yaml(Some(mode), None)
+}
+
+/// C7's entrypoint before the renderer (nextgsim#451 N3), as it wrote the
+/// config: sed `s/^    mode: honest$/    mode: <mode>/`, or for `off` sed
+/// `/^demo:/,$d` (the file up to its `demo:` line). The renderer must keep it
+/// byte for byte.
+fn c7_sed_senf_yaml(mode: &str) -> String {
     let shipped = read_d442a("configs/demo-d442a/senf.yaml");
     assert_eq!(
         shipped.matches(D442A_MODE_LINE).count(),
@@ -600,8 +632,8 @@ fn the_d442a_compose_config_admits_its_af_and_senes() {
         r#""--notify-bind", "0.0.0.0:8090", "--notify-base", "http://af:8090""#,
         r#"--sbi-port 7820"#,
         r#""--senf", "http://senf:7820""#,
-        r#"sed "s/^    mode: honest$$/    mode: $$D442A_SENF_MODE/""#,
-        r#"sed '/^demo:/,$$d'"#,
+        r#"sh /usr/local/lib/nextgcore-demo/senf-config.sh /etc/d442a/senf.yaml > /tmp/senf.yaml"#,
+        r#"- ./configs/demo-d442a/senf-config.sh:/usr/local/lib/nextgcore-demo/senf-config.sh:ro"#,
     ] {
         assert!(compose.contains(needle), "the compose file lost {needle}");
     }
@@ -647,6 +679,164 @@ fn the_d442a_compose_config_starts_senfd_in_every_mode() {
         );
     }
     assert!(check(&d442a_senf_yaml("bogus")).is_err(), "an unknown mode");
+}
+
+/// nextgsim#451 N3: senf-config.sh, which replaced C7's inline sed, writes
+/// what that sed wrote, byte for byte, for every d442a mode (and a bogus one)
+/// with D442S_SENF_MODE unset or `off`, and for D442A_SENF_MODE unset (the
+/// compose default, honest).
+#[test]
+fn senf_config_sh_writes_c7s_config_byte_for_byte() {
+    for mode in [
+        "honest",
+        "per-sene",
+        "static-selection",
+        "hold",
+        "one-of-one",
+        "off",
+        "bogus",
+    ] {
+        let c7 = c7_sed_senf_yaml(mode);
+        assert_eq!(render_senf_yaml(Some(mode), None), c7, "{mode}");
+        assert_eq!(
+            render_senf_yaml(Some(mode), Some("off")),
+            c7,
+            "{mode}, d442s off"
+        );
+    }
+    assert_eq!(
+        render_senf_yaml(None, None),
+        c7_sed_senf_yaml("honest"),
+        "D442A_SENF_MODE unset"
+    );
+}
+
+/// nextgsim#451 N3: docker-compose.demo-d442s.yml's senf config, rendered for
+/// each D442S_SENF_MODE, as senfd's demo check reads it: `hints` and
+/// `no-hints` on with d442a honest and the origin; `off` and `off-disabled`
+/// d442a alone; `off-kill` nothing; a bogus mode refused (UnknownMode); d442s
+/// with D442A_SENF_MODE=off refused (MissingDependency).
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[test]
+fn the_d442s_compose_config_sets_each_d442s_mode() {
+    use crate::sense_to_connect::{DEMO_KEY, MODES};
+    use nextgcore_demo::DemoConfigError;
+    let check = |d442a: Option<&str>, d442s: &str| {
+        let yaml = render_senf_yaml(d442a, Some(d442s));
+        let root: serde_yaml::Value =
+            serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{d442s}: {e}\n{yaml}"));
+        let checked = nextgcore_demo::DemoConfig::from_root(&root)
+            .and_then(|c| c.validate(&demos::registry()));
+        (root, checked)
+    };
+    for mode in MODES {
+        let (root, active) = check(None, mode);
+        let active = active.unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(active.mode(DEMO_KEY), Some(*mode));
+        assert_eq!(
+            active.mode(sensing_demo::DEMO_KEY),
+            Some("honest"),
+            "{mode}"
+        );
+        assert!(
+            tracking_origin(&root, true)
+                .unwrap_or_else(|e| panic!("{mode}: {e}"))
+                .is_some(),
+            "{mode}: the origin"
+        );
+    }
+    for off in ["off", "off-disabled"] {
+        let active = check(None, off).1.unwrap_or_else(|e| panic!("{off}: {e}"));
+        assert_eq!(active.mode(DEMO_KEY), None, "{off}");
+        assert_eq!(active.mode(sensing_demo::DEMO_KEY), Some("honest"), "{off}");
+    }
+    let active = check(None, "off-kill").1.expect("off-kill");
+    assert!(active.is_empty(), "off-kill: every demo off");
+    let active = check(Some("off"), "off-kill")
+        .1
+        .expect("d442a off, off-kill");
+    assert!(active.is_empty(), "d442a off, off-kill");
+    assert!(
+        matches!(
+            check(None, "bogus").1,
+            Err(DemoConfigError::UnknownMode { .. })
+        ),
+        "bogus"
+    );
+    for mode in MODES {
+        assert!(
+            matches!(
+                check(Some("off"), mode).1,
+                Err(DemoConfigError::MissingDependency { .. })
+            ),
+            "d442a off, d442s {mode}"
+        );
+    }
+}
+
+/// nextgsim#451 N3: docker-compose.demo-d442s.yml overrides d442a's, sets
+/// neither senf's nor the AF's command (both stay C7's, never copied), and its
+/// AF entrypoint runs C7's command, with `--truth-offset-m <m>` after it only
+/// when D442S_AF_TRUTH_OFFSET_M is set and not empty. The entrypoint runs
+/// under `sh` as the container gets it (compose's `$$` is a literal `$`), with
+/// a stub that prints its arguments, one a line, in place of the probe.
+#[test]
+fn the_d442s_compose_file_keeps_c7s_commands_and_adds_the_offset() {
+    let root: serde_yaml::Value =
+        serde_yaml::from_str(&read_d442a("docker-compose.demo-d442s.yml")).expect("parses");
+    assert_eq!(
+        root["x-nextg-overlay-of"].as_str(),
+        Some("docker-compose.demo-d442a.yml")
+    );
+    for name in ["senf", "af"] {
+        assert!(
+            root["services"][name].get("command").is_none(),
+            "{name}: the command is C7's"
+        );
+    }
+    let entry: Vec<String> = root["services"]["af"]["entrypoint"]
+        .as_sequence()
+        .expect("the af entrypoint, a list")
+        .iter()
+        .map(|v| v.as_str().expect("a string").replace("$$", "$"))
+        .collect();
+    assert_eq!(entry[..2], ["/bin/sh", "-c"]);
+    let script = entry[2].replace("/usr/local/bin/nf-binary", "printf '%s\\n'");
+    assert_ne!(script, entry[2], "the entrypoint execs nf-binary");
+    let c7_root: serde_yaml::Value =
+        serde_yaml::from_str(&read_d442a("docker-compose.demo-d442a.yml")).expect("parses");
+    let c7: Vec<String> = c7_root["services"]["af"]["command"]
+        .as_sequence()
+        .expect("C7's af command, a list")
+        .iter()
+        .map(|v| v.as_str().expect("a string").to_string())
+        .collect();
+    assert!(c7.iter().any(|a| a == "--truth"), "C7 passes --truth");
+    let run = |offset: Option<&str>| -> Vec<String> {
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c")
+            .arg(&script)
+            .args(&entry[3..])
+            .args(&c7)
+            .env_remove("D442S_AF_TRUTH_OFFSET_M");
+        if let Some(m) = offset {
+            sh.env("D442S_AF_TRUTH_OFFSET_M", m);
+        }
+        let out = sh.output().expect("sh runs");
+        assert!(out.status.success(), "{offset:?}");
+        String::from_utf8(out.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(run(None), c7, "unset");
+    assert_eq!(run(Some("")), c7, "empty");
+    for m in ["15", "-2.5"] {
+        let mut want = c7.clone();
+        want.extend(["--truth-offset-m".to_string(), m.to_string()]);
+        assert_eq!(run(Some(m)), want, "{m}");
+    }
 }
 
 /// nextgcore#2499 / C4b2: the tracking origin configs/demo-d442a/senf.yaml

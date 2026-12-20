@@ -31,9 +31,10 @@ senf:
   tracking:
     origin: {lat: 37.5665, lon: 126.978, height: 0.0}
 
-# Keep this block last, its mode on the one `    mode: honest` line: the
-# compose entrypoint sets the mode from D442A_SENF_MODE with sed, and for
-# `off` cuts the file from `demo:` to the end.
+# Keep this block last, its mode on the one `    mode: honest` line:
+# senf-config.sh (the compose entrypoint's renderer) sets the mode from
+# D442A_SENF_MODE, cuts the file from `demo:` to the end for `off`, and adds
+# the d442s block after it (docker-compose.demo-d442s.yml).
 demo:
   enabled: true
   d442a-senf-tracking:

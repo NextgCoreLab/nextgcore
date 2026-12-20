@@ -1,0 +1,83 @@
+# Demo d442s-sense-to-connect (nextgsim#451 N3): senfd's track hands the drone
+# over before its radio asks. It adds the SEN2 mobility HINT to the sensing
+# story's Act 1, docker-compose.demo-d442a.yml (#469 C7), which itself
+# overrides the two-gNB docker-compose.demo-n2ho.yml.
+#
+# AN OVERRIDE OF docker-compose.demo-d442a.yml, NEVER RUN ALONE OR WITHOUT IT:
+#
+#   docker compose -p <name> -f docker-compose.demo-n2ho.yml \
+#     -f docker-compose.demo-d442a.yml -f docker-compose.demo-d442s.yml \
+#     [-f <nextgsim's d442s override>] up -d ...
+#
+# x-nextg-overlay-of names the file this one overrides, and that file names
+# n2ho's. CI's demo stack checks and check-demo-nets.sh follow the chain and
+# render the three files merged, so every rule they hold n2ho and d442a to
+# holds for this stack too. This file publishes nothing and adds no service,
+# network, address or volume: it changes senf's image and demo block, and
+# what the AF is started with.
+#
+# senf
+#   - The image is senfd built with demo-d442s-sense-to-connect, which enables
+#     demo-d442a-senf-tracking too (the HINT needs d442a's tracker and the
+#     AF's truth), at NEXTGCORE_TAG as every image of the stack:
+#       cargo build --release --locked -p nextgcore-senfd \
+#         --features demo-d442s-sense-to-connect
+#       cp target/release/nextgcore-senfd docker/rust/binaries/
+#       docker build -f Dockerfile.nf --build-arg NF_NAME=nextgcore-senfd \
+#         -t nextgcore-demo/senf-d442s:<tag> docker/rust
+#     D442S_SENF_IMAGE overrides the name. A d442a-only image does not know
+#     the d442s key and fails start-up, loudly.
+#   - The command is docker-compose.demo-d442a.yml's: it renders senf.yaml
+#     with configs/demo-d442a/senf-config.sh, which reads D442S_SENF_MODE
+#     (set here) next to D442A_SENF_MODE:
+#       hints (the default), no-hints   d442s on in that mode
+#       off            no d442s block: d442a alone, as on the d442a stack
+#       off-disabled   the d442s block with enabled: false
+#       off-kill       the demo kill switch (demo.enabled: false): every demo
+#                      off, d442a included (no SEN2 capture, no S-P objects)
+#       anything else  written as the mode: senfd fails start-up (UnknownMode)
+#     D442A_SENF_MODE=off with d442s on leaves d442s alone under demo:, which
+#     senfd refuses (MissingDependency: d442s requires d442a).
+#   - The HINT needs no other config: the SenE it names, and its NCI, come
+#     from the SEN2 setups. It rides the report responses, which d442a's SEN2
+#     capture already records (d442a-senf-state).
+#
+# af
+#   - The command is docker-compose.demo-d442a.yml's, unchanged. The
+#     entrypoint here appends `--truth-offset-m <m>` when
+#     D442S_AF_TRUTH_OFFSET_M is set and not empty (the plan's truth-offset
+#     arm, nextgsim#451 §7.6: the truth moves <m> metres east, the track does
+#     not, so the HINT's verdict fails). The probe refuses a value that is not
+#     a finite number within ±1000 (exit 2).
+#   - d442s's route (S3: a hover at (30,-32,40), then (48,-14), (60,-5),
+#     (72,-1), (85,0)) stays inside the AF's target area (x -40..160,
+#     y -60..60) and never enters its no-fly area (x 25..45, y -15..15; the
+#     first leg reaches y -15 only at x 47): its S-E subscription sees no
+#     event in this demo, and S3's scorer fails on one.
+#
+# WHAT nextgsim's d442s OVERRIDE (S3) MUST MATCH
+#   - Everything docker-compose.demo-d442a.yml lists for d442a's.
+#   - The UE's sim_truth_log is /var/lib/nextgsim/d442a/truth.jsonl, on the
+#     d442a-truth volume the AF reads.
+#
+# The N1 presence-aoi probe is not a service (agreed with S3): nextgsim's
+# d442s-check.sh copies namf_event_probe into the smf container and runs it
+# there, as on n2ho.
+
+x-nextg-overlay-of: docker-compose.demo-d442a.yml
+
+services:
+  senf:
+    image: ${D442S_SENF_IMAGE:-nextgcore-demo/senf-d442s:${NEXTGCORE_TAG:-latest}}
+    environment:
+      D442S_SENF_MODE: ${D442S_SENF_MODE:-hints}
+
+  af:
+    # C7's command arrives as "$@"; the offset, when set, goes after it.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - exec /usr/local/bin/nf-binary "$$@" $${D442S_AF_TRUTH_OFFSET_M:+--truth-offset-m "$$D442S_AF_TRUTH_OFFSET_M"}
+      - af
+    environment:
+      D442S_AF_TRUTH_OFFSET_M: ${D442S_AF_TRUTH_OFFSET_M:-}
