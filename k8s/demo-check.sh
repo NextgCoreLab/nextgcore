@@ -339,7 +339,9 @@ teardown() {
 }
 trap on_exit EXIT
 
-kubectl cluster-info >/dev/null 2>&1 || fail_env "cannot reach cluster ${KUBE_CONTEXT}"
+# #2524: /version, readable by any authenticated user; `kubectl cluster-info`
+# lists kube-system's Services, which a user of one namespace cannot.
+kubectl get --raw /version >/dev/null 2>&1 || fail_env "cannot reach cluster ${KUBE_CONTEXT}"
 # KIND_SKIP_INTERNET_TCP=true: kind only. kind starts every node's kubelet
 # with a kind://<provider>/<cluster>/<node> providerID. EKS nodes carry
 # aws:///..., and the providerID is immutable once set. Every node must

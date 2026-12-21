@@ -62,9 +62,10 @@
 #      namespace still there after the delete -> teardown=incomplete and
 #      VERDICT: FAIL; verdict.txt has one VERDICT line, matching the exit code,
 #      after a PASS, a FAIL and each teardown failure (#2348); the API
-#      unreachable at the pre-check -> exit 2 before any deploy; cluster-info
+#      unreachable at the pre-check -> exit 2 before any deploy; /version
 #      failing while namespaces are readable -> exit 2 with someone else's
-#      namespace kept
+#      namespace kept; cluster-info is Forbidden throughout, as for a user of
+#      one namespace (#2524), so a pre-check that used it fails every case
 #  10. the 128-bit hex scrub, checked on its result with whatever sed the host
 #      has (no dialect-specific syntax, #2327): a 32-hex token, two adjacent
 #      ones and one at the start of a line (#2346) become [REDACTED-HEX128],
@@ -192,7 +193,9 @@ cat > "${T}/bin/kubectl" <<'EOF'
 tok=""; if [[ -n "${FAKE_ERR_TOKEN:-}" ]]; then tok=" (Authorization: Bearer errtoken0123456789)"; fi
 case "$*" in
   "config view"*) echo "apiVersion: v1"; echo "# ${FAKE_MARK}" ;;
-  "cluster-info") [[ -z "${FAKE_CLUSTER_INFO_FAIL:-}" ]] || { echo 'cluster-info: forbidden' >&2; exit 1; } ;;
+  "get --raw /version") [[ -z "${FAKE_VERSION_FAIL:-}" ]] || { echo 'Unable to connect to the server' >&2; exit 1; }
+    echo '{"major":"1"}' ;;
+  "cluster-info"*) echo 'Error from server (Forbidden): services is forbidden' >&2; exit 1 ;;
   "get namespace nextg-demo"*)
     # An unreachable API: from the start (FAKE_API_DOWN=always), or once the
     # deploy or the delete wrote ${FAKE_NS}.down.
@@ -584,7 +587,7 @@ check "API unreachable at the pre-check, its error carrying a token: scrubbed in
   '[[ ${rc} == 2 ]] && grep -q "cannot tell whether namespace nextg-demo exists (Unable to connect to the server: .*Bearer \[REDACTED\])); not deploying" "${L}/run.log" && ! grep -q errtoken "${L}/run.log"'
 touch "${T}/ns"
 rm -rf "${T}/out/off/off"
-YES=true FAKE_CLUSTER_INFO_FAIL=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
+YES=true FAKE_VERSION_FAIL=1 run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 check "cannot reach cluster (namespaces still readable): exit 2, someone else's namespace not deleted" \
   '[[ ${rc} == 2 && -f ${T}/ns && $(kcfgs) == 0 ]] && grep -q "cannot reach cluster devtest1" "${L}/run.log" && ! grep -q "teardown: deleting" "${L}/run.log"'
 rm -f "${T}/ns"
