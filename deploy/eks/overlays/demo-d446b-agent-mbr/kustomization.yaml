@@ -1,0 +1,72 @@
+# Demo D446B, an agent conflict resolved into one PCF MBR request
+# (nextgsim#484; the convention is on nextgsim#458). Run with:
+#   k8s/demo-check.sh d446b-agent-mbr arbitrated
+#   k8s/demo-check.sh d446b-agent-mbr no-agents
+#   k8s/demo-check.sh d446b-agent-mbr off
+#   DEMO_VARIANT=runtime-switch k8s/demo-check.sh d446b-agent-mbr no-agents
+#   DEMO_VARIANT=invalid k8s/demo-check.sh d446b-agent-mbr no-agents
+#
+# On the gNB's cell the fair-share agent fair-1 (1 Mbps) and the premium-qos
+# agent premium-1 (100 Mbps) contest the UE's downlink QoS flow. fair-1 wins,
+# and the gNB sends one Npcf_PolicyAuthorization_Create for its marBwDl. pcfd
+# installs an AF PCC rule, smfd enforces it as a downlink SDF PDR with its own
+# QER, and upfd polices the UE's UDP downlink to 1 Mbps, measured with iperf3.
+# The compose check is nextgsim's scripts/demo/d446b-check.sh; this overlay is
+# its k8s arm, scored by the same verdict (scripts/demo/d446b-verdict.sh).
+#
+# No NF code change: pcfd, smfd and upfd run their base features. On top of the
+# demo-off base this overlay:
+#   sim-configs.yaml          gnb.yaml: the agents and policy_authorization (the
+#                             demo: block comes from toggles.yaml);
+#   core-configs.yaml         smf.yaml: smf.policy.pcc_sdf_enforcement: true;
+#   patches/upf-iperf.yaml    iperf-dn, the iperf3 server and downlink sender in
+#                             the upf pod (containers[0] stays the UPF);
+#   patches/colocate-*.yaml   smf on upf's node: one clock for the core chain;
+#   patches/*-log-level.yaml  the gNB and UE at info, so iperf3's downlink does
+#                             not rotate their logs away before the capture.
+#
+# Images (build-images.sh): the gNB with `--features demo-d446b-agent-mbr`, and
+# the UE as nextgsim's demo-only nextgsim-ue-iperf (the stock UE image plus a
+# pinned iperf3, built by nextgsim's docker/demo/build-ue-iperf.sh). The UE and
+# iperf-dn both name nextgsim-ue:latest, which deploy-eks.sh rewrites to it.
+# The data plane must be on (demo-check.sh's ENABLE_DATAPLANE default).
+#
+# iperf-dn has no probe. If it exits (no 10.45.0.1 within 180 s, i.e. the data
+# plane is off or the UPF failed) it crash-loops and the upf pod reports
+# NotReady: in this overlay "UPF not ready" can mean iperf-dn failed. Read
+# `kubectl logs deploy/upf -c iperf-dn` first.
+#
+# ClusterIP only: no Service, no port is added. scenario.sh reads everything
+# with `kubectl exec` and `kubectl logs`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: nextg-demo
+
+resources:
+  - ../demo
+  - toggles.yaml
+
+patches:
+  - path: sim-configs.yaml
+  - path: core-configs.yaml
+  - path: patches/upf-iperf.yaml
+    target:
+      kind: Deployment
+      name: upf
+  - path: patches/colocate-upf.yaml
+    target:
+      kind: Deployment
+      name: upf
+  - path: patches/colocate-smf.yaml
+    target:
+      kind: Deployment
+      name: smf
+  - path: patches/gnb-log-level.yaml
+    target:
+      kind: Deployment
+      name: gnb
+  - path: patches/ue-log-level.yaml
+    target:
+      kind: Deployment
+      name: ue

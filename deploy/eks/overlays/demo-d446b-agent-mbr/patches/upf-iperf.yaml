@@ -1,0 +1,52 @@
+# iperf-dn in the upf pod (nextgsim#484): the iperf3 server and downlink sender,
+# in the UPF's network namespace, bound to 10.45.0.1 (the UE subnet's gateway on
+# the UPF's TUN). Compose's iperf-dn (nextgsim scripts/demo/d446b.compose.yml),
+# with the same command; test-scenario.sh holds the two equal.
+#
+# Appended (JSON patch `/-`) so the UPF stays containers[0], which deploy-eks.sh's
+# data-plane swap and demo-check.sh's /metrics scrape both address by index.
+# Its image is nextgsim-ue:latest, which deploy-eks.sh rewrites to the run's UE
+# image: the demo-only nextgsim-ue-iperf (build-images.sh). It needs no volume,
+# so the swap's volume replacement does not touch it.
+#
+# Its own securityContext: nobody, no capabilities (port 5201 needs none). It
+# does not change the upf container's, nor the pod's restartPolicy. No port and
+# no Service: the server is reachable only from inside the UPF's netns, i.e. by
+# UE traffic that crossed the PDU session.
+#
+# If 10.45.0.1 does not appear within 180 s (the data plane is off, or the UPF
+# failed), it exits 1 and crash-loops, and the upf pod reports NotReady: in this
+# overlay "UPF not ready" can mean iperf-dn failed. Read
+# `kubectl logs deploy/upf -c iperf-dn` first.
+- op: add
+  path: /spec/template/spec/containers/-
+  value:
+    name: iperf-dn
+    image: nextgsim-ue:latest
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        i=0
+        until ip -4 addr show | grep -q 'inet 10\.45\.0\.1/'; do
+          i=$((i + 1))
+          if [ "$i" -gt 180 ]; then echo "iperf-dn: no 10.45.0.1 in the UPF's netns after 180 s" >&2; exit 1; fi
+          sleep 1
+        done
+        exec iperf3 -s -B 10.45.0.1 -p 5201 --forceflush
+    securityContext:
+      runAsUser: 65534
+      runAsGroup: 65534
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        cpu: "1"
+        memory: 64Mi

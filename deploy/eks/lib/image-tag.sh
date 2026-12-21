@@ -84,3 +84,24 @@ nextg_registry_is_ecr() {
   esac
   return 1
 }
+
+# nextg_registry_has_tag REGISTRY REPO TAG REGION: true when REGISTRY already
+# holds REPO:TAG. An ECR registry (nextg_registry_is_ecr) is asked with aws, in
+# REGION; any other with `docker manifest inspect`. A registry on this host is
+# plain HTTP (kind's registry:2 is), which the docker daemon allows for loopback
+# but the CLI's manifest command only with --insecure: without it, it reports
+# "no such manifest" for every tag. build-and-push.sh and the demo overlays'
+# build-images.sh (nextgsim#484) both ask this, so a tag is never moved.
+nextg_registry_has_tag() {
+  local registry="$1" repo="$2" tag="$3" region="$4"
+  if nextg_registry_is_ecr "${registry}"; then
+    aws ecr describe-images --repository-name "${repo}" --image-ids imageTag="${tag}" \
+      --region "${region}" >/dev/null 2>&1
+    return
+  fi
+  case "${registry}" in
+    localhost|localhost:*|127.*|'[::1]'|'[::1]':*)
+      docker manifest inspect --insecure "${registry}/${repo}:${tag}" >/dev/null 2>&1 ;;
+    *) docker manifest inspect "${registry}/${repo}:${tag}" >/dev/null 2>&1 ;;
+  esac
+}

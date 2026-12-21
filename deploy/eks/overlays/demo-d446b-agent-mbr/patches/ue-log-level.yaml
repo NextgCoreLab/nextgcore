@@ -1,0 +1,21 @@
+# The UE's log level in this overlay (nextgsim#484). The base ue.yaml runs
+# nextgsim_ue/nas/rls at debug, which logs every user-plane packet; under
+# iperf3's downlink kubelet would rotate the log away (D444A's header). At info
+# no UE target logs per packet (`TUN uplink data` is trace); nextgsim_ue::rrc,
+# which logs every MIB/SIB, goes to warn.
+#
+# nr_ue stays at info, unlike D444A's patch: the one UE line the verdict reads,
+# `PDU Session N established with IP <a>` (its setup item), is logged by the
+# nr-ue binary itself (target nr_ue). test-scenario.sh holds this.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue
+spec:
+  template:
+    spec:
+      containers:
+        - name: ue
+          env:
+            - name: RUST_LOG
+              value: info,nextgsim_ue::rrc=warn

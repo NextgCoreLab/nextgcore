@@ -1,0 +1,63 @@
+# D446B core configs (nextgsim#484). A ConfigMap value is one string, so the
+# file is replaced whole: keep it in step with k8s/manifests/configmap.yaml.
+#
+# deploy/check_overlay_config_copies.py (CI) holds the copy to the base, but
+# for the path declared here (#2453):
+# base-diff: smf.yaml smf.policy
+#
+#   smf.yaml  the base smf.yaml plus smf.policy.pcc_sdf_enforcement: true. smfd
+#             then enforces the PCF's AF PCC rule as a downlink SDF PDR with its
+#             own QER at upfd (#2315, off by default in 0.2.0), which is what
+#             caps the UE's downlink at fair-1's MBR. smfd logs the setting at
+#             start-up (`smf.policy.pcc_sdf_enforcement=true: ...`), the
+#             verdict's posture item.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgcore-configs
+  namespace: nextg-system
+data:
+  smf.yaml: |
+    logger:
+      file:
+        path: /var/log/nextgcore/smf.log
+      level: info
+    global:
+      max:
+        ue: 1024
+        peer: 64
+    smf:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+        client:
+          nrf:
+            - uri: https://nrf.nextg-system.svc.cluster.local:7777
+      pfcp:
+        server:
+          - address: 0.0.0.0
+            port: 8805
+        client:
+          upf:
+            - address: upf.nextg-system.svc.cluster.local
+      gtpc:
+        server:
+          - address: 0.0.0.0
+      gtpu:
+        server:
+          - address: 0.0.0.0
+      session:
+        - subnet: 10.45.0.0/16
+          gateway: 10.45.0.1
+        - subnet: 2001:db8:cafe::/48
+          gateway: 2001:db8:cafe::1
+      dns:
+        - 8.8.8.8
+        - 8.8.4.4
+        - 2001:4860:4860::8888
+        - 2001:4860:4860::8844
+      mtu: 1400
+      # D446B (nextgsim#484): enforce the PCF's PCC rules at the UPF.
+      policy:
+        pcc_sdf_enforcement: true

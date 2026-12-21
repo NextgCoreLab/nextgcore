@@ -1,0 +1,18 @@
+# smf on the upf pod's node (nextgsim#484; colocate-upf.yaml says why). smf
+# stays Pending until upf is placed, then follows it. Required during
+# scheduling only: if upf is later rescheduled, smf stays, and analyze.py's
+# one_clock fails the run rather than let the core chain compare two clocks.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf
+spec:
+  template:
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  nextg-demo/one-clock: d446b
+              topologyKey: kubernetes.io/hostname
