@@ -1,0 +1,10 @@
+# PROFILE=openshift: what `kubectl kustomize deploy/eks/profiles/openshift`
+# renders is the demo-OFF base overlay, as for PROFILE=demo, so the exposure CI
+# step, which renders every profile directory, covers it. deploy-eks.sh renders
+# the overlay the run selects (DEMO_OVERLAY, through the demo profile) and then
+# fits it to the project in profile_finalize (lib/openshift_postrender.py).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../overlays/demo

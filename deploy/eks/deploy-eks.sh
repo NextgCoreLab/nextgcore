@@ -568,6 +568,8 @@ if [[ -n "${SMF_INSTANCE_ID}" ]]; then
   mv "${RENDERED}.tmp" "${RENDERED}"
 fi
 
+profile_finalize "${RENDERED}" || die "profile ${PROFILE_NAME} finalize failed"
+
 if [[ "${DRY_RUN}" == "true" ]]; then
   # Validated locally in Python, not with `kubectl apply --dry-run=client`:
   # that still needs REST mappings from the API server, so it cannot run
@@ -690,6 +692,13 @@ fi
 
 # --- namespace + pod security ---------------------------------------------
 
+if [[ "${PROFILE_NAMESPACE_OWNED}" != "true" ]]; then
+  # A given namespace (an OpenShift project): neither created nor labelled here;
+  # its admission (the SCCs) is the cluster's.
+  log "namespace ${NAMESPACE} is given (profile ${PROFILE_NAME}): checking it exists..."
+  kubectl get namespace "${NAMESPACE}" -o name >/dev/null \
+    || die "namespace ${NAMESPACE} does not exist or is not readable; profile ${PROFILE_NAME} does not create it"
+else
 log "creating namespace..."
 if [[ -n "${PROFILE_NAMESPACE_MANIFEST}" ]]; then
   kubectl apply -f "${CORE_DIR}/${PROFILE_NAMESPACE_MANIFEST}"
@@ -710,6 +719,7 @@ else
   log "labelling namespace pod-security enforce=baseline..."
   kubectl label namespace "${NAMESPACE}" \
     pod-security.kubernetes.io/enforce=baseline --overwrite
+fi
 fi
 
 # --- UDM hnet secret -------------------------------------------------------

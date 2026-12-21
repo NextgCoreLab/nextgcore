@@ -1010,6 +1010,11 @@ jobs:
           # #2331: each namespace's SMF runs under its own nfInstanceId, pinned in
           # the render and named by its certificate (lib/smf_instance_id.py).
           (cd deploy/eks/lib && python3 -m unittest -v test_smf_instance_id)
+          # PROFILE=openshift: a demo render fitted to an OpenShift project
+          # under restricted-v2 (fixture rules, then the real renders per phase
+          # and the apply and teardown paths against a stub kubectl).
+          (cd deploy/eks/lib && python3 -m unittest -v test_openshift_postrender)
+          deploy/eks/profiles/openshift/test-render.sh
           deploy/eks/lib/test-rollout-wait.sh
           # #2343: deploy-eks.sh asks aws for nothing unless the registry is
           # ECR, so a kind deploy needs no aws CLI or AWS credentials.
