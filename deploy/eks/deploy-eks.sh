@@ -211,7 +211,11 @@ EOF
   read -r -p "Apply to this cluster? [y/N] " reply
   [[ "${reply}" =~ ^[Yy]$ ]] || { echo "aborted."; exit 0; }
 
-  kubectl cluster-info >/dev/null 2>&1 \
+  # #2524: /version, which any authenticated user may read
+  # (system:public-info-viewer), not `kubectl cluster-info`: that lists the
+  # Services of kube-system, which a user with rights in one namespace only (an
+  # OpenShift project) is forbidden, so a reachable API read as unreachable.
+  kubectl get --raw /version >/dev/null 2>&1 \
     || die "cannot reach the cluster API. Check credentials and endpoint access."
 else
   REGISTRY="${REGISTRY:-000000000000.dkr.ecr.${REGION}.amazonaws.com}"
