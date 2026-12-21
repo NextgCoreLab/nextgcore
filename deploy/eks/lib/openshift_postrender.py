@@ -340,8 +340,9 @@ def main(argv=None):
     ap.add_argument("--quota-cpu", default="14")
     ap.add_argument("--quota-memory", default="56Gi")
     a = ap.parse_args(argv)
-    if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", a.namespace) or EKS_NAMESPACES.fullmatch(a.namespace):
-        print(f"openshift: namespace {a.namespace!r} is not a project name of its own", file=sys.stderr)
+    # An EKS profile's namespace is refused by finalize's leftover check.
+    if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", a.namespace):
+        print(f"openshift: namespace {a.namespace!r} is not a namespace name", file=sys.stderr)
         return 1
     tags = {}
     for t in a.image_tag:

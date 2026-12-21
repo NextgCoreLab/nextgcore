@@ -257,7 +257,8 @@ is "teardown: a render naming another namespace is refused, nothing deleted" \
 teardown "${T}/p2.yaml" OPENSHIFT_PROJECT=
 is "teardown: no OPENSHIFT_PROJECT, nothing deleted" '[[ ${rc} != 0 ]] && grep -q "set OPENSHIFT_PROJECT" "${T}/out" && ! called "^delete"'
 teardown "${T}/missing.yaml"
-is "teardown: no saved render, nothing deleted" '[[ ${rc} != 0 ]] && ! called "^delete"'
+is "teardown: no saved render, said so, nothing deleted" \
+  '[[ ${rc} != 0 ]] && grep -q "no saved render at ${T}/missing.yaml" "${T}/out" && ! called "^delete"'
 
 echo "${n} checks, ${bad} failed"
 [[ ${bad} == 0 ]]
