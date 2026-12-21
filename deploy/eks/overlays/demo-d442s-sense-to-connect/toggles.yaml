@@ -1,0 +1,20 @@
+# Demo d442s-sense-to-connect's toggles (nextgsim#451 K), a patch on D442A's
+# (C8). The demo post-render (profiles/demo/demo_toggles.py) merges:
+#   - senf.yaml: d442s-sense-to-connect in the run's mode (hints or no-hints);
+#   - gnb.yaml, gnb-east.yaml: d442s-sense-to-connect pinned to act, the
+#     gNB's mode whatever senfd runs (the gNB registers act and observe;
+#     observe is the run-time DEMO_VARIANT, set through nr-cli);
+#   - all three: d442a-senf-tracking=honest, which d442s needs on the same NF
+#     (senfd and the gNB refuse d442s without it: MissingDependency).
+# The UE gets none. DEMO_MODE=off renders no block anywhere: no d442s and no
+# d442a, the off-all arm.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+  namespace: nextg-demo
+data:
+  key: d442s-sense-to-connect
+  targets: senf.yaml gnb.yaml=act gnb-east.yaml=act
+  requires: |
+    d442a-senf-tracking=honest senf.yaml gnb.yaml gnb-east.yaml

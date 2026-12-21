@@ -1,0 +1,21 @@
+# The D442S UE's log level (nextgsim#451 K). C8 runs nextgsim_ue::rrc at warn
+# (its per-broadcast SIB lines rotated UE logs on devtest1), which also drops
+# the two INFO lines D442S's scorer reads in the UE's own log: `MEAS: A3
+# entering pci=<p>` (nextgsim_ue::rrc::measurement) and `Received handover
+# command: ...` (nextgsim_ue::rrc::task). Those two modules go back to info;
+# the rest of rrc stays at warn. scenario.sh streams the UE's log from its
+# restart, so a rotation cannot cut them, and analyze.py's ue_log_complete
+# checks the stream. C8's own overlay keeps its value.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: ue
+          env:
+            - name: RUST_LOG
+              value: info,nr_ue=warn,nextgsim_ue::rrc=warn,nextgsim_ue::rrc::measurement=info,nextgsim_ue::rrc::task=info

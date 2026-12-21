@@ -1,0 +1,46 @@
+# The D442S AF (nextgsim#451 K): C8's AF Job (af.yaml), its command unchanged
+# but for one appended argument. `--truth-offset-m <m>` goes on when
+# D442S_AF_TRUTH_OFFSET_M is set and not empty, read from ConfigMap
+# d442s-af-env (af-env.yaml) when the pod starts: N3's compose semantics
+# (docker-compose.demo-d442s.yml). The probe refuses a value that is not a
+# finite number within +-1000 (exit 2) and echoes the offset it applies
+# (`AF: truth offset east=<m> m`). test-scenario.sh holds this command to C8's
+# with only that argument added.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: af
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: af
+          args:
+            - |
+              /usr/local/bin/nf-binary \
+                --senf http://senf.nextg-system.svc.cluster.local:7820 \
+                --af-id d442a-af \
+                --notify-bind 0.0.0.0:8090 \
+                --notify-base http://af.nextg-system.svc.cluster.local:8090 \
+                --target-area @/etc/d442a/target-area.json \
+                --event-area @/etc/d442a/no-fly-area.json \
+                --period-ms 1000 --window-s 240 \
+                --truth /truth/truth.jsonl --out-dir /out --wait-s 60 \
+                ${D442S_AF_TRUTH_OFFSET_M:+--truth-offset-m "${D442S_AF_TRUTH_OFFSET_M}"}
+              rc=$?
+              echo "${rc}" > /out/exit
+              echo "AF: probe exited ${rc}; holding /out for scenario.sh"
+              i=0
+              while [ ! -e /out/.collected ] && [ "${i}" -lt "${D442A_AF_HOLD_S}" ]; do
+                sleep 1
+                i=$((i + 1))
+              done
+              exit "${rc}"
+          env:
+            - name: D442S_AF_TRUTH_OFFSET_M
+              valueFrom:
+                configMapKeyRef:
+                  name: d442s-af-env
+                  key: truth_offset_m
+                  optional: true

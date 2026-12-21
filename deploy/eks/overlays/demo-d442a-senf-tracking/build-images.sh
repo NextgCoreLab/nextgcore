@@ -4,18 +4,23 @@
 #   deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh
 #   REGISTRY=localhost:5002 deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh
 #
-# One tag for every image, demo-d442a-senf-tracking-<nextgcore sha8>-<nextgsim sha8>,
+# D442_OVERLAY picks the overlay the images are for (default this one):
+# demo-d442s-sense-to-connect (nextgsim#451 K, whose build-images.sh sets it)
+# builds senfd and the gNB with demo-d442s-sense-to-connect instead, which
+# implies demo-d442a-senf-tracking in both trees. Everything else is the same.
+#
+# One tag for every image, <overlay>-<nextgcore sha8>-<nextgsim sha8>,
 # the HEADs of the two trees the binaries are built from:
 #   <prefix>/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,senf}
 #            the demo profile's NFs (PROFILE=demo DEMO_OVERLAY=this overlay):
-#            the 6G features plus senfd demo-d442a-senf-tracking, from
+#            the 6G features plus senfd's overlay feature, from
 #            build-and-push.sh;
 #   <prefix>/afprobe   the AF, the nextgcore-sbi example nsenf_af_probe, in
 #            Dockerfile.nf (the nextgcore user, uid 999). It is not a workspace
 #            package, so the profile does not list it and this script builds
 #            and pushes it itself (deploy-eks.sh rewrites
 #            nextgcore-rust/afprobe:latest like any core image);
-#   <prefix>/gnb  nr-gnb with demo-d442a-senf-tracking;
+#   <prefix>/gnb  nr-gnb with the overlay's feature (demo-d442a-senf-tracking);
 #   <prefix>/ue   the default nr-ue, carrying nr-cli (built beside it into
 #            nextgsim's binaries/, gitignored): both gNB pods copy nr-cli from
 #            the UE image for the biased and overconfident variants.
@@ -42,7 +47,7 @@
 #   CORE_IMAGE_TAG=<tag> SIM_IMAGE_TAG=<tag> SIM_SHA=<nextgsim sha> \
 #     k8s/demo-check.sh d442a-senf-tracking honest
 set -euo pipefail
-OVERLAY=demo-d442a-senf-tracking
+OVERLAY="${D442_OVERLAY:-demo-d442a-senf-tracking}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE_DIR="$(cd "${HERE}/../../../.." && pwd)"
@@ -52,6 +57,10 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   exit 0
 fi
 die() { echo "build-images: $*" >&2; exit 1; }
+case "${OVERLAY}" in
+  demo-d442a-senf-tracking | demo-d442s-sense-to-connect) GNB_FEATURE="${OVERLAY}" ;;
+  *) die "D442_OVERLAY=${OVERLAY}: demo-d442a-senf-tracking or demo-d442s-sense-to-connect" ;;
+esac
 [[ -d "${SIM_DIR}/.git" || -f "${SIM_DIR}/.git" ]] || die "no nextgsim checkout at ${SIM_DIR}"
 SIM_DIR="$(cd "${SIM_DIR}" && pwd)"
 for d in "${CORE_DIR}" "${SIM_DIR}"; do
@@ -134,8 +143,8 @@ mkdir -p "${AF_CTX}/binaries"
 cp "${TARGET_DIR}/core/release/examples/nsenf_af_probe" "${AF_CTX}/binaries/"
 
 # The simulator binaries, into nextgsim's binaries/ (the Dockerfiles' context).
-(cd "${SIM_DIR}" && CARGO_TARGET_DIR="${TARGET_DIR}/sim" sh -c '
-  cargo build --release --locked -p nextgsim-gnb --features demo-d442a-senf-tracking --bin nr-gnb &&
+(cd "${SIM_DIR}" && CARGO_TARGET_DIR="${TARGET_DIR}/sim" GNB_FEATURE="${GNB_FEATURE}" sh -c '
+  cargo build --release --locked -p nextgsim-gnb --features "${GNB_FEATURE}" --bin nr-gnb &&
   cargo build --release --locked -p nextgsim-ue --bin nr-ue &&
   cargo build --release --locked -p nextgsim-cli --bin nr-cli')
 mkdir -p "${SIM_DIR}/binaries"

@@ -1,0 +1,24 @@
+# One clock for D442S's timing check (nextgsim#451 K): the scorer compares
+# amfd's HandoverRequired stamp with t_c from the UE's truth.jsonl, which the
+# UE stamps with its own node's clock, inside a window 1.75 s wide whose late
+# edge is 0.45 s. So ue, gnb, gnb-east, amf, senf and the AF run on one
+# node (this patch: the Deployments). Each carries the label and requires a pod
+# with it on its node; the first pod placed matches its own term.
+# analyze.py's one_clock fails the run when their nodeNames differ.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: one-clock
+spec:
+  template:
+    metadata:
+      labels:
+        nextg-demo/one-clock: d442s
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  nextg-demo/one-clock: d442s
+              topologyKey: kubernetes.io/hostname
