@@ -54,6 +54,10 @@ DEMO_ALLOW = [
 SELF = 'deploy/check_no_demo_block.py'
 REF_ALLOW = [
     'deploy/eks/profiles/demo/*',
+    # The demo profile in an OpenShift project: renders the same demo-off base
+    # overlay as profiles/demo (its own render pass still checks it), and a
+    # demo overlay only when a run selects one, through profiles/demo.
+    'deploy/eks/profiles/openshift/*',
     'k8s/demo-check.sh',
     'k8s/demo-check-selftest.sh',
     # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
