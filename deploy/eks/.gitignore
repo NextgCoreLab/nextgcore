@@ -2,3 +2,4 @@
 # embeds an account-specific ECR registry host.
 rendered.dryrun.yaml
 rendered.dryrun.*.yaml
+rendered.applied.*.yaml
