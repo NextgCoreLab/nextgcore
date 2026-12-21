@@ -93,7 +93,7 @@ def base():
                                                 sc={"runAsUser": 999, "readOnlyRootFilesystem": True})]),
         service("nrf"),
         service("amf"),
-        configmap("amf-config", {"amf.yaml": "nrf: http://nrf.proj-a.svc.cluster.local\n"}),
+        configmap("amf-config", {"amf.yaml": "nrf: https://nrf.proj-a.svc.cluster.local\n"}),
         deployment("gnb"), service("gnb"),
         deployment("upf"), service("upf"),
         copy.deepcopy(PRIV_UE), service("ue"),
@@ -123,7 +123,7 @@ class Namespace(unittest.TestCase):
 
     def test_leftover_eks_namespace_in_a_config_refused(self):
         for ns in ("nextg-demo", "nextg-system", "nextg-6g"):
-            docs = base() + [configmap("x", {"a": f"http://nrf.{ns}.svc.cluster.local"})]
+            docs = base() + [configmap("x", {"a": f"https://nrf.{ns}.svc.cluster.local"})]
             with self.assertRaisesRegex(Refused, "EKS namespace names left"):
                 run(docs)
         # control: a name that only starts like one (the toggles ConfigMap)
