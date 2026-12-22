@@ -28,6 +28,16 @@
 # file naming each EAS's extra flags (the load act's --load, the revert arm's
 # --no-kpi-patch). eas.yaml is the common part of each EAS's config, and a
 # toggle target: the demo: block is merged in at render time.
+#
+# For D443B (nextgsim#472), which overlays this one, the sidecar also has:
+#   - a `deferred` eighth column in an eases row: that EAS's namespace is built
+#     at boot, but only the watcher starts it ($D/start-<id>) and stops it
+#     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). D443A's rows have none, and
+#     without one the sidecar runs as before, with no watcher;
+#   - D443_NETEM=required|optional (unset: required, D443A's fail-fast): the
+#     netem probe's answer is in $D/netem; with optional on a node without
+#     sch_netem the EASes come up without their emulated distance.
+# test-sidecar.sh runs the sidecar against stubs (no netns, no cluster).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -61,21 +71,46 @@ data:
   # the UPF: one way only, so upfd's STAMP one-way N6 delay is half of it
   # (local 2, regional 3, cloud 20 ms, the plan's Act 1 values). uid: each EAS
   # runs as its own uid, so none can read another's CCA private key or replace
-  # its public JWK.
+  # its public JWK. An optional eighth column, `deferred`, is D443B's (the header).
   eases: |
     eas-local 10.60.0.11 10 50 6b1d7e3c-0000-4000-8000-0000000471a1 4 65531
     eas-regional 10.60.0.12 14 50 6b1d7e3c-0000-4000-8000-0000000471a2 6 65532
     eas-cloud 10.60.0.13 40 200 6b1d7e3c-0000-4000-8000-0000000471a3 40 65533
   sidecar.sh: |
     set -eu
-    # Overridable only so test-scenario.sh can point them at a scratch directory.
-    D="${D443A_DIR:-/tmp/d443a}"; T="${D443A_TMP:-/tmp}"
+    # Overridable only so the self-tests (test-scenario.sh, test-sidecar.sh) can
+    # point them at a scratch directory and stub certificates.
+    D="${D443A_DIR:-/tmp/d443a}"; T="${D443A_TMP:-/tmp}"; C="${D443A_CERTS:-/etc/nextgcore/certs}"
     say() { echo "$(date -u +%FT%TZ) [d443a-sidecar] $*"; }
     # A restarted container finds the pod's network namespace as it left it.
     if ip link show eas-br >/dev/null 2>&1; then
       say "FATAL: dn already exists (this container restarted); the pod must be recreated"
       exec sleep infinity
     fi
+    # D443_NETEM: `required` (the default; D443A sets nothing, so a node without
+    # sch_netem stops the sidecar, by name, as before) or `optional` (D443B,
+    # nextgsim#472: the EASes come up without their emulated distance, and its
+    # arms that need netem are refused up front by name).
+    NETEM="${D443_NETEM:-required}"
+    case "$NETEM" in
+      required|optional) ;;
+      *) say "FATAL: D443_NETEM=\"$NETEM\": expected required or optional"; exit 1 ;;
+    esac
+    # eases rows: seven columns, and an optional eighth, `deferred`: an EAS whose
+    # namespace is built at boot like the others but which only the watcher starts
+    # (on $D/start-<id>), never $D/start. D443A's rows have none. Checked before
+    # anything is built.
+    deferred=""
+    while read -r id ip mr av nf dist uid when; do
+      [ -n "$id" ] || continue
+      case "$when" in
+        "") ;;
+        deferred) deferred="$deferred $id" ;;
+        *) say "FATAL: eases row $id: eighth column \"$when\": expected deferred or nothing"; exit 1 ;;
+      esac
+    done <<EASES
+    ${D443A_EASES}
+    EASES
     mkdir -p "$D"
     # $D: configs and pids, readable by every EAS uid. Each EAS makes its own
     # key and JWK directories as itself (below): no chown, the sidecar has no
@@ -90,11 +125,32 @@ data:
       if grep -q "^$mod " /proc/modules; then m="$m $mod=loaded"; else m="$m $mod=absent"; fi
     done
     say "node=${NODE_NAME:-unknown} modules before the first tc:$m ($(grep -c . /proc/modules) modules listed)"
+    # The netem probe, before any tc on dn: the compose stack's netem-preflight.sh
+    # (this ConfigMap's netem-preflight.sh is a byte copy, test-scenario.sh), on a
+    # throwaway veth pair. $D/netem records the answer for the arm gates.
+    printf '%s\n' "${D443A_NETEM_PREFLIGHT_SH}" >"$D/netem-preflight.sh"
+    if probe="$(sh "$D/netem-preflight.sh" she-eas 2>&1)"; then
+      netem=present
+    else
+      case "$probe" in
+        *"sch_netem missing:"*) netem=absent ;;
+        *) say "FATAL: $probe"; exit 1 ;;
+      esac
+    fi
+    echo "$netem" >"$D/netem"
+    say "sch_netem=$netem (D443_NETEM=$NETEM)"
+    if [ "$netem" = absent ]; then
+      if [ "$NETEM" = required ]; then
+        say "FATAL: $probe"
+        exit 1
+      fi
+      say "d443: sch_netem absent, EAS distances not emulated"
+    fi
     # dn: a bridge in the UPF's namespace, one namespace per EAS.
     ip link add eas-br type bridge
     ip addr add 10.60.0.1/24 dev eas-br
     ip link set eas-br up
-    while read -r id ip mr av nf dist uid; do
+    while read -r id ip mr av nf dist uid when; do
       [ -n "$id" ] || continue
       ns="${id}"
       ip netns add "$ns"
@@ -104,26 +160,28 @@ data:
       ip -n "$ns" link set lo up
       ip -n "$ns" link set eth0 up
       ip -n "$ns" route add default via 10.60.0.1
-      # The emulated distance (labelled): scenario.sh changes it for Act 2.
-      ip netns exec "$ns" tc qdisc add dev eth0 root netem delay "${dist}ms"
-      say "$id: namespace $ns, $ip/24 via eas-br, netem ${dist} ms toward the UPF"
+      if [ "$netem" = present ]; then
+        # The emulated distance (labelled): scenario.sh changes it for Act 2.
+        ip netns exec "$ns" tc qdisc add dev eth0 root netem delay "${dist}ms"
+        say "$id: namespace $ns, $ip/24 via eas-br, netem ${dist} ms toward the UPF"
+      else
+        say "$id: namespace $ns, $ip/24 via eas-br, no netem (its ${dist} ms distance not emulated)"
+      fi
     done <<EASES
     ${D443A_EASES}
     EASES
     # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
     # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
     iptables -t nat -A POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE
-    touch "$D/ready"
-    say "dn ready; waiting for $D/start"
-    while [ ! -e "$D/start" ]; do sleep 1; done
-    while read -r id ip mr av nf dist uid; do
-      [ -n "$id" ] || continue
+    # One EAS: its config, then nr-she-eas in its namespace as its own uid. $1-$6
+    # its row's id ip max_resp_time_ms avl_comp nf_instance_id uid, $7 its flag list.
+    start_eas() {
+      id=$1; ip=$2; mr=$3; av=$4; nf=$5; uid=$6; args=$7
       cfg="$D/$id.yaml"
       { printf '%s\n' "${D443A_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
         printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
       } >"$cfg"
       chmod 0644 "$cfg"
-      args="$(sed -n "s/^$id: *//p" "$D/start")"
       say "$id: starting nr-she-eas -c $cfg $args"
       # As its own uid: it makes its 0700 key directory and 0755 JWK directory
       # itself, and refuses to start if either exists already (a name another
@@ -133,7 +191,7 @@ data:
       # uid cannot read the key (--clear-groups), so this shell opens it and the
       # EAS copies it from stdin into a 0700 directory it made itself, as it does
       # its CCA key; no other EAS uid can read it there.
-      c="/etc/nextgcore/certs/$id"
+      c="$C/$id"
       ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
           --clear-groups --inh-caps=-all --no-new-privs \
           sh -c 'mkdir -m 0700 $T/d443a-key-$id && mkdir -m 0755 $T/d443a-jwk-$id \
@@ -142,11 +200,145 @@ data:
                NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443a-tls-$id/$id.key exec nr-she-eas -c $cfg $args'" \
           <"$c/$id.key" 2>&1 | sed -u "s/^/[$id] /"
         say "$id: nr-she-eas exited" ) &
+    }
+    touch "$D/ready"
+    say "dn ready; waiting for $D/start"
+    while [ ! -e "$D/start" ]; do sleep 1; done
+    while read -r id ip mr av nf dist uid when; do
+      [ -n "$id" ] || continue
+      # A deferred EAS waits for the watcher's $D/start-<id>.
+      [ -z "$when" ] || continue
+      start_eas "$id" "$ip" "$mr" "$av" "$nf" "$uid" "$(sed -n "s/^$id: *//p" "$D/start")"
     done <<EASES
     ${D443A_EASES}
     EASES
-    # An EAS that exits is logged, never a container restart (which would find
-    # dn already built): the scenario's checks see it gone.
-    wait
-    say "every nr-she-eas has exited; idling"
-    exec sleep infinity
+    if [ -z "$deferred" ]; then
+      # An EAS that exits is logged, never a container restart (which would find
+      # dn already built): the scenario's checks see it gone.
+      wait
+      say "every nr-she-eas has exited; idling"
+      exec sleep infinity
+    fi
+    # The watcher (D443B, nextgsim#472; only with a deferred row): for every EAS,
+    # $D/start-<id> starts it (its one line: the flag list) and $D/stop-<id> stops
+    # it. Only a root exec into this container can write either ($D is 0755 root).
+    # Each file is consumed whole; a stop is handled before a start, so both in one
+    # second is a restart. Signals go as the EAS's own uid (this container has no
+    # KILL capability), as scenario.sh's SIGUSR1 does.
+    GRACE="${D443A_STOP_GRACE_S:-5}"
+    as_uid() { u=$1; shift; setpriv --reuid="$u" --regid="$u" --clear-groups --no-new-privs "$@"; }
+    pid_of() { p="$(cat "$D/$1.pid" 2>/dev/null)" || return 1; case "$p" in ''|*[!0-9]*) return 1 ;; esac; echo "$p"; }
+    # shellcheck disable=SC2016  # $1 and $2 are the inner sh's arguments
+    alive() { as_uid "$1" sh -c 'kill -0 "$1"' _ "$2" 2>/dev/null; }
+    # shellcheck disable=SC2016  # as alive()
+    signal() { as_uid "$1" sh -c 'kill -s "$1" "$2"' _ "$2" "$3" 2>/dev/null || true; }
+    # Up to $GRACE seconds for pid $2 (uid $1) to end; fails if it has not.
+    ended() {
+      n=0
+      while alive "$1" "$2"; do
+        [ "$n" -lt "$GRACE" ] || return 1
+        sleep 1; n=$((n + 1))
+      done
+    }
+    # What an earlier run of EAS $1 (uid $2) left: its pid file and the key, JWK and
+    # TLS directories it made as itself (only its uid may remove them from the
+    # sticky $T). Its next start makes them anew.
+    forget() {
+      rm -f "$D/$1.pid"
+      as_uid "$2" rm -rf "$T/d443a-key-$1" "$T/d443a-jwk-$1" "$T/d443a-tls-$1" \
+        || say "$1: could not remove its key, JWK and TLS directories; its next start will refuse"
+    }
+    stop_eas() {  # id uid
+      if ! p="$(pid_of "$1")"; then
+        say "$1: stop: not running, nothing to do"
+        return 0
+      fi
+      if ! alive "$2" "$p"; then
+        forget "$1" "$2"
+        say "$1: stop: not running (pid $p had exited); its files removed"
+        return 0
+      fi
+      say "$1: stop: SIGUSR2 to pid $p (unload, EAS-DEREG)"
+      signal "$2" USR2 "$p"
+      if ! ended "$2" "$p"; then
+        say "$1: stop: pid $p still running ${GRACE} s after SIGUSR2; SIGTERM"
+        signal "$2" TERM "$p"
+        if ! ended "$2" "$p"; then
+          say "$1: stop: pid $p still running ${GRACE} s after SIGTERM; SIGKILL"
+          signal "$2" KILL "$p"
+          ended "$2" "$p" || say "$1: stop: pid $p survived SIGKILL"
+        fi
+      fi
+      forget "$1" "$2"
+      say "$1: stopped (pid $p)"
+    }
+    start_watched() {  # the row: id ip mr av nf uid; its flag list from $D/start-<id>
+      f="$D/start-$1"
+      flags="$(head -n 1 "$f")" || flags=""
+      rm -f "$f"
+      if p="$(pid_of "$1")" && alive "$6" "$p"; then
+        say "$1: start refused: already running (pid $p)"
+        return 0
+      fi
+      case "$flags" in
+        *[!A-Za-z0-9\ ._=-]*) say "$1: start refused: its flag list has a character outside [A-Za-z0-9 ._=-]"; return 0 ;;
+      esac
+      [ ! -e "$D/$1.pid" ] || forget "$1" "$6"
+      start_eas "$1" "$2" "$3" "$4" "$5" "$6" "$flags"
+      n=0
+      while [ ! -s "$D/$1.pid" ] && [ "$n" -lt 5 ]; do sleep 1; n=$((n + 1)); done
+    }
+    say "watcher: $D/start-<id> and $D/stop-<id> for every EAS (deferred:$deferred)"
+    while :; do
+      while read -r id ip mr av nf dist uid when; do
+        [ -n "$id" ] || continue
+        if [ -e "$D/stop-$id" ]; then rm -f "$D/stop-$id"; stop_eas "$id" "$uid"; fi
+        if [ -e "$D/start-$id" ]; then start_watched "$id" "$ip" "$mr" "$av" "$nf" "$uid"; fi
+      done <<EASES
+    ${D443A_EASES}
+    EASES
+      sleep 1
+    done
+  # A byte copy of docker/rust/configs/demo-d443a/netem-preflight.sh (test-scenario.sh
+  # holds it to the file): sidecar.sh runs it before any tc on dn.
+  netem-preflight.sh: |
+    #!/bin/sh
+    # D443A netem preflight (nextgsim#580): set a netem qdisc on a throwaway veth
+    # pair created for the probe, delete the pair, and fail loudly, by name, when
+    # this container lacks NET_ADMIN or the host kernel lacks the sch_netem module.
+    # The demo's acts are netem (the EASes' emulated distance, Act 2, Act 3), so
+    # without either it cannot run: a CI job runs this first (`docker compose run
+    # --rm --no-deps --entrypoint sh eas-local /etc/d443a/netem-preflight.sh`), and
+    # eas-entry.sh and gnb-netem run it at start.
+    #
+    # Non-destructive: it never touches eth0's qdiscs. gnb-netem shares the gNB's
+    # network namespace, so a probe on eth0 would remove Act 3's live netem if
+    # gnb-netem were recreated mid-run (R1 on nextgcore#2307). The veth module is
+    # the one Docker itself uses for every container, so it is always there.
+    # Usage: netem-preflight.sh [<who>]
+    set -u
+    who="${1:-$(hostname)}"
+    probe="d4np$$"   # with its peer, within IFNAMSIZ (15) for any PID
+    cleanup() { ip link del "${probe}" 2>/dev/null || true; }
+    named() {
+      case "$1" in
+        *"Operation not permitted"*)
+          echo "NET_ADMIN missing: this container may not change links or qdiscs (cap_add: NET_ADMIN)" ;;
+        *"qdisc kind is unknown"*|*"No such file or directory"*)
+          echo "sch_netem missing: the host kernel has no netem qdisc (modprobe sch_netem on the host)" ;;
+        *)
+          echo "tc could not set a netem qdisc" ;;
+      esac
+    }
+    if ! out=$(ip link add "${probe}" type veth peer name "${probe}x" 2>&1); then
+      echo "D443A netem preflight FAILED (${who}): $(named "${out}"). ip said: ${out}" >&2
+      exit 1
+    fi
+    if out=$(tc qdisc add dev "${probe}" root netem delay 1ms 2>&1); then
+      cleanup
+      echo "D443A netem preflight: ok (${who}: NET_ADMIN and sch_netem, on a throwaway veth)"
+      exit 0
+    fi
+    cleanup
+    echo "D443A netem preflight FAILED (${who}): $(named "${out}"). tc said: ${out}" >&2
+    exit 1

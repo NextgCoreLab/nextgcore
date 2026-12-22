@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Self-test of the EAS sidecar's watcher and netem knob (eas.yaml's sidecar.sh;
+# D443B, nextgsim#472, overlays this demo). No cluster, no netns: stub `ip`,
+# `tc`, `iptables`, `setpriv` and `nr-she-eas` on PATH record what the sidecar
+# does, and the stub EAS logs the signals it gets.
+#
+#   deploy/eks/overlays/demo-d443a-edge-budget/test-sidecar.sh
+#   SIDECAR_SH=dash deploy/eks/overlays/demo-d443a-edge-budget/test-sidecar.sh
+#
+# 1. A deferred EAS: built at boot, not started by $D/start; the watcher starts
+#    it, refuses a second start while it runs, stops it with SIGUSR2, restarts
+#    it, falls back to SIGTERM 5 s after an ignored SIGUSR2 and to SIGKILL 5 s
+#    after an ignored SIGTERM (each by a line), logs one line for
+#    a stop of an EAS never started, and refuses a flag list with a shell
+#    character.
+# 2. D443A's rows (no deferred column): no watcher, the EASes start on $D/start
+#    and the sidecar idles once they exit, as before.
+# 3. D443_NETEM with a tc that has no netem ("Specified qdisc kind is unknown"):
+#    required stops before dn is built, naming sch_netem; optional records
+#    absent, sets no netem and starts the EASes.
+# 4. Refusals before anything is built: no NET_ADMIN (either mode), a bad
+#    D443_NETEM, a bad eighth column.
+# SC2015: every `A && B || fail` here means "fail unless both hold".
+# SC2016: the single-quoted $ are the stubs' and the sidecar's, not ours.
+# shellcheck disable=SC2015,SC2016
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SH="${SIDECAR_SH:-sh}"
+t="$(mktemp -d)"
+SPS=()
+cleanup() {
+  # Only this test's processes: the sidecars (an idle one is `sleep infinity`
+  # by exec, same pid) and the rest, which have ${t} on their command line.
+  if (( ${#SPS[@]} )); then kill "${SPS[@]}" 2>/dev/null || true; fi
+  pkill -f "${t}/" 2>/dev/null || true
+  rm -rf "${t}"
+}
+trap cleanup EXIT
+fail() { echo "not ok - $*"; for f in "${t}"/run-*/sidecar.log; do echo "--- ${f}"; cat "${f}"; done; exit 1; }
+
+python3 - "${here}/eas.yaml" "${t}" <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))['data']
+open(sys.argv[2] + '/sidecar.sh', 'w').write(d['sidecar.sh'])
+open(sys.argv[2] + '/netem-preflight.sh', 'w').write(d['netem-preflight.sh'])
+PY
+
+mkdir -p "${t}/bin"
+cat >"${t}/bin/ip" <<'STUB'
+#!/bin/sh
+echo "ip $*" >>"${STUB_LOG}"
+case "$*" in
+  "link show eas-br") exit 1 ;;
+  "link add d4np"*)
+    if [ -n "${STUB_NO_NET_ADMIN:-}" ]; then echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; fi ;;
+  "netns exec "*) shift 3; exec "$@" ;;
+esac
+exit 0
+STUB
+cat >"${t}/bin/tc" <<'STUB'
+#!/bin/sh
+echo "tc $*" >>"${STUB_LOG}"
+case "${STUB_NETEM:-present} $*" in
+  "absent "*netem*) echo "Error: Specified qdisc kind is unknown." >&2; exit 2 ;;
+esac
+exit 0
+STUB
+printf '#!/bin/sh\necho "iptables $*" >>"${STUB_LOG}"\n' >"${t}/bin/iptables"
+cat >"${t}/bin/setpriv" <<'STUB'
+#!/bin/sh
+echo "setpriv $*" >>"${STUB_LOG}"
+while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done
+exec "$@"
+STUB
+cat >"${t}/bin/nr-she-eas" <<'STUB'
+#!/bin/sh
+# nr-she-eas -c <cfg> [flags]: logs its start and every signal it gets.
+id="$(sed -n 's/^eas_id: //p' "$2")"; shift 2
+echo "stub-eas ${id} start pid=$$ flags=$*" >>"${EAS_LOG}"
+trap 'echo "stub-eas ${id} USR2" >>"${EAS_LOG}"; [ -e "${STUB_DIR}/ignore-usr2-${id}" ] || exit 0' USR2
+trap 'echo "stub-eas ${id} TERM" >>"${EAS_LOG}"; [ -e "${STUB_DIR}/ignore-term-${id}" ] || exit 0' TERM
+while :; do sleep 1 & wait $! || true; done
+STUB
+chmod +x "${t}/bin/"*
+for id in eas-local eas-regional eas-ar eas-x; do
+  mkdir -p "${t}/certs/${id}"; echo "key of ${id}" >"${t}/certs/${id}/${id}.key"
+done
+
+# wait_for <seconds> <command...>: polls every 0.2 s.
+wait_for() {
+  local n=$(( $1 * 5 )); shift
+  while (( n-- > 0 )); do "$@" && return 0; sleep 0.2; done
+  return 1
+}
+has() { grep -q -- "$2" "$1" 2>/dev/null; }
+count() { grep -c -- "$2" "$1" 2>/dev/null || true; }
+count_is() { [[ "$(count "$1" "$2")" == "$3" ]]; }
+# put <file> <content>: as scenario.sh does, a whole file by rename.
+put() { printf '%s\n' "$2" >"$1.tmp" && mv "$1.tmp" "$1"; }
+
+# run <name> <eases> [VAR=value...]: the sidecar in the background, in
+# ${t}/run-<name>; sets R (the run dir), D (its $D) and SP (its pid).
+run() {
+  R="${t}/run-$1"; D="${R}/d443a"; local eases="$2"; shift 2
+  mkdir -p "${R}/tmp"
+  (cd "${R}" && exec env PATH="${t}/bin:${PATH}" STUB_LOG="${R}/calls" EAS_LOG="${R}/eas.log" \
+    STUB_DIR="${R}" D443A_DIR="${D}" D443A_TMP="${R}/tmp" D443A_CERTS="${t}/certs" \
+    D443A_EASES="${eases}" D443A_EAS_YAML='nf: "@ID@" key_dir: /tmp/d443a-key-@EAS@' \
+    D443A_NETEM_PREFLIGHT_SH="$(cat "${t}/netem-preflight.sh")" NODE_NAME=test-node "$@" \
+    "${SH}" "${t}/sidecar.sh" >"${R}/sidecar.log" 2>&1) &
+  SP=$!; SPS+=("${SP}")
+}
+# ended <seconds>: the sidecar exited within the time; sets RC.
+ended() {
+  wait_for "$1" sh -c "! kill -0 ${SP} 2>/dev/null" || return 1
+  RC=0; wait "${SP}" || RC=$?
+}
+
+ROWS='eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred
+eas-x 10.60.0.16 10 50 nf-x 8 65528 deferred'
+
+# --- 1. The watcher -------------------------------------------------------
+run watcher "${ROWS}"
+wait_for 10 test -e "${D}/ready" || fail "the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == present ]] || fail "\$D/netem is not present"
+has "${R}/sidecar.log" 'sch_netem=present (D443_NETEM=required)' || fail "no sch_netem=present line"
+for d in 4 6 8; do
+  has "${R}/calls" "^tc qdisc add dev eth0 root netem delay ${d}ms$" || fail "no ${d} ms netem (a deferred EAS's too)"
+done
+has "${R}/calls" '^ip netns add eas-ar$' || fail "the deferred EAS's namespace was not built at boot"
+put "${D}/start" 'eas-local: --load 5'
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start .* flags=--load 5$' || fail "eas-local did not start on \$D/start"
+wait_for 10 has "${R}/sidecar.log" 'watcher: ' || fail "no watcher with a deferred row"
+[[ ! -e "${D}/eas-ar.pid" ]] && ! has "${R}/eas.log" 'stub-eas eas-ar' || fail "\$D/start started a deferred EAS"
+echo "ok - a deferred EAS is built at boot and not started by \$D/start"
+
+put "${D}/start-eas-ar" '--no-kpi-patch'
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-ar start .* flags=--no-kpi-patch$' || fail "start-eas-ar did not start it"
+wait_for 5 test -s "${D}/eas-ar.pid" || fail "no eas-ar.pid"
+pid="$(cat "${D}/eas-ar.pid")"
+has "${R}/eas.log" "stub-eas eas-ar start pid=${pid} " || fail "eas-ar.pid (${pid}) is not the EAS's pid"
+[[ ! -e "${D}/start-eas-ar" ]] || fail "start-eas-ar was not consumed"
+echo "ok - start-<id> starts a deferred EAS with its flag list"
+
+put "${D}/start-eas-ar" ''
+wait_for 10 has "${R}/sidecar.log" "eas-ar: start refused: already running (pid ${pid})" || fail "a second start was not refused"
+[[ "$(count "${R}/eas.log" 'stub-eas eas-ar start')" == 1 ]] || fail "a second eas-ar ran"
+echo "ok - a second start while it runs is refused, by a line"
+
+s=${SECONDS}
+put "${D}/stop-eas-ar" ''
+wait_for 10 has "${R}/sidecar.log" "eas-ar: stopped (pid ${pid})" || fail "stop-eas-ar did not stop it"
+has "${R}/sidecar.log" "eas-ar: stop: SIGUSR2 to pid ${pid}" || fail "no SIGUSR2 line"
+has "${R}/eas.log" 'stub-eas eas-ar USR2' || fail "the EAS got no SIGUSR2"
+! has "${R}/eas.log" 'stub-eas eas-ar TERM' || fail "SIGTERM sent though SIGUSR2 ended it"
+(( SECONDS - s < 5 )) || fail "the stop waited the SIGTERM grace though SIGUSR2 ended it"
+[[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the stop"
+[[ ! -e "${R}/tmp/d443a-key-eas-ar" && ! -e "${R}/tmp/d443a-tls-eas-ar" ]] || fail "its key or TLS directory left after the stop"
+has "${R}/calls" '^setpriv --reuid=65529 --regid=65529 --clear-groups --no-new-privs sh -c kill -s "\$1" "\$2" _ USR2 ' \
+  || fail "SIGUSR2 not sent as the EAS's own uid"
+echo "ok - stop-<id> sends SIGUSR2 as the EAS's uid and removes its pid file and directories"
+
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 2 || fail "eas-ar did not restart"
+wait_for 5 test -s "${D}/eas-ar.pid" || fail "no eas-ar.pid after the restart"
+pid="$(cat "${D}/eas-ar.pid")"
+echo "ok - a stopped EAS starts again"
+
+touch "${R}/ignore-usr2-eas-ar"
+s=${SECONDS}
+put "${D}/stop-eas-ar" ''
+wait_for 20 has "${R}/sidecar.log" "eas-ar: stopped (pid ${pid})" || fail "an EAS ignoring SIGUSR2 was not stopped"
+(( SECONDS - s >= 5 )) || fail "SIGTERM came before the 5 s grace"
+has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} still running 5 s after SIGUSR2; SIGTERM" || fail "no SIGTERM line"
+[[ "$(grep -o 'stub-eas eas-ar [A-Z0-9]*$' "${R}/eas.log" | tail -2 | tr '\n' ' ')" == "stub-eas eas-ar USR2 stub-eas eas-ar TERM " ]] \
+  || fail "the EAS did not get SIGUSR2 then SIGTERM"
+! has "${R}/sidecar.log" 'SIGKILL' || fail "SIGKILL though SIGTERM ended it"
+[[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the SIGTERM stop"
+echo "ok - an ignored SIGUSR2 is followed by SIGTERM after 5 s"
+
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 3 || fail "eas-ar did not start a third time"
+wait_for 5 test -s "${D}/eas-ar.pid" || fail "no eas-ar.pid for the SIGKILL case"
+pid="$(cat "${D}/eas-ar.pid")"
+touch "${R}/ignore-term-eas-ar"
+s=${SECONDS}
+put "${D}/stop-eas-ar" ''
+wait_for 25 has "${R}/sidecar.log" "eas-ar: stopped (pid ${pid})" || fail "an EAS ignoring SIGUSR2 and SIGTERM was not stopped"
+(( SECONDS - s >= 10 )) || fail "SIGKILL came before the two 5 s graces"
+has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} still running 5 s after SIGTERM; SIGKILL" || fail "no SIGKILL line"
+! has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} survived SIGKILL" || fail "SIGKILL did not end it"
+! kill -0 "${pid}" 2>/dev/null || fail "the EAS still runs after SIGKILL"
+[[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the SIGKILL stop"
+echo "ok - an ignored SIGTERM is followed by SIGKILL after 5 s, by a line"
+
+put "${D}/stop-eas-x" ''
+wait_for 10 has "${R}/sidecar.log" 'eas-x: stop: not running, nothing to do' || fail "no line for a stop of an EAS never started"
+sleep 2
+[[ "$(grep -c 'eas-x: ' "${R}/sidecar.log")" == 2 ]] || fail "a stop of an EAS never started logged more than one line (the other is its namespace)"
+! has "${R}/calls" 'setpriv --reuid=65528' || fail "a stop of an EAS never started ran something as its uid"
+[[ ! -e "${D}/stop-eas-x" ]] || fail "stop-eas-x was not consumed"
+echo "ok - a stop of an EAS never started is a no-op that logs one line"
+
+put "${D}/start-eas-x" "--load 5; touch ${t}/pwned"
+wait_for 10 has "${R}/sidecar.log" 'eas-x: start refused: its flag list has a character outside' || fail "a flag list with ';' was not refused"
+sleep 2
+[[ ! -e "${t}/pwned" ]] && ! has "${R}/eas.log" 'stub-eas eas-x' || fail "a refused flag list ran"
+echo "ok - a flag list with a shell character is refused"
+kill -0 "${SP}" 2>/dev/null || fail "the sidecar exited"
+
+# --- 2. D443A's rows: no watcher -----------------------------------------
+run d443a 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-regional 10.60.0.12 14 50 nf-regional 6 65532'
+wait_for 10 test -e "${D}/ready" || fail "D443A: the sidecar never got ready"
+put "${D}/start" 'eas-local: --load 5'
+wait_for 10 count_is "${R}/eas.log" ' start pid=' 2 || fail "D443A: both EASes did not start on \$D/start"
+put "${D}/start-eas-local" ''
+put "${D}/stop-eas-regional" ''
+sleep 3
+[[ -e "${D}/start-eas-local" && -e "${D}/stop-eas-regional" ]] || fail "D443A: a watcher consumed a file"
+! has "${R}/sidecar.log" 'watcher' || fail "D443A: a watcher runs without a deferred row"
+[[ "$(count "${R}/eas.log" ' start pid=')" == 2 ]] || fail "D443A: an EAS started twice"
+kill -TERM "$(cat "${D}/eas-local.pid")" "$(cat "${D}/eas-regional.pid")"
+wait_for 10 has "${R}/sidecar.log" 'every nr-she-eas has exited; idling' || fail "D443A: the sidecar does not idle once its EASes exit"
+echo "ok - D443A's rows: no watcher, the EASes start on \$D/start, the sidecar idles once they exit"
+
+# --- 3. D443_NETEM with no sch_netem -------------------------------------
+run required 'eas-local 10.60.0.11 10 50 nf-local 4 65531' STUB_NETEM=absent
+ended 10 || fail "required, no sch_netem: the sidecar did not stop"
+(( RC != 0 )) || fail "required, no sch_netem: exit 0"
+has "${R}/sidecar.log" 'FATAL: D443A netem preflight FAILED (she-eas): sch_netem missing' || fail "required, no sch_netem: sch_netem not named"
+[[ "$(cat "${D}/netem")" == absent ]] || fail "required, no sch_netem: \$D/netem is not absent"
+! has "${R}/calls" '^ip link add eas-br' || fail "required, no sch_netem: dn was built"
+echo "ok - D443_NETEM unset (required) and no sch_netem: stops before dn, naming the module"
+
+run optional 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred' STUB_NETEM=absent D443_NETEM=optional
+wait_for 10 test -e "${D}/ready" || fail "optional, no sch_netem: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == absent ]] || fail "optional, no sch_netem: \$D/netem is not absent"
+has "${R}/sidecar.log" 'sch_netem=absent (D443_NETEM=optional)' || fail "optional: no sch_netem=absent line"
+has "${R}/sidecar.log" 'd443: sch_netem absent, EAS distances not emulated' || fail "optional: no distances line"
+! has "${R}/calls" 'dev eth0 root netem' || fail "optional, no sch_netem: a netem was set on an EAS"
+has "${R}/sidecar.log" 'eas-ar: namespace eas-ar, 10.60.0.15/24 via eas-br, no netem' || fail "optional: the no-netem namespace line is missing"
+put "${D}/start" ''
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start' || fail "optional, no sch_netem: eas-local did not start"
+put "${D}/start-eas-ar" ''
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-ar start' || fail "optional, no sch_netem: the watcher did not start eas-ar"
+echo "ok - D443_NETEM=optional and no sch_netem: absent recorded, no netem, the EASes start"
+
+# --- 4. Refusals before anything is built --------------------------------
+run no-net-admin 'eas-local 10.60.0.11 10 50 nf-local 4 65531' STUB_NO_NET_ADMIN=1 D443_NETEM=optional
+ended 10 || fail "no NET_ADMIN: the sidecar did not stop"
+(( RC != 0 )) && has "${R}/sidecar.log" 'FATAL: D443A netem preflight FAILED (she-eas): NET_ADMIN missing' \
+  || fail "no NET_ADMIN under optional: not a named stop"
+! has "${R}/calls" '^ip link add eas-br' && [[ ! -e "${D}/netem" ]] || fail "no NET_ADMIN: dn built or \$D/netem written"
+echo "ok - no NET_ADMIN stops the sidecar, by name, even with D443_NETEM=optional"
+
+run bad-knob 'eas-local 10.60.0.11 10 50 nf-local 4 65531' D443_NETEM=maybe
+ended 10 && (( RC != 0 )) || fail "D443_NETEM=maybe: not refused"
+has "${R}/sidecar.log" 'FATAL: D443_NETEM="maybe": expected required or optional' && [[ ! -e "${D}" ]] \
+  || fail "D443_NETEM=maybe: no FATAL line, or \$D made"
+run bad-column 'eas-ar 10.60.0.15 10 50 nf-ar 6 65529 later'
+ended 10 && (( RC != 0 )) || fail "an eighth column 'later': not refused"
+has "${R}/sidecar.log" 'FATAL: eases row eas-ar: eighth column "later": expected deferred or nothing' && [[ ! -e "${D}" ]] \
+  || fail "an eighth column 'later': no FATAL line, or \$D made"
+echo "ok - a bad D443_NETEM or eighth column is refused before anything is built"

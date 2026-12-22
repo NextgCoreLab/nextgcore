@@ -14,6 +14,9 @@
 #    `sleep` that report an existing dn, stops with its FATAL line before
 #    touching anything (a real run needs a netns and NET_ADMIN).
 # 4. cca.py --self-test (with `cryptography`): a generated key and its JWK agree.
+# 5. eas.yaml's netem-preflight.sh is a byte copy of the compose stack's, and
+#    analyze.py's stand-in check matches what both stand-ins log.
+# 6. test-sidecar.sh: the sidecar's watcher and D443_NETEM (D443B's, nextgsim#472).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 t="$(mktemp -d)"; trap 'rm -rf "${t}"' EXIT
@@ -62,3 +65,28 @@ if python3 -c 'import cryptography' 2>/dev/null; then
 else
   echo "cca.py self-test skipped: no python3 cryptography"
 fi
+
+# 5. Copies and the stand-in line
+python3 - "${here}" <<'PY'
+import importlib.util, re, sys, yaml
+here = sys.argv[1]
+root = here + '/../../../..'
+d = yaml.safe_load(open(here + '/eas.yaml'))['data']
+assert d['netem-preflight.sh'] == open(root + '/docker/rust/configs/demo-d443a/netem-preflight.sh').read(), \
+    'not ok - eas.yaml netem-preflight.sh differs from docker/rust/configs/demo-d443a/netem-preflight.sh'
+spec = importlib.util.spec_from_file_location('analyze', here + '/analyze.py')
+analyze = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(analyze)
+k8s = next(x for x in yaml.safe_load_all(open(here + '/ees.yaml'))
+           if x and x['kind'] == 'ConfigMap' and x['metadata']['name'] == 'ees-config')['data']['nrf-standin.sh']
+compose = open(root + '/docker/rust/configs/demo-d443a/ees-entry.sh').read()
+for name, text in (('ees.yaml', k8s), ('ees-entry.sh', compose)):
+    echo = [l for l in text.splitlines() if 'stand-in EES profile' in l and 'PUT -> $' in l and 'WARN' not in l]
+    assert len(echo) == 1, f'not ok - {name}: {len(echo)} stand-in PUT lines'
+    line = re.sub(r'\$\{?(id|code)\}?', lambda m: {'id': 'x', 'code': '201'}[m.group(1)], echo[0])
+    assert analyze.STANDIN.search(line), f'not ok - analyze.py STANDIN does not match {name}: {line}'
+print('ok - netem-preflight.sh is a byte copy, and analyze.py matches both stand-in lines')
+PY
+
+# 6. The sidecar's watcher and D443_NETEM
+"${here}/test-sidecar.sh"

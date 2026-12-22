@@ -55,6 +55,11 @@
           configMapKeyRef:
             name: d443a-eas
             key: eases
+      - name: D443A_NETEM_PREFLIGHT_SH
+        valueFrom:
+          configMapKeyRef:
+            name: d443a-eas
+            key: netem-preflight.sh
       - name: RUST_LOG
         value: info
       # The node, for the per-run module record (sidecar.sh).
