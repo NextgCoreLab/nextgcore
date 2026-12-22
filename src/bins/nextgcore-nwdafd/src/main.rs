@@ -425,6 +425,7 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         fl::announce(&plan);
         fl::install(plan);
+        fl::client::start(fl::installed());
     }
     #[cfg(feature = "demo-d441e-model-retrain")]
     let model_retrain_plan = {
@@ -876,6 +877,15 @@ async fn nwdaf_sbi_request_handler_with(
             send_not_found("this NWDAF contains no MTLF (nwdaf.role: anlf)", None)
         }
 
+        // nextgsim#482: Nnwdaf_MLModelTraining, served only by a configured FL
+        // client (`hfl`, the d445e-nwdaf-hfl demo on, `nwdaf.fl.capability:
+        // client`). Otherwise the path falls through to the 404 below, as
+        // without the feature.
+        #[cfg(feature = "hfl")]
+        ["nnwdaf-mlmodeltraining", "v1", rest @ ..] if fl::client::client().is_some() => {
+            fl::client::route_with(fl::client::client(), method, rest, &request, required)
+        }
+
         // Nnwdaf_MLModelProvision model artefact (issue #109). The Subscribe/
         // Notify half notifies an `mLFileAddr.mLModelUrl`; this is the route it
         // resolves to. nextgsim#468: the last segment is the model version's
@@ -1062,9 +1072,9 @@ fn build_nf_profile(
         allowed_nf_types,
         ml_provision,
     );
-    // nextgsim#482: the FL item and service, once the routes serve them.
+    // nextgsim#482: the FL item and service, only for what is served.
     #[cfg(feature = "hfl")]
-    if let Some(cfg) = fl::live_advert(fl::installed()) {
+    if let Some(cfg) = fl::live_advert(fl::installed(), fl::client::trainer_installed()) {
         fl::advertise(
             &mut profile,
             cfg,
