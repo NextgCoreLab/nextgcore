@@ -553,6 +553,30 @@ stub_lives() {   # <restartCount> <want lines>
     echo "restartCount $1: senf.log holds ${got}"
   )
 }
+# The run body (not run when sourced) wires the arm: senf.log from both lives,
+# the restart facts into run.json, the variant into analyze.py.
+# shellcheck disable=SC2329  # called through expect
+wiring() {   # <scenario.sh>
+  python3 - "$1" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+for want in ('logs_both_lives "${p}" senf >"${S}/senf.log"',
+             '"${UE_UP_MS}" "${facts[@]}" >"${S}/run.json"',
+             'analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}"',
+             '  d442a_senf_restart\n'):
+    assert want in s, f"scenario.sh lacks {want!r}"
+print("wiring: senf.log from both lives, run.json's facts, analyze.py's variant, the restart")
+PY
+}
+expect pass "run body" wiring "${HERE}/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("logs_both_lives \"${p}\" senf", "logs_of \"${p}\" senf", 1)'
+expect fail "wiring control: senf.log from the current life only" wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace(" \"${VARIANT:-none}\" | tee", " | tee", 1)'
+expect fail "wiring control: analyze.py without the variant" wiring "${T}/ov/scenario.sh"
 expect pass "both lives after a restart" stub_lives 1 "life 1,life 2"
 expect pass "one life before any restart" stub_lives 0 "life 2"
 expect fail "lives control: the current life first" stub_lives 1 "life 2,life 1"
