@@ -22,7 +22,7 @@
 //!    it to the S-P subscription's assistance resource, once a second.
 //!    A POST answered 404 with cause `SUBSCRIPTION_NOT_FOUND` means SENF has
 //!    lost the subscriptions (senfd keeps them in memory, so a restart loses
-//!    them): the probe re-creates them ([`Resubscriber`], nextgcore#2543).
+//!    them): the probe re-creates them (`Resubscriber`, nextgcore#2543).
 //!    Without `--truth` nothing probes them, and a loss goes unnoticed (Nsenf
 //!    has no GET on a subscription).
 //! 6. Ends when every subscription has been terminated (the sensing time
