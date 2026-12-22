@@ -164,6 +164,11 @@ is "openshift: the data-plane UPF's pin dropped unless a labelled node is stated
 load demo openshift OPENSHIFT_DATAPLANE_NODE_LABELLED=true
 is "openshift: OPENSHIFT_DATAPLANE_NODE_LABELLED=true keeps it" '[[ ${rc} == 0 ]] && grep -qx keep "${T}/out"'
 
+PROBE='NAMESPACE="${PROFILE_NAMESPACE}" platform_summary'
+load demo openshift OPENSHIFT_PROJECT=proj-a OPENSHIFT_PHASE=p1b
+is "openshift: the summary names the project, the phase and the teardown of the saved render" \
+  '[[ ${rc} == 0 ]] && grep -q "OpenShift project proj-a, phase p1b" "${T}/out" && grep -q "^    OPENSHIFT_PROJECT=proj-a deploy/eks/platforms/openshift/teardown.sh .*/rendered\.applied\.openshift\.yaml$" "${T}/out"'
+
 # nextg_rendered: a profile's rollout skips what the render does not hold.
 printf 'kind: Deployment\nmetadata:\n  name: amf\n---\nkind: StatefulSet\nmetadata:\n  name: mongodb\n' >"${T}/render.yaml"
 "${BASH}" -c 'source "$1/lib/profile.sh"
@@ -323,6 +328,12 @@ if command -v kubectl >/dev/null && [[ -d "${EKS}/../../../nextgsim" ]]; then
   is "deploy-eks.sh apply: a refusing privilege check stops it after the namespace, before any Secret or apply" \
     '[[ ${rc} == 1 ]] && grep -q "platform ${PROBE_PLATFORM}: namespace nextg-system may not run this render" "${T}/out" && grep -qx privilege "${T}/hooks" && ! grep -qE "secret|^kubectl apply -f /(tmp|var)" "${T}/hooks"'
 fi
+
+# A stubbed apply never reaches the summary (it stops at the Secrets), so the
+# call is checked where it is: the platform's summary right after the profile's.
+if awk '/^profile_summary$/ {getline n; found = (n == "platform_summary")} END {exit !found}' "${EKS}/deploy-eks.sh"; then
+  ok "deploy-eks.sh: the summary step calls platform_summary after profile_summary"
+else : >"${T}/out"; nok "deploy-eks.sh: no platform_summary right after profile_summary"; fi
 
 # The shared code calls hooks; it never branches on a platform's name (it may
 # compare PLATFORM with the profile's PROFILE_PLATFORM, a variable).
