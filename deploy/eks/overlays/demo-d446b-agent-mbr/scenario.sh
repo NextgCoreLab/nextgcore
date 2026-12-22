@@ -247,6 +247,10 @@ if [[ "${KIND}" == invalid ]]; then
   d446b_set_mode "${S}/nextgsim-configs.json" bogus >"${S}/nextgsim-configs-bogus.json" || cannot "cannot set mode bogus"
   "${K[@]}" replace -f "${S}/nextgsim-configs-bogus.json" >/dev/null || cannot "cannot replace nextgsim-configs"
   cm_key nextgsim-configs gnb.yaml >"${S}/config/gnb.yaml"
+  # gnb.log must be the restarted pod's: the pod running before the restart
+  # logged the no-agents banner, which the gate fails ("never announced a demo
+  # mode"). Until the replacement exists, newest_pod still names that pod.
+  OLD_GNB="${GNB}"
   "${K[@]}" rollout restart deployment/gnb >/dev/null || cannot "cannot restart the gNB"
   refusal='unknown mode "bogus" for demo'
   end=$(( $(date +%s) + 120 ))
@@ -254,13 +258,14 @@ if [[ "${KIND}" == invalid ]]; then
   while [[ $(date +%s) -lt ${end} ]]; do
     sleep 3
     GNB="$(newest_pod gnb)"
-    [[ -n "${GNB}" ]] || continue
+    [[ -n "${GNB}" && "${GNB}" != "${OLD_GNB}" ]] || continue
     # The refusal is in the current attempt until it exits, then in --previous.
     "${K[@]}" logs "${GNB}" -c gnb >"${S}/gnb.log" 2>/dev/null
     grep -qF -- "${refusal}" "${S}/gnb.log" && break
     "${K[@]}" logs "${GNB}" -c gnb --previous >"${S}/gnb.log" 2>/dev/null
     grep -qF -- "${refusal}" "${S}/gnb.log" && break
   done
+  [[ "${GNB}" != "${OLD_GNB}" ]] || { say "no gNB pod replaced ${OLD_GNB} within 120 s"; : >"${S}/gnb.log"; }
   echo "skipped: the invalid arm's gNB does not run" >"${S}/nr-cli.status"
   capture
   finish
