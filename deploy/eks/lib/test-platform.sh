@@ -18,7 +18,8 @@
 #               another platform and a profile that sets a platform knob stop
 #               it before anything is rendered; PLATFORM=kind renders the
 #               localhost:5002 images and MongoDB on an emptyDir, into
-#               rendered.dryrun.kind.yaml; a platform's
+#               rendered.dryrun.kind.yaml; PROFILE=5g on openshift names no
+#               nextg-system Service; a platform's
 #               postrender is the render's last rewrite and its failure stops
 #               the deploy; against a stub kubectl, the platform's preflight,
 #               namespace and privilege hooks run in that order, and a refusing
@@ -31,8 +32,10 @@ EKS="$(cd "${HERE}/.." && pwd)"
 T="$(mktemp -d)"
 OUT="${EKS}/rendered.dryrun.yaml"
 OUT_KIND="${EKS}/rendered.dryrun.kind.yaml"
+OUT_OS="${EKS}/rendered.dryrun.openshift.yaml"
 [[ -e "${OUT}" ]] && mv "${OUT}" "${T}/kept-dryrun.yaml"
 [[ -e "${OUT_KIND}" ]] && mv "${OUT_KIND}" "${T}/kept-dryrun-kind.yaml"
+[[ -e "${OUT_OS}" ]] && mv "${OUT_OS}" "${T}/kept-dryrun-openshift.yaml"
 # A throwaway platform in the real platforms/, for deploy-eks.sh to load: eks's
 # steps, each hook logged, plus a postrender marker and a privilege refusal on
 # demand. And a throwaway profile that sets a platform knob.
@@ -40,9 +43,10 @@ PROBE_PLATFORM="test-probe-$$"
 PROBE_PROFILE="test-knob-$$"
 cleanup() {
   rm -rf "${EKS}/platforms/${PROBE_PLATFORM}" "${EKS}/profiles/${PROBE_PROFILE}"
-  rm -f "${OUT}" "${OUT_KIND}"
+  rm -f "${OUT}" "${OUT_KIND}" "${OUT_OS}"
   [[ -e "${T}/kept-dryrun.yaml" ]] && mv "${T}/kept-dryrun.yaml" "${OUT}"
   [[ -e "${T}/kept-dryrun-kind.yaml" ]] && mv "${T}/kept-dryrun-kind.yaml" "${OUT_KIND}"
+  [[ -e "${T}/kept-dryrun-openshift.yaml" ]] && mv "${T}/kept-dryrun-openshift.yaml" "${OUT_OS}"
   rm -rf "${T}"
 }
 trap cleanup EXIT
@@ -246,6 +250,10 @@ s = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d[\"kind\"] == \"
 v = [x for x in s[\"spec\"][\"template\"][\"spec\"][\"volumes\"] if x[\"name\"] == \"mongodb-data\"]
 sys.exit(0 if \"volumeClaimTemplates\" not in s[\"spec\"] and v == [{\"name\": \"mongodb-data\", \"emptyDir\": {}}] else 1)" "${OUT_KIND}"'
   rm -f "${OUT_KIND}"
+  deploy PROFILE=5g PLATFORM=openshift OPENSHIFT_PROJECT=proj-a OPENSHIFT_PHASE=p2
+  is "deploy-eks.sh PROFILE=5g PLATFORM=openshift: renders into the project, no nextg-system Service name left" \
+    '[[ ${rc} == 0 ]] && grep -q "nrf.proj-a.svc.cluster.local" "${OUT_OS}" && ! grep -q "nextg-system" "${OUT_OS}"'
+  rm -f "${OUT_OS}"
   deploy
   is "deploy-eks.sh without PLATFORM: eks, the ECR placeholder images and the gp3 claim" \
     '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform eks)" "${T}/out" && grep -q "image: 000000000000.dkr.ecr.us-west-2.amazonaws.com/nextg/amf:t1$" "${OUT}" && grep -q "volumeClaimTemplates" "${OUT}"'
