@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The k8s plumbing checks of a d442a-senf-tracking run (nextgsim#469 C8, Act 1).
 
-    analyze.py <run dir> <honest|off>
+    analyze.py <run dir> <honest|off> [none|biased|overconfident|senf-restart]
 
 The demo's verdict is nextgsim's scripts/demo/d442a_score.py: scenario.sh
 lays the run out as that scorer reads it and scores it per arm. That covers
@@ -10,8 +10,8 @@ prediction validation, the S-E area events, the gNBs' Echo and frame,
 privacy, and the off arm's 404s and ignored capture. This file checks only
 what the k8s run itself adds: the AF Job, the truth relay between two pods,
 and the files scenario.sh collects. It reads the same run directory, prints
-one PASS or FAIL line per check, and exits 0 when every check passes, 1 when
-one fails, 2 on a usage error.
+one PASS, FAIL or SKIP line per check, and exits 0 when none fails, 1 when one
+does, 2 on a usage error. A variant needs honest; none is the default.
 
 Every arm:
   af_exit          the AF (nsenf_af_probe) exited 0 (its /out/exit, af-exit);
@@ -34,8 +34,24 @@ Honest (the demo on):
                    failed, a setup done, and no failure the gNB's log does not
                    show it recovered from (the first setup fails until
                    scenario.sh puts the gNB's JWK in the NRF's trust store).
+senf-restart (honest, senfd restarted mid-flight; the scorer judges the
+track before and after):
+  senf_restarted     run.json has restart_ms, senf's container restarted
+                     exactly once (restartCount 1: an earlier crash would cut
+                     the first life from senf.log), and senf.log holds a
+                     `SENF started with no track state` line per life (2);
+  sen2_set_up_again  each gNB logged a `SEN2 setup sene=<x> state=` stamped
+                     after senfd's second start: the restarted senfd keeps no
+                     SEN2 session, so the gNB's next report meets 409
+                     SETUP_REQUIRED and it sets up again. Both stamps are the
+                     cluster's (kubectl --timestamps), not the harness's.
+  af_exit, af_terminated, sp_period and assistance_accepted are SKIPped:
+  senfd keeps its Nsenf subscriptions in memory, so the restart ends the
+  AF's S-P reports, its termination and its assistance (as D442S's
+  senf-restart, ../demo-d442s-sense-to-connect/analyze.py).
 """
 
+import datetime as dt
 import json
 import re
 import statistics
@@ -52,6 +68,10 @@ SP_PERIOD_TOLERANCE_MS = 150
 # The share of the window's reports that must arrive.
 SP_MIN_SHARE = 0.9
 CAPTURE_PATH = "/var/lib/nextgcore/sen2.jsonl"
+MODES = ("honest", "off")
+VARIANTS = ("none", "biased", "overconfident", "senf-restart")
+# senfd's start-up line, one per life (nextgcore #2520).
+NO_TRACK_STATE = "SENF started with no track state"
 
 
 def jsonl(path):
@@ -94,9 +114,24 @@ def sp_window_end_ms(run):
     return w[1] * 1000
 
 
+def stamped(log):
+    """[(ms, line)] of a log's `kubectl logs --timestamps` lines (RFC 3339,
+    UTC); an unstamped line is left out."""
+    out = []
+    for line in log.splitlines():
+        m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z\s(.*)$", line)
+        if m:
+            t = dt.datetime.fromisoformat(m.group(1) + "+00:00").timestamp()
+            out.append((int(t) * 1000 + int((m.group(2) or "0").ljust(3, "0")[:3]), m.group(3)))
+    return out
+
+
 class Run:
-    def __init__(self, d):
+    def __init__(self, d, variant="none"):
         self.d = Path(d)
+        self.variant = variant
+        p = self.d / "run.json"
+        self.facts = json.loads(p.read_text()) if p.exists() else {}
         self.actions = jsonl(self.d / "af.jsonl")
         self.notifies = jsonl(self.d / "af-notifies.jsonl")
         self.truth, self.truth_bad = truth_lines(self.d / "truth.jsonl")
@@ -258,14 +293,47 @@ def gnb_sen2_status(r):
     return ok, ", ".join(out)
 
 
+# --- senf-restart ------------------------------------------------------------------
+
+def senf_restarted(r):
+    f = r.facts
+    starts = [ms for ms, t in stamped(r.senf_log) if NO_TRACK_STATE in t]
+    count = f.get("senf_restart_count")
+    ok = isinstance(f.get("restart_ms"), int) and count == 1 and len(starts) == 2
+    return ok, (f"restart_ms {f.get('restart_ms')}, restartCount {count} (want 1), "
+                f"{len(starts)} start line(s) in senf.log (one per life: 2)")
+
+
+def sen2_set_up_again(r):
+    starts = [ms for ms, t in stamped(r.senf_log) if NO_TRACK_STATE in t]
+    if len(starts) < 2:
+        return False, f"{len(starts)} start line(s) in senf.log: no second life to set up with"
+    out, ok = [], True
+    for g in ("west", "east"):
+        log = stamped(ANSI.sub("", text(r.d / f"gnb-{g}.log")))
+        setup = re.compile(rf"\bSEN2 setup sene={re.escape(g)} state=")
+        after = [ms for ms, t in log if setup.search(t) and ms >= starts[1]]
+        ok &= bool(after)
+        out.append(f"{g} {f'set up {after[0] - starts[1]} ms after' if after else 'NOT set up again after'}"
+                   " senfd's second start")
+    return ok, ", ".join(out)
+
+
 EVERY = [af_exit, af_subscribed, af_terminated, sp_period, relay_integrity]
 HONEST = [assistance_accepted, sen2_capture, gnb_sen2_status]
+RESTART = [senf_restarted, sen2_set_up_again]
+# What a senfd restart ends (its subscriptions are in memory).
+RESTART_SKIPS = {"af_exit", "af_terminated", "sp_period", "assistance_accepted"}
 
 
-def analyze(d, mode):
-    r = Run(d)
+def analyze(d, mode, variant="none"):
+    r = Run(d, variant)
     results = []
-    for check in EVERY + (HONEST if mode == "honest" else []):
+    checks = EVERY + (HONEST if mode == "honest" else []) + (RESTART if variant == "senf-restart" else [])
+    for check in checks:
+        if variant == "senf-restart" and check.__name__ in RESTART_SKIPS:
+            results.append((check.__name__, None, "senfd's restart ends the AF's subscriptions"))
+            continue
         try:
             ok, detail = check(r)
         except Exception as e:  # a check that cannot read its input fails
@@ -275,18 +343,21 @@ def analyze(d, mode):
 
 
 def main(argv):
-    if len(argv) != 3 or argv[2] not in ("honest", "off"):
-        print(__doc__.splitlines()[2].strip(), file=sys.stderr)
+    variant = argv[3] if len(argv) == 4 else "none"
+    if len(argv) not in (3, 4) or argv[2] not in MODES or variant not in VARIANTS \
+            or (variant != "none" and argv[2] != "honest"):
+        print(__doc__.splitlines()[2].strip(), "(a variant needs honest)", file=sys.stderr)
         return 2
     try:
-        results = analyze(argv[1], argv[2])
+        results = analyze(argv[1], argv[2], variant)
     except ValueError as e:
         print(f"FAIL input: {e}")
         return 1
     for name, ok, detail in results:
-        print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
-    failed = [n for n, ok, _ in results if not ok]
-    print(f"d442a k8s plumbing ({argv[2]}): "
+        print(f"{'SKIP' if ok is None else 'PASS' if ok else 'FAIL'} {name}: {detail}")
+    failed = [n for n, ok, _ in results if ok is False]
+    label = argv[2] if variant == "none" else f"{argv[2]}+{variant}"
+    print(f"d442a k8s plumbing ({label}): "
           + ("PASS" if not failed else f"FAIL ({', '.join(failed)})"))
     return 1 if failed else 0
 

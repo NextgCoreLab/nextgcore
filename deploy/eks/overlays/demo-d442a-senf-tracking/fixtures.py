@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """analyze.py's fixtures and controls (nextgsim#469 C8), run by test-scenario.sh.
 
-    fixtures.py --self-test           every control, in a temporary directory
-    fixtures.py <dir> <honest|off>    write one passing run into <dir>
+    fixtures.py --self-test                         every control, in a temporary directory
+    fixtures.py <dir> <honest|off> [senf-restart]   write one passing run into <dir>
 
 A fixture is the k8s side of a run directory as scenario.sh leaves it (the
 layout nextgsim's d442a_score.py reads). Every record, line and reply is
@@ -21,7 +21,15 @@ record, which names the cluster's namespace. The parts:
   - each gNB's nr-cli sen2-status reply (nextgsim's Status, JSON) and its log:
     the first SEN2 setup fails (the NRF does not trust the gNB's JWK yet) and
     recovers once scenario.sh has put the JWK in the NRF's trust store, as on
-    the first k8s run, so `last_error` holds that setup failure.
+    the first k8s run, so `last_error` holds that setup failure;
+  - senf-restart (no real run yet): the real lines restamped. senfd's
+    `SENF started with no track state` line (nextgcore #2520, which the real
+    run's image predates; main.rs's target and text on the real line's
+    layout) once per life, the second life's capture and NRF lines; each
+    gNB's report failing while senfd is down, then its recovery and second
+    setup; each sen2-status with that second setup and those failures (the
+    gNB counts a report refused or not sent, the 409 SETUP_REQUIRED among
+    them); run.json's restart_ms and senf_restart_count.
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -31,7 +39,9 @@ the check it names. Positive controls (a gap of exactly the maximum) must pass.
 """
 
 import copy
+import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +54,12 @@ T0_MS = 1_797_600_000_000
 WINDOW_S = 240
 CAPTURE = "/var/lib/nextgcore/sen2.jsonl"
 END_MS = T0_MS + 1000 * WINDOW_S
+# The arms: (mode, variant).
+ARMS = {"honest": ("honest", "none"), "off": ("off", "none"),
+        "senf-restart": ("honest", "senf-restart")}
+# senf-restart: senfd's second start, after the real run's setups (01:13:01).
+RESTART_AT = "2026-12-22T01:14:30"
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?=[.Z])")
 
 
 # --- the real run's templates ------------------------------------------------------
@@ -98,8 +114,49 @@ def gnb_warn_line(sene, what_why):
     return f"{head}SEN2 {what} failed sene={sene}: {why}\n"
 
 
-def run(mode):
+def restamp(line, at, s=0):
+    """A real line with each of its stamps moved to `at` plus s seconds (the
+    fractions kept)."""
+    t = re.sub(r"(\d\d)$", lambda m: f"{int(m.group(1)) + s:02d}", at)
+    return STAMP.sub(t, line)
+
+
+def stamped_ms(line):
+    """The kubectl stamp of a line, in Unix ms."""
+    t = dt.datetime.fromisoformat(line[:19] + "+00:00").timestamp()
+    return int(t) * 1000 + int(line[20:23])
+
+
+def real_line(log, has):
+    return next(l for l in log.splitlines() if has in l)
+
+
+def restarted(f):
+    """The senf-restart arm's lines and facts on a passing honest run."""
+    reg = real_line(REAL_SENF_LOG, "SENF registered with NRF")
+    start = re.sub(r"nextgcore_senfd::nrf\] .*$",
+                   "nextgcore_senfd] SENF started with no track state mode=Honest origin=set", reg)
+    # the first life's start line on its NRF line's stamp, then the second life
+    f["senf_log"] += start + "\n" + "".join(
+        restamp(l, RESTART_AT) + "\n" for l in (start, real_line(REAL_SENF_LOG, "SEN2 capture to"), reg))
+    for g in ("west", "east"):
+        rec = real_line(f["gnb_log"][g], "SEN2 recovered")
+        setup = real_line(f["gnb_log"][g], "SEN2 setup sene=")
+        f["gnb_log"][g] += (restamp(gnb_warn_line(g, ("report", "error sending request: connection refused")),
+                                    RESTART_AT, -1)
+                            + restamp(rec, RESTART_AT, 2) + "\n" + restamp(setup, RESTART_AT, 2) + "\n")
+        st = json.loads(f["status"][g])
+        st.update(setups=2, reports_failed=3, last_error="report: 409 SETUP_REQUIRED; setting up again",
+                  last_setup_ms=stamped_ms(restamp(setup, RESTART_AT, 2)))
+        f["status"][g] = json.dumps(st, indent=2) + "\n"
+    f["facts"] = {"restart_ms": T0_MS + 55_000, "senf_restart_count": 1}
+    return f
+
+
+def run(mode, variant="none"):
     """One passing run of the arm, as data."""
+    if variant == "senf-restart":
+        return restarted(run(mode))
     on = mode == "honest"
     w0 = T0_MS // 1000
     window = [w0, w0 + WINDOW_S]
@@ -166,6 +223,8 @@ def write(d, f):
         (d / f"sen2-status-{g}.txt").write_text(t)
     for g, t in f["gnb_log"].items():
         (d / f"gnb-{g}.log").write_text(t)
+    if "facts" in f:
+        (d / "run.json").write_text(json.dumps(f["facts"]))
 
 
 # --- the faults --------------------------------------------------------------------
@@ -354,6 +413,34 @@ def west_text_status(f):
     f["status"]["west"] = "state: IDLE\nreports_sent: 118\nlast_error:\n"
 
 
+def restart_count(n):
+    def fault(f):
+        f["facts"]["senf_restart_count"] = n
+    fault.__name__ = f"restart_count_{n}"
+    return fault
+
+
+def no_restart_ms(f):
+    del f["facts"]["restart_ms"]
+
+
+def one_start_line(f):
+    # an image before nextgcore #2520, or the first life cut from senf.log
+    lines = f["senf_log"].splitlines(True)
+    f["senf_log"] = "".join(l for l in lines if "SENF started" not in l or RESTART_AT in l)
+
+
+def east_not_set_up_again(f):
+    f["gnb_log"]["east"] = "".join(l for l in f["gnb_log"]["east"].splitlines(True)
+                                   if not (RESTART_AT[:-2] in l and "SEN2 setup sene=" in l))
+
+
+def west_set_up_before_restart(f):
+    # the second setup stamped before senfd's second start: not a re-setup
+    f["gnb_log"]["west"] = "".join(restamp(l, RESTART_AT, -1) if "SEN2 setup sene=" in l and RESTART_AT[:-2] in l
+                                   else l for l in f["gnb_log"]["west"].splitlines(True))
+
+
 # (arm, fault, the check that must fail; None: a positive control, all pass)
 CONTROLS = [
     ("honest", set_exit, "af_exit"),
@@ -392,6 +479,19 @@ CONTROLS = [
     ("off", ue_past_window, None),
     ("off", set_exit, "af_exit"),
     ("off", gap_over, "relay_integrity"),
+    ("senf-restart", restart_count(0), "senf_restarted"),
+    ("senf-restart", restart_count(2), "senf_restarted"),
+    ("senf-restart", no_restart_ms, "senf_restarted"),
+    ("senf-restart", one_start_line, "senf_restarted"),
+    ("senf-restart", east_not_set_up_again, "sen2_set_up_again"),
+    ("senf-restart", west_set_up_before_restart, "sen2_set_up_again"),
+    # what the restart ends is SKIPped; the rest still holds
+    ("senf-restart", set_exit, None),
+    ("senf-restart", drop_termination, None),
+    ("senf-restart", halve_reports, None),
+    ("senf-restart", assistance_refused, None),
+    ("senf-restart", gap_over, "relay_integrity"),
+    ("senf-restart", no_capture, "sen2_capture"),
 ]
 
 
@@ -420,8 +520,9 @@ def parity(f):
     return out
 
 
-def analyze(d, mode):
-    p = subprocess.run([sys.executable, str(HERE / "analyze.py"), str(d), mode],
+def analyze(d, arm):
+    mode, variant = ARMS[arm]
+    p = subprocess.run([sys.executable, str(HERE / "analyze.py"), str(d), mode, variant],
                        capture_output=True, text=True, check=False)
     failed = {l.split()[1].rstrip(":") for l in p.stdout.splitlines() if l.startswith("FAIL ")}
     return p.returncode, failed, p.stdout + p.stderr
@@ -430,27 +531,27 @@ def analyze(d, mode):
 def self_test():
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for mode in ("honest", "off"):
-            drift = parity(run(mode))
+        for arm in ARMS:
+            drift = parity(run(*ARMS[arm]))
             if drift:
                 bad += 1
-                print(f"FAIL {mode} fixture left the real run's shapes: " + "; ".join(drift[:3]))
+                print(f"FAIL {arm} fixture left the real run's shapes: " + "; ".join(drift[:3]))
             else:
-                print(f"ok   {mode} fixture has the real run's shapes")
-            d = Path(tmp) / f"pass-{mode}"
-            write(d, run(mode))
-            rc, failed, out = analyze(d, mode)
+                print(f"ok   {arm} fixture has the real run's shapes")
+            d = Path(tmp) / f"pass-{arm}"
+            write(d, run(*ARMS[arm]))
+            rc, failed, out = analyze(d, arm)
             if rc != 0:
                 bad += 1
-                print(f"FAIL passing {mode} fixture: rc {rc}\n{out}")
+                print(f"FAIL passing {arm} fixture: rc {rc}\n{out}")
             else:
-                print(f"ok   passing {mode} fixture")
-        for mode, fault, check in CONTROLS:
-            f = run(mode)
+                print(f"ok   passing {arm} fixture")
+        for arm, fault, check in CONTROLS:
+            f = run(*ARMS[arm])
             fault(f)
-            d = Path(tmp) / f"{mode}-{fault.__name__}"
+            d = Path(tmp) / f"{arm}-{fault.__name__}"
             write(d, f)
-            rc, failed, out = analyze(d, mode)
+            rc, failed, out = analyze(d, arm)
             if check is None:
                 good = rc == 0
             else:
@@ -458,19 +559,24 @@ def self_test():
                 good = rc == 1 and check in failed
             if not good:
                 bad += 1
-                print(f"FAIL control {mode}/{fault.__name__} (want {check or 'pass'}): "
+                print(f"FAIL control {arm}/{fault.__name__} (want {check or 'pass'}): "
                       f"rc {rc}, failed {sorted(failed)}\n{out}")
             else:
-                print(f"ok   control {mode}/{fault.__name__} -> "
+                print(f"ok   control {arm}/{fault.__name__} -> "
                       f"{check or 'pass'} (failed {sorted(failed)})")
-        rc = subprocess.run([sys.executable, str(HERE / "analyze.py"), tmp, "biased"],
-                            capture_output=True, check=False).returncode
-        if rc != 2:
-            bad += 1
-            print(f"FAIL usage: mode biased gave rc {rc}, want 2")
-        else:
-            print("ok   usage: a variant is not a mode (2)")
-    print(f"fixtures self-test: {len(CONTROLS) + 5 - bad}/{len(CONTROLS) + 5} ok")
+        usage = [(["biased"], "a variant is not a mode"),
+                 (["off", "senf-restart"], "a variant needs honest"),
+                 (["honest", "bogus"], "an unknown variant")]
+        for args, what in usage:
+            rc = subprocess.run([sys.executable, str(HERE / "analyze.py"), tmp, *args],
+                                capture_output=True, check=False).returncode
+            if rc != 2:
+                bad += 1
+                print(f"FAIL usage: {' '.join(args)} gave rc {rc}, want 2")
+            else:
+                print(f"ok   usage: {what} (2)")
+    total = len(CONTROLS) + 2 * len(ARMS) + len(usage)
+    print(f"fixtures self-test: {total - bad}/{total} ok")
     return 1 if bad else 0
 
 
@@ -479,6 +585,9 @@ if __name__ == "__main__":
         sys.exit(self_test())
     if len(sys.argv) == 3 and sys.argv[2] in ("honest", "off"):
         write(sys.argv[1], run(sys.argv[2]))
+        sys.exit(0)
+    if sys.argv[2:] == ["honest", "senf-restart"]:
+        write(sys.argv[1], run("honest", "senf-restart"))
         sys.exit(0)
     print(__doc__.splitlines()[2].strip(), file=sys.stderr)
     sys.exit(2)
