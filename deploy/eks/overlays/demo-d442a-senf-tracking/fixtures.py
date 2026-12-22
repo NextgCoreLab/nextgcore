@@ -582,14 +582,38 @@ def outage_at_max(f):
     outage(f, 45_000)
 
 
-def new_sp_refused(f):
+def drop_post(f, **fields):
+    """The new S-P's first POST refused as `fields` say, its points counted
+    dropped as the AF counts them."""
     a = next(a for a in f["actions"] if a["action"] == "assistance" and a["sub"] == "3")
-    a.update(status=404, cause="SUBSCRIPTION_NOT_FOUND", dropped=True)
+    a.update(status=404, cause="SUBSCRIPTION_NOT_FOUND", dropped=True, **fields)
+    end = next(e for e in f["actions"] if e["action"] == "assistance-ended")
+    end.update(sent=end["sent"] - a["n"], dropped=end["dropped"] + a["n"])
+
+
+def new_sp_refused(f):
+    drop_post(f)
 
 
 def lost_after_resubscribe(f):
-    a = next(a for a in f["actions"] if a["action"] == "assistance" and a["sub"] == "3")
-    a.update(sub="1", status=404, cause="SUBSCRIPTION_NOT_FOUND", dropped=True)
+    # a POST to the lost S-P after the re-subscribe is not the restart's
+    drop_post(f, sub="1")
+
+
+def attempt_two(f):
+    next(a for a in f["actions"] if a["action"] == "resubscribe")["attempt"] = 2
+
+
+def lost_other(f):
+    # the re-subscribe names the S-E as the lost subscription
+    next(a for a in f["actions"] if a["action"] == "resubscribe")["lost"] = "2"
+
+
+def reports_under_other_sub(f):
+    # the second run of reports under an id that is not the new S-P's
+    for n in notes_of(f, "report", "periodic"):
+        if n["sub"] == "3":
+            n["sub"] = "4"
 
 
 def nothing_to_new_sp(f):
@@ -692,10 +716,13 @@ CONTROLS = [
     ("senf-restart", no_resubscribe, "af_subscribed"),
     ("senf-restart", resubscribe_refused, "af_subscribed"),
     ("senf-restart", two_attempts, "af_subscribed"),
+    ("senf-restart", attempt_two, "af_subscribed"),
+    ("senf-restart", lost_other, "af_subscribed"),
     ("senf-restart", event_not_resubscribed, "af_subscribed"),
     ("senf-restart", resubscribed_same_id, "af_subscribed"),
     ("senf-restart", old_sub_terminated, "af_terminated"),
     ("senf-restart", reports_one_life, "sp_period"),
+    ("senf-restart", reports_under_other_sub, "sp_period"),
     ("senf-restart", outage_over, "sp_period"),
     ("senf-restart", outage_at_max, None),
     ("senf-restart", new_sp_refused, "assistance_accepted"),
