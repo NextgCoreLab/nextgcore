@@ -18,9 +18,11 @@
 # no EES; TS 23.558 §6.2 has EASes find the EES by pre-configuration or CAPIF),
 # and the NRF (#1391) grants an eees-* scope only if a producer of the target
 # type offering it is registered. The nrf-standin sidecar therefore registers a
-# profile with the custom nfType "EES" and the two eees-* services at the NRF,
-# and re-registers it every 30 s (heartBeatTimer 60), so the NRF can issue the
-# EAS and EEC tokens. nrfd is not relaxed. Only the oauth2 arm makes eesd an NRF
+# profile with the custom nfType "EES" and five eees-* services at the NRF, and
+# re-registers it every 30 s (heartBeatTimer 60), so the NRF can issue the EAS
+# and EEC tokens. D443A's flows ask for eees-easregistration and
+# eees-eecregistration only; eees-easdiscovery, eees-appctxtreloc and
+# eees-acrstatus-update are for D443B (nextgsim#472), which overlays this one. nrfd is not relaxed. Only the oauth2 arm makes eesd an NRF
 # client too (an AF, --nrf-uri, #1581), for its token toward an OAuth2 smfd.
 apiVersion: v1
 kind: ConfigMap
@@ -46,7 +48,7 @@ data:
     set -u
     id=6b1d7e3c-0000-4000-8000-00000000471e
     svc() { printf '{"serviceInstanceId":"%s","serviceName":"%s","versions":[{"apiVersionInUri":"v1","apiFullVersion":"1.0.0"}],"scheme":"http","nfServiceStatus":"REGISTERED"}' "$1" "$1"; }
-    body="{\"nfInstanceId\":\"${id}\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":60,\"ipv4Addresses\":[\"${POD_IP}\"],\"nfServices\":[$(svc eees-easregistration),$(svc eees-eecregistration)]}"
+    body="{\"nfInstanceId\":\"${id}\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":60,\"ipv4Addresses\":[\"${POD_IP}\"],\"nfServices\":[$(svc eees-easregistration),$(svc eees-eecregistration),$(svc eees-easdiscovery),$(svc eees-appctxtreloc),$(svc eees-acrstatus-update)]}"
     # Over TLS with the stand-in's own certificate (#1617): Secret
     # nf-tls-ees-standin, whose urn:uuid is ${id} and whose NFTypes is EES (the
     # container's NEXTGCORE_NRF_TLS_* env). The NRF is dialled by the name
@@ -57,7 +59,7 @@ data:
         --max-time 5 -o /dev/null -w '%{http_code}' -X PUT \
         -H 'Content-Type: application/json' -d "${body}" \
         "https://${NEXTGCORE_NRF_TLS_SERVER_NAME}:7777/nnrf-nfm/v1/nf-instances/${id}")"
-      echo "$(date -u +%FT%TZ) [d443a nrf-standin] stand-in EES profile ${id} (nfType EES, eees-easregistration, eees-eecregistration) PUT -> ${code}"
+      echo "$(date -u +%FT%TZ) [d443a nrf-standin] stand-in EES profile ${id} (nfType EES, eees-easregistration, eees-eecregistration, eees-easdiscovery, eees-appctxtreloc, eees-acrstatus-update) PUT -> ${code}"
       sleep 30
     done
 ---

@@ -5,8 +5,11 @@
 # 2. STAND-IN, labelled: the EES is not an NRF NF type (TS 29.510; TS 23.558
 #    §6.2), but the NRF (#1391) grants an eees-* scope only if a producer of
 #    the target type offering it is registered. A background loop registers a
-#    profile with the custom nfType "EES" and the two eees-* services, and
-#    re-registers it every 30 s (heartBeatTimer 60).
+#    profile with the custom nfType "EES" and the five eees-* services, and
+#    re-registers it every 30 s (heartBeatTimer 60). D443A's flows ask for the
+#    first two only; eees-easdiscovery, eees-appctxtreloc and
+#    eees-acrstatus-update are for D443B (nextgsim#472), which runs on this
+#    stack: the UE's discovery and the EASes' relocation calls.
 # Both over TLS (#1617): the NRF serves https; the stand-in presents its own
 # certificate (certs/nf-identities.txt row ees-standin: this id, nfType EES),
 # mounted from its volume tls-ees-standin by the sbi-tls service.
@@ -20,7 +23,7 @@ until curl -s $tls --max-time 5 -o /tmp/jwks.json "$nrf/nnrf-oauth2/v1/jwks" \
   && grep -q '"keys"' /tmp/jwks.json; do echo "waiting for the NRF's JWKS"; sleep 2; done
 id=6b1d7e3c-0000-4000-8000-00000000471e
 svc() { printf '{"serviceInstanceId":"%s","serviceName":"%s","versions":[{"apiVersionInUri":"v1","apiFullVersion":"1.0.0"}],"scheme":"http","nfServiceStatus":"REGISTERED"}' "$1" "$1"; }
-body="{\"nfInstanceId\":\"$id\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":60,\"ipv4Addresses\":[\"172.23.0.31\"],\"nfServices\":[$(svc eees-easregistration),$(svc eees-eecregistration)]}"
+body="{\"nfInstanceId\":\"$id\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":60,\"ipv4Addresses\":[\"172.23.0.31\"],\"nfServices\":[$(svc eees-easregistration),$(svc eees-eecregistration),$(svc eees-easdiscovery),$(svc eees-appctxtreloc),$(svc eees-acrstatus-update)]}"
 # A failed PUT (the NRF restarting, the certificate unreadable) is logged as a
 # WARN and retried in 5 s. Under set -e an unguarded curl ended this loop with
 # no log line, the profile then lapsed, and every eees-* token was refused with
@@ -32,7 +35,7 @@ body="{\"nfInstanceId\":\"$id\",\"nfType\":\"EES\",\"nfStatus\":\"REGISTERED\",\
       -H 'Content-Type: application/json' -d "$body" "$nrf/nnrf-nfm/v1/nf-instances/$id")" || rc=$?
     case "$rc:$code" in
       0:2??)
-        echo "$(date -u +%FT%TZ) [d443a nrf-standin] stand-in EES profile $id (nfType EES, eees-easregistration, eees-eecregistration) PUT -> $code"
+        echo "$(date -u +%FT%TZ) [d443a nrf-standin] stand-in EES profile $id (nfType EES, eees-easregistration, eees-eecregistration, eees-easdiscovery, eees-appctxtreloc, eees-acrstatus-update) PUT -> $code"
         sleep 30 ;;
       *)
         echo "$(date -u +%FT%TZ) WARN [d443a nrf-standin] stand-in EES profile $id PUT -> ${code:-000} (curl exit $rc); retrying in 5 s"

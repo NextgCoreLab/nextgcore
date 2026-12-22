@@ -71,8 +71,10 @@ AF_REG = re.compile(r'EES registered at the NRF as AF nfInstanceId ')
 STATIC_BANNER = re.compile(P + r'edge-budget: on \(mode=static')
 FALLBACK = 'static-fallback'
 EES_POD = ('ees.log', 'nrf-standin.log')
+# The stand-in lists D443B's eees-* services after D443A's two (nextgsim#472);
+# a log from before that is still a registration.
 STANDIN = re.compile(r'\[d443a nrf-standin\] stand-in EES profile \S+ \(nfType EES, '
-                     r'eees-easregistration, eees-eecregistration\) PUT -> 20[01]')
+                     r'eees-easregistration, eees-eecregistration(?:, eees-[a-z-]+)*\) PUT -> 20[01]')
 
 COMPONENTS = ('ees.log', 'nrf-standin.log', 'smf.log', 'eas.log', 'ue.log')
 
@@ -804,7 +806,8 @@ def fixture(arm):
         'ees.log': ees0,
         'nrf-standin.log': [f'{TS} 2026-11-15T10:00:00Z [d443a nrf-standin] stand-in EES profile '
                             f'6b1d7e3c-0000-4000-8000-00000000471e (nfType EES, eees-easregistration, '
-                            f'eees-eecregistration) PUT -> 201'],
+                            f'eees-eecregistration, eees-easdiscovery, eees-appctxtreloc, '
+                            f'eees-acrstatus-update) PUT -> 201'],
         'smf.log': smf0,
         'eas.log': list(regs),
         'ue.log': [],
