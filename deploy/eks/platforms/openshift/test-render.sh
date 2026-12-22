@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Self-test of PROFILE=openshift, with no cluster. Needs kubectl (kustomize),
+# Self-test of PLATFORM=openshift, with no cluster. Needs kubectl (kustomize),
 # python3 with PyYAML and the nextgsim checkout next to nextgcore, as the
-# DRY_RUN CI step does.
+# DRY_RUN CI step does. Every check runs twice (#2561): as PROFILE=demo
+# PLATFORM=openshift, and as PROFILE=openshift, its alias for one release.
+# TEST_RENDER_FORMS="platform" (or "alias") runs one form.
 #
 #   renders     deploy-eks.sh DRY_RUN of demo-d442a in p1, p1b and p2: the
 #               phase's exact workload set, every object in the project, no
@@ -15,7 +17,11 @@
 #               the project is checked, never created or labelled (PROFILE=5g,
 #               the control, still creates and labels its namespace); the
 #               render is saved for teardown before the apply; p2 stops before
-#               anything when the privileged SCC is not granted
+#               anything, before the prompt, when the privileged SCC is not
+#               granted; the live ResourceQuota check (fits, exceeded,
+#               unreadable); the data-plane UPF's nodeSelector kept only for
+#               OPENSHIFT_DATAPLANE_NODE_LABELLED=true; the alias warns and
+#               refuses another PLATFORM
 #   teardown    deletes exactly the saved render's objects and the deploy's
 #               Secrets, fails when one is left, refuses a render that names
 #               another namespace
@@ -24,9 +30,25 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EKS="$(cd "${HERE}/../.." && pwd)"
 CORE="$(cd "${EKS}/../.." && pwd)"
+
+if [[ -z "${TEST_RENDER_FORM:-}" ]]; then
+  rc_all=0
+  for form in ${TEST_RENDER_FORMS:-platform alias}; do
+    echo "# --- form: ${form}"
+    TEST_RENDER_FORM="${form}" "${BASH}" "${BASH_SOURCE[0]}" || rc_all=1
+  done
+  exit "${rc_all}"
+fi
+case "${TEST_RENDER_FORM}" in
+  platform) OS_PROFILE=demo; OS_EXTRA=(PLATFORM=openshift); TEARDOWN="${HERE}/teardown.sh" ;;
+  alias)    OS_PROFILE=openshift; OS_EXTRA=(); TEARDOWN="${EKS}/profiles/openshift/teardown.sh" ;;
+  *) echo "not ok - TEST_RENDER_FORM=${TEST_RENDER_FORM} is not platform or alias"; exit 1 ;;
+esac
+
 REAL_KUBECTL="$(command -v kubectl)" || { echo "not ok - kubectl is needed to render"; exit 1; }
 T="$(mktemp -d)"
-OUT="${EKS}/rendered.dryrun.openshift.yaml"
+# Both forms write the DRY_RUN file of PROFILE=demo on PLATFORM=openshift.
+OUT="${EKS}/rendered.dryrun.demo.openshift.yaml"
 [[ -e "${OUT}" ]] && mv "${OUT}" "${T}/kept-dryrun.yaml"
 cleanup() {
   rm -f "${OUT}"
@@ -50,8 +72,10 @@ TAGS="senf=d442a-c1 gnb=d442a-s1"
 render() {
   local phase="$1"; shift
   rm -f "${OUT}"
-  env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE \
-    DRY_RUN=true PROFILE=openshift OPENSHIFT_PROJECT="${PROJ}" OPENSHIFT_PHASE="${phase}" \
+  env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE -u PLATFORM \
+    -u OPENSHIFT_DATAPLANE_NODE_LABELLED \
+    DRY_RUN=true PROFILE="${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} \
+    OPENSHIFT_PROJECT="${PROJ}" OPENSHIFT_PHASE="${phase}" \
     IMAGE_TAG=c1 SIM_IMAGE_TAG=s1 "$@" "${BASH}" "${EKS}/deploy-eks.sh" >"${T}/out" 2>&1
   rc=$?
   [[ -f "${OUT}" ]] && mv "${OUT}" "${T}/${phase}.yaml"
@@ -164,6 +188,45 @@ is "an image tag for an image the render lacks is refused" '[[ ${rc} != 0 ]] && 
 render p1 "${D442A[@]}" OPENSHIFT_QUOTA_CPU=1
 is "a render over the budget is refused" '[[ ${rc} != 0 ]] && grep -q "exceed the budget" "${T}/out"'
 
+# The data-plane UPF's node pin: a tenant cannot label nodes (§6 of specs/platform-pr-b.md).
+upf_selector() {
+  python3 -c '
+import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "Deployment" and d["metadata"]["name"] == "upf":
+        print(d["spec"]["template"]["spec"].get("nodeSelector"))
+' "$1"
+}
+render p2 "${D442A[@]}"
+is "p2: the data-plane UPF has no nodeSelector by default, and the run says so" \
+  '[[ ${rc} == 0 && "$(upf_selector "${T}/p2.yaml")" == None ]] && grep -q "the data-plane UPF has no nodeSelector" "${T}/out"'
+render p2 "${D442A[@]}" OPENSHIFT_DATAPLANE_NODE_LABELLED=true
+is "p2: OPENSHIFT_DATAPLANE_NODE_LABELLED=true keeps the nextg.io/dataplane pin" \
+  '[[ ${rc} == 0 && "$(upf_selector "${T}/p2.yaml")" == "{'"'"'nextg.io/dataplane'"'"': '"'"'true'"'"'}" ]] && ! grep -q "has no nodeSelector" "${T}/out"'
+render p2 "${D442A[@]}"
+
+# The form itself.
+if [[ "${TEST_RENDER_FORM}" == alias ]]; then
+  render p1
+  is "alias: PROFILE=openshift warns that it is PROFILE=demo PLATFORM=openshift" \
+    '[[ ${rc} == 0 ]] && grep -q "^PROFILE=openshift is deprecated: use PROFILE=demo PLATFORM=openshift" "${T}/out"'
+  for other in eks kind; do
+    render p1 PLATFORM="${other}"
+    is "alias: PROFILE=openshift on PLATFORM=${other} is refused" \
+      '[[ ${rc} == 1 ]] && grep -qx "PROFILE=openshift is PROFILE=demo PLATFORM=openshift; it does not run on PLATFORM=${other}" "${T}/out"'
+  done
+  render p1 PLATFORM=openshift
+  is "alias: PROFILE=openshift PLATFORM=openshift renders" '[[ ${rc} == 0 ]]'
+else
+  render p1
+  is "platform: PROFILE=demo PLATFORM=openshift renders with no deprecation warning" \
+    '[[ ${rc} == 0 ]] && ! grep -q "deprecated" "${T}/out"'
+  grep -h "nfInstanceId\|6b1d7e3c-" "${T}/p1.yaml" >"${T}/out" 2>&1
+  is "platform: the SMF runs as the demo profile's nfInstanceId, not the alias's" \
+    'grep -q 6b1d7e3c-de00-4000-8000-0000000005f0 "${T}/out" && ! grep -q 6b1d7e3c-0c00 "${T}/out"'
+  render p1
+fi
+
 # --- the apply path, against a stub kubectl ----------------------------------
 # Records every call. kustomize goes to the real kubectl; `get namespace` answers
 # from STUB_NS_EXISTS; `auth can-i` answers STUB_CAN_I; `cluster-info` is
@@ -183,6 +246,11 @@ case "\$*" in
   "get --raw /version") echo '{"major":"1"}'; exit 0 ;;
   "get namespace "*) [[ -n "\${STUB_NS_EXISTS:-}" ]] && { echo "namespace/\$3"; exit 0; }
                      echo 'Error from server (NotFound)' >&2; exit 1 ;;
+  "get resourcequota -n "*" -o json") [[ -n "\${STUB_QUOTA:-}" ]] && { cat "\${STUB_QUOTA}"; exit 0; }
+                     echo 'Error from server (Forbidden)' >&2; exit 1 ;;
+  "get pods -n "*" -l app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim) -o json")
+                     [[ -n "\${STUB_PODS:-}" ]] && { cat "\${STUB_PODS}"; exit 0; }
+                     echo 'Error from server (Forbidden)' >&2; exit 1 ;;
   "get "*) echo 'Error from server (NotFound)' >&2; exit 1 ;;
   "create secret"*) exit 1 ;;
 esac
@@ -193,7 +261,8 @@ chmod +x "${T}/bin/kubectl"
 apply() {   # PROFILE [VAR=value ...] -> rc, the calls in ${T}/log
   local p="$1"; shift
   : >"${T}/log"; rm -f "${T}/applied.yaml"
-  echo y | env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE -u DRY_RUN \
+  echo y | env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE -u DRY_RUN -u PLATFORM \
+    -u OPENSHIFT_DATAPLANE_NODE_LABELLED \
     PATH="${T}/bin:${PATH}" STUB_LOG="${T}/log" PROFILE="${p}" OPENSHIFT_PROJECT="${PROJ}" \
     OPENSHIFT_APPLIED="${T}/applied.yaml" IMAGE_TAG=c1 EPHEMERAL_STORAGE=true ENABLE_DATAPLANE=false \
     UDM_DURABLE_STATE=false "$@" "${BASH}" "${EKS}/deploy-eks.sh" >"${T}/out" 2>&1
@@ -201,7 +270,7 @@ apply() {   # PROFILE [VAR=value ...] -> rc, the calls in ${T}/log
 }
 called() { grep -q "$1" "${T}/log"; }
 
-apply openshift STUB_NS_EXISTS=1
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1
 is "p1 apply: the API is reached through /version, never cluster-info (#2524)" \
   'called "^get --raw /version$" && ! called "^cluster-info"'
 is "p1 apply: the project is checked" 'called "^get namespace ${PROJ} -o name$"'
@@ -211,19 +280,49 @@ is "p1 apply: the render is saved for teardown before the apply" \
   '[[ -s ${T}/applied.yaml ]] && ! called "^apply -f /" && grep -q "namespace: ${PROJ}" "${T}/applied.yaml"'
 is "p1 apply: it went on to the Secrets (the stub stops it there)" \
   '[[ ${rc} != 0 ]] && called "^create secret generic udm-hnet-keys"'
-apply openshift STUB_NS_EXISTS=1 OPENSHIFT_PROJECT=
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PROJECT=
 is "p1 apply: no OPENSHIFT_PROJECT, stopped before the project check and the save" \
   '[[ ${rc} != 0 ]] && grep -q "set OPENSHIFT_PROJECT" "${T}/out" && ! called "^get namespace" && [[ ! -e ${T}/applied.yaml ]]'
-apply openshift
+is "p1 apply: no OPENSHIFT_PROJECT, refused before the prompt (no live mode read)" '! called "^get statefulset"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"}
 is "p1 apply: a missing project stops it, nothing created" \
   '[[ ${rc} != 0 ]] && grep -q "does not exist or is not readable" "${T}/out" && ! called "create "'
-apply openshift STUB_NS_EXISTS=1 OPENSHIFT_PHASE=p2 ENABLE_DATAPLANE=true STUB_CAN_I=no
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PHASE=p2 ENABLE_DATAPLANE=true STUB_CAN_I=no
 is "p2 apply: no privileged SCC, stopped before the project check and the save" \
   '[[ ${rc} != 0 ]] && grep -q "may not use the privileged SCC" "${T}/out" && ! called "^get namespace" && [[ ! -e ${T}/applied.yaml ]]'
 is "p2 apply: it asked for the default ServiceAccount in the project" \
   'called "^auth can-i use securitycontextconstraints.security.openshift.io/privileged -n ${PROJ} --as=system:serviceaccount:${PROJ}:default$"'
-apply openshift STUB_NS_EXISTS=1 OPENSHIFT_PHASE=p2 ENABLE_DATAPLANE=true STUB_CAN_I=yes
+is "p2 apply: no privileged SCC, refused before the prompt (no live mode read)" '! called "^get statefulset"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PHASE=p2 ENABLE_DATAPLANE=true STUB_CAN_I=yes
 is "p2 apply: granted, it goes on (control)" '[[ -s ${T}/applied.yaml ]] && called "^get namespace ${PROJ}"'
+
+# The live ResourceQuota (lib/openshift_quota.py), after the project check and
+# before anything is created in it.
+quota() {   # FILE CPU_USED -> a ResourceQuota list of 16 CPU / 64Gi, CPU_USED used
+  printf '{"items":[{"metadata":{"name":"compute"},"spec":{"hard":{"limits.cpu":"16","limits.memory":"64Gi"}},"status":{"hard":{"limits.cpu":"16","limits.memory":"64Gi"},"used":{"limits.cpu":"%s","limits.memory":"8Gi"}}}]}\n' "$2" >"$1"
+}
+quota "${T}/q-room.json" 1
+quota "${T}/q-full.json" 15
+echo '{"items":[]}' >"${T}/pods-none.json"
+printf '{"items":[{"spec":{"containers":[{"name":"c","resources":{"limits":{"cpu":"12","memory":"8Gi"}}}]},"status":{"phase":"Running"}}]}\n' >"${T}/pods-ours.json"
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_QUOTA="${T}/q-room.json" STUB_PODS="${T}/pods-none.json"
+is "quota: room left, it goes on to the Secrets, the numbers printed" \
+  'called "^create secret generic udm-hnet-keys" && grep -q "^ResourceQuota/compute limits.cpu: used 1 - ours 0 + render .* of 16$" "${T}/out"'
+is "quota: read after the project check" \
+  '[[ "$(grep -n "^get namespace ${PROJ}" "${T}/log" | cut -d: -f1)" -lt "$(grep -n "^get resourcequota" "${T}/log" | cut -d: -f1)" ]]'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_QUOTA="${T}/q-full.json" STUB_PODS="${T}/pods-none.json"
+is "quota: another tenant holds 15 of 16 CPU, refused before any Secret, naming the quota" \
+  '[[ ${rc} != 0 ]] && grep -q "EXCEEDED" "${T}/out" && grep -q "does not fit the ResourceQuotas of ${PROJ}" "${T}/out" && ! called "^create secret"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_QUOTA="${T}/q-full.json" STUB_PODS="${T}/pods-ours.json"
+is "quota: the 15 used are mostly our own earlier deploy, which this one replaces: it goes on" \
+  'called "^create secret generic udm-hnet-keys" && grep -q "used 15 - ours 12 + render" "${T}/out"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1
+is "quota: not readable, a warning and it goes on (the static budget applied)" \
+  'grep -q "cannot read the ResourceQuotas of ${PROJ}" "${T}/out" && called "^create secret generic udm-hnet-keys"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_QUOTA="${T}/q-full.json"
+is "quota: our pods not listable, a warning and no live verdict" \
+  'grep -q "cannot list the pods of ${PROJ}" "${T}/out" && ! grep -q EXCEEDED "${T}/out" && called "^create secret generic udm-hnet-keys"'
+
 apply 5g STUB_NS_EXISTS=1 REGISTRY=localhost:5002
 is "PROFILE=5g control: its namespace is still created (from its manifest) and labelled" \
   'called "^apply -f .*/k8s/base/namespace.yaml$" && called "^label namespace nextg-system pod-security.kubernetes.io/enforce=baseline" && ! called "^get namespace"'
@@ -242,7 +341,7 @@ teardown() {   # RENDER [VAR=value ...]
   local r="$1"; shift
   : >"${T}/log"
   env PATH="${T}/bin:${PATH}" STUB_LOG="${T}/log" OPENSHIFT_PROJECT="${PROJ}" "$@" \
-    "${BASH}" "${HERE}/teardown.sh" "${r}" >"${T}/out" 2>&1
+    "${BASH}" "${TEARDOWN}" "${r}" >"${T}/out" 2>&1
   rc=$?
 }
 teardown "${T}/p2.yaml"

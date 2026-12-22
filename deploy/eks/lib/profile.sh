@@ -56,6 +56,11 @@ nextg_load_profile() {
   # Empty keeps the base manifests' (the smf row of nf-identities.txt), which only
   # one namespace of a cluster may use: every namespace shares the pod network.
   PROFILE_SMF_INSTANCE_ID=""
+  # The platform a profile runs on when PLATFORM is unset; empty means eks. Only
+  # PROFILE=openshift sets it, the alias of PROFILE=demo PLATFORM=openshift for
+  # one release (#2561). deploy-eks.sh refuses a PLATFORM that disagrees. Never
+  # checked here: every profile is loaded on every deploy (nextg_smf_ids_taken).
+  PROFILE_PLATFORM=""
   # shellcheck disable=SC2317  # defaults, overridden by profile.env
   profile_rollout() { :; }
   # shellcheck disable=SC2317
@@ -109,6 +114,24 @@ nextg_smf_ids_taken() {
       printf '%s=%s\n' "PROFILE=${p} (namespace ${out%% *})" "${out#* }"
     fi
   done
+}
+
+# nextg_rendered KIND NAME
+#   True when RENDERED (the manifest deploy-eks.sh applies) holds a KIND named
+#   NAME, or when there is no RENDERED to read (a profile's fixed rollout list
+#   then waits as before). A platform may drop workloads (OpenShift's p1 has no
+#   RAN, no UPF and no observability, #2561), so a profile's rollout skips what
+#   is not there instead of warning that it is "not ready".
+nextg_rendered() {
+  [[ -n "${RENDERED:-}" && -s "${RENDERED}" ]] || return 0
+  python3 -c '
+import sys, yaml
+kind, name = sys.argv[2], sys.argv[3]
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if isinstance(d, dict) and d.get("kind") == kind and d["metadata"]["name"] == name:
+        sys.exit(0)
+sys.exit(1)
+' "${RENDERED}" "$1" "$2"
 }
 
 # Space-separated simulator image names of the loaded profile.

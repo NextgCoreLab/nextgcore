@@ -10,7 +10,15 @@
 # before the platform axis exactly.
 #
 # The knobs a platform owns get their defaults at load, each `${VAR:-default}`,
-# so a user's env var still wins: REGISTRY and REPO_PREFIX, EPHEMERAL_STORAGE.
+# so a user's env var still wins: REGISTRY and REPO_PREFIX, EPHEMERAL_STORAGE
+# (NEXTG_PLATFORM_KNOBS). A profile may not set them (nextg_profile_knob_check).
+# A platform may also set:
+#   PLATFORM_DRYRUN_SUFFIX    added to the profile's DRY_RUN file name
+#                             (rendered.dryrun.demo.yaml ->
+#                             rendered.dryrun.demo.openshift.yaml); empty on eks
+#   PROFILE_NAMESPACE and PROFILE_NAMESPACE_OWNED/_MANIFEST, PROFILE_POD_SECURITY
+#                             when the platform decides the namespace: an
+#                             OpenShift project is given, whatever the profile
 #
 # Hooks, each called by deploy-eks.sh (required ones must be defined by
 # platform.env; the others default to a no-op):
@@ -27,7 +35,15 @@
 #                             the render's last platform rewrite, after the
 #                             profile's profile_finalize and before the DRY_RUN
 #                             exit and the apply
+#   platform_dataplane_placement
+#                             prints keep (the default) or drop: whether the
+#                             data-plane UPF keeps its nextg.io/dataplane=true
+#                             nodeSelector (a tenant that cannot label nodes
+#                             drops it)
+#   platform_summary          after the profile's profile_summary: what the
+#                             platform adds to the end-of-run summary
 NEXTG_PLATFORM_REQUIRED_HOOKS="platform_preflight platform_namespace"
+NEXTG_PLATFORM_KNOBS="REGISTRY REPO_PREFIX EPHEMERAL_STORAGE"
 
 # nextg_load_platform <name>
 #   Sources platforms/<name>/platform.env after unsetting the required hooks and
@@ -60,6 +76,11 @@ nextg_load_platform() {
   platform_privilege_check() { :; }
   # shellcheck disable=SC2317,SC2329
   platform_postrender() { :; }
+  # shellcheck disable=SC2317,SC2329
+  platform_dataplane_placement() { echo keep; }
+  # shellcheck disable=SC2317,SC2329
+  platform_summary() { :; }
+  PLATFORM_DRYRUN_SUFFIX=""
 
   # shellcheck source=/dev/null
   source "${PLATFORM_DIR}/platform.env" || {
@@ -73,6 +94,33 @@ nextg_load_platform() {
       return 1
     }
   done
+}
+
+# nextg_platform_knobs
+#   One line per platform-owned knob: its name, whether it is set, its value.
+#   deploy-eks.sh takes this before the profile loads, so
+#   nextg_profile_knob_check can tell a value the profile set from the user's.
+nextg_platform_knobs() {
+  local v
+  for v in ${NEXTG_PLATFORM_KNOBS}; do
+    printf '%s %s %s\n' "${v}" "${!v+set}" "${!v-}"
+  done
+}
+
+# nextg_profile_knob_check <snapshot from before the profile load>
+#   The profile/platform conflict rule (specs/deploy-platforms.md §4): a
+#   profile states WHAT is deployed and may not set a knob the platform owns.
+#   Fails naming each knob the loaded profile changed.
+nextg_profile_knob_check() {
+  local before="$1" now line bad=()
+  now="$(nextg_platform_knobs)"
+  [[ "${now}" == "${before}" ]] && return 0
+  while IFS= read -r line; do
+    grep -qxF -- "${line}" <<<"${before}" || bad+=("${line%% *}")
+  done <<<"${now}"
+  printf 'profile %s sets %s, which the platform owns (lib/platform.sh); set it in the environment or in platforms/<name>/platform.env\n' \
+    "${PROFILE_NAME}" "${bad[*]}" >&2
+  return 1
 }
 
 # --- shared steps, called by the platforms that use them -------------------

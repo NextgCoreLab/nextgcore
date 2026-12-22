@@ -189,6 +189,18 @@ class Phases(unittest.TestCase):
         self.assertEqual(rep["privileged"], ["Deployment/ue"])
         self.assertNotIn("serviceAccountName", pod_of(by_name(out)["nrf"]))
 
+    def test_epc_phases(self):
+        # PROFILE=epc (#2561): p1 is the EPC control plane, p1b adds the eNB,
+        # p2 the privileged lte-ue, sgwu and pgwu.
+        names = ["mme", "hss", "pcrf", "sgwc", "pgwc", "enb", "lte-ue", "sgwu", "pgwu"]
+        want = {"p1": {"mme", "hss", "pcrf", "sgwc", "pgwc"},
+                "p1b": {"mme", "hss", "pcrf", "sgwc", "pgwc", "enb"},
+                "p2": set(names)}
+        for phase, kept in want.items():
+            with self.subTest(phase=phase):
+                out, _, _ = run([deployment(n) for n in names], phase)
+                self.assertEqual(set(by_name(out)), kept)
+
     def test_unknown_phase_refused(self):
         with self.assertRaisesRegex(Refused, "phase"):
             run(phase="p3")

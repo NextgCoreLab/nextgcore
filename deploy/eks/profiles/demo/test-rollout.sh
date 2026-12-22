@@ -9,6 +9,8 @@
 #                       Deployment named after the nwdaf image is
 #   a failing rollout   warns, and profile_rollout still returns 0
 #   no render           warns, and only the 5G waits run
+#   a partial render    (OpenShift's p1, #2561) no wait on what it lacks; one
+#                       line names those
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EKS="$(cd "${HERE}/../.." && pwd)"
@@ -68,6 +70,23 @@ waited nwdaf && nok "d441e: waits on a Deployment named after the nwdaf image" \
 run demo-d445a-fl-t8 "${T}/demo-d445a-fl-t8.yaml" nef; rc=$?
 [[ ${rc} == 0 ]] && grep -q '^\[warn\] nef not ready' "${T}/out" \
   && ok "a failing rollout warns and returns 0" || nok "failing rollout: rc ${rc}: $(cat "${T}/out")"
+
+# OpenShift's p1 drops the data plane, the RAN and observability: the same
+# render without them (needs python3 with PyYAML, as deploy-eks.sh does).
+python3 -c '
+import sys, yaml
+drop = {"upf", "gnb", "prometheus", "grafana", "jaeger"}
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and not (
+    d["kind"] == "Deployment" and (d["metadata"]["name"] in drop or d["metadata"]["name"].startswith("ue")))]
+yaml.safe_dump_all(docs, open(sys.argv[2], "w"))' "${T}/demo-d445a-fl-t8.yaml" "${T}/p1.yaml"
+run demo-d445a-fl-t8 "${T}/p1.yaml"; rc=$?
+skipped="not rendered, no wait: deployment/upf deployment/prometheus deployment/grafana deployment/jaeger deployment/gnb deployment/ue"
+if [[ ${rc} == 0 ]] && grep -qx "\[log\] ${skipped}" "${T}/out" && waited nrf && waited amf && waited nef \
+  && ! waited upf && ! waited gnb && ! waited ue && ! waited ue-2 && ! grep -q 'not ready' "${T}/out"; then
+  ok "partial render: no wait on what it lacks, one line names them"
+else nok "partial render: rc ${rc}: $(cat "${T}/out")"; fi
+run demo-d445a-fl-t8 "${T}/demo-d445a-fl-t8.yaml"
+if grep -q 'not rendered' "${T}/out"; then nok "full render: logs a skipped wait"; else ok "full render: no skipped wait"; fi
 
 run demo-d445a-fl-t8 ""; rc=$?
 if [[ ${rc} == 0 ]] && grep -q '^\[warn\] no rendered manifest' "${T}/out" && ! waited nef && waited nrf; then
