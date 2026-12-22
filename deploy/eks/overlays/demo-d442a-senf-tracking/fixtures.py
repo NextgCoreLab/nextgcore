@@ -14,7 +14,10 @@ from a real run:
   - the UE's truth {"t_ms","x","y","z"}, one line per 1 s heartbeat round,
     and the AF's relayed copy of it;
   - senfd's `SEN2 capture to <path>` line (#2495) and its capture file;
-  - each gNB's nr-cli sen2-status reply.
+  - each gNB's nr-cli sen2-status reply (nextgsim's Status, JSON) and its log:
+    the first SEN2 setup fails (the NRF does not trust the gNB's JWK yet) and
+    recovers once scenario.sh has put the JWK in the NRF's trust store, as on
+    the first k8s run, so `last_error` holds that setup failure.
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -35,6 +38,34 @@ HERE = Path(__file__).resolve().parent
 T0_MS = 1_797_600_000_000
 WINDOW_S = 240
 CAPTURE = "/var/lib/nextgcore/sen2.jsonl"
+END_MS = T0_MS + 1000 * WINDOW_S
+SETUP_ERROR = ('setup: the NRF refused the access token request: status 400, '
+               'error Some("invalid_client")')
+
+
+def status(sene, sent):
+    """An nr-cli sen2-status reply, as the gNB prints it."""
+    return json.dumps({
+        "sene_id": sene, "state": "IDLE", "senf": None, "setups": 1,
+        "last_setup_ms": T0_MS - 5000, "report_period_ms": 1000, "reports_sent": sent,
+        "reports_failed": 0, "periods_skipped": 0, "consent_denied": 0, "detections_cut": 0,
+        "dropped_beyond_range": 0, "doppler_omitted": 0, "max_detections": 64,
+        "last_error": SETUP_ERROR, "d442a_bias_dropped": 0, "hints_ignored": 0,
+    }, indent=2) + "\n"
+
+
+def gnb_log_line(t, level, msg):
+    """One gNB log line as `kubectl logs --timestamps` gives it (ANSI and all)."""
+    return (f"2026-12-18T12:00:{t:02d}.000000000Z 2026-12-18T12:00:{t:02d}.000000Z "
+            f"\x1b[32m{level}\x1b[0m \x1b[2mnextgsim_gnb::sene\x1b[0m: {msg}\n")
+
+
+def gnb_log(sene):
+    """The gNB's first setup refused, then its recovery and setup."""
+    return (gnb_log_line(1, " INFO", f"SEN2 client started sene={sene}")
+            + gnb_log_line(2, " WARN", f"SEN2 setup failed sene={sene}: {SETUP_ERROR[7:]}")
+            + gnb_log_line(9, " INFO", f"SEN2 recovered sene={sene}")
+            + gnb_log_line(9, " INFO", f"SEN2 setup sene={sene} state=IDLE period_ms=1000"))
 
 
 def run(mode):
@@ -42,19 +73,22 @@ def run(mode):
     on = mode == "honest"
     w0 = T0_MS // 1000
     subs = [{"action": "subscribed", "role": "periodic", "sub": "1", "correlationId": "c-p",
-             "window": [w0, w0 + WINDOW_S]},
+             "window": [w0, w0 + WINDOW_S], "tMs": T0_MS},
             {"action": "subscribed", "role": "event", "sub": "2", "correlationId": "c-e",
-             "window": [w0, w0 + WINDOW_S]}]
+             "window": [w0, w0 + WINDOW_S], "tMs": T0_MS + 9}]
     truth = [{"t_ms": T0_MS + 1000 * s, "x": 15 + max(0, s - 20) if s < 110 else 105,
               "y": 0, "z": 30} for s in range(0, 130)]
     actions = list(subs)
     for b in range(0, len(truth), 10):
         n = min(10, len(truth) - b)
-        actions.append({"action": "assistance", "sub": "1", "n": n, "status": 204} if on else
+        t = T0_MS + 1000 * (b + n) + 2
+        actions.append({"action": "assistance", "sub": "1", "n": n, "status": 204, "tMs": t}
+                       if on else
                        {"action": "assistance", "sub": "1", "n": n, "status": 404,
-                        "cause": "RESOURCE_NOT_FOUND", "dropped": True})
+                        "cause": "RESOURCE_NOT_FOUND", "dropped": True, "tMs": t})
     actions.append({"action": "assistance-ended", "sent": len(truth) if on else 0,
-                    "dropped": 0 if on else len(truth), "malformed": 0, "outOfOrder": 0})
+                    "dropped": 0 if on else len(truth), "malformed": 0, "outOfOrder": 0,
+                    "tMs": END_MS + 1000})
     notes = []
     for i in range(WINDOW_S):
         notes.append({"kind": "report", "role": "periodic", "sub": "1", "correlationId": "c-p",
@@ -65,16 +99,16 @@ def run(mode):
                       "tMs": T0_MS + 1000 * WINDOW_S + 5,
                       "body": {"terminationCause": "SENSING_WINDOW_EXPIRED"}})
         actions.append({"action": "terminated", "role": role, "sub": sub,
-                        "cause": "SENSING_WINDOW_EXPIRED"})
+                        "cause": "SENSING_WINDOW_EXPIRED", "tMs": END_MS + 5})
     senf_log = ("2026-12-18T12:00:00.000000000Z INFO SENF registered with NRF (nfType SENF, id=x)\n"
                 + (f"2026-12-18T12:00:00.000000000Z INFO SEN2 capture to {CAPTURE}\n" if on else
                    f"2026-12-18T12:00:00.000000000Z WARN senf.sen2.capture_path {CAPTURE} ignored: "
                    "the SEN2 capture belongs to demo d442a-senf-tracking\n"))
-    status = "state: ACTIVE\nreports_sent: 118\nlast_error:\n" if on else ""
     return {"exit": "0\n", "actions": actions, "notes": notes, "truth": truth,
             "truth_af": copy.deepcopy(truth), "senf_log": senf_log,
             "sen2": [{"endpoint": "reports", "request": {}}] * (5 if on else 0),
-            "status": {"west": status, "east": status}}
+            "status": {g: status(g, 118) if on else "" for g in ("west", "east")},
+            "gnb_log": {g: gnb_log(g) if on else "" for g in ("west", "east")}}
 
 
 def lines(rows):
@@ -93,6 +127,8 @@ def write(d, f):
     (d / "sen2" / "sen2.jsonl").write_text(lines(f["sen2"]))
     for g, t in f["status"].items():
         (d / f"sen2-status-{g}.txt").write_text(t)
+    for g, t in f["gnb_log"].items():
+        (d / f"gnb-{g}.log").write_text(t)
 
 
 # --- the faults --------------------------------------------------------------------
@@ -160,6 +196,58 @@ def partial_line(f):
     f["truth_af_raw"] = raw + '{"t_ms": 1797600130000, "x": 10'
 
 
+def no_sp_window(f):
+    for a in f["actions"]:
+        if a["action"] == "subscribed" and a["role"] == "periodic":
+            del a["window"]
+
+
+def ue_past_window(f):
+    # the UE writes on after the relay stops: past the window's end only
+    f["truth"] += [{"t_ms": END_MS + 1 + 1000 * i, "x": 105, "y": 0, "z": 30} for i in range(3)]
+
+
+def ue_at_window_end(f):
+    # a point at the window's end itself is one the AF needed
+    f["truth"].append({"t_ms": END_MS, "x": 105, "y": 0, "z": 30})
+
+
+def af_copy_differs(f):
+    f["truth_af"][50]["x"] += 1
+
+
+def late_post(f, dt_ms, cause="SUBSCRIPTION_NOT_FOUND", sub="1", dropped=1):
+    """An assistance POST refused 404 at END_MS + dt_ms, before the feed ends."""
+    i = next(i for i, a in enumerate(f["actions"]) if a["action"] == "assistance-ended")
+    f["actions"].insert(i, {"action": "assistance", "sub": sub, "n": 1, "status": 404,
+                            "cause": cause, "dropped": True, "tMs": END_MS + dt_ms})
+    f["actions"][i + 1]["dropped"] = dropped
+
+
+def late_404(f):
+    late_post(f, 98)
+
+
+def late_404_at_end(f):
+    late_post(f, 0)
+
+
+def late_404_in_window(f):
+    late_post(f, -1)
+
+
+def late_other_cause(f):
+    late_post(f, 98, cause="RESOURCE_NOT_FOUND")
+
+
+def late_other_sub(f):
+    late_post(f, 98, sub="2")
+
+
+def late_drop_mismatch(f):
+    late_post(f, 98, dropped=2)
+
+
 def assistance_refused(f):
     a = next(a for a in f["actions"] if a["action"] == "assistance")
     a.update(status=403, cause="AF_NOT_ALLOWED", dropped=True)
@@ -178,12 +266,54 @@ def capture_not_opened(f):
     f["senf_log"] = f["senf_log"].replace("SEN2 capture to", "SEN2 capture TO")
 
 
+def set_status(f, g, **kv):
+    s = json.loads(f["status"][g])
+    s.update(kv)
+    f["status"][g] = json.dumps(s)
+
+
 def east_error(f):
-    f["status"]["east"] = "state: ACTIVE\nreports_sent: 40\nlast_error: token refused by the NRF\n"
+    # failing and never recovered
+    f["gnb_log"]["east"] = "".join(l + "\n" for l in f["gnb_log"]["east"].splitlines()
+                                   if "recovered" not in l)
+
+
+def east_failed_again(f):
+    # recovered, then a new spell: a report refused after the recovery
+    f["gnb_log"]["east"] += gnb_log_line(30, " WARN", "SEN2 report failed sene=east: 500")
+
+
+def east_other_recovered(f):
+    # the recovery in east's log is another SenE's
+    f["gnb_log"]["east"] = f["gnb_log"]["east"].replace("recovered sene=east", "recovered sene=west")
+
+
+def west_no_log(f):
+    # a last error and no log to show the recovery
+    f["gnb_log"]["west"] = ""
 
 
 def west_silent(f):
-    f["status"]["west"] = "state: IDLE\nreports_sent: 0\nlast_error:\n"
+    set_status(f, "west", reports_sent=0)
+
+
+def west_report_failed(f):
+    set_status(f, "west", reports_failed=2)
+
+
+def west_no_setup(f):
+    set_status(f, "west", setups=0)
+
+
+def west_never_failed(f):
+    # no failure at all, and no log needed
+    set_status(f, "west", last_error=None)
+    f["gnb_log"]["west"] = ""
+
+
+def west_text_status(f):
+    # the text form an older nr-cli never printed: unreadable
+    f["status"]["west"] = "state: IDLE\nreports_sent: 118\nlast_error:\n"
 
 
 # (arm, fault, the check that must fail; None: a positive control, all pass)
@@ -198,12 +328,30 @@ CONTROLS = [
     ("honest", gap_at_max, None),
     ("honest", not_rising, "relay_integrity"),
     ("honest", partial_line, "relay_integrity"),
+    ("honest", no_sp_window, "relay_integrity"),
+    ("honest", ue_past_window, None),
+    ("honest", ue_at_window_end, "relay_integrity"),
+    ("honest", af_copy_differs, "relay_integrity"),
     ("honest", assistance_refused, "assistance_accepted"),
     ("honest", assistance_malformed, "assistance_accepted"),
+    ("honest", late_404, None),
+    ("honest", late_404_at_end, None),
+    ("honest", late_404_in_window, "assistance_accepted"),
+    ("honest", late_other_cause, "assistance_accepted"),
+    ("honest", late_other_sub, "assistance_accepted"),
+    ("honest", late_drop_mismatch, "assistance_accepted"),
     ("honest", no_capture, "sen2_capture"),
     ("honest", capture_not_opened, "sen2_capture"),
     ("honest", east_error, "gnb_sen2_status"),
+    ("honest", east_failed_again, "gnb_sen2_status"),
+    ("honest", east_other_recovered, "gnb_sen2_status"),
+    ("honest", west_no_log, "gnb_sen2_status"),
     ("honest", west_silent, "gnb_sen2_status"),
+    ("honest", west_report_failed, "gnb_sen2_status"),
+    ("honest", west_no_setup, "gnb_sen2_status"),
+    ("honest", west_never_failed, None),
+    ("honest", west_text_status, "gnb_sen2_status"),
+    ("off", ue_past_window, None),
     ("off", set_exit, "af_exit"),
     ("off", gap_over, "relay_integrity"),
 ]

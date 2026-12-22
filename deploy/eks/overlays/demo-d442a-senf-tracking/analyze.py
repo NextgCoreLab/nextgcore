@@ -18,13 +18,22 @@ Every arm:
   af_subscribed    exactly two subscriptions, one S-P (periodic), one S-E (event);
   af_terminated    each ended by senfd's termination at the window's end;
   sp_period        S-P reports at the subscribed 1 s, their reportIds consecutive;
-  relay_integrity  the AF's truth copy has the UE's line count, its t_ms rising
+  relay_integrity  the AF's truth copy is a prefix of the UE's log holding
+                   every UE point up to the S-P window's end (the UE writes
+                   on past it, after the relay stops), its t_ms rising
                    strictly with no gap over TRUTH_GAP_MAX_MS.
 Honest (the demo on):
   assistance_accepted   every assistance POST accepted (2xx), none dropped,
-                        no malformed or out-of-order truth line;
+                        no malformed or out-of-order truth line; a POST that
+                        senfd refused 404 SUBSCRIPTION_NOT_FOUND at or after
+                        the S-P window's end (in flight when the window
+                        ended) is late, not dropped, and the AF's drop count
+                        must equal its points;
   sen2_capture     senfd opened its SEN2 capture and scenario.sh collected it;
-  gnb_sen2_status  each gNB sent SEN2 reports and holds no last error.
+  gnb_sen2_status  each gNB's nr-cli sen2-status (JSON): reports sent, none
+                   failed, a setup done, and no failure the gNB's log does not
+                   show it recovered from (the first setup fails until
+                   scenario.sh puts the gNB's JWK in the NRF's trust store).
 """
 
 import json
@@ -73,6 +82,16 @@ def truth_lines(path):
 
 def text(path):
     return path.read_text() if path.exists() else ""
+
+
+def sp_window_end_ms(run):
+    """The S-P subscription's window end in Unix ms, None without one (a
+    helper, not a check: test-scenario.sh sweeps every `def <name>(r):`)."""
+    sub = next((s for s in run.acts("subscribed") if s.get("role") == "periodic"), None)
+    w = (sub or {}).get("window")
+    if not (isinstance(w, list) and len(w) == 2 and all(isinstance(x, int) for x in w)):
+        return None
+    return w[1] * 1000
 
 
 class Run:
@@ -135,6 +154,9 @@ def relay_integrity(r):
     ue, af = len(r.truth), len(r.truth_af)
     if ue == 0:
         return False, "the UE wrote no truth"
+    end = sp_window_end_ms(r)
+    if end is None:
+        return False, "no S-P window to judge the relay by"
     if r.truth_af_text and not r.truth_af_text.endswith("\n"):
         return False, "the AF's copy ends in a partial line"
     if r.truth_bad or r.truth_af_bad:
@@ -144,22 +166,43 @@ def relay_integrity(r):
         return False, "a truth line without an integer t_ms"
     bad = [(a, b) for a, b in zip(ts, ts[1:]) if b <= a]
     gap = max((b - a for a, b in zip(ts, ts[1:])), default=0)
-    ok = ue == af and not bad and gap <= TRUTH_GAP_MAX_MS
-    return ok, (f"UE {ue} lines, AF {af}, largest gap {gap} ms (max {TRUTH_GAP_MAX_MS}), "
-                f"{len(bad)} not rising")
+    # The UE writes truth until teardown and scenario.sh reads its log after
+    # the relay stops: the AF's copy is the UE's log cut short, and only the
+    # points past the window's end may be missing from it.
+    prefix = r.truth[:af] == r.truth_af
+    missing = [p for p in r.truth[af:]
+               if not (isinstance(p.get("t_ms"), int) and p["t_ms"] > end)]
+    ok = prefix and not missing and not bad and gap <= TRUTH_GAP_MAX_MS
+    return ok, (f"UE {ue} lines, AF {af} ({'a prefix of' if prefix else 'NOT a prefix of'} "
+                f"the UE's), {len(missing)} UE line(s) by the window end missing, "
+                f"largest gap {gap} ms (max {TRUTH_GAP_MAX_MS}), {len(bad)} not rising")
 
 
 # --- honest ------------------------------------------------------------------------
 
+def late_refusal(a, sp_sub, end_ms):
+    """A POST senfd refused because it had already ended the S-P window: the
+    POST was in flight when the window ended, and its points are past need."""
+    t = a.get("tMs")
+    return (end_ms is not None and a.get("sub") == sp_sub and a.get("status") == 404
+            and a.get("cause") == "SUBSCRIPTION_NOT_FOUND" and isinstance(t, int) and t >= end_ms)
+
+
 def assistance_accepted(r):
     posts = r.acts("assistance")
-    bad = [a for a in posts if a.get("dropped") or not 200 <= int(a.get("status", 0)) < 300]
+    sp_sub = next((s.get("sub") for s in r.acts("subscribed") if s.get("role") == "periodic"),
+                  None)
+    end_ms = sp_window_end_ms(r)
+    late = [a for a in posts if late_refusal(a, sp_sub, end_ms)]
+    late_n = sum(a.get("n", 0) for a in late)
+    bad = [a for a in posts if not late_refusal(a, sp_sub, end_ms)
+           and (a.get("dropped") or not 200 <= int(a.get("status", 0)) < 300)]
     end = (r.acts("assistance-ended") or [{}])[-1]
-    ok = (posts and not bad and end.get("sent", 0) > 0 and end.get("dropped") == 0
+    ok = (posts and not bad and end.get("sent", 0) > 0 and end.get("dropped") == late_n
           and end.get("malformed") == 0 and end.get("outOfOrder") == 0)
-    return ok, (f"{len(posts)} POSTs, {len(bad)} refused, sent {end.get('sent')}, "
-                f"dropped {end.get('dropped')}, malformed {end.get('malformed')}, "
-                f"out of order {end.get('outOfOrder')}")
+    return ok, (f"{len(posts)} POSTs, {len(bad)} refused, {len(late)} late ({late_n} point(s) "
+                f"after the window end), sent {end.get('sent')}, dropped {end.get('dropped')}, "
+                f"malformed {end.get('malformed')}, out of order {end.get('outOfOrder')}")
 
 
 def sen2_capture(r):
@@ -168,20 +211,50 @@ def sen2_capture(r):
     return opened and n > 0, f"opened {opened}, {n} captured lines"
 
 
-def status_fields(t):
-    """`key: value` or `key=value` pairs of an nr-cli sen2-status reply."""
-    return {k: v.strip() for k, v in re.findall(r"(?m)^\s*([a-z_]+)\s*[:=]\s*(.*?)\s*$", t)}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def sen2_status(t):
+    """An nr-cli sen2-status reply: the gNB's Status as a JSON object (nextgsim
+    nextgsim-gnb src/sene/mod.rs); None when it is not one."""
+    try:
+        v = json.loads(t)
+    except json.JSONDecodeError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def recovered(log, sene):
+    """Whether the gNB's last failing SEN2 spell ended. The gNB WARNs
+    `SEN2 <what> failed sene=<id>: ...` once when a spell starts and INFOs
+    `SEN2 recovered sene=<id>` when it ends; `last_error` is never cleared."""
+    fail = re.compile(rf"\bSEN2 \S+ failed sene={re.escape(sene)}:")
+    rec = re.compile(rf"\bSEN2 recovered sene={re.escape(sene)}\s*$")
+    last_fail = last_rec = -1
+    for i, line in enumerate(ANSI.sub("", log).splitlines()):
+        if fail.search(line):
+            last_fail = i
+        elif rec.search(line):
+            last_rec = i
+    return last_fail < last_rec
 
 
 def gnb_sen2_status(r):
     out, ok = [], True
     for g in ("west", "east"):
-        f = status_fields(text(r.d / f"sen2-status-{g}.txt"))
-        sent = f.get("reports_sent", "")
-        err = f.get("last_error", "").strip("'\"")
-        good = sent.isdigit() and int(sent) > 0 and err in ("", "-", "none", "null", "~")
+        s = sen2_status(text(r.d / f"sen2-status-{g}.txt"))
+        if s is None:
+            ok = False
+            out.append(f"{g} sen2-status unreadable (not a JSON object)")
+            continue
+        sent, failed, setups = s.get("reports_sent"), s.get("reports_failed"), s.get("setups")
+        err = s.get("last_error")
+        counts = all(isinstance(v, int) for v in (sent, failed, setups))
+        settled = err is None or recovered(text(r.d / f"gnb-{g}.log"), s.get("sene_id") or g)
+        good = counts and sent > 0 and failed == 0 and setups >= 1 and settled
         ok &= good
-        out.append(f"{g} reports_sent={sent or '?'} last_error={err or '-'}")
+        out.append(f"{g} reports_sent={sent} reports_failed={failed} setups={setups} "
+                   f"last_error={'-' if err is None else ('recovered' if settled else 'NOT recovered')}")
     return ok, ", ".join(out)
 
 
