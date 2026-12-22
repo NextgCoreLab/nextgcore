@@ -50,7 +50,7 @@
 #      with the demo off.
 #   8. senf-restart's harness: d442a_east_mode sets only biased and
 #      overconfident on gnb-east (never senf-restart); run.json carries the
-#      restart facts (controls: a fact overwriting the arm, a malformed one);
+#      restart facts (controls: a fact overwriting the UE's start, a malformed one);
 #      against a stub kubectl, d442a_senf_restart signals PID 1 in the senf
 #      container and returns once it has restarted once and is Ready, with
 #      restart_ms set (controls: a container that never restarts, one that
@@ -502,7 +502,7 @@ assert r["arm"] == "senf-restart" and r["senf_restart_count"] == 1 and r["restar
 print("run.json: arm %s, senf_restart_count %s, restart_ms %s" % (r["arm"], r["senf_restart_count"], r["restart_ms"]))' "${T}/run-f.json"
   }
   expect pass "run.json facts (senf-restart)" run_json_facts senf_restart_count=1 restart_ms=1797595255000
-  expect fail "run.json control: a fact overwriting the arm" run_json_facts senf_restart_count=1 restart_ms=1797595255000 arm=story
+  expect fail "run.json control: a fact overwriting the UE's start" run_json_facts senf_restart_count=1 restart_ms=1797595255000 ue_up_ms=0
   expect fail "run.json control: a malformed fact" run_json_facts senf_restart_count=1 restart_ms=1797595255000 restart_ms
 else
   nok "no deployed gNB configs from section 7: run.json facts unchecked"
