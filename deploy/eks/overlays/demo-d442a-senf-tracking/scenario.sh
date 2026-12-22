@@ -63,9 +63,10 @@
 #      within SENF_RESTART_WAIT_S, its time restart_ms in run.json. senfd keeps
 #      no track and no SEN2 session across the restart, so each gNB's next
 #      report meets 409 SETUP_REQUIRED and sets up again; it also keeps its
-#      Nsenf subscriptions in memory, so the AF's end in the window is lost
-#      (analyze.py SKIPs the checks that lose them, the scorer reports the
-#      notifies after the restart as a fact);
+#      Nsenf subscriptions in memory, so the AF's assistance meets 404
+#      SUBSCRIPTION_NOT_FOUND and the AF creates both again (nextgcore#2543;
+#      analyze.py judges the new subscriptions, the scorer wants a
+#      truth-associated track in each of senfd's lives);
 #   7. the artefacts (the UE's truth, the AF's copy and its /out, senfd's SEN2
 #      capture and /metrics, each gNB's deployed config and sen2-status, every
 #      log, both of senfd's lives in senf.log, run.json), the AF released and

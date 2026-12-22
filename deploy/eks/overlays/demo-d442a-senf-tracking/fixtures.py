@@ -28,7 +28,12 @@ record, which names the cluster's namespace. The parts:
     each gNB's refused report (connection refused), its recovery and its
     setup again; each gNB's sen2-status (setups 2, the failed reports, the
     409 as last_error); run.json's restart_ms and senf_restart_count. The
-    namespace in the refused authority is the overlay's nextg-system.
+    namespace in the refused authority is the overlay's nextg-system. The
+    AF's side: the lost S-P's POST that failed in transport and its POST
+    that met 404 SUBSCRIPTION_NOT_FOUND (real-run/restart/af.jsonl), then
+    nextgcore#2543's re-subscribe records (its source's shapes: no run has
+    them yet), the reports and assistance under the new S-P and its
+    terminations.
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -136,14 +141,81 @@ RESTART_AT = "2026-12-22T09:19:50"
 RESETUP_AT = "2026-12-22T09:20"
 
 
+# The AF's side of the restart, on the AF's clock (T0_MS): senfd is down from
+# T0 + 55 s; the AF's POST at T0 + 60 s fails in transport and the one at
+# T0 + 70 s meets 404 SUBSCRIPTION_NOT_FOUND (the real run's two records,
+# real-run/restart/af.jsonl); it re-subscribes 2 s later (nextgcore#2543's
+# records: no real run has them yet), and the new S-P reports from T0 + 73 s.
+REAL_RESTART_ACTIONS = real_rows("restart/af.jsonl")
+# nextgcore#2543's re-subscribe records, as nsenf_af_probe writes them (its
+# Resubscriber); no run has made them yet, so they are the source's shapes.
+SOURCE_RESTART_ACTIONS = [
+    {"action": "resubscribe", "attempt": 1, "lost": "1", "cause": "SUBSCRIPTION_NOT_FOUND",
+     "tMs": 0},
+    {"action": "resubscribe-delete", "role": "event", "sub": "2", "status": "404", "tMs": 0},
+    {"action": "subscribed", "role": "periodic", "sub": "3", "correlationId": "c",
+     "window": [0, 1], "resubscribe": 1, "tMs": 0},
+]
+AF_DOWN_MS = T0_MS + 55_000
+AF_RESUB_MS = T0_MS + 72_002
+AF_BACK_MS = T0_MS + 73_000
+NEW_SUB = {"periodic": "3", "event": "4"}
+
+
+def af_restarted(f):
+    """The AF's records of a senfd restart: the lost S-P's failed POSTs, one
+    re-subscribe making S-P 3 and S-E 4, the reports under each S-P, and the
+    terminations of the new ones."""
+    old = {"1": NEW_SUB["periodic"], "2": NEW_SUB["event"]}
+    actions, dropped = [], 0
+    for a in f["actions"]:
+        t = a.get("tMs", 0)
+        if a["action"] == "assistance" and AF_DOWN_MS < t < AF_RESUB_MS:
+            # the last before the re-subscribe met the 404, the earlier failed
+            # in transport
+            snf = t > AF_RESUB_MS - 5000
+            row = copy.deepcopy(next(r for r in REAL_RESTART_ACTIONS if ("error" in r) != snf))
+            row.update(sub="1", n=a["n"], tMs=t)
+            dropped += a["n"]
+            a = row
+        elif a["action"] == "assistance" and t > AF_RESUB_MS:
+            a["sub"] = NEW_SUB["periodic"]
+        elif a["action"] == "terminated":
+            a["sub"] = old[a["sub"]]
+        elif a["action"] == "assistance-ended":
+            a.update(sent=a["sent"] - dropped, dropped=a["dropped"] + dropped)
+        actions.append(a)
+    first = {a["role"]: a for a in f["actions"] if a["action"] == "subscribed"}
+    actions += [
+        like(SOURCE_RESTART_ACTIONS, {"action": "resubscribe"}, tMs=AF_RESUB_MS),
+        like(SOURCE_RESTART_ACTIONS, {"action": "resubscribe-delete"}, tMs=AF_RESUB_MS + 3),
+    ] + [like(SOURCE_RESTART_ACTIONS, {"action": "subscribed"}, role=role, sub=NEW_SUB[role],
+              correlationId=first[role]["correlationId"], window=first[role]["window"],
+              tMs=AF_RESUB_MS + 5 + i)
+         for i, role in enumerate(("periodic", "event"))]
+    f["actions"] = sorted(actions, key=lambda a: a.get("tMs", 0))
+    notes, k = [], 0
+    for n in f["notes"]:
+        if n["kind"] == "report" and AF_DOWN_MS < n["tMs"] < AF_BACK_MS:
+            continue
+        if n["kind"] == "report" and n["tMs"] > AF_BACK_MS:
+            n["sub"], n["body"]["reportId"], k = NEW_SUB["periodic"], k, k + 1
+        elif n["kind"] == "termination":
+            n["sub"] = old[n["sub"]]
+        notes.append(n)
+    f["notes"] = notes
+
+
 def restarted(f):
     """The senf-restart arm on a passing honest run: the real restart's
-    lines appended to each log, its sen2-status replies and its facts."""
+    lines appended to each log, its sen2-status replies and its facts, and
+    the AF's records of it."""
     f["senf_log"] += REAL_RESTART_SENF
     for g in ("west", "east"):
         f["gnb_log"][g] += (REAL_RESTART / f"gnb-{g}.log").read_text()
         f["status"][g] = (REAL_RESTART / f"sen2-status-{g}.txt").read_text()
     f["facts"] = json.loads((REAL_RESTART / "run-facts.json").read_text())
+    af_restarted(f)
     return f
 
 
@@ -456,6 +528,81 @@ def crash_quiet_first_life(f):
     f["senf_log"] = "".join(out)
 
 
+def no_resubscribe(f):
+    f["actions"] = [a for a in f["actions"] if a["action"] != "resubscribe"]
+
+
+def resubscribe_refused(f):
+    f["actions"].append({"action": "resubscribe-refused", "role": "event", "status": "403",
+                         "cause": "SUBSCRIPTION_NOT_ALLOWED", "attempt": 1,
+                         "tMs": AF_RESUB_MS + 9})
+
+
+def two_attempts(f):
+    f["actions"].append({"action": "resubscribe", "attempt": 2, "lost": "1",
+                         "cause": "SUBSCRIPTION_NOT_FOUND", "tMs": AF_RESUB_MS + 4000})
+
+
+def event_not_resubscribed(f):
+    f["actions"] = [a for a in f["actions"]
+                    if not (a["action"] == "subscribed" and a.get("resubscribe")
+                            and a["role"] == "event")]
+
+
+def resubscribed_same_id(f):
+    for a in f["actions"]:
+        if a["action"] == "subscribed" and a.get("resubscribe") and a["role"] == "periodic":
+            a["sub"] = "1"
+
+
+def old_sub_terminated(f):
+    for a in f["actions"]:
+        if a["action"] == "terminated" and a["role"] == "periodic":
+            a["sub"] = "1"
+
+
+def reports_one_life(f):
+    for n in notes_of(f, "report", "periodic"):
+        n["sub"] = "1"
+
+
+def outage(f, ms):
+    """The new S-P's first report `ms` after the first S-P's last."""
+    reps = notes_of(f, "report", "periodic")
+    last = max(n["tMs"] for n in reps if n["sub"] == "1")
+    f["notes"] = [n for n in f["notes"] if not (n in reps and n["sub"] != "1"
+                                                and n["tMs"] < last + ms)]
+
+
+def outage_over(f):
+    outage(f, 46_000)
+
+
+def outage_at_max(f):
+    outage(f, 45_000)
+
+
+def new_sp_refused(f):
+    a = next(a for a in f["actions"] if a["action"] == "assistance" and a["sub"] == "3")
+    a.update(status=404, cause="SUBSCRIPTION_NOT_FOUND", dropped=True)
+
+
+def lost_after_resubscribe(f):
+    a = next(a for a in f["actions"] if a["action"] == "assistance" and a["sub"] == "3")
+    a.update(sub="1", status=404, cause="SUBSCRIPTION_NOT_FOUND", dropped=True)
+
+
+def nothing_to_new_sp(f):
+    for a in f["actions"]:
+        if a["action"] == "assistance" and a.get("sub") == "3":
+            a["sub"] = "1"
+
+
+def honest_resubscribed(f):
+    f["actions"].append({"action": "resubscribe", "attempt": 1, "lost": "1",
+                         "cause": "SUBSCRIPTION_NOT_FOUND", "tMs": T0_MS + 72_002})
+
+
 def honest_report_refused(f):
     # the restart's real refusal and recovery on the honest arm, which has no
     # restart
@@ -527,6 +674,7 @@ CONTROLS = [
     ("honest", west_never_failed, None),
     ("honest", west_text_status, "gnb_sen2_status"),
     ("honest", honest_report_refused, "gnb_sen2_status"),
+    ("honest", honest_resubscribed, "af_subscribed"),
     ("off", ue_past_window, None),
     ("off", set_exit, "af_exit"),
     ("off", gap_over, "relay_integrity"),
@@ -536,11 +684,23 @@ CONTROLS = [
     ("senf-restart", one_start_line, "senf_restarted"),
     ("senf-restart", east_not_set_up_again, "sen2_set_up_again"),
     ("senf-restart", west_set_up_before_restart, "sen2_set_up_again"),
-    # what the restart ends is SKIPped; the rest still holds
-    ("senf-restart", set_exit, None),
-    ("senf-restart", drop_termination, None),
-    ("senf-restart", halve_reports, None),
-    ("senf-restart", assistance_refused, None),
+    # the AF's checks judge the re-created subscriptions
+    ("senf-restart", set_exit, "af_exit"),
+    ("senf-restart", drop_termination, "af_terminated"),
+    ("senf-restart", halve_reports, "sp_period"),
+    ("senf-restart", assistance_refused, "assistance_accepted"),
+    ("senf-restart", no_resubscribe, "af_subscribed"),
+    ("senf-restart", resubscribe_refused, "af_subscribed"),
+    ("senf-restart", two_attempts, "af_subscribed"),
+    ("senf-restart", event_not_resubscribed, "af_subscribed"),
+    ("senf-restart", resubscribed_same_id, "af_subscribed"),
+    ("senf-restart", old_sub_terminated, "af_terminated"),
+    ("senf-restart", reports_one_life, "sp_period"),
+    ("senf-restart", outage_over, "sp_period"),
+    ("senf-restart", outage_at_max, None),
+    ("senf-restart", new_sp_refused, "assistance_accepted"),
+    ("senf-restart", lost_after_resubscribe, "assistance_accepted"),
+    ("senf-restart", nothing_to_new_sp, "assistance_accepted"),
     ("senf-restart", gap_over, "relay_integrity"),
     ("senf-restart", no_capture, "sen2_capture"),
     ("senf-restart", failure_after_resetup, "gnb_sen2_status"),
@@ -562,7 +722,8 @@ def parity(f):
     and Notify has the keys of a real one of its kind, each truth line the
     real keys, each status the real reply's keys."""
     out = []
-    for rows, real, kind in ((f["actions"], REAL_ACTIONS, "action"),
+    for rows, real, kind in ((f["actions"], REAL_ACTIONS + REAL_RESTART_ACTIONS
+                              + SOURCE_RESTART_ACTIONS, "action"),
                              (f["notes"], REAL_NOTES, "kind")):
         for r in rows:
             shapes = {keys(x) for x in real if x.get(kind) == r.get(kind)}

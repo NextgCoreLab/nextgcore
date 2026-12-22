@@ -248,9 +248,12 @@ CONTROLS = [
     ("hints", "consent-off", consent_on, "variant_applied"),
     ("hints", "senf-restart", one_life, "variant_applied"),
     ("hints", "senf-restart", no_restart_ms, "variant_applied"),
-    # D442A's checks still run, but for what a senfd restart ends.
+    # D442A's checks run on every arm; on senf-restart they judge the AF's
+    # re-created subscriptions (nextgcore#2543).
     ("hints", "none", af_exit_failed, "af_exit"),
-    ("hints", "senf-restart", af_exit_failed, None),
+    ("hints", "senf-restart", af_exit_failed, "af_exit"),
+    ("hints", "senf-restart", c8.no_resubscribe, "af_subscribed"),
+    ("hints", "senf-restart", c8.reports_one_life, "sp_period"),
     ("off", "none", c8.gap_over, "relay_integrity"),
     ("hints", "senf-restart", c8.gap_over, "relay_integrity"),
 ]
@@ -272,9 +275,7 @@ def self_test():
             d = Path(tmp) / f"pass-{mode}-{variant}"
             write(d, run(mode, variant))
             rc, failed, skipped, out = analyze(d, mode, variant)
-            want_skips = {"af_exit", "af_terminated", "sp_period", "assistance_accepted"} \
-                if variant == "senf-restart" else set()
-            if rc != 0 or skipped != want_skips:
+            if rc != 0 or skipped:
                 bad += 1
                 print(f"FAIL passing {mode}/{variant} fixture: rc {rc}, skipped {sorted(skipped)}\n{out}")
             else:

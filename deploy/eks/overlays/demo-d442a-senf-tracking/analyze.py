@@ -10,14 +10,17 @@ prediction validation, the S-E area events, the gNBs' Echo and frame,
 privacy, and the off arm's 404s and ignored capture. This file checks only
 what the k8s run itself adds: the AF Job, the truth relay between two pods,
 and the files scenario.sh collects. It reads the same run directory, prints
-one PASS, FAIL or SKIP line per check, and exits 0 when none fails, 1 when one
+one PASS or FAIL line per check, and exits 0 when none fails, 1 when one
 does, 2 on a usage error. A variant needs honest; none is the default.
 
 Every arm:
   af_exit          the AF (nsenf_af_probe) exited 0 (its /out/exit, af-exit);
-  af_subscribed    exactly two subscriptions, one S-P (periodic), one S-E (event);
-  af_terminated    each ended by senfd's termination at the window's end;
-  sp_period        S-P reports at the subscribed 1 s, their reportIds consecutive;
+  af_subscribed    exactly two subscriptions, one S-P (periodic), one S-E (event),
+                   and no re-subscribe (on senf-restart, see below);
+  af_terminated    each current subscription (the last per role) ended by
+                   senfd's termination at the window's end;
+  sp_period        S-P reports at the subscribed 1 s, their reportIds consecutive
+                   (on senf-restart, within each subscription);
   relay_integrity  the AF's truth copy is a prefix of the UE's log holding
                    every UE point up to the S-P window's end (the UE writes
                    on past it, after the relay stops), its t_ms rising
@@ -28,7 +31,11 @@ Honest (the demo on):
                         senfd refused 404 SUBSCRIPTION_NOT_FOUND at or after
                         the S-P window's end (in flight when the window
                         ended) is late, not dropped, and the AF's drop count
-                        must equal its points;
+                        must equal its points. On senf-restart, a POST to the
+                        lost S-P that failed in transport or met 404
+                        SUBSCRIPTION_NOT_FOUND by the AF's re-subscribe is
+                        the restart's, not dropped, and some POST to the new
+                        S-P was accepted;
   sen2_capture     senfd opened its SEN2 capture and scenario.sh collected it;
   gnb_sen2_status  each gNB's nr-cli sen2-status (JSON): reports sent, none
                    failed, a setup done, and no failure the gNB's log does not
@@ -50,10 +57,13 @@ track before and after):
                      SEN2 session, so the gNB's next report meets 409
                      SETUP_REQUIRED and it sets up again. Both stamps are the
                      cluster's (kubectl --timestamps), not the harness's.
-  af_exit, af_terminated, sp_period and assistance_accepted are SKIPped:
-  senfd keeps its Nsenf subscriptions in memory, so the restart ends the
-  AF's S-P reports, its termination and its assistance (as D442S's
-  senf-restart, ../demo-d442s-sense-to-connect/analyze.py).
+  senfd keeps its Nsenf subscriptions in memory, so the restart loses them,
+  and the AF re-creates them (nextgcore#2543). af_subscribed then wants
+  exactly one re-subscribe (attempt 1, for the first S-P, cause
+  SUBSCRIPTION_NOT_FOUND, none refused) that created a new S-P and S-E;
+  sp_period wants two runs of reports, the first S-P's then the new one's,
+  apart by at most RESTART_OUTAGE_MAX_MS, and counts the window less that
+  gap; af_exit and af_terminated judge the new subscriptions like any.
 """
 
 import datetime as dt
@@ -72,6 +82,10 @@ SP_PERIOD_MS = 1000
 SP_PERIOD_TOLERANCE_MS = 150
 # The share of the window's reports that must arrive.
 SP_MIN_SHARE = 0.9
+# senf-restart: the longest gap between the first S-P's last report and the
+# new S-P's first (the restart, the AF's first 404 and its 2 s settle; the
+# first k8s run met its first 404 12.8 s after senfd's second start).
+RESTART_OUTAGE_MAX_MS = 45000
 CAPTURE_PATH = "/var/lib/nextgcore/sen2.jsonl"
 MODES = ("honest", "off")
 VARIANTS = ("none", "biased", "overconfident", "senf-restart")
@@ -121,6 +135,18 @@ def sp_window_end_ms(run):
     return w[1] * 1000
 
 
+def current_subs(run):
+    """{role: the sub of its last `subscribed` record}: the first one's, or
+    the one a re-subscribe created (a helper, not a check)."""
+    return {s.get("role"): s.get("sub") for s in run.acts("subscribed")}
+
+
+def first_sp_sub(run):
+    """The first S-P subscription's id (a helper, not a check)."""
+    return next((s.get("sub") for s in run.acts("subscribed")
+                 if s.get("role") == "periodic" and "resubscribe" not in s), None)
+
+
 def stamped(log):
     """[(ms, line)] of a log's `kubectl logs --timestamps` lines (RFC 3339,
     UTC); an unstamped line is left out."""
@@ -162,13 +188,30 @@ def af_exit(r):
 
 def af_subscribed(r):
     subs = r.acts("subscribed")
-    roles = sorted(s.get("role") for s in subs)
-    ok = roles == ["event", "periodic"] and len({s.get("sub") for s in subs}) == 2
-    return ok, f"{len(subs)} subscribed, roles {roles}"
+    first = [s for s in subs if "resubscribe" not in s]
+    again = [s for s in subs if "resubscribe" in s]
+    attempts, refused = r.acts("resubscribe"), r.acts("resubscribe-refused")
+    roles = sorted(s.get("role") for s in first)
+    ok = roles == ["event", "periodic"] and len({s.get("sub") for s in first}) == 2
+    detail = f"{len(first)} subscribed, roles {roles}"
+    if getattr(r, "variant", "none") != "senf-restart":
+        return (ok and not again and not attempts and not refused,
+                detail + f", {len(attempts)} re-subscribe(s), {len(again)} re-subscribed")
+    again_roles = sorted(s.get("role") for s in again)
+    fresh = {s.get("sub") for s in again}
+    one = attempts[0] if len(attempts) == 1 else {}
+    ok = (ok and one.get("attempt") == 1 and one.get("lost") == first_sp_sub(r)
+          and one.get("cause") == "SUBSCRIPTION_NOT_FOUND" and not refused
+          and again_roles == ["event", "periodic"] and len(fresh) == 2
+          and all(s.get("resubscribe") == 1 for s in again)
+          and not fresh & {s.get("sub") for s in first})
+    return ok, (detail + f"; {len(attempts)} re-subscribe(s), lost {one.get('lost')} "
+                f"({one.get('cause')}), re-subscribed roles {again_roles}, "
+                f"{len(refused)} refused")
 
 
 def af_terminated(r):
-    subs = {s.get("sub") for s in r.acts("subscribed")}
+    subs = set(current_subs(r).values())
     ended = [t.get("sub") for t in r.acts("terminated")]
     ok = len(ended) == 2 and set(ended) == subs
     return ok, f"terminated {sorted(map(str, ended))} of {sorted(map(str, subs))}"
@@ -181,15 +224,28 @@ def sp_period(r):
         return False, f"{len(reps)} S-P reports"
     w0, w1 = sub.get("window", [0, 0])
     expected = (w1 - w0) * 1000 // SP_PERIOD_MS
-    ids = [n.get("body", {}).get("reportId") for n in reps]
-    consecutive = all(isinstance(i, int) for i in ids) and all(
-        b == a + 1 for a, b in zip(ids, ids[1:]))
-    gaps = [b["tMs"] - a["tMs"] for a, b in zip(reps, reps[1:])]
-    med = statistics.median(gaps)
-    ok = (consecutive and len(reps) >= SP_MIN_SHARE * expected
-          and abs(med - SP_PERIOD_MS) <= SP_PERIOD_TOLERANCE_MS)
-    return ok, (f"{len(reps)} reports of {expected} expected, median gap {med:.0f} ms, "
-                f"reportIds {'consecutive' if consecutive else 'NOT consecutive'}")
+    # The runs of reports under one subscription: one, or on senf-restart the
+    # first S-P's and then the new one's.
+    lives = []
+    for n in reps:
+        if not lives or lives[-1][0] != n.get("sub"):
+            lives.append((n.get("sub"), []))
+        lives[-1][1].append(n)
+    restart = getattr(r, "variant", "none") == "senf-restart"
+    want = [first_sp_sub(r), current_subs(r).get("periodic")] if restart else [sub.get("sub")]
+    ids = [[n.get("body", {}).get("reportId") for n in life] for _, life in lives]
+    consecutive = all(all(isinstance(i, int) for i in l) and all(b == a + 1 for a, b in zip(l, l[1:]))
+                      for l in ids)
+    gaps = [b["tMs"] - a["tMs"] for _, life in lives for a, b in zip(life, life[1:])]
+    med = statistics.median(gaps) if gaps else 0
+    outage = lives[1][1][0]["tMs"] - lives[0][1][-1]["tMs"] if len(lives) == 2 else 0
+    expected -= outage // SP_PERIOD_MS
+    ok = ([s for s, _ in lives] == want and consecutive and outage <= RESTART_OUTAGE_MAX_MS
+          and len(reps) >= SP_MIN_SHARE * expected and abs(med - SP_PERIOD_MS) <= SP_PERIOD_TOLERANCE_MS)
+    return ok, (f"{len(reps)} reports of {expected} expected under {len(lives)} subscription(s) "
+                f"(want {len(want)}), median gap {med:.0f} ms, "
+                f"reportIds {'consecutive' if consecutive else 'NOT consecutive'}"
+                + (f", {outage} ms without reports (max {RESTART_OUTAGE_MAX_MS})" if restart else ""))
 
 
 def relay_integrity(r):
@@ -230,21 +286,40 @@ def late_refusal(a, sp_sub, end_ms):
             and a.get("cause") == "SUBSCRIPTION_NOT_FOUND" and isinstance(t, int) and t >= end_ms)
 
 
+def restart_refusal(a, lost, resubscribed_ms):
+    """senf-restart: a POST to the lost S-P that failed in transport (senfd
+    down) or met 404 SUBSCRIPTION_NOT_FOUND (senfd up, the subscription gone),
+    by the time the AF re-subscribed."""
+    t = a.get("tMs")
+    return (lost is not None and resubscribed_ms is not None and a.get("sub") == lost
+            and isinstance(t, int) and t <= resubscribed_ms
+            and (str(a.get("error", "")).startswith("transport:")
+                 or (a.get("status") == 404 and a.get("cause") == "SUBSCRIPTION_NOT_FOUND")))
+
+
 def assistance_accepted(r):
     posts = r.acts("assistance")
-    sp_sub = next((s.get("sub") for s in r.acts("subscribed") if s.get("role") == "periodic"),
-                  None)
+    sp_sub = current_subs(r).get("periodic")
     end_ms = sp_window_end_ms(r)
+    restart = getattr(r, "variant", "none") == "senf-restart"
+    lost = first_sp_sub(r) if restart else None
+    resub = next((a.get("tMs") for a in r.acts("resubscribe")), None)
     late = [a for a in posts if late_refusal(a, sp_sub, end_ms)]
-    late_n = sum(a.get("n", 0) for a in late)
-    bad = [a for a in posts if not late_refusal(a, sp_sub, end_ms)
+    gone = [a for a in posts if restart_refusal(a, lost, resub)]
+    dropped_n = sum(a.get("n", 0) for a in late + gone)
+    bad = [a for a in posts if a not in late and a not in gone
            and (a.get("dropped") or not 200 <= int(a.get("status", 0)) < 300)]
+    after = [a for a in posts if a.get("sub") == sp_sub and a not in late and a not in bad]
     end = (r.acts("assistance-ended") or [{}])[-1]
-    ok = (posts and not bad and end.get("sent", 0) > 0 and end.get("dropped") == late_n
-          and end.get("malformed") == 0 and end.get("outOfOrder") == 0)
-    return ok, (f"{len(posts)} POSTs, {len(bad)} refused, {len(late)} late ({late_n} point(s) "
-                f"after the window end), sent {end.get('sent')}, dropped {end.get('dropped')}, "
-                f"malformed {end.get('malformed')}, out of order {end.get('outOfOrder')}")
+    ok = (posts and not bad and end.get("sent", 0) > 0 and end.get("dropped") == dropped_n
+          and end.get("malformed") == 0 and end.get("outOfOrder") == 0
+          and (not restart or (gone and after and sp_sub != lost)))
+    return ok, (f"{len(posts)} POSTs, {len(bad)} refused, {len(late)} late, "
+                + (f"{len(gone)} lost to the restart, {len(after)} accepted by the new S-P, "
+                   if restart else "")
+                + f"({dropped_n} point(s) not needed), sent {end.get('sent')}, "
+                f"dropped {end.get('dropped')}, malformed {end.get('malformed')}, "
+                f"out of order {end.get('outOfOrder')}")
 
 
 def sen2_capture(r):
@@ -376,8 +451,6 @@ def sen2_set_up_again(r):
 EVERY = [af_exit, af_subscribed, af_terminated, sp_period, relay_integrity]
 HONEST = [assistance_accepted, sen2_capture, gnb_sen2_status]
 RESTART = [senf_restarted, sen2_set_up_again]
-# What a senfd restart ends (its subscriptions are in memory).
-RESTART_SKIPS = {"af_exit", "af_terminated", "sp_period", "assistance_accepted"}
 
 
 def analyze(d, mode, variant="none"):
@@ -385,9 +458,6 @@ def analyze(d, mode, variant="none"):
     results = []
     checks = EVERY + (HONEST if mode == "honest" else []) + (RESTART if variant == "senf-restart" else [])
     for check in checks:
-        if variant == "senf-restart" and check.__name__ in RESTART_SKIPS:
-            results.append((check.__name__, None, "senfd's restart ends the AF's subscriptions"))
-            continue
         try:
             ok, detail = check(r)
         except Exception as e:  # a check that cannot read its input fails
@@ -408,8 +478,8 @@ def main(argv):
         print(f"FAIL input: {e}")
         return 1
     for name, ok, detail in results:
-        print(f"{'SKIP' if ok is None else 'PASS' if ok else 'FAIL'} {name}: {detail}")
-    failed = [n for n, ok, _ in results if ok is False]
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
+    failed = [n for n, ok, _ in results if not ok]
     label = argv[2] if variant == "none" else f"{argv[2]}+{variant}"
     print(f"d442a k8s plumbing ({label}): "
           + ("PASS" if not failed else f"FAIL ({', '.join(failed)})"))

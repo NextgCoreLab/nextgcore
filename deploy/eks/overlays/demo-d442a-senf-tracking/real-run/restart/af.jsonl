@@ -1,0 +1,2 @@
+{"action":"assistance","dropped":true,"error":"transport: HTTP/2 connection error: Connection refused (os error 111)","n":1,"sub":"bc697eb870e902c7","tMs":1797931190629}
+{"action":"assistance","cause":"SUBSCRIPTION_NOT_FOUND","dropped":true,"n":1,"status":404,"sub":"bc697eb870e902c7","tMs":1797931203023}
