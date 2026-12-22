@@ -18,9 +18,10 @@ error.
   upf_steady  upf and iperf-dn did not restart during the scenario (a restart
               recreates the TUN, so the listener and the rate would be suspect);
   image       ue and iperf-dn run one image (one imageID), the UE's tag is the
-              gNB's, the gNB's is demo-d446b-agent-mbr-<sha12>, and, when
-              build-images.sh's lines are in images.txt, the UE runs the image
-              it built;
+              gNB's, the gNB's is a D446B tag (build-images.sh's
+              demo-d446b-agent-mbr-<sha12>, or OpenShift's ImageStream alias
+              demo-d446b-agent-mbr-<core8>-<sim8>), and, when build-images.sh's
+              lines are in images.txt, the UE runs the image it built;
   config      the deployed smf.yaml sets smf.policy.pcc_sdf_enforcement: true,
               once; the deployed gnb.yaml's pcf_uri is http to the pcf Service on
               7777, its flow ends at ue_ipv4, its agents' cell is its nci, and its
@@ -47,7 +48,9 @@ import yaml
 KINDS = ("arbitrated", "no-agents", "off", "runtime-switch", "invalid")
 LABEL = ("nextg-demo/one-clock", "d446b")
 DEMO = "d446b-agent-mbr"
-TAG_RE = re.compile(r":(demo-d446b-agent-mbr-[0-9a-f]{12})$")
+# build-images.sh's tag (<sha12>, nextgsim's commit), or the ImageStream alias
+# the OpenShift builds carry (<core8>-<sim8>, as d442a's on the cluster).
+TAG_RE = re.compile(r":(demo-d446b-agent-mbr-(?:[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{8}))$")
 
 
 class Run:
@@ -129,7 +132,7 @@ def image(r):
         return False, f"ue runs {ue.get('imageID')!r}, iperf-dn {side.get('imageID')!r}"
     m = TAG_RE.search(gnb)
     if not m:
-        return False, f"the gNB runs {gnb!r}, not a demo-d446b-agent-mbr-<sha12> tag"
+        return False, f"the gNB runs {gnb!r}, not a demo-d446b-agent-mbr-<sha12> or -<core8>-<sim8> tag"
     if not ue.get("image", "").endswith(":" + m.group(1)):
         return False, f"the UE runs {ue.get('image')!r}, not the gNB's tag {m.group(1)}"
     built = re.findall(r"^image=(\S+) image_id=", r.text("images.txt"), re.M)

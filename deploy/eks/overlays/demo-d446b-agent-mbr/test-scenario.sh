@@ -22,7 +22,9 @@
 #      must pass it. Controls per arm must fail the verdict on the named item.
 #   5. analyze.py's sweep: per check, a mutation it must FAIL, and with that
 #      check made always-pass the same mutation must pass (no other check
-#      catches it, so each check is what tests its case).
+#      catches it, so each check is what tests its case). The image check's tag
+#      forms: build-images.sh's <sha12> and OpenShift's alias <core8>-<sim8>
+#      pass; another demo's alias, a short, a -dirty and an upper-case tag fail.
 #   6. scenario.sh's helpers: the arm table, bit rates, the deployed config
 #      read, and the invalid arm's mode rewrite (refused without a demo block).
 #   7. shellcheck of the scripts; analyze.py and fixtures.py compile.
@@ -375,6 +377,52 @@ expect pass "analyze cli: invalid with nr-cli ok" analyzed cli "${T}/ctl" invali
 # config holds the deployed mode to the arm's.
 expect pass "analyze config: no-agents scored as arbitrated" analyzed config "${T}/arm-no-agents" arbitrated
 expect fail "analyze: usage" python3 "${HERE}/analyze.py" "${T}/arm-off" bogus
+# The image check's tag forms: build-images.sh's <sha12> and OpenShift's
+# ImageStream alias <core8>-<sim8>. retag <dir> <tag>: the gnb, ue and iperf-dn
+# images retagged, and build-images.sh's lines dropped (an OpenShift run has none).
+retag() {
+  python3 - "$1" "$2" <<'PY'
+import json, re, sys
+from pathlib import Path
+d, tag = Path(sys.argv[1]), sys.argv[2]
+p = d / "pods-after.json"
+j = json.loads(p.read_text())
+n = 0
+for pod in j["items"]:
+    for c in pod["spec"]["containers"] + pod["status"]["containerStatuses"]:
+        new = re.sub(r":demo-d446b-agent-mbr-[0-9a-f]{12}$", ":" + tag, c["image"])
+        n += new != c["image"]
+        c["image"] = new
+assert n == 6, f"retagged {n} references, want 6 (gnb, ue, iperf-dn; spec and status)"
+p.write_text(json.dumps(j))
+t = d / "images.txt"
+t.write_text("".join(l for l in t.read_text().splitlines(True) if not l.startswith(("base=", "image="))))
+PY
+}
+# shellcheck disable=SC2329  # called through expect
+image_check() {   # <dir>: analyze.py's image line; its status
+  python3 - "${HERE}" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import analyze
+ok, detail = analyze.image(analyze.Run(sys.argv[2], "arbitrated"))
+print(detail)
+sys.exit(0 if ok else 1)
+PY
+}
+expect pass "analyze image: build-images.sh's <sha12> tag" image_check "${T}/arm-arbitrated"
+for tag in pass:demo-d446b-agent-mbr-51286edf-6b2a1895 \
+           fail:demo-d442a-senf-tracking-51286edf-5fd42d2c \
+           fail:demo-d446b-agent-mbr-51286edf \
+           fail:demo-d446b-agent-mbr-51286edf-6b2a1895-dirty \
+           fail:demo-d446b-agent-mbr-51286EDF-6b2a1895; do
+  ctl arbitrated
+  if retag "${T}/ctl" "${tag#*:}"; then
+    expect "${tag%%:*}" "analyze image: tag ${tag#*:}" image_check "${T}/ctl"
+  else
+    nok "analyze image: cannot retag to ${tag#*:}"
+  fi
+done
 
 # --- 6. scenario.sh's helpers ----------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
