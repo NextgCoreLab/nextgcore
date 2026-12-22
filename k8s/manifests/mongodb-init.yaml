@@ -104,6 +104,13 @@ spec:
         - name: init
           image: mongo:6.0
           command: ["mongosh", "mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore", "/scripts/mongo-init.js"]
+          # #2526: mongosh keeps its config, history and logs under $HOME/.mongodb.
+          # The image's HOME is /data/db, which a UID the image does not own (an
+          # OpenShift project's, any runAsUser) cannot write: EACCES. /tmp is
+          # writable for every UID on every cluster.
+          env:
+            - name: HOME
+              value: /tmp
           volumeMounts:
             - name: init-scripts
               mountPath: /scripts

@@ -602,6 +602,15 @@ jobs:
           python-version: "3.12"
       - name: Install PyYAML
         run: python3 -m pip install pyyaml
+      - name: mongosh runs with a writable HOME (#2526)
+        # The mongodb-init Job's mongosh writes $HOME/.mongodb; the image's HOME
+        # is not writable for a UID the image does not own (OpenShift). The
+        # self-test first: a check that matched nothing would pass any render.
+        run: |
+          set -euo pipefail
+          python3 deploy/check_mongosh_home.py --self-test
+          helm template t deploy/helm/nextgcore --set global.siteId=ci > "$RUNNER_TEMP/mongosh-home.yaml"
+          python3 deploy/check_mongosh_home.py "$RUNNER_TEMP/mongosh-home.yaml"
       - name: udm durable state volume only when enabled (#1885)
         # udmd's state file (#1836): the default chart is memory-only; on,
         # it mounts a claim (or an emptyDir) and sets NEXTGCORE_UDM_STATE_FILE
@@ -774,6 +783,9 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -gt 0 ] || { echo "no profile rendered"; exit 1; }
+          # #2526: every profile's mongosh (the mongodb-init Job) has HOME=/tmp.
+          python3 ../check_mongosh_home.py --self-test
+          python3 ../check_mongosh_home.py rendered.dryrun*.yaml
       - name: The UPF data-plane swap (#2459)
         working-directory: nextgcore/deploy/eks
         run: |

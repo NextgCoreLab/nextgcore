@@ -97,6 +97,11 @@ spec:
             - mongosh
             - {{ include "nextgcore.dbUri" . }}
             - /scripts/mongo-init.js
+          # #2526: mongosh writes $HOME/.mongodb; the image's HOME (/data/db) is
+          # not writable for a UID the image does not own. /tmp is, for any UID.
+          env:
+            - name: HOME
+              value: /tmp
           volumeMounts:
             - name: init-scripts
               mountPath: /scripts
