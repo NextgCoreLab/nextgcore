@@ -25,6 +25,9 @@
 #   PROFILE=epc ./deploy-eks.sh                  # another profile (default 5g)
 #   REGISTRY=localhost:5002 ./deploy-eks.sh      # a registry that is not ECR (local
 #                                                #   kind): no aws CLI or credentials (#2343)
+#   PLATFORM=kind ./deploy-eks.sh                # where it runs (default eks): kind
+#                                                #   defaults REGISTRY=localhost:5002 and
+#                                                #   EPHEMERAL_STORAGE=true (platforms/)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,8 +38,14 @@ SIM_DIR="$(cd "${CORE_DIR}/../nextgsim" && pwd)"
 source "${SCRIPT_DIR}/lib/image-tag.sh"
 # shellcheck source=lib/profile.sh
 source "${SCRIPT_DIR}/lib/profile.sh"
+# shellcheck source=lib/platform.sh
+source "${SCRIPT_DIR}/lib/platform.sh"
 nextg_load_profile "${PROFILE:-5g}" || exit 1
 NAMESPACE="${PROFILE_NAMESPACE}"
+# WHERE it is deployed (platforms/<name>/platform.env), after the profile's WHAT:
+# the platform's knob defaults (kind's REGISTRY and EPHEMERAL_STORAGE) come
+# before this script's own below, and its hooks run the platform's steps.
+nextg_load_platform "${PLATFORM:-eks}" || exit 1
 
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}"
 REPO_PREFIX="${REPO_PREFIX:-nextg}"
@@ -128,18 +137,10 @@ fi
 command -v kubectl >/dev/null || die "kubectl not found"
 
 if [[ "${DRY_RUN}" != "true" ]]; then
-  # AWS only for an ECR registry (#2343, nextg_registry_is_ecr in
-  # lib/image-tag.sh): the default one, which the account ID names, or a
-  # REGISTRY on amazonaws.com, where the check also catches expired credentials
-  # before an EKS deploy. Any other REGISTRY (local kind pulling from
-  # localhost:5002, say) needs no aws CLI and no AWS credentials.
-  if nextg_registry_is_ecr "${REGISTRY:-}"; then
-    command -v aws >/dev/null \
-      || die "aws not found. It is needed for ${REGISTRY:-the default ECR registry}; on kind, set REGISTRY to the registry the nodes pull from (deploy/eks/overlays/README.md)"
-    ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" \
-      || die "AWS credentials invalid or expired. Refresh them and retry."
-    REGISTRY="${REGISTRY:-${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com}"
-  fi
+  # The platform's own checks (eks and kind: the aws CLI and AWS credentials
+  # only for an ECR registry, #2343). Not under `||`, which would turn off
+  # `set -e` inside the hook.
+  platform_preflight
 
   CTX="$(kubectl config current-context 2>/dev/null || true)"
   [[ -n "${CTX}" ]] || die "no kubectl context set. Run: aws eks update-kubeconfig ..."
@@ -197,6 +198,7 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   cat <<EOF
 
   target cluster : ${CTX}
+  platform       : ${PLATFORM_NAME}
   profile        : ${PROFILE_NAME}
   namespace      : ${NAMESPACE}
   registry       : ${REGISTRY}/${REPO_PREFIX}
@@ -219,7 +221,7 @@ EOF
     || die "cannot reach the cluster API. Check credentials and endpoint access."
 else
   REGISTRY="${REGISTRY:-000000000000.dkr.ecr.${REGION}.amazonaws.com}"
-  log "DRY_RUN: rendering only, nothing will be applied."
+  log "DRY_RUN (platform ${PLATFORM_NAME}): rendering only, nothing will be applied."
   # No cluster to read: "auto" renders a fresh install.
   [[ "${EPHEMERAL_STORAGE}" == "auto" ]] && EPHEMERAL_STORAGE=false
   [[ "${ENABLE_DATAPLANE}" == "auto" ]] && ENABLE_DATAPLANE=false
@@ -573,6 +575,7 @@ if [[ -n "${SMF_INSTANCE_ID}" ]]; then
 fi
 
 profile_finalize "${RENDERED}" || die "profile ${PROFILE_NAME} finalize failed"
+platform_postrender "${RENDERED}" || die "platform ${PLATFORM_NAME} post-render failed"
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   # Validated locally in Python, not with `kubectl apply --dry-run=client`:
@@ -696,35 +699,11 @@ fi
 
 # --- namespace + pod security ---------------------------------------------
 
-if [[ "${PROFILE_NAMESPACE_OWNED}" != "true" ]]; then
-  # A given namespace (an OpenShift project): neither created nor labelled here;
-  # its admission (the SCCs) is the cluster's.
-  log "namespace ${NAMESPACE} is given (profile ${PROFILE_NAME}): checking it exists..."
-  kubectl get namespace "${NAMESPACE}" -o name >/dev/null \
-    || die "namespace ${NAMESPACE} does not exist or is not readable; profile ${PROFILE_NAME} does not create it"
-else
-log "creating namespace..."
-if [[ -n "${PROFILE_NAMESPACE_MANIFEST}" ]]; then
-  kubectl apply -f "${CORE_DIR}/${PROFILE_NAMESPACE_MANIFEST}"
-else
-  kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
-fi
-
-if [[ -n "${PROFILE_POD_SECURITY}" ]]; then
-  log "labelling namespace pod-security enforce=${PROFILE_POD_SECURITY} (profile ${PROFILE_NAME})..."
-  kubectl label namespace "${NAMESPACE}" \
-    "pod-security.kubernetes.io/enforce=${PROFILE_POD_SECURITY}" --overwrite
-elif [[ "${ENABLE_DATAPLANE}" == "true" ]]; then
-  # The UPF cannot create a TUN device under baseline/restricted admission.
-  log "labelling namespace pod-security enforce=privileged (data plane)..."
-  kubectl label namespace "${NAMESPACE}" \
-    pod-security.kubernetes.io/enforce=privileged --overwrite
-else
-  log "labelling namespace pod-security enforce=baseline..."
-  kubectl label namespace "${NAMESPACE}" \
-    pod-security.kubernetes.io/enforce=baseline --overwrite
-fi
-fi
+# eks and kind: create the namespace and label its Pod Security level, or check
+# a given one (PROFILE=openshift's project) exists. Not under `||`, which would
+# turn off `set -e` inside the hook.
+platform_namespace
+platform_privilege_check || die "platform ${PLATFORM_NAME}: namespace ${NAMESPACE} may not run this render"
 
 # --- UDM hnet secret -------------------------------------------------------
 

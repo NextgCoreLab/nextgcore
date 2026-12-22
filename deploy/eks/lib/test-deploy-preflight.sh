@@ -22,6 +22,13 @@
 #                                         remote and look-alike hosts are not
 #   REGISTRY unset, no aws on PATH        exit 1, naming the default registry
 #                                         and the REGISTRY setting for kind
+#   PLATFORM=kind                         aws never runs; the prompt shows the
+#                                         platform, localhost:5002/nextg and
+#                                         MongoDB on an emptyDir
+#   PLATFORM=kind, an ECR REGISTRY        aws checks the credentials, as without
+#                                         PLATFORM
+#   PLATFORM=eks                          the prompt of an unset PLATFORM
+#   PLATFORM=nope                         exit 1 before any aws call
 # Needs bash (3.2 or later) and python3 (lib/live_modes.py), no cluster.
 # shellcheck disable=SC2016,SC2034  # check() evals its single-quoted conditions
 set -uo pipefail
@@ -53,7 +60,7 @@ check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; sed 's/^/     
 run() {
   local bin="$1"; shift
   : >"${T}/aws.log"
-  echo n | env -u REGISTRY -u AWS_REGION -u AWS_DEFAULT_REGION -u DRY_RUN \
+  echo n | env -u REGISTRY -u AWS_REGION -u AWS_DEFAULT_REGION -u DRY_RUN -u PLATFORM -u EPHEMERAL_STORAGE \
     PATH="${bin}:${PATH}" STUB_AWS_LOG="${T}/aws.log" IMAGE_TAG=t1 PROFILE=5g "$@" \
     "${BASH}" "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
   rc=$?
@@ -96,9 +103,27 @@ check "no REGISTRY, AWS credentials expired: exit 1 before the prompt" \
 run "${T}/bin" REGISTRY=210987654321.dkr.ecr.eu-west-1.amazonaws.com
 check "an ECR REGISTRY: aws checks the credentials, the prompt keeps that registry" \
   '[[ ${rc} == 0 ]] && grep -q "^sts get-caller-identity" "${T}/aws.log" && grep -q "registry       : 210987654321.dkr.ecr.eu-west-1.amazonaws.com/nextg$" "${T}/out"'
+
+# PLATFORM (lib/platform.sh): kind's defaults, eks the default.
+run "${T}/bin" PLATFORM=kind STUB_AWS_FAIL=1
+check "PLATFORM=kind: aws never runs; the prompt shows kind, localhost:5002 and an emptyDir" \
+  '[[ ${rc} == 0 && ! -s ${T}/aws.log ]] && grep -q "platform       : kind$" "${T}/out" && grep -q "registry       : localhost:5002/nextg$" "${T}/out" && grep -q "mongo storage  : emptyDir" "${T}/out" && grep -qx "aborted." "${T}/out"'
+run "${T}/bin" PLATFORM=kind REGISTRY=210987654321.dkr.ecr.eu-west-1.amazonaws.com
+check "PLATFORM=kind with an ECR REGISTRY: aws checks the credentials" \
+  '[[ ${rc} == 0 ]] && grep -q "^sts get-caller-identity" "${T}/aws.log" && grep -q "registry       : 210987654321.dkr.ecr.eu-west-1.amazonaws.com/nextg$" "${T}/out"'
+run "${T}/bin"
+grep -v "^  platform       :" "${T}/out" >"${T}/unset.out"
+check "PLATFORM unset: the prompt says eks" 'grep -q "platform       : eks$" "${T}/out"'
+run "${T}/bin" PLATFORM=eks
+check "PLATFORM=eks: the same aws call and prompt as unset" \
+  '[[ ${rc} == 0 ]] && grep -qx "sts get-caller-identity --query Account --output text" "${T}/aws.log" && grep -v "^  platform       :" "${T}/out" | diff -q - "${T}/unset.out" >/dev/null'
+run "${T}/bin" PLATFORM=nope
+check "PLATFORM=nope: exit 1 before any aws call or prompt" \
+  '[[ ${rc} == 1 && ! -s ${T}/aws.log ]] && grep -q "^unknown PLATFORM=nope; available: eks kind" "${T}/out" && ! grep -q "registry       :" "${T}/out"'
+
 # A PATH holding no aws at all: the stub's directory only, plus the system's.
 run_noaws() {
-  echo n | env -u REGISTRY -u DRY_RUN PATH="${T}/noaws:/usr/bin:/bin" IMAGE_TAG=t1 PROFILE=5g \
+  echo n | env -u REGISTRY -u DRY_RUN -u PLATFORM -u EPHEMERAL_STORAGE PATH="${T}/noaws:/usr/bin:/bin" IMAGE_TAG=t1 PROFILE=5g \
     "$@" "${BASH}" "${T}/core/deploy/eks/deploy-eks.sh" >"${T}/out" 2>&1
   rc=$?
 }

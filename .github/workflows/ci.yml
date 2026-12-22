@@ -798,6 +798,28 @@ jobs:
           # #2526: every profile's mongosh (the mongodb-init Job) has HOME=/tmp.
           python3 ../check_mongosh_home.py --self-test
           python3 ../check_mongosh_home.py rendered.dryrun*.yaml
+          # PLATFORM=kind (lib/platform.sh): every profile renders on kind too,
+          # but openshift, whose project is given, which kind refuses; an
+          # unknown PLATFORM renders nothing.
+          for p in profiles/*/; do
+            p="$(basename "$p")"
+            echo "::group::PROFILE=$p PLATFORM=kind"
+            if [ "$p" = openshift ]; then
+              if out="$(DRY_RUN=true PROFILE="$p" PLATFORM=kind ./deploy-eks.sh 2>&1)"; then
+                echo "::error::PLATFORM=kind rendered PROFILE=openshift"; exit 1
+              fi
+              printf '%s\n' "$out" | grep -q '^PLATFORM=kind creates and labels its namespace' \
+                || { printf '%s\n' "$out" | tail -5; echo "::error::PLATFORM=kind refused PROFILE=openshift for another reason"; exit 1; }
+            else
+              DRY_RUN=true PROFILE="$p" PLATFORM=kind ./deploy-eks.sh
+            fi
+            echo "::endgroup::"
+          done
+          if out="$(DRY_RUN=true PLATFORM=nope ./deploy-eks.sh 2>&1)"; then
+            echo "::error::PLATFORM=nope rendered"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -q '^unknown PLATFORM=nope; available: eks kind' \
+            || { printf '%s\n' "$out"; echo "::error::PLATFORM=nope refused for another reason"; exit 1; }
       - name: The UPF data-plane swap (#2459)
         working-directory: nextgcore/deploy/eks
         run: |
@@ -1043,6 +1065,9 @@ jobs:
           # #2343: deploy-eks.sh asks aws for nothing unless the registry is
           # ECR, so a kind deploy needs no aws CLI or AWS credentials.
           deploy/eks/lib/test-deploy-preflight.sh
+          # The PLATFORM loader (lib/platform.sh): the hook contract, kind's
+          # defaults and refusal, deploy-eks.sh's PLATFORM=kind render.
+          deploy/eks/lib/test-platform.sh
           # #2343: build-and-push.sh pushes to any REGISTRY with docker alone;
           # aws only for ECR (stub docker and aws, no registry).
           deploy/eks/lib/test-build-and-push.sh
