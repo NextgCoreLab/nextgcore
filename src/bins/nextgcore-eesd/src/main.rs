@@ -121,6 +121,8 @@ mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, d
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
 mod eec;
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
 mod notifier;
 mod nrf_af; // #1529: the EES as an AF at the NRF, for 5GC access tokens
 mod relocation;
@@ -451,6 +453,33 @@ async fn main() -> Result<()> {
             nextgcore_demo::active_mode(compute_upf::DEMO_KEY)
                 .map(|_| compute_upf::Plan::new(policy)),
         );
+    }
+
+    // nextgsim#472: `ees.eas_instantiation` likewise, validated whenever the
+    // feature is built and used only with the demo on; its spool is checked at
+    // start, so a bad one fails here and not at the first trigger.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    {
+        let config =
+            instantiation::config_from_root(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let plan = match nextgcore_demo::active_mode(instantiation::DEMO_KEY) {
+            None => None,
+            Some(m) => {
+                let mode = instantiation::Mode::parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let config = config.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "demo {}: active, but ees.eas_instantiation is missing",
+                        instantiation::DEMO_KEY
+                    )
+                })?;
+                if mode == instantiation::Mode::Lifecycle {
+                    instantiation::prepare_spool(&config.spool_dir)
+                        .map_err(|e| anyhow::anyhow!("demo {}: {e}", instantiation::DEMO_KEY))?;
+                }
+                Some(instantiation::Plan::new(mode, config))
+            }
+        };
+        instantiation::install(plan);
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1421,17 +1450,27 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
         return send_bad_request(&detail, Some(c));
     }
 
+    // nextgsim#472: discovery offers EdgeApp_2 while the d443b demo is active
+    // in mode lifecycle; every other API keeps EES_SUPPORTED_FEATURES.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    let supp_feat = types::negotiate_supp_feat_with(
+        req.supp_feat.as_deref(),
+        instantiation::discovery_supported_features(),
+    );
+    #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
     let ctx = ees_self();
-    let discovered_eas: Vec<types::DiscoveredEas> = ctx
-        .read()
-        .map(|c| {
-            c.eas_discover_filter(req.eas_discovery_filter.as_ref())
-                .into_iter()
-                .map(types::DiscoveredEas::of)
-                .collect()
-        })
-        .unwrap_or_default();
+    let lookup = || -> Vec<types::DiscoveredEas> {
+        ctx.read()
+            .map(|c| {
+                c.eas_discover_filter(req.eas_discovery_filter.as_ref())
+                    .into_iter()
+                    .map(types::DiscoveredEas::of)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let discovered_eas = lookup();
 
     // #2324: a request processed without a client-side error that finds no
     // matching EAS is answered "204 No Content" (TS 24.558 §5.3.2.2.2 and
@@ -1439,11 +1478,26 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
     // type does not allow either (M, 1..N, Table 6.3.5.2.3-1). This EES returns
     // no `easInstInfos` (EdgeApp_2), so a miss is always a plain miss.
     if discovered_eas.is_empty() {
+        // nextgsim#472: a miss the d443b demo acts on is answered by it.
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        if let Some(resp) = instantiation::on_discovery_miss(
+            req.eas_discovery_filter.as_ref(),
+            supp_feat.as_deref(),
+            req.eas_int_trig_sup,
+            &lookup,
+        )
+        .await
+        {
+            return SbiResponse::with_status(200)
+                .with_json_body(&resp)
+                .unwrap_or_else(|_| SbiResponse::with_status(200));
+        }
         log::info!("EAS Discovery: no matching EAS (204)");
         return SbiResponse::with_status(204);
     }
     let resp = EasDiscoveryResp {
         discovered_eas,
+        eas_inst_infos: None,
         supp_feat,
     };
     SbiResponse::with_status(200)
@@ -4688,6 +4742,141 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("discoveredEas"));
+
+        auth::clear_auth_jwks();
+    }
+
+    /// nextgsim#472 P2a (team lead): with the d443b demo off, a discovery
+    /// hit's body is byte-for-byte what main sent, the serialisation of main's
+    /// `EasDiscoveryResp` (`discoveredEas`, then `suppFeat` when asked, nothing
+    /// else), `suppFeat` stays at 0x1 and `easIntTrigSup` changes nothing; a
+    /// miss is still a bodiless 204. Runs in every build: in the featured one
+    /// the demo is simply off.
+    #[test]
+    fn test_discovery_bodies_with_the_demo_off_are_unchanged() {
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        let _demo = instantiation::lock_for_test();
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas-golden-2554.example.com", "V2X");
+
+        /// Main's `EasDiscoveryResp` before nextgsim#472, verbatim.
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MainResp {
+            discovered_eas: Vec<types::DiscoveredEas>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            supp_feat: Option<String>,
+        }
+        let filter: types::EasDiscoveryFilter =
+            serde_json::from_str(r#"{"easChars":[{"easId":"eas-golden-2554.example.com"}]}"#)
+                .unwrap();
+        for (supp, trig, echo) in [
+            ("", "", None),
+            (r#","suppFeat":"9""#, "", Some("1")),
+            (r#","suppFeat":"8""#, r#","easIntTrigSup":true"#, Some("0")),
+        ] {
+            let body = format!(
+                r#"{{"requestorId":"eec-1","easDiscoveryFilter":{{"easChars":[{{"easId":"eas-golden-2554.example.com"}}]}}{supp}{trig}}}"#
+            );
+            let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+                .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
+                .with_body(&body, "application/json");
+            let resp = block_on(ees_sbi_request_handler(req));
+            assert_eq!(resp.status, 200, "{body}");
+            let found: Vec<types::DiscoveredEas> = ees_self()
+                .read()
+                .unwrap()
+                .eas_discover_filter(Some(&filter))
+                .into_iter()
+                .map(types::DiscoveredEas::of)
+                .collect();
+            assert_eq!(found.len(), 1);
+            let want = serde_json::to_string(&MainResp {
+                discovered_eas: found,
+                supp_feat: echo.map(str::to_string),
+            })
+            .unwrap();
+            assert_eq!(resp.http.content.as_deref(), Some(want.as_str()), "{body}");
+        }
+
+        let body = r#"{"requestorId":"eec-1","easDiscoveryFilter":{"acChars":[{"acProf":{"acId":"ac-ar","eass":[{"easId":"eas-nowhere-2554"}]}}]},"suppFeat":"8","easIntTrigSup":true}"#;
+        let req = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
+            .with_body(body, "application/json");
+        let resp = block_on(ees_sbi_request_handler(req));
+        assert_eq!(resp.status, 204);
+        assert!(resp.http.content.as_deref().unwrap_or("").is_empty());
+
+        auth::clear_auth_jwks();
+    }
+
+    /// nextgsim#472 P2a, through the router: with the demo in mode lifecycle,
+    /// a miss for eas-ar triggers, waits, and is woken by eas-ar's
+    /// registration (not by its timeout), answering INSTANTIATED.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[test]
+    fn test_d443b_miss_is_woken_by_the_registration() {
+        let _demo = instantiation::lock_for_test();
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let spool = std::env::temp_dir().join(format!("eesd-d443b-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spool);
+        instantiation::prepare_spool(&spool).unwrap();
+        instantiation::install(Some(instantiation::Plan::new(
+            instantiation::Mode::Lifecycle,
+            instantiation::Config {
+                instantiable: vec![instantiation::Instantiable {
+                    eas_id: "eas-ar-2554".into(),
+                    ac_ids: vec!["ac-ar".into()],
+                }],
+                wait: Duration::from_secs(5),
+                spool_dir: spool.clone(),
+            },
+        )));
+
+        let disc = SbiRequest::post("/eees-easdiscovery/v1/eas-profiles/request-discovery")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-easdiscovery"))
+            .with_body(
+                r#"{"requestorId":"eec-1","easDiscoveryFilter":{"acChars":[{"acProf":{"acId":"ac-ar","eass":[{"easId":"eas-ar-2554","minimumReqSvcKPIs":{"reqComp":"100"}}]}}]},"suppFeat":"8","easIntTrigSup":true}"#,
+                "application/json",
+            );
+        let reg = SbiRequest::post("/eees-easregistration/v1/registrations")
+            .with_header("Authorization", bearer(&sk, "k1", "eees-easregistration"))
+            .with_body(
+                r#"{"easProf":{"easId":"eas-ar-2554","endPt":{"fqdn":"eas-ar.example.com"},"type":"AR"}}"#,
+                "application/json",
+            );
+        let started = std::time::Instant::now();
+        let resp = block_on(async {
+            let waiting = tokio::spawn(ees_sbi_request_handler(disc));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ees_sbi_request_handler(reg).await.status, 201);
+            waiting.await.unwrap()
+        });
+        instantiation::install(None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "woken by the registration, not the 5 s timeout"
+        );
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(body["discoveredEas"][0]["eas"]["easId"], "eas-ar-2554");
+        assert_eq!(
+            body["easInstInfos"]["eas-ar-2554"],
+            serde_json::json!({"easId": "eas-ar-2554", "status": "INSTANTIATED"})
+        );
+        assert_eq!(body["suppFeat"], "8");
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
 
         auth::clear_auth_jwks();
     }

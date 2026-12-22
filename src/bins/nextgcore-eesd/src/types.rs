@@ -442,6 +442,12 @@ pub struct EasDiscoveryReq {
     /// Supported features (optional, TS 29.558 §7.8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supp_feat: Option<String>,
+    /// `easIntTrigSup` (EdgeApp_2, `TS24558_Eees_EASDiscovery.yaml:363-369`):
+    /// whether the EES should trigger the instantiation of a matching EAS
+    /// (TS 24.558 §5.3.2.2.2 e) 1)). Read only by the nextgsim#472 demo
+    /// (d443b-eas-lifecycle); otherwise accepted and ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eas_int_trig_sup: Option<bool>,
 }
 
 /// TS 24.558 `EasDiscoveryFilter` (§6.2.2.2).
@@ -951,13 +957,39 @@ pub fn service_area_overlap(a: &ServiceArea, b: &ServiceArea) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EasDiscoveryResp {
-    /// Discovered EAS entries (mandatory, 1..N: when nothing matches there is
-    /// no body at all, the EES answers 204, #2324).
+    /// Discovered EAS entries (1..N: when nothing matches there is no body at
+    /// all, the EES answers 204, #2324). Left out only by the nextgsim#472
+    /// demo's not-ready answer, which carries `easInstInfos` alone: TS 24.558
+    /// §5.3.2.2.2 describes that answer as one where "an EAS profile is not
+    /// provided" (`24558-j50.txt:1666-1670`), an interpretation of a member the
+    /// type marks M. Every other answer is non-empty, so its body is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_eas: Vec<DiscoveredEas>,
+    /// `easInstInfos` (EdgeApp_2, `map(EASInstantiationInfo)`, minProperties
+    /// 1): written only by the nextgsim#472 demo; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eas_inst_infos: Option<std::collections::BTreeMap<String, EasInstantiationInfo>>,
     /// Negotiated supported features (echoed, eesd-11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supp_feat: Option<String>,
 }
+
+/// TS 29.558 `EASInstantiationInfo`
+/// (`TS29558_Eecs_EESRegistration.yaml:458-471`): `easId` and `status` (M);
+/// `instCrit` (O) is not modelled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EasInstantiationInfo {
+    pub eas_id: String,
+    /// `InstantiationStatus` (`:584-599`): `INSTANTIATED` or `INSTANTIABLE`,
+    /// an open enumeration, so any string is accepted on the wire.
+    pub status: String,
+}
+
+/// `InstantiationStatus` `INSTANTIATED`.
+pub const INSTANTIATED: &str = "INSTANTIATED";
+/// `InstantiationStatus` `INSTANTIABLE`: instantiable but not yet instantiated.
+pub const INSTANTIABLE: &str = "INSTANTIABLE";
 
 /// TS 24.558 `DiscoveredEAS` — one discovered EAS (full `EASProfile`, no
 /// invented scoring).
@@ -1359,13 +1391,24 @@ pub const EES_SUPPORTED_FEATURES: u64 = 0x1;
 /// mask and [`EES_SUPPORTED_FEATURES`]. Returns `None` when the consumer sent
 /// no (or an unparseable) `suppFeat`, so it is omitted from the response.
 pub fn negotiate_supp_feat(requested: Option<&str>) -> Option<String> {
+    negotiate_supp_feat_with(requested, EES_SUPPORTED_FEATURES)
+}
+
+/// [`negotiate_supp_feat`] against `supported` instead of
+/// [`EES_SUPPORTED_FEATURES`]: the nextgsim#472 demo's discovery adds
+/// EdgeApp_2.
+pub fn negotiate_supp_feat_with(requested: Option<&str>, supported: u64) -> Option<String> {
     let req = requested?.trim();
     if req.is_empty() {
         return None;
     }
     let req_bits = u64::from_str_radix(req, 16).ok()?;
-    Some(format!("{:x}", req_bits & EES_SUPPORTED_FEATURES))
+    Some(format!("{:x}", req_bits & supported))
 }
+
+/// Eees_EASDiscovery feature 4, EdgeApp_2 (TS 24.558 Table 6.3.7-1,
+/// `24558-k00.txt:5574-5600`): bit 3 of `suppFeat`.
+pub const EAS_DISCOVERY_EDGE_APP_2: u64 = 0x8;
 
 /// Valid 3GPP `cause` values (TS 29.500 §5.2.7 / TS 29.571) for ProblemDetails.
 pub mod cause {

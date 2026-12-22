@@ -17,6 +17,8 @@ fn specs() -> &'static [DemoSpec] {
         crate::edge_budget::DEMO_SPEC,
         #[cfg(feature = "demo-d443f-compute-upf")]
         crate::compute_upf::DEMO_SPEC,
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        crate::instantiation::DEMO_SPEC,
     ]
 }
 
@@ -49,6 +51,10 @@ pub fn render_with(active: &ActiveDemos) -> String {
     if active.is_active(crate::compute_upf::DEMO_KEY) {
         out.push_str(&crate::compute_upf::render_metrics());
     }
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    if active.is_active(crate::instantiation::DEMO_KEY) {
+        out.push_str(&crate::instantiation::render_metrics());
+    }
     out
 }
 
@@ -72,7 +78,10 @@ mod tests {
         assert_eq!(render_with(&off), "");
     }
 
-    #[cfg(not(feature = "demo-d443a-edge-budget"))]
+    #[cfg(not(any(
+        feature = "demo-d443a-edge-budget",
+        feature = "demo-d443b-eas-lifecycle"
+    )))]
     #[test]
     fn a_default_build_registers_no_demo() {
         assert_eq!(registry(), DemoRegistry::default());
@@ -88,14 +97,45 @@ mod tests {
     #[cfg(feature = "demo-d443a-edge-budget")]
     #[test]
     fn the_d443a_build_registers_it() {
-        #[cfg(not(feature = "demo-d443f-compute-upf"))]
-        assert_eq!(registry().keys(), vec![crate::edge_budget::DEMO_KEY]);
-        // nextgsim#476: d443f builds on d443a, so its build registers both.
+        // nextgsim#476: d443f builds on d443a, so its build registers both;
+        // nextgsim#472's d443b, when built too, comes last.
+        #[allow(unused_mut)]
+        let mut want = vec![crate::edge_budget::DEMO_KEY];
         #[cfg(feature = "demo-d443f-compute-upf")]
-        assert_eq!(
-            registry().keys(),
-            vec![crate::edge_budget::DEMO_KEY, crate::compute_upf::DEMO_KEY]
+        want.push(crate::compute_upf::DEMO_KEY);
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        want.push(crate::instantiation::DEMO_KEY);
+        assert_eq!(registry().keys(), want);
+    }
+
+    /// nextgsim#472: d443b needs no other demo, and its families follow the
+    /// shared one; a block naming lifecycle-sub passes the registry (the mode
+    /// is declared) and is refused at start by `instantiation::Mode::parse`.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[test]
+    fn an_active_d443b_gets_the_shared_family_then_its_own() {
+        let _l = crate::instantiation::lock_for_test();
+        assert!(registry().keys().contains(&crate::instantiation::DEMO_KEY));
+        let on =
+            active("demo: {enabled: true, d443b-eas-lifecycle: {enabled: true, mode: lifecycle}}");
+        let body = render_with(&on);
+        assert!(
+            body.contains("nextg_demo_enabled{demo=\"d443b-eas-lifecycle\",mode=\"lifecycle\"} 1")
         );
+        let shared = body.find("# TYPE nextg_demo_enabled").expect("shared");
+        let own = body
+            .find("# TYPE eees_d443b_instantiation_total")
+            .expect("d443b's family");
+        assert!(shared < own, "{body}");
+        assert!(body.contains("eees_d443b_pending 0\n"), "{body}");
+        let sub = active(
+            "demo: {enabled: true, d443b-eas-lifecycle: {enabled: true, mode: lifecycle-sub}}",
+        );
+        assert_eq!(
+            sub.mode(crate::instantiation::DEMO_KEY),
+            Some("lifecycle-sub")
+        );
+        assert!(crate::instantiation::Mode::parse("lifecycle-sub").is_err());
     }
 
     /// nextgsim#476: with d443a and d443f on, the shared family names both, then
