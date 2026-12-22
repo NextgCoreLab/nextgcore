@@ -28,6 +28,9 @@
 #   PLATFORM=kind ./deploy-eks.sh                # where it runs (default eks): kind
 #                                                #   defaults REGISTRY=localhost:5002 and
 #                                                #   EPHEMERAL_STORAGE=true (platforms/)
+#   PROFILE=demo PLATFORM=openshift OPENSHIFT_PROJECT=<project> ./deploy-eks.sh
+#                                                # an OpenShift project
+#                                                #   (platforms/openshift/platform.env)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,12 +43,27 @@ source "${SCRIPT_DIR}/lib/image-tag.sh"
 source "${SCRIPT_DIR}/lib/profile.sh"
 # shellcheck source=lib/platform.sh
 source "${SCRIPT_DIR}/lib/platform.sh"
+# The platform's knobs as the environment gives them: a profile may not set one.
+PLATFORM_KNOBS_BEFORE="$(nextg_platform_knobs)"
 nextg_load_profile "${PROFILE:-5g}" || exit 1
-NAMESPACE="${PROFILE_NAMESPACE}"
+nextg_profile_knob_check "${PLATFORM_KNOBS_BEFORE}" || exit 1
 # WHERE it is deployed (platforms/<name>/platform.env), after the profile's WHAT:
 # the platform's knob defaults (kind's REGISTRY and EPHEMERAL_STORAGE) come
-# before this script's own below, and its hooks run the platform's steps.
-nextg_load_platform "${PLATFORM:-eks}" || exit 1
+# before this script's own below, and its hooks run the platform's steps. A
+# profile may name its platform (PROFILE_PLATFORM: only the PROFILE=openshift
+# alias does); PLATFORM must then agree.
+if [[ -n "${PROFILE_PLATFORM}" ]]; then
+  if [[ -n "${PLATFORM:-}" && "${PLATFORM}" != "${PROFILE_PLATFORM}" ]]; then
+    printf 'PROFILE=%s is PROFILE=demo PLATFORM=%s; it does not run on PLATFORM=%s\n' \
+      "${PROFILE_NAME}" "${PROFILE_PLATFORM}" "${PLATFORM}" >&2
+    exit 1
+  fi
+  printf 'PROFILE=%s is deprecated: use PROFILE=demo PLATFORM=%s (the same deploy)\n' \
+    "${PROFILE_NAME}" "${PROFILE_PLATFORM}" >&2
+fi
+nextg_load_platform "${PLATFORM:-${PROFILE_PLATFORM:-eks}}" || exit 1
+# After the platform: one that is given its namespace (an OpenShift project) sets it.
+NAMESPACE="${PROFILE_NAMESPACE}"
 
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}"
 REPO_PREFIX="${REPO_PREFIX:-nextg}"
@@ -499,7 +517,18 @@ if [[ "${ENABLE_DATAPLANE}" == "true" && -n "${PROFILE_DATAPLANE_DEPLOYMENT}" ]]
 
   # lib/upf_dataplane_swap.py: what is swapped and what is refused (a missing
   # Deployment, a sidecar ahead of the UPF, a flag wrapper.sh would drop).
-  python3 "${SCRIPT_DIR}/lib/upf_dataplane_swap.py" "${SCRIPT_DIR}/${PROFILE_DATAPLANE_PATCH}" \
+  # The platform decides whether the UPF keeps its node pin: a tenant that
+  # cannot label nodes (OpenShift) drops it unless a labelled node exists.
+  DATAPLANE_PLACEMENT="$(platform_dataplane_placement)" \
+    || die "platform ${PLATFORM_NAME}: data-plane placement failed"
+  SWAP_FLAGS=()
+  case "${DATAPLANE_PLACEMENT}" in
+    keep) ;;
+    drop) SWAP_FLAGS=(--no-node-selector)
+          warn "platform ${PLATFORM_NAME}: the data-plane UPF has no nodeSelector; it can land on any node the cluster allows" ;;
+    *) die "platform ${PLATFORM_NAME}: data-plane placement '${DATAPLANE_PLACEMENT}' is not keep or drop" ;;
+  esac
+  python3 "${SCRIPT_DIR}/lib/upf_dataplane_swap.py" ${SWAP_FLAGS[@]+"${SWAP_FLAGS[@]}"} "${SCRIPT_DIR}/${PROFILE_DATAPLANE_PATCH}" \
     "${RENDERED}" "${PROFILE_DATAPLANE_DEPLOYMENT}" > "${RENDERED}.tmp" || die "UPF data-plane swap failed"
   mv "${RENDERED}.tmp" "${RENDERED}"
 fi
@@ -670,7 +699,7 @@ print(f'  {len(docs)} manifests checked, {len(errors)} errors, {len(warnings)} w
 sys.exit(1 if errors else 0)
 PY
   log "offline validation passed."
-  OUT="${SCRIPT_DIR}/${PROFILE_DRYRUN_FILE}"
+  OUT="${SCRIPT_DIR}/${PROFILE_DRYRUN_FILE%.yaml}${PLATFORM_DRYRUN_SUFFIX}.yaml"
   cp "${RENDERED}" "${OUT}"
   log "wrote ${OUT}"
   warn "offline only: schema validation against the live API server was skipped."
@@ -912,6 +941,7 @@ echo
 kubectl get svc -n "${NAMESPACE}"
 
 profile_summary
+platform_summary
 
 if [[ "${GRAFANA_SECRET}" == "true" ]]; then
   cat <<EOS

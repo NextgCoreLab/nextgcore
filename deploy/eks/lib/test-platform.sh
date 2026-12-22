@@ -9,12 +9,16 @@
 #               platform.env that fails, or lacks a required hook, is a load
 #               error, even when an earlier load or the caller defined that hook;
 #               the optional hooks are no-ops unless the platform defines them
+#               (the data-plane placement keeps the pin); openshift gives the
+#               project as the namespace; nextg_rendered; the profile/platform
+#               knob rule, which every profile of the tree keeps
 #   kind        REGISTRY=localhost:5002 and EPHEMERAL_STORAGE=true by default,
 #               a user's value wins; refuses a profile whose namespace is given
-#               (PROFILE=openshift)
-#   deploy-eks  an unknown or invalid PLATFORM and PLATFORM=kind PROFILE=openshift
-#               stop it before anything is rendered; PLATFORM=kind renders the
-#               localhost:5002 images and MongoDB on an emptyDir; a platform's
+#   deploy-eks  an unknown or invalid PLATFORM, the PROFILE=openshift alias on
+#               another platform and a profile that sets a platform knob stop
+#               it before anything is rendered; PLATFORM=kind renders the
+#               localhost:5002 images and MongoDB on an emptyDir, into
+#               rendered.dryrun.kind.yaml; a platform's
 #               postrender is the render's last rewrite and its failure stops
 #               the deploy; against a stub kubectl, the platform's preflight,
 #               namespace and privilege hooks run in that order, and a refusing
@@ -26,15 +30,19 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EKS="$(cd "${HERE}/.." && pwd)"
 T="$(mktemp -d)"
 OUT="${EKS}/rendered.dryrun.yaml"
+OUT_KIND="${EKS}/rendered.dryrun.kind.yaml"
 [[ -e "${OUT}" ]] && mv "${OUT}" "${T}/kept-dryrun.yaml"
+[[ -e "${OUT_KIND}" ]] && mv "${OUT_KIND}" "${T}/kept-dryrun-kind.yaml"
 # A throwaway platform in the real platforms/, for deploy-eks.sh to load: eks's
 # steps, each hook logged, plus a postrender marker and a privilege refusal on
-# demand.
+# demand. And a throwaway profile that sets a platform knob.
 PROBE_PLATFORM="test-probe-$$"
+PROBE_PROFILE="test-knob-$$"
 cleanup() {
-  rm -rf "${EKS}/platforms/${PROBE_PLATFORM}"
-  rm -f "${OUT}"
+  rm -rf "${EKS}/platforms/${PROBE_PLATFORM}" "${EKS}/profiles/${PROBE_PROFILE}"
+  rm -f "${OUT}" "${OUT_KIND}"
   [[ -e "${T}/kept-dryrun.yaml" ]] && mv "${T}/kept-dryrun.yaml" "${OUT}"
+  [[ -e "${T}/kept-dryrun-kind.yaml" ]] && mv "${T}/kept-dryrun-kind.yaml" "${OUT_KIND}"
   rm -rf "${T}"
 }
 trap cleanup EXIT
@@ -94,11 +102,11 @@ PROBE=':'
 for name in '' ../eks .hidden linux/amd64 eks/; do
   load 5g "${name}"
   is "PLATFORM='${name}' is invalid: the message names the variable, says to unset it, lists the platforms" \
-    '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=" "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook$" "${T}/out"'
+    '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=" "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook openshift$" "${T}/out"'
 done
 load 5g nope
 is "an unknown PLATFORM lists the platforms with a platform.env" \
-  '[[ ${rc} == 1 ]] && grep -qx "unknown PLATFORM=nope; available: broken eks extra kind nohook " "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook$" "${T}/out"'
+  '[[ ${rc} == 1 ]] && grep -qx "unknown PLATFORM=nope; available: broken eks extra kind nohook openshift " "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook openshift$" "${T}/out"'
 load 5g notaplatform
 is "a platforms/ directory without platform.env is unknown" \
   '[[ ${rc} == 1 ]] && grep -q "^unknown PLATFORM=notaplatform" "${T}/out"'
@@ -115,9 +123,12 @@ PRE='platform_namespace() { :; }' load 5g nohook
 is "nor does a function of that name defined before the load" \
   '[[ ${rc} == 1 ]] && grep -qx "platform nohook defines no platform_namespace" "${T}/out"'
 
-PROBE='platform_postrender /nonexistent && platform_privilege_check && echo noop-ok'
+PROBE='platform_postrender /nonexistent && platform_privilege_check && platform_summary && echo "noop-ok placement=$(platform_dataplane_placement) suffix=${PLATFORM_DRYRUN_SUFFIX}"'
 load 5g eks
-is "the optional hooks are no-ops by default" '[[ ${rc} == 0 ]] && grep -qx noop-ok "${T}/out"'
+is "the optional hooks are no-ops by default; the data plane keeps its pin; no DRY_RUN suffix" \
+  '[[ ${rc} == 0 ]] && grep -qx "noop-ok placement=keep suffix=" "${T}/out"'
+load 5g kind
+is "kind: the same defaults, and the DRY_RUN suffix .kind" '[[ ${rc} == 0 ]] && grep -qx "noop-ok placement=keep suffix=.kind" "${T}/out"'
 PROBE='platform_postrender x'
 load 5g extra
 is "a platform's own optional hook runs" '[[ ${rc} == 0 ]] && grep -qx extra-postrender "${T}/out"'
@@ -125,11 +136,73 @@ PRE='nextg_load_platform extra >/dev/null' load 5g eks
 is "and the next load resets it to the no-op" '[[ ${rc} == 0 ]] && ! grep -q extra-postrender "${T}/out"'
 
 PROBE=':'
-load openshift kind
+# A profile whose namespace is given (none in the tree since #2561: the
+# openshift platform gives it); kind refuses it.
+mkdir -p "${T}/eks/profiles/given"
+printf 'source "%s/eks/profiles/5g/profile.env"\nPROFILE_NAMESPACE=proj-given\nPROFILE_NAMESPACE_OWNED=false\n' "${T}" \
+  >"${T}/eks/profiles/given/profile.env"
+load given kind
 is "kind refuses a profile whose namespace is given, naming PLATFORM=eks" \
-  '[[ ${rc} == 1 ]] && grep -q "^PLATFORM=kind creates and labels its namespace, but PROFILE=openshift is deployed into a given one" "${T}/out" && grep -q "runs on PLATFORM=eks$" "${T}/out"'
-load openshift eks
-is "PROFILE=openshift loads on eks (until the openshift platform)" '[[ ${rc} == 0 ]]'
+  '[[ ${rc} == 1 ]] && grep -q "^PLATFORM=kind creates and labels its namespace, but PROFILE=given is deployed into a given one (proj-given)" "${T}/out" && grep -q "runs on PLATFORM=eks$" "${T}/out"'
+load openshift kind
+is "the PROFILE=openshift alias loads (deploy-eks.sh, not the loader, refuses its PLATFORM)" '[[ ${rc} == 0 ]]'
+
+PROBE='echo "ns=${PROFILE_NAMESPACE} owned=${PROFILE_NAMESPACE_OWNED} registry=${REGISTRY} prefix=${REPO_PREFIX} storage=${EPHEMERAL_STORAGE} dp=${ENABLE_DATAPLANE} suffix=${PLATFORM_DRYRUN_SUFFIX}"'
+load demo openshift OPENSHIFT_PROJECT=proj-a
+is "openshift: the project is the namespace, given; the internal registry, the project prefix, an emptyDir, no data plane in p1" \
+  '[[ ${rc} == 0 ]] && grep -qx "ns=proj-a owned=false registry=image-registry.openshift-image-registry.svc:5000 prefix=proj-a storage=true dp=false suffix=.openshift" "${T}/out"'
+load 5g openshift OPENSHIFT_PROJECT=proj-a OPENSHIFT_PHASE=p2 REGISTRY=reg.example:5000
+is "openshift: p2 defaults the data plane on; a user's REGISTRY wins" \
+  '[[ ${rc} == 0 ]] && grep -q "registry=reg.example:5000 prefix=proj-a storage=true dp=true" "${T}/out"'
+PROBE='platform_dataplane_placement'
+load demo openshift
+is "openshift: the data-plane UPF's pin dropped unless a labelled node is stated" '[[ ${rc} == 0 ]] && grep -qx drop "${T}/out"'
+load demo openshift OPENSHIFT_DATAPLANE_NODE_LABELLED=true
+is "openshift: OPENSHIFT_DATAPLANE_NODE_LABELLED=true keeps it" '[[ ${rc} == 0 ]] && grep -qx keep "${T}/out"'
+
+# nextg_rendered: a profile's rollout skips what the render does not hold.
+printf 'kind: Deployment\nmetadata:\n  name: amf\n---\nkind: StatefulSet\nmetadata:\n  name: mongodb\n' >"${T}/render.yaml"
+"${BASH}" -c 'source "$1/lib/profile.sh"
+  RENDERED="$2"
+  nextg_rendered Deployment amf && echo has-amf
+  nextg_rendered StatefulSet mongodb && echo has-mongodb
+  nextg_rendered Deployment upf || echo no-upf
+  nextg_rendered StatefulSet amf || echo amf-not-a-statefulset
+  RENDERED=""; nextg_rendered Deployment upf && echo unset-means-yes
+  RENDERED="$2.missing"; nextg_rendered Deployment upf && echo missing-means-yes' _ "${T}/eks" "${T}/render.yaml" >"${T}/out" 2>&1
+is "nextg_rendered: by kind and name; with no render to read, every workload counts as rendered" \
+  '[[ "$(tr "\n" " " <"${T}/out")" == "has-amf has-mongodb no-upf amf-not-a-statefulset unset-means-yes missing-means-yes " ]]'
+
+# The knob rule: a profile may not set a knob the platform owns.
+knobs() {   # <profile> [VAR=value ...]: the rule's verdict after loading it
+  local profile="$1"; shift
+  env -u REGISTRY -u REPO_PREFIX -u EPHEMERAL_STORAGE "$@" "${BASH}" -c '
+    source "$1/lib/profile.sh"; source "$1/lib/platform.sh"
+    before="$(nextg_platform_knobs)"
+    nextg_load_profile "$2" >/dev/null || exit 9
+    nextg_profile_knob_check "${before}"' _ "${T}/eks" "${profile}" >"${T}/out" 2>&1
+  rc=$?
+}
+mkdir -p "${T}/eks/profiles/knobby"
+printf 'source "%s/eks/profiles/5g/profile.env"\nREGISTRY=reg.profile:5000\nEPHEMERAL_STORAGE="${EPHEMERAL_STORAGE:-true}"\n' "${T}" \
+  >"${T}/eks/profiles/knobby/profile.env"
+knobs knobby
+is "knob rule: a profile that sets REGISTRY and defaults EPHEMERAL_STORAGE is refused, naming both" \
+  '[[ ${rc} == 1 ]] && grep -qx "profile knobby sets REGISTRY EPHEMERAL_STORAGE, which the platform owns (lib/platform.sh); set it in the environment or in platforms/<name>/platform.env" "${T}/out"'
+knobs knobby EPHEMERAL_STORAGE=false
+is "knob rule: a user's EPHEMERAL_STORAGE is kept, and REGISTRY is still the profile's: refused, naming REGISTRY only" \
+  '[[ ${rc} == 1 ]] && grep -q "^profile knobby sets REGISTRY, which" "${T}/out"'
+good=() badp=()
+for d in "${EKS}"/profiles/*/; do
+  p="$(basename "${d}")"
+  [[ "${p}" == "${PROBE_PROFILE}" ]] && continue
+  knobs "${p}"
+  if [[ ${rc} == 0 ]]; then good+=("${p}"); else badp+=("${p}: $(tail -1 "${T}/out")"); fi
+  knobs "${p}" REGISTRY=reg.user:5000 REPO_PREFIX=team EPHEMERAL_STORAGE=false
+  [[ ${rc} == 0 ]] || badp+=("${p} with user knobs: $(tail -1 "${T}/out")")
+done
+: >"${T}/out"; printf '%s\n' ${badp[@]+"${badp[@]}"} >"${T}/out"
+is "knob rule: every profile of the tree (${good[*]}) sets no platform knob, with and without user values" '[[ ${#badp[@]} == 0 ]]'
 
 # --- deploy-eks.sh ---------------------------------------------------------
 deploy() {   # [VAR=value ...]
@@ -143,19 +216,27 @@ is "deploy-eks.sh: an unknown PLATFORM stops it before the render" \
   '[[ ${rc} == 1 ]] && grep -q "^unknown PLATFORM=nope" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out" && [[ ! -e ${OUT} ]]'
 deploy PLATFORM=linux/amd64
 is "deploy-eks.sh: a docker-style PLATFORM from the environment is refused, not read as eks, and the message says to unset it" \
-  '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=linux/amd64. PLATFORM names where deploy-eks.sh deploys (default eks); if your environment set it for something else, unset PLATFORM or set it to one of: eks kind$" "${T}/out" && [[ ! -e ${OUT} ]]'
+  '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=linux/amd64. PLATFORM names where deploy-eks.sh deploys (default eks); if your environment set it for something else, unset PLATFORM or set it to one of: eks kind openshift$" "${T}/out" && [[ ! -e ${OUT} ]]'
 deploy PLATFORM=kind PROFILE=openshift
-is "deploy-eks.sh: PLATFORM=kind PROFILE=openshift is refused before the render" \
-  '[[ ${rc} == 1 ]] && grep -q "^PLATFORM=kind creates and labels its namespace" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out"'
+is "deploy-eks.sh: PLATFORM=kind PROFILE=openshift (the alias of PLATFORM=openshift) is refused before the render" \
+  '[[ ${rc} == 1 ]] && grep -qx "PROFILE=openshift is PROFILE=demo PLATFORM=openshift; it does not run on PLATFORM=kind" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out"'
+mkdir -p "${EKS}/profiles/${PROBE_PROFILE}"
+printf '# shellcheck shell=bash\nsource "%s/profiles/5g/profile.env"\nREPO_PREFIX=profile-prefix\n' "${EKS}" \
+  >"${EKS}/profiles/${PROBE_PROFILE}/profile.env"
+deploy PROFILE="${PROBE_PROFILE}"
+is "deploy-eks.sh: a profile that sets a platform knob is refused before the render" \
+  '[[ ${rc} == 1 ]] && grep -q "^profile ${PROBE_PROFILE} sets REPO_PREFIX, which the platform owns" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out"'
+rm -rf "${EKS}/profiles/${PROBE_PROFILE}"
 if command -v kubectl >/dev/null && [[ -d "${EKS}/../../../nextgsim" ]]; then
   deploy PLATFORM=kind
-  is "deploy-eks.sh PLATFORM=kind: the log names it, the images are localhost:5002's" \
-    '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform kind)" "${T}/out" && grep -q "image: localhost:5002/nextg/amf:t1$" "${OUT}" && ! grep -q "dkr.ecr" "${OUT}"'
+  is "deploy-eks.sh PLATFORM=kind: the log names it, the images are localhost:5002's, in rendered.dryrun.kind.yaml" \
+    '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform kind)" "${T}/out" && [[ ! -e ${OUT} ]] && grep -q "image: localhost:5002/nextg/amf:t1$" "${OUT_KIND}" && ! grep -q "dkr.ecr" "${OUT_KIND}"'
   is "deploy-eks.sh PLATFORM=kind: MongoDB on an emptyDir, no claim template" \
     'python3 -c "import sys, yaml
 s = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d[\"kind\"] == \"StatefulSet\" and d[\"metadata\"][\"name\"] == \"mongodb\"][0]
 v = [x for x in s[\"spec\"][\"template\"][\"spec\"][\"volumes\"] if x[\"name\"] == \"mongodb-data\"]
-sys.exit(0 if \"volumeClaimTemplates\" not in s[\"spec\"] and v == [{\"name\": \"mongodb-data\", \"emptyDir\": {}}] else 1)" "${OUT}"'
+sys.exit(0 if \"volumeClaimTemplates\" not in s[\"spec\"] and v == [{\"name\": \"mongodb-data\", \"emptyDir\": {}}] else 1)" "${OUT_KIND}"'
+  rm -f "${OUT_KIND}"
   deploy
   is "deploy-eks.sh without PLATFORM: eks, the ECR placeholder images and the gp3 claim" \
     '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform eks)" "${T}/out" && grep -q "image: 000000000000.dkr.ecr.us-west-2.amazonaws.com/nextg/amf:t1$" "${OUT}" && grep -q "volumeClaimTemplates" "${OUT}"'
@@ -226,8 +307,9 @@ if command -v kubectl >/dev/null && [[ -d "${EKS}/../../../nextgsim" ]]; then
     '[[ ${rc} == 1 ]] && grep -q "platform ${PROBE_PLATFORM}: namespace nextg-system may not run this render" "${T}/out" && grep -qx privilege "${T}/hooks" && ! grep -qE "secret|^kubectl apply -f /(tmp|var)" "${T}/hooks"'
 fi
 
-# The shared code calls hooks; it never branches on the platform's name.
-raw="$(grep -nE 'PLATFORM(_NAME)?\}?"? *(==|!=)|case "\$\{?PLATFORM' "${EKS}/deploy-eks.sh" "${EKS}/lib/profile.sh" "${EKS}/lib/platform.sh")"
+# The shared code calls hooks; it never branches on a platform's name (it may
+# compare PLATFORM with the profile's PROFILE_PLATFORM, a variable).
+raw="$(grep -nE 'PLATFORM(_NAME)?\}?"? *(==|!=) *"?[A-Za-z]|case "\$\{?(PROFILE_)?PLATFORM' "${EKS}/deploy-eks.sh" "${EKS}/lib/profile.sh" "${EKS}/lib/platform.sh")"
 if [[ -z "${raw}" ]]; then ok "no inline PLATFORM test in deploy-eks.sh or lib/"
 else : >"${T}/out"; nok "inline PLATFORM tests: ${raw}"; fi
 

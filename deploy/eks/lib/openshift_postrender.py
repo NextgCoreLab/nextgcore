@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PROFILE=openshift's last render step: a deploy-eks.sh render made fit for an
+"""PLATFORM=openshift's last render step: a deploy-eks.sh render made fit for an
 OpenShift project under the restricted-v2 SCC (specs/openshift-profile.md).
 
     openshift_postrender.py <render> --namespace NS --phase p1|p1b|p2
@@ -7,9 +7,9 @@ OpenShift project under the restricted-v2 SCC (specs/openshift-profile.md).
         [--quota-cpu CORES] [--quota-memory QUANTITY]
 
 The result goes to stdout, a summary to stderr. deploy-eks.sh calls it through
-profile_finalize, after its own rewrites (advertise addresses, storage, data
-plane, images, the SMF's nfInstanceId), so it sees every container the apply
-will create. It is fail-closed: a render it cannot make fit is refused (exit
+platforms/openshift's platform_postrender, after its own rewrites (advertise
+addresses, storage, data plane, images, the SMF's nfInstanceId), so it sees
+every container the apply will create. It is fail-closed: a render it cannot make fit is refused (exit
 1, naming why), never applied half-fixed.
 
 1. The project. Every object goes to NS (a RoleBinding's ServiceAccount

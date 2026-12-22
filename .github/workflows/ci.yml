@@ -800,8 +800,8 @@ jobs:
           python3 ../check_mongosh_home.py --self-test
           python3 ../check_mongosh_home.py rendered.dryrun*.yaml
           # PLATFORM=kind (lib/platform.sh): every profile renders on kind too,
-          # but openshift, whose project is given, which kind refuses; an
-          # unknown PLATFORM renders nothing.
+          # but openshift, the alias of PROFILE=demo PLATFORM=openshift (#2561),
+          # which refuses any other platform; an unknown PLATFORM renders nothing.
           for p in profiles/*/; do
             p="$(basename "$p")"
             echo "::group::PROFILE=$p PLATFORM=kind"
@@ -809,7 +809,7 @@ jobs:
               if out="$(DRY_RUN=true PROFILE="$p" PLATFORM=kind ./deploy-eks.sh 2>&1)"; then
                 echo "::error::PLATFORM=kind rendered PROFILE=openshift"; exit 1
               fi
-              printf '%s\n' "$out" | grep -q '^PLATFORM=kind creates and labels its namespace' \
+              printf '%s\n' "$out" | grep -qx 'PROFILE=openshift is PROFILE=demo PLATFORM=openshift; it does not run on PLATFORM=kind' \
                 || { printf '%s\n' "$out" | tail -5; echo "::error::PLATFORM=kind refused PROFILE=openshift for another reason"; exit 1; }
             else
               DRY_RUN=true PROFILE="$p" PLATFORM=kind ./deploy-eks.sh
@@ -819,7 +819,7 @@ jobs:
           if out="$(DRY_RUN=true PLATFORM=nope ./deploy-eks.sh 2>&1)"; then
             echo "::error::PLATFORM=nope rendered"; exit 1
           fi
-          printf '%s\n' "$out" | grep -q '^unknown PLATFORM=nope; available: eks kind' \
+          printf '%s\n' "$out" | grep -q '^unknown PLATFORM=nope; available: eks kind openshift ' \
             || { printf '%s\n' "$out"; echo "::error::PLATFORM=nope refused for another reason"; exit 1; }
       - name: The UPF data-plane swap (#2459)
         working-directory: nextgcore/deploy/eks
@@ -1057,11 +1057,14 @@ jobs:
           # #2331: each namespace's SMF runs under its own nfInstanceId, pinned in
           # the render and named by its certificate (lib/smf_instance_id.py).
           (cd deploy/eks/lib && python3 -m unittest -v test_smf_instance_id)
-          # PROFILE=openshift: a demo render fitted to an OpenShift project
-          # under restricted-v2 (fixture rules, then the real renders per phase
-          # and the apply and teardown paths against a stub kubectl).
+          # PLATFORM=openshift: a demo render fitted to an OpenShift project
+          # under restricted-v2 (fixture rules, then the real renders per phase,
+          # the apply path with the live quota check, and the teardown, against
+          # a stub kubectl), as PROFILE=demo PLATFORM=openshift and as the
+          # PROFILE=openshift alias (#2561).
           (cd deploy/eks/lib && python3 -m unittest -v test_openshift_postrender)
-          deploy/eks/profiles/openshift/test-render.sh
+          python3 deploy/eks/lib/openshift_quota.py --self-test
+          deploy/eks/platforms/openshift/test-render.sh
           deploy/eks/lib/test-rollout-wait.sh
           # #2343: deploy-eks.sh asks aws for nothing unless the registry is
           # ECR, so a kind deploy needs no aws CLI or AWS credentials.

@@ -54,10 +54,14 @@ DEMO_ALLOW = [
 SELF = 'deploy/check_no_demo_block.py'
 REF_ALLOW = [
     'deploy/eks/profiles/demo/*',
-    # The demo profile in an OpenShift project: renders the same demo-off base
-    # overlay as profiles/demo (its own render pass still checks it), and a
-    # demo overlay only when a run selects one, through profiles/demo.
+    # PROFILE=openshift, the alias of PROFILE=demo PLATFORM=openshift (#2561):
+    # renders the same demo-off base overlay as profiles/demo (its own render
+    # pass still checks it), and a demo overlay only when a run selects one,
+    # through profiles/demo.
     'deploy/eks/profiles/openshift/*',
+    # #2561: PLATFORM=openshift's self-test renders the d442a overlay in each
+    # phase; CI only, ships nothing.
+    'deploy/eks/platforms/openshift/test-render.sh',
     'k8s/demo-check.sh',
     'k8s/demo-check-selftest.sh',
     # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
