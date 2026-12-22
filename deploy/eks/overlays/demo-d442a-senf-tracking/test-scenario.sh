@@ -476,7 +476,7 @@ PY
   scored 2 "no scorer arm" "score control: off with a variant has no arm" off off biased
   scored 0 - "score senf-restart" senf-restart honest senf-restart
   scored 1 "one per life expected" "score control: senf-restart with one life" senf-restart-one-life honest senf-restart
-  scored 1 "no track confirmed after the second start" "score control: no track after the restart" senf-restart-no-track honest senf-restart
+  scored 1 "confirmed after the second start" "score control: no track after the restart" senf-restart-no-track honest senf-restart
   scored 1 "one per life expected" "score control: the story scored as senf-restart" story honest senf-restart
   scored 1 "S-P notifies with" "score control: senf-restart scored as the story" senf-restart honest ""
   scored 2 "no scorer arm" "score control: off with senf-restart has no arm" off off senf-restart
