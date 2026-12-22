@@ -36,14 +36,17 @@ NEXTG_PLATFORM_REQUIRED_HOOKS="platform_preflight platform_namespace"
 #   Sets PLATFORM_NAME and PLATFORM_DIR. Call it after nextg_load_profile: a
 #   platform may refuse a profile it cannot deploy.
 nextg_load_platform() {
-  local name="$1" eks_dir hook
+  local name="$1" eks_dir hook available hint
   eks_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  available="$(cd "${eks_dir}/platforms" && for d in */; do [[ -f "${d}platform.env" ]] && printf '%s ' "${d%/}"; done)"
+  # PLATFORM is a common name: other tooling (docker builds, say) may have
+  # exported it with its own meaning, which must not read as a deploy target.
+  hint="PLATFORM names where deploy-eks.sh deploys (default eks); if your environment set it for something else, unset PLATFORM or set it to one of: ${available% }"
   case "${name}" in
-    ''|*/*|.*) printf 'invalid PLATFORM %q\n' "${name}" >&2; return 1 ;;
+    ''|*/*|.*) printf 'invalid PLATFORM=%q. %s\n' "${name}" "${hint}" >&2; return 1 ;;
   esac
   if [[ ! -f "${eks_dir}/platforms/${name}/platform.env" ]]; then
-    printf 'unknown PLATFORM=%s; available: %s\n' "${name}" \
-      "$(cd "${eks_dir}/platforms" && for d in */; do [[ -f "${d}platform.env" ]] && printf '%s ' "${d%/}"; done)" >&2
+    printf 'unknown PLATFORM=%s; available: %s\n%s\n' "${name}" "${available}" "${hint}" >&2
     return 1
   fi
 

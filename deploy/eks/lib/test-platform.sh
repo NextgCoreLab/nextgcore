@@ -93,11 +93,12 @@ is "kind: an explicit EPHEMERAL_STORAGE=auto stays auto (the live StatefulSet de
 PROBE=':'
 for name in '' ../eks .hidden linux/amd64 eks/; do
   load 5g "${name}"
-  is "PLATFORM='${name}' is invalid" '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM" "${T}/out"'
+  is "PLATFORM='${name}' is invalid: the message names the variable, says to unset it, lists the platforms" \
+    '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=" "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook$" "${T}/out"'
 done
 load 5g nope
 is "an unknown PLATFORM lists the platforms with a platform.env" \
-  '[[ ${rc} == 1 ]] && grep -qx "unknown PLATFORM=nope; available: broken eks extra kind nohook " "${T}/out"'
+  '[[ ${rc} == 1 ]] && grep -qx "unknown PLATFORM=nope; available: broken eks extra kind nohook " "${T}/out" && grep -q "unset PLATFORM or set it to one of: broken eks extra kind nohook$" "${T}/out"'
 load 5g notaplatform
 is "a platforms/ directory without platform.env is unknown" \
   '[[ ${rc} == 1 ]] && grep -q "^unknown PLATFORM=notaplatform" "${T}/out"'
@@ -141,8 +142,8 @@ deploy PLATFORM=nope
 is "deploy-eks.sh: an unknown PLATFORM stops it before the render" \
   '[[ ${rc} == 1 ]] && grep -q "^unknown PLATFORM=nope" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out" && [[ ! -e ${OUT} ]]'
 deploy PLATFORM=linux/amd64
-is "deploy-eks.sh: a docker-style PLATFORM from the environment is refused, not read as eks" \
-  '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM" "${T}/out" && [[ ! -e ${OUT} ]]'
+is "deploy-eks.sh: a docker-style PLATFORM from the environment is refused, not read as eks, and the message says to unset it" \
+  '[[ ${rc} == 1 ]] && grep -q "^invalid PLATFORM=linux/amd64. PLATFORM names where deploy-eks.sh deploys (default eks); if your environment set it for something else, unset PLATFORM or set it to one of: eks kind$" "${T}/out" && [[ ! -e ${OUT} ]]'
 deploy PLATFORM=kind PROFILE=openshift
 is "deploy-eks.sh: PLATFORM=kind PROFILE=openshift is refused before the render" \
   '[[ ${rc} == 1 ]] && grep -q "^PLATFORM=kind creates and labels its namespace" "${T}/out" && ! grep -q "rendering kustomize" "${T}/out"'
