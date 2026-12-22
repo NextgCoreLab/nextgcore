@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+data:
+  key: d446b-agent-mbr
+  # The gNB holds the demo (the agents and the POST). No NF reads it: smfd's
+  # side is its pcc_sdf_enforcement setting (core-configs.yaml), not a demo.
+  targets: gnb.yaml
