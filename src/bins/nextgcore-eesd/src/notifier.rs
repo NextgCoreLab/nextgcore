@@ -33,10 +33,36 @@
 //! attempt loop over a single-shot [`SbiClient`] rather than delegating to
 //! [`nextgcore_sbi::RetryPolicy`], so "exactly N attempts then drop" is
 //! observable and the callback semantics are exact.
+//!
+//! ## Head-of-line guards (#2541)
+//!
+//! The worker is serial, so one subscriber whose callback never answers costs
+//! every other subscriber `max_attempts` x `request_timeout` per queued item.
+//! Two guards bound that:
+//!
+//! - **Coalescing.** A notification whose [`NotifyMeta::coalesce`] is set (an
+//!   `EAS_DYNAMIC_INFO_CHANGE`) has at most one pending item per (subscription,
+//!   EAS): a newer one replaces the body of the item still waiting, so a burst
+//!   of EAS updates queues one delivery, which carries the newest state.
+//! - **Fail-fast.** A callback URI that has just exhausted its attempts is not
+//!   tried again for [`SbiNotifierConfig::fail_fast_window`]: notifications to
+//!   it are dropped (logged, counted) at once instead of each waiting out its
+//!   own timeouts.
+//!
+//! **`seq` is enqueue order, not delivery order.** A coalesced replacement
+//! keeps the queue slot of the item it replaces, so it is delivered where
+//! that item stood: with dynamic information `seq 1` queued, availability
+//! `seq 2` queued, then `seq 3` replacing `seq 1`, the subscriber gets `seq 3`
+//! and then `seq 2`. Availability changes are never coalesced and keep their
+//! order among themselves, and each (subscription, EAS) still ends at its
+//! newest dynamic information and its last availability change. A receiver
+//! links a delivery to its enqueue line by `subId` + `seq`, never orders
+//! deliveries by `seq`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use nextgcore_sbi::{SbiClient, SbiClientConfig, SbiRequest, SbiResponse, UriScheme};
 use tokio::sync::mpsc;
@@ -52,6 +78,44 @@ pub struct QueuedNotification {
     pub body: serde_json::Value,
     /// Schema name of `body` (e.g. `"ACRInfoNotification"`), for logs/metrics.
     pub kind: &'static str,
+    /// #2541: the ids an EAS discovery notification is logged with, and
+    /// whether it may be coalesced. `None` for every other kind.
+    pub meta: Option<NotifyMeta>,
+}
+
+/// #2541: what the notifier knows about an `EasDiscoveryNotification` beyond
+/// its body: the ids its enqueue and delivery lines share, so a reader can link
+/// the two (and the subscriber's own log) without relying on clock order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotifyMeta {
+    /// The discovery subscription notified (server-minted UUID).
+    pub sub_id: String,
+    /// Per-process sequence number of the notification (not secret, never
+    /// reused while the process runs). It is the ENQUEUE order: a coalesced
+    /// dynamic-information notification takes the queue slot of the one it
+    /// replaced, so it can reach the subscriber before an availability
+    /// notification with a lower `seq` (see the module doc). An id to link
+    /// lines by, not a delivery-order key.
+    pub seq: u64,
+    /// The EAS the notification reports on.
+    pub eas_id: String,
+    /// Coalesce with a pending notification for the same (subscription, EAS)
+    /// and log the delivery at DEBUG: set for `EAS_DYNAMIC_INFO_CHANGE`, whose
+    /// newest state supersedes the older ones. Availability changes are each
+    /// delivered and logged at INFO.
+    pub coalesce: bool,
+}
+
+impl NotifyMeta {
+    /// ` subId=<id> seq=<n>`, for the delivery and drop lines.
+    fn ids(&self) -> String {
+        format!(" subId={} seq={}", self.sub_id, self.seq)
+    }
+}
+
+/// The ids of `meta` for a log line, or nothing.
+fn ids_of(meta: Option<&NotifyMeta>) -> String {
+    meta.map(NotifyMeta::ids).unwrap_or_default()
 }
 
 /// The delivery seam. D5 ships the queue-backed stub ([`QueueNotifier`]); D6
@@ -125,6 +189,22 @@ pub fn enqueue(uri: String, body: serde_json::Value, kind: &'static str) {
         callback_uri: uri,
         body,
         kind,
+        meta: None,
+    });
+}
+
+/// #2541: [`enqueue`] with the ids of an EAS discovery notification.
+pub fn enqueue_with_meta(
+    uri: String,
+    body: serde_json::Value,
+    kind: &'static str,
+    meta: NotifyMeta,
+) {
+    notifier().enqueue(QueuedNotification {
+        callback_uri: uri,
+        body,
+        kind,
+        meta: Some(meta),
     });
 }
 
@@ -151,6 +231,10 @@ pub struct SbiNotifierConfig {
     pub request_timeout: Duration,
     /// Bounded queue depth; a full queue drops the newest with a warn.
     pub queue_capacity: usize,
+    /// #2541: how long a callback URI that has just exhausted its attempts is
+    /// not tried again (its notifications are dropped at once). Zero disables
+    /// the guard.
+    pub fail_fast_window: Duration,
 }
 
 impl Default for SbiNotifierConfig {
@@ -161,6 +245,7 @@ impl Default for SbiNotifierConfig {
             honor_retry_after: true,
             request_timeout: Duration::from_secs(5),
             queue_capacity: 1024,
+            fail_fast_window: Duration::from_secs(30),
         }
     }
 }
@@ -174,9 +259,23 @@ impl Default for SbiNotifierConfig {
 pub struct SbiNotifier {
     tx: mpsc::Sender<QueuedNotification>,
     /// Count of notifications abandoned (retry budget exhausted, unparseable
-    /// URI, or queue full). Observable so tests and operators can assert the
-    /// fail-open drop path fired rather than hanging.
+    /// URI, queue full, or a callback in its fail-fast window). Observable so
+    /// tests and operators can assert the fail-open drop path fired rather
+    /// than hanging.
     dropped: Arc<AtomicU64>,
+    /// #2541: the coalescible notifications queued and not yet taken by the
+    /// worker, newest body per (subscription, EAS). The queue holds one item
+    /// per key; the worker delivers whatever this map holds for it when it
+    /// gets there. Held only for a map operation, never across an await.
+    pending: Arc<Mutex<HashMap<(String, String), QueuedNotification>>>,
+}
+
+/// The coalescing key of `item`, when it has one.
+fn coalesce_key(item: &QueuedNotification) -> Option<(String, String)> {
+    item.meta
+        .as_ref()
+        .filter(|m| m.coalesce)
+        .map(|m| (m.sub_id.clone(), m.eas_id.clone()))
 }
 
 impl SbiNotifier {
@@ -186,15 +285,79 @@ impl SbiNotifier {
     pub fn spawn(config: SbiNotifierConfig) -> Self {
         let (tx, mut rx) = mpsc::channel(config.queue_capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
+        let pending: Arc<Mutex<HashMap<(String, String), QueuedNotification>>> = Arc::default();
         let worker_dropped = dropped.clone();
+        let worker_pending = pending.clone();
         let worker_cfg = config;
         tokio::spawn(async move {
+            // #2541: callback URI -> the end of its fail-fast window. Only this
+            // worker reads or writes it.
+            let mut failing: HashMap<String, Instant> = HashMap::new();
             while let Some(item) = rx.recv().await {
-                deliver(item, &worker_cfg, &worker_dropped).await;
+                // A coalescible item stands for the newest body queued for its
+                // key: take that one (and free the key for the next burst).
+                let item = match coalesce_key(&item) {
+                    Some(key) => worker_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key)
+                        .unwrap_or(item),
+                    None => item,
+                };
+                let now = Instant::now();
+                if failing
+                    .get(&item.callback_uri)
+                    .is_some_and(|until| now < *until)
+                {
+                    log::warn!(
+                        "EES notifier dropping {}{} to {} (callback failed within the last {:?})",
+                        item.kind,
+                        ids_of(item.meta.as_ref()),
+                        nextgcore_sbi::log_redact::redact_last_segment(&item.callback_uri),
+                        worker_cfg.fail_fast_window
+                    );
+                    worker_dropped.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                let uri = item.callback_uri.clone();
+                let delivered = deliver(item, &worker_cfg, &worker_dropped).await;
+                if delivered {
+                    failing.remove(&uri);
+                } else if !worker_cfg.fail_fast_window.is_zero() {
+                    let now = Instant::now();
+                    failing.retain(|_, until| now < *until);
+                    failing.insert(uri, now + worker_cfg.fail_fast_window);
+                }
             }
             log::debug!("EES notifier worker stopped (queue closed)");
         });
-        Self { tx, dropped }
+        Self {
+            tx,
+            dropped,
+            pending,
+        }
+    }
+
+    /// Queue `item` for the worker. Fire-and-forget, non-blocking: a full or
+    /// closed queue drops it (with a warn + drop-count bump) rather than
+    /// blocking the triggering request or awaiting here. Returns whether it
+    /// was queued.
+    fn send(&self, item: QueuedNotification) -> bool {
+        let Err(e) = self.tx.try_send(item) else {
+            return true;
+        };
+        let (reason, dropped) = match e {
+            mpsc::error::TrySendError::Full(it) => ("queue full", it),
+            mpsc::error::TrySendError::Closed(it) => ("worker stopped", it),
+        };
+        log::warn!(
+            "EES notifier dropping {}{} to {} ({reason})",
+            dropped.kind,
+            ids_of(dropped.meta.as_ref()),
+            nextgcore_sbi::log_redact::redact_last_segment(&dropped.callback_uri)
+        );
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        false
     }
 
     /// Total notifications dropped (delivery exhausted / bad URI / queue full).
@@ -206,20 +369,27 @@ impl SbiNotifier {
 
 impl Notifier for SbiNotifier {
     fn enqueue(&self, item: QueuedNotification) {
-        // Fire-and-forget, non-blocking: a full or closed queue drops the
-        // newest notification (with a warn + drop-count bump) rather than
-        // blocking the triggering request or awaiting here.
-        if let Err(e) = self.tx.try_send(item) {
-            let (reason, dropped) = match e {
-                mpsc::error::TrySendError::Full(it) => ("queue full", it),
-                mpsc::error::TrySendError::Closed(it) => ("worker stopped", it),
-            };
-            log::warn!(
-                "EES notifier dropping {} to {} ({reason})",
-                dropped.kind,
-                nextgcore_sbi::log_redact::redact_last_segment(&dropped.callback_uri)
+        // #2541: a coalescible notification whose key already has an item
+        // waiting replaces that item's body instead of queueing another. The
+        // map lock is held across the (non-blocking) `try_send`, so a key is
+        // in the map exactly when an item for it is in the queue.
+        let Some(key) = coalesce_key(&item) else {
+            self.send(item);
+            return;
+        };
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = pending.get_mut(&key) {
+            log::debug!(
+                "EES notifier: {}{} supersedes the pending one{}",
+                item.kind,
+                ids_of(item.meta.as_ref()),
+                ids_of(waiting.meta.as_ref())
             );
-            self.dropped.fetch_add(1, Ordering::SeqCst);
+            *waiting = item;
+            return;
+        }
+        if self.send(item.clone()) {
+            pending.insert(key, item);
         }
     }
     // drain() keeps the trait default (empty): the real sender queues nothing
@@ -230,10 +400,11 @@ impl Notifier for SbiNotifier {
 /// at eesd startup from within the tokio runtime.
 pub fn install_sbi_notifier(config: SbiNotifierConfig) {
     log::info!(
-        "EES notifier: real callback sender active (max_attempts={}, base_backoff={:?}, honor_retry_after={})",
+        "EES notifier: real callback sender active (max_attempts={}, base_backoff={:?}, honor_retry_after={}, fail_fast_window={:?})",
         config.max_attempts,
         config.base_backoff,
-        config.honor_retry_after
+        config.honor_retry_after,
+        config.fail_fast_window
     );
     set_notifier(Arc::new(SbiNotifier::spawn(config)));
 }
@@ -242,13 +413,21 @@ pub fn install_sbi_notifier(config: SbiNotifierConfig) {
 /// 200) ends the exchange; any other status or a transport error is retried
 /// until the attempt budget is spent, after which the notification is dropped
 /// (logged + counted). Never panics; never blocks a caller (runs on the
-/// background worker).
-async fn deliver(item: QueuedNotification, config: &SbiNotifierConfig, dropped: &AtomicU64) {
+/// background worker). Returns whether the subscriber took it; an unparseable
+/// URI is not a failed delivery (nothing was tried) and returns `true` so it
+/// opens no fail-fast window.
+async fn deliver(
+    item: QueuedNotification,
+    config: &SbiNotifierConfig,
+    dropped: &AtomicU64,
+) -> bool {
     let QueuedNotification {
         callback_uri,
         body,
         kind,
+        meta,
     } = item;
+    let ids = ids_of(meta.as_ref());
 
     let Some((scheme, host, port, path)) = parse_callback_uri(&callback_uri) else {
         log::error!(
@@ -256,7 +435,7 @@ async fn deliver(item: QueuedNotification, config: &SbiNotifierConfig, dropped: 
             callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
         );
         dropped.fetch_add(1, Ordering::SeqCst);
-        return;
+        return true;
     };
 
     let client = SbiClient::new(
@@ -275,27 +454,35 @@ async fn deliver(item: QueuedNotification, config: &SbiNotifierConfig, dropped: 
             SbiRequest::post(path.clone()).with_body(body_str.clone(), "application/json");
         match client.send_request(request).await {
             Ok(resp) if resp.status == 204 => {
-                log::debug!(
-                    "EES notifier delivered {kind} to {callback_uri} (204, attempt {attempt})",
+                // #2541: an EAS availability notification's delivery is logged
+                // at INFO with the ids its enqueue line carries; every other
+                // kind (and coalesced dynamic information) stays at DEBUG.
+                let level = match &meta {
+                    Some(m) if !m.coalesce => log::Level::Info,
+                    _ => log::Level::Debug,
+                };
+                log::log!(
+                    level,
+                    "EES notifier delivered {kind}{ids} to {callback_uri} (204, attempt {attempt})",
                     callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
                 );
-                return;
+                return true;
             }
             Ok(resp) if resp.status == 200 => {
                 log::warn!(
-                    "EES notifier: {kind} to {callback_uri} answered 200 (spec expects 204); accepting", callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
+                    "EES notifier: {kind}{ids} to {callback_uri} answered 200 (spec expects 204); accepting", callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
                 );
-                return;
+                return true;
             }
             Ok(resp) => {
                 if attempt >= max {
                     log::error!(
-                        "EES notifier: giving up on {kind} to {callback_uri} after {attempt} attempt(s) \
+                        "EES notifier: giving up on {kind}{ids} to {callback_uri} after {attempt} attempt(s) \
                          (last status {})",
                         resp.status, callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
                     );
                     dropped.fetch_add(1, Ordering::SeqCst);
-                    return;
+                    return false;
                 }
                 if let Some(d) = retry_delay(config, Some(&resp)) {
                     tokio::time::sleep(d).await;
@@ -304,11 +491,11 @@ async fn deliver(item: QueuedNotification, config: &SbiNotifierConfig, dropped: 
             Err(e) => {
                 if attempt >= max {
                     log::error!(
-                        "EES notifier: giving up on {kind} to {callback_uri} after {attempt} attempt(s) \
+                        "EES notifier: giving up on {kind}{ids} to {callback_uri} after {attempt} attempt(s) \
                          (transport error: {e})", callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
                     );
                     dropped.fetch_add(1, Ordering::SeqCst);
-                    return;
+                    return false;
                 }
                 if let Some(d) = retry_delay(config, None) {
                     tokio::time::sleep(d).await;
@@ -393,11 +580,13 @@ mod tests {
             callback_uri: "http://cb/1".into(),
             body: serde_json::json!({"subId":"s1"}),
             kind: "ACRInfoNotification",
+            meta: None,
         });
         n.enqueue(QueuedNotification {
             callback_uri: "http://cb/2".into(),
             body: serde_json::json!({"subId":"s2"}),
             kind: "ACRInfoNotification",
+            meta: None,
         });
         let drained = n.drain();
         assert_eq!(drained.len(), 2);
@@ -574,6 +763,7 @@ mod tests {
             callback_uri: format!("http://127.0.0.1:{port}/acr-cb"),
             body: notif_body(),
             kind: "ACRInfoNotification",
+            meta: None,
         });
 
         assert!(
@@ -617,6 +807,7 @@ mod tests {
             callback_uri: format!("http://127.0.0.1:{port}/acr-cb"),
             body: notif_body(),
             kind: "ACRInfoNotification",
+            meta: None,
         });
 
         assert!(
@@ -653,6 +844,7 @@ mod tests {
             callback_uri: format!("http://127.0.0.1:{port}/acr-cb"),
             body: notif_body(),
             kind: "ACRInfoNotification",
+            meta: None,
         });
 
         assert!(
@@ -697,6 +889,7 @@ mod tests {
             callback_uri: format!("http://127.0.0.1:{port}/acr-cb"),
             body: notif_body(),
             kind: "ACRInfoNotification",
+            meta: None,
         });
 
         assert!(
@@ -713,6 +906,329 @@ mod tests {
             "Retry-After:1 must delay the retry ~1s (got {elapsed:?}); base backoff was 20ms"
         );
         assert_eq!(n.dropped_count(), 0);
+        let _ = server.stop().await;
+    }
+
+    /// #2541: a discovery notification for the notifier tests.
+    fn disc_item(uri: &str, eas_id: &str, n: u64, coalesce: bool) -> QueuedNotification {
+        QueuedNotification {
+            callback_uri: uri.to_string(),
+            body: serde_json::json!({ "subId": "s1", "n": n }),
+            kind: "EasDiscoveryNotification",
+            meta: Some(NotifyMeta {
+                sub_id: "s1".into(),
+                seq: n,
+                eas_id: eas_id.into(),
+                coalesce,
+            }),
+        }
+    }
+
+    /// A receiver like [`start_receiver`] that answers 204, holding its first
+    /// answer for `first_delay`, so the worker is busy while a test queues.
+    async fn start_slow_receiver(
+        reservation: nextgcore_sbi::test_support::BoundListener,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+        bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        first_delay: Duration,
+    ) -> nextgcore_sbi::SbiServer {
+        let (listener, addr) = reservation.into_parts();
+        let server = nextgcore_sbi::SbiServer::on_listener(
+            nextgcore_sbi::SbiServerConfig::new(addr),
+            listener,
+        );
+        let handler = move |req: SbiRequest| {
+            let counter = counter.clone();
+            let bodies = bodies.clone();
+            async move {
+                if let Some(v) = req
+                    .http
+                    .content
+                    .as_deref()
+                    .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+                {
+                    bodies.lock().unwrap().push(v);
+                }
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(first_delay).await;
+                }
+                SbiResponse::with_status(204)
+            }
+        };
+        server.start(handler).await.expect("receiver starts");
+        server
+    }
+
+    /// #2541: dynamic-information notifications for one (subscription, EAS)
+    /// queued while the worker is busy are delivered once, with the newest
+    /// body; another EAS's is not folded into them.
+    #[tokio::test]
+    async fn test_sbi_notifier_coalesces_dynamic_info() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = start_slow_receiver(
+            reservation,
+            counter.clone(),
+            bodies.clone(),
+            Duration::from_millis(400),
+        )
+        .await;
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            base_backoff: Duration::from_millis(10),
+            ..Default::default()
+        });
+        n.enqueue(disc_item(&uri, "eas1", 0, true));
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(5)
+            )
+            .await,
+            "the first notification reaches the receiver"
+        );
+        // The worker is held in that delivery: queue 200 more for the same key
+        // and one for another EAS.
+        for i in 1..=200 {
+            n.enqueue(disc_item(&uri, "eas1", i, true));
+        }
+        n.enqueue(disc_item(&uri, "eas2", 999, true));
+        // Availability changes for the same (subscription, EAS) are each
+        // delivered: never coalesced.
+        for i in 1001..=1003 {
+            n.enqueue(disc_item(&uri, "eas1", i, false));
+        }
+
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 6,
+                Duration::from_secs(5)
+            )
+            .await,
+            "the coalesced eas1 item, the eas2 item and the three availability items"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            6,
+            "200 updates, one delivery; 3 availability changes, 3"
+        );
+        let b = bodies.lock().unwrap().clone();
+        assert_eq!(b[1]["n"], 200, "the newest body is the one delivered");
+        assert_eq!(b[2]["n"], 999);
+        let avl: Vec<_> = b[3..].iter().map(|v| v["n"].clone()).collect();
+        assert_eq!(
+            avl,
+            [1001, 1002, 1003],
+            "each availability change, in order"
+        );
+        assert_eq!(n.dropped_count(), 0);
+        let _ = server.stop().await;
+    }
+
+    /// #2541: `seq` is enqueue order, not delivery order. With the worker
+    /// busy, dynamic information `seq 1`, availability `seq 2` and dynamic
+    /// information `seq 3` for one (subscription, EAS) are delivered as `seq 3`
+    /// (in `seq 1`'s slot) then `seq 2`; the end state is the newest dynamic
+    /// information and the one availability change, each delivered once.
+    #[tokio::test]
+    async fn test_sbi_notifier_coalesced_item_may_overtake_availability() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = start_slow_receiver(
+            reservation,
+            counter.clone(),
+            bodies.clone(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            base_backoff: Duration::from_millis(10),
+            ..Default::default()
+        });
+        // Hold the worker in a delivery for another EAS.
+        n.enqueue(disc_item(&uri, "eas-other", 0, false));
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(5)
+            )
+            .await
+        );
+        n.enqueue(disc_item(&uri, "eas1", 1, true));
+        n.enqueue(disc_item(&uri, "eas1", 2, false));
+        n.enqueue(disc_item(&uri, "eas1", 3, true));
+
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 3,
+                Duration::from_secs(5)
+            )
+            .await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let delivered: Vec<_> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v["n"].clone())
+            .collect();
+        assert_eq!(
+            delivered,
+            [0, 3, 2],
+            "the coalesced seq 3 goes in seq 1's slot, ahead of availability seq 2"
+        );
+        assert_eq!(n.dropped_count(), 0);
+        let _ = server.stop().await;
+    }
+
+    /// #2541: a subscriber whose callback never answers, sent a burst of
+    /// dynamic-information updates about 20 EASes, does not hold up a live
+    /// subscriber's availability notification queued after them: its first
+    /// item exhausts its attempts and the rest are dropped at once. Without
+    /// fail-fast the 20 coalesced items cost about 20 x 2 x 300 ms.
+    #[tokio::test]
+    async fn test_sbi_notifier_dead_subscriber_does_not_stall_others() {
+        // Bound and never accepted: a connect completes, no answer ever comes.
+        let black_hole = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let dead = format!(
+            "http://127.0.0.1:{}/disc-cb",
+            black_hole.local_addr().unwrap().port()
+        );
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let responder: Responder = Arc::new(|_| (204, None));
+        let server = start_receiver(reservation, counter.clone(), bodies.clone(), responder).await;
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(10),
+            request_timeout: Duration::from_millis(300),
+            ..Default::default()
+        });
+        for round in 0..10 {
+            for eas in 0..20 {
+                n.enqueue(disc_item(
+                    &dead,
+                    &format!("eas{eas}"),
+                    round * 20 + eas,
+                    true,
+                ));
+            }
+        }
+        let start = std::time::Instant::now();
+        n.enqueue(disc_item(
+            &format!("http://127.0.0.1:{port}/disc-cb"),
+            "eas-live",
+            9999,
+            false,
+        ));
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(4)
+            )
+            .await,
+            "the live subscriber is served within 4 s (took {:?})",
+            start.elapsed()
+        );
+        assert_eq!(bodies.lock().unwrap()[0]["n"], 9999);
+        assert_eq!(
+            n.dropped_count(),
+            20,
+            "one exhausted, 19 dropped by fail-fast"
+        );
+        drop(black_hole);
+        let _ = server.stop().await;
+    }
+
+    /// #2541: the fail-fast window drops without an attempt, and ends: after
+    /// it the callback gets its full attempts again.
+    #[tokio::test]
+    async fn test_sbi_notifier_fail_fast_window_expires() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let responder: Responder = Arc::new(|_| (500, None));
+        let server = start_receiver(reservation, counter.clone(), bodies.clone(), responder).await;
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(10),
+            fail_fast_window: Duration::from_millis(500),
+            ..Default::default()
+        });
+        n.enqueue(disc_item(&uri, "eas1", 1, false));
+        assert!(wait_until(|| n.dropped_count() >= 1, Duration::from_secs(5)).await);
+        assert_eq!(counter.load(Ordering::SeqCst), 2, "full attempts first");
+
+        n.enqueue(disc_item(&uri, "eas1", 2, false));
+        assert!(wait_until(|| n.dropped_count() >= 2, Duration::from_secs(5)).await);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            2,
+            "no attempt inside the window"
+        );
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        n.enqueue(disc_item(&uri, "eas1", 3, false));
+        assert!(wait_until(|| n.dropped_count() >= 3, Duration::from_secs(5)).await);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            4,
+            "full attempts after the window"
+        );
+        let _ = server.stop().await;
+    }
+
+    /// #2541: a callback that recovers is served again once its window ends,
+    /// and its later notifications are not dropped.
+    #[tokio::test]
+    async fn test_sbi_notifier_fail_fast_recovered_callback() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Down for the first two requests, then up.
+        let responder: Responder = Arc::new(|i| if i < 2 { (500, None) } else { (204, None) });
+        let server = start_receiver(reservation, counter.clone(), bodies.clone(), responder).await;
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            max_attempts: 2,
+            base_backoff: Duration::from_millis(10),
+            fail_fast_window: Duration::from_millis(300),
+            ..Default::default()
+        });
+        n.enqueue(disc_item(&uri, "eas1", 1, false));
+        assert!(wait_until(|| n.dropped_count() >= 1, Duration::from_secs(5)).await);
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for i in 2..=4 {
+            n.enqueue(disc_item(&uri, "eas1", i, false));
+        }
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 5,
+                Duration::from_secs(5)
+            )
+            .await,
+            "the three later notifications reach the recovered callback"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(counter.load(Ordering::SeqCst), 5);
+        assert_eq!(n.dropped_count(), 1, "only the one sent while it was down");
         let _ = server.stop().await;
     }
 
