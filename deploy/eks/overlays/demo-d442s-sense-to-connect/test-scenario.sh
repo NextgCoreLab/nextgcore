@@ -100,6 +100,27 @@ render_check() {   # <toggled render> <mode>
 import re, sys, yaml
 path, mode, key = sys.argv[1:4]
 docs = [d for d in yaml.safe_load_all(open(path)) if d]
+# Every config the render ships parses without a duplicate key, as the gNB's
+# and senfd's loaders require (#2538): PyYAML keeps the last one silently, and
+# the toggles' rewrite hid a doubled gNB config in every mode but off.
+class Strict(yaml.SafeLoader):
+    pass
+def no_duplicates(loader, node, deep=False):
+    seen = set()
+    for k, _ in node.value:
+        name = loader.construct_object(k, deep=True)
+        assert name not in seen, f"duplicate key {name!r} at line {k.start_mark.line + 1}"
+        seen.add(name)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, no_duplicates)
+for d in docs:
+    if d.get("kind") == "ConfigMap":
+        for k, v in (d.get("data") or {}).items():
+            if k.endswith(".yaml"):
+                try:
+                    yaml.load(v, Loader=Strict)
+                except AssertionError as e:
+                    raise AssertionError(f'{d["metadata"]["name"]}/{k}: {e}') from None
 demo = {}
 for d in docs:
     if d.get("kind") != "ConfigMap":
@@ -200,6 +221,11 @@ PY
   cp "${T}/r-hints.yaml" "${T}/r-required.yaml"
   edit "${T}/r-required.yaml" 'import re; s = re.sub(r"(key: truth_offset_m\n(\s*)name: d442s-af-env\n\s*)optional: true", r"\g<1>optional: false", s, count=1)'
   expect fail "render control: the offset not optional" render_check "${T}/r-required.yaml" hints
+  # #2538: a gNB config with a key twice reaches the gNB as it is when the demo is off.
+  cp "${T}/render.yaml" "${T}/doubled.yaml"
+  edit "${T}/doubled.yaml" 's = s.replace("    nci: 16\n", "    nci: 16\n    nci: 16\n", 1)'
+  toggle "${T}/doubled.yaml" off "${T}/r-doubled.yaml"
+  expect fail "render control: a gNB config with a key twice (off)" render_check "${T}/r-doubled.yaml" off
 else
   nok "kubectl kustomize ${HERE} failed (kubectl, and nextgsim beside nextgcore): $(tail -3 "${T}/render.err" 2>/dev/null)"
 fi
