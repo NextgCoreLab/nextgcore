@@ -33,7 +33,11 @@ deploy/eks/
 │       └── profile.env         sources ../5g/profile.env; features, -6g tag, config
 ├── platforms/
 │   ├── eks/platform.env      PLATFORM=eks (default): ECR, gp3, PSA labels
-│   └── kind/platform.env     PLATFORM=kind: localhost:5002, emptyDir MongoDB
+│   ├── kind/platform.env     PLATFORM=kind: localhost:5002, emptyDir MongoDB
+│   └── openshift/            PLATFORM=openshift: a given project, restricted-v2
+│       ├── platform.env        knobs and hooks (post-render, SCC, live quota)
+│       ├── teardown.sh         removes what a deploy applied, never the project
+│       └── test-render.sh      self-test, no cluster
 ├── e2e-internet.sh           UE -> internet check, PROFILE=5g|epc|6g
 ├── lib/image-tag.sh          git-SHA image tag, shared by both scripts
 ├── lib/profile.sh            PROFILE loader, shared by both scripts
@@ -74,12 +78,13 @@ directory other than `nextgcore/binaries/`, e.g. a feature build's own output.
 `PROFILE=5g` renders byte-identically to the overlay before profiles existed,
 and `build-and-push.sh` issues the same docker/aws commands.
 `DRY_RUN=true` writes `rendered.dryrun.yaml` for 5g and
-`rendered.dryrun.<profile>.yaml` for the others.
+`rendered.dryrun.<profile>.yaml` for the others; a platform other than eks adds
+its name (`rendered.dryrun.kind.yaml`, `rendered.dryrun.demo.openshift.yaml`).
 
 ## Platforms
 
 A profile says WHAT is deployed; `PLATFORM=<name>` (default `eks`) says WHERE.
-Despite its path, this directory serves EKS and kind clusters.
+Despite its path, this directory serves EKS, kind and OpenShift clusters.
 `deploy-eks.sh` loads `platforms/<name>/platform.env` (with `lib/platform.sh`)
 after the profile. It never tests the platform's name itself: it calls the
 platform's hooks.
@@ -88,22 +93,53 @@ platform's hooks.
 |---|---|---|---|
 | `eks` | the account's ECR (needs the aws CLI and credentials) | gp3 PVC (`EPHEMERAL_STORAGE=auto`) | created, Pod Security label |
 | `kind` | `localhost:5002` (no aws) | emptyDir (`EPHEMERAL_STORAGE=true`) | created, Pod Security label |
+| `openshift` | the cluster's internal registry, `REPO_PREFIX` the project | emptyDir (`EPHEMERAL_STORAGE=true`) | the project (`OPENSHIFT_PROJECT`), given: never created, labelled or deleted |
 
 An env var always wins over a platform default, e.g. `PLATFORM=kind
 REGISTRY=reg.example:5000`. On kind, the data-plane UPF still needs a node
-labelled `nextg.io/dataplane=true`. `PROFILE=openshift` (an OpenShift project,
-given, not created) runs on the default `eks` platform for now; `PLATFORM=kind`
-refuses it.
+labelled `nextg.io/dataplane=true`. A profile may not set a platform's knob:
+`deploy-eks.sh` refuses one that does.
+
+### PLATFORM=openshift
+
+`PROFILE=demo PLATFORM=openshift OPENSHIFT_PROJECT=<project>` deploys into an
+OpenShift project under the restricted-v2 SCC, with `KUBECONFIG` pointing at the
+project's own kubeconfig. Every profile renders there. `platforms/openshift/
+platform.env` documents the knobs:
+- `OPENSHIFT_PHASE`: p1 is the control plane; p1b adds the RAN that needs no
+  privilege; p2 is everything.
+- `OPENSHIFT_IMAGE_MIRROR` and `OPENSHIFT_IMAGE_TAGS`;
+- `OPENSHIFT_OBSERVABILITY`;
+- the static limits budget `OPENSHIFT_QUOTA_CPU` / `_MEMORY`;
+- `OPENSHIFT_DATAPLANE_NODE_LABELLED`.
+
+Before anything is created, the run checks:
+- the project exists;
+- in p2, that the `default` ServiceAccount may use the privileged SCC;
+- that the live ResourceQuotas have room for the render (a warning if the
+  project user cannot read them).
+
+A tenant can neither label nor list nodes, so the data-plane UPF's
+`nextg.io/dataplane=true` pin is dropped, with a warning, unless
+`OPENSHIFT_DATAPLANE_NODE_LABELLED=true` says a labelled node exists.
+`platforms/openshift/teardown.sh` removes what a deploy applied, and nothing
+else. `platforms/openshift/test-render.sh` is the self-test (no cluster).
+
+`PROFILE=openshift` is the same deploy under its old name, kept for one release.
+It warns, keeps its own SMF nfInstanceId, and refuses any `PLATFORM` but
+openshift.
 
 A `platform.env` sets its knob defaults (`REGISTRY`, `REPO_PREFIX`,
 `EPHEMERAL_STORAGE`) as `${VAR:-default}` and defines:
 
 | Hook | Required | Called |
 |---|---|---|
-| `platform_preflight` | yes | not on a DRY_RUN, before the confirmation (eks, kind: aws only for an ECR registry) |
+| `platform_preflight` | yes | not on a DRY_RUN, before the confirmation (eks, kind: aws only for an ECR registry; openshift: the project is named, the p2 SCC) |
 | `platform_namespace` | yes | the namespace step (eks, kind: create and label it, or check a given one exists) |
-| `platform_privilege_check` | no-op default | after the namespace step |
-| `platform_postrender <file>` | no-op default | after `profile_finalize`, before the DRY_RUN exit and the apply |
+| `platform_privilege_check` | no-op default | after the namespace step, before any Secret or apply (openshift: the live ResourceQuotas) |
+| `platform_postrender <file>` | no-op default | after `profile_finalize`, before the DRY_RUN exit and the apply (openshift: fit the render to the project, then save it for teardown) |
+| `platform_dataplane_placement` | default `keep` | prints `keep` or `drop`: whether the data-plane UPF keeps its `nextg.io/dataplane=true` nodeSelector |
+| `platform_summary` | no-op default | after `profile_summary` (openshift: the teardown command) |
 
 A missing required hook fails the load, before anything is rendered.
 

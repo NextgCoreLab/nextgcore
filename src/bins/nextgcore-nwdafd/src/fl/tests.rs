@@ -399,13 +399,30 @@ fn a_time_interval_is_advertised_as_fl_time_interval() {
         .is_none());
 }
 
-/// The live registration does not advertise FL in this build, even with a
-/// configured plan installed: the MLModelTraining routes are not served yet.
-/// The change that serves them must change [`live_advert`] and this test.
+/// A profile advertises only what is served (issue #109): a client only with
+/// a trainer, a server not in this build, nothing for an off or ignored plan.
 #[test]
-fn the_live_profile_carries_no_fl_until_the_routes_serve_it() {
+fn fl_is_advertised_only_for_a_client_with_a_trainer() {
+    let client = Plan::Configured(FlConfig::new(Capability::Client));
+    let server = Plan::Configured(FlConfig::new(Capability::Server));
+    assert_eq!(
+        live_advert(&client, true),
+        Some(&FlConfig::new(Capability::Client))
+    );
+    assert_eq!(live_advert(&client, false), None, "no trainer");
+    assert_eq!(live_advert(&server, true), None, "the server engine");
+    assert_eq!(live_advert(&server, false), None);
+    assert_eq!(live_advert(&Plan::Off, true), None);
+    assert_eq!(live_advert(&Plan::Ignored, true), None);
+}
+
+/// The live registration does not advertise FL in this build, even with a
+/// configured client installed: no trainer is installed, so the client cannot
+/// train. The change that installs one (the demo data source) changes this.
+#[test]
+fn the_live_profile_carries_no_fl_without_a_trainer() {
     let configured = Plan::Configured(FlConfig::new(Capability::Client));
-    assert_eq!(live_advert(&configured), None);
+    assert!(!client::trainer_installed());
     install(configured.clone());
     assert_eq!(installed(), &configured, "the plan is installed");
     let live = crate::build_nf_profile(

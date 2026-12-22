@@ -54,10 +54,14 @@ DEMO_ALLOW = [
 SELF = 'deploy/check_no_demo_block.py'
 REF_ALLOW = [
     'deploy/eks/profiles/demo/*',
-    # The demo profile in an OpenShift project: renders the same demo-off base
-    # overlay as profiles/demo (its own render pass still checks it), and a
-    # demo overlay only when a run selects one, through profiles/demo.
+    # PROFILE=openshift, the alias of PROFILE=demo PLATFORM=openshift (#2561):
+    # renders the same demo-off base overlay as profiles/demo (its own render
+    # pass still checks it), and a demo overlay only when a run selects one,
+    # through profiles/demo.
     'deploy/eks/profiles/openshift/*',
+    # #2561: PLATFORM=openshift's self-test renders the d442a overlay in each
+    # phase; CI only, ships nothing.
+    'deploy/eks/platforms/openshift/test-render.sh',
     'k8s/demo-check.sh',
     'k8s/demo-check-selftest.sh',
     # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
@@ -65,9 +69,6 @@ REF_ALLOW = [
     # #2553: the PLATFORM loader's self-test loads PROFILE=openshift, which
     # checks the demo-off overlay exists, from a copy; CI only, ships nothing.
     'deploy/eks/lib/test-platform.sh',
-    # #2553: renders every demo overlay to prove the PLATFORM step A changed no
-    # render; local only, ships nothing, deleted by the openshift-platform step.
-    'deploy/eks/platforms/pr-a-render-identity.sh',
     # #2337: model and render the demo compose stacks on moved /24s to check
     # them (CI only); they ship nothing.
     'docker/rust/check-demo-nets.sh',

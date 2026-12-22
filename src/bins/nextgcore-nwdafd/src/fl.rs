@@ -12,10 +12,13 @@
 //! Learning server" or "client" (`29510-k00.txt:18731-18748`). So `nwdaf.fl`
 //! with `nwdaf.role: anlf` fails start-up.
 //!
-//! The profile additions are built here, but the live registration does not
-//! carry them until the MLModelTraining routes serve them ([`live_advert`](crate::fl::live_advert)):
-//! a profile advertises only what this NWDAF serves (issue #109).
+//! The live registration carries the profile additions only for what this NWDAF
+//! serves ([`live_advert`](crate::fl::live_advert), issue #109): an FL client
+//! with a trainer ([`client`](crate::fl::client)). A server is not advertised until its engine is
+//! served, and a client without local training data not at all.
 use std::sync::OnceLock;
+
+pub mod client;
 
 use serde_json::{json, Value};
 
@@ -367,14 +370,19 @@ pub fn installed() -> &'static Plan {
     PLAN.get().unwrap_or(&OFF)
 }
 
-/// The FL config the live NF profile advertises: none yet. The
-/// MLModelTraining routes are not served in this build, and a profile
-/// advertises only what is served (issue #109), so a configured plan is
-/// validated at start-up but not advertised. The change that serves the routes
-/// returns the configured config here.
-pub fn live_advert(plan: &Plan) -> Option<&FlConfig> {
-    let _ = plan;
-    None
+/// The FL config the live NF profile advertises. A profile advertises only
+/// what is served (issue #109):
+///
+/// - an FL client, only with a trainer installed (`trainer_installed`): without
+///   local training data every Subscribe is refused ([`client`]);
+/// - an FL server, not in this build: its engine is not served yet.
+pub fn live_advert(plan: &Plan, trainer_installed: bool) -> Option<&FlConfig> {
+    match plan {
+        Plan::Configured(cfg) if cfg.capability == Capability::Client && trainer_installed => {
+            Some(cfg)
+        }
+        _ => None,
+    }
 }
 
 /// The `MlAnalyticsInfo` item (TS 29.510 Table 6.1.6.2.84-1) this NWDAF's FL

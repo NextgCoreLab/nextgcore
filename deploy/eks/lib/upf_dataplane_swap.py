@@ -2,12 +2,15 @@
 """Swap the control-plane-only UPF Deployments of a render for the privileged
 data-plane variant (deploy-eks.sh ENABLE_DATAPLANE=true).
 
-Usage: upf_dataplane_swap.py PATCH RENDERED "NAME [NAME...]"  > swapped.yaml
+Usage: upf_dataplane_swap.py [--no-node-selector] PATCH RENDERED "NAME [NAME...]"  > swapped.yaml
        upf_dataplane_swap.py --self-test
 
 PATCH is the profile's PROFILE_DATAPLANE_PATCH (profiles/5g/patches/
 upf-dataplane.yaml); NAME the profile's PROFILE_DATAPLANE_DEPLOYMENT, a
 space-separated list (demo d443f-compute-upf has two UPFs, nextgsim#476).
+The variant's nodeSelector (nextg.io/dataplane=true) pins the UPF to a
+labelled node; --no-node-selector leaves it out, for a platform whose tenant
+cannot label nodes (deploy-eks.sh's platform_dataplane_placement, #2561).
 For each named Deployment, containers[0] takes the variant's command,
 securityContext and readinessProbe; its args are dropped, because wrapper.sh
 execs a fixed command line; the variant's volumes and mounts win by name and
@@ -37,10 +40,10 @@ class SwapError(Exception):
     pass
 
 
-def swap(patch, docs, names):
+def swap(patch, docs, names, node_selector=True):
     """The documents `docs` with each Deployment of `names` swapped for the
-    variant in `patch` (a Deployment). Empty documents are dropped. Raises
-    SwapError."""
+    variant in `patch` (a Deployment), pinned by its nodeSelector unless
+    `node_selector` is false. Empty documents are dropped. Raises SwapError."""
     if not names:
         raise SwapError('no Deployment named to swap')
     ps = patch['spec']['template']['spec']
@@ -54,7 +57,8 @@ def swap(patch, docs, names):
             name = d['metadata']['name']
             swapped.add(name)
             spec = d['spec']['template']['spec']
-            spec['nodeSelector'] = ps['nodeSelector']
+            if node_selector:
+                spec['nodeSelector'] = ps['nodeSelector']
             own = {v['name'] for v in ps['volumes']}
             spec['volumes'] = ps['volumes'] + [v for v in spec.get('volumes', [])
                                                if v['name'] not in own]
@@ -90,15 +94,20 @@ def dump(docs):
 def main(argv):
     if argv[1:] == ['--self-test']:
         return self_test()
-    if len(argv) != 4:
+    args = argv[1:]
+    node_selector = True
+    if args[:1] == ['--no-node-selector']:
+        node_selector = False
+        args = args[1:]
+    if len(args) != 3:
         sys.stderr.write(__doc__)
         return 2
-    with open(argv[1]) as f:
+    with open(args[0]) as f:
         patch = yaml.safe_load(f)
-    with open(argv[2]) as f:
+    with open(args[1]) as f:
         docs = list(yaml.safe_load_all(f))
     try:
-        out = swap(patch, docs, argv[3].split())
+        out = swap(patch, docs, args[2].split(), node_selector)
     except SwapError as e:
         print('upf_dataplane_swap: %s' % e, file=sys.stderr)
         return 1
@@ -307,6 +316,32 @@ def self_test():
             self.assertEqual(r.returncode, 1)
             self.assertEqual(r.stdout, '')
             self.assertIn('would drop --x', r.stderr)
+
+        def test_no_node_selector_drops_only_the_pin(self):
+            pinned = swap(patch, render(), ['upf'])
+            free = swap(patch, render(), ['upf'], node_selector=False)
+            self.assertEqual(upf(pinned)['spec']['template']['spec']['nodeSelector'],
+                             patch['spec']['template']['spec']['nodeSelector'])
+            self.assertNotIn('nodeSelector', upf(free)['spec']['template']['spec'])
+            upf(pinned)['spec']['template']['spec'].pop('nodeSelector')
+            self.assertEqual(dump(free), dump(pinned))
+
+        def test_the_cli_takes_no_node_selector_first(self):
+            import tempfile
+            with tempfile.NamedTemporaryFile('w', suffix='.yaml') as f:
+                f.write(dump(render()))
+                f.flush()
+                cmd = [sys.executable, os.path.abspath(__file__)]
+                tail = [os.path.join(eks, 'profiles/5g/patches/upf-dataplane.yaml'), f.name, 'upf']
+                free = subprocess.run(cmd + ['--no-node-selector'] + tail,
+                                      capture_output=True, text=True)
+                pinned = subprocess.run(cmd + tail, capture_output=True, text=True)
+                late = subprocess.run(cmd + tail + ['--no-node-selector'],
+                                      capture_output=True, text=True)
+            self.assertEqual((free.returncode, pinned.returncode), (0, 0))
+            self.assertNotIn('nodeSelector', free.stdout)
+            self.assertIn('nextg.io/dataplane', pinned.stdout)
+            self.assertEqual(late.returncode, 2)
 
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromTestCase(Swap))
