@@ -29,7 +29,9 @@ else
   kind create cluster --config "${SCRIPT_DIR}/kind-config.yaml" --name "${CLUSTER_NAME}"
   echo "  Cluster created."
 fi
-kubectl cluster-info --context "kind-${CLUSTER_NAME}"
+# #2524: /version rather than cluster-info, the same check on every platform.
+kubectl --context "kind-${CLUSTER_NAME}" get --raw /version >/dev/null \
+  && echo "  kind-${CLUSTER_NAME}: API reachable."
 
 # --- Step 2: Load Docker images into Kind ---
 echo ""

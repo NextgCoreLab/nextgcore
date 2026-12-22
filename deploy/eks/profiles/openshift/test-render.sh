@@ -166,9 +166,10 @@ is "a render over the budget is refused" '[[ ${rc} != 0 ]] && grep -q "exceed th
 
 # --- the apply path, against a stub kubectl ----------------------------------
 # Records every call. kustomize goes to the real kubectl; `get namespace` answers
-# from STUB_NS_EXISTS; `auth can-i` answers STUB_CAN_I; `create secret` fails,
-# which stops deploy-eks.sh at its first Secret, after the namespace step; any
-# other call succeeds with no output (no live objects).
+# from STUB_NS_EXISTS; `auth can-i` answers STUB_CAN_I; `cluster-info` is
+# Forbidden, as for a project user (#2524); `create secret` fails, which stops
+# deploy-eks.sh at its first Secret, after the namespace step; any other call
+# succeeds with no output (no live objects).
 cat >"${T}/bin/kubectl" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"\${STUB_LOG}"
@@ -176,8 +177,10 @@ case "\$1" in
   kustomize) exec "${REAL_KUBECTL}" "\$@" ;;
   config) echo stub-context; exit 0 ;;
   auth) echo "\${STUB_CAN_I:-no}"; exit 0 ;;
+  cluster-info) echo 'Error from server (Forbidden): services is forbidden' >&2; exit 1 ;;
 esac
 case "\$*" in
+  "get --raw /version") echo '{"major":"1"}'; exit 0 ;;
   "get namespace "*) [[ -n "\${STUB_NS_EXISTS:-}" ]] && { echo "namespace/\$3"; exit 0; }
                      echo 'Error from server (NotFound)' >&2; exit 1 ;;
   "get "*) echo 'Error from server (NotFound)' >&2; exit 1 ;;
@@ -199,6 +202,8 @@ apply() {   # PROFILE [VAR=value ...] -> rc, the calls in ${T}/log
 called() { grep -q "$1" "${T}/log"; }
 
 apply openshift STUB_NS_EXISTS=1
+is "p1 apply: the API is reached through /version, never cluster-info (#2524)" \
+  'called "^get --raw /version$" && ! called "^cluster-info"'
 is "p1 apply: the project is checked" 'called "^get namespace ${PROJ} -o name$"'
 is "p1 apply: it is never created, labelled or applied as a Namespace" \
   '! called "create namespace" && ! called "label namespace" && ! grep -q "^kind: Namespace" "${T}/applied.yaml"'
