@@ -13,31 +13,68 @@ together.
 
 Passing cases: story, biased, overconfident, off (both sides), senf-restart
 (the scorer's own restarted run: a second start line, the notifies stopped, a
-track confirmed after it).
+track confirmed after it), mode-switch (the scorer's switched run: life 2
+starts PerSene and tracks two ids), and senfd's own modes: per-sene (its WARN,
+each report carrying the drone twice), static-selection (its start-up line,
+no selection change), hold (its WARN, a prediction FAIL), one-of-one (its
+WARN, a ghost).
 Controls, each failing its arm: story-phase-fail ({east} verdict FAIL),
 story-no-prediction (no validation-prediction line), story-sums-off (a phase
 line one over its epoch lines), senf-restart-one-life (no second start line),
-senf-restart-no-track (no track confirmed after the restart).
+senf-restart-no-track (no track confirmed after the restart),
+mode-switch-no-edit (life 2 started Honest: the ConfigMap edit not read),
+per-sene-one-id (its WARN, one id).
+Story arms that must fail (scenario.sh's d442a_expect): no-senf (no gNB set
+up, nothing captured, no objects reported), rls-revert (no detection near the
+drone: the RLS handles the #452 defect drops).
 """
+import json
 import os
 import re
 import sys
 
 CASES = ("story", "biased", "overconfident", "off", "senf-restart", "story-phase-fail",
-         "story-no-prediction", "story-sums-off", "senf-restart-one-life", "senf-restart-no-track")
+         "story-no-prediction", "story-sums-off", "senf-restart-one-life", "senf-restart-no-track",
+         "mode-switch", "mode-switch-no-edit", "per-sene", "per-sene-one-id", "static-selection",
+         "hold", "one-of-one", "no-senf", "rls-revert")
+# senfd's Tracking WARN of each mode that has one.
+WARNS = {"per-sene": "PerSene", "per-sene-one-id": "PerSene", "hold": "Hold", "one-of-one": "OneOfOne"}
+TWIN = "2"
 
 
 def build(sim, case, out):
     sys.path.insert(0, os.path.join(sim, "scripts", "demo"))
     import test_d442a_score as t  # noqa: E402  (nextgsim's fixtures)
 
+    scorer_test = t.ScoreTest("test_a_healthy_story_passes")
     if case == "off":
-        c = t.ScoreTest("test_a_healthy_story_passes")._off("both")
+        c = scorer_test._off("both")
     elif case.startswith("senf-restart"):
-        c = t.ScoreTest("test_a_healthy_story_passes")._restarted(
+        c = scorer_test._restarted(
             start=case != "senf-restart-one-life", confirm=case != "senf-restart-no-track")
+    elif case == "mode-switch":
+        c = scorer_test._switched()
+    elif case == "mode-switch-no-edit":
+        c = scorer_test._switched(mode="Honest", warn=False, twin=None)
     else:
         c = t.Capture()
+    if case in WARNS:
+        c.senf.append((t.T0 - 29_000, t.W + f"nextgcore_senfd: Tracking: mode {WARNS[case]} "
+                       "(a demo arm, not the story)"))
+    if case == "hold":
+        c.predictions["{west,east}"] = (46, 12, 41, "FAIL")
+    elif case == "one-of-one":
+        c.ghost_epochs = 3
+    elif case == "static-selection":
+        c.senf = [x for x in c.senf if "SENF selection active" not in x[1]]
+        c.senf.append((t.T0 - 29_000, t.E + "nextgcore_senfd: SENF selection mode=static-selection: "
+                       "every SenE stays active"))
+    elif case == "no-senf":
+        c.west = [x for x in c.west if "SEN2 setup sene=" not in x[1]]
+        c.east = [x for x in c.east if "SEN2 setup sene=" not in x[1]]
+        c.no_capture = True
+    elif case == "rls-revert":
+        c.no_echo = True
     if case == "biased":
         c.east_bad = "acc"
     elif case == "overconfident":
@@ -48,6 +85,20 @@ def build(sim, case, out):
         c.phase_edit = {"{west}": {"no_velocity": 1}}
     os.makedirs(out, exist_ok=True)
     c.write(out)
+    if case in ("per-sene", "no-senf"):
+        # per-sene: each report carries the drone twice (one id per SenE);
+        # no-senf: no report carries anything
+        p = os.path.join(out, "af-notifies.jsonl")
+        with open(p, encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+        for r in rows:
+            objs = r.get("body", {}).get("objects")
+            if objs is None:
+                continue
+            r["body"]["objects"] = ([] if case == "no-senf" else
+                                    objs + [dict(o, objectId=TWIN) for o in objs if o["objectId"] == t.OID])
+        with open(p, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
     for name in os.listdir(out):
         if not name.endswith(".log"):
             continue

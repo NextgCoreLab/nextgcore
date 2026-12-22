@@ -2,7 +2,7 @@
 """analyze.py's fixtures and controls (nextgsim#469 C8), run by test-scenario.sh.
 
     fixtures.py --self-test                         every control, in a temporary directory
-    fixtures.py <dir> <honest|off> [senf-restart]   write one passing run into <dir>
+    fixtures.py <dir> <mode> [<variant>]            write one passing run of an arm into <dir>
 
 A fixture is the k8s side of a run directory as scenario.sh leaves it (the
 layout nextgsim's d442a_score.py reads). Every record, line and reply is
@@ -34,6 +34,16 @@ record, which names the cluster's namespace. The parts:
     nextgcore#2543's re-subscribe records (its source's shapes: no run has
     them yet), the reports and assistance under the new S-P and its
     terminations.
+  - nextgsim#469's closing arms, none of them run on a cluster yet, so their
+    lines take the shapes of their sources (the real lines' prefixes, the
+    texts the code formats) until a real run replaces them:
+    the story's withdraw (nextgsim sene withdrawn_line and its sen2-status);
+    mode-switch (senf-restart's run with the second life started PerSene by
+    a new pod: senf_pods, senf_restart_count 0); no-senf (each gNB's setup
+    failing in transport, setups 0); invalid-senf and invalid-gnb
+    (refusal.json, the UnknownMode text of nextgcore-demo and nextgsim-demo,
+    the gNB's audit line and `show` reply). per-sene and rls-revert are the
+    honest run (their difference is the scorer's).
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -59,7 +69,10 @@ CAPTURE = "/var/lib/nextgcore/sen2.jsonl"
 END_MS = T0_MS + 1000 * WINDOW_S
 # The arms: (mode, variant).
 ARMS = {"honest": ("honest", "none"), "off": ("off", "none"),
-        "senf-restart": ("honest", "senf-restart")}
+        "senf-restart": ("honest", "senf-restart"), "per-sene": ("per-sene", "none"),
+        "mode-switch": ("honest", "mode-switch"), "no-senf": ("honest", "no-senf"),
+        "rls-revert": ("honest", "rls-revert"), "invalid-senf": ("honest", "invalid-senf"),
+        "invalid-gnb": ("honest", "invalid-gnb")}
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?=[.Z])")
 
 
@@ -219,11 +232,76 @@ def restarted(f):
     return f
 
 
+def info_line(sene, message):
+    """A real INFO line of the gNB's SEN2 client, carrying another message."""
+    line = real_line(REAL_GNB_LOG, f"SEN2 setup sene=west state=")
+    return re.sub(r"SEN2 setup sene=west state=.*$", message.replace("\\", r"\\"), line) + "\n"
+
+
+def withdraw_files(sent=118, state="WITHDRAWN", line=True):
+    """The story's withdraw after the capture: gnb-east's log from then on,
+    and its sen2-status twice."""
+    s = json.loads(REAL_STATUS)
+    s.update(sene_id="east", state=state, reports_sent=sent)
+    reply = json.dumps(s, indent=2) + "\n"
+    log = info_line("east", "SEN2 withdrawn sene=east (isac-config disable)") if line else ""
+    return {"withdraw-gnb-east.log": log, "withdraw-status-1.txt": reply, "withdraw-status-2.txt": reply}
+
+
+def switched(f):
+    """mode-switch on senf-restart's run: the second life is a new pod's,
+    started PerSene."""
+    second = real_line(f["senf_log"], RESTART_AT)
+    assert "mode=Honest" in second, second
+    f["senf_log"] = f["senf_log"].replace(second, second.replace("mode=Honest", "mode=PerSene"))
+    f["facts"].update(senf_restart_count=0, senf_pods=["senf-7c9d4b-x2kq8", "senf-7c9d4b-m4tz6"])
+    return f
+
+
+def no_senf(f):
+    """no-senf on the honest run: each gNB's setups fail in transport, none
+    succeeds, nothing is reported or captured."""
+    for g in ("west", "east"):
+        f["gnb_log"][g] = gnb_warn_line(g, ("setup", "transport: error sending request for url "
+                                                    "(http://127.0.0.1:7899/sen2/v0/setup)"))
+        s = json.loads(REAL_STATUS)
+        s.update(sene_id=g, setups=0, reports_sent=0, last_setup_ms=None)
+        f["status"][g] = json.dumps(s, indent=2) + "\n"
+    f["sen2"] = []
+    return f
+
+
+REFUSED = {"senf": "[2026-12-22T09:30:01.002Z ERROR nextgcore_senfd] demo config: unknown mode \"bogus\" "
+                   "for demo \"d442a-senf-tracking\" (known modes [\"honest\", \"per-sene\", "
+                   "\"static-selection\", \"hold\", \"one-of-one\"])\n",
+           "gnb-east": "Error: Invalid demo block in /etc/nextgsim/gnb.yaml\n\nCaused by:\n    demo config: "
+                       "unknown mode \"bogus\" for demo \"d442a-senf-tracking\" (known modes "
+                       "[\"honest\", \"biased\", \"overconfident\"])\n"}
+
+
+def refused(app):
+    """A refusal arm: the new pod's log and refusal.json; no flight, no AF."""
+    files = {"refusal.json": json.dumps({"app": app, "old_pod": f"{app}-5f7d9c-a1b2c",
+                                         "new_pod": f"{app}-5f7d9c-d3e4f", "mode": "bogus",
+                                         "ready": False, "restart_count": 3, "hold_s": 30}),
+             "refused.log": "2026-12-22T09:30:01.002345678Z " + REFUSED[app]}
+    if app == "gnb-east":
+        files["gnb-east-life1.log"] = info_line("east", 'audit: rejected set mode="bogus" from nr-cli')
+        files["show-after-bogus.txt"] = "demo=d442a-senf-tracking active=true mode=honest since=nr-cli\n"
+    return {"files": files}
+
+
 def run(mode, variant="none"):
     """One passing run of the arm, as data."""
     if variant == "senf-restart":
         return restarted(run(mode))
-    on = mode == "honest"
+    if variant == "mode-switch":
+        return switched(restarted(run(mode)))
+    if variant == "no-senf":
+        return no_senf(run(mode))
+    if variant in ("invalid-senf", "invalid-gnb"):
+        return refused({"invalid-senf": "senf", "invalid-gnb": "gnb-east"}[variant])
+    on = mode != "off"
     w0 = T0_MS // 1000
     window = [w0, w0 + WINDOW_S]
     corr = {"periodic": "c-p", "event": "c-e"}
@@ -264,7 +342,8 @@ def run(mode, variant="none"):
                 "".join(l + "\n" for l in REAL_SENF_LOG.splitlines() if "SEN2 capture" not in l)
                 + f"WARN senf.sen2.capture_path {CAPTURE} ignored: "
                 "the SEN2 capture belongs to demo d442a-senf-tracking\n")
-    return {"exit": "0\n", "actions": actions, "notes": notes, "truth": truth,
+    files = withdraw_files() if mode == "honest" and variant == "none" else {}
+    return {"exit": "0\n", "actions": actions, "notes": notes, "truth": truth, "files": files,
             "truth_af": copy.deepcopy(truth), "senf_log": senf_log,
             "sen2": [{"endpoint": "reports", "request": {}}] * (5 if on else 0),
             "status": {g: status(g, 118) if on else "" for g in ("west", "east")},
@@ -278,6 +357,10 @@ def lines(rows):
 def write(d, f):
     d = Path(d)
     (d / "sen2").mkdir(parents=True, exist_ok=True)
+    for name, t in f.get("files", {}).items():
+        (d / name).write_text(t)
+    if "actions" not in f:
+        return
     (d / "af-exit").write_text(f["exit"])
     (d / "af.jsonl").write_text(lines(f["actions"]))
     (d / "af-notifies.jsonl").write_text(lines(f["notes"]))
@@ -662,6 +745,67 @@ def west_set_up_before_restart(f):
                                    else l for l in f["gnb_log"]["west"].splitlines(True))
 
 
+def files_fault(name, **kw):
+    """A fault that rebuilds the story's withdraw evidence with kw."""
+    def fault(f):
+        f["files"] = withdraw_files(**kw)
+    fault.__name__ = name
+    return fault
+
+
+def withdraw_sent_moved(f):
+    f["files"]["withdraw-status-2.txt"] = withdraw_files(sent=121)["withdraw-status-2.txt"]
+
+
+def same_pod(f):
+    f["facts"]["senf_pods"] = [f["facts"]["senf_pods"][0]] * 2
+
+
+def second_life_honest(f):
+    f["senf_log"] = f["senf_log"].replace("mode=PerSene", "mode=Honest")
+
+
+def west_set_up(f):
+    s = json.loads(f["status"]["west"])
+    s["setups"] = 1
+    f["status"]["west"] = json.dumps(s, indent=2) + "\n"
+
+
+def east_reported(f):
+    s = json.loads(f["status"]["east"])
+    s["reports_sent"] = 3
+    f["status"]["east"] = json.dumps(s, indent=2) + "\n"
+
+
+def east_no_failure_line(f):
+    f["gnb_log"]["east"] = ""
+
+
+def refusal_field(name, **kv):
+    def fault(f):
+        j = json.loads(f["files"]["refusal.json"])
+        j.update(kv)
+        f["files"]["refusal.json"] = json.dumps(j)
+    fault.__name__ = name
+    return fault
+
+
+def no_unknown_mode(f):
+    f["files"]["refused.log"] = f["files"]["refused.log"].replace("unknown mode", "unknown key")
+
+
+def no_audit_line(f):
+    f["files"]["gnb-east-life1.log"] = ""
+
+
+def show_biased(f):
+    f["files"]["show-after-bogus.txt"] = f["files"]["show-after-bogus.txt"].replace("mode=honest", "mode=biased")
+
+
+def east_set_up_after(f):
+    f["files"]["refused.log"] += info_line("east", "SEN2 setup sene=east state=IDLE period_ms=1000")
+
+
 # (arm, fault, the check that must fail; None: a positive control, all pass)
 CONTROLS = [
     ("honest", set_exit, "af_exit"),
@@ -736,6 +880,38 @@ CONTROLS = [
     ("senf-restart", one_setup, "gnb_sen2_status"),
     ("senf-restart", no_sigterm_line, None),
     ("senf-restart", crash_quiet_first_life, None),
+    # the story's withdraw, after the scored capture
+    ("honest", files_fault("no_withdrawn_line", line=False), "east_withdrawn"),
+    ("honest", files_fault("east_not_withdrawn", state="ACTIVE"), "east_withdrawn"),
+    ("honest", withdraw_sent_moved, "east_withdrawn"),
+    # a senf-only mode is the demo on
+    ("per-sene", no_capture, "sen2_capture"),
+    ("per-sene", west_report_failed, "gnb_sen2_status"),
+    # mode-switch: a new pod, and senf-restart's judgement of the AF and gNBs
+    ("mode-switch", restart_count(1), "senf_replaced"),
+    ("mode-switch", same_pod, "senf_replaced"),
+    ("mode-switch", second_life_honest, "senf_replaced"),
+    ("mode-switch", no_restart_ms, "senf_replaced"),
+    ("mode-switch", no_resubscribe, "af_subscribed"),
+    ("mode-switch", reports_one_life, "sp_period"),
+    ("mode-switch", east_not_set_up_again, "sen2_set_up_again"),
+    ("mode-switch", one_setup, "gnb_sen2_status"),
+    # no-senf
+    ("no-senf", west_set_up, "gnb_setups_failed"),
+    ("no-senf", east_reported, "gnb_setups_failed"),
+    ("no-senf", east_no_failure_line, "gnb_setups_failed"),
+    ("no-senf", assistance_refused, "assistance_accepted"),
+    ("rls-revert", no_capture, "sen2_capture"),
+    # the refusal arms
+    ("invalid-senf", refusal_field("senf_ready", ready=True), "senf_refused"),
+    ("invalid-senf", refusal_field("senf_same_pod", new_pod="senf-5f7d9c-a1b2c"), "senf_refused"),
+    ("invalid-senf", refusal_field("senf_other_app", app="gnb-east"), "senf_refused"),
+    ("invalid-senf", no_unknown_mode, "senf_refused"),
+    ("invalid-gnb", no_audit_line, "gnb_set_refused"),
+    ("invalid-gnb", show_biased, "gnb_set_refused"),
+    ("invalid-gnb", refusal_field("gnb_ready", ready=True), "gnb_refused"),
+    ("invalid-gnb", no_unknown_mode, "gnb_refused"),
+    ("invalid-gnb", east_set_up_after, "gnb_refused"),
 ]
 
 
@@ -749,6 +925,8 @@ def parity(f):
     and Notify has the keys of a real one of its kind, each truth line the
     real keys, each status the real reply's keys."""
     out = []
+    if "actions" not in f:
+        return out
     for rows, real, kind in ((f["actions"], REAL_ACTIONS + REAL_RESTART_ACTIONS
                               + SOURCE_RESTART_ACTIONS, "action"),
                              (f["notes"], REAL_NOTES, "kind")):
@@ -811,6 +989,7 @@ def self_test():
                       f"{check or 'pass'} (failed {sorted(failed)})")
         usage = [(["biased"], "a variant is not a mode"),
                  (["off", "senf-restart"], "a variant needs honest"),
+                 (["per-sene", "mode-switch"], "a variant needs honest, not a senf-only mode"),
                  (["honest", "bogus"], "an unknown variant")]
         for args, what in usage:
             rc = subprocess.run([sys.executable, str(HERE / "analyze.py"), tmp, *args],
@@ -828,11 +1007,9 @@ def self_test():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(self_test())
-    if len(sys.argv) == 3 and sys.argv[2] in ("honest", "off"):
-        write(sys.argv[1], run(sys.argv[2]))
-        sys.exit(0)
-    if sys.argv[2:] == ["honest", "senf-restart"]:
-        write(sys.argv[1], run("honest", "senf-restart"))
+    arm = tuple(sys.argv[2:]) if len(sys.argv) == 4 else (tuple(sys.argv[2:]) + ("none",))
+    if len(sys.argv) in (3, 4) and arm in ARMS.values():
+        write(sys.argv[1], run(*arm))
         sys.exit(0)
     print(__doc__.splitlines()[2].strip(), file=sys.stderr)
     sys.exit(2)

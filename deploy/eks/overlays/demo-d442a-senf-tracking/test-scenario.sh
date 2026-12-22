@@ -57,6 +57,20 @@
 #      restarts but is not Ready), and logs_both_lives writes the previous
 #      life before the current one, and only the current one before any
 #      restart.
+#   9. nextgsim#469's closing arms: toggles.yaml's gNB pins through the demo
+#      profile's demo_toggles.apply (honest renders as unpinned; per-sene
+#      reaches senf.yaml only; off renders no block; control: the pins
+#      dropped); each arm's scorer arguments, its expected failures and its
+#      refusal app; d442a_expected_fail (controls: rc 0, rc 3, a missing
+#      text); d442a_set_demo_mode and d442a_set_senf_uri on the deployed
+#      configs (controls: no block, two mode lines, two senf_uri lines);
+#      d442a_cm_put; d442a_image_ok (controls: rls-revert on a plain image,
+#      the story on a revert image, no image); newest_pod against a stub
+#      kubectl (the old and a terminating pod skipped); and the run body's
+#      wiring of the arms (controls: the withdraw before the capture, no
+#      restore after mode-switch, the expected failures unread).
+#      Section 7 scores mode-switch, the senf-only modes, no-senf and
+#      rls-revert through their arms.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -480,6 +494,22 @@ PY
   scored 1 "one per life expected" "score control: the story scored as senf-restart" story honest senf-restart
   scored 1 "S-P notifies with" "score control: senf-restart scored as the story" senf-restart honest ""
   scored 2 "no scorer arm" "score control: off with senf-restart has no arm" off off senf-restart
+  # nextgsim#469's closing arms
+  scored 0 - "score mode-switch" mode-switch honest mode-switch
+  scored 1 "expected ['Honest', 'PerSene']" "score control: mode-switch on an unedited config" mode-switch-no-edit honest mode-switch
+  scored 1 "expected ['Honest', 'PerSene']" "score control: senf-restart scored as mode-switch" senf-restart honest mode-switch
+  scored 0 - "score per-sene" per-sene per-sene ""
+  scored 1 "objectIds associated with truth: 1" "score control: per-sene with one id" per-sene-one-id per-sene ""
+  scored 0 - "score static-selection" static-selection static-selection ""
+  scored 1 "static-selection: no 'SENF selection mode=static-selection' line" "score control: the story scored as static-selection" story static-selection ""
+  scored 0 - "score hold" hold hold ""
+  scored 1 "expected a FAIL" "score control: the story scored as hold" story hold ""
+  scored 0 - "score one-of-one" one-of-one one-of-one ""
+  scored 1 "no Tracking WARN, expected [OneOfOne]" "score control: the story scored as one-of-one" story one-of-one ""
+  scored 1 "no SEN2 setup sene=east" "score no-senf (the story must fail)" no-senf honest no-senf
+  scored 1 "first echo from RLS: no SEN2 report from sene=west" "score rls-revert (the story must fail)" rls-revert honest rls-revert
+  scored 2 "no scorer arm" "score control: a senf-only mode with a variant has no arm" per-sene per-sene senf-restart
+  scored 2 "no scorer arm" "score control: a refusal arm has no scorer arm" story honest invalid-senf
 else
   nok "no scorer at ${SCORER} (set NEXTGSIM_DIR): the scorer's arms unchecked"
 fi
@@ -560,7 +590,7 @@ wiring() {   # <scenario.sh>
   python3 - "$1" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
-for want in ('logs_both_lives "${p}" senf >"${S}/senf.log"',
+for want in ('logs_both_lives "${p}" senf; } >"${S}/senf.log"',
              '"${UE_UP_MS}" "${facts[@]}" >"${S}/run.json"',
              'analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}"',
              '  d442a_senf_restart\n'):
@@ -571,7 +601,7 @@ PY
 expect pass "run body" wiring "${HERE}/scenario.sh"
 mk_copy
 # shellcheck disable=SC2016  # the edit's text, not an expansion
-edit "${T}/ov/scenario.sh" 's = s.replace("logs_both_lives \"${p}\" senf", "logs_of \"${p}\" senf", 1)'
+edit "${T}/ov/scenario.sh" 's = s.replace("logs_both_lives \"${p}\" senf;", "logs_of \"${p}\" senf;", 1)'
 expect fail "wiring control: senf.log from the current life only" wiring "${T}/ov/scenario.sh"
 mk_copy
 # shellcheck disable=SC2016  # the edit's text, not an expansion
@@ -580,5 +610,180 @@ expect fail "wiring control: analyze.py without the variant" wiring "${T}/ov/sce
 expect pass "both lives after a restart" stub_lives 1 "life 1,life 2"
 expect pass "one life before any restart" stub_lives 0 "life 2"
 expect fail "lives control: the current life first" stub_lives 1 "life 2,life 1"
+
+# --- 9. nextgsim#469's closing arms ----------------------------------------------------------------
+# shellcheck disable=SC2329  # called through expect
+pins() {   # <toggles.yaml>: the pins' renders through the demo profile's apply
+  python3 - "$1" "${ROOT}/deploy/eks/profiles/demo" "${HERE}/senf.yaml" "${HERE}/sim-configs.yaml" <<'PY'
+import copy, sys, yaml
+sys.path.insert(0, sys.argv[2])
+import demo_toggles as dt
+tog = yaml.safe_load(open(sys.argv[1]))
+base = [d for p in sys.argv[3:] for d in yaml.safe_load_all(open(p))
+        if d and d.get("kind") == "ConfigMap"]
+def render(targets, mode):
+    t = copy.deepcopy(tog)
+    t["data"]["targets"] = targets
+    out = dt.apply(copy.deepcopy(base) + [t], "demo-d442a-senf-tracking", "d442a-senf-tracking", mode)
+    return {k: yaml.safe_load(v) for d in out if d.get("kind") == "ConfigMap"
+            for k, v in (d.get("data") or {}).items() if k in ("senf.yaml", "gnb.yaml", "gnb-east.yaml")}
+def mode_of(cfg):
+    return ((cfg or {}).get("demo") or {}).get("d442a-senf-tracking", {}).get("mode")
+targets = tog["data"]["targets"]
+unpinned = " ".join(t.partition("=")[0] for t in targets.split())
+assert render(targets, "honest") == render(unpinned, "honest"), "honest renders differently pinned"
+got = {k: mode_of(v) for k, v in render(targets, "per-sene").items()}
+assert got == {"senf.yaml": "per-sene", "gnb.yaml": "honest", "gnb-east.yaml": "honest"}, got
+off = {k: (v or {}).get("demo") for k, v in render(targets, "off").items()}
+assert not any(off.values()), off
+print(f"pins: honest renders as unpinned; per-sene reaches senf.yaml only {got}; off renders no block")
+PY
+}
+expect pass "toggles pins" pins "${HERE}/toggles.yaml"
+mk_copy; edit "${T}/ov/toggles.yaml" 's = s.replace("gnb.yaml=honest gnb-east.yaml=honest", "gnb.yaml gnb-east.yaml", 1)'
+expect fail "pins control: the gNBs unpinned (per-sene reaches them)" pins "${T}/ov/toggles.yaml"
+
+# Each arm: its scorer arguments | the texts it must fail on | its refusal app.
+arm_row() { echo "$(d442a_score_args "$1" "$2")|$(d442a_expect "$1" "$2" | paste -sd';' -)|$(d442a_refusal "$1" "$2")"; }
+while IFS=, read -r m v want; do
+  got="$(arm_row "${m}" "${v}")"
+  if [[ "${got}" == "${want}" ]]; then ok "arm ${m}+${v:-none}: ${got}"
+  else nok "arm ${m}+${v:-none}: '${got}', want '${want}'"; fi
+done <<'ROWS'
+honest,,--arm story||
+honest,mode-switch,--arm mode-switch||
+honest,no-senf,--arm story|no SEN2 setup sene=west;no SEN2 setup sene=east|
+honest,rls-revert,--arm story|first echo from RLS: no SEN2 report from sene=west|
+honest,invalid-senf,||senf
+honest,invalid-gnb,||gnb-east
+per-sene,,--arm per-sene||
+static-selection,,--arm static-selection||
+hold,,--arm hold||
+one-of-one,,--arm one-of-one||
+off,,--arm off --off-side both||
+off,no-senf,||
+ROWS
+
+printf 'DEMO CHECK FAILED: no SEN2 setup sene=west\nDEMO CHECK FAILED: no SEN2 setup sene=east\n' >"${T}/fail.txt"
+expect pass "expected fail" d442a_expected_fail 1 "${T}/fail.txt" "no SEN2 setup sene=west" "no SEN2 setup sene=east"
+expect fail "expected fail control: the scorer passed" d442a_expected_fail 0 "${T}/fail.txt" "no SEN2 setup sene=west"
+expect fail "expected fail control: an unscorable run (rc 3)" d442a_expected_fail 3 "${T}/fail.txt" "no SEN2 setup sene=west"
+expect fail "expected fail control: failed on something else" d442a_expected_fail 1 "${T}/fail.txt" "first echo from RLS"
+
+# The edits on the configs the ConfigMaps deploy (senf.yaml rendered with its block).
+python3 - "${HERE}/senf.yaml" "${HERE}/sim-configs.yaml" "${T}" <<'PY'
+import sys, yaml
+senf = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d.get("kind") == "ConfigMap"][0]["data"]["senf.yaml"]
+sim = [d for d in yaml.safe_load_all(open(sys.argv[2])) if d][0]["data"]
+block = "demo:\n  enabled: true\n  d442a-senf-tracking:\n    enabled: true\n    mode: honest\n"
+open(sys.argv[3] + "/senf-dep.yaml", "w").write(senf + block)
+open(sys.argv[3] + "/senf-two.yaml", "w").write(senf + block.replace("mode: honest\n", "mode: honest\n    mode: hold\n"))
+open(sys.argv[3] + "/gnb-dep.yaml", "w").write(sim["gnb.yaml"])
+open(sys.argv[3] + "/gnb-two.yaml", "w").write(sim["gnb.yaml"] + "other:\n  senf_uri: http://x:1\n")
+PY
+# shellcheck disable=SC2329  # called through expect
+set_mode_check() {   # <config> <mode>
+  d442a_set_demo_mode "$2" "$1" >"${T}/set.yaml" || return 1
+  python3 - "$1" "${T}/set.yaml" "$2" <<'PY'
+import sys, yaml
+a, b, mode = (yaml.safe_load(open(sys.argv[1])), yaml.safe_load(open(sys.argv[2])), sys.argv[3])
+assert b["demo"]["d442a-senf-tracking"]["mode"] == mode, b["demo"]
+b["demo"]["d442a-senf-tracking"]["mode"] = a["demo"]["d442a-senf-tracking"]["mode"]
+assert a == b, "more than the mode changed"
+print(f"set_demo_mode: only the d442a mode changed, to {mode}")
+PY
+}
+expect pass "set demo mode (per-sene)" set_mode_check "${T}/senf-dep.yaml" per-sene
+expect pass "set demo mode (bogus)" set_mode_check "${T}/senf-dep.yaml" bogus
+# The controls call the helper itself: its own guard must refuse.
+expect fail "set demo mode control: no d442a block" d442a_set_demo_mode bogus "${T}/gnb-dep.yaml"
+expect fail "set demo mode control: two mode lines" d442a_set_demo_mode bogus "${T}/senf-two.yaml"
+# shellcheck disable=SC2329  # called through expect
+set_uri_check() {   # <gNB config>
+  d442a_set_senf_uri "${NO_SENF_URI}" "$1" >"${T}/uri.yaml" || return 1
+  python3 - "$1" "${T}/uri.yaml" "${NO_SENF_URI}" <<'PY'
+import sys, yaml
+a, b = yaml.safe_load(open(sys.argv[1])), yaml.safe_load(open(sys.argv[2]))
+assert b["sen2"]["senf_uri"] == sys.argv[3], b["sen2"]
+b["sen2"]["senf_uri"] = a["sen2"]["senf_uri"]
+assert a == b, "more than sen2.senf_uri changed"
+print(f"set_senf_uri: only sen2.senf_uri changed, to {sys.argv[3]}")
+PY
+}
+expect pass "set senf_uri" set_uri_check "${T}/gnb-dep.yaml"
+expect fail "set senf_uri control: two senf_uri lines" d442a_set_senf_uri "${NO_SENF_URI}" "${T}/gnb-two.yaml"
+# shellcheck disable=SC2329  # called through expect
+cm_put_check() {
+  printf '%s' '{"kind":"ConfigMap","metadata":{"name":"senf-config","resourceVersion":"7","uid":"u"},"data":{"senf.yaml":"a: 1\n","x":"y"}}' >"${T}/cm-in.json"
+  printf 'a: 2\n' >"${T}/val.yaml"
+  d442a_cm_put "${T}/cm-in.json" "$1" "${T}/val.yaml" >"${T}/cm-out.json" || return 1
+  python3 -c '
+import json, sys
+cm = json.load(open(sys.argv[1]))
+assert cm["data"] == {"senf.yaml": "a: 2\n", "x": "y"} and "resourceVersion" not in cm["metadata"], cm
+print("cm_put: the one key replaced, resourceVersion dropped")' "${T}/cm-out.json"
+}
+expect pass "cm put" cm_put_check senf.yaml
+expect fail "cm put control: a key the ConfigMap lacks" cm_put_check gnb.yaml
+
+expect pass "image: rls-revert on a revert image" d442a_image_ok rls-revert registry/nextgsim-gnb:d442a-rls-revert
+expect pass "image: the story on a plain image" d442a_image_ok "" registry/nextgsim-gnb:0.2.0
+expect fail "image control: rls-revert on a plain image" d442a_image_ok rls-revert registry/nextgsim-gnb:0.2.0
+expect fail "image control: the story on a revert image" d442a_image_ok "" registry/nextgsim-gnb:d442a-rls-revert
+expect fail "image control: no image read" d442a_image_ok mode-switch ""
+
+cat >"${T}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *"get pods -l app.kubernetes.io/name=senf --sort-by=.metadata.creationTimestamp"*)
+    printf 'senf-old 
+senf-new 
+senf-gone 2026-12-22T01:00:00Z
+' ;;
+  *) echo "stub kubectl: $*" >&2; exit 1 ;;
+esac
+SH
+# shellcheck disable=SC2329,SC2030,SC2031,SC2034  # called through expect; the subshell's own state
+stub_newest() {   # <old> <want>
+  (
+    export PATH="${T}/bin:${PATH}"
+    K=(kubectl -n ns)
+    got="$(newest_pod senf "$1")"
+    [[ "${got}" == "$2" ]] || { echo "newest pod '${got}', want '$2'"; exit 1; }
+    echo "newest pod past $1: ${got}"
+  )
+}
+expect pass "newest pod (a terminating one skipped)" stub_newest senf-old senf-new
+expect pass "newest pod (the old one skipped)" stub_newest senf-new senf-old
+expect fail "newest pod control: the old pod returned" stub_newest senf-old senf-old
+
+# shellcheck disable=SC2329  # called through expect
+arms_wiring() {   # <scenario.sh>
+  python3 - "$1" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+body = s[s.index('# --- 1. the gNBs'):]
+cap = body.index("\ncapture\n# The story's withdraw")
+assert body.index('&& d442a_withdraw\n') > cap, "the withdraw before the scored capture"
+assert '[[ "${VARIANT}" == mode-switch ]] && d442a_restore senf mode-switch' in body, "no senf restore after mode-switch"
+assert 'd442a_restore "${REFUSAL}" "refuse-${REFUSAL}"' in body, "no restore after a refusal"
+assert 'd442a_expected_fail "${score_rc}" "${S}/score.txt" "${EXPECT[@]}"' in body, "the expected failures unread"
+assert 'd442a_sen2_up failed' in body and 'd442a_mode_switch\n' in body and 'd442a_image_ok "${VARIANT}"' in s
+print("arms wiring: withdraw after the capture, restores, expected failures, no-senf, mode-switch, image guard")
+PY
+}
+expect pass "arms wiring" arms_wiring "${HERE}/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("[[ \"${DEMO_MODE}+${VARIANT}\" == honest+ ]] && d442a_withdraw\n", "", 1).replace("\ncapture\n# The story", "\n[[ \"${DEMO_MODE}+${VARIANT}\" == honest+ ]] && d442a_withdraw\ncapture\n# The story", 1)'
+expect fail "arms wiring control: the withdraw before the capture" arms_wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("[[ \"${VARIANT}\" == mode-switch ]] && d442a_restore senf mode-switch\n", "", 1)'
+expect fail "arms wiring control: senfd left per-sene" arms_wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("d442a_expected_fail \"${score_rc}\"", "true \"${score_rc}\"", 1)'
+expect fail "arms wiring control: the expected failures unread" arms_wiring "${T}/ov/scenario.sh"
 
 exit "${bad}"

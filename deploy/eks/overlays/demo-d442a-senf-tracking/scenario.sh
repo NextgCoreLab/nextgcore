@@ -7,6 +7,36 @@
 #   DEMO_VARIANT=overconfident k8s/demo-check.sh d442a-senf-tracking honest
 #   DEMO_VARIANT=senf-restart k8s/demo-check.sh d442a-senf-tracking honest  senfd restarted mid-flight
 #   k8s/demo-check.sh d442a-senf-tracking off                          no demo block
+#   k8s/demo-check.sh d442a-senf-tracking per-sene      (static-selection, hold, one-of-one)
+#                                                       senfd's own mode; the gNBs stay honest
+#   DEMO_VARIANT=mode-switch k8s/demo-check.sh d442a-senf-tracking honest   senfd per-sene in a new pod
+#   DEMO_VARIANT=no-senf ...       each gNB's sen2.senf_uri on an address with no SenF
+#   DEMO_VARIANT=rls-revert ...    gNB images built with 442a-rls-handles.patch
+#   DEMO_VARIANT=invalid-senf ...  senfd restarted on mode bogus: refused
+#   DEMO_VARIANT=invalid-gnb ...   gnb-east set to bogus at run time, then started on it: refused
+#
+# nextgsim#469's closing arms (specs: the closing note §3, §9):
+#   - per-sene, static-selection, hold, one-of-one: toggles.yaml pins both gNBs
+#     honest, so DEMO_MODE reaches senfd alone; each scores as its arm.
+#   - mode-switch: senf-restart's steps until senfd has run on past a confirmed
+#     track; then life 1's log and SEN2 capture are saved, senf-config's mode
+#     set to per-sene and the senf pod replaced (the config is a subPath
+#     mount: a restarted container would read the old file). Scored as
+#     mode-switch: one objectId honest, then two per-sene.
+#   - no-senf, rls-revert: scored as the story, which must fail, and fail
+#     naming d442a_expect's checks (rc 1; an unscorable run, rc 3, is a FAIL).
+#     no-senf sets both gNBs' senf_uri before step 1, whose setups must then
+#     fail. rls-revert runs only on gNB images whose reference says `revert`,
+#     and no other arm runs on one (d442a_image_ok).
+#   - invalid-senf, invalid-gnb: after step 1, the mode is set to bogus in the
+#     ConfigMap and the pod replaced; the new pod must log the unknown mode and
+#     never be Ready over REFUSAL_HOLD_S. invalid-gnb first sets bogus at run
+#     time through nr-cli (refused, `show` still honest). No AF, no flight:
+#     analyze.py judges refusal.json and the logs. The deploy is honest's, so
+#     demo-check.sh's Available wait and mode proof hold (DEMO_MODE=bogus
+#     could pass neither).
+#   - the story (honest, no variant): after the scored logs are captured,
+#     `isac-config disable` on gnb-east; analyze.py's east_withdrawn.
 #
 # One mode for every target (toggles.yaml): senfd's and the gNB's modes share
 # only `honest`, so the run is honest or off. The gNB's biased and overconfident
@@ -105,6 +135,27 @@ AF_END_GRACE_S=60
 TRACK_WAIT_S=60
 RESTART_AFTER_CONFIRM_S=15
 SENF_RESTART_WAIT_S=60
+# mode-switch: senfd's mode in its new pod, and the wait for that pod's Ready.
+SWITCH_MODE=per-sene
+SENF_REPLACE_WAIT_S=180
+# The refusal arms: the wait for the new pod's refusal line, and how long it
+# must then stay not Ready.
+REFUSAL_WAIT_S=180
+REFUSAL_HOLD_S=30
+# no-senf: an address with no SenF behind it. Nothing listens on the gNB's
+# own loopback 7899, so each setup is refused at once (a ClusterIP port with
+# no Service port may be dropped instead, and each attempt would time out).
+NO_SENF_URI=http://127.0.0.1:7899
+# no-senf: past the NRF's trust in the gNBs' keys, more than one setup
+# backoff (<= 37.5 s), so the setups still failing are SenF-less, not the
+# token's.
+NO_SENF_SETTLE_S=40
+# The story's withdraw: the wait for gnb-east's line, and the time its
+# reports_sent must then stay still.
+WITHDRAW_WAIT_S=30
+WITHDRAW_QUIET_S=5
+# rls-revert: the patch its gNB images carry, recorded by its sha256.
+REVERT_PATCH="${REVERT_PATCH:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/reverts/442a-rls-handles.patch}"
 
 # d442a_unpark <configmap json>: the nextgsim-configs ConfigMap with ue.yaml's
 # one parked start_after_secs set back to ROUTE_START_SECS, on stdout. Fails
@@ -154,9 +205,98 @@ d442a_score_args() {
     honest+biased) echo "--arm biased" ;;
     honest+overconfident) echo "--arm overconfident" ;;
     honest+senf-restart) echo "--arm senf-restart" ;;
+    honest+mode-switch) echo "--arm mode-switch" ;;
+    honest+no-senf | honest+rls-revert) echo "--arm story" ;;
+    per-sene+ | static-selection+ | hold+ | one-of-one+) echo "--arm $1" ;;
     off+) echo "--arm off --off-side both" ;;
     *) return 1 ;;
   esac
+}
+
+# d442a_expect <mode> <variant>: the checks the scorer must fail on, one per
+# line, for an arm whose story must fail; nothing for any other arm.
+d442a_expect() {
+  case "$1+$2" in
+    honest+no-senf) printf '%s\n' 'no SEN2 setup sene=west' 'no SEN2 setup sene=east' ;;
+    honest+rls-revert) printf '%s\n' 'first echo from RLS: no SEN2 report from sene=west' ;;
+  esac
+}
+
+# d442a_expected_fail <scorer rc> <scorer output> <text>...: the scorer gave a
+# verdict (rc 1) and failed on each text. rc 0 (the fault was not caught) and
+# rc 3 (the run could not be scored) both fail.
+d442a_expected_fail() {
+  local rc="$1" out="$2" t; shift 2
+  [[ "${rc}" == 1 ]] || { echo "the scorer exited ${rc}, want 1 (a FAIL verdict naming the fault)"; return 1; }
+  for t in "$@"; do
+    grep -qF -- "DEMO CHECK FAILED: ${t}" "${out}" || { echo "the scorer failed, but not on: ${t}"; return 1; }
+  done
+  echo "the scorer failed as the arm expects: $*"
+}
+
+# d442a_refusal <mode> <variant>: the app a refusal arm restarts on mode
+# bogus (senf, gnb-east); nothing for any other arm.
+d442a_refusal() {
+  case "$1+$2" in
+    honest+invalid-senf) echo senf ;;
+    honest+invalid-gnb) echo gnb-east ;;
+  esac
+}
+
+# d442a_image_ok <variant> <image>: rls-revert runs on a revert image (its
+# reference says `revert`) and no other arm does.
+d442a_image_ok() {
+  if [[ "$1" == rls-revert ]]; then
+    [[ "$2" == *revert* ]] || { echo "rls-revert needs a revert gNB image, got ${2:-none}"; return 1; }
+  else
+    [[ -n "$2" && "$2" != *revert* ]] || { echo "${1:-the story} must not run on gNB image ${2:-none}"; return 1; }
+  fi
+  echo "${1:-the story} runs on gNB image $2"
+}
+
+# d442a_set_demo_mode <mode> <config file>: the config with the mode under its
+# d442a-senf-tracking block set, on stdout. Fails unless the block exists once
+# and holds exactly one mode line.
+d442a_set_demo_mode() {
+  python3 -c '
+import re, sys
+mode, key, lines = sys.argv[1], sys.argv[2], open(sys.argv[3]).read().splitlines(True)
+heads = [i for i, l in enumerate(lines) if re.match(r"^\s+" + re.escape(key) + r":\s*$", l)]
+assert len(heads) == 1, "%d %s blocks" % (len(heads), key)
+h = heads[0]
+indent = len(lines[h]) - len(lines[h].lstrip())
+body = []
+for j in range(h + 1, len(lines)):
+    if lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) <= indent:
+        break
+    body.append(j)
+modes = [j for j in body if re.match(r"^\s+mode:", lines[j])]
+assert len(modes) == 1, "%d mode lines in the %s block" % (len(modes), key)
+lines[modes[0]] = re.sub(r"(mode:)[ \t]*[^ \t\n#]*", r"\g<1> " + mode, lines[modes[0]], count=1)
+sys.stdout.write("".join(lines))' "$1" "${KEY}" "$2"
+}
+
+# d442a_set_senf_uri <uri> <gNB config file>: the config with its one
+# sen2.senf_uri line set to <uri>, on stdout.
+d442a_set_senf_uri() {
+  python3 -c '
+import re, sys
+s, n = re.subn(r"(?m)^(\s+senf_uri:)[ \t]*\S+[ \t]*$", r"\g<1> " + sys.argv[1], open(sys.argv[2]).read())
+assert n == 1, "%d senf_uri lines" % n
+sys.stdout.write(s)' "$1" "$2"
+}
+
+# d442a_cm_put <configmap json> <data key> <value file>: the ConfigMap with
+# that key's value replaced, ready for kubectl replace, on stdout.
+d442a_cm_put() {
+  python3 -c '
+import json, sys
+cm = json.load(open(sys.argv[1]))
+assert sys.argv[2] in cm.get("data", {}), "no %s in %s" % (sys.argv[2], cm["metadata"]["name"])
+cm["data"][sys.argv[2]] = open(sys.argv[3]).read()
+for k in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
+    cm["metadata"].pop(k, None)
+json.dump(cm, sys.stdout)' "$1" "$2" "$3"
 }
 
 # d442a_east_mode <variant>: the mode step 3 sets on gnb-east through nr-cli,
@@ -174,6 +314,7 @@ d442a_scorer_ok() {
   if ! grep -q 'SENF validation-prediction' "$1" || ! grep -q -- '--off-side' "$1"; then
     echo "$1 predates C5b2c's validation-prediction line or the off sides"; return 1
   fi
+  grep -q 'def check_mode_switch' "$1" || { echo "$1 has no mode-switch arm (nextgsim#469's closing work)"; return 1; }
 }
 
 # d442a_score <mode> <variant> <run dir>: the scorer's verdict on the run.
@@ -285,6 +426,160 @@ d442a_senf_restart() {
   wait_for "${SENF_RESTART_WAIT_S}" senf_ready_after "${SENF_POD}" "$((before + 1))" \
     || die "senf's container was not restarted once and Ready within ${SENF_RESTART_WAIT_S} s of SIGTERM (restartCount $(senf_restarts_of "${SENF_POD}"), was ${before})"
 }
+# pod_ready <pod> <container>: the container is Ready.
+pod_ready() {
+  [[ "$("${K[@]}" get pod "$1" -o "jsonpath={.status.containerStatuses[?(@.name==\"$2\")].ready}" 2>/dev/null)" == true ]]
+}
+# newest_pod <app> <old pod>: the app's newest pod other than <old> and not
+# terminating, whatever its phase (a refused pod never runs for long).
+newest_pod() {
+  "${K[@]}" get pods -l "app.kubernetes.io/name=$1" --sort-by=.metadata.creationTimestamp \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' 2>/dev/null \
+    | awk -v old="$2" 'NF == 1 && $1 != old { p = $1 } END { if (p != "") print p }'
+}
+# shellcheck disable=SC2329  # called through wait_for
+has_new_pod() { [[ -n "$(newest_pod "$1" "$2")" ]]; }
+# shellcheck disable=SC2329  # called through wait_for
+new_pod_ready() {   # <app> <old pod> <container>
+  local p; p="$(newest_pod "$1" "$2")"
+  [[ -n "${p}" ]] && pod_ready "${p}" "$3"
+}
+# Both lives' log through a file, a fixed string (a refused pod restarts).
+# shellcheck disable=SC2329  # called through wait_for
+grep_lives() {   # <pod> <container> <text>
+  local f="${S}/.grep_lives.tmp"
+  logs_both_lives "$1" "$2" >"${f}"
+  grep -qF -- "$3" "${f}"
+  local rc=$?
+  rm -f "${f}"
+  return "${rc}"
+}
+# d442a_cm_edit <configmap> <data key> <tag> <command...>: the key's value
+# put through the command (given the value's file last) and written back; the
+# before and after kept as ${S}/<tag>-*.
+d442a_cm_edit() {
+  local cm="$1" key="$2" tag="$3"; shift 3
+  "${K[@]}" get configmap "${cm}" -o json >"${S}/${tag}-cm.json" || return 1
+  python3 -c 'import json, sys; sys.stdout.write(json.load(open(sys.argv[1]))["data"][sys.argv[2]])' \
+    "${S}/${tag}-cm.json" "${key}" >"${S}/${tag}-before.yaml" || return 1
+  "$@" "${S}/${tag}-before.yaml" >"${S}/${tag}-after.yaml" || return 1
+  d442a_cm_put "${S}/${tag}-cm.json" "${key}" "${S}/${tag}-after.yaml" >"${S}/${tag}-cm-after.json" || return 1
+  "${K[@]}" replace -f "${S}/${tag}-cm-after.json" >/dev/null
+}
+# d442a_replace <app> <old pod>: the pod deleted and a new one made by its
+# Deployment; RESTART_MS is the harness's clock at the delete.
+d442a_replace() {
+  RESTART_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+  "${K[@]}" delete pod "$2" --wait=false >/dev/null || die "cannot delete $1's pod $2"
+  wait_for 60 has_new_pod "$1" "$2" || die "no new $1 pod within 60 s of deleting $2"
+}
+# d442a_mode_switch: step 6's mode-switch. Life 1's log and SEN2 capture are
+# saved (the new pod has a new emptyDir), senf-config's mode set to
+# SWITCH_MODE, the pod replaced, and the new pod Ready and reading the edited
+# file. Sets OLD_SENF_POD, SENF_POD (the new pod) and RESTART_MS.
+d442a_mode_switch() {
+  OLD_SENF_POD="${SENF_POD}"
+  mkdir -p "${S}/sen2"
+  logs_both_lives "${OLD_SENF_POD}" senf >"${S}/senf-life1.log"
+  # Before the new pod's sen2.jsonl.1 and sen2.jsonl in the scorer's sorted read.
+  "${K[@]}" exec "${OLD_SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl.1 2>/dev/null' >"${S}/sen2/sen2-0a.jsonl"
+  "${K[@]}" exec "${OLD_SENF_POD}" -c senf -- sh -c 'cat /var/lib/nextgcore/sen2.jsonl 2>/dev/null' >"${S}/sen2/sen2-0b.jsonl"
+  [[ -s "${S}/sen2/sen2-0a.jsonl" ]] || rm -f "${S}/sen2/sen2-0a.jsonl"
+  d442a_cm_edit senf-config senf.yaml mode-switch d442a_set_demo_mode "${SWITCH_MODE}" \
+    || die "cannot set senf-config's mode to ${SWITCH_MODE}"
+  d442a_replace senf "${OLD_SENF_POD}"
+  wait_for "${SENF_REPLACE_WAIT_S}" new_pod_ready senf "${OLD_SENF_POD}" senf \
+    || die "senf's new pod was not Ready within ${SENF_REPLACE_WAIT_S} s of deleting ${OLD_SENF_POD}"
+  SENF_POD="$(newest_pod senf "${OLD_SENF_POD}")"
+  "${K[@]}" exec "${SENF_POD}" -c senf -- cat /etc/nextgcore/senf.yaml >"${S}/senf-life2.yaml" 2>/dev/null
+  cmp -s "${S}/senf-life2.yaml" "${S}/mode-switch-after.yaml" \
+    || die "senf's new pod ${SENF_POD} does not read the edited senf.yaml (senf-life2.yaml)"
+}
+# d442a_set_refused: invalid-gnb's run-time half, as d442a-check.sh's switch
+# arm: `set mode=bogus` through nr-cli is refused with the audit line, and
+# `show` still says honest. gnb-east's log so far is kept (its pod is
+# replaced next).
+d442a_set_refused() {
+  local node
+  node="$("${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
+  [[ -n "${node}" ]] || die "nr-cli --dump lists no node in gnb-east"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "demo ${KEY} set mode=bogus" >"${S}/set-bogus.txt" 2>&1
+  wait_for 20 grep_log "${GNB_EAST}" gnb 'audit: rejected set mode="bogus" from nr-cli' \
+    || say "no audit line for the refused set within 20 s (analyze.py decides)"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "demo ${KEY} show" >"${S}/show-after-bogus.txt" 2>&1
+  logs_of "${GNB_EAST}" gnb >"${S}/gnb-east-life1.log"
+}
+# d442a_refuse <app>: a refusal arm's step: the app's mode set to bogus in its
+# ConfigMap and its pod replaced. The new pod must log the unknown mode and
+# stay not Ready for REFUSAL_HOLD_S. Writes refused.log and refusal.json for
+# analyze.py.
+d442a_refuse() {
+  local app="$1" cm key container old new ready=false n end
+  case "${app}" in
+    senf) cm=senf-config; key=senf.yaml; container=senf; old="${SENF_POD}" ;;
+    gnb-east) cm=nextgsim-configs; key=gnb-east.yaml; container=gnb; old="${GNB_EAST}" ;;
+    *) die "no refusal arm for ${app}" ;;
+  esac
+  d442a_cm_edit "${cm}" "${key}" "refuse-${app}" d442a_set_demo_mode bogus || die "cannot set ${app}'s mode to bogus in ${cm}"
+  d442a_replace "${app}" "${old}"
+  new="$(newest_pod "${app}" "${old}")"
+  wait_for "${REFUSAL_WAIT_S}" grep_lives "${new}" "${container}" "unknown mode \"bogus\" for demo \"${KEY}\"" \
+    || say "${app}'s new pod ${new} logged no refusal within ${REFUSAL_WAIT_S} s (analyze.py decides)"
+  end=$(( $(date +%s) + REFUSAL_HOLD_S ))
+  while [[ $(date +%s) -lt ${end} ]]; do
+    pod_ready "${new}" "${container}" && ready=true
+    sleep 2
+  done
+  logs_both_lives "${new}" "${container}" >"${S}/refused.log"
+  n="$("${K[@]}" get pod "${new}" -o "jsonpath={.status.containerStatuses[?(@.name==\"${container}\")].restartCount}" 2>/dev/null)"
+  python3 -c '
+import json, sys
+app, old, new, ready, n, hold = sys.argv[1:]
+print(json.dumps({"app": app, "old_pod": old, "new_pod": new, "mode": "bogus", "ready": ready == "true",
+                  "restart_count": int(n) if n.isdigit() else None, "hold_s": int(hold)}))' \
+    "${app}" "${old}" "${new}" "${ready}" "${n:-}" "${REFUSAL_HOLD_S}" >"${S}/refusal.json"
+  say "${app}: pod ${old} replaced by ${new} on mode bogus; Ready during the hold: ${ready}"
+}
+# d442a_restore <app> <tag>: the ConfigMap key d442a_cm_edit changed under
+# <tag> put back, and the app's pod replaced and Ready on it. senfd is the
+# only process with the d442a banner and nextg_demo_enabled series, and
+# demo-check.sh reads both from the pods left after the scenario: mode-switch
+# would leave senfd per-sene and invalid-senf a refused senfd. invalid-gnb is
+# put back too, so no arm leaves a pod down.
+d442a_restore() {
+  local app="$1" tag="$2" cm key container old
+  case "${app}" in
+    senf) cm=senf-config; key=senf.yaml; container=senf ;;
+    gnb-east) cm=nextgsim-configs; key=gnb-east.yaml; container=gnb ;;
+    *) die "no restore for ${app}" ;;
+  esac
+  [[ -s "${S}/${tag}-before.yaml" ]] || die "no saved ${key} to restore (${tag}-before.yaml)"
+  "${K[@]}" get configmap "${cm}" -o json >"${S}/${tag}-restore-cm.json" || die "cannot read ${cm} to restore it"
+  d442a_cm_put "${S}/${tag}-restore-cm.json" "${key}" "${S}/${tag}-before.yaml" >"${S}/${tag}-restore-put.json" \
+    || die "cannot put ${cm} ${key} back"
+  "${K[@]}" replace -f "${S}/${tag}-restore-put.json" >/dev/null || die "cannot put ${cm} ${key} back"
+  old="$(newest_pod "${app}" "")"
+  [[ -n "${old}" ]] || die "no ${app} pod to replace on the restored ${key}"
+  d442a_replace "${app}" "${old}"
+  wait_for "${SENF_REPLACE_WAIT_S}" new_pod_ready "${app}" "${old}" "${container}" \
+    || die "${app} was not Ready within ${SENF_REPLACE_WAIT_S} s of its restore"
+  say "${app} restored: ${cm} ${key} put back, pod ${old} replaced by $(newest_pod "${app}" "${old}")"
+}
+# d442a_withdraw: the story's `isac-config disable` on gnb-east, after the
+# scored logs are captured: its log from then on, and its sen2-status twice,
+# WITHDRAW_QUIET_S apart (WITHDRAWN, reports_sent still).
+d442a_withdraw() {
+  local node
+  node="$("${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
+  [[ -n "${node}" ]] || { say "nr-cli --dump lists no node in gnb-east: no withdraw (analyze.py decides)"; return 0; }
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "isac-config disable" >"${S}/withdraw-cli.txt" 2>&1
+  wait_for "${WITHDRAW_WAIT_S}" grep_log "${GNB_EAST}" gnb 'SEN2 withdrawn sene=east \(isac-config disable\)' \
+    || say "gnb-east logged no withdraw within ${WITHDRAW_WAIT_S} s (analyze.py decides)"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec sen2-status >"${S}/withdraw-status-1.txt" 2>&1
+  sleep "${WITHDRAW_QUIET_S}"
+  "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec sen2-status >"${S}/withdraw-status-2.txt" 2>&1
+  logs_of "${GNB_EAST}" gnb >"${S}/withdraw-gnb-east.log"
+}
 cm_key() { "${K[@]}" get configmap "$1" -o "jsonpath={.data.${2//./\\.}}"; }
 yq_get() {   # <file> <python expression on d>
   python3 -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
@@ -318,9 +613,11 @@ relay_watch() {
   relay_start $((n + 1))
 }
 
-# d442a_sen2_up: step 1 below, the gNBs' CCA keys into the NRF's trust store
-# and both SEN2 setups, then senfd's NRF registration. Sets GNB_WEST,
-# GNB_EAST, NRF_POD and SENF_POD; reads S's deployed-gnb*.yaml.
+# d442a_sen2_up [failed]: step 1 below, the gNBs' CCA keys into the NRF's
+# trust store and both SEN2 setups, then senfd's NRF registration. Sets
+# GNB_WEST, GNB_EAST, NRF_POD and SENF_POD; reads S's deployed-gnb*.yaml.
+# With `failed` (no-senf), each gNB's setup must fail instead, and the run
+# waits NO_SENF_SETTLE_S past the NRF's trust so no failure is the token's.
 d442a_sen2_up() {
   GNB_WEST="$(pod_of gnb)"; GNB_EAST="$(pod_of gnb-east)"
   [[ -n "${GNB_WEST}" && -n "${GNB_EAST}" ]] || die "a gNB pod is missing (west '${GNB_WEST}', east '${GNB_EAST}')"
@@ -347,8 +644,14 @@ d442a_sen2_up() {
       || die "the NRF never saw gNB ${g}'s JWK (${id}.jwk) within 120 s"
   done <"${S}/gnb-ids.txt"
   # No restart: each gNB retries its setup (and its token) on its backoff.
-  wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
-  wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
+  if [[ "${1:-}" == failed ]]; then
+    sleep "${NO_SENF_SETTLE_S}"
+    wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup failed sene=west' || die "gNB west logged no failed SEN2 setup"
+    wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup failed sene=east' || die "gNB east logged no failed SEN2 setup"
+  else
+    wait_for 120 grep_log "${GNB_WEST}" gnb 'SEN2 setup sene=west' || die "gNB west never completed its SEN2 setup"
+    wait_for 120 grep_log "${GNB_EAST}" gnb 'SEN2 setup sene=east' || die "gNB east never completed its SEN2 setup"
+  fi
   SENF_POD="$(pod_of senf)"
   wait_for 60 grep_log "${SENF_POD}" senf 'SENF registered with NRF' || die "senfd never registered with the NRF"
 }
@@ -417,7 +720,9 @@ capture() {
   relay_stop
   local p
   # Each file by name: test-scenario.sh finds every file the scorer reads here.
-  p="$(pod_of senf)"; [[ -n "${p}" ]] && logs_both_lives "${p}" senf >"${S}/senf.log"
+  # mode-switch: the replaced pod's life first (saved before its delete).
+  p="$(pod_of senf)"
+  [[ -n "${p}" ]] && { [[ -s "${S}/senf-life1.log" ]] && cat "${S}/senf-life1.log"; logs_both_lives "${p}" senf; } >"${S}/senf.log"
   p="$(pod_of nrf)"; [[ -n "${p}" ]] && logs_of "${p}" nrf >"${S}/nrf.log"
   p="$(pod_of amf)"; [[ -n "${p}" ]] && logs_of "${p}" amf >"${S}/amf.log"
   p="$(pod_of gnb)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-west.log"
@@ -427,17 +732,62 @@ capture() {
   [[ -n "${AF_POD}" ]] && "${K[@]}" logs "${AF_POD}" -c af --timestamps >"${S}/af.log" 2>/dev/null
 }
 
-SCORE_ARGS="$(d442a_score_args "${DEMO_MODE}" "${VARIANT}")" \
-  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident|senf-restart] or off)"; exit 1; }
-why="$(d442a_scorer_ok "${D442A_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
-say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}, scored ${SCORE_ARGS} by ${D442A_SCORE}"
+OLD_SENF_POD=""
+REFUSAL="$(d442a_refusal "${DEMO_MODE}" "${VARIANT}")"
+EXPECT=()
+while IFS= read -r t; do EXPECT+=("${t}"); done < <(d442a_expect "${DEMO_MODE}" "${VARIANT}")
+if [[ -n "${REFUSAL}" ]]; then
+  SCORE_ARGS=""
+  say "arm: mode=${DEMO_MODE} variant=${VARIANT}: ${REFUSAL} refuses mode bogus (no flight; analyze.py's verdict)"
+else
+  SCORE_ARGS="$(d442a_score_args "${DEMO_MODE}" "${VARIANT}")" \
+    || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none}"; exit 1; }
+  why="$(d442a_scorer_ok "${D442A_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
+  say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}, scored ${SCORE_ARGS} by ${D442A_SCORE}${EXPECT[0]:+, which must fail on: ${EXPECT[*]}}"
+fi
+# The gNB images: a revert image only for rls-revert (d442a_image_ok).
+GNB_IMAGES=()
+for app in gnb gnb-east; do
+  img="$("${K[@]}" get pods -l "app.kubernetes.io/name=${app}" -o jsonpath='{.items[0].spec.containers[?(@.name=="gnb")].image}' 2>/dev/null)"
+  why="$(d442a_image_ok "${VARIANT}" "${img}")" || { say "FAIL: ${app}: ${why}"; exit 1; }
+  GNB_IMAGES+=("${img}")
+done
 
 # The deployed configs: each gNB's identity and JWK directory, the UE's truth log.
 for k in gnb.yaml gnb-east.yaml ue.yaml; do cm_key nextgsim-configs "${k}" >"${S}/deployed-${k}" || die "cannot read nextgsim-configs ${k}"; done
 TRUTH="$(yq_get "${S}/deployed-ue.yaml" 'd["sim_truth_log"]')" || die "no sim_truth_log in the deployed ue.yaml"
 
+# no-senf: both gNBs on an address with no SenF, then restarted on it (their
+# config is a subPath mount too). Their JWKs are published again by the new
+# pods, before step 1 reads them.
+if [[ "${VARIANT}" == no-senf ]]; then
+  for app in gnb gnb-east; do
+    d442a_cm_edit nextgsim-configs "${app}.yaml" "no-senf-${app}" d442a_set_senf_uri "${NO_SENF_URI}" \
+      || die "cannot set ${app}'s sen2.senf_uri to ${NO_SENF_URI}"
+    cm_key nextgsim-configs "${app}.yaml" >"${S}/deployed-${app}.yaml" || die "cannot read nextgsim-configs ${app}.yaml"
+    old="$(pod_of "${app}")"
+    [[ -n "${old}" ]] || die "no ${app} pod to restart"
+    d442a_replace "${app}" "${old}"
+    wait_for 180 new_pod_ready "${app}" "${old}" gnb || die "${app}'s new pod was not Ready within 180 s"
+  done
+  RESTART_MS=""
+  say "both gNBs restarted with sen2.senf_uri ${NO_SENF_URI}"
+fi
+
 # --- 1. the gNBs' CCA keys and their SEN2 setups ---------------------------------
-d442a_sen2_up
+if [[ "${VARIANT}" == no-senf ]]; then d442a_sen2_up failed; else d442a_sen2_up; fi
+
+# The refusal arms end here: no AF, no flight.
+if [[ -n "${REFUSAL}" ]]; then
+  [[ "${REFUSAL}" == gnb-east ]] && d442a_set_refused
+  d442a_refuse "${REFUSAL}"
+  capture
+  d442a_restore "${REFUSAL}" "refuse-${REFUSAL}"
+  python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT}" | tee "${S}/analyze.txt"
+  analyze_rc="${PIPESTATUS[0]}"
+  say "k8s checks rc ${analyze_rc} (the refusal arm ${VARIANT})"
+  exit "${analyze_rc}"
+fi
 
 # --- 2. the AF -------------------------------------------------------------------
 d442a_af_up
@@ -480,13 +830,18 @@ relay_start 1
 
 # --- 6. the flight, and the AF's end ------------------------------------------------------
 wait_for 60 grep_log "${UE_POD}" ue 'Simulated motion started' || say "no 'Simulated motion started' yet (analyze.py decides)"
-if [[ "${VARIANT}" == senf-restart ]]; then
+if [[ "${VARIANT}" == senf-restart || "${VARIANT}" == mode-switch ]]; then
   wait_for "${TRACK_WAIT_S}" grep_log "${SENF_POD}" senf 'track obj=[^ ]+ confirmed' \
-    || die "senfd confirmed no track within ${TRACK_WAIT_S} s: no track for the restart to lose"
+    || die "senfd confirmed no track within ${TRACK_WAIT_S} s: no track for the ${VARIANT} to lose"
   end=$(( $(date +%s) + RESTART_AFTER_CONFIRM_S ))
   while [[ $(date +%s) -lt ${end} ]]; do relay_watch; sleep 1; done
-  d442a_senf_restart
-  say "senfd restarted in pod ${SENF_POD}, $(( RESTART_MS / 1000 - T_UE )) s after the UE's start"
+  if [[ "${VARIANT}" == senf-restart ]]; then
+    d442a_senf_restart
+    say "senfd restarted in pod ${SENF_POD}, $(( RESTART_MS / 1000 - T_UE )) s after the UE's start"
+  else
+    d442a_mode_switch
+    say "senfd's pod replaced (${OLD_SENF_POD} -> ${SENF_POD}) on mode ${SWITCH_MODE}, $(( RESTART_MS / 1000 - T_UE )) s after the UE's start"
+  fi
 fi
 END_AT=$(( T_UE + CAPTURE_END_S ))
 while [[ $(date +%s) -lt ${END_AT} ]]; do relay_watch; sleep 2; done
@@ -503,6 +858,12 @@ cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
 restarts="$(senf_restarts_of "$(pod_of senf)")"
 facts=("senf_restart_count=${restarts:-null}")
 [[ -n "${RESTART_MS}" ]] && facts+=("restart_ms=${RESTART_MS}")
+[[ -n "${OLD_SENF_POD}" ]] && facts+=("senf_pods=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${OLD_SENF_POD}" "${SENF_POD}")")
+facts+=("gnb_images=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${GNB_IMAGES[@]}")")
+if [[ "${VARIANT}" == rls-revert ]]; then
+  sha="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${REVERT_PATCH}" 2>/dev/null)"
+  facts+=("revert_patch_sha256=\"${sha:-unknown}\"")
+fi
 d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${facts[@]}" >"${S}/run.json" \
   || { rm -f "${S}/run.json"; say "run.json not written: the scorer falls back to the UE's log and its own gNB positions"; }
 for g in west east; do
@@ -512,6 +873,10 @@ for g in west east; do
 done
 echo "relay_drops ${RELAY_DROPS}" >>"${S}/scenario-times.txt"
 capture
+# The story's withdraw: after the scored logs, so it changes nothing scored.
+[[ "${DEMO_MODE}+${VARIANT}" == honest+ ]] && d442a_withdraw
+# mode-switch: senfd back on honest for demo-check.sh's banner and series.
+[[ "${VARIANT}" == mode-switch ]] && d442a_restore senf mode-switch
 wait_for 60 sh -c "[ -z \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
   || say "the AF pod is still running after its release"
 "${K[@]}" delete job af --wait=false >/dev/null 2>&1
@@ -522,5 +887,11 @@ cat "${S}/score.txt"
 python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}" | tee "${S}/analyze.txt"
 analyze_rc="${PIPESTATUS[0]}"
 say "scorer rc ${score_rc} (${SCORE_ARGS}), k8s checks rc ${analyze_rc}"
+if [[ ${#EXPECT[@]} -gt 0 ]]; then
+  # The story must fail, on the arm's checks: a pass, or an unscorable run, fails the arm.
+  d442a_expected_fail "${score_rc}" "${S}/score.txt" "${EXPECT[@]}" | tee "${S}/expect.txt"
+  [[ "${PIPESTATUS[0]}" == 0 ]] || exit 1
+  exit "${analyze_rc}"
+fi
 [[ "${score_rc}" == 0 ]] || exit "${score_rc}"
 exit "${analyze_rc}"
