@@ -1282,6 +1282,113 @@ fn no_log_macro_prints_a_callback_uri_whole() {
     );
 }
 
+/// Whether the code just before a `format!(` makes its string an error value
+/// (#2575): `Err(format!(..))`, `.map_err(|e| format!(..))` or
+/// `.ok_or_else(|| format!(..))`, a closure body in braces included. Such a
+/// string is logged by whoever handles the error, out of this scanner's sight.
+fn is_error_value(before: &str) -> bool {
+    let t = before.trim_end().trim_end_matches('{').trim_end();
+    if t.ends_with("Err(") {
+        return true;
+    }
+    [".map_err(", ".ok_or_else("].iter().any(|opener| {
+        t.rfind(opener).is_some_and(|at| {
+            let head = t[at + opener.len()..].trim();
+            head.len() <= 16
+                && head.starts_with('|')
+                && head.ends_with('|')
+                && !head.contains(['(', ';'])
+        })
+    })
+}
+
+/// The `file:line` of every error-value `format!` ([`is_error_value`]) in
+/// `text` that interpolates a callback URI whole.
+fn error_strings_quoting_a_callback_uri(rel: &str, text: &str) -> Vec<String> {
+    let taint = tainted_bindings(text);
+    let mut problems = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("format!(") {
+        let start = from + at;
+        from = start + "format!(".len();
+        let before = &text[..start];
+        if before
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let mut cut = before.len().saturating_sub(96);
+        while !before.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if !is_error_value(&before[cut..]) {
+            continue;
+        }
+        let live: Vec<&str> = taint
+            .iter()
+            .filter(|(_, a, b)| *a < start && start < *b)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        let hits = unredacted_callback_uris_with(macro_body(text, from), &live);
+        if !hits.is_empty() {
+            let line = before.matches('\n').count() + 1;
+            problems.push(format!(
+                "{rel}:{line}: an error string quotes {hits:?} whole"
+            ));
+        }
+    }
+    problems
+}
+
+/// #2575: an error string never quotes a consumer-supplied callback URI whole.
+/// amfd's Namf_EventExposure notify returned `format!("notify POST to {} failed:
+/// {e}", sub.notify_uri)`, and every caller logged it with `{e}`: the log-macro
+/// scan above saw only `{e}`. Judged like a log macro, per identifier.
+#[test]
+fn no_error_string_quotes_a_callback_uri_whole() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&src.join("bins"), &mut files);
+    rust_files(&src.join("libs"), &mut files);
+    let mut problems = Vec::new();
+    for file in &files {
+        let full = fs::read_to_string(file).unwrap_or_default();
+        let rel = file
+            .strip_prefix(&src)
+            .unwrap_or(file)
+            .display()
+            .to_string();
+        let text = blank_comments(&production(&full));
+        problems.extend(error_strings_quoting_a_callback_uri(&rel, &text));
+    }
+    assert!(
+        problems.is_empty(),
+        "\n{}\n({} sites)",
+        problems.join("\n"),
+        problems.len()
+    );
+}
+
+#[test]
+fn the_error_string_scan_sees_its_shapes_2575() {
+    // REVERT-VERIFIED: the three shapes amfd had before #2575 are each flagged.
+    let src = "fn f() {\n    let (h, p, path) = parse(&sub.notify_uri).ok_or_else(|| format!(\"bad URI {}\", sub.notify_uri))?;\n    c.post(&path).await.map_err(|e| {\n        format!(\"notify POST to {} failed: {e}\", sub.notify_uri)\n    })?;\n    Err(format!(\n        \"notify POST to {} returned {}\",\n        sub.notify_uri, response.status\n    ))\n}\n";
+    let hits = error_strings_quoting_a_callback_uri("t.rs", src);
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    // The fixed shapes, a request path built from one, and a non-error string
+    // are not.
+    let src = "fn g() {\n    let logged_uri = redact_callback_uri(&sub.notify_uri);\n    parse(&sub.notify_uri).ok_or_else(|| format!(\"bad URI {logged_uri}\"))?;\n    Err(format!(\"to {} failed\", redact_callback_uri(&sub.notify_uri)))\n}\nfn h() {\n    let path = format!(\"{}/x\", sub.notify_uri);\n    let m = Some(format!(\"{}\", callback_uri));\n}\n";
+    let hits = error_strings_quoting_a_callback_uri("t.rs", src);
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(is_error_value("x.map_err(|e|"));
+    assert!(is_error_value("y.ok_or_else(|| {"));
+    assert!(is_error_value("return Err("));
+    assert!(!is_error_value("let p ="));
+    assert!(!is_error_value("x.map_err(|e| log(e)).and_then(|v|"));
+}
+
 /// #1047 review: a notification or callback struct names its URI field for
 /// what it is (`callback_uri`, `notification_uri`), never plain `uri`. A plain
 /// name hides every `item.uri` access, and every local copied from it, from

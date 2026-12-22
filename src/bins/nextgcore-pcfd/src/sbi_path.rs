@@ -578,10 +578,18 @@ async fn send_notification_post_answer(
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
-    let resp = client
-        .post_json(&path, body)
-        .await
-        .map_err(|e| format!("notification POST {path} failed: {e}"))?;
+    let resp = client.post_json(&path, body).await.map_err(|e| {
+        // #2575: `path` is the consumer's callback path, token included
+        // (smfd's `sm-policy-notify/{token}`, amfd's `am-policy-notify/
+        // {token}`), and the caller logs this Err. So the URI is named
+        // redacted and the client's error by its kind: an invalid-URI
+        // error quotes the whole URI.
+        format!(
+            "notification POST to {}{suffix} failed: {}",
+            nextgcore_sbi::log_redact::redact_callback_uri(notification_uri),
+            nextgcore_sbi::log_redact::SendFailure::of(&e)
+        )
+    })?;
     Ok((resp.status, resp.http.content))
 }
 
@@ -4153,6 +4161,85 @@ mod tests {
     /// The notify callbacks are real HTTP POSTs: a stub "SMF" server on an
     /// ephemeral port receives POST {notificationUri}/update with the
     /// SmPolicyNotification body (bounded timeouts both directions).
+    /// #2575: a failed policy notification never logs the consumer's callback
+    /// token (smfd's `sm-policy-notify/{token}`). Each failure kind goes through
+    /// `deliver_notification`, whose WARN lines are what is checked: no
+    /// 8-character piece of the planted token appears in any captured record.
+    ///
+    /// REVERT-VERIFIED: with `{path}` or the client's `{e}` back in
+    /// `send_notification_post_answer`'s error, the closed-port, timeout and
+    /// invalid-URI arms fail here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_notification_never_logs_the_callback_token_2575() {
+        use nextgcore_sbi::message::{SbiRequest as Req, SbiResponse as Resp};
+        use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        nextgcore_core::test_log::init();
+        const TOKEN: &str = "c0ffee5ecret7a1b2c3d4e";
+
+        async fn answer_500(_req: Req) -> Resp {
+            Resp::with_status(500)
+        }
+        async fn never_answer(_req: Req) -> Resp {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Resp::with_status(204)
+        }
+        let (l500, a500) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let s500 = SbiServer::on_listener(
+            SbiServerConfig::new(std::net::SocketAddr::from(([127, 0, 0, 1], a500.port()))),
+            l500,
+        );
+        s500.start(answer_500).await.expect("500 sink");
+        let (lslow, aslow) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let slow = SbiServer::on_listener(
+            SbiServerConfig::new(std::net::SocketAddr::from(([127, 0, 0, 1], aslow.port()))),
+            lslow,
+        );
+        slow.start(never_answer).await.expect("silent sink");
+        let closed = nextgcore_sbi::test_support::refused_port();
+        let cb = |port: u16| {
+            format!("http://127.0.0.1:{port}/nsmf-callback/v1/sm-policy-notify/{TOKEN}")
+        };
+        let body = serde_json::json!({ "resourceUri": "x", "smPolicyDecision": {} });
+
+        // (what, notificationUri, what its lines must say)
+        let arms = [
+            ("leak-2575-closed", cb(closed), "failed: connect"),
+            ("leak-2575-500", cb(a500.port()), "got 500"),
+            ("leak-2575-timeout", cb(aslow.port()), "failed: timeout"),
+            // The client refuses a space; its error quotes the whole URI.
+            (
+                "leak-2575-invalid",
+                format!("{} x", cb(a500.port())),
+                "failed: invalid-uri",
+            ),
+        ];
+        let watches: Vec<_> = arms
+            .iter()
+            .map(|(what, _, _)| nextgcore_core::test_log::watch(*what))
+            .collect();
+        let send = |i: usize| deliver_notification(&arms[i].1, &[], "/update", &body, arms[i].0);
+        let delivered = tokio::join!(send(0), send(1), send(2), send(3));
+        assert_eq!(delivered, (false, false, false, false));
+        for ((what, _, says), watch) in arms.iter().zip(&watches) {
+            let records = watch.records();
+            assert!(
+                records.iter().any(|r| r.contains(says)),
+                "{what}: {records:?}"
+            );
+            for record in &records {
+                for i in 0..=TOKEN.len() - 8 {
+                    assert!(
+                        !record.contains(&TOKEN[i..i + 8]),
+                        "{what}: token piece in {record}"
+                    );
+                }
+            }
+        }
+        s500.stop().await.ok();
+        slow.stop().await.ok();
+    }
+
     #[tokio::test]
     async fn notification_post_round_trip() {
         // #2157: the stub SMF is a loopback PLAINTEXT peer and the notification
