@@ -47,6 +47,16 @@ demo-d441a-congestion-loop = ["amf-mobility"]
 ## (NEXTGCORE_METRICS_BIND, loopback by default; NWDAF_METRICS_PORT). Off by
 ## default.
 demo-d441e-model-retrain = []
+## nextgsim#482 (demo d445e-nwdaf-hfl): horizontal federated learning among
+## NWDAFs (TS 23.288 §6.2C). The `nwdaf.fl` config (capability server|client)
+## and its start-up checks: it needs an MTLF role and OAuth2 enforced on the
+## listener. Demo-gated: nothing is read or changed unless the demo: block
+## enables d445e-nwdaf-hfl. Also serves /metrics (NEXTGCORE_METRICS_BIND,
+## loopback by default; NWDAF_METRICS_PORT). Off by default.
+hfl = []
+## nextgsim#482: the D445E demo pieces on top of `hfl` (the seeded data, the
+## scoring and the consumer). Off by default.
+demo-d445e-nwdaf-hfl = ["hfl"]
 
 [dependencies]
 nextgcore-core = { workspace = true }

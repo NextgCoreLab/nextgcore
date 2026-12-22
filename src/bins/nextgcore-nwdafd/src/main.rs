@@ -35,6 +35,10 @@ pub mod onnx_export; // issue #109: export the active model as an ONNX artefact
 pub mod model_store; // nextgsim#468: versioned, content-addressed model artefacts
 pub mod onnx_model; // issue #26: zero-dep ONNX LinearRegressor subset backend
 
+/// nextgsim#482: horizontal federated learning config and NF profile (demo
+/// d445e-nwdaf-hfl).
+#[cfg(feature = "hfl")]
+pub mod fl;
 /// nextgsim#468: Nnwdaf_MLModelMonitor (demo d441e-model-retrain).
 #[cfg(feature = "demo-d441e-model-retrain")]
 pub mod model_monitor;
@@ -407,6 +411,21 @@ async fn main() -> Result<()> {
     let nwdaf_role = role::from_root(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
     role::install(nwdaf_role);
     log::info!("NWDAF role: {}", nwdaf_role.as_str());
+    // nextgsim#482: horizontal FL, only with the d445e-nwdaf-hfl demo on. A
+    // bad nwdaf.fl, an AnLF with nwdaf.fl, or nwdaf.fl without OAuth2 enforced
+    // fails start-up here, before the NRF registration.
+    #[cfg(feature = "hfl")]
+    {
+        let plan = fl::resolve(
+            nextgcore_demo::active_mode(fl::DEMO_KEY),
+            &config_root,
+            nwdaf_role,
+            oauth2_required(&args.config),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        fl::announce(&plan);
+        fl::install(plan);
+    }
     #[cfg(feature = "demo-d441e-model-retrain")]
     let model_retrain_plan = {
         let plan = model_retrain::resolve(
@@ -742,7 +761,11 @@ async fn main() -> Result<()> {
         );
     }
     // This NWDAF's /metrics, in a build with a demo that exports any.
-    #[cfg(any(feature = "amf-mobility", feature = "demo-d441e-model-retrain"))]
+    #[cfg(any(
+        feature = "amf-mobility",
+        feature = "demo-d441e-model-retrain",
+        feature = "hfl"
+    ))]
     let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
         "NWDAF",
         "NWDAF_METRICS_PORT",
@@ -1030,14 +1053,28 @@ fn build_nf_profile(
             .map(|ctx| ctx.can_provision_model())
             .unwrap_or(false)
     });
-    build_nf_profile_for(
+    #[allow(unused_mut)]
+    let mut profile = build_nf_profile_for(
         nf_instance_id,
         sbi_addr,
         sbi_port,
         scheme,
         allowed_nf_types,
         ml_provision,
-    )
+    );
+    // nextgsim#482: the FL item and service, once the routes serve them.
+    #[cfg(feature = "hfl")]
+    if let Some(cfg) = fl::live_advert(fl::installed()) {
+        fl::advertise(
+            &mut profile,
+            cfg,
+            nf_instance_id,
+            sbi_addr,
+            sbi_port,
+            scheme,
+        );
+    }
+    profile
 }
 
 /// [`build_nf_profile`] for a given [`MlProvision`] outcome, so each outcome is
@@ -1298,8 +1335,8 @@ fn config_root(config_path: &str) -> Result<serde_yaml::Value, String> {
     }
 }
 
-/// The demos this build can run: `d441c-amf-mobility` under the `amf-mobility`
-/// feature, none otherwise.
+/// The demos this build can run, each under its cargo feature
+/// (`d445e-nwdaf-hfl` under `hfl`); none in a default build.
 fn demo_registry() -> nextgcore_demo::DemoRegistry {
     #[allow(unused_mut)]
     let mut specs: Vec<nextgcore_demo::DemoSpec> = Vec::new();
@@ -1309,13 +1346,20 @@ fn demo_registry() -> nextgcore_demo::DemoRegistry {
     specs.push(ran_congestion::DEMO_SPEC);
     #[cfg(feature = "demo-d441e-model-retrain")]
     specs.push(model_retrain::DEMO_SPEC);
+    #[cfg(feature = "hfl")]
+    specs.push(fl::DEMO_SPEC);
     nextgcore_demo::DemoRegistry::new(&specs)
 }
 
 /// The `/metrics` body of a build with a demo: the families every NF shares
 /// (including `nextg_demo_enabled` while a demo is active) and the modules' own.
-#[cfg(any(feature = "amf-mobility", feature = "demo-d441e-model-retrain"))]
+#[cfg(any(
+    feature = "amf-mobility",
+    feature = "demo-d441e-model-retrain",
+    feature = "hfl"
+))]
 fn render_prometheus() -> String {
+    #[allow(unused_mut)]
     let mut out = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
         nf: "nwdaf",
         version: env!("CARGO_PKG_VERSION"),
