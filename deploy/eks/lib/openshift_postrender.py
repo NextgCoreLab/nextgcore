@@ -62,9 +62,11 @@ import sys
 import yaml
 
 PHASES = ("p1", "p1b", "p2")
-# Dropped in p1; p1b adds back RAN_UNPRIVILEGED.
-RAN_UNPRIVILEGED = {"gnb", "gnb-east", "upf", "upf-b"}
-P1_DROPPED = RAN_UNPRIVILEGED | {"ue", "af"}
+# Dropped in p1; p1b adds back RAN_UNPRIVILEGED. The 5G RAN and UPFs, and
+# PROFILE=epc's (#2561): the eNB runs unprivileged; lte-ue and the user-plane
+# gateways sgwu and pgwu need privilege, so p2.
+RAN_UNPRIVILEGED = {"gnb", "gnb-east", "upf", "upf-b", "enb"}
+P1_DROPPED = RAN_UNPRIVILEGED | {"ue", "af", "lte-ue", "sgwu", "pgwu"}
 OBSERVABILITY = {"grafana", "jaeger", "prometheus", "mongodb-exporter"}
 WORKLOADS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Pod"}
 CLUSTER_SCOPED = {"Namespace", "ClusterRole", "ClusterRoleBinding", "StorageClass",

@@ -173,6 +173,15 @@ printf 'kind: Deployment\nmetadata:\n  name: amf\n---\nkind: StatefulSet\nmetada
 is "nextg_rendered: by kind and name; with no render to read, every workload counts as rendered" \
   '[[ "$(tr "\n" " " <"${T}/out")" == "has-amf has-mongodb no-upf amf-not-a-statefulset unset-means-yes missing-means-yes " ]]'
 
+# PROFILE=epc's rollout under OpenShift's p1: no wait on what the render lacks.
+printf 'kind: Deployment\nmetadata:\n  name: %s\n---\n' hss pcrf pgwc sgwc mme >"${T}/epc-p1.yaml"
+PROBE='log() { echo "[log] $*"; }; warn() { echo "[warn] $*"; }; kubectl() { :; }
+  nextg_rollout_wait() { echo "wait $1"; }
+  NAMESPACE=proj-a RENDERED='"${T}/epc-p1.yaml"' profile_rollout'
+load epc openshift
+is "epc rollout on a p1 render: waits on the control plane only, one line names the rest" \
+  '[[ ${rc} == 0 ]] && [[ "$(grep "^wait deployment/" "${T}/out" | tr "\n" " ")" == "wait deployment/hss wait deployment/pcrf wait deployment/pgwc wait deployment/sgwc wait deployment/mme " ]] && grep -qx "\[log\] not rendered, no wait: deployment/pgwu deployment/sgwu deployment/enb deployment/lte-ue" "${T}/out" && ! grep -q "not ready" "${T}/out"'
+
 # The knob rule: a profile may not set a knob the platform owns.
 knobs() {   # <profile> [VAR=value ...]: the rule's verdict after loading it
   local profile="$1"; shift

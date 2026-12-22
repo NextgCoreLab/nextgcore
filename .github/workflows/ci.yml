@@ -816,6 +816,23 @@ jobs:
             fi
             echo "::endgroup::"
           done
+          # PLATFORM=openshift (#2561): every profile renders in every phase,
+          # into a placeholder project (the real one is OPENSHIFT_PROJECT at
+          # run time); the render names no nextg-system Service.
+          for p in profiles/*/; do
+            p="$(basename "$p")"
+            for ph in p1 p1b p2; do
+              echo "::group::PROFILE=$p PLATFORM=openshift OPENSHIFT_PHASE=$ph"
+              DRY_RUN=true PROFILE="$p" PLATFORM=openshift OPENSHIFT_PROJECT=nextg-openshift \
+                OPENSHIFT_PHASE="$ph" ./deploy-eks.sh
+              f=rendered.dryrun.openshift.yaml; [ "$p" = 5g ] || f="rendered.dryrun.$p.openshift.yaml"
+              [ "$p" != openshift ] || f=rendered.dryrun.demo.openshift.yaml
+              if grep -n 'nextg-system' "$f"; then
+                echo "::error::PROFILE=$p PLATFORM=openshift $ph names nextg-system"; exit 1
+              fi
+              echo "::endgroup::"
+            done
+          done
           if out="$(DRY_RUN=true PLATFORM=nope ./deploy-eks.sh 2>&1)"; then
             echo "::error::PLATFORM=nope rendered"; exit 1
           fi
