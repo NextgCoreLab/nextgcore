@@ -1,0 +1,3 @@
+{"body":{"notificationCorrelationId":"d442a-af-s-p-1a29b4f45d1","objects":[],"reportId":1},"correlationId":"d442a-af-s-p-1a29b4f45d1","kind":"report","role":"periodic","status":204,"sub":"b57a093b26325f0d","tMs":1797901994551}
+{"body":{"notificationCorrelationId":"d442a-af-s-e-1a29b4f45d1","terminationCause":"SENSING_TIME_WINDOW_ENDED"},"correlationId":"d442a-af-s-e-1a29b4f45d1","kind":"termination","role":"event","status":204,"sub":"e509653ede1e82e3","tMs":1797902233097}
+{"body":{"notificationCorrelationId":"d442a-af-s-p-1a29b4f45d1","terminationCause":"SENSING_TIME_WINDOW_ENDED"},"correlationId":"d442a-af-s-p-1a29b4f45d1","kind":"termination","role":"periodic","status":204,"sub":"b57a093b26325f0d","tMs":1797902233097}

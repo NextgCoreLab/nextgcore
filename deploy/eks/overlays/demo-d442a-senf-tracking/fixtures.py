@@ -5,8 +5,12 @@
     fixtures.py <dir> <honest|off>    write one passing run into <dir>
 
 A fixture is the k8s side of a run directory as scenario.sh leaves it (the
-layout nextgsim's d442a_score.py reads), built from the agreed contracts, not
-from a real run:
+layout nextgsim's d442a_score.py reads). Every record, line and reply is
+built on a template from real-run/, lines copied verbatim from the first k8s
+run on a real cluster (honest arm, 2026-12-22), so the fixtures cannot drift
+into a format no component writes; the self-test also holds each generated
+record's keys to its template's. real-run/ leaves out only the AF's `senf`
+record, which names the cluster's namespace. The parts:
   - the AF's records: nsenf_af_probe's af.jsonl and af-notifies.jsonl (C6),
     and its exit status (af-exit);
   - S-P Notify {notificationCorrelationId, reportId (consecutive), objects[]}
@@ -14,7 +18,10 @@ from a real run:
   - the UE's truth {"t_ms","x","y","z"}, one line per 1 s heartbeat round,
     and the AF's relayed copy of it;
   - senfd's `SEN2 capture to <path>` line (#2495) and its capture file;
-  - each gNB's nr-cli sen2-status reply.
+  - each gNB's nr-cli sen2-status reply (nextgsim's Status, JSON) and its log:
+    the first SEN2 setup fails (the NRF does not trust the gNB's JWK yet) and
+    recovers once scenario.sh has put the JWK in the NRF's trust store, as on
+    the first k8s run, so `last_error` holds that setup failure.
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -32,49 +39,113 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+REAL = HERE / "real-run"
 T0_MS = 1_797_600_000_000
 WINDOW_S = 240
 CAPTURE = "/var/lib/nextgcore/sen2.jsonl"
+END_MS = T0_MS + 1000 * WINDOW_S
+
+
+# --- the real run's templates ------------------------------------------------------
+
+def real_rows(name):
+    return [json.loads(l) for l in (REAL / name).read_text().splitlines() if l.strip()]
+
+
+# west's nr-cli sen2-status reply, as printed (JSON, indent 2)
+REAL_STATUS = (REAL / "sen2-status-west.txt").read_text()
+# west's SEN2 lines, `kubectl logs --timestamps` with the gNB's ANSI: the first
+# setup refused (invalid_client), then the recovery and the setup
+REAL_GNB_LOG = (REAL / "gnb-west.log").read_text()
+REAL_SENF_LOG = (REAL / "senf.log").read_text()
+REAL_ACTIONS = real_rows("af.jsonl")
+REAL_NOTES = real_rows("af-notifies.jsonl")
+REAL_TRUTH = real_rows("truth.jsonl")
+
+
+def template(rows, **match):
+    """A copy of the first real row whose fields match."""
+    row = next(r for r in rows if all(r.get(k) == v for k, v in match.items()))
+    return copy.deepcopy(row)
+
+
+def like(rows, match, **fields):
+    """A real row with some fields replaced (none added)."""
+    row = template(rows, **match)
+    assert set(fields) <= set(row), f"{sorted(set(fields) - set(row))} not in {match}"
+    row.update(fields)
+    return row
+
+
+def status(sene, sent):
+    """An nr-cli sen2-status reply: the real one, for this SenE."""
+    s = json.loads(REAL_STATUS)
+    s.update(sene_id=sene, reports_sent=sent)
+    return json.dumps(s, indent=2) + "\n"
+
+
+def gnb_log(sene):
+    """The gNB's real SEN2 lines, for this SenE."""
+    return REAL_GNB_LOG.replace("sene=west", f"sene={sene}")
+
+
+def gnb_warn_line(sene, what_why):
+    """The real WARN line, for `SEN2 <what> failed sene=<sene>: <why>`."""
+    line = REAL_GNB_LOG.splitlines()[0]
+    head, _, _ = line.partition("SEN2 setup failed")
+    assert head != line, "real-run/gnb-west.log starts with the setup WARN"
+    what, why = what_why
+    return f"{head}SEN2 {what} failed sene={sene}: {why}\n"
 
 
 def run(mode):
     """One passing run of the arm, as data."""
     on = mode == "honest"
     w0 = T0_MS // 1000
-    subs = [{"action": "subscribed", "role": "periodic", "sub": "1", "correlationId": "c-p",
-             "window": [w0, w0 + WINDOW_S]},
-            {"action": "subscribed", "role": "event", "sub": "2", "correlationId": "c-e",
-             "window": [w0, w0 + WINDOW_S]}]
-    truth = [{"t_ms": T0_MS + 1000 * s, "x": 15 + max(0, s - 20) if s < 110 else 105,
-              "y": 0, "z": 30} for s in range(0, 130)]
-    actions = list(subs)
+    window = [w0, w0 + WINDOW_S]
+    corr = {"periodic": "c-p", "event": "c-e"}
+    sub_of = {"periodic": "1", "event": "2"}
+    actions = [like(REAL_ACTIONS, {"action": "subscribed", "role": role}, sub=sub_of[role],
+                    correlationId=corr[role], window=window, tMs=T0_MS + 9 * i)
+               for i, role in enumerate(("periodic", "event"))]
+    truth = [like(REAL_TRUTH, {}, t_ms=T0_MS + 1000 * s,
+                  x=15 + max(0, s - 20) if s < 110 else 105, y=0, z=30) for s in range(0, 130)]
     for b in range(0, len(truth), 10):
         n = min(10, len(truth) - b)
-        actions.append({"action": "assistance", "sub": "1", "n": n, "status": 204} if on else
-                       {"action": "assistance", "sub": "1", "n": n, "status": 404,
-                        "cause": "RESOURCE_NOT_FOUND", "dropped": True})
-    actions.append({"action": "assistance-ended", "sent": len(truth) if on else 0,
-                    "dropped": 0 if on else len(truth), "malformed": 0, "outOfOrder": 0})
+        t = T0_MS + 1000 * (b + n) + 2
+        # the off arm's cause is not from a real run yet (its first run was cut
+        # short); nothing reads it, the scorer wants 404 and dropped
+        actions.append(like(REAL_ACTIONS, {"action": "assistance", "status": 204},
+                            sub="1", n=n, tMs=t) if on else
+                       like(REAL_ACTIONS, {"action": "assistance", "status": 404}, sub="1", n=n,
+                            cause="RESOURCE_NOT_FOUND", tMs=t))
+    actions.append(like(REAL_ACTIONS, {"action": "assistance-ended"},
+                        sent=len(truth) if on else 0, dropped=0 if on else len(truth),
+                        malformed=0, outOfOrder=0, tMs=END_MS + 1000))
     notes = []
     for i in range(WINDOW_S):
-        notes.append({"kind": "report", "role": "periodic", "sub": "1", "correlationId": "c-p",
-                      "status": 204, "tMs": T0_MS + 1000 * i + 3,
-                      "body": {"notificationCorrelationId": "c-p", "reportId": i, "objects": []}})
-    for sub, role in (("1", "periodic"), ("2", "event")):
-        notes.append({"kind": "termination", "role": role, "sub": sub, "status": 204,
-                      "tMs": T0_MS + 1000 * WINDOW_S + 5,
-                      "body": {"terminationCause": "SENSING_WINDOW_EXPIRED"}})
-        actions.append({"action": "terminated", "role": role, "sub": sub,
-                        "cause": "SENSING_WINDOW_EXPIRED"})
-    senf_log = ("2026-12-18T12:00:00.000000000Z INFO SENF registered with NRF (nfType SENF, id=x)\n"
-                + (f"2026-12-18T12:00:00.000000000Z INFO SEN2 capture to {CAPTURE}\n" if on else
-                   f"2026-12-18T12:00:00.000000000Z WARN senf.sen2.capture_path {CAPTURE} ignored: "
-                   "the SEN2 capture belongs to demo d442a-senf-tracking\n"))
-    status = "state: ACTIVE\nreports_sent: 118\nlast_error:\n" if on else ""
+        n = like(REAL_NOTES, {"kind": "report"}, sub="1", correlationId="c-p",
+                 tMs=T0_MS + 1000 * i + 3)
+        n["body"].update(notificationCorrelationId="c-p", reportId=i)
+        notes.append(n)
+    for role in ("periodic", "event"):
+        n = like(REAL_NOTES, {"kind": "termination", "role": role}, sub=sub_of[role],
+                 correlationId=corr[role], tMs=END_MS + 5)
+        n["body"]["notificationCorrelationId"] = corr[role]
+        notes.append(n)
+        actions.append(like(REAL_ACTIONS, {"action": "terminated", "role": role},
+                            sub=sub_of[role], tMs=END_MS + 5))
+    # senfd's real lines; the off arm's WARN (the capture ignored) is not from a
+    # real run yet, and sen2_capture is honest-only
+    senf_log = (REAL_SENF_LOG if on else
+                "".join(l + "\n" for l in REAL_SENF_LOG.splitlines() if "SEN2 capture" not in l)
+                + f"WARN senf.sen2.capture_path {CAPTURE} ignored: "
+                "the SEN2 capture belongs to demo d442a-senf-tracking\n")
     return {"exit": "0\n", "actions": actions, "notes": notes, "truth": truth,
             "truth_af": copy.deepcopy(truth), "senf_log": senf_log,
             "sen2": [{"endpoint": "reports", "request": {}}] * (5 if on else 0),
-            "status": {"west": status, "east": status}}
+            "status": {g: status(g, 118) if on else "" for g in ("west", "east")},
+            "gnb_log": {g: gnb_log(g) if on else "" for g in ("west", "east")}}
 
 
 def lines(rows):
@@ -93,6 +164,8 @@ def write(d, f):
     (d / "sen2" / "sen2.jsonl").write_text(lines(f["sen2"]))
     for g, t in f["status"].items():
         (d / f"sen2-status-{g}.txt").write_text(t)
+    for g, t in f["gnb_log"].items():
+        (d / f"gnb-{g}.log").write_text(t)
 
 
 # --- the faults --------------------------------------------------------------------
@@ -160,6 +233,59 @@ def partial_line(f):
     f["truth_af_raw"] = raw + '{"t_ms": 1797600130000, "x": 10'
 
 
+def no_sp_window(f):
+    for a in f["actions"]:
+        if a["action"] == "subscribed" and a["role"] == "periodic":
+            del a["window"]
+
+
+def ue_past_window(f):
+    # the UE writes on after the relay stops: past the window's end only
+    f["truth"] += [like(REAL_TRUTH, {}, t_ms=END_MS + 1 + 1000 * i, x=105, y=0, z=30)
+                   for i in range(3)]
+
+
+def ue_at_window_end(f):
+    # a point at the window's end itself is one the AF needed
+    f["truth"].append(like(REAL_TRUTH, {}, t_ms=END_MS, x=105, y=0, z=30))
+
+
+def af_copy_differs(f):
+    f["truth_af"][50]["x"] += 1
+
+
+def late_post(f, dt_ms, cause="SUBSCRIPTION_NOT_FOUND", sub="1", dropped=1):
+    """The real late refusal (404 SUBSCRIPTION_NOT_FOUND) at END_MS + dt_ms."""
+    i = next(i for i, a in enumerate(f["actions"]) if a["action"] == "assistance-ended")
+    f["actions"].insert(i, like(REAL_ACTIONS, {"action": "assistance", "status": 404},
+                                sub=sub, n=1, cause=cause, tMs=END_MS + dt_ms))
+    f["actions"][i + 1]["dropped"] = dropped
+
+
+def late_404(f):
+    late_post(f, 98)
+
+
+def late_404_at_end(f):
+    late_post(f, 0)
+
+
+def late_404_in_window(f):
+    late_post(f, -1)
+
+
+def late_other_cause(f):
+    late_post(f, 98, cause="RESOURCE_NOT_FOUND")
+
+
+def late_other_sub(f):
+    late_post(f, 98, sub="2")
+
+
+def late_drop_mismatch(f):
+    late_post(f, 98, dropped=2)
+
+
 def assistance_refused(f):
     a = next(a for a in f["actions"] if a["action"] == "assistance")
     a.update(status=403, cause="AF_NOT_ALLOWED", dropped=True)
@@ -178,12 +304,54 @@ def capture_not_opened(f):
     f["senf_log"] = f["senf_log"].replace("SEN2 capture to", "SEN2 capture TO")
 
 
+def set_status(f, g, **kv):
+    s = json.loads(f["status"][g])
+    s.update(kv)
+    f["status"][g] = json.dumps(s)
+
+
 def east_error(f):
-    f["status"]["east"] = "state: ACTIVE\nreports_sent: 40\nlast_error: token refused by the NRF\n"
+    # failing and never recovered
+    f["gnb_log"]["east"] = "".join(l + "\n" for l in f["gnb_log"]["east"].splitlines()
+                                   if "recovered" not in l)
+
+
+def east_failed_again(f):
+    # recovered, then a new spell: a report refused after the recovery
+    f["gnb_log"]["east"] += gnb_warn_line("east", ("report", "500"))
+
+
+def east_other_recovered(f):
+    # the recovery in east's log is another SenE's
+    f["gnb_log"]["east"] = f["gnb_log"]["east"].replace("recovered sene=east", "recovered sene=west")
+
+
+def west_no_log(f):
+    # a last error and no log to show the recovery
+    f["gnb_log"]["west"] = ""
 
 
 def west_silent(f):
-    f["status"]["west"] = "state: IDLE\nreports_sent: 0\nlast_error:\n"
+    set_status(f, "west", reports_sent=0)
+
+
+def west_report_failed(f):
+    set_status(f, "west", reports_failed=2)
+
+
+def west_no_setup(f):
+    set_status(f, "west", setups=0)
+
+
+def west_never_failed(f):
+    # no failure at all, and no log needed
+    set_status(f, "west", last_error=None)
+    f["gnb_log"]["west"] = ""
+
+
+def west_text_status(f):
+    # the text form an older nr-cli never printed: unreadable
+    f["status"]["west"] = "state: IDLE\nreports_sent: 118\nlast_error:\n"
 
 
 # (arm, fault, the check that must fail; None: a positive control, all pass)
@@ -198,15 +366,58 @@ CONTROLS = [
     ("honest", gap_at_max, None),
     ("honest", not_rising, "relay_integrity"),
     ("honest", partial_line, "relay_integrity"),
+    ("honest", no_sp_window, "relay_integrity"),
+    ("honest", ue_past_window, None),
+    ("honest", ue_at_window_end, "relay_integrity"),
+    ("honest", af_copy_differs, "relay_integrity"),
     ("honest", assistance_refused, "assistance_accepted"),
     ("honest", assistance_malformed, "assistance_accepted"),
+    ("honest", late_404, None),
+    ("honest", late_404_at_end, None),
+    ("honest", late_404_in_window, "assistance_accepted"),
+    ("honest", late_other_cause, "assistance_accepted"),
+    ("honest", late_other_sub, "assistance_accepted"),
+    ("honest", late_drop_mismatch, "assistance_accepted"),
     ("honest", no_capture, "sen2_capture"),
     ("honest", capture_not_opened, "sen2_capture"),
     ("honest", east_error, "gnb_sen2_status"),
+    ("honest", east_failed_again, "gnb_sen2_status"),
+    ("honest", east_other_recovered, "gnb_sen2_status"),
+    ("honest", west_no_log, "gnb_sen2_status"),
     ("honest", west_silent, "gnb_sen2_status"),
+    ("honest", west_report_failed, "gnb_sen2_status"),
+    ("honest", west_no_setup, "gnb_sen2_status"),
+    ("honest", west_never_failed, None),
+    ("honest", west_text_status, "gnb_sen2_status"),
+    ("off", ue_past_window, None),
     ("off", set_exit, "af_exit"),
     ("off", gap_over, "relay_integrity"),
 ]
+
+
+def keys(row):
+    """A record's shape: its keys, and its body's keys."""
+    return (frozenset(row), frozenset(row.get("body", {})))
+
+
+def parity(f):
+    """Where a fixture's records leave the real run's shapes: each AF action
+    and Notify has the keys of a real one of its kind, each truth line the
+    real keys, each status the real reply's keys."""
+    out = []
+    for rows, real, kind in ((f["actions"], REAL_ACTIONS, "action"),
+                             (f["notes"], REAL_NOTES, "kind")):
+        for r in rows:
+            shapes = {keys(x) for x in real if x.get(kind) == r.get(kind)}
+            if keys(r) not in shapes:
+                out.append(f"{kind} {r.get(kind)}: keys {sorted(r)} not a real shape")
+    for r in f["truth"] + f["truth_af"]:
+        if set(r) != set(REAL_TRUTH[0]):
+            out.append(f"truth keys {sorted(r)}")
+    for g, t in f["status"].items():
+        if t and set(json.loads(t)) != set(json.loads(REAL_STATUS)):
+            out.append(f"{g} status keys differ from the real reply's")
+    return out
 
 
 def analyze(d, mode):
@@ -220,6 +431,12 @@ def self_test():
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
         for mode in ("honest", "off"):
+            drift = parity(run(mode))
+            if drift:
+                bad += 1
+                print(f"FAIL {mode} fixture left the real run's shapes: " + "; ".join(drift[:3]))
+            else:
+                print(f"ok   {mode} fixture has the real run's shapes")
             d = Path(tmp) / f"pass-{mode}"
             write(d, run(mode))
             rc, failed, out = analyze(d, mode)
@@ -253,7 +470,7 @@ def self_test():
             print(f"FAIL usage: mode biased gave rc {rc}, want 2")
         else:
             print("ok   usage: a variant is not a mode (2)")
-    print(f"fixtures self-test: {len(CONTROLS) + 3 - bad}/{len(CONTROLS) + 3} ok")
+    print(f"fixtures self-test: {len(CONTROLS) + 5 - bad}/{len(CONTROLS) + 5} ok")
     return 1 if bad else 0
 
 

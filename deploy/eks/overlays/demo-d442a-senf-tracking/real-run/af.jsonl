@@ -1,0 +1,7 @@
+{"action":"subscribed","correlationId":"d442a-af-s-p-1a29b4f45d1","role":"periodic","sub":"b57a093b26325f0d","tMs":1797901993546,"window":[1797901993,1797902233]}
+{"action":"subscribed","correlationId":"d442a-af-s-e-1a29b4f45d1","role":"event","sub":"e509653ede1e82e3","tMs":1797901993555,"window":[1797901993,1797902233]}
+{"action":"assistance","n":1,"status":204,"sub":"b57a093b26325f0d","tMs":1797902232095}
+{"action":"terminated","cause":"SENSING_TIME_WINDOW_ENDED","role":"event","sub":"e509653ede1e82e3","tMs":1797902233097}
+{"action":"terminated","cause":"SENSING_TIME_WINDOW_ENDED","role":"periodic","sub":"b57a093b26325f0d","tMs":1797902233097}
+{"action":"assistance","cause":"SUBSCRIPTION_NOT_FOUND","dropped":true,"n":1,"status":404,"sub":"b57a093b26325f0d","tMs":1797902233098}
+{"action":"assistance-ended","dropped":1,"malformed":0,"outOfOrder":0,"sent":227,"tMs":1797902234098}

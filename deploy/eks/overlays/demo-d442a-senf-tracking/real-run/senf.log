@@ -1,0 +1,2 @@
+2026-12-22T01:09:01.840675652Z [2026-12-22T01:09:01.840Z INFO  nextgcore_senfd::capture] SEN2 capture to /var/lib/nextgcore/sen2.jsonl (at most 2 files of 50000000 bytes)
+2026-12-22T01:09:01.856849597Z [2026-12-22T01:09:01.856Z INFO  nextgcore_senfd::nrf] SENF registered with NRF (nfType SENF, id=6b1d7e3c-0000-4000-8000-00000000442a)
