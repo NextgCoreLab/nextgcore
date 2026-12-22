@@ -71,7 +71,9 @@
 #      d442a_listening on /proc/net/tcp text and d442a_port_free against a
 #      stub kubectl (controls: a listener on 7899, unreadable tables);
 #      newest_pod against a stub kubectl (the old and a terminating pod
-#      skipped); and the run body's wiring of the arms (controls: the
+#      skipped); d442a_restore against a stub kubectl (controls: the
+#      ConfigMap replace refused, a replace that does not take, a pod never
+#      Ready); and the run body's wiring of the arms (controls: the
 #      withdraw before the capture, no restore after mode-switch or no-senf,
 #      the expected failures unread, no port preflight).
 #      Section 7 scores mode-switch, the senf-only modes, no-senf and
@@ -815,6 +817,56 @@ stub_newest() {   # <old> <want>
 expect pass "newest pod (a terminating one skipped)" stub_newest senf-old senf-new
 expect pass "newest pod (the old one skipped)" stub_newest senf-new senf-old
 expect fail "newest pod control: the old pod returned" stub_newest senf-old senf-old
+
+# d442a_restore against a stub kubectl: a ConfigMap in a file, a pod list
+# where a delete marks the pod terminating and adds its replacement.
+cat >"${T}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+st="${STUB_DIR}"
+echo "$*" >>"${st}/calls"
+case "$*" in
+  *"get configmap senf-config -o json") cat "${st}/cm.json" ;;
+  *"replace -f "*)
+    f="${!#}"
+    case "${STUB_REPLACE}" in ok) cp "${f}" "${st}/cm.json" ;; keep) : ;; *) exit 1 ;; esac ;;
+  *"get pods -l app.kubernetes.io/name=senf --sort-by=.metadata.creationTimestamp"*) cat "${st}/pods" ;;
+  *"delete pod senf-old --wait=false") printf 'senf-old 2026-12-22T01:00:00Z\nsenf-new \n' >"${st}/pods" ;;
+  *"get pod senf-new -o jsonpath="*ready*) echo "${STUB_READY}" ;;
+  *"get configmap senf-config -o jsonpath={.data.senf\.yaml}")
+    python3 -c 'import json, sys; sys.stdout.write(json.load(open(sys.argv[1]))["data"]["senf.yaml"])' "${st}/cm.json" ;;
+  *) echo "stub kubectl: $*" >&2; exit 1 ;;
+esac
+SH
+# shellcheck disable=SC2329,SC2030,SC2031,SC2034  # called through expect; the subshell's own state
+stub_restore() {   # <replace: ok|keep|fail> <ready: true|false>
+  (
+    export STUB_DIR="${T}/rst" STUB_REPLACE="$1" STUB_READY="$2" PATH="${T}/bin:${PATH}"
+    rm -rf "${STUB_DIR}" && mkdir -p "${STUB_DIR}"
+    printf '%s' '{"kind":"ConfigMap","metadata":{"name":"senf-config","resourceVersion":"9"},"data":{"senf.yaml":"mode: bogus\n"}}' >"${STUB_DIR}/cm.json"
+    printf 'senf-old \n' >"${STUB_DIR}/pods"
+    printf 'mode: honest\n' >"${STUB_DIR}/t-before.yaml"
+    K=(kubectl -n ns); S="${STUB_DIR}"; SENF_REPLACE_WAIT_S=4; RELAY_PID=""; RELAY_DROPS=0
+    capture() { :; }
+    d442a_restore senf t || exit 1
+    python3 -c '
+import json, sys
+r = [json.loads(l) for l in open(sys.argv[1])]
+assert len(r) == 1 and r[0]["app"] == "senf" and r[0]["old_pod"] == "senf-old" and r[0]["new_pod"] == "senf-new", r
+assert r[0]["ready"] is True and r[0]["config_restored"] is True, r
+print("restore: senf-config back on mode honest, senf-old replaced by senf-new, Ready")' "${STUB_DIR}/restore.jsonl"
+  )
+}
+# shellcheck disable=SC2329  # called through expect
+restore_dies() {   # <replace> <ready> <text>: the restore stops, naming why
+  local out
+  if out="$(stub_restore "$1" "$2" 2>&1)"; then echo "the restore passed: ${out##*$'\n'}"; return 1; fi
+  grep -qF -- "$3" <<<"${out}" || { echo "the restore stopped, but not on '$3': ${out}"; return 1; }
+  echo "the restore stopped: $3"
+}
+expect pass "restore (stub kubectl)" stub_restore ok true
+expect pass "restore control: the ConfigMap replace refused" restore_dies fail true "cannot put senf-config senf.yaml back"
+expect pass "restore control: the replace not taking (read-back differs)" restore_dies keep true "does not read back as it was before the run"
+expect pass "restore control: the new pod never Ready" restore_dies ok false "senf was not Ready within 4 s of its restore"
 
 # shellcheck disable=SC2329  # called through expect
 arms_wiring() {   # <scenario.sh>
