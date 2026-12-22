@@ -168,11 +168,19 @@ for kv in sys.argv[3:]:
 json.dump(facts, sys.stdout)' "${args}" "${variant}" "$@"
 }
 
+# D442S_INITIAL_UE: the two lines nextgsim-gnb (src/rrc/task.rs) logs when it
+# sends a UE's Initial UE Message, as a sed -E expression whose second group is
+# the gNB's ue_id: the RRCSetupComplete path's `Initial UE Message via <decode
+# path> RRCSetupComplete path (ue_id=<n>, nas_len=<k>)`, which every UE that
+# sets up through RRC logs, and the raw-NAS path's `forwarding to NGAP as
+# Initial UE (ue_id=<n>)`.
+D442S_INITIAL_UE='(Initial UE Message via [^ ]+ RRCSetupComplete path|forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)[,)]'
+
 # d442s_consent_ue <gnb log>: the gNB's id for the first UE in the log (its
-# first `Initial UE (ue_id=<n>)` line), or a failure.
+# first Initial UE line, either form), or a failure.
 d442s_consent_ue() {
   local id
-  id="$(sed -nE 's/.*forwarding to NGAP as Initial UE \(ue_id=([0-9]+)\).*/\1/p' "$1" | head -1)"
+  id="$(sed -nE "s/.*${D442S_INITIAL_UE}.*/\\2/p" "$1" | head -1)"
   [[ -n "${id}" ]] || return 1
   echo "${id}"
 }
