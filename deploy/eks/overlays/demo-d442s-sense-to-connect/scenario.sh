@@ -32,7 +32,7 @@
 #      Its log is streamed from the restart (a rotation cannot cut it; one
 #      dropped stream is restarted, a second fails the run), and its truth
 #      relayed to the AF (D442A's relay);
-#   4. once the UE is registered (`is now ACTIVE`), inside its 30 s hover:
+#   4. once the UE's PDU session is up (UE_UP_LINE), inside its 30 s hover:
 #        observe      gnb-west set to observe through nr-cli and read back;
 #        consent-off  gnb-west's id for the UE (its Initial UE line since the
 #                     restart) revoked with `isac-consent <ue> off`;
@@ -84,6 +84,10 @@ PING_S=12
 # too): no hop beyond the core, so no node security group is involved.
 PING_TARGET="${D442S_PING_TARGET:-10.45.0.1}"
 TRUTH_OFFSET_M=15
+# The UE's PDU session is up: the TUN line (nextgsim_ue::tun::task, at info
+# under patches/ue-d442s.yaml). Not `is now ACTIVE`: that is logged by the
+# binary's own target, nr_ue, which the overlay keeps at warn (#2535).
+UE_UP_LINE='Created TUN interface uesimtun0 '
 
 # The scorer: nextgsim's, beside nextgcore unless D442S_SCORE or NEXTGSIM_DIR
 # says otherwise.
@@ -317,7 +321,7 @@ relay_start 1
 
 # --- 4. the variant, in the hover ---------------------------------------------------------
 SWITCH_MS="" CONSENT_MS="" CONSENT_UE="" RESTART_MS=""
-wait_for 120 grep_log "${UE_POD}" ue 'is now ACTIVE' || say "the UE is not ACTIVE within 120 s (the scorer decides)"
+wait_for 120 grep_log "${UE_POD}" ue "${UE_UP_LINE}" || say "the UE's PDU session is not up within 120 s (the scorer decides)"
 case "${VARIANT}" in
   observe)
     SWITCH_MS="$(now_ms)"
