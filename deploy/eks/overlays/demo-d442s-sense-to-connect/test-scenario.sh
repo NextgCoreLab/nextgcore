@@ -95,10 +95,10 @@ PY
 
 # --- 1. the render ------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
-render_check() {   # <toggled render> <mode>
-  python3 - "$1" "$2" "${KEY}" "${ROOT}/deploy/eks/lib" <<'PY'
-import re, sys, yaml
-path, mode, key, lib = sys.argv[1:5]
+render_check() {   # <toggled render> <mode> [<extra UE line the run reads>]
+  python3 - "$1" "$2" "${KEY}" "${SIM}" "${UE_UP_LINE}" "${3:-}" "${ROOT}/deploy/eks/lib" <<'PY'
+import pathlib, re, sys, yaml
+path, mode, key, sim, ue_up, extra, lib = sys.argv[1:8]
 docs = [d for d in yaml.safe_load_all(open(path)) if d]
 # Every config the render ships parses without a duplicate key, as the gNB's
 # and senfd's loaders require (#2538; ../../lib/config_keys.py).
@@ -155,11 +155,28 @@ def level(target):
         if (target == t or target.startswith(t + "::")) and (best is None or len(t) > len(best[0])):
             best = (t, lv)
     return best[1] if best else default
-READ = {"nextgsim_ue": "is now ACTIVE", "nextgsim_ue::rls::task": "Simulated motion started",
-        "nextgsim_ue::rrc::measurement": "MEAS: A3 entering / Measurement report generated",
-        "nextgsim_ue::rrc::task": "Received handover command"}
-for target, line in READ.items():
-    assert RANK[level(target)] <= RANK["info"], f"the UE logs {target} ({line}) at {level(target)}"
+# Each UE line the run reads, with the tracing target taken from the nextgsim
+# file that logs it (src/main.rs is the binary's own target, nr_ue), not from
+# a hand-written map: #2535's `is now ACTIVE` was mapped to nextgsim_ue while
+# nr_ue logs it, and the overlay keeps nr_ue at warn.
+TUN_UP = "Created TUN interface "
+assert ue_up.startswith(TUN_UP), f"scenario.sh's UE_UP_LINE {ue_up!r} is not the TUN line"
+READ = [TUN_UP, "Simulated motion started", "MEAS: A3 entering", "Measurement report generated",
+        "Received handover command"] + ([extra] if extra else [])
+src = pathlib.Path(sim) / "nextgsim-ue" / "src"
+def target_of(f):
+    rel = f.relative_to(src).with_suffix("").parts
+    if rel == ("main",):
+        return "nr_ue"
+    rel = rel[:-1] if rel[-1] in ("mod", "lib") else rel
+    return "::".join(("nextgsim_ue",) + rel)
+for line in READ:
+    files = [f for f in sorted(src.rglob("*.rs")) if "test" not in f.name
+             and any(line in l and not l.lstrip().startswith("//") for l in f.read_text().splitlines())]
+    assert files, f"no nextgsim-ue source logs {line!r} (nextgsim beside nextgcore?)"
+    for f in files:
+        t = target_of(f)
+        assert RANK[level(t)] <= RANK["info"], f"the UE logs {line!r} as {t} ({f.relative_to(src)}) at {level(t)}"
 assert RANK[level("nextgsim_ue::rrc::cell_selection")] > RANK["info"], "the UE's rrc chatter is not held back"
 # the AF: the offset from d442s-af-env, optional; D442A's env kept
 af = work["af"]["spec"]["template"]["spec"]["containers"][0]
@@ -186,6 +203,9 @@ if command -v kubectl >/dev/null && kubectl kustomize "${HERE}" >"${T}/render.ya
       nok "render ${mode}: the toggles refused it"
     fi
   done
+  # #2535: a line the UE logs under nr_ue (src/main.rs), which the overlay keeps at warn.
+  expect fail "render control: a read UE line nr_ue logs (is now ACTIVE)" \
+    render_check "${T}/r-hints.yaml" hints "is now ACTIVE"
   cp "${T}/render.yaml" "${T}/unpinned.yaml"
   edit "${T}/unpinned.yaml" 's = s.replace("gnb.yaml=act gnb-east.yaml=act", "gnb.yaml gnb-east.yaml", 1)'
   toggle "${T}/unpinned.yaml" hints "${T}/r-unpinned.yaml"
@@ -448,6 +468,21 @@ edit "${T}/af-unguarded.yaml" 's = s.replace("${D442S_AF_TRUTH_OFFSET_M:+--truth
 expect fail "af control: the argument without its guard, offset empty" af_run "${T}/af-unguarded.yaml" "" ""
 
 # --- 7. analyze.py --------------------------------------------------------------------------------
+# scenario.sh's wait for the UE's PDU session matches the live TUN line the
+# fixtures carry (#2535); `is now ACTIVE`, which the overlay's UE never logs, does not.
+# shellcheck disable=SC2329  # called through expect
+ue_up_in_fixture() {   # <line>
+  python3 - "${HERE}" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import fixtures
+line = fixtures.traced(fixtures.TUN_UP)
+assert sys.argv[2] in line, f"{sys.argv[2]!r} is not in the live UE line {line!r}"
+print("the UE's PDU-session wait matches the live TUN line")
+PY
+}
+expect pass "ue up line" ue_up_in_fixture "${UE_UP_LINE}"
+expect fail "ue up line control: is now ACTIVE" ue_up_in_fixture "is now ACTIVE"
 if out="$(python3 "${HERE}/fixtures.py" --self-test 2>&1)"; then ok "${out##*$'\n'}"
 else nok "fixtures self-test:"; echo "${out}" | grep -v '^ok'; fi
 # Each D442S check made always-pass in turn: the self-test must catch it.
