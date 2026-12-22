@@ -2067,6 +2067,10 @@ fn tai_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 /// `mlModelInterInfo` means "the ML models are not allowed to be retrieved by
 /// any NWDAF vendors", an absent `flCapabilityType` "can not support any type"),
 /// so it does not, except `vflClientAggrCap`, whose default is `false`.
+///
+/// `flCapabilityType` and `vflCapabilityType` match by role subset (#2562): a
+/// profile value satisfies a queried value when it offers every role the query
+/// asks for. See [`fl_capability_supported`].
 fn ml_analytics_info_supported(have: &serde_json::Value, want: &serde_json::Value) -> bool {
     use serde_json::Value;
     fn any_common(have: &Value, want: &Value, eq: fn(&Value, &Value) -> bool) -> bool {
@@ -2099,12 +2103,53 @@ fn ml_analytics_info_supported(have: &serde_json::Value, want: &serde_json::Valu
                 })
             }),
             "vflClientAggrCap" => h.unwrap_or(&Value::Bool(false)) == w,
+            "flCapabilityType" => h.is_some_and(|h| fl_capability_supported(h, w, "FL_")),
+            "vflCapabilityType" => h.is_some_and(|h| fl_capability_supported(h, w, "VFL_")),
             _ => h.is_some_and(|h| match w {
                 Value::Array(_) => any_common(h, w, json_eq),
                 _ => h == w,
             }),
         }
     })
+}
+
+/// The `(server, client)` roles of an `FlCapabilityType` (`prefix` `FL_`, TS
+/// 29.510 Table 6.1.6.3.19-1, `29510-k00.txt:18731-18748`) or
+/// `VflCapabilityType` (`prefix` `VFL_`, Table 6.1.6.3.24-1, :18779-18793)
+/// value, or `None` for anything else: another enumeration's value, a value
+/// this NRF does not know, or a non-string.
+fn fl_roles(value: &serde_json::Value, prefix: &str) -> Option<(bool, bool)> {
+    match value.as_str()?.strip_prefix(prefix)? {
+        "SERVER" => Some((true, false)),
+        "CLIENT" => Some((false, true)),
+        "SERVER_AND_CLIENT" => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Whether a profile's FL capability value `have` supports a queried one
+/// `want` (#2562).
+///
+/// `*_SERVER_AND_CLIENT` is "server and client" (TS 29.510 Tables 6.1.6.3.19-1
+/// and 6.1.6.3.24-1), and TS 23.288 has an NWDAF register "FL server and/or FL
+/// client" (§6.2C.2.1 steps 1-3, `23288-k10.txt:9599-9604`; NOTE 6 of §5.2,
+/// :1851-1853) and then be discovered as an FL server or as an FL client (steps
+/// 4-6, :9617-9625); VFL likewise (§6.2H.2.1, :11030-11045). TS 29.510 does not
+/// say how an enumerated capability in `ml-analytics-info-list` is compared
+/// (Table 6.2.3.2.3.1-1, :20689). So a profile matches when it offers every role
+/// the query asks for: a `*_SERVER` or `*_CLIENT` query also returns
+/// `*_SERVER_AND_CLIENT`, and a `*_SERVER_AND_CLIENT` query returns only that.
+/// A value whose roles are unknown on either side is compared for equality, so
+/// no role is ever guessed.
+fn fl_capability_supported(
+    have: &serde_json::Value,
+    want: &serde_json::Value,
+    prefix: &str,
+) -> bool {
+    match (fl_roles(have, prefix), fl_roles(want, prefix)) {
+        (Some((hs, hc)), Some((ws, wc))) => (!ws || hs) && (!wc || hc),
+        _ => have == want,
+    }
 }
 
 /// Whether a profile supports at least one queried `MlAnalyticsInfo` (#1570).
@@ -2709,6 +2754,141 @@ mod tests {
             &none,
             &[serde_json::json!({ "mlAnalyticsIds": ["NF_LOAD"] })]
         ));
+    }
+
+    /// #2562: the role-subset table, for one attribute and its enumeration
+    /// prefix. Each case goes through `ml_analytics_list_matches` with an
+    /// Analytics ID in the same item, as a discovery query has.
+    fn assert_role_subset_table(attr: &str, p: &str) {
+        let values = [
+            format!("{p}SERVER"),
+            format!("{p}CLIENT"),
+            format!("{p}SERVER_AND_CLIENT"),
+        ];
+        // Rows: the query; columns: the profile (the three values, then absent).
+        let table = [
+            [true, false, true, false],
+            [false, true, true, false],
+            [false, false, true, false],
+        ];
+        for (qi, query) in values.iter().enumerate() {
+            for (hi, expected) in table[qi].iter().enumerate() {
+                let mut item = serde_json::json!({ "mlAnalyticsIds": ["NF_LOAD"] });
+                if let Some(have) = values.get(hi) {
+                    item[attr] = serde_json::json!(have);
+                }
+                let doc = serde_json::json!({ "nwdafInfo": { "mlAnalyticsList": [item] } });
+                let want = serde_json::json!({ "mlAnalyticsIds": ["NF_LOAD"], (attr): query });
+                assert_eq!(
+                    ml_analytics_list_matches(&doc, &[want]),
+                    *expected,
+                    "{attr}: query {query} against profile {:?}",
+                    values.get(hi)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fl_capability_type_matches_by_role_subset() {
+        assert_role_subset_table("flCapabilityType", "FL_");
+    }
+
+    #[test]
+    fn vfl_capability_type_matches_by_role_subset() {
+        assert_role_subset_table("vflCapabilityType", "VFL_");
+    }
+
+    /// #2562: `fl_roles` reads each value as (server, client). Matching alone
+    /// cannot tell a consistent swap of the two apart, so the mapping is pinned
+    /// here.
+    #[test]
+    fn fl_roles_reads_server_then_client() {
+        let r = |v: &str, p: &str| fl_roles(&serde_json::json!(v), p);
+        assert_eq!(r("FL_SERVER", "FL_"), Some((true, false)));
+        assert_eq!(r("FL_CLIENT", "FL_"), Some((false, true)));
+        assert_eq!(r("FL_SERVER_AND_CLIENT", "FL_"), Some((true, true)));
+        assert_eq!(r("VFL_SERVER", "VFL_"), Some((true, false)));
+        assert_eq!(r("VFL_CLIENT", "VFL_"), Some((false, true)));
+        assert_eq!(r("VFL_SERVER_AND_CLIENT", "VFL_"), Some((true, true)));
+        assert_eq!(r("VFL_SERVER", "FL_"), None);
+        assert_eq!(r("FL_SERVER", "VFL_"), None);
+        assert_eq!(r("FL_", "FL_"), None);
+        assert_eq!(fl_roles(&serde_json::json!(1), "FL_"), None);
+    }
+
+    /// #2562: values outside the attribute's enumeration are compared for
+    /// equality, and FL and VFL values never stand in for each other.
+    #[test]
+    fn unknown_fl_capability_values_match_only_themselves() {
+        let one = |attr: &str, have: serde_json::Value, want: serde_json::Value| {
+            let doc = serde_json::json!({ "nwdafInfo": { "mlAnalyticsList": [{ (attr): have }] } });
+            ml_analytics_list_matches(&doc, &[serde_json::json!({ (attr): want })])
+        };
+        let j = |s: &str| serde_json::json!(s);
+        assert!(one(
+            "flCapabilityType",
+            j("FL_SOMETHING_NEW"),
+            j("FL_SOMETHING_NEW")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            j("FL_SOMETHING_NEW"),
+            j("FL_SERVER")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            j("FL_SERVER_AND_CLIENT"),
+            j("FL_SOMETHING_NEW")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            j("fl_server_and_client"),
+            j("FL_SERVER")
+        ));
+        assert!(!one(
+            "vflCapabilityType",
+            j("VFL_SERVER_AND_CLIENT"),
+            j("FL_SERVER")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            j("VFL_SERVER_AND_CLIENT"),
+            j("FL_CLIENT")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            serde_json::json!(1),
+            j("FL_SERVER")
+        ));
+        assert!(!one(
+            "flCapabilityType",
+            j("FL_SERVER"),
+            serde_json::json!(1)
+        ));
+        assert!(one(
+            "flCapabilityType",
+            serde_json::json!(1),
+            serde_json::json!(1)
+        ));
+    }
+
+    /// #2562: the subset rule applies within one profile item, like every
+    /// other attribute.
+    #[test]
+    fn fl_capability_matches_within_one_profile_item() {
+        let doc = serde_json::json!({ "nwdafInfo": { "mlAnalyticsList": [
+            { "mlAnalyticsIds": ["NF_LOAD"], "flCapabilityType": "FL_SERVER_AND_CLIENT" },
+            { "mlAnalyticsIds": ["UE_MOBILITY"] }
+        ]}});
+        let m = |id: &str| {
+            ml_analytics_list_matches(
+                &doc,
+                &[serde_json::json!({ "mlAnalyticsIds": [id], "flCapabilityType": "FL_CLIENT" })],
+            )
+        };
+        assert!(m("NF_LOAD"));
+        assert!(!m("UE_MOBILITY"));
     }
 
     #[test]
