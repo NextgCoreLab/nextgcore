@@ -1132,9 +1132,10 @@ impl EasDynamicInfoFilterData {
 /// to a discovery subscription's `notificationUri` when a matching EAS changes.
 ///
 /// Required IEs (yaml:510-513): `subId`, `eventType`, `discoveredEas`
-/// (minItems 1). Cross-spec optional maps (`easInstInfos`, `edgeLoadAnalytics`)
-/// are not emitted by this EES and are therefore omitted rather than
-/// fabricated (the yaml marks them optional).
+/// (minItems 1). Of the optional maps, `edgeLoadAnalytics` is never emitted,
+/// and `easInstInfos` only by the nextgsim#472 demo (d443b-eas-lifecycle,
+/// mode `lifecycle-sub`) to the subscription whose `easIntTrigSup` triggered
+/// the EAS: every other notification is written as before, without it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EasDiscoveryNotification {
@@ -1147,6 +1148,11 @@ pub struct EasDiscoveryNotification {
     /// The discovered EAS entries (`DiscoveredEas`, yaml:486-491, minItems 1;
     /// REQUIRED).
     pub discovered_eas: Vec<DiscoveredEas>,
+    /// `easInstInfos` (yaml:492-499, `minProperties: 1`): the instantiation
+    /// status of each EAS in `discoveredEas`, keyed by `easId`. Written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eas_inst_infos: Option<std::collections::BTreeMap<String, EasInstantiationInfo>>,
 }
 
 /// TS 24.558 `EASDiscoverySubscription` (subset) — discovery-change
@@ -1200,6 +1206,13 @@ pub struct EasDiscoverySubscription {
     /// Server-minted resource identifier (read-only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
+    /// `easIntTrigSup` (EdgeApp_2, `TS24558_Eees_EASDiscovery.yaml:456-462`):
+    /// whether the EES should trigger the instantiation of the requested EAS
+    /// (TS 24.558 §5.3.2.3.2 d) 1)). Read on Subscribe by the nextgsim#472
+    /// demo (d443b-eas-lifecycle, mode `lifecycle-sub`) and **never written**,
+    /// so a 201, GET or PUT body is the same with or without it.
+    #[serde(default, skip_serializing)]
+    pub eas_int_trig_sup: Option<bool>,
 }
 
 /// TS 24.558 `EasDiscoverySubscriptionPatch` (yaml:210-238). Every member is

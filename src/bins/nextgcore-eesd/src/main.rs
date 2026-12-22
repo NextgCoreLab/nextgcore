@@ -472,7 +472,7 @@ async fn main() -> Result<()> {
                         instantiation::DEMO_KEY
                     )
                 })?;
-                if mode == instantiation::Mode::Lifecycle {
+                if mode.triggers() {
                     instantiation::prepare_spool(&config.spool_dir)
                         .map_err(|e| anyhow::anyhow!("demo {}: {e}", instantiation::DEMO_KEY))?;
                 }
@@ -1538,6 +1538,17 @@ fn refuse_unless_owner(
 
 /// `CreateEASDiscSub` (POST /subscriptions): create a discovery-change
 /// subscription with a server-minted `subscriptionId` and a `Location` header.
+/// The `suppFeat` a discovery subscription create or PUT answers with.
+/// nextgsim#472 (P2b): EdgeApp_2 is offered while the d443b demo is active in
+/// mode `lifecycle-sub`; otherwise [`types::negotiate_supp_feat`].
+fn disc_sub_supp_feat(requested: Option<&str>) -> Option<String> {
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    let supported = instantiation::subscription_supported_features();
+    #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+    let supported = types::EES_SUPPORTED_FEATURES;
+    types::negotiate_supp_feat_with(requested, supported)
+}
+
 async fn handle_disc_sub_create(request: &SbiRequest) -> SbiResponse {
     // #1865: bound to the consumer the gate verified, refused before anything
     // is read or stored.
@@ -1566,7 +1577,15 @@ async fn handle_disc_sub_create(request: &SbiRequest) -> SbiResponse {
     if let Err((c, detail)) = sub.validate() {
         return send_bad_request(&detail, Some(c));
     }
-    sub.supp_feat = types::negotiate_supp_feat(sub.supp_feat.as_deref());
+    sub.supp_feat = disc_sub_supp_feat(sub.supp_feat.as_deref());
+    // nextgsim#472 (P2b): what the subscription trigger reads, before the
+    // store takes the subscription.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    let trigger_in = (
+        sub.eas_discovery_filter.clone(),
+        sub.supp_feat.clone(),
+        sub.eas_int_trig_sup,
+    );
 
     let ctx = ees_self();
     let created = ctx.read().ok().and_then(|c| {
@@ -1578,6 +1597,25 @@ async fn handle_disc_sub_create(request: &SbiRequest) -> SbiResponse {
     match created {
         Some(created) => {
             let id = created.subscription_id.clone().unwrap_or_default();
+            // nextgsim#472 (P2b): trigger the instantiation of the EAS the
+            // filter names, with no EesContext lock held (the lookup takes
+            // its own read).
+            #[cfg(feature = "demo-d443b-eas-lifecycle")]
+            {
+                let (filter, negotiated, flag) = &trigger_in;
+                let available = || {
+                    ctx.read()
+                        .map(|c| !c.eas_discover_filter(filter.as_ref()).is_empty())
+                        .unwrap_or(false)
+                };
+                instantiation::on_subscription_created(
+                    &id,
+                    filter.as_ref(),
+                    negotiated.as_deref(),
+                    *flag,
+                    available,
+                );
+            }
             SbiResponse::with_status(201)
                 .with_header("Location", format!("{EASDISC_SUBSCRIPTIONS_PATH}/{id}"))
                 .with_json_body(&created)
@@ -1661,7 +1699,8 @@ async fn handle_disc_sub_update(subscription_id: &str, request: &SbiRequest) -> 
     if let Err((c, detail)) = sub.validate() {
         return send_bad_request(&detail, Some(c));
     }
-    sub.supp_feat = types::negotiate_supp_feat(sub.supp_feat.as_deref());
+    // Negotiated as on create; a PUT never triggers (nextgsim#472 P2b).
+    sub.supp_feat = disc_sub_supp_feat(sub.supp_feat.as_deref());
 
     let ctx = ees_self();
     let result = ctx
@@ -1757,6 +1796,11 @@ async fn handle_disc_sub_delete(subscription_id: &str, request: &SbiRequest) -> 
         .read()
         .ok()
         .and_then(|c| c.disc_sub_delete(subscription_id));
+    // nextgsim#472 (P2b): a subscription waiting for its EAS ends `cancelled`.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    if removed.is_some() {
+        instantiation::forget_subscription(subscription_id);
+    }
     match removed {
         Some(_) => SbiResponse::with_status(204),
         None => send_not_found(
@@ -4879,6 +4923,202 @@ mod tests {
         assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
 
         auth::clear_auth_jwks();
+    }
+
+    /// nextgsim#472 P2b (team lead): with the d443b demo off, `easIntTrigSup`
+    /// on a discovery subscription is read and never written. The 201 and GET
+    /// bodies of a subscription carrying it equal those of the same
+    /// subscription without it (but for the minted `subscriptionId` and
+    /// `expTime`), and the registration's notification is main's three
+    /// members, no `easInstInfos`. Runs in every build.
+    #[test]
+    fn test_disc_sub_bodies_with_the_demo_off_are_unchanged() {
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        let _demo = instantiation::lock_for_test();
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        const CB: &str = "http://eec-2557-golden/";
+        let body = |trig: &str| {
+            format!(
+                r#"{{"eecId":"eec-2557","easEventType":"EAS_AVAILABILITY_CHANGE","notificationDestination":"{CB}cb","easDiscoveryFilter":{{"acChars":[{{"acProf":{{"acId":"ac-ar","eass":[{{"easId":"eas-golden-2557"}}]}}}}]}},"suppFeat":"8"{trig}}}"#
+            )
+        };
+        let strip = |content: &str| -> serde_json::Value {
+            let mut v: serde_json::Value = serde_json::from_str(content).unwrap();
+            let o = v.as_object_mut().unwrap();
+            assert!(o.remove("subscriptionId").is_some());
+            assert!(o.remove("expTime").is_some());
+            v
+        };
+        let plain = rig.subscribe(&body(""));
+        let flagged = rig.subscribe(&body(r#","easIntTrigSup":true"#));
+        assert_eq!((plain.status, flagged.status), (201, 201));
+        let (plain, flagged) = (
+            plain.http.content.unwrap_or_default(),
+            flagged.http.content.unwrap_or_default(),
+        );
+        assert!(!flagged.contains("easIntTrigSup"), "{flagged}");
+        assert_eq!(strip(&plain), strip(&flagged));
+        assert_eq!(strip(&flagged)["suppFeat"], "0");
+        let id = serde_json::from_str::<serde_json::Value>(&flagged).unwrap()["subscriptionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let got = rig.send(
+            SbiRequest::get(format!("/eees-easdiscovery/v1/subscriptions/{id}")),
+            auth::SCOPE_EASDISCOVERY,
+        );
+        assert_eq!(got.status, 200);
+        assert_eq!(got.http.content.as_deref(), Some(flagged.as_str()));
+
+        /// Main's `EasDiscoveryNotification` before nextgsim#472, verbatim.
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MainNotif {
+            sub_id: String,
+            event_type: String,
+            discovered_eas: Vec<types::DiscoveredEas>,
+        }
+        rig.register(
+            r#"{"easProf":{"easId":"eas-golden-2557","endPt":{"fqdn":"g.example.com"},"acIds":["ac-ar"]}}"#,
+        );
+        let queued: Vec<_> = notifier::Notifier::drain(&*rig.n)
+            .into_iter()
+            .filter(|q| q.kind == "EasDiscoveryNotification" && q.callback_uri.starts_with(CB))
+            .collect();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        for q in queued {
+            let n: types::EasDiscoveryNotification =
+                serde_json::from_value(q.body.clone()).unwrap();
+            let want = serde_json::to_value(MainNotif {
+                sub_id: n.sub_id,
+                event_type: n.event_type,
+                discovered_eas: n.discovered_eas,
+            })
+            .unwrap();
+            assert_eq!(q.body, want);
+        }
+    }
+
+    /// nextgsim#472 P2b, through the router, mode lifecycle-sub: a
+    /// subscription with `easIntTrigSup` triggers eas-ar (201 with suppFeat
+    /// 8, one spool file); a second, joining with a KPI eas-ar falls short of,
+    /// stays pending; eas-ar's registration tells the first, and only the
+    /// first, that it is INSTANTIATED. A PUT with the flag never triggers, and
+    /// keeps suppFeat 8. Deleting the one still pending ends it `cancelled`.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[test]
+    fn test_d443b_subscription_triggers_and_hears_instantiated() {
+        /// Uninstalls the plan however the test ends, so a failure here does
+        /// not leave the demo on for the next test.
+        struct Uninstall;
+        impl Drop for Uninstall {
+            fn drop(&mut self) {
+                instantiation::install(None);
+            }
+        }
+        let _demo = instantiation::lock_for_test();
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rig = DiscRig::new();
+        let spool =
+            std::env::temp_dir().join(format!("eesd-d443b-sub-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spool);
+        instantiation::prepare_spool(&spool).unwrap();
+        let entry = |id: &str| instantiation::Instantiable {
+            eas_id: id.into(),
+            ac_ids: vec!["ac-ar".into()],
+        };
+        instantiation::install(Some(instantiation::Plan::new(
+            instantiation::Mode::LifecycleSub,
+            instantiation::Config {
+                instantiable: vec![entry("eas-ar-2557"), entry("eas-put-2557")],
+                wait: Duration::from_secs(30),
+                spool_dir: spool.clone(),
+            },
+        )));
+        let _uninstall = Uninstall;
+        const CB: &str = "http://eec-2557/";
+        let body = |eas: &str, kpis: &str, cb: &str, trig: &str| {
+            format!(
+                r#"{{"eecId":"eec-2557","easEventType":"EAS_AVAILABILITY_CHANGE","notificationDestination":"{CB}{cb}","easDiscoveryFilter":{{"acChars":[{{"acProf":{{"acId":"ac-ar","eass":[{{"easId":"{eas}"{kpis}}}]}}}}]}},"suppFeat":"8"{trig}}}"#
+            )
+        };
+        let files = || std::fs::read_dir(&spool).unwrap().count();
+        const TRIG: &str = r#","easIntTrigSup":true"#;
+
+        let first = rig.subscribe(&body("eas-ar-2557", "", "first", TRIG));
+        assert_eq!(first.status, 201);
+        let first: serde_json::Value =
+            serde_json::from_str(first.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(first["suppFeat"], "8");
+        assert!(first.get("easIntTrigSup").is_none());
+        assert_eq!(files(), 1);
+        let slow = rig.subscribe(&body(
+            "eas-ar-2557",
+            r#","minimumReqSvcKPIs":{"respTime":1}"#,
+            "slow",
+            TRIG,
+        ));
+        assert_eq!(slow.status, 201);
+        let slow_id =
+            serde_json::from_str::<serde_json::Value>(slow.http.content.as_deref().unwrap())
+                .unwrap()["subscriptionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        assert_eq!(files(), 1, "the second joins");
+
+        // A PUT naming an instantiable EAS, with the flag: no trigger.
+        let put_sub = rig.subscribe(&body("eas-put-2557", "", "put", ""));
+        let put_id =
+            serde_json::from_str::<serde_json::Value>(put_sub.http.content.as_deref().unwrap())
+                .unwrap()["subscriptionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let put = rig.send(
+            SbiRequest::put(format!("/eees-easdiscovery/v1/subscriptions/{put_id}"))
+                .with_body(body("eas-put-2557", "", "put", TRIG), "application/json"),
+            auth::SCOPE_EASDISCOVERY,
+        );
+        assert_eq!(put.status, 200);
+        let put: serde_json::Value =
+            serde_json::from_str(put.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(put["suppFeat"], "8");
+        assert_eq!(files(), 1, "a PUT never triggers");
+
+        rig.register(
+            r#"{"easProf":{"easId":"eas-ar-2557","endPt":{"fqdn":"ar.example.com"},"acIds":["ac-ar"],"svcKpi":{"maxRespTime":9000}}}"#,
+        );
+        let got = rig.notifs(CB);
+        let pending = instantiation::render_metrics();
+        let cancelled = instantiation::SUBSCRIPTION.get(&["cancelled"]);
+        let deleted = rig.send(
+            SbiRequest::delete(format!("/eees-easdiscovery/v1/subscriptions/{slow_id}")),
+            auth::SCOPE_EASDISCOVERY,
+        );
+        assert_eq!(deleted.status, 204);
+        assert_eq!(
+            instantiation::SUBSCRIPTION.get(&["cancelled"]),
+            cancelled + 1
+        );
+        assert!(instantiation::render_metrics().contains("eees_d443b_pending_subscriptions 0\n"));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, format!("{CB}first"));
+        assert_eq!(got[0].1.discovered_eas[0].eas.eas_id, "eas-ar-2557");
+        let infos = got[0].1.eas_inst_infos.as_ref().expect("easInstInfos");
+        assert_eq!(
+            serde_json::to_value(infos).unwrap(),
+            serde_json::json!({"eas-ar-2557": {"easId": "eas-ar-2557", "status": "INSTANTIATED"}})
+        );
+        assert!(
+            pending.contains("eees_d443b_pending_subscriptions 1\n"),
+            "the slow one waits on: {pending}"
+        );
     }
 
     /// Register an EAS through the router and return its server-minted

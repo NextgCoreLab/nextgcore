@@ -108,9 +108,9 @@ mod tests {
         assert_eq!(registry().keys(), want);
     }
 
-    /// nextgsim#472: d443b needs no other demo, and its families follow the
-    /// shared one; a block naming lifecycle-sub passes the registry (the mode
-    /// is declared) and is refused at start by `instantiation::Mode::parse`.
+    /// nextgsim#472: d443b needs no other demo, and its families (the request
+    /// family, then the subscription family) follow the shared one; a block
+    /// naming lifecycle-sub passes the registry and starts (P2b).
     #[cfg(feature = "demo-d443b-eas-lifecycle")]
     #[test]
     fn an_active_d443b_gets_the_shared_family_then_its_own() {
@@ -128,6 +128,14 @@ mod tests {
             .expect("d443b's family");
         assert!(shared < own, "{body}");
         assert!(body.contains("eees_d443b_pending 0\n"), "{body}");
+        let subs = body
+            .find("# TYPE eees_d443b_subscription_total")
+            .expect("the subscription family");
+        assert!(own < subs, "{body}");
+        assert!(
+            body.contains("eees_d443b_pending_subscriptions 0\n"),
+            "{body}"
+        );
         let sub = active(
             "demo: {enabled: true, d443b-eas-lifecycle: {enabled: true, mode: lifecycle-sub}}",
         );
@@ -135,7 +143,10 @@ mod tests {
             sub.mode(crate::instantiation::DEMO_KEY),
             Some("lifecycle-sub")
         );
-        assert!(crate::instantiation::Mode::parse("lifecycle-sub").is_err());
+        assert_eq!(
+            crate::instantiation::Mode::parse("lifecycle-sub"),
+            Ok(crate::instantiation::Mode::LifecycleSub)
+        );
     }
 
     /// nextgsim#476: with d443a and d443f on, the shared family names both, then
