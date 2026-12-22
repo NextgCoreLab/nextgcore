@@ -14,8 +14,12 @@
 #               (PROFILE=openshift)
 #   deploy-eks  an unknown or invalid PLATFORM and PLATFORM=kind PROFILE=openshift
 #               stop it before anything is rendered; PLATFORM=kind renders the
-#               localhost:5002 images and MongoDB on an emptyDir; the shared code
-#               never tests PLATFORM itself
+#               localhost:5002 images and MongoDB on an emptyDir; a platform's
+#               postrender is the render's last rewrite and its failure stops
+#               the deploy; against a stub kubectl, the platform's preflight,
+#               namespace and privilege hooks run in that order, and a refusing
+#               privilege check stops it before any Secret or apply; the shared
+#               code never tests PLATFORM itself
 # shellcheck disable=SC2016,SC2034  # is() evals its single-quoted conditions
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,12 +27,19 @@ EKS="$(cd "${HERE}/.." && pwd)"
 T="$(mktemp -d)"
 OUT="${EKS}/rendered.dryrun.yaml"
 [[ -e "${OUT}" ]] && mv "${OUT}" "${T}/kept-dryrun.yaml"
+# A throwaway platform in the real platforms/, for deploy-eks.sh to load: eks's
+# steps, each hook logged, plus a postrender marker and a privilege refusal on
+# demand.
+PROBE_PLATFORM="test-probe-$$"
 cleanup() {
+  rm -rf "${EKS}/platforms/${PROBE_PLATFORM}"
   rm -f "${OUT}"
   [[ -e "${T}/kept-dryrun.yaml" ]] && mv "${T}/kept-dryrun.yaml" "${OUT}"
   rm -rf "${T}"
 }
 trap cleanup EXIT
+# A signal ends the script through exit, so the EXIT trap removes the probe.
+trap 'exit 130' INT TERM
 
 n=0 bad=0
 ok()  { n=$((n + 1)); echo "ok ${n} - $*"; }
@@ -149,6 +160,69 @@ sys.exit(0 if \"volumeClaimTemplates\" not in s[\"spec\"] and v == [{\"name\": \
     '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform eks)" "${T}/out" && grep -q "image: 000000000000.dkr.ecr.us-west-2.amazonaws.com/nextg/amf:t1$" "${OUT}" && grep -q "volumeClaimTemplates" "${OUT}"'
 else
   echo "# skipped the DRY_RUN renders: no kubectl or no nextgsim checkout beside nextgcore"
+fi
+
+mkdir -p "${EKS}/platforms/${PROBE_PLATFORM}"
+cat >"${EKS}/platforms/${PROBE_PLATFORM}/platform.env" <<'ENV'
+# shellcheck shell=bash
+hook_log() { [[ -z "${PROBE_LOG:-}" ]] || echo "$1" >>"${PROBE_LOG}"; }
+platform_preflight() { hook_log preflight; nextg_platform_ecr_preflight; }
+platform_namespace() { hook_log namespace; nextg_platform_namespace_psa; }
+platform_privilege_check() { hook_log privilege; [[ -z "${PROBE_REFUSE:-}" ]]; }
+platform_postrender() {
+  hook_log postrender
+  [[ -z "${PROBE_POSTRENDER_FAIL:-}" ]] || return 1
+  printf -- '---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: probe-postrender\n  namespace: nextg-system\n' >>"$1"
+}
+ENV
+if command -v kubectl >/dev/null && [[ -d "${EKS}/../../../nextgsim" ]]; then
+  deploy PLATFORM="${PROBE_PLATFORM}"
+  is "deploy-eks.sh: the platform's postrender runs and its rewrite is in the render" \
+    '[[ ${rc} == 0 ]] && grep -q "name: probe-postrender$" "${OUT}"'
+  deploy PLATFORM="${PROBE_PLATFORM}" PROBE_POSTRENDER_FAIL=1
+  is "deploy-eks.sh: a failing platform postrender stops it, nothing written" \
+    '[[ ${rc} == 1 ]] && grep -q "platform ${PROBE_PLATFORM} post-render failed" "${T}/out" && [[ ! -e ${OUT} ]]'
+fi
+
+# The apply path against a stub kubectl (kustomize goes to the real one) and a
+# stub aws: every call recorded; Secrets refused, which stops the deploy there.
+mkdir -p "${T}/bin"
+REAL_KUBECTL="$(command -v kubectl || echo kubectl)"
+cat >"${T}/bin/kubectl" <<STUB
+#!/usr/bin/env bash
+case "\$1" in kustomize) exec "${REAL_KUBECTL}" "\$@" ;; esac
+echo "kubectl \$*" >>"\${PROBE_LOG}"
+case "\$*" in
+  *secret*) exit 1 ;;
+  "config current-context") echo stub-context ;;
+  "get --raw /version") echo '{"major":"1"}' ;;
+  "get namespace "*) echo "namespace/\$3" ;;
+  "get "*) echo 'Error from server (NotFound)' >&2; exit 1 ;;
+  "apply -f -") cat >/dev/null ;;
+esac
+exit 0
+STUB
+printf '#!/usr/bin/env bash\necho "aws $*" >>"${PROBE_LOG}"\necho 123456789012\n' >"${T}/bin/aws"
+chmod +x "${T}/bin/kubectl" "${T}/bin/aws"
+apply() {   # [VAR=value ...]
+  : >"${T}/hooks"
+  echo y | env -u REGISTRY -u REPO_PREFIX -u EPHEMERAL_STORAGE -u ENABLE_DATAPLANE -u PLATFORM -u PROFILE -u DRY_RUN \
+    PATH="${T}/bin:${PATH}" PROBE_LOG="${T}/hooks" IMAGE_TAG=t1 UDM_DURABLE_STATE=false ENABLE_DATAPLANE=false \
+    PLATFORM="${PROBE_PLATFORM}" "$@" "${BASH}" "${EKS}/deploy-eks.sh" >"${T}/out" 2>&1
+  rc=$?
+}
+if command -v kubectl >/dev/null && [[ -d "${EKS}/../../../nextgsim" ]]; then
+  apply
+  # One letter per step: P preflight, A aws, N namespace, C the namespace
+  # manifest applied, L labelled, V privilege, S the first Secret.
+  seq="$(awk '/^preflight$/ {printf "P"} /^aws sts / {printf "A"} /^namespace$/ {printf "N"}
+              /^kubectl apply -f .*namespace\.yaml$/ {printf "C"} /^kubectl label namespace / {printf "L"}
+              /^privilege$/ {printf "V"} /^kubectl create secret / {printf "S"}' "${T}/hooks")"
+  is "deploy-eks.sh apply: preflight (aws), then namespace (created, labelled), then privilege, then the Secrets" \
+    '[[ ${rc} != 0 && ${seq} == PANCLVS ]] || { echo "     | steps: ${seq}"; false; }'
+  apply PROBE_REFUSE=1
+  is "deploy-eks.sh apply: a refusing privilege check stops it after the namespace, before any Secret or apply" \
+    '[[ ${rc} == 1 ]] && grep -q "platform ${PROBE_PLATFORM}: namespace nextg-system may not run this render" "${T}/out" && grep -qx privilege "${T}/hooks" && ! grep -qE "secret|^kubectl apply -f /(tmp|var)" "${T}/hooks"'
 fi
 
 # The shared code calls hooks; it never branches on the platform's name.
