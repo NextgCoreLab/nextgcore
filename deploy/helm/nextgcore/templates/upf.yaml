@@ -25,7 +25,7 @@ data:
     # pass.
     if [ "$(id -u)" != "0" ]; then
       echo "[wrapper] WARNING: running as uid $(id -u), not root."
-      echo "[wrapper] ip/iptables/sysctl need uid 0 even with NET_ADMIN/SYS_ADMIN"
+      echo "[wrapper] ip/iptables and /proc/sys need uid 0 even with NET_ADMIN/SYS_ADMIN"
       echo "[wrapper] in the bounding set. Set runAsUser: 0 on this container."
     fi
     # Every step below is idempotent, because this script must survive a
@@ -48,9 +48,25 @@ data:
       # `|| true` on each: the address may already be assigned and the link may
       # already be up from the previous container.
       ip addr add {{ $gw }}/{{ (splitList "/" $subnet) | last }} dev {{ $tun }} 2>/dev/null || true
-      sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+      # #2529: written through /proc/sys, not sysctl (the image has no procps,
+      # so `sysctl -w ... || true` failed silently and forwarding stayed off on
+      # a cluster whose pod netns starts with it off). Read back; a mismatch is
+      # fatal: a UPF that cannot forward must not report Ready.
+      set_proc_sys() {
+        echo "$2" > "/proc/sys/$1" 2>/dev/null || true
+        got="$(cat "/proc/sys/$1" 2>/dev/null || true)"
+        if [ "${got}" != "$2" ]; then
+          echo "[wrapper] FATAL: /proc/sys/$1 reads '${got}' after writing $2." >&2
+          echo "[wrapper] Needs uid 0 and a writable /proc/sys (privileged: true)." >&2
+          exit 1
+        fi
+      }
+      # A kernel without IPv6 has no /proc/sys/net/ipv6: IPv6 is already off.
+      if [ -d /proc/sys/net/ipv6 ]; then
+        set_proc_sys net/ipv6/conf/all/disable_ipv6 1
+      fi
       ip link set {{ $tun }} up
-      sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+      set_proc_sys net/ipv4/ip_forward 1
       # -C before -A to avoid appending a duplicate MASQUERADE on a container
       # restart (the pod netns, and so the nat table, survives one). Not a
       # flush: POSTROUTING is shared with kube-proxy's chains.

@@ -628,6 +628,14 @@ jobs:
           refuse 'udm.durableState.enabled with udm.replicas > 1' --set udm.replicas=2
           refuse 'accessMode must be ReadWriteOnce' \
             --set udm.durableState.persistence.accessMode=ReadWriteMany
+      - name: UPF wrapper sets forwarding through /proc/sys (#2529)
+        # The image has no sysctl: wrapper.sh writes /proc/sys, reads it back
+        # and refuses to start the UPF on a mismatch. Run on the k8s manifest
+        # (every deploy-eks.sh profile, kind) and on the Helm chart's render.
+        run: |
+          set -euo pipefail
+          helm template t deploy/helm/nextgcore --set global.siteId=ci > "$RUNNER_TEMP/upf-wrapper.yaml"
+          k8s/test-upf-wrapper.sh k8s/manifests/upf.yaml "$RUNNER_TEMP/upf-wrapper.yaml"
 
   observability:
     # #1334: a Prometheus rule or Grafana panel on a series no NF exports never
