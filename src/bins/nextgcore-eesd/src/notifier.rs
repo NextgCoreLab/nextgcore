@@ -121,6 +121,91 @@ impl NotifyMeta {
 /// notification with [`NotifyMeta`], i.e. an `EasDiscoveryNotification`.
 pub const NOTIFY_SEQ_HEADER: &str = "x-nextg-notify-seq";
 
+/// #2551: the tail every delivery-attempt outcome line ends in:
+/// `<ids> status=<status> attempt=<attempt>/<max> dest=<dest>`, where `<ids>`
+/// is [`ids_of`] (empty for a kind without [`NotifyMeta`]), `status` the HTTP
+/// code or `error` for a transport error, and `dest` the callback URI already
+/// passed through `redact_last_segment`. One shape for all four outcomes, so a
+/// log reader matches them with one pattern.
+fn attempt_fields(
+    meta: Option<&NotifyMeta>,
+    status: &str,
+    attempt: u32,
+    max: u32,
+    dest: &str,
+) -> String {
+    format!(
+        "{} status={status} attempt={attempt}/{max} dest={dest}",
+        ids_of(meta)
+    )
+}
+
+/// #2551: the level of a delivered or retried attempt's line: INFO for an EAS
+/// availability notification (a discovery item that is never coalesced),
+/// DEBUG for coalesced dynamic information and every other kind.
+fn attempt_level(meta: Option<&NotifyMeta>) -> log::Level {
+    match meta {
+        Some(m) if !m.coalesce => log::Level::Info,
+        _ => log::Level::Debug,
+    }
+}
+
+/// #2551: what one delivery attempt's result means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptNext {
+    /// The subscriber took it (204, or a lenient 200).
+    Delivered,
+    /// It failed and the budget allows another attempt.
+    Retry,
+    /// It failed on the last attempt: dropped.
+    GiveUp,
+}
+
+/// #2551: the outcome of attempt `attempt` of `max`, with the level and text
+/// of its one log line. `result` is the HTTP status, or the transport error's
+/// text. Every line ends in [`attempt_fields`]; `dest` must already be
+/// redacted.
+fn attempt_outcome(
+    kind: &str,
+    meta: Option<&NotifyMeta>,
+    result: Result<u16, &str>,
+    attempt: u32,
+    max: u32,
+    dest: &str,
+) -> (AttemptNext, log::Level, String) {
+    let status = match result {
+        Ok(code) => code.to_string(),
+        Err(_) => "error".to_string(),
+    };
+    let fields = attempt_fields(meta, &status, attempt, max, dest);
+    match result {
+        Ok(204) => (
+            AttemptNext::Delivered,
+            attempt_level(meta),
+            format!("EES notifier delivered {kind}{fields}"),
+        ),
+        Ok(200) => (
+            AttemptNext::Delivered,
+            log::Level::Warn,
+            format!("EES notifier delivered {kind}{fields} (200; spec expects 204, accepted)"),
+        ),
+        _ if attempt >= max => {
+            let line = match result {
+                Err(e) => {
+                    format!("EES notifier giving up on {kind}{fields} (transport error: {e})")
+                }
+                Ok(_) => format!("EES notifier giving up on {kind}{fields}"),
+            };
+            (AttemptNext::GiveUp, log::Level::Error, line)
+        }
+        _ => (
+            AttemptNext::Retry,
+            attempt_level(meta),
+            format!("EES notifier attempt failed {kind}{fields}; retrying"),
+        ),
+    }
+}
+
 /// The ids of `meta` for a log line, or nothing.
 fn ids_of(meta: Option<&NotifyMeta>) -> String {
     meta.map(NotifyMeta::ids).unwrap_or_default()
@@ -435,13 +520,10 @@ async fn deliver(
         kind,
         meta,
     } = item;
-    let ids = ids_of(meta.as_ref());
+    let dest = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri);
 
     let Some((scheme, host, port, path)) = parse_callback_uri(&callback_uri) else {
-        log::error!(
-            "EES notifier: unparseable callback URI {callback_uri:?} for {kind}; dropping",
-            callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-        );
+        log::error!("EES notifier: unparseable callback URI {dest:?} for {kind}; dropping");
         dropped.fetch_add(1, Ordering::SeqCst);
         return true;
     };
@@ -463,52 +545,22 @@ async fn deliver(
         if let Some(m) = &meta {
             request = request.with_header(NOTIFY_SEQ_HEADER, m.seq.to_string());
         }
-        match client.send_request(request).await {
-            Ok(resp) if resp.status == 204 => {
-                // #2541: an EAS availability notification's delivery is logged
-                // at INFO with the ids its enqueue line carries; every other
-                // kind (and coalesced dynamic information) stays at DEBUG.
-                let level = match &meta {
-                    Some(m) if !m.coalesce => log::Level::Info,
-                    _ => log::Level::Debug,
-                };
-                log::log!(
-                    level,
-                    "EES notifier delivered {kind}{ids} to {callback_uri} (204, attempt {attempt})",
-                    callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-                );
-                return true;
+        let resp = client.send_request(request).await;
+        let error_text = resp.as_ref().err().map(|e| e.to_string());
+        let result = match (&resp, &error_text) {
+            (Ok(r), _) => Ok(r.status),
+            (Err(_), text) => Err(text.as_deref().unwrap_or_default()),
+        };
+        let (next, level, line) = attempt_outcome(kind, meta.as_ref(), result, attempt, max, &dest);
+        log::log!(level, "{line}");
+        match next {
+            AttemptNext::Delivered => return true,
+            AttemptNext::GiveUp => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
             }
-            Ok(resp) if resp.status == 200 => {
-                log::warn!(
-                    "EES notifier: {kind}{ids} to {callback_uri} answered 200 (spec expects 204); accepting", callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-                );
-                return true;
-            }
-            Ok(resp) => {
-                if attempt >= max {
-                    log::error!(
-                        "EES notifier: giving up on {kind}{ids} to {callback_uri} after {attempt} attempt(s) \
-                         (last status {})",
-                        resp.status, callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-                    );
-                    dropped.fetch_add(1, Ordering::SeqCst);
-                    return false;
-                }
-                if let Some(d) = retry_delay(config, Some(&resp)) {
-                    tokio::time::sleep(d).await;
-                }
-            }
-            Err(e) => {
-                if attempt >= max {
-                    log::error!(
-                        "EES notifier: giving up on {kind}{ids} to {callback_uri} after {attempt} attempt(s) \
-                         (transport error: {e})", callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-                    );
-                    dropped.fetch_add(1, Ordering::SeqCst);
-                    return false;
-                }
-                if let Some(d) = retry_delay(config, None) {
+            AttemptNext::Retry => {
+                if let Some(d) = retry_delay(config, resp.as_ref().ok()) {
                     tokio::time::sleep(d).await;
                 }
             }
@@ -1241,6 +1293,79 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 5);
         assert_eq!(n.dropped_count(), 1, "only the one sent while it was down");
         let _ = server.stop().await;
+    }
+
+    fn meta(seq: u64, coalesce: bool) -> NotifyMeta {
+        NotifyMeta {
+            sub_id: "s1".into(),
+            seq,
+            eas_id: "eas1".into(),
+            coalesce,
+        }
+    }
+
+    /// #2551: one field tail, in one order, for every outcome.
+    #[test]
+    fn test_attempt_fields_shape() {
+        let dest = "http://h:1/cb/<redacted>";
+        assert_eq!(
+            attempt_fields(Some(&meta(7, false)), "503", 1, 3, dest),
+            " subId=s1 seq=7 status=503 attempt=1/3 dest=http://h:1/cb/<redacted>"
+        );
+        assert_eq!(
+            attempt_fields(None, "error", 3, 3, dest),
+            " status=error attempt=3/3 dest=http://h:1/cb/<redacted>"
+        );
+    }
+
+    /// #2551: every attempt result, its outcome, level and line.
+    #[test]
+    fn test_attempt_outcome_table() {
+        use log::Level::{Debug, Error, Info, Warn};
+        let k = "EasDiscoveryNotification";
+        let d = "http://h:1/cb/<redacted>";
+        let avail = meta(7, false);
+        let dyn_info = meta(8, true);
+        let tail = |seq: u64, st: &str, a: u32| {
+            format!(" subId=s1 seq={seq} status={st} attempt={a}/3 dest={d}")
+        };
+        let cases: Vec<(Option<&NotifyMeta>, Result<u16, &str>, u32, AttemptNext, log::Level, String)> = vec![
+            (Some(&avail), Ok(204), 1, AttemptNext::Delivered, Info,
+             format!("EES notifier delivered {k}{}", tail(7, "204", 1))),
+            (Some(&dyn_info), Ok(204), 2, AttemptNext::Delivered, Debug,
+             format!("EES notifier delivered {k}{}", tail(8, "204", 2))),
+            (Some(&avail), Ok(200), 1, AttemptNext::Delivered, Warn,
+             format!("EES notifier delivered {k}{} (200; spec expects 204, accepted)", tail(7, "200", 1))),
+            (Some(&avail), Ok(503), 1, AttemptNext::Retry, Info,
+             format!("EES notifier attempt failed {k}{}; retrying", tail(7, "503", 1))),
+            (Some(&dyn_info), Ok(404), 2, AttemptNext::Retry, Debug,
+             format!("EES notifier attempt failed {k}{}; retrying", tail(8, "404", 2))),
+            (Some(&avail), Err("connection refused"), 2, AttemptNext::Retry, Info,
+             format!("EES notifier attempt failed {k}{}; retrying", tail(7, "error", 2))),
+            (Some(&avail), Ok(503), 3, AttemptNext::GiveUp, Error,
+             format!("EES notifier giving up on {k}{}", tail(7, "503", 3))),
+            (Some(&avail), Err("connection refused"), 3, AttemptNext::GiveUp, Error,
+             format!("EES notifier giving up on {k}{} (transport error: connection refused)", tail(7, "error", 3))),
+            (None, Ok(503), 1, AttemptNext::Retry, Debug,
+             format!("EES notifier attempt failed ACRInfoNotification status=503 attempt=1/3 dest={d}; retrying")),
+        ];
+        for (m, result, attempt, next, level, line) in cases {
+            let kind = if m.is_some() {
+                k
+            } else {
+                "ACRInfoNotification"
+            };
+            assert_eq!(
+                attempt_outcome(kind, m, result, attempt, 3, d),
+                (next, level, line),
+                "{result:?} attempt {attempt}"
+            );
+        }
+        // A budget of one: the only failure gives up, never retries.
+        assert_eq!(
+            attempt_outcome(k, Some(&avail), Ok(503), 1, 1, d).0,
+            AttemptNext::GiveUp
+        );
     }
 
     /// #2547: a discovery notification carries its `seq` in
