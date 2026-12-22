@@ -1,0 +1,19 @@
+{
+  "sene_id": "east",
+  "state": "IDLE",
+  "senf": null,
+  "setups": 2,
+  "last_setup_ms": 1797931203529,
+  "report_period_ms": 1000,
+  "reports_sent": 308,
+  "reports_failed": 13,
+  "periods_skipped": 0,
+  "consent_denied": 0,
+  "detections_cut": 0,
+  "dropped_beyond_range": 0,
+  "doppler_omitted": 0,
+  "max_detections": 64,
+  "last_error": "report: 409 SETUP_REQUIRED; setting up again",
+  "d442a_bias_dropped": 0,
+  "hints_ignored": 0
+}

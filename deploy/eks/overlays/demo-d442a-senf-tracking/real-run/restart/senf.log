@@ -1,0 +1,7 @@
+2026-12-22T09:16:04.999854341Z [2026-12-22T09:16:04.999Z INFO  nextgcore_senfd] SENF started with no track state mode=Honest origin=set
+2026-12-22T09:19:49.593851375Z [2026-12-22T09:19:49.593Z INFO  nextgcore_senfd] Received shutdown signal
+2026-12-22T09:19:49.704554347Z [2026-12-22T09:19:49.704Z INFO  nextgcore_senfd] SENF shutdown complete
+2026-12-22T09:19:50.248729177Z [2026-12-22T09:19:50.248Z INFO  nextgcore_senfd] SENF started with no track state mode=Honest origin=set
+2026-12-22T09:19:50.248729177Z [2026-12-22T09:19:50.248Z INFO  nextgcore_senfd::capture] SEN2 capture to /var/lib/nextgcore/sen2.jsonl (at most 2 files of 50000000 bytes)
+2026-12-22T09:19:50.330656385Z [2026-12-22T09:19:50.330Z INFO  nextgcore_senfd::nrf] SENF registered with NRF (nfType SENF, id=6b1d7e3c-0000-4000-8000-00000000442a)
+2026-12-22T09:20:02.040392281Z [2026-12-22T09:20:02.040Z INFO  nextgcore_senfd::refusals] SEN2 refused 1 request(s) with SETUP_REQUIRED since the last summary (latest: no SEN2 session for seneId west)
