@@ -1,5 +1,6 @@
-//! nextgsim#472 P2a: the d443b Act 1 trigger. Every test that installs a plan
-//! holds [`lock_for_test`] and leaves the plan uninstalled.
+//! nextgsim#472: the d443b Act 1 triggers, by discovery miss (P2a) and by
+//! discovery subscription (P2b). Every test that installs a plan holds
+//! [`lock_for_test`] and leaves the plan uninstalled.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -186,12 +187,14 @@ fn config_parses_and_refuses_what_it_does_not_know() {
 }
 
 #[test]
-fn lifecycle_sub_is_refused_naming_p2b() {
-    assert_eq!(Mode::parse("lifecycle"), Ok(Mode::Lifecycle));
-    assert_eq!(Mode::parse("control"), Ok(Mode::Control));
-    let e = Mode::parse("lifecycle-sub").unwrap_err();
-    assert_eq!(e, LIFECYCLE_SUB_REFUSAL);
-    assert!(e.contains("P2b"), "{e}");
+fn every_declared_mode_parses_and_only_control_does_not_trigger() {
+    for m in MODES {
+        let mode = Mode::parse(m).unwrap();
+        assert_eq!(mode.label(), *m);
+        assert_eq!(mode.triggers(), *m != "control", "{m}");
+    }
+    assert_eq!(Mode::parse("lifecycle-sub"), Ok(Mode::LifecycleSub));
+    assert!(Mode::parse("sub").unwrap_err().contains("unknown mode"));
 }
 
 /// The team lead's test: discovery offers 0x1|0x8 with the demo active in
@@ -214,6 +217,12 @@ fn discovery_negotiates_edge_app_2_only_with_the_demo_in_lifecycle() {
         assert_eq!(discovery_supported_features(), 0x1);
         assert_eq!(neg("8").as_deref(), Some("0"));
     }
+    {
+        // P2b: the subscription mode offers EdgeApp_2 on subscriptions only.
+        let _p = with_plan(Mode::LifecycleSub, &dir, SHORT);
+        assert_eq!(discovery_supported_features(), 0x1);
+        assert_eq!(neg("8").as_deref(), Some("0"));
+    }
     let _g = lock_for_test();
     assert_eq!(discovery_supported_features(), 0x1);
     assert_eq!(neg("8").as_deref(), Some("0"));
@@ -224,7 +233,7 @@ fn discovery_negotiates_edge_app_2_only_with_the_demo_in_lifecycle() {
 /// other row is the plain 204 (`None`), counted by why.
 #[tokio::test]
 async fn trigger_truth_table() {
-    for mode in [Mode::Lifecycle, Mode::Control] {
+    for mode in [Mode::Lifecycle, Mode::LifecycleSub, Mode::Control] {
         for supp in ["8", "1"] {
             for flag in [None, Some(false), Some(true)] {
                 for named in [true, false] {
@@ -239,7 +248,7 @@ async fn trigger_truth_table() {
                         None
                     } else if mode == Mode::Control {
                         Some(Outcome::Control)
-                    } else if supp != "8" {
+                    } else if supp != "8" || mode != Mode::Lifecycle {
                         Some(Outcome::NoSuppFeat)
                     } else if flag != Some(true) {
                         Some(Outcome::NotTriggered)
@@ -506,8 +515,20 @@ fn write_new_never_overwrites() {
 #[test]
 fn the_lines_carry_seq_and_never_a_nonce() {
     assert_eq!(
-        trigger_line("eas-ar", 7),
+        trigger_line("eas-ar", 7, REASON_MISS),
         r#"EES-INST trigger easId="eas-ar" reason=discovery-miss seq=7"#
+    );
+    assert_eq!(
+        trigger_line("eas-ar", 7, REASON_SUBSCRIPTION),
+        r#"EES-INST trigger easId="eas-ar" reason=subscription seq=7"#
+    );
+    assert_eq!(
+        sub_outcome_line(SubOutcome::Ready, "eas-ar", 7, "s-1", 812),
+        r#"EES-INST outcome=ready easId="eas-ar" seq=7 subId=s-1 waited_ms=812"#
+    );
+    assert_eq!(
+        filter_miss_line("eas-ar", 7, "s-1", "respTime"),
+        r#"EES-INST filter-miss easId="eas-ar" seq=7 subId=s-1 failed=respTime"#
     );
     assert_eq!(
         outcome_line(Outcome::Timeout, "eas-ar", 7, 15001),
@@ -568,4 +589,331 @@ fn prepare_spool_creates_0700_and_refuses_a_loose_one() {
     assert!(prepare_spool(&link)
         .unwrap_err()
         .contains("must be a directory"));
+}
+
+// ---- P2b: the subscription trigger ------------------------------------------
+
+fn sub_count(o: SubOutcome) -> u64 {
+    SUBSCRIPTION.get(&[o.label()])
+}
+
+fn pending_subs() -> usize {
+    plan().map_or(0, |p| {
+        p.slots.iter().map(|s| lock(s).pending_subs.len()).sum()
+    })
+}
+
+/// A fresh subscription id per call, so the counters of parallel tests in
+/// other modules never meet these.
+fn sub_id() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!("sub-test-{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// `on_subscription_created` with EdgeApp_2, the flag, and nothing available.
+fn subscribe(id: &str, f: &EasDiscoveryFilter) -> Option<SubStart> {
+    on_subscription_created(id, Some(f), Some("8"), Some(true), || false)
+}
+
+fn eas(eas_id: &str, ac_ids: &[&str], max_resp_time_ms: Option<u32>) -> EasProfile {
+    let mut v = serde_json::json!({ "easId": eas_id, "endPt": { "fqdn": "x.example.com" } });
+    if !ac_ids.is_empty() {
+        v["acIds"] = serde_json::json!(ac_ids);
+    }
+    if let Some(ms) = max_resp_time_ms {
+        v["svcKpi"] = serde_json::json!({ "maxRespTime": ms });
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+/// The subscription mode only: discovery offers 0x1 there, subscriptions
+/// 0x9; in `lifecycle` subscriptions stay at 0x1.
+#[test]
+fn subscriptions_negotiate_edge_app_2_only_in_lifecycle_sub() {
+    use crate::types::negotiate_supp_feat_with;
+    let neg = |r: &str| negotiate_supp_feat_with(Some(r), subscription_supported_features());
+    let dir = spool();
+    {
+        let _p = with_plan(Mode::LifecycleSub, &dir, SHORT);
+        assert_eq!(subscription_supported_features(), 0x9);
+        assert_eq!(neg("8").as_deref(), Some("8"));
+    }
+    for mode in [Mode::Lifecycle, Mode::Control] {
+        let _p = with_plan(mode, &dir, SHORT);
+        assert_eq!(subscription_supported_features(), 0x1, "{mode:?}");
+        assert_eq!(neg("8").as_deref(), Some("0"), "{mode:?}");
+    }
+    let _g = lock_for_test();
+    assert_eq!(subscription_supported_features(), 0x1);
+}
+
+/// Exactly one row of mode x EdgeApp_2 x flag x named x available writes a
+/// file; every other row ends at once, counted by why, or is not looked at.
+#[tokio::test]
+async fn subscription_truth_table() {
+    for mode in [Mode::LifecycleSub, Mode::Lifecycle, Mode::Control] {
+        for supp in ["8", "1"] {
+            for flag in [None, Some(false), Some(true)] {
+                for named in [true, false] {
+                    for avail in [false, true] {
+                        let dir = spool();
+                        let _p = with_plan(mode, &dir, SHORT);
+                        let f = if named {
+                            filter("ac-ar", "eas-ar", Some("100"))
+                        } else {
+                            filter("ac-ar", "eas-other", None)
+                        };
+                        let why = if !named {
+                            None
+                        } else if mode == Mode::Control {
+                            Some(SubOutcome::Control)
+                        } else if supp != "8" || mode != Mode::LifecycleSub {
+                            Some(SubOutcome::NoSuppFeat)
+                        } else if flag != Some(true) {
+                            Some(SubOutcome::NotTriggered)
+                        } else if avail {
+                            Some(SubOutcome::Available)
+                        } else {
+                            None
+                        };
+                        let before = why.map(sub_count);
+                        let id = sub_id();
+                        let got =
+                            on_subscription_created(&id, Some(&f), Some(supp), flag, || avail);
+                        let row = format!(
+                            "{mode:?} supp={supp} flag={flag:?} named={named} avail={avail}"
+                        );
+                        let triggers = mode == Mode::LifecycleSub
+                            && supp == "8"
+                            && flag == Some(true)
+                            && named
+                            && !avail;
+                        assert_eq!(spool_files(&dir).len(), usize::from(triggers), "{row}");
+                        assert_eq!(
+                            matches!(got, Some(SubStart::Triggered(_))),
+                            triggers,
+                            "{row}"
+                        );
+                        assert_eq!(got.is_none(), !named, "{row}");
+                        assert_eq!(pending_subs(), usize::from(triggers), "{row}");
+                        if let (Some(o), Some(b)) = (why, before) {
+                            assert_eq!(got, Some(SubStart::Ended(o)), "{row}");
+                            assert_eq!(sub_count(o), b + 1, "{row}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The trigger, then the registration's notification: `easInstInfos`
+/// INSTANTIATED once, to that subscription only, counted `ready`.
+#[tokio::test]
+async fn a_triggered_subscription_hears_instantiated_once() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let id = sub_id();
+    let Some(SubStart::Triggered(seq)) = subscribe(&id, &filter("ac-ar", "eas-ar", Some("100")))
+    else {
+        panic!("no trigger");
+    };
+    let files = spool_files(&dir);
+    assert_eq!(files.len(), 1);
+    assert!(files[0]
+        .1
+        .starts_with(&format!("seq={seq} easId=eas-ar reqComp=100 ts=")));
+    assert_eq!(inst_infos_for("another-sub", "eas-ar"), None);
+    assert_eq!(inst_infos_for(&id, "eas-other"), None);
+    let before = sub_count(SubOutcome::Ready);
+    let infos = inst_infos_for(&id, "eas-ar").expect("pending");
+    assert_eq!(
+        serde_json::to_string(&infos).unwrap(),
+        r#"{"eas-ar":{"easId":"eas-ar","status":"INSTANTIATED"}}"#
+    );
+    assert_eq!(sub_count(SubOutcome::Ready), before + 1);
+    assert_eq!(inst_infos_for(&id, "eas-ar"), None, "once");
+    assert_eq!(pending_subs(), 0);
+}
+
+/// A request miss and a subscription join each other's trigger: one file.
+#[tokio::test]
+async fn a_miss_and_a_subscription_share_one_trigger() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let f = filter("ac-ar", "eas-ar", None);
+    let a = sub_id();
+    let Some(SubStart::Triggered(seq)) = subscribe(&a, &f) else {
+        panic!("no trigger");
+    };
+    let b = sub_id();
+    assert_eq!(subscribe(&b, &f), Some(SubStart::Joined(seq)));
+    assert_eq!(spool_files(&dir).len(), 1);
+    assert_eq!(pending_subs(), 2);
+    // Both are told on the one registration.
+    on_registered("eas-ar");
+    assert!(inst_infos_for(&a, "eas-ar").is_some());
+    assert!(inst_infos_for(&b, "eas-ar").is_some());
+    assert_eq!(spool_files(&dir).len(), 1);
+}
+
+/// The reverse order: a subscription made while a miss's trigger is in
+/// progress joins it (the in-progress state is shared with P2a).
+#[tokio::test]
+async fn a_subscription_joins_a_trigger_in_progress() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let slot = &plan().unwrap().slots[0];
+    lock(slot).in_progress = Some(InProgress {
+        seq: 4242,
+        until: Instant::now() + Duration::from_secs(10),
+    });
+    let id = sub_id();
+    assert_eq!(
+        subscribe(&id, &filter("ac-ar", "eas-ar", None)),
+        Some(SubStart::Joined(4242))
+    );
+    assert!(spool_files(&dir).is_empty());
+}
+
+/// The team lead's injected race: the EAS registers (and its notification
+/// takes the pending entry) between the lookup and the trigger. Nothing is
+/// written, and the subscription ends `ready` exactly once.
+#[tokio::test]
+async fn a_registration_between_the_lookup_and_the_trigger_writes_nothing() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let id = sub_id();
+    let before = sub_count(SubOutcome::Ready);
+    let got = on_subscription_created(
+        &id,
+        Some(&filter("ac-ar", "eas-ar", None)),
+        Some("8"),
+        Some(true),
+        || {
+            // The lookup saw nothing; then the registration's notification
+            // build runs.
+            on_registered("eas-ar");
+            assert!(inst_infos_for(&id, "eas-ar").is_some());
+            false
+        },
+    );
+    assert_eq!(got, Some(SubStart::Raced));
+    assert!(spool_files(&dir).is_empty());
+    assert_eq!(sub_count(SubOutcome::Ready), before + 1);
+    assert_eq!(pending_subs(), 0);
+}
+
+#[tokio::test]
+async fn an_unanswered_subscription_times_out_after_wait() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, SHORT);
+    let id = sub_id();
+    let before = sub_count(SubOutcome::Timeout);
+    assert!(matches!(
+        subscribe(&id, &filter("ac-ar", "eas-ar", None)),
+        Some(SubStart::Triggered(_))
+    ));
+    assert_eq!(pending_subs(), 1);
+    tokio::time::sleep(SHORT / 2).await;
+    assert_eq!(pending_subs(), 1, "not before wait");
+    tokio::time::sleep(SHORT * 3).await;
+    assert_eq!(pending_subs(), 0);
+    assert_eq!(sub_count(SubOutcome::Timeout), before + 1);
+    assert_eq!(inst_infos_for(&id, "eas-ar"), None);
+}
+
+#[tokio::test]
+async fn a_deleted_subscription_is_cancelled_and_never_told() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let id = sub_id();
+    subscribe(&id, &filter("ac-ar", "eas-ar", None));
+    let before = sub_count(SubOutcome::Cancelled);
+    forget_subscription(&id);
+    assert_eq!(sub_count(SubOutcome::Cancelled), before + 1);
+    forget_subscription(&id);
+    assert_eq!(sub_count(SubOutcome::Cancelled), before + 1, "once");
+    assert_eq!(inst_infos_for(&id, "eas-ar"), None);
+}
+
+#[tokio::test]
+async fn the_33rd_pending_subscription_is_busy() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let f = filter("ac-ar", "eas-ar", None);
+    for _ in 0..WAITER_CAP {
+        assert!(subscribe(&sub_id(), &f).is_some());
+    }
+    let before = sub_count(SubOutcome::Busy);
+    assert_eq!(
+        subscribe(&sub_id(), &f),
+        Some(SubStart::Ended(SubOutcome::Busy))
+    );
+    assert_eq!(sub_count(SubOutcome::Busy), before + 1);
+    assert_eq!(pending_subs(), WAITER_CAP);
+    assert_eq!(spool_files(&dir).len(), 1);
+    assert!(render_metrics().contains(&format!("eees_d443b_pending_subscriptions {WAITER_CAP}\n")));
+}
+
+#[tokio::test]
+async fn a_spool_error_ends_the_subscription_and_leaves_nothing_pending() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let before = sub_count(SubOutcome::SpoolError);
+    assert_eq!(
+        subscribe(&sub_id(), &filter("ac-ar", "eas-ar", None)),
+        Some(SubStart::Ended(SubOutcome::SpoolError))
+    );
+    assert_eq!(sub_count(SubOutcome::SpoolError), before + 1);
+    assert_eq!(pending_subs(), 0);
+    let slot = &plan().unwrap().slots[0];
+    assert!(
+        lock(slot).in_progress.is_none(),
+        "a failed trigger is not in progress"
+    );
+}
+
+/// Which check refused the awaited EAS, for the `filter-miss` line.
+#[test]
+fn the_filter_miss_reason_names_the_failed_check() {
+    let kpi = |resp_time: u32| -> EasDiscoveryFilter {
+        serde_json::from_value(serde_json::json!({
+            "acChars": [{ "acProf": { "acId": "ac-ar", "eass": [
+                { "easId": "eas-ar", "minimumReqSvcKPIs": { "respTime": resp_time } }
+            ] } }]
+        }))
+        .unwrap()
+    };
+    // 9000 ms advertised against 8 s asked.
+    assert_eq!(
+        filter_miss_reason(Some(&kpi(8)), &eas("eas-ar", &[], Some(9000))),
+        "respTime"
+    );
+    assert_eq!(
+        filter_miss_reason(Some(&kpi(8)), &eas("eas-ar", &["ac-other"], Some(10))),
+        "acId"
+    );
+    assert_eq!(
+        filter_miss_reason(Some(&kpi(10)), &eas("eas-ar", &["ac-ar"], Some(9000))),
+        "filter"
+    );
+    assert_eq!(
+        filter_miss_reason(None, &eas("eas-ar", &[], None)),
+        "filter"
+    );
+}
+
+/// The line is logged only for a subscription pending on that EAS.
+#[tokio::test]
+async fn on_filter_miss_looks_only_at_a_pending_subscription() {
+    let dir = spool();
+    let _p = with_plan(Mode::LifecycleSub, &dir, Duration::from_secs(5));
+    let id = sub_id();
+    subscribe(&id, &filter("ac-ar", "eas-ar", None));
+    // Neither ends nor changes the pending entry.
+    on_filter_miss(&id, &eas("eas-ar", &["ac-other"], None), None);
+    on_filter_miss("not-pending", &eas("eas-ar", &[], None), None);
+    assert_eq!(pending_subs(), 1);
 }

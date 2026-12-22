@@ -1,5 +1,6 @@
-//! nextgsim#472 (demo d443b-eas-lifecycle), Act 1, first slice (P2a): EAS
-//! instantiation triggered by a discovery miss.
+//! nextgsim#472 (demo d443b-eas-lifecycle), Act 1: EAS instantiation
+//! triggered by a discovery miss (P2a, mode `lifecycle`) or by a discovery
+//! subscription (P2b, mode `lifecycle-sub`).
 //!
 //! TS 24.558 §5.3.2.2.2 e) 1) (`24558-k00.txt:1623-1633`): with EdgeApp_2
 //! supported and `easIntTrigSup` true, the EES may trigger the ECSP to
@@ -24,8 +25,29 @@
 //!   `easInstInfos` INSTANTIABLE and no `discoveredEas`.
 //! - **Otherwise** (the flag absent or false, no EdgeApp_2, mode `control`, no
 //!   instantiable entry named): the plain 204 of a miss, as with the demo off.
-//! - Mode `lifecycle-sub` (the subscription trigger) is P2b and is refused at
-//!   start-up.
+//!
+//! **The subscription trigger** (P2b; TS 24.558 §5.3.2.3.2 d) 1),
+//! `24558-k00.txt:1727-1732`; TS 23.558 `23558-k20.txt:16763-16774`):
+//!
+//! - **When.** Mode `lifecycle-sub`, a discovery subscription *create* with
+//!   EdgeApp_2 negotiated (offered on subscriptions only in this mode, while
+//!   discovery requests stay at `0x1`), `easIntTrigSup: true`, its filter
+//!   naming an instantiable entry as above, and no registered EAS matching the
+//!   filter. PUT and PATCH never trigger: the update procedure has no such step.
+//! - **What.** The subscription becomes *pending* on the entry. It joins a
+//!   trigger in progress (`EES-INST join ...`), else writes the spool file as
+//!   above with `reason=subscription`. The 201 is the usual one.
+//! - **End.** The first enabled notification of that EAS to the subscription
+//!   carries `easInstInfos{<easId>: INSTANTIATED}` and ends it `ready`;
+//!   otherwise it ends `timeout` after `wait_ms`, or `cancelled` on DELETE. A
+//!   registration of the EAS that the filter refuses is logged with the check
+//!   that failed (`EES-INST filter-miss ...`).
+//!
+//! **Lock order.** A slot's mutex is the innermost lock. The notification
+//! build calls [`on_filter_miss`] and [`inst_infos_for`] under the
+//! `disc_subscriptions` read lock, so that order is `disc_subscriptions`, then
+//! the slot. Nothing here takes an `EesContext` lock while holding a slot: the
+//! `lookup` closures run between slot sections, never inside one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,15 +58,14 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::types::{
-    DiscoveredEas, EasDiscoveryFilter, EasDiscoveryResp, EasInstantiationInfo, INSTANTIABLE,
-    INSTANTIATED,
+    DiscoveredEas, EasDiscoveryFilter, EasDiscoveryResp, EasInstantiationInfo, EasProfile,
+    INSTANTIABLE, INSTANTIATED,
 };
 
 /// The demo's key under `demo:`.
 pub const DEMO_KEY: &str = "d443b-eas-lifecycle";
-/// `lifecycle` (Act 1 by discovery request), `lifecycle-sub` (by
-/// subscription, P2b: refused at start-up in this build) and `control` (the
-/// baseline: discovery as with the demo off).
+/// `lifecycle` (Act 1 by discovery request), `lifecycle-sub` (by discovery
+/// subscription) and `control` (the baseline: discovery as with the demo off).
 pub const MODES: &[&str] = &["lifecycle", "lifecycle-sub", "control"];
 
 /// What this binary registers under the `demo-d443b-eas-lifecycle` feature.
@@ -55,11 +76,8 @@ pub const DEMO_SPEC: nextgcore_demo::DemoSpec = nextgcore_demo::DemoSpec {
     requires: &[],
 };
 
-/// The start-up refusal of mode `lifecycle-sub`.
-pub const LIFECYCLE_SUB_REFUSAL: &str = "demo d443b-eas-lifecycle: mode lifecycle-sub needs the \
-     subscription trigger (nextgsim#472 P2b), not in this build";
-
 /// Waiters held at once per instantiable EAS; one more is answered at once.
+/// Pending subscriptions per instantiable EAS are capped at the same number.
 pub const WAITER_CAP: usize = 32;
 /// `ees.eas_instantiation.instantiable` entries at most.
 const MAX_ENTRIES: usize = 8;
@@ -71,19 +89,32 @@ const DEFAULT_SPOOL_DIR: &str = "/run/d443b/spool";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Lifecycle,
+    LifecycleSub,
     Control,
 }
 
 impl Mode {
-    /// The mode named `s`; `lifecycle-sub` is refused with
-    /// [`LIFECYCLE_SUB_REFUSAL`].
+    /// The mode named `s`.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "lifecycle" => Ok(Self::Lifecycle),
+            "lifecycle-sub" => Ok(Self::LifecycleSub),
             "control" => Ok(Self::Control),
-            "lifecycle-sub" => Err(LIFECYCLE_SUB_REFUSAL.to_string()),
             other => Err(format!("demo {DEMO_KEY}: unknown mode {other:?}")),
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lifecycle => "lifecycle",
+            Self::LifecycleSub => "lifecycle-sub",
+            Self::Control => "control",
+        }
+    }
+
+    /// Whether this mode writes trigger files (and so needs the spool).
+    pub fn triggers(self) -> bool {
+        self != Self::Control
     }
 }
 
@@ -278,10 +309,19 @@ struct InProgress {
     until: Instant,
 }
 
+/// A subscription waiting for its EAS (P2b).
+#[derive(Debug, Clone, Copy)]
+struct PendingSub {
+    seq: u64,
+    started: Instant,
+}
+
 #[derive(Debug, Default)]
 struct SlotState {
     in_progress: Option<InProgress>,
     waiters: usize,
+    /// By `subscriptionId`.
+    pending_subs: BTreeMap<String, PendingSub>,
 }
 
 /// One instantiable EAS's trigger state.
@@ -342,10 +382,7 @@ pub fn install(plan: Option<Plan>) {
             info,
             DEMO_KEY,
             "EES-INST armed mode={} instantiable={ids:?} wait_ms={} spool_dir={}",
-            match p.mode {
-                Mode::Lifecycle => "lifecycle",
-                Mode::Control => "control",
-            },
+            p.mode.label(),
             p.config.wait.as_millis(),
             p.config.spool_dir.display()
         );
@@ -356,9 +393,19 @@ pub fn install(plan: Option<Plan>) {
 /// The `suppFeat` bits discovery offers: [`crate::types::EES_SUPPORTED_FEATURES`],
 /// plus EdgeApp_2 while this demo is active in mode `lifecycle`.
 pub fn discovery_supported_features() -> u64 {
+    supported_features_in(Mode::Lifecycle)
+}
+
+/// The `suppFeat` bits a discovery subscription create or PUT offers: as
+/// [`discovery_supported_features`], with EdgeApp_2 in mode `lifecycle-sub`.
+pub fn subscription_supported_features() -> u64 {
+    supported_features_in(Mode::LifecycleSub)
+}
+
+fn supported_features_in(mode: Mode) -> u64 {
     let base = crate::types::EES_SUPPORTED_FEATURES;
     match plan() {
-        Some(p) if p.mode == Mode::Lifecycle => base | crate::types::EAS_DISCOVERY_EDGE_APP_2,
+        Some(p) if p.mode == mode => base | crate::types::EAS_DISCOVERY_EDGE_APP_2,
         _ => base,
     }
 }
@@ -409,6 +456,56 @@ pub static INSTANTIATION: nextgcore_metrics::nf::CounterFamily =
         &["outcome"],
     );
 
+/// How a discovery subscription the demo looked at ended, the `outcome`
+/// label of [`SUBSCRIPTION`]. One count per subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubOutcome {
+    /// Notified of the EAS with `easInstInfos` INSTANTIATED.
+    Ready,
+    /// `wait_ms` passed with no such notification.
+    Timeout,
+    /// Deleted while pending.
+    Cancelled,
+    /// A registered EAS already matched the filter: nothing to trigger.
+    Available,
+    /// [`WAITER_CAP`] subscriptions already pending on the EAS.
+    Busy,
+    /// The spool file could not be written: nothing was triggered.
+    SpoolError,
+    /// `easIntTrigSup` absent or false.
+    NotTriggered,
+    /// EdgeApp_2 not negotiated (or the mode is `lifecycle`).
+    NoSuppFeat,
+    /// Mode `control`.
+    Control,
+}
+
+impl SubOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::Available => "available",
+            Self::Busy => "busy",
+            Self::SpoolError => "spool-error",
+            Self::NotTriggered => "not-triggered",
+            Self::NoSuppFeat => "no-suppfeat",
+            Self::Control => "control",
+        }
+    }
+}
+
+/// Subscription outcomes.
+pub static SUBSCRIPTION: nextgcore_metrics::nf::CounterFamily =
+    nextgcore_metrics::nf::CounterFamily::new(
+        "eees_d443b_subscription_total",
+        "Discovery subscriptions naming an instantiable EAS by how they ended: ready, timeout \
+         and cancelled after a trigger or join; available, busy, spool-error, not-triggered, \
+         no-suppfeat and control when nothing was awaited (nextgsim#472 demo)",
+        &["outcome"],
+    );
+
 /// The demo's own `/metrics` families.
 pub fn render_metrics() -> String {
     use std::fmt::Write as _;
@@ -427,7 +524,26 @@ pub fn render_metrics() -> String {
             .sum()
     });
     let _ = writeln!(out, "eees_d443b_pending {pending}");
+    SUBSCRIPTION.render(&mut out);
+    nextgcore_metrics::nf::write_header(
+        &mut out,
+        "eees_d443b_pending_subscriptions",
+        "gauge",
+        "Discovery subscriptions waiting for a triggered EAS instantiation (nextgsim#472 demo)",
+    );
+    let pending: usize = plan().map_or(0, |p| {
+        p.slots.iter().map(|s| lock(s).pending_subs.len()).sum()
+    });
+    let _ = writeln!(out, "eees_d443b_pending_subscriptions {pending}");
     out
+}
+
+fn lock(slot: &Slot) -> std::sync::MutexGuard<'_, SlotState> {
+    slot.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn slot_of<'a>(plan: &'a Plan, eas_id: &str) -> Option<&'a Slot> {
+    plan.slots.iter().find(|s| s.entry.eas_id == eas_id)
 }
 
 /// The entry `filter` names, with the `reqComp` its `acProf` asks of it:
@@ -496,7 +612,7 @@ pub async fn on_discovery_miss(
     if plan.mode == Mode::Control {
         return not(Outcome::Control);
     }
-    if !has_edge_app_2(negotiated) {
+    if plan.mode != Mode::Lifecycle || !has_edge_app_2(negotiated) {
         return not(Outcome::NoSuppFeat);
     }
     if eas_int_trig_sup != Some(true) {
@@ -533,8 +649,13 @@ pub async fn on_discovery_miss(
             }
             None => {
                 let seq = TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed);
-                if let Err(why) = trigger(&plan.config.spool_dir, seq, eas_id, req_comp.as_deref())
-                {
+                if let Err(why) = trigger(
+                    &plan.config.spool_dir,
+                    seq,
+                    eas_id,
+                    req_comp.as_deref(),
+                    REASON_MISS,
+                ) {
                     drop(st);
                     nextgcore_demo::demo_log!(
                         warn,
@@ -570,8 +691,19 @@ pub async fn on_discovery_miss(
     answer(outcome, seq, found, started.elapsed())
 }
 
+/// The `reason` of a trigger by a discovery miss.
+pub const REASON_MISS: &str = "discovery-miss";
+/// The `reason` of a trigger by a discovery subscription.
+pub const REASON_SUBSCRIPTION: &str = "subscription";
+
 /// Write the spool file and log the trigger.
-fn trigger(spool_dir: &Path, seq: u64, eas_id: &str, req_comp: Option<&str>) -> Result<(), String> {
+fn trigger(
+    spool_dir: &Path,
+    seq: u64,
+    eas_id: &str,
+    req_comp: Option<&str>,
+    reason: &str,
+) -> Result<(), String> {
     let nonce = mint_nonce()?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -581,13 +713,13 @@ fn trigger(spool_dir: &Path, seq: u64, eas_id: &str, req_comp: Option<&str>) -> 
         spool_line(seq, eas_id, req_comp, ts).as_bytes(),
     )
     .map_err(|e| format!("{:?}", e.kind()))?;
-    nextgcore_demo::demo_log!(info, DEMO_KEY, "{}", trigger_line(eas_id, seq));
+    nextgcore_demo::demo_log!(info, DEMO_KEY, "{}", trigger_line(eas_id, seq, reason));
     Ok(())
 }
 
-/// `EES-INST trigger easId="<id>" reason=discovery-miss seq=<n>`.
-pub fn trigger_line(eas_id: &str, seq: u64) -> String {
-    format!("EES-INST trigger easId={eas_id:?} reason=discovery-miss seq={seq}")
+/// `EES-INST trigger easId="<id>" reason=<discovery-miss|subscription> seq=<n>`.
+pub fn trigger_line(eas_id: &str, seq: u64, reason: &str) -> String {
+    format!("EES-INST trigger easId={eas_id:?} reason={reason} seq={seq}")
 }
 
 /// `EES-INST outcome=<o> easId="<id>" seq=<n> waited_ms=<w>`.
@@ -646,6 +778,274 @@ pub fn on_registered(eas_id: &str) {
             p.seq
         );
         slot.wake.notify_waiters();
+    }
+}
+
+// ---- P2b: the subscription trigger -----------------------------------------
+
+/// What [`on_subscription_created`] did with a subscription it looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubStart {
+    /// Ended at once, counted.
+    Ended(SubOutcome),
+    /// Wrote the spool file for trigger `seq`; pending.
+    Triggered(u64),
+    /// Joined trigger `seq` already in progress; pending.
+    Joined(u64),
+    /// A registration's notification took the pending entry between the
+    /// lookup and the trigger (counted `ready` there): nothing written.
+    Raced,
+}
+
+/// A discovery subscription was created as `sub_id`: trigger or join the
+/// instantiation of the EAS its filter names, or count why not (see the
+/// module docs). `available` says whether a registered EAS already matches
+/// the filter; it is called with no slot held, since it reads the
+/// `EesContext`. `None`: the filter names no instantiable entry, or the demo
+/// is off.
+///
+/// The pending entry is inserted before `available` runs and checked again
+/// before the trigger, so a registration in between ends it `ready` and
+/// nothing is written.
+pub fn on_subscription_created(
+    sub_id: &str,
+    filter: Option<&EasDiscoveryFilter>,
+    negotiated: Option<&str>,
+    eas_int_trig_sup: Option<bool>,
+    available: impl FnOnce() -> bool,
+) -> Option<SubStart> {
+    let plan = plan()?;
+    let (slot, req_comp) = named_entry(&plan.slots, filter)?;
+    let eas_id = slot.entry.eas_id.as_str();
+    let not = |o: SubOutcome| {
+        SUBSCRIPTION.inc(&[o.label()]);
+        Some(SubStart::Ended(o))
+    };
+    if plan.mode == Mode::Control {
+        return not(SubOutcome::Control);
+    }
+    if plan.mode != Mode::LifecycleSub || !has_edge_app_2(negotiated) {
+        return not(SubOutcome::NoSuppFeat);
+    }
+    if eas_int_trig_sup != Some(true) {
+        return not(SubOutcome::NotTriggered);
+    }
+    let started = Instant::now();
+    let pending = PendingSub { seq: 0, started };
+    {
+        let mut st = lock(slot);
+        if st.pending_subs.len() >= WAITER_CAP {
+            drop(st);
+            end_sub(SubOutcome::Busy, eas_id, sub_id, pending);
+            return Some(SubStart::Ended(SubOutcome::Busy));
+        }
+        st.pending_subs.insert(sub_id.to_string(), pending);
+    }
+
+    if available() {
+        let taken = lock(slot).pending_subs.remove(sub_id);
+        return Some(match taken {
+            Some(p) => {
+                end_sub(SubOutcome::Available, eas_id, sub_id, p);
+                SubStart::Ended(SubOutcome::Available)
+            }
+            None => SubStart::Raced,
+        });
+    }
+
+    let mut st = lock(slot);
+    if !st.pending_subs.contains_key(sub_id) {
+        return Some(SubStart::Raced);
+    }
+    let now = Instant::now();
+    let (start, seq) = match st.in_progress.filter(|p| now < p.until) {
+        Some(p) => {
+            nextgcore_demo::demo_log!(
+                info,
+                DEMO_KEY,
+                "EES-INST join easId={eas_id:?} seq={} subId={sub_id}",
+                p.seq
+            );
+            (SubStart::Joined(p.seq), p.seq)
+        }
+        None => {
+            let seq = TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed);
+            if let Err(why) = trigger(
+                &plan.config.spool_dir,
+                seq,
+                eas_id,
+                req_comp.as_deref(),
+                REASON_SUBSCRIPTION,
+            ) {
+                let p = st.pending_subs.remove(sub_id).unwrap_or(pending);
+                drop(st);
+                nextgcore_demo::demo_log!(
+                    warn,
+                    DEMO_KEY,
+                    "EES-INST spool-error easId={eas_id:?} seq={seq} subId={sub_id} ({why})"
+                );
+                end_sub(
+                    SubOutcome::SpoolError,
+                    eas_id,
+                    sub_id,
+                    PendingSub { seq, ..p },
+                );
+                return Some(SubStart::Ended(SubOutcome::SpoolError));
+            }
+            st.in_progress = Some(InProgress {
+                seq,
+                until: now + plan.config.wait * 2,
+            });
+            (SubStart::Triggered(seq), seq)
+        }
+    };
+    if let Some(p) = st.pending_subs.get_mut(sub_id) {
+        p.seq = seq;
+    }
+    drop(st);
+    spawn_timeout(
+        Arc::clone(&plan),
+        eas_id.to_string(),
+        sub_id.to_string(),
+        seq,
+    );
+    Some(start)
+}
+
+/// End `sub_id`'s wait for trigger `seq` as `timeout` after `wait_ms`, unless
+/// it ended first. Needs a tokio runtime (every handler has one).
+fn spawn_timeout(plan: Arc<Plan>, eas_id: String, sub_id: String, seq: u64) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        tokio::time::sleep(plan.config.wait).await;
+        let Some(slot) = slot_of(&plan, &eas_id) else {
+            return;
+        };
+        let ended = {
+            let mut st = lock(slot);
+            match st.pending_subs.get(&sub_id) {
+                Some(p) if p.seq == seq => st.pending_subs.remove(&sub_id),
+                _ => None,
+            }
+        };
+        if let Some(p) = ended {
+            end_sub(SubOutcome::Timeout, &eas_id, &sub_id, p);
+        }
+    });
+}
+
+/// Count `o` and log its line.
+fn end_sub(o: SubOutcome, eas_id: &str, sub_id: &str, p: PendingSub) {
+    SUBSCRIPTION.inc(&[o.label()]);
+    nextgcore_demo::demo_log!(
+        info,
+        DEMO_KEY,
+        "{}",
+        sub_outcome_line(o, eas_id, p.seq, sub_id, p.started.elapsed().as_millis())
+    );
+}
+
+/// `EES-INST outcome=<o> easId="<id>" seq=<n> subId=<S> waited_ms=<w>`;
+/// `seq=0` when no trigger was joined or written.
+pub fn sub_outcome_line(
+    o: SubOutcome,
+    eas_id: &str,
+    seq: u64,
+    sub_id: &str,
+    waited_ms: u128,
+) -> String {
+    format!(
+        "EES-INST outcome={} easId={eas_id:?} seq={seq} subId={sub_id} waited_ms={waited_ms}",
+        o.label()
+    )
+}
+
+/// The notification build is about to notify `sub_id` of `eas_id`:
+/// if the subscription is pending on it, end it `ready` and return the
+/// `easInstInfos` to send. Called under the `disc_subscriptions` read lock.
+pub fn inst_infos_for(
+    sub_id: &str,
+    eas_id: &str,
+) -> Option<BTreeMap<String, EasInstantiationInfo>> {
+    let plan = plan()?;
+    let slot = slot_of(&plan, eas_id)?;
+    let p = lock(slot).pending_subs.remove(sub_id)?;
+    end_sub(SubOutcome::Ready, eas_id, sub_id, p);
+    Some(BTreeMap::from([(
+        eas_id.to_string(),
+        EasInstantiationInfo {
+            eas_id: eas_id.to_string(),
+            status: INSTANTIATED.to_string(),
+        },
+    )]))
+}
+
+/// `eas` registered and `sub_id`'s filter refused it: if the subscription is
+/// pending on it, log which check failed (it will end `timeout`). Called
+/// under the `disc_subscriptions` read lock.
+pub fn on_filter_miss(sub_id: &str, eas: &EasProfile, filter: Option<&EasDiscoveryFilter>) {
+    let Some(plan) = plan() else {
+        return;
+    };
+    let Some(slot) = slot_of(&plan, &eas.eas_id) else {
+        return;
+    };
+    let Some(p) = lock(slot).pending_subs.get(sub_id).copied() else {
+        return;
+    };
+    nextgcore_demo::demo_log!(
+        info,
+        DEMO_KEY,
+        "{}",
+        filter_miss_line(&eas.eas_id, p.seq, sub_id, filter_miss_reason(filter, eas))
+    );
+}
+
+/// `EES-INST filter-miss easId="<id>" seq=<n> subId=<S> failed=<check>`.
+pub fn filter_miss_line(eas_id: &str, seq: u64, sub_id: &str, failed: &str) -> String {
+    format!("EES-INST filter-miss easId={eas_id:?} seq={seq} subId={sub_id} failed={failed}")
+}
+
+/// Which check of `filter` refused `eas`: in the `acChars[].acProf` naming
+/// it, `acId` (not among the EAS's `acIds`) or the KPI it falls short of
+/// (`respTime`, `avail`, `reqRate`); `filter` for any other part.
+pub fn filter_miss_reason(filter: Option<&EasDiscoveryFilter>, eas: &EasProfile) -> &'static str {
+    let Some(filter) = filter else {
+        return "filter";
+    };
+    for c in &filter.ac_chars {
+        let prof = &c.ac_prof;
+        let Some(d) = prof
+            .eass
+            .as_deref()
+            .and_then(|e| e.iter().find(|d| d.eas_id == eas.eas_id))
+        else {
+            continue;
+        };
+        if let Some(ids) = eas.ac_ids.as_ref().filter(|i| !i.is_empty()) {
+            if !ids.contains(&prof.ac_id) {
+                return "acId";
+            }
+        }
+        if let Some(kpi) = crate::context::kpi_shortfall(eas, d.minimum_req_svc_kpis.as_ref()) {
+            return kpi;
+        }
+    }
+    "filter"
+}
+
+/// `sub_id` was deleted: end its wait `cancelled`, if it had one.
+pub fn forget_subscription(sub_id: &str) {
+    let Some(plan) = plan() else {
+        return;
+    };
+    for slot in &plan.slots {
+        let taken = lock(slot).pending_subs.remove(sub_id);
+        if let Some(p) = taken {
+            end_sub(SubOutcome::Cancelled, &slot.entry.eas_id, sub_id, p);
+        }
     }
 }
 

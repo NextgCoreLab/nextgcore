@@ -82,9 +82,17 @@ impl AcProfileMatch {
 /// this tree does not have; a wrong comparison is worse than an absent one
 /// because it refuses EASes that do satisfy the requirement.
 pub(crate) fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpis>) -> bool {
-    let Some(req) = required else {
-        return true;
-    };
+    kpi_shortfall(eas, required).is_none()
+}
+
+/// The first KPI of `required` that `eas` does not suffice, by its AC-side
+/// name (`respTime`, `avail`, `reqRate`), or `None` when it suffices them all:
+/// [`eas_suffices_kpis`] with the reason kept (nextgsim#472 logs it).
+pub(crate) fn kpi_shortfall(
+    eas: &EasProfile,
+    required: Option<&AcServiceKpis>,
+) -> Option<&'static str> {
+    let req = required?;
     let advertised = eas.svc_kpi.as_ref();
     // Response time: the EAS's guaranteed maximum must be within what the AC asks.
     // The units differ (#1384): the AC's `respTime` is a DurationSec (TS 24.558)
@@ -95,21 +103,21 @@ pub(crate) fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpi
         (req.resp_time_s, advertised.and_then(|k| k.max_resp_time_ms))
     {
         if u64::from(have_ms) > u64::from(want_s) * 1000 {
-            return false;
+            return Some("respTime");
         }
     }
     // Availability and request rate: the EAS must offer at least what is asked.
     if let (Some(want), Some(have)) = (req.avail, advertised.and_then(|k| k.avail)) {
         if have < want {
-            return false;
+            return Some("avail");
         }
     }
     if let (Some(want), Some(have)) = (req.req_rate, advertised.and_then(|k| k.max_req_rate)) {
         if have < want {
-            return false;
+            return Some("reqRate");
         }
     }
-    true
+    None
 }
 
 /// Does an AC profile satisfy an AppClientInformation subscription's filters
@@ -1101,6 +1109,12 @@ impl EesContext {
     /// the documented NF-context AB-BA rule (the notifier is never invoked while
     /// holding an `EesContext` lock). The notifier POST expects a 204 from the
     /// subscriber.
+    ///
+    /// nextgsim#472 (the d443b demo): under the read lock the build calls
+    /// `instantiation::on_filter_miss` and `instantiation::inst_infos_for`,
+    /// which take an instantiation slot mutex. The order is always
+    /// `disc_subscriptions`, then the slot; the demo never takes an
+    /// `EesContext` lock while it holds a slot.
     pub fn notify_discovery_subscribers(&self, change: &EasChange<'_>) -> usize {
         let now = crate::types::now_epoch();
         // (uri, subscriptionId, eventType, easId, statusVal, body)
@@ -1122,6 +1136,19 @@ impl EesContext {
                 if is_expired(sub.exp_time.as_deref(), now) {
                     continue;
                 }
+                // nextgsim#472: a registration of the EAS this subscription
+                // triggered that its filter refuses is logged with why, so a
+                // timeout is explained.
+                #[cfg(feature = "demo-d443b-eas-lifecycle")]
+                if let EasChange::Registered(p) = *change {
+                    if !sub.filter_matches(p) {
+                        crate::instantiation::on_filter_miss(
+                            id,
+                            p,
+                            sub.eas_discovery_filter.as_ref(),
+                        );
+                    }
+                }
                 // #105: `notificationDestination` is OPTIONAL, so a subscription may
                 // carry no callback at all. Skipping it is right -- there is nowhere
                 // to POST -- and it must not be an empty-string URI, which would be
@@ -1134,10 +1161,19 @@ impl EesContext {
                 };
                 let eas_id = profile.eas_id.clone();
                 let status_val = profile.status_val.clone();
+                // nextgsim#472: the subscription that triggered this EAS hears
+                // it is instantiated, once. A pending subscription has never
+                // matched the EAS, so this is its first, enabled, profile (a
+                // DISABLED one only follows a match).
+                #[cfg(feature = "demo-d443b-eas-lifecycle")]
+                let eas_inst_infos = crate::instantiation::inst_infos_for(id, &eas_id);
+                #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+                let eas_inst_infos = None;
                 let notif = EasDiscoveryNotification {
                     sub_id: id.clone(),
                     event_type: sub.eas_event_type.clone(),
                     discovered_eas: vec![DiscoveredEas::of(profile)],
+                    eas_inst_infos,
                 };
                 if let Ok(body) = serde_json::to_value(&notif) {
                     pending.push((
