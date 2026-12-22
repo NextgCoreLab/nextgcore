@@ -3314,8 +3314,14 @@ async fn deliver_event_notifications(
         return Ok(());
     }
     let reports = granted;
+    // #2575: the eventNotifyUri carries the consumer's callback token (nwdafd's
+    // `amf-location-notify/{token}`, udmd's, nefd's, any third party's), and
+    // every caller logs the Err returned here. So the URI is named redacted,
+    // and the client's error by its kind only: an invalid-URI error quotes the
+    // whole URI.
+    let logged_uri = nextgcore_sbi::log_redact::redact_callback_uri(&sub.notify_uri);
     let (host, port, path) =
-        parse_http_uri(&sub.notify_uri).ok_or_else(|| format!("bad URI {}", sub.notify_uri))?;
+        parse_http_uri(&sub.notify_uri).ok_or_else(|| format!("bad URI {logged_uri}"))?;
 
     let body = json!({
         "notifyCorrelationId": sub.notify_correlation_id,
@@ -3330,10 +3336,12 @@ async fn deliver_event_notifications(
 
     let client = notify_client(&host, port);
 
-    let response = client
-        .post_json(&path, &body)
-        .await
-        .map_err(|e| format!("notify POST to {} failed: {e}", sub.notify_uri))?;
+    let response = client.post_json(&path, &body).await.map_err(|e| {
+        format!(
+            "notify POST to {logged_uri} failed: {}",
+            nextgcore_sbi::log_redact::SendFailure::of(&e)
+        )
+    })?;
 
     if response.is_success() {
         // INFO, like N1MessageNotify's delivery line: the operator's record
@@ -3346,8 +3354,8 @@ async fn deliver_event_notifications(
         Ok(())
     } else {
         Err(format!(
-            "notify POST to {} returned {}",
-            sub.notify_uri, response.status
+            "notify POST to {logged_uri} failed: {}",
+            nextgcore_sbi::log_redact::SendFailure::Status(response.status)
         ))
     }
 }
@@ -10404,6 +10412,144 @@ mod tests {
         )))
         .await;
         server.stop().await.expect("server stop");
+    }
+
+    /// #2575: a failed Namf_EventExposure notify never logs the consumer's
+    /// callback token. Each failure kind is driven through `fire_amf_event`, so
+    /// the WARN line the real call site writes is what is checked: no
+    /// 8-character piece of the planted token appears in any captured record.
+    ///
+    /// REVERT-VERIFIED: with `sub.notify_uri` back in the "bad URI", "failed"
+    /// or "returned" string, or the client's `{e}` back in the "failed" one, the
+    /// arm that reaches that string fails here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_event_notify_never_logs_the_callback_token_2575() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        amf_context_init(64, 1024, 4096);
+        nextgcore_core::test_log::init();
+        const TOKEN: &str = "c0ffee5ecret7a1b2c3d4e";
+
+        async fn answer_500(_req: SbiRequest) -> SbiResponse {
+            SbiResponse::with_status(500)
+        }
+        async fn never_answer(_req: SbiRequest) -> SbiResponse {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            SbiResponse::no_content()
+        }
+        let (l500, a500) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let s500 = SbiServer::on_listener(
+            SbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], a500.port()))),
+            l500,
+        );
+        s500.start(answer_500).await.expect("500 sink");
+        let (lslow, aslow) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let slow = SbiServer::on_listener(
+            SbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], aslow.port()))),
+            lslow,
+        );
+        slow.start(never_answer).await.expect("silent sink");
+        let closed = nextgcore_sbi::test_support::refused_port();
+        let cb = |port: u16| {
+            format!("http://127.0.0.1:{port}/nnwdaf-callback/v1/amf-location-notify/{TOKEN}")
+        };
+
+        // (arm, SUPI, eventNotifyUri, what the line must say)
+        let arms = [
+            (
+                "closed",
+                "imsi-001010000257501",
+                cb(closed),
+                "failed: connect",
+            ),
+            (
+                "500",
+                "imsi-001010000257502",
+                cb(a500.port()),
+                "failed: status 500",
+            ),
+            (
+                "timeout",
+                "imsi-001010000257503",
+                cb(aslow.port()),
+                "failed: timeout",
+            ),
+            // The client refuses a space; its error quotes the whole URI.
+            (
+                "invalid",
+                "imsi-001010000257504",
+                format!("{} x", cb(a500.port())),
+                "failed: invalid-uri",
+            ),
+            // Not http(s): refused before any client.
+            (
+                "unparseable",
+                "imsi-001010000257505",
+                format!("ftp://127.0.0.1/amf-location-notify/{TOKEN}"),
+                "bad URI <unparseable",
+            ),
+        ];
+        let mut watches = Vec::new();
+        for (arm, supi, notify_uri, _) in &arms {
+            // Subscribed with a plain URI, then pointed at the arm's: the
+            // subscribe path's own URI checks are not what is tested here.
+            let body = subscription_body(
+                supi,
+                "http://127.0.0.1:9/placeholder",
+                "REACHABILITY_REPORT",
+            );
+            let req = SbiRequest::post("/namf-evts/v1/subscriptions")
+                .with_json_body(&body)
+                .expect("json");
+            let resp = namf_request_handler(req).await;
+            assert_eq!(resp.status, 201, "{arm}");
+            let sub_id = body_json(&resp)["subscriptionId"]
+                .as_str()
+                .expect("subscriptionId")
+                .to_string();
+            {
+                let ctx = amf_self();
+                let guard = ctx.read().unwrap();
+                let mut sub = guard.event_subscription_remove(&sub_id).expect("stored");
+                sub.notify_uri = notify_uri.clone();
+                assert!(guard.event_subscription_add(sub), "{arm}");
+            }
+            watches.push((
+                *arm,
+                sub_id.clone(),
+                nextgcore_core::test_log::watch(format!("(sub={sub_id})")),
+            ));
+            fire_amf_event(
+                "REACHABILITY_REPORT",
+                Some(supi),
+                json!({ "reachability": "REACHABLE" }),
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while watches.iter().any(|(_, _, w)| w.records().is_empty())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for ((arm, sub_id, watch), (_, _, _, says)) in watches.iter().zip(&arms) {
+            let records = watch.records();
+            assert!(!records.is_empty(), "{arm}: no failure line");
+            for record in &records {
+                assert!(record.contains(says), "{arm}: {record}");
+                for i in 0..=TOKEN.len() - 8 {
+                    assert!(
+                        !record.contains(&TOKEN[i..i + 8]),
+                        "{arm}: token piece in {record}"
+                    );
+                }
+            }
+            let _ = namf_request_handler(SbiRequest::delete(format!(
+                "/namf-evts/v1/subscriptions/{sub_id}"
+            )))
+            .await;
+        }
+        s500.stop().await.ok();
+        slow.stop().await.ok();
     }
 
     // ------------------------------------------------------------------
