@@ -43,7 +43,10 @@ With a variant:
                      has switch_ms; truth-offset: the AF echoed the offset
                      run.json gives; consent-off: nr-cli's reply revoked
                      run.json's consent_ue; senf-restart: run.json has
-                     restart_ms and senf.log holds both lives' start lines.
+                     restart_ms, senf.log holds both lives' start lines, and
+                     the restart was event-gated: gate1_ms + run_on_s <=
+                     restart_ms <= gate2_ms, with hold_s (nextgsim#451, the
+                     gates of d442s-gates.sh).
 """
 
 import datetime as dt
@@ -179,8 +182,14 @@ def variant_applied(r):
         return ok, f"consent_ue {u}, nr-cli {reply.strip()[:80]!r}"
     if v == "senf-restart":
         starts = r.senf_log.count(NO_TRACK_STATE)
-        ok = isinstance(f.get("restart_ms"), int) and starts >= 2
-        return ok, f"restart_ms {f.get('restart_ms')}, {starts} start line(s) in senf.log (both lives: 2)"
+        keys = ("restart_ms", "hold_s", "run_on_s", "gate1_ms", "gate2_ms")
+        t = {k: f.get(k) for k in keys}
+        typed = all(isinstance(t[k], int) and not isinstance(t[k], bool) for k in keys)
+        gated = typed and t["gate1_ms"] + 1000 * t["run_on_s"] <= t["restart_ms"] <= t["gate2_ms"]
+        ok = gated and starts >= 2
+        return ok, (f"restart_ms {t['restart_ms']}, gate 1 {t['gate1_ms']} + run-on {t['run_on_s']} s, "
+                    f"gate 2 {t['gate2_ms']} (hold {t['hold_s']} s): {'gated' if gated else 'NOT gated'}; "
+                    f"{starts} start line(s) in senf.log (both lives: 2)")
     return False, f"no variant {v!r}"
 
 
