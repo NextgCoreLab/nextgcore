@@ -96,10 +96,16 @@ PY
 # --- 1. the render ------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
 render_check() {   # <toggled render> <mode> [<extra UE line the run reads>]
-  python3 - "$1" "$2" "${KEY}" "${SIM}" "${UE_UP_LINE}" "${3:-}" <<'PY'
+  python3 - "$1" "$2" "${KEY}" "${SIM}" "${UE_UP_LINE}" "${3:-}" "${ROOT}/deploy/eks/lib" <<'PY'
 import pathlib, re, sys, yaml
-path, mode, key, sim, ue_up, extra = sys.argv[1:7]
+path, mode, key, sim, ue_up, extra, lib = sys.argv[1:8]
 docs = [d for d in yaml.safe_load_all(open(path)) if d]
+# Every config the render ships parses without a duplicate key, as the gNB's
+# and senfd's loaders require (#2538; ../../lib/config_keys.py).
+sys.path.insert(0, lib)
+import config_keys
+bad = config_keys.duplicates(docs)
+assert not bad, f"{bad[0][0]}: {bad[0][1]}"
 demo = {}
 for d in docs:
     if d.get("kind") != "ConfigMap":
@@ -220,6 +226,11 @@ PY
   cp "${T}/r-hints.yaml" "${T}/r-required.yaml"
   edit "${T}/r-required.yaml" 'import re; s = re.sub(r"(key: truth_offset_m\n(\s*)name: d442s-af-env\n\s*)optional: true", r"\g<1>optional: false", s, count=1)'
   expect fail "render control: the offset not optional" render_check "${T}/r-required.yaml" hints
+  # #2538: a gNB config with a key twice reaches the gNB as it is when the demo is off.
+  cp "${T}/render.yaml" "${T}/doubled.yaml"
+  edit "${T}/doubled.yaml" 's = s.replace("    nci: 16\n", "    nci: 16\n    nci: 16\n", 1)'
+  toggle "${T}/doubled.yaml" off "${T}/r-doubled.yaml"
+  expect fail "render control: a gNB config with a key twice (off)" render_check "${T}/r-doubled.yaml" off
 else
   nok "kubectl kustomize ${HERE} failed (kubectl, and nextgsim beside nextgcore): $(tail -3 "${T}/render.err" 2>/dev/null)"
 fi
