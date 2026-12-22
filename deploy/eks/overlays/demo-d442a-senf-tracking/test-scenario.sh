@@ -65,10 +65,15 @@
 #      text); d442a_set_demo_mode and d442a_set_senf_uri on the deployed
 #      configs (controls: no block, two mode lines, two senf_uri lines);
 #      d442a_cm_put; d442a_image_ok (controls: rls-revert on a plain image,
-#      the story on a revert image, no image); newest_pod against a stub
-#      kubectl (the old and a terminating pod skipped); and the run body's
-#      wiring of the arms (controls: the withdraw before the capture, no
-#      restore after mode-switch, the expected failures unread).
+#      on `latest`, on a revert tag not naming the patch, untagged; the story
+#      on a revert image; no image); d442a_record_image_deleted (controls: an
+#      image the run did not use, a run.json not rls-revert's);
+#      d442a_listening on /proc/net/tcp text and d442a_port_free against a
+#      stub kubectl (controls: a listener on 7899, unreadable tables);
+#      newest_pod against a stub kubectl (the old and a terminating pod
+#      skipped); and the run body's wiring of the arms (controls: the
+#      withdraw before the capture, no restore after mode-switch or no-senf,
+#      the expected failures unread, no port preflight).
 #      Section 7 scores mode-switch, the senf-only modes, no-senf and
 #      rls-revert through their arms.
 # Exit 0 when every case holds.
@@ -726,11 +731,65 @@ print("cm_put: the one key replaced, resourceVersion dropped")' "${T}/cm-out.jso
 expect pass "cm put" cm_put_check senf.yaml
 expect fail "cm put control: a key the ConfigMap lacks" cm_put_check gnb.yaml
 
-expect pass "image: rls-revert on a revert image" d442a_image_ok rls-revert registry/nextgsim-gnb:d442a-rls-revert
+REV=registry/nextgsim-gnb:442a-rls-handles-revert-65fabbd5
+expect pass "image: rls-revert on a revert image" d442a_image_ok rls-revert "${REV}"
+expect pass "image: rls-revert by digest, behind a registry port" d442a_image_ok rls-revert "reg:5000/nextgsim-gnb:442a-rls-handles-revert@sha256:0123"
 expect pass "image: the story on a plain image" d442a_image_ok "" registry/nextgsim-gnb:0.2.0
 expect fail "image control: rls-revert on a plain image" d442a_image_ok rls-revert registry/nextgsim-gnb:0.2.0
-expect fail "image control: the story on a revert image" d442a_image_ok "" registry/nextgsim-gnb:d442a-rls-revert
+expect fail "image control: rls-revert on latest" d442a_image_ok rls-revert reg:5000/nextgsim-gnb-442a-rls-handles-revert:latest
+expect fail "image control: rls-revert untagged" d442a_image_ok rls-revert reg:5000/nextgsim-gnb-442a-rls-handles-revert
+expect fail "image control: a revert tag not naming the patch" d442a_image_ok rls-revert registry/nextgsim-gnb:d442a-revert
+expect fail "image control: the story on a revert image" d442a_image_ok "" "${REV}"
 expect fail "image control: no image read" d442a_image_ok mode-switch ""
+
+# shellcheck disable=SC2329  # called through expect
+deleted_check() {   # <run.json content> <image>
+  printf '%s' "$1" >"${T}/rev-run.json"
+  d442a_record_image_deleted "${T}/rev-run.json" "$2" "oc delete istag (test)" || return 1
+  python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))["revert_image_deleted"]
+assert d["image"] == sys.argv[2] and d["how"] and d["at"].endswith("Z"), d
+print("revert image deletion recorded: %s" % d)' "${T}/rev-run.json" "$2"
+}
+RJ='{"arm": "story", "revert_patch_sha256": "ab12", "revert_image_deleted": null, "gnb_images": ["'"${REV}"'", "'"${REV}"'"]}'
+expect pass "revert image deletion recorded" deleted_check "${RJ}" "${REV}"
+expect fail "deletion control: an image the run did not use" deleted_check "${RJ}" registry/nextgsim-gnb:0.2.0
+expect fail "deletion control: not an rls-revert run.json" deleted_check '{"arm": "story", "gnb_images": ["'"${REV}"'"]}' "${REV}"
+
+# /proc/net/tcp and tcp6 as the gNB pod's cat prints them; 7899 is 1EDB.
+cat >"${T}/tcp-listen.txt" <<'TCP'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0
+   1: 0100007F:1EDB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1 0 100 0 0 10 0
+TCP
+cat >"${T}/tcp-free.txt" <<'TCP'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0
+   1: 0A80000B:9C40 0100007F:1EDB 01 00000000:00000000 00:00000000 00000000     0        0 3 1 0 100 0 0 10 0
+   2: 0100007F:1EDB 0100007F:9C41 06 00000000:00000000 00:00000000 00000000     0        0 0 1 0 100 0 0 10 0
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:1EDC 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4 1 0 100 0 0 10 0
+TCP
+sed 's/:1EDC /:1EDB /' "${T}/tcp-free.txt" >"${T}/tcp6-listen.txt"
+expect pass "listening: 127.0.0.1:7899 in LISTEN" d442a_listening 7899 "${T}/tcp-listen.txt"
+expect pass "listening: [::]:7899 in LISTEN" d442a_listening 7899 "${T}/tcp6-listen.txt"
+expect fail "listening control: 7899 as a peer and in TIME_WAIT, 7900 listening" d442a_listening 7899 "${T}/tcp-free.txt"
+cat >"${T}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *"exec gnb-1 -c gnb -- sh -c cat /proc/net/tcp /proc/net/tcp6 2>/dev/null") cat "${STUB_TCP}" ;;
+  *) echo "stub kubectl: $*" >&2; exit 1 ;;
+esac
+SH
+# shellcheck disable=SC2329,SC2030,SC2031,SC2034  # called through expect; the subshell's own state
+stub_port() {   # <tcp file>
+  ( export STUB_TCP="$1" PATH="${T}/bin:${PATH}"; K=(kubectl -n ns); S="${T}"; d442a_port_free gnb-1 gnb 7899 )
+}
+expect pass "port free (stub kubectl)" stub_port "${T}/tcp-free.txt"
+expect fail "port control: something listens on 7899" stub_port "${T}/tcp-listen.txt"
+: >"${T}/tcp-empty.txt"
+expect fail "port control: the tables unreadable" stub_port "${T}/tcp-empty.txt"
 
 cat >"${T}/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
@@ -769,6 +828,9 @@ assert '[[ "${VARIANT}" == mode-switch ]] && d442a_restore senf mode-switch' in 
 assert 'd442a_restore "${REFUSAL}" "refuse-${REFUSAL}"' in body, "no restore after a refusal"
 assert 'd442a_expected_fail "${score_rc}" "${S}/score.txt" "${EXPECT[@]}"' in body, "the expected failures unread"
 assert 'd442a_sen2_up failed' in body and 'd442a_mode_switch\n' in body and 'd442a_image_ok "${VARIANT}"' in s
+assert '  d442a_restore gnb no-senf-gnb\n  d442a_restore gnb-east no-senf-gnb-east\n' in body, "no-senf leaves the gNBs on its address"
+pre = s.find('d442a_port_free "$(pod_of "${app}")" gnb "${port}"')
+assert 0 <= pre < s.index('d442a_sen2_up failed') and 'exit 3; }' in s[pre:pre + 200], "no rc-3 port preflight before no-senf's setups"
 print("arms wiring: withdraw after the capture, restores, expected failures, no-senf, mode-switch, image guard")
 PY
 }
@@ -781,6 +843,14 @@ mk_copy
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 edit "${T}/ov/scenario.sh" 's = s.replace("[[ \"${VARIANT}\" == mode-switch ]] && d442a_restore senf mode-switch\n", "", 1)'
 expect fail "arms wiring control: senfd left per-sene" arms_wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("  d442a_restore gnb no-senf-gnb\n", "", 1)'
+expect fail "arms wiring control: no-senf leaves gnb on its address" arms_wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("no-senf needs ${NO_SENF_URI} unanswered\"; exit 3; }", "no-senf needs ${NO_SENF_URI} unanswered\"; }", 1)'
+expect fail "arms wiring control: the port preflight does not stop the arm" arms_wiring "${T}/ov/scenario.sh"
 mk_copy
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 edit "${T}/ov/scenario.sh" 's = s.replace("d442a_expected_fail \"${score_rc}\"", "true \"${score_rc}\"", 1)'

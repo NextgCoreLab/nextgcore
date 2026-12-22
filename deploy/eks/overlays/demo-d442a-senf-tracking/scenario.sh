@@ -154,7 +154,9 @@ NO_SENF_SETTLE_S=40
 # reports_sent must then stay still.
 WITHDRAW_WAIT_S=30
 WITHDRAW_QUIET_S=5
-# rls-revert: the patch its gNB images carry, recorded by its sha256.
+# rls-revert: the patch its gNB images carry, recorded by its sha256, and the
+# part of the image tag that names it.
+REVERT_TAG_PART=442a-rls-handles
 REVERT_PATCH="${REVERT_PATCH:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/reverts/442a-rls-handles.patch}"
 
 # d442a_unpark <configmap json>: the nextgsim-configs ConfigMap with ue.yaml's
@@ -243,15 +245,60 @@ d442a_refusal() {
   esac
 }
 
-# d442a_image_ok <variant> <image>: rls-revert runs on a revert image (its
-# reference says `revert`) and no other arm does.
+# d442a_image_ok <variant> <image>: rls-revert runs on a revert image, whose
+# tag names the patch (REVERT_TAG_PART) and is never `latest`; no other arm
+# runs on an image whose reference says `revert`.
 d442a_image_ok() {
   if [[ "$1" == rls-revert ]]; then
-    [[ "$2" == *revert* ]] || { echo "rls-revert needs a revert gNB image, got ${2:-none}"; return 1; }
+    local ref="${2%%@*}" tag
+    tag="${ref##*/}"; [[ "${tag}" == *:* ]] && tag="${tag##*:}" || tag=""
+    [[ -n "${tag}" && "${tag}" != latest ]] || { echo "rls-revert needs a tagged revert gNB image, never latest, got ${2:-none}"; return 1; }
+    [[ "${tag}" == *revert* && "${tag}" == *"${REVERT_TAG_PART}"* ]] \
+      || { echo "rls-revert needs a gNB image tag naming the revert patch (${REVERT_TAG_PART}), got ${2:-none}"; return 1; }
   else
     [[ -n "$2" && "$2" != *revert* ]] || { echo "${1:-the story} must not run on gNB image ${2:-none}"; return 1; }
   fi
   echo "${1:-the story} runs on gNB image $2"
+}
+
+# d442a_record_image_deleted <run.json> <image> <how>: after the run, the
+# revert image's deletion recorded in its run.json (the scenario cannot
+# delete a registry image; the run's operator does, then records it here).
+# Only an rls-revert run.json with that image among its gnb_images takes it.
+d442a_record_image_deleted() {
+  python3 -c '
+import json, sys, time
+p, image, how = sys.argv[1:]
+r = json.load(open(p))
+assert r.get("arm") == "story" and r.get("revert_patch_sha256"), "not an rls-revert run.json"
+assert image in r.get("gnb_images", []), "%s is not among its gnb_images %s" % (image, r.get("gnb_images"))
+r["revert_image_deleted"] = {"image": image, "how": how,
+                             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+json.dump(r, open(p + ".tmp", "w"), indent=1, sort_keys=True)' "$1" "$2" "$3" && mv "$1.tmp" "$1"
+}
+
+# d442a_listening <port> <file>: some socket in /proc/net/tcp{,6} text listens
+# on the port (state 0A); prints the line.
+d442a_listening() {
+  python3 -c '
+import sys
+port = "%04X" % int(sys.argv[1])
+hits = [l for l in open(sys.argv[2]).read().splitlines()
+        if len(l.split()) > 3 and ":" in l.split()[1]
+        and l.split()[1].rsplit(":", 1)[1].upper() == port and l.split()[3] == "0A"]
+print("\n".join(hits))
+sys.exit(0 if hits else 1)' "$1" "$2"
+}
+
+# d442a_port_free <pod> <container> <port>: nothing in the pod (one network
+# namespace for its containers) listens on the port. 1 when something does or
+# the socket tables cannot be read.
+d442a_port_free() {
+  local f="${S}/proc-net-$1.txt"
+  "${K[@]}" exec "$1" -c "$2" -- sh -c 'cat /proc/net/tcp /proc/net/tcp6 2>/dev/null' >"${f}" 2>/dev/null
+  grep -q 'local_address' "${f}" || { echo "$1: cannot read /proc/net/tcp"; return 1; }
+  if d442a_listening "$3" "${f}" >/dev/null; then echo "$1: something listens on ${3}"; return 1; fi
+  echo "$1: nothing listens on $3"
 }
 
 # d442a_set_demo_mode <mode> <config file>: the config with the mode under its
@@ -523,22 +570,31 @@ d442a_refuse() {
   d442a_cm_edit "${cm}" "${key}" "refuse-${app}" d442a_set_demo_mode bogus || die "cannot set ${app}'s mode to bogus in ${cm}"
   d442a_replace "${app}" "${old}"
   new="$(newest_pod "${app}" "${old}")"
-  wait_for "${REFUSAL_WAIT_S}" grep_lives "${new}" "${container}" "unknown mode \"bogus\" for demo \"${KEY}\"" \
-    || say "${app}'s new pod ${new} logged no refusal within ${REFUSAL_WAIT_S} s (analyze.py decides)"
-  end=$(( $(date +%s) + REFUSAL_HOLD_S ))
-  while [[ $(date +%s) -lt ${end} ]]; do
+  # The window: from the replacement until REFUSAL_HOLD_S past the refusal
+  # line (REFUSAL_WAIT_S without one); Ready is sampled through all of it.
+  local t0 refused_at="" window
+  t0=$(date +%s); end=$(( t0 + REFUSAL_WAIT_S ))
+  while :; do
     pod_ready "${new}" "${container}" && ready=true
+    if [[ -z "${refused_at}" ]] && grep_lives "${new}" "${container}" "unknown mode \"bogus\" for demo \"${KEY}\""; then
+      refused_at=$(date +%s); end=$(( refused_at + REFUSAL_HOLD_S ))
+    fi
+    [[ $(date +%s) -ge ${end} ]] && break
     sleep 2
   done
+  window=$(( $(date +%s) - t0 ))
+  [[ -n "${refused_at}" ]] || say "${app}'s new pod ${new} logged no refusal within ${REFUSAL_WAIT_S} s (analyze.py decides)"
   logs_both_lives "${new}" "${container}" >"${S}/refused.log"
   n="$("${K[@]}" get pod "${new}" -o "jsonpath={.status.containerStatuses[?(@.name==\"${container}\")].restartCount}" 2>/dev/null)"
   python3 -c '
 import json, sys
-app, old, new, ready, n, hold = sys.argv[1:]
+app, old, new, ready, n, hold, window, after = sys.argv[1:]
 print(json.dumps({"app": app, "old_pod": old, "new_pod": new, "mode": "bogus", "ready": ready == "true",
-                  "restart_count": int(n) if n.isdigit() else None, "hold_s": int(hold)}))' \
-    "${app}" "${old}" "${new}" "${ready}" "${n:-}" "${REFUSAL_HOLD_S}" >"${S}/refusal.json"
-  say "${app}: pod ${old} replaced by ${new} on mode bogus; Ready during the hold: ${ready}"
+                  "restart_count": int(n) if n.isdigit() else None, "hold_s": int(hold),
+                  "window_s": int(window), "refused_after_s": int(after) if after else None}))' \
+    "${app}" "${old}" "${new}" "${ready}" "${n:-}" "${REFUSAL_HOLD_S}" "${window}" \
+    "${refused_at:+$(( refused_at - t0 ))}" >"${S}/refusal.json"
+  say "${app}: pod ${old} replaced by ${new} on mode bogus; Ready in the ${window} s window: ${ready}"
 }
 # d442a_restore <app> <tag>: the ConfigMap key d442a_cm_edit changed under
 # <tag> put back, and the app's pod replaced and Ready on it. senfd is the
@@ -550,6 +606,7 @@ d442a_restore() {
   local app="$1" tag="$2" cm key container old
   case "${app}" in
     senf) cm=senf-config; key=senf.yaml; container=senf ;;
+    gnb) cm=nextgsim-configs; key=gnb.yaml; container=gnb ;;
     gnb-east) cm=nextgsim-configs; key=gnb-east.yaml; container=gnb ;;
     *) die "no restore for ${app}" ;;
   esac
@@ -561,9 +618,22 @@ d442a_restore() {
   old="$(newest_pod "${app}" "")"
   [[ -n "${old}" ]] || die "no ${app} pod to replace on the restored ${key}"
   d442a_replace "${app}" "${old}"
+  local t0 new back=false
+  t0=$(date +%s)
   wait_for "${SENF_REPLACE_WAIT_S}" new_pod_ready "${app}" "${old}" "${container}" \
     || die "${app} was not Ready within ${SENF_REPLACE_WAIT_S} s of its restore"
-  say "${app} restored: ${cm} ${key} put back, pod ${old} replaced by $(newest_pod "${app}" "${old}")"
+  new="$(newest_pod "${app}" "${old}")"
+  # The ConfigMap read back: the value the run started with.
+  cm_key "${cm}" "${key}" >"${S}/${tag}-restored.yaml" 2>/dev/null
+  cmp -s "${S}/${tag}-restored.yaml" "${S}/${tag}-before.yaml" && back=true
+  python3 -c '
+import json, sys
+app, cm, key, old, new, after, back = sys.argv[1:]
+print(json.dumps({"app": app, "configmap": cm, "key": key, "old_pod": old, "new_pod": new,
+                  "ready": True, "ready_after_s": int(after), "config_restored": back == "true"}))' \
+    "${app}" "${cm}" "${key}" "${old}" "${new}" "$(( $(date +%s) - t0 ))" "${back}" >>"${S}/restore.jsonl"
+  [[ "${back}" == true ]] || die "${cm} ${key} does not read back as it was before the run"
+  say "${app} restored: ${cm} ${key} put back, pod ${old} replaced by ${new}, Ready"
 }
 # d442a_withdraw: the story's `isac-config disable` on gnb-east, after the
 # scored logs are captured: its log from then on, and its sen2-status twice,
@@ -772,6 +842,14 @@ if [[ "${VARIANT}" == no-senf ]]; then
   done
   RESTART_MS=""
   say "both gNBs restarted with sen2.senf_uri ${NO_SENF_URI}"
+  # The address must have nothing behind it: a listener on the gNB pod's own
+  # loopback would make the arm test something else. Unprovable is rc 3 too.
+  port="${NO_SENF_URI##*:}"; port="${port%%/*}"
+  for app in gnb gnb-east; do
+    why="$(d442a_port_free "$(pod_of "${app}")" gnb "${port}")" \
+      || { say "FAIL (harness): ${why}; no-senf needs ${NO_SENF_URI} unanswered"; exit 3; }
+    say "${why}"
+  done
 fi
 
 # --- 1. the gNBs' CCA keys and their SEN2 setups ---------------------------------
@@ -863,6 +941,8 @@ facts+=("gnb_images=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:
 if [[ "${VARIANT}" == rls-revert ]]; then
   sha="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${REVERT_PATCH}" 2>/dev/null)"
   facts+=("revert_patch_sha256=\"${sha:-unknown}\"")
+  # d442a_record_image_deleted fills it in once the image is deleted.
+  facts+=("revert_image_deleted=null")
 fi
 d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${facts[@]}" >"${S}/run.json" \
   || { rm -f "${S}/run.json"; say "run.json not written: the scorer falls back to the UE's log and its own gNB positions"; }
@@ -875,8 +955,13 @@ echo "relay_drops ${RELAY_DROPS}" >>"${S}/scenario-times.txt"
 capture
 # The story's withdraw: after the scored logs, so it changes nothing scored.
 [[ "${DEMO_MODE}+${VARIANT}" == honest+ ]] && d442a_withdraw
-# mode-switch: senfd back on honest for demo-check.sh's banner and series.
+# mode-switch: senfd back on honest for demo-check.sh's banner and series;
+# no-senf: both gNBs back on senfd. No arm leaves the pair changed.
 [[ "${VARIANT}" == mode-switch ]] && d442a_restore senf mode-switch
+if [[ "${VARIANT}" == no-senf ]]; then
+  d442a_restore gnb no-senf-gnb
+  d442a_restore gnb-east no-senf-gnb-east
+fi
 wait_for 60 sh -c "[ -z \"\$(kubectl -n ${NAMESPACE} get pods -l app.kubernetes.io/name=af --field-selector=status.phase=Running -o name)\" ]" \
   || say "the AF pod is still running after its release"
 "${K[@]}" delete job af --wait=false >/dev/null 2>&1

@@ -248,6 +248,15 @@ def withdraw_files(sent=118, state="WITHDRAWN", line=True):
     return {"withdraw-gnb-east.log": log, "withdraw-status-1.txt": reply, "withdraw-status-2.txt": reply}
 
 
+def restored(*apps):
+    """restore.jsonl: each app's pod replaced again on its config as before."""
+    return {"restore.jsonl": "".join(json.dumps(
+        {"app": a, "configmap": "senf-config" if a == "senf" else "nextgsim-configs",
+         "key": f"{'senf' if a == 'senf' else a}.yaml", "old_pod": f"{a}-5f7d9c-d3e4f",
+         "new_pod": f"{a}-5f7d9c-g5h6i", "ready": True, "ready_after_s": 14,
+         "config_restored": True}) + "\n" for a in apps)}
+
+
 def switched(f):
     """mode-switch on senf-restart's run: the second life is a new pod's,
     started PerSene."""
@@ -255,6 +264,7 @@ def switched(f):
     assert "mode=Honest" in second, second
     f["senf_log"] = f["senf_log"].replace(second, second.replace("mode=Honest", "mode=PerSene"))
     f["facts"].update(senf_restart_count=0, senf_pods=["senf-7c9d4b-x2kq8", "senf-7c9d4b-m4tz6"])
+    f["files"] = restored("senf")
     return f
 
 
@@ -265,9 +275,11 @@ def no_senf(f):
         f["gnb_log"][g] = gnb_warn_line(g, ("setup", "transport: error sending request for url "
                                                     "(http://127.0.0.1:7899/sen2/v0/setup)"))
         s = json.loads(REAL_STATUS)
-        s.update(sene_id=g, setups=0, reports_sent=0, last_setup_ms=None)
+        s.update(sene_id=g, setups=0, reports_sent=0, last_setup_ms=None,
+                 last_error="setup: connect to 127.0.0.1:7899 failed: Connection refused (os error 111)")
         f["status"][g] = json.dumps(s, indent=2) + "\n"
     f["sen2"] = []
+    f["files"] = restored("gnb", "gnb-east")
     return f
 
 
@@ -283,8 +295,10 @@ def refused(app):
     """A refusal arm: the new pod's log and refusal.json; no flight, no AF."""
     files = {"refusal.json": json.dumps({"app": app, "old_pod": f"{app}-5f7d9c-a1b2c",
                                          "new_pod": f"{app}-5f7d9c-d3e4f", "mode": "bogus",
-                                         "ready": False, "restart_count": 3, "hold_s": 30}),
+                                         "ready": False, "restart_count": 3, "hold_s": 30,
+                                         "window_s": 44, "refused_after_s": 12}),
              "refused.log": "2026-12-22T09:30:01.002345678Z " + REFUSED[app]}
+    files.update(restored(app))
     if app == "gnb-east":
         files["gnb-east-life1.log"] = info_line("east", 'audit: rejected set mode="bogus" from nr-cli')
         files["show-after-bogus.txt"] = "demo=d442a-senf-tracking active=true mode=honest since=nr-cli\n"
@@ -777,6 +791,29 @@ def east_reported(f):
     f["status"]["east"] = json.dumps(s, indent=2) + "\n"
 
 
+def east_token_error(f):
+    # the setups failed, but on the token: not the missing SenF
+    s = json.loads(f["status"]["east"])
+    s["last_error"] = "setup: the NRF refused the access token request: status 400"
+    f["status"]["east"] = json.dumps(s, indent=2) + "\n"
+
+
+def west_other_address(f):
+    s = json.loads(f["status"]["west"])
+    s["last_error"] = "setup: connect to senf.nextg-system.svc.cluster.local:7820 failed: Connection refused (os error 111)"
+    f["status"]["west"] = json.dumps(s, indent=2) + "\n"
+
+
+def restore_row(app, **kv):
+    """A fault on one restore.jsonl row (None: the row dropped)."""
+    def fault(f):
+        rows = [json.loads(l) for l in f["files"]["restore.jsonl"].splitlines()]
+        rows = [dict(r, **kv) if r["app"] == app else r for r in rows if not (r["app"] == app and kv == {})]
+        f["files"]["restore.jsonl"] = "".join(json.dumps(r) + "\n" for r in rows)
+    fault.__name__ = f"restore_{app}_" + ("dropped" if not kv else "_".join(kv))
+    return fault
+
+
 def east_no_failure_line(f):
     f["gnb_log"]["east"] = ""
 
@@ -900,6 +937,15 @@ CONTROLS = [
     ("no-senf", west_set_up, "gnb_setups_failed"),
     ("no-senf", east_reported, "gnb_setups_failed"),
     ("no-senf", east_no_failure_line, "gnb_setups_failed"),
+    ("no-senf", east_token_error, "gnb_setups_failed"),
+    ("no-senf", west_other_address, "gnb_setups_failed"),
+    ("no-senf", restore_row("gnb-east"), "pair_restored"),
+    ("no-senf", restore_row("gnb", config_restored=False), "pair_restored"),
+    ("mode-switch", restore_row("senf", ready=False), "pair_restored"),
+    ("invalid-senf", restore_row("senf"), "pair_restored"),
+    ("invalid-gnb", restore_row("gnb-east", new_pod="gnb-east-5f7d9c-d3e4f"), "pair_restored"),
+    ("invalid-senf", refusal_field("senf_short_window", window_s=35), "senf_refused"),
+    ("invalid-senf", refusal_field("senf_never_refused", refused_after_s=None), "senf_refused"),
     ("no-senf", assistance_refused, "assistance_accepted"),
     ("rls-revert", no_capture, "sen2_capture"),
     # the refusal arms
