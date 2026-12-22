@@ -113,6 +113,14 @@ impl NotifyMeta {
     }
 }
 
+/// #2547: the request header that carries a discovery notification's `seq`
+/// to the subscriber, so it can log the same `seq=<k>` as eesd's enqueue and
+/// delivery lines. Not 3GPP (TS 24.558's `EasDiscoveryNotification` has no
+/// such member, and the body stays as the spec has it); for linking log lines
+/// only. It is not a delivery-order key (see the module doc). Sent only on a
+/// notification with [`NotifyMeta`], i.e. an `EasDiscoveryNotification`.
+pub const NOTIFY_SEQ_HEADER: &str = "x-nextg-notify-seq";
+
 /// The ids of `meta` for a log line, or nothing.
 fn ids_of(meta: Option<&NotifyMeta>) -> String {
     meta.map(NotifyMeta::ids).unwrap_or_default()
@@ -450,8 +458,11 @@ async fn deliver(
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let request =
+        let mut request =
             SbiRequest::post(path.clone()).with_body(body_str.clone(), "application/json");
+        if let Some(m) = &meta {
+            request = request.with_header(NOTIFY_SEQ_HEADER, m.seq.to_string());
+        }
         match client.send_request(request).await {
             Ok(resp) if resp.status == 204 => {
                 // #2541: an EAS availability notification's delivery is logged
@@ -1229,6 +1240,79 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(counter.load(Ordering::SeqCst), 5);
         assert_eq!(n.dropped_count(), 1, "only the one sent while it was down");
+        let _ = server.stop().await;
+    }
+
+    /// #2547: a discovery notification carries its `seq` in
+    /// `x-nextg-notify-seq`, as exactly its decimal digits, on every attempt;
+    /// another kind carries none; the body is unchanged.
+    #[tokio::test]
+    async fn test_sbi_notifier_sends_the_seq_header_on_discovery_only() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let (listener, addr) = reservation.into_parts();
+        let server = nextgcore_sbi::SbiServer::on_listener(
+            nextgcore_sbi::SbiServerConfig::new(addr),
+            listener,
+        );
+        // (seq header, body) per request; the first request is refused once,
+        // so the retry is seen too.
+        let seen: Arc<std::sync::Mutex<Vec<(Option<String>, serde_json::Value)>>> = Arc::default();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen_h, calls_h) = (seen.clone(), calls.clone());
+        server
+            .start(move |req: SbiRequest| {
+                let (seen, calls) = (seen_h.clone(), calls_h.clone());
+                async move {
+                    let body = req
+                        .http
+                        .content
+                        .as_deref()
+                        .and_then(|c| serde_json::from_str(c).ok())
+                        .unwrap_or_default();
+                    let seq = req.http.get_header(NOTIFY_SEQ_HEADER).cloned();
+                    seen.lock().unwrap().push((seq, body));
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        SbiResponse::with_status(503)
+                    } else {
+                        SbiResponse::with_status(204)
+                    }
+                }
+            })
+            .await
+            .expect("receiver starts");
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            base_backoff: Duration::from_millis(10),
+            ..Default::default()
+        });
+        // u64::MAX: a narrowed, signed or float rendering would differ.
+        let seq = u64::MAX;
+        n.enqueue(disc_item(&uri, "eas1", seq, false));
+        n.enqueue(QueuedNotification {
+            callback_uri: uri.clone(),
+            body: notif_body(),
+            kind: "ACRInfoNotification",
+            meta: None,
+        });
+        assert!(wait_until(|| calls.load(Ordering::SeqCst) >= 3, Duration::from_secs(5)).await);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        // Exactly the decimal NotifyMeta.seq: no prefix, padding or spaces,
+        // since the subscriber parses it.
+        assert_eq!(
+            seen[0].0.as_deref(),
+            Some("18446744073709551615"),
+            "first attempt"
+        );
+        let v = seen[0].0.as_deref().unwrap();
+        assert!(v.bytes().all(|b| b.is_ascii_digit()), "{v:?}");
+        assert_eq!(v.parse::<u64>().ok(), Some(seq));
+        assert_eq!(seen[1].0, seen[0].0, "the retry carries the same value");
+        assert_eq!(seen[1].1, serde_json::json!({ "subId": "s1", "n": seq }));
+        assert_eq!(seen[2].0, None, "no seq header on another kind");
+        assert_eq!(n.dropped_count(), 0);
         let _ = server.stop().await;
     }
 
