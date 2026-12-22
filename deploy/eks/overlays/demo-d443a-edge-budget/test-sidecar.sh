@@ -9,7 +9,8 @@
 #
 # 1. A deferred EAS: built at boot, not started by $D/start; the watcher starts
 #    it, refuses a second start while it runs, stops it with SIGUSR2, restarts
-#    it, falls back to SIGTERM 5 s after an ignored SIGUSR2, logs one line for
+#    it, falls back to SIGTERM 5 s after an ignored SIGUSR2 and to SIGKILL 5 s
+#    after an ignored SIGTERM (each by a line), logs one line for
 #    a stop of an EAS never started, and refuses a flag list with a shell
 #    character.
 # 2. D443A's rows (no deferred column): no watcher, the EASes start on $D/start
@@ -77,7 +78,7 @@ cat >"${t}/bin/nr-she-eas" <<'STUB'
 id="$(sed -n 's/^eas_id: //p' "$2")"; shift 2
 echo "stub-eas ${id} start pid=$$ flags=$*" >>"${EAS_LOG}"
 trap 'echo "stub-eas ${id} USR2" >>"${EAS_LOG}"; [ -e "${STUB_DIR}/ignore-usr2-${id}" ] || exit 0' USR2
-trap 'echo "stub-eas ${id} TERM" >>"${EAS_LOG}"; exit 0' TERM
+trap 'echo "stub-eas ${id} TERM" >>"${EAS_LOG}"; [ -e "${STUB_DIR}/ignore-term-${id}" ] || exit 0' TERM
 while :; do sleep 1 & wait $! || true; done
 STUB
 chmod +x "${t}/bin/"*
@@ -177,6 +178,21 @@ has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} still running 5 s after SIGUSR2
 ! has "${R}/sidecar.log" 'SIGKILL' || fail "SIGKILL though SIGTERM ended it"
 [[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the SIGTERM stop"
 echo "ok - an ignored SIGUSR2 is followed by SIGTERM after 5 s"
+
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 3 || fail "eas-ar did not start a third time"
+wait_for 5 test -s "${D}/eas-ar.pid" || fail "no eas-ar.pid for the SIGKILL case"
+pid="$(cat "${D}/eas-ar.pid")"
+touch "${R}/ignore-term-eas-ar"
+s=${SECONDS}
+put "${D}/stop-eas-ar" ''
+wait_for 25 has "${R}/sidecar.log" "eas-ar: stopped (pid ${pid})" || fail "an EAS ignoring SIGUSR2 and SIGTERM was not stopped"
+(( SECONDS - s >= 10 )) || fail "SIGKILL came before the two 5 s graces"
+has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} still running 5 s after SIGTERM; SIGKILL" || fail "no SIGKILL line"
+! has "${R}/sidecar.log" "eas-ar: stop: pid ${pid} survived SIGKILL" || fail "SIGKILL did not end it"
+! kill -0 "${pid}" 2>/dev/null || fail "the EAS still runs after SIGKILL"
+[[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the SIGKILL stop"
+echo "ok - an ignored SIGTERM is followed by SIGKILL after 5 s, by a line"
 
 put "${D}/stop-eas-x" ''
 wait_for 10 has "${R}/sidecar.log" 'eas-x: stop: not running, nothing to do' || fail "no line for a stop of an EAS never started"
