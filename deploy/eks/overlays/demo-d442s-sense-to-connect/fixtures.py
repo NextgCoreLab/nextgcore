@@ -10,7 +10,7 @@ truth and its relayed copy, senfd's capture, the gNBs' sen2-status), with
 D442S's on top, built from the agreed contracts, not from a real run:
   - run.json's k8s facts: nodes {pod: nodeName}, senf_restart_count, and the
     variant's (switch_ms, truth_offset_m, consent_off_ms and consent_ue,
-    restart_ms);
+    restart_ms, and senf-restart's gates: hold_s, run_on_s, gate1_ms, gate2_ms);
   - ping.txt, iputils' summary;
   - each gNB's `nr-cli isac-hints` reply: the nextgsim.isac-hints/1 record
     (nextgsim's sensing_hints.rs), or the "not active" refusal with the demo off;
@@ -111,7 +111,9 @@ def run(mode, variant):
         # gNB's refused report, recovery and setup again, and the counters
         facts = f["facts"]
         c8.restarted(f)
-        f["facts"] = {**facts, "restart_ms": c8.T0_MS + 33000, "senf_restart_count": 1}
+        f["facts"] = {**facts, "restart_ms": c8.T0_MS + 33000, "senf_restart_count": 1,
+                      "hold_s": 40, "run_on_s": 15, "gate1_ms": c8.T0_MS + 18000,
+                      "gate2_ms": c8.T0_MS + 50000}
     return f
 
 
@@ -233,6 +235,23 @@ def no_restart_ms(f):
     del f["facts"]["restart_ms"]
 
 
+def restart_before_run_on(f):
+    f["facts"]["restart_ms"] = f["facts"]["gate1_ms"] + 1000 * f["facts"]["run_on_s"] - 1
+
+
+def gate2_before_restart(f):
+    f["facts"]["gate2_ms"] = f["facts"]["restart_ms"] - 1
+
+
+def no_gate_facts(f):
+    for k in ("hold_s", "gate1_ms", "gate2_ms"):
+        del f["facts"][k]
+
+
+def restart_at_run_on(f):
+    f["facts"]["restart_ms"] = f["facts"]["gate1_ms"] + 1000 * f["facts"]["run_on_s"]
+
+
 def af_exit_failed(f):
     c8.set_exit(f)
 
@@ -264,6 +283,10 @@ CONTROLS = [
     ("hints", "consent-off", consent_on, "variant_applied"),
     ("hints", "senf-restart", one_life, "variant_applied"),
     ("hints", "senf-restart", no_restart_ms, "variant_applied"),
+    ("hints", "senf-restart", restart_before_run_on, "variant_applied"),
+    ("hints", "senf-restart", gate2_before_restart, "variant_applied"),
+    ("hints", "senf-restart", no_gate_facts, "variant_applied"),
+    ("hints", "senf-restart", restart_at_run_on, None),
     # D442A's checks run on every arm; on senf-restart they judge the AF's
     # re-created subscriptions (nextgcore#2543).
     ("hints", "none", af_exit_failed, "af_exit"),

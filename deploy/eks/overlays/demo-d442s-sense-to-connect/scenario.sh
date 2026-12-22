@@ -28,7 +28,8 @@
 #      AF reads it when its pod starts; a Job's template cannot change). Then
 #      D442A's d442a_af_up: the AF unsuspended, both subscriptions made;
 #   3. the run's UE config: for p2, ue-p2.yaml copied over ue.yaml. Then the
-#      route unparked (86400 -> 30, D442A's d442a_unpark) and the UE restarted.
+#      route unparked (86400 -> 30, D442A's d442a_unpark; 30 + SENF_HOLD_S on
+#      senf-restart, the hover held) and the UE restarted.
 #      Its log is streamed from the restart (a rotation cannot cut it; one
 #      dropped stream is restarted, a second fails the run), and its truth
 #      relayed to the AF (D442A's relay);
@@ -36,17 +37,29 @@
 #        observe      gnb-west set to observe through nr-cli and read back;
 #        consent-off  gnb-west's id for the UE (its Initial UE line since the
 #                     restart) revoked with `isac-consent <ue> off`;
-#      senf-restart: SIGTERM to senfd (PID 1) RESTART_AFTER_MOTION_S after
-#      `Simulated motion started`, as d442s-check.sh's 33 s (p1) or 43 s (p2)
-#      after the UE's start, about 12 s before t_c. The container restarts in
-#      the same pod, its emptyDir and the SEN2 capture (appended) kept;
-#   5. amfd's `relocated to target gNB` (within RUN_S of the UE's start), then
+#      senf-restart, event-gated as d442s-check.sh's arm, with nextgsim's
+#      scripts/demo/d442s-gates.sh (beside the scorer; d442s_gates_ok):
+#        gate 1  senfd confirmed a track since the UE's restart (within
+#                GATE1_S of its PDU session); SENF_RUN_ON_S later, SIGTERM
+#                to senfd (PID 1).
+#                The container restarts in the same pod, its emptyDir and the
+#                SEN2 capture (appended) kept;
+#        gate 2  within SENF_HOLD_S of the restart, while the drone still
+#                hovers: senfd's second start and a track confirmed after it,
+#                gnb-west's next SEN2 setup, the AF subscribed again after
+#                RESUBSCRIBING. Each read from its own log, in file order;
+#      then the motion, which must not have started before gate 2. A gate not
+#      met, or an early motion, fails the run (1) naming each missing event;
+#      a harness action that fails (the restart, the unpark) exits 3;
+#   5. amfd's `relocated to target gNB` (within RUN_S of the UE's start, plus
+#      SENF_HOLD_S on senf-restart), then
 #      SETTLE_S for a second HandoverRequired to show, then 20 pings through
 #      uesimtun0 and both gNBs' isac-hints;
 #   6. the AF's end (its window), as D442A;
 #   7. the artefacts, every name in D442S_RUN_FILES: D442A's d442a_collect,
 #      the deployed configs (the UE's as unparked), run.json with the path,
-#      the variant, its times (facts only: the harness's clock), each pod's
+#      the variant, its times (facts only: the harness's clock; senf-restart's
+#      hold_s, run_on_s, gate1_ms, restart_ms and gate2_ms), each pod's
 #      node and senfd's restartCount; senf.log holds both lives on
 #      senf-restart (`kubectl logs --previous`, then the current one). Then
 #      the AF's Job deleted, the scorer, analyze.py. The exit is the scorer's
@@ -72,10 +85,22 @@ KEY=d442s-sense-to-connect
 # ue-slow.yaml), which d442a_unpark writes back; deployed parked at 86400.
 ROUTE_START_SECS=30
 # Per path: the longest wait for the relocation from the UE's start (d442s-
-# check.sh's D442S_RUN_S), and senfd's restart after the motion starts
-# (d442s-check.sh's 33 s and 43 s from the UE's start, less the 30 s hover).
+# check.sh's D442S_RUN_S); senf-restart adds SENF_HOLD_S.
 run_s_of() { case "$1" in p1) echo 80 ;; p2) echo 100 ;; *) return 1 ;; esac; }
-restart_after_motion_s_of() { case "$1" in p1) echo 3 ;; p2) echo 13 ;; *) return 1 ;; esac; }
+# senf-restart (d442s-check.sh's arm; test-scenario.sh holds each equal to
+# nextgsim's d442s-gates.sh): the hover held SENF_HOLD_S longer, which also
+# bounds senfd's second life after the restart (D442S_SENF_HOLD_S_DEFAULT);
+# senfd's run after its first confirmed track before the restart, for the
+# scorer's truth association (D442S_SENF_RUN_ON_S_DEFAULT); the bound for that
+# track from the UE's start (d442s-check.sh's D442S_GATE1_S). The UE's start
+# from the subscription gets SENF_RESTART_BUDGET_S, not RESTART_BUDGET_S: the
+# held hover would leave the AF's window otherwise (test-scenario.sh).
+SENF_HOLD_S=40
+SENF_RUN_ON_S=15
+GATE1_S=60
+SENF_RESTART_BUDGET_S=60
+# senf-restart: the longest senfd's container may take to restart after SIGTERM.
+SENF_RESTART_WAIT_S=60
 SETTLE_S=10
 PING_COUNT=20
 # shellcheck disable=SC2034  # read by test-scenario.sh (the window budget)
@@ -92,6 +117,8 @@ UE_UP_LINE='Created TUN interface uesimtun0 '
 # The scorer: nextgsim's, beside nextgcore unless D442S_SCORE or NEXTGSIM_DIR
 # says otherwise.
 D442S_SCORE="${D442S_SCORE:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/d442s_score.py}"
+# senf-restart's event gates: nextgsim's, beside the scorer.
+D442S_GATES="${D442S_GATES:-$(dirname "${D442S_SCORE}")/d442s-gates.sh}"
 D442S_LAYOUT="d442s-run/1"
 # Every name in a run directory of layout d442s-run/1, the scorer's RUN_FILES
 # (test-scenario.sh holds the two equal, and each written by step 7).
@@ -121,6 +148,16 @@ d442s_scorer_ok() {
   if ! grep -qF "LAYOUT = \"${D442S_LAYOUT}\"" "$1" || ! grep -qF '"off-all"' "$1"; then
     echo "$1 does not read run layout ${D442S_LAYOUT} or has no off-all arm"; return 1
   fi
+}
+
+# d442s_gates_ok <gates file>: it is there and defines both gates and the
+# hold (a nextgsim older than nextgsim#793 has none).
+d442s_gates_ok() {
+  [[ -f "$1" ]] || { echo "no event gates at $1 (nextgsim with nextgsim#793 beside nextgcore, or D442S_GATES)"; return 1; }
+  local g
+  for g in 'd442s_gate1_missing()' 'd442s_gate2_missing()' 'D442S_SENF_HOLD_S_DEFAULT='; do
+    grep -qF "${g}" "$1" || { echo "$1 defines no ${g%()}"; return 1; }
+  done
 }
 
 # d442s_score <mode> <variant> <path> <run dir>: the scorer's verdict.
@@ -168,6 +205,33 @@ for kv in sys.argv[3:]:
 json.dump(facts, sys.stdout)' "${args}" "${variant}" "$@"
 }
 
+# d442s_route_start_s <variant>: the route's start_after_secs as unparked:
+# ROUTE_START_SECS, and SENF_HOLD_S more on senf-restart.
+d442s_route_start_s() {
+  if [[ "$1" == senf-restart ]]; then echo $((ROUTE_START_SECS + SENF_HOLD_S)); else echo "${ROUTE_START_SECS}"; fi
+}
+
+# d442s_restart_budget_s <variant>: the longest the UE restart may take, from
+# the AF's subscription to the new UE's start.
+d442s_restart_budget_s() {
+  if [[ "$1" == senf-restart ]]; then echo "${SENF_RESTART_BUDGET_S}"; else echo "${RESTART_BUDGET_S}"; fi
+}
+
+# d442s_run_s <path> <variant>: the longest wait for the relocation from the
+# UE's start.
+d442s_run_s() {
+  local run
+  run="$(run_s_of "$1")" || return 1
+  if [[ "$2" == senf-restart ]]; then echo $((run + SENF_HOLD_S)); else echo "${run}"; fi
+}
+
+# d442s_restart_facts <restart_ms> <gate1_ms> <gate2_ms>: senf-restart's
+# run.json facts (key=value words for d442s_run_json): the restart, the hold,
+# the run-on and both gates' times.
+d442s_restart_facts() {
+  echo "restart_ms=$1 hold_s=${SENF_HOLD_S} run_on_s=${SENF_RUN_ON_S} gate1_ms=$2 gate2_ms=$3"
+}
+
 # D442S_INITIAL_UE: the two lines nextgsim-gnb (src/rrc/task.rs) logs when it
 # sends a UE's Initial UE Message, as a sed -E expression whose second group is
 # the gNB's ue_id: the RRCSetupComplete path's `Initial UE Message via <decode
@@ -183,6 +247,84 @@ d442s_consent_ue() {
   id="$(sed -nE "s/.*${D442S_INITIAL_UE}.*/\\2/p" "$1" | head -1)"
   [[ -n "${id}" ]] || return 1
   echo "${id}"
+}
+
+# The current container's log with timestamps, the previous one's first when
+# the container has restarted (senf-restart): one file, both lives.
+logs_both_lives() {   # <pod> <container>
+  local restarts
+  restarts="$("${K[@]}" get pod "$1" -o "jsonpath={.status.containerStatuses[?(@.name==\"$2\")].restartCount}" 2>/dev/null)"
+  [[ "${restarts:-0}" -gt 0 ]] && "${K[@]}" logs "$1" -c "$2" --previous --timestamps 2>/dev/null
+  logs_of "$1" "$2"
+}
+
+# senf-restart's gates on files of this run (d442s-gates.sh reads files).
+# Gate 1 reads senfd's log since the new UE's container started (UE_START_RFC,
+# else the rollout's start): the parked drone's track, confirmed before, is
+# not this flight's, so its line is left out, and no start line is in that
+# file (d442s_gate1_missing reads the first life from its start). Gate 2 reads
+# senfd's both lives, gnb-west's and the AF's logs; senf_gate2_missing <west
+# setups before the restart> prints one line per missing event.
+# shellcheck disable=SC2329  # called through wait_for
+senf_gate1_met() {
+  "${K[@]}" logs "${SENF_POD}" -c senf --since-time="${UE_START_RFC}" --timestamps >"${S}/gate1-senf.log" 2>/dev/null
+  grep -qE -- "${D442S_GATE_CONFIRMED_RE}" "${S}/gate1-senf.log"
+}
+senf_gate2_missing() {
+  logs_both_lives "${SENF_POD}" senf >"${S}/gate-senf.log"
+  logs_of "${GNB_WEST}" gnb >"${S}/gate-gnb-west.log"
+  "${K[@]}" logs "${AF_POD}" -c af --timestamps >"${S}/gate-af.log" 2>/dev/null
+  d442s_gate2_missing "${S}/gate-senf.log" "${S}/gate-gnb-west.log" "${S}/gate-af.log" "$1"
+}
+
+# shellcheck disable=SC2329  # called through wait_for
+senf_restarted_once() {
+  [[ "$("${K[@]}" get pod "${SENF_POD}" -o 'jsonpath={.status.containerStatuses[?(@.name=="senf")].restartCount}' 2>/dev/null)" == 1 ]]
+}
+
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+# die_harness <message>: a harness action failed, the run cannot be scored (3).
+die_harness() { printf '[scenario] FAIL (harness): %s\n' "$*"; echo "FAIL (harness): $*" >>"${S}/scenario-fail.txt"; capture; exit 3; }
+
+# senf_restart_gated: step 4 on senf-restart (the header's gates): gate 1,
+# SENF_RUN_ON_S, senfd's SIGTERM, its container's restart (within
+# SENF_RESTART_WAIT_S), gate 2 within SENF_HOLD_S of the restart, then the
+# drone still hovering. Sets GATE1_MS, RESTART_MS and GATE2_MS. A gate not met
+# or an early motion dies naming it (1); a restart that never shows, 3.
+senf_restart_gated() {
+  local i west_before end missing
+  # Gate 1: a track confirmed since the UE's restart (the parked drone's
+  # earlier tracks are not this flight's).
+  wait_for "${GATE1_S}" senf_gate1_met \
+    || die "senf-restart: not restarted, senfd confirmed no track within ${GATE1_S} s of the UE's start; missing: senfd's first-life track confirmation ('track obj=<n> confirmed')"
+  GATE1_MS="$(now_ms)"
+  say "senfd confirmed a track; restarting it in ${SENF_RUN_ON_S} s"
+  # Whole seconds, so never short of SENF_RUN_ON_S.
+  for (( i = 0; i < SENF_RUN_ON_S; i++ )); do relay_watch; sleep 1; done
+  logs_of "${GNB_WEST}" gnb >"${S}/gate-gnb-west.log"
+  west_before="$(d442s_gate_count "${S}/gate-gnb-west.log" "${D442S_GATE_WEST_SETUP_RE}")"
+  RESTART_MS="$(now_ms)"
+  # The exec's own status is not the signal's: the container dies under it.
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'kill -TERM 1' >/dev/null 2>&1
+  wait_for "${SENF_RESTART_WAIT_S}" senf_restarted_once \
+    || die_harness "senf's container did not restart once within ${SENF_RESTART_WAIT_S} s of SIGTERM"
+  say "senfd restarted in pod ${SENF_POD}; waiting up to ${SENF_HOLD_S} s for its second life"
+  # Gate 2: senfd's second life ready, within SENF_HOLD_S of the restart.
+  end=$(( RESTART_MS / 1000 + SENF_HOLD_S ))
+  while :; do
+    missing="$(senf_gate2_missing "${west_before}")"
+    [[ -z "${missing}" ]] && break
+    if [[ $(date +%s) -ge ${end} ]]; then
+      die "senf-restart: senfd's second life not ready within ${SENF_HOLD_S} s of the restart; missing: $(tr '\n' ';' <<<"${missing}" | sed 's/;$//; s/;/; /g')"
+    fi
+    relay_watch
+    sleep 1
+  done
+  GATE2_MS="$(now_ms)"
+  if grep -q 'Simulated motion started' "${S}/ue.log"; then
+    die "senf-restart: the drone moved before senfd's second life was ready"
+  fi
+  say "senfd's second life ready $(( (GATE2_MS - RESTART_MS) / 1000 )) s after the restart"
 }
 
 [[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
@@ -234,15 +376,6 @@ eval "$(declare -f relay_watch | sed '1s/^relay_watch/d442a_relay_watch/')"
 relay_watch() { d442a_relay_watch; ue_stream_watch; }
 trap 'relay_stop; ue_stream_stop' EXIT
 
-# The current container's log with timestamps, the previous one's first when
-# the container has restarted (senf-restart): one file, both lives.
-logs_both_lives() {   # <pod> <container>
-  local restarts
-  restarts="$("${K[@]}" get pod "$1" -o "jsonpath={.status.containerStatuses[?(@.name==\"$2\")].restartCount}" 2>/dev/null)"
-  [[ "${restarts:-0}" -gt 0 ]] && "${K[@]}" logs "$1" -c "$2" --previous --timestamps 2>/dev/null
-  logs_of "$1" "$2"
-}
-
 CAPTURED=false
 capture() {
   [[ "${CAPTURED}" == true ]] && return
@@ -276,11 +409,15 @@ gnb_cli() {
   "${K[@]}" exec "${pod}" -c gnb -- "${NR_CLI}" "${node}" --exec "$*" >"${out}" 2>&1
 }
 node_of() { "${K[@]}" get pod "$1" -o 'jsonpath={.spec.nodeName}' 2>/dev/null; }
-now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 SCORE_ARGS="$(d442s_score_args "${DEMO_MODE}" "${VARIANT}" "${RUN_PATH}")" \
   || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} path=${RUN_PATH} (hints [observe|truth-offset|consent-off|senf-restart], no-hints or off; p1 or p2)"; exit 1; }
 why="$(d442s_scorer_ok "${D442S_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
+if [[ "${VARIANT}" == senf-restart ]]; then
+  why="$(d442s_gates_ok "${D442S_GATES}")" || { say "FAIL: ${why}"; exit 1; }
+  # shellcheck source=/dev/null
+  . "${D442S_GATES}"
+fi
 say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none} path=${RUN_PATH}, scored ${SCORE_ARGS} by ${D442S_SCORE}"
 
 # The deployed configs: each gNB's identity and JWK directory, the UE's truth log.
@@ -302,11 +439,13 @@ if [[ -n "${OFFSET}" ]]; then
 fi
 
 # --- 3. the path, the unpark, the UE restarted ------------------------------------------
-say "path ${RUN_PATH}: unparking the route (start_after_secs ${ROUTE_START_SECS}) and restarting the UE"
+ROUTE_START_RUN="$(d442s_route_start_s "${VARIANT}")"
+say "path ${RUN_PATH}: unparking the route (start_after_secs ${ROUTE_START_RUN}) and restarting the UE"
 "${K[@]}" get configmap nextgsim-configs -o json >"${S}/nextgsim-configs.json" || die "cannot read nextgsim-configs"
 d442s_select_path "${S}/nextgsim-configs.json" "${RUN_PATH}" >"${S}/nextgsim-configs-path.json" || die "cannot select path ${RUN_PATH}"
-d442a_unpark "${S}/nextgsim-configs-path.json" >"${S}/nextgsim-configs-unparked.json" || die "cannot unpark the route"
-"${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die "cannot replace nextgsim-configs"
+ROUTE_START_SECS="${ROUTE_START_RUN}" d442a_unpark "${S}/nextgsim-configs-path.json" >"${S}/nextgsim-configs-unparked.json" \
+  || die_harness "cannot unpark the route"
+"${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die_harness "cannot replace nextgsim-configs"
 UE_UP_MS="$(now_ms)"
 UE_UP_RFC="$(date -u +%FT%TZ)"
 "${K[@]}" rollout restart deployment/ue >/dev/null
@@ -321,14 +460,23 @@ done
 ue_stream_start
 wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"
 T_UE="$(date +%s)"
-echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${RESTART_BUDGET_S}" >"${S}/scenario-times.txt"
-[[ $((T_UE - T_SUB)) -le ${RESTART_BUDGET_S} ]] \
-  || die "the UE started $((T_UE - T_SUB)) s after the subscription (budget ${RESTART_BUDGET_S} s): the flight would leave the sensing window"
+# The UE container's own start (gate 1 reads senfd's log from it); the truth
+# file shows up a few seconds later, so T_UE would be too late.
+UE_START_RFC="$("${K[@]}" get pod "${UE_POD}" -o 'jsonpath={.status.containerStatuses[?(@.name=="ue")].state.running.startedAt}' 2>/dev/null)"
+[[ -n "${UE_START_RFC}" ]] || UE_START_RFC="${UE_UP_RFC}"
+BUDGET_S="$(d442s_restart_budget_s "${VARIANT}")"
+echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${BUDGET_S}" >"${S}/scenario-times.txt"
+if [[ $((T_UE - T_SUB)) -gt ${BUDGET_S} ]]; then
+  if [[ "${VARIANT}" == senf-restart ]]; then
+    die_harness "UE start $((T_UE - T_SUB)) s > senf-restart budget ${BUDGET_S} s (the held hover would leave the sensing window)"
+  fi
+  die "the UE started $((T_UE - T_SUB)) s after the subscription (budget ${BUDGET_S} s): the flight would leave the sensing window"
+fi
 say "UE pod ${UE_POD}, $((T_UE - T_SUB)) s after the subscription"
 relay_start 1
 
 # --- 4. the variant, in the hover ---------------------------------------------------------
-SWITCH_MS="" CONSENT_MS="" CONSENT_UE="" RESTART_MS=""
+SWITCH_MS="" CONSENT_MS="" CONSENT_UE="" RESTART_MS="" GATE1_MS="" GATE2_MS=""
 wait_for 120 grep_log "${UE_POD}" ue "${UE_UP_LINE}" || say "the UE's PDU session is not up within 120 s (the scorer decides)"
 case "${VARIANT}" in
   observe)
@@ -352,19 +500,12 @@ case "${VARIANT}" in
       || die "gnb-west logged no isac-consent off for UE ${CONSENT_UE}"
     say "gnb-west: UE ${CONSENT_UE}'s consent revoked" ;;
   senf-restart)
-    wait_for 60 grep_log "${UE_POD}" ue 'Simulated motion started' || die "the UE's motion never started"
-    after="$(restart_after_motion_s_of "${RUN_PATH}")"
-    end=$(( $(date +%s) + after ))
-    while [[ $(date +%s) -lt ${end} ]]; do relay_watch; sleep 1; done
-    RESTART_MS="$(now_ms)"
-    "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'kill -TERM 1' >/dev/null 2>&1
-    wait_for 60 sh -c "[ \"\$(kubectl -n ${NAMESPACE} get pod ${SENF_POD} -o 'jsonpath={.status.containerStatuses[?(@.name==\"senf\")].restartCount}')\" = 1 ]" \
-      || die "senf's container did not restart once within 60 s of SIGTERM"
-    say "senfd restarted in pod ${SENF_POD}, ${after} s after the motion started" ;;
+    senf_restart_gated
+    wait_for $((ROUTE_START_RUN + 30)) grep -q 'Simulated motion started' "${S}/ue.log" || die "the UE's motion never started" ;;
 esac
 
 # --- 5. the relocation, the settle, the pings, the gNBs' hint records ----------------------
-RUN_S="$(run_s_of "${RUN_PATH}")"
+RUN_S="$(d442s_run_s "${RUN_PATH}" "${VARIANT}")"
 left=$(( T_UE + RUN_S - $(date +%s) ))
 [[ ${left} -lt 1 ]] && left=1
 wait_for "${left}" grep_log "$(pod_of amf)" amf 'UE [0-9]+ relocated to target gNB' \
@@ -394,7 +535,10 @@ restarts="$("${K[@]}" get pod "$(pod_of senf)" -o 'jsonpath={.status.containerSt
 facts=(platform=k8s "nodes=${nodes_json}" "senf_restart_count=${restarts:-null}")
 [[ -n "${SWITCH_MS}" ]] && facts+=("switch_ms=${SWITCH_MS}")
 [[ -n "${CONSENT_MS}" ]] && facts+=("consent_off_ms=${CONSENT_MS}" "consent_ue=${CONSENT_UE}")
-[[ -n "${RESTART_MS}" ]] && facts+=("restart_ms=${RESTART_MS}")
+if [[ -n "${RESTART_MS}" ]]; then
+  read -r -a restart_facts <<<"$(d442s_restart_facts "${RESTART_MS}" "${GATE1_MS}" "${GATE2_MS}")"
+  facts+=("${restart_facts[@]}")
+fi
 [[ -n "${OFFSET}" ]] && facts+=("truth_offset_m=${OFFSET}")
 d442s_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${VARIANT}" "${facts[@]}" >"${S}/run.json" \
   || { rm -f "${S}/run.json"; say "run.json not written: the run cannot be scored"; }
