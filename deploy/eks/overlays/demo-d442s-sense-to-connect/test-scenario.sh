@@ -96,31 +96,16 @@ PY
 # --- 1. the render ------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
 render_check() {   # <toggled render> <mode>
-  python3 - "$1" "$2" "${KEY}" <<'PY'
+  python3 - "$1" "$2" "${KEY}" "${ROOT}/deploy/eks/lib" <<'PY'
 import re, sys, yaml
-path, mode, key = sys.argv[1:4]
+path, mode, key, lib = sys.argv[1:5]
 docs = [d for d in yaml.safe_load_all(open(path)) if d]
 # Every config the render ships parses without a duplicate key, as the gNB's
-# and senfd's loaders require (#2538): PyYAML keeps the last one silently, and
-# the toggles' rewrite hid a doubled gNB config in every mode but off.
-class Strict(yaml.SafeLoader):
-    pass
-def no_duplicates(loader, node, deep=False):
-    seen = set()
-    for k, _ in node.value:
-        name = loader.construct_object(k, deep=True)
-        assert name not in seen, f"duplicate key {name!r} at line {k.start_mark.line + 1}"
-        seen.add(name)
-    return yaml.SafeLoader.construct_mapping(loader, node, deep)
-Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, no_duplicates)
-for d in docs:
-    if d.get("kind") == "ConfigMap":
-        for k, v in (d.get("data") or {}).items():
-            if k.endswith(".yaml"):
-                try:
-                    yaml.load(v, Loader=Strict)
-                except AssertionError as e:
-                    raise AssertionError(f'{d["metadata"]["name"]}/{k}: {e}') from None
+# and senfd's loaders require (#2538; ../../lib/config_keys.py).
+sys.path.insert(0, lib)
+import config_keys
+bad = config_keys.duplicates(docs)
+assert not bad, f"{bad[0][0]}: {bad[0][1]}"
 demo = {}
 for d in docs:
     if d.get("kind") != "ConfigMap":

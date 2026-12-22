@@ -773,11 +773,15 @@ jobs:
             # components are rendered over their bases in the next steps.
             grep -q '^kind: Component$' "$k" && continue
             echo "::group::kubectl kustomize $d"
-            kubectl kustomize "$d" > /dev/null
+            kubectl kustomize "$d" > "$RUNNER_TEMP/render.yaml"
+            # #2538: no config with a key twice. The raw render is what a
+            # DEMO_MODE=off deploy ships (the toggles rewrite only a demo mode's targets).
+            python3 deploy/eks/lib/config_keys.py "$RUNNER_TEMP/render.yaml"
             echo "::endgroup::"
             n=$((n + 1))
           done < <(git ls-files '*kustomization.yaml')
           [ "$n" -gt 0 ] || { echo "no kustomization rendered"; exit 1; }
+          python3 deploy/eks/lib/config_keys.py --self-test
       - name: deploy-eks.sh DRY_RUN, every profile
         working-directory: nextgcore/deploy/eks
         run: |
