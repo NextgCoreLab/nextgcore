@@ -2727,6 +2727,47 @@ mod tests {
         assert_eq!(actions(&dir, "resubscribe-refused").len(), 6);
     }
 
+    /// The bound holds even when the backoff lets every feed round try: 3
+    /// attempts, then the 404s change nothing.
+    #[tokio::test]
+    async fn no_more_than_3_attempts_however_short_the_backoff() {
+        let senf = start_stub_senf(Script {
+            refuse_again: Some((403, "SUBSCRIPTION_NOT_ALLOWED")),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("bound3");
+        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 10);
+        cfg.window = Window::FromNow { seconds: 7 };
+        cfg.grace = Duration::from_millis(200);
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1"]);
+        let writer = {
+            let truth = truth.clone();
+            tokio::spawn(async move {
+                for i in 0..14u64 {
+                    add_truth(&truth, 1000 + i * 100);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+        };
+        let code = tokio::time::timeout(Duration::from_secs(12), run)
+            .await
+            .unwrap()
+            .unwrap();
+        writer.abort();
+        assert_eq!(code, EXIT_NO_TERMINATION);
+        let lost_posts = senf.count("POST", "p0000000000000p1/assistance");
+        assert!(
+            lost_posts >= 5,
+            "404s after the third attempt: {lost_posts}"
+        );
+        assert_eq!(actions(&dir, "resubscribe").len(), 3);
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
+    }
+
     /// The loss settles past the window end (less than 1 s left): nothing is
     /// created, the skip is recorded once, and the run ends 5.
     #[tokio::test]
