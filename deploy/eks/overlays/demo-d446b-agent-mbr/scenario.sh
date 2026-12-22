@@ -137,7 +137,7 @@ for f in lib.sh d446b-verdict.sh; do
   [[ -f "${SIM_DIR}/scripts/demo/${f}" ]] || cannot "no ${SIM_DIR}/scripts/demo/${f} (set NEXTGSIM_DIR)"
 done
 grep -q 'D446B_DEMO_GNB' "${SIM_DIR}/scripts/demo/d446b-verdict.sh" \
-  || cannot "nextgsim's d446b-verdict.sh predates D446B_DEMO_GNB (S484-3b); this run would score gnb-east.log"
+  || cannot "nextgsim's d446b-verdict.sh predates D446B_DEMO_GNB (S484-3b, main e530ba55 or later); this run would score gnb-east.log"
 # shellcheck source=/dev/null
 source "${SIM_DIR}/scripts/demo/lib.sh"
 # shellcheck source=/dev/null

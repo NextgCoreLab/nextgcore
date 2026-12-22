@@ -71,7 +71,7 @@ PY
 }
 
 if [[ ! -f "${SIM}/scripts/demo/d446b-fixtures.sh" ]]; then
-  nok "no nextgsim scripts/demo/d446b-fixtures.sh at ${SIM} (set NEXTGSIM_DIR; nextgsim needs #484 S484-3b): nothing checked"
+  nok "no nextgsim scripts/demo/d446b-fixtures.sh at ${SIM} (set NEXTGSIM_DIR; nextgsim needs #484 S484-3b, main e530ba55 or later): nothing checked"
   exit 1
 fi
 
@@ -411,11 +411,11 @@ sys.exit(0 if ok else 1)
 PY
 }
 expect pass "analyze image: build-images.sh's <sha12> tag" image_check "${T}/arm-arbitrated"
-for tag in pass:demo-d446b-agent-mbr-51286edf-6b2a1895 \
+for tag in pass:demo-d446b-agent-mbr-51286edf-e530ba55 \
            fail:demo-d442a-senf-tracking-51286edf-5fd42d2c \
            fail:demo-d446b-agent-mbr-51286edf \
-           fail:demo-d446b-agent-mbr-51286edf-6b2a1895-dirty \
-           fail:demo-d446b-agent-mbr-51286EDF-6b2a1895; do
+           fail:demo-d446b-agent-mbr-51286edf-e530ba55-dirty \
+           fail:demo-d446b-agent-mbr-51286EDF-e530ba55; do
   ctl arbitrated
   if retag "${T}/ctl" "${tag#*:}"; then
     expect "${tag%%:*}" "analyze image: tag ${tag#*:}" image_check "${T}/ctl"

@@ -32,7 +32,7 @@ REGION="${AWS_REGION:-us-west-2}"
 REPO_PREFIX="${REPO_PREFIX:-nextg}"
 HELPER="${SIM_DIR}/docker/demo/build-ue-iperf.sh"
 [[ -x "${HELPER}" ]] \
-  || { echo "${HELPER} is missing: nextgsim needs #484 S484-3a (the iperf image helper)" >&2; exit 1; }
+  || { echo "${HELPER} is missing: nextgsim needs #484 S484-3a, main e530ba55 or later (the iperf image helper)" >&2; exit 1; }
 TAG="demo-d446b-agent-mbr-$(git -C "${SIM_DIR}" rev-parse --short=12 HEAD)"
 # Tracked changes would make the tag lie about what was built.
 [[ -z "$(git -C "${SIM_DIR}" status --porcelain --untracked-files=no)" ]] \
