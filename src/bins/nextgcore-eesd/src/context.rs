@@ -690,8 +690,13 @@ impl EesContext {
             .or_default()
             .push(registration_id.clone());
         regs.insert(registration_id.clone(), reg.clone());
+        drop(index);
+        drop(regs);
 
         log::info!("EAS registered: registrationId={registration_id} easId={eas_id}");
+        // nextgsim#472: wake the discovery requests waiting for this EAS.
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        crate::instantiation::on_registered(&eas_id);
         Some(reg)
     }
 
