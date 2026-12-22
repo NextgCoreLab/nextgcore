@@ -41,9 +41,10 @@ OUT_OS="${EKS}/rendered.dryrun.openshift.yaml"
 # demand. And a throwaway profile that sets a platform knob.
 PROBE_PLATFORM="test-probe-$$"
 PROBE_PROFILE="test-knob-$$"
+PROBE_NS_PROFILE="test-ns-$$"
 cleanup() {
-  rm -rf "${EKS}/platforms/${PROBE_PLATFORM}" "${EKS}/profiles/${PROBE_PROFILE}"
-  rm -f "${OUT}" "${OUT_KIND}" "${OUT_OS}"
+  rm -rf "${EKS}/platforms/${PROBE_PLATFORM}" "${EKS}/profiles/${PROBE_PROFILE}" "${EKS}/profiles/${PROBE_NS_PROFILE}"
+  rm -f "${OUT}" "${OUT_KIND}" "${OUT_OS}" "${EKS}/rendered.dryrun.${PROBE_NS_PROFILE}.yaml"
   [[ -e "${T}/kept-dryrun.yaml" ]] && mv "${T}/kept-dryrun.yaml" "${OUT}"
   [[ -e "${T}/kept-dryrun-kind.yaml" ]] && mv "${T}/kept-dryrun-kind.yaml" "${OUT_KIND}"
   [[ -e "${T}/kept-dryrun-openshift.yaml" ]] && mv "${T}/kept-dryrun-openshift.yaml" "${OUT_OS}"
@@ -259,6 +260,18 @@ sys.exit(0 if \"volumeClaimTemplates\" not in s[\"spec\"] and v == [{\"name\": \
   is "deploy-eks.sh PROFILE=5g PLATFORM=openshift: renders into the project, no nextg-system Service name left" \
     '[[ ${rc} == 0 ]] && grep -q "nrf.proj-a.svc.cluster.local" "${OUT_OS}" && ! grep -q "nextg-system" "${OUT_OS}"'
   rm -f "${OUT_OS}"
+  # #2569: on eks too, a profile that sources 5g into another namespace gets
+  # its Service FQDNs retargeted (a probe profile: 5g's own is nextg-system).
+  mkdir -p "${EKS}/profiles/${PROBE_NS_PROFILE}"
+  printf '# shellcheck shell=bash\nsource "%s/profiles/5g/profile.env"\nPROFILE_NAMESPACE=nextg-probe\nPROFILE_SMF_INSTANCE_ID="6b1d7e3c-7e57-4000-8000-0000000005f0"\n' "${EKS}" \
+    >"${EKS}/profiles/${PROBE_NS_PROFILE}/profile.env"
+  printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnamespace: nextg-probe\nresources:\n  - ../5g\n' \
+    >"${EKS}/profiles/${PROBE_NS_PROFILE}/kustomization.yaml"
+  OUT_NS="${EKS}/rendered.dryrun.${PROBE_NS_PROFILE}.yaml"
+  deploy PROFILE="${PROBE_NS_PROFILE}"
+  is "deploy-eks.sh: a 5g-based profile in another namespace on eks: the FQDNs retargeted, no nextg-system Service name left (#2569)" \
+    '[[ ${rc} == 0 ]] && grep -q "nrf.nextg-probe.svc.cluster.local" "${OUT_NS}" && ! grep -q "\.nextg-system\.svc" "${OUT_NS}"'
+  rm -rf "${EKS}/profiles/${PROBE_NS_PROFILE}" "${OUT_NS}"
   deploy
   is "deploy-eks.sh without PLATFORM: eks, the ECR placeholder images and the gp3 claim" \
     '[[ ${rc} == 0 ]] && grep -q "DRY_RUN (platform eks)" "${T}/out" && grep -q "image: 000000000000.dkr.ecr.us-west-2.amazonaws.com/nextg/amf:t1$" "${OUT}" && grep -q "volumeClaimTemplates" "${OUT}"'
