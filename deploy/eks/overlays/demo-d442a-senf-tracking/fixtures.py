@@ -442,6 +442,20 @@ def no_sigterm_line(f):
                             if "Received shutdown signal" not in l and "SENF shutdown complete" not in l)
 
 
+def crash_quiet_first_life(f):
+    # a crash, and a first life that logged nothing after its start (moved to
+    # 01:09:02): its end falls before the gNBs' first setups (01:13:01), so
+    # the setup that closes the restart is the gNB's second, not its first
+    out = []
+    for l in f["senf_log"].splitlines(True):
+        if "Received shutdown signal" in l or "SENF shutdown complete" in l:
+            continue
+        if "SENF started" in l and "2026-12-22T09:16:04" in l:
+            l = restamp(l, "2026-12-22T01:09:02")
+        out.append(l)
+    f["senf_log"] = "".join(out)
+
+
 def honest_report_refused(f):
     # the restart's real refusal and recovery on the honest arm, which has no
     # restart
@@ -534,6 +548,7 @@ CONTROLS = [
     ("senf-restart", no_recovery, "gnb_sen2_status"),
     ("senf-restart", one_setup, "gnb_sen2_status"),
     ("senf-restart", no_sigterm_line, None),
+    ("senf-restart", crash_quiet_first_life, None),
 ]
 
 
