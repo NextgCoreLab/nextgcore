@@ -18,7 +18,9 @@ D442S's on top, built from the agreed contracts, not from a real run:
     lines are a live run's (#2535), in tracing's ANSI layout: the banner, the
     TUN line scenario.sh waits for, the motion and the handover command;
   - the variant's own files: nr-cli's show and isac-consent replies, the
-    AF's offset echo, senfd's second start line.
+    AF's offset echo; senf-restart's lines and counters are D442A's
+    (fixtures.py restarted: both lives' start lines, senfd's SIGTERM, each
+    gNB's refused report, recovery and setup again).
 The demo's own verdict is tested in test-scenario.sh on nextgsim's scorer
 fixtures.
 
@@ -105,9 +107,11 @@ def run(mode, variant):
         f["facts"].update(consent_off_ms=c8.T0_MS + 8000, consent_ue=UE_ID)
         f["files"]["variant-consent.txt"] = f"isac-consent: UE {UE_ID} off\n"
     elif variant == "senf-restart":
-        f["facts"].update(restart_ms=c8.T0_MS + 33000, senf_restart_count=1)
-        for t in ("00:00:01", "00:00:34"):
-            f["senf_log"] += f"2026-12-18T12:{t[3:]}.000000000Z INFO SENF started with no track state mode=Honest origin=set\n"
+        # D442A's restart: both lives' start lines, senfd's SIGTERM, each
+        # gNB's refused report, recovery and setup again, and the counters
+        facts = f["facts"]
+        c8.restarted(f)
+        f["facts"] = {**facts, "restart_ms": c8.T0_MS + 33000, "senf_restart_count": 1}
     return f
 
 
@@ -222,7 +226,7 @@ def consent_on(f):
 
 def one_life(f):
     f["senf_log"] = "".join(l + "\n" for l in f["senf_log"].splitlines()
-                            if "00:34" not in l or "no track state" not in l)
+                            if c8.RESTART_AT not in l or "no track state" not in l)
 
 
 def no_restart_ms(f):
@@ -260,9 +264,12 @@ CONTROLS = [
     ("hints", "consent-off", consent_on, "variant_applied"),
     ("hints", "senf-restart", one_life, "variant_applied"),
     ("hints", "senf-restart", no_restart_ms, "variant_applied"),
-    # D442A's checks still run, but for what a senfd restart ends.
+    # D442A's checks run on every arm; on senf-restart they judge the AF's
+    # re-created subscriptions (nextgcore#2543).
     ("hints", "none", af_exit_failed, "af_exit"),
-    ("hints", "senf-restart", af_exit_failed, None),
+    ("hints", "senf-restart", af_exit_failed, "af_exit"),
+    ("hints", "senf-restart", c8.no_resubscribe, "af_subscribed"),
+    ("hints", "senf-restart", c8.reports_one_life, "sp_period"),
     ("off", "none", c8.gap_over, "relay_integrity"),
     ("hints", "senf-restart", c8.gap_over, "relay_integrity"),
 ]
@@ -284,9 +291,7 @@ def self_test():
             d = Path(tmp) / f"pass-{mode}-{variant}"
             write(d, run(mode, variant))
             rc, failed, skipped, out = analyze(d, mode, variant)
-            want_skips = {"af_exit", "af_terminated", "sp_period", "assistance_accepted"} \
-                if variant == "senf-restart" else set()
-            if rc != 0 or skipped != want_skips:
+            if rc != 0 or skipped:
                 bad += 1
                 print(f"FAIL passing {mode}/{variant} fixture: rc {rc}, skipped {sorted(skipped)}\n{out}")
             else:

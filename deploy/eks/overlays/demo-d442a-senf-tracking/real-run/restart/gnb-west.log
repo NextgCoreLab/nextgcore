@@ -1,0 +1,3 @@
+2026-12-22T09:19:49.734307299Z [2m2026-12-22T09:19:49.734258Z[0m [33m WARN[0m [2mnextgsim_gnb::sene[0m[2m:[0m SEN2 report failed sene=west: connect to senf.nextg-system.svc.cluster.local:7820 failed: Connection refused (os error 111)
+2026-12-22T09:20:02.127327732Z [2m2026-12-22T09:20:02.127287Z[0m [32m INFO[0m [2mnextgsim_gnb::sene[0m[2m:[0m SEN2 recovered sene=west
+2026-12-22T09:20:02.127327732Z [2m2026-12-22T09:20:02.127301Z[0m [32m INFO[0m [2mnextgsim_gnb::sene[0m[2m:[0m SEN2 setup sene=west state=IDLE period_ms=1000

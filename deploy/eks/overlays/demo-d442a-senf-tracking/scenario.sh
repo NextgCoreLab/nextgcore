@@ -5,20 +5,23 @@
 #   k8s/demo-check.sh d442a-senf-tracking honest                       the story
 #   DEMO_VARIANT=biased k8s/demo-check.sh d442a-senf-tracking honest   gnb-east biased
 #   DEMO_VARIANT=overconfident k8s/demo-check.sh d442a-senf-tracking honest
+#   DEMO_VARIANT=senf-restart k8s/demo-check.sh d442a-senf-tracking honest  senfd restarted mid-flight
 #   k8s/demo-check.sh d442a-senf-tracking off                          no demo block
 #
 # One mode for every target (toggles.yaml): senfd's and the gNB's modes share
 # only `honest`, so the run is honest or off. The gNB's biased and overconfident
 # are run-time switches on gnb-east (`demo d442a-senf-tracking set mode=<m>`
-# through nr-cli), so they come in as DEMO_VARIANT.
+# through nr-cli), so they come in as DEMO_VARIANT; so does senf-restart, which
+# restarts senfd's container mid-flight (step 6).
 #
 # The verdict is nextgsim's scripts/demo/d442a_score.py, the compose check's
 # own scorer (one scorer for the demo): the run directory is laid out as it
 # reads one (D442A_RUN_FILES), and the arm is d442a_score_args's:
 #   honest -> story, honest+biased -> biased, honest+overconfident ->
 #   overconfident (d442a-check.sh switches those at run time too, after both
-#   setups and before the UE), off -> off --off-side both (the toggles take
-#   the demo block out of senfd's config and both gNBs').
+#   setups and before the UE), honest+senf-restart -> senf-restart, off -> off
+#   --off-side both (the toggles take the demo block out of senfd's config and
+#   both gNBs').
 # D442A_SCORE names it (default ../nextgsim/scripts/demo/d442a_score.py beside
 # nextgcore, or NEXTGSIM_DIR's); d442a_scorer_ok refuses, before anything
 # runs, a scorer that predates C5b2c's validation-prediction line. analyze.py
@@ -50,16 +53,30 @@
 #      first line the AF's copy lacks (a partial last line cut first); a second
 #      drop fails the run;
 #   6. the flight (20 s hover, 90 s at 1 m/s) and the capture tail to 130 s;
-#      the AF's end (its window), at most the window plus 60 s;
+#      the AF's end (its window), at most the window plus 60 s.
+#      senf-restart, as d442a-check.sh's arm: once senfd has confirmed a
+#      track (within TRACK_WAIT_S of `Simulated motion started`), it runs on
+#      RESTART_AFTER_CONFIRM_S and then gets SIGTERM as PID 1
+#      (d442a_senf_restart, the D442S overlay's mechanism). The container
+#      restarts in the same pod, which keeps its emptyDir and so the SEN2
+#      capture (appended): restartCount 1 and the container Ready again
+#      within SENF_RESTART_WAIT_S, its time restart_ms in run.json. senfd keeps
+#      no track and no SEN2 session across the restart, so each gNB's next
+#      report meets 409 SETUP_REQUIRED and sets up again; it also keeps its
+#      Nsenf subscriptions in memory, so the AF's assistance meets 404
+#      SUBSCRIPTION_NOT_FOUND and the AF creates both again (nextgcore#2543;
+#      analyze.py judges the new subscriptions, the scorer wants a
+#      truth-associated track in each of senfd's lives);
 #   7. the artefacts (the UE's truth, the AF's copy and its /out, senfd's SEN2
 #      capture and /metrics, each gNB's deployed config and sen2-status, every
-#      log, run.json), the AF released and its Job deleted; then the scorer
-#      and analyze.py. The exit is the scorer's when it fails (1, or 3: the run
-#      cannot be scored), else analyze.py's.
+#      log, both of senfd's lives in senf.log, run.json), the AF released and
+#      its Job deleted; then the scorer and analyze.py. The exit is the
+#      scorer's when it fails (1, or 3: the run cannot be scored), else
+#      analyze.py's.
 #
 # Everything goes through kubectl exec inside the namespace: no port-forward,
-# nothing published. Sourced (test-scenario.sh), it defines its functions and
-# constants and runs nothing.
+# nothing published, no ephemeral container. Sourced (test-scenario.sh), it
+# defines its functions and constants and runs nothing.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -82,6 +99,12 @@ WINDOW_MARGIN_S=10
 # shellcheck disable=SC2034  # read by test-scenario.sh
 TRUTH_GAP_MAX_MS=1500
 AF_END_GRACE_S=60
+# senf-restart (d442a-check.sh's arm): the wait for senfd's first confirmed
+# track from the UE's motion, the time it runs on before its restart, and the
+# wait for the restarted container (restartCount, then Ready).
+TRACK_WAIT_S=60
+RESTART_AFTER_CONFIRM_S=15
+SENF_RESTART_WAIT_S=60
 
 # d442a_unpark <configmap json>: the nextgsim-configs ConfigMap with ue.yaml's
 # one parked start_after_secs set back to ROUTE_START_SECS, on stdout. Fails
@@ -130,8 +153,17 @@ d442a_score_args() {
     honest+) echo "--arm story" ;;
     honest+biased) echo "--arm biased" ;;
     honest+overconfident) echo "--arm overconfident" ;;
+    honest+senf-restart) echo "--arm senf-restart" ;;
     off+) echo "--arm off --off-side both" ;;
     *) return 1 ;;
+  esac
+}
+
+# d442a_east_mode <variant>: the mode step 3 sets on gnb-east through nr-cli,
+# on stdout; nothing for a variant that is not a gNB mode (none, senf-restart).
+d442a_east_mode() {
+  case "$1" in
+    biased | overconfident) echo "$1" ;;
   esac
 }
 
@@ -152,11 +184,13 @@ d442a_score() {
   python3 -I "${D442A_SCORE}" ${args} --dir "$3"
 }
 
-# d442a_run_json <scorer args> <west gnb.yaml> <east gnb.yaml> <ue_up_ms>: the
-# run's facts for the scorer, on stdout: the arm, sen2.seed, the UE's start,
-# the host, and each gNB's deployed sim_position as `sim_positions` (the
-# scorer's frame check compares each SEN2 setup's position with it). Fails
-# when a config has no whole-metre sim_position.
+# d442a_run_json <scorer args> <west gnb.yaml> <east gnb.yaml> <ue_up_ms>
+# [<key>=<JSON value>...]: the run's facts for the scorer, on stdout: the arm,
+# sen2.seed, the UE's start, the host, and each gNB's deployed sim_position as
+# `sim_positions` (the scorer's frame check compares each SEN2 setup's
+# position with it); then the k8s facts given (senf_restart_count,
+# restart_ms), each a JSON value, none of them one of those keys. Fails when a
+# config has no whole-metre sim_position, or on a malformed fact.
 d442a_run_json() {
   python3 -c '
 import json, os, sys, yaml
@@ -167,9 +201,14 @@ for sene, c in cfg.items():
     p = c["sim_position"]
     pos[sene] = [p["x"], p["y"], p["z"]]
     assert all(isinstance(v, int) for v in pos[sene]), "gnb-%s sim_position %r" % (sene, p)
-json.dump({"arm": args.split()[1], "seed": cfg["west"]["sen2"].get("seed"), "ue_up_ms": int(ue_up),
-           "sim_positions": pos, "cpus": os.cpu_count(),
-           "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}, sys.stdout)' "$@"
+facts = {"arm": args.split()[1], "seed": cfg["west"]["sen2"].get("seed"), "ue_up_ms": int(ue_up),
+         "sim_positions": pos, "cpus": os.cpu_count(),
+         "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}
+for kv in sys.argv[5:]:
+    k, eq, v = kv.partition("=")
+    assert eq and k and k not in facts, "fact %r" % kv
+    facts[k] = json.loads(v)
+json.dump(facts, sys.stdout)' "$@"
 }
 
 # The relay's restart point: the AF copy's complete lines, a partial last line
@@ -211,6 +250,40 @@ grep_log() {
   local rc=$?
   rm -f "${f}"
   return "${rc}"
+}
+# The current container's log with timestamps, the previous one's first when
+# the container has restarted (senf-restart): one file, both lives.
+logs_both_lives() {   # <pod> <container>
+  local restarts
+  restarts="$("${K[@]}" get pod "$1" -o "jsonpath={.status.containerStatuses[?(@.name==\"$2\")].restartCount}" 2>/dev/null)"
+  [[ "${restarts:-0}" -gt 0 ]] && "${K[@]}" logs "$1" -c "$2" --previous --timestamps 2>/dev/null
+  logs_of "$1" "$2"
+}
+# senf's container's restartCount in pod <pod>; empty when it cannot be read.
+senf_restarts_of() {
+  "${K[@]}" get pod "$1" -o 'jsonpath={.status.containerStatuses[?(@.name=="senf")].restartCount}' 2>/dev/null
+}
+# senf_ready_after <pod> <count>: senf's container has restarted <count> times
+# and is Ready.
+# shellcheck disable=SC2329  # called through wait_for
+senf_ready_after() {
+  local got
+  got="$("${K[@]}" get pod "$1" -o 'jsonpath={range .status.containerStatuses[?(@.name=="senf")]}{.restartCount} {.ready}{end}' 2>/dev/null)"
+  [[ "${got}" == "$2 true" ]]
+}
+# d442a_senf_restart: step 6's senf-restart. SIGTERM to senfd (PID 1, which
+# ends on it), the container restarted by the kubelet in the same pod, and
+# Ready again. Sets RESTART_MS (the harness's clock); reads SENF_POD. The exec
+# may end with the container, so its status is not the outcome: the
+# restartCount is.
+d442a_senf_restart() {
+  local before
+  before="$(senf_restarts_of "${SENF_POD}")"
+  [[ "${before}" =~ ^[0-9]+$ ]] || die "cannot read senf's restartCount in pod ${SENF_POD}"
+  RESTART_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+  "${K[@]}" exec "${SENF_POD}" -c senf -- sh -c 'kill -TERM 1' >/dev/null 2>&1
+  wait_for "${SENF_RESTART_WAIT_S}" senf_ready_after "${SENF_POD}" "$((before + 1))" \
+    || die "senf's container was not restarted once and Ready within ${SENF_RESTART_WAIT_S} s of SIGTERM (restartCount $(senf_restarts_of "${SENF_POD}"), was ${before})"
 }
 cm_key() { "${K[@]}" get configmap "$1" -o "jsonpath={.data.${2//./\\.}}"; }
 yq_get() {   # <file> <python expression on d>
@@ -332,6 +405,7 @@ mkdir -p "${S}"
 NR_CLI=/opt/d442a/nr-cli
 RELAY_PID=""
 RELAY_DROPS=0
+RESTART_MS=""
 UE_POD=""
 AF_POD=""
 trap 'relay_stop' EXIT
@@ -343,7 +417,7 @@ capture() {
   relay_stop
   local p
   # Each file by name: test-scenario.sh finds every file the scorer reads here.
-  p="$(pod_of senf)"; [[ -n "${p}" ]] && logs_of "${p}" senf >"${S}/senf.log"
+  p="$(pod_of senf)"; [[ -n "${p}" ]] && logs_both_lives "${p}" senf >"${S}/senf.log"
   p="$(pod_of nrf)"; [[ -n "${p}" ]] && logs_of "${p}" nrf >"${S}/nrf.log"
   p="$(pod_of amf)"; [[ -n "${p}" ]] && logs_of "${p}" amf >"${S}/amf.log"
   p="$(pod_of gnb)"; [[ -n "${p}" ]] && logs_of "${p}" gnb >"${S}/gnb-west.log"
@@ -354,7 +428,7 @@ capture() {
 }
 
 SCORE_ARGS="$(d442a_score_args "${DEMO_MODE}" "${VARIANT}")" \
-  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident] or off)"; exit 1; }
+  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} (honest [biased|overconfident|senf-restart] or off)"; exit 1; }
 why="$(d442a_scorer_ok "${D442A_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
 say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none}, scored ${SCORE_ARGS} by ${D442A_SCORE}"
 
@@ -369,7 +443,8 @@ d442a_sen2_up
 d442a_af_up
 
 # --- 3. the variant ----------------------------------------------------------------
-if [[ -n "${VARIANT}" ]]; then
+EAST_MODE="$(d442a_east_mode "${VARIANT}")"
+if [[ -n "${EAST_MODE}" ]]; then
   node="$("${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" --dump 2>/dev/null | head -1 | tr -d '\r')"
   [[ -n "${node}" ]] || die "nr-cli --dump lists no node in gnb-east"
   "${K[@]}" exec "${GNB_EAST}" -c gnb -- "${NR_CLI}" "${node}" --exec "demo ${KEY} set mode=${VARIANT}" >"${S}/variant-set.txt" 2>&1 \
@@ -405,6 +480,14 @@ relay_start 1
 
 # --- 6. the flight, and the AF's end ------------------------------------------------------
 wait_for 60 grep_log "${UE_POD}" ue 'Simulated motion started' || say "no 'Simulated motion started' yet (analyze.py decides)"
+if [[ "${VARIANT}" == senf-restart ]]; then
+  wait_for "${TRACK_WAIT_S}" grep_log "${SENF_POD}" senf 'track obj=[^ ]+ confirmed' \
+    || die "senfd confirmed no track within ${TRACK_WAIT_S} s: no track for the restart to lose"
+  end=$(( $(date +%s) + RESTART_AFTER_CONFIRM_S ))
+  while [[ $(date +%s) -lt ${end} ]]; do relay_watch; sleep 1; done
+  d442a_senf_restart
+  say "senfd restarted in pod ${SENF_POD}, $(( RESTART_MS / 1000 - T_UE )) s after the UE's start"
+fi
 END_AT=$(( T_UE + CAPTURE_END_S ))
 while [[ $(date +%s) -lt ${END_AT} ]]; do relay_watch; sleep 2; done
 say "the capture window (${CAPTURE_END_S} s from the UE's start) is over"
@@ -417,7 +500,10 @@ wait_for "${left}" "${K[@]}" exec "${AF_POD}" -c af -- test -s /out/exit || say 
 d442a_collect
 cp "${S}/deployed-gnb.yaml" "${S}/config/gnb-west.yaml"
 cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
-d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" >"${S}/run.json" \
+restarts="$(senf_restarts_of "$(pod_of senf)")"
+facts=("senf_restart_count=${restarts:-null}")
+[[ -n "${RESTART_MS}" ]] && facts+=("restart_ms=${RESTART_MS}")
+d442a_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${facts[@]}" >"${S}/run.json" \
   || { rm -f "${S}/run.json"; say "run.json not written: the scorer falls back to the UE's log and its own gNB positions"; }
 for g in west east; do
   pod="${GNB_WEST}"; [[ "${g}" == east ]] && pod="${GNB_EAST}"
@@ -433,7 +519,7 @@ d442a_score "${DEMO_MODE}" "${VARIANT}" "${S}" >"${S}/score.txt" 2>&1
 score_rc=$?
 cat "${S}/score.txt"
 [[ -f "${S}/phases.txt" ]] && cat "${S}/phases.txt"
-python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" | tee "${S}/analyze.txt"
+python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}" | tee "${S}/analyze.txt"
 analyze_rc="${PIPESTATUS[0]}"
 say "scorer rc ${score_rc} (${SCORE_ARGS}), k8s checks rc ${analyze_rc}"
 [[ "${score_rc}" == 0 ]] || exit "${score_rc}"

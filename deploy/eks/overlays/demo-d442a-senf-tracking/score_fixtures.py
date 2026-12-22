@@ -11,17 +11,20 @@ with nanoseconds. test-scenario.sh scores each through scenario.sh's
 d442a_score, so the arm mapping, the k8s log format and the scorer are tested
 together.
 
-Passing cases: story, biased, overconfident, off (both sides).
+Passing cases: story, biased, overconfident, off (both sides), senf-restart
+(the scorer's own restarted run: a second start line, the notifies stopped, a
+track confirmed after it).
 Controls, each failing its arm: story-phase-fail ({east} verdict FAIL),
 story-no-prediction (no validation-prediction line), story-sums-off (a phase
-line one over its epoch lines).
+line one over its epoch lines), senf-restart-one-life (no second start line),
+senf-restart-no-track (no track confirmed after the restart).
 """
 import os
 import re
 import sys
 
-CASES = ("story", "biased", "overconfident", "off", "story-phase-fail", "story-no-prediction",
-         "story-sums-off")
+CASES = ("story", "biased", "overconfident", "off", "senf-restart", "story-phase-fail",
+         "story-no-prediction", "story-sums-off", "senf-restart-one-life", "senf-restart-no-track")
 
 
 def build(sim, case, out):
@@ -30,6 +33,9 @@ def build(sim, case, out):
 
     if case == "off":
         c = t.ScoreTest("test_a_healthy_story_passes")._off("both")
+    elif case.startswith("senf-restart"):
+        c = t.ScoreTest("test_a_healthy_story_passes")._restarted(
+            start=case != "senf-restart-one-life", confirm=case != "senf-restart-no-track")
     else:
         c = t.Capture()
     if case == "biased":

@@ -44,7 +44,19 @@
 #      run without its signature: story with a FAIL phase, no prediction line
 #      and a phase line off its epochs; biased and overconfident each scored
 #      as the other arm and as story; the story scored as off; and a variant
-#      with the demo off, which has no arm.
+#      with the demo off, which has no arm. senf-restart scores through its
+#      arm; controls: one life only, no track after the restart, the story
+#      scored as senf-restart and senf-restart as the story, and senf-restart
+#      with the demo off.
+#   8. senf-restart's harness: d442a_east_mode sets only biased and
+#      overconfident on gnb-east (never senf-restart); run.json carries the
+#      restart facts (controls: a fact overwriting the UE's start, a malformed one);
+#      against a stub kubectl, d442a_senf_restart signals PID 1 in the senf
+#      container and returns once it has restarted once and is Ready, with
+#      restart_ms set (controls: a container that never restarts, one that
+#      restarts but is not Ready), and logs_both_lives writes the previous
+#      life before the current one, and only the current one before any
+#      restart.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -357,8 +369,8 @@ PY
   fi
 done
 if [[ ${missed} -gt 0 ]]; then :
-elif [[ ${nchecks} -ge 8 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
-else nok "sweep found ${nchecks} checks in analyze.py (want 8)"; fi
+elif [[ ${nchecks} -ge 10 ]]; then ok "sweep: each of the ${nchecks} checks has a control that catches it always-pass"
+else nok "sweep found ${nchecks} checks in analyze.py (want 10)"; fi
 
 # --- 7. the scorer --------------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
@@ -462,8 +474,111 @@ PY
   scored 1 "biased control not caught" "score control: overconfident scored as biased" overconfident honest biased
   scored 1 "with its demo off" "score control: the story scored as off" story off ""
   scored 2 "no scorer arm" "score control: off with a variant has no arm" off off biased
+  scored 0 - "score senf-restart" senf-restart honest senf-restart
+  scored 1 "one per life expected" "score control: senf-restart with one life" senf-restart-one-life honest senf-restart
+  scored 1 "confirmed after the second start" "score control: no track after the restart" senf-restart-no-track honest senf-restart
+  scored 1 "one per life expected" "score control: the story scored as senf-restart" story honest senf-restart
+  scored 1 "S-P notifies with" "score control: senf-restart scored as the story" senf-restart honest ""
+  scored 2 "no scorer arm" "score control: off with senf-restart has no arm" off off senf-restart
 else
   nok "no scorer at ${SCORER} (set NEXTGSIM_DIR): the scorer's arms unchecked"
 fi
+
+# --- 8. senf-restart's harness -------------------------------------------------------------------
+for v in biased overconfident senf-restart ""; do
+  want="${v}"; [[ "${v}" == senf-restart ]] && want=""
+  got="$(d442a_east_mode "${v}")"
+  if [[ "${got}" == "${want}" ]]; then ok "east mode: variant '${v:-none}' sets '${got:-nothing}' on gnb-east"
+  else nok "east mode: variant '${v:-none}' sets '${got}' (want '${want}')"; fi
+done
+if [[ -f "${T}/west.yaml" && -f "${T}/east.yaml" ]]; then
+  # shellcheck disable=SC2329  # called through expect
+  run_json_facts() {   # <fact>...: run.json with these facts holds them
+    d442a_run_json "--arm senf-restart" "${T}/west.yaml" "${T}/east.yaml" 1797595200000 "$@" >"${T}/run-f.json" || return 1
+    python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["arm"] == "senf-restart" and r["senf_restart_count"] == 1 and r["restart_ms"] == 1797595255000, r
+print("run.json: arm %s, senf_restart_count %s, restart_ms %s" % (r["arm"], r["senf_restart_count"], r["restart_ms"]))' "${T}/run-f.json"
+  }
+  expect pass "run.json facts (senf-restart)" run_json_facts senf_restart_count=1 restart_ms=1797595255000
+  expect fail "run.json control: a fact overwriting the UE's start" run_json_facts senf_restart_count=1 restart_ms=1797595255000 ue_up_ms=0
+  expect fail "run.json control: a malformed fact" run_json_facts senf_restart_count=1 restart_ms=1797595255000 restart_ms
+else
+  nok "no deployed gNB configs from section 7: run.json facts unchecked"
+fi
+# A stub kubectl: senf's restartCount in a file, bumped by `exec ... kill -TERM 1`
+# when STUB_RESTARTS is yes; Ready when STUB_READY is true.
+mkdir -p "${T}/bin" "${T}/stub"
+cat >"${T}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+st="${STUB_DIR}"
+echo "$*" >>"${st}/calls"
+n="$(cat "${st}/count")"
+case "$*" in
+  *" exec senf-1 -c senf -- sh -c kill -TERM 1") [[ "${STUB_RESTARTS}" == yes ]] && echo $((n + 1)) >"${st}/count" ;;
+  *"get pod senf-1 -o jsonpath={range "*) echo "${n} ${STUB_READY}" ;;
+  *"get pod senf-1 -o jsonpath="*restartCount*) echo "${n}" ;;
+  *"logs senf-1 -c senf --previous --timestamps") echo "2026-12-22T01:00:00Z life 1" ;;
+  *"logs senf-1 -c senf --timestamps") echo "2026-12-22T01:05:00Z life 2" ;;
+  *) echo "stub kubectl: $*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "${T}/bin/kubectl"
+# shellcheck disable=SC2329,SC2030,SC2031,SC2034  # called through expect; the subshell's own state
+stub_restart() {   # <restarts: yes|no> <ready: true|false>
+  (
+    export STUB_DIR="${T}/stub" STUB_RESTARTS="$1" STUB_READY="$2" PATH="${T}/bin:${PATH}"
+    echo 0 >"${STUB_DIR}/count"; : >"${STUB_DIR}/calls"
+    K=(kubectl -n ns); S="${T}/stub"; SENF_POD=senf-1; SENF_RESTART_WAIT_S=3; RESTART_MS=""
+    RELAY_PID=""; RELAY_DROPS=0
+    capture() { :; }
+    d442a_senf_restart || exit 1
+    [[ "${RESTART_MS}" =~ ^[0-9]{13}$ ]] || { echo "restart_ms '${RESTART_MS}'"; exit 1; }
+    grep -qx -- "-n ns exec senf-1 -c senf -- sh -c kill -TERM 1" "${STUB_DIR}/calls" || { echo "no SIGTERM to PID 1"; exit 1; }
+    echo "senf restarted once and Ready, restart_ms ${RESTART_MS}"
+  )
+}
+expect pass "senf restart (stub kubectl)" stub_restart yes true
+expect fail "senf restart control: the container never restarts" stub_restart no true
+expect fail "senf restart control: restarted but not Ready" stub_restart yes false
+# shellcheck disable=SC2329,SC2030,SC2031,SC2034  # called through expect; the subshell's own state
+stub_lives() {   # <restartCount> <want lines>
+  (
+    export STUB_DIR="${T}/stub" PATH="${T}/bin:${PATH}"
+    echo "$1" >"${STUB_DIR}/count"
+    K=(kubectl -n ns)
+    got="$(logs_both_lives senf-1 senf | sed 's/^[^ ]* //' | paste -sd, -)"
+    [[ "${got}" == "$2" ]] || { echo "lives '${got}', want '$2'"; exit 1; }
+    echo "restartCount $1: senf.log holds ${got}"
+  )
+}
+# The run body (not run when sourced) wires the arm: senf.log from both lives,
+# the restart facts into run.json, the variant into analyze.py.
+# shellcheck disable=SC2329  # called through expect
+wiring() {   # <scenario.sh>
+  python3 - "$1" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+for want in ('logs_both_lives "${p}" senf >"${S}/senf.log"',
+             '"${UE_UP_MS}" "${facts[@]}" >"${S}/run.json"',
+             'analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}"',
+             '  d442a_senf_restart\n'):
+    assert want in s, f"scenario.sh lacks {want!r}"
+print("wiring: senf.log from both lives, run.json's facts, analyze.py's variant, the restart")
+PY
+}
+expect pass "run body" wiring "${HERE}/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace("logs_both_lives \"${p}\" senf", "logs_of \"${p}\" senf", 1)'
+expect fail "wiring control: senf.log from the current life only" wiring "${T}/ov/scenario.sh"
+mk_copy
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/ov/scenario.sh" 's = s.replace(" \"${VARIANT:-none}\" | tee", " | tee", 1)'
+expect fail "wiring control: analyze.py without the variant" wiring "${T}/ov/scenario.sh"
+expect pass "both lives after a restart" stub_lives 1 "life 1,life 2"
+expect pass "one life before any restart" stub_lives 0 "life 2"
+expect fail "lives control: the current life first" stub_lives 1 "life 2,life 1"
 
 exit "${bad}"

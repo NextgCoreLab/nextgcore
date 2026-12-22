@@ -9,15 +9,16 @@ handover window, the A3 chain, the hint records, the pings, the off arm. This
 file checks only what the k8s run itself adds. It reuses D442A's checks
 (../demo-d442a-senf-tracking/analyze.py: the AF Job, the truth relay between
 two pods, senfd's capture, the gNBs' SEN2 status) and adds D442S's. It prints
-one PASS, FAIL or SKIP line per check and exits 0 when none fails, 1 when one
+one PASS or FAIL line per check and exits 0 when none fails, 1 when one
 does, 2 on a usage error.
 
 D442A's, every arm: af_exit, af_subscribed, af_terminated, sp_period,
 relay_integrity. With the demo on (hints, no-hints): assistance_accepted,
-sen2_capture, gnb_sen2_status. On senf-restart, af_exit, af_terminated,
-sp_period and assistance_accepted are SKIPped: senfd keeps its subscriptions
-in memory, so the restart ends the AF's S-P reports and the AF's assistance
-meets 404 from then on (the scorer judges that arm).
+sen2_capture, gnb_sen2_status. On senf-restart they take D442A's restart
+rules: senfd keeps its subscriptions in memory, so the AF re-creates them
+(nextgcore#2543) and af_subscribed, af_terminated, sp_period and
+assistance_accepted judge the re-created ones; gnb_sen2_status allows failed
+reports inside senfd's restart (the gNB set up twice and recovered).
 
 D442S's, every arm:
   one_clock          ue, gnb, gnb-east, amf, senf and the AF ran on one node
@@ -186,8 +187,6 @@ def variant_applied(r):
 EVERY = [a.af_exit, a.af_subscribed, a.af_terminated, a.sp_period, a.relay_integrity,
          one_clock, senf_restarts, ping_collected, isac_hints_collected, ue_log_complete]
 ON = [a.assistance_accepted, a.sen2_capture, a.gnb_sen2_status]
-# What a senfd restart ends (its subscriptions are in memory).
-RESTART_SKIPS = {"af_exit", "af_terminated", "sp_period", "assistance_accepted"}
 
 
 def analyze(d, mode, variant):
@@ -195,9 +194,6 @@ def analyze(d, mode, variant):
     checks = EVERY + (ON if mode != "off" else []) + ([variant_applied] if variant != "none" else [])
     results = []
     for check in checks:
-        if variant == "senf-restart" and check.__name__ in RESTART_SKIPS:
-            results.append((check.__name__, None, "senfd's restart ends the AF's subscriptions"))
-            continue
         try:
             ok, detail = check(r)
         except Exception as e:  # a check that cannot read its input fails
@@ -217,8 +213,8 @@ def main(argv):
         print(f"FAIL input: {e}")
         return 1
     for name, ok, detail in results:
-        print(f"{'SKIP' if ok is None else 'PASS' if ok else 'FAIL'} {name}: {detail}")
-    failed = [n for n, ok, _ in results if ok is False]
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
+    failed = [n for n, ok, _ in results if not ok]
     print(f"d442s k8s plumbing ({argv[2]}, {argv[3]}): "
           + ("PASS" if not failed else f"FAIL ({', '.join(failed)})"))
     return 1 if failed else 0
