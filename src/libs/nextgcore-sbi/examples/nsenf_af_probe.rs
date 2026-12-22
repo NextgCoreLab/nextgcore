@@ -20,6 +20,11 @@
 //!    204 for one that names a live subscription, 400 for anything else.
 //! 5. With `--truth`, reads the UE's `sim_truth_log` as it grows and POSTs
 //!    it to the S-P subscription's assistance resource, once a second.
+//!    A POST answered 404 with cause `SUBSCRIPTION_NOT_FOUND` means SENF has
+//!    lost the subscriptions (senfd keeps them in memory, so a restart loses
+//!    them): the probe re-creates them (`Resubscriber`, nextgcore#2543).
+//!    Without `--truth` nothing probes them, and a loss goes unnoticed (Nsenf
+//!    has no GET on a subscription).
 //! 6. Ends when every subscription has been terminated (the sensing time
 //!    window ended), or on SIGINT/SIGTERM after deleting the live ones.
 //!
@@ -71,6 +76,20 @@ const ASSISTANCE_PERIOD: Duration = Duration::from_secs(1);
 const WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// The longest raw Notify text kept in a `rejected` record.
 const MAX_RAW_KEPT: usize = 4096;
+/// The cause SENF answers for a subscription it does not hold (senfd
+/// `nsenf.rs`). Only this cause means the subscription was lost: SENF's
+/// generic 404 for an unknown resource is `RESOURCE_NOT_FOUND`.
+const SUBSCRIPTION_NOT_FOUND: &str = "SUBSCRIPTION_NOT_FOUND";
+/// The most re-subscribe attempts in one run.
+const MAX_RESUBSCRIBES: u32 = 3;
+/// How long a lost subscription is left before it is re-created, so that a
+/// termination already on its way lands first.
+const RESUBSCRIBE_SETTLE: Duration = Duration::from_secs(2);
+/// After attempt k, no attempt for this times 2^(k-1).
+const RESUBSCRIBE_BACKOFF: Duration = Duration::from_secs(2);
+/// No re-subscribe this close to the window end: SENF refuses a window whose
+/// end has passed, and the terminations are due.
+const RESUBSCRIBE_END_MARGIN_MS: u64 = 1000;
 
 /// `--help`: the flags and every exit status.
 const USAGE: &str = "\
@@ -89,6 +108,10 @@ exit status:
   4  SENF not found or not reachable, or no token
   5  no termination Notify by the window end plus --grace-s; the live
      subscriptions are deleted first
+
+With --truth, an assistance POST answered 404 SUBSCRIPTION_NOT_FOUND (SENF
+lost the subscriptions, e.g. on a restart) re-creates every live one with
+the same window, at most 3 times a run, never at or after the window end.
 ";
 
 const EXIT_OK: i32 = 0;
@@ -379,6 +402,10 @@ struct Config {
     out_dir: PathBuf,
     wait: Duration,
     grace: Duration,
+    /// [`RESUBSCRIBE_SETTLE`] and [`RESUBSCRIBE_BACKOFF`]; not flags, shorter
+    /// in the tests.
+    resubscribe_settle: Duration,
+    resubscribe_backoff: Duration,
     verbose: bool,
 }
 
@@ -527,6 +554,8 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         out_dir: PathBuf::from(required("--out-dir")?),
         wait: Duration::from_secs(number("--wait-s", 60)?),
         grace: Duration::from_secs(number("--grace-s", 15)?),
+        resubscribe_settle: RESUBSCRIBE_SETTLE,
+        resubscribe_backoff: RESUBSCRIBE_BACKOFF,
         verbose,
     })
 }
@@ -547,8 +576,10 @@ fn now_ms() -> u64 {
 struct Sub {
     role: Role,
     correlation_id: String,
-    /// Set from the 201's `Location`.
+    /// Set from the 201's `Location`; replaced by a re-subscribe.
     id: Option<String>,
+    /// The Subscribe body SENF accepted, sent again by a re-subscribe.
+    body: Option<Value>,
     /// Terminated by SENF, or deleted by the AF.
     ended: bool,
 }
@@ -589,6 +620,14 @@ impl Shared {
     }
     fn all_ended(&self) -> bool {
         self.subs.lock().unwrap().iter().all(|s| s.ended)
+    }
+    /// `role`'s subscription is now `id`, created from `body`.
+    fn set_created(&self, role: Role, id: &str, body: &Value) {
+        let mut subs = self.subs.lock().unwrap();
+        if let Some(s) = subs.iter_mut().find(|s| s.role == role) {
+            s.id = Some(id.to_string());
+            s.body = Some(body.clone());
+        }
     }
 }
 
@@ -795,6 +834,19 @@ impl Senf {
     }
 }
 
+/// The subscription id in a Subscribe's 201 `Location`.
+fn created_id(outcome: &Result<SbiResponse, String>) -> Option<String> {
+    match outcome {
+        Ok(r) if r.status == 201 => r
+            .http
+            .get_header("Location")
+            .and_then(|l| l.rsplit('/').next())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
 /// A refusal's ProblemDetails cause, or `-`.
 fn cause_of(r: &SbiResponse) -> String {
     r.http
@@ -836,6 +888,154 @@ async fn delete_live_subscriptions(senf: &Senf, shared: &Shared) {
 // ---------------------------------------------------------------------------
 // Assistance
 // ---------------------------------------------------------------------------
+
+/// Re-creates the subscriptions SENF has lost (nextgcore#2543).
+///
+/// senfd keeps its subscriptions in memory, so a restart loses them, and with
+/// them the sensing: senfd tells its SenEs ACTIVE only while a subscription
+/// window is open. The feed learns of it from an assistance POST answered 404
+/// `SUBSCRIPTION_NOT_FOUND`, and calls [`Resubscriber::lost`], which:
+/// - does nothing once [`MAX_RESUBSCRIBES`] attempts are spent, or inside the
+///   backoff after the last one (`backoff` × 2^(k-1) after attempt k);
+/// - waits `settle`, then does nothing if S-P has ended meanwhile (its
+///   termination was on its way: SENF removes a subscription at its window
+///   end, then notifies), if another attempt replaced it already, or if the
+///   window ends within [`RESUBSCRIBE_END_MARGIN_MS`];
+/// - re-POSTs the stored body of every subscription that has not ended (the
+///   same window, correlation id and notification address, so its Notifies
+///   keep their path). Any other than the lost one is DELETEd first, and left
+///   alone unless the DELETE answers 204 or 404 `SUBSCRIPTION_NOT_FOUND`: it is
+///   never duplicated.
+///
+/// Each attempt prints one `AF: RESUBSCRIBING` line and the usual
+/// `AF: SUBSCRIBED` line per subscription created; `af.jsonl` gets
+/// `resubscribe`, `resubscribe-delete`, `subscribed` (with `resubscribe`: the
+/// attempt) and `resubscribe-refused` records.
+struct Resubscriber {
+    window_s: (i64, i64),
+    end_ms: u64,
+    settle: Duration,
+    backoff: Duration,
+    attempts: u32,
+    next_ok: Option<tokio::time::Instant>,
+    skipped: bool,
+}
+
+impl Resubscriber {
+    fn new(cfg: &Config, window_s: (i64, i64)) -> Self {
+        Self {
+            window_s,
+            end_ms: u64::try_from(window_s.1).unwrap_or(0) * 1000,
+            settle: cfg.resubscribe_settle,
+            backoff: cfg.resubscribe_backoff,
+            attempts: 0,
+            next_ok: None,
+            skipped: false,
+        }
+    }
+
+    /// SENF answered `SUBSCRIPTION_NOT_FOUND` for S-P's `lost` id.
+    async fn lost(
+        &mut self,
+        senf: &Senf,
+        shared: &Shared,
+        lost: &str,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        if self.attempts >= MAX_RESUBSCRIBES
+            || self
+                .next_ok
+                .is_some_and(|t| tokio::time::Instant::now() < t)
+        {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(self.settle) => {}
+            _ = stop.changed() => return,
+        }
+        if shared.ended(Role::Periodic) || shared.sub_id(Role::Periodic).as_deref() != Some(lost) {
+            return;
+        }
+        if now_ms() + RESUBSCRIBE_END_MARGIN_MS >= self.end_ms {
+            if !self.skipped {
+                self.skipped = true;
+                shared.action(json!({"action": "resubscribe-skipped", "lost": lost,
+                                     "reason": "window-ended"}));
+            }
+            return;
+        }
+        self.attempts += 1;
+        let k = self.attempts;
+        self.next_ok =
+            Some(tokio::time::Instant::now() + self.backoff * 2u32.saturating_pow(k - 1));
+        println!(
+            "AF: RESUBSCRIBING after {SUBSCRIPTION_NOT_FOUND} sub={lost} \
+             attempt={k}/{MAX_RESUBSCRIBES}"
+        );
+        shared.action(json!({"action": "resubscribe", "attempt": k, "lost": lost,
+                             "cause": SUBSCRIPTION_NOT_FOUND}));
+        let live: Vec<(Role, Option<String>, String, Value)> = shared
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.ended)
+            .filter_map(|s| {
+                let body = s.body.clone()?;
+                Some((s.role, s.id.clone(), s.correlation_id.clone(), body))
+            })
+            .collect();
+        for (role, id, corr, body) in live {
+            if let Some(old) = id.as_deref().filter(|old| *old != lost) {
+                let outcome = senf
+                    .send(SbiRequest::delete(format!("{COLLECTION}/{old}")))
+                    .await;
+                let status = match &outcome {
+                    Ok(r) => r.status.to_string(),
+                    Err(e) => e.clone(),
+                };
+                shared.action(json!({"action": "resubscribe-delete", "role": role.label(),
+                                     "sub": old, "status": status}));
+                let gone = match &outcome {
+                    Ok(r) => {
+                        r.status == 204
+                            || (r.status == 404 && cause_of(r) == SUBSCRIPTION_NOT_FOUND)
+                    }
+                    Err(_) => false,
+                };
+                if !gone {
+                    continue;
+                }
+            }
+            let request =
+                SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
+            let outcome = senf.send(request).await;
+            if let Some(new) = created_id(&outcome) {
+                shared.set_created(role, &new, &body);
+                println!("AF: SUBSCRIBED sub={new} mode={}", role.label());
+                shared.action(
+                    json!({"action": "subscribed", "role": role.label(), "sub": new,
+                                     "correlationId": corr,
+                                     "window": [self.window_s.0, self.window_s.1],
+                                     "resubscribe": k}),
+                );
+                continue;
+            }
+            let (status, cause) = match &outcome {
+                Ok(r) => (r.status.to_string(), cause_of(r)),
+                Err(e) => ("-".to_string(), e.clone()),
+            };
+            eprintln!(
+                "WARN AF: RESUBSCRIBE REFUSED mode={} status={status} cause={cause}",
+                role.label()
+            );
+            shared.action(
+                json!({"action": "resubscribe-refused", "role": role.label(),
+                                 "status": status, "cause": cause, "attempt": k}),
+            );
+        }
+    }
+}
 
 /// Reads the truth log as it grows: only complete lines, each point once, in
 /// ascending `t_ms`.
@@ -926,12 +1126,15 @@ impl FeedStats {
     }
 }
 
-/// POST the truth to the S-P subscription once a second until it ends.
+/// POST the truth to the S-P subscription once a second until it ends. A POST
+/// answered 404 `SUBSCRIPTION_NOT_FOUND` hands the lost subscription to
+/// `resubscriber`.
 async fn feed_assistance(
     senf: Arc<Senf>,
     shared: Arc<Shared>,
     truth: PathBuf,
     offset_e_m: Option<f64>,
+    mut resubscriber: Resubscriber,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut tail = TruthTail::new(&truth);
@@ -944,14 +1147,18 @@ async fn feed_assistance(
         if shared.ended(Role::Periodic) {
             break;
         }
-        let Some(id) = shared.sub_id(Role::Periodic) else {
+        if shared.sub_id(Role::Periodic).is_none() {
             continue;
-        };
+        }
         let points = tail.read_new();
         for chunk in points.chunks(MAX_TRUTH_PER_POST) {
             if shared.ended(Role::Periodic) {
                 break;
             }
+            // Read per chunk: a re-subscribe replaces it.
+            let Some(id) = shared.sub_id(Role::Periodic) else {
+                break;
+            };
             let request = SbiRequest::post(assistance_path(&id)).with_body(
                 assistance_body(chunk, offset_e_m).to_string(),
                 "application/json",
@@ -977,6 +1184,9 @@ async fn feed_assistance(
                                          "status": r.status, "cause": cause_of(&r),
                                          "dropped": true}));
                     stats.failed(chunk.len(), &what);
+                    if r.status == 404 && cause_of(&r) == SUBSCRIPTION_NOT_FOUND {
+                        resubscriber.lost(&senf, &shared, &id, &mut stop).await;
+                    }
                 }
                 Err(e) => {
                     shared.action(json!({"action": "assistance", "sub": id, "n": chunk.len(),
@@ -1031,6 +1241,7 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
         role: Role::Periodic,
         correlation_id: format!("{}-s-p-{tag}", cfg.af_id),
         id: None,
+        body: None,
         ended: false,
     }];
     if cfg.event_area.is_some() {
@@ -1038,6 +1249,7 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
             role: Role::Event,
             correlation_id: format!("{}-s-e-{tag}", cfg.af_id),
             id: None,
+            body: None,
             ended: false,
         });
     }
@@ -1157,22 +1369,8 @@ async fn run_subscribed(
         let body = subscription_body(role, cfg, &corr, window_s);
         let request = SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
         let outcome = senf.send(request).await;
-        let created = match &outcome {
-            Ok(r) if r.status == 201 => r
-                .http
-                .get_header("Location")
-                .and_then(|l| l.rsplit('/').next())
-                .filter(|id| !id.is_empty())
-                .map(str::to_string),
-            _ => None,
-        };
-        if let Some(id) = created {
-            {
-                let mut subs = shared.subs.lock().unwrap();
-                if let Some(s) = subs.iter_mut().find(|s| s.role == role) {
-                    s.id = Some(id.clone());
-                }
-            }
+        if let Some(id) = created_id(&outcome) {
+            shared.set_created(role, &id, &body);
             println!("AF: SUBSCRIBED sub={id} mode={}", role.label());
             shared.action(
                 json!({"action": "subscribed", "role": role.label(), "sub": id,
@@ -1210,18 +1408,20 @@ async fn run_subscribed(
     if let Some(m) = cfg.truth_offset_m {
         println!("AF: truth offset east={m} m (a control: the validation verdict must FAIL)");
     }
+    let end_ms = u64::try_from(window_s.1).unwrap_or(0) * 1000;
     let feed = cfg.truth.clone().map(|truth| {
+        let resubscriber = Resubscriber::new(cfg, window_s);
         tokio::spawn(feed_assistance(
             senf.clone(),
             shared.clone(),
             truth,
             cfg.truth_offset_m,
+            resubscriber,
             stop.clone(),
         ))
     });
 
     // Wait for the terminations, a signal, or the window end plus grace.
-    let end_ms = u64::try_from(window_s.1).unwrap_or(0) * 1000;
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(end_ms.saturating_sub(now_ms()))
         + cfg.grace;
@@ -1630,15 +1830,47 @@ mod tests {
         refuse_event: Option<(u16, &'static str)>,
         /// Answers for successive assistance POSTs; 204 once empty.
         assistance: VecDeque<(u16, &'static str)>,
+        /// Ids SENF no longer holds (it restarted): their assistance POSTs and
+        /// DELETEs get senfd's 404 SUBSCRIPTION_NOT_FOUND.
+        lost: Vec<String>,
+        /// A refusal for each Subscribe after a role's first.
+        refuse_again: Option<(u16, &'static str)>,
+        /// Answers for successive DELETEs of ids not lost; 204 once empty.
+        delete: VecDeque<(u16, &'static str)>,
+        /// The Subscribes created so far: S-P, S-E.
+        created: (u32, u32),
+    }
+
+    /// senfd's own answers: `Nsenf::not_found` for a subscription it does
+    /// not hold, and main.rs's generic 404 for any other resource (the
+    /// assistance route when demo d442a is off).
+    fn senfd_problem(status: u16, cause: &str) -> SbiResponse {
+        use nextgcore_sbi::server::{send_error, send_not_found};
+        match (status, cause) {
+            (404, SUBSCRIPTION_NOT_FOUND) => {
+                send_error(404, "Not Found", "no such subscription", Some(cause))
+            }
+            (404, "RESOURCE_NOT_FOUND") => send_not_found("no such SENF resource", Some(cause)),
+            _ => SbiResponse::with_status(status).with_body(
+                json!({"status": status, "cause": cause}).to_string(),
+                "application/problem+json",
+            ),
+        }
     }
 
     struct Stub {
         seen: Arc<Mutex<Vec<Seen>>>,
+        script: Arc<Mutex<Script>>,
         port: u16,
         _server: SbiServer,
     }
 
     impl Stub {
+        /// SENF restarts: it no longer holds `ids`.
+        fn lose(&self, ids: &[&str]) {
+            let mut script = self.script.lock().unwrap();
+            script.lost.extend(ids.iter().map(|i| i.to_string()));
+        }
         fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
@@ -1657,6 +1889,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = SbiServer::on_listener(SbiServerConfig::default(), listener);
         let (seen2, script2) = (seen.clone(), script.clone());
+        let script = script.clone();
         server
             .start(move |req: SbiRequest| {
                 let (seen, script) = (seen2.clone(), script2.clone());
@@ -1674,37 +1907,58 @@ mod tests {
                         bearer: req.http.get_header("authorization").cloned(),
                         body: body.clone(),
                     });
-                    let problem = |status: u16, cause: &str| {
-                        SbiResponse::with_status(status).with_body(
-                            json!({"status": status, "cause": cause}).to_string(),
-                            "application/problem+json",
-                        )
-                    };
+                    let problem = senfd_problem;
+                    let mut script = script.lock().unwrap();
+                    let id = path
+                        .strip_prefix(COLLECTION)
+                        .and_then(|r| r.strip_prefix('/'))
+                        .and_then(|r| r.split('/').next())
+                        .unwrap_or_default()
+                        .to_string();
+                    let lost = script.lost.contains(&id);
                     match req.header.method.as_str() {
                         "POST" if path == COLLECTION => {
                             let event = body["reportingMode"]["type"] == "EVENT_TRIGGERED";
                             if event {
-                                if let Some((s, c)) = script.lock().unwrap().refuse_event {
+                                if let Some((s, c)) = script.refuse_event {
                                     return problem(s, c);
                                 }
                             }
-                            let id = if event {
-                                "e0000000000000e1"
+                            let made = if event {
+                                script.created.1
                             } else {
-                                "p0000000000000p1"
+                                script.created.0
+                            };
+                            if made > 0 {
+                                if let Some((s, c)) = script.refuse_again {
+                                    return problem(s, c);
+                                }
+                            }
+                            let n = made + 1;
+                            let id = if event {
+                                script.created.1 = n;
+                                format!("e0000000000000e{n}")
+                            } else {
+                                script.created.0 = n;
+                                format!("p0000000000000p{n}")
                             };
                             SbiResponse::with_status(201)
                                 .with_header("Location", format!("{COLLECTION}/{id}"))
                                 .with_body(body.to_string(), "application/json")
                         }
+                        _ if lost => problem(404, SUBSCRIPTION_NOT_FOUND),
                         "POST" if path.ends_with("/assistance") => {
-                            match script.lock().unwrap().assistance.pop_front() {
+                            match script.assistance.pop_front() {
                                 Some((s, c)) if s >= 300 => problem(s, c),
                                 Some((s, _)) => SbiResponse::with_status(s),
                                 None => SbiResponse::no_content(),
                             }
                         }
-                        "DELETE" => SbiResponse::no_content(),
+                        "DELETE" => match script.delete.pop_front() {
+                            Some((s, c)) if s >= 300 => problem(s, c),
+                            Some((s, _)) => SbiResponse::with_status(s),
+                            None => SbiResponse::no_content(),
+                        },
                         _ => SbiResponse::with_status(404),
                     }
                 }
@@ -1713,6 +1967,7 @@ mod tests {
             .expect("stub SENF");
         Stub {
             seen,
+            script,
             port,
             _server: server,
         }
@@ -1760,6 +2015,7 @@ mod tests {
             .expect("stub NRF");
         Stub {
             seen,
+            script: Arc::default(),
             port,
             _server: server,
         }
@@ -1823,6 +2079,49 @@ mod tests {
             .await
             .expect("delivered")
             .status
+    }
+
+    /// `af.jsonl`'s records of `action`.
+    fn actions(dir: &Path, action: &str) -> Vec<Value> {
+        lines(dir, "af.jsonl")
+            .into_iter()
+            .filter(|l| l["action"] == action)
+            .collect()
+    }
+
+    /// Append one truth point, for the feed's next POST.
+    fn add_truth(truth: &Path, t_ms: u64) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(truth)
+            .unwrap();
+        writeln!(f, "{{\"t_ms\":{t_ms},\"x\":1,\"y\":0,\"z\":30}}").unwrap();
+    }
+
+    /// A probe with `--truth`, whose re-subscribe settles in `settle` and
+    /// backs off from `backoff`.
+    fn resubscribing_probe(
+        dir: &Path,
+        senf_port: u16,
+        settle_ms: u64,
+        backoff_ms: u64,
+    ) -> (Config, std::net::TcpListener, u16, PathBuf) {
+        let truth = dir.join("truth.jsonl");
+        let (mut cfg, listener, port) =
+            probe(dir, senf_port, &format!("--truth {}", truth.display()));
+        cfg.resubscribe_settle = Duration::from_millis(settle_ms);
+        cfg.resubscribe_backoff = Duration::from_millis(backoff_ms);
+        (cfg, listener, port, truth)
+    }
+
+    fn subscribes(stub: &Stub, mode: &str) -> Vec<Value> {
+        stub.seen()
+            .into_iter()
+            .filter(|s| s.method == "POST" && s.path == COLLECTION)
+            .filter(|s| s.body["reportingMode"]["type"] == mode)
+            .map(|s| s.body)
+            .collect()
     }
 
     fn subscribed(dir: &Path) -> usize {
@@ -2197,6 +2496,343 @@ mod tests {
                 .unwrap(),
             EXIT_OK
         );
+    }
+
+    // ---- re-subscribing (nextgcore#2543) -----------------------------------
+
+    /// SENF restarted and lost both: the S-P assistance POST's 404
+    /// SUBSCRIPTION_NOT_FOUND re-creates both, with the bodies SENF accepted
+    /// (the same window and correlation ids), after DELETEing the old S-E.
+    /// The feed and the Notifies follow the new ids, and the new
+    /// subscriptions' terminations end the run 0.
+    #[tokio::test]
+    async fn a_lost_subscription_is_created_again_and_the_run_ends_0() {
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("resub");
+        let (cfg, listener, port, truth) = resubscribing_probe(&dir, senf.port, 50, 10_000);
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        add_truth(&truth, 1000);
+        until("assistance 1", || senf.count("POST", "/assistance") == 1).await;
+
+        senf.lose(&["p0000000000000p1", "e0000000000000e1"]);
+        add_truth(&truth, 1100);
+        until("both again", || subscribed(&dir) == 4).await;
+
+        let attempts = actions(&dir, "resubscribe");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            (
+                &attempts[0]["attempt"],
+                &attempts[0]["lost"],
+                &attempts[0]["cause"]
+            ),
+            (
+                &json!(1),
+                &json!("p0000000000000p1"),
+                &json!("SUBSCRIPTION_NOT_FOUND")
+            )
+        );
+        let deletes = actions(&dir, "resubscribe-delete");
+        assert_eq!(deletes.len(), 1, "only the S-E is deleted: {deletes:?}");
+        assert_eq!(
+            (
+                &deletes[0]["role"],
+                &deletes[0]["sub"],
+                &deletes[0]["status"]
+            ),
+            (&json!("event"), &json!("e0000000000000e1"), &json!("404"))
+        );
+        let again: Vec<Value> = actions(&dir, "subscribed")
+            .into_iter()
+            .filter(|a| a["resubscribe"] == 1)
+            .collect();
+        let ids: Vec<&Value> = again.iter().map(|a| &a["sub"]).collect();
+        assert_eq!(
+            ids,
+            [&json!("p0000000000000p2"), &json!("e0000000000000e2")]
+        );
+        for mode in ["PERIODIC", "EVENT_TRIGGERED"] {
+            let bodies = subscribes(&senf, mode);
+            assert_eq!(bodies.len(), 2, "{mode}");
+            assert_eq!(bodies[0], bodies[1], "{mode}: the same request again");
+        }
+        assert_eq!(senf.count("DELETE", "p0000000000000p1"), 0);
+
+        // The feed follows the new S-P, and so does the Notify record.
+        add_truth(&truth, 1200);
+        until("assistance to p2", || {
+            senf.count("POST", "p0000000000000p2/assistance") == 1
+        })
+        .await;
+        let p = correlation(&senf, "PERIODIC");
+        let report = json!({"notificationCorrelationId": p, "reportId": 0, "objects": []});
+        assert_eq!(notify(port, "/s-p", &report.to_string()).await, 204);
+        let notifies = lines(&dir, "af-notifies.jsonl");
+        assert_eq!(notifies.last().unwrap()["sub"], "p0000000000000p2");
+
+        for (path, mode) in [("/s-p", "PERIODIC"), ("/s-e", "EVENT_TRIGGERED")] {
+            let end = json!({"notificationCorrelationId": correlation(&senf, mode),
+                             "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
+            assert_eq!(notify(port, path, &end.to_string()).await, 204);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        assert_eq!(
+            senf.count("POST", COLLECTION) - senf.count("POST", "/assistance"),
+            4
+        );
+    }
+
+    /// The off arm, from its real record (OpenShift, d442a `off`): senfd's
+    /// assistance route is off, so every POST gets main.rs's generic 404
+    /// RESOURCE_NOT_FOUND (224 of them in that run's af.jsonl). They never
+    /// re-subscribe; nor does SUBSCRIPTION_NOT_FOUND on another status.
+    #[tokio::test]
+    async fn only_a_404_subscription_not_found_resubscribes() {
+        let senf = start_stub_senf(Script {
+            assistance: VecDeque::from([
+                (404, "RESOURCE_NOT_FOUND"),
+                (404, "RESOURCE_NOT_FOUND"),
+                (403, "SUBSCRIPTION_NOT_FOUND"),
+            ]),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("off");
+        let (cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 10);
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        for (i, t) in [1000, 1100, 1200].into_iter().enumerate() {
+            add_truth(&truth, t);
+            until("a refused assistance", || {
+                senf.count("POST", "/assistance") == i + 1
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        let dropped: Vec<Value> = actions(&dir, "assistance")
+            .into_iter()
+            .filter(|a| a["dropped"] == true)
+            .collect();
+        let causes: Vec<&Value> = dropped.iter().map(|a| &a["cause"]).collect();
+        assert_eq!(
+            causes,
+            [
+                &json!("RESOURCE_NOT_FOUND"),
+                &json!("RESOURCE_NOT_FOUND"),
+                &json!("SUBSCRIPTION_NOT_FOUND")
+            ]
+        );
+        assert!(actions(&dir, "resubscribe").is_empty());
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 1);
+        assert_eq!(subscribes(&senf, "EVENT_TRIGGERED").len(), 1);
+    }
+
+    /// S-P's termination lands while the loss settles (SENF removed it at
+    /// its window end, then notified): it is not created again.
+    #[tokio::test]
+    async fn a_termination_while_it_settles_is_not_resubscribed() {
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("settle");
+        let (cfg, listener, port, truth) = resubscribing_probe(&dir, senf.port, 800, 10);
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1"]);
+        add_truth(&truth, 1000);
+        until("the 404", || senf.count("POST", "/assistance") == 1).await;
+        let end = json!({"notificationCorrelationId": correlation(&senf, "PERIODIC"),
+                         "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
+        assert_eq!(notify(port, "/s-p", &end.to_string()).await, 204);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        stop_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        assert!(actions(&dir, "resubscribe").is_empty());
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 1);
+    }
+
+    /// SENF refuses every Subscribe again: 3 attempts, each after the last's
+    /// backoff (1.2 s, then 2.4 s; the 404s inside it change nothing), then
+    /// none; the run ends 5 at the window end.
+    #[tokio::test]
+    async fn refused_resubscribes_stop_after_3_and_back_off() {
+        let senf = start_stub_senf(Script {
+            refuse_again: Some((403, "SUBSCRIPTION_NOT_ALLOWED")),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("bound");
+        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 1200);
+        cfg.window = Window::FromNow { seconds: 10 };
+        cfg.grace = Duration::from_millis(200);
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1"]);
+        // Two new points a second: every feed round POSTs, and gets the 404.
+        let writer = {
+            let truth = truth.clone();
+            tokio::spawn(async move {
+                for i in 0..20u64 {
+                    add_truth(&truth, 1000 + i * 100);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+        };
+        let code = tokio::time::timeout(Duration::from_secs(14), run)
+            .await
+            .unwrap()
+            .unwrap();
+        writer.abort();
+        assert_eq!(code, EXIT_NO_TERMINATION);
+        let attempts = actions(&dir, "resubscribe");
+        let k: Vec<&Value> = attempts.iter().map(|a| &a["attempt"]).collect();
+        assert_eq!(k, [&json!(1), &json!(2), &json!(3)]);
+        let t: Vec<u64> = attempts
+            .iter()
+            .map(|a| a["tMs"].as_u64().unwrap())
+            .collect();
+        assert!(t[1] - t[0] >= 1200 && t[2] - t[1] >= 2400, "backoff: {t:?}");
+        let lost_posts = senf.count("POST", "p0000000000000p1/assistance");
+        assert!(
+            lost_posts >= 6,
+            "404s inside the backoff and after: {lost_posts}"
+        );
+        // Each attempt re-POSTs S-P (refused) and, after a 204 DELETE, S-E
+        // (refused): never more.
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
+        assert_eq!(subscribes(&senf, "EVENT_TRIGGERED").len(), 4);
+        assert_eq!(actions(&dir, "resubscribe-refused").len(), 6);
+    }
+
+    /// The bound holds even when the backoff lets every feed round try: 3
+    /// attempts, then the 404s change nothing.
+    #[tokio::test]
+    async fn no_more_than_3_attempts_however_short_the_backoff() {
+        let senf = start_stub_senf(Script {
+            refuse_again: Some((403, "SUBSCRIPTION_NOT_ALLOWED")),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("bound3");
+        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 10);
+        cfg.window = Window::FromNow { seconds: 7 };
+        cfg.grace = Duration::from_millis(200);
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1"]);
+        let writer = {
+            let truth = truth.clone();
+            tokio::spawn(async move {
+                for i in 0..14u64 {
+                    add_truth(&truth, 1000 + i * 100);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+        };
+        let code = tokio::time::timeout(Duration::from_secs(12), run)
+            .await
+            .unwrap()
+            .unwrap();
+        writer.abort();
+        assert_eq!(code, EXIT_NO_TERMINATION);
+        let lost_posts = senf.count("POST", "p0000000000000p1/assistance");
+        assert!(
+            lost_posts >= 5,
+            "404s after the third attempt: {lost_posts}"
+        );
+        assert_eq!(actions(&dir, "resubscribe").len(), 3);
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
+    }
+
+    /// The loss settles past the window end (less than 1 s left): nothing is
+    /// created, the skip is recorded once, and the run ends 5.
+    #[tokio::test]
+    async fn no_resubscribe_at_the_window_end() {
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("late");
+        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 1500, 10);
+        cfg.window = Window::FromNow { seconds: 2 };
+        // Past the settle, so the probe is still running when it ends.
+        cfg.grace = Duration::from_millis(2000);
+        let (_stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1", "e0000000000000e1"]);
+        add_truth(&truth, 1000);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_NO_TERMINATION
+        );
+        assert!(actions(&dir, "resubscribe").is_empty());
+        let skipped = actions(&dir, "resubscribe-skipped");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["reason"], "window-ended");
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 1);
+    }
+
+    /// The old S-E's DELETE fails (not 204, not SUBSCRIPTION_NOT_FOUND): it
+    /// may still be live, so it is left alone; S-P is created again.
+    #[tokio::test]
+    async fn an_s_e_whose_delete_fails_is_left_alone() {
+        let senf = start_stub_senf(Script {
+            delete: VecDeque::from([(500, "SYSTEM_FAILURE")]),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("sedel");
+        let (cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 10_000);
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1"]);
+        add_truth(&truth, 1000);
+        until("S-P again", || subscribed(&dir) == 3).await;
+        stop_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap(),
+            EXIT_OK
+        );
+        let deletes = actions(&dir, "resubscribe-delete");
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0]["status"], "500");
+        assert_eq!(subscribes(&senf, "EVENT_TRIGGERED").len(), 1);
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 2);
+        let again: Vec<Value> = actions(&dir, "subscribed")
+            .into_iter()
+            .filter(|a| a["resubscribe"] == 1)
+            .collect();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0]["role"], "periodic");
     }
 
     /// With --oauth2-key, every SENF request carries the NRF's token.

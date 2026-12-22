@@ -42,7 +42,9 @@
 #      scenario.sh (or D442A's steps it calls); d442s_score_args maps the
 #      seven runs to K's seven arms and refuses the rest; run.json carries the
 #      path, the variant and the k8s facts; d442s_consent_ue takes the first
-#      Initial UE; and each arm's run, built by nextgsim's fixtures in
+#      Initial UE, from either line nextgsim-gnb logs (each format string in
+#      its source, filled in; controls: the raw-NAS line alone, only the ngap
+#      task's line); and each arm's run, built by nextgsim's fixtures in
 #      kubectl's log format, scores through d442s_score. Controls: a list
 #      without ping.txt, a scenario.sh that collects no ping.txt, and the
 #      scorer's own failing runs (two handovers, an A3 before the command, a
@@ -95,11 +97,17 @@ PY
 
 # --- 1. the render ------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
-render_check() {   # <toggled render> <mode>
-  python3 - "$1" "$2" "${KEY}" <<'PY'
-import re, sys, yaml
-path, mode, key = sys.argv[1:4]
+render_check() {   # <toggled render> <mode> [<extra UE line the run reads>]
+  python3 - "$1" "$2" "${KEY}" "${SIM}" "${UE_UP_LINE}" "${3:-}" "${ROOT}/deploy/eks/lib" <<'PY'
+import pathlib, re, sys, yaml
+path, mode, key, sim, ue_up, extra, lib = sys.argv[1:8]
 docs = [d for d in yaml.safe_load_all(open(path)) if d]
+# Every config the render ships parses without a duplicate key, as the gNB's
+# and senfd's loaders require (#2538; ../../lib/config_keys.py).
+sys.path.insert(0, lib)
+import config_keys
+bad = config_keys.duplicates(docs)
+assert not bad, f"{bad[0][0]}: {bad[0][1]}"
 demo = {}
 for d in docs:
     if d.get("kind") != "ConfigMap":
@@ -149,11 +157,28 @@ def level(target):
         if (target == t or target.startswith(t + "::")) and (best is None or len(t) > len(best[0])):
             best = (t, lv)
     return best[1] if best else default
-READ = {"nextgsim_ue": "is now ACTIVE", "nextgsim_ue::rls::task": "Simulated motion started",
-        "nextgsim_ue::rrc::measurement": "MEAS: A3 entering / Measurement report generated",
-        "nextgsim_ue::rrc::task": "Received handover command"}
-for target, line in READ.items():
-    assert RANK[level(target)] <= RANK["info"], f"the UE logs {target} ({line}) at {level(target)}"
+# Each UE line the run reads, with the tracing target taken from the nextgsim
+# file that logs it (src/main.rs is the binary's own target, nr_ue), not from
+# a hand-written map: #2535's `is now ACTIVE` was mapped to nextgsim_ue while
+# nr_ue logs it, and the overlay keeps nr_ue at warn.
+TUN_UP = "Created TUN interface "
+assert ue_up.startswith(TUN_UP), f"scenario.sh's UE_UP_LINE {ue_up!r} is not the TUN line"
+READ = [TUN_UP, "Simulated motion started", "MEAS: A3 entering", "Measurement report generated",
+        "Received handover command"] + ([extra] if extra else [])
+src = pathlib.Path(sim) / "nextgsim-ue" / "src"
+def target_of(f):
+    rel = f.relative_to(src).with_suffix("").parts
+    if rel == ("main",):
+        return "nr_ue"
+    rel = rel[:-1] if rel[-1] in ("mod", "lib") else rel
+    return "::".join(("nextgsim_ue",) + rel)
+for line in READ:
+    files = [f for f in sorted(src.rglob("*.rs")) if "test" not in f.name
+             and any(line in l and not l.lstrip().startswith("//") for l in f.read_text().splitlines())]
+    assert files, f"no nextgsim-ue source logs {line!r} (nextgsim beside nextgcore?)"
+    for f in files:
+        t = target_of(f)
+        assert RANK[level(t)] <= RANK["info"], f"the UE logs {line!r} as {t} ({f.relative_to(src)}) at {level(t)}"
 assert RANK[level("nextgsim_ue::rrc::cell_selection")] > RANK["info"], "the UE's rrc chatter is not held back"
 # the AF: the offset from d442s-af-env, optional; D442A's env kept
 af = work["af"]["spec"]["template"]["spec"]["containers"][0]
@@ -180,6 +205,9 @@ if command -v kubectl >/dev/null && kubectl kustomize "${HERE}" >"${T}/render.ya
       nok "render ${mode}: the toggles refused it"
     fi
   done
+  # #2535: a line the UE logs under nr_ue (src/main.rs), which the overlay keeps at warn.
+  expect fail "render control: a read UE line nr_ue logs (is now ACTIVE)" \
+    render_check "${T}/r-hints.yaml" hints "is now ACTIVE"
   cp "${T}/render.yaml" "${T}/unpinned.yaml"
   edit "${T}/unpinned.yaml" 's = s.replace("gnb.yaml=act gnb-east.yaml=act", "gnb.yaml gnb-east.yaml", 1)'
   toggle "${T}/unpinned.yaml" hints "${T}/r-unpinned.yaml"
@@ -200,6 +228,11 @@ PY
   cp "${T}/r-hints.yaml" "${T}/r-required.yaml"
   edit "${T}/r-required.yaml" 'import re; s = re.sub(r"(key: truth_offset_m\n(\s*)name: d442s-af-env\n\s*)optional: true", r"\g<1>optional: false", s, count=1)'
   expect fail "render control: the offset not optional" render_check "${T}/r-required.yaml" hints
+  # #2538: a gNB config with a key twice reaches the gNB as it is when the demo is off.
+  cp "${T}/render.yaml" "${T}/doubled.yaml"
+  edit "${T}/doubled.yaml" 's = s.replace("    nci: 16\n", "    nci: 16\n    nci: 16\n", 1)'
+  toggle "${T}/doubled.yaml" off "${T}/r-doubled.yaml"
+  expect fail "render control: a gNB config with a key twice (off)" render_check "${T}/r-doubled.yaml" off
 else
   nok "kubectl kustomize ${HERE} failed (kubectl, and nextgsim beside nextgcore): $(tail -3 "${T}/render.err" 2>/dev/null)"
 fi
@@ -437,6 +470,21 @@ edit "${T}/af-unguarded.yaml" 's = s.replace("${D442S_AF_TRUTH_OFFSET_M:+--truth
 expect fail "af control: the argument without its guard, offset empty" af_run "${T}/af-unguarded.yaml" "" ""
 
 # --- 7. analyze.py --------------------------------------------------------------------------------
+# scenario.sh's wait for the UE's PDU session matches the live TUN line the
+# fixtures carry (#2535); `is now ACTIVE`, which the overlay's UE never logs, does not.
+# shellcheck disable=SC2329  # called through expect
+ue_up_in_fixture() {   # <line>
+  python3 - "${HERE}" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import fixtures
+line = fixtures.traced(fixtures.TUN_UP)
+assert sys.argv[2] in line, f"{sys.argv[2]!r} is not in the live UE line {line!r}"
+print("the UE's PDU-session wait matches the live TUN line")
+PY
+}
+expect pass "ue up line" ue_up_in_fixture "${UE_UP_LINE}"
+expect fail "ue up line control: is now ACTIVE" ue_up_in_fixture "is now ACTIVE"
 if out="$(python3 "${HERE}/fixtures.py" --self-test 2>&1)"; then ok "${out##*$'\n'}"
 else nok "fixtures self-test:"; echo "${out}" | grep -v '^ok'; fi
 # Each D442S check made always-pass in turn: the self-test must catch it.
@@ -561,12 +609,62 @@ if [[ -f "${D442S_SCORE}" ]]; then
   expect pass "run.json" run_json_check "${T}/west.yaml" "${T}/east.yaml"
   sed '/^sim_position:/,/^  z:/d' "${T}/east.yaml" >"${T}/east-nopos.yaml"
   expect fail "run.json control: gnb-east without sim_position" run_json_check "${T}/west.yaml" "${T}/east-nopos.yaml"
-  printf '%s\n' 'x INFO forwarding to NGAP as Initial UE (ue_id=3)' 'x INFO forwarding to NGAP as Initial UE (ue_id=4)' >"${T}/gnb-two.log"
+  # gnb-west's Initial UE lines as a live k8s run logs them (kubectl --timestamps
+  # in front of tracing's ANSI layout), the restarted UE's after the first one's,
+  # and the ngap task's `Sending Initial UE Message: ue_id=` between them.
+  gnb_line() {   # <rfc3339 time> <target> <text>
+    printf '%s.000000000Z \033[2m%s.000000Z\033[0m \033[32m INFO\033[0m \033[2m%s\033[0m\033[2m:\033[0m %s\n' "$1" "$1" "$2" "$3"
+  }
+  {
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rls::task 'UE detected: ue_id=3, sti=1770012072533857976'
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rrc::task 'Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=3, nas_len=23)'
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::ngap::task 'Sending Initial UE Message: ue_id=3, ran_ue_ngap_id=1, amf_id=0, stream=1, len=76'
+    gnb_line 2026-12-22T10:36:32 nextgsim_gnb::rrc::task 'Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=4, nas_len=23)'
+  } >"${T}/gnb-two.log"
   # shellcheck disable=SC2329  # called through expect
-  first_ue() { local u; u="$(d442s_consent_ue "$1")" && [[ "${u}" == 3 ]] && echo "consent UE ${u}, the first of 3 and 4"; }
-  expect pass "consent UE: the first Initial UE" first_ue "${T}/gnb-two.log"
+  first_ue() { local u; u="$(d442s_consent_ue "$1")" && [[ "${u}" == "$2" ]] && echo "consent UE ${u}, the first Initial UE (${3})"; }
+  expect pass "consent UE: the first Initial UE" first_ue "${T}/gnb-two.log" 3 "RRCSetupComplete path, live layout"
+  gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rrc::task 'Received raw NAS PDU on UL-DCCH, forwarding to NGAP as Initial UE (ue_id=5)' >"${T}/gnb-raw.log"
+  expect pass "consent UE: the raw-NAS path's Initial UE" first_ue "${T}/gnb-raw.log" 5 "raw-NAS path"
+  # Each Initial UE line nextgsim-gnb's source can log with a `(ue_id=<n>`,
+  # filled in: d442s_consent_ue reads the id from every one, so a reworded line
+  # fails here (#2544: the RRCSetupComplete path's line was not read).
+  # shellcheck disable=SC2329  # called through expect
+  source_lines() {   # <nextgsim-gnb src> <out dir>: one log per format string
+    python3 - "$1" "$2" <<'PY' || return 1
+import pathlib, re, sys
+src, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+fmts = sorted({m for f in src.rglob("*.rs") for m in re.findall(r'"([^"]*Initial UE[^"]*\(ue_id=\{\}[^"]*)"', f.read_text())})
+assert len(fmts) >= 2, f"want the RRCSetupComplete and raw-NAS Initial UE lines in {src}, found {fmts}"
+for i, fmt in enumerate(fmts):
+    (out / f"src-{i}.log").write_text(f"2026-12-22T10:33:09.000000000Z INFO nextgsim_gnb::rrc::task: {fmt.replace('{}', '7')}\n")
+print(len(fmts))
+PY
+  }
+  # shellcheck disable=SC2329  # called through expect
+  every_source_line() {   # <nextgsim-gnb src>
+    local d n f bad=""
+    d="${T}/src-lines"; rm -rf "${d}"; mkdir -p "${d}"
+    n="$(source_lines "$1" "${d}")" || return 1
+    for f in "${d}"/src-*.log; do
+      [[ "$(d442s_consent_ue "${f}")" == 7 ]] || bad="${bad} $(sed 's/.*task: //' "${f}")"
+    done
+    [[ -z "${bad}" ]] || { echo "no ue_id read from:${bad}"; return 1; }
+    echo "the ue_id read from each of nextgsim-gnb's ${n} Initial UE lines"
+  }
+  expect pass "consent UE: every Initial UE line in nextgsim-gnb's source" every_source_line "${SIM}/nextgsim-gnb/src"
+  # Control: the expression this replaced (the raw-NAS line only).
+  (
+    # shellcheck disable=SC2034  # read by d442s_consent_ue
+    D442S_INITIAL_UE='(forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)\)'
+    expect fail "consent UE control: only the raw-NAS line read" every_source_line "${SIM}/nextgsim-gnb/src"
+    expect fail "consent UE control: only the raw-NAS line read, live layout" first_ue "${T}/gnb-two.log" 3 "RRCSetupComplete path"
+    [[ ${bad} == 0 ]]
+  ) || bad=1
   : >"${T}/gnb-none.log"
   expect fail "consent UE control: no Initial UE" d442s_consent_ue "${T}/gnb-none.log"
+  grep -v 'Initial UE Message via' "${T}/gnb-two.log" >"${T}/gnb-ngap-only.log"
+  expect fail "consent UE control: only the ngap task's Sending Initial UE Message" d442s_consent_ue "${T}/gnb-ngap-only.log"
   scored 0 - "score main (p1)" main-p1 hints "" p1
   scored 0 - "score main (p2)" main-p2 hints "" p2
   scored 0 - "score no-hints" no-hints no-hints "" p1

@@ -31,9 +31,13 @@ deploy/eks/
 │       ├── kustomization.yaml  ../5g in namespace nextg-6g
 │       ├── namespace.yaml      nextg-6g, pod-security privileged
 │       └── profile.env         sources ../5g/profile.env; features, -6g tag, config
+├── platforms/
+│   ├── eks/platform.env      PLATFORM=eks (default): ECR, gp3, PSA labels
+│   └── kind/platform.env     PLATFORM=kind: localhost:5002, emptyDir MongoDB
 ├── e2e-internet.sh           UE -> internet check, PROFILE=5g|epc|6g
 ├── lib/image-tag.sh          git-SHA image tag, shared by both scripts
 ├── lib/profile.sh            PROFILE loader, shared by both scripts
+├── lib/platform.sh           PLATFORM loader and hook contract (deploy-eks.sh)
 ├── build-and-push.sh         build the profile's images (12 for 5g and 6g, 9 for epc), push to ECR or REGISTRY
 ├── deploy-eks.sh             apply the overlay in dependency order
 └── README.md
@@ -71,6 +75,37 @@ directory other than `nextgcore/binaries/`, e.g. a feature build's own output.
 and `build-and-push.sh` issues the same docker/aws commands.
 `DRY_RUN=true` writes `rendered.dryrun.yaml` for 5g and
 `rendered.dryrun.<profile>.yaml` for the others.
+
+## Platforms
+
+A profile says WHAT is deployed; `PLATFORM=<name>` (default `eks`) says WHERE.
+Despite its path, this directory serves EKS and kind clusters.
+`deploy-eks.sh` loads `platforms/<name>/platform.env` (with `lib/platform.sh`)
+after the profile. It never tests the platform's name itself: it calls the
+platform's hooks.
+
+| Platform | Registry default | MongoDB default | Namespace |
+|---|---|---|---|
+| `eks` | the account's ECR (needs the aws CLI and credentials) | gp3 PVC (`EPHEMERAL_STORAGE=auto`) | created, Pod Security label |
+| `kind` | `localhost:5002` (no aws) | emptyDir (`EPHEMERAL_STORAGE=true`) | created, Pod Security label |
+
+An env var always wins over a platform default, e.g. `PLATFORM=kind
+REGISTRY=reg.example:5000`. On kind, the data-plane UPF still needs a node
+labelled `nextg.io/dataplane=true`. `PROFILE=openshift` (an OpenShift project,
+given, not created) runs on the default `eks` platform for now; `PLATFORM=kind`
+refuses it.
+
+A `platform.env` sets its knob defaults (`REGISTRY`, `REPO_PREFIX`,
+`EPHEMERAL_STORAGE`) as `${VAR:-default}` and defines:
+
+| Hook | Required | Called |
+|---|---|---|
+| `platform_preflight` | yes | not on a DRY_RUN, before the confirmation (eks, kind: aws only for an ECR registry) |
+| `platform_namespace` | yes | the namespace step (eks, kind: create and label it, or check a given one exists) |
+| `platform_privilege_check` | no-op default | after the namespace step |
+| `platform_postrender <file>` | no-op default | after `profile_finalize`, before the DRY_RUN exit and the apply |
+
+A missing required hook fails the load, before anything is rendered.
 
 ## PROFILE=epc
 

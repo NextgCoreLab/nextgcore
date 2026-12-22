@@ -25,6 +25,12 @@ demo-d443a-edge-budget = []
 ## d443a-edge-budget does, which must be active too. Active only with the demo:
 ## block on as well. Off by default.
 demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
+## nextgsim#472 (demo d443b-eas-lifecycle), Act 1: a discovery miss with
+## easIntTrigSup and EdgeApp_2 for an EAS listed in ees.eas_instantiation
+## triggers its instantiation through a spool file and waits for it to
+## register (TS 24.558 §5.3.2.2.2 e) 1)). Active only with the demo: block on
+## as well. Off by default.
+demo-d443b-eas-lifecycle = []
 
 [dependencies]
 nextgcore-core = { workspace = true }

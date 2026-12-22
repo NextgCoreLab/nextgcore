@@ -26,7 +26,7 @@ use crate::types::{
     EasDiscoveryNotification, EasDiscoverySubscription, EasProfile, EasRegistration,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
@@ -82,9 +82,17 @@ impl AcProfileMatch {
 /// this tree does not have; a wrong comparison is worse than an absent one
 /// because it refuses EASes that do satisfy the requirement.
 pub(crate) fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpis>) -> bool {
-    let Some(req) = required else {
-        return true;
-    };
+    kpi_shortfall(eas, required).is_none()
+}
+
+/// The first KPI of `required` that `eas` does not suffice, by its AC-side
+/// name (`respTime`, `avail`, `reqRate`), or `None` when it suffices them all:
+/// [`eas_suffices_kpis`] with the reason kept (nextgsim#472 logs it).
+pub(crate) fn kpi_shortfall(
+    eas: &EasProfile,
+    required: Option<&AcServiceKpis>,
+) -> Option<&'static str> {
+    let req = required?;
     let advertised = eas.svc_kpi.as_ref();
     // Response time: the EAS's guaranteed maximum must be within what the AC asks.
     // The units differ (#1384): the AC's `respTime` is a DurationSec (TS 24.558)
@@ -95,21 +103,21 @@ pub(crate) fn eas_suffices_kpis(eas: &EasProfile, required: Option<&AcServiceKpi
         (req.resp_time_s, advertised.and_then(|k| k.max_resp_time_ms))
     {
         if u64::from(have_ms) > u64::from(want_s) * 1000 {
-            return false;
+            return Some("respTime");
         }
     }
     // Availability and request rate: the EAS must offer at least what is asked.
     if let (Some(want), Some(have)) = (req.avail, advertised.and_then(|k| k.avail)) {
         if have < want {
-            return false;
+            return Some("avail");
         }
     }
     if let (Some(want), Some(have)) = (req.req_rate, advertised.and_then(|k| k.max_req_rate)) {
         if have < want {
-            return false;
+            return Some("reqRate");
         }
     }
-    true
+    None
 }
 
 /// Does an AC profile satisfy an AppClientInformation subscription's filters
@@ -230,6 +238,82 @@ pub(crate) const ACR_ARCHIVE_KEEP: usize = 4;
 
 /// The EES-wide order in which ACRs got their result ([`AcrState::finished_seq`]).
 static ACR_FINISHED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// #2541: the lifetime of a discovery subscription whose subscriber sets no
+/// `expTime`. TS 24.558 §5.3.2.3.2 e): the response "shall include the
+/// expiration time, indicating when the subscription will automatically
+/// expire"; the EEC keeps it with an update before then. The same hour as an
+/// EEC registration's (`eec::DEFAULT_EEC_REG_LIFETIME_SECS`).
+pub const DEFAULT_DISC_SUB_LIFETIME_SECS: i64 = 3600;
+
+/// #2541: the EES-wide sequence of EAS discovery notifications: the `seq=`
+/// their enqueue and delivery lines share. Not secret; never reused while the
+/// process runs.
+static DISC_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// #2541: `value` as one log field: as is when it is a plain word or an RFC
+/// 3339 time, otherwise quoted and escaped, so a value a client supplied can
+/// neither end the line nor forge another field. `-` when absent.
+fn log_token(value: Option<&str>) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(v)
+            if !v.is_empty()
+                && v.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '+')
+                }) =>
+        {
+            v.to_string()
+        }
+        Some(v) => format!("{v:?}"),
+    }
+}
+
+/// #2541: the fields every discovery-subscription line carries after its
+/// `subId`: the event type, the expiry and the callback (redacted, `-` when
+/// the subscription has none).
+fn disc_sub_fields(sub: &EasDiscoverySubscription) -> String {
+    let dest = sub
+        .notification_destination
+        .as_deref()
+        .map(nextgcore_sbi::log_redact::redact_last_segment)
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "event={} expTime={} dest={dest}",
+        log_token(Some(&sub.eas_event_type)),
+        log_token(sub.exp_time.as_deref())
+    )
+}
+
+/// #2541: the line an EAS discovery notification is enqueued with. `subId`
+/// and `seq` link it to the delivery line and to the subscriber's own log;
+/// `easId` is quoted (`Debug`), as a client-chosen id.
+pub(crate) fn disc_notify_line(
+    sub_id: &str,
+    seq: u64,
+    event: &str,
+    eas_id: &str,
+    status_val: Option<&str>,
+    redacted_dest: &str,
+) -> String {
+    format!(
+        "EAS discovery notification subId={sub_id} seq={seq} event={} easId={eas_id:?} \
+         statusVal={} dest={redacted_dest}",
+        log_token(Some(event)),
+        log_token(status_val)
+    )
+}
+
+/// #2541: `sub` with an `expTime` of now + [`DEFAULT_DISC_SUB_LIFETIME_SECS`]
+/// when its subscriber set none.
+fn with_minted_exp_time(mut sub: EasDiscoverySubscription) -> EasDiscoverySubscription {
+    if sub.exp_time.is_none() {
+        sub.exp_time = Some(crate::types::epoch_to_rfc3339(
+            crate::types::now_epoch() + DEFAULT_DISC_SUB_LIFETIME_SECS,
+        ));
+    }
+    sub
+}
 
 /// Make room for one more record moved off `base`. A record that still
 /// claims a context held here (`live`) is never dropped: its claim keeps that
@@ -614,8 +698,13 @@ impl EesContext {
             .or_default()
             .push(registration_id.clone());
         regs.insert(registration_id.clone(), reg.clone());
+        drop(index);
+        drop(regs);
 
         log::info!("EAS registered: registrationId={registration_id} easId={eas_id}");
+        // nextgsim#472: wake the discovery requests waiting for this EAS.
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        crate::instantiation::on_registered(&eas_id);
         Some(reg)
     }
 
@@ -919,16 +1008,24 @@ impl EesContext {
 
     // ---- eesd-05: EAS discovery subscription store ---------------------------
 
+    /// Store a new discovery subscription under a fresh id. #2541: one the
+    /// subscriber gave no `expTime` gets [`DEFAULT_DISC_SUB_LIFETIME_SECS`]
+    /// (returned to it in the 201 body), after which the sweep removes it.
     pub fn disc_sub_create(
         &self,
-        mut sub: EasDiscoverySubscription,
+        sub: EasDiscoverySubscription,
     ) -> Option<EasDiscoverySubscription> {
+        let mut sub = with_minted_exp_time(sub);
         let mut subs = self.disc_subscriptions.write().ok()?;
         if subs.len() >= self.max_eas {
             return None;
         }
         let subscription_id = Uuid::new_v4().to_string();
         sub.subscription_id = Some(subscription_id.clone());
+        log::info!(
+            "EAS discovery subscription created: subId={subscription_id} {}",
+            disc_sub_fields(&sub)
+        );
         subs.insert(subscription_id, sub.clone());
         Some(sub)
     }
@@ -956,15 +1053,25 @@ impl EesContext {
             .remove(subscription_id);
         if removed.is_some() {
             self.forget_owner(Owned::DiscoverySubscription, subscription_id);
+            log::info!(
+                "EAS discovery subscription deleted: subId={}",
+                log_token(Some(subscription_id))
+            );
         }
         removed
     }
 
+    /// Replace a discovery subscription (PUT, and PATCH after its merge).
+    /// #2541: a replacement without `expTime` gets a fresh
+    /// [`DEFAULT_DISC_SUB_LIFETIME_SECS`], so the update the spec expects
+    /// "prior to the expiration time" keeps the subscription; a PATCH carries
+    /// the stored `expTime` unless it sets one.
     pub fn disc_sub_update(
         &self,
         subscription_id: &str,
-        mut sub: EasDiscoverySubscription,
+        sub: EasDiscoverySubscription,
     ) -> Result<EasDiscoverySubscription, UpdateError> {
+        let mut sub = with_minted_exp_time(sub);
         let mut subs = self
             .disc_subscriptions
             .write()
@@ -973,6 +1080,11 @@ impl EesContext {
             return Err(UpdateError::NotFound);
         }
         sub.subscription_id = Some(subscription_id.to_string());
+        log::info!(
+            "EAS discovery subscription updated: subId={} {}",
+            log_token(Some(subscription_id)),
+            disc_sub_fields(&sub)
+        );
         subs.insert(subscription_id.to_string(), sub.clone());
         Ok(sub)
     }
@@ -997,10 +1109,24 @@ impl EesContext {
     /// the documented NF-context AB-BA rule (the notifier is never invoked while
     /// holding an `EesContext` lock). The notifier POST expects a 204 from the
     /// subscriber.
+    ///
+    /// nextgsim#472 (the d443b demo): under the read lock the build calls
+    /// `instantiation::on_filter_miss` and `instantiation::inst_infos_for`,
+    /// which take an instantiation slot mutex. The order is always
+    /// `disc_subscriptions`, then the slot; the demo never takes an
+    /// `EesContext` lock while it holds a slot.
     pub fn notify_discovery_subscribers(&self, change: &EasChange<'_>) -> usize {
         let now = crate::types::now_epoch();
-        // (uri, subscriptionId, eventType, body)
-        let mut pending: Vec<(String, String, String, serde_json::Value)> = Vec::new();
+        // (uri, subscriptionId, eventType, easId, statusVal, body)
+        type Pending = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            serde_json::Value,
+        );
+        let mut pending: Vec<Pending> = Vec::new();
         {
             let subs = match self.disc_subscriptions.read() {
                 Ok(s) => s,
@@ -1009,6 +1135,19 @@ impl EesContext {
             for (id, sub) in subs.iter() {
                 if is_expired(sub.exp_time.as_deref(), now) {
                     continue;
+                }
+                // nextgsim#472: a registration of the EAS this subscription
+                // triggered that its filter refuses is logged with why, so a
+                // timeout is explained.
+                #[cfg(feature = "demo-d443b-eas-lifecycle")]
+                if let EasChange::Registered(p) = *change {
+                    if !sub.filter_matches(p) {
+                        crate::instantiation::on_filter_miss(
+                            id,
+                            p,
+                            sub.eas_discovery_filter.as_ref(),
+                        );
+                    }
                 }
                 // #105: `notificationDestination` is OPTIONAL, so a subscription may
                 // carry no callback at all. Skipping it is right -- there is nowhere
@@ -1020,23 +1159,65 @@ impl EesContext {
                 let Some(profile) = sub.notification_profile(change) else {
                     continue;
                 };
+                let eas_id = profile.eas_id.clone();
+                let status_val = profile.status_val.clone();
+                // nextgsim#472: the subscription that triggered this EAS hears
+                // it is instantiated, once. A pending subscription has never
+                // matched the EAS, so this is its first, enabled, profile (a
+                // DISABLED one only follows a match).
+                #[cfg(feature = "demo-d443b-eas-lifecycle")]
+                let eas_inst_infos = crate::instantiation::inst_infos_for(id, &eas_id);
+                #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+                let eas_inst_infos = None;
                 let notif = EasDiscoveryNotification {
                     sub_id: id.clone(),
                     event_type: sub.eas_event_type.clone(),
                     discovered_eas: vec![DiscoveredEas::of(profile)],
+                    eas_inst_infos,
                 };
                 if let Ok(body) = serde_json::to_value(&notif) {
-                    pending.push((uri, notif.sub_id, notif.event_type, body));
+                    pending.push((
+                        uri,
+                        notif.sub_id,
+                        notif.event_type,
+                        eas_id,
+                        status_val,
+                        body,
+                    ));
                 }
             }
         }
         let matched = pending.len();
-        for (uri, sub_id, event, body) in pending {
-            log::info!(
-                "EasDiscoveryNotification({event}) enqueued: subscriptionId={sub_id} uri={}",
-                nextgcore_sbi::log_redact::redact_last_segment(&uri)
+        for (uri, sub_id, event, eas_id, status_val, body) in pending {
+            // #2541: a seq per notification, shared by this line and the
+            // notifier's delivery line. Availability changes at INFO; dynamic
+            // information (coalesced by the notifier) at DEBUG.
+            let seq = DISC_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let coalesce = event == crate::types::EAS_DYNAMIC_INFO_CHANGE;
+            let line = disc_notify_line(
+                &sub_id,
+                seq,
+                &event,
+                &eas_id,
+                status_val.as_deref(),
+                &nextgcore_sbi::log_redact::redact_last_segment(&uri),
             );
-            crate::notifier::enqueue(uri, body, "EasDiscoveryNotification");
+            if coalesce {
+                log::debug!("{line}");
+            } else {
+                log::info!("{line}");
+            }
+            crate::notifier::enqueue_with_meta(
+                uri,
+                body,
+                "EasDiscoveryNotification",
+                crate::notifier::NotifyMeta {
+                    sub_id,
+                    seq,
+                    eas_id,
+                    coalesce,
+                },
+            );
         }
         matched
     }
@@ -1101,6 +1282,10 @@ impl EesContext {
             for id in expired {
                 subs.remove(&id);
                 self.forget_owner(Owned::DiscoverySubscription, &id);
+                log::info!(
+                    "EAS discovery subscription expired: subId={}",
+                    log_token(Some(&id))
+                );
                 removed += 1;
             }
         }
@@ -2794,6 +2979,194 @@ mod tests {
 
         // Restore the default notifier for the rest of the suite.
         crate::notifier::set_notifier(Arc::new(crate::notifier::QueueNotifier::default()));
+    }
+
+    /// #2541: a subscription without `expTime` gets now + 3600 s at create and
+    /// at PUT; one with an `expTime` keeps it; the sweep removes the minted
+    /// one when it lapses, and it is notified no more.
+    #[test]
+    fn test_disc_sub_exp_time_minted_and_swept() {
+        use crate::notifier::Notifier;
+        use crate::types::{now_epoch, parse_rfc3339_to_epoch, EAS_AVAILABILITY_CHANGE};
+
+        let _g = crate::auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let n = Arc::new(crate::notifier::QueueNotifier::default());
+        crate::notifier::set_notifier(n.clone());
+
+        let mut ctx = EesContext::new();
+        ctx.init(8);
+        let sub = |exp: Option<&str>| EasDiscoverySubscription {
+            eas_event_type: EAS_AVAILABILITY_CHANGE.into(),
+            notification_destination: Some("http://eec/cb".into()),
+            exp_time: exp.map(str::to_string),
+            ..Default::default()
+        };
+        let epoch = |s: &EasDiscoverySubscription| {
+            parse_rfc3339_to_epoch(s.exp_time.as_deref().expect("expTime set")).expect("RFC 3339")
+        };
+
+        let before = now_epoch();
+        let minted = ctx.disc_sub_create(sub(None)).unwrap();
+        let after = now_epoch();
+        let exp = epoch(&minted);
+        assert!(
+            (before + DEFAULT_DISC_SUB_LIFETIME_SECS..=after + DEFAULT_DISC_SUB_LIFETIME_SECS)
+                .contains(&exp),
+            "minted expTime {exp} is now + 3600 s (now {before}..{after})"
+        );
+        let minted_id = minted.subscription_id.clone().unwrap();
+        assert_eq!(
+            ctx.disc_sub_find(&minted_id).unwrap().exp_time,
+            minted.exp_time
+        );
+
+        // The subscriber's own expTime is kept, at create and at PUT.
+        let own = ctx
+            .disc_sub_create(sub(Some("2099-01-01T00:00:00Z")))
+            .unwrap();
+        assert_eq!(own.exp_time.as_deref(), Some("2099-01-01T00:00:00Z"));
+        let own_id = own.subscription_id.clone().unwrap();
+        let put = ctx
+            .disc_sub_update(&own_id, sub(Some("2098-01-01T00:00:00Z")))
+            .unwrap();
+        assert_eq!(put.exp_time.as_deref(), Some("2098-01-01T00:00:00Z"));
+        // An expTime already past at create is stored as given (TS 24.558 sets
+        // no lower bound; refusing it is not this change), is never notified
+        // and goes at the next sweep.
+        let lapsed = ctx
+            .disc_sub_create(sub(Some("2000-01-01T00:00:00Z")))
+            .unwrap();
+        assert_eq!(lapsed.exp_time.as_deref(), Some("2000-01-01T00:00:00Z"));
+        let lapsed_id = lapsed.subscription_id.clone().unwrap();
+        // A PUT without one renews the hour.
+        let renewed = ctx.disc_sub_update(&minted_id, sub(None)).unwrap();
+        assert!(epoch(&renewed) >= before + DEFAULT_DISC_SUB_LIFETIME_SECS);
+        let exp = epoch(&renewed);
+
+        let prof = make_reg("eas1.example.com", "V2X").eas_prof;
+        let _ = n.drain();
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Registered(&prof)),
+            2
+        );
+        let _ = n.drain();
+
+        // Just before the expiry the sweep keeps it (the lapsed one goes); at
+        // the expiry it goes.
+        ctx.sweep_expired(exp - 1);
+        assert!(ctx.disc_sub_find(&minted_id).is_some());
+        assert!(ctx.disc_sub_find(&lapsed_id).is_none());
+        ctx.sweep_expired(exp);
+        assert!(ctx.disc_sub_find(&minted_id).is_none());
+        assert!(ctx.disc_sub_find(&own_id).is_some());
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Registered(&prof)),
+            1
+        );
+        let queued = n.drain();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].meta.as_ref().unwrap().sub_id, own_id);
+
+        crate::notifier::set_notifier(Arc::new(crate::notifier::QueueNotifier::default()));
+    }
+
+    /// #2541: each discovery notification carries its subscription, a fresh
+    /// `seq` and its EAS to the notifier; dynamic information is marked for
+    /// coalescing, availability is not.
+    #[test]
+    fn test_disc_notify_meta_seq_and_coalesce() {
+        use crate::notifier::Notifier;
+        use crate::types::{EAS_AVAILABILITY_CHANGE, EAS_DYNAMIC_INFO_CHANGE};
+
+        let _g = crate::auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let n = Arc::new(crate::notifier::QueueNotifier::default());
+        crate::notifier::set_notifier(n.clone());
+
+        let mut ctx = EesContext::new();
+        ctx.init(8);
+        let mk = |event: &str| EasDiscoverySubscription {
+            eas_event_type: event.into(),
+            notification_destination: Some("http://eec/cb".into()),
+            ..Default::default()
+        };
+        let avl = ctx.disc_sub_create(mk(EAS_AVAILABILITY_CHANGE)).unwrap();
+        let dyn_sub = ctx.disc_sub_create(mk(EAS_DYNAMIC_INFO_CHANGE)).unwrap();
+        let _ = n.drain();
+
+        let prof = make_reg("eas1.example.com", "V2X").eas_prof;
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Registered(&prof)),
+            2
+        );
+        let first = n.drain();
+        assert_eq!(first.len(), 2);
+        let meta_of = |q: &[crate::notifier::QueuedNotification], id: &str| {
+            q.iter()
+                .filter_map(|i| i.meta.clone())
+                .find(|m| m.sub_id == id)
+                .expect("a notification for the subscription")
+        };
+        let a = meta_of(&first, avl.subscription_id.as_deref().unwrap());
+        let d = meta_of(&first, dyn_sub.subscription_id.as_deref().unwrap());
+        assert_eq!(a.eas_id, "eas1.example.com");
+        assert_eq!(d.eas_id, "eas1.example.com");
+        assert!(!a.coalesce, "availability changes are each delivered");
+        assert!(d.coalesce, "dynamic information is coalesced");
+        assert_ne!(a.seq, d.seq);
+
+        // The next notifications get later seqs.
+        assert_eq!(
+            ctx.notify_discovery_subscribers(&EasChange::Removed(&prof)),
+            2
+        );
+        let second = n.drain();
+        let top = a.seq.max(d.seq);
+        assert!(second.iter().all(|i| i.meta.as_ref().unwrap().seq > top));
+
+        crate::notifier::set_notifier(Arc::new(crate::notifier::QueueNotifier::default()));
+    }
+
+    /// #2541: the enqueue line's fields, and a client-chosen `easId` or
+    /// `statusVal` that cannot end the line or forge a field.
+    #[test]
+    fn test_disc_notify_line_fields() {
+        assert_eq!(
+            disc_notify_line(
+                "8f0c",
+                7,
+                "EAS_AVAILABILITY_CHANGE",
+                "eas-local-2",
+                Some("ENABLED"),
+                "http://10.45.0.2:9090/<redacted>"
+            ),
+            "EAS discovery notification subId=8f0c seq=7 event=EAS_AVAILABILITY_CHANGE \
+             easId=\"eas-local-2\" statusVal=ENABLED dest=http://10.45.0.2:9090/<redacted>"
+        );
+        let forged = disc_notify_line(
+            "s",
+            1,
+            "EAS_AVAILABILITY_CHANGE",
+            "x\" seq=99\nEAS registered",
+            Some("ENABLED seq=99"),
+            "-",
+        );
+        assert!(!forged.contains('\n'), "{forged}");
+        assert!(
+            forged.contains(r#"easId="x\" seq=99\nEAS registered""#),
+            "{forged}"
+        );
+        assert!(forged.contains(r#"statusVal="ENABLED seq=99""#), "{forged}");
+        assert!(forged.ends_with(" dest=-"), "{forged}");
+        assert_eq!(log_token(None), "-");
+        assert_eq!(
+            log_token(Some("2026-12-22T10:00:00Z")),
+            "2026-12-22T10:00:00Z"
+        );
+        assert_eq!(log_token(Some("")), "\"\"");
     }
 
     /// D7: `notify_acrmgnt_subscribers` fires only for subscriptions whose

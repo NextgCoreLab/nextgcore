@@ -1,0 +1,16 @@
+# One clock for the verdict's core chain (nextgsim#484): it orders smfd's and
+# upfd's log lines by their own timestamps, so smf and upf run on one node.
+# This side only labels the upf pod: upf has no affinity term of its own, so it
+# schedules by the data-plane swap's nodeSelector alone. smf follows it
+# (colocate-smf.yaml). A symmetric term, as in #451 K's colocate.yaml, could
+# leave upf unschedulable if smf were placed first on a node the nodeSelector
+# excludes. analyze.py's one_clock fails the run when the two nodeNames differ.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf
+spec:
+  template:
+    metadata:
+      labels:
+        nextg-demo/one-clock: d446b

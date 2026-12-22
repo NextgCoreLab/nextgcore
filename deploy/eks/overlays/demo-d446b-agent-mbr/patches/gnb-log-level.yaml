@@ -1,0 +1,19 @@
+# The gNB at info in this overlay (nextgsim#484). The base gnb.yaml runs
+# nextgsim_gnb, sctp, ngap and gtp at debug, which logs every user-plane packet
+# (rls::task, gtp::task). An iperf3 run is about 2000 downlink packets a second
+# for 20 s, so kubelet would rotate the log within seconds and the audit chain
+# would drop out of `kubectl logs` (D444A saw this at 50 packets a second). The
+# lines the verdict reads are the demo banner, the mode switch and the
+# `[demo:d446b-agent-mbr] audit #N` lines (nextgsim_gnb::agent), all info.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+spec:
+  template:
+    spec:
+      containers:
+        - name: gnb
+          env:
+            - name: RUST_LOG
+              value: info

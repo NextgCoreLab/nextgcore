@@ -62,6 +62,10 @@ with `imagePullPolicy: Always`, so the kind nodes must pull from a registry;
   `kind` network, and the containerd registry config on each node that sends
   `localhost:5002` to it. The cluster must be created with that recipe's
   `containerdConfigPatches`, which `k8s/kind-config.yaml` does not carry.
+- `PLATFORM=kind deploy/eks/deploy-eks.sh` defaults `REGISTRY` to
+  `localhost:5002` and MongoDB to an emptyDir (`platforms/kind`).
+  `k8s/demo-check.sh` does not take `PLATFORM` yet: it sets
+  `EPHEMERAL_STORAGE=true` itself, and takes `REGISTRY` from you.
 - `REGISTRY=localhost:5002 ./build-and-push.sh` builds the profile's images
   and pushes them there with docker alone, at the tags `deploy-eks.sh` derives
   (`lib/image-tag.sh`). As for ECR, a tag already in the registry is not

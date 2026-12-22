@@ -14,7 +14,9 @@ D442S's on top, built from the agreed contracts, not from a real run:
   - ping.txt, iputils' summary;
   - each gNB's `nr-cli isac-hints` reply: the nextgsim.isac-hints/1 record
     (nextgsim's sensing_hints.rs), or the "not active" refusal with the demo off;
-  - the UE's streamed log, kubectl --timestamps lines, and ue-stream.txt;
+  - the UE's streamed log, kubectl --timestamps lines, and ue-stream.txt. Its
+    lines are a live run's (#2535), in tracing's ANSI layout: the banner, the
+    TUN line scenario.sh waits for, the motion and the handover command;
   - the variant's own files: nr-cli's show and isac-consent replies, the
     AF's offset echo; senf-restart's lines and counters are D442A's
     (fixtures.py restarted: both lives' start lines, senfd's SIGTERM, each
@@ -53,6 +55,23 @@ def stamp(s):
     return f"2026-12-20T10:{int(s) // 60:02d}:{s % 60:012.9f}Z"
 
 
+# The UE's lines as a live run logged them (kubectl logs --timestamps of the
+# nr-ue container, #2535): tracing's ANSI layout after the kubelet's stamp.
+BANNER = "nextgsim UE - 5G User Equipment Simulator"
+TUN_UP = ("nextgsim_ue::tun::task",
+          "Created TUN interface uesimtun0 for PSI 1 with address 10.45.0.2/255.255.255.0")
+MOTION = ("nextgsim_ue::rls::task",
+          "Simulated motion started: sim_route from (30, -32, 40) at 30.0 s after start-up")
+HO_COMMAND = ("nextgsim_ue::rrc::task",
+              "Received handover command: target_pci=32 (local cell resolved later) serving=-69 target=-73")
+
+
+def traced(line):
+    target, text = line
+    return (f"\x1b[2m2026-12-20T10:00:00.000000Z\x1b[0m \x1b[32m INFO\x1b[0m "
+            f"\x1b[2m{target}\x1b[0m\x1b[2m:\x1b[0m {text}")
+
+
 def isac(hints=None):
     return json.dumps({"schema": "nextgsim.isac-hints/1", "lead_ms": 1000, "late_cap_ms": -300,
                        "hold_off_ms": 5000, "consent_default": True,
@@ -72,10 +91,7 @@ def run(mode, variant):
     refusal = f"Error: isac-hints: demo {KEY} is not active in this gNB\n"
     f["isac"] = {"west": isac([{"obj": "7", "decision": "acted"}]) if on else refusal,
                  "east": isac() if on else refusal}
-    f["ue_log"] = [(0, "INFO nextgsim_ue: UE started"),
-                   (5, "INFO nextgsim_ue: PDU Session 1 is now ACTIVE (IPv4: Some(10.45.0.2))"),
-                   (30, "INFO nextgsim_ue::rls::task: Simulated motion started"),
-                   (45, "INFO nextgsim_ue::rrc::task: Received handover command: target_pci=32")]
+    f["ue_log"] = [(0, BANNER), (5, traced(TUN_UP)), (30, traced(MOTION)), (45, traced(HO_COMMAND))]
     f["ue_stream"] = ["2026-12-20T10:00:00Z start at the container start pid 4242",
                       "2026-12-20T10:04:10Z stopped (drops 0)"]
     f["files"] = {}
@@ -157,11 +173,11 @@ def other_schema(f):
 
 def stream_started_late(f):
     f["ue_log"] = f["ue_log"][2:]
-    f["ue_log"].insert(0, (20, "INFO nextgsim_ue: PDU Session 1 is now ACTIVE (IPv4: Some(10.45.0.2))"))
+    f["ue_log"].insert(0, (20, traced(TUN_UP)))
 
 
 def hover_at_limit(f):
-    f["ue_log"][0] = (5, "INFO nextgsim_ue: UE started")
+    f["ue_log"][0] = (5, BANNER)
 
 
 def no_motion_line(f):

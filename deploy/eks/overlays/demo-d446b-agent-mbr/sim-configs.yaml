@@ -1,0 +1,69 @@
+# D446B gNB config (nextgsim#484). A ConfigMap value is one string, so gnb.yaml
+# is replaced whole: it is nextgsim's k8s/configmap.yaml gnb.yaml plus the
+# D446B keys of nextgsim's config/demo-agent-mbr/gnb.yaml, and test-scenario.sh
+# holds it to both. The demo: block is not here: the demo post-render merges it
+# in with the run's mode (toggles.yaml), and leaves it out for `off`.
+#
+# One gNB. Compose runs D446B on n2ho's gnb-east, with the UE placed to camp
+# there rather than on gnb-west. Here the base has one gNB, so the agents sit
+# on its cell (NCI 0x010) and the UE camps on it; no sim_position is needed.
+#
+# policy_authorization, the k8s values:
+#   pcf_uri    pcfd's Service. Its SBI server is plain (h2c) in the base
+#              nextgcore-configs and the profile is dev, as in compose; the gNB
+#              acts as a trusted AF and sends no Authorization header. The 6G
+#              post-render moves nextg-system FQDNs to the run's namespace.
+#   ue_ipv4    the first address of smfd's 10.45.0.0/16 pool, which the single
+#              UE gets; the verdict's setup item asserts it.
+#   notif_uri  nothing serves it, as in compose (the gNB's own address, closed
+#              port 9). Here it is pcfd's own loopback, port 9, so a notification
+#              is refused at once: a Service port that is not declared may drop
+#              the SYN instead (kube-proxy or the CNI decides), and pcfd would
+#              wait out its client timeout. pcfd notifies only on events (a
+#              session's end), so the run does not depend on it either way.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgsim-configs
+  namespace: nextg-system
+data:
+  gnb.yaml: |
+    # gNB Configuration for Kubernetes deployment
+    nci: 0x000000010
+    gnb_id_length: 32
+    plmn:
+      mcc: 999
+      mnc: 70
+      long_mnc: false
+    tac: 1
+    nssai:
+      - sst: 1
+        sd: null
+    amf_configs:
+      - address: amf.nextg-system.svc.cluster.local
+        port: 38412
+    link_ip: 0.0.0.0
+    ngap_ip: 0.0.0.0
+    gtp_ip: 0.0.0.0
+    ignore_stream_ids: false
+    upf_addr: upf.nextg-system.svc.cluster.local
+    upf_port: 2152
+    # --- D446B (nextgsim#484) ---
+    # The two agents contest the UE's downlink QoS flow
+    # (QosFlow:ue:<ue_ipv4>/dl). fair-1 wins on priority (8 against 5), and its
+    # marBwDl is the one requested from the PCF.
+    agent_enabled: true
+    agents:
+      - id: fair-1
+        kind: fair-share
+        cell: 0x000000010
+        mar_bw_dl: "1 Mbps"
+      - id: premium-1
+        kind: premium-qos
+        cell: 0x000000010
+        mar_bw_dl: "100 Mbps"
+    policy_authorization:
+      pcf_uri: "http://pcf.nextg-system.svc.cluster.local:7777"
+      ue_ipv4: 10.45.0.2
+      flow_description: "permit out 17 from 10.45.0.1 to 10.45.0.2"
+      notif_uri: "http://127.0.0.1:9/af-notify"

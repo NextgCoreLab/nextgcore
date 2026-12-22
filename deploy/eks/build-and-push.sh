@@ -182,27 +182,16 @@ ensure_repo() {
 # previous digest under the same tag -- a move the deploy's spec-based verifier
 # cannot see, so the only defence is not to move the tag.
 # Skip an image whose tag already exists, unless the tag is one that is MEANT to
-# move: a -dirty tree, `latest`, or FORCE_PUSH=true. Any other registry is asked
-# the same with `docker manifest inspect`, so a kind registry's tags do not move
-# either. A registry on this host is plain HTTP (kind's registry:2 is), which
-# the docker daemon allows for loopback but the CLI's manifest command only
-# with --insecure: without it, it reports "no such manifest" for every tag.
+# move: a -dirty tree, `latest`, or FORCE_PUSH=true. ECR is asked with aws, any
+# other registry with `docker manifest inspect`, so a kind registry's tags do
+# not move either (nextg_registry_has_tag, lib/image-tag.sh).
 PUSHED=0
 SKIPPED=0
 already_pushed() {
-  local repo="${REPO_PREFIX}/$1" tag="$2"
+  local tag="$2"
   [[ "${tag}" != *-dirty && "${tag}" != latest && "${FORCE_PUSH:-false}" != true ]] \
     || return 1
-  if [[ "${ECR}" == true ]]; then
-    aws ecr describe-images --repository-name "${repo}" --image-ids imageTag="${tag}" \
-      --region "${REGION}" >/dev/null 2>&1
-    return
-  fi
-  case "${REGISTRY}" in
-    localhost|localhost:*|127.*|'[::1]'|'[::1]':*)
-      docker manifest inspect --insecure "${REGISTRY}/${repo}:${tag}" >/dev/null 2>&1 ;;
-    *) docker manifest inspect "${REGISTRY}/${repo}:${tag}" >/dev/null 2>&1 ;;
-  esac
+  nextg_registry_has_tag "${REGISTRY}" "${REPO_PREFIX}/$1" "${tag}" "${REGION}"
 }
 
 # --- base image ------------------------------------------------------------
