@@ -22,14 +22,16 @@ record, which names the cluster's namespace. The parts:
     the first SEN2 setup fails (the NRF does not trust the gNB's JWK yet) and
     recovers once scenario.sh has put the JWK in the NRF's trust store, as on
     the first k8s run, so `last_error` holds that setup failure;
-  - senf-restart (no real run yet): the real lines restamped. senfd's
-    `SENF started with no track state` line (nextgcore #2520, which the real
-    run's image predates; main.rs's target and text on the real line's
-    layout) once per life, the second life's capture and NRF lines; each
-    gNB's report failing while senfd is down, then its recovery and second
-    setup; each sen2-status with that second setup and those failures (the
-    gNB counts a report refused or not sent, the 409 SETUP_REQUIRED among
-    them); run.json's restart_ms and senf_restart_count.
+  - senf-restart: no real restart record exists yet (compose or k8s), so
+    its lines are the real lines' layouts, restamped, carrying texts from
+    their sources' format strings (SENF_START, SENF_SIGTERM, REFUSED,
+    LAST_409 below), to be replaced by the first real run's lines. senfd's
+    start line once per life (nextgcore #2520, which the real run's image
+    predates), its SIGTERM line, the second life's capture and NRF lines;
+    each gNB's report refused while senfd is down, then its recovery and
+    setup again; each sen2-status with that second setup and those failures
+    (the gNB counts a report refused or not sent, the 409 SETUP_REQUIRED
+    among them); run.json's restart_ms and senf_restart_count.
 The demo's own verdict (track, selection, validation, area events, the off
 arm) is tested in test-scenario.sh on nextgsim's scorer fixtures.
 
@@ -131,22 +133,44 @@ def real_line(log, has):
     return next(l for l in log.splitlines() if has in l)
 
 
-def restarted(f):
-    """The senf-restart arm's lines and facts on a passing honest run."""
+def senf_line(target, text):
+    """A senfd line on the real NRF line's layout, with this target and text."""
     reg = real_line(REAL_SENF_LOG, "SENF registered with NRF")
-    start = re.sub(r"nextgcore_senfd::nrf\] .*$",
-                   "nextgcore_senfd] SENF started with no track state mode=Honest origin=set", reg)
-    # the first life's start line on its NRF line's stamp, then the second life
-    f["senf_log"] += start + "\n" + "".join(
-        restamp(l, RESTART_AT) + "\n" for l in (start, real_line(REAL_SENF_LOG, "SEN2 capture to"), reg))
+    return re.sub(r"nextgcore_senfd::nrf\] .*$", lambda _: f"{target}] {text}", reg)
+
+
+# senf-restart's texts no real run has logged yet (there is no real restart
+# record, compose or k8s): each is its source's format string, filled in.
+#   senfd main.rs started_line (#2520) and setup_signal_handlers:
+SENF_START = senf_line("nextgcore_senfd", "SENF started with no track state mode=Honest origin=set")
+SENF_SIGTERM = senf_line("nextgcore_senfd", "Received shutdown signal")
+#   nextgsim-gnb sene/mod.rs failed() WARNs `SEN2 report failed sene=<id>:
+#   <why>`; a refused connection's why is nextgsim-sbi-client's
+#   SbiError::Connect, `connect to {authority} failed: {source}` (the
+#   authority senf's advertised pod IP and SBI port, the address made up);
+REFUSED = "connect to 10.128.2.41:7820 failed: Connection refused (os error 111)"
+#   the 409's why, whose spell is already WARNed (a DEBUG line), is the last
+#   error the gNB keeps (failed() prefixes `report: `).
+LAST_409 = "report: 409 SETUP_REQUIRED; setting up again"
+
+
+def restarted(f):
+    """The senf-restart arm on a passing honest run: senfd's SIGTERM 2 s
+    before its second start, each gNB's first report failure 1 s before it,
+    then its recovery and setup again 2 s after; the counters to match."""
+    reg = real_line(REAL_SENF_LOG, "SENF registered with NRF")
+    # the first life's start line on its NRF line's stamp, its SIGTERM, then
+    # the second life
+    f["senf_log"] += (SENF_START + "\n" + restamp(SENF_SIGTERM, RESTART_AT, -2) + "\n" + "".join(
+        restamp(l, RESTART_AT) + "\n"
+        for l in (SENF_START, real_line(REAL_SENF_LOG, "SEN2 capture to"), reg)))
     for g in ("west", "east"):
         rec = real_line(f["gnb_log"][g], "SEN2 recovered")
         setup = real_line(f["gnb_log"][g], "SEN2 setup sene=")
-        f["gnb_log"][g] += (restamp(gnb_warn_line(g, ("report", "error sending request: connection refused")),
-                                    RESTART_AT, -1)
+        f["gnb_log"][g] += (restamp(gnb_warn_line(g, ("report", REFUSED)), RESTART_AT, -1)
                             + restamp(rec, RESTART_AT, 2) + "\n" + restamp(setup, RESTART_AT, 2) + "\n")
         st = json.loads(f["status"][g])
-        st.update(setups=2, reports_failed=3, last_error="report: 409 SETUP_REQUIRED; setting up again",
+        st.update(setups=2, reports_failed=3, last_error=LAST_409,
                   last_setup_ms=stamped_ms(restamp(setup, RESTART_AT, 2)))
         f["status"][g] = json.dumps(st, indent=2) + "\n"
     f["facts"] = {"restart_ms": T0_MS + 55_000, "senf_restart_count": 1}
@@ -413,6 +437,43 @@ def west_text_status(f):
     f["status"]["west"] = "state: IDLE\nreports_sent: 118\nlast_error:\n"
 
 
+def gnb_fails_at(f, g, s, recover=True):
+    """g's report refused at RESTART_AT + s seconds, recovered a second later."""
+    rec = real_line(f["gnb_log"][g], "SEN2 recovered")
+    f["gnb_log"][g] += restamp(gnb_warn_line(g, ("report", REFUSED)), RESTART_AT, s)
+    if recover:
+        f["gnb_log"][g] += restamp(rec, RESTART_AT, s + 1) + "\n"
+
+
+def failure_after_resetup(f):
+    gnb_fails_at(f, "east", 5)
+
+
+def failure_before_restart(f):
+    # a refusal 10 s before senfd's SIGTERM: not the restart's
+    gnb_fails_at(f, "west", -10)
+
+
+def no_recovery(f):
+    f["gnb_log"]["west"] = "".join(l for l in f["gnb_log"]["west"].splitlines(True)
+                                   if not (RESTART_AT[:-2] in l and "SEN2 recovered" in l))
+
+
+def one_setup(f):
+    set_status(f, "east", setups=1)
+
+
+def no_sigterm_line(f):
+    # a crash: the first life ends at its last line, the failure still after it
+    f["senf_log"] = "".join(l for l in f["senf_log"].splitlines(True) if "Received shutdown signal" not in l)
+
+
+def honest_report_refused(f):
+    # the restart's refusal and recovery on the honest arm, which has no restart
+    gnb_fails_at(f, "east", -1)
+    set_status(f, "east", reports_failed=1, last_error=f"report: {REFUSED}")
+
+
 def restart_count(n):
     def fault(f):
         f["facts"]["senf_restart_count"] = n
@@ -476,6 +537,7 @@ CONTROLS = [
     ("honest", west_no_setup, "gnb_sen2_status"),
     ("honest", west_never_failed, None),
     ("honest", west_text_status, "gnb_sen2_status"),
+    ("honest", honest_report_refused, "gnb_sen2_status"),
     ("off", ue_past_window, None),
     ("off", set_exit, "af_exit"),
     ("off", gap_over, "relay_integrity"),
@@ -492,6 +554,11 @@ CONTROLS = [
     ("senf-restart", assistance_refused, None),
     ("senf-restart", gap_over, "relay_integrity"),
     ("senf-restart", no_capture, "sen2_capture"),
+    ("senf-restart", failure_after_resetup, "gnb_sen2_status"),
+    ("senf-restart", failure_before_restart, "gnb_sen2_status"),
+    ("senf-restart", no_recovery, "gnb_sen2_status"),
+    ("senf-restart", one_setup, "gnb_sen2_status"),
+    ("senf-restart", no_sigterm_line, None),
 ]
 
 

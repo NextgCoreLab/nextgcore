@@ -34,6 +34,11 @@ Honest (the demo on):
                    failed, a setup done, and no failure the gNB's log does not
                    show it recovered from (the first setup fails until
                    scenario.sh puts the gNB's JWK in the NRF's trust store).
+                   On senf-restart, failed reports are allowed when the gNB
+                   set up twice (setups >= 2), its last failure is recovered,
+                   and every failure it logged after its first setup lies
+                   from senfd's first-life end (`Received shutdown signal`,
+                   else that life's last line) to its setup after it.
 senf-restart (honest, senfd restarted mid-flight; the scorer judges the
 track before and after):
   senf_restarted     run.json has restart_ms, senf's container restarted
@@ -72,6 +77,8 @@ MODES = ("honest", "off")
 VARIANTS = ("none", "biased", "overconfident", "senf-restart")
 # senfd's start-up line, one per life (nextgcore #2520).
 NO_TRACK_STATE = "SENF started with no track state"
+# senfd's SIGTERM line (main.rs setup_signal_handlers).
+SHUTDOWN = "Received shutdown signal"
 
 
 def jsonl(path):
@@ -274,7 +281,45 @@ def recovered(log, sene):
     return last_fail < last_rec
 
 
+def first_life_end(senf_log):
+    """The stamp where senfd's first life ended, in senf.log (both lives, the
+    first first): its `Received shutdown signal` line, else (a crash) its last
+    stamped line before the second start line; None without a second life."""
+    lines = stamped(ANSI.sub("", senf_log))
+    starts = [i for i, (_, t) in enumerate(lines) if NO_TRACK_STATE in t]
+    if len(starts) < 2:
+        return None
+    life = lines[:starts[1]]
+    sig = [ms for ms, t in life if SHUTDOWN in t]
+    return sig[-1] if sig else (life[-1][0] if life else None)
+
+
+def restart_spell(log, sene, senf_end):
+    """senf-restart: whether every SEN2 failure the gNB logged after its first
+    setup lies in senfd's restart, from its first life's end to the gNB's
+    setup again; and a detail."""
+    if senf_end is None:
+        return False, "no senfd first-life end in senf.log"
+    lines = stamped(ANSI.sub("", log))
+    setup = re.compile(rf"\bSEN2 setup sene={re.escape(sene)} state=")
+    fail = re.compile(rf"\bSEN2 \S+ failed sene={re.escape(sene)}:")
+    setups = [ms for ms, t in lines if setup.search(t)]
+    if not setups:
+        return False, "no SEN2 setup in the log"
+    # the gNB's setup again: a setup after its first, once senfd's first life
+    # had ended
+    again = next((ms for ms in setups[1:] if ms >= senf_end), None)
+    if again is None:
+        return False, "no second setup after senfd's first life ended"
+    fails = [ms for ms, t in lines if fail.search(t) and ms > setups[0]]
+    outside = [ms for ms in fails if not senf_end <= ms <= again]
+    return not outside, (f"{len(fails)} failure(s) after the first setup, "
+                         f"{len(outside)} outside senfd's restart")
+
+
 def gnb_sen2_status(r):
+    restart = getattr(r, "variant", "none") == "senf-restart"
+    senf_end = first_life_end(r.senf_log) if restart else None
     out, ok = [], True
     for g in ("west", "east"):
         s = sen2_status(text(r.d / f"sen2-status-{g}.txt"))
@@ -285,11 +330,20 @@ def gnb_sen2_status(r):
         sent, failed, setups = s.get("reports_sent"), s.get("reports_failed"), s.get("setups")
         err = s.get("last_error")
         counts = all(isinstance(v, int) for v in (sent, failed, setups))
-        settled = err is None or recovered(text(r.d / f"gnb-{g}.log"), s.get("sene_id") or g)
-        good = counts and sent > 0 and failed == 0 and setups >= 1 and settled
+        log, sene = text(r.d / f"gnb-{g}.log"), s.get("sene_id") or g
+        settled = err is None or recovered(log, sene)
+        if restart:
+            # senfd's restart fails the gNB's reports until it has set up
+            # again (a refused connection, then 409 SETUP_REQUIRED)
+            spell, why = restart_spell(log, sene, senf_end)
+            good = counts and sent > 0 and setups >= 2 and settled and spell
+        else:
+            why = None
+            good = counts and sent > 0 and failed == 0 and setups >= 1 and settled
         ok &= good
         out.append(f"{g} reports_sent={sent} reports_failed={failed} setups={setups} "
-                   f"last_error={'-' if err is None else ('recovered' if settled else 'NOT recovered')}")
+                   f"last_error={'-' if err is None else ('recovered' if settled else 'NOT recovered')}"
+                   + (f" ({why})" if why else ""))
     return ok, ", ".join(out)
 
 

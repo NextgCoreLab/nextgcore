@@ -16,7 +16,9 @@ D442S's on top, built from the agreed contracts, not from a real run:
     (nextgsim's sensing_hints.rs), or the "not active" refusal with the demo off;
   - the UE's streamed log, kubectl --timestamps lines, and ue-stream.txt;
   - the variant's own files: nr-cli's show and isac-consent replies, the
-    AF's offset echo, senfd's second start line.
+    AF's offset echo; senf-restart's lines and counters are D442A's
+    (fixtures.py restarted: both lives' start lines, senfd's SIGTERM, each
+    gNB's refused report, recovery and setup again).
 The demo's own verdict is tested in test-scenario.sh on nextgsim's scorer
 fixtures.
 
@@ -89,9 +91,11 @@ def run(mode, variant):
         f["facts"].update(consent_off_ms=c8.T0_MS + 8000, consent_ue=UE_ID)
         f["files"]["variant-consent.txt"] = f"isac-consent: UE {UE_ID} off\n"
     elif variant == "senf-restart":
-        f["facts"].update(restart_ms=c8.T0_MS + 33000, senf_restart_count=1)
-        for t in ("00:00:01", "00:00:34"):
-            f["senf_log"] += f"2026-12-18T12:{t[3:]}.000000000Z INFO SENF started with no track state mode=Honest origin=set\n"
+        # D442A's restart: both lives' start lines, senfd's SIGTERM, each
+        # gNB's refused report, recovery and setup again, and the counters
+        facts = f["facts"]
+        c8.restarted(f)
+        f["facts"] = {**facts, "restart_ms": c8.T0_MS + 33000, "senf_restart_count": 1}
     return f
 
 
@@ -206,7 +210,7 @@ def consent_on(f):
 
 def one_life(f):
     f["senf_log"] = "".join(l + "\n" for l in f["senf_log"].splitlines()
-                            if "00:34" not in l or "no track state" not in l)
+                            if c8.RESTART_AT not in l or "no track state" not in l)
 
 
 def no_restart_ms(f):

@@ -17,7 +17,9 @@ relay_integrity. With the demo on (hints, no-hints): assistance_accepted,
 sen2_capture, gnb_sen2_status. On senf-restart, af_exit, af_terminated,
 sp_period and assistance_accepted are SKIPped: senfd keeps its subscriptions
 in memory, so the restart ends the AF's S-P reports and the AF's assistance
-meets 404 from then on (the scorer judges that arm).
+meets 404 from then on (the scorer judges that arm); gnb_sen2_status takes
+D442A's restart rule there (failed reports allowed inside senfd's restart,
+the gNB set up twice and recovered).
 
 D442S's, every arm:
   one_clock          ue, gnb, gnb-east, amf, senf and the AF ran on one node
