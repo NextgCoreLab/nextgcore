@@ -62,6 +62,12 @@ REF_ALLOW = [
     'k8s/demo-check-selftest.sh',
     # #2308: reads every demo overlay's profile to check its cargo features; ships nothing.
     'deploy/eks/lib/check-profile-features.sh',
+    # #2553: the PLATFORM loader's self-test loads PROFILE=openshift, which
+    # checks the demo-off overlay exists, from a copy; CI only, ships nothing.
+    'deploy/eks/lib/test-platform.sh',
+    # #2553: renders every demo overlay to prove the PLATFORM step A changed no
+    # render; local only, ships nothing, deleted by the openshift-platform step.
+    'deploy/eks/platforms/pr-a-render-identity.sh',
     # #2337: model and render the demo compose stacks on moved /24s to check
     # them (CI only); they ship nothing.
     'docker/rust/check-demo-nets.sh',
