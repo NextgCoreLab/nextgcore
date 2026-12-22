@@ -42,7 +42,9 @@
 #      scenario.sh (or D442A's steps it calls); d442s_score_args maps the
 #      seven runs to K's seven arms and refuses the rest; run.json carries the
 #      path, the variant and the k8s facts; d442s_consent_ue takes the first
-#      Initial UE; and each arm's run, built by nextgsim's fixtures in
+#      Initial UE, from either line nextgsim-gnb logs (each format string in
+#      its source, filled in; controls: the raw-NAS line alone, only the ngap
+#      task's line); and each arm's run, built by nextgsim's fixtures in
 #      kubectl's log format, scores through d442s_score. Controls: a list
 #      without ping.txt, a scenario.sh that collects no ping.txt, and the
 #      scorer's own failing runs (two handovers, an A3 before the command, a
@@ -607,12 +609,62 @@ if [[ -f "${D442S_SCORE}" ]]; then
   expect pass "run.json" run_json_check "${T}/west.yaml" "${T}/east.yaml"
   sed '/^sim_position:/,/^  z:/d' "${T}/east.yaml" >"${T}/east-nopos.yaml"
   expect fail "run.json control: gnb-east without sim_position" run_json_check "${T}/west.yaml" "${T}/east-nopos.yaml"
-  printf '%s\n' 'x INFO forwarding to NGAP as Initial UE (ue_id=3)' 'x INFO forwarding to NGAP as Initial UE (ue_id=4)' >"${T}/gnb-two.log"
+  # gnb-west's Initial UE lines as a live k8s run logs them (kubectl --timestamps
+  # in front of tracing's ANSI layout), the restarted UE's after the first one's,
+  # and the ngap task's `Sending Initial UE Message: ue_id=` between them.
+  gnb_line() {   # <rfc3339 time> <target> <text>
+    printf '%s.000000000Z \033[2m%s.000000Z\033[0m \033[32m INFO\033[0m \033[2m%s\033[0m\033[2m:\033[0m %s\n' "$1" "$1" "$2" "$3"
+  }
+  {
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rls::task 'UE detected: ue_id=3, sti=1770012072533857976'
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rrc::task 'Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=3, nas_len=23)'
+    gnb_line 2026-12-22T10:33:09 nextgsim_gnb::ngap::task 'Sending Initial UE Message: ue_id=3, ran_ue_ngap_id=1, amf_id=0, stream=1, len=76'
+    gnb_line 2026-12-22T10:36:32 nextgsim_gnb::rrc::task 'Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=4, nas_len=23)'
+  } >"${T}/gnb-two.log"
   # shellcheck disable=SC2329  # called through expect
-  first_ue() { local u; u="$(d442s_consent_ue "$1")" && [[ "${u}" == 3 ]] && echo "consent UE ${u}, the first of 3 and 4"; }
-  expect pass "consent UE: the first Initial UE" first_ue "${T}/gnb-two.log"
+  first_ue() { local u; u="$(d442s_consent_ue "$1")" && [[ "${u}" == "$2" ]] && echo "consent UE ${u}, the first Initial UE (${3})"; }
+  expect pass "consent UE: the first Initial UE" first_ue "${T}/gnb-two.log" 3 "RRCSetupComplete path, live layout"
+  gnb_line 2026-12-22T10:33:09 nextgsim_gnb::rrc::task 'Received raw NAS PDU on UL-DCCH, forwarding to NGAP as Initial UE (ue_id=5)' >"${T}/gnb-raw.log"
+  expect pass "consent UE: the raw-NAS path's Initial UE" first_ue "${T}/gnb-raw.log" 5 "raw-NAS path"
+  # Each Initial UE line nextgsim-gnb's source can log with a `(ue_id=<n>`,
+  # filled in: d442s_consent_ue reads the id from every one, so a reworded line
+  # fails here (#2544: the RRCSetupComplete path's line was not read).
+  # shellcheck disable=SC2329  # called through expect
+  source_lines() {   # <nextgsim-gnb src> <out dir>: one log per format string
+    python3 - "$1" "$2" <<'PY' || return 1
+import pathlib, re, sys
+src, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+fmts = sorted({m for f in src.rglob("*.rs") for m in re.findall(r'"([^"]*Initial UE[^"]*\(ue_id=\{\}[^"]*)"', f.read_text())})
+assert len(fmts) >= 2, f"want the RRCSetupComplete and raw-NAS Initial UE lines in {src}, found {fmts}"
+for i, fmt in enumerate(fmts):
+    (out / f"src-{i}.log").write_text(f"2026-12-22T10:33:09.000000000Z INFO nextgsim_gnb::rrc::task: {fmt.replace('{}', '7')}\n")
+print(len(fmts))
+PY
+  }
+  # shellcheck disable=SC2329  # called through expect
+  every_source_line() {   # <nextgsim-gnb src>
+    local d n f bad=""
+    d="${T}/src-lines"; rm -rf "${d}"; mkdir -p "${d}"
+    n="$(source_lines "$1" "${d}")" || return 1
+    for f in "${d}"/src-*.log; do
+      [[ "$(d442s_consent_ue "${f}")" == 7 ]] || bad="${bad} $(sed 's/.*task: //' "${f}")"
+    done
+    [[ -z "${bad}" ]] || { echo "no ue_id read from:${bad}"; return 1; }
+    echo "the ue_id read from each of nextgsim-gnb's ${n} Initial UE lines"
+  }
+  expect pass "consent UE: every Initial UE line in nextgsim-gnb's source" every_source_line "${SIM}/nextgsim-gnb/src"
+  # Control: the expression this replaced (the raw-NAS line only).
+  (
+    # shellcheck disable=SC2034  # read by d442s_consent_ue
+    D442S_INITIAL_UE='(forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)\)'
+    expect fail "consent UE control: only the raw-NAS line read" every_source_line "${SIM}/nextgsim-gnb/src"
+    expect fail "consent UE control: only the raw-NAS line read, live layout" first_ue "${T}/gnb-two.log" 3 "RRCSetupComplete path"
+    [[ ${bad} == 0 ]]
+  ) || bad=1
   : >"${T}/gnb-none.log"
   expect fail "consent UE control: no Initial UE" d442s_consent_ue "${T}/gnb-none.log"
+  grep -v 'Initial UE Message via' "${T}/gnb-two.log" >"${T}/gnb-ngap-only.log"
+  expect fail "consent UE control: only the ngap task's Sending Initial UE Message" d442s_consent_ue "${T}/gnb-ngap-only.log"
   scored 0 - "score main (p1)" main-p1 hints "" p1
   scored 0 - "score main (p2)" main-p2 hints "" p2
   scored 0 - "score no-hints" no-hints no-hints "" p1
