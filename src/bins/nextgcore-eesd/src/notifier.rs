@@ -48,6 +48,16 @@
 //!   tried again for [`SbiNotifierConfig::fail_fast_window`]: notifications to
 //!   it are dropped (logged, counted) at once instead of each waiting out its
 //!   own timeouts.
+//!
+//! **`seq` is enqueue order, not delivery order.** A coalesced replacement
+//! keeps the queue slot of the item it replaces, so it is delivered where
+//! that item stood: with dynamic information `seq 1` queued, availability
+//! `seq 2` queued, then `seq 3` replacing `seq 1`, the subscriber gets `seq 3`
+//! and then `seq 2`. Availability changes are never coalesced and keep their
+//! order among themselves, and each (subscription, EAS) still ends at its
+//! newest dynamic information and its last availability change. A receiver
+//! links a delivery to its enqueue line by `subId` + `seq`, never orders
+//! deliveries by `seq`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,7 +91,11 @@ pub struct NotifyMeta {
     /// The discovery subscription notified (server-minted UUID).
     pub sub_id: String,
     /// Per-process sequence number of the notification (not secret, never
-    /// reused while the process runs).
+    /// reused while the process runs). It is the ENQUEUE order: a coalesced
+    /// dynamic-information notification takes the queue slot of the one it
+    /// replaced, so it can reach the subscriber before an availability
+    /// notification with a lower `seq` (see the module doc). An id to link
+    /// lines by, not a delivery-order key.
     pub seq: u64,
     /// The EAS the notification reports on.
     pub eas_id: String,
@@ -1010,6 +1024,66 @@ mod tests {
             avl,
             [1001, 1002, 1003],
             "each availability change, in order"
+        );
+        assert_eq!(n.dropped_count(), 0);
+        let _ = server.stop().await;
+    }
+
+    /// #2541: `seq` is enqueue order, not delivery order. With the worker
+    /// busy, dynamic information `seq 1`, availability `seq 2` and dynamic
+    /// information `seq 3` for one (subscription, EAS) are delivered as `seq 3`
+    /// (in `seq 1`'s slot) then `seq 2`; the end state is the newest dynamic
+    /// information and the one availability change, each delivered once.
+    #[tokio::test]
+    async fn test_sbi_notifier_coalesced_item_may_overtake_availability() {
+        let reservation = reserve_port();
+        let port = reservation.port();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = start_slow_receiver(
+            reservation,
+            counter.clone(),
+            bodies.clone(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let uri = format!("http://127.0.0.1:{port}/disc-cb");
+
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            base_backoff: Duration::from_millis(10),
+            ..Default::default()
+        });
+        // Hold the worker in a delivery for another EAS.
+        n.enqueue(disc_item(&uri, "eas-other", 0, false));
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 1,
+                Duration::from_secs(5)
+            )
+            .await
+        );
+        n.enqueue(disc_item(&uri, "eas1", 1, true));
+        n.enqueue(disc_item(&uri, "eas1", 2, false));
+        n.enqueue(disc_item(&uri, "eas1", 3, true));
+
+        assert!(
+            wait_until(
+                || counter.load(Ordering::SeqCst) >= 3,
+                Duration::from_secs(5)
+            )
+            .await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let delivered: Vec<_> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v["n"].clone())
+            .collect();
+        assert_eq!(
+            delivered,
+            [0, 3, 2],
+            "the coalesced seq 3 goes in seq 1's slot, ahead of availability seq 2"
         );
         assert_eq!(n.dropped_count(), 0);
         let _ = server.stop().await;
