@@ -195,11 +195,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   two objects crossing at right angles at the same instant no longer swap. Doppler neither gates nor
   updates a track, so a lone object is tracked exactly as before.
 - **senfd: tracks are confirmed and deleted in time, not in reports** (#2504). A track is confirmed
-  at 2 s of age (3 hits at least, and hits in 3 of 4 opportunities), dropped unconfirmed at 3 s, and
-  deleted when its misses span 3 s, at any report period. The old counts (3 hits in 4, 4 misses)
-  came to the same at one report a second, but to 0.2 s and 0.3 s at the live 100 ms. There a new
-  object is now reported later (2 s) and a gone one longer (3 s); in return most ghosts get no
-  Object Id and a short gap does not cost an object its own.
+  at 0.7 s of age (3 hits at least, and hits in 3 of 4 opportunities), dropped unconfirmed at 3 s or
+  after 2 s without a hit, and deleted when its misses span 3 s, at any report period. With one
+  report a second from one SenE this is the old rule (3 hits in 4, 4 misses). At the live 100 ms the
+  old counts came to 0.2 s and 0.3 s: there a new object is now reported later (0.7 s) and a gone one
+  longer (3 s); in return most ghosts get no Object Id and a short gap does not cost an object its
+  own.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on

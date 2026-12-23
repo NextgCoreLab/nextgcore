@@ -24,9 +24,9 @@
 //!   [`TrackerConfig::doppler_d2_max`]);
 //! - confirmation and deletion in time, not in reports, so the tracker decides
 //!   alike at any SEN2 period (nextgcore#2504): a track is confirmed once it is
-//!   2 s old with a hit in 3 of 4 opportunities, and deleted after 3 s of
-//!   misses. An opportunity is a report from a SenE whose sensing range covers
-//!   the track;
+//!   0.7 s old with 3 hits and a hit in 3 of 4 opportunities, and deleted
+//!   after 3 s of misses. An opportunity is a report from a SenE whose sensing
+//!   range covers the track;
 //! - the 200 ms reorder buffer ([`reorder`]) in front of it, so arrival order
 //!   never changes the result;
 //! - the joint 3-D 95 % ellipsoid ([`ellipsoid`]).
@@ -125,13 +125,22 @@ pub struct TrackerConfig {
     pub doppler_d2_max: f64,
     /// Confirm a track once its first detection is `confirm_after_ms` old, it
     /// has at least `confirm_hits` hits, and at least `confirm_ratio` of its
-    /// opportunities were hits. With one report a second these defaults are
-    /// "3 hits in the first 4 opportunities". `one-of-one` is 1 hit at once.
+    /// opportunities were hits. `one-of-one` is 1 hit at once.
+    ///
+    /// With one report a second from one SenE these defaults are "3 hits in
+    /// the first 4 opportunities". `confirm_after_ms` has no effect at that
+    /// period: the third hit is 2 s after the first, or 1 s when two SenEs
+    /// report. It is there for shorter periods: at 100 ms, 3 hits take only
+    /// 0.2 s, and short ghosts would get an Object Id.
     pub confirm_hits: u32,
     pub confirm_ratio: f64,
     pub confirm_after_ms: u64,
     /// A track not confirmed by this age is dropped, ms.
     pub confirm_by_ms: u64,
+    /// A track not confirmed yet is dropped at a miss this long after its last
+    /// hit, ms. It must exceed one report period, or a single miss drops the
+    /// track and "3 of 4" cannot hold.
+    pub tentative_miss_ms: u64,
     /// The white-noise acceleration spectral density on each axis, m²/s³.
     /// 0.04 is C4a2's calibration. Honest replays of the story cover the truth
     /// with the 95 % ellipsoid at 0.970, and demo D442S's turning flights at
@@ -164,8 +173,9 @@ impl Default for TrackerConfig {
             doppler_d2_max: 9.0,
             confirm_hits: 3,
             confirm_ratio: 0.75,
-            confirm_after_ms: 2_000,
+            confirm_after_ms: 700,
             confirm_by_ms: 3_000,
+            tentative_miss_ms: 2_000,
             q_accel: 0.04,
             sigma_v_init: 5.0,
             max_miss_ms: 3_000,
@@ -330,11 +340,11 @@ impl Track {
     }
 
     /// Whether a tentative track that is not confirmed at `t` (ms) goes: it
-    /// is too old, or it had no hit for as long as a confirmation takes.
+    /// is too old, or it had no hit for `tentative_miss_ms`.
     fn expires(&self, cfg: &TrackerConfig, t: u64) -> bool {
         t.saturating_sub(self.born_ms) >= cfg.confirm_by_ms
             || (self.misses_ms.is_some()
-                && t.saturating_sub(self.last_hit_ms) >= cfg.confirm_after_ms)
+                && t.saturating_sub(self.last_hit_ms) >= cfg.tentative_miss_ms)
     }
 
     /// Whether a confirmed track's misses last `max_miss_ms`.

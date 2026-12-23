@@ -576,9 +576,8 @@ pub(crate) mod tests {
         let t = Tracking::new(TrackerConfig::default(), clock);
         let t = Arc::new(if verdicts { t.with_verdicts() } else { t });
         let s = sene();
-        // Eight reports: a track is confirmed at 2 s of age.
-        for seq in 0..8u64 {
-            let at = until_ms - 2_700 + 300 * i64::try_from(seq).unwrap();
+        for seq in 0..4u64 {
+            let at = until_ms - 1_500 + 300 * i64::try_from(seq).unwrap();
             now.store(at, Ordering::SeqCst);
             let t_s = at as f64 / 1000.0;
             let report = Report {
@@ -686,27 +685,27 @@ pub(crate) mod tests {
     fn a_tick_returns_each_processed_report_with_its_updates() {
         let now = Arc::new(AtomicI64::new(0));
         let still = |_t: f64| [300.0, 400.0, 20.0];
-        let (_t, got) = run(TrackingMode::Honest, &now, T0, &[sene()], 9, &[&still]);
+        let (_t, got) = run(TrackingMode::Honest, &now, T0, &[sene()], 5, &[&still]);
         let times: Vec<u64> = got.iter().map(|p| p.t_ms).collect();
         let t0 = clock_ms(T0);
-        let sent: Vec<u64> = (1..=9).rev().map(|k| t0 - 300 * k).collect();
-        assert_eq!(times, sent);
+        assert_eq!(
+            times,
+            [t0 - 1_500, t0 - 1_200, t0 - 900, t0 - 600, t0 - 300]
+        );
         let seen: Vec<(String, u64, Vec<u64>, Vec<(usize, u64)>)> = got
             .into_iter()
             .map(|p| (p.sene_id, p.seq, p.outcome.confirmed, p.outcome.updated))
             .collect();
         let id = || "gnb-1".to_string();
-        // Confirmed by the first report at least 2 s after the first one.
-        let (tentative, confirmed) = seen.split_at(7);
-        assert!(
-            tentative.iter().all(|r| r.2.is_empty() && r.3.is_empty()),
-            "{tentative:?}"
-        );
         assert_eq!(
-            confirmed,
+            seen,
             [
-                (id(), 7, vec![1], vec![(0, 1)]),
-                (id(), 8, vec![], vec![(0, 1)]),
+                (id(), 0, vec![], vec![]),
+                (id(), 1, vec![], vec![]),
+                (id(), 2, vec![], vec![]),
+                // The first report at least 0.7 s after the first one.
+                (id(), 3, vec![1], vec![(0, 1)]),
+                (id(), 4, vec![], vec![(0, 1)]),
             ]
         );
     }
@@ -722,9 +721,9 @@ pub(crate) mod tests {
             sene_at("gnb-east", [120.0, -22.0, 10.0]),
         ];
         let ids = |mode| {
-            let (t, got) = run(mode, &now, T0, &senes, 8, &[&still]);
-            assert_eq!(got.len(), 16, "{mode:?}");
-            assert_eq!(t.inner().trackers.stats().reports, 16, "{mode:?}");
+            let (t, got) = run(mode, &now, T0, &senes, 4, &[&still]);
+            assert_eq!(got.len(), 8, "{mode:?}");
+            assert_eq!(t.inner().trackers.stats().reports, 8, "{mode:?}");
             let objects: Vec<u64> = t
                 .objects(clock_ms(T0))
                 .iter()
@@ -752,7 +751,7 @@ pub(crate) mod tests {
             sene_at("gnb-west", [0.0, 22.0, 10.0]),
             sene_at("gnb-east", [120.0, -22.0, 10.0]),
         ];
-        // One life: senfd starts at `start`, and eight rounds of reports
+        // One life: senfd starts at `start`, and four rounds of reports
         // follow. Its confirmed Object Ids, in order.
         let life = |mode, start: i64| -> Vec<u64> {
             let now = Arc::new(AtomicI64::new(start));
@@ -761,7 +760,7 @@ pub(crate) mod tests {
                 Arc::new(move || now.load(Ordering::SeqCst))
             };
             let t = Tracking::with_mode(TrackerConfig::default(), mode, clock);
-            for seq in 0..8u64 {
+            for seq in 0..4u64 {
                 now.fetch_add(300, Ordering::SeqCst);
                 let t_ms = clock_ms(now.load(Ordering::SeqCst));
                 for s in &senes {
@@ -812,8 +811,8 @@ pub(crate) mod tests {
         let now = Arc::new(AtomicI64::new(0));
         let east = |t: f64| [100.0 + 2.0 * (t - 1_797_595_200.0), 50.0, 30.0];
         let at = clock_ms(T0);
-        let (held, _) = run(TrackingMode::Hold, &now, T0, &[sene()], 8, &[&east]);
-        let (story, _) = run(TrackingMode::Honest, &now, T0, &[sene()], 8, &[&east]);
+        let (held, _) = run(TrackingMode::Hold, &now, T0, &[sene()], 4, &[&east]);
+        let (story, _) = run(TrackingMode::Honest, &now, T0, &[sene()], 4, &[&east]);
         let h = held.report(at);
         let o = story.report(at);
         assert_eq!((h.len(), o.len()), (1, 1));
@@ -843,7 +842,7 @@ pub(crate) mod tests {
             let mut worst = 0.0_f64;
             for k in 0..40 {
                 let until = T0 + 1_000 * k;
-                let (t, _) = run(mode, &now, until, &[sene()], 8, &[&drone]);
+                let (t, _) = run(mode, &now, until, &[sene()], 4, &[&drone]);
                 let got = t.report(clock_ms(until));
                 assert_eq!(got.len(), 1, "{mode:?} run {k}");
                 let p = got[0].predicted;

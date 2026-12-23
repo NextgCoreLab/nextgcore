@@ -297,8 +297,9 @@ fn confirmation_is_three_of_four_opportunities() {
 }
 
 /// The tracker decides alike at any report period (nextgcore#2504): a track is
-/// confirmed at 2 s of age and lost after 3 s of misses, a short run of hits
-/// confirms nothing, and one with too many misses goes at 3 s.
+/// confirmed at the first report that is 0.7 s after its first hit and at least
+/// its third, and lost after 3 s of misses; a short run of hits confirms
+/// nothing, and one with too many misses goes at 3 s.
 #[test]
 fn confirmation_and_deletion_take_the_same_time_at_any_period_2504() {
     let w = west();
@@ -325,16 +326,17 @@ fn confirmation_and_deletion_take_the_same_time_at_any_period_2504() {
         };
         let until = |ms: u64| move |k: u64| k * period <= ms;
         // Seen for 4 s: the first miss is one period later.
+        let confirmed = (700u64.div_ceil(period) * period).max(2 * period);
         let lost = 4_000 + period + 3_000;
         assert_eq!(
             life(&until(4_000)),
-            (Some(2_000), Some(lost), Some(lost)),
+            (Some(confirmed), Some(lost), Some(lost)),
             "{period} ms"
         );
-        // Seen for 1 s: never confirmed, gone 2 s after its last hit.
+        // Seen for 0.4 s: never confirmed, gone 2 s after its last hit.
         assert_eq!(
-            life(&until(1_000)),
-            (None, None, Some(3_000)),
+            life(&until(400)),
+            (None, None, Some(400 / period * period + 2_000)),
             "{period} ms"
         );
     }
@@ -350,6 +352,36 @@ fn confirmation_and_deletion_take_the_same_time_at_any_period_2504() {
         assert_eq!(tr.track_count(), usize::from(k < 30), "{k}");
     }
     assert_eq!(tr.stats().tracks_confirmed, 0);
+}
+
+/// At one report a second a track is confirmed on 3 hits in its first 4
+/// opportunities, as before nextgcore#2504: one miss among them does not drop
+/// it. `confirm_after_ms` changes nothing at that period.
+#[test]
+fn three_hits_in_the_first_four_confirm_at_one_report_a_second_2504() {
+    let w = west();
+    let p = [30.0, 0.0, 30.0];
+    for confirm_after_ms in [0, TrackerConfig::default().confirm_after_ms] {
+        for later in 0u32..8 {
+            let seen: Vec<bool> = (0..4)
+                .map(|k| k == 0 || later >> (k - 1) & 1 == 1)
+                .collect();
+            let mut tr = Tracker::new(TrackerConfig {
+                confirm_after_ms,
+                ..TrackerConfig::default()
+            });
+            let mut confirmed = None;
+            for (k, &hit) in seen.iter().enumerate() {
+                let k = k as u64;
+                let dets = if hit { vec![det(&w, p, None)] } else { vec![] };
+                let out = tr.process(&report(&w, k, T0 + 1_000 * k, dets));
+                confirmed = confirmed.or((!out.confirmed.is_empty()).then_some(k));
+            }
+            // The report of the third hit, if there is one.
+            let third = (0..4u64).filter(|&k| seen[k as usize]).nth(2);
+            assert_eq!(confirmed, third, "{seen:?}, {confirm_after_ms} ms");
+        }
+    }
 }
 
 /// An object drifting slowly past due south of a SenE, where the bearing
