@@ -100,14 +100,17 @@ kpi eas-local 1; kpi eas-local 1; kpi eas-local 1
 "${BASH}" "${here}/scaler.sh" "${t}/scale-target.sh" >"${Z}" 2>&1 & SP=$!
 seen 1; [[ ! -s "${t}/scaled" ]] || fail "the scaler counted samples from before it watched"
 kpi eas-local-2 1; kpi eas-local 20; seen 2
+# twice in a row, 5 is the limit, and there is no replica to stop
+for n in 5 40 40 5 6 6; do kpi eas-local "${n}"; done; seen 8
+[[ ! -s "${t}/scaled" ]] || fail "5, 40, 40, 5, 6, 6 scaled: $(cat "${t}/scaled")"
 touch "${t}/start-fails"
-kpi eas-local 5; seen 3; [[ ! -s "${t}/scaled" ]] || fail "one low sample scaled out"
-kpi eas-local 5; seen 4; wait_for 5 has "${Z}" 'WARN scale-out eas-local-2 failed' || fail "a failed start was not named"
+kpi eas-local 5; seen 9; [[ ! -s "${t}/scaled" ]] || fail "one low sample scaled out"
+kpi eas-local 5; seen 10; wait_for 5 has "${Z}" 'WARN scale-out eas-local-2 failed' || fail "a failed start was not named"
 rm "${t:?}/start-fails"
-kpi eas-local 0; seen 5; wait_for 5 has "${Z}" 'scale-out eas-local-2 seq=1 avlComp=0$' || fail "no scale-out"
-kpi eas-local 1; kpi eas-local 1; kpi eas-local 40; seen 8
-kpi eas-local 39; kpi eas-local 40; seen 10; [[ "$(cat "${t}/scaled")" == "start eas-local-2" ]] || fail "scaled: $(tr '\n' ' ' <"${t}/scaled")"
-kpi eas-local 50; seen 11; wait_for 5 has "${Z}" 'scale-in eas-local-2 seq=2 avlComp=50$' || fail "no scale-in"
+kpi eas-local 0; seen 11; wait_for 5 has "${Z}" 'scale-out eas-local-2 seq=1 avlComp=0$' || fail "no scale-out"
+kpi eas-local 1; kpi eas-local 1; kpi eas-local 40; seen 14
+kpi eas-local 39; kpi eas-local 40; seen 16; [[ "$(cat "${t}/scaled")" == "start eas-local-2" ]] || fail "scaled: $(tr '\n' ' ' <"${t}/scaled")"
+kpi eas-local 50; seen 17; wait_for 5 has "${Z}" 'scale-in eas-local-2 seq=2 avlComp=50$' || fail "no scale-in"
 kill -TERM "${SP}"; wait "${SP}" || fail "the scaler on SIGTERM: exit $?"
 SP=""
 [[ "$(tr '\n' ' ' <"${t}/scaled")" == "start eas-local-2 stop eas-local-2 " ]] || fail "scaled: $(tr '\n' ' ' <"${t}/scaled")"
@@ -140,6 +143,22 @@ rc=0; kube PLATFORM=kind -- 'd443b_exec_ees id' || rc=$?
 kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_set_load 50; d443b_eas_log' || fail "load: $(cat "${t}/kube.out")"
 grep -qF '[_][50]' "${t}/kubectl.log" || fail "load: $(cat "${t}/kubectl.log")"
 [[ "$(tail -n 1 "${t}/kubectl.log")" == '[-n][nextg-demo][--request-timeout=30s][logs][deploy/upf][-c][she-eas][--timestamps][--tail=400]' ]] || fail "log: $(tail -n 1 "${t}/kubectl.log")"
+# The remote half, run here on a copy of its paths: the file, then USR1 as eas-local's uid.
+mkdir -p "${t}/load/bin"
+cat >"${t}/load/bin/kubectl" <<E3
+#!/bin/sh
+while [ "\$1" != -- ]; do shift; done; shift 3
+s="\$(printf '%s' "\$1" | sed "s#/tmp/d443a#${t}/load#g")"; shift
+D443A_EASES="\$(printf 'eas-local 10.0.0.1 5 2001\neas-regional 10.0.0.2 5 2002')" exec sh -c "\$s" "\$@"
+E3
+# shellcheck disable=SC2016  # the stub's own arguments
+printf '#!/bin/sh\necho "$1 $2 $3 $4" >"%s/load/as"\nshift 4; exec "$@"\n' "${t}" >"${t}/load/bin/setpriv"
+chmod +x "${t}/load/bin/kubectl" "${t}/load/bin/setpriv"
+sh -c "trap 'cat ${t}/load/load-eas-local >${t}/load/got; exit 0' USR1; : >${t}/load/up; while :; do sleep 0.1; done" & SP=$!
+wait_for 5 test -e "${t}/load/up"; echo "${SP}" >"${t}/load/eas-local.pid"
+kube KUBECONFIG=/x PLATFORM=kind PATH="${t}/load/bin:${PATH}" -- 'd443b_set_load 50' || fail "load, run: $(cat "${t}/kube.out")"
+wait "${SP}"; SP=""
+[[ "$(cat "${t}/load/got") $(cat "${t}/load/as")" == "avl_comp=50 --reuid=2001 --regid=2001 --clear-groups --no-new-privs" ]] || fail "load, run: $(cat "${t}/load/got" "${t}/load/as")"
 rc=0; kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_set_load "5; id"' || rc=$?
 [[ "${rc}" != 0 && ! -s "${t}/kubectl.log" ]] || fail "a bad load reached the cluster"
 rc=0; kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_start_eas "../x"' || rc=$?
