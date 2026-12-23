@@ -16,14 +16,15 @@ act3, load, flip; off; gates), each with the full log of every component at the
 end of that act (kubelet --timestamps), /metrics scrapes and at.txt:
     ees.log nrf-standin.log smf.log eas.log ue.log smf.prom ees.prom
 and meta.txt (arm, mode, delay, rt_baseline, the node module records),
-relays.txt (delay=relay), ue-ip.txt,
+relays.txt and n3-relay.txt (delay=relay), ue-ip.txt,
 ue-eec.txt, eas-keys.txt, pod-specs.json, gates.txt, off-*.txt, wrong-sub.txt,
 oauth2.txt.
 
-delay=relay (the overlay's default: the EAS distances come from nr-delay-relay)
-runs no Act 3: nothing emulates the gNB's N3 delay without tc netem
-(NextgCoreLab/nextgsim#795). It is reported INCONCLUSIVE, never PASS. A capture
-without a delay= line is from before the relay: netem.
+delay=relay (the overlay's default): the EAS distances, and Act 3's delay on the
+gNB's N3 (n3_delay=relay, nextgsim#795), come from nr-delay-relay. A capture with
+n3_delay=skipped is from before the N3 relay and ran no Act 3: it is reported
+INCONCLUSIVE, never PASS. A capture without a delay= line is from before the relay:
+netem.
 
 Acts are compared by line count: an act's lines are those of its capture past
 the previous act's count, per component. Logs only grow (a pod restart would
@@ -130,6 +131,10 @@ def relay(d):
     return meta(d).get('delay') == 'relay'
 
 
+def act3_skipped(d):
+    return relay(d) and meta(d).get('n3_delay') == 'skipped'
+
+
 def eas_src(d):
     """The UE's address as an EAS sees it: behind the relay a.b.c.d is
     127.b.c.d (its --src-map loopback24, which c_relay requires)."""
@@ -157,7 +162,7 @@ ACTS_OF = {
 
 def acts_of(d):
     acts = ACTS_OF.get(meta(d).get('arm'), ACTS_MAIN)
-    return tuple(a for a in acts if a != 'act3') if relay(d) else acts
+    return tuple(a for a in acts if a != 'act3') if act3_skipped(d) else acts
 
 
 def restarted(d, act, comp):
@@ -409,7 +414,8 @@ def container_sc(d, deploy, name):
     for it in items:
         if it.get('metadata', {}).get('name') != deploy:
             continue
-        for c in it.get('spec', {}).get('template', {}).get('spec', {}).get('containers', []):
+        spec = it.get('spec', {}).get('template', {}).get('spec', {})
+        for c in spec.get('containers', []) + spec.get('initContainers', []):
             if c.get('name') == name:
                 return c.get('securityContext') or {}
     return None
@@ -437,7 +443,12 @@ def c_caps(d):
         why = caps_ok(container_sc(d, 'upf', 'she-eas'), SHE_EAS_CAPS)
         if why:
             return False, f'upf/she-eas: {why}'
-        return True, 'she-eas: exactly NET_ADMIN SYS_ADMIN SETUID SETGID; no gnb netem sidecar'
+        n3 = container_sc(d, 'gnb', 'n3-relay')   # none in a capture from before it
+        why = caps_ok(n3, set()) if n3 is not None else None
+        if why:
+            return False, f'gnb/n3-relay: {why}'
+        return True, 'she-eas: exactly NET_ADMIN SYS_ADMIN SETUID SETGID; no gnb netem sidecar' + (
+            '; gnb n3-relay: none' if n3 is not None else '')
     for deploy, name, want in (('upf', 'she-eas', SHE_EAS_CAPS), ('gnb', 'netem', GNB_NETEM_CAPS)):
         why = caps_ok(container_sc(d, deploy, name), want)
         if why:
@@ -484,6 +495,29 @@ def c_relay(d):
                 return False, f'{e}-{leg}: no route with {ms} ms each way ({m.group(1) if m else "none"})'
     return True, 'delay emulated in userspace relay: ' + ', '.join(f'{e} {ms} ms' for e, ms in RELAY_MS.items()) \
         + ' each way'
+
+
+# Act 3's delay on N3, each way (scenario.sh's gnb_away).
+N3_MS = 10
+
+
+def c_n3_relay(d):
+    """n3_delay=relay: the gNB's N3 ran behind its relay, both routes started
+    with no delay, had Act 3's and then none again, and both carried N3."""
+    txt = read(d, 'n3-relay.txt')
+    if not re.search(P + 'N3 behind a userspace relay', txt):
+        return False, 'the gNB did not log its N3 behind the relay'
+    for leg in ('n3-dl', 'n3-ul'):
+        starts = re.findall(rf'relay route name={leg} .*?\bdelay_ms=([0-9.]+) ', txt)
+        if not starts or any(float(x) for x in starts):
+            return False, f'{leg}: started with {starts or "no route"} ms, want 0'
+        moves = [float(x) for x in re.findall(rf'relay route update name={leg} delay_ms=([0-9.]+) ', txt)]
+        if moves != [N3_MS, 0]:
+            return False, f'{leg}: delays set {moves}, want [{N3_MS}, 0]'
+        m = re.search(rf'relay stats name={leg} to_target=(\d+) ', txt)
+        if not m or m.group(1) == '0':
+            return False, f'{leg}: carried no packet'
+    return True, f'N3 delay emulated in userspace relay: {N3_MS} ms each way in Act 3, none outside it'
 
 
 def c_assoc_order(d):
@@ -770,19 +804,22 @@ ACT3 = ('c_act3', 'c_act3_static')
 
 
 def checks_of(arm, delay):
-    """The arm's checks: under delay=relay the relays' record replaces the node
-    module record, and Act 3 does not run."""
-    if delay != 'relay':
+    """The arm's checks: under a relay the relays' record replaces the node module
+    record, and Act 3 comes with the N3 relay's, or, `relay-skipped`, not at all."""
+    if delay == 'netem':
         return ARMS[arm]
-    return [c_relay if c is c_netem_recorded else c for c in ARMS[arm] if c.__name__ not in ACT3]
+    out = [c_relay if c is c_netem_recorded else c for c in ARMS[arm]]
+    if delay == 'relay-skipped':
+        return [c for c in out if c.__name__ not in ACT3]
+    return out + [c_n3_relay] * any(c.__name__ in ACT3 for c in out)
 
 
 def targets_of(arm, delay):
-    return {t for t in REVERT_TARGET.get(arm, set()) if delay != 'relay' or t not in ACT3}
+    return {t for t in REVERT_TARGET.get(arm, set()) if delay != 'relay-skipped' or t not in ACT3}
 
 
 def delay_of(d):
-    return 'relay' if relay(d) else 'netem'
+    return 'netem' if not relay(d) else 'relay-skipped' if act3_skipped(d) else 'relay'
 
 
 def verdict(arm, d, forced=None):
@@ -811,10 +848,10 @@ def main(arm, d):
         if name in targets_of(arm, delay_of(d)):
             tag += ' (revert target: must FAIL)'
         print(f'{tag} {name[2:]}: {why}')
-    act3 = relay(d) and any(c.__name__ in ACT3 for c in ARMS[arm])
+    act3 = act3_skipped(d) and any(c.__name__ in ACT3 for c in ARMS[arm])
     if act3:
-        print('INCONCLUSIVE act3: not run, n3_delay=skipped (no N3 delay without tc netem: NextgCoreLab/nextgsim#795)')
-    print(f'VERDICT {arm}: {"HOLDS" if holds else "DOES NOT HOLD"} (delay={delay_of(d)}'
+        print('INCONCLUSIVE act3: not run, n3_delay=skipped (from before the N3 relay, nextgsim#795)')
+    print(f'VERDICT {arm}: {"HOLDS" if holds else "DOES NOT HOLD"} (delay={"relay" if relay(d) else "netem"}'
           + (', act3 INCONCLUSIVE)' if act3 else ')'))
     return 0 if holds else 1
 
@@ -826,7 +863,7 @@ def main(arm, d):
 # (404), avlComp 5 in the load act (local 30 > 15: regional).
 
 UE_IP = '10.45.0.2'
-DELAY = 'netem'   # the fixtures' delay: self_test runs every arm with each
+DELAY = 'netem'   # the fixtures' delay_of: self_test runs every arm with each
 TS = '2026-11-15T10:00:00.000000000Z'
 
 
@@ -843,7 +880,7 @@ def job_line(n, eas, rtt, pred, src, result, mode):
 
 
 def exec_line(n, eas):
-    return (f'{TS} [{eas}] {TS} INFO [demo:{KEY}] EAS-EXEC job={n} src={"127.45.0.2" if DELAY == "relay" else UE_IP} eas={eas} '
+    return (f'{TS} [{eas}] {TS} INFO [demo:{KEY}] EAS-EXEC job={n} src={UE_IP if DELAY == "netem" else "127.45.0.2"} eas={eas} '
             f'reqComp=100 avlComp=50 compute=2ms')
 
 
@@ -965,7 +1002,7 @@ def fixture(arm):
             cur['eas.log'] += [r.replace('registrationId=r-', 'registrationId=r2-') for r in regs]
             run('flip', 3, 'eas-local', 38, 10, 'deadline-miss', sel_src='static')
             prom['flip'] = metric(18)
-        elif DELAY == 'netem':
+        elif DELAY != 'relay-skipped':
             qos(26)
             if src != MEASURED:
                 run('act3', 2, 'eas-local', 30, 10, 'deadline-miss')
@@ -1048,8 +1085,19 @@ def relays_txt(netem='relay', exited='', local=2, src_map='loopback24', drop_leg
         for e, ms in RELAY_MS.items() for leg in ('stamp', 'job') if f'{e}-{leg}' != drop_leg) + f'exited={exited}\n'
 
 
+def n3_relay_txt(gnb=True, start=0, moves=(10, 0), carried=7, drop_leg=None):
+    out = f'{TS} INFO [demo:{KEY}] N3 behind a userspace relay: bound to 127.0.0.1:2152\n' if gnb else ''
+    for leg in ('n3-dl', 'n3-ul'):
+        if leg == drop_leg:
+            continue
+        out += f'{TS}  INFO relay route name={leg} proto=udp listen=x target=y delay_ms={start} jitter_ms=0 src_map=off\n'
+        out += ''.join(f'{TS}  INFO relay route update name={leg} delay_ms={m} jitter_ms=0 was_delay_ms=0\n' for m in moves)
+        out += f'ok relay stats name={leg} to_target={carried} to_client=0 dropped_queue=0\n'
+    return out
+
+
 def pod_specs(she=SHE_EAS_CAPS, gnb=GNB_NETEM_CAPS, drop=('ALL',), privileged=False, upf_env=UPF_ENV,
-              she_name='she-eas', gnb_netem=None):
+              she_name='she-eas', gnb_netem=None, n3=()):
     import json
 
     def dep(name, cname, add, env=()):
@@ -1061,6 +1109,10 @@ def pod_specs(she=SHE_EAS_CAPS, gnb=GNB_NETEM_CAPS, drop=('ALL',), privileged=Fa
     items = [dep('upf', she_name, she, upf_env), dep('gnb', 'netem', gnb)]
     if not (DELAY == 'netem' if gnb_netem is None else gnb_netem):
         del items[1]['spec']['template']['spec']['containers'][1]
+    if DELAY == 'relay':
+        items[1]['spec']['template']['spec']['initContainers'] = [{'name': 'n3-relay', 'securityContext': {
+            'privileged': False, 'allowPrivilegeEscalation': False,
+            'capabilities': {'drop': ['ALL'], 'add': list(n3)}}}]
     return json.dumps({'kind': 'List', 'items': items})
 
 
@@ -1096,8 +1148,10 @@ def write(fx, root):
     if not os.path.exists(os.path.join(root, 'pod-specs.json')):
         open(os.path.join(root, 'pod-specs.json'), 'w').write(pod_specs())
     mp = os.path.join(root, 'meta.txt')
-    if DELAY == 'relay':
-        open(mp, 'a').write('delay=relay\n')
+    if DELAY != 'netem':
+        open(mp, 'a').write('delay=relay\n' + ('n3_delay=skipped\n' if DELAY == 'relay-skipped' else 'n3_delay=relay\n'))
+        if DELAY == 'relay' and not os.path.exists(os.path.join(root, 'n3-relay.txt')):
+            open(os.path.join(root, 'n3-relay.txt'), 'w').write(n3_relay_txt())
         if not os.path.exists(os.path.join(root, 'relays.txt')):
             open(os.path.join(root, 'relays.txt'), 'w').write(relays_txt())
     elif '_no_netem_record' not in fx:
@@ -1199,10 +1253,14 @@ def common_negatives(fx, upf_env=UPF_ENV):
             with_files(fx, **{'pod-specs.json': ps(privileged=True)}),
             # No she-eas container in the upf pod spec.
             with_files(fx, **{'pod-specs.json': ps(she_name='eas')}),
-        ] + ([with_files(fx, **{'pod-specs.json': '{}'})] if upf_env == UPF_ENV else []),
+        ] + ([with_files(fx, **{'pod-specs.json': ps(n3=('NET_ADMIN',))})] if DELAY == 'relay' else []
+             ) + ([with_files(fx, **{'pod-specs.json': '{}'})] if upf_env == UPF_ENV else []),
         'c_relay': [with_files(fx, **{'relays.txt': t}) for t in (
             relays_txt(netem='relay-failed eas-local'), relays_txt(exited='eas-cloud'), relays_txt(local=4),
             relays_txt(src_map='none'), relays_txt(drop_leg='eas-regional-job'), '')],
+        'c_n3_relay': [with_files(fx, **{'n3-relay.txt': t}) for t in (
+            n3_relay_txt(gnb=False), n3_relay_txt(start=10), n3_relay_txt(moves=()), n3_relay_txt(moves=(10,)),
+            n3_relay_txt(moves=(5, 0)), n3_relay_txt(carried=0), n3_relay_txt(drop_leg='n3-ul'), '')],
         'c_netem_recorded': [
             dict(fx, _no_netem_record=True),
             with_modules(fx, node_gnb=None, modules_gnb=None),
@@ -1472,7 +1530,7 @@ def negatives_of(arm):
 def self_test():
     global DELAY
     fails = []
-    for DELAY, arm in [(m, a) for m in ('netem', 'relay') for a in ARMS]:
+    for DELAY, arm in [(m, a) for m in ('netem', 'relay', 'relay-skipped') for a in ARMS]:
         fx = {'gates': gates_fixture(), 'off': off_fixture()}.get(arm) or fixture(arm)
         with tempfile.TemporaryDirectory() as d:
             write(fx, d)

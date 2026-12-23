@@ -357,6 +357,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
   no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
   serves whichever demo is active (X3, #2450). With the block off, nothing changes.
+- **Demo D443A runs Act 3 without `tc netem`** (nextgsim#795): the gNB's N3 runs through an unprivileged
+  `nr-delay-relay` in its pod, 10 ms each way for the act, and upfd's QoS monitoring measures it. The
+  same on EKS, kind and OpenShift; needs a gnb image built with `demo-d443a-edge-budget`. The OpenShift
+  limits check now counts a native sidecar.
 
 ## [0.2.0] — 2026-12-10
 
