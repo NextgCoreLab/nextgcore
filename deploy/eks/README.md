@@ -140,6 +140,7 @@ A `platform.env` sets its knob defaults (`REGISTRY`, `REPO_PREFIX`,
 | `platform_postrender <file>` | no-op default | after `profile_finalize`, before the DRY_RUN exit and the apply (openshift: fit the render to the project, then save it for teardown) |
 | `platform_dataplane_placement` | default `keep` | prints `keep` or `drop`: whether the data-plane UPF keeps its `nextg.io/dataplane=true` nodeSelector |
 | `platform_summary` | no-op default | after `profile_summary` (openshift: the teardown command) |
+| `platform_exec <deployment> <container> -- <command...>` | default: `kubectl exec` in the profile's namespace | by a demo's own scripts, not by `deploy-eks.sh` |
 
 A missing required hook fails the load, before anything is rendered.
 

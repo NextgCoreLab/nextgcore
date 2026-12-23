@@ -51,8 +51,11 @@ for dir in "${CORE_SRC}" "${SIM_SRC}"; do
 done
 CORE_SHA="$(git -C "${CORE_SRC}" rev-parse --short=12 HEAD)"
 SIM_SHA="$(git -C "${SIM_SRC}" rev-parse --short=12 HEAD)"
-CORE_TAG="demo-d443a-edge-budget-${CORE_SHA}"
-SIM_TAG="demo-d443a-edge-budget-${SIM_SHA}"
+# D443_KEY: the demo the images are for. Only d443b-eas-lifecycle's own
+# build-images.sh sets it (nextgsim#472).
+D443_KEY="${D443_KEY:-d443a-edge-budget}"
+CORE_TAG="demo-${D443_KEY}-${CORE_SHA}"
+SIM_TAG="demo-${D443_KEY}-${SIM_SHA}"
 # The tag's SHA is the tree's HEAD, now and at push time.                 TAG DIR
 assert_tag() {
   [[ "${1##*-}" == "$(git -C "$2" rev-parse --short=12 HEAD)" ]] \
@@ -81,6 +84,15 @@ has "${CORE_BIN_DIR}/nextgcore-eesd" "OAuth2 callback exemption (TS 33.501"
 has "${CORE_BIN_DIR}/nextgcore-smfd" "+n6Delays upf="
 has "${SIM_BIN_DIR}/nr-ue" "no EEC client in this UE"
 has "${SIM_BIN_DIR}/nr-she-eas" "nr-she-eas runs only with demo"
+case "${D443_KEY}" in
+  d443a-edge-budget) ;;
+  d443b-eas-lifecycle)
+    has "${CORE_BIN_DIR}/nextgcore-eesd" "EES-INST armed mode="
+    has "${SIM_BIN_DIR}/nr-ue" "no eec.act1 block: no Act 1"
+    has "${SIM_BIN_DIR}/nr-she-eas" "d443b-eas-lifecycle"
+    ;;
+  *) die "unknown D443_KEY=${D443_KEY}" ;;
+esac
 
 ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
 REGISTRY="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"

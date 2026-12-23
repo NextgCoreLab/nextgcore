@@ -1,0 +1,13 @@
+# Demo d443b-eas-lifecycle's toggles (nextgsim#472), a patch on D443A's. smfd has
+# no part in D443B, so smf.yaml gets D443A's key only. DEMO_MODE=off renders no
+# block anywhere, D443A's included.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+  namespace: nextg-demo
+data:
+  key: d443b-eas-lifecycle
+  targets: ees.yaml ue.yaml eas.yaml
+  requires: |
+    d443a-edge-budget=measured-budget ees.yaml smf.yaml ue.yaml eas.yaml

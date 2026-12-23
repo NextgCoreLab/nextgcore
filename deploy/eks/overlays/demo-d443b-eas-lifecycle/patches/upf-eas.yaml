@@ -1,0 +1,37 @@
+# The she-eas sidecar for demo d443b-eas-lifecycle (nextgsim#472): the userspace
+# delay relay, the acIds (eas-config.yaml) and eas-ar's own NRF certificate, one
+# directory per EAS as D443A's (../demo-d443a-edge-budget/patches/upf-eas.yaml).
+# A JSON patch: a strategic merge would move she-eas ahead of the UPF, which must
+# stay containers[0] (deploy/eks/lib/upf_dataplane_swap.py).
+- op: test
+  path: /spec/template/spec/containers/1/name
+  value: she-eas
+- op: add
+  path: /spec/template/spec/containers/1/env/-
+  value:
+    name: D443_NETEM
+    value: relay
+- op: add
+  path: /spec/template/spec/containers/1/env/-
+  value:
+    name: D443A_AC_IDS
+    valueFrom:
+      configMapKeyRef:
+        name: d443a-eas
+        key: ac-ids
+- op: add
+  path: /spec/template/spec/containers/1/volumeMounts/-
+  value:
+    name: nf-tls-eas-ar
+    mountPath: /etc/nextgcore/certs/eas-ar
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: nf-tls-eas-ar
+    secret:
+      secretName: nf-tls-eas-ar
+      items:
+        - {key: ca.crt, path: ca.crt, mode: 0444}
+        - {key: eas-ar.crt, path: eas-ar.crt, mode: 0444}
+        - {key: eas-ar.key, path: eas-ar.key, mode: 0400}

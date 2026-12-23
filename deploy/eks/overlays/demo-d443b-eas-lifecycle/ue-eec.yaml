@@ -1,0 +1,72 @@
+# The UE side of demo d443b-eas-lifecycle (nextgsim#472).
+#
+# d443b-ue-eec     adds eec.notify and eec.act1 to the eec: block D443A's init
+#                  container wrote (../demo-d443a-edge-budget/ue-eec.yaml).
+# ue-eec-notify    where eesd delivers EAS discovery notifications: the UE pod's
+#                  receiver, on the pod network. TS 24.558's notification path
+#                  is the EES calling the EEC; here it does not cross the PDU
+#                  session. The callback carries a path token.
+# ees-pods         headless: the receiver accepts deliveries from eesd's pod
+#                  address only, which it resolves from this name.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443b-ue-eec
+  labels:
+    app.kubernetes.io/part-of: nextgsim
+data:
+  eec-lifecycle.sh: |
+    set -eu
+    f=/etc/nextgsim/ue.yaml
+    # The two blocks are appended to the last one, which must be eec:.
+    last="$(grep -E '^[A-Za-z_][A-Za-z0-9_-]*:' "$f" | tail -n 1)"
+    if [ "$last" != "eec:" ] || grep -qE '^  (notify|act1):' "$f"; then
+      echo "[d443b-eec-config] FATAL: $f does not end in an eec: block without notify and act1" >&2
+      exit 1
+    fi
+    mkdir -p /run/d443b/bodies
+    cat >>"$f" <<YAML
+      notify:
+        listen: "${POD_IP}:9472"
+        advertise: "ue-eec-notify.${NAMESPACE}.svc.cluster.local:9472"
+        ees_sources: ["ees-pods.${NAMESPACE}.svc.cluster.local"]
+        token_file: /run/d443b/callback-tokens
+      act1:
+        ac_id: ac-ar
+        eas_id: eas-ar
+        req_comp: 100
+        wait_ms: 15000
+        bodies_dir: /run/d443b/bodies
+    YAML
+    sed -n '/^eec:/,$p' "$f"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ue-eec-notify
+  labels:
+    app.kubernetes.io/name: ue
+    app.kubernetes.io/part-of: nextgsim
+spec:
+  selector:
+    app.kubernetes.io/name: ue
+  ports:
+    - name: eec-notify
+      port: 9472
+      targetPort: 9472
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ees-pods
+  labels:
+    app.kubernetes.io/name: ees
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: ees
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777

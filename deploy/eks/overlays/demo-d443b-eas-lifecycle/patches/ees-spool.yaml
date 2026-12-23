@@ -1,0 +1,20 @@
+# eesd's trigger spool (nextgsim#472): one small file per trigger, in memory, for
+# the life of the pod. In the `ees` container only: nrf-standin has no part in it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ees
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: ees
+          volumeMounts:
+            - name: d443b-spool
+              mountPath: /run/d443b
+      volumes:
+        - name: d443b-spool
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

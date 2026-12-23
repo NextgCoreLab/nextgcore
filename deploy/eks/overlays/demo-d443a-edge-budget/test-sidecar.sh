@@ -12,7 +12,9 @@
 #    it, falls back to SIGTERM 5 s after an ignored SIGUSR2 and to SIGKILL 5 s
 #    after an ignored SIGTERM (each by a line), logs one line for
 #    a stop of an EAS never started, and refuses a flag list with a shell
-#    character.
+#    character. Its CCA key and JWK outlive a stop and serve the next start, but
+#    only while they are its own uid's with the modes it set; an EAS that is not
+#    deferred keeps neither.
 # 2. D443A's rows (no deferred column): no watcher, the EASes start on $D/start
 #    and the sidecar idles once they exit, as before.
 # 3. D443_NETEM with a tc that has no netem ("Specified qdisc kind is unknown"):
@@ -29,6 +31,8 @@
 #    $D/relay-exited; the EASes alone end the idle wait; and the refusals
 #    before anything is built (no relay binary, a missing port, a bad jitter,
 #    a fractional distance).
+# 6. D443A_AC_IDS: an EAS named there registers with those acIds, any other EAS
+#    states none, and a bad line is refused before anything is built.
 # SC2015: every `A && B || fail` here means "fail unless both hold".
 # SC2016: the single-quoted $ are the stubs' and the sidecar's, not ours.
 # shellcheck disable=SC2015,SC2016
@@ -151,9 +155,12 @@ ended() {
   RC=0; wait "${SP}" || RC=$?
 }
 
-ROWS='eas-local 10.60.0.11 10 50 nf-local 4 65531
-eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred
-eas-x 10.60.0.16 10 50 nf-x 8 65528 deferred'
+# eas-ar's uid is this test's own: the stub setpriv changes none, and a kept key
+# directory must be its EAS's uid's.
+U="$(id -u)"
+ROWS="eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 6 ${U} deferred
+eas-x 10.60.0.16 10 50 nf-x 8 65528 deferred"
 
 # --- 1. The watcher -------------------------------------------------------
 run watcher "${ROWS}"
@@ -191,10 +198,11 @@ has "${R}/eas.log" 'stub-eas eas-ar USR2' || fail "the EAS got no SIGUSR2"
 ! has "${R}/eas.log" 'stub-eas eas-ar TERM' || fail "SIGTERM sent though SIGUSR2 ended it"
 (( SECONDS - s < 5 )) || fail "the stop waited the SIGTERM grace though SIGUSR2 ended it"
 [[ ! -e "${D}/eas-ar.pid" ]] || fail "eas-ar.pid left after the stop"
-[[ ! -e "${R}/tmp/d443a-key-eas-ar" && ! -e "${R}/tmp/d443a-tls-eas-ar" ]] || fail "its key or TLS directory left after the stop"
-has "${R}/calls" '^setpriv --reuid=65529 --regid=65529 --clear-groups --no-new-privs sh -c kill -s "\$1" "\$2" _ USR2 ' \
+[[ ! -e "${R}/tmp/d443a-tls-eas-ar" ]] || fail "its TLS directory left after the stop"
+[[ -d "${R}/tmp/d443a-key-eas-ar" && -d "${R}/tmp/d443a-jwk-eas-ar" ]] || fail "a deferred EAS's key or JWK did not outlive the stop"
+has "${R}/calls" "^setpriv --reuid=${U} --regid=${U} --clear-groups --no-new-privs sh -c kill -s \"\\\$1\" \"\\\$2\" _ USR2 " \
   || fail "SIGUSR2 not sent as the EAS's own uid"
-echo "ok - stop-<id> sends SIGUSR2 as the EAS's uid and removes its pid file and directories"
+echo "ok - stop-<id> sends SIGUSR2 as the EAS's uid and removes its pid file and TLS directory, not a deferred EAS's key"
 
 put "${D}/start-eas-ar" ''
 wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 2 || fail "eas-ar did not restart"
@@ -242,6 +250,57 @@ wait_for 10 has "${R}/sidecar.log" 'eas-x: start refused: its flag list has a ch
 sleep 2
 [[ ! -e "${t}/pwned" ]] && ! has "${R}/eas.log" 'stub-eas eas-x' || fail "a refused flag list ran"
 echo "ok - a flag list with a shell character is refused"
+
+# An EAS that is not deferred: nothing outlives a stop.
+[[ -d "${R}/tmp/d443a-key-eas-local" ]] || fail "eas-local made no key directory"
+put "${D}/stop-eas-local" ''
+wait_for 10 has "${R}/sidecar.log" 'eas-local: stopped (pid ' || fail "stop-eas-local did not stop it"
+[[ ! -e "${R}/tmp/d443a-key-eas-local" && ! -e "${R}/tmp/d443a-jwk-eas-local" && ! -e "${R}/tmp/d443a-tls-eas-local" ]] \
+  || fail "a directory of an EAS that is not deferred outlived its stop"
+echo "ok - an EAS that is not deferred keeps no key across a stop"
+
+# The kept key.
+run kept "eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 6 ${U} deferred"
+wait_for 10 test -e "${D}/ready" || fail "kept: the sidecar never got ready"
+put "${D}/start" ''
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 1 || fail "kept: eas-ar did not start"
+K="${R}/tmp/d443a-key-eas-ar"; J="${R}/tmp/d443a-jwk-eas-ar"
+echo key1 >"${K}/cca.key"; echo jwk1 >"${J}/x.jwk"
+put "${D}/stop-eas-ar" ''
+wait_for 10 has "${R}/sidecar.log" 'eas-ar: stopped (pid ' || fail "kept: eas-ar did not stop"
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' 2 || fail "kept: eas-ar did not start on its kept key"
+has "${R}/sidecar.log" 'eas-ar: its CCA key of an earlier start is kept' || fail "kept: no line"
+[[ "$(cat "${K}/cca.key") $(cat "${J}/x.jwk")" == "key1 jwk1" ]] || fail "kept: the key or JWK changed"
+echo "ok - a deferred EAS starts again on the CCA key it had"
+n=2
+for bad in "chmod 0750 ${K}" "chmod 0777 ${J}" "mv ${K} ${K}.real && ln -s ${K}.real ${K}"; do
+  put "${D}/stop-eas-ar" ''
+  wait_for 10 count_is "${R}/sidecar.log" 'eas-ar: stopped (pid ' "${n}" || fail "kept: stop before '${bad%% *}' failed"
+  sh -c "${bad}"
+  put "${D}/start-eas-ar" ''
+  wait_for 15 count_is "${R}/sidecar.log" 'eas-ar: nr-she-eas exited' $(( n * 2 - 1 )) || fail "kept: after '${bad}' the EAS did not refuse to start"
+  count_is "${R}/eas.log" 'stub-eas eas-ar start' "${n}" || fail "kept: after '${bad}' the EAS ran"
+  # Back to a state it accepts, and running, for the next one.
+  sh -c "[ ! -L ${K} ] || { rm ${K} && mv ${K}.real ${K}; }; chmod 0700 ${K}; chmod 0755 ${J}"
+  rm -f "${D}/eas-ar.pid"
+  put "${D}/start-eas-ar" ''
+  n=$((n + 1))
+  wait_for 10 count_is "${R}/eas.log" 'stub-eas eas-ar start' "${n}" || fail "kept: eas-ar did not start after the state was put back"
+  wait_for 5 test -s "${D}/eas-ar.pid" || fail "kept: no eas-ar.pid"
+done
+echo "ok - a kept key or JWK directory with another mode, or a link, is refused"
+run other-uid "eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred"
+wait_for 10 test -e "${D}/ready" || fail "other-uid: the sidecar never got ready"
+put "${D}/start" ''
+mkdir -m 0700 "${R}/tmp/d443a-key-eas-ar"; mkdir -m 0755 "${R}/tmp/d443a-jwk-eas-ar"
+put "${D}/start-eas-ar" ''
+wait_for 10 has "${R}/sidecar.log" 'eas-ar: nr-she-eas exited' || fail "other-uid: the EAS did not refuse a directory of another uid"
+! has "${R}/eas.log" 'stub-eas eas-ar' || fail "other-uid: the EAS ran on another uid's key directory"
+echo "ok - a key directory of another uid is refused"
 kill -0 "${SP}" 2>/dev/null || fail "the sidecar exited"
 
 # --- 2. D443A's rows: no watcher -----------------------------------------
@@ -400,3 +459,22 @@ ended 10 && (( RC != 0 )) || fail "relay, a fractional distance: not refused"
 has "${R}/sidecar.log" 'FATAL: eases row eas-local: distance_ms "4.5" and uid "65531" must be whole numbers under relay' \
   && [[ ! -e "${D}" ]] || fail "relay, a fractional distance: no FATAL line, or \$D made"
 echo "ok - relay: no relay binary, a missing port, a bad jitter or a fractional distance is refused before anything is built"
+
+# --- 6. D443A_AC_IDS -------------------------------------------------------
+run ac-ids 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-regional 10.60.0.12 10 50 nf-regional 4 65532
+eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred' D443A_AC_IDS='eas-local ac-d443a
+eas-ar ac-ar  ac-2'
+wait_for 10 test -e "${D}/ready" || fail "ac-ids: the sidecar never got ready"
+put "${D}/start" ''
+put "${D}/start-eas-ar" ''
+wait_for 10 count_is "${R}/eas.log" ' start pid=' 3 || fail "ac-ids: not every EAS started"
+[[ "$(grep '^ac_ids:' "${D}/eas-local.yaml")" == 'ac_ids: [ac-d443a]' ]] || fail "ac-ids: eas-local's"
+[[ "$(grep '^ac_ids:' "${D}/eas-ar.yaml")" == 'ac_ids: [ac-ar, ac-2]' ]] || fail "ac-ids: eas-ar's two"
+! has "${D}/eas-regional.yaml" '^ac_ids:' || fail "ac-ids: an EAS not named has acIds"
+for bad in 'eas-ar' 'eas-ar ac-ar]'; do
+  run "ac-bad-${#bad}" 'eas-ar 10.60.0.15 10 50 nf-ar 6 65529 deferred' D443A_AC_IDS="${bad}"
+  ended 10 && (( RC != 0 )) && has "${R}/sidecar.log" 'FATAL: D443A_AC_IDS eas-ar: ' && [[ ! -e "${D}" ]] \
+    || fail "ac-ids '${bad}': not refused before anything was built"
+done
+echo "ok - D443A_AC_IDS gives the named EASes their acIds, and a bad line is refused"

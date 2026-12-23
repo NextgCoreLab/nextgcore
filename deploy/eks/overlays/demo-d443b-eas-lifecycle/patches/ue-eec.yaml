@@ -1,0 +1,44 @@
+# Appended after D443A's d443a-eec-config, which writes the eec: block this one
+# extends (ue-eec.yaml).
+- op: add
+  path: /spec/template/spec/initContainers/-
+  value:
+    name: d443b-eec-config
+    image: busybox:1.36
+    command: ["sh", "/d443b/eec-lifecycle.sh"]
+    env:
+      - name: NAMESPACE
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.namespace
+      - name: POD_IP
+        valueFrom:
+          fieldRef:
+            fieldPath: status.podIP
+    volumeMounts:
+      - name: config-resolved
+        mountPath: /etc/nextgsim
+      - name: d443b-ue-eec
+        mountPath: /d443b
+        readOnly: true
+      - name: d443b-ue-run
+        mountPath: /run/d443b
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: d443b-ue-run
+    mountPath: /run/d443b
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: d443b-ue-eec
+    configMap:
+      name: d443b-ue-eec
+# The callback token file (0600, the receiver's) and the answers Act 1 keeps.
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: d443b-ue-run
+    emptyDir:
+      medium: Memory
+      sizeLimit: 4Mi

@@ -32,8 +32,12 @@
 # For D443B (nextgsim#472), which overlays this one, the sidecar also has:
 #   - a `deferred` eighth column in an eases row: that EAS's namespace is built
 #     at boot, but only the watcher starts it ($D/start-<id>) and stops it
-#     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). D443A's rows have none, and
-#     without one the sidecar runs as before, with no watcher;
+#     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). It keeps its CCA key and JWK
+#     across a stop, so a key the NRF already trusts serves its next start.
+#     D443A's rows have none, and without one the sidecar runs as before, with
+#     no watcher;
+#   - D443A_AC_IDS, lines `<eas_id> <acId>[ <acId>...]`: that EAS registers with
+#     these acIds. Unset (D443A), no EAS states any;
 #   - D443_NETEM=required|optional|relay (unset: required, D443A's fail-fast):
 #     the netem probe's answer is in $D/netem; with optional on a node without
 #     sch_netem the EASes come up without their emulated distance. relay (no
@@ -136,6 +140,16 @@ data:
     done <<EASES
     ${D443A_EASES}
     EASES
+    # D443A_AC_IDS (unset for D443A): the acIds each named EAS registers with.
+    while read -r id acs; do
+      [ -n "$id" ] || continue
+      case "$id$acs" in
+        *[!A-Za-z0-9\ ._-]*) say "FATAL: D443A_AC_IDS $id: a character outside [A-Za-z0-9 ._-]"; exit 1 ;;
+      esac
+      [ -n "$acs" ] || { say "FATAL: D443A_AC_IDS $id: no acId"; exit 1; }
+    done <<ACIDS
+    ${D443A_AC_IDS:-}
+    ACIDS
     mkdir -p "$D"
     # $D: configs and pids, readable by every EAS uid. Each EAS makes its own
     # key and JWK directories as itself (below): no chown, the sidecar has no
@@ -270,12 +284,23 @@ data:
     # Under relay it binds 127.0.0.1 (bind_address) behind its relay, and its
     # address (the endPt it registers) stays <ip>.
     eas_pids=""
+    is_deferred() { case " $deferred " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+    # Whether $1 is a directory (no link) of uid $2 with exactly the mode string $3.
+    own_dir() {
+      l="$(ls -ldn "$1" 2>/dev/null)" || return 1
+      # shellcheck disable=SC2086  # the listing's fields
+      set -- "$2" "$3" $l
+      case "$3" in "$2"*) ;; *) return 1 ;; esac
+      [ "$5" = "$1" ]
+    }
     start_eas() {
       id=$1; ip=$2; mr=$3; av=$4; nf=$5; uid=$6; args=$7
       cfg="$D/$id.yaml"
       { printf '%s\n' "${D443A_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
         printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
         [ "$netem" != relay ] || printf 'bind_address: 127.0.0.1\n'
+        acs="$(printf '%s\n' "${D443A_AC_IDS:-}" | sed -n "s/^$id  *//p" | sed 's/  */, /g')"
+        [ -z "$acs" ] || printf 'ac_ids: [%s]\n' "$acs"
       } >"$cfg"
       chmod 0644 "$cfg"
       say "$id: starting nr-she-eas -c $cfg $args"
@@ -287,10 +312,18 @@ data:
       # uid cannot read the key (--clear-groups), so this shell opens it and the
       # EAS copies it from stdin into a 0700 directory it made itself, as it does
       # its CCA key; no other EAS uid can read it there.
+      # A deferred EAS that ran before finds its key and JWK directories: they are
+      # used again only if they are still its own uid's, with the modes it set.
       c="$C/$id"
+      mk="mkdir -m 0700 $T/d443a-key-$id && mkdir -m 0755 $T/d443a-jwk-$id"
+      if is_deferred "$id" && own_dir "$T/d443a-key-$id" "$uid" drwx------ \
+          && own_dir "$T/d443a-jwk-$id" "$uid" drwxr-xr-x; then
+        mk=true
+        say "$id: its CCA key of an earlier start is kept"
+      fi
       ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
           --clear-groups --inh-caps=-all --no-new-privs \
-          sh -c 'mkdir -m 0700 $T/d443a-key-$id && mkdir -m 0755 $T/d443a-jwk-$id \
+          sh -c '$mk \
             && mkdir -m 0700 $T/d443a-tls-$id && cat >$T/d443a-tls-$id/$id.key \
             && NEXTGCORE_NRF_TLS_CA=$c/ca.crt NEXTGCORE_NRF_TLS_CLIENT_CERT=$c/$id.crt \
                NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443a-tls-$id/$id.key exec nr-she-eas -c $cfg $args'" \
@@ -341,11 +374,15 @@ data:
     }
     # What an earlier run of EAS $1 (uid $2) left: its pid file and the key, JWK and
     # TLS directories it made as itself (only its uid may remove them from the
-    # sticky $T). Its next start makes them anew.
+    # sticky $T). Its next start makes them anew; a deferred EAS keeps its CCA key
+    # and JWK, so it can register within the EES's wait on a key the NRF trusts.
     forget() {
       rm -f "$D/$1.pid"
-      as_uid "$2" rm -rf "$T/d443a-key-$1" "$T/d443a-jwk-$1" "$T/d443a-tls-$1" \
-        || say "$1: could not remove its key, JWK and TLS directories; its next start will refuse"
+      set -- "$1" "$2" "$T/d443a-tls-$1"
+      is_deferred "$1" || set -- "$@" "$T/d443a-key-$1" "$T/d443a-jwk-$1"
+      id=$1; u=$2; shift 2
+      as_uid "$u" rm -rf "$@" \
+        || say "$id: could not remove its directories ($*); its next start will refuse"
     }
     stop_eas() {  # id uid
       if ! p="$(pid_of "$1")"; then

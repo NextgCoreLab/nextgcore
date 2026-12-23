@@ -1,0 +1,25 @@
+# The EAS sidecar's rows for demo d443b-eas-lifecycle (nextgsim#472): D443A's
+# three (../demo-d443a-edge-budget/eas.yaml has the columns) and eas-ar.
+#
+# eas-ar is `deferred`: its namespace and its relay are up from boot, its
+# nr-she-eas runs only when ecsp-standin.sh asks. Its N6 delay is not measured
+# (smf.yaml lists D443A's three endpoints).
+#
+# ac-ids: an EAS registered with no acIds matches every AC, so each EAS states
+# its own; otherwise ac-ar's discovery would find D443A's three and never miss.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443a-eas
+  namespace: nextg-demo
+data:
+  eases: |
+    eas-local 10.60.0.11 10 50 6b1d7e3c-0000-4000-8000-0000000471a1 4 65531
+    eas-regional 10.60.0.12 14 50 6b1d7e3c-0000-4000-8000-0000000471a2 6 65532
+    eas-cloud 10.60.0.13 40 200 6b1d7e3c-0000-4000-8000-0000000471a3 40 65533
+    eas-ar 10.60.0.15 10 100 6b1d7e3c-0000-4000-8000-0000000471a5 4 65529 deferred
+  ac-ids: |
+    eas-local ac-d443a
+    eas-regional ac-d443a
+    eas-cloud ac-d443a
+    eas-ar ac-ar
