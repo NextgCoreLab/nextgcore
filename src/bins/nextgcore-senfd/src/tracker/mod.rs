@@ -110,9 +110,9 @@ pub struct TrackerConfig {
     pub confirm_hits: u32,
     pub confirm_window: u32,
     /// The white-noise acceleration spectral density on each axis, m²/s³.
-    /// 0.04 is C4a2's calibration: honest replays of the story cover the
-    /// truth with the 95 % ellipsoid at 0.959; 0.05 gave 0.963, above the
-    /// plan's [0.94, 0.96]. Crossing objects swap as at 0.05 (C4a1's table).
+    /// 0.04 is C4a2's calibration. Honest replays of the story cover the truth
+    /// with the 95 % ellipsoid at 0.970, and demo D442S's turning flights at
+    /// 0.84 (2.5 m/s) and 0.93 (1.5 m/s) while they move (#2582). Crossing objects swap as at 0.05 (C4a1's table).
     pub q_accel: f64,
     /// The 1-σ velocity of a new track on each axis, m/s.
     pub sigma_v_init: f64,

@@ -222,6 +222,36 @@ fn held(estimate: &ObjectEstimate) -> ObjectEstimate {
     }
 }
 
+/// What an S-P report carries from `trackers` in `mode` at `t_ms`: every
+/// confirmed object, with the same track [`PREDICTION_MS`] later (held still
+/// in [`TrackingMode::Hold`]), in Object Id order. [`Tracking::report`] calls
+/// it under its lock, and the replay harness on its own trackers
+/// (nextgcore#2536), so the two report the same thing.
+pub(crate) fn reported(trackers: &Trackers, mode: TrackingMode, t_ms: u64) -> Vec<ReportedObject> {
+    let now = trackers.objects(t_ms);
+    if mode == TrackingMode::Hold {
+        return now
+            .into_iter()
+            .map(|estimate| ReportedObject {
+                estimate,
+                predicted: held(&estimate),
+            })
+            .collect();
+    }
+    let ahead = trackers.objects(t_ms.saturating_add(PREDICTION_MS));
+    debug_assert!(now
+        .iter()
+        .zip(&ahead)
+        .all(|(a, b)| a.object_id == b.object_id));
+    now.into_iter()
+        .zip(ahead)
+        .map(|(estimate, predicted)| ReportedObject {
+            estimate,
+            predicted,
+        })
+        .collect()
+}
+
 /// senfd's clock (ms since the epoch, `i64`) as the tracker's `u64`; a clock
 /// before the epoch reads as 0.
 pub fn clock_ms(now_ms: i64) -> u64 {
@@ -396,28 +426,7 @@ impl Tracking {
     pub fn report(&self, t_ms: u64) -> Vec<ReportedObject> {
         lock_order::assert_none_held("Tracking::report");
         let p = self.inner();
-        let now = p.trackers.objects(t_ms);
-        if self.mode == TrackingMode::Hold {
-            return now
-                .into_iter()
-                .map(|estimate| ReportedObject {
-                    estimate,
-                    predicted: held(&estimate),
-                })
-                .collect();
-        }
-        let ahead = p.trackers.objects(t_ms.saturating_add(PREDICTION_MS));
-        debug_assert!(now
-            .iter()
-            .zip(&ahead)
-            .all(|(a, b)| a.object_id == b.object_id));
-        now.into_iter()
-            .zip(ahead)
-            .map(|(estimate, predicted)| ReportedObject {
-                estimate,
-                predicted,
-            })
-            .collect()
+        reported(&p.trackers, self.mode, t_ms)
     }
 
     pub fn render_metrics(&self, out: &mut String) {

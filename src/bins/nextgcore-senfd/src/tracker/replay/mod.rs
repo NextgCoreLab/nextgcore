@@ -15,7 +15,7 @@
 //!
 //! **Each replay:**
 //! - the UE's heartbeat reaches both gNBs every second. It carries the
-//!   position rounded to whole metres ([`scene`]), which is also what S1's
+//!   position to the millimetre ([`scene`]), which is also what S1's
 //!   `sim_truth_log` writes, so it is the truth the epochs are scored
 //!   against;
 //! - each SenE reports every `report_period_ms` while it is active, with
@@ -31,6 +31,14 @@
 //! - the heartbeat and report phases and the network delays come from a
 //!   second stream on the same seed, so they differ between replays as they
 //!   would between runs.
+//!
+//! **S-P epochs** (nextgcore#2536). With [`ReplayConfig::sp_period_ms`] set,
+//! the replay also records what senfd's S-P reports would carry: every
+//! `sp_period_ms` at a phase drawn per replay from a third stream (so the
+//! other two, and every replay without S-P epochs, are unchanged), the
+//! objects [`crate::tracking::reported`] gives, each encoded by
+//! [`crate::report::object_json`] at the demo's origin, the Value the AF
+//! decodes. Live validation scores those, not the heartbeat epochs.
 
 pub mod scene;
 pub mod stage;
@@ -44,8 +52,9 @@ use rand_chacha03::ChaCha8Rng;
 use super::linalg::V3;
 use super::reorder::{ReorderBuffer, ReorderStats};
 use super::truth::ReportedEpoch;
-use super::{Report, SenE, TrackerConfig, TrackerStats};
-use crate::tracking::{Trackers, TrackingMode};
+use super::{ObjectEstimate, Report, SenE, TrackerConfig, TrackerStats};
+use crate::geo::GeoOrigin;
+use crate::tracking::{reported, Trackers, TrackingMode};
 use scene::{sim_coord, EchoSource};
 use stage::{encode, Kind, Mode, Model, Stage};
 use std::collections::HashMap;
@@ -56,6 +65,14 @@ pub const T0: u64 = 1_797_595_200_000;
 pub const STORY_MS: u64 = 130_000;
 /// The step of the replay clock, ms.
 const STEP_MS: u64 = 10;
+/// The demo's tracking origin (nextgcore
+/// `deploy/eks/overlays/demo-d442a-senf-tracking/senf.yaml`), at which S-P
+/// epochs are encoded.
+pub const ORIGIN: GeoOrigin = GeoOrigin {
+    lat_deg: 37.5665,
+    lon_deg: 126.978,
+    height_m: 0.0,
+};
 
 /// The story flight's truth `t_ms` after the UE starts.
 pub fn story_truth(t_ms: u64) -> V3 {
@@ -113,6 +130,11 @@ pub struct ReplayConfig {
     /// How senfd tracks (the demo's arms, C4b3), through the same
     /// [`crate::tracking::Trackers`] senfd runs.
     pub tracking: TrackingMode,
+    /// Record S-P epochs every this many ms (nextgcore#2536); `None` records
+    /// none and leaves the replay exactly as it was.
+    pub sp_period_ms: Option<u64>,
+    /// The flight: the drone's position `t_ms` after the UE starts.
+    pub truth: fn(u64) -> V3,
 }
 
 impl ReplayConfig {
@@ -125,6 +147,8 @@ impl ReplayConfig {
             duration_ms: STORY_MS,
             report_period_ms: 1_000,
             tracking: TrackingMode::Honest,
+            sp_period_ms: None,
+            truth: story_truth,
         }
     }
 
@@ -136,6 +160,29 @@ impl ReplayConfig {
             ..Self::story()
         }
     }
+
+    /// [`Self::story_live`] as a live run scores it (nextgcore#2536): `run_ms`
+    /// long, gnb-east active to the end, and an S-P epoch every second, the
+    /// period the demo's AF subscribes (`af.yaml` `--period-ms 1000`).
+    pub fn story_run(run_ms: u64) -> Self {
+        let mut cfg = Self {
+            duration_ms: run_ms,
+            sp_period_ms: Some(1_000),
+            ..Self::story_live()
+        };
+        for s in cfg.senes.iter_mut().filter(|s| s.sene.id == "gnb-east") {
+            s.active_ms.1 = run_ms;
+        }
+        cfg
+    }
+}
+
+/// One S-P epoch: its time, and each object as the report carries it (the
+/// Value the Notify body serialises) with the estimate it came from.
+#[derive(Debug, Clone)]
+pub struct SpEpoch {
+    pub t_ms: u64,
+    pub objects: Vec<(serde_json::Value, ObjectEstimate)>,
 }
 
 /// A replay's output.
@@ -147,6 +194,8 @@ pub struct ReplayResult {
     /// Every update of a confirmed track: its Object Id and what made the
     /// detection it took (the stage's kind, which never reaches the tracker).
     pub updates: Vec<(u64, Kind)>,
+    /// The S-P epochs, if [`ReplayConfig::sp_period_ms`] is set.
+    pub sp: Vec<SpEpoch>,
 }
 
 /// One replay of `cfg` with `seed`.
@@ -174,13 +223,19 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut epochs = Vec::new();
     let mut report_kinds: HashMap<(usize, u64), Vec<Kind>> = HashMap::new();
     let mut updates = Vec::new();
+    let mut sp = Vec::new();
+    // Its own stream: a draw from `timing` would move every later delay.
+    let sp_phase = cfg.sp_period_ms.map(|p| {
+        let mut r = ChaCha8Rng::seed_from_u64(seed ^ 0x7370_7265_706f_7274); // "spreport"
+        r.gen_range(0..p.div_ceil(STEP_MS).max(1)) * STEP_MS
+    });
 
     let mut t = 0u64;
     while t <= cfg.duration_ms {
         let now = T0 + t;
         let heartbeat = t % 1000 == hb_phase;
         if heartbeat {
-            let p = sim_coord(&story_truth(t));
+            let p = sim_coord(&(cfg.truth)(t));
             for src in &mut sources {
                 src.echo(now, p);
             }
@@ -232,8 +287,19 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
             epochs.push(ReportedEpoch {
                 t_ms: now,
                 objects: tracker.objects(now),
-                truth: Some(sim_coord(&story_truth(t))),
+                truth: Some(sim_coord(&(cfg.truth)(t))),
             });
+        }
+        if let (Some(p), Some(ph)) = (cfg.sp_period_ms, sp_phase) {
+            if t % p == ph {
+                sp.push(SpEpoch {
+                    t_ms: now,
+                    objects: reported(&tracker, cfg.tracking, now)
+                        .iter()
+                        .map(|o| (crate::report::object_json(ORIGIN, o), o.estimate))
+                        .collect(),
+                });
+            }
         }
         t += STEP_MS;
     }
@@ -242,5 +308,6 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
         tracker: tracker.stats(),
         reorder: buf.stats(),
         updates,
+        sp,
     }
 }

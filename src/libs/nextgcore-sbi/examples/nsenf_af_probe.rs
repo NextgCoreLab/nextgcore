@@ -125,13 +125,14 @@ const EXIT_NO_TERMINATION: i32 = 5;
 // ---------------------------------------------------------------------------
 
 /// One line of the UE's `sim_truth_log` (nextgsim#469 S1, `sim_truth.rs`):
-/// `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`, whole metres.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`, metres, with decimals
+/// when the position is between whole ones (nextgcore#2582).
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct TruthPoint {
     t_ms: u64,
-    x: i64,
-    y: i64,
-    z: i64,
+    x: f64,
+    y: f64,
+    z: f64,
 }
 
 /// Parse one complete truth line; `None` for anything else.
@@ -139,9 +140,9 @@ fn parse_truth_line(line: &str) -> Option<TruthPoint> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     Some(TruthPoint {
         t_ms: v.get("t_ms")?.as_u64()?,
-        x: v.get("x")?.as_i64()?,
-        y: v.get("y")?.as_i64()?,
-        z: v.get("z")?.as_i64()?,
+        x: v.get("x")?.as_f64()?,
+        y: v.get("y")?.as_f64()?,
+        z: v.get("z")?.as_f64()?,
     })
 }
 
@@ -159,11 +160,11 @@ fn parse_truth_line(line: &str) -> Option<TruthPoint> {
 /// `offset_e_m` is the `--truth-offset-m` control (nextgsim#451 §7.6): every
 /// point moves that many metres east, so the validation verdict must FAIL
 /// while the track, which never sees the truth, stays the same. Without it the
-/// point goes out unchanged, in whole metres.
+/// point goes out unchanged.
 fn truth_enu(p: &TruthPoint, offset_e_m: Option<f64>) -> Value {
     match offset_e_m {
         None => json!({"e": p.x, "n": p.y, "u": p.z}),
-        Some(m) => json!({"e": p.x as f64 + m, "n": p.y, "u": p.z}),
+        Some(m) => json!({"e": p.x + m, "n": p.y, "u": p.z}),
     }
 }
 
@@ -1686,22 +1687,33 @@ mod tests {
     }
 
     #[test]
-    fn a_truth_line_is_whole_metres_and_epoch_ms() {
+    fn a_truth_line_is_metres_and_epoch_ms() {
         assert_eq!(
             parse_truth_line(r#"{"t_ms":1797600000123,"x":15,"y":-2,"z":30}"#),
             Some(TruthPoint {
                 t_ms: 1_797_600_000_123,
-                x: 15,
-                y: -2,
-                z: 30
+                x: 15.0,
+                y: -2.0,
+                z: 30.0
             })
+        );
+        assert_eq!(
+            parse_truth_line(r#"{"t_ms":7,"x":48.25,"y":-14.5,"z":40}"#),
+            Some(TruthPoint {
+                t_ms: 7,
+                x: 48.25,
+                y: -14.5,
+                z: 40.0
+            }),
+            "between whole metres"
         );
         for bad in [
             "",
             "{",
             r#"{"t_ms":1,"x":1,"y":2}"#,
             r#"{"t_ms":-1,"x":1,"y":2,"z":3}"#,
-            r#"{"t_ms":1,"x":1.5,"y":2,"z":3}"#,
+            r#"{"t_ms":1,"x":"1.5","y":2,"z":3}"#,
+            r#"{"t_ms":1.5,"x":1,"y":2,"z":3}"#,
             r#"[1,2,3]"#,
         ] {
             assert_eq!(parse_truth_line(bad), None, "{bad}");
@@ -1713,14 +1725,17 @@ mod tests {
     fn the_truth_maps_onto_enu_unchanged() {
         let p = TruthPoint {
             t_ms: 7,
-            x: 15,
-            y: -2,
-            z: 30,
+            x: 15.0,
+            y: -2.0,
+            z: 30.0,
         };
-        assert_eq!(truth_enu(&p, None), json!({"e": 15, "n": -2, "u": 30}));
+        assert_eq!(
+            truth_enu(&p, None),
+            json!({"e": 15.0, "n": -2.0, "u": 30.0})
+        );
         assert_eq!(
             assistance_body(&[p], None),
-            json!({"truth": [{"tMs": 7, "positionEnuM": {"e": 15, "n": -2, "u": 30}}]})
+            json!({"truth": [{"tMs": 7, "positionEnuM": {"e": 15.0, "n": -2.0, "u": 30.0}}]})
         );
         assert_eq!(
             assistance_path("ab"),
@@ -1747,32 +1762,30 @@ mod tests {
         let pts = [
             TruthPoint {
                 t_ms: 7,
-                x: 15,
-                y: -2,
-                z: 30,
+                x: 15.0,
+                y: -2.0,
+                z: 30.0,
             },
             TruthPoint {
                 t_ms: 8,
-                x: 16,
-                y: -2,
-                z: 30,
+                x: 16.0,
+                y: -2.0,
+                z: 30.0,
             },
         ];
         assert_eq!(
             assistance_body(&pts, Some(15.0)),
             json!({"truth": [
-                {"tMs": 7, "positionEnuM": {"e": 30.0, "n": -2, "u": 30}},
-                {"tMs": 8, "positionEnuM": {"e": 31.0, "n": -2, "u": 30}},
+                {"tMs": 7, "positionEnuM": {"e": 30.0, "n": -2.0, "u": 30.0}},
+                {"tMs": 8, "positionEnuM": {"e": 31.0, "n": -2.0, "u": 30.0}},
             ]})
         );
         assert_eq!(
             truth_enu(&pts[0], Some(-2.5)),
-            json!({"e": 12.5, "n": -2, "u": 30})
+            json!({"e": 12.5, "n": -2.0, "u": 30.0})
         );
-        // Without the offset the metres stay whole numbers on the wire.
         let plain = assistance_body(&pts, None);
-        assert!(plain["truth"][1]["positionEnuM"]["e"].is_i64(), "{plain}");
-        assert_eq!(plain["truth"][1]["positionEnuM"]["e"], 16);
+        assert_eq!(plain["truth"][1]["positionEnuM"]["e"], 16.0);
     }
 
     #[test]
@@ -2486,7 +2499,7 @@ mod tests {
         let run = tokio::spawn(run(cfg, listener, stop));
         until("both subscriptions", || subscribed(&dir) == 2).await;
 
-        let line = |t: u64, x: i64| format!("{{\"t_ms\":{t},\"x\":{x},\"y\":0,\"z\":30}}\n");
+        let line = |t: u64, x: f64| format!("{{\"t_ms\":{t},\"x\":{x},\"y\":0,\"z\":30}}\n");
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2496,26 +2509,26 @@ mod tests {
         write!(
             f,
             "{}not json\n{}{}{{\"t_ms\":1200,",
-            line(1000, 1),
-            line(1100, 2),
-            line(1050, 9)
+            line(1000, 1.0),
+            line(1100, 2.25),
+            line(1050, 9.0)
         )
         .unwrap();
         f.flush().unwrap();
         until("batch 1", || senf.count("POST", "/assistance") == 1).await;
         // Batch 2 (500, dropped): the partial line completed, and 1300.
-        write!(f, "\"x\":3,\"y\":0,\"z\":30}}\n{}", line(1300, 4)).unwrap();
+        write!(f, "\"x\":3,\"y\":0,\"z\":30}}\n{}", line(1300, 4.0)).unwrap();
         f.flush().unwrap();
         until("batch 2", || senf.count("POST", "/assistance") == 2).await;
         // Batch 3 (204): 1400. The dropped points are not sent again.
-        write!(f, "{}", line(1400, 5)).unwrap();
+        write!(f, "{}", line(1400, 5.0)).unwrap();
         f.flush().unwrap();
         until("batch 3", || senf.count("POST", "/assistance") == 3).await;
 
         let p = correlation(&senf, "PERIODIC");
         let end = json!({"notificationCorrelationId": p, "terminationCause": "SENSING_TIME_WINDOW_ENDED"});
         assert_eq!(notify(port, "/s-p", &end.to_string()).await, 204);
-        write!(f, "{}", line(1500, 6)).unwrap();
+        write!(f, "{}", line(1500, 6.0)).unwrap();
         f.flush().unwrap();
         tokio::time::sleep(ASSISTANCE_PERIOD * 2).await;
 
@@ -2542,7 +2555,7 @@ mod tests {
         assert_eq!(times, [vec![1000, 1100], vec![1200, 1300], vec![1400]]);
         assert_eq!(
             posts[0].body["truth"][1]["positionEnuM"],
-            json!({"e": 2, "n": 0, "u": 30})
+            json!({"e": 2.25, "n": 0.0, "u": 30.0})
         );
 
         let actions = lines(&dir, "af.jsonl");
