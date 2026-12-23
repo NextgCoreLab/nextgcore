@@ -1,0 +1,96 @@
+{
+ "validityPeriod": 3600,
+ "nfInstances": [
+  {
+   "nfInstanceId": "d445e000-0482-4000-8000-00000000a001",
+   "nfType": "NWDAF",
+   "nfStatus": "REGISTERED",
+   "nwdafInfo": {
+    "eventIds": [
+     "NF_LOAD"
+    ],
+    "nwdafEvents": [
+     "NF_LOAD"
+    ]
+   }
+  },
+  {
+   "nfInstanceId": "d445e000-0482-4000-8000-00000000c001",
+   "nfType": "NWDAF",
+   "nfStatus": "REGISTERED",
+   "nwdafInfo": {
+    "eventIds": [
+     "NF_LOAD"
+    ],
+    "mlAnalyticsList": [
+     {
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     },
+     {
+      "flCapabilityType": "FL_CLIENT",
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     }
+    ],
+    "nwdafEvents": [
+     "NF_LOAD"
+    ]
+   }
+  },
+  {
+   "nfInstanceId": "d445e000-0482-4000-8000-00000000c002",
+   "nfType": "NWDAF",
+   "nfStatus": "REGISTERED",
+   "nwdafInfo": {
+    "eventIds": [
+     "NF_LOAD"
+    ],
+    "mlAnalyticsList": [
+     {
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     },
+     {
+      "flCapabilityType": "FL_CLIENT",
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     }
+    ],
+    "nwdafEvents": [
+     "NF_LOAD"
+    ]
+   }
+  },
+  {
+   "nfInstanceId": "d445e000-0482-4000-8000-00000000f001",
+   "nfType": "NWDAF",
+   "nfStatus": "REGISTERED",
+   "nwdafInfo": {
+    "eventIds": [
+     "NF_LOAD"
+    ],
+    "mlAnalyticsList": [
+     {
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     },
+     {
+      "flCapabilityType": "FL_SERVER",
+      "mlAnalyticsIds": [
+       "NF_LOAD"
+      ]
+     }
+    ],
+    "nwdafEvents": [
+     "NF_LOAD"
+    ]
+   }
+  }
+ ]
+}

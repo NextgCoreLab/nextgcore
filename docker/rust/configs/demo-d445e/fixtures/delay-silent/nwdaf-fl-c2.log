@@ -1,0 +1,27 @@
+2026-12-23T21:03:18.430851000Z [2026-12-23T21:03:18.403Z WARN  nextgcore_demo] DEMO MODE ACTIVE: d445e-nwdaf-hfl=federated
+2026-12-23T21:03:18.430868000Z [2026-12-23T21:03:18.403Z INFO  nextgcore_nwdafd::fl] [demo:d445e-nwdaf-hfl] fl configured capability=FL_CLIENT analytics=NF_LOAD
+2026-12-23T21:03:18.430876000Z [2026-12-23T21:03:18.404Z INFO  nextgcore_nwdafd::fl::demo] [demo:d445e-nwdaf-hfl] hfl local_only mse=0.003663 own_mse=0.002318 shard=2 samples=200
+2026-12-23T21:03:18.430919000Z [2026-12-23T21:03:18.404Z INFO  nextgcore_nwdafd::context] MLModelProvision: model v1 published sha256=335f9636618d6577c50e2538c294a6716ac20169af37929050f016407495fa23 (231 bytes)
+2026-12-23T21:03:27.357382000Z [2026-12-23T21:03:27.357Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training subscribed sub=50592dfcb6f744a2aaf67a0a5cef198a event=NF_LOAD round=1 max_res_s=10
+2026-12-23T21:03:27.357699000Z [2026-12-23T21:03:27.357Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=1 samples=200 loss=0.0023123271544070703
+2026-12-23T21:03:28.373009000Z [2026-12-23T21:03:28.372Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=2
+2026-12-23T21:03:28.373331000Z [2026-12-23T21:03:28.373Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=2 samples=200 loss=0.002240868758170682
+2026-12-23T21:03:29.383361000Z [2026-12-23T21:03:29.383Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=3
+2026-12-23T21:03:29.383464000Z [2026-12-23T21:03:29.383Z INFO  nextgcore_nwdafd::fl::demo] [demo:d445e-nwdaf-hfl] hfl delay injected round=3 secs=20 silent=true
+2026-12-23T21:03:40.391560000Z [2026-12-23T21:03:40.391Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training skipped sub=50592dfcb6f744a2aaf67a0a5cef198a round=3
+2026-12-23T21:03:41.400282000Z [2026-12-23T21:03:41.400Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=4
+2026-12-23T21:03:41.400602000Z [2026-12-23T21:03:41.400Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=4 samples=200 loss=0.002198971705405431
+2026-12-23T21:03:42.409917000Z [2026-12-23T21:03:42.409Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=5
+2026-12-23T21:03:42.410217000Z [2026-12-23T21:03:42.410Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=5 samples=200 loss=0.002184896217506133
+2026-12-23T21:03:43.420304000Z [2026-12-23T21:03:43.420Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=6
+2026-12-23T21:03:43.420549000Z [2026-12-23T21:03:43.420Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=6 samples=200 loss=0.0021726799027959685
+2026-12-23T21:03:44.430401000Z [2026-12-23T21:03:44.430Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=7
+2026-12-23T21:03:44.430759000Z [2026-12-23T21:03:44.430Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=7 samples=200 loss=0.00216352941809006
+2026-12-23T21:03:45.439527000Z [2026-12-23T21:03:45.439Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=8
+2026-12-23T21:03:45.439841000Z [2026-12-23T21:03:45.439Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=8 samples=200 loss=0.002157282672455816
+2026-12-23T21:03:46.449385000Z [2026-12-23T21:03:46.449Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=9
+2026-12-23T21:03:46.449723000Z [2026-12-23T21:03:46.449Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=9 samples=200 loss=0.0021534155900788557
+2026-12-23T21:03:47.473380000Z [2026-12-23T21:03:47.473Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training update sub=50592dfcb6f744a2aaf67a0a5cef198a round=10
+2026-12-23T21:03:47.473863000Z [2026-12-23T21:03:47.473Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl local trained sub=50592dfcb6f744a2aaf67a0a5cef198a round=10 samples=200 loss=0.0021513946955589087
+2026-12-23T21:03:47.483042000Z [2026-12-23T21:03:47.482Z INFO  nextgcore_nwdafd::fl::client] [demo:d445e-nwdaf-hfl] hfl training ended sub=50592dfcb6f744a2aaf67a0a5cef198a cause=FL_FINISHED
+2026-12-23T21:03:47.483178000Z [2026-12-23T21:03:47.483Z INFO  nextgcore_nwdafd::fl::demo] [demo:d445e-nwdaf-hfl] hfl own_regime local_only_mse=0.002318 fed_mse=0.002934 shard=2

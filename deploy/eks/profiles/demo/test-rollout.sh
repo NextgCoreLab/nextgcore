@@ -7,6 +7,7 @@
 #   d445a-fl-t8         nef and the member UEs ue-2..ue-5 are waited on
 #   d441e-model-retrain nwdaf-mtlf and nwdaf-anlf are waited on, and no
 #                       Deployment named after the nwdaf image is
+#   d445e-nwdaf-hfl     the FL server and both clients are waited on
 #   a failing rollout   warns, and profile_rollout still returns 0
 #   no render           warns, and only the 5G waits run
 #   a partial render    (OpenShift's p1, #2561) no wait on what it lacks; one
@@ -46,7 +47,7 @@ run() {
 }
 waited() { grep -qx "rollout status deployment/$1 -n nextg-demo --timeout=300s" "${T}/log"; }
 
-for o in demo-d445a-fl-t8 demo-d441e-model-retrain; do
+for o in demo-d445a-fl-t8 demo-d441e-model-retrain demo-d445e-nwdaf-hfl; do
   "${REAL_KUBECTL}" kustomize "${EKS}/overlays/${o}" >"${T}/${o}.yaml" \
     || { nok "render ${o}"; continue; }
 done
@@ -66,6 +67,12 @@ for d in nwdaf-mtlf nwdaf-anlf; do
 done
 waited nwdaf && nok "d441e: waits on a Deployment named after the nwdaf image" \
   || ok "d441e: no wait on the nonexistent nwdaf Deployment"
+
+run demo-d445e-nwdaf-hfl "${T}/demo-d445e-nwdaf-hfl.yaml"; rc=$?
+[[ ${rc} == 0 ]] && ok "d445e: profile_rollout returns 0" || nok "d445e: rc ${rc}: $(cat "${T}/out")"
+for d in nwdaf-fl-server nwdaf-fl-c1 nwdaf-fl-c2; do
+  waited "${d}" && ok "d445e: waits on ${d}" || nok "d445e: no wait on ${d}"
+done
 
 run demo-d445a-fl-t8 "${T}/demo-d445a-fl-t8.yaml" nef; rc=$?
 [[ ${rc} == 0 ]] && grep -q '^\[warn\] nef not ready' "${T}/out" \

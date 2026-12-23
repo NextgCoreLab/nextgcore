@@ -305,6 +305,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **D445E, federated learning among NWDAFs: the Kubernetes overlay** (NextgCoreLab/nextgsim#482,
+  part P6). `deploy/eks/overlays/demo-d445e-nwdaf-hfl/` runs the FL server, two FL clients and the
+  model's consumer over the demo base, the same on EKS, kind and OpenShift. `k8s/demo-check.sh
+  d445e-nwdaf-hfl federated|local-only|off` runs an arm; `DEMO_VARIANT=delay-notified`,
+  `delay-silent` or `c2-no-fl` changes client 2 in a federated run. The four NWDAFs take bearer
+  tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
+  never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
+  a cluster.
 - **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
   (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
   run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and
