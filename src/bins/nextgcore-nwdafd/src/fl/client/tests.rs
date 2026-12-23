@@ -151,7 +151,7 @@ fn sub_body(notif: &str) -> Value {
         "mLEventSubscs": [{
             "mLEvent": "NF_LOAD",
             "mLEventFilter": {},
-            "modelInterInfo": { "vendorList": ["nextg"] }
+            "modelInterInfo": "nextg"
         }],
         "mLModelInfos": [{ "event": "NF_LOAD", "mlFile": ml_file(&[0.5, 0.25]) }],
         "mLTrainRepInfo": { "maxResTime": 10 },
@@ -399,7 +399,7 @@ async fn untrained_events_are_reported_and_none_is_500() {
     b["mLEventSubscs"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"mLEvent": "UE_MOBILITY", "mLEventFilter": {}, "modelInterInfo": {}}));
+        .push(json!({"mLEvent": "UE_MOBILITY", "mLEventFilter": {}, "modelInterInfo": "nextg"}));
     let r = call(&c, req("POST", BASE, Some(&b), Some(OWNER)));
     assert_eq!(r.status, 201);
     assert_eq!(
@@ -407,7 +407,7 @@ async fn untrained_events_are_reported_and_none_is_500() {
         json!([{ "mLTrainEvent": "UE_MOBILITY", "failureCodeTrain": UNAVAILABLE_ML_MODEL_TRAIN }])
     );
     b["mLEventSubscs"] =
-        json!([{"mLEvent": "UE_MOBILITY", "mLEventFilter": {}, "modelInterInfo": {}}]);
+        json!([{"mLEvent": "UE_MOBILITY", "mLEventFilter": {}, "modelInterInfo": "nextg"}]);
     let r = call(&c, req("POST", BASE, Some(&b), Some(OWNER)));
     assert_eq!(r.status, 500);
     assert_eq!(json_of(&r)["cause"], UNAVAILABLE_FOR_ALL_EVENTS);
@@ -729,8 +729,9 @@ async fn a_slow_round_sends_one_delay_event_before_the_max_response_time() {
         t0.elapsed() < Duration::from_millis(1_000),
         "before maxResTime"
     );
-    assert_eq!(got[0]["delayEventNotif"]["delayCause"], "NEED_MORE_TIME");
-    assert_eq!(got[0]["delayEventNotif"]["expCompTime"], 1);
+    let delay = &got[0]["delayEventNotif"];
+    assert_eq!(delay["delayCause"], "NEED_MORE_TIME", "{got:?}");
+    assert_eq!(delay["expCompTime"], 1);
     let got = sink.wait_for(2, Duration::from_secs(5)).await;
     assert_eq!(got.len(), 2);
     assert_eq!(models_of(&got[1]).len(), 1);
@@ -942,18 +943,37 @@ async fn unknown_paths_and_methods() {
 
 // ── Notify ──
 
-/// A 5xx is tried NOTIFY_TRIES times, a 4xx once; the subscription is kept.
+/// A 5xx is tried NOTIFY_TRIES times and a 4xx once. The subscription is kept,
+/// but for a server that no longer holds it: 404, or its OAuth2 gate's 401.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_notify_is_retried_on_5xx_only() {
-    for (status, tries) in [(500u16, NOTIFY_TRIES), (404, 1)] {
+    for (status, tries, kept) in [
+        (500u16, NOTIFY_TRIES, true),
+        (400, 1, true),
+        (404, 1, false),
+        (401, 1, false),
+    ] {
         let sink = Sink::start().await;
         sink.status.store(status, Ordering::SeqCst);
         let c = client_with(Stub::new());
         let id = create_ok(&c, &sub_body(&sink.uri()));
         tokio::time::sleep(Duration::from_millis(2_200)).await;
         assert_eq!(sink.bodies().len(), tries, "{status}");
-        assert_eq!(c.round_of(&id), Some((1, false)), "{status}: kept");
+        let want = kept.then_some((1, false));
+        assert_eq!(c.round_of(&id), want, "{status}: kept={kept}");
     }
+}
+
+/// `modelInterInfo` is a string (TS 29.520 Table 5.4.6.2.3-1): an object is 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_model_inter_info_is_400() {
+    let c = client_with(Stub::new());
+    let mut b = sub_body("http://127.0.0.1:9/x");
+    b["mLEventSubscs"][0]["modelInterInfo"] = json!({ "vendorList": ["nextg"] });
+    let r = call(&c, req("POST", BASE, Some(&b), Some(OWNER)));
+    assert_eq!(r.status, 400);
+    let why = &json_of(&r)["invalidParams"][0]["param"];
+    assert_eq!(why, "mLEventSubscs[0].modelInterInfo");
 }
 
 // ── The notifUri is never logged ──

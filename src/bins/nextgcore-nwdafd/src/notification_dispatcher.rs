@@ -727,6 +727,17 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
     if !role.serves_mtlf() {
         return;
     }
+    // nextgsim#482: one sender at a time while an FL server runs, and which FL
+    // events are held is read before the active model (`Server::gate`).
+    #[cfg(feature = "hfl")]
+    let fl = ctx.read().ok().and_then(|guard| guard.fl_server());
+    #[cfg(feature = "hfl")]
+    let _one_sender = match &fl {
+        Some(server) => Some(server.dispatching().await),
+        None => None,
+    };
+    #[cfg(feature = "hfl")]
+    let gate = fl.as_ref().map(|server| server.gate());
     // The model URL must resolve back to this NF, and is only emitted when the
     // active predictor is actually exportable (issue #109). Both are read once
     // here, under the same guard as the pending list, rather than per
@@ -746,6 +757,12 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
             log::error!("dispatch_ml_prov_notifications: failed to read context: {e}");
             return;
         }
+    };
+
+    #[cfg(feature = "hfl")]
+    let pending = match (&fl, &gate) {
+        (Some(server), Some(gate)) => server.without_held(gate, pending),
+        _ => pending,
     };
 
     for sub in &pending {
@@ -825,7 +842,7 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
 /// application error. Every 404 is therefore terminal: the target resource, the
 /// callback, does not exist (§5.2.7.2, `29500-j70.txt:4596-4597`). Transport
 /// errors, 5xx and every other 4xx are retried.
-fn notify_says_subscription_gone(resp: &nextgcore_sbi::message::SbiResponse) -> bool {
+pub(crate) fn notify_says_subscription_gone(resp: &nextgcore_sbi::message::SbiResponse) -> bool {
     match resp.status {
         404 => true,
         400 => resp

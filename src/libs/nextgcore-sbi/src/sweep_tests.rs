@@ -698,6 +698,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     // and a lane's sender only ever POSTs to that subscription's AF; a dead AF
     // holds back its own lane only, each POST bounded by a 2 s timeout.
     ("nextgcore-senfd/src/notify.rs", "drain", 1, ONE_PEER),
+    // nextgsim#482: at most 3 time-boxed tries to end one FL client's
+    // subscription; the clients of a run (16 at most) are asked all at once.
+    (
+        "nextgcore-nwdafd/src/fl/server.rs",
+        "unsubscribe",
+        1,
+        ONE_PEER,
+    ),
 ];
 
 /// The words that name a pass over peers.

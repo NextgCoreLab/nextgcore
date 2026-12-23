@@ -438,6 +438,13 @@ pub const FEATURE_MODEL_PROVISION_EXT: u32 = 4;
 /// `SupportedFeatures` string: feature 4 only.
 pub const MLMODELPROVISION_SUPPORTED_FEATURES: &str = "8";
 
+/// TS 29.520 Table 5.4.8-1 feature 1, `FederatedLearning`.
+pub const FEATURE_FEDERATED_LEARNING: u32 = 1;
+
+/// [`MLMODELPROVISION_SUPPORTED_FEATURES`] plus FederatedLearning: what an
+/// NWDAF supports while it runs an FL server (nextgsim#482).
+pub const MLMODELPROVISION_FL_FEATURES: &str = "9";
+
 /// The TS 29.500 §6.6.2 negotiation: the features both the consumer's
 /// `suppFeats` and [`MLMODELPROVISION_SUPPORTED_FEATURES`] name, as a
 /// `SupportedFeatures` string (TS 29.571 Table 5.2.2-1: hex, the last character
@@ -446,12 +453,20 @@ pub const MLMODELPROVISION_SUPPORTED_FEATURES: &str = "8";
 /// # Errors
 /// A string that is empty or not hexadecimal.
 pub fn negotiate_supp_feats(client: &str) -> Result<String, String> {
+    negotiate_supp_feats_with(client, MLMODELPROVISION_SUPPORTED_FEATURES)
+}
+
+/// [`negotiate_supp_feats`] against `supported` (features 1-4, one hex digit).
+///
+/// # Errors
+/// A string that is empty or not hexadecimal.
+pub fn negotiate_supp_feats_with(client: &str, supported: &str) -> Result<String, String> {
     if client.is_empty() || !client.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "suppFeats {client:?} is not a SupportedFeatures hex string"
         ));
     }
-    let ours = u8::from_str_radix(MLMODELPROVISION_SUPPORTED_FEATURES, 16).unwrap_or(0);
+    let ours = u8::from_str_radix(supported, 16).unwrap_or(0);
     let theirs_low = client
         .chars()
         .last()
@@ -496,6 +511,8 @@ pub struct ParsedMlProvSubsc {
     pub supp_feats: Option<String>,
     /// Accuracy thresholds, kept only when ModelProvisionExt is negotiated.
     pub accuracy_thresholds: Vec<EventAccuracyThreshold>,
+    /// The first `mlEvRepCon.modelMetric`, kept only with FederatedLearning.
+    pub model_metric: Option<String>,
 }
 
 /// Parse a TS 29.520 `NwdafMLModelProvSubsc` JSON body.
@@ -504,6 +521,17 @@ pub struct ParsedMlProvSubsc {
 /// maps each `mLEvent` token onto an [`AnalyticsId`]. Returns a human-readable
 /// error string (used as the 400 `ProblemDetails` detail) on any violation.
 pub fn parse_ml_model_prov_subsc(body: &Value) -> Result<ParsedMlProvSubsc, String> {
+    parse_ml_model_prov_subsc_with(body, MLMODELPROVISION_SUPPORTED_FEATURES)
+}
+
+/// [`parse_ml_model_prov_subsc`] for a producer supporting `supported`.
+///
+/// # Errors
+/// As [`parse_ml_model_prov_subsc`].
+pub fn parse_ml_model_prov_subsc_with(
+    body: &Value,
+    supported: &str,
+) -> Result<ParsedMlProvSubsc, String> {
     let notif_uri = match body.get("notifUri").and_then(|v| v.as_str()) {
         Some(u) if !u.is_empty() => u.to_string(),
         _ => return Err("notifUri is a mandatory IE".to_string()),
@@ -534,15 +562,15 @@ pub fn parse_ml_model_prov_subsc(body: &Value) -> Result<ParsedMlProvSubsc, Stri
 
     let supp_feats = match body.get("suppFeats") {
         None => None,
-        Some(Value::String(s)) => Some(negotiate_supp_feats(s)?),
+        Some(Value::String(s)) => Some(negotiate_supp_feats_with(s, supported)?),
         Some(_) => return Err("suppFeats must be a SupportedFeatures string".to_string()),
     };
-    let ext = supp_feats
-        .as_deref()
-        .is_some_and(|f| supp_feats_has(f, FEATURE_MODEL_PROVISION_EXT));
+    let has = |n: u32| supp_feats.as_deref().is_some_and(|f| supp_feats_has(f, n));
+    let fl = has(FEATURE_FEDERATED_LEARNING);
+    let ext = has(FEATURE_MODEL_PROVISION_EXT) || fl;
 
-    // MLRepEventCondition is a ModelProvisionExt data type (Table 5.4.6.1-1):
-    // without the feature it is ignored, as TS 29.500 §6.6.2 has a producer do
+    // MLRepEventCondition is a ModelProvisionExt and a FederatedLearning data
+    // type (Table 5.4.6.1-1): without either feature it is ignored, as TS 29.500 §6.6.2 has a producer do
     // with attributes of an unsupported feature.
     let mut accuracy_thresholds = Vec::new();
     if ext {
@@ -572,12 +600,20 @@ pub fn parse_ml_model_prov_subsc(body: &Value) -> Result<ParsedMlProvSubsc, Stri
         }
     }
 
+    let model_metric = event_subs
+        .iter()
+        .filter(|_| fl)
+        .find_map(|es| es.get("mlEvRepCon")?.get("modelMetric")?.as_str())
+        .filter(|m| ["ACCURACY", "MSE", "RMSE", "MAE", "MAPE"].contains(m))
+        .map(String::from);
+
     Ok(ParsedMlProvSubsc {
         notif_uri,
         notif_corr_id,
         ml_events,
         supp_feats,
         accuracy_thresholds,
+        model_metric,
     })
 }
 
@@ -631,6 +667,9 @@ pub fn ml_prov_subsc_json(sub: &MlProvSubscription) -> Value {
                 let mut es = json!({ "mLEvent": e.as_str() });
                 if let Some(t) = sub.accuracy_thresholds.iter().find(|t| t.event == *e) {
                     es["mlEvRepCon"] = json!({ "mlAccuracyThreshold": t.threshold });
+                }
+                if let Some(m) = &sub.model_metric {
+                    es["mlEvRepCon"]["modelMetric"] = json!(m);
                 }
                 es
             })
@@ -980,6 +1019,35 @@ mod tests {
             b["suppFeats"] = json!(f);
         }
         b
+    }
+
+    /// nextgsim#482: `modelMetric` is kept and answered only by a producer that
+    /// supports FederatedLearning and only when it is negotiated; an unknown
+    /// value is dropped. Any other producer answers as before.
+    #[test]
+    fn the_model_metric_needs_federated_learning() {
+        let cond = json!({ "modelMetric": "MSE" });
+        for (offered, supported, metric, feats) in [
+            (Some("1"), MLMODELPROVISION_FL_FEATURES, Some("MSE"), "1"),
+            (Some("9"), MLMODELPROVISION_FL_FEATURES, Some("MSE"), "9"),
+            (Some("8"), MLMODELPROVISION_FL_FEATURES, None, "8"),
+            (Some("9"), MLMODELPROVISION_SUPPORTED_FEATURES, None, "8"),
+        ] {
+            let body = subsc(offered, cond.clone());
+            let p = parse_ml_model_prov_subsc_with(&body, supported).unwrap();
+            assert_eq!(p.model_metric.as_deref(), metric, "{offered:?} {supported}");
+            assert_eq!(p.supp_feats.as_deref(), Some(feats));
+            let sub = crate::context::MlProvSubscription::from_parsed("s".into(), p);
+            let answer = ml_prov_subsc_json(&sub);
+            let echoed = &answer["mLEventSubscs"][0]["mlEvRepCon"]["modelMetric"];
+            assert_eq!(echoed.as_str(), metric);
+            // A snapshot of a subscription without a metric is as before.
+            let stored = serde_json::to_value(&sub).unwrap();
+            assert_eq!(stored.get("model_metric").is_some(), metric.is_some());
+        }
+        let odd = subsc(Some("9"), json!({ "modelMetric": "LUCK" }));
+        let p = parse_ml_model_prov_subsc_with(&odd, MLMODELPROVISION_FL_FEATURES).unwrap();
+        assert_eq!(p.model_metric, None);
     }
 
     /// `mlAccuracyThreshold` is kept only with ModelProvisionExt, and checked.

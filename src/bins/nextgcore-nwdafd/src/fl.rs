@@ -14,11 +14,12 @@
 //!
 //! The live registration carries the profile additions only for what this NWDAF
 //! serves ([`live_advert`](crate::fl::live_advert), issue #109): an FL client
-//! with a trainer ([`client`](crate::fl::client)). A server is not advertised until its engine is
-//! served, and a client without local training data not at all.
+//! with a trainer ([`client`](crate::fl::client)), and an FL server that runs
+//! ([`server`](crate::fl::server)), which needs a global model.
 use std::sync::OnceLock;
 
 pub mod client;
+pub mod server;
 
 use serde_json::{json, Value};
 
@@ -375,14 +376,17 @@ pub fn installed() -> &'static Plan {
 ///
 /// - an FL client, only with a trainer installed (`trainer_installed`): without
 ///   local training data every Subscribe is refused ([`client`]);
-/// - an FL server, not in this build: its engine is not served yet.
-pub fn live_advert(plan: &Plan, trainer_installed: bool) -> Option<&FlConfig> {
-    match plan {
-        Plan::Configured(cfg) if cfg.capability == Capability::Client && trainer_installed => {
-            Some(cfg)
-        }
-        _ => None,
-    }
+/// - an FL server, only while its engine runs (`server_runs`): without a global
+///   model no run ever starts ([`server`]).
+pub fn live_advert(plan: &Plan, trainer_installed: bool, server_runs: bool) -> Option<&FlConfig> {
+    let Plan::Configured(cfg) = plan else {
+        return None;
+    };
+    let served = match cfg.capability {
+        Capability::Client => trainer_installed,
+        Capability::Server => server_runs,
+    };
+    served.then_some(cfg)
 }
 
 /// The `MlAnalyticsInfo` item (TS 29.510 Table 6.1.6.2.84-1) this NWDAF's FL
@@ -425,7 +429,8 @@ pub fn training_service(
 }
 
 /// Add `cfg`'s FL item and service to an NF profile built by
-/// `build_nf_profile_for`.
+/// `build_nf_profile_for`. A server's `nnwdaf-mlmodelprovision` also names
+/// FederatedLearning, which it then negotiates.
 pub fn advertise(
     profile: &mut Value,
     cfg: &FlConfig,
@@ -440,6 +445,15 @@ pub fn advertise(
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(list) = list.as_array_mut() {
             list.push(ml_analytics_item(cfg));
+        }
+    }
+    if cfg.capability == Capability::Server {
+        let services = profile.get_mut("nfServices").and_then(|s| s.as_array_mut());
+        for service in services.into_iter().flatten() {
+            if service["serviceName"] == "nnwdaf-mlmodelprovision" {
+                service["supportedFeatures"] =
+                    json!(crate::ml_service::MLMODELPROVISION_FL_FEATURES);
+            }
         }
     }
     if let Some(service) = training_service(cfg, nf_instance_id, sbi_addr, sbi_port, scheme) {
