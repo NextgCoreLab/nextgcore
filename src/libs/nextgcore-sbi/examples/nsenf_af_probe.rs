@@ -1903,7 +1903,7 @@ mod tests {
         delete: VecDeque<(u16, &'static str)>,
         /// The Subscribes created so far: S-P, S-E.
         created: (u32, u32),
-        /// Notify `(port, path, body)` before answering the next Subscribe.
+        /// Notify `(port, path, body)`, 200 ms before answering the next Subscribe.
         notify_first: Option<(u16, &'static str, Value)>,
         /// The answers those Notifies got.
         notify_answers: Vec<u16>,
@@ -1982,6 +1982,7 @@ mod tests {
                                 body["notificationCorrelationId"].clone();
                             let status = notify(port, to, &n.to_string()).await;
                             script.lock().unwrap().notify_answers.push(status);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                         }
                     }
                     let problem = senfd_problem;
@@ -2703,7 +2704,8 @@ mod tests {
             .map(|a| a["tMs"].as_u64().unwrap())
             .collect();
         for (report, created) in reports.iter().zip(created) {
-            assert!(report["tMs"].as_u64().unwrap() <= created, "{report}");
+            let came = report["tMs"].as_u64().unwrap();
+            assert!(came + 100 <= created, "{report} created {created}");
         }
         stop_tx.send(true).unwrap();
         assert_eq!(run.await.unwrap(), EXIT_OK);
