@@ -52,16 +52,20 @@
 # nfType "EES" at the NRF (the EES is not an NRF NF type, TS 29.510; the NRF
 # grants eees-* scopes only with such a producer, #1391).
 #
-# The acts (netem needs NET_ADMIN in these containers, and sch_netem on the host;
-# configs/demo-d443a/netem-preflight.sh checks both, by name, on a throwaway veth
-# (never eth0's qdiscs, so a recreated gnb-netem cannot undo Act 3), in each EAS
-# and in gnb-netem at start, and a CI job runs it first:
-#   docker compose -f docker-compose.demo-d443a.yml run --rm --no-deps --entrypoint sh eas-local /etc/d443a/netem-preflight.sh):
-#   Act 2  docker compose -f docker-compose.demo-d443a.yml exec eas-local tc qdisc change dev eth0 root netem delay 20ms   (its distance 4 -> 20 ms)
-#   Act 3  docker compose -f docker-compose.demo-d443a.yml exec gnb-netem tc qdisc add dev eth0 root netem delay 20ms
-#            (all of the gNB's egress, N3 included: netem only, no prio qdisc or u32 classifier)
+# The emulated delays are nr-delay-relay's, in userspace, and ask nothing of the
+# host (#2571, nextgsim#795): one relay in each EAS container, half its distance
+# each way, and n3-relay in front of the gNB's N3. The acts:
+#   Act 2  docker compose -f docker-compose.demo-d443a.yml exec eas-local nr-delay-relay ctl --control 127.0.0.1:9479 set 'eas-local-*' delay_ms=10   (its distance 4 -> 20 ms)
+#   Act 3  docker compose -f docker-compose.demo-d443a.yml exec n3-relay nr-delay-relay ctl --control 127.0.0.1:9478 set 'n3-*' delay_ms=10   (+20 ms on the N3 round trip)
 #   load   docker compose -f docker-compose.demo-d443a.yml kill -s USR1 eas-local   (EAS_LOCAL_ARGS="--load 5")
 #   jobs   docker compose -f docker-compose.demo-d443a.yml exec ue sh -c 'nr-cli $(nr-cli --dump | head -1) -e "she-offload job count=10"'
+#
+# The opt-in for a host that has sch_netem: D443_NETEM=required COMPOSE_PROFILES=netem.
+# The distances are then tc netem on each EAS's eth0, and Act 3 is netem on all of
+# the gNB's egress, in gnb-netem; configs/demo-d443a/netem-preflight.sh checks
+# NET_ADMIN and sch_netem first, by name, on a throwaway veth:
+#   Act 2  docker compose -f docker-compose.demo-d443a.yml exec eas-local tc qdisc change dev eth0 root netem delay 20ms
+#   Act 3  docker compose -f docker-compose.demo-d443a.yml exec gnb-netem tc qdisc add dev eth0 root netem delay 20ms
 #
 # Mode: D443A_MODE=measured-budget (default) or static. EAS_LOCAL_ARGS adds
 # eas-local's flags ("--load 5", the revert arm "--load 5 --no-kpi-patch").
@@ -69,8 +73,9 @@
 # shared ones.
 #
 # Images: the core NFs with the 6G profile's features, eesd and smfd with
-# --features demo-d443a-edge-budget, the default nr-gnb, and the demo UE image
-# (nr-ue with demo-d443a-edge-budget, nr-cli, nr-she-eas, iproute2;
+# --features demo-d443a-edge-budget, nr-gnb with the same feature (nextgsim#795;
+# a default nr-gnb only with D443_NETEM=required), and the demo UE image (nr-ue
+# with demo-d443a-edge-budget, nr-cli, nr-she-eas, nr-delay-relay, iproute2;
 # deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a).
 # NEXTGCORE_TAG / NEXTGSIM_TAG pick the tags (default latest), NEXTGSIM_DIR the
 # nextgsim checkout.
@@ -156,7 +161,7 @@ services:
   # the files themselves, byte for byte. The services on dn bind-mount their
   # scripts instead (eas-entry.sh, dn-isolate.sh, netem-preflight.sh and
   # eas.yaml.in take the /24s from the environment): the route-guard check
-  # reads them, and the netem preflight runs an EAS with --no-deps. No network.
+  # reads them, and a preflight runs an EAS with --no-deps. No network.
   # ==========================================================================
   configs:
     image: ${NEXTGCORE_IMAGE_PREFIX:-nextgcore-rust}/nrf:${NEXTGCORE_TAG:-latest}
@@ -573,9 +578,9 @@ services:
     <<: *common
     user: root
     cap_drop: [ALL]
-    # NET_ADMIN: the route back to the UEs, and netem (the emulated distance).
-    # SETUID, SETGID: setpriv's drop to this EAS's own uid; nr-she-eas runs with no
-    # capabilities. Its listeners bind 10.60.0.11:8620 and :9471 (>= 1024). (No netns
+    # NET_ADMIN: the route back to the UEs, dn's isolation, and netem if asked for.
+    # SETUID, SETGID: setpriv's drop to this EAS's own uid (its relay: that + 100);
+    # neither has a capability. The relay listens on 10.60.0.11:8620 and :9471 (>= 1024). (No netns
     # here, so no SYS_ADMIN; no CHOWN, no SETPCAP, as on EKS.)
     cap_add: [NET_ADMIN, SETUID, SETGID]
     environment:
@@ -584,6 +589,7 @@ services:
       EAS_ID: eas-local
       EAS_UID: "65531"
       EAS_DIST_MS: "4"
+      D443_NETEM: ${D443_NETEM:-relay}
       EAS_IP: ${DEMO_D443A_DN_NET:-10.60.0}.11
       EAS_CORE_NET: ${DEMO_D443A_NET:-172.23.0}
       EAS_DN_NET: ${DEMO_D443A_DN_NET:-10.60.0}
@@ -611,7 +617,8 @@ services:
       # nr-she-eas as this EAS's own uid, and the check runs as root without
       # CAP_KILL (cap_drop: ALL), so kill answered EPERM and the EAS never
       # became healthy. Its name under /proc is readable without a capability.
-      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
+      # And its relay answers, when it has one.
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm && { [ \"$$D443_NETEM\" != relay ] || nr-delay-relay ctl --control 127.0.0.1:9479 stats >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -629,9 +636,9 @@ services:
     <<: *common
     user: root
     cap_drop: [ALL]
-    # NET_ADMIN: the route back to the UEs, and netem (the emulated distance).
-    # SETUID, SETGID: setpriv's drop to this EAS's own uid; nr-she-eas runs with no
-    # capabilities. Its listeners bind 10.60.0.12:8620 and :9471 (>= 1024). (No netns
+    # NET_ADMIN: the route back to the UEs, dn's isolation, and netem if asked for.
+    # SETUID, SETGID: setpriv's drop to this EAS's own uid (its relay: that + 100);
+    # neither has a capability. The relay listens on 10.60.0.12:8620 and :9471 (>= 1024). (No netns
     # here, so no SYS_ADMIN; no CHOWN, no SETPCAP, as on EKS.)
     cap_add: [NET_ADMIN, SETUID, SETGID]
     environment:
@@ -640,6 +647,7 @@ services:
       EAS_ID: eas-regional
       EAS_UID: "65532"
       EAS_DIST_MS: "6"
+      D443_NETEM: ${D443_NETEM:-relay}
       EAS_IP: ${DEMO_D443A_DN_NET:-10.60.0}.12
       EAS_CORE_NET: ${DEMO_D443A_NET:-172.23.0}
       EAS_DN_NET: ${DEMO_D443A_DN_NET:-10.60.0}
@@ -664,7 +672,7 @@ services:
         ipv4_address: ${DEMO_D443A_DN_NET:-10.60.0}.12
     healthcheck:
       # As eas-local's: no CAP_KILL here (#580).
-      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm && { [ \"$$D443_NETEM\" != relay ] || nr-delay-relay ctl --control 127.0.0.1:9479 stats >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -682,9 +690,9 @@ services:
     <<: *common
     user: root
     cap_drop: [ALL]
-    # NET_ADMIN: the route back to the UEs, and netem (the emulated distance).
-    # SETUID, SETGID: setpriv's drop to this EAS's own uid; nr-she-eas runs with no
-    # capabilities. Its listeners bind 10.60.0.13:8620 and :9471 (>= 1024). (No netns
+    # NET_ADMIN: the route back to the UEs, dn's isolation, and netem if asked for.
+    # SETUID, SETGID: setpriv's drop to this EAS's own uid (its relay: that + 100);
+    # neither has a capability. The relay listens on 10.60.0.13:8620 and :9471 (>= 1024). (No netns
     # here, so no SYS_ADMIN; no CHOWN, no SETPCAP, as on EKS.)
     cap_add: [NET_ADMIN, SETUID, SETGID]
     environment:
@@ -693,6 +701,7 @@ services:
       EAS_ID: eas-cloud
       EAS_UID: "65533"
       EAS_DIST_MS: "40"
+      D443_NETEM: ${D443_NETEM:-relay}
       EAS_IP: ${DEMO_D443A_DN_NET:-10.60.0}.13
       EAS_CORE_NET: ${DEMO_D443A_NET:-172.23.0}
       EAS_DN_NET: ${DEMO_D443A_DN_NET:-10.60.0}
@@ -717,7 +726,7 @@ services:
         ipv4_address: ${DEMO_D443A_DN_NET:-10.60.0}.13
     healthcheck:
       # As eas-local's: no CAP_KILL here (#580).
-      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm"]
+      test: ["CMD-SHELL", "grep -qx nr-she-eas /proc/1/comm && { [ \"$$D443_NETEM\" != relay ] || nr-delay-relay ctl --control 127.0.0.1:9479 stats >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -735,7 +744,11 @@ services:
     <<: *common
     environment:
       RUST_LOG: info
-    command: ["-c", "/etc/d443a/gnb.yaml"]
+      D443A_MODE: ${D443A_MODE:-measured-budget}
+      D443_NETEM: ${D443_NETEM:-relay}
+    # gnb.yaml, behind n3-relay unless D443_NETEM=required.
+    entrypoint: ["sh", "/etc/d443a/gnb-entry.sh"]
+    command: []
     volumes:
       - configs-d443a:/etc/d443a:ro
     networks:
@@ -755,9 +768,40 @@ services:
       upf:
         condition: service_healthy
 
+  # The gNB's N3 in userspace, both ways (nextgsim#795): shares the gnb container's
+  # network namespace, no capability. 0 ms until Act 3.
+  n3-relay:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
+    restart: on-failure:5
+    network_mode: service:gnb
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      RUST_LOG: info
+      D443_NETEM: ${D443_NETEM:-relay}
+      NO_COLOR: "1"
+      N3_GNB: ${DEMO_D443A_NET:-172.23.0}.100
+      N3_UPF: ${DEMO_D443A_NET:-172.23.0}.7
+    entrypoint: ["sh", "/etc/d443a/n3-relay.sh"]
+    command: []
+    volumes:
+      - configs-d443a:/etc/d443a:ro
+    healthcheck:
+      test: ["CMD-SHELL", "[ \"$$D443_NETEM\" != relay ] || nr-delay-relay ctl --control 127.0.0.1:9478 stats >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      gnb:
+        condition: service_healthy
+
+  # Only with D443_NETEM=required and COMPOSE_PROFILES=netem.
   # Act 3's netem on the gNB's GTP-U egress: shares the gnb container's network
   # namespace, NET_ADMIN only, runs nothing until `tc` is exec'd in it.
   gnb-netem:
+    profiles: [netem]
     image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
     restart: on-failure:5
     network_mode: service:gnb
@@ -808,6 +852,8 @@ services:
       sbi-tls:
         condition: service_completed_successfully
       gnb:
+        condition: service_healthy
+      n3-relay:
         condition: service_healthy
       eas-local:
         condition: service_healthy

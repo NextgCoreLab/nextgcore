@@ -357,6 +357,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
   no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
   serves whichever demo is active (X3, #2450). With the block off, nothing changes.
+- **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
+  distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
+  needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
 
 ## [0.2.0] — 2026-12-10
 
