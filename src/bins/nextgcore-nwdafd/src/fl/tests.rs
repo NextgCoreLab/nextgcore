@@ -428,9 +428,9 @@ fn fl_is_advertised_only_for_what_is_served() {
     assert_eq!(live_advert(&Plan::Ignored, true, true), None);
 }
 
-/// The live registration does not advertise FL in this build, even with a
-/// configured client installed: no trainer is installed, so the client cannot
-/// train. The change that installs one (the demo data source) changes this.
+/// The live registration does not advertise FL without a trainer, even with a
+/// configured client installed: the client cannot train. Only the demo data
+/// (`nwdaf.hfl_data`) installs one.
 #[test]
 fn the_live_profile_carries_no_fl_without_a_trainer() {
     let configured = Plan::Configured(FlConfig::new(Capability::Client));

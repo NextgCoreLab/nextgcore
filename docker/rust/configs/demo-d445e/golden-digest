@@ -1,0 +1,10 @@
+# The D445E demo's pinned run (nextgsim#482): with this seed on every instance
+# and this nwdaf.fl.target_accuracy on the FL server, both clients taking part
+# in every round, the run stops after `rounds` rounds and the server logs this
+# `digest=` (FNV-1a 64 of the global weights' f64 bits). One value for every
+# architecture: the demo uses only f64 + - * /. Checked by nwdafd's
+# the_pinned_seed_gives_the_committed_digest.
+seed=482
+target_accuracy=73
+rounds=9
+digest=009cc61f734a7715

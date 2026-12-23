@@ -20,8 +20,8 @@
 //! - **Who may report.** Every client has its own callback token and
 //!   `notifCorreId`. A Notify counts for the client whose token it came on,
 //!   never for one the body names.
-//! - **The model** comes from a [`GlobalModel`]. This build installs none, so
-//!   the server is neither run nor advertised ([`start`], issue #109).
+//! - **The model** comes from a [`GlobalModel`]. Without one the server is
+//!   neither run nor advertised ([`start`], issue #109).
 //! - **No token, `notifUri` or transport error text is logged**, and `Debug` is
 //!   written by hand.
 //!
@@ -113,6 +113,8 @@ pub trait GlobalModel: Send + Sync {
         event: AnalyticsId,
         weights: &[f64],
     ) -> Result<Box<dyn InferenceModel>, String>;
+    /// A run ended with `weights`, which are published and provisioned.
+    fn finished(&self, _event: AnalyticsId, _weights: &[f64]) {}
 }
 
 /// A TS 29.520 `FLServerTermCause`.
@@ -515,14 +517,14 @@ impl Server {
             let mut st = lock(&self.state);
             st.runs.remove(&event);
             match &result {
-                Ok(()) => st.phases.insert(event, Phase::Done),
+                Ok(_) => st.phases.insert(event, Phase::Done),
                 Err(End::Failed(_)) => st.phases.insert(event, Phase::Failed),
                 Err(_) => st.phases.remove(&event),
             };
             result == Err(End::NoConsumer)
         };
         match result {
-            Ok(()) => {
+            Ok(weights) => {
                 let Some(ctx) = self.ctx.upgrade() else {
                     return;
                 };
@@ -530,6 +532,11 @@ impl Server {
                 if let Ok(guard) = ctx.read() {
                     guard.flush_state_if_dirty();
                 };
+                let model = self.model.clone();
+                let done = tokio::task::spawn_blocking(move || model.finished(event, &weights));
+                if done.await.is_err() {
+                    self.warn("hfl scoring of the final model panicked");
+                }
             }
             Err(End::Failed(_)) => {
                 for sub in self.consumers(event) {
@@ -550,7 +557,8 @@ impl Server {
         }
     }
 
-    async fn run(self: &Arc<Self>, event: AnalyticsId, wake: &Notify) -> Result<(), End> {
+    /// One run. `Ok`: the final global model, published.
+    async fn run(self: &Arc<Self>, event: AnalyticsId, wake: &Notify) -> Result<Vec<f64>, End> {
         let global = self.model.initial(event);
         let file = global_file(&global);
         if global.is_empty() || !global.iter().all(|w| w.is_finite()) {
@@ -567,7 +575,8 @@ impl Server {
         let global = self.rounds(event, wake, global).await?;
         self.unsubscribe_all(event, TermCause::Finished, Some(&global))
             .await;
-        self.publish(event, &global).map_err(End::Failed)
+        self.publish(event, &global).map_err(End::Failed)?;
+        Ok(global)
     }
 
     /// `Err` once the run has no reason to go on.
@@ -617,14 +626,7 @@ impl Server {
         event: AnalyticsId,
         wake: &Notify,
     ) -> Result<Vec<(String, String, u16)>, End> {
-        let want = json!([{
-            "mlAnalyticsIds": [event.as_str()],
-            "flCapabilityType": Capability::Client.fl_capability_type(),
-        }]);
-        let query = format!(
-            "service-names={SERVICE}&ml-analytics-info-list={}",
-            nextgcore_sbi::uri_encode::encode_query_value(&want.to_string())
-        );
+        let query = super::discovery_query(SERVICE, event, Capability::Client);
         let mut backoff = self.limits.discovery_backoff;
         for attempt in 1..=self.limits.discovery_tries {
             self.check(event)?;
@@ -1526,51 +1528,11 @@ fn resource_id(location: &str) -> Option<&str> {
 }
 
 /// The FL clients for `event` in a `SearchResult`, in id order, at most
-/// [`MAX_CLIENTS`]. The capability is checked again here: an NRF ignores a
-/// query parameter it does not support.
+/// [`MAX_CLIENTS`].
 fn clients_in(result: &Value, event: AnalyticsId, own_id: &str) -> Vec<(String, String, u16)> {
-    let mut found: BTreeMap<String, (String, u16)> = BTreeMap::new();
-    let list = result.get("nfInstances").and_then(Value::as_array);
-    for inst in list.into_iter().flatten() {
-        let id = inst
-            .get("nfInstanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-        if !(1..=64).contains(&id.len())
-            || !id.bytes().all(plain)
-            || owner_binding::same_nf_instance_id(id, own_id)
-            || inst.get("nfType").and_then(Value::as_str) != Some("NWDAF")
-            || !is_fl_client(inst, event)
-        {
-            continue;
-        }
-        if let Some(at) = crate::nrf_discovery::service_endpoint(inst, SERVICE) {
-            found.insert(id.to_ascii_lowercase(), at);
-        }
-    }
+    let mut found = super::peers_in(result, SERVICE, event, Capability::Client, own_id);
+    found.truncate(MAX_CLIENTS);
     found
-        .into_iter()
-        .take(MAX_CLIENTS)
-        .map(|(id, (host, port))| (id, host, port))
-        .collect()
-}
-
-fn is_fl_client(inst: &Value, event: AnalyticsId) -> bool {
-    let list = inst
-        .get("nwdafInfo")
-        .and_then(|i| i.get("mlAnalyticsList"))
-        .and_then(Value::as_array);
-    list.into_iter().flatten().any(|item| {
-        let ids = item.get("mlAnalyticsIds").and_then(Value::as_array);
-        matches!(
-            item.get("flCapabilityType").and_then(Value::as_str),
-            Some("FL_CLIENT" | "FL_SERVER_AND_CLIENT")
-        ) && ids
-            .into_iter()
-            .flatten()
-            .any(|i| i.as_str() == Some(event.as_str()))
-    })
 }
 
 /// The local model a Notify carries for `event`, checked. `Err` says why not,
@@ -1615,8 +1577,8 @@ pub fn handle_notify(
 }
 
 /// What start-up logs for an FL server without a [`GlobalModel`].
-pub const NO_MODEL_DETAIL: &str = "no global model in this build (nwdaf.fl server; the demo's is \
-     feature demo-d445e-nwdaf-hfl)";
+pub const NO_MODEL_DETAIL: &str = "no global model (nwdaf.fl server; it needs nwdaf.hfl_data and \
+     a build with feature demo-d445e-nwdaf-hfl)";
 
 /// Start-up: install the server a `plan` runs into `ctx`. Only a configured
 /// server with a `model`; without one this NWDAF provisions as if it had no

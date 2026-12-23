@@ -52,12 +52,13 @@ demo-d441e-model-retrain = []
 ## and its start-up checks: it needs an MTLF role and OAuth2 enforced on the
 ## listener. A client serves Nnwdaf_MLModelTraining; a server runs the FL rounds
 ## for an MLModelProvision consumer and provisions the result. Both need the data
-## of the demo-d445e-nwdaf-hfl feature to do so. Demo-gated: nothing is read or changed unless the demo: block
+## of the demo-d445e-nwdaf-hfl feature to do so. JSON numbers are read exactly
+## (float_roundtrip), so model weights cross each hop bit for bit. Demo-gated: nothing is read or changed unless the demo: block
 ## enables d445e-nwdaf-hfl. Also serves /metrics (NEXTGCORE_METRICS_BIND,
 ## loopback by default; NWDAF_METRICS_PORT). Off by default.
-hfl = []
-## nextgsim#482: the D445E demo pieces on top of `hfl` (the seeded data, the
-## scoring and the consumer). Off by default.
+hfl = ["serde_json/float_roundtrip"]
+## nextgsim#482: the D445E demo pieces on top of `hfl` (the seeded data and
+## the scoring: nwdaf.hfl_data). Off by default.
 demo-d445e-nwdaf-hfl = ["hfl"]
 
 [dependencies]

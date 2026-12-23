@@ -305,6 +305,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **D445E, federated learning among NWDAFs: the demo's data and scoring**
+  (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). It needs
+  `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and not from 3GPP.
+  - `nwdaf.hfl_data` (`seed`, and on an FL client `shard: 1|2`) gives the clients seeded, unequal,
+    non-IID NF-load data and the server a global model. Each client logs what a model of its own
+    data alone scores (`hfl local_only`), the server the federated model against one fitted on all
+    the data (`hfl scorecard`). `delay` makes one round of a client late, with or without a Delay
+    Event.
+  - The pinned seed's result is committed in `docker/rust/configs/demo-d445e/golden-digest`.
+  - An `hfl` build reads JSON numbers exactly, so model weights cross each hop unchanged.
 - **D445E, federated learning among NWDAFs: the FL server engine** (NextgCoreLab/nextgsim#482,
   part P4). In an `hfl` build with `demo.d445e-nwdaf-hfl` on and `nwdaf.fl.capability: server`,
   nwdafd can run the horizontal FL of TS 23.288 §6.2C.2.2. An `Nnwdaf_MLModelProvision` Subscribe
@@ -313,8 +323,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   more time once or skips it, and stops at `target_accuracy` or `rounds_max`. It then unsubscribes
   the clients and provisions the new model. Until then the provision is held (its own local model is
   not sent as the FL result), and a run without a result sends nothing. Each client has its own
-  callback token. **This build has no global model, so no server runs yet and none is advertised**;
-  the demo's data and scoring follow. With the demo off, nwdafd behaves as before.
+  callback token. Without a global model (the demo's data, part P5 above) no server runs and
+  none is advertised. With the demo off, nwdafd behaves as before.
   - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
     5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
     subscription.

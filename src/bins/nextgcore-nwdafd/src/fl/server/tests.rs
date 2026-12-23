@@ -65,8 +65,13 @@ impl Trainer for Halfway {
     }
 }
 
-/// Accuracy is 100 × the first weight; a weight of 9 makes it panic.
-pub(super) struct Model;
+/// Accuracy is 100 × the first weight; a weight of 9 makes it panic. It records
+/// the final weights, and on `wire` when it got them.
+#[derive(Default)]
+pub(super) struct Model {
+    finished: Mutex<Vec<Vec<f64>>>,
+    wire: Wire,
+}
 
 impl GlobalModel for Model {
     fn initial(&self, _: AnalyticsId) -> Vec<f64> {
@@ -82,6 +87,11 @@ impl GlobalModel for Model {
         Ok(Box::new(OnnxLinearRegressor::from_bytes(
             &bytes, "fl-test",
         )?))
+    }
+    fn finished(&self, event: AnalyticsId, w: &[f64]) {
+        assert_eq!(event, NF_LOAD);
+        lock(&self.wire).push("model finished".to_string());
+        lock(&self.finished).push(w.to_vec());
     }
 }
 
@@ -205,6 +215,7 @@ struct World {
     notified: Arc<Mutex<Vec<Value>>>,
     consumer_port: u16,
     searches: Arc<AtomicUsize>,
+    model: Arc<Model>,
     _servers: Vec<SbiServer>,
 }
 
@@ -278,10 +289,14 @@ impl World {
         let mut ctx = NwdafContext::new(OWN.to_string());
         ctx.init(16);
         let ctx = Arc::new(RwLock::new(ctx));
+        let model = Arc::new(Model {
+            wire: wire.clone(),
+            ..Model::default()
+        });
         let setup = Setup {
             cfg,
             mode: mode.to_string(),
-            model: Arc::new(Model),
+            model: model.clone(),
             nrf_uri: format!("http://127.0.0.1:{nrf_port}"),
             own_id: OWN.to_string(),
             limits: fast(),
@@ -305,6 +320,7 @@ impl World {
             notified,
             consumer_port,
             searches,
+            model,
             _servers: vec![nrf, consumer, callbacks],
         }
     }
@@ -487,6 +503,8 @@ async fn the_full_procedure_with_two_real_clients() {
     for (got, want) in w.active().iter().zip(&want) {
         assert!((got - want).abs() < 1e-6, "{got} {want}");
     }
+    until("the scoring", || !lock(&w.model.finished).is_empty()).await;
+    assert_eq!(*lock(&w.model.finished), [want], "the f64 weights, once");
 
     let bodies = lock(&w.notified).clone();
     assert_eq!(bodies.len(), 1, "one Provision_Notify");
@@ -495,9 +513,8 @@ async fn the_full_procedure_with_two_real_clients() {
     assert!(url.contains(&v2.sha256) && v2.sha256 != v1.sha256, "{url}");
 
     let wire = lock(&w.wire).clone();
-    let at = |what: &str| wire.iter().rposition(|l| l.contains(what)).unwrap();
-    let notified = at("consumer notified");
-    assert_eq!(notified, wire.len() - 1, "{wire:?}");
+    let end = ["consumer notified", "model finished"].map(String::from);
+    assert_eq!(wire[wire.len() - 2..], end, "{wire:?}");
     for c in ["c1", "c2"] {
         let of = |m: &str| {
             let start = format!("{c} {m}");
@@ -1085,6 +1102,7 @@ async fn a_panic_ends_the_run_not_the_server() {
     assert_eq!(w.has("the run panicked"), 1);
     assert_eq!(w.active(), before);
     assert!(lock(&w.server.state).runs.is_empty());
+    assert!(lock(&w.model.finished).is_empty());
 }
 
 /// A shutdown tells the clients, and nothing starts after it.
@@ -1144,7 +1162,7 @@ async fn only_a_configured_server_with_a_model_runs() {
         (&server, on, true, true),
     ] {
         let ctx = Arc::new(RwLock::new(NwdafContext::new(OWN.to_string())));
-        let model = with_model.then(|| Arc::new(Model) as Arc<dyn GlobalModel>);
+        let model = with_model.then(|| Arc::new(Model::default()) as Arc<dyn GlobalModel>);
         let s = start(plan, mode, model, &ctx, "http://127.0.0.1:9", OWN);
         assert_eq!(s.is_some(), runs, "{plan:?} {mode:?} {with_model}");
         let ctx = ctx.read().unwrap();

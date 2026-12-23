@@ -16,11 +16,15 @@
 //! serves ([`live_advert`](crate::fl::live_advert), issue #109): an FL client
 //! with a trainer ([`client`](crate::fl::client)), and an FL server that runs
 //! ([`server`](crate::fl::server)), which needs a global model.
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub mod client;
+#[cfg(feature = "demo-d445e-nwdaf-hfl")]
+pub mod demo;
 pub mod server;
 
+use nextgcore_sbi::owner_binding;
 use serde_json::{json, Value};
 
 use crate::context::AnalyticsId;
@@ -425,6 +429,73 @@ pub fn training_service(
             "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
             "allowedNfTypes": MLMODELTRAINING_ALLOWED_NF_TYPES
         })
+    })
+}
+
+/// The Nnrf_NFDiscovery query for NWDAFs that offer `service` and take the FL
+/// role `capability` for `event` (TS 23.288 §6.2C.2.1 steps 4-6).
+pub fn discovery_query(service: &str, event: AnalyticsId, capability: Capability) -> String {
+    let want = json!([{
+        "mlAnalyticsIds": [event.as_str()],
+        "flCapabilityType": capability.fl_capability_type(),
+    }]);
+    format!(
+        "service-names={service}&ml-analytics-info-list={}",
+        nextgcore_sbi::uri_encode::encode_query_value(&want.to_string())
+    )
+}
+
+/// The NWDAFs in a `SearchResult` that [`discovery_query`] asks for, other than
+/// this one, as `(nfInstanceId, host, port)` in id order. The capability is
+/// checked again here: an NRF ignores a query parameter it does not support.
+pub fn peers_in(
+    result: &Value,
+    service: &str,
+    event: AnalyticsId,
+    capability: Capability,
+    own_id: &str,
+) -> Vec<(String, String, u16)> {
+    let mut found: BTreeMap<String, (String, u16)> = BTreeMap::new();
+    let list = result.get("nfInstances").and_then(Value::as_array);
+    for inst in list.into_iter().flatten() {
+        let id = inst
+            .get("nfInstanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        if !(1..=64).contains(&id.len())
+            || !id.bytes().all(plain)
+            || owner_binding::same_nf_instance_id(id, own_id)
+            || inst.get("nfType").and_then(Value::as_str) != Some("NWDAF")
+            || !takes_role(inst, event, capability)
+        {
+            continue;
+        }
+        if let Some(at) = crate::nrf_discovery::service_endpoint(inst, service) {
+            found.insert(id.to_ascii_lowercase(), at);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(id, (host, port))| (id, host, port))
+        .collect()
+}
+
+fn takes_role(inst: &Value, event: AnalyticsId, capability: Capability) -> bool {
+    let list = inst
+        .get("nwdafInfo")
+        .and_then(|i| i.get("mlAnalyticsList"))
+        .and_then(Value::as_array);
+    list.into_iter().flatten().any(|item| {
+        let ids = item.get("mlAnalyticsIds").and_then(Value::as_array);
+        let offered = item.get("flCapabilityType").and_then(Value::as_str);
+        let takes = offered == Some(capability.fl_capability_type())
+            || offered == Some("FL_SERVER_AND_CLIENT");
+        takes
+            && ids
+                .into_iter()
+                .flatten()
+                .any(|i| i.as_str() == Some(event.as_str()))
     })
 }
 

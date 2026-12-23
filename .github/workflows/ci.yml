@@ -354,6 +354,7 @@ jobs:
         nextgcore-nwdafd:demo-d441a-congestion-loop
         nextgcore-nwdafd:demo-d441e-model-retrain
         nextgcore-nwdafd:hfl
+        nextgcore-nwdafd:demo-d445e-nwdaf-hfl
         nextgcore-pcfd:intent-loop
         nextgcore-pcfd:demo-d441a-congestion-loop
         nextgcore-amfd:ntn

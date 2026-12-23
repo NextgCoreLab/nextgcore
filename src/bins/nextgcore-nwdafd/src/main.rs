@@ -446,7 +446,23 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         fl::announce(&plan);
         fl::install(plan);
-        fl::client::start(fl::installed());
+    }
+    // The demo's data and model (`nwdaf.hfl_data`). A malformed block fails
+    // start-up.
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    let hfl_demo = fl::demo::resolve(
+        nextgcore_demo::active_mode(fl::DEMO_KEY),
+        fl::installed(),
+        &config_root,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[cfg(feature = "hfl")]
+    {
+        #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+        let trainer = hfl_demo.trainer.clone();
+        #[cfg(not(feature = "demo-d445e-nwdaf-hfl"))]
+        let trainer = None;
+        fl::client::start(fl::installed(), trainer);
     }
     #[cfg(feature = "demo-d441e-model-retrain")]
     let model_retrain_plan = {
@@ -559,16 +575,22 @@ async fn main() -> Result<()> {
     let _ = &sbi_base;
     // nextgsim#482: the FL server. Installed before the SBI listener, which
     // registers its callback, and before the NRF registration, which advertises
-    // it. This build has no global model, so none runs yet.
+    // it. It runs only with a global model, which the demo's data provides.
     #[cfg(feature = "hfl")]
-    let fl_server = fl::server::start(
-        fl::installed(),
-        nextgcore_demo::active_mode(fl::DEMO_KEY),
-        None,
-        &nwdaf_self(),
-        &args.nrf_uri,
-        &nf_instance_id,
-    );
+    let fl_server = {
+        #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+        let model = hfl_demo.model.clone();
+        #[cfg(not(feature = "demo-d445e-nwdaf-hfl"))]
+        let model = None;
+        fl::server::start(
+            fl::installed(),
+            nextgcore_demo::active_mode(fl::DEMO_KEY),
+            model,
+            &nwdaf_self(),
+            &args.nrf_uri,
+            &nf_instance_id,
+        )
+    };
     // nextgsim#468: Nnwdaf_MLModelMonitor, while the demo is on: an MTLF takes
     // registrations and subscribes at AnLFs; an AnLF serves the subscriptions
     // and reports accuracy. Installed before the NRF registration, which
