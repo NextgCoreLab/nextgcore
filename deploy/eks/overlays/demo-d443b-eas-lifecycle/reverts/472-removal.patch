@@ -1,0 +1,42 @@
+diff --git a/src/bins/nextgcore-eesd/src/context.rs b/src/bins/nextgcore-eesd/src/context.rs
+index 247b4b45..8d2611ac 100644
+--- a/src/bins/nextgcore-eesd/src/context.rs
++++ b/src/bins/nextgcore-eesd/src/context.rs
+@@ -1290,9 +1290,8 @@ impl EesContext {
+             }
+         }
+ 
+-        for p in &gone {
+-            self.notify_discovery_subscribers(&EasChange::Removed(p));
+-        }
++        // d443b revert arm (no-removal-notify): only a registration notifies.
++        drop(gone);
+ 
+         // D5: sweep expired ACR-events subscriptions (`eees-acrevents`).
+         if let Ok(mut subs) = self.acrevents_subscriptions.write() {
+diff --git a/src/bins/nextgcore-eesd/src/main.rs b/src/bins/nextgcore-eesd/src/main.rs
+index 020f8fae..9b7906a9 100644
+--- a/src/bins/nextgcore-eesd/src/main.rs
++++ b/src/bins/nextgcore-eesd/src/main.rs
+@@ -1311,10 +1311,8 @@ async fn handle_eas_update(registration_id: &str, request: &SbiRequest) -> SbiRe
+ /// subscription's filter, or change what an `EAS_DYNAMIC_INFO_CHANGE`
+ /// subscription watches. Only registration notified before.
+ fn notify_eas_replaced(c: &EesContext, r: &context::EasReplaced) {
+-    c.notify_discovery_subscribers(&types::EasChange::Updated {
+-        old: &r.previous.eas_prof,
+-        new: &r.current.eas_prof,
+-    });
++    // d443b revert arm (no-removal-notify): only a registration notifies.
++    let _ = (c, &r.previous, &r.current);
+ }
+ 
+ /// eesd-04: handle EAS Registration merge (`ModifyIndEASRegistration`, PATCH,
+@@ -1408,7 +1406,7 @@ async fn handle_eas_deregister(registration_id: &str, request: &SbiRequest) -> S
+         let removed = c.eas_deregister(registration_id)?;
+         // #2317: an EAS leaving is an availability change its subscribers
+         // were never told of.
+-        c.notify_discovery_subscribers(&types::EasChange::Removed(&removed.eas_prof));
++        // d443b revert arm (no-removal-notify): only a registration notifies.
+         Some(removed)
+     });
+ 

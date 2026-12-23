@@ -1,0 +1,13 @@
+diff --git a/src/bins/nextgcore-eesd/src/context.rs b/src/bins/nextgcore-eesd/src/context.rs
+index 247b4b45..540e9b8a 100644
+--- a/src/bins/nextgcore-eesd/src/context.rs
++++ b/src/bins/nextgcore-eesd/src/context.rs
+@@ -1187,6 +1187,8 @@ impl EesContext {
+                 }
+             }
+         }
++        // d443b revert arm (patch-out-notify): no subscriber is notified.
++        pending.clear();
+         let matched = pending.len();
+         for (uri, sub_id, event, eas_id, status_val, body) in pending {
+             // #2541: a seq per notification, shared by this line and the
