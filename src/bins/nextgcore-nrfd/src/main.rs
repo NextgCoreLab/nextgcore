@@ -7145,8 +7145,8 @@ mod tests {
 
     /// #2160 (R41 on #2141): the NEF's profile admits the UCMF so the UCMF can
     /// discover it, but its nnef-eventexposure service does not: the token grant
-    /// honours the service-level `allowedNfTypes` (TS 29.510 §6.1.6.2.3, ANDed
-    /// with the profile's), so the UCMF is refused a token for that service
+    /// honours the service-level `allowedNfTypes` (TS 29.510 §6.1.6.2.3 NOTE
+    /// 5: it prevails over the profile's), so the UCMF is refused a token for that service
     /// while the AF is granted one. #2178: the profile is nefd's own, built by
     /// the shared `nextgcore_sbi::nf_profiles::nef` that nefd registers.
     ///
