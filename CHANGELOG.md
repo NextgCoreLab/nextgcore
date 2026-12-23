@@ -367,6 +367,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
   `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
   are no lines and no families.
+- **Demo D443A runs Act 3 without `tc netem`** (nextgsim#795): the gNB's N3 runs through an unprivileged
+  `nr-delay-relay` in its pod, 10 ms each way for the act, and upfd's QoS monitoring measures it. The
+  same on EKS, kind and OpenShift; needs a gnb image built with `demo-d443a-edge-budget`. The OpenShift
+  limits check now counts a native sidecar.
 - **D443F, compute-aware UPF selection: the EES side** (NextgCoreLab/nextgsim#476, part P5, #2454).
   eesd's new `demo-d443f-compute-upf` feature (it implies `demo-d443a-edge-budget`, and the demo
   requires the d443a demo on) reads an `ees.edn_policy` map of request sources (IPs or headless

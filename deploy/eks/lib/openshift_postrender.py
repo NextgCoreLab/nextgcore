@@ -39,7 +39,7 @@ every container the apply will create. It is fail-closed: a render it cannot mak
    request is 10m/32Mi, a missing limit 100m/64Mi for busybox (the wait and
    rewrite init containers) and 500m/512Mi for any other image (mongosh in
    the mongodb-init Job), never under the request. Then the summed limits of
-   every pod (the larger of its containers' sum and its largest init
+   every pod (the larger of its containers' sum, native sidecars included, and its largest init
    container, times its replicas) must stay within --quota-cpu /
    --quota-memory.
 5. Exposure. Observability (grafana, jaeger, prometheus, mongodb-exporter) is
@@ -203,14 +203,21 @@ def fill_resources(spec):
 
 
 def pod_limits(spec):
-    """(millicores, bytes) the quota charges one replica of this pod."""
-    def total(cs, res, parse):
-        return [parse(c["resources"]["limits"][res]) for c in cs]
+    """(millicores, bytes) the quota charges one replica of this pod. A native
+    sidecar (an init container with restartPolicy Always) runs beside the
+    containers and every init container after it, so it adds to both."""
     out = []
     for res, parse in (("cpu", cpu), ("memory", memory)):
-        main = sum(total(spec.get("containers") or [], res, parse))
-        init = max(total(spec.get("initContainers") or [], res, parse), default=0)
-        out.append(max(main, init))
+        def limit(c):
+            return parse(c["resources"]["limits"][res])
+        sidecars = init = 0
+        for c in spec.get("initContainers") or []:
+            if c.get("restartPolicy") == "Always":
+                sidecars += limit(c)
+                init = max(init, sidecars)
+            else:
+                init = max(init, sidecars + limit(c))
+        out.append(max(sidecars + sum(map(limit, spec.get("containers") or [])), init))
     return tuple(out)
 
 

@@ -8,8 +8,7 @@
 #
 # The arm is DEMO_VARIANT if set, else the mode's default:
 #   main          measured-budget (default). Act 1 (20 jobs), Act 2 (eas-local's
-#                 round trip +16 ms), Act 3 (netem +20 ms on the gNB's egress; not
-#                 run under the relay, below),
+#                 round trip +16 ms), Act 3 (the gNB's N3 round trip +20 ms),
 #                 the load act (SIGUSR1: eas-local --load 5, KPI PATCH).
 #   static        static (default). The same acts: eas-local is kept throughout,
 #                 and the UE logs deadline-miss once its path or compute is slow.
@@ -46,9 +45,9 @@
 #
 # The delay (meta.txt's delay=, from the sidecar's $D/netem): `relay`, the
 # overlay's default, or `netem` (D443_NETEM=required and patches/gnb-netem.yaml,
-# an opt-in for a node that has sch_netem). relay needs nothing from the node and
-# runs no Act 3: there is no N3 delay without tc yet (NextgCoreLab/nextgsim#795);
-# analyze.py reports that act INCONCLUSIVE.
+# an opt-in for a node that has sch_netem). relay needs nothing from the node: Act 3
+# is then the gnb pod's own relay, 10 ms each way on N3 (nextgsim#795,
+# patches/gnb-n3-relay.yaml; meta.txt's n3_delay=relay).
 #
 # Under netem every arm first records, from the she-eas and gnb netem sidecars'
 # start lines, which of sch_netem, sch_prio and cls_u32 each node had loaded
@@ -169,7 +168,17 @@ d443a_main() {
     fi
     "${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay "${d}ms"
   }
-  netem_gnb() {  # add|del +20 ms on the gNB's egress: netem only (no prio, no u32)
+  gnb_away() {  # add|del: +20 ms on the N3 round trip
+    local d=0 out
+    [[ "$1" == add ]] && d=10
+    if [[ "${DELAY}" == relay ]]; then   # each way, on both its routes
+      out="$("${K[@]}" exec deploy/gnb -c n3-relay -- \
+        nr-delay-relay ctl --control 127.0.0.1:9478 set 'n3-*' "delay_ms=${d}" 2>&1)" || return 1
+      printf '%s\n' "${out}" >>"${S}/relay-ctl.txt"
+      [[ "$(grep -c '^ok ' <<<"${out}")" == 2 ]]
+      return
+    fi
+    # On the gNB's egress: netem only (no prio, no u32).
     if [[ "$1" == add ]]; then
       "${K[@]}" exec deploy/gnb -c netem -- tc qdisc add dev eth0 root netem delay 20ms
     else
@@ -191,6 +200,13 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     "${K[@]}" exec deploy/upf -c she-eas -- sh -c 'cd /tmp/d443a && echo "netem=$(cat netem)" \
       && grep -h "relay route name=" ./*-relay.log; echo "exited=$(cat relay-exited 2>/dev/null | tr "\n" " ")"' \
       >"${S}/relays.txt" 2>/dev/null || bad "the relays' record"
+  }
+  record_n3_relay() {  # relay only: the gNB's line, the N3 relay's log and its counters
+    [[ "${DELAY}" == relay ]] || return 0
+    { "${K[@]}" logs deploy/gnb -c gnb 2>/dev/null | grep 'N3 behind a userspace relay'
+      "${K[@]}" logs deploy/gnb -c n3-relay 2>/dev/null | grep 'relay route '
+      "${K[@]}" exec deploy/gnb -c n3-relay -- nr-delay-relay ctl --control 127.0.0.1:9478 stats 2>/dev/null
+    } >"${S}/n3-relay.txt" || bad "the N3 relay's record"
   }
   node_modules() {  # deploy container tag -> the sidecar's module record line
     "${K[@]}" logs "deploy/$1" -c "$2" 2>/dev/null | grep -m1 -E 'modules before the first tc: ' \
@@ -223,7 +239,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   local DELAY
   DELAY="$("${K[@]}" exec deploy/upf -c she-eas -- cat /tmp/d443a/netem 2>/dev/null)"
   case "${DELAY}" in
-    relay) ACT3=false; echo "n3_delay=skipped" >>"${S}/meta.txt" ;;
+    relay) ;;
     present) DELAY=netem ;;
     *) bad "no EAS distance is emulated (\$D/netem: ${DELAY:-none})"; DELAY=none ;;
   esac
@@ -520,8 +536,12 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     fi
   fi
   if [[ "${ACT3}" == true ]]; then
-    # --- 8. Act 3: the UE's own path is slow (+20 ms on the gNB's egress) -----------
-    netem_gnb add || bad "netem on the gNB"
+    # --- 8. Act 3: the UE's own path is slow (+20 ms on the N3 round trip) ----------
+    if [[ "${DELAY}" == relay ]]; then
+      echo "n3_delay=relay" >>"${S}/meta.txt"
+      wait_for 30 has_in gnb n3-relay 'relay route name=n3-ul ' || bad "the gnb pod's N3 relay is not up"
+    fi
+    gnb_away add || bad "Act 3's delay on N3"
     if [[ "${REPORTS}" == true ]]; then
       wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -ge $(( ${rt0:-0} + 15 )) ]" \
         || bad "QOS_MON rtDelays did not rise by 15 ms within 60 s"
@@ -531,12 +551,13 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     if [[ "${REPORTS}" == true ]]; then more_reports 1; fi
     jobs_act 2
     snapshot act3
-    netem_gnb del || bad "netem off the gNB"
+    gnb_away del || bad "Act 3's delay off N3"
     if [[ "${REPORTS}" == true ]]; then
       wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -lt $(( ${rt0:-0} + 10 )) ]" \
         || bad "rtDelays did not come back"
       more_reports 1
     fi
+    record_n3_relay
   fi
 
   if [[ "${LOAD}" == true ]]; then

@@ -19,8 +19,10 @@
 # 6. test-sidecar.sh: the sidecar's watcher and D443_NETEM.
 # 7. Act 2's delay (eas_away): under the relay, half of the distance each way on
 #    both of eas-local's routes, and an answer for fewer fails; under netem, tc.
-# 8. The render: the relay, no netem sidecar; and the netem opt-in the
+#    Act 3's (gnb_away) the same, 10 ms each way on the gnb pod's N3 relay.
+# 8. The render: the relays, no netem sidecar; and the netem opt-in the
 #    kustomization names still builds.
+# 9. test-n3-relay.sh: the gnb pod's N3 relay container against stubs.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 t="$(mktemp -d)"; trap 'rm -rf "${t}"' EXIT
@@ -111,6 +113,22 @@ PY
   : >"${t}/k.log"; DELAY=netem; eas_away add >/dev/null || nok "netem refused"
   [[ "$(cat "${t}/k.log")" == *'nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay 20ms' ]] || nok "$(cat "${t}/k.log")"
 )
+# shellcheck disable=SC2034  # gnb_away reads S, K and DELAY
+(
+  eval "$(sed -n '/^  gnb_away() {/,/^  }$/p' "${here}/scenario.sh")"
+  S="${t}" K=(k)
+  k() { echo "$*" >>"${t}/k3.log"; cat "${t}/answer"; }
+  nok() { echo "not ok - gnb_away: $*"; exit 1; }
+  printf 'ok relay route update name=n3-dl\nok relay route update name=n3-ul\n' >"${t}/answer"
+  DELAY=relay; gnb_away add && gnb_away del || nok "relay refused"
+  want='exec deploy/gnb -c n3-relay -- nr-delay-relay ctl --control 127.0.0.1:9478 set n3-* delay_ms='
+  [[ "$(cat "${t}/k3.log")" == "${want}10"$'\n'"${want}0" ]] || nok "$(cat "${t}/k3.log")"
+  echo 'ok relay route update name=n3-dl' >"${t}/answer"
+  ! gnb_away add || nok "one route of two was enough"
+  : >"${t}/k3.log"; DELAY=netem; gnb_away add >/dev/null || nok "netem refused"
+  [[ "$(cat "${t}/k3.log")" == 'exec deploy/gnb -c netem -- tc qdisc add dev eth0 root netem delay 20ms' ]] || nok "$(cat "${t}/k3.log")"
+)
+echo "ok - Act 3 slows N3 by the gnb pod's relay, both directions, or by netem"
 echo "ok - Act 2 moves eas-local by the relay's control socket, both routes, or by netem"
 
 # 8. The render, and the netem opt-in the kustomization names (in a copy)
@@ -132,8 +150,20 @@ for f, want, sidecar in (('relay', 'relay', False), ('netem', 'required', True))
     env = {e['name']: e.get('value') for c in d['upf'] if c['name'] == 'she-eas' for e in c['env']}
     assert env['D443_NETEM'] == want, f'not ok - {f}: D443_NETEM={env["D443_NETEM"]}'
     assert ('netem' in [c['name'] for c in d['gnb']]) == sidecar, f'not ok - {f}: the gnb netem sidecar'
+docs = [x for x in yaml.safe_load_all(open(f'{sys.argv[1]}/relay.yaml')) if x]
+gnb = next(x for x in docs if x['kind'] == 'Deployment' and x['metadata']['name'] == 'gnb')['spec']['template']['spec']
+n3 = gnb['initContainers'][-1]
+assert (n3['name'], n3.get('restartPolicy')) == ('n3-relay', 'Always'), 'not ok - n3-relay is not a native sidecar'
+assert [c['name'] for c in gnb['containers']] == ['gnb'], 'not ok - the gNB is not alone in containers'
+sc = n3['securityContext']
+assert sc['runAsNonRoot'] and sc['capabilities'] == {'drop': ['ALL']} and not sc['allowPrivilegeEscalation'], sc
+cfg = yaml.safe_load(next(x['data']['gnb.yaml'] for x in docs if x['kind'] == 'ConfigMap' and 'gnb.yaml' in x.get('data', {})))
+assert cfg['n3_relay'] == {'bind_ip': '127.0.0.1', 'uplink': '127.0.0.1:2153'} and 'demo' not in cfg, cfg
 print('ok - the render uses the relay and no netem sidecar; the netem opt-in builds')
 PY
 else
   echo "render test skipped: no kubectl or no nextgsim checkout beside this one"
 fi
+
+# 9. The gnb pod's N3 relay
+"${here}/test-n3-relay.sh"
