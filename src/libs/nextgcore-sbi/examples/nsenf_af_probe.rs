@@ -582,6 +582,20 @@ struct Sub {
     body: Option<Value>,
     /// Terminated by SENF, or deleted by the AF.
     ended: bool,
+    /// A Subscribe is in flight: SENF may notify before its 201 is read, so
+    /// the Notifies that arrive wait in `held` for the id it creates.
+    subscribing: bool,
+    held: Vec<Noted>,
+}
+
+/// One accepted Notify, to record.
+#[derive(Debug, Clone)]
+struct Noted {
+    role: Role,
+    corr: String,
+    kind: NotifyKind,
+    body: Value,
+    t_ms: u64,
 }
 
 struct Shared {
@@ -595,7 +609,9 @@ struct Shared {
 
 impl Shared {
     fn record(file: &Mutex<File>, mut v: Value) {
-        v["tMs"] = json!(now_ms());
+        if v.get("tMs").is_none() {
+            v["tMs"] = json!(now_ms());
+        }
         if let Ok(mut f) = file.lock() {
             let _ = writeln!(f, "{v}");
         }
@@ -621,12 +637,74 @@ impl Shared {
     fn all_ended(&self) -> bool {
         self.subs.lock().unwrap().iter().all(|s| s.ended)
     }
-    /// `role`'s subscription is now `id`, created from `body`.
-    fn set_created(&self, role: Role, id: &str, body: &Value) {
+    /// POST `role`'s Subscribe; the subscription is the created one from here
+    /// on, and the Notifies that came before the answer are recorded under it
+    /// (after a refusal, under the id the subscription had).
+    async fn subscribe(
+        &self,
+        senf: &Senf,
+        role: Role,
+        body: &Value,
+    ) -> Result<String, Result<SbiResponse, String>> {
+        self.set_subscribing(role);
+        let request = SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
+        let outcome = senf.send(request).await;
+        let created = created_id(&outcome);
+        self.settle(role, created.as_deref(), body);
+        created.ok_or(outcome)
+    }
+    fn set_subscribing(&self, role: Role) {
         let mut subs = self.subs.lock().unwrap();
         if let Some(s) = subs.iter_mut().find(|s| s.role == role) {
+            s.subscribing = true;
+        }
+    }
+    fn settle(&self, role: Role, created: Option<&str>, body: &Value) {
+        let mut subs = self.subs.lock().unwrap();
+        let Some(s) = subs.iter_mut().find(|s| s.role == role) else {
+            return;
+        };
+        s.subscribing = false;
+        if let Some(id) = created {
             s.id = Some(id.to_string());
             s.body = Some(body.clone());
+        }
+        // Under the lock, so a Notify that comes now is recorded after these.
+        for n in std::mem::take(&mut s.held) {
+            self.note(s.id.as_deref(), n);
+        }
+    }
+    /// Record an accepted Notify of subscription `sub_id`. Takes no `subs` lock.
+    fn note(&self, sub_id: Option<&str>, n: Noted) {
+        let role = n.role;
+        let sub = sub_id.unwrap_or("?");
+        let label = match &n.kind {
+            NotifyKind::Report => "report",
+            NotifyKind::Event { .. } => "event",
+            NotifyKind::Termination { .. } => "termination",
+        };
+        Self::record(
+            &self.notify_log,
+            json!({"kind": label, "role": role.label(), "sub": sub_id, "correlationId": n.corr,
+                   "status": 204, "body": n.body, "tMs": n.t_ms}),
+        );
+        match n.kind {
+            NotifyKind::Report => {
+                let count = n.body["objects"].as_array().map_or(0, Vec::len);
+                self.debug(&format!(
+                    "report sub={sub} reportId={} objects={count}",
+                    n.body["reportId"]
+                ));
+            }
+            NotifyKind::Event { direction, object } => {
+                println!("AF: EVENT {direction} obj={object} sub={sub}");
+            }
+            NotifyKind::Termination { cause } => {
+                println!("AF: TERMINATED sub={sub} cause={cause}");
+                self.action(json!({"action": "terminated", "role": role.label(),
+                                   "sub": sub_id, "cause": cause}));
+                self.changed.notify_waiters();
+            }
         }
     }
 }
@@ -669,7 +747,7 @@ fn on_notify(shared: &Shared, path: &str, content: Option<&str>) -> SbiResponse 
     let corr = corr.to_string();
     // Look the subscription up and, for a termination, end it under one lock,
     // so two racing terminations end it once.
-    let (role, sub_id, kind) = {
+    let (sub_id, noted) = {
         let mut subs = shared.subs.lock().unwrap();
         let Some(sub) = subs.iter_mut().find(|s| s.correlation_id == corr) else {
             drop(subs);
@@ -697,37 +775,20 @@ fn on_notify(shared: &Shared, path: &str, content: Option<&str>) -> SbiResponse 
         if matches!(kind, NotifyKind::Termination { .. }) {
             sub.ended = true;
         }
-        (sub.role, sub.id.clone(), kind)
+        let noted = Noted {
+            role: sub.role,
+            corr,
+            kind,
+            body,
+            t_ms: now_ms(),
+        };
+        if sub.subscribing {
+            sub.held.push(noted);
+            return SbiResponse::no_content();
+        }
+        (sub.id.clone(), noted)
     };
-    let sub = sub_id.as_deref().unwrap_or("?");
-    let label = match &kind {
-        NotifyKind::Report => "report",
-        NotifyKind::Event { .. } => "event",
-        NotifyKind::Termination { .. } => "termination",
-    };
-    Shared::record(
-        &shared.notify_log,
-        json!({"kind": label, "role": role.label(), "sub": sub_id, "correlationId": corr,
-               "status": 204, "body": body}),
-    );
-    match kind {
-        NotifyKind::Report => {
-            let n = body["objects"].as_array().map_or(0, Vec::len);
-            shared.debug(&format!(
-                "report sub={sub} reportId={} objects={n}",
-                body["reportId"]
-            ));
-        }
-        NotifyKind::Event { direction, object } => {
-            println!("AF: EVENT {direction} obj={object} sub={sub}");
-        }
-        NotifyKind::Termination { cause } => {
-            println!("AF: TERMINATED sub={sub} cause={cause}");
-            shared.action(json!({"action": "terminated", "role": role.label(),
-                                 "sub": sub_id, "cause": cause}));
-            shared.changed.notify_waiters();
-        }
-    }
+    shared.note(sub_id.as_deref(), noted);
     SbiResponse::no_content()
 }
 
@@ -1007,20 +1068,19 @@ impl Resubscriber {
                     continue;
                 }
             }
-            let request =
-                SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
-            let outcome = senf.send(request).await;
-            if let Some(new) = created_id(&outcome) {
-                shared.set_created(role, &new, &body);
-                println!("AF: SUBSCRIBED sub={new} mode={}", role.label());
-                shared.action(
-                    json!({"action": "subscribed", "role": role.label(), "sub": new,
-                                     "correlationId": corr,
-                                     "window": [self.window_s.0, self.window_s.1],
-                                     "resubscribe": k}),
-                );
-                continue;
-            }
+            let outcome = match shared.subscribe(senf, role, &body).await {
+                Ok(new) => {
+                    println!("AF: SUBSCRIBED sub={new} mode={}", role.label());
+                    shared.action(
+                        json!({"action": "subscribed", "role": role.label(), "sub": new,
+                                         "correlationId": corr,
+                                         "window": [self.window_s.0, self.window_s.1],
+                                         "resubscribe": k}),
+                    );
+                    continue;
+                }
+                Err(outcome) => outcome,
+            };
             let (status, cause) = match &outcome {
                 Ok(r) => (r.status.to_string(), cause_of(r)),
                 Err(e) => ("-".to_string(), e.clone()),
@@ -1243,6 +1303,8 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
         id: None,
         body: None,
         ended: false,
+        subscribing: false,
+        held: Vec::new(),
     }];
     if cfg.event_area.is_some() {
         subs.push(Sub {
@@ -1251,6 +1313,8 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
             id: None,
             body: None,
             ended: false,
+            subscribing: false,
+            held: Vec::new(),
         });
     }
     let shared = Arc::new(Shared {
@@ -1367,17 +1431,17 @@ async fn run_subscribed(
         .collect();
     for (role, corr) in roles {
         let body = subscription_body(role, cfg, &corr, window_s);
-        let request = SbiRequest::post(COLLECTION).with_body(body.to_string(), "application/json");
-        let outcome = senf.send(request).await;
-        if let Some(id) = created_id(&outcome) {
-            shared.set_created(role, &id, &body);
-            println!("AF: SUBSCRIBED sub={id} mode={}", role.label());
-            shared.action(
-                json!({"action": "subscribed", "role": role.label(), "sub": id,
-                                 "correlationId": corr, "window": [window_s.0, window_s.1]}),
-            );
-            continue;
-        }
+        let outcome = match shared.subscribe(&senf, role, &body).await {
+            Ok(id) => {
+                println!("AF: SUBSCRIBED sub={id} mode={}", role.label());
+                shared.action(
+                    json!({"action": "subscribed", "role": role.label(), "sub": id,
+                                     "correlationId": corr, "window": [window_s.0, window_s.1]}),
+                );
+                continue;
+            }
+            Err(outcome) => outcome,
+        };
         let (status, cause) = match &outcome {
             Ok(r) => (r.status.to_string(), cause_of(r)),
             Err(e) => ("-".to_string(), e.clone()),
@@ -1839,6 +1903,10 @@ mod tests {
         delete: VecDeque<(u16, &'static str)>,
         /// The Subscribes created so far: S-P, S-E.
         created: (u32, u32),
+        /// Notify `(port, path, body)`, 200 ms before answering the next Subscribe.
+        notify_first: Option<(u16, &'static str, Value)>,
+        /// The answers those Notifies got.
+        notify_answers: Vec<u16>,
     }
 
     /// senfd's own answers: `Nsenf::not_found` for a subscription it does
@@ -1907,6 +1975,16 @@ mod tests {
                         bearer: req.http.get_header("authorization").cloned(),
                         body: body.clone(),
                     });
+                    if req.header.method == "POST" && path == COLLECTION {
+                        let first = script.lock().unwrap().notify_first.take();
+                        if let Some((port, to, mut n)) = first {
+                            n["notificationCorrelationId"] =
+                                body["notificationCorrelationId"].clone();
+                            let status = notify(port, to, &n.to_string()).await;
+                            script.lock().unwrap().notify_answers.push(status);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
                     let problem = senfd_problem;
                     let mut script = script.lock().unwrap();
                     let id = path
@@ -2588,6 +2666,79 @@ mod tests {
             senf.count("POST", COLLECTION) - senf.count("POST", "/assistance"),
             4
         );
+    }
+
+    /// SENF notifies before the AF has read its 201 (nextgcore#2586): the
+    /// report counts under the subscription that Subscribe creates, the first
+    /// one and a re-subscribe's, with the time it arrived.
+    #[tokio::test]
+    async fn a_notify_before_the_201_belongs_to_the_created_subscription() {
+        let senf = start_stub_senf(Script::default()).await;
+        let dir = temp_dir("early");
+        let (cfg, listener, port, truth) = resubscribing_probe(&dir, senf.port, 50, 10_000);
+        let early = |id: u32| Some((port, "/s-p", json!({"reportId": id, "objects": []})));
+        senf.script.lock().unwrap().notify_first = early(0);
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+
+        senf.lose(&["p0000000000000p1", "e0000000000000e1"]);
+        senf.script.lock().unwrap().notify_first = early(1);
+        add_truth(&truth, 1000);
+        until("both again", || subscribed(&dir) == 4).await;
+        let p = correlation(&senf, "PERIODIC");
+        let next = json!({"notificationCorrelationId": p, "reportId": 2, "objects": []});
+        assert_eq!(notify(port, "/s-p", &next.to_string()).await, 204);
+
+        assert_eq!(senf.script.lock().unwrap().notify_answers, [204, 204]);
+        let reports = lines(&dir, "af-notifies.jsonl");
+        let got: Vec<_> = reports
+            .iter()
+            .map(|r| (r["sub"].as_str(), r["body"]["reportId"].as_u64()))
+            .collect();
+        let (p1, p2) = (Some("p0000000000000p1"), Some("p0000000000000p2"));
+        assert_eq!(got, [(p1, Some(0)), (p2, Some(1)), (p2, Some(2))]);
+        let created: Vec<u64> = actions(&dir, "subscribed")
+            .iter()
+            .filter(|a| a["role"] == "periodic")
+            .map(|a| a["tMs"].as_u64().unwrap())
+            .collect();
+        for (report, created) in reports.iter().zip(created) {
+            let came = report["tMs"].as_u64().unwrap();
+            assert!(came + 100 <= created, "{report} created {created}");
+        }
+        stop_tx.send(true).unwrap();
+        assert_eq!(run.await.unwrap(), EXIT_OK);
+    }
+
+    /// A refused re-subscribe creates nothing: a Notify that came meanwhile
+    /// keeps the id the subscription had.
+    #[tokio::test]
+    async fn a_notify_during_a_refused_resubscribe_is_kept() {
+        let senf = start_stub_senf(Script {
+            refuse_again: Some((403, "FORBIDDEN")),
+            ..Script::default()
+        })
+        .await;
+        let dir = temp_dir("early-refused");
+        let (cfg, listener, port, truth) = resubscribing_probe(&dir, senf.port, 50, 10_000);
+        let (stop_tx, stop) = watch::channel(false);
+        let run = tokio::spawn(run(cfg, listener, stop));
+        until("both subscriptions", || subscribed(&dir) == 2).await;
+        senf.lose(&["p0000000000000p1", "e0000000000000e1"]);
+        let report = json!({"reportId": 7, "objects": []});
+        senf.script.lock().unwrap().notify_first = Some((port, "/s-p", report));
+        add_truth(&truth, 1000);
+        until("the refusals", || {
+            actions(&dir, "resubscribe-refused").len() == 2
+        })
+        .await;
+        let reports = lines(&dir, "af-notifies.jsonl");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["sub"], "p0000000000000p1");
+        assert_eq!(reports[0]["body"]["reportId"], 7);
+        stop_tx.send(true).unwrap();
+        assert_eq!(run.await.unwrap(), EXIT_OK);
     }
 
     /// The off arm, from its real record (OpenShift, d442a `off`): senfd's
