@@ -71,7 +71,8 @@ mkdir -p "${T}/simbin"
   cargo build --release --locked -p nextgsim-cli --bin nr-cli &&
   cargo build --release --locked -p nextgsim-ue --features demo-d443a-edge-budget --bin nr-ue &&
   cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas &&
-  cp "${T}/sim/release/"{nr-gnb,nr-cli,nr-ue,nr-she-eas} "${T}/simbin/")
+  cargo build --release --locked -p nextgsim-delay-relay --bin nr-delay-relay &&
+  cp "${T}/sim/release/"{nr-gnb,nr-cli,nr-ue,nr-she-eas,nr-delay-relay} "${T}/simbin/")
 [[ "$(git -C "${CORE_SRC}" rev-parse HEAD)" == "${CORE_HEAD}" && "$(git -C "${SIM_SRC}" rev-parse HEAD)" == "${SIM_HEAD}" ]] \
   || { echo "run-arms: a source tree moved during the build" >&2; exit 1; }
 echo "${CORE_HEAD}" >"${T}/core/release/BUILT_FROM"
