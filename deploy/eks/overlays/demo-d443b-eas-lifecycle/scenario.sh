@@ -14,10 +14,32 @@
 #   lifecycle no-standin   nobody reads the spool: eesd waits wait_ms and answers
 #                          INSTANTIABLE, with no EAS. No job runs. Act 1 only.
 #   lifecycle no-scaler    Act 2 without the scaler: no replica, no switch.
+#   lifecycle patch-out-notify    eesd built with reverts/472-notify.patch: it
+#                          notifies nobody. Step out must fail for want of the
+#                          notification; the jobs stay on eas-regional.
+#   lifecycle no-removal-notify   eesd built with reverts/472-removal.patch: only a
+#                          registration notifies, as before nextgcore#2317. Step in
+#                          must fail for want of the DISABLED notification: the next
+#                          two jobs go to the gone eas-local-2 unanswered, then the
+#                          UE selects again.
+#   lifecycle bind-loopback       the UE's receiver on 127.0.0.1: eesd cannot
+#                          reach it. Step out must fail on the delivery.
+#   lifecycle forged-notify       after step load, forged notifications: from the
+#                          smf pod 403, with an unknown token 404, a bad body 400,
+#                          one over the cap 413. The rest is lifecycle's.
+#   lifecycle switch-control      after step load, `set mode=bogus` (refused), then
+#                          `set mode=control` on the UE: no notification of the
+#                          scale-out, the jobs stay on eas-regional.
 #   control                the UE does not offer the trigger: a plain miss (204),
 #                          no trigger file, though the stand-in is watching.
 #   off                    no demo: block anywhere: no demo line, no EAS sidecar,
 #                          no she-lifecycle command.
+#
+# An arm that must break a step holds only when that step fails, and for the
+# named reason (analyze.py's MUST_FAIL). patch-out-notify, bind-loopback,
+# switch-control and no-scaler end after step out. The two reverts/ arms need an
+# ees image built with their patch, whose tag names it (d443b_image_ok); no other
+# arm runs on such an image. On OpenShift: OPENSHIFT_IMAGE_TAGS="ees=<tag>".
 #
 # Act 2, ten jobs in each step, a snapshot after each; at least 95 % of the arm's
 # jobs are within the deadline (analyze.py's c_on_time):
@@ -46,10 +68,43 @@ D443B_EEC_ID=6b1d7e3c-0000-4000-8000-0000000471ec
 d443b_arm() {   # mode variant -> the arm, or fails
   case "$1:$2" in
     lifecycle:|lifecycle-sub:|control:|off:) echo "$1" ;;
-    lifecycle:no-standin|lifecycle:no-scaler) echo "$2" ;;
+    lifecycle:no-standin|lifecycle:no-scaler|lifecycle:patch-out-notify|lifecycle:no-removal-notify) echo "$2" ;;
+    lifecycle:bind-loopback|lifecycle:forged-notify|lifecycle:switch-control) echo "$2" ;;
     *) return 1 ;;
   esac
 }
+
+d443b_revert() {   # arm -> the patch in reverts/ its eesd is built with, or nothing
+  case "$1" in
+    patch-out-notify) echo 472-notify ;;
+    no-removal-notify) echo 472-removal ;;
+  esac
+}
+
+# A revert arm runs only on an ees image whose tag names its patch, and every
+# other arm only on one whose tag names none.
+d443b_image_ok() {   # arm image
+  local want tag="${2##*/}"
+  want="$(d443b_revert "$1")"
+  tag="${tag%%@*}"; if [[ "${tag}" == *:* ]]; then tag="${tag##*:}"; else tag=""; fi
+  if [[ -n "${want}" ]]; then
+    [[ "${tag}" == *"revert-${want}" ]] || { echo "arm $1 needs an ees image tagged *revert-${want}, got ${2:-none}"; return 1; }
+  else
+    [[ -n "$2" && "${tag}" != *revert* ]] || { echo "arm $1 must not run on ees image ${2:-none}"; return 1; }
+  fi
+}
+
+# Run in a pod: POST body $2 (`oversize`: one octet over the receiver's cap) to
+# $1<token>, the token from stdin, and print the status. curl reads the URL from
+# descriptor 3 and the body from its stdin, so the token is on no command line
+# and in no file.
+# shellcheck disable=SC2016  # expanded by the remote shell
+D443B_POST='IFS= read -r t || exit 1
+body() { if [ "$1" = oversize ]; then head -c 1048577 /dev/zero; else printf %s "$1"; fi; }
+printf "url = \"%s%s\"\n" "$1" "$t" | {
+  body "$2" | curl -s -o /dev/null -w "%{http_code}" --max-time 20 --http2-prior-knowledge \
+    -X POST -H "content-type: application/json" --data-binary @- -K /dev/fd/3 2>/dev/null
+} 3<&0'
 
 d443b_main() {
   : "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
@@ -96,6 +151,9 @@ d443b_main() {
     "${K[@]}" get pods -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}{" "}{.restartCount}{"\n"}{end}{end}' \
       >"${S}/$1/restarts.txt" 2>/dev/null
   }
+  one_ue_pod() {
+    local p; p="$("${K[@]}" get pods -l app.kubernetes.io/name=ue -o name)" && [[ "$(grep -c . <<<"${p}")" == 1 ]]
+  }
   stop_bg() {   # a background script's pid, if any
     [[ -n "$1" ]] || return 0
     kill -TERM "$1" 2>/dev/null; wait "$1" 2>/dev/null
@@ -106,6 +164,24 @@ d443b_main() {
       [[ "$(grep -cE "^smf_n6_delay_ms\{[^}]*endpoint=\"${ip}\"[^}]*stat=\"avg\"\} [0-9]" <<<"${m}")" -ge 1 ]] || return 1
     done
   }
+  forge() {   # sender(pod and container) live|unknown notify|malformed|oversize: one forged.txt line
+    local t body="$3" code
+    if [[ "$2" == live ]]; then
+      t="$(platform_exec ue ue -- head -n 1 /run/d443b/callback-tokens 2>/dev/null)"
+    else
+      t="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    fi
+    [[ "${t}" =~ ^[0-9a-f]{32}$ ]] || { bad "no $2 token for a forged notification"; return; }
+    case "$3" in
+      # What would move the UE if it were taken: a fast replica, this subscription's id.
+      notify) body="{\"subId\":\"$(ue_sub_id)\",\"eventType\":\"EAS_AVAILABILITY_CHANGE\",\"discoveredEas\":[{\"eas\":{\"easId\":\"eas-local-2\",\"endPt\":{\"ipv4Addrs\":[\"10.60.0.14\"]},\"svcKpi\":{\"maxRespTime\":1,\"avlComp\":100}}}]}" ;;
+      malformed) body='{' ;;
+    esac
+    code="$(printf '%s\n' "${t}" | "${K[@]}" exec -i "deploy/$1" -c "$1" -- sh -c "${D443B_POST}" sh \
+      "http://ue-eec-notify.${NAMESPACE}.svc.cluster.local:9472/d443b/notify/" "${body}" 2>/dev/null)"
+    echo "$1 $2 $3 ${code:-none}" >>"${S}/forged.txt"
+  }
+  ue_sub_id() { logs_of ue ue | sed -nE 's/.*SHE: subscribed subId=([A-Za-z0-9._:-]+) .*/\1/p' | tail -n 1; }
   jobs_total() { local t; t="$(logs_of ue ue)"; grep -cE '\[demo:d443a-edge-budget\] JOB job=' <<<"${t}" || true; }
   jobs_act() {   # ten jobs, one after the other
     local n; n="$(jobs_total)"
@@ -115,6 +191,9 @@ d443b_main() {
   }
 
   say "arm=${ARM} mode=${DEMO_MODE}"
+  local image why
+  image="$("${K[@]}" get deploy ees -o jsonpath='{.spec.template.spec.containers[?(@.name=="ees")].image}' 2>/dev/null)"
+  why="$(d443b_image_ok "${ARM}" "${image}")" || { echo "[scenario] FAIL: ${why}"; return 1; }
   printf 'arm=%s\nmode=%s\nwait_ms=15000\n' "${ARM}" "${DEMO_MODE}" >"${S}/meta.txt"
   keys="$(mktemp -d -t d443b-keys-XXXXXX)"
   # shellcheck disable=SC2064  # expand now: the directory is this run's
@@ -124,6 +203,14 @@ d443b_main() {
   wait_for 240 eas_sh test -e /tmp/d443a/ready || bad "the she-eas sidecar never got ready"
   eas_sh cat /tmp/d443a/netem >"${S}/netem.txt" 2>/dev/null || bad "no delay mode from the sidecar"
   say "EAS distances: $(cat "${S}/netem.txt") (delay emulated in userspace relay)"
+
+  if [[ "${ARM}" == bind-loopback ]]; then
+    # The receiver's address, through the init container that writes it (the UE restarts).
+    "${K[@]}" set env deploy/ue -c d443b-eec-config NOTIFY_LISTEN_IP=127.0.0.1 >/dev/null || bad "the UE's NOTIFY_LISTEN_IP"
+    "${K[@]}" rollout status deploy/ue --timeout=300s >/dev/null || bad "ue rollout"
+    # Until the old pod is gone, `exec deploy/ue` may pick it.
+    wait_for 180 one_ue_pod || bad "the old ue pod did not go within 180 s"
+  fi
 
   # --- 2. eesd, with the NRF's JWKS (../demo-d443a-edge-budget/ees.yaml) ------------
   jw="$(platform_exec nrf nrf -- curl -s --http2 --cacert /etc/nextgcore/certs/ca.crt \
@@ -189,9 +276,8 @@ d443b_main() {
   say "act1: $(tail -1 "${S}/cli.txt")"
   wait_for 60 has_in ue ue 'SHE: discovery req=1 result=' || bad "Act 1 had no result within 60 s"
   case "${ARM}" in
-    lifecycle|lifecycle-sub)
-      wait_for 30 has_in ue ue '\[demo:d443a-edge-budget\] JOB job=' || bad "no job after Act 1" ;;
-    *) sleep 8 ;;   # room for a job or a trigger that must not come
+    no-standin|control) sleep 8 ;;   # room for a job or a trigger that must not come
+    *) wait_for 30 has_in ue ue '\[demo:d443a-edge-budget\] JOB job=' || bad "no job after Act 1" ;;
   esac
   # The spool: how many files, and their lines. Never a name (eesd's nonce).
   # shellcheck disable=SC2016
@@ -211,6 +297,19 @@ d443b_main() {
     d443b_set_load 1 || bad "eas-local's load"
     wait_for 30 has_in upf she-eas 'EAS-KPI-PATCH eas=eas-local svcKpi\.avlComp=1 ' || bad "eas-local did not tell eesd its load"
     jobs_act load
+    if [[ "${ARM}" == forged-notify ]]; then
+      : >"${S}/forged.txt"
+      forge smf live notify
+      forge smf unknown notify
+      forge ees unknown notify
+      forge ees live malformed
+      forge ees live oversize
+      ue_cli "she-lifecycle status" >"${S}/forged-status.txt"
+    elif [[ "${ARM}" == switch-control ]]; then
+      ue_cli "demo d443b-eas-lifecycle set mode=bogus" >"${S}/switch-bogus.txt"
+      ue_cli "demo d443b-eas-lifecycle set mode=control" >"${S}/switch.txt"
+      wait_for 30 has_in ue ue 'SHE: receiver closed reason=mode-control ' || bad "the UE kept its receiver in mode control"
+    fi
     if [[ "${ARM}" != no-scaler ]]; then
       "${HERE}/scaler.sh" "${HERE}/kube.sh" d443b_kube >"${S}/scaler.log" 2>&1 &
       SCALER=$!
@@ -218,19 +317,25 @@ d443b_main() {
         || bad "eas-local-2 did not register within 60 s"
     fi
     case "${ARM}" in
-      lifecycle|lifecycle-sub)
+      lifecycle|lifecycle-sub|no-removal-notify|forged-notify)
         wait_for 30 has_in ue ue 'SHE: switch eas-regional -> eas-local-2 reason=notify' || bad "the UE did not switch to eas-local-2" ;;
+      bind-loopback)
+        wait_for 60 has_in ees ees 'EES notifier giving up on EasDiscoveryNotification ' || bad "eesd did not give up on the UE's receiver" ;;
       *) sleep 15 ;;   # room for a switch that must not come
     esac
     jobs_act out
-    if [[ "${ARM}" != no-scaler ]]; then
+    case "${ARM}" in
+    no-scaler|patch-out-notify|bind-loopback|switch-control) stop_bg "${SCALER}"; SCALER="" ;;
+    *)
       d443b_set_load 50 || bad "eas-local's unload"
       wait_for 60 has_in upf she-eas '\[demo:d443a-edge-budget\] EAS-DEREG eas=eas-local-2 ' || bad "eas-local-2 did not deregister within 60 s"
-      [[ "${ARM}" == control ]] \
+      # no-removal-notify: the jobs find out that the replica is gone.
+      [[ "${ARM}" == control || "${ARM}" == no-removal-notify ]] \
         || wait_for 30 has_in ue ue 'SHE: switch eas-local-2 -> [a-z0-9-]+ reason=disabled' || bad "the UE did not select again"
       jobs_act in
       stop_bg "${SCALER}"; SCALER=""
-    fi
+      ;;
+    esac
   fi
 
   python3 "${HERE}/analyze.py" "${ARM}" "${S}" | tee "${S}/analyze.txt"

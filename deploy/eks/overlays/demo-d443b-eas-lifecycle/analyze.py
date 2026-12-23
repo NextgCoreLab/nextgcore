@@ -20,7 +20,9 @@ import tempfile
 A = r'\[demo:d443a-edge-budget\] '
 B = r'\[demo:d443b-eas-lifecycle\] '
 MODE = {'lifecycle': 'lifecycle', 'lifecycle-sub': 'lifecycle-sub',
-        'no-standin': 'lifecycle', 'no-scaler': 'lifecycle', 'control': 'control', 'off': 'off'}
+        'no-standin': 'lifecycle', 'no-scaler': 'lifecycle', 'patch-out-notify': 'lifecycle',
+        'no-removal-notify': 'lifecycle', 'bind-loopback': 'lifecycle', 'forged-notify': 'lifecycle',
+        'switch-control': 'lifecycle', 'control': 'control', 'off': 'off'}
 # eas -> distance_ms / 2, each way (eas-config.yaml's rows).
 RELAYS = {'eas-local': '2', 'eas-regional': '3', 'eas-cloud': '20', 'eas-local-2': '2', 'eas-ar': '2'}
 STEPS = ['before', 'after', 'load', 'out', 'in']
@@ -355,6 +357,104 @@ def c2_in(d, arm):
     return bad is None, bad or f'the replica is gone: {JOBS} jobs on eas-local ({rtts(ue)})'
 
 
+# The arms that take something away: the check of the story that must fail there,
+# and how. Any other fault, or none, and the arm does not hold.
+MUST_FAIL = {
+    'patch-out-notify': (c2_out, r'0 notifications of eas-local-2 ENABLED at eesd'),
+    'no-removal-notify': (c2_in, r'0 notifications of eas-local-2 DISABLED at eesd'),
+    'bind-loopback': (c2_out, r'eesd did not deliver subId=\S+ seq=\d+'),
+}
+
+
+def c_must_fail(d, arm):
+    check, how = MUST_FAIL[arm]
+    ok, why = check(d, arm)
+    name = check.__name__[3:]
+    if ok:
+        return False, f'step {name} holds, but this arm must break it: {why}'
+    if not re.fullmatch(how, why):
+        return False, f'step {name} fails, but not as it must: {why}'
+    return True, f'step {name} fails as it must: {why}'
+
+
+def c_untold(d, arm):
+    """A replica is there, nobody told the UE, and its jobs stay where they were."""
+    return c2_out(d, 'control')
+
+
+def c_unreached(d, arm):
+    """The UE listens on 127.0.0.1 only: eesd sent the notification and gave up."""
+    opened = [m.group(1) for m in found(d, 'out/ue.log', B + r'SHE: receiver open on (\S+) ')]
+    if opened != ['127.0.0.1:9472']:
+        return False, f'the receiver opened on {opened}, expected 127.0.0.1:9472 once'
+    up = found(d, 'out/ees.log', r'EES notifier giving up on EasDiscoveryNotification subId=\S+ seq=\d+ status=(\S+) attempt=(\d+)/(\d+) ')
+    if len(up) != 1 or up[0].group(1) != 'error' or up[0].group(2) != up[0].group(3):
+        return False, f'eesd gave up: {[m.group(0)[-90:] for m in up]}, expected once, on no connection'
+    return True, f'the receiver is on 127.0.0.1 only; eesd gave up after {up[0].group(2)} attempts'
+
+
+def c_fell_back(d, arm):
+    """Nobody said the replica is gone: the UE's next two jobs go to it and are not
+    answered, then the UE selects again at eesd."""
+    got = moved(d, 'in')
+    if isinstance(got, str):
+        return False, got
+    ue, ees, eas = got
+    if hits(ue, B + r'SHE: discovery notify '):
+        return False, 'the UE was notified'
+    rows = [m.groups() for m in hits(ue, A + r'JOB job=(\d+) (.*?)\s*$')]
+    lost = [bool(re.match(r'eas=eas-local-2 rtt=\? .*result=deadline-miss \(', x)) for _, x in rows]
+    if len(rows) != JOBS or lost != [True] * 2 + [False] * (JOBS - 2):
+        return False, f'jobs {[x for _, x in rows]}, expected the first two unanswered by eas-local-2'
+    for n, x in rows[2:]:
+        if not re.match(r'eas=eas-local rtt=\d+ ', x) or not hits(eas, rf'EAS-EXEC job={n} .*\beas=eas-local '):
+            return False, f'job {n} did not run on eas-local: {x}'
+    sw = [m.group(1) for m in hits(ue, B + r'SHE: switch (.*?)\s*$')]
+    if sw != ['eas-local-2 -> eas-local reason=no-answer'] or asked(ees) != (0, 0, 0, 1):
+        return False, f'switches {sw}, requests to eesd {asked(ees)}: expected one re-selection for no answer'
+    return True, f'two jobs unanswered by the gone replica, then {JOBS - 2} on eas-local'
+
+
+# sender, token, body -> status. The source is checked before the path, so an
+# unlisted host learns nothing of a token; an unknown token is an unknown
+# resource (TS 29.500 clause 5.2.7.2).
+FORGED = ['smf live notify 403', 'smf unknown notify 403', 'ees unknown notify 404',
+          'ees live malformed 400', 'ees live oversize 413']
+
+
+def c_forged(d, arm):
+    got = read(d, 'forged.txt').splitlines()
+    if got != FORGED:
+        return False, f'sender, token, body, answer: {got}, expected {FORGED}'
+    st = read(d, 'forged-status.txt')
+    if not re.search(r' receiver=open:\S+ current=eas-regional .* notifications=0 ', st):
+        return False, f'the UE after them: {st.strip()[:300]}'
+    return True, '403 to another pod whatever the token, 404 to an unknown token, 400 and 413 to bad bodies; the UE took none'
+
+
+def c_switched(d, arm):
+    """`set mode=bogus` is refused and changes nothing; `set mode=control` ends the subscription."""
+    got = moved(d, 'out')
+    if isinstance(got, str):
+        return False, got
+    ue, ees, _ = got
+    if 'unknown mode "bogus"' not in read(d, 'switch-bogus.txt') or not hits(
+            ue, B + r'audit: rejected set mode="bogus" from nr-cli: .*mode unchanged \(lifecycle\)\s*$'):
+        return False, f"mode bogus was not refused and audited: {read(d, 'switch-bogus.txt').strip()[:200]}"
+    if 'mode=control (was lifecycle;' not in read(d, 'switch.txt') or not hits(
+            ue, B + r'audit: mode lifecycle -> control from nr-cli'):
+        return False, f"the switch was not made and audited: {read(d, 'switch.txt').strip()[:200]}"
+    subs = [m.group(1) for m in found(d, 'load/ue.log', B + r'SHE: subscribed subId=(\S+) ')]
+    shut = [m.group(1) for m in hits(ue, B + r'SHE: receiver closed reason=mode-control subId=(\S+)')]
+    if len(subs) != 1 or shut != subs:
+        return False, f'subscribed {subs}, closed on the switch {shut}'
+    if hits(ees, r'EAS discovery notification subId='):
+        return False, 'eesd still had a subscription to notify'
+    if asked(ees) != (0, JOBS, JOBS + 1, JOBS):   # + the registration that was kept
+        return False, f'discoveries, registers, deregisters, selections: {asked(ees)}: the jobs did not each ask eesd'
+    return True, 'bogus refused; control: subscription and receiver gone, eesd notified nobody, each job asked eesd'
+
+
 def c_on_time(d, arm):
     """The deadline over the arm (nextgcore#2589): a node shared with other work
     delays a job now and then whatever the EES chose. At least 95 % of the jobs
@@ -375,6 +475,11 @@ ARMS = {
     'lifecycle': FOUND + ACT2 + [c_on_time],
     'lifecycle-sub': FOUND + [c_unsubscribed] + ACT2 + [c_on_time],
     'no-scaler': FOUND + ACT2[:2] + [c_on_time],
+    'patch-out-notify': FOUND + [c2_load, c_must_fail, c_untold, c_on_time],
+    'no-removal-notify': FOUND + [c2_load, c2_out, c_must_fail, c_fell_back],
+    'bind-loopback': FOUND + [c2_load, c_must_fail, c_unreached, c_untold, c_on_time],
+    'forged-notify': FOUND + [c2_load, c_forged, c2_out, c2_in, c_on_time],
+    'switch-control': FOUND + [c2_load, c_switched, c_untold, c_on_time],
     'no-standin': [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_timeout, c_no_eas, c_metrics],
     'control': [c_run, c_delay, c_armed, c_before, c_request, c_control, c_no_eas, c_metrics] + ACT2 + [c_on_time],
     'off': [c_run, c_off],
@@ -394,6 +499,12 @@ TS = '2026-12-23T08:00:00.000000000Z 2026-12-23T08:00:00.000000Z  INFO x: '
 TA, TB = TS + '[demo:d443a-edge-budget] ', TS + '[demo:d443b-eas-lifecycle] '
 
 
+# The arms whose act 2 ends after `out`.
+ONE_STEP = ('no-scaler', 'patch-out-notify', 'bind-loopback', 'switch-control')
+# The arms whose UE hears of the replica.
+TOLD = ('lifecycle', 'lifecycle-sub', 'forged-notify', 'no-removal-notify')
+
+
 def fixture(arm):
     """What scenario.sh captures on a correct run of `arm`: {file: [lines]}."""
     f = {'meta.txt': [f'arm={arm}', f'mode={MODE[arm]}', 'wait_ms=15000'],
@@ -404,7 +515,7 @@ def fixture(arm):
                   'off-cli.txt': ['ERROR: Unknown command: she-lifecycle'],
                   'off-eas.txt': ['nr-she-eas: nr-she-eas runs only with demo d443a-edge-budget enabled (x)', 'rc=1']})
         return f
-    sub, instantiated = arm == 'lifecycle-sub', arm in ('lifecycle', 'lifecycle-sub', 'no-scaler')
+    sub, instantiated = arm == 'lifecycle-sub', arm not in ('control', 'no-standin')
     eas = [f'{TS}[{e}-relay] relay route name={e}-{leg} proto=udp listen=x target=y delay_ms={h} jitter_ms=0 '
            'src_map=loopback24 (delay emulated in userspace relay)' for e, h in RELAYS.items() for leg in ('stamp', 'job')]
     eas += [f'{TS}[d443a-sidecar] {e}: stopped (pid 77)' for e in ('eas-ar', 'eas-local-2')]
@@ -451,19 +562,24 @@ def fixture(arm):
 
 def act2(f, arm, eas, ees, ue):
     n = [1]
-    told = arm in ('lifecycle', 'lifecycle-sub')
+    told = arm in TOLD
 
-    def take(name, on, ue_first, ees_first, eas_first, selections):
+    def take(name, on, ue_first, ees_first, eas_first, selections, lost=0):
+        asks = arm == 'control' or (arm, name) == ('switch-control', 'out')
         ue.extend(ue_first)
         ees.extend(ees_first)
         eas.extend(eas_first)
-        for _ in range(JOBS):
+        for i in range(JOBS):
             n[0] += 1
-            if arm == 'control':
+            if i < lost:
+                ue.append(f'{TA}JOB job={n[0]} eas=eas-local-2 rtt=? deadline=15 mode=measured-budget '
+                          'result=deadline-miss (no answer from 10.60.0.14:7471 in 1s)')
+                continue
+            if asks:
                 ees.extend([TS + 'EEC Register', TS + 'EEC Deregister: r-1'])
             eas.append(f'{TA}EAS-EXEC job={n[0]} src=127.45.0.2 eas={on} reqComp=100')
             ue.append(f'{TA}JOB job={n[0]} eas={on} rtt=9 predicted=9 src=x deadline=15 mode=measured-budget result=ok')
-        ees.extend([f'{TA}EES-SEL ac=ac-d443a src=qos-mon selected=[{on}] result=201'] * (JOBS if arm == 'control' else selections))
+        ees.extend([f'{TA}EES-SEL ac=ac-d443a src=qos-mon selected=[{on}] result=201'] * (JOBS if asks else selections))
         f.update({f'{name}/ue.log': list(ue), f'{name}/ees.log': list(ees), f'{name}/eas.log': list(eas),
                   f'{name}/restarts.txt': list(f['after/restarts.txt'])})
 
@@ -483,10 +599,38 @@ def act2(f, arm, eas, ees, ue):
     if arm == 'no-scaler':
         take('out', 'eas-regional', [], [], [], 0)
         return
+    if arm in ONE_STEP:
+        f['scaler.log'] = [s + 'out eas-local-2 seq=1 avlComp=1']
+        u, e = [], []
+        if arm == 'bind-loopback':
+            open_ = TB + 'SHE: receiver open on 127.0.0.1:9472 (sources ["ees-pods.x"], body cap 1048576 B)'
+            ue.append(open_)
+            f['load/ue.log'].append(open_)
+            e = [note('ENABLED', 7)[1][0],
+                 f'{TS}EES notifier giving up on EasDiscoveryNotification subId=s-2 seq=7 status=error attempt=3/3 dest=x (transport error: x)']
+        if arm == 'switch-control':
+            f['switch-bogus.txt'] = ['ERROR: demo config: unknown mode "bogus" for demo "d443b-eas-lifecycle" (known modes [])']
+            f['switch.txt'] = ['demo=d443b-eas-lifecycle mode=control (was lifecycle; applies to the next decision)']
+            u = [TB + 'audit: rejected set mode="bogus" from nr-cli: demo config: x; mode unchanged (lifecycle)',
+                 TB + 'audit: mode lifecycle -> control from nr-cli; applies to the next decision',
+                 TB + 'SHE: receiver closed reason=mode-control subId=s-2']
+            e = [TS + 'EEC Deregister: r-0']
+        take('out', 'eas-regional', u, e, reg, 0)
+        return
+    if arm == 'forged-notify':
+        f['forged.txt'] = list(FORGED)
+        f['forged-status.txt'] = ['[demo:d443b-eas-lifecycle] mode=lifecycle subscription=s-2 state=up receiver=open:10.1.2.3:9472 '
+                                  'current=eas-regional predicted=13 src=x notifications=0 enabled=0 disabled=0']
     f['scaler.log'] = [s + 'out eas-local-2 seq=1 avlComp=1', s + 'in eas-local-2 seq=2 avlComp=50']
     u, e = note('ENABLED', 7) if told else ([], [])
     take('out', 'eas-local-2' if told else 'eas-regional',
          u + [TB + 'SHE: switch eas-regional -> eas-local-2 reason=notify'] if told else [], e, reg, 0)
+    if arm == 'no-removal-notify':
+        take('in', 'eas-local', [], [], [TA + 'EAS-DEREG eas=eas-local-2 http://x/r-2: 204'], 1, lost=2)
+        at = [i for i, x in enumerate(ue) if 'rtt=?' in x][-1]
+        ue.insert(at, TB + 'SHE: switch eas-local-2 -> eas-local reason=no-answer')
+        f['in/ue.log'] = list(ue)
+        return
     u, e = note('DISABLED', 8) if told else ([], [])
     take('in', 'eas-local', u + [TB + 'SHE: switch eas-local-2 -> eas-local reason=disabled'] if told else [], e,
          [TA + 'EAS-DEREG eas=eas-local-2 http://x/r-2: 204'], 1)
@@ -524,6 +668,14 @@ def slow_jobs(name, n):
     return go
 
 
+def story(f):
+    """The same capture with nothing taken away."""
+    m = f['meta.txt']
+    f.clear()
+    f.update(fixture('lifecycle'))
+    f['meta.txt'] = m
+
+
 def again(name, rx):
     return lambda f: f.__setitem__(name, f[name] + [x for x in f[name] if re.search(rx, x)][:1])
 
@@ -531,7 +683,6 @@ def again(name, rx):
 AR = TA + 'EAS-REG eas=eas-ar registrationId=r-ar endPt=x'
 JOB = TA + 'JOB job=1 eas=eas-ar rtt=7 predicted=? src=? deadline=15 mode=measured-budget result=ok'
 TRIG = TB + 'EES-INST trigger easId="eas-ar" reason=discovery-miss seq=5'
-TOLD = ('lifecycle', 'lifecycle-sub')
 NEG = {
     'c_run': [edit('meta.txt', '^arm=.*', 'arm=x'), edit('after/restarts.txt', '^ees 0', 'ees 1'),
               edit('after/restarts.txt', '^ue 0', None), edit('meta.txt', '^mode=.*', 'mode=x')],
@@ -600,8 +751,41 @@ NEG = {
               only(TOLD, edit('in/ue.log', 'reason=disabled', None)), only(TOLD, edit('in/ue.log', 'status=DISABLED', None)),
               only(TOLD, edit('in/ees.log', 'seq=8 status=204', 'seq=8 status=error')), only(TOLD, edit('in/ees.log', 'statusVal=DISABLED', None)),
               only(TOLD, add('in/ees.log', TS + 'EEC Register')), only(TOLD, add('in/ees.log', TA + 'EES-SEL ac=ac-d443a'))],
-    'c_on_time': [only(('no-scaler',), slow_jobs('out/ue.log', 2)), only(('control', *TOLD), slow_jobs('in/ue.log', 2)),
-                  only(('no-scaler',), edit('out/ue.log', r'JOB job=[2-9] ', None))],
+    # nothing taken away; a fault, but another one
+    'c_must_fail': [story, only(('patch-out-notify', 'bind-loopback'), edit('out/eas.log', 'EAS-REG eas=eas-local-2', None)),
+                    only(('patch-out-notify', 'bind-loopback'), edit('scaler.log', 'scale-out', None)),
+                    only(('no-removal-notify',), edit('in/eas.log', 'EAS-DEREG', None)),
+                    only(('no-removal-notify',), edit('scaler.log', 'scale-in', None)),
+                    only(('bind-loopback',), edit('out/ees.log', 'statusVal=-', None)),
+                    only(('patch-out-notify', 'bind-loopback'), edit('load/ue.log', '^.*', 'rotated')), only(('no-removal-notify',), edit('out/ue.log', '^.*', 'rotated'))],
+    'c_untold': [edit('out/ue.log', 'JOB job=13 eas=[a-z0-9-]+', 'JOB job=13 eas=eas-local-2'),
+                 edit('out/eas.log', 'EAS-REG eas=eas-local-2', None), edit('out/ue.log', 'JOB job=14 ', None),
+                 add('out/ue.log', TB + 'SHE: discovery notify subId=s-2 seq=7 eas=eas-local-2 status=ENABLED'),
+                 add('out/ue.log', TB + 'SHE: switch eas-regional -> eas-local-2 reason=notify')],
+    'c_unreached': [edit('out/ue.log', r'open on 127\.0\.0\.1:', 'open on 10.1.2.3:'), edit('out/ue.log', 'receiver open', None),
+                    edit('out/ees.log', 'giving up', None), edit('out/ees.log', 'status=error attempt', 'status=403 attempt'),
+                    edit('out/ees.log', 'attempt=3/3', 'attempt=1/3'), again('out/ees.log', 'giving up')],
+    'c_fell_back': [edit('in/ue.log', 'reason=no-answer', None), edit('in/ue.log', 'JOB job=22 eas=eas-local-2 rtt=[?]', 'JOB job=22 eas=eas-local-2 rtt=8'),
+                    edit('in/ue.log', 'JOB job=24 eas=eas-local rtt=9', 'JOB job=24 eas=eas-local-2 rtt=?'),
+                    edit('in/ue.log', 'JOB job=25 ', None), edit('in/eas.log', 'EAS-EXEC job=26 ', None),
+                    add('in/ue.log', TB + 'SHE: discovery notify subId=s-2 seq=8 eas=eas-local-2 status=DISABLED'),
+                    edit('in/ue.log', '-> eas-local reason', '-> eas-local-2 reason'), again('in/ue.log', 'reason=no-answer'),
+                    add('in/ees.log', TS + 'EEC Register'), edit('in/ue.log', '^.*', 'rotated')],
+    'c_forged': [edit('forged.txt', 'smf live notify 403', 'smf live notify 204'), edit('forged.txt', 'ees unknown notify 404', 'ees unknown notify 204'),
+                 edit('forged.txt', 'smf unknown notify 403', 'smf unknown notify 404'),
+                 edit('forged.txt', 'malformed 400', 'malformed 404'), edit('forged.txt', 'oversize 413', 'oversize 000'),
+                 edit('forged.txt', 'oversize', None), edit('forged-status.txt', 'notifications=0', 'notifications=1'),
+                 edit('forged-status.txt', 'current=eas-regional', 'current=eas-local-2'),
+                 edit('forged-status.txt', r'receiver=open:\S+', 'receiver=closed')],
+    'c_switched': [edit('switch-bogus.txt', 'unknown mode', 'x'), edit('switch.txt', 'was lifecycle', 'was control'),
+                   edit('out/ue.log', 'audit: rejected', None), edit('out/ue.log', r'unchanged \(lifecycle\)', 'unchanged (bogus)'),
+                   edit('out/ue.log', 'audit: mode', None), edit('out/ue.log', 'receiver closed', None),
+                   edit('out/ue.log', 'mode-control subId=s-2', 'mode-control subId=-'),
+                   add('out/ees.log', TS + 'EAS discovery notification subId=s-2 seq=7 event=EAS_AVAILABILITY_CHANGE'),
+                   edit('out/ees.log', 'EES-SEL', None), edit('out/ees.log', 'Deregister: r-0', None),
+                   edit('out/ue.log', '^.*', 'rotated')],
+    'c_on_time': [only(ONE_STEP, slow_jobs('out/ue.log', 2)), only(('control', 'lifecycle', 'lifecycle-sub', 'forged-notify'), slow_jobs('in/ue.log', 2)),
+                  only(ONE_STEP, edit('out/ue.log', r'JOB job=[2-9] ', None))],
     'c_off': [add('after/ees.log', TRIG), add('after/ue.log', TS + 'DEMO MODE ACTIVE: x'), edit('after/smf.log', '.*', None),
               edit('off-cli.txt', 'Unknown command: ', ''), edit('off-eas.txt', 'rc=1', 'rc=0'),
               edit('off-eas.txt', 'runs only', 'runs')],
@@ -626,7 +810,7 @@ def self_test():
             assert not wrong, f'{arm}: the complete fixture fails: {wrong}'
         if c_on_time in checks:   # one late job is within 95 %
             f = copy.deepcopy(fixture(arm))
-            slow_jobs('out/ue.log' if arm == 'no-scaler' else 'in/ue.log', 1)(f)
+            slow_jobs('out/ue.log' if arm in ONE_STEP else 'in/ue.log', 1)(f)
             with tempfile.TemporaryDirectory() as d:
                 write(f, d)
                 wrong = [x for x in verdict(arm, d) if not x[1]]
