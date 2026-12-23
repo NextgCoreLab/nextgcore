@@ -24,8 +24,9 @@ fail() { echo "not ok - $*"; cat "${t}/out" "${t}/calls" 2>/dev/null; exit 1; }
 mkdir -p "${t}/bin" "${t}/etc" "${t}/tmp" "${t}/cca"
 cp "${conf}"/* "${t}/etc/"
 # The scripts' fixed paths, in the scratch directory.
+# /tmp/ first: the scratch directory can itself be under /tmp.
 for f in eas-entry gnb-entry n3-relay; do
-  sed -e "s#/etc/d443a/#${t}/etc/#g" -e "s#/tmp/#${t}/tmp/#g" -e "s#/var/lib/d443a/cca#${t}/cca#g" "${conf}/${f}.sh" >"${t}/etc/${f}.sh"
+  sed -e "s#/tmp/#${t}/tmp/#g" -e "s#/etc/d443a/#${t}/etc/#g" -e "s#/var/lib/d443a/cca#${t}/cca#g" "${conf}/${f}.sh" >"${t}/etc/${f}.sh"
 done
 printf 'echo "isolate $*" >>"%s/calls"\n' "${t}" >"${t}/etc/dn-isolate.sh"
 printf 'echo "preflight $*" >>"%s/calls"\n' "${t}" >"${t}/etc/netem-preflight.sh"
