@@ -49,8 +49,8 @@ pub fn nef(
                 "scheme": scheme.as_str(),
                 "nfServiceStatus": "REGISTERED",
                 "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-                // #2160: the NRF grants a service token only to a type both
-                // levels allow (TS 29.510 §6.1.6.2.3).
+                // #2160: the NRF grants a service token only to these types; the
+                // service's list prevails (TS 29.510 §6.1.6.2.3 NOTE 5).
                 "allowedNfTypes": NEF_EVENT_EXPOSURE_CONSUMERS
             },
             {
@@ -67,4 +67,89 @@ pub fn nef(
         "allowedNfTypes": NEF_PROFILE_ALLOWED_NF_TYPES,
         "heartBeatTimer": 10
     })
+}
+
+/// Keep an operator's narrowed profile-level `allowedNfTypes` narrowing every
+/// service (#2570). TS 29.510 Table 6.1.6.2.3-1 NOTE 5: a service's own list
+/// prevails over the profile's, so a service that carries one would stay open
+/// to types the operator left out. Each service's list becomes its intersection
+/// with the profile's (NF types compared ignoring case, order kept).
+///
+/// A service whose intersection is empty is taken out of the profile: no type
+/// may use it, and an empty list would mean "no restriction". A service without
+/// a list follows the profile's already, and a profile without one restricts
+/// nothing; both are left as they are.
+///
+/// Returns the names of the services taken out, for the caller to log.
+pub fn narrow_services_to_profile(profile: &mut serde_json::Value) -> Vec<String> {
+    let types = |v: &serde_json::Value| -> Option<Vec<String>> {
+        let list = v.get("allowedNfTypes")?.as_array()?;
+        (!list.is_empty()).then(|| {
+            list.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+    };
+    let Some(allowed) = types(profile) else {
+        return Vec::new();
+    };
+    let mut withheld = Vec::new();
+    if let Some(services) = profile.get_mut("nfServices").and_then(|s| s.as_array_mut()) {
+        services.retain_mut(|service| {
+            let Some(mut own) = types(service) else {
+                return true;
+            };
+            own.retain(|t| allowed.iter().any(|a| a.eq_ignore_ascii_case(t)));
+            if own.is_empty() {
+                let name = service.get("serviceName").and_then(|n| n.as_str());
+                withheld.push(name.unwrap_or_default().to_string());
+                return false;
+            }
+            service["allowedNfTypes"] = serde_json::json!(own);
+            true
+        });
+    }
+    withheld
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn services_are_narrowed_to_the_profile_2570() {
+        let services = json!([
+            {"serviceName": "both", "allowedNfTypes": ["AF", "amf", "SMF"]},
+            {"serviceName": "none-left", "allowedNfTypes": ["LMF"]},
+            {"serviceName": "no-list"},
+            {"serviceName": "empty-list", "allowedNfTypes": []},
+        ]);
+        let mut profile = json!({"allowedNfTypes": ["SMF", "AMF"], "nfServices": services});
+        assert_eq!(narrow_services_to_profile(&mut profile), ["none-left"]);
+        assert_eq!(
+            profile["nfServices"],
+            json!([
+                {"serviceName": "both", "allowedNfTypes": ["amf", "SMF"]},
+                {"serviceName": "no-list"},
+                {"serviceName": "empty-list", "allowedNfTypes": []},
+            ])
+        );
+        // No profile-level restriction: nothing changes.
+        for list in [json!([]), serde_json::Value::Null] {
+            let before = json!({"allowedNfTypes": list, "nfServices": services});
+            let mut after = before.clone();
+            assert!(narrow_services_to_profile(&mut after).is_empty());
+            assert_eq!(after, before);
+        }
+    }
+
+    /// The NEF's profile list covers every service's, so narrowing is a no-op.
+    #[test]
+    fn a_covering_profile_list_changes_nothing_2570() {
+        let before = nef("n", "10.0.0.9", 7817, crate::types::UriScheme::Http);
+        let mut after = before.clone();
+        assert!(narrow_services_to_profile(&mut after).is_empty());
+        assert_eq!(after, before);
+    }
 }

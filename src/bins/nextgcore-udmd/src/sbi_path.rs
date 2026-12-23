@@ -105,14 +105,14 @@ pub fn build_udm_nf_profile(
                 "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
             });
             // #1866: the NRF grants this service's token only to these types
-            // (TS 29.510 Table 6.1.6.2.3-1, both levels must allow).
+            // (TS 29.510 Table 6.1.6.2.3-1), narrowed to the profile's below.
             if let Some(types) = crate::consumer_gate::service_allowed_nf_types(name) {
                 service["allowedNfTypes"] = serde_json::json!(types);
             }
             service
         })
         .collect();
-    nextgcore_sbi::nf_addressing::classify_profile_host(
+    let mut profile = nextgcore_sbi::nf_addressing::classify_profile_host(
         serde_json::json!({
             "nfInstanceId": nf_instance_id,
             "nfType": "UDM",
@@ -123,7 +123,13 @@ pub fn build_udm_nf_profile(
             "heartBeatTimer": config.heart_beat_timer,
         }),
         sbi_addr,
-    )
+    );
+    // #2570: the service's list prevails at the NRF, so an operator's narrower
+    // `allowed_nf_types` has to reach each service.
+    for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
+        log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
+    }
+    profile
 }
 
 /// Open SBI server and register with NRF

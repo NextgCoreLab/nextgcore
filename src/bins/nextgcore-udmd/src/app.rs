@@ -8058,6 +8058,14 @@ mod tests {
         }
         assert_eq!(advertised_version(&profile, "nudm-sdm"), "v2");
         assert_eq!(advertised_version(&profile, "nudm-ee"), "v1");
+        let ueau = profile["nfServices"]
+            .as_array()
+            .and_then(|s| s.iter().find(|s| s["serviceName"] == "nudm-ueau"));
+        assert_eq!(
+            ueau.map(|s| &s["allowedNfTypes"]),
+            Some(&serde_json::json!(["AUSF"])),
+            "the default narrows nothing (#2570)"
+        );
         // Defaults reproduce the pre-#85 literals, plus (#2123, R41 M2) the UDR:
         // nrfd hides a profile from a requester its allowedNfTypes leaves out,
         // and the UDR types a UDM caller by discovering it
@@ -8086,6 +8094,17 @@ mod tests {
         );
         assert_eq!(profile["heartBeatTimer"], 42);
         assert_eq!(profile["allowedNfTypes"], serde_json::json!(["NEF"]));
+        // #2570: no AUSF at the NF level, so nudm-ueau (AUSF only) is withheld;
+        // left in, the NRF would grant it to the AUSF (NOTE 5). The services
+        // without a list of their own follow the profile's.
+        let narrowed: Vec<&str> = profile["nfServices"]
+            .as_array()
+            .expect("nfServices")
+            .iter()
+            .map(|s| s["serviceName"].as_str().unwrap_or_default())
+            .collect();
+        assert!(!narrowed.contains(&"nudm-ueau"), "{narrowed:?}");
+        assert_eq!(narrowed.len(), names.len() - 1);
 
         // The service table is the ONE source: the typed self-instance built by
         // sbi_path and this JSON profile enumerate the same services in the same

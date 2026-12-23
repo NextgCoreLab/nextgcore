@@ -3456,12 +3456,14 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
 /// Nnssf_NSSelection at v2 and Nnssf_NSSAIAvailability at v1.
 const NSSF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &str, &str, &[&str])] = &[
     // TS 29.531 Nnssf_NSSelection, consumed by the AMF (and the SMF for slice
-    // re-selection); SCP proxies on their behalf.
+    // re-selection) and by an NSSF of another PLMN (§5.2.2.2.3 step 1, "AMF or
+    // NSSF in the different PLMN": this NSSF's own H-NSSF query, #2570); SCP
+    // proxies on their behalf.
     (
         nextgcore_sbi::types::SbiServiceType::NnssfNsselection,
         "v2",
         "2.2.0",
-        &["AMF", "SMF", "SCP"],
+        &["AMF", "SMF", "NSSF", "SCP"],
     ),
     // TS 29.531 Nnssf_NSSAIAvailability: the AMF reports per-TA slice
     // availability; a peer NSSF subscribes to it.
@@ -3931,6 +3933,11 @@ mod tests {
             .expect("nnssf-nsselection");
         assert_eq!(selection["versions"][0]["apiVersionInUri"], "v2");
         assert_eq!(selection["versions"][0]["apiFullVersion"], "2.2.0");
+        // #2570: a peer NSSF queries the H-NSSF (TS 29.531 §5.2.2.2.3).
+        assert_eq!(
+            selection["allowedNfTypes"],
+            serde_json::json!(["AMF", "SMF", "NSSF", "SCP"])
+        );
         let availability = services
             .iter()
             .find(|s| s["serviceName"] == "nnssf-nssaiavailability")

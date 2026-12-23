@@ -1084,6 +1084,11 @@ fn build_nf_profile(
             scheme,
         );
     }
+    // #2570: the service's list prevails at the NRF, so an operator's narrower
+    // `allowed_nf_types` has to reach each service. The default admits them all.
+    for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
+        log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
+    }
     profile
 }
 
@@ -1178,9 +1183,9 @@ const EVENTSSUBSCRIPTION_ALLOWED_NF_TYPES: &[&str] = &[
 
 /// The default NF-level `allowedNfTypes` (issue #1412, #1415): the union of the
 /// per-service lists ([`EVENTSSUBSCRIPTION_ALLOWED_NF_TYPES`] is a superset of
-/// the other two). nrfd authorizes a service only when the profile AND the
-/// service allow the consumer, so the NF level must admit every service's
-/// consumers, and each service narrows it to its own clause.
+/// the other two). nrfd applies a service's own list where it has one and this
+/// one otherwise (TS 29.510 NOTE 5, #2570); [`build_nf_profile`] narrows each
+/// service's list to this one, so it must admit every service's consumers.
 ///
 /// The pre-#1412 list, AMF, SMF, PCF, NEF and SCP, made the NRF hide this NWDAF
 /// from, and refuse an `nnwdaf-*` token to, every other consumer the clauses
@@ -1190,7 +1195,7 @@ const SPEC_ALLOWED_NF_TYPES: &[&str] = EVENTSSUBSCRIPTION_ALLOWED_NF_TYPES;
 
 /// The NF service consumers of Nnwdaf_MLModelProvision, TS 29.520 §4.5.1.3.2:
 /// the NWDAF (containing an AnLF or MTLF) and the LMF. Set as that service's
-/// `NFService.allowedNfTypes`, which nrfd checks together with the NF-level list.
+/// `NFService.allowedNfTypes`, which prevails over the NF-level list.
 const MLMODELPROVISION_ALLOWED_NF_TYPES: &[&str] = &["NWDAF", "LMF"];
 
 /// [`SPEC_ALLOWED_NF_TYPES`] as owned strings.
@@ -1480,8 +1485,9 @@ fn nwdaf_services(
             "nfServiceStatus": "REGISTERED",
             "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
             // TS 29.520 §4.5.1.3.2: only the NWDAF and the LMF consume this
-            // service. The NF-level list (#1412) is wider, and nrfd ANDs the two
-            // levels, so without this every AnalyticsInfo consumer could get it.
+            // service. The NF-level list (#1412) is wider and applies to a
+            // service without its own, so without this every AnalyticsInfo
+            // consumer could get it.
             "allowedNfTypes": MLMODELPROVISION_ALLOWED_NF_TYPES,
             // TS 29.510 NFService.supportedFeatures; nextgsim#468: feature 4,
             // ModelProvisionExt (TS 29.520 Table 5.4.8-1).
@@ -2679,6 +2685,50 @@ mod allowed_nf_types_1412_tests {
         let out = allowed_nf_types_from_config(path.to_str().expect("utf-8 path"));
         let _ = std::fs::remove_file(&path);
         out
+    }
+
+    /// #2570: a narrowed NF-level list narrows every service, on the real
+    /// nrfd's token grant and discovery, and the default narrows none.
+    #[test]
+    fn a_narrowed_nf_list_narrows_every_service_2570() {
+        let build = |allowed: &[String]| {
+            let mut p = build_nf_profile_for(
+                "nwdaf-2570",
+                "127.0.0.1",
+                7815,
+                nextgcore_sbi::types::UriScheme::Http,
+                allowed,
+                MlProvision::Offered,
+            );
+            let before = p.clone();
+            let withheld = nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut p);
+            (before, p, withheld)
+        };
+        let (before, after, withheld) = build(&spec_allowed_nf_types());
+        assert_eq!(after, before, "the default profile is unchanged");
+        assert!(withheld.is_empty());
+
+        let narrow = ["AMF".to_string(), "SMF".to_string()];
+        let (_, after, withheld) = build(&narrow);
+        assert!(withheld.contains(&"nnwdaf-mlmodelprovision".to_string()));
+        for service in after["nfServices"].as_array().expect("nfServices") {
+            assert_eq!(service["allowedNfTypes"], serde_json::json!(["AMF", "SMF"]));
+        }
+        // The builder that registers applies it.
+        let registered = profile_json("nwdaf-2570", &narrow);
+        let producer = NfProfile::from_json(&registered).expect("profile");
+        for (nf_type, service, want) in [
+            ("AMF", "nnwdaf-analyticsinfo", (true, true)),
+            ("AF", "nnwdaf-analyticsinfo", (true, false)),
+            ("UPF", "nnwdaf-eventssubscription", (true, false)),
+            ("LMF", "nnwdaf-mlmodelprovision", (false, false)),
+        ] {
+            assert_eq!(
+                producer.authorizes_service(nf_type, service),
+                want,
+                "{nf_type} {service}"
+            );
+        }
     }
 
     /// #1415: the NF-level default is the union of the services' consumer
