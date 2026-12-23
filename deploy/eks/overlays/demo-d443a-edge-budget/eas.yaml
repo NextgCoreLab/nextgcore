@@ -34,9 +34,13 @@
 #     at boot, but only the watcher starts it ($D/start-<id>) and stops it
 #     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). D443A's rows have none, and
 #     without one the sidecar runs as before, with no watcher;
-#   - D443_NETEM=required|optional (unset: required, D443A's fail-fast): the
-#     netem probe's answer is in $D/netem; with optional on a node without
-#     sch_netem the EASes come up without their emulated distance.
+#   - D443_NETEM=required|optional|relay (unset: required, D443A's fail-fast):
+#     the netem probe's answer is in $D/netem; with optional on a node without
+#     sch_netem the EASes come up without their emulated distance. relay (no
+#     node change, nextgsim#472 P4b) sets no tc and runs no probe: an
+#     nr-delay-relay in each EAS namespace owns the EAS's <ip> ports, adds half
+#     the distance each way and forwards to the EAS on 127.0.0.1; $D/netem
+#     says `relay` once every relay has logged its routes.
 # test-sidecar.sh runs the sidecar against stubs (no netns, no cluster).
 apiVersion: v1
 kind: ConfigMap
@@ -87,15 +91,31 @@ data:
       say "FATAL: dn already exists (this container restarted); the pod must be recreated"
       exec sleep infinity
     fi
-    # D443_NETEM: `required` (the default; D443A sets nothing, so a node without
-    # sch_netem stops the sidecar, by name, as before) or `optional` (D443B,
-    # nextgsim#472: the EASes come up without their emulated distance, and its
-    # arms that need netem are refused up front by name).
+    # D443_NETEM: `required` (the default; a node without sch_netem stops the
+    # sidecar, by name, as before), `optional` (the EASes come up without their
+    # emulated distance, and the arms that need one are refused up front by
+    # name) or `relay` (no node change, nextgsim#472 P4b: no tc and no probe;
+    # each EAS's distance comes from nr-delay-relay in its namespace, below).
     NETEM="${D443_NETEM:-required}"
     case "$NETEM" in
-      required|optional) ;;
-      *) say "FATAL: D443_NETEM=\"$NETEM\": expected required or optional"; exit 1 ;;
+      required|optional|relay) ;;
+      *) say "FATAL: D443_NETEM=\"$NETEM\": expected required, optional or relay"; exit 1 ;;
     esac
+    # relay: the image must carry the relay, and the EASes' ports (eas.yaml) are
+    # the relay's listen ports. Checked before anything is built.
+    if [ "$NETEM" = relay ]; then
+      command -v nr-delay-relay >/dev/null 2>&1 \
+        || { say "FATAL: D443_NETEM=relay: nr-delay-relay is not in this image"; exit 1; }
+      port_of() { printf '%s\n' "${D443A_EAS_YAML}" | sed -n "s/^$1: *\([0-9][0-9]*\) *\$/\1/p"; }
+      STAMP_PORT="$(port_of stamp_port)"; JOB_PORT="$(port_of job_port)"
+      case "$STAMP_PORT $JOB_PORT" in
+        *[!0-9\ ]*|" "*|*" ") say "FATAL: D443_NETEM=relay: eas.yaml must set stamp_port and job_port once each"; exit 1 ;;
+      esac
+      JITTER="${D443_RELAY_JITTER_MS:-0}"
+      case "$JITTER" in
+        ''|*[!0-9.]*|*.*.*|.*|*.) say "FATAL: D443_RELAY_JITTER_MS=\"$JITTER\": expected a number of ms"; exit 1 ;;
+      esac
+    fi
     # eases rows: seven columns, and an optional eighth, `deferred`: an EAS whose
     # namespace is built at boot like the others but which only the watcher starts
     # (on $D/start-<id>), never $D/start. D443A's rows have none. Checked before
@@ -108,6 +128,11 @@ data:
         deferred) deferred="$deferred $id" ;;
         *) say "FATAL: eases row $id: eighth column \"$when\": expected deferred or nothing"; exit 1 ;;
       esac
+      if [ "$NETEM" = relay ]; then
+        case "$dist$uid" in
+          *[!0-9]*) say "FATAL: eases row $id: distance_ms \"$dist\" and uid \"$uid\" must be whole numbers under relay"; exit 1 ;;
+        esac
+      fi
     done <<EASES
     ${D443A_EASES}
     EASES
@@ -127,18 +152,25 @@ data:
     say "node=${NODE_NAME:-unknown} modules before the first tc:$m ($(grep -c . /proc/modules) modules listed)"
     # The netem probe, before any tc on dn: the compose stack's netem-preflight.sh
     # (this ConfigMap's netem-preflight.sh is a byte copy, test-scenario.sh), on a
-    # throwaway veth pair. $D/netem records the answer for the arm gates.
-    printf '%s\n' "${D443A_NETEM_PREFLIGHT_SH}" >"$D/netem-preflight.sh"
-    if probe="$(sh "$D/netem-preflight.sh" she-eas 2>&1)"; then
-      netem=present
+    # throwaway veth pair. $D/netem records the answer for the arm gates. Under
+    # relay there is no probe and no tc at all; $D/netem is written once every
+    # relay has logged its routes (below).
+    if [ "$NETEM" = relay ]; then
+      netem=relay
+      say "d443: EAS distances by userspace relay (D443_NETEM=relay; no tc, no netem probe)"
     else
-      case "$probe" in
-        *"sch_netem missing:"*) netem=absent ;;
-        *) say "FATAL: $probe"; exit 1 ;;
-      esac
+      printf '%s\n' "${D443A_NETEM_PREFLIGHT_SH}" >"$D/netem-preflight.sh"
+      if probe="$(sh "$D/netem-preflight.sh" she-eas 2>&1)"; then
+        netem=present
+      else
+        case "$probe" in
+          *"sch_netem missing:"*) netem=absent ;;
+          *) say "FATAL: $probe"; exit 1 ;;
+        esac
+      fi
+      echo "$netem" >"$D/netem"
+      say "sch_netem=$netem (D443_NETEM=$NETEM)"
     fi
-    echo "$netem" >"$D/netem"
-    say "sch_netem=$netem (D443_NETEM=$NETEM)"
     if [ "$netem" = absent ]; then
       if [ "$NETEM" = required ]; then
         say "FATAL: $probe"
@@ -146,6 +178,28 @@ data:
       fi
       say "d443: sch_netem absent, EAS distances not emulated"
     fi
+    # relay: one nr-delay-relay per EAS namespace, deferred EASes included, for
+    # the sidecar's lifetime ($1-$4: the row's id ip distance_ms uid). It owns the
+    # EAS's <ip>:stamp_port and <ip>:job_port (UDP both) and forwards to the EAS,
+    # which then binds 127.0.0.1 (start_eas). The delay is half the distance each
+    # way, so the round trip and upfd's STAMP one-way value match netem's one-way
+    # distance. It runs as the EAS's uid + 100 with no capabilities, like the EAS;
+    # its control socket is loopback in that namespace only (scenario.sh's Act 2
+    # reaches it with ip netns exec). src_map=loopback24: the EAS sees a client
+    # a.b.c.d as 127.b.c.d, which analyze.py maps back only on that route line.
+    # Its own lines also go to $D/<id>-relay.log, read back below.
+    start_relay() {
+      ru=$(($4 + 100)); h=$(($3 / 2))
+      [ $(($3 % 2)) -eq 0 ] || h="$h.5"
+      ( ip netns exec "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
+          nr-delay-relay \
+          --route "name=$1-stamp,proto=udp,listen=$2:$STAMP_PORT,target=127.0.0.1:$STAMP_PORT,delay_ms=$h,jitter_ms=$JITTER" \
+          --route "name=$1-job,proto=udp,listen=$2:$JOB_PORT,target=127.0.0.1:$JOB_PORT,delay_ms=$h,jitter_ms=$JITTER" \
+          --control 127.0.0.1:9479 --src-map loopback24 2>&1 \
+          | tee "$D/$1-relay.log" | sed -u "s/^/[$1-relay] /"
+        echo "$1" >>"$D/relay-exited"
+        say "$1: nr-delay-relay exited" ) &
+    }
     # dn: a bridge in the UPF's namespace, one namespace per EAS.
     ip link add eas-br type bridge
     ip addr add 10.60.0.1/24 dev eas-br
@@ -164,6 +218,9 @@ data:
         # The emulated distance (labelled): scenario.sh changes it for Act 2.
         ip netns exec "$ns" tc qdisc add dev eth0 root netem delay "${dist}ms"
         say "$id: namespace $ns, $ip/24 via eas-br, netem ${dist} ms toward the UPF"
+      elif [ "$netem" = relay ]; then
+        start_relay "$id" "$ip" "$dist" "$uid"
+        say "$id: namespace $ns, $ip/24 via eas-br, nr-delay-relay for its ${dist} ms distance (uid $((uid + 100)))"
       else
         say "$id: namespace $ns, $ip/24 via eas-br, no netem (its ${dist} ms distance not emulated)"
       fi
@@ -173,13 +230,52 @@ data:
     # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
     # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
     iptables -t nat -A POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE
+    # relay: every relay's two route lines, within D443A_RELAY_WAIT_S (10 s), each
+    # read back into one line here. $D/netem says `relay` only when all were seen,
+    # else `relay-failed <ids>`: the arms that need a delay are then refused, never
+    # run without one. A relay that exits later is named in $D/relay-exited.
+    if [ "$netem" = relay ]; then
+      routes_of() { grep -q "relay route name=$1-stamp " "$D/$1-relay.log" 2>/dev/null \
+        && grep -q "relay route name=$1-job " "$D/$1-relay.log"; }
+      n=0; missing="x"
+      while [ -n "$missing" ]; do
+        missing=""
+        while read -r id ip mr av nf dist uid when; do
+          [ -n "$id" ] || continue
+          routes_of "$id" || missing="$missing $id"
+        done <<EASES
+    ${D443A_EASES}
+    EASES
+        [ -n "$missing" ] || break
+        [ "$n" -lt "${D443A_RELAY_WAIT_S:-10}" ] || break
+        sleep 1; n=$((n + 1))
+      done
+      while read -r id ip mr av nf dist uid when; do
+        [ -n "$id" ] || continue
+        case " $missing " in *" $id "*) continue ;; esac
+        dj="$(sed -n "s/.*relay route name=$id-stamp .* delay_ms=\([^ ]*\) jitter_ms=\([^ ]*\) .*/delay_ms=\1 jitter_ms=\2/p" "$D/$id-relay.log")"
+        say "$id: relay $dj each way on $ip:$STAMP_PORT and $ip:$JOB_PORT (its route lines; delay emulated in userspace relay)"
+      done <<EASES
+    ${D443A_EASES}
+    EASES
+      if [ -n "$missing" ]; then
+        echo "relay-failed$missing" >"$D/netem"
+        say "d443: no relay route lines from:$missing within ${D443A_RELAY_WAIT_S:-10} s; no delay is emulated for them, and the arms that need one are refused"
+      else
+        echo relay >"$D/netem"
+      fi
+    fi
     # One EAS: its config, then nr-she-eas in its namespace as its own uid. $1-$6
     # its row's id ip max_resp_time_ms avl_comp nf_instance_id uid, $7 its flag list.
+    # Under relay it binds 127.0.0.1 (bind_address) behind its relay, and its
+    # address (the endPt it registers) stays <ip>.
+    eas_pids=""
     start_eas() {
       id=$1; ip=$2; mr=$3; av=$4; nf=$5; uid=$6; args=$7
       cfg="$D/$id.yaml"
       { printf '%s\n' "${D443A_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
         printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
+        [ "$netem" != relay ] || printf 'bind_address: 127.0.0.1\n'
       } >"$cfg"
       chmod 0644 "$cfg"
       say "$id: starting nr-she-eas -c $cfg $args"
@@ -200,6 +296,7 @@ data:
                NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443a-tls-$id/$id.key exec nr-she-eas -c $cfg $args'" \
           <"$c/$id.key" 2>&1 | sed -u "s/^/[$id] /"
         say "$id: nr-she-eas exited" ) &
+      eas_pids="$eas_pids $!"
     }
     touch "$D/ready"
     say "dn ready; waiting for $D/start"
@@ -214,8 +311,10 @@ data:
     EASES
     if [ -z "$deferred" ]; then
       # An EAS that exits is logged, never a container restart (which would find
-      # dn already built): the scenario's checks see it gone.
-      wait
+      # dn already built): the scenario's checks see it gone. The EASes only: a
+      # relay lives as long as the sidecar.
+      # shellcheck disable=SC2086  # one pid per word
+      wait $eas_pids
       say "every nr-she-eas has exited; idling"
       exec sleep infinity
     fi

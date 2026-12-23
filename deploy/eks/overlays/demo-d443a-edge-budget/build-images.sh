@@ -16,8 +16,8 @@
 #         --features nextgcore-eesd/demo-d443a-edge-budget
 #         --features nextgcore-smfd/demo-d443a-edge-budget
 #   SIM_BIN_DIR    nextgsim: nr-gnb (default), nr-cli, nr-ue (--features
-#       demo-d443a-edge-budget) and nr-she-eas (nextgsim-she --features
-#       demo-d443a-edge-budget).
+#       demo-d443a-edge-budget), nr-she-eas (nextgsim-she --features
+#       demo-d443a-edge-budget) and nr-delay-relay (nextgsim-delay-relay).
 # Each binary is checked for a string its feature compiles in, so a default
 # build cannot be packaged by mistake.
 #
@@ -61,7 +61,7 @@ assert_tag() {
 CORE_NFS=(nrf:nextgcore-nrfd amf:nextgcore-amfd smf:nextgcore-smfd upf:nextgcore-upfd
           ausf:nextgcore-ausfd udm:nextgcore-udmd udr:nextgcore-udrd pcf:nextgcore-pcfd
           nssf:nextgcore-nssfd bsf:nextgcore-bsfd ees:nextgcore-eesd)
-SIM_BINS=(nr-gnb nr-cli nr-ue nr-she-eas)
+SIM_BINS=(nr-gnb nr-cli nr-ue nr-she-eas nr-delay-relay)
 for e in "${CORE_NFS[@]}"; do [[ -x "${CORE_BIN_DIR}/${e#*:}" ]] || die "missing ${CORE_BIN_DIR}/${e#*:}"; done
 # Provenance: each bin dir carries BUILT_FROM, the full commit its binaries were
 # built from (run-arms.sh writes it: HEAD read before the build, checked unchanged
@@ -122,10 +122,10 @@ mkdir -p "${ctx}/sim/binaries"
 cp "${SIM_BIN_DIR}/nr-gnb" "${ctx}/sim/binaries/"
 docker build -f "${SIM_SRC}/Dockerfile.gnb-local" -t "${REGISTRY}/${REPO_PREFIX}/gnb:${SIM_TAG}" "${ctx}/sim"
 mkdir -p "${ctx}/ue"
-for b in nr-ue nr-cli nr-she-eas; do cp "${SIM_BIN_DIR}/${b}" "${ctx}/ue/"; done
+for b in nr-ue nr-cli nr-she-eas nr-delay-relay; do cp "${SIM_BIN_DIR}/${b}" "${ctx}/ue/"; done
 docker build -f "${HERE}/Dockerfile.ue-d443a" -t "${REGISTRY}/${REPO_PREFIX}/ue:${SIM_TAG}" "${ctx}/ue"
 docker run --rm --entrypoint sh "${REGISTRY}/${REPO_PREFIX}/ue:${SIM_TAG}" -c \
-  'for c in nr-ue nr-cli nr-she-eas ip tc iptables curl setpriv; do command -v $c >/dev/null || { echo "missing $c"; exit 1; }; done' \
+  'for c in nr-ue nr-cli nr-she-eas nr-delay-relay ip tc iptables curl setpriv; do command -v $c >/dev/null || { echo "missing $c"; exit 1; }; done' \
   || die "ue image is incomplete"
 
 assert_tag "${CORE_TAG}" "${CORE_SRC}"

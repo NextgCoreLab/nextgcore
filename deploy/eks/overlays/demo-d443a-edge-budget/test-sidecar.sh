@@ -20,6 +20,15 @@
 #    absent, sets no netem and starts the EASes.
 # 4. Refusals before anything is built: no NET_ADMIN (either mode), a bad
 #    D443_NETEM, a bad eighth column.
+# 5. D443_NETEM=relay (no node change, nextgsim#472 P4b), with a stub
+#    nr-delay-relay: no probe and no tc at all; one relay per EAS namespace,
+#    deferred ones included, as the EAS's uid + 100, half the distance each way
+#    (an odd one as .5), the jitter knob; each EAS binds 127.0.0.1 behind it;
+#    $D/netem says relay only once every relay logged its routes, else
+#    relay-failed naming the silent one; a relay that exits later is named in
+#    $D/relay-exited; the EASes alone end the idle wait; and the refusals
+#    before anything is built (no relay binary, a missing port, a bad jitter,
+#    a fractional distance).
 # SC2015: every `A && B || fail` here means "fail unless both hold".
 # SC2016: the single-quoted $ are the stubs' and the sidecar's, not ours.
 # shellcheck disable=SC2015,SC2016
@@ -82,6 +91,32 @@ trap 'echo "stub-eas ${id} TERM" >>"${EAS_LOG}"; [ -e "${STUB_DIR}/ignore-term-$
 while :; do sleep 1 & wait $! || true; done
 STUB
 chmod +x "${t}/bin/"*
+# The relay, in a directory of its own: only the relay runs put it on PATH.
+mkdir -p "${t}/relay"
+cat >"${t}/relay/nr-delay-relay" <<'STUB'
+#!/bin/sh
+# nr-delay-relay --route <fields>... : logs its call, the banner and one line
+# per route in the real relay's form; silent (and exit 1) for the EAS named in
+# STUB_RELAY_SILENT.
+echo "nr-delay-relay $*" >>"${STUB_LOG}"
+id=""; lines=""
+for a in "$@"; do
+  case "$a" in
+    name=*) n="${a#name=}"; n="${n%%,*}"; id="${n%-*}"
+      lines="${lines}2026-12-22T00:00:00Z  INFO nr_delay_relay: relay route $(echo "$a" | sed 's/,/ /g') src_map=loopback24 (delay emulated in userspace relay)
+" ;;
+  esac
+done
+[ "${STUB_RELAY_HALF:-}" != "${id}" ] || lines="$(printf '%s' "${lines}" | grep -- '-stamp ')
+"
+[ "${STUB_RELAY_SILENT:-}" != "${id}" ] || { echo "stub relay ${id}: bind failed" >&2; exit 1; }
+echo $$ >"${STUB_DIR}/relay-${id}.pid"
+echo "nr-delay-relay: delay emulated in userspace relay (no tc/netem), routes=2 seed=1 control=127.0.0.1:9479 src_map=loopback24"
+printf '%s' "${lines}"
+trap 'exit 0' TERM
+while :; do sleep 1 & wait $! || true; done
+STUB
+chmod +x "${t}/relay/nr-delay-relay"
 for id in eas-local eas-regional eas-ar eas-x; do
   mkdir -p "${t}/certs/${id}"; echo "key of ${id}" >"${t}/certs/${id}/${id}.key"
 done
@@ -244,6 +279,7 @@ has "${R}/sidecar.log" 'd443: sch_netem absent, EAS distances not emulated' || f
 has "${R}/sidecar.log" 'eas-ar: namespace eas-ar, 10.60.0.15/24 via eas-br, no netem' || fail "optional: the no-netem namespace line is missing"
 put "${D}/start" ''
 wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start' || fail "optional, no sch_netem: eas-local did not start"
+! grep -q '^bind_address:' "${D}/eas-local.yaml" || fail "optional: bind_address set with no relay in front"
 put "${D}/start-eas-ar" ''
 wait_for 10 has "${R}/eas.log" 'stub-eas eas-ar start' || fail "optional, no sch_netem: the watcher did not start eas-ar"
 echo "ok - D443_NETEM=optional and no sch_netem: absent recorded, no netem, the EASes start"
@@ -258,10 +294,109 @@ echo "ok - no NET_ADMIN stops the sidecar, by name, even with D443_NETEM=optiona
 
 run bad-knob 'eas-local 10.60.0.11 10 50 nf-local 4 65531' D443_NETEM=maybe
 ended 10 && (( RC != 0 )) || fail "D443_NETEM=maybe: not refused"
-has "${R}/sidecar.log" 'FATAL: D443_NETEM="maybe": expected required or optional' && [[ ! -e "${D}" ]] \
+has "${R}/sidecar.log" 'FATAL: D443_NETEM="maybe": expected required, optional or relay' && [[ ! -e "${D}" ]] \
   || fail "D443_NETEM=maybe: no FATAL line, or \$D made"
 run bad-column 'eas-ar 10.60.0.15 10 50 nf-ar 6 65529 later'
 ended 10 && (( RC != 0 )) || fail "an eighth column 'later': not refused"
 has "${R}/sidecar.log" 'FATAL: eases row eas-ar: eighth column "later": expected deferred or nothing' && [[ ! -e "${D}" ]] \
   || fail "an eighth column 'later': no FATAL line, or \$D made"
 echo "ok - a bad D443_NETEM or eighth column is refused before anything is built"
+
+# --- 5. D443_NETEM=relay --------------------------------------------------
+RP="PATH=${t}/bin:${t}/relay:${PATH}"
+PORTS='nf: "@ID@" key_dir: /tmp/d443a-key-@EAS@
+stamp_port: 8620
+job_port: 9471'
+run relay 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-ar 10.60.0.15 10 50 nf-ar 7 65529 deferred' "${RP}" D443A_EAS_YAML="${PORTS}" \
+  D443_NETEM=relay D443_RELAY_JITTER_MS=0.5
+wait_for 15 test -e "${D}/ready" || fail "relay: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == relay ]] || fail "relay: \$D/netem is not relay"
+! has "${R}/calls" '^tc ' || fail "relay: a tc call"
+! has "${R}/calls" '^ip link add d4np' && [[ ! -e "${D}/netem-preflight.sh" ]] || fail "relay: the netem probe ran"
+has "${R}/sidecar.log" 'd443: EAS distances by userspace relay (D443_NETEM=relay; no tc, no netem probe)' \
+  || fail "relay: no mode line"
+for r in 'eas-local 65631 10.60.0.11 2' 'eas-ar 65629 10.60.0.15 3.5'; do
+  read -r id ru ip h <<<"${r}"
+  has "${R}/calls" "^setpriv --reuid=${ru} --regid=${ru} --clear-groups --inh-caps=-all --no-new-privs nr-delay-relay " \
+    || fail "relay: ${id}'s relay not run as uid ${ru} with no capabilities"
+  has "${R}/calls" "^nr-delay-relay --route name=${id}-stamp,proto=udp,listen=${ip}:8620,target=127.0.0.1:8620,delay_ms=${h},jitter_ms=0.5 --route name=${id}-job,proto=udp,listen=${ip}:9471,target=127.0.0.1:9471,delay_ms=${h},jitter_ms=0.5 --control 127.0.0.1:9479 --src-map loopback24$" \
+    || fail "relay: ${id}'s relay routes are not ${ip}:8620/9471 -> 127.0.0.1 at ${h} ms each way"
+  has "${R}/sidecar.log" "${id}: relay delay_ms=${h} jitter_ms=0.5 each way on ${ip}:8620 and ${ip}:9471 (its route lines; delay emulated in userspace relay)" \
+    || fail "relay: ${id}'s delay not read back from its route lines"
+  has "${R}/sidecar.log" "\[${id}-relay\] .*relay route name=${id}-job " || fail "relay: ${id}'s relay lines are not in the log"
+done
+echo "ok - relay: no probe, no tc; one relay per EAS namespace (deferred too) as uid + 100, half the distance each way, read back"
+
+put "${D}/start" ''
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start' || fail "relay: eas-local did not start"
+grep -qx 'address: 10.60.0.11' "${D}/eas-local.yaml" && grep -qx 'bind_address: 127.0.0.1' "${D}/eas-local.yaml" \
+  || fail "relay: eas-local's config does not keep address and bind 127.0.0.1"
+put "${D}/start-eas-ar" ''
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-ar start' || fail "relay: the watcher did not start eas-ar"
+grep -qx 'bind_address: 127.0.0.1' "${D}/eas-ar.yaml" || fail "relay: the deferred eas-ar does not bind 127.0.0.1"
+echo "ok - relay: each EAS binds 127.0.0.1 behind its relay and keeps <ip> as its address"
+
+kill -TERM "$(cat "${R}/relay-eas-ar.pid")"
+wait_for 10 has "${R}/sidecar.log" 'eas-ar: nr-delay-relay exited' || fail "relay: no line for a relay that exited"
+grep -qx eas-ar "${D}/relay-exited" || fail "relay: \$D/relay-exited does not name eas-ar"
+kill -0 "${SP}" 2>/dev/null || fail "relay: the sidecar exited with a relay"
+echo "ok - relay: a relay that exits is logged and named in \$D/relay-exited"
+
+run relay-d443a 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-regional 10.60.0.12 14 50 nf-regional 6 65532' "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay
+wait_for 15 test -e "${D}/ready" || fail "relay, D443A rows: the sidecar never got ready"
+grep -q 'nr-delay-relay --route name=eas-regional-stamp,.*delay_ms=3,jitter_ms=0 ' "${R}/calls" \
+  || fail "relay, D443A rows: eas-regional not at 3 ms each way, jitter 0 by default"
+put "${D}/start" ''
+wait_for 10 count_is "${R}/eas.log" ' start pid=' 2 || fail "relay, D443A rows: both EASes did not start"
+kill -TERM "$(cat "${D}/eas-local.pid")" "$(cat "${D}/eas-regional.pid")"
+wait_for 10 has "${R}/sidecar.log" 'every nr-she-eas has exited; idling' || fail "relay, D443A rows: the relays kept the sidecar from idling"
+kill -0 "$(cat "${R}/relay-eas-local.pid")" || fail "relay, D443A rows: a relay ended with its EAS"
+echo "ok - relay, D443A's rows: the EASes alone end the wait; the relays keep running"
+
+run relay-silent 'eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-regional 10.60.0.12 14 50 nf-regional 6 65532' "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay \
+  STUB_RELAY_SILENT=eas-local D443A_RELAY_WAIT_S=2
+wait_for 15 test -e "${D}/ready" || fail "relay, a silent relay: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == 'relay-failed eas-local' ]] || fail "relay, a silent relay: \$D/netem is $(cat "${D}/netem")"
+has "${R}/sidecar.log" 'd443: no relay route lines from: eas-local within 2 s; no delay is emulated for them' \
+  || fail "relay, a silent relay: not named"
+! has "${R}/sidecar.log" 'eas-local: relay delay_ms=' || fail "relay, a silent relay: a delay claimed for it"
+has "${R}/sidecar.log" 'eas-regional: relay delay_ms=3 jitter_ms=0 ' || fail "relay, a silent relay: the other relay's delay not read back"
+put "${D}/start" ''
+wait_for 10 count_is "${R}/eas.log" ' start pid=' 2 || fail "relay, a silent relay: the EASes did not start"
+echo "ok - relay: a relay with no route lines is relay-failed by name; no delay claimed; the EASes still start"
+
+run relay-half 'eas-local 10.60.0.11 10 50 nf-local 4 65531' "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay \
+  STUB_RELAY_HALF=eas-local D443A_RELAY_WAIT_S=1
+wait_for 15 test -e "${D}/ready" || fail "relay, one route of two: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == 'relay-failed eas-local' ]] || fail "relay, one route of two: \$D/netem is $(cat "${D}/netem")"
+echo "ok - relay: a relay that logs only one of its two routes is relay-failed"
+
+run relay-no-bin 'eas-local 10.60.0.11 10 50 nf-local 4 65531' D443A_EAS_YAML="${PORTS}" D443_NETEM=relay
+ended 10 && (( RC != 0 )) || fail "relay, no binary: not refused"
+has "${R}/sidecar.log" 'FATAL: D443_NETEM=relay: nr-delay-relay is not in this image' && [[ ! -e "${D}" ]] \
+  || fail "relay, no binary: no FATAL line, or \$D made"
+run relay-no-port 'eas-local 10.60.0.11 10 50 nf-local 4 65531' "${RP}" D443_NETEM=relay \
+  D443A_EAS_YAML='stamp_port: 8620'
+ended 10 && (( RC != 0 )) || fail "relay, no job_port: not refused"
+has "${R}/sidecar.log" 'FATAL: D443_NETEM=relay: eas.yaml must set stamp_port and job_port once each' && [[ ! -e "${D}" ]] \
+  || fail "relay, no job_port: no FATAL line, or \$D made"
+for j in 1.2.3 -1 x ''; do
+  run relay-jitter 'eas-local 10.60.0.11 10 50 nf-local 4 65531' "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay \
+    D443_RELAY_JITTER_MS="${j}"
+  if [[ -z "${j}" ]]; then
+    # Set but empty is the unset default (0).
+    wait_for 15 test -e "${D}/ready" || fail "relay, empty jitter: the sidecar never got ready"
+    continue
+  fi
+  ended 10 && (( RC != 0 )) || fail "relay, jitter ${j}: not refused"
+  has "${R}/sidecar.log" "FATAL: D443_RELAY_JITTER_MS=\"${j}\": expected a number of ms" && [[ ! -e "${D}" ]] \
+    || fail "relay, jitter ${j}: no FATAL line, or \$D made"
+done
+run relay-frac 'eas-local 10.60.0.11 10 50 nf-local 4.5 65531' "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay
+ended 10 && (( RC != 0 )) || fail "relay, a fractional distance: not refused"
+has "${R}/sidecar.log" 'FATAL: eases row eas-local: distance_ms "4.5" and uid "65531" must be whole numbers under relay' \
+  && [[ ! -e "${D}" ]] || fail "relay, a fractional distance: no FATAL line, or \$D made"
+echo "ok - relay: no relay binary, a missing port, a bad jitter or a fractional distance is refused before anything is built"

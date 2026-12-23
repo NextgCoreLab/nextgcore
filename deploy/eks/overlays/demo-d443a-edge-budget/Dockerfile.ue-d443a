@@ -3,6 +3,8 @@
 #   nr-ue        --features demo-d443a-edge-budget (the EEC client, she-offload)
 #   nr-cli       she-offload job/status, demo d443a-edge-budget set/show
 #   nr-she-eas   the EAS sidecar (nextgsim-she --features demo-d443a-edge-budget)
+#   nr-delay-relay  the userspace delay relay (nextgsim-delay-relay), run by the
+#                sidecar only under D443_NETEM=relay
 #   iproute2     ip netns (the dn DN), tc (netem for Acts 2 and 3)
 #   iptables     dn's masquerade for the EASes' own calls
 #   curl         probes
@@ -18,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iptables \
     && rm -rf /var/lib/apt/lists/*
 
-COPY nr-ue nr-cli nr-she-eas /usr/local/bin/
+COPY nr-ue nr-cli nr-she-eas nr-delay-relay /usr/local/bin/
 
 RUN mkdir -p /etc/nextgsim
 WORKDIR /etc/nextgsim
