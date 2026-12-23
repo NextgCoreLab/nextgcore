@@ -15,8 +15,8 @@
 //! keep the last PASS through any stall.
 
 // Each epoch recorded here is built by `alignment::align` (nextgsim#469
-// C5b2c) on the S-P object as sent, against the nearest truth within
-// ±600 ms, with no offset allowance and the 1.0 m thresholds unchanged; the
+// C5b2c) on the S-P object as sent, against the truth at its own time, with
+// the 1.0 m thresholds unchanged; the
 // validation hook records it through `Tracking::record_epoch` as it settles.
 
 use crate::validation::{Counts, MatchedEpoch, Policy, Verdict, P_KPI};

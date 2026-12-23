@@ -10,17 +10,17 @@
 //!
 //! **Epochs wait for their truth.** The AF posts truth about once a second,
 //! behind the reports. An epoch at `t` is settled once the newest truth sample
-//! is at least `t + `[`TRUTH_MATCH_MS`] (the AF posts in time order, so no
-//! nearer sample can still come), once it is [`STALE_MS`] old (the truth
+//! is at least `t` (the AF posts in time order, so the truth at `t` is then
+//! final), once it is [`STALE_MS`] old (the truth
 //! stalled: it settles unmatched), or when the subscription ends. The check
 //! runs at each report and as soon as truth arrives
-//! ([`NotifyHook::on_truth`]), so an epoch settles within about 0.6 s plus the
-//! AF's truth lag of its time: with truth posted once a second, about 1.6 s
+//! ([`NotifyHook::on_truth`]), so an epoch settles with the first truth
+//! post that reaches its time: with truth posted once a second, about 1 s
 //! after its report. Settling
 //! pairs it with [`TruthStore::truth_at`] and adds its truth-matched objects
 //! to the subscription's association counts ([`truth_association`], the
 //! function C4a2's replay uses, one epoch at a time). Every object of a
-//! settled epoch that has a truth sample and a velocity is [`align`]ed and
+//! settled epoch that has truth and a velocity is [`align`]ed and
 //! handed to the epoch sink ([`ValidationHook::with_epoch_sink`]; nextgsim#451's
 //! rolling verdict), exactly once, keyed by its own `timestampOfLocationEstimate`,
 //! when the epoch settles: mid-phase, so the rolling verdict does not lag a
@@ -38,14 +38,14 @@
 //! ```
 //!
 //! `drone=` is the phase's drone when that object is in the epoch, and
-//! `truth_t=` its truth sample's time when there is one within
-//! ±[`TRUTH_MATCH_MS`]; the values after them are `-` unless the epoch is
+//! `truth_t=` the time of its truth, which is the epoch's own, when it has one
+//! ([`TruthStore::truth_at`]); the values after them are `-` unless the epoch is
 //! matched. Errors have three decimals. A matched epoch is the drone's object
 //! [`align`]ed to its truth (the wire rule); `n` counts them, and `floor` is
 //! k(n) of [`STORY`]. An unmatched epoch counts for one reason, which its line
 //! shows: `no_drone` (`drone=-`), `no_truth` (`truth_t=-`), or `no_velocity`
 //! (the object was sent without a `velocity`; it is not taken as still, which
-//! would hide the time offset). A phase longer than [`MAX_EPOCHS`] is reported
+//! it may not be). A phase longer than [`MAX_EPOCHS`] is reported
 //! in segments of that many epochs, so memory stays bounded.
 //!
 //! **The prediction.** Each epoch line with the drone moving at
@@ -69,8 +69,8 @@
 //! copies, and it reads no tracker state (the truth firewall, plan §7.15).
 //! Lines are written after its state is released.
 
-use crate::alignment::{align, prediction_err_m, TruthSample, WireObject};
-use crate::assistance::TruthStore;
+use crate::alignment::{align, prediction_err_m, WireObject};
+use crate::assistance::{Enu, TruthStore};
 use crate::geo::GeoOrigin;
 use crate::lock_order::{self, Rank};
 use crate::nsenf::{NotifyHook, ReportedObject, Stored};
@@ -82,7 +82,6 @@ use crate::tracker::truth::{
 use crate::tracker::ObjectEstimate;
 use crate::validation::{
     Counts, MatchedEpoch, Policy, PredictionCounts, ACC_H_M, ACC_V_M, PRED_AHEAD_MS, STORY,
-    TRUTH_MATCH_MS,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,7 +130,7 @@ struct Epoch {
 struct Settled {
     t_ms: u64,
     objects: Vec<WireObject>,
-    truth: Option<TruthSample>,
+    truth: Option<Enu>,
 }
 
 /// A drone prediction waiting for the truth at its time.
@@ -249,9 +248,7 @@ impl ValidationHook {
     ) -> Out {
         let mut out = Out::default();
         let ready = |t: u64| {
-            last || truth
-                .newest_ms()
-                .is_some_and(|n| n >= t.saturating_add(TRUTH_MATCH_MS))
+            last || truth.newest_ms().is_some_and(|n| n >= t)
                 || now_ms >= t.saturating_add(STALE_MS)
         };
         while st.pending.front().is_some_and(|e| ready(e.t_ms)) {
@@ -263,7 +260,7 @@ impl ValidationHook {
                 &[ReportedEpoch {
                     t_ms: e.t_ms,
                     objects: e.objects.iter().map(|(_, est)| *est).collect(),
-                    truth: sample.map(|s| s.enu),
+                    truth: sample,
                 }],
                 1,
             );
@@ -349,7 +346,7 @@ impl ValidationHook {
                 &phase,
                 s.t_ms,
                 obj.map(|w| w.object_id),
-                truth.map(|t| t.t_ms),
+                truth.map(|_| s.t_ms),
                 m,
             ));
             if let Some(w) = obj.filter(|w| {
@@ -619,7 +616,7 @@ mod tests {
 
     /// The drone flies east at 1 m/s from (0, 0, 30) at T0.
     fn drone_at(t_ms: u64) -> [f64; 3] {
-        [(t_ms - T0) as f64 / 1000.0, 0.0, 30.0]
+        [(t_ms as f64 - T0 as f64) / 1000.0, 0.0, 30.0]
     }
 
     /// Report k (at T0 + k s): the drone, and a ghost 500 m away.
@@ -637,11 +634,11 @@ mod tests {
         );
     }
 
-    /// Post truth through `upto_ms`: one sample a second, 300 ms after each
-    /// report (a fixed phase the alignment removes).
+    /// Post truth through `upto_ms`: one sample a second, 700 ms before
+    /// and 300 ms after each report, from the one before report `from_k`.
     fn truth_upto(s: &mut Stored, from_k: u64, upto_ms: u64) {
         let batch: Vec<_> = (from_k..)
-            .map(|k| T0 + 1000 * k + 300)
+            .map(|k| T0 + 1000 * k - 700)
             .take_while(|t| *t <= upto_ms)
             .map(|t| (t, drone_at(t)))
             .collect();
@@ -676,11 +673,11 @@ mod tests {
                 "{west,east}",
                 T0 + 5,
                 Some(3),
-                Some(T0 + 305),
+                Some(T0 + 5),
                 Some(m)
             ),
             "SENF validation-epoch sub=ab12 phase={west,east} t=2026-12-18T12:00:00.005Z drone=3 \
-             truth_t=2026-12-18T12:00:00.305Z err_h=0.457 err_v=1.200 acc_h=1 acc_v=0 cov95=1"
+             truth_t=2026-12-18T12:00:00.005Z err_h=0.457 err_v=1.200 acc_h=1 acc_v=0 cov95=1"
         );
         assert_eq!(
             epoch_line("ab12", "searching", T0, None, None, None),
@@ -799,12 +796,12 @@ mod tests {
     fn an_epoch_waits_for_its_truth_then_settles_469() {
         let (h, _phase, lines) = hook(log::Level::Info);
         let mut s = stored();
-        truth_upto(&mut s, 0, T0 + 300);
-        report(&h, &s, 0); // truth newest T0+300 < T0+600: not settled
+        truth_upto(&mut s, 0, T0 - 700);
+        report(&h, &s, 0); // the newest truth is before T0: not settled
         h.on_end("sub-0", &s); // another subscription's end changes nothing
         assert!(texts(&lines).is_empty());
-        truth_upto(&mut s, 1, T0 + 1300);
-        report(&h, &s, 1); // T0 settles (1300 ≥ 600); T0+1000 waits (< 1600)
+        truth_upto(&mut s, 1, T0 + 300);
+        report(&h, &s, 1); // T0 settles; T0 + 1000 waits
         assert!(texts(&lines).is_empty(), "a phase is reported when it ends");
         h.on_end("sub-1", &s);
         let got = texts(&lines);
@@ -868,7 +865,7 @@ mod tests {
             truth_upto(&mut s, k, T0 + 1000 * k + 300);
         }
         // {west} (0..15) is reported once epoch 15 settles; its predictions
-        // (for 5..20 s) wait for truth through 19.6 s.
+        // (for 5..20 s) wait for truth through 19 s.
         let got = texts(&lines);
         assert!(got
             .iter()
@@ -963,7 +960,7 @@ mod tests {
         let (h, _phase, lines) = hook(log::Level::Info);
         let mut s = stored();
         // One truth sample keeps the subscription validated; the epochs are
-        // 1 ms apart, all inside its 600 ms window or settled at the end.
+        // 1 ms apart, and all but the first settle at the end, without truth.
         s.truth.insert(&[(T0, [0.0; 3])], T0 as i64).unwrap();
         for k in 0..=MAX_EPOCHS as u64 {
             h.on_report("sub-1", &s, k, T0 + k, &[]);
@@ -1100,7 +1097,7 @@ mod tests {
 
     /// #451's rolling verdict must not wait for the phase's end:
     /// an epoch reaches the epoch sink as soon as truth covering it arrives,
-    /// 1.6 s after its report here, mid-phase, before any line.
+    /// mid-phase, before any line.
     #[test]
     fn an_epoch_reaches_the_sink_when_its_truth_arrives_mid_phase_469() {
         let got: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
@@ -1118,18 +1115,18 @@ mod tests {
         // As in Nsenf::assist: on_truth runs under the subscriptions.
         let subs = Mutex::new(());
         let mut s = stored();
-        truth_upto(&mut s, 0, T0 + 300); // truth through T0 + 0.3 s
-        report(&h, &s, 0); // at T0: not covered yet (needs T0 + 0.6 s)
+        truth_upto(&mut s, 0, T0 - 700);
+        report(&h, &s, 0); // at T0: not covered yet
         assert!(got.lock().unwrap().is_empty());
-        // At T0 + 1.6 s the AF posts through T0 + 1.3 s.
-        truth_upto(&mut s, 1, T0 + 1600);
+        // At T0 + 0.6 s the AF posts through T0 + 0.3 s.
+        truth_upto(&mut s, 1, T0 + 600);
         let held = lock_order::lock(&subs, Rank::NsenfSubs);
-        h.on_truth("sub-1", &s, T0 + 1600);
+        h.on_truth("sub-1", &s, T0 + 600);
         drop(held);
         assert_eq!(got.lock().unwrap().clone(), [(DRONE, T0), (GHOST, T0)]);
         assert!(texts(&lines).is_empty(), "the phase goes on");
         // Truth for a subscription with no report yet: nothing to settle.
-        h.on_truth("sub-2", &s, T0 + 1600);
+        h.on_truth("sub-2", &s, T0 + 600);
         assert!(h.state().get("sub-2").is_none());
     }
 }
