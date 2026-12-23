@@ -17,7 +17,11 @@
 //! - **one track set for every SenE**: a report is one scan, and a track keeps
 //!   its Object Id when the object moves from one SenE's coverage to another's;
 //! - global nearest neighbour association with a χ² gate of 25 on the 3-dof
-//!   innovation ([`assign`]), confirmed tracks first, then tentative ones;
+//!   innovation ([`assign`]), confirmed tracks first, then tentative ones. A
+//!   detection's Doppler, if it has one, helps choose among the pairs inside
+//!   the gate, so objects that meet keep their Object Ids (nextgcore#2488);
+//!   it neither gates nor updates a track (see
+//!   [`TrackerConfig::doppler_d2_max`]);
 //! - confirmation on 3 hits in the last 4 opportunities, where an opportunity
 //!   is a report from a SenE whose sensing range covers the track;
 //! - the 200 ms reorder buffer ([`reorder`]) in front of it, so arrival order
@@ -76,7 +80,8 @@ pub struct Detection {
     pub az_deg: f64,
     /// The elevation above the e-n plane, degrees.
     pub el_deg: f64,
-    /// Carried for a later Doppler-aided gate; v0's tracker does not use it.
+    /// dr/dt in m/s, positive receding. The tracker uses it to choose between
+    /// detections and tracks, not to update a track.
     pub doppler_mps: Option<f64>,
     pub sigma: Sigma,
 }
@@ -105,6 +110,16 @@ pub struct TrackerConfig {
     /// The assignment minimises the summed d², so the wider gate does not
     /// change which detection a track takes when it has one of its own.
     pub gate_d2: f64,
+    /// The most a detection's Doppler adds to the cost of pairing it with a
+    /// track: its squared distance from the track's range rate, 9 being 3σ.
+    ///
+    /// The gNB derives Doppler from the object's last Echoes, so after a
+    /// manoeuvre it can be about 2 s old. The bound keeps an old Doppler
+    /// from overruling the positions, and keeps a detection without Doppler
+    /// comparable with one that has it. For the same reason Doppler neither
+    /// gates nor updates: with it in the update, the coverage of demo D442S's
+    /// 2.5 m/s flight fell from 0.787 to 0.654 (nextgcore#2488).
+    pub doppler_d2_max: f64,
     /// Confirm on `confirm_hits` hits in the last `confirm_window`
     /// opportunities (3 of 4; `one-of-one` is 1 of 1).
     pub confirm_hits: u32,
@@ -136,6 +151,7 @@ impl Default for TrackerConfig {
     fn default() -> Self {
         Self {
             gate_d2: 64.0,
+            doppler_d2_max: 9.0,
             confirm_hits: 3,
             confirm_window: 4,
             q_accel: 0.04,
@@ -234,6 +250,16 @@ pub struct ObjectEstimate {
     pub ellipsoid: Ellipsoid95,
 }
 
+/// A usable detection in the filter's units.
+#[derive(Debug, Clone, Copy)]
+struct Measurement {
+    /// Range m, azimuth rad, elevation rad, and their noise.
+    z: V3,
+    r: M3,
+    /// The range rate and its 1-σ, m/s.
+    doppler: Option<(f64, f64)>,
+}
+
 #[derive(Debug, Clone)]
 struct Track {
     est: Estimate,
@@ -303,6 +329,12 @@ fn valid(d: &Detection) -> bool {
         && d.sigma.range_m > 0.0
         && d.sigma.az_deg > 0.0
         && d.sigma.el_deg > 0.0
+}
+
+/// A valid detection's Doppler and its 1-σ (m/s), if it has a usable pair.
+fn doppler(d: &Detection) -> Option<(f64, f64)> {
+    let (rate, sigma) = (d.doppler_mps?, d.sigma.doppler_mps?);
+    (rate.is_finite() && sigma.is_finite() && sigma > 0.0).then_some((rate, sigma))
 }
 
 fn pos(est: &Estimate) -> V3 {
@@ -392,7 +424,7 @@ impl Tracker {
         }
 
         // 3. The report's usable measurements.
-        let mut meas: Vec<(V3, M3)> = Vec::with_capacity(report.detections.len());
+        let mut meas: Vec<Measurement> = Vec::with_capacity(report.detections.len());
         // The report index of each measurement, for `updated`.
         let meas_src: Vec<usize> = (0..report.detections.len())
             .filter(|&k| valid(&report.detections[k]))
@@ -400,7 +432,12 @@ impl Tracker {
         for d in &report.detections {
             self.stats.detections += 1;
             if valid(d) {
-                meas.push(ekf::measurement(d));
+                let (z, r) = ekf::measurement(d);
+                meas.push(Measurement {
+                    z,
+                    r,
+                    doppler: doppler(d),
+                });
             } else {
                 self.stats.invalid_detections += 1;
             }
@@ -421,12 +458,9 @@ impl Tracker {
                 let mut row_inn = Vec::with_capacity(cols.len());
                 let mut row_cost = Vec::with_capacity(cols.len());
                 for &j in &cols {
-                    let inn = ekf::innovation(&self.tracks[i].est, &meas[j].0, &meas[j].1, &sene);
-                    let c = inn
-                        .as_ref()
-                        .map(|n| n.d2)
-                        .filter(|&d2| d2 <= self.cfg.gate_d2);
-                    row_cost.push(c);
+                    let inn = ekf::innovation(&self.tracks[i].est, &meas[j].z, &meas[j].r, &sene);
+                    let c = inn.as_ref().filter(|n| n.d2 <= self.cfg.gate_d2);
+                    row_cost.push(c.map(|n| n.d2 + self.doppler_cost(i, n, &meas[j], &sene)));
                     row_inn.push(inn);
                 }
                 cost.push(row_cost);
@@ -436,7 +470,7 @@ impl Tracker {
                 let (i, j) = (rows[ri], cols[ci]);
                 if let Some(inn) = &inns[ri][ci] {
                     let tr = &mut self.tracks[i];
-                    tr.est = ekf::update(&tr.est, inn, &meas[j].0, &meas[j].1, &sene);
+                    tr.est = ekf::update(&tr.est, inn, &meas[j].z, &meas[j].r, &sene);
                     tr.last_hit_ms = t;
                     tr.took = Some(meas_src[j]);
                     #[cfg(test)]
@@ -464,7 +498,7 @@ impl Tracker {
         self.confirm_and_prune(&mut outcome);
 
         // 6. Every detection left starts a tentative track.
-        for (j, (z, r)) in meas.iter().enumerate() {
+        for (j, m) in meas.iter().enumerate() {
             if used[j] {
                 continue;
             }
@@ -473,7 +507,7 @@ impl Tracker {
                 continue;
             }
             let mut tr = Track {
-                est: ekf::initiate(z, r, &sene, self.cfg.sigma_v_init),
+                est: ekf::initiate(&m.z, &m.r, &sene, self.cfg.sigma_v_init),
                 t_ms: t,
                 last_hit_ms: t,
                 history: 0,
@@ -494,6 +528,19 @@ impl Tracker {
             .collect();
         outcome.updated.sort_unstable();
         outcome
+    }
+
+    /// What measurement `m`'s Doppler adds to the cost of pairing it with
+    /// track `i`, whose innovation is `inn`. The Doppler and position noises
+    /// are independent, so its distance is taken after the position update:
+    /// the sum is then the joint distance (4 dof), up to the bound.
+    fn doppler_cost(&self, i: usize, inn: &ekf::Innovation, m: &Measurement, sene: &V3) -> f64 {
+        let Some((rate, sigma)) = m.doppler else {
+            return 0.0;
+        };
+        let updated = ekf::update(&self.tracks[i].est, inn, &m.z, &m.r, sene);
+        let max = self.cfg.doppler_d2_max;
+        ekf::range_rate_d2(&updated, rate, sigma, sene).map_or(max, |d2| d2.min(max))
     }
 
     fn confirm_and_prune(&mut self, outcome: &mut ReportOutcome) {

@@ -148,8 +148,8 @@ fn the_polar_model_matches_the_sen2_v0_conventions_fixture() {
         for k in 0..3 {
             assert!(close(back[k], p[k], 1e-6), "{name}: {back:?} vs {p:?}");
         }
-        let d = [p[0] - s[0], p[1] - s[1], p[2] - s[2]];
-        let rdot = (d[0] * vel[0] + d[1] * vel[1] + d[2] * vel[2]) / want[0];
+        let state = [p[0], p[1], p[2], vel[0], vel[1], vel[2]];
+        let (rdot, _) = ekf::range_rate(&state, &s).expect("not on the SenE");
         assert!(
             close(rdot, x["dopplerMps"].as_f64().unwrap(), 1e-6),
             "{name}: dr/dt {rdot}"
@@ -184,6 +184,32 @@ fn the_measurement_jacobian_matches_finite_differences() {
             );
         }
     }
+}
+
+/// The range rate's gradient matches finite differences, and its distance is
+/// in standard deviations of the state's and the measurement's noise together.
+#[test]
+fn the_range_rate_gradient_matches_finite_differences_2488() {
+    let s = [0.0, 22.3, 10.0];
+    let x = [40.0, -7.0, 31.0, 1.5, -2.0, 0.5];
+    let (rate, h) = ekf::range_rate(&x, &s).unwrap();
+    for k in 0..6 {
+        let (mut up, mut down) = (x, x);
+        up[k] += 1e-5;
+        down[k] -= 1e-5;
+        let slope =
+            (ekf::range_rate(&up, &s).unwrap().0 - ekf::range_rate(&down, &s).unwrap().0) / 2e-5;
+        assert!(close(h[k], slope, 1e-8), "{k}: {} vs {slope}", h[k]);
+    }
+    // With P = 0.01 I the state adds 0.01 |h|² to the variance.
+    let est = Estimate {
+        x,
+        p: linalg::identity::<6>().map(|row| row.map(|v| 0.01 * v)),
+    };
+    let var = 0.01 * h.iter().map(|v| v * v).sum::<f64>() + 0.04;
+    let d2 = ekf::range_rate_d2(&est, rate + 0.6, 0.2, &s).unwrap();
+    assert!(close(d2, 0.36 / var, 1e-12), "{d2}");
+    assert!(ekf::range_rate(&[0.0, 22.3, 10.0, 1.0, 0.0, 0.0], &s).is_none());
 }
 
 /// Straight above a SenE the azimuth is undefined: no innovation, no update.
@@ -664,8 +690,9 @@ fn one_object_across_two_senes_keeps_one_object_id() {
 /// Two objects whose paths cross in an X at the same altitude, seen by both
 /// SenEs, passing the crossing point 3 s apart (closest approach 2.1 m, about
 /// 4σ of one detection): two Object Ids over 400 seeds, never merged, never
-/// swapped. A position-only tracker cannot promise this when the two are at
-/// the same point at the same instant; the spec note records those rates.
+/// swapped. These detections carry no Doppler: position alone cannot promise
+/// this when the two are at the same point at the same instant
+/// ([`crossing_objects_with_doppler_do_not_swap_2488`] can).
 #[test]
 fn two_crossing_objects_neither_merge_nor_swap() {
     for seed in 0..400 {
@@ -716,6 +743,128 @@ fn two_crossing_objects_neither_merge_nor_swap() {
             "seed {seed}: {:?}",
             tr.stats()
         );
+    }
+}
+
+/// [`det`] with noise, and the Doppler of an object moving at `v`, σ 0.2 m/s.
+fn det_doppler(s: &SenE, truth: V3, v: V3, rng: &mut Rng) -> Detection {
+    let mut d = det(s, truth, Some(rng));
+    let x = [truth[0], truth[1], truth[2], v[0], v[1], v[2]];
+    let (rate, _) = ekf::range_rate(&x, &s.position_enu_m).expect("not on the SenE");
+    d.doppler_mps = Some(rate + 0.2 * rng.gauss());
+    d.sigma.doppler_mps = Some(0.2);
+    d
+}
+
+/// Two objects seen by both SenEs, each a function of time (s) giving its
+/// position and the velocity its Doppler shows, with one report per SenE every
+/// `period_ms` until `until_s`. Returns whether the objects held at the end
+/// the Object Ids they held in the last second before `apart_s`.
+fn keep_their_ids(
+    seed: u64,
+    period_ms: u64,
+    (apart_s, until_s): (f64, f64),
+    objects: [&dyn Fn(f64) -> (V3, V3); 2],
+) -> bool {
+    let (w, e) = (west(), east());
+    let mut rng = Rng(seed);
+    let mut tr = Tracker::new(TrackerConfig::default());
+    let (mut before, mut after) = (None, None);
+    for k in 0u64.. {
+        for (s, off) in [(&w, 0), (&e, period_ms / 2)] {
+            let ms = k * period_ms + off;
+            let t = ms as f64 / 1000.0;
+            if t > until_s {
+                assert!(
+                    before.is_some(),
+                    "seed {seed}: two objects before {apart_s} s"
+                );
+                return before == after;
+            }
+            let mut dets: Vec<Detection> = objects
+                .iter()
+                .map(|o| det_doppler(s, o(t).0, o(t).1, &mut rng))
+                .collect();
+            if rng.uniform() < 0.5 {
+                dets.swap(0, 1); // the report's order says nothing
+            }
+            tr.process(&report(s, k, T0 + ms, dets));
+            let held = tr.objects(T0 + ms);
+            let nearest = |p: V3| {
+                held.iter()
+                    .min_by(|x, y| {
+                        dist(&x.position_enu_m, &p).total_cmp(&dist(&y.position_enu_m, &p))
+                    })
+                    .map(|o| o.object_id)
+            };
+            let ids = objects.map(|o| nearest(o(t).0));
+            let ids = (held.len() == 2 && ids[0] != ids[1]).then_some(ids);
+            if (apart_s - 1.0..apart_s).contains(&t) {
+                before = ids;
+            }
+            after = ids;
+        }
+    }
+    unreachable!()
+}
+
+/// nextgcore#2488: two objects at 1 m/s on paths at right angles, at the same
+/// point at the same instant and 0.71 m apart at the closest. Their positions
+/// cannot tell them apart there, their Dopplers can (they differ by about
+/// 1.2 m/s, σ 0.2): no swap over 400 seeds. On position alone 24 and 10 swap.
+#[test]
+fn crossing_objects_with_doppler_do_not_swap_2488() {
+    for behind_m in [0.0, 1.0] {
+        let a = |t: f64| ([30.0 + t, 0.0, 30.0], [1.0, 0.0, 0.0]);
+        let b = |t: f64| ([60.0, -30.0 - behind_m + t, 30.0], [0.0, 1.0, 0.0]);
+        let swaps = (1000..1400)
+            .filter(|&seed| !keep_their_ids(seed, 500, (20.0, 60.0), [&a, &b]))
+            .count();
+        assert_eq!(swaps, 0, "{behind_m} m behind");
+    }
+}
+
+/// nextgcore#2488: an old Doppler does not overrule the positions. One object
+/// hovers; the other starts from a hover 3 m away and passes it 1 m off at
+/// 2.5 m/s, with a Doppler 2 s old, so it still shows a hover when they are
+/// closest. On position alone no seed swaps, and none may with Doppler;
+/// without the bound [`TrackerConfig::doppler_d2_max`] about one in ten do.
+#[test]
+fn a_lagging_doppler_does_not_overrule_the_positions_2488() {
+    let hover = |_t: f64| ([60.0, 0.0, 30.0], [0.0; 3]);
+    let mover = |t: f64| {
+        let v = if t > 22.0 { 2.5 } else { 0.0 };
+        let e = 57.0 + 2.5 * (t - 20.0).max(0.0);
+        ([e, -1.0, 30.0], [v, 0.0, 0.0])
+    };
+    let swaps = (5000..5200)
+        .filter(|&seed| !keep_their_ids(seed, 100, (20.0, 30.0), [&hover, &mover]))
+        .count();
+    assert_eq!(swaps, 0);
+}
+
+/// nextgcore#2488: Doppler chooses between pairs and does nothing else. For a
+/// lone object, any Doppler, right, absurd or unusable, gives bit-identical
+/// tracks to none at all.
+#[test]
+fn doppler_neither_gates_nor_updates_a_track_2488() {
+    let run = |doppler: Option<(f64, f64)>| {
+        let w = west();
+        let mut rng = Rng(3);
+        let mut tr = Tracker::new(TrackerConfig::default());
+        for k in 0..50u64 {
+            let mut d = det(&w, [15.0 + 0.1 * k as f64, 0.0, 30.0], Some(&mut rng));
+            d.doppler_mps = doppler.map(|(rate, _)| rate);
+            d.sigma.doppler_mps = doppler.map(|(_, sigma)| sigma);
+            tr.process(&report(&w, k, T0 + 100 * k, vec![d]));
+        }
+        assert_eq!(tr.stats().tracks_started, 1, "{doppler:?}");
+        tr.objects(T0 + 5_000)
+    };
+    let none = run(None);
+    assert_eq!(none.len(), 1);
+    for doppler in [(0.6, 0.2), (300.0, 0.01), (f64::NAN, 0.2), (0.6, 0.0)] {
+        assert_eq!(run(Some(doppler)), none, "{doppler:?}");
     }
 }
 
