@@ -224,9 +224,10 @@ async fn it_subscribes_until_accepted_and_scores_the_model() {
     assert_eq!(w.notify(&token, &w.url("127.0.0.1", &sha)), 404, "a replay");
     let after = format!("{:?}", w.consumer);
     assert!(after.contains("verified: Some"), "{after}");
+    // Whole chunks only: a shorter rest is in the sha256 by chance.
     for part in token
         .as_bytes()
-        .chunks(6)
+        .chunks_exact(6)
         .map(|p| std::str::from_utf8(p).unwrap())
     {
         assert!(!before.contains(part) && !after.contains(part), "{part}");
