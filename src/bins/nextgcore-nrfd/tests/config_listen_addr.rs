@@ -36,7 +36,10 @@ fn start(
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
             // #1575 review: not the fixed 9090 default, which anything on the host
             // may hold; the metrics endpoint is not under test here.
-            .env("NRF_METRICS_PORT", "0");
+            .env("NRF_METRICS_PORT", "0")
+            // #2600: nor on 127.0.0.1, where the kernel may give it the SBI's
+            // port number and the "not the default" check would find it.
+            .env("NEXTGCORE_METRICS_BIND", "127.0.0.3");
     })
 }
 

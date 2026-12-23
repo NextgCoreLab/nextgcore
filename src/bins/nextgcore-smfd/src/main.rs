@@ -868,12 +868,17 @@ struct SmfSection {
 }
 
 /// #2315: `smf.policy`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct PolicySection {
     /// Enforce the PCF's PCC rules at the UPF, as SDF PDRs and QERs
-    /// ([`pcc_sdf`]). Off unless configured (0.2.0).
-    #[serde(default)]
+    /// ([`pcc_sdf`]). On unless configured `false` (#2507).
+    #[serde(default = "pcc_sdf_enforcement_default")]
     pcc_sdf_enforcement: bool,
+}
+
+/// #2507: TS 23.501 §5.7.1.5 has the SMF enforce them.
+fn pcc_sdf_enforcement_default() -> bool {
+    true
 }
 
 /// Root YAML document
@@ -912,7 +917,7 @@ struct SmfConfig {
     qos_monitoring_pcc: bool,
     /// #2208: `smf.intermediate_upf`, its PFCP peer and DNNs.
     intermediate_upf: Option<(pfcp_path::UpfPeerSpec, Vec<String>)>,
-    /// #2315: `smf.policy.pcc_sdf_enforcement`, off unless configured.
+    /// #2315: `smf.policy.pcc_sdf_enforcement`, on unless configured `false` (#2507).
     pcc_sdf_enforcement: bool,
 }
 
@@ -936,7 +941,7 @@ impl Default for SmfConfig {
             qos_monitoring_method: pcc_qos_mon::Method::PerQosFlow,
             qos_monitoring_pcc: false,
             intermediate_upf: None,
-            pcc_sdf_enforcement: false,
+            pcc_sdf_enforcement: pcc_sdf_enforcement_default(),
         }
     }
 }
@@ -29032,15 +29037,16 @@ mod tests {
         assert_eq!(config.mtu, Some(1400));
     }
 
-    /// #2315: `smf.policy.pcc_sdf_enforcement` is read, and is off when the
-    /// `policy` block or the key is not there (0.2.0's default).
+    /// #2315: `smf.policy.pcc_sdf_enforcement` is read, and is on when the
+    /// `policy` block or the key is not there (#2507).
     #[test]
-    fn smf_yaml_pcc_sdf_enforcement_is_parsed_and_off_by_default_2315() {
+    fn smf_yaml_pcc_sdf_enforcement_is_parsed_and_on_by_default_2507() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
         let sbi = "smf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: 7777\n";
         for (n, (tail, on)) in [
-            ("", false),
-            ("  policy: {}\n", false),
+            ("", true),
+            ("  policy:\n", true),
+            ("  policy: {}\n", true),
             ("  policy:\n    pcc_sdf_enforcement: false\n", false),
             ("  policy:\n    pcc_sdf_enforcement: true\n", true),
         ]
@@ -36911,7 +36917,7 @@ mod tests {
         forget_seeded_session(&reference);
     }
 
-    /// #2315: with the knob off (0.2.0's default), the same create answer gives the
+    /// #2315: with the knob off, the same create answer gives the
     /// establishment it gave before: the match-all PDRs and QER 1, nothing held.
     ///
     /// REVERT-VERIFIED: see the spec note's table.
@@ -36920,7 +36926,10 @@ mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _ambient = crate::context::AmbientRestore::new(&_state);
         let _seeded = crate::context::SeededState::track();
-        assert!(!pcc_sdf::enabled(), "off unless configured");
+        assert!(
+            !pcc_sdf::enabled(),
+            "off until start-up reads the configuration"
+        );
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
         let (body, reference) =

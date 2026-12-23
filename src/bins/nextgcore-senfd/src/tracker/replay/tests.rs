@@ -246,6 +246,24 @@ fn echo_source_velocity_window_and_timeout() {
     assert!(src.scene_at(T0 + 5_001 + SOURCE_TIMEOUT_MS).is_empty());
 }
 
+/// A carried velocity counts from its own heartbeat on, also from one in the
+/// same millisecond as the last, and a heartbeat without one goes back to the
+/// difference (nextgsim#825).
+#[test]
+fn echo_source_takes_the_carried_velocity() {
+    let mut src = EchoSource::default();
+    let p = [30.0, -32.0, 40.0];
+    src.echo_moving(T0, p, [0.0; 3]);
+    src.echo_moving(T0 + 1_000, p, [0.0; 3]);
+    src.echo_moving(T0 + 1_000, p, [2.0, 0.0, 0.0]);
+    assert_eq!(src.scene_at(T0 + 1_500)[0].position, [31.0, -32.0, 40.0]);
+    src.echo(T0 + 2_000, [32.0, -32.0, 40.0]);
+    let v = src.velocity().unwrap();
+    assert!((v[0] - 2.0).abs() < 1e-12, "{v:?}");
+    src.echo(T0 + 3_000, [32.0, -32.0, 40.0]);
+    assert_eq!(src.velocity().unwrap()[0], 0.0);
+}
+
 /// The SenEs stand where the demo's configs put them, in whole metres;
 /// the calibrations hold for these positions.
 #[test]
@@ -997,4 +1015,87 @@ fn each_arm_gets_its_validation_verdict_2536() {
 #[ignore = "3000 replays of 230 s at 100 ms: run by hand, in release"]
 fn calibration_verdicts() {
     assert_phase_verdicts(1000);
+}
+
+/// The drone's whole flight on each demo path, at the live report period, with
+/// the heartbeats timed as on a live run: the hover, the take-off and the way
+/// to the last waypoint. In the last one a heartbeat goes out just before the
+/// take-off instead of on it, so only one sent for the take-off tells of it
+/// within the second.
+fn flights(heartbeats: Heartbeats) -> [(&'static str, ReplayConfig); 4] {
+    let d442s = |truth, end_ms, east_ms| {
+        let mut cfg = ReplayConfig::story_run(end_ms);
+        cfg.truth = truth;
+        for s in &mut cfg.senes {
+            let from = if s.sene.id == "gnb-east" { east_ms } else { 0 };
+            s.active_ms = (from, u64::MAX);
+        }
+        cfg
+    };
+    [
+        ("p1", 0, d442s(d442s_p1 as fn(u64) -> V3, 95_000, 63_000)),
+        ("p2", 0, d442s(d442s_p2, 112_000, 65_000)),
+        ("story", 0, ReplayConfig::story_live()),
+        ("p1 early", 1_000 - STEP_MS, d442s(d442s_p1, 95_000, 63_000)),
+    ]
+    .map(|(name, phase_ms, mut cfg)| {
+        cfg.heartbeats = heartbeats;
+        cfg.heartbeat_phase_ms = Some(phase_ms);
+        (name, cfg)
+    })
+}
+
+/// In how many replays one Object Id has the drone from its first detection to
+/// the end: no other confirmed track ever takes a detection of it.
+fn one_object_id(cfg: &ReplayConfig, seeds: std::ops::Range<u64>) -> usize {
+    seeds
+        .filter(|&seed| {
+            let r = run(cfg, seed);
+            let ids: std::collections::BTreeSet<u64> = r
+                .updates
+                .iter()
+                .filter(|u| u.1 == Kind::Target)
+                .map(|u| u.0)
+                .collect();
+            ids.len() == 1
+        })
+        .count()
+}
+
+/// The heartbeats with a velocity, 20 ms on their way.
+const MOTION: Heartbeats = Heartbeats::Motion { delay_ms: 20 };
+
+/// The drone keeps one Object Id for the whole flight (nextgsim#825). The floor
+/// is [`calibration_one_object_id`]'s: at most 3 of 10 000 replays split the
+/// drone, so one of these 200 may.
+#[test]
+fn the_drone_keeps_one_object_id_sim825() {
+    for (name, cfg) in flights(MOTION) {
+        let one = one_object_id(&cfg, 0..200);
+        assert!(one >= 199, "{name}: {one} of 200");
+    }
+}
+
+/// The defect of nextgsim#825 as the live runs had it: with heartbeats that
+/// carry only the position, the gNBs keep the drone hovering for up to a second
+/// after take-off and then move it 2.5 m at once. On p1 that costs it its
+/// Object Id in about one flight of seven (1 402 of 10 000 replays, and one of
+/// the six recorded p1 runs of 2026-12-23).
+#[test]
+fn a_late_take_off_splits_the_drone_sim825() {
+    let [(name, cfg), ..] = flights(Heartbeats::Position);
+    let one = one_object_id(&cfg, 0..200);
+    assert!((150..=190).contains(&one), "{name}: {one} of 200");
+}
+
+/// The measurement behind the floor. Measured: p1 9 998, p2 9 997, story 9 998,
+/// p1 early 9 998 of 10 000 with 20 ms on the way.
+#[test]
+#[ignore = "calibration: 10 000 replays per path; run with --release"]
+fn calibration_one_object_id() {
+    for (name, cfg) in flights(MOTION) {
+        let one = one_object_id(&cfg, 0..10_000);
+        eprintln!("{name}: one Object Id in {one} of 10000");
+        assert!(one >= 9_990, "{name}: {one} of 10000");
+    }
 }

@@ -52,12 +52,12 @@ use rand_chacha03::ChaCha8Rng;
 use super::linalg::V3;
 use super::reorder::{ReorderBuffer, ReorderStats};
 use super::truth::ReportedEpoch;
-use super::{ObjectEstimate, Report, SenE, TrackerConfig, TrackerStats};
+use super::{object_ids_from, ObjectEstimate, Report, SenE, TrackerConfig, TrackerStats};
 use crate::geo::GeoOrigin;
 use crate::tracking::{reported, Trackers, TrackingMode};
 use scene::{sim_coord, EchoSource};
 use stage::{encode, Kind, Mode, Model, Stage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// The replays' time origin, Unix-epoch ms (the sen2/v0 fixtures' clock).
 pub const T0: u64 = 1_797_595_200_000;
@@ -118,6 +118,22 @@ pub fn story_senes() -> Vec<ReplaySene> {
     ]
 }
 
+/// What the UE's heartbeats tell the gNBs (nextgsim#825).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heartbeats {
+    /// The position, once a second. The gNB takes the velocity from the last
+    /// two, so it sees a change of velocity up to a second late, and then in
+    /// one step.
+    Position,
+    /// Also the velocity, and one more heartbeat when the velocity changes, at
+    /// least [`MOTION_GAP_MS`] after the last such one. Each reaches the gNBs
+    /// `delay_ms` after it was sent, and they stamp it on arrival.
+    Motion { delay_ms: u64 },
+}
+
+/// The least time between two heartbeats sent for a change of velocity, ms.
+pub const MOTION_GAP_MS: u64 = 100;
+
 /// A replay's configuration.
 #[derive(Debug, Clone)]
 pub struct ReplayConfig {
@@ -135,6 +151,13 @@ pub struct ReplayConfig {
     pub sp_period_ms: Option<u64>,
     /// The flight: the drone's position `t_ms` after the UE starts.
     pub truth: fn(u64) -> V3,
+    pub heartbeats: Heartbeats,
+    /// When in each second the regular heartbeats go out, ms; `None` draws it
+    /// per replay. On a live run it is 0: the route starts a whole number of
+    /// seconds after the UE, and so does every heartbeat, so a drone always
+    /// takes off just as one is sent (2-3 ms before it in the eight D442S runs
+    /// of 2026-12-23) and the next one is a second away.
+    pub heartbeat_phase_ms: Option<u64>,
 }
 
 impl ReplayConfig {
@@ -149,6 +172,8 @@ impl ReplayConfig {
             tracking: TrackingMode::Honest,
             sp_period_ms: None,
             truth: story_truth,
+            heartbeats: Heartbeats::Position,
+            heartbeat_phase_ms: None,
         }
     }
 
@@ -198,11 +223,20 @@ pub struct ReplayResult {
     pub sp: Vec<SpEpoch>,
 }
 
+/// The flight's velocity at `t_ms`, to the mm/s per axis as a heartbeat
+/// carries it.
+fn velocity_at(truth: fn(u64) -> V3, t_ms: u64) -> V3 {
+    let (a, b) = (truth(t_ms), truth(t_ms + STEP_MS));
+    let dt = STEP_MS as f64 / 1000.0;
+    sim_coord(&[0, 1, 2].map(|k| (b[k] - a[k]) / dt))
+}
+
 /// One replay of `cfg` with `seed`.
 pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut timing = ChaCha8Rng::seed_from_u64(seed ^ 0x7469_6d69_6e67); // "timing"
     let mut phase = || timing.gen_range(0..100u64) * STEP_MS; // [0, 1000) ms
-    let hb_phase = phase();
+    let drawn = phase();
+    let hb_phase = cfg.heartbeat_phase_ms.unwrap_or(drawn);
     let report_phase: Vec<u64> = cfg.senes.iter().map(|_| phase()).collect();
     let mut stages: Vec<Stage> = cfg
         .senes
@@ -219,7 +253,7 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut seqs = vec![0u64; cfg.senes.len()];
     let mut in_flight: Vec<(u64, Report)> = Vec::new();
     let mut buf = ReorderBuffer::new();
-    let mut tracker = Trackers::new(cfg.tracker, cfg.tracking);
+    let mut tracker = Trackers::new(cfg.tracker, cfg.tracking, object_ids_from(0));
     let mut epochs = Vec::new();
     let mut report_kinds: HashMap<(usize, u64), Vec<Kind>> = HashMap::new();
     let mut updates = Vec::new();
@@ -230,14 +264,40 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
         r.gen_range(0..p.div_ceil(STEP_MS).max(1)) * STEP_MS
     });
 
+    // Heartbeats on their way: arrival time, position, velocity.
+    let mut beats: VecDeque<(u64, V3, V3)> = VecDeque::new();
+    // The velocity last sent, and when a change of it was last sent.
+    let mut told: (V3, Option<u64>) = ([0.0; 3], None);
+
     let mut t = 0u64;
     while t <= cfg.duration_ms {
         let now = T0 + t;
         let heartbeat = t % 1000 == hb_phase;
-        if heartbeat {
-            let p = sim_coord(&(cfg.truth)(t));
-            for src in &mut sources {
-                src.echo(now, p);
+        match cfg.heartbeats {
+            Heartbeats::Position if heartbeat => {
+                let p = sim_coord(&(cfg.truth)(t));
+                for src in &mut sources {
+                    src.echo(now, p);
+                }
+            }
+            Heartbeats::Position => {}
+            Heartbeats::Motion { delay_ms } => {
+                let v = velocity_at(cfg.truth, t);
+                let changed = v != told.0 && told.1.is_none_or(|at| t >= at + MOTION_GAP_MS);
+                if changed {
+                    told.1 = Some(t);
+                }
+                if changed || heartbeat {
+                    told.0 = v;
+                    beats.push_back((t + delay_ms, sim_coord(&(cfg.truth)(t)), v));
+                }
+                while beats.front().is_some_and(|b| b.0 <= t) {
+                    if let Some((_, p, v)) = beats.pop_front() {
+                        for src in &mut sources {
+                            src.echo_moving(now, p, v);
+                        }
+                    }
+                }
             }
         }
         for (i, s) in cfg.senes.iter().enumerate() {

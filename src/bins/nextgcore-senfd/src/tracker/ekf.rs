@@ -200,6 +200,34 @@ pub fn update(est: &Estimate, inn: &Innovation, z: &V3, r: &M3, sene: &V3) -> Es
     }
 }
 
+/// The range rate of the object at `x` seen from `sene` (dr/dt in m/s,
+/// positive receding: `docs/sen2-v0.md` §2) and its gradient in `x`; `None`
+/// when the object is on the SenE.
+pub fn range_rate(x: &V6, sene: &V3) -> Option<(f64, V6)> {
+    let d = [x[0] - sene[0], x[1] - sene[1], x[2] - sene[2]];
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if r < MIN_HORIZONTAL_M || !r.is_finite() {
+        return None;
+    }
+    let rate = (d[0] * x[3] + d[1] * x[4] + d[2] * x[5]) / r;
+    let mut h = [0.0; 6];
+    for i in 0..3 {
+        h[i] = (x[i + 3] - rate * d[i] / r) / r;
+        h[i + 3] = d[i] / r;
+    }
+    Some((rate, h))
+}
+
+/// The squared distance of a measured range rate (m/s, 1-σ `sigma`) from the
+/// one `est` predicts, in its standard deviations (1 degree of freedom).
+pub fn range_rate_d2(est: &Estimate, rate: f64, sigma: f64, sene: &V3) -> Option<f64> {
+    let (predicted, h) = range_rate(&est.x, sene)?;
+    let ph = linalg::mul_v(&est.p, &h);
+    let s = h.iter().zip(&ph).map(|(a, b)| a * b).sum::<f64>() + sigma * sigma;
+    let d2 = (rate - predicted).powi(2) / s;
+    (s > 0.0 && d2.is_finite()).then_some(d2)
+}
+
 /// A new estimate from one detection: the position is the detection's, with
 /// the polar noise carried into ENU through the conversion's Jacobian; the
 /// velocity is zero with standard deviation `sigma_v` (m/s) on each axis.

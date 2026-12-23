@@ -16,7 +16,10 @@
 #    wait_ms equal, ClusterIP only.
 # 5. The UE's init script: what it writes parses, and it refuses a file that does
 #    not end in eec:.
-# 6. scenario.sh's arms: a mode and variant that name no arm are refused.
+# 6. scenario.sh's arms: a mode and variant that name no arm are refused; a
+#    revert arm runs only on an ees image tagged with its patch, no other arm
+#    does; each patch still applies; the forged POST keeps the token off every
+#    command line.
 # SC2015: every `A && B || fail` here means "fail unless both hold".
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -222,9 +225,9 @@ print("ok - the render is D443A's plus eas-local-2 and eas-ar, the spool in eesd
 
 # The UE's init script, on a file as D443A's init container leaves it.
 sh = cm(b, 'd443b-ue-eec')['eec-lifecycle.sh'].replace('/etc/nextgsim/ue.yaml', t + '/ue.yaml').replace('mkdir -p /run/', f'mkdir -p {t}/run/')
-def run(text):
+def run(text, **env):
     open(t + '/ue.yaml', 'w').write(text)
-    r = subprocess.run(['sh', '-c', sh], env={'PATH': '/usr/bin:/bin', 'POD_IP': '10.1.2.3', 'NAMESPACE': 'ns1'}, capture_output=True, text=True)
+    r = subprocess.run(['sh', '-c', sh], env={'PATH': '/usr/bin:/bin', 'POD_IP': '10.1.2.3', 'NAMESPACE': 'ns1', **env}, capture_output=True, text=True)
     return r.returncode, r.stderr, open(t + '/ue.yaml').read()
 good = 'supi: x\ndemo:\n  enabled: true\nshe_enabled: true\neec:\n  ees: "http://1.2.3.4:7777"\n  oauth2:\n    register: true\n'
 rc, err, text = run(good)
@@ -237,6 +240,9 @@ assert eec == {
                'ees_sources': ['ees-pods.ns1.svc.cluster.local'], 'token_file': '/run/d443b/callback-tokens'},
     'act1': {'ac_id': 'ac-ar', 'eas_id': 'eas-ar', 'req_comp': 100, 'wait_ms': inst['wait_ms'], 'bodies_dir': '/run/d443b/bodies'}}, eec
 assert inst['instantiable'] == [{'eas_id': eec['act1']['eas_id'], 'ac_ids': [eec['act1']['ac_id']]}]
+rc, err, moved = run(good, NOTIFY_LISTEN_IP='127.0.0.1')   # arm bind-loopback
+assert rc == 0, err
+assert moved == text.replace('listen: "10.1.2.3:', 'listen: "127.0.0.1:') != text, moved
 for bad in ('supi: x\n', good + 'other: 1\n', text):
     rc, err, after = run(bad)
     assert rc != 0 and 'FATAL' in err and after == bad, bad
@@ -249,8 +255,45 @@ source "${here}/scenario.sh"
 for i in 0 1 2 3 4; do
   grep -qE "^    ${D443B_EAS_NAMES[$i]} .* ${D443B_EAS_IDS[$i]} " "${here}/eas-config.yaml" || fail "scenario.sh: ${D443B_EAS_NAMES[$i]}'s id is not its row's"
 done
-[[ "$(d443b_arm lifecycle '') $(d443b_arm lifecycle no-standin) $(d443b_arm lifecycle no-scaler) $(d443b_arm off '')" == "lifecycle no-standin no-scaler off" ]] || fail "arms"
-for bad in 'control no-scaler' 'lifecycle x' 'static '; do
+got=""
+for v in '' no-standin no-scaler patch-out-notify no-removal-notify bind-loopback forged-notify switch-control; do got+="$(d443b_arm lifecycle "${v}") "; done
+for m in lifecycle-sub control off; do got+="$(d443b_arm "${m}" '') "; done
+want="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.dont_write_bytecode = True
+import analyze; print(" ".join(sorted(analyze.ARMS)))' "${here}")"
+[[ "$(tr ' ' '\n' <<<"${got% }" | sort | tr '\n' ' ')" == "${want} " ]] || fail "arms: ${got}, analyze.py has ${want}"
+for bad in 'control no-scaler' 'lifecycle x' 'static ' 'control switch-control' 'off forged-notify'; do
   ! d443b_arm "${bad% *}" "${bad#* }" >/dev/null || fail "arm '${bad}' accepted"
 done
-echo "ok - a mode and variant that name no arm are refused"
+echo "ok - every arm of analyze.py has a mode and variant, and one that names no arm is refused"
+
+root="$(git -C "${here}" rev-parse --show-toplevel)"
+patches=0
+for a in patch-out-notify no-removal-notify; do
+  r="$(d443b_revert "${a}")"
+  git -C "${root}" apply --check "${here}/reverts/${r}.patch" || fail "reverts/${r}.patch no longer applies"
+  patches=$((patches + 1))
+  d443b_image_ok "${a}" "reg:5000/ns/ees:demo-x-revert-${r}" >/dev/null || fail "${a}: its own image refused"
+  for img in "" reg:5000/ns/ees ees:demo-x "ees:${r}" ees:demo-x-revert-other "ees-revert-${r}:latest"; do
+    ! d443b_image_ok "${a}" "${img}" >/dev/null || fail "${a} accepted ees image '${img}'"
+  done
+  ! d443b_image_ok lifecycle "ees:demo-x-revert-${r}" >/dev/null || fail "lifecycle accepted a revert image"
+done
+set -- "${here}"/reverts/*.patch
+[[ $# == "${patches}" ]] || fail "$# patches in reverts/, ${patches} arms"
+d443b_image_ok lifecycle reg:5000/ns/ees:demo-x >/dev/null && ! d443b_image_ok lifecycle "" >/dev/null || fail "lifecycle's image"
+echo "ok - each revert patch applies, and its arm runs only on an ees image tagged with it"
+
+mkdir "${t}/post"
+cat >"${t}/post/curl" <<E4
+#!/bin/sh
+echo "\$*" >"${t}/post/argv"; cat <&3 >"${t}/post/config"; wc -c | tr -d ' ' >"${t}/post/len"; printf 403
+E4
+chmod +x "${t}/post/curl"
+for b in oversize '{"a":"%s"}'; do
+  n="${#b}"; [[ "${b}" != oversize ]] || n=1048577
+  [[ "$(echo "${N1}" | PATH="${t}/post:${PATH}" sh -c "${D443B_POST}" sh http://x/n/ "${b}")" == 403 ]] || fail "the forged POST printed no status"
+  [[ "$(cat "${t}/post/config")" == "url = \"http://x/n/${N1}\"" && "$(cat "${t}/post/len")" == "${n}" ]] \
+    || fail "the forged POST: $(cat "${t}/post/config" "${t}/post/len")"
+  ! grep -qF "${N1}" "${t}/post/argv" || fail "the token is on curl's command line"
+done
+echo "ok - a forged POST sends its body and keeps the token off the command line"

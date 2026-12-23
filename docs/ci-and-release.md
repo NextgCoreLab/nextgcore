@@ -21,7 +21,7 @@ cannot authorise a release.
 | **Rustdoc** | `cargo doc --workspace --no-deps`, then the same with `--all-features`, both with `RUSTDOCFLAGS=-D warnings`: a broken or private intra-doc link, or a stray HTML tag, fails (#2448) | every push/PR |
 | **Test** | `cargo test --workspace`, plus `cargo test -p nextgcore-easdfd --features dns-udp`. No retry: a red run is a real failure. The job adds swap and disables test debuginfo because the generated RRC codec crates need a lot of rustc memory | every push/PR |
 | **Fuzz targets build** | `src/fuzz` is its own workspace: `cargo fmt -- --check` and `cargo clippy --locked --bins -- -D warnings` there | every push/PR |
-| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the other steps, the same way: the dispatch and input checks and the validating-run check (#2365, #2400), the release notes (#2364), the publish gate and `latest` (#2367, #2399) | every push/PR |
+| **Release image list** | `docker/check-release-images.sh`: every daemon, Dockerfile and deployed image is in the Docker Hub publish list, `docker/release-images.json` (#420). Then `.github/test-release-validated-commit.sh`: `release.yml`'s manifest step, run against throwaway repositories, refuses a branch that is not at the validated commit (#2350). Then `.github/test-release-steps.sh`: the other steps, the same way: the dispatch and input checks and the validating-run check (#2365, #2400), the release notes (#2364), the version bump and its commit (#2597), the publish gate and `latest` (#2367, #2399) | every push/PR |
 | **Docker Build** | checks out the sibling `nextgsim`, records the (nextgcore, nextgsim) commit pair, builds `Dockerfile.builder` → binaries → `Dockerfile.core` + per-NF `Dockerfile.nf` images, and fails if any expected image is missing | nightly + dispatch |
 | **Docker E2E** | brings up the 5GC (mongodb, nrf, ausf/udm/udr/pcf/nssf/bsf, amf/smf/upf), registers a real nextgsim UE over N2, asserts the Namf event notifications, suspends the UE to RRC_INACTIVE and resumes it with uplink data, drives a Service Request from CM-CONNECTED for a PDU session whose user plane is down (set up with nextgsim's `up-setup-fail` test fault, #2446) and a gNB-initiated UE Context Release, then runs the **0.2.0 UE-flow gate** (`docker/rust/ue-flow-check.sh`): downlink paging of an idle UE, uplink from CM-IDLE, a page after a Service Request, UE-initiated de-registration + re-registration, and UDM `REREGISTRATION_REQUIRED` re-registration, each ending in a 0%-loss ping. A second stage brings up the OAuth2 overlay and asserts authenticated token exchange | nightly + dispatch |
 | **Docker E2E (EPC)** | brings up `docker-compose-epc.yml` (hss, pcrf, sgwc, sgwu, pgwc, pgwu, mme), waits for the Sxa and Sxb PFCP associations, then attaches a real LTE UE through nextgsim's eNB (`docker/rust/epc-attach-check.sh`) and pings through the default bearer with 0% loss. Dedicated bearers, handover, idle mode/paging and IPv6 PDN are not asserted | nightly + dispatch |
@@ -50,9 +50,16 @@ pair that passed the nightly E2E together**, not "tag main". `release.yml` is
 | `publish_only` | default `false`: release nothing, and publish the Docker Hub images of the existing tag `version` (#2367). `validated_run_id` and `paired_version` are not read; the form still asks for them. See [If a release run fails after its push](#if-a-release-run-fails-after-its-push) |
 
 The workflow refuses to re-release an existing tag, validates the manifest, generates release
-notes from `git log <previous release>..<validated sha>`, bumps `[workspace.package] version` in
-`src/Cargo.toml`, commits, tags the bump commit, and creates the GitHub release. nextgsim has a
-sibling workflow that tags itself from the same manifest.
+notes from `git log <previous release>..<validated sha>`, bumps the version (below), commits,
+tags the bump commit, and creates the GitHub release. nextgsim has a sibling workflow that tags
+itself from the same manifest.
+
+**The version bump (#2597)** is `.github/bump-release-version.sh X.Y.Z`. It sets
+`[workspace.package] version` in `src/Cargo.toml`, the version of every crate that inherits it in
+`src/Cargo.lock` and `src/fuzz/Cargo.lock`, and `appVersion` in the Helm chart, so that `--locked`
+builds of the release work. It edits version lines only: no dependency is updated, and it stops if
+a lock was stale before the bump. The step then has cargo read each lock with `--locked`, and stops
+if any other tracked file changed. A dry run does all of this and commits nothing.
 
 **Releases are cut from `main` only (#2365).** Dispatch `release.yml` on `main`
 (`gh workflow run release.yml --ref main ...`, or "Use workflow from: main" on the Actions page);
@@ -98,8 +105,8 @@ id. There is one exception: when the only commit past the validated one is the b
 release run pushed before it failed, the step says so, and a new `ci.yml` run is not the way
 out; see [If a release run fails after its push](#if-a-release-run-fails-after-its-push). The
 step knows that bump by what it changes (#2372): its subject is `chore(release): nextgcore
-...`, its parent is the validated commit, no tag points at it, and its whole diff is the
-`[workspace.package]` version line of `src/Cargo.toml`. A commit that changes anything more,
+...`, its parent is the validated commit, no tag points at it, and the version bump
+made again on the validated commit gives exactly its tree. A commit that changes anything more,
 whatever its subject, gets the ordinary refusal. A
 commit that lands on the branch while the release runs makes its push fail (it is no longer a
 fast-forward), before the tag is pushed.
@@ -301,14 +308,15 @@ is the maintainers' decision:
   ```bash
   git fetch origin
   git log -1 --format='%H %s' origin/main      # chore(release): nextgcore X.Y.Z
-  git diff origin/main~1 origin/main           # only the version line of src/Cargo.toml
+  git diff origin/main~1 origin/main           # only version lines, in the files below
   git tag -a X.Y.Z -m "nextgcore X.Y.Z (paired with nextgsim <paired_version>)" origin/main
   git push origin refs/tags/X.Y.Z
   ```
 
-  Read the whole diff, not only the file name. A commit that changes anything else in
-  `src/Cargo.toml`, a dependency for example, is not the workflow's bump: its tag would release
-  a change no CI run validated.
+  Read the whole diff, not only the file names. The bump changes `src/Cargo.toml`,
+  `src/Cargo.lock`, `src/fuzz/Cargo.lock` and `deploy/helm/nextgcore/Chart.yaml`, one version
+  line at a time. A commit that changes anything else, a dependency for example, is not the
+  workflow's bump: its tag would release a change no CI run validated.
 
   A tag pushed by a person starts `release.yml` on that tag, and that run publishes the images
   ([Docker Hub images](#docker-hub-images)). Its gate accepts the tag
@@ -321,8 +329,8 @@ is the maintainers' decision:
 
 If a commit has landed on `main` on top of the untagged bump, the step no longer recognises the
 bump and gives the ordinary advice (#2372). Following it does not finish the release: a run for
-the same version stops at "nothing added to commit". `main` is no longer at the bump commit, so
-take the second way out: revert the bump, then a new `ci.yml` run.
+the same version stops in `Bump the workspace version`: "already declares X.Y.Z". `main` is no
+longer at the bump commit, so take the second way out: revert the bump, then a new `ci.yml` run.
 
 **The tag is there, the GitHub release is not.** Create the release with the notes the failed
 run generated. Its `Generate release notes` step printed them in its log, after the line

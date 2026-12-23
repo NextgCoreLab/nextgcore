@@ -156,8 +156,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   refused 400).
 - **senfd says it starts with no track state** (#2519, part of NextgCoreLab/nextgsim#469). Once
   tracking is set up, senfd logs one INFO line, `SENF started with no track state mode=<mode>
-  origin=<set|none>`: a restart drops every track and Object Ids start afresh. Demo D442A's
+  origin=<set|none>`: a restart drops every track, and its Object Ids are new (#2548). Demo D442A's
   `senf-restart` arm looks for this line after it restarts senf.
+- **senfd: Object Ids are not reused after a restart** (#2548). They counted from 1 at every start,
+  so an AF or a gNB that outlived senfd could take a new track for an old one. They now count from
+  senfd's start time in microseconds, for example `1797595200000001`. The wire form is unchanged:
+  a decimal string, at least 1, below 2^53. Nothing is stored.
 - **senfd: S-P reports validated against the AF's truth** (#2438, part C5b2c of
   NextgCoreLab/nextgsim#469; demo `d442a-senf-tracking` builds only). Each S-P report of a
   subscription holding assistance truth is an epoch. It waits until the AF's truth covers it
@@ -185,6 +189,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   **Metrics:** `senf_validation_epochs_total{kind="reported"|"matched"}`,
   `senf_validation_unmatched_total{reason="no_drone"|"no_truth"|"no_velocity"}`,
   `senf_validation_undecodable_total`.
+- **senfd: Doppler keeps the Object Ids of objects that meet** (#2488). When two objects come within
+  a few σ of each other, their positions do not say which is which, and their Object Ids could swap.
+  A detection's `dopplerMps` now adds to the cost of pairing it with a track, at most 9 (3σ), so
+  two objects crossing at right angles at the same instant no longer swap. Doppler neither gates nor
+  updates a track, so a lone object is tracked exactly as before.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
@@ -370,6 +379,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
   `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
   are no lines and no families.
+- **Demo D443A runs Act 3 without `tc netem`** (nextgsim#795): the gNB's N3 runs through an unprivileged
+  `nr-delay-relay` in its pod, 10 ms each way for the act, and upfd's QoS monitoring measures it. The
+  same on EKS, kind and OpenShift; needs a gnb image built with `demo-d443a-edge-budget`. The OpenShift
+  limits check now counts a native sidecar.
 - **D443F, compute-aware UPF selection: the EES side** (NextgCoreLab/nextgsim#476, part P5, #2454).
   eesd's new `demo-d443f-compute-upf` feature (it implies `demo-d443a-edge-budget`, and the demo
   requires the d443a demo on) reads an `ees.edn_policy` map of request sources (IPs or headless
@@ -379,6 +392,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
   no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
   serves whichever demo is active (X3, #2450). With the block off, nothing changes.
+- **Demos D443F and D445A no longer use calls an OpenShift node refuses** (#2588): their sidecars use a
+  routed veth pair and `nsenter --net` instead of a bridge, `ip netns exec` and `ip -n`, the same on
+  every platform. CI refuses those calls in any overlay.
 
 ## [0.2.0] — 2026-12-10
 
@@ -2661,6 +2677,10 @@ zero C dependencies. Dual 5G-SA / 4G-EPS (5GS↔EPS interworking retained).
   serialized on a per-crate test guard (nsacfd, udmd, ausfd).
 
 ### Changed
+- **smfd enforces the PCF's PCC rules at the UPF by default** (#2507). `smf.policy.pcc_sdf_enforcement`
+  is `true` unless configured; until now smfd accepted the rules and enforced none unless told to. A
+  rule on the default QoS flow with a downlink MBR gets its DL PDRs and a QER; the PCF is told of a rule
+  smfd cannot enforce (uplink parts are only logged). **To keep the old behaviour set it to `false`.**
 - **Demo D443A: eesd ranks on the median of the last three QOS_MON reports of the UE** (#2589), for the
   N3 round trip and for each N6 delay. One noisy report could push a server over the deadline and
   give a 404. A lasting change is taken up at its second report, one report period later than before.

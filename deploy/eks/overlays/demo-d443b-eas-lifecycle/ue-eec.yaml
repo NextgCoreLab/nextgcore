@@ -5,7 +5,8 @@
 # ue-eec-notify    where eesd delivers EAS discovery notifications: the UE pod's
 #                  receiver, on the pod network. TS 24.558's notification path
 #                  is the EES calling the EEC; here it does not cross the PDU
-#                  session. The callback carries a path token.
+#                  session. The callback carries a path token. NOTIFY_LISTEN_IP
+#                  on the init container moves the receiver (arm bind-loopback).
 # ees-pods         headless: the receiver accepts deliveries from eesd's pod
 #                  address only, which it resolves from this name.
 apiVersion: v1
@@ -27,7 +28,7 @@ data:
     mkdir -p /run/d443b/bodies
     cat >>"$f" <<YAML
       notify:
-        listen: "${POD_IP}:9472"
+        listen: "${NOTIFY_LISTEN_IP:-$POD_IP}:9472"
         advertise: "ue-eec-notify.${NAMESPACE}.svc.cluster.local:9472"
         ees_sources: ["ees-pods.${NAMESPACE}.svc.cluster.local"]
         token_file: /run/d443b/callback-tokens

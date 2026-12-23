@@ -1,4 +1,5 @@
 # Not applied by default (kustomization.yaml): only for a node that has sch_netem.
+# Act 3 runs without it, through patches/gnb-n3-relay.yaml.
 #
 # Act 3 of demo d443a-edge-budget (nextgsim#471): netem +20 ms on the gNB's
 # egress (a root netem qdisc on eth0: N3 GTP-U included, and N2 and the radio
