@@ -8,8 +8,10 @@
 # value wrong; each revert arm holds only when its target check fails.
 # cca.py --self-test: the per-arm AF configs, and (with `cryptography`) that a
 # generated CCA verifies against its JWK.
+# test-sidecar.sh: the AF sidecar against stubs.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash -n "${here}/scenario.sh"
 python3 "${here}/checks.py" --self-test
 python3 "${here}/cca.py" --self-test
+"${here}/test-sidecar.sh"

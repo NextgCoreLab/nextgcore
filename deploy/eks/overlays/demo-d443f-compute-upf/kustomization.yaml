@@ -21,7 +21,7 @@
 #                         which eesd's edn_policy resolves (every 10 s) to map a
 #                         request's source to its data network, and smfd's pool.
 #   eas.yaml, patches/upf-eas.yaml  the one-EAS she-eas sidecar of each UPF pod
-#                         (the dn bridge, one network namespace, nr-she-eas as
+#                         (the dn: one network namespace on a routed veth, nr-she-eas as
 #                         its own uid writing the load file) and the read-only
 #                         load mount of each upfd.
 #   patches/upf-a.yaml, patches/upf-b.yaml  each UPF's EAS line and
@@ -43,7 +43,7 @@
 #
 # ClusterIP only: the ees Service and the two headless UPF Services are the
 # additions. The EASes publish nothing: each is reachable from UEs through its
-# own UPF only (its dn is a bridge inside that UPF's pod).
+# own UPF only (its dn is a veth pair inside that UPF's pod).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: nextg-demo

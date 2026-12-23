@@ -357,6 +357,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
   no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
   serves whichever demo is active (X3, #2450). With the block off, nothing changes.
+- **Demos D443F and D445A no longer use calls an OpenShift node refuses** (#2588): their sidecars use a
+  routed veth pair and `nsenter --net` instead of a bridge, `ip netns exec` and `ip -n`, the same on
+  every platform. CI refuses those calls in any overlay.
 
 ## [0.2.0] — 2026-12-10
 

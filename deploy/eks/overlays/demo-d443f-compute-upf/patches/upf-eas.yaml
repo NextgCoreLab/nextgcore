@@ -46,7 +46,7 @@
       - name: RUST_LOG
         value: info
       # Plain log lines (tracing-subscriber honours NO_COLOR; it survives
-      # ip netns exec and setpriv).
+      # nsenter and setpriv).
       - name: NO_COLOR
         value: "1"
       # The EAS dials the NRF (eas.yaml oauth2.nrf) over TLS (#1617) at its
@@ -55,8 +55,8 @@
         value: nrf
     # Not privileged: every capability dropped, then the four D443A's sidecar
     # holds (operator-approved 2026-11-16) for its root shell:
-    #   NET_ADMIN  the bridge, veth, addresses, routes, iptables;
-    #   SYS_ADMIN  `ip netns add` / `ip netns exec` (the EAS's namespace);
+    #   NET_ADMIN  the veth, addresses, routes, iptables;
+    #   SYS_ADMIN  `ip netns add` / `nsenter --net` (the EAS's namespace);
     #   SETUID, SETGID  setpriv's drop to the EAS's own uid (65531 / 65532).
     # No CHOWN: the EAS makes its own key, JWK and load directories as itself.
     # nr-she-eas runs as its own uid with no capabilities and no_new_privs; its
