@@ -189,6 +189,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   **Metrics:** `senf_validation_epochs_total{kind="reported"|"matched"}`,
   `senf_validation_unmatched_total{reason="no_drone"|"no_truth"|"no_velocity"}`,
   `senf_validation_undecodable_total`.
+- **senfd: Doppler keeps the Object Ids of objects that meet** (#2488). When two objects come within
+  a few σ of each other, their positions do not say which is which, and their Object Ids could swap.
+  A detection's `dopplerMps` now adds to the cost of pairing it with a track, at most 9 (3σ), so
+  two objects crossing at right angles at the same instant no longer swap. Doppler neither gates nor
+  updates a track, so a lone object is tracked exactly as before.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
