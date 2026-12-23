@@ -2734,8 +2734,11 @@ async fn post_event_notify(
     hgmlc_uri: &str,
     body: &nlmf::EventNotifyDataExt,
 ) -> Result<u16, String> {
-    let (host, port, path) = split_callback_uri(hgmlc_uri)
-        .ok_or_else(|| format!("invalid hgmlcCallBackURI: {hgmlc_uri}"))?;
+    let (host, port, path) = split_callback_uri(hgmlc_uri).ok_or_else(|| {
+        // #2576: the URI may carry the H-GMLC's callback token.
+        let uri = nextgcore_sbi::log_redact::redact_callback_uri(hgmlc_uri);
+        format!("invalid hgmlcCallBackURI: {uri}")
+    })?;
     let json = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let client = SbiClient::new(
         nextgcore_sbi::security::sbi_peer_client_config(&host, port)
@@ -8834,6 +8837,25 @@ mod a8_event_notify_tests {
             "repeated failure auto-cancelled the LDR"
         );
         server.stop().await.expect("stop");
+    }
+
+    /// #2576: a callback URI that cannot be used is not quoted in the error,
+    /// which `deliver_event_notify` logs.
+    #[tokio::test]
+    async fn a_refused_callback_uri_is_never_quoted_2576() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let notify = build_periodic_event_notify("ref-2576", "imsi-001010000000804", None, true);
+        // The second is refused by the SBI client, once it has connected.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        for uri in [
+            "http://127.0.0.1:port/cb/SECRET".to_string(),
+            format!("http://127.0.0.1:{port}/cb/SECRET x"),
+        ] {
+            let err = post_event_notify(&uri, &notify).await.expect_err(&uri);
+            assert!(err.contains("127.0.0.1"), "names the host: {err}");
+            assert!(!err.contains("SECRET"), "{err}");
+        }
     }
 
     // -- A8 STRICT-PEER: post_event_notify → the real SBI sink returns 204 and

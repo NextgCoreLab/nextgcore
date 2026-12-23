@@ -158,9 +158,48 @@ pub fn redact_callback_uri(uri: &str) -> String {
     format!("{scheme}://{authority}{}", segments.join("/"))
 }
 
+/// What the SBI client's own errors name of a target URI (#2576):
+/// `scheme://host[:port]`, never the path, query, fragment or userinfo. The
+/// target of a notification is the subscriber's callback URI, token included,
+/// and callers log these errors. An authority that is not host and port
+/// characters with a numeric port is replaced by [`REDACTED`]; anything but an
+/// absolute `http`/`https` URI is named as `<not an absolute URI>`.
+pub fn target_origin(uri: &str) -> String {
+    let (scheme, rest) = match uri.split_once("://") {
+        Some((s, rest)) if s.eq_ignore_ascii_case("https") => ("https", rest),
+        Some((s, rest)) if s.eq_ignore_ascii_case("http") => ("http", rest),
+        _ => return "<not an absolute URI>".to_string(),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    // `[v6]`, `[v6]:port`, `host` or `host:port`.
+    let (host, port) = match authority.strip_prefix('[').and_then(|a| a.split_once(']')) {
+        Some((v6, "")) => (v6, None),
+        Some((v6, after)) => (v6, Some(after.strip_prefix(':').unwrap_or("?"))),
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let v6 = authority.starts_with('[');
+    let host_ok = !host.is_empty()
+        && host.chars().all(|c| {
+            if v6 {
+                c.is_ascii_hexdigit() || c == ':' || c == '.'
+            } else {
+                c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
+            }
+        });
+    if host_ok && port.is_none_or(|p| p.parse::<u16>().is_ok()) {
+        format!("{scheme}://{authority}")
+    } else {
+        format!("{scheme}://{REDACTED}")
+    }
+}
+
 /// Why a send to a subscriber-supplied callback failed, as an error string or
-/// a log line may say it (#2575). The client's own error text is never used:
-/// an invalid-URI error quotes the whole target URI, token included (#2576).
+/// a log line may say it (#2575): the kind only, never the client's own text
+/// (which names at most the target's origin since #2576).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendFailure {
     /// The client refused the target URI before sending.
@@ -289,6 +328,36 @@ mod tests {
             redact_last_segment("http://smf.example.com/"),
             "http://smf.example.com/"
         );
+    }
+
+    /// #2576: only scheme, host and port of a target URI are ever named.
+    #[test]
+    fn a_target_uri_is_named_by_its_origin_2576() {
+        for (uri, want) in [
+            (
+                "http://10.0.0.1:7777/cb/SECRET?k=SECRET#SECRET",
+                "http://10.0.0.1:7777",
+            ),
+            ("HTTPS://af.example/SECRET", "https://af.example"),
+            ("http://af.example?k=SECRET", "http://af.example"),
+            ("http://af.example#SECRET", "http://af.example"),
+            ("https://[::1]:8443/SECRET x", "https://[::1]:8443"),
+            ("https://[fd00::1]/SECRET", "https://[fd00::1]"),
+            // Userinfo is a credential, also where its password looks like a port.
+            ("http://u:SECRET@h:80/x", "http://h:80"),
+            ("http://u:SECRET/x@h", "http://<redacted>"),
+            // Not host characters, or not a port: a token could be there.
+            ("http://SECRET x/y", "http://<redacted>"),
+            ("http://h:SECRET/y", "http://<redacted>"),
+            ("http://[SECRET]/y", "http://<redacted>"),
+            ("http://[::1]SECRET/y", "http://<redacted>"),
+            ("http:///SECRET", "http://<redacted>"),
+            ("/cb/SECRET", "<not an absolute URI>"),
+            ("ftp://h/SECRET", "<not an absolute URI>"),
+            ("", "<not an absolute URI>"),
+        ] {
+            assert_eq!(target_origin(uri), want, "{uri}");
+        }
     }
 
     /// #2575: any consumer's callback URI, named for an error string or a log

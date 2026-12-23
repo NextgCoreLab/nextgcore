@@ -1718,9 +1718,12 @@ impl SbiClient {
             format!("{}?{}", uri_str, params.join("&"))
         };
 
-        let uri: Uri = uri_with_params
-            .parse()
-            .map_err(|e| SbiError::InvalidUri(format!("{uri_with_params}: {e}")))?;
+        let uri: Uri = uri_with_params.parse().map_err(|e| {
+            SbiError::InvalidUri(format!(
+                "{}: {e}",
+                crate::log_redact::target_origin(&uri_with_params)
+            ))
+        })?;
 
         // Build the HTTP method
         let method = match request.header.method.to_uppercase().as_str() {
@@ -2119,7 +2122,11 @@ fn next_redirect(response: &SbiResponse) -> SbiResult<Option<(String, ConnectTar
 /// [`canonical_host`], so `127.1`, `0x7f.1` and `2130706433` all become
 /// `127.0.0.1`.
 fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
-    let invalid = |why: &str| SbiError::InvalidUri(format!("redirect target {why}: {uri}"));
+    // #2576: the origin only; a redirect to a callback carries its token.
+    let invalid = |why: &str| {
+        let origin = crate::log_redact::target_origin(uri);
+        SbiError::InvalidUri(format!("redirect target {why}: {origin}"))
+    };
     let (scheme, rest) = if let Some(r) = uri.strip_prefix("https://") {
         (UriScheme::Https, r)
     } else if let Some(r) = uri.strip_prefix("http://") {
@@ -3995,6 +4002,47 @@ mod tests {
         // A relative / schemeless target is rejected.
         assert!(parse_connect_target("/relative/path").is_err());
         assert!(parse_connect_target("http://:8080").is_err());
+    }
+
+    /// #2576: a refused target URI is named by its origin in the error, in
+    /// Display and Debug, whatever refused it: the send itself, a query, or a
+    /// redirect's `Location` or apiRoot.
+    #[tokio::test]
+    async fn a_refused_target_uri_is_never_quoted_2576() {
+        let check = |err: SbiError, origin: &str| {
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(text.contains(origin), "names {origin}: {text}");
+                for secret in ["SECRET", "/cb", "k="] {
+                    assert!(!text.contains(secret), "{secret} in {text}");
+                }
+            }
+        };
+        // The client connects before it parses the URI; nothing is ever sent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", port));
+        for path in [
+            "/cb/SECRET%token x",
+            "/cb/SECRET?k=SECRET2 x",
+            "/cb/SECRET\u{e9}\n",
+        ] {
+            let err = client
+                .send_request(SbiRequest::post(path))
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, SbiError::InvalidUri(_)), "{err:?}");
+            check(err, &format!("127.0.0.1:{port}"));
+        }
+        for location in [
+            "http://10.0.0.1:x/cb/SECRET",
+            "http://u:SECRET@10.0.0.1/cb/SECRET?k=1",
+            "http://[::1/cb/SECRET",
+        ] {
+            let mut response = SbiResponse::with_status(307);
+            response.http.set_header("location", location);
+            let err = next_redirect(&response).expect_err(location);
+            check(err, "redirect target");
+        }
     }
 
     #[test]
