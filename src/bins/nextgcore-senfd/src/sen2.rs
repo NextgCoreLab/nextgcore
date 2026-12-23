@@ -977,6 +977,9 @@ mod tests {
 
     /// 2026-12-18T12:00:00Z, the fixtures' clock.
     const NOW_MS: i64 = crate::subscription::tests::NOW_S * 1000;
+    /// The first Object Id of a senfd that starts at [`NOW_MS`], as every rig
+    /// does (nextgcore#2548).
+    const FIRST_OBJECT_ID: u64 = NOW_MS as u64 * 1_000 + 1;
 
     /// A SEN2 with a settable clock and decision.
     struct Rig {
@@ -1609,7 +1612,7 @@ mod tests {
                 assert!(confirmed.is_empty(), "seq {seq}: not yet 3 hits");
             }
         }
-        assert_eq!(confirmed, [1]);
+        assert_eq!(confirmed, [FIRST_OBJECT_ID]);
         assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 4);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks_confirmed_total"), 1);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks"), 1);
@@ -2121,16 +2124,21 @@ mod tests {
         r.advance(300);
         let _ = r.tracking.tick();
         let t = now_u(&r);
-        assert_eq!(r.tracking.objects(t).len(), 1, "confirmed");
+        let objects = r.tracking.objects(t);
+        assert_eq!(objects.len(), 1, "confirmed");
+        let id = objects[0].object_id;
         let good = crate::validation::MatchedEpoch {
             horizontal_err_m: 0.5,
             vertical_err_m: 0.5,
             inside_95: true,
         };
         for i in 0..20 {
-            r.tracking.record_epoch(1, t - 100 * i, &good);
+            r.tracking.record_epoch(id, t - 100 * i, &good);
         }
-        assert_eq!(r.tracking.verdict(1, t).0, crate::validation::Verdict::Pass);
+        assert_eq!(
+            r.tracking.verdict(id, t).0,
+            crate::validation::Verdict::Pass
+        );
         for _ in 0..12 {
             send(&r, json!([]));
         }
@@ -2139,16 +2147,16 @@ mod tests {
         let t = now_u(&r);
         assert!(r.tracking.objects(t).is_empty(), "lost");
         assert_eq!(
-            r.tracking.verdict(1, t),
+            r.tracking.verdict(id, t),
             (crate::validation::Verdict::Unknown, 0)
         );
         // Epochs that settle after the loss (truth lags) record nothing: no
         // window comes back for the dead object.
         for i in 0..20 {
-            r.tracking.record_epoch(1, t - 100 * i, &good);
+            r.tracking.record_epoch(id, t - 100 * i, &good);
         }
         assert_eq!(
-            r.tracking.verdict(1, t),
+            r.tracking.verdict(id, t),
             (crate::validation::Verdict::Unknown, 0)
         );
     }
@@ -2251,7 +2259,7 @@ mod tests {
 
     /// The tick's HINT step through a real tracker: the confirmed track
     /// heading for `gnb-east` gives `gnb-west` a HINT naming east, for Object
-    /// Id 1, in the answer to [`FIRST_HINT_SEQ`], crossing where the target
+    /// Id [`FIRST_OBJECT_ID`], in the answer to [`FIRST_HINT_SEQ`], crossing where the target
     /// does (e = 0, at seq 17's time) within the tracker's velocity error.
     #[test]
     fn a_track_heading_for_the_next_sene_is_hinted_by_the_tick_451() {
@@ -2259,7 +2267,7 @@ mod tests {
         let (carried, start) = fly_east(&r);
         let (seq, h) = carried.first().cloned().expect("no HINT carried");
         assert_eq!(seq, FIRST_HINT_SEQ, "{carried:?}");
-        assert_eq!(h["objectId"], "1");
+        assert_eq!(h["objectId"], json!(FIRST_OBJECT_ID.to_string()));
         assert_eq!(
             h["nextSenE"],
             json!({"seneId": "gnb-east", "nci": "000000020"})

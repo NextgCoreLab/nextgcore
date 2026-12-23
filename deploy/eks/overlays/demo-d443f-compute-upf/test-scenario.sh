@@ -15,6 +15,7 @@
 #    timeline passes with no failure line; a broken one fails with the
 #    compose verdict's message. Plus the kind-only cases: no UPF map, a peer
 #    name whose dots are not dots, and a pod IP that is a prefix of the other.
+# 3. test-sidecar.sh: the EAS sidecar against stubs.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -322,3 +323,6 @@ edit "${work}/ees-none/ees.log" 's/,d443f-compute-upf=colocated-eas//'
 expect ees-none compute upf-b,upf-a "C7: ees runs 'DEMO MODE ACTIVE: d443a-edge-budget=static', expected d443f-compute-upf=colocated-eas|sessions"
 
 echo "all ${pass} d443f verdict checks passed"
+
+# --- 3. The EAS sidecar
+"${here}/test-sidecar.sh"

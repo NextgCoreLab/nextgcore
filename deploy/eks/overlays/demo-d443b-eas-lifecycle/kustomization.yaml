@@ -31,9 +31,10 @@
 #   build-images.sh    D443A's, for this overlay.
 #
 # Arms: DEMO_MODE lifecycle (Act 1 by request), lifecycle-sub (by subscription),
-# control (no trigger: a plain miss), off; DEMO_VARIANT=no-standin (nobody
-# instantiates: the wait times out; Act 1 only) and no-scaler (no replica: the UE
-# stays where it was).
+# control (no trigger: a plain miss), off; and with lifecycle, DEMO_VARIANT=
+# no-standin, no-scaler, patch-out-notify, no-removal-notify, bind-loopback,
+# forged-notify or switch-control (scenario.sh's header says what each shows).
+# reverts/ holds the eesd patches of patch-out-notify and no-removal-notify.
 #
 # ClusterIP only, no port published. Privileges as D443A's: the she-eas sidecar's
 # four capabilities; the relay itself has none.

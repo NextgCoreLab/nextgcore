@@ -3,8 +3,9 @@
 # test-release-validated-commit.sh tests that one: each step's own shell is
 # taken out of the workflow file and run in a throwaway directory or git
 # repository. No network and no GitHub: `gh` and `docker` are stand-ins that
-# answer from files the cases write. It needs git, jq and zip, and runs on
-# every PR (ci.yml `release-images`).
+# answer from files the cases write. It needs git, jq, zip and cargo (any
+# recent one; it only reads lock files), and runs on every PR (ci.yml
+# `release-images`).
 #
 # The whole file (nextgcore #2400): no `run:` script reads a ${{ }} expression. GitHub
 # pastes an expression into the script text before bash reads it, so a
@@ -60,6 +61,14 @@
 # moved; no release tag on main at all: not moved. main cannot be fetched:
 # fails, nothing moved.
 #
+# "Bump the workspace version" (#2597), then "Commit, tag and publish" on what it
+# left. The bump changes the version of the crates that inherit it in the
+# manifest and in every lock file, as cargo would, and the commit carries all
+# of it. Refused: a lock file stale before the bump or without one of the
+# crates, one cargo does not accept with --locked, any other tracked file
+# changed, a version the tree already declares. This repository's own tree is
+# bumped too, in a copy, and no lock file may be left at the old version.
+#
 # Usage: test-release-steps.sh [release.yml]
 #        (default: workflows/release.yml beside this script)
 #        SHOW_OUTPUT=1 prints what the steps printed in every case.
@@ -73,6 +82,8 @@ WF="${1:-${HERE}/workflows/release.yml}"
 [ -r "$WF" ] || { echo "no such workflow file: ${WF}" >&2; exit 2; }
 T="$(mktemp -d -t release-steps-test-XXXXXX)"
 trap 'rm -rf "${T}"' EXIT
+# shellcheck source=.github/release-test-tree.sh
+. "${HERE}/release-test-tree.sh"
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
@@ -162,6 +173,7 @@ mkdir -p "${T}/bin" "${T}/gh" "${T}/work"
 # as _>, or GitHub's 404 when there is none. Every answer is one page.
 cat > "${T}/bin/gh" << 'EOF'
 #!/bin/sh
+[ "$1 $2" != "release create" ] || exit 0
 [ "$1" = api ] || { echo "stand-in gh: only 'gh api' is known" >&2; exit 2; }
 shift
 [ "$1" != --paginate ] || shift
@@ -864,6 +876,183 @@ git -C "$P" remote set-url origin "$O"
 want_failure
 want_no_retag
 result "main cannot be fetched: fails, nothing retagged"
+
+# --- Bump the workspace version -----------------------------------------------
+
+# #2597. The step, on the workspace of release-test-tree.sh, with the real cargo:
+# it is the step's judge of the lock files.
+export CARGO_NET_OFFLINE=true
+command -v cargo > /dev/null || { echo "not ok - these cases need cargo"; exit 1; }
+step_script 'Bump the workspace version' "${T}/bump.sh"
+BR="${T}/bump"
+gb() { git -C "$BR" "$@"; }
+LOCK=src/Cargo.lock
+LOCK_DIRS=(src src/fuzz)
+# bump_repo: a fresh repository with that workspace, committed.
+bump_repo() {
+  rm -rf "$BR"
+  mkdir -p "$BR"
+  release_tree "$BR"
+  echo code > "${BR}/other.txt"
+  bump_repo_commit
+}
+bump_repo_commit() {
+  git -c init.defaultBranch=main init -q "$BR"
+  # No gc in the background: it would still be writing when a case, or the end
+  # of this script, removes the repository.
+  gb config gc.auto 0
+  gb config maintenance.auto false
+  gb add .
+  tick; gb commit -q -m 'feat: validated by the nightly'
+}
+# versions <lock file>: "<crate> <version>" of every entry.
+versions() {
+  awk '/^name = /{ gsub(/"/, "", $3); n = $3 } n != "" && /^version = /{ gsub(/"/, "", $3); print n, $3; n = "" }' "$1"
+}
+want_untouched() {
+  [ -z "$(gb status --porcelain)" ] || why="${why} it changed $(gb status --porcelain | tr '\n' ' ');"
+}
+
+bump_repo
+# What cargo itself makes of the locks after the version line alone is changed:
+# the fault of #2597, and the lock files the bump must equal.
+cp -R "$BR" "${T}/by-cargo"
+sed 's/^version = "0\.1\.0"$/version = "0.2.0"/' "${BR}/src/Cargo.toml" > "${T}/by-cargo/src/Cargo.toml"
+rc=0
+: > "${T}/out"
+for d in "${LOCK_DIRS[@]}"; do
+  ! (cd "${T}/by-cargo/${d}" && cargo metadata --locked --format-version 1) > /dev/null 2>> "${T}/out" \
+    || why="${why} cargo accepts the stale lock file in ${d};"
+  (cd "${T}/by-cargo/${d}" && cargo update --workspace) >> "${T}/out" 2>&1 || why="${why} cargo update failed;"
+done
+want_out "--locked was passed to prevent this"
+result "with the workspace version alone changed, cargo refuses the lock files with --locked"
+
+run_step "$BR" "${T}/bump.sh" VERSION=0.2.0
+want_rc 0
+[ "$(gb diff --name-only)" = "$(cd "$BR" && .github/bump-release-version.sh --files)" ] \
+  || why="${why} it changed $(gb diff --name-only | tr '\n' ' ');"
+for d in "${LOCK_DIRS[@]}"; do
+  cmp -s "${BR}/${d}/Cargo.lock" "${T}/by-cargo/${d}/Cargo.lock" || why="${why} ${d}/Cargo.lock is not what cargo writes;"
+done
+[ "$(versions "${BR}/${LOCK}" | tr '\n' ' ')" = "${OWN}-a 0.2.0 ${OWN}-b 0.2.0 ${OWN}-tests 0.1.0 vendored 0.1.0 " ] \
+  || why="${why} the lock file has $(versions "${BR}/${LOCK}" | tr '\n' ' ');"
+[ "$(versions "${BR}/src/fuzz/Cargo.lock" | tr '\n' ' ')" = "${OWN}-a 0.2.0 ${OWN}-fuzz 0.0.0 " ] \
+  || why="${why} the fuzz lock file has $(versions "${BR}/src/fuzz/Cargo.lock" | tr '\n' ' ');"
+[ "$(sed -n '3,$p' "${BR}/deploy/helm/nextgcore/Chart.yaml")" = $'version: 0.2.0\nappVersion: "0.2.0"' ] \
+  || why="${why} the chart is not at appVersion 0.2.0;"
+result "the bump changes the version of the crates that inherit it, in every lock file, exactly as cargo would"
+
+# The commit step, on what the bump step left: the commit carries the locks.
+step_script 'Commit, tag and publish' "${T}/commit.sh"
+git -c init.defaultBranch=main init -q --bare "${T}/bump-origin.git"
+gb remote add origin "${T}/bump-origin.git"
+echo notes > "${BR}/notes.md"
+run_step "$BR" "${T}/commit.sh" VERSION=0.2.0 RUN_ID=4242 PAIRED_VERSION=0.2.0 \
+  "${OWN_SHA_VAR}=$(gb rev-parse HEAD)" "${PEER_SHA_VAR}=${PEER_SHA}"
+want_rc 0
+[ "$(gb diff --name-only HEAD~1 HEAD)" = "$(cd "$BR" && .github/bump-release-version.sh --files)" ] \
+  || why="${why} the commit has $(gb diff --name-only HEAD~1 HEAD | tr '\n' ' ');"
+[ -z "$(gb diff --name-only HEAD)" ] || why="${why} changes are left out of the commit;"
+[ "$(git -C "${T}/bump-origin.git" rev-parse '0.2.0^{commit}' main)" = "$(gb rev-parse HEAD HEAD)" ] \
+  || why="${why} main and the tag are not at the bump commit;"
+result "the bump commit, and the tag on it, carry every file the bump changed"
+
+run_step "$BR" "${T}/bump.sh" VERSION=0.2.0
+want_failure
+want_out "already declares 0.2.0"
+result "a bump to the version the tree already declares: refused"
+
+bump_repo
+crate "${BR}/src/crates/a" "${OWN}-a" 'version.workspace = true' 'vendored = { path = "../../vendor/vendored" }'
+gb commit -q -a -m 'feat: a dependency the lock file lacks'
+run_step "$BR" "${T}/bump.sh" VERSION=0.2.0
+want_rc 1
+want_out "::error::cargo does not accept"
+result "a lock file that lacks a dependency: cargo's refusal stops the release, and nothing is updated"
+
+# A cargo that writes to another tracked file.
+bump_repo
+mkdir -p "${T}/meddling"
+printf '#!/bin/sh\necho more >> "%s/other.txt"\n' "$BR" > "${T}/meddling/cargo"
+chmod +x "${T}/meddling/cargo"
+run_step "$BR" "${T}/bump.sh" VERSION=0.2.0 PATH="${T}/meddling:${PATH}"
+want_rc 1
+want_out "changed files it must not touch"
+want_out "other.txt"
+result "another tracked file changed during the step: refused"
+
+# The script alone, on lock files cargo would need a registry to read.
+# shellcheck disable=SC2016  # expanded when the script runs
+printf 'set -euo pipefail\n.github/bump-release-version.sh "$VERSION"\n' > "${T}/script.sh"
+bump_repo
+{ registry_entry "${OWN}-a" 0.1.0; registry_entry zerocopy 0.1.0; } >> "${BR}/${LOCK}"
+gb commit -q -a -m 'feat: crates from a registry'
+run_step "$BR" "${T}/script.sh" VERSION=0.2.0
+want_rc 0
+[ "$(versions "${BR}/${LOCK}" | tail -n 2 | tr '\n' ' ')" = "${OWN}-a 0.1.0 zerocopy 0.1.0 " ] \
+  || why="${why} a crate from a registry was changed;"
+result "a registry crate at the old version, even one with a workspace crate's name: left alone"
+
+# refused <what is wrong> <what the output says>: the tree in ${BR} as it is
+# now, committed. The script must refuse it and change nothing.
+refused() {
+  gb commit -q -a -m 'a tree the script must refuse'
+  run_step "$BR" "${T}/script.sh" VERSION=0.2.0
+  want_rc 1
+  want_out "::error::version bump: "
+  want_out "$2"
+  want_untouched
+  result "$1: refused, and no file changed"
+}
+rewrite() {  # rewrite <file> <sed script>
+  sed "$2" "${BR}/$1" > "${T}/rewritten"
+  cat "${T}/rewritten" > "${BR}/$1"
+}
+bump_repo
+rewrite "$LOCK" "/^name = \"${OWN}-b\"/,/^version/s/0\.1\.0/0.0.9/"
+refused "a lock file that is stale before the bump" "is stale before the bump: ${OWN}-b 0.0.9"
+bump_repo
+rewrite "$LOCK" "s/^name = \"${OWN}-b\"/name = \"${OWN}-c\"/"
+refused "a lock file without one of the crates" "does not list every crate"
+bump_repo
+rewrite src/Cargo.toml 's/^version = "0\.1\.0"/version = "0.1.0" # soon 0.2.0/'
+refused "a version line with more than the version on it" "no version line in [workspace.package]"
+bump_repo
+rewrite src/fuzz/Cargo.lock 's/^version = "0\.1\.0"/version = "0.0.9"/'
+refused "a fuzz lock file that is stale before the bump" "src/fuzz/Cargo.lock is stale before the bump"
+bump_repo
+rewrite deploy/helm/nextgcore/Chart.yaml '/^appVersion/d'
+refused "a chart without an appVersion" "has no single appVersion"
+
+bump_repo
+for v in v0.2.0 0.2 '0.2.0"' "0.2.0"$'\n''x' ''; do
+  run_step "$BR" "${T}/script.sh" VERSION="$v"
+  want_rc 2
+  want_untouched
+done
+result "a version that is not X.Y.Z: refused, and no file changed"
+
+# This repository as it is committed: the script bumps it, and no lock file is
+# left behind. A lock file it does not know of (a new workspace that depends on
+# these crates) is found here, not by the first --locked build after a release.
+rm -rf "$BR"
+mkdir -p "$BR"
+git -C "${HERE}/.." archive HEAD | tar -x -C "$BR"
+cp "${HERE}/bump-release-version.sh" "${BR}/.github/"
+bump_repo_commit
+versions "${BR}/${LOCK}" | sort > "${T}/before"
+run_step "$BR" "${T}/script.sh" VERSION=9999.0.0
+want_rc 0
+versions "${BR}/${LOCK}" | sed -n 's/ 9999\.0\.0$//p' | sort > "${T}/bumped"
+[ -s "${T}/bumped" ] || why="${why} no crate was bumped;"
+# "<crate> <old version>" of each bumped crate, as another lock would have it.
+awk 'NR == FNR { b[$0] = 1; next } $1 in b' "${T}/bumped" "${T}/before" > "${T}/stale"
+while IFS= read -r l; do
+  versions "${BR}/${l}" | grep -x -F -f "${T}/stale" > "${T}/left" || continue
+  why="${why} ${l} is left with $(tr '\n' ' ' < "${T}/left");"
+done < <(gb ls-files -- 'Cargo.lock' '*/Cargo.lock')
+result "this repository's own tree: bumped, with no lock file left at the old version"
 
 echo "1..${n}"
 if [ "$failed" -ne 0 ]; then
