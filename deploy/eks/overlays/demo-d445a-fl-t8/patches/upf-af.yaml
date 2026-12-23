@@ -71,7 +71,7 @@
     # Not privileged: every capability dropped, then only what the sidecar's root
     # shell uses:
     #   NET_ADMIN  veth, addresses, routes, iptables in the pod's network namespace;
-    #   SYS_ADMIN  `ip netns add` / `ip netns exec` (unshare, the bind mount);
+    #   SYS_ADMIN  `ip netns add` / `nsenter --net` (unshare, the bind mount, setns);
     #   NET_RAW    tcpdump on fl-up;
     #   CHOWN      handing the AF's key to nobody;
     #   SETUID, SETGID, SETPCAP  setpriv's drop to nobody and of the bounding set
