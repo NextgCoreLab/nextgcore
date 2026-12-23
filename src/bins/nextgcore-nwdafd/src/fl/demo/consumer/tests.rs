@@ -280,10 +280,13 @@ async fn an_unverified_model_is_refused() {
     let token = w.consumer.token().to_string();
     let good = w.url("127.0.0.1", &w.sha());
 
-    let foreign = format!("http://127.0.0.1:1/models/{}", w.sha());
+    // Another live NWDAF that would serve the very same model.
+    let other = World::new(Script::default()).await;
+    assert_eq!(other.sha(), w.sha());
+    let foreign = other.url("127.0.0.1", &other.sha());
     assert_eq!(w.notify(&token, &foreign), 204);
     assert_eq!(w.settled().await, None);
-    assert!(script(&w).gets.is_empty(), "nothing is fetched elsewhere");
+    assert!(script(&other).gets.is_empty(), "nothing is fetched there");
 
     let last = script(&w).model.len() - 1;
     script(&w).model[last] ^= 1;
@@ -297,6 +300,17 @@ async fn an_unverified_model_is_refused() {
 
     assert_eq!(w.notify(&token, &good), 204);
     assert!(w.settled().await.is_some());
+}
+
+/// The same port, and the same host by name or by address.
+#[tokio::test]
+async fn an_origin_is_a_host_and_a_port() {
+    let at = |h: &str, p: u16| (h.to_string(), p);
+    let peer = at("127.0.0.1", 80);
+    assert!(same_origin(&peer, &at("127.0.0.1", 80)).await);
+    assert!(same_origin(&peer, &at("localhost", 80)).await);
+    assert!(!same_origin(&peer, &at("127.0.0.1", 81)).await);
+    assert!(!same_origin(&peer, &at("192.0.2.1", 80)).await);
 }
 
 /// A download that does not get through is tried again, a bounded number of
