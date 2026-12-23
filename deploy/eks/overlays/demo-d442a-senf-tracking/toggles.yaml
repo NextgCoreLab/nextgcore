@@ -1,13 +1,15 @@
 # Demo d442a-senf-tracking's toggles (nextgsim#469 C8, Act 1): the demo post-render
 # (profiles/demo/demo_toggles.py) merges demo.d442a-senf-tracking with the run's
 # mode into senfd's config and both gNBs'. The UE gets none: sim_truth_log is
-# base config. senfd's modes and the gNB's differ but for honest (the gNB's
-# biased and overconfident are set at run time through nr-cli), so scenario.sh
-# runs honest or off and takes biased/overconfident as DEMO_VARIANT.
+# base config. senfd's modes and the gNB's differ but for honest: both gNBs are
+# pinned honest, so the run's mode reaches senfd alone (per-sene,
+# static-selection, hold, one-of-one: senfd's own arms; honest renders as it
+# did unpinned). The gNB's biased and overconfident are set at run time through
+# nr-cli, as DEMO_VARIANT; off still renders no block anywhere.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: nextg-demo-toggles
 data:
   key: d442a-senf-tracking
-  targets: senf.yaml gnb.yaml gnb-east.yaml
+  targets: senf.yaml gnb.yaml=honest gnb-east.yaml=honest

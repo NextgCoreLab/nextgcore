@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """The k8s plumbing checks of a d442a-senf-tracking run (nextgsim#469 C8, Act 1).
 
-    analyze.py <run dir> <honest|off> [none|biased|overconfident|senf-restart]
+    analyze.py <run dir> <mode> [<variant>]
+
+    mode     honest | off | per-sene | static-selection | hold | one-of-one
+    variant  none | biased | overconfident | senf-restart | mode-switch |
+             no-senf | rls-revert | invalid-senf | invalid-gnb
 
 The demo's verdict is nextgsim's scripts/demo/d442a_score.py: scenario.sh
 lays the run out as that scorer reads it and scores it per arm. That covers
@@ -12,6 +16,8 @@ what the k8s run itself adds: the AF Job, the truth relay between two pods,
 and the files scenario.sh collects. It reads the same run directory, prints
 one PASS or FAIL line per check, and exits 0 when none fails, 1 when one
 does, 2 on a usage error. A variant needs honest; none is the default.
+The senf-only modes (toggles.yaml pins both gNBs honest, so DEMO_MODE reaches
+senfd alone) are the demo on: they get the honest checks.
 
 Every arm:
   af_exit          the AF (nsenf_af_probe) exited 0 (its /out/exit, af-exit);
@@ -46,6 +52,11 @@ Honest (the demo on):
                    and every failure it logged after its first setup lies
                    from senfd's first-life end (`Received shutdown signal`,
                    else that life's last line) to its setup after it.
+story (honest, no variant), after the scored logs are captured:
+  east_withdrawn   `isac-config disable` on gnb-east: its log shows
+                   `SEN2 withdrawn sene=east (isac-config disable)`, and its
+                   sen2-status, read twice WITHDRAW_QUIET_S apart, is
+                   WITHDRAWN both times with reports_sent unchanged.
 senf-restart (honest, senfd restarted mid-flight; the scorer judges the
 track before and after):
   senf_restarted     run.json has restart_ms, senf's container restarted
@@ -64,6 +75,37 @@ track before and after):
   sp_period wants two runs of reports, the first S-P's then the new one's,
   apart by at most RESTART_OUTAGE_MAX_MS, and counts the window less that
   gap; af_exit and af_terminated judge the new subscriptions like any.
+mode-switch (honest, senfd's config set to per-sene and its pod replaced:
+the config is a subPath mount, so only a new pod reads it). Judged as
+senf-restart (the AF's re-subscribe, the gNBs' re-setup), but with:
+  senf_replaced    run.json names the old and the new senf pod (different),
+                   the new pod's senf container never restarted
+                   (senf_restart_count 0), restart_ms is set, and senf.log's
+                   start lines name Honest, then PerSene.
+no-senf (honest, each gNB's sen2.senf_uri on an address with no SenF): the
+scorer must fail the story on its setups; here
+  gnb_setups_failed  takes the place of sen2_capture and gnb_sen2_status:
+                     each gNB's sen2-status has setups 0 and reports_sent 0,
+                     its log a `SEN2 setup failed sene=<x>` line, and its
+                     last_error the cause: `setup: connect to 127.0.0.1:7899
+                     failed: ... refused` (the log WARNs the first failure
+                     only, often the token's before the NRF trusts the new
+                     pods; last_error is the latest).
+invalid-senf, invalid-gnb (honest; after both setups the mode is set to
+bogus in the ConfigMap and the pod replaced; no flight, no AF): only
+  senf_refused     (invalid-senf) refusal.json: app senf, a new pod, never
+                   Ready in its window (from the replacement to the hold past
+                   the refusal line, at least the hold); refused.log names
+                   the unknown mode;
+  gnb_set_refused  (invalid-gnb) the run-time `set mode=bogus` first: the
+                   audit line in gnb-east's log before the restart, and
+                   `show` still honest;
+  gnb_refused      (invalid-gnb) as senf_refused for gnb-east, and its log
+                   holds no SEN2 setup.
+mode-switch, no-senf, invalid-senf, invalid-gnb:
+  pair_restored    restore.jsonl: each pod the arm changed (senf; both gNBs;
+                   senf; gnb-east) replaced again on its ConfigMap value as
+                   before the run, read back equal, and Ready.
 """
 
 import datetime as dt
@@ -87,10 +129,33 @@ SP_MIN_SHARE = 0.9
 # first k8s run met its first 404 12.8 s after senfd's second start).
 RESTART_OUTAGE_MAX_MS = 45000
 CAPTURE_PATH = "/var/lib/nextgcore/sen2.jsonl"
-MODES = ("honest", "off")
-VARIANTS = ("none", "biased", "overconfident", "senf-restart")
+# senfd's own demo modes: toggles.yaml pins both gNBs honest, so these reach
+# senfd alone.
+SENF_ONLY = ("per-sene", "static-selection", "hold", "one-of-one")
+MODES = ("honest", "off") + SENF_ONLY
+VARIANTS = ("none", "biased", "overconfident", "senf-restart", "mode-switch", "no-senf",
+            "rls-revert", "invalid-senf", "invalid-gnb")
+# The variants with a second senfd life: the AF re-subscribes and the gNBs
+# set up again.
+RESTARTS = ("senf-restart", "mode-switch")
+# The refusal arms: no flight and no AF, so none of the flight's checks.
+REFUSALS = ("invalid-senf", "invalid-gnb")
+# What senfd's and the gNB's demo registries print for a mode they lack
+# (nextgcore-demo, nextgsim-demo: DemoConfigError::UnknownMode).
+UNKNOWN_MODE = 'unknown mode "bogus" for demo "d442a-senf-tracking"'
+# The gNB's audit line for a refused run-time switch (nextgsim-demo).
+AUDIT_REJECTED = 'audit: rejected set mode="bogus" from nr-cli'
+# The gNB's line for `isac-config disable` (nextgsim sene withdrawn_line).
+WITHDRAWN = "SEN2 withdrawn sene=east (isac-config disable)"
+# no-senf's address (scenario.sh NO_SENF_URI) and the gNB's last_error for a
+# refused connect to it (nextgsim-sbi-client SbiError::Connect).
+NO_SENF_CONNECT = "setup: connect to 127.0.0.1:7899 failed:"
+# The pods each arm changes and must put back.
+RESTORED = {"mode-switch": ["senf"], "no-senf": ["gnb", "gnb-east"],
+            "invalid-senf": ["senf"], "invalid-gnb": ["gnb-east"]}
 # senfd's start-up line, one per life (nextgcore #2520).
 NO_TRACK_STATE = "SENF started with no track state"
+START_MODE = re.compile(r"SENF started with no track state mode=(\w+)")
 # senfd's SIGTERM line (main.rs setup_signal_handlers).
 SHUTDOWN = "Received shutdown signal"
 
@@ -194,7 +259,7 @@ def af_subscribed(r):
     roles = sorted(s.get("role") for s in first)
     ok = roles == ["event", "periodic"] and len({s.get("sub") for s in first}) == 2
     detail = f"{len(first)} subscribed, roles {roles}"
-    if getattr(r, "variant", "none") != "senf-restart":
+    if getattr(r, "variant", "none") not in RESTARTS:
         return (ok and not again and not attempts and not refused,
                 detail + f", {len(attempts)} re-subscribe(s), {len(again)} re-subscribed")
     again_roles = sorted(s.get("role") for s in again)
@@ -231,7 +296,7 @@ def sp_period(r):
         if not lives or lives[-1][0] != n.get("sub"):
             lives.append((n.get("sub"), []))
         lives[-1][1].append(n)
-    restart = getattr(r, "variant", "none") == "senf-restart"
+    restart = getattr(r, "variant", "none") in RESTARTS
     want = [first_sp_sub(r), current_subs(r).get("periodic")] if restart else [sub.get("sub")]
     ids = [[n.get("body", {}).get("reportId") for n in life] for _, life in lives]
     consecutive = all(all(isinstance(i, int) for i in l) and all(b == a + 1 for a, b in zip(l, l[1:]))
@@ -301,7 +366,7 @@ def assistance_accepted(r):
     posts = r.acts("assistance")
     sp_sub = current_subs(r).get("periodic")
     end_ms = sp_window_end_ms(r)
-    restart = getattr(r, "variant", "none") == "senf-restart"
+    restart = getattr(r, "variant", "none") in RESTARTS
     lost = first_sp_sub(r) if restart else None
     resub = next((a.get("tMs") for a in r.acts("resubscribe")), None)
     late = [a for a in posts if late_refusal(a, sp_sub, end_ms)]
@@ -393,7 +458,7 @@ def restart_spell(log, sene, senf_end):
 
 
 def gnb_sen2_status(r):
-    restart = getattr(r, "variant", "none") == "senf-restart"
+    restart = getattr(r, "variant", "none") in RESTARTS
     senf_end = first_life_end(r.senf_log) if restart else None
     out, ok = [], True
     for g in ("west", "east"):
@@ -448,15 +513,130 @@ def sen2_set_up_again(r):
     return ok, ", ".join(out)
 
 
+# --- mode-switch ---------------------------------------------------------------
+
+def senf_replaced(r):
+    f = r.facts
+    pods = f.get("senf_pods")
+    modes = START_MODE.findall(r.senf_log)
+    two = isinstance(pods, list) and len(pods) == 2 and all(pods) and pods[0] != pods[1]
+    count = f.get("senf_restart_count")
+    ok = two and count == 0 and isinstance(f.get("restart_ms"), int) and modes == ["Honest", "PerSene"]
+    return ok, (f"senf pods {pods} (two, different), restartCount {count} (want 0), "
+                f"restart_ms {f.get('restart_ms')}, start modes {modes} (want Honest, PerSene)")
+
+
+# --- no-senf --------------------------------------------------------------------
+
+def gnb_setups_failed(r):
+    out, ok = [], True
+    for g in ("west", "east"):
+        s = sen2_status(text(r.d / f"sen2-status-{g}.txt"))
+        failed = re.search(rf"\bSEN2 setup failed sene={g}:", ANSI.sub("", text(r.d / f"gnb-{g}.log")))
+        if s is None:
+            ok = False
+            out.append(f"{g} sen2-status unreadable")
+            continue
+        err = str(s.get("last_error") or "")
+        refused = err.startswith(NO_SENF_CONNECT) and "refused" in err.lower()
+        good = s.get("setups") == 0 and s.get("reports_sent") == 0 and failed is not None and refused
+        ok &= good
+        out.append(f"{g} setups={s.get('setups')} reports_sent={s.get('reports_sent')} "
+                   f"setup failure logged: {failed is not None}, last_error {err[:90]!r}")
+    return ok, ", ".join(out)
+
+
+# --- the refusal arms -----------------------------------------------------------
+
+def refusal(r, app):
+    """refusal.json's verdict for <app>: (ok, detail). A new pod that never
+    got Ready over the hold and logged the unknown mode."""
+    p = r.d / "refusal.json"
+    j = json.loads(p.read_text()) if p.exists() else {}
+    log = ANSI.sub("", text(r.d / "refused.log"))
+    new, old = j.get("new_pod"), j.get("old_pod")
+    hold, window, after = j.get("hold_s"), j.get("window_s"), j.get("refused_after_s")
+    timed = (isinstance(hold, int) and hold > 0 and isinstance(after, int)
+             and isinstance(window, int) and window >= after + hold)
+    ok = (j.get("app") == app and bool(new) and bool(old) and new != old
+          and j.get("ready") is False and timed and UNKNOWN_MODE in log)
+    return ok, (f"app {j.get('app')} (want {app}), pod {old} -> {new}, ready {j.get('ready')} "
+                f"in a {window} s window (refused after {after} s, hold {hold} s), "
+                f"restartCount {j.get('restart_count')}, unknown mode logged: {UNKNOWN_MODE in log}")
+
+
+def senf_refused(r):
+    return refusal(r, "senf")
+
+
+def gnb_set_refused(r):
+    before = ANSI.sub("", text(r.d / "gnb-east-life1.log"))
+    show = text(r.d / "show-after-bogus.txt")
+    ok = AUDIT_REJECTED in before and "mode=honest " in show
+    return ok, (f"audit line before the restart: {AUDIT_REJECTED in before}, "
+                f"show after the refused set: {show.strip()[:80] or '(none)'}")
+
+
+def gnb_refused(r):
+    ok, detail = refusal(r, "gnb-east")
+    setup = "SEN2 setup sene=east state=" in ANSI.sub("", text(r.d / "refused.log"))
+    return ok and not setup, detail + f", SEN2 set up after the refusal: {setup}"
+
+
+# --- the pair put back ----------------------------------------------------------
+
+def pair_restored(r):
+    rows = jsonl(r.d / "restore.jsonl")
+    want = RESTORED.get(r.variant, [])
+    got = {x.get("app"): x for x in rows}
+    out, ok = [], sorted(got) == sorted(want) and len(rows) == len(want)
+    for app in want:
+        x = got.get(app, {})
+        good = (x.get("ready") is True and x.get("config_restored") is True
+                and bool(x.get("new_pod")) and x.get("new_pod") != x.get("old_pod"))
+        ok &= good
+        out.append(f"{app}: {'Ready on its config as before' if good else 'NOT restored'}"
+                   f" ({x.get('old_pod')} -> {x.get('new_pod')})")
+    return ok, f"restored {sorted(got)} (want {want}): " + "; ".join(out)
+
+
+# --- the story's withdraw -------------------------------------------------------
+
+def east_withdrawn(r):
+    log = ANSI.sub("", text(r.d / "withdraw-gnb-east.log"))
+    a, b = (sen2_status(text(r.d / f"withdraw-status-{i}.txt")) for i in (1, 2))
+    states = [x.get("state") if x else None for x in (a, b)]
+    sent = [x.get("reports_sent") if x else None for x in (a, b)]
+    ok = (WITHDRAWN in log and states == ["WITHDRAWN", "WITHDRAWN"]
+          and isinstance(sent[0], int) and sent[0] == sent[1])
+    return ok, f"withdrawn line: {WITHDRAWN in log}, states {states}, reports_sent {sent} (unchanged)"
+
+
 EVERY = [af_exit, af_subscribed, af_terminated, sp_period, relay_integrity]
 HONEST = [assistance_accepted, sen2_capture, gnb_sen2_status]
 RESTART = [senf_restarted, sen2_set_up_again]
+SWITCH = [senf_replaced, sen2_set_up_again, pair_restored]
+NO_SENF = [assistance_accepted, gnb_setups_failed, pair_restored]
+REFUSAL = {"invalid-senf": [senf_refused, pair_restored],
+           "invalid-gnb": [gnb_set_refused, gnb_refused, pair_restored]}
+
+
+def checks_for(mode, variant):
+    """The checks an arm runs (a helper, not a check)."""
+    if variant in REFUSAL:
+        return REFUSAL[variant]
+    if mode == "off":
+        return EVERY
+    on = NO_SENF if variant == "no-senf" else HONEST
+    extra = {"senf-restart": RESTART, "mode-switch": SWITCH}.get(variant, [])
+    story = [east_withdrawn] if mode == "honest" and variant == "none" else []
+    return EVERY + on + extra + story
 
 
 def analyze(d, mode, variant="none"):
     r = Run(d, variant)
     results = []
-    checks = EVERY + (HONEST if mode == "honest" else []) + (RESTART if variant == "senf-restart" else [])
+    checks = checks_for(mode, variant)
     for check in checks:
         try:
             ok, detail = check(r)

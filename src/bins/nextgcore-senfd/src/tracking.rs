@@ -756,6 +756,50 @@ pub(crate) mod tests {
         assert_eq!(held.mode(), TrackingMode::Hold);
     }
 
+    /// `hold` is the arm whose prediction check must FAIL (nextgsim#469): a
+    /// drone at 1 m/s is 5 m on from a held prediction after 5 s, over the
+    /// 3 m bound, so the prediction count of 40 runs fails the story's
+    /// policy; the story's prediction lands within it and passes.
+    #[test]
+    fn hold_fails_the_prediction_bound_at_one_metre_a_second_469() {
+        use crate::validation::{PredictionCounts, Verdict, PRED_M, STORY};
+        let drone = |t: f64| [100.0 + (t - 1_797_595_200.0), 50.0, 30.0];
+        let count = |mode| {
+            let now = Arc::new(AtomicI64::new(0));
+            let mut c = PredictionCounts::default();
+            let mut worst = 0.0_f64;
+            for k in 0..40 {
+                let until = T0 + 1_000 * k;
+                let (t, _) = run(mode, &now, until, &[sene()], 4, &[&drone]);
+                let got = t.report(clock_ms(until));
+                assert_eq!(got.len(), 1, "{mode:?} run {k}");
+                let p = got[0].predicted;
+                let truth = drone(p.t_ms as f64 / 1000.0);
+                let err = (0..3)
+                    .map(|i| (p.position_enu_m[i] - truth[i]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                worst = worst.max(err);
+                c.record(err);
+            }
+            (c, worst)
+        };
+        let (held, held_worst) = count(TrackingMode::Hold);
+        let (story, story_worst) = count(TrackingMode::Honest);
+        assert_eq!((held.n, held.within), (40, 0), "worst {held_worst:.2} m");
+        assert_eq!(held.verdict(&STORY), Verdict::Fail);
+        assert_eq!(
+            (story.n, story.within),
+            (40, 40),
+            "worst {story_worst:.2} m"
+        );
+        assert!(
+            story_worst < PRED_M / 3.0,
+            "the story's worst {story_worst:.2} m"
+        );
+        assert_eq!(story.verdict(&STORY), Verdict::Pass);
+    }
+
     #[test]
     fn a_report_pairs_each_object_with_its_prediction_five_seconds_on() {
         let now = Arc::new(AtomicI64::new(0));
