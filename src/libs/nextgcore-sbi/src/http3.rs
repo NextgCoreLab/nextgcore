@@ -433,9 +433,11 @@ impl Http3Client {
         if let Some((content_type, _)) = &body {
             builder = builder.header(http::header::CONTENT_TYPE, *content_type);
         }
-        let request = builder
-            .body(())
-            .map_err(|e| SbiError::InvalidUri(format!("{uri}: {e}")))?;
+        let request = builder.body(()).map_err(|e| {
+            // #2576: never the path.
+            let origin = crate::log_redact::target_origin(&uri);
+            SbiError::InvalidUri(format!("{origin}: {e}"))
+        })?;
 
         // #2385: from here on the request may have reached the server: `send_request`
         // writes the HEADERS frame. A failure is `SentButFailed`, never the
@@ -646,6 +648,10 @@ mod tests {
             .expect("connect");
         let local = client.endpoint.local_addr().expect("client address");
         let (status, _, _) = client.get_raw("/nbench/v1/peer").await.expect("answered");
+        // #2576: a path the client refuses is not quoted in its error.
+        let err = client.get_raw("/cb/SECRET x").await.expect_err("refused");
+        assert!(matches!(err, SbiError::InvalidUri(_)), "{err:?}");
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err}");
         assert_eq!(status, 200);
         assert_eq!(*PEER_2321.lock().unwrap(), [Some(local)]);
         client.close().await;
