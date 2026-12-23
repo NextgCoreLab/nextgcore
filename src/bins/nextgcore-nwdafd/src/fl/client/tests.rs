@@ -532,6 +532,10 @@ async fn the_trainer_gets_the_final_model() {
         while want.is_some() && lock(&stub.finished).is_empty() && Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if want.is_none() {
+            // The trainer is told after the answer: give a wrong call time to land.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         let got = lock(&stub.finished).clone();
         assert_eq!(got, Vec::from_iter(want.map(Vec::from)), "{body}");
     }
