@@ -68,7 +68,7 @@ SUBSCRIBED = re.compile(P + r'Nsmf_EventExposure_Subscribe QOS_MON .* 201 ')
 N6_ACCEPTED = re.compile(r'accepted N6 Delay Measurement Control Information x\d+ \(Association Update')
 N6_METRIC = re.compile(r'^smf_n6_delay_ms\{[^}]*endpoint="([0-9.]+)"[^}]*stat="avg"\} (\d+)', re.M)
 MERGE_PATCHED = re.compile(r'EAS registration merge-patched')
-SRR_CREATE = re.compile(r'QoS monitoring of QFI \d+ requested from the UPF: SRR \d+')
+SRR_CREATE = re.compile(r'QoS monitoring requested from the UPF for \S+: SRR \d+, QFI \[\d')
 NO_SMF_URI = re.compile(P + r'no ees\.edge_budget\.smf_uri: no QOS_MON subscription')
 NO_UN6DM = re.compile(r'UPF \S+ does not advertise UN6DM: N6 delay measurement not requested')
 NO_QFQM = re.compile(r'QOS_MON subscription \S+ but \S+ did not advertise QFQM')
@@ -829,10 +829,11 @@ def metric(local):
 SMF_N6_LINE = ('2026-11-16T00:24:51.996274977Z [2026-11-16T00:24:51.996Z INFO  nextgcore_smfd::n6_delay] '
                'UPF 10.10.1.73:8805 accepted N6 Delay Measurement Control Information x1 '
                '(Association Update, TS 29.244 §5.33.8.2)')
-# The real smfd lines (EKS run 20261116T140046Z).
-SMF_SRR_LINE = ('2026-11-16T14:03:55.365894591Z [2026-11-16T14:03:55.365Z INFO  nextgcore_smfd::qos_mon] ref=1: '
-                'QoS monitoring of QFI 9 requested from the UPF: SRR 1, Periodic every 2 s (QOS_MON subscription '
-                '52d26401-7f09-48df-8f70-d2ab25858749)')
+# The real smfd line (OpenShift run 20261223T123234Z).
+SMF_SRR_LINE = ('2026-12-23T12:35:17.707Z [2026-12-23T12:35:17.707Z INFO  nextgcore_smfd::qos_mon] '
+                'ref=1-ab1c616defe843d294e11791646a00a2: QoS monitoring requested from the UPF for '
+                'c31b1f21-5c04-4423-9181-c8da245de4a9: SRR 1, QFI [9] DL=true UL=true RP=true GTPUPM=false '
+                'event=false periodic=true period=Some(2)')
 SUB_LINE = (f'{TS} INFO [demo:{KEY}] Nsmf_EventExposure_Subscribe QOS_MON (anyUeInd, '
             f'PERIODIC 2 s, QoSMonitoring) at http://smf:7777: 201 /nsmf-event-exposure/v1/subscriptions/1')
 NO_SMF_URI_LINE = (f'{TS} INFO [demo:{KEY}] no ees.edge_budget.smf_uri: no QOS_MON subscription, so '
@@ -1370,7 +1371,7 @@ def negatives_of(arm):
     ]
     n.update({
         'c_assoc_order': [
-            edit(fx, 'warm', 'smf.log', drop(r'requested from the UPF: SRR')),
+            edit(fx, 'warm', 'smf.log', drop(r'requested from the UPF for ')),
             edit(fx, 'warm', 'smf.log', swap01),
         ],
         'c_nosub_pre': [
