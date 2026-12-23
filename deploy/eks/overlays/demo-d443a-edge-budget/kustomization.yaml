@@ -15,8 +15,10 @@
 #                        nr-she-eas in each as nobody.
 #   patches/upf-eas.yaml the sidecar, plus upfd's UPF_NAT_EXCLUDE=10.60.0.0/24,
 #                        UPF_N6_DELAY_MEASUREMENT and UPF_QOS_FLOW_MONITORING.
-#   patches/gnb-netem.yaml  a NET_ADMIN-only sidecar in the gnb pod for Act 3's
-#                        netem on the gNB's N3 (GTP-U) egress.
+#   patches/gnb-netem.yaml  not applied: Act 3's netem on the gNB's N3 (GTP-U)
+#                        egress. For a node that has sch_netem: add it below
+#                        (target: Deployment gnb) and set D443_NETEM=required in
+#                        patches/upf-eas.yaml.
 #   ue-eec.yaml, patches/ue-eec.yaml  the UE's eec: block (IP literals resolved
 #                        at pod start: the client is bound to uesimtun0).
 #   core-configs.yaml    nrf.yaml (CCA trust) and smf.yaml with the N6 delay
@@ -51,10 +53,6 @@ patches:
     target:
       kind: Deployment
       name: upf
-  - path: patches/gnb-netem.yaml
-    target:
-      kind: Deployment
-      name: gnb
   - path: patches/ue-eec.yaml
     target:
       kind: Deployment

@@ -25,8 +25,11 @@
 # masqueraded to the pod IP. The EASes are reachable from UEs through the UPF
 # only: dn is inside the upf pod and nothing routes to it from the pod network.
 #
-# Distance (labelled, emulated): netem on an EAS's veth (its egress toward the
-# UPF) is the demo's "eas-local is far away"; scenario.sh adds and removes it.
+# Distance (labelled, emulated): nr-delay-relay in each EAS's namespace, half the
+# distance each way (D443_NETEM=relay, patches/upf-eas.yaml: nothing asked of the
+# node); scenario.sh moves eas-local away through its relay's control socket.
+# With D443_NETEM=required it is netem on the EAS's veth (its egress toward the
+# UPF), the same round trip, on a node that has sch_netem.
 #
 # The sidecar (sidecar.sh) builds dn and waits: scenario.sh hands it the start
 # file naming each EAS's extra flags (the load act's --load, the revert arm's
@@ -42,7 +45,7 @@
 #     no watcher;
 #   - D443A_AC_IDS, lines `<eas_id> <acId>[ <acId>...]`: that EAS registers with
 #     these acIds. Unset (D443A), no EAS states any;
-#   - D443_NETEM=required|optional|relay (unset: required, D443A's fail-fast):
+#   - D443_NETEM=required|optional|relay (both overlays set relay; unset: required):
 #     the netem probe's answer is in $D/netem; with optional on a node without
 #     sch_netem the EASes come up without their emulated distance. relay (no
 #     node change, nextgsim#472 P4b) sets no tc and runs no probe: an
@@ -79,8 +82,9 @@ data:
     check_interval_s: 2
   # eas_id address max_resp_time_ms avl_comp nf_instance_id distance_ms uid (the
   # plan's and #1523's fixtures: local 10 ms / 50, regional 14 / 50, cloud 40 /
-  # 200). distance_ms is the EMULATED distance, netem on the EAS's egress toward
-  # the UPF: one way only, so upfd's STAMP one-way N6 delay is half of it
+  # 200). distance_ms is the EMULATED distance, added to the round trip (the
+  # relay: half each way; netem: on the EAS's egress toward the UPF only), so
+  # upfd's STAMP one-way N6 delay is half of it
   # (local 2, regional 3, cloud 20 ms, the plan's Act 1 values). uid: each EAS
   # runs as its own uid, so none can read another's CCA private key or replace
   # its public JWK. An optional eighth column, `deferred`, is D443B's (the header).

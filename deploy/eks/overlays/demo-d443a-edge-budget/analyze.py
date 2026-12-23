@@ -15,9 +15,15 @@ DIR holds what scenario.sh captured, one directory per act (warm, act1, act2,
 act3, load, flip; off; gates), each with the full log of every component at the
 end of that act (kubelet --timestamps), /metrics scrapes and at.txt:
     ees.log nrf-standin.log smf.log eas.log ue.log smf.prom ees.prom
-and meta.txt (arm, mode, rt_baseline, the node module records), ue-ip.txt,
+and meta.txt (arm, mode, delay, rt_baseline, the node module records),
+relays.txt (delay=relay), ue-ip.txt,
 ue-eec.txt, eas-keys.txt, pod-specs.json, gates.txt, off-*.txt, wrong-sub.txt,
 oauth2.txt.
+
+delay=relay (the overlay's default: the EAS distances come from nr-delay-relay)
+runs no Act 3: nothing emulates the gNB's N3 delay without tc netem
+(NextgCoreLab/nextgsim#795). It is reported INCONCLUSIVE, never PASS. A capture
+without a delay= line is from before the relay: netem.
 
 Acts are compared by line count: an act's lines are those of its capture past
 the previous act's count, per component. Logs only grow (a pod restart would
@@ -62,10 +68,10 @@ SUBSCRIBED = re.compile(P + r'Nsmf_EventExposure_Subscribe QOS_MON .* 201 ')
 N6_ACCEPTED = re.compile(r'accepted N6 Delay Measurement Control Information x\d+ \(Association Update')
 N6_METRIC = re.compile(r'^smf_n6_delay_ms\{[^}]*endpoint="([0-9.]+)"[^}]*stat="avg"\} (\d+)', re.M)
 MERGE_PATCHED = re.compile(r'EAS registration merge-patched')
-SRR_CREATE = re.compile(r'QoS monitoring of QFI \d+ requested from the UPF: SRR \d+')
+SRR_CREATE = re.compile(r'QoS monitoring requested from the UPF for \S+: SRR \d+, QFI \[\d')
 NO_SMF_URI = re.compile(P + r'no ees\.edge_budget\.smf_uri: no QOS_MON subscription')
 NO_UN6DM = re.compile(r'UPF \S+ does not advertise UN6DM: N6 delay measurement not requested')
-NO_QFQM = re.compile(r'QOS_MON subscription \S+ but \S+ did not advertise QFQM')
+NO_QFQM = re.compile(r'QoS monitoring for \S+ but \S+ did not advertise QFQM')
 NOTIFY = re.compile(r'Nsmf_EventExposure_Notify QOS_MON .* subscription (\S+): status=(\d+)')
 AF_REG = re.compile(r'EES registered at the NRF as AF nfInstanceId ')
 STATIC_BANNER = re.compile(P + r'edge-budget: on \(mode=static')
@@ -120,6 +126,17 @@ def ue_ip(d):
     return read(d, 'ue-ip.txt').strip()
 
 
+def relay(d):
+    return meta(d).get('delay') == 'relay'
+
+
+def eas_src(d):
+    """The UE's address as an EAS sees it: behind the relay a.b.c.d is
+    127.b.c.d (its --src-map loopback24, which c_relay requires)."""
+    ip = ue_ip(d)
+    return '127.' + ip.partition('.')[2] if relay(d) else ip
+
+
 def n6_avg(d, act, ip):
     vals = [int(v) for e, v in N6_METRIC.findall(read(d, act, 'smf.prom')) if e == ip]
     return vals[-1] if vals else None
@@ -139,7 +156,8 @@ ACTS_OF = {
 
 
 def acts_of(d):
-    return ACTS_OF.get(meta(d).get('arm'), ACTS_MAIN)
+    acts = ACTS_OF.get(meta(d).get('arm'), ACTS_MAIN)
+    return tuple(a for a in acts if a != 'act3') if relay(d) else acts
 
 
 def restarted(d, act, comp):
@@ -239,7 +257,7 @@ def selection_act(d, act, src, eas, result_ok, n_min):
     for s, j in zip(sel, sorted(jobs, key=lambda m: int(m.group(1)))):
         if j.group(2) != first(s):
             return False, f'job {j.group(1)} ran on {j.group(2)}, the EES chose {first(s)}'
-    ip = ue_ip(d)
+    ip = eas_src(d)
     executed = {(m.group(2), m.group(1)) for m in ex if m.group(3) == ip}
     for j in ok:
         if (j.group(1), j.group(2)) not in executed:
@@ -380,6 +398,15 @@ def caps_ok(sc, want):
 
 
 def c_caps(d):
+    if relay(d):
+        if container_sc(d, 'gnb', 'gnb') is None:
+            return False, 'gnb/gnb: not in the pod spec'
+        if container_sc(d, 'gnb', 'netem') is not None:
+            return False, 'gnb: a netem sidecar under delay=relay'
+        why = caps_ok(container_sc(d, 'upf', 'she-eas'), SHE_EAS_CAPS)
+        if why:
+            return False, f'upf/she-eas: {why}'
+        return True, 'she-eas: exactly NET_ADMIN SYS_ADMIN SETUID SETGID; no gnb netem sidecar'
     for deploy, name, want in (('upf', 'she-eas', SHE_EAS_CAPS), ('gnb', 'netem', GNB_NETEM_CAPS)):
         why = caps_ok(container_sc(d, deploy, name), want)
         if why:
@@ -405,6 +432,27 @@ def c_netem_recorded(d):
         out.append(f'{side} node {node}: ' + ' '.join(f'{k}={rec[k]}' for k in MODULES))
     same = ' (one node: the gnb record may follow the upf sidecar\'s tc)' if m['node_upf'] == m['node_gnb'] else ''
     return True, '; '.join(out) + same
+
+
+# Each way, half of eas.yaml's distance_ms (4, 6, 40).
+RELAY_MS = {'eas-local': 2, 'eas-regional': 3, 'eas-cloud': 20}
+
+
+def c_relay(d):
+    """delay=relay: the sidecar saw every relay up, each EAS's two routes
+    started with half its distance each way, and no relay ended."""
+    txt = read(d, 'relays.txt')
+    if 'netem=relay' not in txt.splitlines():
+        return False, 'the sidecar did not report its relays up ($D/netem)'
+    if 'exited=' not in txt.splitlines():
+        return False, 'a relay ended during the run, or its record is missing'
+    for e, ms in RELAY_MS.items():
+        for leg in ('stamp', 'job'):
+            m = re.search(rf'relay route name={e}-{leg} .*?\bdelay_ms=([0-9.]+) .*src_map=loopback24', txt)
+            if not m or float(m.group(1)) != ms:
+                return False, f'{e}-{leg}: no route with {ms} ms each way ({m.group(1) if m else "none"})'
+    return True, 'delay emulated in userspace relay: ' + ', '.join(f'{e} {ms} ms' for e, ms in RELAY_MS.items()) \
+        + ' each way'
 
 
 def c_assoc_order(d):
@@ -687,12 +735,31 @@ REVERT_TARGET = {
 ADVISORY = {'c_accuracy'}
 
 
+ACT3 = ('c_act3', 'c_act3_static')
+
+
+def checks_of(arm, delay):
+    """The arm's checks: under delay=relay the relays' record replaces the node
+    module record, and Act 3 does not run."""
+    if delay != 'relay':
+        return ARMS[arm]
+    return [c_relay if c is c_netem_recorded else c for c in ARMS[arm] if c.__name__ not in ACT3]
+
+
+def targets_of(arm, delay):
+    return {t for t in REVERT_TARGET.get(arm, set()) if delay != 'relay' or t not in ACT3}
+
+
+def delay_of(d):
+    return 'relay' if relay(d) else 'netem'
+
+
 def verdict(arm, d, forced=None):
     results = []
-    for c in ARMS[arm]:
+    for c in checks_of(arm, delay_of(d)):
         ok, why = (True, 'forced') if c.__name__ == forced else c(d)
         results.append((c.__name__, ok, why))
-    target = REVERT_TARGET.get(arm, set())
+    target = targets_of(arm, delay_of(d))
     holds = True
     for name, ok, _ in results:
         if name in ADVISORY:
@@ -710,10 +777,14 @@ def main(arm, d):
         tag = 'PASS' if ok else 'FAIL'
         if name in ADVISORY:
             tag += ' (advisory)'
-        if name in REVERT_TARGET.get(arm, set()):
+        if name in targets_of(arm, delay_of(d)):
             tag += ' (revert target: must FAIL)'
         print(f'{tag} {name[2:]}: {why}')
-    print(f'VERDICT {arm}: {"HOLDS" if holds else "DOES NOT HOLD"}')
+    act3 = relay(d) and any(c.__name__ in ACT3 for c in ARMS[arm])
+    if act3:
+        print('INCONCLUSIVE act3: not run, n3_delay=skipped (no N3 delay without tc netem: NextgCoreLab/nextgsim#795)')
+    print(f'VERDICT {arm}: {"HOLDS" if holds else "DOES NOT HOLD"} (delay={delay_of(d)}'
+          + (', act3 INCONCLUSIVE)' if act3 else ')'))
     return 0 if holds else 1
 
 
@@ -724,6 +795,7 @@ def main(arm, d):
 # (404), avlComp 5 in the load act (local 30 > 15: regional).
 
 UE_IP = '10.45.0.2'
+DELAY = 'netem'   # the fixtures' delay: self_test runs every arm with each
 TS = '2026-11-15T10:00:00.000000000Z'
 
 
@@ -740,7 +812,7 @@ def job_line(n, eas, rtt, pred, src, result, mode):
 
 
 def exec_line(n, eas):
-    return (f'{TS} [{eas}] {TS} INFO [demo:{KEY}] EAS-EXEC job={n} src={UE_IP} eas={eas} '
+    return (f'{TS} [{eas}] {TS} INFO [demo:{KEY}] EAS-EXEC job={n} src={"127.45.0.2" if DELAY == "relay" else UE_IP} eas={eas} '
             f'reqComp=100 avlComp=50 compute=2ms')
 
 
@@ -757,10 +829,11 @@ def metric(local):
 SMF_N6_LINE = ('2026-11-16T00:24:51.996274977Z [2026-11-16T00:24:51.996Z INFO  nextgcore_smfd::n6_delay] '
                'UPF 10.10.1.73:8805 accepted N6 Delay Measurement Control Information x1 '
                '(Association Update, TS 29.244 §5.33.8.2)')
-# The real smfd lines (EKS run 20261116T140046Z).
-SMF_SRR_LINE = ('2026-11-16T14:03:55.365894591Z [2026-11-16T14:03:55.365Z INFO  nextgcore_smfd::qos_mon] ref=1: '
-                'QoS monitoring of QFI 9 requested from the UPF: SRR 1, Periodic every 2 s (QOS_MON subscription '
-                '52d26401-7f09-48df-8f70-d2ab25858749)')
+# The real smfd line (OpenShift run 20261223T123234Z).
+SMF_SRR_LINE = ('2026-12-23T12:35:17.707Z [2026-12-23T12:35:17.707Z INFO  nextgcore_smfd::qos_mon] '
+                'ref=1-ab1c616defe843d294e11791646a00a2: QoS monitoring requested from the UPF for '
+                'c31b1f21-5c04-4423-9181-c8da245de4a9: SRR 1, QFI [9] DL=true UL=true RP=true GTPUPM=false '
+                'event=false periodic=true period=Some(2)')
 SUB_LINE = (f'{TS} INFO [demo:{KEY}] Nsmf_EventExposure_Subscribe QOS_MON (anyUeInd, '
             f'PERIODIC 2 s, QoSMonitoring) at http://smf:7777: 201 /nsmf-event-exposure/v1/subscriptions/1')
 NO_SMF_URI_LINE = (f'{TS} INFO [demo:{KEY}] no ees.edge_budget.smf_uri: no QOS_MON subscription, so '
@@ -797,7 +870,7 @@ def fixture(arm):
         arm, [SUB_LINE, qosmon_line(6)])
     smf0 = {'no-upf-qos': ['2026-11-17T10:00:00Z [INFO  nextgcore_smfd::n6_delay] UPF 10.10.1.73:8805 does not '
                            'advertise UN6DM: N6 delay measurement not requested',
-                           '2026-11-17T10:00:01Z [WARN  nextgcore_smfd::qos_mon] ref=1: QOS_MON subscription s1 '
+                           '2026-11-17T10:00:01Z [WARN  nextgcore_smfd::qos_mon] ref=1: QoS monitoring for s1 '
                            'but 10.10.1.73:8805 did not advertise QFQM (TS 29.244 §5.24.4.1): no QoS monitoring '
                            'requested'],
             'wrong-callback-token': [SMF_N6_LINE] + [notify_line(WRONG_SUB, 401) for _ in range(3)],
@@ -861,7 +934,7 @@ def fixture(arm):
             cur['eas.log'] += [r.replace('registrationId=r-', 'registrationId=r2-') for r in regs]
             run('flip', 3, 'eas-local', 38, 10, 'deadline-miss', sel_src='static')
             prom['flip'] = metric(18)
-        else:
+        elif DELAY == 'netem':
             qos(26)
             if src != MEASURED:
                 run('act3', 2, 'eas-local', 30, 10, 'deadline-miss')
@@ -936,8 +1009,16 @@ def off_fixture():
 UPF_ENV = ('UPF_NAT_EXCLUDE', 'UPF_N6_DELAY_MEASUREMENT', 'UPF_QOS_FLOW_MONITORING')
 
 
+def relays_txt(netem='relay', exited='', local=2, src_map='loopback24', drop_leg=None):
+    return f'netem={netem}\n' + ''.join(
+        f'2026-12-23T10:00:00Z  INFO relay route name={e}-{leg} proto=udp listen=x target=y '
+        f'delay_ms={local if e == "eas-local" else ms} jitter_ms=0 src_map={src_map} '
+        '(delay emulated in userspace relay)\n'
+        for e, ms in RELAY_MS.items() for leg in ('stamp', 'job') if f'{e}-{leg}' != drop_leg) + f'exited={exited}\n'
+
+
 def pod_specs(she=SHE_EAS_CAPS, gnb=GNB_NETEM_CAPS, drop=('ALL',), privileged=False, upf_env=UPF_ENV,
-              she_name='she-eas'):
+              she_name='she-eas', gnb_netem=None):
     import json
 
     def dep(name, cname, add, env=()):
@@ -946,7 +1027,10 @@ def pod_specs(she=SHE_EAS_CAPS, gnb=GNB_NETEM_CAPS, drop=('ALL',), privileged=Fa
             {'name': cname, 'securityContext': {
                 'privileged': privileged, 'allowPrivilegeEscalation': False, 'runAsUser': 0,
                 'capabilities': {'drop': list(drop), 'add': sorted(add)}}}]}}}}
-    return json.dumps({'kind': 'List', 'items': [dep('upf', she_name, she, upf_env), dep('gnb', 'netem', gnb)]})
+    items = [dep('upf', she_name, she, upf_env), dep('gnb', 'netem', gnb)]
+    if not (DELAY == 'netem' if gnb_netem is None else gnb_netem):
+        del items[1]['spec']['template']['spec']['containers'][1]
+    return json.dumps({'kind': 'List', 'items': items})
 
 
 MODULES_OK = {'node_upf': 'ip-10-10-0-1', 'modules_upf': 'sch_netem=loaded,sch_prio=absent,cls_u32=absent',
@@ -981,7 +1065,11 @@ def write(fx, root):
     if not os.path.exists(os.path.join(root, 'pod-specs.json')):
         open(os.path.join(root, 'pod-specs.json'), 'w').write(pod_specs())
     mp = os.path.join(root, 'meta.txt')
-    if '_no_netem_record' not in fx:
+    if DELAY == 'relay':
+        open(mp, 'a').write('delay=relay\n')
+        if not os.path.exists(os.path.join(root, 'relays.txt')):
+            open(os.path.join(root, 'relays.txt'), 'w').write(relays_txt())
+    elif '_no_netem_record' not in fx:
         open(mp, 'a').write(''.join(f'{k}={v}\n' for k, v in fx.get('_modules', MODULES_OK).items()))
 
 
@@ -1075,12 +1163,15 @@ def common_negatives(fx, upf_env=UPF_ENV):
             with_files(fx, **{'pod-specs.json': ps(she=SHE_EAS_CAPS | {'CHOWN'})}),
             with_files(fx, **{'pod-specs.json': ps(she=SHE_EAS_CAPS | {'KILL'})}),
             with_files(fx, **{'pod-specs.json': ps(she=SHE_EAS_CAPS - {'SYS_ADMIN'})}),
-            with_files(fx, **{'pod-specs.json': ps(gnb={'NET_ADMIN', 'SYS_ADMIN'})}),
+            with_files(fx, **{'pod-specs.json': ps(gnb={'NET_ADMIN', 'SYS_ADMIN'}, gnb_netem=True)}),
             with_files(fx, **{'pod-specs.json': ps(drop=())}),
             with_files(fx, **{'pod-specs.json': ps(privileged=True)}),
             # No she-eas container in the upf pod spec.
             with_files(fx, **{'pod-specs.json': ps(she_name='eas')}),
-        ],
+        ] + ([with_files(fx, **{'pod-specs.json': '{}'})] if upf_env == UPF_ENV else []),
+        'c_relay': [with_files(fx, **{'relays.txt': t}) for t in (
+            relays_txt(netem='relay-failed eas-local'), relays_txt(exited='eas-cloud'), relays_txt(local=4),
+            relays_txt(src_map='none'), relays_txt(drop_leg='eas-regional-job'), '')],
         'c_netem_recorded': [
             dict(fx, _no_netem_record=True),
             with_modules(fx, node_gnb=None, modules_gnb=None),
@@ -1107,7 +1198,7 @@ def common_negatives(fx, upf_env=UPF_ENV):
 def negatives(arm):
     n = negatives_of(arm)
     base = {'gates': gates_fixture(), 'off': off_fixture()}.get(arm) or fixture(arm)
-    names = {c.__name__ for c in ARMS[arm]}
+    names = {c.__name__ for c in checks_of(arm, DELAY)}
     env = ('UPF_NAT_EXCLUDE',) if arm == 'no-upf-qos' else UPF_ENV
     n.update({k: v for k, v in common_negatives(base, env).items() if k in names})
     return n
@@ -1280,7 +1371,7 @@ def negatives_of(arm):
     ]
     n.update({
         'c_assoc_order': [
-            edit(fx, 'warm', 'smf.log', drop(r'requested from the UPF: SRR')),
+            edit(fx, 'warm', 'smf.log', drop(r'requested from the UPF for ')),
             edit(fx, 'warm', 'smf.log', swap01),
         ],
         'c_nosub_pre': [
@@ -1333,57 +1424,58 @@ def negatives_of(arm):
             edit(fx, 'warm', 'ees.log', swap01),
         ] if arm == 'oauth2' else [],
     })
-    names = {c.__name__ for c in ARMS[arm]}
+    names = {c.__name__ for c in checks_of(arm, DELAY)}
     out = {k: v for k, v in n.items() if k in names and v}
     # The revert targets' controls are the other way round (self_test).
-    for t in REVERT_TARGET.get(arm, set()):
+    for t in targets_of(arm, DELAY):
         out.pop(t, None)
     return out
 
 
 def self_test():
+    global DELAY
     fails = []
-    for arm in ARMS:
+    for DELAY, arm in [(m, a) for m in ('netem', 'relay') for a in ARMS]:
         fx = {'gates': gates_fixture(), 'off': off_fixture()}.get(arm) or fixture(arm)
         with tempfile.TemporaryDirectory() as d:
             write(fx, d)
             holds, results = verdict(arm, d)
-            targets = REVERT_TARGET.get(arm, set())
+            targets = targets_of(arm, DELAY)
             bad = [(n, w) for n, ok, w in results if not ok and n not in targets]
             if not holds or bad:
-                fails.append(f'{arm}: the complete fixture does not hold: {bad}')
+                fails.append(f'{DELAY} {arm}: the complete fixture does not hold: {bad}')
             passing = [n for n, ok, _ in results if n in targets and ok]
             if passing or len([n for n, _, _ in results if n in targets]) != len(targets):
-                fails.append(f'{arm}: revert target(s) {passing or sorted(targets)} pass on, or are missing from, '
+                fails.append(f'{DELAY} {arm}: revert target(s) {passing or sorted(targets)} pass on, or are missing from, '
                              f'the complete fixture')
         negs = negatives(arm)
-        for c in ARMS[arm]:
+        for c in checks_of(arm, DELAY):
             name = c.__name__
-            if name in REVERT_TARGET.get(arm, set()):
+            if name in targets_of(arm, DELAY):
                 with tempfile.TemporaryDirectory() as d:
                     write(fixture('main'), d)
                     if not c(d)[0]:
-                        fails.append(f'{arm}: the revert target {name} fails on main\'s fixture')
+                        fails.append(f'{DELAY} {arm}: the revert target {name} fails on main\'s fixture')
                 continue
             if name not in negs:
-                fails.append(f'{arm}: {name} has no negative control')
+                fails.append(f'{DELAY} {arm}: {name} has no negative control')
                 continue
             for i, neg in enumerate(negs[name]):
                 with tempfile.TemporaryDirectory() as d:
                     write(neg, d)
                     ok, _ = c(d)
                     if ok:
-                        fails.append(f'{arm}: {name} does not react to its negative control #{i}')
+                        fails.append(f'{DELAY} {arm}: {name} does not react to its negative control #{i}')
                     if name in ADVISORY:
                         continue
                     holds, _ = verdict(arm, d)
                     if holds:
-                        fails.append(f'{arm}: the verdict holds on {name}\'s negative control #{i}')
+                        fails.append(f'{DELAY} {arm}: the verdict holds on {name}\'s negative control #{i}')
                     # Forced-true sweep: with the check forced to PASS, the verdict
                     # now holds, so this check (alone) is what catches the control.
                     forced, _ = verdict(arm, d, forced=name)
                     if not forced:
-                        fails.append(f'{arm}: {name} forced true still fails the verdict on control #{i}: '
+                        fails.append(f'{DELAY} {arm}: {name} forced true still fails the verdict on control #{i}: '
                                      f'it also breaks another check')
     for f in fails:
         print('not ok -', f)

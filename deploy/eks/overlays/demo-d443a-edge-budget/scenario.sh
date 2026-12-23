@@ -7,8 +7,9 @@
 # $OUT/scenario/<act>/.
 #
 # The arm is DEMO_VARIANT if set, else the mode's default:
-#   main          measured-budget (default). Act 1 (10 jobs), Act 2 (netem +16 ms
-#                 on eas-local's veth), Act 3 (netem +20 ms on the gNB's egress),
+#   main          measured-budget (default). Act 1 (10 jobs), Act 2 (eas-local's
+#                 round trip +16 ms), Act 3 (netem +20 ms on the gNB's egress; not
+#                 run under the relay, below),
 #                 the load act (SIGUSR1: eas-local --load 5, KPI PATCH).
 #   static        static (default). The same acts: eas-local is kept throughout,
 #                 and the UE logs deadline-miss once its path or compute is slow.
@@ -41,9 +42,15 @@
 #                         EES still selects eas-local, but the job never reaches
 #                         dn, so Act 1 fails.
 #
-# Every arm first records, from the she-eas and gnb netem sidecars' start lines,
-# which of sch_netem, sch_prio and cls_u32 each node had loaded before the pod's
-# first tc, and the node names (meta.txt).
+# The delay (meta.txt's delay=, from the sidecar's $D/netem): `relay`, the
+# overlay's default, or `netem` (D443_NETEM=required and patches/gnb-netem.yaml,
+# an opt-in for a node that has sch_netem). relay needs nothing from the node and
+# runs no Act 3: there is no N3 delay without tc yet (NextgCoreLab/nextgsim#795);
+# analyze.py reports that act INCONCLUSIVE.
+#
+# Under netem every arm first records, from the she-eas and gnb netem sidecars'
+# start lines, which of sch_netem, sch_prio and cls_u32 each node had loaded
+# before the pod's first tc, and the node names (meta.txt).
 #
 # Shell traps avoided (they broke earlier harnesses): no `cmd | grep -q` under
 # pipefail (a SIGPIPE'd producer turns a match into a miss: capture, then grep);
@@ -144,9 +151,16 @@ d443a_main() {
       "[ \$(kubectl -n ${NAMESPACE} --request-timeout=60s logs deploy/ue -c ue 2>/dev/null | grep -c '\[demo:d443a-edge-budget\] JOB job=') -ge $(( before + n )) ]" \
       || bad "the UE did not finish ${n} job(s)"
   }
-  netem_eas() {  # add|del: eas-local 16 ms further away (its emulated distance 4 -> 20 ms)
-    local d=4
+  eas_away() {  # add|del: eas-local 16 ms further away (its emulated distance 4 -> 20 ms)
+    local d=4 out
     [[ "$1" == add ]] && d=20
+    if [[ "${DELAY}" == relay ]]; then   # half of it each way, on both its routes
+      out="$("${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local \
+        nr-delay-relay ctl --control 127.0.0.1:9479 set 'eas-local-*' "delay_ms=$((d / 2))" 2>&1)" || return 1
+      printf '%s\n' "${out}" >>"${S}/relay-ctl.txt"
+      [[ "$(grep -c '^ok ' <<<"${out}")" == 2 ]]
+      return
+    fi
     "${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay "${d}ms"
   }
   netem_gnb() {  # add|del +20 ms on the gNB's egress: netem only (no prio, no u32)
@@ -164,6 +178,13 @@ d["data"]["ees.yaml"]=eval(sys.argv[2])
 for k in ("resourceVersion","uid","creationTimestamp","managedFields"): d["metadata"].pop(k,None)
 print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - >/dev/null || return 1
     "${K[@]}" get configmap ees-config -o jsonpath='{.data.ees\.yaml}' >"${S}/ees-config.${2}.yaml"
+  }
+  record_relays() {  # relay only: $D/netem, each relay's routes, any that ended
+    [[ "${DELAY}" == relay ]] || return 0
+    # shellcheck disable=SC2016  # expanded by the remote shell
+    "${K[@]}" exec deploy/upf -c she-eas -- sh -c 'cd /tmp/d443a && echo "netem=$(cat netem)" \
+      && grep -h "relay route name=" ./*-relay.log; echo "exited=$(cat relay-exited 2>/dev/null | tr "\n" " ")"' \
+      >"${S}/relays.txt" 2>/dev/null || bad "the relays' record"
   }
   node_modules() {  # deploy container tag -> the sidecar's module record line
     "${K[@]}" logs "deploy/$1" -c "$2" 2>/dev/null | grep -m1 -E 'modules before the first tc: ' \
@@ -185,19 +206,29 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   trap "rm -rf '${keys}'" EXIT
   python3 "${HERE}/cca.py" keygen "${keys}" "${D443A_EEC_ID}" >/dev/null || bad "CCA key generation"
 
-  # --- 1b. per-arm records: the node modules, before anything else ---------------
-  # Which of sch_netem, sch_prio and cls_u32 each node had loaded BEFORE the
+  # --- 1b. per-arm records: the delay, and the node modules, before anything else -
+  # Under netem, which of sch_netem, sch_prio and cls_u32 each node had loaded BEFORE the
   # pod's first tc: each sidecar logs /proc/modules (and its node) at start,
   # before any tc. A NET_ADMIN tc can make the kernel autoload a module, which
   # outlives the namespace; the operator accepts sch_netem's on devtest1
   # (2026-11-16), recorded per run. Read before any arm restarts a pod.
   wait_for 240 "${K[@]}" exec deploy/upf -c she-eas -- test -e /tmp/d443a/ready \
     || bad "the she-eas sidecar never got ready"
-  wait_for 120 has_in gnb netem 'modules before the first tc: ' || bad "the gnb netem sidecar logged no module record"
-  node_modules upf she-eas upf
-  node_modules gnb netem gnb
-  # Kept for the runs before the gnb record existed: the upf node's sch_netem.
-  echo "sch_netem_before_first_tc=$(sed -nE 's/.*sch_netem=([a-z]+).*/\1/p' "${S}/modules-upf.txt")" >>"${S}/meta.txt"
+  local DELAY
+  DELAY="$("${K[@]}" exec deploy/upf -c she-eas -- cat /tmp/d443a/netem 2>/dev/null)"
+  case "${DELAY}" in
+    relay) ACT3=false; echo "n3_delay=skipped" >>"${S}/meta.txt" ;;
+    present) DELAY=netem ;;
+    *) bad "no EAS distance is emulated (\$D/netem: ${DELAY:-none})"; DELAY=none ;;
+  esac
+  echo "delay=${DELAY}" >>"${S}/meta.txt"
+  if [[ "${DELAY}" == netem ]]; then
+    wait_for 120 has_in gnb netem 'modules before the first tc: ' || bad "the gnb netem sidecar logged no module record"
+    node_modules upf she-eas upf
+    node_modules gnb netem gnb
+    # Kept for the runs before the gnb record existed: the upf node's sch_netem.
+    echo "sch_netem_before_first_tc=$(sed -nE 's/.*sch_netem=([a-z]+).*/\1/p' "${S}/modules-upf.txt")" >>"${S}/meta.txt"
+  fi
 
   # --- 1c. the arm's fault or setting, applied to the deployed overlay -----------
   case "${ARM}" in
@@ -393,18 +424,20 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
 
   # --- 4b. netem preflight: fail loudly without NET_ADMIN or sch_netem --------------
   local pre
-  [[ -s "${S}/modules-upf.txt" && -s "${S}/modules-gnb.txt" ]] || bad "a sidecar did not record its node's modules before its first tc"
-  pre="$("${K[@]}" exec deploy/upf -c she-eas -- sh -c \
-    'nsenter --net=/var/run/netns/eas-cloud tc qdisc add dev lo root netem delay 0ms && nsenter --net=/var/run/netns/eas-cloud tc qdisc del dev lo root && echo netem-ok' 2>&1)"
-  if [[ "${pre}" != *netem-ok* ]]; then
-    bad "netem preflight: no NET_ADMIN or no sch_netem on the node (${pre//$'\n'/ }); Acts 2 and 3 cannot run"
-    echo "netem=unavailable" >>"${S}/meta.txt"
-  else
-    echo "netem=ok" >>"${S}/meta.txt"
+  if [[ "${DELAY}" == netem ]]; then
+    [[ -s "${S}/modules-upf.txt" && -s "${S}/modules-gnb.txt" ]] || bad "a sidecar did not record its node's modules before its first tc"
+    pre="$("${K[@]}" exec deploy/upf -c she-eas -- sh -c \
+      'nsenter --net=/var/run/netns/eas-cloud tc qdisc add dev lo root netem delay 0ms && nsenter --net=/var/run/netns/eas-cloud tc qdisc del dev lo root && echo netem-ok' 2>&1)"
+    if [[ "${pre}" != *netem-ok* ]]; then
+      bad "netem preflight: no NET_ADMIN or no sch_netem on the node (${pre//$'\n'/ }); Acts 2 and 3 cannot run"
+      echo "netem=unavailable" >>"${S}/meta.txt"
+    else
+      echo "netem=ok" >>"${S}/meta.txt"
+    fi
+    pre="$("${K[@]}" exec deploy/gnb -c netem -- sh -c \
+      'tc qdisc add dev lo root netem delay 0ms && tc qdisc del dev lo root && echo netem-ok' 2>&1)"
+    [[ "${pre}" == *netem-ok* ]] || bad "gnb netem preflight: no NET_ADMIN or no sch_netem on its node: ${pre//$'\n'/ }"
   fi
-  pre="$("${K[@]}" exec deploy/gnb -c netem -- sh -c \
-    'tc qdisc add dev lo root netem delay 0ms && tc qdisc del dev lo root && echo netem-ok' 2>&1)"
-  [[ "${pre}" == *netem-ok* ]] || bad "gnb netem preflight: no NET_ADMIN or no sch_netem on its node: ${pre//$'\n'/ }"
 
   # --- 5. measurements in place ------------------------------------------------------
   # smfd provisions N6 delay measurement at association (smf_n6_delay_ms per EAS),
@@ -448,8 +481,8 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   local n6_rx
   if [[ "${ARM}" == no-upf-qos ]]; then n6_rx=false; else n6_rx=true; fi
   if [[ "${ACT2}" == true ]]; then
-    # --- 7. Act 2: eas-local moves away (+16 ms one way on its N6 path) -------------
-    netem_eas add || bad "netem on eas-local"
+    # --- 7. Act 2: eas-local moves away (+16 ms on its N6 round trip) ----------------
+    eas_away add || bad "Act 2's delay on eas-local"
     if [[ "${n6_rx}" == true ]]; then
       wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -ge 8 ]" \
         || bad "smf_n6_delay_ms for eas-local did not reach 8 ms within 60 s"
@@ -460,7 +493,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     jobs_act 3
     snapshot act2
     if [[ "${ARM}" == restart-flip ]]; then
-      # --- 7b. eesd restarted from measured-budget to static, the netem still on ----
+      # --- 7b. eesd restarted from measured-budget to static, the delay still on ----
       echo "restarted=ees@flip" >>"${S}/meta.txt"
       ees_config_edit 're.sub(r"(?m)^([ \t]*mode:[ \t]*)measured-budget[ \t]*$", r"\g<1>static", y)' static \
         || bad "ees-config mode static"
@@ -474,7 +507,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
       jobs_act 3
       snapshot flip
     fi
-    netem_eas del || bad "netem off eas-local"
+    eas_away del || bad "Act 2's delay off eas-local"
     if [[ "${n6_rx}" == true ]]; then
       wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -lt 8 ]" \
         || bad "eas-local's N6 delay did not come back under 8 ms"
@@ -510,7 +543,8 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     snapshot load
   fi
 
-  # --- 10. the shutdown: every EAS deregisters --------------------------------------
+  # --- 10. the verdict --------------------------------------------------------------
+  record_relays
   echo "failures=${FAILS}" >>"${S}/meta.txt"
   say "done, ${FAILS} driver failure(s); verdict from analyze.py"
   python3 "${HERE}/analyze.py" "${ARM}" "${S}" | tee "${S}/analyze.txt"
@@ -543,6 +577,7 @@ d443a_off() {
     'printf "eas_id: x\naddress: 10.60.0.11\nmax_resp_time_ms: 1\navl_comp: 1\nees: {api_root: \"http://127.0.0.1:1\"}\n" >/tmp/d443a/off.yaml; nr-she-eas -c /tmp/d443a/off.yaml; echo "rc=$?"' \
     >"${S}/off-eas.txt" 2>&1
   snapshot off
+  record_relays
   python3 "${HERE}/analyze.py" off "${S}" | tee "${S}/analyze.txt"
   local rc=${PIPESTATUS[0]}
   (( rc == 0 )) || FAILS=$((FAILS+1))
@@ -572,6 +607,7 @@ d443a_gates() {
   gate nr-cli set-static "${r}"
   # Captured BEFORE the analysis: the audit line is in the UE's log.
   snapshot gates
+  record_relays
   python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/analyze.py" gates "${S}" | tee "${S}/analyze.txt"
   local rc=${PIPESTATUS[0]}
   (( rc == 0 )) || FAILS=$((FAILS+1))
