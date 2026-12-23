@@ -274,6 +274,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
+  metres, which gave every sensing report of a second the same error, and the tracker's covariance
+  came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
+  millimetres, in the heartbeat and in `sim_truth_log`; the AF probe (`nsenf_af_probe`) reads
+  decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
+  decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
+  each pass.
 - **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
   that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
   digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision

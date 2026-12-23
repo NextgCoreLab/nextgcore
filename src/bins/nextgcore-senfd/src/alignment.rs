@@ -34,8 +34,8 @@
 //!
 //! The quantised inputs are the wire's own: `bearing` and `orientationMajor`
 //! are whole degrees, `hSpeed` and `vSpeed` floats in km/h. The truth is the
-//! simulator's whole-metre position, the same rounded position the SenEs
-//! measure, so there is no rounding allowance.
+//! simulator's position to the millimetre, the one the SenEs measure, so there
+//! is no rounding allowance.
 //!
 //! The golden vectors G1–G9 (`specs/evidence-469-c5b2c/`) are this module's
 //! tests; nextgsim's scorer reproduces the same rows.
