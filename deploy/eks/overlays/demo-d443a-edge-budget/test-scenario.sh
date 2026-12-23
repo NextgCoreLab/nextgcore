@@ -16,7 +16,11 @@
 # 4. cca.py --self-test (with `cryptography`): a generated key and its JWK agree.
 # 5. eas.yaml's netem-preflight.sh is a byte copy of the compose stack's, and
 #    analyze.py's stand-in check matches what both stand-ins log.
-# 6. test-sidecar.sh: the sidecar's watcher and D443_NETEM (D443B's, nextgsim#472).
+# 6. test-sidecar.sh: the sidecar's watcher and D443_NETEM.
+# 7. Act 2's delay (eas_away): under the relay, half of the distance each way on
+#    both of eas-local's routes, and an answer for fewer fails; under netem, tc.
+# 8. The render: the relay, no netem sidecar; and the netem opt-in the
+#    kustomization names still builds.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 t="$(mktemp -d)"; trap 'rm -rf "${t}"' EXIT
@@ -90,3 +94,46 @@ PY
 
 # 6. The sidecar's watcher and D443_NETEM
 "${here}/test-sidecar.sh"
+
+# 7. Act 2's delay
+# shellcheck disable=SC2034  # eas_away reads S, K and DELAY
+(
+  eval "$(sed -n '/^  eas_away() {/,/^  }$/p' "${here}/scenario.sh")"
+  S="${t}" K=(k)
+  k() { echo "$*" >>"${t}/k.log"; cat "${t}/answer"; }
+  nok() { echo "not ok - eas_away: $*"; exit 1; }
+  printf 'ok eas-local-stamp delay_ms=10\nok eas-local-job delay_ms=10\n' >"${t}/answer"
+  DELAY=relay; eas_away add && eas_away del || nok "relay refused"
+  want='exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local nr-delay-relay ctl --control 127.0.0.1:9479 set eas-local-* delay_ms='
+  [[ "$(cat "${t}/k.log")" == "${want}10"$'\n'"${want}2" ]] || nok "$(cat "${t}/k.log")"
+  echo 'ok eas-local-stamp delay_ms=10' >"${t}/answer"
+  ! eas_away add || nok "one route of two was enough"
+  : >"${t}/k.log"; DELAY=netem; eas_away add >/dev/null || nok "netem refused"
+  [[ "$(cat "${t}/k.log")" == *'nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay 20ms' ]] || nok "$(cat "${t}/k.log")"
+)
+echo "ok - Act 2 moves eas-local by the relay's control socket, both routes, or by netem"
+
+# 8. The render, and the netem opt-in the kustomization names (in a copy)
+root="$(cd "${here}/../../../.." && pwd)"
+if command -v kubectl >/dev/null && [[ -d "${root}/../nextgsim/k8s" ]]; then
+  kubectl kustomize "${here}" >"${t}/relay.yaml"
+  mkdir -p "${t}/r/deploy" "${t}/nextgsim"
+  cp -R "${root}/k8s" "${t}/r/k8s"; cp -R "${root}/deploy/eks" "${t}/r/deploy/eks"
+  cp -R "${root}/../nextgsim/k8s" "${t}/nextgsim/k8s"
+  o="${t}/r/deploy/eks/overlays/$(basename "${here}")"
+  sed -i.bak 's/value: relay$/value: required/' "${o}/patches/upf-eas.yaml"
+  printf '  - path: patches/gnb-netem.yaml\n    target:\n      kind: Deployment\n      name: gnb\n' >>"${o}/kustomization.yaml"
+  kubectl kustomize "${o}" >"${t}/netem.yaml"
+  python3 - "${t}" <<'PY'
+import sys, yaml
+for f, want, sidecar in (('relay', 'relay', False), ('netem', 'required', True)):
+    d = {x['metadata']['name']: x['spec']['template']['spec']['containers']
+         for x in yaml.safe_load_all(open(f'{sys.argv[1]}/{f}.yaml')) if x and x['kind'] == 'Deployment'}
+    env = {e['name']: e.get('value') for c in d['upf'] if c['name'] == 'she-eas' for e in c['env']}
+    assert env['D443_NETEM'] == want, f'not ok - {f}: D443_NETEM={env["D443_NETEM"]}'
+    assert ('netem' in [c['name'] for c in d['gnb']]) == sidecar, f'not ok - {f}: the gnb netem sidecar'
+print('ok - the render uses the relay and no netem sidecar; the netem opt-in builds')
+PY
+else
+  echo "render test skipped: no kubectl or no nextgsim checkout beside this one"
+fi

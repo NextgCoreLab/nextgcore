@@ -55,6 +55,10 @@
           configMapKeyRef:
             name: d443a-eas
             key: eases
+      # The EAS distances from nr-delay-relay in each namespace: no tc and
+      # nothing asked of the node (eas.yaml's header).
+      - name: D443_NETEM
+        value: relay
       - name: D443A_NETEM_PREFLIGHT_SH
         valueFrom:
           configMapKeyRef:

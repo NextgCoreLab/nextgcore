@@ -9,11 +9,6 @@
 - op: add
   path: /spec/template/spec/containers/1/env/-
   value:
-    name: D443_NETEM
-    value: relay
-- op: add
-  path: /spec/template/spec/containers/1/env/-
-  value:
     name: D443A_AC_IDS
     valueFrom:
       configMapKeyRef:
