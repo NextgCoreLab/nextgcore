@@ -9,8 +9,9 @@
 # - JWKS: eesd verifies every eees-* token against the NRF's JWKS. The NRF
 #   generates its signing key at start, so scenario.sh fetches
 #   /nnrf-oauth2/v1/jwks once the NRF is up, stores it in the ConfigMap
-#   d443a-ees-jwks and only then scales eesd from 0 to 1 (a missing ConfigMap
-#   keeps the pod Pending: never a JWKS-less eesd that refuses everything).
+#   d443a-ees-jwks and only then scales eesd from 0 to 1: never a JWKS-less
+#   eesd that refuses everything. The ConfigMap is here, empty, so a teardown by
+#   the render removes it and a deploy empties one an earlier run left.
 # - The QOS_MON notify carries no token (TS 33.501 §13.4.1); eesd admits it on
 #   its path token through the registered OAuth2 callback exemption (#1525).
 #
@@ -80,6 +81,14 @@ spec:
     - name: metrics
       port: 9090
       targetPort: 9090
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d443a-ees-jwks
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data: {}
 ---
 apiVersion: apps/v1
 kind: Deployment

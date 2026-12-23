@@ -271,8 +271,10 @@ def rtts(ue):
 
 
 def notified(ue, ees, status):
-    """eesd's notification of eas-local-2, its delivery and the UE's line, by subId and seq."""
-    n = hits(ees, rf'EAS discovery notification subId=(\S+) seq=(\d+) event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={status} ')
+    """eesd's notification of eas-local-2, its delivery and the UE's line, by subId and seq.
+    eesd reports a registered EAS without statusVal (logged `-`); the UE takes that as ENABLED."""
+    sent = '-' if status == 'ENABLED' else status
+    n = hits(ees, rf'EAS discovery notification subId=(\S+) seq=(\d+) event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={sent} ')
     if len(n) != 1:
         return None, f'{len(n)} notifications of eas-local-2 {status} at eesd'
     link = rf'subId={re.escape(n[0].group(1))} seq={n[0].group(2)}'
@@ -452,7 +454,7 @@ def act2(f, arm, eas, ees, ue):
 
     def note(status, seq):
         return ([f'{TB}SHE: discovery notify subId=s-2 seq={seq} eas=eas-local-2 status={status}'],
-                [f'{TS}EAS discovery notification subId=s-2 seq={seq} event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={status} dest=x',
+                [f'{TS}EAS discovery notification subId=s-2 seq={seq} event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={"-" if status == "ENABLED" else status} dest=x',
                  f'{TS}EES notifier delivered EasDiscoveryNotification subId=s-2 seq={seq} status=204 attempt=1/3 dest=x'])
 
     kept = arm != 'control'
@@ -563,7 +565,7 @@ NEG = {
                add('out/eas.log', TA + 'EAS-REG eas=eas-local-2 registrationId=r-3 endPt=x'),
                only(TOLD, edit('out/ue.log', 'SHE: switch', None)), only(TOLD, edit('out/ue.log', 'discovery notify', None)),
                only(TOLD, edit('out/ue.log', 'notify subId=s-2 seq=7', 'notify subId=s-2 seq=6')),
-               only(TOLD, edit('out/ees.log', 'statusVal=ENABLED', None)), only(TOLD, edit('out/ees.log', 'delivered', None)),
+               only(TOLD, edit('out/ees.log', 'statusVal=-', None)), only(TOLD, edit('out/ees.log', 'statusVal=-', 'statusVal=DISABLED')), only(TOLD, edit('out/ees.log', 'delivered', None)),
                only(TOLD, edit('out/ees.log', 'status=204', 'status=500')), only(TOLD, edit('scaler.log', 'scale-out', None)),
                only(TOLD, add('out/ees.log', TS + 'EEC Register')), only(TOLD, add('out/ees.log', TS + 'EAS Discovery')),
                only(TOLD, add('out/ees.log', TA + 'EES-SEL ac=ac-d443a')),
