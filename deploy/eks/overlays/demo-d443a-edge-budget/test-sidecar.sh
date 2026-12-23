@@ -44,8 +44,14 @@ SPS=()
 cleanup() {
   # Only this test's processes: the sidecars (an idle one is `sleep infinity`
   # by exec, same pid) and the rest, which have ${t} on their command line.
-  if (( ${#SPS[@]} )); then kill "${SPS[@]}" 2>/dev/null || true; fi
-  pkill -f "${t}/" 2>/dev/null || true
+  # KILL, and wait until they are gone: on TERM the stub EASes still write to
+  # their logs, and a file made while rm runs fails it, and with it the test.
+  local n=50
+  if (( ${#SPS[@]} )); then
+    kill -KILL "${SPS[@]}" 2>/dev/null || true
+    wait "${SPS[@]}" 2>/dev/null || true
+  fi
+  while (( n-- > 0 )) && pkill -KILL -f "${t}/" 2>/dev/null; do sleep 0.1; done
   rm -rf "${t}"
 }
 trap cleanup EXIT
