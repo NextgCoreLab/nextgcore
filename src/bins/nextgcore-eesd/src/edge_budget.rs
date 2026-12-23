@@ -28,7 +28,8 @@
 //!   profiles are ranked on a budget and filtered by the deadline
 //!   (`ees.edge_budget.deadline_ms`, the EES local policy, default 15 ms):
 //!   - `measured-budget`: `rtDelays[0] + 2·N6(EAS) + ceil(reqComp / avlComp)`,
-//!     the UE↔PSA round trip from the latest QOS_MON report, the one-way N6
+//!     the UE↔PSA round trip from the QOS_MON reports (the median of the last
+//!     [`MEDIAN_OF`], so one noisy report decides nothing), the one-way N6
 //!     delay to the EAS from the SMF's N6 delay results (#1502, carried in the
 //!     notification's vendor-specific member), and the compute stand-in;
 //!   - `static`: the EAS's advertised `maxRespTime`.
@@ -46,8 +47,7 @@
 //!   DurationSec (TS 24.558 Table 6.2.5.2.5-1), which cannot carry 15 ms.
 //! - `reqComp` is a string in TS 24.558; it is read as an integer here, and the
 //!   compute term `ceil(reqComp / avlComp)` ms is a stand-in, not a model.
-//! - The N3 term is the most recent QOS_MON report of any UE (single-UE
-//!   simplification): an EEC registration carries no SUPI, and its source
+//! - The N3 term is of the UE that reported last (single-UE simplification): an EEC registration carries no SUPI, and its source
 //!   address is the UPF's.
 //! - The RAN part of `rtDelays` is what the gNB states, not what it measures.
 //! - `measured-budget` with no current QOS_MON report (none yet, older than
@@ -105,6 +105,11 @@ pub const DEFAULT_REP_PERIOD_S: u32 = 2;
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// A report older than this many report periods is not current.
 pub const STALE_PERIODS: u32 = 3;
+
+/// The delays are the median of this many reports: one report that is off (a
+/// busy node, a late probe) changes no selection, and a lasting change is taken
+/// up at its second report.
+pub const MEDIAN_OF: usize = 3;
 
 /// The `notifId` of the subscription (TS 29.508: the consumer's correlator).
 pub const NOTIF_ID: &str = "eesd-d443a-edge-budget";
@@ -263,7 +268,7 @@ pub struct Plan {
 
 static PLAN: RwLock<Option<Arc<Plan>>> = RwLock::new(None);
 
-/// The latest QOS_MON report.
+/// A QOS_MON report, or the median of several ([`current_sample`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     /// `rtDelays[0]`, ms: the UE↔PSA UPF round trip.
@@ -275,9 +280,10 @@ pub struct Sample {
     pub at: Instant,
 }
 
-static LATEST: Mutex<Option<Sample>> = Mutex::new(None);
+/// The current reports, oldest first: at most [`MEDIAN_OF`] of each SUPI.
+static REPORTS: Mutex<Vec<Sample>> = Mutex::new(Vec::new());
 
-/// Serialises the tests that touch [`PLAN`] or [`LATEST`]. Declared beside them
+/// Serialises the tests that touch [`PLAN`] or [`REPORTS`]. Declared beside them
 /// (one lock per process-global).
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -392,7 +398,7 @@ fn mode_str(m: Mode) -> &'static str {
 /// Test only: forget the latest report.
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    REPORTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SUBSCRIBED.store(false, std::sync::atomic::Ordering::SeqCst);
     SHUTTING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
     *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -410,13 +416,14 @@ pub(crate) fn held_for_test() -> Option<(String, String)> {
 /// Test only: the latest report.
 #[cfg(test)]
 pub(crate) fn latest_for_test() -> Option<Sample> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    reports.last().cloned()
 }
 
-/// Test only: store a report.
+/// Test only: hold exactly these reports, oldest first.
 #[cfg(test)]
-pub(crate) fn set_latest_for_test(s: Option<Sample>) {
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = s;
+pub(crate) fn set_reports_for_test(s: Vec<Sample>) {
+    *REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 // ============================================================================
@@ -438,7 +445,7 @@ pub fn token_is_current(token: &str) -> bool {
 /// `POST /d443a-edge-budget/qos-mon/<token>`, after the OAuth2 gate. `None` when the demo is off: the
 /// route does not exist and the caller answers as it did before.
 pub fn on_notify(token: &str, request: &SbiRequest) -> Option<SbiResponse> {
-    plan()?;
+    let plan = plan()?;
     if !token_is_current(token) {
         NOTIFICATIONS.inc(&["wrong-token"]);
         nextgcore_demo::demo_log!(
@@ -479,7 +486,8 @@ pub fn on_notify(token: &str, request: &SbiRequest) -> Option<SbiResponse> {
         );
         return Some(SbiResponse::with_status(204));
     }
-    let mut used = false;
+    // One report per notification, so [`MEDIAN_OF`] of them span as many periods.
+    let mut used = None;
     for e in body
         .get("eventNotifs")
         .and_then(Value::as_array)
@@ -508,12 +516,36 @@ pub fn on_notify(token: &str, request: &SbiRequest) -> Option<SbiResponse> {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
-            used = true;
+            used = Some(sample);
         }
     }
-    NOTIFICATIONS.inc(&[if used { "accepted" } else { "no-delay" }]);
+    NOTIFICATIONS.inc(&[if used.is_some() {
+        "accepted"
+    } else {
+        "no-delay"
+    }]);
+    if let Some(sample) = used {
+        keep(&plan.config, sample);
+    }
     Some(SbiResponse::with_status(204))
+}
+
+/// How long a report is current.
+fn stale_after(cfg: &Config) -> Duration {
+    Duration::from_secs(u64::from(cfg.rep_period_s) * u64::from(STALE_PERIODS))
+}
+
+/// Hold `sample`, and drop what is stale or beyond [`MEDIAN_OF`] of its SUPI.
+fn keep(cfg: &Config, sample: Sample) {
+    let window = stale_after(cfg);
+    let mut reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    reports.retain(|s| s.at.elapsed() <= window);
+    if reports.iter().filter(|s| s.supi == sample.supi).count() >= MEDIAN_OF {
+        if let Some(oldest) = reports.iter().position(|s| s.supi == sample.supi) {
+            reports.remove(oldest);
+        }
+    }
+    reports.push(sample);
 }
 
 /// A QOS_MON `EventNotification` as a [`Sample`]: `None` without an `rtDelays`.
@@ -628,7 +660,7 @@ fn compute_ms(req_comp: Option<&str>, eas: &EasProfile) -> Budget {
     Ok(u32::try_from(req.div_ceil(u64::from(avl))).unwrap_or(u32::MAX))
 }
 
-/// Rank `candidates` under `mode`, with `sample` the latest QOS_MON report (if
+/// Rank `candidates` under `mode`, with `sample` the measured delays (if
 /// current) and `deadline_ms` the local policy.
 pub fn rank(
     mode: Mode,
@@ -683,14 +715,37 @@ pub fn rank(
     }
 }
 
-/// The latest QOS_MON report, if current (within [`STALE_PERIODS`] periods).
+/// The delays now: per value, the median of the current reports (within
+/// [`STALE_PERIODS`] periods) of the UE that reported last. `None` without one.
+/// An endpoint missing from the newest report has no current result.
 fn current_sample(cfg: &Config) -> Option<Sample> {
-    let window = Duration::from_secs(u64::from(cfg.rep_period_s) * u64::from(STALE_PERIODS));
-    LATEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .filter(|s| s.at.elapsed() <= window)
+    let window = stale_after(cfg);
+    let reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let newest = reports.last().filter(|s| s.at.elapsed() <= window)?;
+    let of_ue: Vec<&Sample> = reports
+        .iter()
+        .filter(|s| s.supi == newest.supi && s.at.elapsed() <= window)
+        .collect();
+    Some(Sample {
+        rt_ms: median(of_ue.iter().map(|s| s.rt_ms).collect())?,
+        supi: newest.supi.clone(),
+        n6_ms: newest
+            .n6_ms
+            .keys()
+            .filter_map(|ip| {
+                let all = of_ue.iter().filter_map(|s| s.n6_ms.get(ip).copied());
+                Some((*ip, median(all.collect())?))
+            })
+            .collect(),
+        at: newest.at,
+    })
+}
+
+/// The median; of an even number the larger middle one (an EAS is within the
+/// deadline only if the EES can show it).
+fn median(mut v: Vec<u32>) -> Option<u32> {
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
 }
 
 /// The candidates of a registration: the matched EASes, each with the

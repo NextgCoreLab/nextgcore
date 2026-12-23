@@ -468,11 +468,90 @@ fn a_stale_report_is_not_used_471() {
         ..Config::default()
     };
     let mut s = sample(6, &[("10.60.0.11", 2)]);
-    set_latest_for_test(Some(s.clone()));
+    set_reports_for_test(vec![s.clone()]);
     assert_eq!(current_sample(&cfg).map(|c| c.rt_ms), Some(6));
     s.at = Instant::now() - Duration::from_secs(4);
-    set_latest_for_test(Some(s));
+    set_reports_for_test(vec![s]);
     assert!(current_sample(&cfg).is_none(), "4 s > 3 x 1 s");
+    clear_for_test();
+}
+
+/// nextgcore#2589: one report that is off changes no budget; a change that
+/// lasts is taken up at its second report.
+#[test]
+fn one_noisy_report_does_not_move_the_budget_2589() {
+    let _l = lock_for_test();
+    let cfg = Config {
+        rep_period_s: 60,
+        ..Config::default()
+    };
+    let at_ms = |rt: u32, n6: u32| sample(rt, &[("10.60.0.12", n6)]);
+    let now = || {
+        let s = current_sample(&cfg).unwrap();
+        (s.rt_ms, s.n6_ms.into_values().collect::<Vec<_>>())
+    };
+    clear_for_test();
+    keep(&cfg, at_ms(3, 5));
+    assert_eq!(now(), (3, vec![5]), "the first report is used at once");
+    keep(&cfg, at_ms(3, 5));
+    keep(&cfg, at_ms(5, 9));
+    assert_eq!(now(), (3, vec![5]), "one report off, on either path");
+    keep(&cfg, at_ms(3, 5));
+    assert_eq!(now(), (3, vec![5]));
+    keep(&cfg, at_ms(26, 18));
+    assert_eq!(now(), (5, vec![9]), "of 5, 3 and 26 ms");
+    keep(&cfg, at_ms(26, 18));
+    assert_eq!(
+        now(),
+        (26, vec![18]),
+        "the second report of a lasting change"
+    );
+    keep(&cfg, sample(26, &[]));
+    assert_eq!(
+        now(),
+        (26, vec![]),
+        "an endpoint no longer measured has none"
+    );
+    clear_for_test();
+}
+
+/// Another UE's reports do not enter the median, and each UE holds at most
+/// [`MEDIAN_OF`].
+#[test]
+fn the_median_is_of_one_ue_2589() {
+    let _l = lock_for_test();
+    let cfg = Config {
+        rep_period_s: 60,
+        ..Config::default()
+    };
+    let of = |ue: &str, rt: u32| Sample {
+        supi: Some(ue.into()),
+        ..sample(rt, &[])
+    };
+    clear_for_test();
+    for rt in [3, 4, 3, 4, 3] {
+        keep(&cfg, of("imsi-001010000000471", rt));
+        keep(&cfg, of("imsi-001010000000472", rt + 40));
+    }
+    assert_eq!(current_sample(&cfg).map(|s| s.rt_ms), Some(43));
+    assert_eq!(REPORTS.lock().unwrap().len(), 2 * MEDIAN_OF);
+    clear_for_test();
+}
+
+/// Two reports: the larger one decides; a stale one takes no part.
+#[test]
+fn a_stale_report_leaves_the_median_2589() {
+    let _l = lock_for_test();
+    let cfg = Config {
+        rep_period_s: 1,
+        ..Config::default()
+    };
+    let mut old = sample(20, &[]);
+    old.at = Instant::now() - Duration::from_secs(4);
+    set_reports_for_test(vec![old, sample(3, &[]), sample(6, &[])]);
+    assert_eq!(current_sample(&cfg).map(|s| s.rt_ms), Some(6));
+    set_reports_for_test(vec![sample(6, &[]), sample(3, &[])]);
+    assert_eq!(current_sample(&cfg).map(|s| s.rt_ms), Some(6));
     clear_for_test();
 }
 

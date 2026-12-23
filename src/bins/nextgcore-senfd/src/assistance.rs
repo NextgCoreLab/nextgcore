@@ -188,9 +188,8 @@ impl TruthStore {
     }
 
     /// The truth nearest `t_ms` within ±[`TRUTH_MATCH_MS`], without
-    /// interpolation: the truth is whole metres at 1 Hz (the simulator rounds
-    /// its positions), so a value between samples would claim a precision the
-    /// truth does not have (plan §7.14). On a tie the earlier sample wins.
+    /// interpolation (plan §7.14): the alignment moves the estimate to the
+    /// sample instead. On a tie the earlier sample wins.
     ///
     /// The sample comes with its own time: the alignment
     /// ([`crate::alignment::align`]) shifts the estimate by the difference.

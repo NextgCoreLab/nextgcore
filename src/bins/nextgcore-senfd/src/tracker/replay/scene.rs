@@ -1,10 +1,11 @@
 //! A mirror of the gNB's S2b scene source (nextgsim#469 S2b), for one
 //! drone. The gNB never sees the UE's true position: it sees the RLS
-//! heartbeat's `SimCoord`, the position rounded to whole metres per axis.
+//! heartbeat's position, to the millimetre per axis (nextgcore#2582).
 //!
-//! - Each heartbeat delivers one Echo at its time, with that rounded position.
-//! - **Velocity** is `(newest − oldest) / Δt` over the last 5 Echoes. One
-//!   Echo alone gives no velocity, so its detections carry no Doppler.
+//! - Each heartbeat delivers one Echo at its time, with that position.
+//! - **Velocity** is `Δposition / Δt` from the latest Echo at least 500 ms
+//!   older than the newest, else from the oldest kept. One Echo alone gives no
+//!   velocity, so its detections carry no Doppler.
 //! - **At a report's time `tMs`,** the scene point is the last Echo's
 //!   position moved on at that velocity to `tMs`.
 //! - **A source with no Echo for 3 s is dropped:** the scene is empty.
@@ -16,12 +17,15 @@ use crate::tracker::linalg::V3;
 
 /// The Echoes a source keeps for its velocity.
 pub const VELOCITY_WINDOW: usize = 5;
+/// The least time between the two Echoes that make a velocity, if one that
+/// old is kept, ms.
+pub const MIN_VELOCITY_SPAN_MS: u64 = 500;
 /// A source with no Echo for this long is dropped, ms.
 pub const SOURCE_TIMEOUT_MS: u64 = 3_000;
 
-/// The UE's heartbeat position: each axis rounded to whole metres (i32).
+/// The UE's heartbeat position: each axis to the millimetre.
 pub fn sim_coord(p: &V3) -> V3 {
-    [p[0].round(), p[1].round(), p[2].round()]
+    p.map(|v| (v * 1000.0).round() / 1000.0)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,7 +43,13 @@ impl EchoSource {
 
     /// The velocity over the window, m/s; `None` with fewer than two Echoes.
     pub fn velocity(&self) -> Option<V3> {
-        let (&(t0, p0), &(t1, p1)) = (self.echoes.front()?, self.echoes.back()?);
+        let &(t1, p1) = self.echoes.back()?;
+        let &(t0, p0) = self
+            .echoes
+            .iter()
+            .rev()
+            .find(|(t, _)| t1.saturating_sub(*t) >= MIN_VELOCITY_SPAN_MS)
+            .or(self.echoes.front())?;
         if t1 <= t0 {
             return None;
         }

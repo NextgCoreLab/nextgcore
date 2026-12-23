@@ -19,7 +19,8 @@
 #   off                    no demo: block anywhere: no demo line, no EAS sidecar,
 #                          no she-lifecycle command.
 #
-# Act 2, three jobs in each step, a snapshot after each:
+# Act 2, ten jobs in each step, a snapshot after each; at least 95 % of the arm's
+# jobs are within the deadline (analyze.py's c_on_time):
 #   load   eas-local says it has no compute left (avlComp 1); the UE selects
 #          eas-regional, and in the lifecycle modes keeps that selection and
 #          subscribes to EAS availability.
@@ -106,10 +107,10 @@ d443b_main() {
     done
   }
   jobs_total() { local t; t="$(logs_of ue ue)"; grep -cE '\[demo:d443a-edge-budget\] JOB job=' <<<"${t}" || true; }
-  jobs_act() {   # three jobs, one after the other
+  jobs_act() {   # ten jobs, one after the other
     local n; n="$(jobs_total)"
-    ue_cli "she-offload job count=3 interval-ms=1000" >>"${S}/cli.txt"
-    wait_for 40 has_in ue ue '\[demo:d443a-edge-budget\] JOB job=' $((n + 3)) || bad "the UE did not finish three jobs ($1)"
+    ue_cli "she-offload job count=10 interval-ms=1000" >>"${S}/cli.txt"
+    wait_for 60 has_in ue ue '\[demo:d443a-edge-budget\] JOB job=' $((n + 10)) || bad "the UE did not finish ten jobs ($1)"
     snapshot "$1"
   }
 

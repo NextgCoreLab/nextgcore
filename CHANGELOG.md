@@ -274,6 +274,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
+  metres, which gave every sensing report of a second the same error, and the tracker's covariance
+  came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
+  millimetres, in the heartbeat and in `sim_truth_log`; the AF probe (`nsenf_af_probe`) reads
+  decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
+  decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
+  each pass.
 - **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
   that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
   digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision
@@ -2624,6 +2631,15 @@ zero C dependencies. Dual 5G-SA / 4G-EPS (5GS↔EPS interworking retained).
   is `true` unless configured; until now smfd accepted the rules and enforced none unless told to. A
   rule on the default QoS flow with a downlink MBR gets its DL PDRs and a QER; the PCF is told of a rule
   smfd cannot enforce (uplink parts are only logged). **To keep the old behaviour set it to `false`.**
+- **Demo D443A: eesd ranks on the median of the last three QOS_MON reports of the UE** (#2589), for the
+  N3 round trip and for each N6 delay. One noisy report could push a server over the deadline and
+  give a 404. A lasting change is taken up at its second report, one report period later than before.
+  Only with `d443a-edge-budget` on.
+- **Demos D443A and D443B judge the 15 ms deadline over the whole arm** (#2589): at least 95 % of the
+  jobs that should be on time are, and every late one is printed. Which server is selected, and that
+  the job ran there, stay strict per job; a job without an answer still fails. D443A's Act 1 runs 20
+  jobs and D443B's Act 2 ten per step, so that 95 % means something. D443B did not check the deadline
+  before, except for one job.
 - Documentation synced with the code (getting-started, docker/E2E, per-component gap docs, NF table).
 - Honesty pass: dropped "production-ready" framing; 6G/Rel-20 items are research prototypes.
 
