@@ -1,0 +1,29 @@
+# eesd's config for demo d443b-eas-lifecycle (nextgsim#472): D443A's ees.yaml
+# (a ConfigMap value is one string, so the file is whole; test-scenario.sh holds
+# it to D443A's but for this block) plus ees.eas_instantiation. The spool is
+# eesd's: it creates spool_dir 0700 in the emptyDir of patches/ees-spool.yaml.
+# wait_ms must equal the UE's eec.act1.wait_ms (ue-eec.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ees-config
+  namespace: nextg-demo
+data:
+  ees.yaml: |
+    logger:
+      level: info
+    ees:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+      edge_budget:
+        smf_uri: http://smf.nextg-system.svc.cluster.local:7777
+        deadline_ms: 15
+        rep_period_s: 2
+      eas_instantiation:
+        instantiable:
+          - eas_id: eas-ar
+            ac_ids: [ac-ar]
+        wait_ms: 15000
+        spool_dir: /run/d443b/spool

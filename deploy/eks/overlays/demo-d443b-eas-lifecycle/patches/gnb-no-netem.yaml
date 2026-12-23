@@ -1,0 +1,13 @@
+# D443A's Act 3 sidecar (tc netem on the gNB's egress) is not deployed here: no
+# node needs sch_netem for this demo (nextgsim#472).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: netem
+          $patch: delete

@@ -2,13 +2,17 @@
 # data network "dn". No Service, no port.
 #
 # Where they run: a second container of the upf pod (patches/upf-eas.yaml, not
-# privileged), each EAS in a network namespace of its own behind a bridge in the
-# UPF's namespace:
+# privileged), each EAS in a network namespace of its own at the end of a routed
+# veth pair whose UPF end is 10.60.0.1:
 #
-#     UE --GTP-U--> upfd --ogstun--> [UPF netns] eas-br 10.60.0.1/24
+#     UE --GTP-U--> upfd --ogstun--> [UPF netns] 10.60.0.1
 #                                        |-- veth --> [eas-local]    10.60.0.11
 #                                        |-- veth --> [eas-regional] 10.60.0.12
 #                                        `-- veth --> [eas-cloud]    10.60.0.13
+#
+# No bridge (an OpenShift node may not have the module, and a pod must not load
+# it) and no `ip netns exec` or `ip -n` (they mount /sys, which SELinux refuses a
+# container): a /32 route per EAS, and nsenter --net into its namespace.
 #
 # In each: nr-she-eas, as a uid of its own (eas-local 65531, eas-regional
 # 65532, eas-cloud 65533) with no capabilities (setpriv), with
@@ -32,8 +36,12 @@
 # For D443B (nextgsim#472), which overlays this one, the sidecar also has:
 #   - a `deferred` eighth column in an eases row: that EAS's namespace is built
 #     at boot, but only the watcher starts it ($D/start-<id>) and stops it
-#     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). D443A's rows have none, and
-#     without one the sidecar runs as before, with no watcher;
+#     ($D/stop-<id>: SIGUSR2, SIGTERM after 5 s). It keeps its CCA key and JWK
+#     across a stop, so a key the NRF already trusts serves its next start.
+#     D443A's rows have none, and without one the sidecar runs as before, with
+#     no watcher;
+#   - D443A_AC_IDS, lines `<eas_id> <acId>[ <acId>...]`: that EAS registers with
+#     these acIds. Unset (D443A), no EAS states any;
 #   - D443_NETEM=required|optional|relay (unset: required, D443A's fail-fast):
 #     the netem probe's answer is in $D/netem; with optional on a node without
 #     sch_netem the EASes come up without their emulated distance. relay (no
@@ -86,8 +94,13 @@ data:
     # point them at a scratch directory and stub certificates.
     D="${D443A_DIR:-/tmp/d443a}"; T="${D443A_TMP:-/tmp}"; C="${D443A_CERTS:-/etc/nextgcore/certs}"
     say() { echo "$(date -u +%FT%TZ) [d443a-sidecar] $*"; }
-    # A restarted container finds the pod's network namespace as it left it.
-    if ip link show eas-br >/dev/null 2>&1; then
+    in_ns() { ns="$1"; shift; nsenter --net="/var/run/netns/$ns" "$@"; }
+    # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
+    # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
+    masq() { iptables -t nat "$1" POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE; }
+    # A restarted container finds the pod's iptables as it left them; the rule is
+    # the first thing of dn that the sidecar makes.
+    if masq -C >/dev/null 2>&1; then
       say "FATAL: dn already exists (this container restarted); the pod must be recreated"
       exec sleep infinity
     fi
@@ -136,6 +149,16 @@ data:
     done <<EASES
     ${D443A_EASES}
     EASES
+    # D443A_AC_IDS (unset for D443A): the acIds each named EAS registers with.
+    while read -r id acs; do
+      [ -n "$id" ] || continue
+      case "$id$acs" in
+        *[!A-Za-z0-9\ ._-]*) say "FATAL: D443A_AC_IDS $id: a character outside [A-Za-z0-9 ._-]"; exit 1 ;;
+      esac
+      [ -n "$acs" ] || { say "FATAL: D443A_AC_IDS $id: no acId"; exit 1; }
+    done <<ACIDS
+    ${D443A_AC_IDS:-}
+    ACIDS
     mkdir -p "$D"
     # $D: configs and pids, readable by every EAS uid. Each EAS makes its own
     # key and JWK directories as itself (below): no chown, the sidecar has no
@@ -185,13 +208,13 @@ data:
     # way, so the round trip and upfd's STAMP one-way value match netem's one-way
     # distance. It runs as the EAS's uid + 100 with no capabilities, like the EAS;
     # its control socket is loopback in that namespace only (scenario.sh's Act 2
-    # reaches it with ip netns exec). src_map=loopback24: the EAS sees a client
+    # reaches it with nsenter --net). src_map=loopback24: the EAS sees a client
     # a.b.c.d as 127.b.c.d, which analyze.py maps back only on that route line.
     # Its own lines also go to $D/<id>-relay.log, read back below.
     start_relay() {
       ru=$(($4 + 100)); h=$(($3 / 2))
       [ $(($3 % 2)) -eq 0 ] || h="$h.5"
-      ( ip netns exec "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
+      ( in_ns "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
           nr-delay-relay \
           --route "name=$1-stamp,proto=udp,listen=$2:$STAMP_PORT,target=127.0.0.1:$STAMP_PORT,delay_ms=$h,jitter_ms=$JITTER" \
           --route "name=$1-job,proto=udp,listen=$2:$JOB_PORT,target=127.0.0.1:$JOB_PORT,delay_ms=$h,jitter_ms=$JITTER" \
@@ -200,36 +223,33 @@ data:
         echo "$1" >>"$D/relay-exited"
         say "$1: nr-delay-relay exited" ) &
     }
-    # dn: a bridge in the UPF's namespace, one namespace per EAS.
-    ip link add eas-br type bridge
-    ip addr add 10.60.0.1/24 dev eas-br
-    ip link set eas-br up
+    # dn: one namespace per EAS, each at the end of a routed veth pair.
+    masq -A
     while read -r id ip mr av nf dist uid when; do
       [ -n "$id" ] || continue
-      ns="${id}"
-      ip netns add "$ns"
-      ip link add "${id#eas-}-up" type veth peer name eth0 netns "$ns"
-      ip link set "${id#eas-}-up" master eas-br up
-      ip -n "$ns" addr add "$ip/24" dev eth0
-      ip -n "$ns" link set lo up
-      ip -n "$ns" link set eth0 up
-      ip -n "$ns" route add default via 10.60.0.1
+      ip netns add "$id"
+      ip link add "${id#eas-}-up" type veth peer name eth0 netns "$id"
+      ip addr add 10.60.0.1/32 dev "${id#eas-}-up"
+      ip link set "${id#eas-}-up" up
+      ip route add "$ip/32" dev "${id#eas-}-up" src 10.60.0.1
+      in_ns "$id" ip addr add "$ip/32" dev eth0
+      in_ns "$id" ip link set lo up
+      in_ns "$id" ip link set eth0 up
+      in_ns "$id" ip route add 10.60.0.1 dev eth0 scope link
+      in_ns "$id" ip route add default via 10.60.0.1
       if [ "$netem" = present ]; then
         # The emulated distance (labelled): scenario.sh changes it for Act 2.
-        ip netns exec "$ns" tc qdisc add dev eth0 root netem delay "${dist}ms"
-        say "$id: namespace $ns, $ip/24 via eas-br, netem ${dist} ms toward the UPF"
+        in_ns "$id" tc qdisc add dev eth0 root netem delay "${dist}ms"
+        say "$id: namespace $id, $ip via 10.60.0.1, netem ${dist} ms toward the UPF"
       elif [ "$netem" = relay ]; then
         start_relay "$id" "$ip" "$dist" "$uid"
-        say "$id: namespace $ns, $ip/24 via eas-br, nr-delay-relay for its ${dist} ms distance (uid $((uid + 100)))"
+        say "$id: namespace $id, $ip via 10.60.0.1, nr-delay-relay for its ${dist} ms distance (uid $((uid + 100)))"
       else
-        say "$id: namespace $ns, $ip/24 via eas-br, no netem (its ${dist} ms distance not emulated)"
+        say "$id: namespace $id, $ip via 10.60.0.1, no netem (its ${dist} ms distance not emulated)"
       fi
     done <<EASES
     ${D443A_EASES}
     EASES
-    # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
-    # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
-    iptables -t nat -A POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE
     # relay: every relay's two route lines, within D443A_RELAY_WAIT_S (10 s), each
     # read back into one line here. $D/netem says `relay` only when all were seen,
     # else `relay-failed <ids>`: the arms that need a delay are then refused, never
@@ -270,12 +290,23 @@ data:
     # Under relay it binds 127.0.0.1 (bind_address) behind its relay, and its
     # address (the endPt it registers) stays <ip>.
     eas_pids=""
+    is_deferred() { case " $deferred " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+    # Whether $1 is a directory (no link) of uid $2 with exactly the mode string $3.
+    own_dir() {
+      l="$(ls -ldn "$1" 2>/dev/null)" || return 1
+      # shellcheck disable=SC2086  # the listing's fields
+      set -- "$2" "$3" $l
+      case "$3" in "$2"*) ;; *) return 1 ;; esac
+      [ "$5" = "$1" ]
+    }
     start_eas() {
       id=$1; ip=$2; mr=$3; av=$4; nf=$5; uid=$6; args=$7
       cfg="$D/$id.yaml"
       { printf '%s\n' "${D443A_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
         printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
         [ "$netem" != relay ] || printf 'bind_address: 127.0.0.1\n'
+        acs="$(printf '%s\n' "${D443A_AC_IDS:-}" | sed -n "s/^$id  *//p" | sed 's/  */, /g')"
+        [ -z "$acs" ] || printf 'ac_ids: [%s]\n' "$acs"
       } >"$cfg"
       chmod 0644 "$cfg"
       say "$id: starting nr-she-eas -c $cfg $args"
@@ -287,10 +318,18 @@ data:
       # uid cannot read the key (--clear-groups), so this shell opens it and the
       # EAS copies it from stdin into a 0700 directory it made itself, as it does
       # its CCA key; no other EAS uid can read it there.
+      # A deferred EAS that ran before finds its key and JWK directories: they are
+      # used again only if they are still its own uid's, with the modes it set.
       c="$C/$id"
-      ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
+      mk="mkdir -m 0700 $T/d443a-key-$id && mkdir -m 0755 $T/d443a-jwk-$id"
+      if is_deferred "$id" && own_dir "$T/d443a-key-$id" "$uid" drwx------ \
+          && own_dir "$T/d443a-jwk-$id" "$uid" drwxr-xr-x; then
+        mk=true
+        say "$id: its CCA key of an earlier start is kept"
+      fi
+      ( sh -c "echo \$\$ >$D/$id.pid; exec nsenter --net=/var/run/netns/$id setpriv --reuid=$uid --regid=$uid \
           --clear-groups --inh-caps=-all --no-new-privs \
-          sh -c 'mkdir -m 0700 $T/d443a-key-$id && mkdir -m 0755 $T/d443a-jwk-$id \
+          sh -c '$mk \
             && mkdir -m 0700 $T/d443a-tls-$id && cat >$T/d443a-tls-$id/$id.key \
             && NEXTGCORE_NRF_TLS_CA=$c/ca.crt NEXTGCORE_NRF_TLS_CLIENT_CERT=$c/$id.crt \
                NEXTGCORE_NRF_TLS_CLIENT_KEY=$T/d443a-tls-$id/$id.key exec nr-she-eas -c $cfg $args'" \
@@ -341,11 +380,15 @@ data:
     }
     # What an earlier run of EAS $1 (uid $2) left: its pid file and the key, JWK and
     # TLS directories it made as itself (only its uid may remove them from the
-    # sticky $T). Its next start makes them anew.
+    # sticky $T). Its next start makes them anew; a deferred EAS keeps its CCA key
+    # and JWK, so it can register within the EES's wait on a key the NRF trusts.
     forget() {
       rm -f "$D/$1.pid"
-      as_uid "$2" rm -rf "$T/d443a-key-$1" "$T/d443a-jwk-$1" "$T/d443a-tls-$1" \
-        || say "$1: could not remove its key, JWK and TLS directories; its next start will refuse"
+      set -- "$1" "$2" "$T/d443a-tls-$1"
+      is_deferred "$1" || set -- "$@" "$T/d443a-key-$1" "$T/d443a-jwk-$1"
+      id=$1; u=$2; shift 2
+      as_uid "$u" rm -rf "$@" \
+        || say "$id: could not remove its directories ($*); its next start will refuse"
     }
     stop_eas() {  # id uid
       if ! p="$(pid_of "$1")"; then

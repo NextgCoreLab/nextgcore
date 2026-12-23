@@ -134,6 +134,20 @@ is "the optional hooks are no-ops by default; the data plane keeps its pin; no D
   '[[ ${rc} == 0 ]] && grep -qx "noop-ok placement=keep suffix=" "${T}/out"'
 load 5g kind
 is "kind: the same defaults, and the DRY_RUN suffix .kind" '[[ ${rc} == 0 ]] && grep -qx "noop-ok placement=keep suffix=.kind" "${T}/out"'
+
+# platform_exec: a stub kubectl prints its arguments, one per line.
+PROBE='kubectl() { printf "[%s]" "$@"; echo; cat; }; echo leaked | platform_exec ees ees -- sh -c "a b" x'
+load demo kind
+is "platform_exec: kubectl exec in the profile's namespace, the container named, the words kept, no stdin" \
+  '[[ ${rc} == 0 ]] && grep -qxF "[-n][nextg-demo][exec][deploy/ees][-c][ees][--][sh][-c][a b][x]" "${T}/out" && ! grep -q leaked "${T}/out"'
+load demo openshift OPENSHIFT_PROJECT=proj-a
+is "platform_exec: on openshift, in the given project" \
+  '[[ ${rc} == 0 ]] && grep -qF "[-n][proj-a][exec][deploy/ees][-c][ees][--]" "${T}/out"'
+for args in 'ees ees sh -c x' 'ees ees --' 'ees "" -- id' 'ees -- id now'; do
+  PROBE='kubectl() { echo called; }; platform_exec '"${args}"
+  load demo kind
+  is "platform_exec ${args}: refused, nothing run" '[[ ${rc} == 2 ]] && grep -q "^usage: platform_exec " "${T}/out" && ! grep -q called "${T}/out"'
+done
 PROBE='platform_postrender x'
 load 5g extra
 is "a platform's own optional hook runs" '[[ ${rc} == 0 ]] && grep -qx extra-postrender "${T}/out"'

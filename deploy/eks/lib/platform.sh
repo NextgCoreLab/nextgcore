@@ -42,6 +42,11 @@
 #                             drops it)
 #   platform_summary          after the profile's profile_summary: what the
 #                             platform adds to the end-of-run summary
+#   platform_exec <deployment> <container> -- <command...>
+#                             not called by deploy-eks.sh: a demo's scripts run
+#                             a command in a container of the deploy with it.
+#                             Default: kubectl exec in PROFILE_NAMESPACE, stdin
+#                             not passed
 NEXTG_PLATFORM_REQUIRED_HOOKS="platform_preflight platform_namespace"
 NEXTG_PLATFORM_KNOBS="REGISTRY REPO_PREFIX EPHEMERAL_STORAGE"
 
@@ -80,6 +85,14 @@ nextg_load_platform() {
   platform_dataplane_placement() { echo keep; }
   # shellcheck disable=SC2317,SC2329
   platform_summary() { :; }
+  # shellcheck disable=SC2317,SC2329
+  platform_exec() {
+    if [[ $# -lt 4 || "$3" != -- || -z "$1" || -z "$2" ]]; then
+      printf 'usage: platform_exec <deployment> <container> -- <command...>\n' >&2
+      return 2
+    fi
+    kubectl -n "${PROFILE_NAMESPACE:?}" exec "deploy/$1" -c "$2" -- "${@:4}" </dev/null
+  }
   PLATFORM_DRYRUN_SUFFIX=""
 
   # shellcheck source=/dev/null
