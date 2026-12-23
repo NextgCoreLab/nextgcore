@@ -197,7 +197,7 @@ fn every_declared_mode_parses_and_only_control_does_not_trigger() {
     assert!(Mode::parse("sub").unwrap_err().contains("unknown mode"));
 }
 
-/// The team lead's test: discovery offers 0x1|0x8 with the demo active in
+/// Discovery offers 0x1|0x8 with the demo active in
 /// mode lifecycle, and 0x1 otherwise; the other APIs' negotiation never moves.
 #[test]
 fn discovery_negotiates_edge_app_2_only_with_the_demo_in_lifecycle() {
@@ -776,7 +776,7 @@ async fn a_subscription_joins_a_trigger_in_progress() {
     assert!(spool_files(&dir).is_empty());
 }
 
-/// The team lead's injected race: the EAS registers (and its notification
+/// An injected race: the EAS registers (and its notification
 /// takes the pending entry) between the lookup and the trigger. Nothing is
 /// written, and the subscription ends `ready` exactly once.
 #[tokio::test]
