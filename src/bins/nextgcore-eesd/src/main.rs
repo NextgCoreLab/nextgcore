@@ -4790,7 +4790,7 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
-    /// nextgsim#472 P2a (team lead): with the d443b demo off, a discovery
+    /// nextgsim#472 P2a: with the d443b demo off, a discovery
     /// hit's body is byte-for-byte what main sent, the serialisation of main's
     /// `EasDiscoveryResp` (`discoveredEas`, then `suppFeat` when asked, nothing
     /// else), `suppFeat` stays at 0x1 and `easIntTrigSup` changes nothing; a
@@ -4925,7 +4925,7 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
-    /// nextgsim#472 P2b (team lead): with the d443b demo off, `easIntTrigSup`
+    /// nextgsim#472 P2b: with the d443b demo off, `easIntTrigSup`
     /// on a discovery subscription is read and never written. The 201 and GET
     /// bodies of a subscription carrying it equal those of the same
     /// subscription without it (but for the minted `subscriptionId` and
