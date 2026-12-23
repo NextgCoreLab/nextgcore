@@ -36926,7 +36926,10 @@ mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _ambient = crate::context::AmbientRestore::new(&_state);
         let _seeded = crate::context::SeededState::track();
-        assert!(!pcc_sdf::enabled(), "off until start-up reads the configuration");
+        assert!(
+            !pcc_sdf::enabled(),
+            "off until start-up reads the configuration"
+        );
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
         let (body, reference) =
