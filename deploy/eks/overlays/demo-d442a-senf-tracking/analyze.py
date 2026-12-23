@@ -51,7 +51,7 @@ Honest (the demo on):
                    set up twice (setups >= 2), its last failure is recovered,
                    and every failure it logged after its first setup lies
                    from senfd's first-life end (`Received shutdown signal`,
-                   else that life's last line) to its setup after it.
+                   else 5 s before restart_ms) to its setup after it.
 story (honest, no variant), after the scored logs are captured:
   east_withdrawn   `isac-config disable` on gnb-east: its log shows
                    `SEN2 withdrawn sene=east (isac-config disable)`, and its
@@ -158,6 +158,9 @@ NO_TRACK_STATE = "SENF started with no track state"
 START_MODE = re.compile(r"SENF started with no track state mode=(\w+)")
 # senfd's SIGTERM line (main.rs setup_signal_handlers).
 SHUTDOWN = "Received shutdown signal"
+# How far the harness's clock (run.json's restart_ms) may be ahead of the
+# cluster's.
+CLOCK_ALLOWANCE_MS = 5_000
 
 
 def jsonl(path):
@@ -421,17 +424,21 @@ def recovered(log, sene):
     return last_fail < last_rec
 
 
-def first_life_end(senf_log):
-    """The stamp where senfd's first life ended, in senf.log (both lives, the
-    first first): its `Received shutdown signal` line, else (a crash) its last
-    stamped line before the second start line; None without a second life."""
+def first_life_end(senf_log, restart_ms):
+    """When senfd's first life ended, for senf.log (both lives, the first
+    first): its `Received shutdown signal` line, else (a crash; mode-switch,
+    which saves the first life's log before it deletes the pod) when
+    scenario.sh asked for the restart, less the clock allowance; None without
+    a second life or either time. A last-line guess would read the second
+    life: senfd logs five lines before its start line (#2584)."""
     lines = stamped(ANSI.sub("", senf_log))
     starts = [i for i, (_, t) in enumerate(lines) if NO_TRACK_STATE in t]
     if len(starts) < 2:
         return None
-    life = lines[:starts[1]]
-    sig = [ms for ms, t in life if SHUTDOWN in t]
-    return sig[-1] if sig else (life[-1][0] if life else None)
+    sig = [ms for ms, t in lines[:starts[1]] if SHUTDOWN in t]
+    if sig:
+        return sig[-1]
+    return restart_ms - CLOCK_ALLOWANCE_MS if isinstance(restart_ms, int) else None
 
 
 def restart_spell(log, sene, senf_end):
@@ -459,7 +466,7 @@ def restart_spell(log, sene, senf_end):
 
 def gnb_sen2_status(r):
     restart = getattr(r, "variant", "none") in RESTARTS
-    senf_end = first_life_end(r.senf_log) if restart else None
+    senf_end = first_life_end(r.senf_log, r.facts.get("restart_ms")) if restart else None
     out, ok = [], True
     for g in ("west", "east"):
         s = sen2_status(text(r.d / f"sen2-status-{g}.txt"))

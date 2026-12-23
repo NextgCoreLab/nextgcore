@@ -257,12 +257,33 @@ def restored(*apps):
          "config_restored": True}) + "\n" for a in apps)}
 
 
+# What a new senfd pod on per-sene logs before its start line (OpenShift,
+# 2026-12-23, #2584).
+SWITCH_BANNER = (
+    "INFO  nextgcore_senfd] NextGCore SENF v0.1.0",
+    "INFO  nextgcore_senfd] Sensing Function (TS 23.137); SEN2 is a non-normative stand-in",
+    "WARN  nextgcore_demo] DEMO MODE ACTIVE: d442a-senf-tracking=per-sene",
+    "INFO  nextgcore_senfd] Nsenf: 1 AF(s) authorised",
+    "WARN  nextgcore_senfd] Tracking: mode PerSene (a demo arm, not the story)",
+)
+
+
+def without_shutdown(log):
+    return "".join(l for l in log.splitlines(True)
+                   if "Received shutdown signal" not in l and "SENF shutdown complete" not in l)
+
+
 def switched(f):
     """mode-switch on senf-restart's run: the second life is a new pod's,
-    started PerSene."""
+    started PerSene. The first life's log was saved before its pod was
+    deleted, so it has no shutdown line; the new pod's opens with the lines
+    senfd logs before its start line (SWITCH_BANNER)."""
     second = real_line(f["senf_log"], RESTART_AT)
     assert "mode=Honest" in second, second
-    f["senf_log"] = f["senf_log"].replace(second, second.replace("mode=Honest", "mode=PerSene"))
+    stamp = second[:len("2026-12-22T09:19:50.248")]
+    banner = "".join(f"{stamp}000000Z [{stamp}Z {t}\n" for t in SWITCH_BANNER)
+    f["senf_log"] = without_shutdown(f["senf_log"]).replace(
+        second, banner + second.replace("mode=Honest", "mode=PerSene"))
     f["facts"].update(senf_restart_count=0, senf_pods=["senf-7c9d4b-x2kq8", "senf-7c9d4b-m4tz6"])
     f["files"] = restored("senf")
     return f
@@ -595,6 +616,12 @@ def failure_before_restart(f):
     gnb_fails_at(f, "west", "2026-12-22T09:19:30")
 
 
+def failure_just_before_restart(f):
+    # 2.6 s before the SIGTERM: inside restart_ms's clock allowance, but the
+    # shutdown line says when the first life ended
+    gnb_fails_at(f, "west", "2026-12-22T09:19:47")
+
+
 def no_recovery(f):
     f["gnb_log"]["west"] = "".join(l for l in f["gnb_log"]["west"].splitlines(True)
                                    if not (RESETUP_AT in l and "SEN2 recovered" in l))
@@ -605,16 +632,13 @@ def one_setup(f):
 
 
 def no_sigterm_line(f):
-    # a crash: no SIGTERM or shutdown line; the first life ends at its last
-    # line, before the refusals
-    f["senf_log"] = "".join(l for l in f["senf_log"].splitlines(True)
-                            if "Received shutdown signal" not in l and "SENF shutdown complete" not in l)
+    # a crash: no SIGTERM or shutdown line; the first life ends at restart_ms
+    f["senf_log"] = without_shutdown(f["senf_log"])
 
 
 def crash_quiet_first_life(f):
     # a crash, and a first life that logged nothing after its start (moved to
-    # 01:09:02): its end falls before the gNBs' first setups (01:13:01), so
-    # the setup that closes the restart is the gNB's second, not its first
+    # 01:09:02): the first life still ends at restart_ms, not at that line
     out = []
     for l in f["senf_log"].splitlines(True):
         if "Received shutdown signal" in l or "SENF shutdown complete" in l:
@@ -913,6 +937,7 @@ CONTROLS = [
     ("senf-restart", no_capture, "sen2_capture"),
     ("senf-restart", failure_after_resetup, "gnb_sen2_status"),
     ("senf-restart", failure_before_restart, "gnb_sen2_status"),
+    ("senf-restart", failure_just_before_restart, "gnb_sen2_status"),
     ("senf-restart", no_recovery, "gnb_sen2_status"),
     ("senf-restart", one_setup, "gnb_sen2_status"),
     ("senf-restart", no_sigterm_line, None),
@@ -933,6 +958,8 @@ CONTROLS = [
     ("mode-switch", reports_one_life, "sp_period"),
     ("mode-switch", east_not_set_up_again, "sen2_set_up_again"),
     ("mode-switch", one_setup, "gnb_sen2_status"),
+    ("mode-switch", failure_before_restart, "gnb_sen2_status"),
+    ("mode-switch", failure_after_resetup, "gnb_sen2_status"),
     # no-senf
     ("no-senf", west_set_up, "gnb_setups_failed"),
     ("no-senf", east_reported, "gnb_setups_failed"),
