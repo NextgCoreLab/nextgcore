@@ -2639,6 +2639,10 @@ zero C dependencies. Dual 5G-SA / 4G-EPS (5GS↔EPS interworking retained).
   serialized on a per-crate test guard (nsacfd, udmd, ausfd).
 
 ### Changed
+- **smfd enforces the PCF's PCC rules at the UPF by default** (#2507). `smf.policy.pcc_sdf_enforcement`
+  is `true` unless configured; until now smfd accepted the rules and enforced none unless told to. A
+  rule on the default QoS flow with a downlink MBR gets its DL PDRs and a QER; the PCF is told of a rule
+  smfd cannot enforce (uplink parts are only logged). **To keep the old behaviour set it to `false`.**
 - **Demo D443A: eesd ranks on the median of the last three QOS_MON reports of the UE** (#2589), for the
   N3 round trip and for each N6 delay. One noisy report could push a server over the deadline and
   give a 404. A lasting change is taken up at its second report, one report period later than before.
