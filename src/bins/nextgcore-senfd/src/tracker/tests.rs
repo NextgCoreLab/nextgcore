@@ -1001,7 +1001,7 @@ fn a_track_confirmed_on_its_first_detection_lists_that_detection() {
 /// within one.
 #[test]
 fn trackers_sharing_object_ids_never_give_the_same_id() {
-    let ids = object_ids();
+    let ids = object_ids_from(0);
     let cfg = TrackerConfig {
         confirm_hits: 1,
         confirm_window: 1,

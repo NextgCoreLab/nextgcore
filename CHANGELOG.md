@@ -156,8 +156,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   refused 400).
 - **senfd says it starts with no track state** (#2519, part of NextgCoreLab/nextgsim#469). Once
   tracking is set up, senfd logs one INFO line, `SENF started with no track state mode=<mode>
-  origin=<set|none>`: a restart drops every track and Object Ids start afresh. Demo D442A's
+  origin=<set|none>`: a restart drops every track, and its Object Ids are new (#2548). Demo D442A's
   `senf-restart` arm looks for this line after it restarts senf.
+- **senfd: Object Ids are not reused after a restart** (#2548). They counted from 1 at every start,
+  so an AF or a gNB that outlived senfd could take a new track for an old one. They now count from
+  senfd's start time in microseconds, for example `1797595200000001`. The wire form is unchanged:
+  a decimal string, at least 1, below 2^53. Nothing is stored.
 - **senfd: S-P reports validated against the AF's truth** (#2438, part C5b2c of
   NextgCoreLab/nextgsim#469; demo `d442a-senf-tracking` builds only). Each S-P report of a
   subscription holding assistance truth is an epoch. It waits until the AF's truth covers it

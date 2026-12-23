@@ -52,7 +52,7 @@ use rand_chacha03::ChaCha8Rng;
 use super::linalg::V3;
 use super::reorder::{ReorderBuffer, ReorderStats};
 use super::truth::ReportedEpoch;
-use super::{ObjectEstimate, Report, SenE, TrackerConfig, TrackerStats};
+use super::{object_ids_from, ObjectEstimate, Report, SenE, TrackerConfig, TrackerStats};
 use crate::geo::GeoOrigin;
 use crate::tracking::{reported, Trackers, TrackingMode};
 use scene::{sim_coord, EchoSource};
@@ -219,7 +219,7 @@ pub fn run(cfg: &ReplayConfig, seed: u64) -> ReplayResult {
     let mut seqs = vec![0u64; cfg.senes.len()];
     let mut in_flight: Vec<(u64, Report)> = Vec::new();
     let mut buf = ReorderBuffer::new();
-    let mut tracker = Trackers::new(cfg.tracker, cfg.tracking);
+    let mut tracker = Trackers::new(cfg.tracker, cfg.tracking, object_ids_from(0));
     let mut epochs = Vec::new();
     let mut report_kinds: HashMap<(usize, u64), Vec<Kind>> = HashMap::new();
     let mut updates = Vec::new();
