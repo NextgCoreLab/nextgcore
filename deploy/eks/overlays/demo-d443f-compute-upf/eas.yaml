@@ -1,9 +1,14 @@
 # The EAS sidecars of demo d443f-compute-upf (nextgsim#476): one per UPF pod,
-# each in a network namespace of its own behind a bridge in that UPF's
-# namespace. No Service, no port.
+# each in a network namespace of its own at the end of a routed veth pair whose
+# UPF end is the dn's .1. No Service, no port.
 #
-#     UE --GTP-U--> upfd A --ogstun--> [upf pod]   eas-br 10.61.0.1/24 -- [eas-a] 10.61.0.11
-#     UE --GTP-U--> upfd B --ogstun--> [upf-b pod] eas-br 10.62.0.1/24 -- [eas-b] 10.62.0.11
+#     UE --GTP-U--> upfd A --ogstun--> [upf pod]   10.61.0.1 -- veth --> [eas-a] 10.61.0.11
+#     UE --GTP-U--> upfd B --ogstun--> [upf-b pod] 10.62.0.1 -- veth --> [eas-b] 10.62.0.11
+#
+# No bridge (an OpenShift node may not have the module, and a pod must not load
+# it) and no `ip netns exec` or `ip -n` (they mount /sys, which SELinux refuses a
+# container): a /32 route to the EAS, and nsenter --net into its namespace, the
+# same on every platform (as demo-d443a-edge-budget/eas.yaml).
 #
 # In each: nr-she-eas, as its own uid (eas-a 65531, eas-b 65532) with no
 # capabilities (setpriv), with
@@ -33,6 +38,7 @@
 # One max_resp_time_ms for both (the compose stack's eas.yaml.in), so D443A's
 # `static` ranking cannot prefer one. The IDs are the eas-a / eas-b rows of
 # docker/rust/certs/nf-identities.txt (Secrets nf-tls-eas-a / -b).
+# test-sidecar.sh runs the sidecar against stubs (no netns, no cluster).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -61,8 +67,9 @@ data:
     check_interval_s: 2
   sidecar.sh: |
     set -eu
-    # Overridable only so a self-test can point them at a scratch directory.
+    # Overridable only so test-sidecar.sh can point them at a scratch directory.
     D="${D443F_DIR:-/tmp/d443f}"; T="${D443F_TMP:-/tmp}"; L="${D443F_LOAD_DIR:-/run/d443f}"
+    c="${D443F_CERTS:-/etc/nextgcore/certs}"
     say() { echo "$(date -u +%FT%TZ) [d443f-sidecar] $*"; }
     # shellcheck disable=SC2086  # the line is a word list
     set -- ${D443F_EAS_LINE:-}
@@ -71,8 +78,13 @@ data:
       exec sleep infinity
     fi
     id="$1"; ip="$2"; net="$3"; mr="$4"; av="$5"; nf="$6"; uid="$7"
-    # A restarted container finds the pod's network namespace as it left it.
-    if ip link show eas-br >/dev/null 2>&1; then
+    in_ns() { nsenter --net="/var/run/netns/$id" "$@"; }
+    # The EAS's own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
+    # UE traffic into the dn is not touched (upfd excludes it from its NAT).
+    masq() { iptables -t nat "$1" POSTROUTING -s "$net.0/24" ! -d "$net.0/24" -j MASQUERADE; }
+    # A restarted container finds the pod's iptables as it left them; the rule is
+    # the first thing of the dn that the sidecar makes.
+    if masq -C >/dev/null 2>&1; then
       say "FATAL: the dn already exists (this container restarted); the pod must be recreated"
       exec sleep infinity
     fi
@@ -80,21 +92,20 @@ data:
     # $D: the config and pid, readable by the EAS uid. The EAS makes its own key,
     # JWK and load directories as itself (below): no chown, no CHOWN.
     chmod 0755 "$D"
-    # The dn: a bridge in the UPF's namespace, the EAS in a namespace of its own.
-    ip link add eas-br type bridge
-    ip addr add "$net.1/24" dev eas-br
-    ip link set eas-br up
+    # The dn: the EAS in a namespace of its own, at the end of a routed veth pair.
+    up="${id#eas-}-up"
+    masq -A
     ip netns add "$id"
-    ip link add "${id#eas-}-up" type veth peer name eth0 netns "$id"
-    ip link set "${id#eas-}-up" master eas-br up
-    ip -n "$id" addr add "$ip/24" dev eth0
-    ip -n "$id" link set lo up
-    ip -n "$id" link set eth0 up
-    ip -n "$id" route add default via "$net.1"
-    say "$id: namespace $id, $ip/24 via eas-br ($net.0/24)"
-    # The EAS's own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
-    # UE traffic into the dn is not touched (upfd excludes it from its NAT).
-    iptables -t nat -A POSTROUTING -s "$net.0/24" ! -d "$net.0/24" -j MASQUERADE
+    ip link add "$up" type veth peer name eth0 netns "$id"
+    ip addr add "$net.1/32" dev "$up"
+    ip link set "$up" up
+    ip route add "$ip/32" dev "$up" src "$net.1"
+    in_ns ip addr add "$ip/32" dev eth0
+    in_ns ip link set lo up
+    in_ns ip link set eth0 up
+    in_ns ip route add "$net.1" dev eth0 scope link
+    in_ns ip route add default via "$net.1"
+    say "$id: namespace $id, $ip via $net.1 (routed veth $up)"
     touch "$D/ready"
     say "dn ready; waiting for $D/start"
     while [ ! -e "$D/start" ]; do sleep 1; done
@@ -119,8 +130,7 @@ data:
     # uid cannot read the key (--clear-groups), so this shell opens it and the EAS
     # copies it from stdin into its 0700 TLS directory, which its
     # NEXTGCORE_NRF_TLS_CLIENT_KEY then names (the container's names $c's).
-    c=/etc/nextgcore/certs
-    ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
+    ( sh -c "echo \$\$ >$D/$id.pid; exec nsenter --net=/var/run/netns/$id setpriv --reuid=$uid --regid=$uid \
         --clear-groups --inh-caps=-all --no-new-privs \
         sh -c 'mkdir -m 0700 $T/d443f-key-$id && mkdir -m 0755 $T/d443f-jwk-$id \
           && mkdir -m 0755 $L/eas && mkdir -m 0700 $T/d443f-tls-$id \

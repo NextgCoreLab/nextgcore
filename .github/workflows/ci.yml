@@ -1083,6 +1083,9 @@ jobs:
           (cd deploy/eks/lib && python3 -m unittest -v test_openshift_postrender)
           python3 deploy/eks/lib/openshift_quota.py --self-test
           deploy/eks/platforms/openshift/test-render.sh
+          # #2588: no overlay uses a bridge, `ip netns exec` or `ip -n`, which an
+          # OpenShift node refuses a container.
+          (cd deploy/eks/lib && python3 -m unittest -v test_overlay_netns)
           deploy/eks/lib/test-rollout-wait.sh
           # #2343: deploy-eks.sh asks aws for nothing unless the registry is
           # ECR, so a kind deploy needs no aws CLI or AWS credentials.

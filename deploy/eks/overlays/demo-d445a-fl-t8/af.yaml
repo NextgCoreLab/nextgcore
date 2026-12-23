@@ -2,12 +2,16 @@
 # (nextgsim#480) and its N6 data network "fl-dn". No Service, no port.
 #
 # Where it runs: a second container of the upf pod (patches/upf-af.yaml, not
-# privileged; nr-fl-server runs as nobody), in a network namespace of its own, fl-dn, joined to the UPF's namespace by a veth
-# pair:
+# privileged; nr-fl-server runs as nobody), in a network namespace of its own,
+# fl-dn, joined to the UPF's namespace by a veth pair:
 #
 #     UE --GTP-U--> upfd --ogstun--> [UPF netns] fl-up 10.46.0.1/24
 #                                        |  veth
 #                                    [fl-dn netns] fl-af 10.46.0.10/24  <- nr-fl-server
+#
+# No `ip netns exec` or `ip -n`: they mount /sys, which SELinux refuses a
+# container on OpenShift. The sidecar enters fl-dn with nsenter --net, the same on
+# every platform.
 #
 # So FL traffic really is routed out of the UPF onto a DN: it leaves through
 # POSTROUTING, where the wrapper's MASQUERADE for 10.45.0.0/16 applies, and
@@ -30,6 +34,7 @@
 # pod's volume list.
 #
 # The demo: block is merged into af.yaml at render time (toggles.yaml).
+# test-sidecar.sh runs the sidecar against stubs (no netns, no cluster).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -62,7 +67,9 @@ data:
     set -eu
     say() { echo "[d445a-sidecar] $*"; }
     : "${POD_IP:?}"
-    D=/tmp/d445a
+    # Overridable only so test-sidecar.sh can point them at a scratch directory.
+    D="${D445A_DIR:-/tmp/d445a}"; C="${D445A_CERTS:-/etc/nextgcore/certs}"
+    in_dn() { nsenter --net=/var/run/netns/fl-dn "$@"; }
     mkdir -p "$D/cca"
     chmod 700 "$D" "$D/cca"
     # upfd's wrapper creates ogstun and the MASQUERADE; wait for both.
@@ -79,10 +86,10 @@ data:
     ip link add fl-up type veth peer name fl-af netns fl-dn
     ip addr add 10.46.0.1/24 dev fl-up
     ip link set fl-up up
-    ip -n fl-dn addr add 10.46.0.10/24 dev fl-af
-    ip -n fl-dn link set lo up
-    ip -n fl-dn link set fl-af up
-    ip -n fl-dn route add default via 10.46.0.1
+    in_dn ip addr add 10.46.0.10/24 dev fl-af
+    in_dn ip link set lo up
+    in_dn ip link set fl-af up
+    in_dn ip route add default via 10.46.0.1
     # nefd -> <pod IP>:7481 -> the AF's T8 listener, source kept.
     iptables -t nat -C PREROUTING -d "$POD_IP" -p tcp --dport 7481 -j DNAT --to-destination 10.46.0.10:7481 2>/dev/null \
       || iptables -t nat -A PREROUTING -d "$POD_IP" -p tcp --dport 7481 -j DNAT --to-destination 10.46.0.10:7481
@@ -115,10 +122,10 @@ data:
     # own copy is 0400 to uid 65534 in a 0700 directory (the container env
     # NEXTGCORE_NRF_TLS_* names these paths).
     mkdir -m 0700 "$D/tls"
-    cp /etc/nextgcore/certs/ca.crt /etc/nextgcore/certs/fl-af.crt /etc/nextgcore/certs/fl-af.key "$D/tls/"
+    cp "$C/ca.crt" "$C/fl-af.crt" "$C/fl-af.key" "$D/tls/"
     chmod 0444 "$D/tls/ca.crt" "$D/tls/fl-af.crt"; chmod 0400 "$D/tls/fl-af.key"
     chown -R 65534:65534 "$D/tls"
     say "starting $bin ${flags:-} in fl-dn as uid 65534"
     # shellcheck disable=SC2086
-    exec ip netns exec fl-dn setpriv --reuid=65534 --regid=65534 --clear-groups \
+    exec nsenter --net=/var/run/netns/fl-dn setpriv --reuid=65534 --regid=65534 --clear-groups \
       --inh-caps=-all --bounding-set=-all --no-new-privs "$bin" -c "$D/af.yaml" ${flags:-}

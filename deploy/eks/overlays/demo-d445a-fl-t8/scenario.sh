@@ -439,7 +439,7 @@ d445a_gates() {
   else gate FAIL "T8 port from ue1: ${upf_ip}:7481 rc=${c1}, 10.46.0.10:7481 rc=${c2}, 10.46.0.10:7480 rc=${c3} (want 28, 28, connected)"; fi
   # The AF's bogus mode fails startup with UnknownMode (a one-shot second process).
   # shellcheck disable=SC2016  # expanded by the container's sh
-  r="$("${K[@]}" exec deploy/upf -c fl-af -- sh -c 'sed "s/mode: t8-exclusion/mode: bogus/" /tmp/d445a/af.yaml >/tmp/d445a/bogus.yaml; grep -q "mode: bogus" /tmp/d445a/bogus.yaml || { echo rc=99; exit 0; }; chmod 0644 /tmp/d445a/bogus.yaml; ip netns exec fl-dn setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs timeout 20 nr-fl-server -c /tmp/d445a/bogus.yaml; echo "rc=$?"' 2>&1)"
+  r="$("${K[@]}" exec deploy/upf -c fl-af -- sh -c 'sed "s/mode: t8-exclusion/mode: bogus/" /tmp/d445a/af.yaml >/tmp/d445a/bogus.yaml; grep -q "mode: bogus" /tmp/d445a/bogus.yaml || { echo rc=99; exit 0; }; chmod 0644 /tmp/d445a/bogus.yaml; nsenter --net=/var/run/netns/fl-dn setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs timeout 20 nr-fl-server -c /tmp/d445a/bogus.yaml; echo "rc=$?"' 2>&1)"
   if grep -q 'unknown mode "bogus" for demo "d445a-fl-t8"' <<<"${r}" && grep -q 'rc=1' <<<"${r}"; then
     gate PASS "AF with mode bogus: $(grep -o 'unknown mode "bogus" for demo "d445a-fl-t8"' <<<"${r}" | head -1), rc=1"
   else gate FAIL "AF bogus mode: $(tr '\n' ' ' <<<"${r}" | head -c 300)"; fi
