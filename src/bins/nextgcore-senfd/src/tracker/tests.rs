@@ -268,8 +268,8 @@ fn the_filter_converges_on_a_noiseless_straight_flight() {
 
 // ---------------------------------------------------------------- lifecycle
 
-/// 3 hits in the last 4 opportunities confirm; a second miss in the window
-/// deletes a tentative track.
+/// At one report a second, 3 hits in the first 4 opportunities confirm, and
+/// two misses in a row delete a tentative track.
 #[test]
 fn confirmation_is_three_of_four_opportunities() {
     let w = west();
@@ -292,6 +292,62 @@ fn confirmation_is_three_of_four_opportunities() {
         let dets = if h { vec![det(&w, p, None)] } else { vec![] };
         tr.process(&report(&w, k as u64, T0 + 1000 * k as u64, dets));
         assert_eq!(tr.track_count(), usize::from(k < 2), "report {k}");
+    }
+    assert_eq!(tr.stats().tracks_confirmed, 0);
+}
+
+/// The tracker decides alike at any report period (nextgcore#2504): a track is
+/// confirmed at 2 s of age and lost after 3 s of misses, a short run of hits
+/// confirms nothing, and one with too many misses goes at 3 s.
+#[test]
+fn confirmation_and_deletion_take_the_same_time_at_any_period_2504() {
+    let w = west();
+    let p = [30.0, 0.0, 30.0];
+    for period in [100u64, 200, 500, 1_000] {
+        // The track's life when it is seen where `seen` says: the ages, in ms,
+        // at which it was confirmed, lost and gone.
+        let life = |seen: &dyn Fn(u64) -> bool| {
+            let mut tr = Tracker::new(TrackerConfig::default());
+            let (mut confirmed, mut lost, mut gone) = (None, None, None);
+            for k in 0..=8_000 / period {
+                let age = k * period;
+                let dets = if seen(k) {
+                    vec![det(&w, p, None)]
+                } else {
+                    vec![]
+                };
+                let out = tr.process(&report(&w, k, T0 + age, dets));
+                confirmed = confirmed.or((!out.confirmed.is_empty()).then_some(age));
+                lost = lost.or((!out.lost.is_empty()).then_some(age));
+                gone = gone.or((tr.track_count() == 0).then_some(age));
+            }
+            (confirmed, lost, gone)
+        };
+        let until = |ms: u64| move |k: u64| k * period <= ms;
+        // Seen for 4 s: the first miss is one period later.
+        let lost = 4_000 + period + 3_000;
+        assert_eq!(
+            life(&until(4_000)),
+            (Some(2_000), Some(lost), Some(lost)),
+            "{period} ms"
+        );
+        // Seen for 1 s: never confirmed, gone 2 s after its last hit.
+        assert_eq!(
+            life(&until(1_000)),
+            (None, None, Some(3_000)),
+            "{period} ms"
+        );
+    }
+    // Every other report hit is below 3 of 4: dropped at 3 s, unconfirmed.
+    let mut tr = Tracker::new(TrackerConfig::default());
+    for k in 0..=30u64 {
+        let dets = if k % 2 == 0 && k < 30 {
+            vec![det(&w, p, None)]
+        } else {
+            vec![]
+        };
+        tr.process(&report(&w, k, T0 + 100 * k, dets));
+        assert_eq!(tr.track_count(), usize::from(k < 30), "{k}");
     }
     assert_eq!(tr.stats().tracks_confirmed, 0);
 }
@@ -373,7 +429,7 @@ fn a_report_from_a_sene_that_cannot_see_the_track_is_no_opportunity() {
     );
 }
 
-/// `one-of-one` (C4b's mode) is the config 1 of 1: a single detection confirms.
+/// `one-of-one` (C4b's mode): a single detection confirms.
 /// A report from a SenE that has the track within `coverage_margin_m` of
 /// its range is no opportunity: the SenE drops a detection whose noisy range
 /// lands past its range, so a miss there says little (C4a2 calibration).
@@ -391,14 +447,16 @@ fn a_report_from_a_sene_with_the_track_at_its_edge_is_no_opportunity() {
     }
     assert_eq!(tr.objects(T0 + 2000).len(), 1);
     for k in 0..6 {
-        let out = tr.process(&report(&edge, k, T0 + 2100 + 100 * k, vec![]));
+        let out = tr.process(&report(&edge, k, T0 + 2100 + 600 * k, vec![]));
         assert!(out.lost.is_empty(), "edge report {k}: no miss");
     }
-    for k in 0..4 {
-        let out = tr.process(&report(&inner, k, T0 + 2700 + 100 * k, vec![]));
+    // Seen by the west SenE again, so the coast time does not end the track.
+    tr.process(&report(&w, 3, T0 + 5150, vec![det(&w, p, None)]));
+    for k in 0..=30 {
+        let out = tr.process(&report(&inner, k, T0 + 5200 + 100 * k, vec![]));
         assert_eq!(
             out.lost,
-            if k == 3 { vec![1] } else { vec![] },
+            if k == 30 { vec![1] } else { vec![] },
             "inner miss {k}"
         );
     }
@@ -409,7 +467,7 @@ fn one_of_one_confirms_on_the_first_detection() {
     let w = west();
     let cfg = TrackerConfig {
         confirm_hits: 1,
-        confirm_window: 1,
+        confirm_after_ms: 0,
         ..TrackerConfig::default()
     };
     let mut tr = Tracker::new(cfg);
@@ -417,10 +475,11 @@ fn one_of_one_confirms_on_the_first_detection() {
     assert_eq!(out.confirmed, vec![1]);
 }
 
-/// A confirmed track goes after `max_misses` misses in a row, and the Object
-/// Id is reported lost and never reused.
+/// A confirmed track goes once its misses in a row span `max_miss_ms`, the
+/// fourth miss at one report a second, and the Object Id is reported lost and
+/// never reused.
 #[test]
-fn a_confirmed_track_is_lost_after_max_misses_and_its_id_is_not_reused() {
+fn a_confirmed_track_is_lost_after_max_miss_ms_and_its_id_is_not_reused() {
     let w = west();
     let p = [30.0, 0.0, 30.0];
     let mut tr = Tracker::new(TrackerConfig::default());
@@ -1137,7 +1196,7 @@ fn a_track_confirmed_on_its_first_detection_lists_that_detection() {
     let s = west();
     let cfg = TrackerConfig {
         confirm_hits: 1,
-        confirm_window: 1,
+        confirm_after_ms: 0,
         ..TrackerConfig::default()
     };
     let mut t = Tracker::new(cfg);
@@ -1153,7 +1212,7 @@ fn trackers_sharing_object_ids_never_give_the_same_id() {
     let ids = object_ids_from(0);
     let cfg = TrackerConfig {
         confirm_hits: 1,
-        confirm_window: 1,
+        confirm_after_ms: 0,
         ..TrackerConfig::default()
     };
     let (w, e) = (west(), east());
