@@ -558,3 +558,53 @@ fn the_seeded_series_follows_its_block() {
     assert!(!ok, "a malformed retrain_series fails start-up");
     assert!(err.contains("nwdaf.retrain_series.step_secs"), "{err}");
 }
+
+// ── nextgsim#482: demo d445e-nwdaf-hfl ─────────────────────────────────────
+
+/// No fallback for an unknown mode, and a malformed demo block fails start-up
+/// before anything is bound.
+#[cfg(feature = "demo-d445e-nwdaf-hfl")]
+#[test]
+fn d445e_bad_config_fails_startup() {
+    let on = |mode: &str| {
+        format!("demo:\n  enabled: true\n  d445e-nwdaf-hfl:\n    enabled: true\n    mode: {mode}\n")
+    };
+    for (nwdaf, mode, why) in [
+        (
+            "",
+            "bogus",
+            r#"UnknownMode { demo: "d445e-nwdaf-hfl", mode: "bogus""#,
+        ),
+        ("  hfl_data:\n    seed: x\n", "federated", "nwdaf.hfl_data"),
+    ] {
+        let cfg =
+            config("d445e-bad", &on(mode)).replacen("nwdaf:\n", &format!("nwdaf:\n{nwdaf}"), 1);
+        let (ok, err) = run_to_exit(&cfg);
+        assert!(!ok, "start-up must fail: {why}");
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+/// With the demo off or its kill switch set, `nwdaf.hfl_data` is not read (not
+/// even a malformed one) and no demo line is logged.
+#[cfg(feature = "demo-d445e-nwdaf-hfl")]
+#[test]
+fn d445e_off_shapes_run_nothing() {
+    let block = "  d445e-nwdaf-hfl:\n    enabled: true\n    mode: federated\n";
+    for (data, demo, on) in [
+        (
+            "{seed: 1}",
+            format!("demo:\n  enabled: true\n{block}"),
+            true,
+        ),
+        ("{seed: 1}", String::new(), false),
+        ("3", format!("demo:\n  enabled: false\n{block}"), false),
+    ] {
+        let nwdaf = format!("nwdaf:\n  hfl_data: {data}\n");
+        let cfg = config("d445e-off", &demo).replacen("nwdaf:\n", &nwdaf, 1);
+        let (child, _) = running(&cfg);
+        let log = child.log();
+        assert_eq!(log.contains("DEMO MODE ACTIVE"), on, "{log}");
+        assert!(!log.contains("hfl "), "{log}");
+    }
+}

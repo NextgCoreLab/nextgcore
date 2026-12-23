@@ -16,6 +16,9 @@ struct Stub {
     fail: bool,
     panic: bool,
     calls: Mutex<Vec<(u32, Vec<f64>)>>,
+    /// The round it announces no delay for.
+    silent: Option<u32>,
+    finished: Mutex<Vec<Vec<f64>>>,
 }
 
 impl Stub {
@@ -27,6 +30,8 @@ impl Stub {
             fail: false,
             panic: false,
             calls: Mutex::new(Vec::new()),
+            silent: None,
+            finished: Mutex::new(Vec::new()),
         })
     }
     fn slow(takes: Duration, estimate: Duration) -> Arc<Stub> {
@@ -63,15 +68,25 @@ impl Trainer for Stub {
             loss: 0.5,
         })
     }
+    fn silent(&self, round: u32) -> bool {
+        self.silent == Some(round)
+    }
+    fn finished(&self, event: AnalyticsId, weights: &[f64]) {
+        assert_eq!(event, AnalyticsId::NfLoad);
+        lock(&self.finished).push(weights.to_vec());
+    }
 }
 
 fn client_with(trainer: Arc<Stub>) -> Arc<Client> {
     Client::new(FlConfig::new(Capability::Client), Some(trainer))
 }
 
-/// A notify sink: records every body, answers `status`.
+/// A notify sink: records every body sent to its own path, answers `status`.
+/// Any other path is a stray Notify (another process's test, on a reused port):
+/// 404, not recorded.
 struct Sink {
     port: u16,
+    path: String,
     bodies: Arc<Mutex<Vec<Value>>>,
     status: Arc<AtomicU16>,
     _server: nextgcore_sbi::SbiServer,
@@ -89,11 +104,20 @@ impl Sink {
             nextgcore_sbi::SbiServerConfig::new(addr),
             listener,
         );
-        let (b, s) = (bodies.clone(), status.clone());
+        static SINKS: AtomicU16 = AtomicU16::new(0);
+        let path = format!(
+            "/nnwdaf-callback/v1/fl-train/{TOKEN}-{}-{}",
+            std::process::id(),
+            SINKS.fetch_add(1, Ordering::SeqCst)
+        );
+        let (b, s, own) = (bodies.clone(), status.clone(), path.clone());
         server
             .start(move |req: SbiRequest| {
-                let (b, s) = (b.clone(), s.clone());
+                let (b, s, own) = (b.clone(), s.clone(), own.clone());
                 async move {
+                    if req.header.uri != own {
+                        return SbiResponse::with_status(404);
+                    }
                     let body = req
                         .http
                         .content
@@ -108,16 +132,14 @@ impl Sink {
             .expect("sink");
         Sink {
             port: addr.port(),
+            path,
             bodies,
             status,
             _server: server,
         }
     }
     fn uri(&self) -> String {
-        format!(
-            "http://127.0.0.1:{}/nnwdaf-callback/v1/fl-train/{TOKEN}",
-            self.port
-        )
+        format!("http://127.0.0.1:{}{}", self.port, self.path)
     }
     fn bodies(&self) -> Vec<Value> {
         lock(&self.bodies).clone()
@@ -214,10 +236,10 @@ fn models_of(n: &Value) -> Vec<MlFile> {
 /// configured client is served, with no trainer in this build.
 #[test]
 fn only_a_configured_client_is_served() {
-    assert!(client_for(&Plan::Off).is_none());
-    assert!(client_for(&Plan::Ignored).is_none());
-    assert!(client_for(&Plan::Configured(FlConfig::new(Capability::Server))).is_none());
-    let c = client_for(&Plan::Configured(FlConfig::new(Capability::Client))).unwrap();
+    assert!(client_for(&Plan::Off, None).is_none());
+    assert!(client_for(&Plan::Ignored, None).is_none());
+    assert!(client_for(&Plan::Configured(FlConfig::new(Capability::Server)), None).is_none());
+    let c = client_for(&Plan::Configured(FlConfig::new(Capability::Client)), None).unwrap();
     assert!(!c.has_trainer());
     assert!(!trainer_installed(), "nothing installs a client in tests");
     let r = route_with(
@@ -457,6 +479,66 @@ fn ml_file_round_trips() {
     assert!(MlFile::parse("{\"weights\":[1,2],\"num_samples\":-1}", 2).is_err());
     assert!(MlFile::parse("{\"weights\":[1,2]}", 3).is_err());
     assert!(MlFile::parse("{}", 2).is_err());
+}
+
+/// Weights cross an `mlFile` bit for bit, so a run's digest does not depend on
+/// how often they are sent (`float_roundtrip`, which the `hfl` feature turns on:
+/// without it some values come back one unit in the last place off).
+#[test]
+fn weights_cross_an_ml_file_exactly() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let weights: Vec<f64> = (0..10_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x as f64 / u64::MAX as f64 - 0.5) * 3.0
+        })
+        .collect();
+    for w in weights.chunks(100) {
+        let back = MlFile::parse(&ml_file(w), w.len()).unwrap().weights;
+        let bits = |v: &[f64]| v.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&back), bits(w));
+    }
+}
+
+/// The trainer is given the final model once the server says FL_FINISHED, and
+/// only then. An unusable one is left out; the answer is 204 all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trainer_gets_the_final_model() {
+    let model = |e: &str, f: String| json!([{ "event": e, "mlFile": f }]);
+    let last = ml_file(&[7.0, 8.0]);
+    for (cause, models, want) in [
+        (
+            "FL_FINISHED",
+            model("NF_LOAD", last.clone()),
+            Some([7.0, 8.0]),
+        ),
+        ("OTHER", model("NF_LOAD", last.clone()), None),
+        ("FL_FINISHED", model("UE_MOBILITY", last), None),
+        ("FL_FINISHED", model("NF_LOAD", ml_file(&[7.0])), None),
+        ("FL_FINISHED", json!("x"), None),
+    ] {
+        let sink = Sink::start().await;
+        let stub = Stub::new();
+        let c = client_with(stub.clone());
+        let id = create_ok(&c, &sub_body(&sink.uri()));
+        sink.wait_for(1, Duration::from_secs(5)).await;
+        let body = json!({ "termCause": cause, "mLModelInfos": models });
+        let uri = format!("{BASE}/{id}/unsubscribe-info");
+        let r = call(&c, req("POST", &uri, Some(&body), Some(OWNER)));
+        assert_eq!(r.status, 204, "{body}");
+        let end = Instant::now() + Duration::from_secs(5);
+        while want.is_some() && lock(&stub.finished).is_empty() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if want.is_none() {
+            // The trainer is told after the answer: give a wrong call time to land.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let got = lock(&stub.finished).clone();
+        assert_eq!(got, Vec::from_iter(want.map(Vec::from)), "{body}");
+    }
 }
 
 /// The cap is 403 OVERLOAD; a DELETE frees a slot.
@@ -739,6 +821,28 @@ async fn a_slow_round_sends_one_delay_event_before_the_max_response_time() {
     assert_eq!(sink.bodies().len(), 2, "exactly one Delay Event");
 }
 
+/// A round the trainer keeps silent about sends no Delay Event, whether the
+/// overrun is expected or not: only the late model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_round_sends_no_delay_event() {
+    for estimate in [Duration::ZERO, Duration::from_secs(9)] {
+        let sink = Sink::start().await;
+        let c = client_with(Arc::new(Stub {
+            silent: Some(1),
+            takes: Duration::from_millis(1_200),
+            estimate,
+            ..Arc::try_unwrap(Stub::new()).ok().unwrap()
+        }));
+        let mut b = sub_body(&sink.uri());
+        b["mLTrainRepInfo"] = json!({ "maxResTime": 1 });
+        create_ok(&c, &b);
+        let got = sink.wait_for(1, Duration::from_secs(5)).await;
+        assert_eq!(models_of(&got[0]).len(), 1, "{got:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(sink.bodies().len(), 1);
+    }
+}
+
 /// A trainer error or panic: an ML_MODEL_TRAIN_FAILURE Delay Event, no model,
 /// the subscription kept and the round over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -983,9 +1087,9 @@ async fn an_object_model_inter_info_is_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_notif_uri_is_never_quoted() {
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Held for the whole test, so no other test's sink gets these Notifies.
+    let down = nextgcore_sbi::test_support::down_port();
+    let port = down.addr().port();
     let uri = format!("http://127.0.0.1:{port}/nnwdaf-callback/v1/fl-train/{TOKEN}");
     let c = Client::with_limits(
         FlConfig::new(Capability::Client),

@@ -83,9 +83,9 @@ pub const OVERLOAD: &str = "OVERLOAD";
 /// TS 29.520 `FailureCodeTrain`, for an event not trained here.
 pub const UNAVAILABLE_ML_MODEL_TRAIN: &str = "UNAVAILABLE_ML_MODEL_TRAIN";
 
-/// What a Subscribe gets when this build has no [`Trainer`].
-pub const NO_TRAINER_DETAIL: &str = "no local training data source in this build (nwdaf.fl \
-     client with no trainer; the demo source is feature demo-d445e-nwdaf-hfl)";
+/// What a Subscribe gets when no [`Trainer`] is installed.
+pub const NO_TRAINER_DETAIL: &str = "no local training data source (nwdaf.fl client with no \
+     trainer; it needs nwdaf.hfl_data and a build with feature demo-d445e-nwdaf-hfl)";
 
 /// One event's local training result.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +104,13 @@ pub trait Trainer: Send + Sync {
     fn estimate(&self, event: AnalyticsId) -> Duration;
     /// Train `global` for `round` on the local data.
     fn train(&self, event: AnalyticsId, global: &[f64], round: u32) -> Result<LocalUpdate, String>;
+    /// Whether a late `round` is left unannounced: no Delay Event is sent (a
+    /// fault a demo injects). Never by default.
+    fn silent(&self, _round: u32) -> bool {
+        false
+    }
+    /// The server ended the training (`FL_FINISHED`) and gave the final model.
+    fn finished(&self, _event: AnalyticsId, _weights: &[f64]) {}
 }
 
 /// An `mlFile` (non-normative): `{"weights":[…],"num_samples":n}`.
@@ -259,12 +266,11 @@ impl Client {
 }
 
 /// The client a start-up `plan` runs: one only for a configured FL client.
-/// None for no plan, an ignored block, or a server (whose engine is not part
-/// of this build).
-pub fn client_for(plan: &Plan) -> Option<Arc<Client>> {
+/// None for no plan, an ignored block, or a server ([`super::server`]).
+pub fn client_for(plan: &Plan, trainer: Option<Arc<dyn Trainer>>) -> Option<Arc<Client>> {
     match plan {
         Plan::Configured(cfg) if cfg.capability == Capability::Client => {
-            Some(Client::new(cfg.clone(), None))
+            Some(Client::new(cfg.clone(), trainer))
         }
         _ => None,
     }
@@ -272,9 +278,10 @@ pub fn client_for(plan: &Plan) -> Option<Arc<Client>> {
 
 static CLIENT: OnceLock<Arc<Client>> = OnceLock::new();
 
-/// Install the client `plan` runs (start-up) and log whether it is served.
-pub fn start(plan: &Plan) {
-    let Some(c) = client_for(plan) else {
+/// Install the client `plan` runs (start-up) with `trainer`, and log whether it
+/// is served.
+pub fn start(plan: &Plan, trainer: Option<Arc<dyn Trainer>>) {
+    let Some(c) = client_for(plan, trainer) else {
         return;
     };
     if !c.has_trainer() {
@@ -970,11 +977,15 @@ fn end(
         log::warn!("{}", refused_line(op, "not the owner"));
         return refused;
     }
+    let mut finals = Vec::new();
     let cause = if with_info {
         let body = match json_body(request) {
             Ok(b) => b,
             Err(r) => return *r,
         };
+        if body.get("termCause").and_then(Value::as_str) == Some("FL_FINISHED") {
+            finals = final_models(c, &sub.events, &body);
+        }
         match body.get("termCause") {
             None => return *mandatory_missing("termCause"),
             Some(v) => match v.as_str().filter(|s| !s.is_empty() && s.len() <= 64) {
@@ -992,7 +1003,37 @@ fn end(
     }
     drop(subs);
     nextgcore_demo::demo_log!(info, DEMO_KEY, "{}", ended_line(id, &cause));
+    if let Some(trainer) = c.trainer.clone().filter(|_| !finals.is_empty()) {
+        // Off this worker, and a panic in it is not the server's concern.
+        tokio::task::spawn_blocking(move || {
+            for (event, weights) in &finals {
+                trainer.finished(*event, weights);
+            }
+        });
+    }
     SbiResponse::with_status(204)
+}
+
+/// The final global models an `unsubscribe-info` carries for the subscription's
+/// `events` (TS 29.520 §4.6.2.3.3). They are optional and the training is over,
+/// so an unusable one is left out, not refused.
+fn final_models(c: &Client, events: &[AnalyticsId], body: &Value) -> Vec<(AnalyticsId, Vec<f64>)> {
+    let Some(trainer) = &c.trainer else {
+        return Vec::new();
+    };
+    let infos = body.get("mLModelInfos").and_then(Value::as_array);
+    infos
+        .into_iter()
+        .flatten()
+        .filter_map(|info| {
+            let name = info.get("event")?.as_str()?;
+            let event = *events.iter().find(|e| e.as_str() == name)?;
+            let file = info.get("mlFile")?.as_str()?;
+            let file = MlFile::parse(file, trainer.dimension(event)).ok()?;
+            Some((event, file.weights))
+        })
+        .take(events.len())
+        .collect()
 }
 
 // ── A round ──
@@ -1138,6 +1179,7 @@ async fn run_round(c: Arc<Client>, job: RoundJob) {
     let Some(trainer) = c.trainer.clone() else {
         return;
     };
+    let silent = trainer.silent(job.round);
     let estimate = job
         .events
         .iter()
@@ -1157,7 +1199,9 @@ async fn run_round(c: Arc<Client>, job: RoundJob) {
             .map(|(e, g)| t.train(*e, g, round))
             .collect::<Result<Vec<_>, String>>()
     });
-    let outcome = if estimate > job.response_time {
+    let outcome = if silent {
+        (&mut training).await
+    } else if estimate > job.response_time {
         c.send_delay(&job, DelayCause::NeedMoreTime, Some(estimate))
             .await;
         (&mut training).await
