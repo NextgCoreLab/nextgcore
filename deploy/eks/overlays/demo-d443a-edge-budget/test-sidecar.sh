@@ -63,10 +63,9 @@ cat >"${t}/bin/ip" <<'STUB'
 #!/bin/sh
 echo "ip $*" >>"${STUB_LOG}"
 case "$*" in
-  "link show eas-br") exit 1 ;;
   "link add d4np"*)
     if [ -n "${STUB_NO_NET_ADMIN:-}" ]; then echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; fi ;;
-  "netns exec "*) shift 3; exec "$@" ;;
+  "netns exec "*|"-n "*|*"type bridge"*) echo "not on every node: ip $*" >&2; exit 1 ;;
 esac
 exit 0
 STUB
@@ -78,7 +77,16 @@ case "${STUB_NETEM:-present} $*" in
 esac
 exit 0
 STUB
-printf '#!/bin/sh\necho "iptables $*" >>"${STUB_LOG}"\n' >"${t}/bin/iptables"
+cat >"${t}/bin/iptables" <<'STUB'
+#!/bin/sh
+echo "iptables $*" >>"${STUB_LOG}"
+[ "$3" != -C ]   # a first start: no rule yet
+STUB
+cat >"${t}/bin/nsenter" <<'STUB'
+#!/bin/sh
+echo "nsenter $*" >>"${STUB_LOG}"
+shift; exec "$@"
+STUB
 cat >"${t}/bin/setpriv" <<'STUB'
 #!/bin/sh
 echo "setpriv $*" >>"${STUB_LOG}"
@@ -171,6 +179,14 @@ for d in 4 6 8; do
   has "${R}/calls" "^tc qdisc add dev eth0 root netem delay ${d}ms$" || fail "no ${d} ms netem (a deferred EAS's too)"
 done
 has "${R}/calls" '^ip netns add eas-ar$' || fail "the deferred EAS's namespace was not built at boot"
+# dn: routed veth pairs, each EAS's own namespace entered with nsenter --net.
+for want in '^iptables -t nat -A POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE$' \
+    '^ip addr add 10.60.0.1/32 dev ar-up$' '^ip link set ar-up up$' '^ip route add 10.60.0.15/32 dev ar-up src 10.60.0.1$' \
+    '^nsenter --net=/var/run/netns/eas-ar ip addr add 10.60.0.15/32 dev eth0$' \
+    '^nsenter --net=/var/run/netns/eas-ar ip route add 10.60.0.1 dev eth0 scope link$' \
+    '^nsenter --net=/var/run/netns/eas-ar ip route add default via 10.60.0.1$'; do
+  has "${R}/calls" "${want}" || fail "dn: no call ${want}"
+done
 put "${D}/start" 'eas-local: --load 5'
 wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start .* flags=--load 5$' || fail "eas-local did not start on \$D/start"
 wait_for 10 has "${R}/sidecar.log" 'watcher: ' || fail "no watcher with a deferred row"
@@ -325,7 +341,7 @@ ended 10 || fail "required, no sch_netem: the sidecar did not stop"
 (( RC != 0 )) || fail "required, no sch_netem: exit 0"
 has "${R}/sidecar.log" 'FATAL: D443A netem preflight FAILED (she-eas): sch_netem missing' || fail "required, no sch_netem: sch_netem not named"
 [[ "$(cat "${D}/netem")" == absent ]] || fail "required, no sch_netem: \$D/netem is not absent"
-! has "${R}/calls" '^ip link add eas-br' || fail "required, no sch_netem: dn was built"
+! has "${R}/calls" '^ip netns add eas-' || fail "required, no sch_netem: dn was built"
 echo "ok - D443_NETEM unset (required) and no sch_netem: stops before dn, naming the module"
 
 run optional 'eas-local 10.60.0.11 10 50 nf-local 4 65531
@@ -335,7 +351,7 @@ wait_for 10 test -e "${D}/ready" || fail "optional, no sch_netem: the sidecar ne
 has "${R}/sidecar.log" 'sch_netem=absent (D443_NETEM=optional)' || fail "optional: no sch_netem=absent line"
 has "${R}/sidecar.log" 'd443: sch_netem absent, EAS distances not emulated' || fail "optional: no distances line"
 ! has "${R}/calls" 'dev eth0 root netem' || fail "optional, no sch_netem: a netem was set on an EAS"
-has "${R}/sidecar.log" 'eas-ar: namespace eas-ar, 10.60.0.15/24 via eas-br, no netem' || fail "optional: the no-netem namespace line is missing"
+has "${R}/sidecar.log" 'eas-ar: namespace eas-ar, 10.60.0.15 via 10.60.0.1, no netem' || fail "optional: the no-netem namespace line is missing"
 put "${D}/start" ''
 wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start' || fail "optional, no sch_netem: eas-local did not start"
 ! grep -q '^bind_address:' "${D}/eas-local.yaml" || fail "optional: bind_address set with no relay in front"
@@ -348,7 +364,7 @@ run no-net-admin 'eas-local 10.60.0.11 10 50 nf-local 4 65531' STUB_NO_NET_ADMIN
 ended 10 || fail "no NET_ADMIN: the sidecar did not stop"
 (( RC != 0 )) && has "${R}/sidecar.log" 'FATAL: D443A netem preflight FAILED (she-eas): NET_ADMIN missing' \
   || fail "no NET_ADMIN under optional: not a named stop"
-! has "${R}/calls" '^ip link add eas-br' && [[ ! -e "${D}/netem" ]] || fail "no NET_ADMIN: dn built or \$D/netem written"
+! has "${R}/calls" '^ip netns add eas-' && [[ ! -e "${D}/netem" ]] || fail "no NET_ADMIN: dn built or \$D/netem written"
 echo "ok - no NET_ADMIN stops the sidecar, by name, even with D443_NETEM=optional"
 
 run bad-knob 'eas-local 10.60.0.11 10 50 nf-local 4 65531' D443_NETEM=maybe

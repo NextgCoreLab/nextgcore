@@ -2,13 +2,17 @@
 # data network "dn". No Service, no port.
 #
 # Where they run: a second container of the upf pod (patches/upf-eas.yaml, not
-# privileged), each EAS in a network namespace of its own behind a bridge in the
-# UPF's namespace:
+# privileged), each EAS in a network namespace of its own at the end of a routed
+# veth pair whose UPF end is 10.60.0.1:
 #
-#     UE --GTP-U--> upfd --ogstun--> [UPF netns] eas-br 10.60.0.1/24
+#     UE --GTP-U--> upfd --ogstun--> [UPF netns] 10.60.0.1
 #                                        |-- veth --> [eas-local]    10.60.0.11
 #                                        |-- veth --> [eas-regional] 10.60.0.12
 #                                        `-- veth --> [eas-cloud]    10.60.0.13
+#
+# No bridge (an OpenShift node may not have the module, and a pod must not load
+# it) and no `ip netns exec` or `ip -n` (they mount /sys, which SELinux refuses a
+# container): a /32 route per EAS, and nsenter --net into its namespace.
 #
 # In each: nr-she-eas, as a uid of its own (eas-local 65531, eas-regional
 # 65532, eas-cloud 65533) with no capabilities (setpriv), with
@@ -90,8 +94,13 @@ data:
     # point them at a scratch directory and stub certificates.
     D="${D443A_DIR:-/tmp/d443a}"; T="${D443A_TMP:-/tmp}"; C="${D443A_CERTS:-/etc/nextgcore/certs}"
     say() { echo "$(date -u +%FT%TZ) [d443a-sidecar] $*"; }
-    # A restarted container finds the pod's network namespace as it left it.
-    if ip link show eas-br >/dev/null 2>&1; then
+    in_ns() { ns="$1"; shift; nsenter --net="/var/run/netns/$ns" "$@"; }
+    # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
+    # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
+    masq() { iptables -t nat "$1" POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE; }
+    # A restarted container finds the pod's iptables as it left them; the rule is
+    # the first thing of dn that the sidecar makes.
+    if masq -C >/dev/null 2>&1; then
       say "FATAL: dn already exists (this container restarted); the pod must be recreated"
       exec sleep infinity
     fi
@@ -199,13 +208,13 @@ data:
     # way, so the round trip and upfd's STAMP one-way value match netem's one-way
     # distance. It runs as the EAS's uid + 100 with no capabilities, like the EAS;
     # its control socket is loopback in that namespace only (scenario.sh's Act 2
-    # reaches it with ip netns exec). src_map=loopback24: the EAS sees a client
+    # reaches it with nsenter --net). src_map=loopback24: the EAS sees a client
     # a.b.c.d as 127.b.c.d, which analyze.py maps back only on that route line.
     # Its own lines also go to $D/<id>-relay.log, read back below.
     start_relay() {
       ru=$(($4 + 100)); h=$(($3 / 2))
       [ $(($3 % 2)) -eq 0 ] || h="$h.5"
-      ( ip netns exec "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
+      ( in_ns "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
           nr-delay-relay \
           --route "name=$1-stamp,proto=udp,listen=$2:$STAMP_PORT,target=127.0.0.1:$STAMP_PORT,delay_ms=$h,jitter_ms=$JITTER" \
           --route "name=$1-job,proto=udp,listen=$2:$JOB_PORT,target=127.0.0.1:$JOB_PORT,delay_ms=$h,jitter_ms=$JITTER" \
@@ -214,36 +223,33 @@ data:
         echo "$1" >>"$D/relay-exited"
         say "$1: nr-delay-relay exited" ) &
     }
-    # dn: a bridge in the UPF's namespace, one namespace per EAS.
-    ip link add eas-br type bridge
-    ip addr add 10.60.0.1/24 dev eas-br
-    ip link set eas-br up
+    # dn: one namespace per EAS, each at the end of a routed veth pair.
+    masq -A
     while read -r id ip mr av nf dist uid when; do
       [ -n "$id" ] || continue
-      ns="${id}"
-      ip netns add "$ns"
-      ip link add "${id#eas-}-up" type veth peer name eth0 netns "$ns"
-      ip link set "${id#eas-}-up" master eas-br up
-      ip -n "$ns" addr add "$ip/24" dev eth0
-      ip -n "$ns" link set lo up
-      ip -n "$ns" link set eth0 up
-      ip -n "$ns" route add default via 10.60.0.1
+      ip netns add "$id"
+      ip link add "${id#eas-}-up" type veth peer name eth0 netns "$id"
+      ip addr add 10.60.0.1/32 dev "${id#eas-}-up"
+      ip link set "${id#eas-}-up" up
+      ip route add "$ip/32" dev "${id#eas-}-up" src 10.60.0.1
+      in_ns "$id" ip addr add "$ip/32" dev eth0
+      in_ns "$id" ip link set lo up
+      in_ns "$id" ip link set eth0 up
+      in_ns "$id" ip route add 10.60.0.1 dev eth0 scope link
+      in_ns "$id" ip route add default via 10.60.0.1
       if [ "$netem" = present ]; then
         # The emulated distance (labelled): scenario.sh changes it for Act 2.
-        ip netns exec "$ns" tc qdisc add dev eth0 root netem delay "${dist}ms"
-        say "$id: namespace $ns, $ip/24 via eas-br, netem ${dist} ms toward the UPF"
+        in_ns "$id" tc qdisc add dev eth0 root netem delay "${dist}ms"
+        say "$id: namespace $id, $ip via 10.60.0.1, netem ${dist} ms toward the UPF"
       elif [ "$netem" = relay ]; then
         start_relay "$id" "$ip" "$dist" "$uid"
-        say "$id: namespace $ns, $ip/24 via eas-br, nr-delay-relay for its ${dist} ms distance (uid $((uid + 100)))"
+        say "$id: namespace $id, $ip via 10.60.0.1, nr-delay-relay for its ${dist} ms distance (uid $((uid + 100)))"
       else
-        say "$id: namespace $ns, $ip/24 via eas-br, no netem (its ${dist} ms distance not emulated)"
+        say "$id: namespace $id, $ip via 10.60.0.1, no netem (its ${dist} ms distance not emulated)"
       fi
     done <<EASES
     ${D443A_EASES}
     EASES
-    # The EASes' own calls (eesd, the NRF, DNS) leave masqueraded to the pod IP;
-    # UE traffic into dn is not touched (upfd excludes 10.60.0.0/24 from its NAT).
-    iptables -t nat -A POSTROUTING -s 10.60.0.0/24 ! -d 10.60.0.0/24 -j MASQUERADE
     # relay: every relay's two route lines, within D443A_RELAY_WAIT_S (10 s), each
     # read back into one line here. $D/netem says `relay` only when all were seen,
     # else `relay-failed <ids>`: the arms that need a delay are then refused, never
@@ -321,7 +327,7 @@ data:
         mk=true
         say "$id: its CCA key of an earlier start is kept"
       fi
-      ( sh -c "echo \$\$ >$D/$id.pid; exec ip netns exec $id setpriv --reuid=$uid --regid=$uid \
+      ( sh -c "echo \$\$ >$D/$id.pid; exec nsenter --net=/var/run/netns/$id setpriv --reuid=$uid --regid=$uid \
           --clear-groups --inh-caps=-all --no-new-privs \
           sh -c '$mk \
             && mkdir -m 0700 $T/d443a-tls-$id && cat >$T/d443a-tls-$id/$id.key \

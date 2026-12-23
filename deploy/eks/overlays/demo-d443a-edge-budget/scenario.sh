@@ -147,7 +147,7 @@ d443a_main() {
   netem_eas() {  # add|del: eas-local 16 ms further away (its emulated distance 4 -> 20 ms)
     local d=4
     [[ "$1" == add ]] && d=20
-    "${K[@]}" exec deploy/upf -c she-eas -- ip netns exec eas-local tc qdisc change dev eth0 root netem delay "${d}ms"
+    "${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay "${d}ms"
   }
   netem_gnb() {  # add|del +20 ms on the gNB's egress: netem only (no prio, no u32)
     if [[ "$1" == add ]]; then
@@ -395,7 +395,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   local pre
   [[ -s "${S}/modules-upf.txt" && -s "${S}/modules-gnb.txt" ]] || bad "a sidecar did not record its node's modules before its first tc"
   pre="$("${K[@]}" exec deploy/upf -c she-eas -- sh -c \
-    'ip netns exec eas-cloud tc qdisc add dev lo root netem delay 0ms && ip netns exec eas-cloud tc qdisc del dev lo root && echo netem-ok' 2>&1)"
+    'nsenter --net=/var/run/netns/eas-cloud tc qdisc add dev lo root netem delay 0ms && nsenter --net=/var/run/netns/eas-cloud tc qdisc del dev lo root && echo netem-ok' 2>&1)"
   if [[ "${pre}" != *netem-ok* ]]; then
     bad "netem preflight: no NET_ADMIN or no sch_netem on the node (${pre//$'\n'/ }); Acts 2 and 3 cannot run"
     echo "netem=unavailable" >>"${S}/meta.txt"
