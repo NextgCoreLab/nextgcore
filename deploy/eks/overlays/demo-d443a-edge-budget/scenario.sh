@@ -7,7 +7,7 @@
 # $OUT/scenario/<act>/.
 #
 # The arm is DEMO_VARIANT if set, else the mode's default:
-#   main          measured-budget (default). Act 1 (10 jobs), Act 2 (eas-local's
+#   main          measured-budget (default). Act 1 (20 jobs), Act 2 (eas-local's
 #                 round trip +16 ms), Act 3 (netem +20 ms on the gNB's egress; not
 #                 run under the relay, below),
 #                 the load act (SIGUSR1: eas-local --load 5, KPI PATCH).
@@ -27,6 +27,8 @@
 #                 order, smfd still provisions N6 delay measurement (#1502, config
 #                 only) and adds no n6Delays; no EAS sidecar can start (they are
 #                 demo-only).
+# The deadline is judged over the arm: at least 95 % of the jobs that should be on
+# time are (analyze.py's c_on_time); the selections are checked one by one.
 # Revert arms (measured-budget; each FAILS the act it names, analyze.py's
 # REVERT_TARGET, and holds only if its cause is shown):
 #   no-kpi-patch          eas-local runs --no-kpi-patch: the load act fails.
@@ -142,6 +144,10 @@ d443a_main() {
   ue_cli() {   # one nr-cli command at the base UE
     "${K[@]}" exec deploy/ue -c ue -- sh -c \
       'n=$(nr-cli --dump | grep -m1 -E "^ue[0-9]+"); nr-cli "$n" -e "$1"' sh "$1" 2>&1
+  }
+  more_reports() {  # count: eesd ranks on the median of three reports, so two carry a change
+    local n; n="$(count_in ees ees '\[demo:d443a-edge-budget\] QOS_MON rt=')"
+    wait_for 30 has_in ees ees '\[demo:d443a-edge-budget\] QOS_MON rt=' $((n + $1)) || bad "eesd got no further QOS_MON report"
   }
   jobs_act() {  # count: run jobs, wait until the UE reports them all done
     local n="$1" before
@@ -475,7 +481,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   snapshot warm
 
   # --- 6. Act 1: the baseline selection ------------------------------------------------
-  jobs_act 10
+  jobs_act 20
   snapshot act1
 
   local n6_rx
@@ -489,7 +495,7 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     else
       sleep 8   # nothing measures N6 here: the act runs on what eesd has
     fi
-    sleep 4   # one more QOS_MON period, so eesd's sample carries it
+    if [[ "${REPORTS}" == true ]]; then more_reports 2; else sleep 4; fi
     jobs_act 3
     snapshot act2
     if [[ "${ARM}" == restart-flip ]]; then
@@ -522,12 +528,14 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
     else
       sleep 8
     fi
+    if [[ "${REPORTS}" == true ]]; then more_reports 1; fi
     jobs_act 2
     snapshot act3
     netem_gnb del || bad "netem off the gNB"
     if [[ "${REPORTS}" == true ]]; then
       wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -lt $(( ${rt0:-0} + 10 )) ]" \
         || bad "rtDelays did not come back"
+      more_reports 1
     fi
   fi
 

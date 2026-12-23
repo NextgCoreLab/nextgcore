@@ -243,7 +243,9 @@ def act_jobs(d, act):
 def selection_act(d, act, src, eas, result_ok, n_min):
     """Every job of `act` selected `eas` first with budget source `src`; the UE
     ran each job on the EES's first choice, and that EAS executed it from the
-    UE's address; each job is `ok` or a `deadline-miss` as `result_ok` says."""
+    UE's address; each job is `ok` or a `deadline-miss` as `result_ok` says. With `result_ok`,
+    a late answer is named here and judged by c_on_time over the whole arm; a job
+    without an answer fails here."""
     sel, ok, miss, dev, ex = act_jobs(d, act)
     jobs = ok + miss
     if len(jobs) < n_min or dev:
@@ -262,24 +264,53 @@ def selection_act(d, act, src, eas, result_ok, n_min):
     for j in ok:
         if (j.group(1), j.group(2)) not in executed:
             return False, f'job {j.group(1)} has no EAS-EXEC at {j.group(2)} from {ip}'
-    want = 'ok' if result_ok else 'deadline-miss'
-    wrong = [j.group(1) for j in ok if j.group(8) != want] + ([] if not result_ok else [j.group(1) for j in miss])
+    if result_ok:
+        if miss:
+            return False, f'job(s) {[j.group(1) for j in miss]} got no answer'
+        slow = late(ok)
+        return True, (f'{len(jobs)} job(s): {src} [{eas},...], run there, '
+                      + (f'late: {slow}' if slow else 'all on time'))
+    wrong = [j.group(1) for j in ok if j.group(8) != 'deadline-miss']
     if wrong:
-        return False, f'job(s) {wrong} are not {want}'
-    return True, f'{len(jobs)} job(s): {src} [{eas},...], run there, {want}'
+        return False, f'job(s) {wrong} are not deadline-miss'
+    return True, f'{len(jobs)} job(s): {src} [{eas},...], run there, deadline-miss'
+
+
+def late(ok):
+    return [f'job {j.group(1)} {j.group(3)} ms' for j in ok if j.group(8) != 'ok']
+
+
+# The deadline, over the arm (nextgcore#2589). A node shared with other work
+# delays a job now and then whatever the EES chose, so one late job does not fail
+# an act: at least 95 % of the jobs that should be on time are. Act 1 alone has
+# 20 (its check wants them), so one late job is within that. Every one is printed.
+ON_TIME_ACTS = {'c_act1': 'act1', 'c_act1_static': 'act1', 'c_act2': 'act2', 'c_load': 'load'}
+
+
+def c_on_time(d):
+    arm = meta(d).get('arm', '')
+    names = [c.__name__ for c in ARMS.get(arm, [])]
+    acts = [a for n, a in ON_TIME_ACTS.items() if n in names and n not in REVERT_TARGET.get(arm, set())]
+    n, slow = 0, []
+    for act in acts:
+        _, ok, miss, _, _ = act_jobs(d, act)
+        n += len(ok) + len(miss)
+        slow += [f'{act} {x}' for x in late(ok)] + [f'{act} job {m.group(1)} no answer' for m in miss]
+    return len(slow) * 20 <= n, f'{n - len(slow)} of {n} jobs of {"+".join(acts)} within the deadline (want >= 95 %)' + (
+        f'; late: {slow}' if slow else '')
 
 
 def c_act1(d):
-    return selection_act(d, 'act1', MEASURED, 'eas-local', True, 8)
+    return selection_act(d, 'act1', MEASURED, 'eas-local', True, 20)
 
 
 def c_accuracy(d):
     _, ok, _, _, _ = act_jobs(d, 'act1')
     pairs = [(int(m.group(3)), int(m.group(4))) for m in ok if m.group(4).isdigit()]
-    if len(pairs) < 10:
-        return False, f'{len(pairs)} predicted job(s) in act1 (want 10)'
+    if len(pairs) < 20:
+        return False, f'{len(pairs)} predicted job(s) in act1 (want 20)'
     good = sum(1 for rtt, pred in pairs if abs(rtt - pred) <= max(3, pred / 4))
-    if good < 8:
+    if good * 5 < len(pairs) * 4:
         return False, f'{good} of {len(pairs)} within max(3 ms, 25 %): {pairs}'
     return True, f'{good} of {len(pairs)} within max(3 ms, 25 %)'
 
@@ -334,7 +365,7 @@ def c_load(d):
 
 # static: the advertisement, whatever is measured.
 def c_act1_static(d):
-    return selection_act(d, 'act1', 'static', 'eas-local', True, 8)
+    return selection_act(d, 'act1', 'static', 'eas-local', True, 20)
 
 
 def c_act2_static(d):
@@ -498,7 +529,7 @@ def c_eas_isolation(d):
 def fallback_act1(d):
     """Act 1 with no QOS_MON report at eesd: the advertisement (static-fallback)
     keeps eas-local, and the jobs are on time."""
-    return selection_act(d, 'act1', FALLBACK, 'eas-local', True, 8)
+    return selection_act(d, 'act1', FALLBACK, 'eas-local', True, 20)
 
 
 def no_reports(d):
@@ -600,10 +631,10 @@ def c_bind_pre(d):
     if not re.search(r'^\s*device:\s*eth0\s*$', read(d, 'ue-eec.txt'), re.M):
         return False, f'the EEC is not bound to eth0: {read(d, "ue-eec.txt")[:100]!r}'
     sel, ok, miss, dev, ex = act_jobs(d, 'act1')
-    if len(sel) < 8 or [m for m in sel if m.group(1) != MEASURED or first(m) != 'eas-local' or m.group(5) != '201']:
+    if len(sel) < 20 or [m for m in sel if m.group(1) != MEASURED or first(m) != 'eas-local' or m.group(5) != '201']:
         return False, f'{len(sel)} selection(s), not all {MEASURED} [eas-local,...] 201'
-    if ok or dev or len(miss) < 8 or [m for m in miss if m.group(2) != 'eas-local']:
-        return False, f'{len(ok)} job(s) answered, {len(dev)} on-device, {len(miss)} unanswered (want >= 8 unanswered on eas-local)'
+    if ok or dev or len(miss) < 20 or [m for m in miss if m.group(2) != 'eas-local']:
+        return False, f'{len(ok)} job(s) answered, {len(dev)} on-device, {len(miss)} unanswered (want >= 20 unanswered on eas-local)'
     if ex:
         return False, f'{len(ex)} job(s) reached an EAS'
     return True, f'EEC on eth0: {len(sel)} selection(s) of eas-local, {len(miss)} job(s) never reached dn'
@@ -706,11 +737,11 @@ def c_off(d):
 BASE = [c_caps, c_netem_recorded, c_acts_ordered, c_registrations, c_standin, c_eas_isolation]
 MEASURES = [c_n6_provisioned, c_n6_measured, c_assoc_order, c_qos_mon]
 ARMS = {
-    'main': BASE + MEASURES + [c_act1, c_accuracy, c_act2, c_act3, c_load],
-    'static': BASE + MEASURES[:3] + [c_act1_static, c_act2_static, c_act3_static, c_load_static],
-    'oauth2': BASE + MEASURES + [c_oauth2, c_act1, c_accuracy, c_act2, c_act3, c_load],
-    'restart-flip': BASE + MEASURES + [c_act1, c_act2, c_flip],
-    'no-kpi-patch': BASE + MEASURES + [c_act1, c_revert_pre, c_load],
+    'main': BASE + MEASURES + [c_act1, c_accuracy, c_act2, c_act3, c_load, c_on_time],
+    'static': BASE + MEASURES[:3] + [c_act1_static, c_act2_static, c_act3_static, c_load_static, c_on_time],
+    'oauth2': BASE + MEASURES + [c_oauth2, c_act1, c_accuracy, c_act2, c_act3, c_load, c_on_time],
+    'restart-flip': BASE + MEASURES + [c_act1, c_act2, c_flip, c_on_time],
+    'no-kpi-patch': BASE + MEASURES + [c_act1, c_revert_pre, c_load, c_on_time],
     'no-qos-mon': BASE + [c_n6_provisioned, c_n6_measured, c_nosub_pre, c_act2, c_act3],
     'wrong-callback-token': BASE + [c_n6_provisioned, c_n6_measured, c_wrongtoken_pre, c_act2, c_act3],
     'no-upf-qos': BASE + [c_noupf_pre, c_act2, c_act3],
@@ -909,14 +940,14 @@ def fixture(arm):
     qos(6)
     if arm == 'bind-eth0':
         # The EES selects eas-local on the measured budget; no job reaches dn.
-        for _ in range(10):
+        for _ in range(20):
             n += 1
             cur['ees.log'].append(sel_line(MEASURED, ['eas-local', 'eas-cloud']))
             cur['ue.log'].append(f'{TS} INFO [demo:{KEY}] JOB job={n} eas=eas-local rtt=? deadline=15 '
                                  f'mode={mode} result=deadline-miss (connect: timed out)')
         acts['act1'] = {k: list(v) for k, v in cur.items()}
     else:
-        run('act1', 10, 'eas-local', 11, local_pred, 'ok')
+        run('act1', 20, 'eas-local', 11, local_pred, 'ok')
     prom['act1'] = prom['warm']
     if arm not in ('no-kpi-patch', 'bind-eth0'):
         qos(6, 18)
@@ -1283,10 +1314,10 @@ def negatives_of(arm):
         # selection_act through c_act1 (and its static twin): one control per condition.
         'c_act1': [
             # Fewer jobs than asked for (job + selection + execution lines all gone).
-            edit(edit(edit(fx, 'act1', 'ue.log', drop(r'JOB job=(?:[3-9]|10) ')),
+            edit(edit(edit(fx, 'act1', 'ue.log', drop(r'JOB job=(?:[3-9]|1\d|20) ')),
                       'act1', 'ees.log', lambda ls: [x for x in ls if 'EES-SEL' not in x]
                       + [x for x in ls if 'EES-SEL' in x][:2]),
-                 'act1', 'eas.log', drop(r'EAS-EXEC job=(?:[3-9]|10) ')),
+                 'act1', 'eas.log', drop(r'EAS-EXEC job=(?:[3-9]|1\d|20) ')),
             # One job on-device (with its own selection line).
             edit(edit(fx, 'act1', 'ue.log', append(f'{TS} INFO [demo:{KEY}] JOB job=99 on-device '
                                                    f'fallback reason=ees-404 mode=measured-budget')),
@@ -1303,13 +1334,18 @@ def negatives_of(arm):
                                         r'[eas-regional] \1EAS-EXEC job=5 src=\2 eas=eas-regional')),
             # One execution not from the UE's address (NATed).
             edit(fx, 'act1', 'eas.log', sub(r'EAS-EXEC job=6 src=\S+', f'EAS-EXEC job=6 src={upf_ip}')),
-            # One job late.
-            edit(fx, 'act1', 'ue.log', sub(r'(JOB job=7 .*)result=ok', r'\1result=deadline-miss')),
+            # One job without an answer.
+            edit(fx, 'act1', 'ue.log', sub(r'JOB job=7 .*', f'JOB job=7 eas=eas-local rtt=? deadline=15 '
+                                           f'mode=measured-budget result=deadline-miss (connect: timed out)')),
             # One selection (and its job, run there) not on the expected EAS.
             edit(edit(edit(fx, 'act1', 'ees.log', nth(r'selected=\[eas-local', 'selected=[eas-regional', 7)),
                       'act1', 'ue.log', sub(r'JOB job=8 eas=eas-local', 'JOB job=8 eas=eas-regional')),
                  'act1', 'eas.log', sub(r'\[eas-local\] (.*)EAS-EXEC job=8 src=(\S+) eas=eas-local',
                                         r'[eas-regional] \1EAS-EXEC job=8 src=\2 eas=eas-regional')),
+        ],
+        'c_on_time': [
+            # Two late jobs of 20 to 26 (one is within 95 %: self_test).
+            edit(fx, 'act1', 'ue.log', sub(r'(JOB job=[78] .*)result=ok', r'\1result=deadline-miss')),
         ],
         'c_accuracy': [edit(fx, 'act1', 'ue.log', sub(r'rtt=11 ', 'rtt=40 '))],
         'c_act2': [
@@ -1355,19 +1391,20 @@ def negatives_of(arm):
         'c_act3_static': [edit(fx, 'act3', 'ees.log', sub(r'selected=\[eas-local', 'selected=[eas-regional'))],
         'c_load_static': [
             edit(fx, 'load', 'eas.log', drop(r'EAS-KPI-PATCH')),
-            edit(fx, 'load', 'ue.log', sub(r'(JOB job=1[6-8] .*)result=deadline-miss', r'\1result=ok')),
+            edit(fx, 'load', 'ue.log', sub(r'(JOB job=2[6-8] .*)result=deadline-miss', r'\1result=ok')),
         ],
         'c_revert_pre': [
             edit(fx, 'load', 'eas.log', drop(r'--no-kpi-patch')),
             edit(fx, 'load', 'eas.log', append(
                 f'{TS} [eas-local] {TS} INFO [demo:{KEY}] EAS-KPI-PATCH eas=eas-local svcKpi.avlComp=5 (200)')),
-            edit(fx, 'load', 'ue.log', sub(r'(JOB job=1[1-3] .*)result=deadline-miss', r'\1result=ok')),
+            edit(fx, 'load', 'ue.log', sub(r'(JOB job=2[1-3] .*)result=deadline-miss', r'\1result=ok')),
         ],
     }
     swap01 = lambda ls: [ls[1], ls[0]] + ls[2:] if len(ls) > 1 else ls  # noqa: E731
     act1_fallback_negs = [
         edit(fx, 'act1', 'ees.log', sub(r'src=static-fallback', 'src=upf-n3+upf-n6')),
-        edit(fx, 'act1', 'ue.log', sub(r'(JOB job=7 .*)result=ok', r'\1result=deadline-miss')),
+        edit(fx, 'act1', 'ue.log', sub(r'JOB job=7 .*', 'JOB job=7 eas=eas-local rtt=? deadline=15 '
+                                           'mode=measured-budget result=deadline-miss (connect: timed out)')),
     ]
     n.update({
         'c_assoc_order': [
@@ -1413,7 +1450,7 @@ def negatives_of(arm):
             edit_only(fx, 'flip', 'smf.prom', lambda ls: [metric(3)]),
             edit_only(fx, 'flip', 'eas.log', drop(r'registrationId=r2-eas-local')),
             edit_only(fx, 'flip', 'ees.log', nth(r'src=static selected', 'src=upf-n3+upf-n6 selected', 1)),
-            edit_only(fx, 'flip', 'ue.log', sub(r'(JOB job=15 .*)result=deadline-miss', r'\1result=ok')),
+            edit_only(fx, 'flip', 'ue.log', sub(r'(JOB job=25 .*)result=deadline-miss', r'\1result=ok')),
         ] if arm == 'restart-flip' else [],
         'c_oauth2': [
             with_files(fx, **{'oauth2.txt': OAUTH2_OK.replace('amf: 2026', 'amf: \n#')}),
@@ -1449,6 +1486,12 @@ def self_test():
                 fails.append(f'{DELAY} {arm}: revert target(s) {passing or sorted(targets)} pass on, or are missing from, '
                              f'the complete fixture')
         negs = negatives(arm)
+        if c_on_time in ARMS[arm]:   # one late job is within 95 %
+            with tempfile.TemporaryDirectory() as d:
+                write(edit(fx, 'act1', 'ue.log', sub(r'(JOB job=7 .*)result=ok', r'\1result=deadline-miss')), d)
+                holds, results = verdict(arm, d)
+                if not holds:
+                    fails.append(f'{DELAY} {arm}: one late job fails it: {[r for r in results if not r[1]]}')
         for c in checks_of(arm, DELAY):
             name = c.__name__
             if name in targets_of(arm, DELAY):

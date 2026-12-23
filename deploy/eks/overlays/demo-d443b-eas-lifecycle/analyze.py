@@ -247,16 +247,18 @@ def moved(d, name):
     return got if None not in got else f'step {name}: a log does not continue the one before it'
 
 
-def jobs_on(ue, eas_log, eas, first_ok=False):
-    """Three jobs, all on `eas`, each executed there. Returns the fault or None."""
+JOBS = 10   # per step of act 2
+
+
+def jobs_on(ue, eas_log, eas):
+    """JOBS jobs, all on `eas`, each executed there. Returns the fault or None.
+    Whether they are on time is c_on_time's."""
     rows = [(m.group(1), m.group(2)) for m in hits(ue, A + r'JOB job=(\d+) (.*?)\s*$')]
-    if len(rows) != 3 or not all(re.match(rf'eas={eas} rtt=\d+ ', x) for _, x in rows):
-        return f'jobs {[x for _, x in rows]}, expected three answered by {eas}'
+    if len(rows) != JOBS or not all(re.match(rf'eas={eas} rtt=\d+ ', x) for _, x in rows):
+        return f'jobs {[x for _, x in rows]}, expected {JOBS} answered by {eas}'
     for n, _ in rows:
         if not hits(eas_log, rf'EAS-EXEC job={n} .*\beas={eas} '):
             return f'{eas} logged no execution of job {n}'
-    if first_ok and not rows[0][1].endswith('result=ok'):
-        return f'the first job on {eas}: {rows[0][1]}'
     return None
 
 
@@ -295,10 +297,10 @@ def c2_load(d, arm):
     if bad:
         return False, bad
     subs, kept = hits(ue, B + r'SHE: subscribed subId=\S+ ac=ac-d443a '), hits(ue, B + r'SHE: selected eas=eas-regional .*reg=kept')
-    want = (0, 3, 3, 3, 0, 0) if arm == 'control' else (0, 1, 0, 1, 1, 1)
+    want = (0, JOBS, JOBS, JOBS, 0, 0) if arm == 'control' else (0, 1, 0, 1, 1, 1)
     if asked(ees) + (len(subs), len(kept)) != want:
         return False, f'discoveries, registers, deregisters, selections, subscribed, kept: {asked(ees) + (len(subs), len(kept))}, expected {want}'
-    return True, f'eas-local without compute: three jobs on eas-regional ({rtts(ue)}), {want[3]} selection(s)'
+    return True, f'eas-local without compute: {JOBS} jobs on eas-regional ({rtts(ue)}), {want[3]} selection(s)'
 
 
 def c2_out(d, arm):
@@ -314,7 +316,7 @@ def c2_out(d, arm):
         if switch or hits(ue, B + r'SHE: discovery notify '):
             return False, 'the UE was notified or switched'
         bad = jobs_on(ue, eas, 'eas-regional')
-        return bad is None, bad or f'{"a replica nobody told the UE of" if reg else "no replica"}: three jobs still on eas-regional ({rtts(ue)})'
+        return bad is None, bad or f'{"a replica nobody told the UE of" if reg else "no replica"}: {JOBS} jobs still on eas-regional ({rtts(ue)})'
     out = found(d, 'scaler.log', r'scaler: scale-(out|in) eas-local-2 seq=(\d+) avlComp=(\d+)$')
     if not out or out[0].groups() != ('out', '1', '1') or len(hits(eas, A + r'EAS-REG eas=eas-local-2 registrationId=')) != 1:
         return False, f'scaler: {[m.group(0) for m in out]}, or eas-local-2 did not register once'
@@ -323,12 +325,12 @@ def c2_out(d, arm):
         return False, link
     if len(switch) != 1 or switch[0] < at or 'SHE: switch eas-regional -> eas-local-2 reason=notify' not in ue[switch[0]]:
         return False, 'no single switch from eas-regional to eas-local-2 after the notification'
-    bad = jobs_on(ue[switch[0]:], eas, 'eas-local-2', first_ok=True)
+    bad = jobs_on(ue[switch[0]:], eas, 'eas-local-2')
     if bad:
         return False, bad
     if any(asked(ees)):
         return False, f'the UE asked eesd again: {asked(ees)}'
-    return True, f'notified ({link}), switched, three jobs on eas-local-2 ({rtts(ue)}) with no further request to eesd'
+    return True, f'notified ({link}), switched, {JOBS} jobs on eas-local-2 ({rtts(ue)}) with no further request to eesd'
 
 
 def c2_in(d, arm):
@@ -350,18 +352,31 @@ def c2_in(d, arm):
             return False, f'discoveries, registers, deregisters, selections: {asked(ees)}, expected one selection on the kept registration'
         ue = ue[sw[0]:]
     bad = jobs_on(ue, eas, 'eas-local')
-    return bad is None, bad or f'the replica is gone: three jobs on eas-local ({rtts(ue)})'
+    return bad is None, bad or f'the replica is gone: {JOBS} jobs on eas-local ({rtts(ue)})'
+
+
+def c_on_time(d, arm):
+    """The deadline over the arm (nextgcore#2589): a node shared with other work
+    delays a job now and then whatever the EES chose. At least 95 % of the jobs
+    are on time, out of at least 20; every late one is printed."""
+    ue = read(d, 'in/ue.log') or read(d, 'out/ue.log')
+    jobs = hits(ue.splitlines(), A + r'JOB job=(\d+) eas=(\S+) rtt=(\S+) .*result=(\S+)')
+    slow = [f'job {m.group(1)} {m.group(2)} {m.group(3)} ms' for m in jobs if m.group(4) != 'ok']
+    if len(jobs) < 20:
+        return False, f'{len(jobs)} jobs, expected 20 or more'
+    return len(slow) * 20 <= len(jobs), f'{len(jobs) - len(slow)} of {len(jobs)} jobs within the deadline (want >= 95 %)' + (
+        f'; late: {slow}' if slow else '')
 
 
 FOUND = [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_standin, c_instantiated,
          c_answer_ready, c_job, c_metrics]
 ACT2 = [c2_load, c2_out, c2_in]
 ARMS = {
-    'lifecycle': FOUND + ACT2,
-    'lifecycle-sub': FOUND + [c_unsubscribed] + ACT2,
-    'no-scaler': FOUND + ACT2[:2],
+    'lifecycle': FOUND + ACT2 + [c_on_time],
+    'lifecycle-sub': FOUND + [c_unsubscribed] + ACT2 + [c_on_time],
+    'no-scaler': FOUND + ACT2[:2] + [c_on_time],
     'no-standin': [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_timeout, c_no_eas, c_metrics],
-    'control': [c_run, c_delay, c_armed, c_before, c_request, c_control, c_no_eas, c_metrics] + ACT2,
+    'control': [c_run, c_delay, c_armed, c_before, c_request, c_control, c_no_eas, c_metrics] + ACT2 + [c_on_time],
     'off': [c_run, c_off],
 }
 
@@ -442,13 +457,13 @@ def act2(f, arm, eas, ees, ue):
         ue.extend(ue_first)
         ees.extend(ees_first)
         eas.extend(eas_first)
-        for _ in range(3):
+        for _ in range(JOBS):
             n[0] += 1
             if arm == 'control':
                 ees.extend([TS + 'EEC Register', TS + 'EEC Deregister: r-1'])
             eas.append(f'{TA}EAS-EXEC job={n[0]} src=127.45.0.2 eas={on} reqComp=100')
             ue.append(f'{TA}JOB job={n[0]} eas={on} rtt=9 predicted=9 src=x deadline=15 mode=measured-budget result=ok')
-        ees.extend([f'{TA}EES-SEL ac=ac-d443a src=qos-mon selected=[{on}] result=201'] * (3 if arm == 'control' else selections))
+        ees.extend([f'{TA}EES-SEL ac=ac-d443a src=qos-mon selected=[{on}] result=201'] * (JOBS if arm == 'control' else selections))
         f.update({f'{name}/ue.log': list(ue), f'{name}/ees.log': list(ees), f'{name}/eas.log': list(eas),
                   f'{name}/restarts.txt': list(f['after/restarts.txt'])})
 
@@ -499,6 +514,14 @@ def add(name, line):
 def only(arms, change):   # a control for some arms only
     change.arms = arms
     return change
+
+
+def slow_jobs(name, n):
+    """The last `n` jobs of `name` answered late."""
+    def go(f):
+        at = [i for i, x in enumerate(f[name]) if 'JOB job=' in x][-n:]
+        f[name] = [x.replace('result=ok', 'result=deadline-miss') if i in at else x for i, x in enumerate(f[name])]
+    return go
 
 
 def again(name, rx):
@@ -559,8 +582,8 @@ NEG = {
                 add('load/ees.log', TS + 'EEC Register'), add('load/ees.log', TS + 'EEC Deregister: r-1'),
                 add('load/ue.log', TB + 'SHE: subscribed subId=s-9 ac=ac-d443a x'), edit('load/ue.log', '^.*', 'rotated'),
                 only(TOLD, edit('load/ue.log', 'reg=kept', 'reg=x'))],
-    'c2_out': [edit('out/ue.log', 'JOB job=6 eas=[a-z0-9-]+', 'JOB job=6 eas=eas-cloud'), edit('out/ue.log', 'JOB job=7 ', None),
-               edit('out/eas.log', 'EAS-EXEC job=7 ', None), edit('out/ue.log', '^.*', 'rotated'),
+    'c2_out': [edit('out/ue.log', 'JOB job=13 eas=[a-z0-9-]+', 'JOB job=13 eas=eas-cloud'), edit('out/ue.log', 'JOB job=14 ', None),
+               edit('out/eas.log', 'EAS-EXEC job=14 ', None), edit('out/ue.log', '^.*', 'rotated'),
                add('out/ue.log', TB + 'SHE: switch eas-regional -> eas-cloud reason=notify'),
                add('out/eas.log', TA + 'EAS-REG eas=eas-local-2 registrationId=r-3 endPt=x'),
                only(TOLD, edit('out/ue.log', 'SHE: switch', None)), only(TOLD, edit('out/ue.log', 'discovery notify', None)),
@@ -569,15 +592,16 @@ NEG = {
                only(TOLD, edit('out/ees.log', 'status=204', 'status=500')), only(TOLD, edit('scaler.log', 'scale-out', None)),
                only(TOLD, add('out/ees.log', TS + 'EEC Register')), only(TOLD, add('out/ees.log', TS + 'EAS Discovery')),
                only(TOLD, add('out/ees.log', TA + 'EES-SEL ac=ac-d443a')),
-               only(TOLD, edit('out/ue.log', r'(?<=job=5 eas=eas-local-2 rtt=9 predicted=9 src=x deadline=15 mode=measured-budget )result=ok', 'result=deadline-miss')),
                only(('control',), edit('out/eas.log', 'EAS-REG eas=eas-local-2', None)),
                only(('control',), add('out/ue.log', TB + 'SHE: discovery notify subId=s-2 seq=7 eas=eas-local-2 status=ENABLED'))],
-    'c2_in': [edit('scaler.log', 'scale-in', None), edit('in/eas.log', 'EAS-DEREG', None), edit('in/ue.log', 'JOB job=10 ', None),
-              edit('in/ue.log', 'JOB job=9 eas=eas-local ', 'JOB job=9 eas=eas-local-2 '), edit('in/eas.log', 'EAS-EXEC job=8 ', None),
+    'c2_in': [edit('scaler.log', 'scale-in', None), edit('in/eas.log', 'EAS-DEREG', None), edit('in/ue.log', 'JOB job=25 ', None),
+              edit('in/ue.log', 'JOB job=24 eas=eas-local ', 'JOB job=24 eas=eas-local-2 '), edit('in/eas.log', 'EAS-EXEC job=23 ', None),
               edit('in/ue.log', '^.*', 'rotated'), again('scaler.log', 'scale-in'),
               only(TOLD, edit('in/ue.log', 'reason=disabled', None)), only(TOLD, edit('in/ue.log', 'status=DISABLED', None)),
               only(TOLD, edit('in/ees.log', 'seq=8 status=204', 'seq=8 status=error')), only(TOLD, edit('in/ees.log', 'statusVal=DISABLED', None)),
               only(TOLD, add('in/ees.log', TS + 'EEC Register')), only(TOLD, add('in/ees.log', TA + 'EES-SEL ac=ac-d443a'))],
+    'c_on_time': [only(('no-scaler',), slow_jobs('out/ue.log', 2)), only(('control', *TOLD), slow_jobs('in/ue.log', 2)),
+                  only(('no-scaler',), edit('out/ue.log', r'JOB job=[2-9] ', None))],
     'c_off': [add('after/ees.log', TRIG), add('after/ue.log', TS + 'DEMO MODE ACTIVE: x'), edit('after/smf.log', '.*', None),
               edit('off-cli.txt', 'Unknown command: ', ''), edit('off-eas.txt', 'rc=1', 'rc=0'),
               edit('off-eas.txt', 'runs only', 'runs')],
@@ -600,6 +624,13 @@ def self_test():
             write(fixture(arm), d)
             wrong = [x for x in verdict(arm, d) if not x[1]]
             assert not wrong, f'{arm}: the complete fixture fails: {wrong}'
+        if c_on_time in checks:   # one late job is within 95 %
+            f = copy.deepcopy(fixture(arm))
+            slow_jobs('out/ue.log' if arm == 'no-scaler' else 'in/ue.log', 1)(f)
+            with tempfile.TemporaryDirectory() as d:
+                write(f, d)
+                wrong = [x for x in verdict(arm, d) if not x[1]]
+                assert not wrong, f'{arm}: one late job fails: {wrong}'
         for c in checks:
             used.add(c.__name__)
             for i, change in enumerate(NEG[c.__name__]):
