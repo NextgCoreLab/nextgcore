@@ -71,7 +71,7 @@ MERGE_PATCHED = re.compile(r'EAS registration merge-patched')
 SRR_CREATE = re.compile(r'QoS monitoring requested from the UPF for \S+: SRR \d+, QFI \[\d')
 NO_SMF_URI = re.compile(P + r'no ees\.edge_budget\.smf_uri: no QOS_MON subscription')
 NO_UN6DM = re.compile(r'UPF \S+ does not advertise UN6DM: N6 delay measurement not requested')
-NO_QFQM = re.compile(r'QOS_MON subscription \S+ but \S+ did not advertise QFQM')
+NO_QFQM = re.compile(r'QoS monitoring for \S+ but \S+ did not advertise QFQM')
 NOTIFY = re.compile(r'Nsmf_EventExposure_Notify QOS_MON .* subscription (\S+): status=(\d+)')
 AF_REG = re.compile(r'EES registered at the NRF as AF nfInstanceId ')
 STATIC_BANNER = re.compile(P + r'edge-budget: on \(mode=static')
@@ -870,7 +870,7 @@ def fixture(arm):
         arm, [SUB_LINE, qosmon_line(6)])
     smf0 = {'no-upf-qos': ['2026-11-17T10:00:00Z [INFO  nextgcore_smfd::n6_delay] UPF 10.10.1.73:8805 does not '
                            'advertise UN6DM: N6 delay measurement not requested',
-                           '2026-11-17T10:00:01Z [WARN  nextgcore_smfd::qos_mon] ref=1: QOS_MON subscription s1 '
+                           '2026-11-17T10:00:01Z [WARN  nextgcore_smfd::qos_mon] ref=1: QoS monitoring for s1 '
                            'but 10.10.1.73:8805 did not advertise QFQM (TS 29.244 §5.24.4.1): no QoS monitoring '
                            'requested'],
             'wrong-callback-token': [SMF_N6_LINE] + [notify_line(WRONG_SUB, 401) for _ in range(3)],
