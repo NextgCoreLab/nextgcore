@@ -218,6 +218,7 @@ fn the_selection_follows_the_qos_mon_budget_through_the_router_471() {
 
     // Act 1: rt 6, N6 local 2 / regional 3 / cloud none.
     assert_eq!(notify(token, 6, 2), 204);
+    assert_eq!(notify(token, 6, 2), 204);
     let (status, ids, vendor) = eec_register(&sk);
     assert_eq!(status, 201);
     assert_eq!(ids, ["eas-local-471", "eas-regional-471"]);
@@ -227,7 +228,10 @@ fn the_selection_follows_the_qos_mon_budget_through_the_router_471() {
     );
     assert_eq!(vendor[1]["achievableLatency"], 14);
 
-    // Act 2: N6 local 18 → regional first, local out of the deadline.
+    // Act 2: N6 local 18 → regional first, local out of the deadline, from the
+    // second such report: one alone may be noise (nextgcore#2589).
+    assert_eq!(notify(token, 6, 18), 204);
+    assert_eq!(eec_register(&sk).1, ["eas-local-471", "eas-regional-471"]);
     assert_eq!(notify(token, 6, 18), 204);
     let (status, ids, _) = eec_register(&sk);
     assert_eq!(status, 201);
@@ -252,6 +256,7 @@ fn the_selection_follows_the_qos_mon_budget_through_the_router_471() {
     assert_eq!(eec_register(&sk).1, ["eas-regional-471"]);
 
     // Act 3: rt 26 → nothing within 15 ms → 404.
+    assert_eq!(notify(token, 26, 2), 204);
     assert_eq!(notify(token, 26, 2), 204);
     let (status, ids, _) = eec_register(&sk);
     assert_eq!(status, 404);

@@ -2620,6 +2620,15 @@ zero C dependencies. Dual 5G-SA / 4G-EPS (5GS↔EPS interworking retained).
   serialized on a per-crate test guard (nsacfd, udmd, ausfd).
 
 ### Changed
+- **Demo D443A: eesd ranks on the median of the last three QOS_MON reports of the UE** (#2589), for the
+  N3 round trip and for each N6 delay. One noisy report could push a server over the deadline and
+  give a 404. A lasting change is taken up at its second report, one report period later than before.
+  Only with `d443a-edge-budget` on.
+- **Demos D443A and D443B judge the 15 ms deadline over the whole arm** (#2589): at least 95 % of the
+  jobs that should be on time are, and every late one is printed. Which server is selected, and that
+  the job ran there, stay strict per job; a job without an answer still fails. D443A's Act 1 runs 20
+  jobs and D443B's Act 2 ten per step, so that 95 % means something. D443B did not check the deadline
+  before, except for one job.
 - Documentation synced with the code (getting-started, docker/E2E, per-component gap docs, NF table).
 - Honesty pass: dropped "production-ready" framing; 6G/Rel-20 items are research prototypes.
 
