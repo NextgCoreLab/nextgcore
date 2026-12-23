@@ -8,57 +8,51 @@
 //! f64 in shortest round-trip form, so a consumer parsing the body gets the
 //! same numbers and the same verdict on the same epoch.
 //!
-//! [`align`] pairs one decoded object with one truth sample `(T, t_truth)`
-//! ([`crate::assistance::TruthStore::truth_at`] picks it: the nearest within
-//! ±[`TRUTH_MATCH_MS`](crate::validation::TRUTH_MATCH_MS), the earlier on a
-//! tie) in six steps:
+//! [`align`] compares one decoded object with the truth `T` at the object's own
+//! `timestampOfLocationEstimate`
+//! ([`crate::assistance::TruthStore::truth_at`] interpolates it between the two
+//! samples around that time), nextgcore#2536:
 //!
-//! 1. `Δt = (t_truth − t) / 1000` s, `t` the object's
-//!    `timestampOfLocationEstimate`.
-//! 2. `v = (hSpeed/3.6·sin bearing, hSpeed/3.6·cos bearing, ±vSpeed/3.6)` m/s,
-//!    `+` for `UPWARD`. **An object without a `velocity` member is not
-//!    aligned** ([`align`] is `None`): taking it as still would bring the
-//!    time-offset error back as false FAILs. Its epoch
-//!    is unmatched, for its own reason. senfd sends a velocity with every
-//!    finite estimate, so in an honest run this does not happen.
-//! 3. `p' = p + v·Δt`, `p` the `location` in the tracking frame
-//!    ([`GeoOrigin::to_enu`]); `d = T − p'`.
-//! 4. The errors: horizontal `hypot(d_e, d_n)`, vertical `|d_u|`, against the
-//!    unchanged category-3 thresholds.
-//! 5. The growth `g = velocityAccuracyMps·|Δt|`: `a' = a + g`, `b' = b + g`,
-//!    `h' = h + g`. The altitude term reuses the horizontal figure, a stated
-//!    conservative assumption: the wire has no vertical velocity accuracy.
-//! 6. cov95: `x = d_e·sin θ + d_n·cos θ` (along the major axis, θ =
+//! 1. **An object without a `velocity` member is not aligned** ([`align`] is
+//!    `None`): it is not the report a consumer was promised. senfd sends a
+//!    velocity with every finite estimate, so in an honest run this does not
+//!    happen.
+//! 2. `d = T − p`, `p` the `location` in the tracking frame
+//!    ([`GeoOrigin::to_enu`]). The errors: horizontal `hypot(d_e, d_n)`,
+//!    vertical `|d_u|`, against the unchanged category-3 thresholds.
+//! 3. cov95: `x = d_e·sin θ + d_n·cos θ` (along the major axis, θ =
 //!    `orientationMajor` clockwise from north), `y = d_e·cos θ − d_n·sin θ`;
-//!    inside iff `(x/a')² + (y/b')² ≤ 1` and `|d_u| ≤ h'`.
+//!    inside iff `(x/a)² + (y/b)² + (d_u/h)² ≤ 1`. Each axis is 1σ times
+//!    √χ²₃(0.95), so for a calibrated estimate this holds for 95 % of the
+//!    epochs, apart from the east/north-to-up correlation, which the wire does
+//!    not carry. The ellipse and the altitude band taken one by one would hold
+//!    for about 97.5 %.
+//!
+//! Until #2536 the estimate was moved along its velocity to the nearest truth
+//! sample, up to 0.6 s away, and every axis grown by
+//! `velocityAccuracyMps·|Δt|`. With the 97.5 % test that passed 723 of 1000
+//! replays of a SenE that reports half its σ; now none pass
+//! (`tracker::replay::tests::calibration_verdicts`).
 //!
 //! The quantised inputs are the wire's own: `bearing` and `orientationMajor`
 //! are whole degrees, `hSpeed` and `vSpeed` floats in km/h. The truth is the
 //! simulator's position to the millimetre, the one the SenEs measure, so there
 //! is no rounding allowance.
 //!
-//! The golden vectors G1–G9 (`specs/evidence-469-c5b2c/`) are this module's
-//! tests; nextgsim's scorer reproduces the same rows.
+//! The golden rows G1–G8 are this module's tests; nextgsim's scorer reproduces
+//! the same rows.
 
 // The validation hook (demo d442a) and nextgsim#451's rolling verdict call it.
 #![cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))]
 
 use crate::assistance::Enu;
 use crate::geo::{GeoOrigin, Geodetic};
-use crate::validation::MatchedEpoch;
+use crate::validation::{MatchedEpoch, TRUTH_GAP_MS};
 use nextgcore_sbi::gad::{GeographicArea, HorizontalWithVerticalVelocity, VerticalDirection};
 use serde_json::Value;
 
 /// km/h per m/s, as the wire's speeds are encoded (TS 29.572).
 const KMH_PER_MPS: f64 = 3.6;
-
-/// One truth sample: its time (Unix-epoch ms) and its position in the
-/// tracking frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TruthSample {
-    pub t_ms: u64,
-    pub enu: Enu,
-}
 
 /// An S-P `objects[]` entry as the AF reads it, decoded into the tracking
 /// frame.
@@ -173,43 +167,47 @@ impl WireObject {
     }
 }
 
-/// Steps 1–6 of the module doc: `obj` against `truth`. `None` when the
-/// object has no velocity (step 2).
-pub fn align(obj: &WireObject, truth: &TruthSample) -> Option<MatchedEpoch> {
-    let v = obj.velocity_enu_mps?;
-    let dt = (truth.t_ms as f64 - obj.t_ms as f64) / 1000.0;
-    let d: [f64; 3] = std::array::from_fn(|i| truth.enu[i] - (obj.position_enu_m[i] + v[i] * dt));
-    let g = obj.velocity_accuracy_mps * dt.abs();
-    let (a, b, h) = (
-        obj.semi_major_m + g,
-        obj.semi_minor_m + g,
-        obj.uncertainty_altitude_m + g,
-    );
+/// The truth at `t_ms` on the line between the samples `before` and `after` it
+/// (either may be of that very time); `None` when they are more than
+/// [`TRUTH_GAP_MS`] apart.
+pub fn truth_between(before: (u64, Enu), after: (u64, Enu), t_ms: u64) -> Option<Enu> {
+    let ((t0, a), (t1, b)) = (before, after);
+    if t0 == t1 {
+        return Some(a);
+    }
+    if t1 - t0 > TRUTH_GAP_MS {
+        return None;
+    }
+    let f = (t_ms - t0) as f64 / (t1 - t0) as f64;
+    Some(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f))
+}
+
+/// The module doc's rule: `obj` against `truth`, the position at `obj.t_ms`.
+/// `None` when the object has no velocity.
+pub fn align(obj: &WireObject, truth: &Enu) -> Option<MatchedEpoch> {
+    obj.velocity_enu_mps?;
+    let d: [f64; 3] = std::array::from_fn(|i| truth[i] - obj.position_enu_m[i]);
     let th = f64::from(obj.orientation_major_deg).to_radians();
     let x = d[0] * th.sin() + d[1] * th.cos();
     let y = d[0] * th.cos() - d[1] * th.sin();
+    let q = (x / obj.semi_major_m).powi(2)
+        + (y / obj.semi_minor_m).powi(2)
+        + (d[2] / obj.uncertainty_altitude_m).powi(2);
     Some(MatchedEpoch {
         horizontal_err_m: d[0].hypot(d[1]),
         vertical_err_m: d[2].abs(),
-        inside_95: (x / a).powi(2) + (y / b).powi(2) <= 1.0 && d[2].abs() <= h,
+        inside_95: q <= 1.0,
     })
 }
 
 /// The +[`PRED_AHEAD_MS`](crate::validation::PRED_AHEAD_MS) prediction's 3-D
-/// error against `truth`, by the same wire rule: `predictedLocation` as sent,
-/// `truth` the nearest sample to the predicted time `t + PRED_AHEAD_MS` within
-/// ±[`TRUTH_MATCH_MS`](crate::validation::TRUTH_MATCH_MS) (the caller's
-/// [`truth_at`](crate::assistance::TruthStore::truth_at)), shifted by the
-/// reported velocity over the truth's offset from that time (step 3), then the
-/// distance, which [`PRED_M`](crate::validation::PRED_M) bounds. The check is
-/// a distance, so there is no ellipse to grow. `None` without a predicted
-/// location or a velocity.
-pub fn prediction_err_m(obj: &WireObject, truth: &TruthSample) -> Option<f64> {
+/// error: `predictedLocation` as sent against `truth`, the position at
+/// `t + PRED_AHEAD_MS`, which [`PRED_M`](crate::validation::PRED_M) bounds.
+/// `None` without a predicted location or a velocity.
+pub fn prediction_err_m(obj: &WireObject, truth: &Enu) -> Option<f64> {
     let p = obj.predicted_enu_m?;
-    let v = obj.velocity_enu_mps?;
-    let at = obj.t_ms + crate::validation::PRED_AHEAD_MS;
-    let dt = (truth.t_ms as f64 - at as f64) / 1000.0;
-    let d: [f64; 3] = std::array::from_fn(|i| truth.enu[i] - (p[i] + v[i] * dt));
+    obj.velocity_enu_mps?;
+    let d: [f64; 3] = std::array::from_fn(|i| truth[i] - p[i]);
     Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
 }
 
@@ -246,13 +244,6 @@ mod tests {
         [h * b.sin(), h * b.cos(), s * v_kmh / KMH_PER_MPS]
     }
 
-    fn truth(dt_ms: i64, enu: [f64; 3]) -> TruthSample {
-        TruthSample {
-            t_ms: T0.checked_add_signed(dt_ms).unwrap(),
-            enu,
-        }
-    }
-
     /// (err_h, err_v, acc_h, acc_v, cov95) against a golden row, errors to 1e-9.
     fn check(name: &str, got: Option<MatchedEpoch>, err_h: f64, err_v: f64, flags: [bool; 3]) {
         let got = got.unwrap_or_else(|| panic!("{name}: not aligned"));
@@ -275,89 +266,89 @@ mod tests {
         );
     }
 
+    /// The golden rows, as nextgsim's scorer has them (test_d442a_score.py).
     #[test]
-    fn the_golden_rows_g1_to_g4_469() {
-        let o = base();
-        // G1, Δt = 0: no shift, no growth.
+    fn the_golden_rows_g1_to_g8_2536() {
+        let turned = |deg: u16| WireObject {
+            orientation_major_deg: deg,
+            ..base()
+        };
+        // G1: q = 0.09 + 0.09 + 0.0178.
         check(
             "G1",
-            align(&o, &truth(0, [10.6, 20.3, 30.4])),
+            align(&base(), &[10.6, 20.3, 30.4]),
             0.670_820_393_249_936_9,
             0.4,
             [true, true, true],
         );
-        // G2, Δt = +0.5 s: the truth is exactly where the shift puts it.
+        // G2, G3: along the major axis (east), either side of a = 2.
         check(
             "G2",
-            align(&o, &truth(500, [11.25, 20.0, 30.0])),
-            0.0,
-            0.0,
-            [true, true, true],
-        );
-        // G3, Δt = −0.6 s: the shift runs backwards.
-        check(
-            "G3",
-            align(&o, &truth(-600, [8.5, 20.5, 30.2])),
-            0.5,
-            0.2,
-            [true, true, true],
-        );
-        // G4, Δt = +0.4 s, descending at 1 m/s.
-        let mut d = base();
-        d.velocity_enu_mps = Some(wire_velocity(9.0, 90, 3.6, false));
-        check(
-            "G4",
-            align(&d, &truth(400, [11.0, 20.0, 29.6])),
-            0.0,
-            0.0,
-            [true, true, true],
-        );
-    }
-
-    #[test]
-    fn the_golden_boundary_rows_g5_to_g7_grow_the_ellipsoid_469() {
-        // Δt = +0.25 s: g = 0.1, a' 2.1, b' 1.1, h' 3.1; θ 0 (major axis
-        // north); the shifted point is (10.625, 20, 30).
-        let mut o = base();
-        o.orientation_major_deg = 0;
-        check(
-            "G5",
-            align(&o, &truth(250, [10.625, 22.099, 30.0])),
-            2.099,
+            align(&base(), &[11.999, 20.0, 30.0]),
+            1.999,
             0.0,
             [false, true, true],
         );
         check(
-            "G6",
-            align(&o, &truth(250, [10.625, 22.101, 30.0])),
-            2.101,
+            "G3",
+            align(&base(), &[12.001, 20.0, 30.0]),
+            2.001,
             0.0,
             [false, true, false],
         );
+        // G4: the same miss across the minor axis is outside.
+        check(
+            "G4",
+            align(&turned(0), &[11.5, 20.0, 30.0]),
+            1.5,
+            0.0,
+            [false, true, false],
+        );
+        // G5: up, against h = 3.
+        check(
+            "G5",
+            align(&base(), &[10.0, 20.0, 32.999]),
+            0.0,
+            2.999,
+            [true, false, true],
+        );
+        // G6: 0.8 of the ellipse and 0.7 of the altitude: each on its own
+        // inside, together outside (q = 1.13).
+        check(
+            "G6",
+            align(&base(), &[11.6, 20.0, 32.1]),
+            1.6,
+            2.1,
+            [false, false, false],
+        );
+        // G7: 0.6 and 0.7 (q = 0.85): inside.
         check(
             "G7",
-            align(&o, &truth(250, [10.625, 20.0, 33.101])),
+            align(&base(), &[11.2, 20.0, 32.1]),
+            1.2,
+            2.1,
+            [false, false, true],
+        );
+        // G8: a major axis at 45°, the miss along it.
+        check(
+            "G8",
+            align(&turned(45), &[11.4, 21.4, 30.0]),
+            1.979_898_987_322_333,
             0.0,
-            3.101,
-            [true, false, false],
+            [false, true, true],
         );
     }
 
     #[test]
-    fn the_golden_row_g8_quantised_bearing_469() {
-        // 2.5 m/s at 45.4°, sent as 45; the truth moved at exactly 45.4°.
-        let mut o = base();
-        o.velocity_enu_mps = Some(wire_velocity(9.0, 45, 0.0, true));
-        check(
-            "G8",
-            align(
-                &o,
-                &truth(600, [11.068_039_068_986_494, 21.053_229_579_492_744, 30.0]),
-            ),
-            0.010_471_954_245_671_721,
-            0.0,
-            [true, true, true],
-        );
+    fn the_truth_between_two_samples_is_on_their_line_2536() {
+        let (a, b) = ((T0, [0.0, 10.0, 30.0]), (T0 + 1000, [2.5, 10.0, 28.0]));
+        assert_eq!(truth_between(a, b, T0), Some(a.1));
+        assert_eq!(truth_between(a, b, T0 + 1000), Some(b.1));
+        assert_eq!(truth_between(a, b, T0 + 400), Some([1.0, 10.0, 29.2]));
+        assert_eq!(truth_between(a, a, T0), Some(a.1));
+        let late = |ms| (T0 + ms, b.1);
+        assert!(truth_between(a, late(TRUTH_GAP_MS), T0 + 1).is_some());
+        assert_eq!(truth_between(a, late(TRUTH_GAP_MS + 1), T0 + 1), None);
     }
 
     /// G9: the location is a real lat/lon/altitude about the d442a origin,
@@ -398,52 +389,15 @@ mod tests {
         assert_eq!(o.predicted_enu_m, None);
         check(
             "G9",
-            align(&o, &truth(600, [36.0, -3.9, 29.5])),
-            0.282_842_714_150_251_14,
-            0.379_999_999_496_998_7,
+            align(&o, &[35.4, -4.0, 29.5]),
+            0.223_606_799_406_2,
+            0.499_999_999_497,
             [true, true, true],
         );
     }
 
-    #[test]
-    fn reverting_the_alignment_fails_g2_469() {
-        // The pass/fail pair: G2 with Δt treated as 0 is 1.25 m out.
-        let mut o = base();
-        o.t_ms = T0 + 500;
-        let got = align(&o, &truth(500, [11.25, 20.0, 30.0])).unwrap();
-        assert!((got.horizontal_err_m - 1.25).abs() < 1e-9, "{got:?}");
-        assert!(got.horizontal_err_m > ACC_H_M);
-    }
-
-    /// A 2.5 m/s constant-velocity leg sampled with a fixed 0.5 s phase
-    /// between report and truth: every epoch passes acc_h and cov95 aligned,
-    /// and none passes acc_h with the report taken as at the truth's time
-    /// (1.25 m off; a 0.4 s phase would sit on the 1.0 m bound exactly).
-    #[test]
-    fn a_2_5_mps_leg_with_a_0_5_s_phase_passes_aligned_and_fails_unaligned_469() {
-        let v = wire_velocity(9.0, 90, 0.0, true);
-        for k in 0..60u64 {
-            let t = T0 + 1000 * k;
-            let at = |ms: u64| [(ms - T0) as f64 / 1000.0 * 2.5, 20.0, 30.0];
-            let o = WireObject {
-                t_ms: t,
-                position_enu_m: at(t),
-                velocity_enu_mps: Some(v),
-                ..base()
-            };
-            let tr = TruthSample {
-                t_ms: t + 500,
-                enu: at(t + 500),
-            };
-            let got = align(&o, &tr).unwrap();
-            assert!(got.horizontal_err_m < 1e-9 && got.inside_95, "{k} {got:?}");
-            let unaligned = align(&WireObject { t_ms: tr.t_ms, ..o }, &tr).unwrap();
-            assert!(unaligned.horizontal_err_m > ACC_H_M, "{k} {unaligned:?}");
-        }
-    }
-
-    /// Without a velocity the object is not aligned, even against truth at
-    /// its own time: treating it as still would hide the time offset.
+    /// Without a velocity the object is not aligned: it is not the report a
+    /// consumer was promised.
     #[test]
     fn an_object_without_velocity_is_not_aligned_469() {
         let mut v = report_value();
@@ -451,10 +405,7 @@ mod tests {
         let mut o = WireObject::decode(origin(), &v).expect("still decodes");
         assert_eq!(o.velocity_enu_mps, None);
         assert_eq!(o.speed_h_mps(), None);
-        let at_own_time = TruthSample {
-            t_ms: o.t_ms,
-            enu: o.position_enu_m,
-        };
+        let at_own_time = o.position_enu_m;
         assert_eq!(align(&o, &at_own_time), None);
         o.predicted_enu_m = Some(o.position_enu_m);
         assert_eq!(prediction_err_m(&o, &at_own_time), None);
@@ -630,33 +581,18 @@ mod tests {
         }
     }
 
+    /// The prediction golden rows: the predicted point (22.5, 20, 30) against
+    /// the truth at its own time, as a 3-D distance bounded by `PRED_M`.
     #[test]
-    fn a_prediction_is_scored_after_the_same_shift_469() {
+    fn the_prediction_golden_rows_p1_and_p2_2536() {
         let mut o = base();
         o.predicted_enu_m = Some([22.5, 20.0, 30.0]);
-        let at5 = crate::validation::PRED_AHEAD_MS as i64;
-        // The truth 0.2 s after the predicted time, where 2.5 m/s puts it.
-        let e = prediction_err_m(&o, &truth(at5 + 200, [23.0, 20.0, 30.0])).unwrap();
-        assert!(e < 1e-9, "{e}");
-        // 3-D distance.
-        let e = prediction_err_m(&o, &truth(at5, [22.5, 23.0, 34.0])).unwrap();
-        assert!((e - 5.0).abs() < 1e-9, "{e}");
-        assert_eq!(prediction_err_m(&base(), &truth(at5, [0.0; 3])), None);
-    }
-
-    /// The prediction golden rows (`specs/senfd-validation-469-c5.md`): the
-    /// predicted point (22.5, 20, 30) at T0 + 5 s, 2.5 m/s east.
-    #[test]
-    fn the_prediction_golden_rows_p1_and_p2_469() {
-        let mut o = base();
-        o.predicted_enu_m = Some([22.5, 20.0, 30.0]);
-        // P1: truth 0.2 s late; the shift puts the point at (23, 20, 30).
-        let p1 = prediction_err_m(&o, &truth(5_200, [23.0, 21.0, 31.0])).unwrap();
-        assert!((p1 - std::f64::consts::SQRT_2).abs() < 1e-9, "{p1}");
+        let p1 = prediction_err_m(&o, &[23.5, 21.0, 31.0]).unwrap();
+        assert!((p1 - 3.0f64.sqrt()).abs() < 1e-9, "{p1}");
         assert!(p1 <= crate::validation::PRED_M);
-        // P2: truth 0.4 s early; the point goes back to (21.5, 20, 30).
-        let p2 = prediction_err_m(&o, &truth(4_600, [21.5, 22.5, 32.0])).unwrap();
+        let p2 = prediction_err_m(&o, &[22.5, 22.5, 32.0]).unwrap();
         assert!((p2 - 10.25f64.sqrt()).abs() < 1e-9, "{p2}");
         assert!(p2 > crate::validation::PRED_M);
+        assert_eq!(prediction_err_m(&base(), &[0.0; 3]), None, "no prediction");
     }
 }

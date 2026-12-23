@@ -34,9 +34,8 @@
 //! below (no tracker source refers to the store) keeps it that way, alongside
 //! C5b's hash test.
 
-use crate::alignment::TruthSample;
+use crate::alignment::truth_between;
 use crate::subscription::Invalid;
-use crate::validation::TRUTH_MATCH_MS;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -187,25 +186,20 @@ impl TruthStore {
         Ok(added)
     }
 
-    /// The truth nearest `t_ms` within ±[`TRUTH_MATCH_MS`], without
-    /// interpolation (plan §7.14): the alignment moves the estimate to the
-    /// sample instead. On a tie the earlier sample wins.
-    ///
-    /// The sample comes with its own time: the alignment
-    /// ([`crate::alignment::align`]) shifts the estimate by the difference.
+    /// The truth at `t_ms`: the sample of that time, else the point on the line
+    /// between the samples around it, if they are at most
+    /// [`TRUTH_GAP_MS`](crate::validation::TRUTH_GAP_MS) apart
+    /// ([`truth_between`]). `None` before the first sample and after the last: a position is
+    /// never extrapolated.
     #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // the validation hook
-    pub fn truth_at(&self, t_ms: u64) -> Option<TruthSample> {
-        let lo = t_ms.saturating_sub(TRUTH_MATCH_MS);
-        let hi = t_ms.saturating_add(TRUTH_MATCH_MS);
-        self.samples
-            .range(lo..=hi)
-            .min_by_key(|(t, _)| t.abs_diff(t_ms))
-            .map(|(&t_ms, &enu)| TruthSample { t_ms, enu })
+    pub fn truth_at(&self, t_ms: u64) -> Option<Enu> {
+        let (&t0, &a) = self.samples.range(..=t_ms).next_back()?;
+        let (&t1, &b) = self.samples.range(t_ms..).next()?;
+        truth_between((t0, a), (t1, b), t_ms)
     }
 
-    /// The newest sample's time: the AF posts in time order, so no sample
-    /// nearer than [`Self::truth_at`]'s answer for `t` can still arrive once
-    /// this is at least `t + TRUTH_MATCH_MS`.
+    /// The newest sample's time: the AF posts in time order, so
+    /// [`Self::truth_at`]'s answer for `t` is final once this is at least `t`.
     #[cfg_attr(not(any(test, feature = "demo-d442a-senf-tracking")), allow(dead_code))] // the validation hook
     pub fn newest_ms(&self) -> Option<u64> {
         self.samples.last_key_value().map(|(t, _)| *t)
@@ -215,6 +209,7 @@ impl TruthStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validation::TRUTH_GAP_MS;
     use serde_json::json;
 
     const NOW: i64 = 1_797_631_442_000;
@@ -352,7 +347,7 @@ mod tests {
                 pruned: 1
             }
         );
-        assert_eq!((s.len(), enu_at(&s, T - 1000)), (3, Some([9.0; 3])));
+        assert_eq!((s.len(), s.truth_at(T - 1000)), (3, Some([9.0; 3])));
         // 119.5 s on, the window starts at T - 500: the two older samples go.
         let c = s.insert(&[(T + 120_000, [5.0; 3])], NOW + 119_500).unwrap();
         assert_eq!(
@@ -363,7 +358,7 @@ mod tests {
                 pruned: 2
             }
         );
-        assert_eq!((s.len(), enu_at(&s, T)), (2, Some([1.0; 3])));
+        assert_eq!((s.len(), s.truth_at(T)), (2, Some([1.0; 3])));
     }
 
     #[test]
@@ -401,39 +396,30 @@ mod tests {
         assert_eq!((a.added, a.pruned, s.len()), (1, 1, MAX_SAMPLES));
     }
 
-    fn enu_at(s: &TruthStore, t: u64) -> Option<Enu> {
-        s.truth_at(t).map(|x| x.enu)
-    }
-
     #[test]
-    fn truth_at_is_the_nearest_sample_within_600_ms_without_interpolation_469() {
+    fn truth_at_is_on_the_line_between_the_samples_around_it_2536() {
         let mut s = TruthStore::default();
-        s.insert(&[(T, [0.0; 3]), (T + 1000, [1.0; 3])], NOW + 2000)
-            .unwrap();
-        assert_eq!(enu_at(&s, T + 400), Some([0.0; 3]));
-        assert_eq!(
-            enu_at(&s, T + 600),
-            Some([1.0; 3]),
-            "nearest, not interpolated"
-        );
-        assert_eq!(
-            s.truth_at(T + 500),
-            Some(TruthSample {
-                t_ms: T,
-                enu: [0.0; 3]
-            }),
-            "a tie goes to the earlier sample, with its own time"
-        );
-        assert_eq!(enu_at(&s, T - 600), Some([0.0; 3]), "600 ms is inside");
-        assert_eq!(enu_at(&s, T - 601), None, "601 ms is outside");
-        assert_eq!(
-            s.truth_at(T + 1600).map(|x| x.t_ms),
-            Some(T + 1000),
-            "600 ms after the last"
-        );
-        assert_eq!(s.truth_at(T + 1601), None);
+        let far = T + 1000 + TRUTH_GAP_MS;
+        s.insert(
+            &[
+                (T, [0.0, -2.0, 30.0]),
+                (T + 1000, [1.0, 2.0, 30.0]),
+                (far, [2.2, 2.0, 30.0]),
+                (far + TRUTH_GAP_MS + 1, [9.0; 3]),
+            ],
+            NOW + 10_000,
+        )
+        .unwrap();
+        assert_eq!(s.truth_at(T), Some([0.0, -2.0, 30.0]), "a sample's own");
+        assert_eq!(s.truth_at(T + 1000), Some([1.0, 2.0, 30.0]));
+        assert_eq!(s.truth_at(T + 250), Some([0.25, -1.0, 30.0]));
+        assert!(s.truth_at(T + 1600).is_some(), "a 1.2 s gap");
+        assert_eq!(s.truth_at(far + 1), None, "a wider gap");
+        assert_eq!(s.truth_at(far + TRUTH_GAP_MS + 1), Some([9.0; 3]));
+        assert_eq!(s.truth_at(T - 1), None, "never extrapolated");
+        assert_eq!(s.truth_at(far + TRUTH_GAP_MS + 2), None);
+        assert_eq!(s.newest_ms(), Some(far + TRUTH_GAP_MS + 1));
         assert_eq!(TruthStore::default().truth_at(T), None);
-        assert_eq!(s.newest_ms(), Some(T + 1000));
         assert_eq!(TruthStore::default().newest_ms(), None);
     }
 

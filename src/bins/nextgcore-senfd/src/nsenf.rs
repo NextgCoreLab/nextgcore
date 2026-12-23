@@ -1450,7 +1450,7 @@ mod tests {
         assert_eq!(held(&n, &loc), Some(2));
         let id = loc.rsplit('/').next().unwrap();
         assert_eq!(
-            n.subs()[id].truth.truth_at(NOW_MS as u64).map(|t| t.enu),
+            n.subs()[id].truth.truth_at(NOW_MS as u64),
             Some([36.0, -30.0, 40.0])
         );
         assert_eq!(metric(&n, "senf_assistance_samples"), "2");
@@ -1564,10 +1564,7 @@ mod tests {
         assert_eq!(held(&n, &loc), Some(assistance::MAX_SAMPLES));
         let id = loc.rsplit('/').next().unwrap();
         assert_eq!(
-            n.subs()[id]
-                .truth
-                .truth_at((NOW_MS - 3) as u64)
-                .map(|t| t.enu),
+            n.subs()[id].truth.truth_at((NOW_MS - 3) as u64),
             Some([0.0, -30.0, 40.0])
         );
         assert_eq!(
@@ -2214,18 +2211,18 @@ mod tests {
             .with_notify_hook(hook);
         let loc = create(&n, &s_p(), Some("af-1"));
         // Truth before the report, so the hook keeps its epoch; it does not
-        // cover it yet (it needs a sample 600 ms past the report).
+        // cover it yet (it needs a sample at the report's time or later).
         let early = truth(&[(NOW_MS - 1000, 20.0)]);
         assert_eq!(assist(&n, &loc, &early, Some("af-1")).status, 204);
         n.tick();
         delivered(&got, 1).await;
         assert_eq!(sunk.load(Ordering::SeqCst), 0, "not covered yet");
         assert_eq!(t.verdict(id, crate::tracking::clock_ms(NOW_MS)).1, 0);
-        let covering = truth(&[(NOW_MS + 600, 20.0)]);
+        let covering = truth(&[(NOW_MS + 200, 20.0)]);
         assert_eq!(assist(&n, &loc, &covering, Some("af-1")).status, 204);
         assert_eq!(sunk.load(Ordering::SeqCst), 1, "one object, one epoch");
         assert_eq!(
-            t.verdict(id, crate::tracking::clock_ms(NOW_MS + 600)).1,
+            t.verdict(id, crate::tracking::clock_ms(NOW_MS + 200)).1,
             1,
             "the epoch is in the rolling verdict"
         );

@@ -361,6 +361,7 @@ d442a_scorer_ok() {
   if ! grep -q 'SENF validation-prediction' "$1" || ! grep -q -- '--off-side' "$1"; then
     echo "$1 predates C5b2c's validation-prediction line or the off sides"; return 1
   fi
+  grep -q '^TRUTH_GAP_MS' "$1" || { echo "$1 predates senfd's validation at the report's own time (nextgcore#2536)"; return 1; }
   grep -q 'def check_mode_switch' "$1" || { echo "$1 has no mode-switch arm (nextgsim#469's closing work)"; return 1; }
 }
 

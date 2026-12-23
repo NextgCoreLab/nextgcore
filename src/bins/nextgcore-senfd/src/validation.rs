@@ -45,11 +45,10 @@ pub const ACC_V_M: f64 = 1.0;
 pub const PRED_M: f64 = 3.0;
 /// How far ahead the checked prediction looks, ms.
 pub const PRED_AHEAD_MS: u64 = 5_000;
-/// The most an estimate's time and its truth sample's time may differ for the
-/// pair to count as a matched epoch, ms: ±600 covers a late heartbeat round
-/// (a gap of up to 1.2 s between truth samples). The difference itself is
-/// aligned away ([`crate::alignment`]), not allowed for.
-pub const TRUTH_MATCH_MS: u64 = 600;
+/// The most two truth samples may lie apart for the truth between them to be
+/// interpolated, ms: the truth is one sample a heartbeat round (1 s), and a
+/// round may be 0.2 s late. An epoch in a wider gap has no truth.
+pub const TRUTH_GAP_MS: u64 = 1_200;
 
 /// The largest k in `0..=n` with P(Bin(n, p) < k) ≤ `alpha`.
 ///

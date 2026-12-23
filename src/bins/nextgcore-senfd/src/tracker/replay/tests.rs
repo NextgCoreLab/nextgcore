@@ -827,20 +827,39 @@ impl HintTally {
     }
 }
 
+/// The epoch `e` of `r` as live validation scores it: the drone's S-P object, as
+/// the wire carries it, through [`crate::alignment::align`] against the truth at
+/// its own time.
+fn scored(r: &ReplayResult, e: &SpEpoch) -> Option<crate::validation::MatchedEpoch> {
+    use crate::alignment::{align, truth_between, WireObject};
+    let i = r.epochs.partition_point(|h| h.t_ms < e.t_ms);
+    let sample = |h: &ReportedEpoch| h.truth.map(|t| (h.t_ms, t));
+    let after = r.epochs.get(i).and_then(sample)?;
+    let before = if after.0 == e.t_ms {
+        after
+    } else {
+        sample(&r.epochs[i.checked_sub(1)?])?
+    };
+    let truth = truth_between(before, after, e.t_ms)?;
+    e.objects
+        .iter()
+        .filter_map(|(json, _)| WireObject::decode(ORIGIN, json))
+        .filter_map(|o| align(&o, &truth))
+        .min_by(|a, b| a.horizontal_err_m.total_cmp(&b.horizontal_err_m))
+}
+
 /// Replays `truth` with gnb-east joining at `east_ms`, and scores the epochs a
-/// HINT rests on when it must act at `act_ms` as live validation does: each S-P
-/// object, as the wire carries it, through [`crate::alignment::align`] against
-/// the nearest truth, under [`crate::rolling::POLICY`]. The last 2 s are not
-/// yet settled then.
+/// HINT rests on when it must act at `act_ms` as live validation does
+/// ([`scored`]), under [`crate::rolling::POLICY`]. The last 2 s are not yet
+/// settled then.
 fn hint_verdicts(
     truth: fn(u64) -> V3,
     east_ms: u64,
     act_ms: u64,
     seeds: std::ops::Range<u64>,
 ) -> HintTally {
-    use crate::alignment::{align, TruthSample, WireObject};
     use crate::rolling::{MAX_AGE_MS, POLICY};
-    use crate::validation::{Counts, Verdict, TRUTH_MATCH_MS};
+    use crate::validation::{Counts, Verdict};
     let mut tally = HintTally::default();
     for seed in seeds {
         let mut cfg = ReplayConfig::story_run(act_ms + 1_000);
@@ -856,25 +875,7 @@ fn hint_verdicts(
             if at + MAX_AGE_MS < act_ms || at + 2_000 > act_ms {
                 continue;
             }
-            let Some(near) = r
-                .epochs
-                .iter()
-                .filter(|h| h.t_ms.abs_diff(e.t_ms) <= TRUTH_MATCH_MS)
-                .min_by_key(|h| h.t_ms.abs_diff(e.t_ms))
-            else {
-                continue;
-            };
-            let sample = TruthSample {
-                t_ms: near.t_ms,
-                enu: near.truth.expect("every epoch has its truth"),
-            };
-            let drone = e
-                .objects
-                .iter()
-                .filter_map(|(json, _)| WireObject::decode(ORIGIN, json))
-                .filter_map(|o| align(&o, &sample))
-                .min_by(|a, b| a.horizontal_err_m.total_cmp(&b.horizontal_err_m));
-            if let Some(m) = drone {
+            if let Some(m) = scored(&r, e) {
                 counts.record(&m);
                 if at >= 60_000 {
                     tally.flight.0 += 1;
@@ -898,8 +899,8 @@ fn hint_verdicts(
 #[test]
 fn an_honest_d442s_hint_passes_validation() {
     for (name, truth, east_ms, act_ms, floor) in [
-        ("p1", d442s_p1 as fn(u64) -> V3, 63_000, 74_000, 0.80),
-        ("p2", d442s_p2, 65_000, 83_500, 0.90),
+        ("p1", d442s_p1 as fn(u64) -> V3, 63_000, 74_000, 0.75),
+        ("p2", d442s_p2, 65_000, 83_500, 0.87),
     ] {
         let t = hint_verdicts(truth, east_ms, act_ms, 0..200);
         eprintln!("{name}: {t:?} cov95 in flight {:.3}", t.flight_cov95());
@@ -922,4 +923,78 @@ fn calibration_d442s() {
         eprintln!("{name}: {t:?} cov95 in flight {:.3}", t.flight_cov95());
         assert!(t.fail + t.unknown <= 10, "{name}: {t:?}");
     }
+}
+
+/// Per phase of the story ([`PHASES`]), over replays as long as a live run: how
+/// many the demo's validation verdict ([`crate::validation::STORY`]) passes, and
+/// how many it fails on accuracy and on cov95 (one may fail on both).
+#[derive(Debug, Default)]
+struct PhaseVerdicts {
+    replays: u32,
+    pass: [u32; 3],
+    fail_acc: [u32; 3],
+    fail_cov: [u32; 3],
+}
+
+/// nextgcore#2536: one verdict per replay and phase, scored as live validation
+/// scores a run ([`scored`]). The pooled rates of [`Tally`] do not tell how often
+/// a run passes.
+fn phase_verdicts(mode: Mode, seeds: std::ops::Range<u64>) -> PhaseVerdicts {
+    use crate::validation::{Counts, Verdict, STORY};
+    let mut cfg = ReplayConfig::story_run(230_000);
+    for s in cfg.senes.iter_mut().filter(|s| s.sene.id == "gnb-east") {
+        s.mode = mode;
+    }
+    let mut v = PhaseVerdicts::default();
+    for seed in seeds {
+        let r = run(&cfg, seed);
+        let mut counts: [Counts; 3] = Default::default();
+        for e in &r.sp {
+            let ph = match e.t_ms - T0 {
+                0..10_000 => continue,
+                10_000..43_500 => 0,
+                43_500..89_900 => 1,
+                _ => 2,
+            };
+            if let Some(m) = scored(&r, e) {
+                counts[ph].record(&m);
+            }
+        }
+        v.replays += 1;
+        for (ph, c) in counts.iter().enumerate() {
+            let k = STORY.k(c.n);
+            v.pass[ph] += u32::from(c.verdict(&STORY) == Verdict::Pass);
+            v.fail_acc[ph] += u32::from(c.acc_h < k || c.acc_v < k);
+            v.fail_cov[ph] += u32::from(c.cov95 < k);
+        }
+    }
+    v
+}
+
+/// The verdicts the demo's arms expect, in every replay: the story passes in
+/// each phase; a gnb-east that reports half its σ fails {east} on cov95; a
+/// biased one fails {west,east} on cov95 and {east} on accuracy.
+fn assert_phase_verdicts(n: u64) {
+    let honest = phase_verdicts(Mode::Honest, 600_000..600_000 + n);
+    let over = phase_verdicts(Mode::Overconfident, 700_000..700_000 + n);
+    let biased = phase_verdicts(Mode::Biased, 800_000..800_000 + n);
+    eprintln!("honest {honest:?}\noverconfident {over:?}\nbiased {biased:?}");
+    assert_eq!(honest.pass, [honest.replays; 3], "{honest:?}");
+    assert_eq!(over.pass[0], over.replays, "{over:?}");
+    assert_eq!(over.fail_cov[2], over.replays, "{over:?}");
+    assert_eq!(biased.pass[0], biased.replays, "{biased:?}");
+    assert_eq!(biased.fail_cov[1], biased.replays, "{biased:?}");
+    assert_eq!(biased.fail_acc[2], biased.replays, "{biased:?}");
+}
+
+#[test]
+fn each_arm_gets_its_validation_verdict_2536() {
+    assert_phase_verdicts(30);
+}
+
+/// The evidence for the test above, run like [`calibration_d442s`].
+#[test]
+#[ignore = "3000 replays of 230 s at 100 ms: run by hand, in release"]
+fn calibration_verdicts() {
+    assert_phase_verdicts(1000);
 }

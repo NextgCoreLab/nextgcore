@@ -443,6 +443,8 @@ if [[ -f "${SCORER}" ]]; then
   expect pass "scorer present" d442a_scorer_ok "${SCORER}"
   sed '/SENF validation-prediction/d' "${SCORER}" >"${T}/old_score.py"
   expect fail "scorer control: one without the prediction line" d442a_scorer_ok "${T}/old_score.py"
+  sed 's/^TRUTH_GAP_MS/TRUTH_MATCH_MS/' "${SCORER}" >"${T}/old_score.py"
+  expect fail "scorer control: one from before nextgcore#2536" d442a_scorer_ok "${T}/old_score.py"
   expect fail "scorer control: none there" d442a_scorer_ok "${T}/no_score.py"
   expect pass "scorer self-test (nextgsim's)" python3 -I "${SIM}/scripts/demo/test_d442a_score.py"
   expect pass "layout" layout "${SCORER}" "${D442A_RUN_FILES}" "${HERE}/scenario.sh"

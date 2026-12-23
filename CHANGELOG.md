@@ -161,11 +161,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **senfd: S-P reports validated against the AF's truth** (#2438, part C5b2c of
   NextgCoreLab/nextgsim#469; demo `d442a-senf-tracking` builds only). Each S-P report of a
   subscription holding assistance truth is an epoch. It waits until the AF's truth covers it
-  (the newest sample at least 600 ms past it, or 10 s at most), then pairs with the nearest truth
-  sample within **±600 ms** (was ±500; the earlier on a tie). The comparison is done on the
-  report as the AF receives it: the object is decoded from the Notify's JSON, shifted by its
-  reported velocity over the time between report and truth, and its uncertainty ellipse and
-  altitude grown by `velocityAccuracyMps` × that time. The drone is the object most often
+  (the newest sample at its time or later, or 10 s at most), then is compared with the truth at
+  its own time, on the line between the two samples around it if they are at most 1.2 s apart
+  (#2536). The comparison is done on the report as the AF receives it: the object is decoded from
+  the Notify's JSON, and `cov95` is whether the truth lies in the joint 95 % ellipsoid its
+  uncertainty ellipse and altitude describe. The drone is the object most often
   within its gate of the truth (at least 10 epochs). Each phase of SenE selection (`{west}`,
   `{west,east}`, `searching`, ...) is reported when it ends:
   - one `SENF validation-epoch sub=<id> phase=<state> t=<time> drone=<id|-> truth_t=<time|->
@@ -176,10 +176,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     velocity is unmatched, never taken as still);
   - and, once the truth 5 s later is in, `SENF validation-prediction phase=<state> n=<n>
     within=<w>/<n> floor=<k> verdict=<V>` for the drone's 5 s predictions while it moves at
-    0.5 m/s or more (the predicted point as sent, the nearest truth to its time within ±600 ms,
-    shifted the same way, within 3 m).
+    0.5 m/s or more (the predicted point as sent, within 3 m of the truth at its time).
   The check runs at each report and as each truth batch arrives, so an epoch settles about
-  1.6 s after its report when the AF posts truth once a second.
+  1 s after its report when the AF posts truth once a second.
   Each settled epoch also feeds the object's rolling verdict (demo `d442s-sense-to-connect`,
   NextgCoreLab/nextgsim#451), every object with truth and a velocity, once.
   The lines are INFO while the demo is active and DEBUG otherwise; without truth there are none.
