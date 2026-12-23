@@ -7,6 +7,8 @@
 #    with its seq; ignores a bad name, a malformed line and another easId;
 #    retries a failed start and a half-written file; refuses a cut listing; beats;
 #    never logs a file name; stops on SIGTERM.
+#    scaler.sh against a fake EAS log: two samples per decision, one start, one
+#    stop, old samples not counted, another EAS's ignored, a failure tried again.
 # 3. kube.sh with a stub kubectl: the container is always named, an EAS id and
 #    flags are data, and a wrong namespace or no KUBECONFIG stops it.
 # 4. The render: D443A's files but for this demo's additions, the spool in eesd's
@@ -81,6 +83,36 @@ kill -TERM "${SP}"; wait "${SP}" || fail "SIGTERM: exit $?"
 SP=""; has "${L}" 'ecsp-standin: stopped$' || fail "no stopped line"
 echo "ok - an unreadable or cut listing is not used, each trigger starts once, no nonce is logged, SIGTERM ends it"
 
+# 2b.
+cat >"${t}/scale-target.sh" <<E2
+d443b_eas_log() { cat "${t}/eas.log"; }
+d443b_start_eas() { [ ! -e "${t}/start-fails" ] || return 1; echo "start \$1" >>"${t}/scaled"; }
+d443b_stop_eas() { echo "stop \$1" >>"${t}/scaled"; }
+E2
+: >"${t}/eas.log"; : >"${t}/scaled"; k=0
+kpi() {   # eas avlComp: one more line, as kubectl logs --timestamps prints it
+  k=$((k + 1))
+  printf '2026-12-23T08:00:%02d.000000000Z [%s] INFO x: [demo:d443b-eas-lifecycle] EAS-KPI eas=%s avlComp=%s reqRate=0.0\n' "${k}" "$1" "$1" "$2" >>"${t}/eas.log"
+}
+Z="${t}/scaler.log"
+seen() { wait_for 10 count_is "${Z}" 'scaler: sample ' "$1" || { cat "${Z}"; fail "scaler: $1 samples"; }; }
+kpi eas-local 1; kpi eas-local 1; kpi eas-local 1
+"${BASH}" "${here}/scaler.sh" "${t}/scale-target.sh" >"${Z}" 2>&1 & SP=$!
+seen 1; [[ ! -s "${t}/scaled" ]] || fail "the scaler counted samples from before it watched"
+kpi eas-local-2 1; kpi eas-local 20; seen 2
+touch "${t}/start-fails"
+kpi eas-local 5; seen 3; [[ ! -s "${t}/scaled" ]] || fail "one low sample scaled out"
+kpi eas-local 5; seen 4; wait_for 5 has "${Z}" 'WARN scale-out eas-local-2 failed' || fail "a failed start was not named"
+rm "${t:?}/start-fails"
+kpi eas-local 0; seen 5; wait_for 5 has "${Z}" 'scale-out eas-local-2 seq=1 avlComp=0$' || fail "no scale-out"
+kpi eas-local 1; kpi eas-local 1; kpi eas-local 40; seen 8
+kpi eas-local 39; kpi eas-local 40; seen 10; [[ "$(cat "${t}/scaled")" == "start eas-local-2" ]] || fail "scaled: $(tr '\n' ' ' <"${t}/scaled")"
+kpi eas-local 50; seen 11; wait_for 5 has "${Z}" 'scale-in eas-local-2 seq=2 avlComp=50$' || fail "no scale-in"
+kill -TERM "${SP}"; wait "${SP}" || fail "the scaler on SIGTERM: exit $?"
+SP=""
+[[ "$(tr '\n' ' ' <"${t}/scaled")" == "start eas-local-2 stop eas-local-2 " ]] || fail "scaled: $(tr '\n' ' ' <"${t}/scaled")"
+echo "ok - the scaler needs two new samples of eas-local for each action, takes each once, and retries a failed one"
+
 # 3.
 mkdir -p "${t}/bin"
 printf '#!/bin/sh\nprintf "[%%s]" "$@" >>"%s/kubectl.log"; echo >>"%s/kubectl.log"\n' "${t}" "${t}" >"${t}/bin/kubectl"
@@ -105,6 +137,11 @@ rc=0; kube KUBECONFIG=/x NAMESPACE=proj-a -- 'd443b_exec_ees id' || rc=$?
 [[ "${rc}" == 7 && ! -s "${t}/kubectl.log" ]] && has "${t}/kube.out" 'NAMESPACE=proj-a, but PLATFORM=eks deploys into nextg-demo' || fail "a wrong namespace was not refused"
 rc=0; kube PLATFORM=kind -- 'd443b_exec_ees id' || rc=$?
 [[ "${rc}" == 7 && ! -s "${t}/kubectl.log" ]] && has "${t}/kube.out" 'set KUBECONFIG' || fail "no KUBECONFIG was not refused"
+kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_set_load 50; d443b_eas_log' || fail "load: $(cat "${t}/kube.out")"
+grep -qF '[_][50]' "${t}/kubectl.log" || fail "load: $(cat "${t}/kubectl.log")"
+[[ "$(tail -n 1 "${t}/kubectl.log")" == '[-n][nextg-demo][--request-timeout=30s][logs][deploy/upf][-c][she-eas][--timestamps][--tail=400]' ]] || fail "log: $(tail -n 1 "${t}/kubectl.log")"
+rc=0; kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_set_load "5; id"' || rc=$?
+[[ "${rc}" != 0 && ! -s "${t}/kubectl.log" ]] || fail "a bad load reached the cluster"
 rc=0; kube KUBECONFIG=/x PLATFORM=kind -- 'd443b_start_eas "../x"' || rc=$?
 [[ "${rc}" != 0 && ! -s "${t}/kubectl.log" ]] || fail "a bad EAS id reached the cluster"
 echo "ok - kube.sh names the container, passes ids and flags as data, and stops on a wrong namespace or no KUBECONFIG"
@@ -112,7 +149,7 @@ echo "ok - kube.sh names the container, passes ids and flags as data, and stops 
 # 4 and 5.
 kubectl kustomize "${here}" >"${t}/b.yaml"
 kubectl kustomize "${here}/../demo-d443a-edge-budget" >"${t}/a.yaml"
-python3 - "${t}" <<'PY'
+python3 - "${t}" "${here}/../../../../docker/rust/certs/nf-identities.txt" <<'PY'
 import subprocess, sys, yaml
 t = sys.argv[1]
 def load(p):
@@ -128,9 +165,17 @@ assert ees_a == ees_b, "ees.yaml differs from D443A's beyond eas_instantiation"
 assert cm(a, 'ees-config')['nrf-standin.sh'] == cm(b, 'ees-config')['nrf-standin.sh']
 ea, eb = cm(a, 'd443a-eas'), dict(cm(b, 'd443a-eas'))
 rows_a, rows_b = ea['eases'].splitlines(), eb.pop('eases').splitlines()
-assert rows_b[:-1] == rows_a and rows_b[-1].split()[0] == 'eas-ar' and rows_b[-1].split()[-1] == 'deferred', rows_b
+assert rows_b[:3] == rows_a, rows_b
+extra = [x.split() for x in rows_b[3:]]
+assert [(x[0], x[-1]) for x in extra] == [('eas-local-2', 'deferred'), ('eas-ar', 'deferred')], extra
+for i in (1, 4, 6):   # address, nfInstanceId, uid
+    col = [x.split()[i] for x in rows_b]
+    assert len(set(col)) == len(col), col
+# The re-rank needs eas-local-2's estimate (maxRespTime + reqComp 100 / avlComp) under
+# eas-regional's (maxRespTime 14 less the EES's margin at best), so 9 against 13.
+assert int(extra[0][2]) + 100 // int(extra[0][3]) == 9, extra[0]
 acs = dict(x.split() for x in eb.pop('ac-ids').splitlines())
-assert acs == {'eas-local': 'ac-d443a', 'eas-regional': 'ac-d443a', 'eas-cloud': 'ac-d443a', 'eas-ar': 'ac-ar'}, acs
+assert acs == {'eas-local': 'ac-d443a', 'eas-regional': 'ac-d443a', 'eas-cloud': 'ac-d443a', 'eas-local-2': 'ac-d443a', 'eas-ar': 'ac-ar'}, acs
 assert eb == {k: v for k, v in ea.items() if k != 'eases'}, "the EAS sidecar's other files differ from D443A's"
 
 p = pod(b, 'ees')
@@ -145,12 +190,16 @@ assert ctr(p, 'upf') == ctr(pod(a, 'upf'), 'upf')
 env = {e['name']: e.get('value') for e in ctr(p, 'she-eas')['env']}
 assert env['D443_NETEM'] == 'relay'
 assert ctr(p, 'she-eas')['securityContext'] == ctr(pod(a, 'upf'), 'she-eas')['securityContext']
+certs = {m['mountPath'].rsplit('/', 1)[1] for m in ctr(p, 'she-eas')['volumeMounts'] if m['mountPath'].startswith('/etc/nextgcore/certs/')}
+assert certs == {x.split()[0] for x in rows_b}, certs
+ids = {x.split()[0]: x.split()[2] for x in open(sys.argv[2]) if x.strip() and not x.startswith('#')}
+assert all(ids[x.split()[0]] == x.split()[4] for x in rows_b), 'an EAS id is not the one of the NF identity table'
 assert [c['name'] for c in pod(b, 'gnb')['containers']] == ['gnb']
 for (k, n), d in b.items():
     if k == 'Service':
         assert d['spec'].get('type', 'ClusterIP') == 'ClusterIP', n
 assert b['Service', 'ees-pods']['spec']['clusterIP'] == 'None'
-print("ok - the render is D443A's plus eas-ar, the spool in eesd's container only, relay mode, no netem sidecar, ClusterIP only")
+print("ok - the render is D443A's plus eas-local-2 and eas-ar, the spool in eesd's container only, relay mode, no netem sidecar, ClusterIP only")
 
 # The UE's init script, on a file as D443A's init container leaves it.
 sh = cm(b, 'd443b-ue-eec')['eec-lifecycle.sh'].replace('/etc/nextgsim/ue.yaml', t + '/ue.yaml').replace('mkdir -p /run/', f'mkdir -p {t}/run/')
@@ -178,8 +227,11 @@ PY
 # 6.
 # shellcheck source=/dev/null
 source "${here}/scenario.sh"
-[[ "$(d443b_arm lifecycle '') $(d443b_arm lifecycle no-standin) $(d443b_arm off '')" == "lifecycle no-standin off" ]] || fail "arms"
-for bad in 'control no-standin' 'lifecycle x' 'static '; do
+for i in 0 1 2 3 4; do
+  grep -qE "^    ${D443B_EAS_NAMES[$i]} .* ${D443B_EAS_IDS[$i]} " "${here}/eas-config.yaml" || fail "scenario.sh: ${D443B_EAS_NAMES[$i]}'s id is not its row's"
+done
+[[ "$(d443b_arm lifecycle '') $(d443b_arm lifecycle no-standin) $(d443b_arm lifecycle no-scaler) $(d443b_arm off '')" == "lifecycle no-standin no-scaler off" ]] || fail "arms"
+for bad in 'control no-scaler' 'lifecycle x' 'static '; do
   ! d443b_arm "${bad% *}" "${bad#* }" >/dev/null || fail "arm '${bad}' accepted"
 done
 echo "ok - a mode and variant that name no arm are refused"

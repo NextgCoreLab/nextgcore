@@ -1,7 +1,9 @@
-# Demo d443b-eas-lifecycle (nextgsim#472), Act 1: the UE's EEC asks eesd for an
+# Demo d443b-eas-lifecycle (nextgsim#472). Act 1: the UE's EEC asks eesd for an
 # EAS that is not running (eas-ar, for ac-ar) with easIntTrigSup, and eesd holds
-# the answer while the EAS is instantiated (TS 24.558 §5.3.2.2.2 e) 1)). A patch
-# on D443A's overlay (../demo-d443a-edge-budget), whose EES, dn and EEC it needs;
+# the answer while the EAS is instantiated (TS 24.558 §5.3.2.2.2 e) 1)).
+# Act 2: a replica of eas-local starts under load, and eesd's notification moves the
+# UE's next job to it; when it stops, the UE is told and selects again. A patch on
+# D443A's overlay (../demo-d443a-edge-budget), whose EES, dn and EEC it needs;
 # nothing of D443A's is copied but ees.yaml, held to D443A's by test-scenario.sh.
 #
 #   toggles.yaml       the demo key (the run's mode) on eesd, the UE and the EAS
@@ -9,30 +11,32 @@
 #                      the UE and nr-she-eas need next to it.
 #   ees-config.yaml    ees.yaml plus ees.eas_instantiation: eas-ar may be
 #                      instantiated, for ac-ar.
-#   eas-config.yaml    the EAS rows plus eas-ar, deferred (built at boot, started
-#                      only by the stand-in), and the acIds of all four, so that
-#                      each EAS matches its own AC only.
+#   eas-config.yaml    the EAS rows plus eas-ar and eas-local-2, deferred (built
+#                      at boot, started only by the stand-in and the scaler),
+#                      and every EAS's acIds, so that each EAS matches its own AC only.
 #   ue-eec.yaml        the eec.notify and eec.act1 blocks, and the two Services
 #                      of the notification path (ClusterIP and headless).
 #   patches/ees-spool.yaml   the trigger spool: an emptyDir in memory, in eesd's
 #                      own container only.
 #   patches/upf-eas.yaml     D443_NETEM=relay: the EAS distances come from the
 #                      userspace nr-delay-relay on every platform, never from tc
-#                      netem, and no node needs sch_netem. And eas-ar's Secret.
+#                      netem, and no node needs sch_netem. And the two Secrets.
 #   patches/gnb-no-netem.yaml  drops D443A's Act 3 netem sidecar, for the same
-#                      reason. This demo's Act 1 does not use it.
+#                      reason. Neither act here uses it.
 #   patches/ue-eec.yaml      the init container that adds the UE's two blocks.
 #
 #   kube.sh, ecsp-standin.sh   the ECSP stand-in: reads eesd's spool and starts
 #                      eas-ar, through the platform's platform_exec.
+#   scaler.sh          Act 2's scaler: a threshold on eas-local's advertised
+#                      compute, starts and stops eas-local-2 the same way.
 #   scenario.sh, analyze.py, test-scenario.sh   the acceptance run, its checks
 #                      and their self-test (no cluster).
 #   build-images.sh    D443A's, for this overlay.
 #
 # Arms: DEMO_MODE lifecycle (Act 1 by request), lifecycle-sub (by subscription),
 # control (no trigger: a plain miss), off; DEMO_VARIANT=no-standin (nobody
-# instantiates: the wait times out). Act 2 (scale-out and the switch) is not here
-# yet.
+# instantiates: the wait times out; Act 1 only) and no-scaler (no replica: the UE
+# stays where it was).
 #
 # ClusterIP only, no port published. Privileges as D443A's: the she-eas sidecar's
 # four capabilities; the relay itself has none.

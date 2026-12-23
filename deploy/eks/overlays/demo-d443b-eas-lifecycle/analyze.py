@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The checks of demo d443b-eas-lifecycle, Act 1 (nextgsim#472).
+"""The checks of demo d443b-eas-lifecycle (nextgsim#472).
 
     analyze.py <arm> <scenario dir>   what scenario.sh captured; exit 0 only when
                                       every check of the arm passes
@@ -8,7 +8,7 @@
 
 Events of two pods are tied by eesd's trigger sequence number and by what was
 there before the act and what is there after it, never by comparing clocks of
-different nodes.
+different nodes. Act 2's steps are the lines a snapshot has beyond the one before it.
 """
 import copy
 import json
@@ -20,9 +20,10 @@ import tempfile
 A = r'\[demo:d443a-edge-budget\] '
 B = r'\[demo:d443b-eas-lifecycle\] '
 MODE = {'lifecycle': 'lifecycle', 'lifecycle-sub': 'lifecycle-sub',
-        'no-standin': 'lifecycle', 'control': 'control', 'off': 'off'}
+        'no-standin': 'lifecycle', 'no-scaler': 'lifecycle', 'control': 'control', 'off': 'off'}
 # eas -> distance_ms / 2, each way (eas-config.yaml's rows).
-RELAYS = {'eas-local': '2', 'eas-regional': '3', 'eas-cloud': '20', 'eas-ar': '2'}
+RELAYS = {'eas-local': '2', 'eas-regional': '3', 'eas-cloud': '20', 'eas-local-2': '2', 'eas-ar': '2'}
+STEPS = ['before', 'after', 'load', 'out', 'in']
 AR_REG = A + r'EAS-REG eas=eas-ar registrationId='
 
 
@@ -47,11 +48,16 @@ def meta(d, key):
 def c_run(d, arm):
     if (meta(d, 'arm'), meta(d, 'mode')) != (arm, MODE[arm]):
         return False, f"the capture is of arm {meta(d, 'arm')!r}, mode {meta(d, 'mode')!r}"
-    rows = [x.split() for x in read(d, 'after/restarts.txt').splitlines()]
-    if {'ees', 'ue', 'she-eas'} - {r[0] for r in rows if len(r) == 2}:
-        return False, 'no restart counts for ees, ue and she-eas'
-    again = [r for r in rows if len(r) == 2 and r[1] != '0']
-    return not again, f'restarted containers: {again}' if again else 'no container restarted'
+    for name in STEPS[1:]:
+        if not os.path.isdir(os.path.join(d, name)):
+            continue
+        rows = [x.split() for x in read(d, name + '/restarts.txt').splitlines()]
+        if {'ees', 'ue', 'she-eas'} - {r[0] for r in rows if len(r) == 2}:
+            return False, f'{name}: no restart counts for ees, ue and she-eas'
+        again = [r for r in rows if len(r) == 2 and r[1] != '0']
+        if again:
+            return False, f'{name}: restarted containers: {again}'
+    return True, 'no container restarted'
 
 
 def c_delay(d, arm):
@@ -76,11 +82,11 @@ def c_before(d, arm):
     regs = {m.group(1) for m in found(d, 'before/eas.log', A + r'EAS-REG eas=(\S+) registrationId=')}
     if regs != {'eas-local', 'eas-regional', 'eas-cloud'}:
         return False, f'registered before the act: {sorted(regs)}, expected D443A\'s three and not eas-ar'
-    if not found(d, 'before/eas.log', r'eas-ar: stopped \(pid '):
-        return False, 'eas-ar was not stopped after its key was made'
+    if len(found(d, 'before/eas.log', r'eas-(?:ar|local-2): stopped \(pid ')) != 2:
+        return False, 'the two deferred EASes were not each stopped after their keys were made'
     if found(d, 'before/ees.log', r'EES-INST trigger') or found(d, 'before/ue.log', r'SHE: discovery req='):
         return False, 'a discovery or a trigger before the act'
-    return True, 'eas-ar was provisioned, not running and never registered; no trigger yet'
+    return True, 'the deferred EASes were provisioned, not running and never registered; no trigger yet'
 
 
 def c_request(d, arm):
@@ -215,13 +221,145 @@ def c_off(d, arm):
     return True, 'demo off: no demo line, no she-lifecycle command, no EAS'
 
 
+def c_metrics(d, arm):
+    fam = 'eees_d443b_subscription_total' if arm == 'lifecycle-sub' else 'eees_d443b_instantiation_total'
+    want = {'control': 'control', 'no-standin': 'timeout'}.get(arm, 'ready')
+    got = {m.group(1): float(m.group(2)) for m in found(d, 'after/ees.prom', rf'^{fam}\{{outcome="([a-z-]+)"\}} (\S+)$')}
+    got = {k: v for k, v in got.items() if v}
+    return got == {want: 1}, f'{fam}: {got}, expected one {want}'
+
+
+def step(d, name, log):
+    """The lines of `log` that snapshot `name` has beyond the one before it; None
+    when the earlier one is not its beginning (a rotated or restarted log)."""
+    old = read(d, f'{STEPS[STEPS.index(name) - 1]}/{log}').splitlines()
+    new = read(d, f'{name}/{log}').splitlines()
+    return new[len(old):] if old and new[:len(old)] == old else None
+
+
+def hits(rows, rx):
+    return [m for m in (re.search(rx, x) for x in rows) if m]
+
+
+def moved(d, name):
+    """One act 2 step: (ue, ees, eas) lines, or a reason why it cannot be read."""
+    got = [step(d, name, x) for x in ('ue.log', 'ees.log', 'eas.log')]
+    return got if None not in got else f'step {name}: a log does not continue the one before it'
+
+
+def jobs_on(ue, eas_log, eas, first_ok=False):
+    """Three jobs, all on `eas`, each executed there. Returns the fault or None."""
+    rows = [(m.group(1), m.group(2)) for m in hits(ue, A + r'JOB job=(\d+) (.*?)\s*$')]
+    if len(rows) != 3 or not all(re.match(rf'eas={eas} rtt=\d+ ', x) for _, x in rows):
+        return f'jobs {[x for _, x in rows]}, expected three answered by {eas}'
+    for n, _ in rows:
+        if not hits(eas_log, rf'EAS-EXEC job={n} .*\beas={eas} '):
+            return f'{eas} logged no execution of job {n}'
+    if first_ok and not rows[0][1].endswith('result=ok'):
+        return f'the first job on {eas}: {rows[0][1]}'
+    return None
+
+
+def asked(ees):
+    """How often the UE went to eesd: discoveries, new and deleted registrations, selections."""
+    return tuple(len(hits(ees, rx)) for rx in (
+        r'EAS Discovery\s*$', r'EEC Register\s*$', r'EEC Deregister: ', A + r'EES-SEL ac='))
+
+
+def rtts(ue):
+    return ', '.join(f'{m.group(1)} ms {m.group(2)}' for m in hits(ue, A + r'JOB job=\d+ eas=\S+ rtt=(\d+) .*result=(\S+)'))
+
+
+def notified(ue, ees, status):
+    """eesd's notification of eas-local-2, its delivery and the UE's line, by subId and seq."""
+    n = hits(ees, rf'EAS discovery notification subId=(\S+) seq=(\d+) event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={status} ')
+    if len(n) != 1:
+        return None, f'{len(n)} notifications of eas-local-2 {status} at eesd'
+    link = rf'subId={re.escape(n[0].group(1))} seq={n[0].group(2)}'
+    if not hits(ees, rf'EES notifier delivered EasDiscoveryNotification {link} status=204 '):
+        return None, f'eesd did not deliver {link}'
+    at = [i for i, x in enumerate(ue) if re.search(B + rf'SHE: discovery notify {link} eas=eas-local-2 status={status}\s*$', x)]
+    return (at[0], link) if len(at) == 1 else (None, f'the UE logged {link} {len(at)} times')
+
+
+def c2_load(d, arm):
+    got = moved(d, 'load')
+    if isinstance(got, str):
+        return False, got
+    ue, ees, eas = got
+    if not hits(eas, A + r'LOAD eas=eas-local avlComp 50 -> 1\s*$') or not hits(eas, A + r'EAS-KPI-PATCH eas=eas-local svcKpi\.avlComp=1 \(20[04]\)'):
+        return False, 'eas-local did not take the load and tell eesd'
+    bad = jobs_on(ue, eas, 'eas-regional')
+    if bad:
+        return False, bad
+    subs, kept = hits(ue, B + r'SHE: subscribed subId=\S+ ac=ac-d443a '), hits(ue, B + r'SHE: selected eas=eas-regional .*reg=kept')
+    want = (0, 3, 3, 3, 0, 0) if arm == 'control' else (0, 1, 0, 1, 1, 1)
+    if asked(ees) + (len(subs), len(kept)) != want:
+        return False, f'discoveries, registers, deregisters, selections, subscribed, kept: {asked(ees) + (len(subs), len(kept))}, expected {want}'
+    return True, f'eas-local without compute: three jobs on eas-regional ({rtts(ue)}), {want[3]} selection(s)'
+
+
+def c2_out(d, arm):
+    got = moved(d, 'out')
+    if isinstance(got, str):
+        return False, got
+    ue, ees, eas = got
+    switch = [i for i, x in enumerate(ue) if re.search(B + r'SHE: switch ', x)]
+    if arm in ('control', 'no-scaler'):
+        reg = len(hits(eas, A + r'EAS-REG eas=eas-local-2 registrationId='))
+        if reg != (arm == 'control'):
+            return False, f'eas-local-2 registered {reg} times'
+        if switch or hits(ue, B + r'SHE: discovery notify '):
+            return False, 'the UE was notified or switched'
+        bad = jobs_on(ue, eas, 'eas-regional')
+        return bad is None, bad or f'{"a replica nobody told the UE of" if reg else "no replica"}: three jobs still on eas-regional ({rtts(ue)})'
+    out = found(d, 'scaler.log', r'scaler: scale-(out|in) eas-local-2 seq=(\d+) avlComp=(\d+)$')
+    if not out or out[0].groups() != ('out', '1', '1') or len(hits(eas, A + r'EAS-REG eas=eas-local-2 registrationId=')) != 1:
+        return False, f'scaler: {[m.group(0) for m in out]}, or eas-local-2 did not register once'
+    at, link = notified(ue, ees, 'ENABLED')
+    if at is None:
+        return False, link
+    if len(switch) != 1 or switch[0] < at or 'SHE: switch eas-regional -> eas-local-2 reason=notify' not in ue[switch[0]]:
+        return False, 'no single switch from eas-regional to eas-local-2 after the notification'
+    bad = jobs_on(ue[switch[0]:], eas, 'eas-local-2', first_ok=True)
+    if bad:
+        return False, bad
+    if any(asked(ees)):
+        return False, f'the UE asked eesd again: {asked(ees)}'
+    return True, f'notified ({link}), switched, three jobs on eas-local-2 ({rtts(ue)}) with no further request to eesd'
+
+
+def c2_in(d, arm):
+    got = moved(d, 'in')
+    if isinstance(got, str):
+        return False, got
+    ue, ees, eas = got
+    out = [m.groups() for m in found(d, 'scaler.log', r'scaler: scale-(out|in) eas-local-2 seq=(\d+) avlComp=(\d+)$')]
+    if out != [('out', '1', '1'), ('in', '2', '50')] or len(hits(eas, A + r'EAS-DEREG eas=eas-local-2 \S+ 204')) != 1:
+        return False, f'scaler: {out}, or eas-local-2 did not deregister once'
+    if arm != 'control':
+        at, link = notified(ue, ees, 'DISABLED')
+        if at is None:
+            return False, link
+        sw = [i for i, x in enumerate(ue) if re.search(B + r'SHE: switch ', x)]
+        if len(sw) != 1 or sw[0] < at or 'SHE: switch eas-local-2 -> eas-local reason=disabled' not in ue[sw[0]]:
+            return False, 'no single switch from eas-local-2 to eas-local after the notification'
+        if asked(ees) != (0, 0, 0, 1):
+            return False, f'discoveries, registers, deregisters, selections: {asked(ees)}, expected one selection on the kept registration'
+        ue = ue[sw[0]:]
+    bad = jobs_on(ue, eas, 'eas-local')
+    return bad is None, bad or f'the replica is gone: three jobs on eas-local ({rtts(ue)})'
+
+
 FOUND = [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_standin, c_instantiated,
-         c_answer_ready, c_job]
+         c_answer_ready, c_job, c_metrics]
+ACT2 = [c2_load, c2_out, c2_in]
 ARMS = {
-    'lifecycle': FOUND,
-    'lifecycle-sub': FOUND + [c_unsubscribed],
-    'no-standin': [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_timeout, c_no_eas],
-    'control': [c_run, c_delay, c_armed, c_before, c_request, c_control, c_no_eas],
+    'lifecycle': FOUND + ACT2,
+    'lifecycle-sub': FOUND + [c_unsubscribed] + ACT2,
+    'no-scaler': FOUND + ACT2[:2],
+    'no-standin': [c_run, c_delay, c_armed, c_before, c_request, c_trigger, c_timeout, c_no_eas, c_metrics],
+    'control': [c_run, c_delay, c_armed, c_before, c_request, c_control, c_no_eas, c_metrics] + ACT2,
     'off': [c_run, c_off],
 }
 
@@ -249,10 +387,10 @@ def fixture(arm):
                   'off-cli.txt': ['ERROR: Unknown command: she-lifecycle'],
                   'off-eas.txt': ['nr-she-eas: nr-she-eas runs only with demo d443a-edge-budget enabled (x)', 'rc=1']})
         return f
-    sub, instantiated = arm == 'lifecycle-sub', arm in ('lifecycle', 'lifecycle-sub')
+    sub, instantiated = arm == 'lifecycle-sub', arm in ('lifecycle', 'lifecycle-sub', 'no-scaler')
     eas = [f'{TS}[{e}-relay] relay route name={e}-{leg} proto=udp listen=x target=y delay_ms={h} jitter_ms=0 '
            'src_map=loopback24 (delay emulated in userspace relay)' for e, h in RELAYS.items() for leg in ('stamp', 'job')]
-    eas += [TS + '[d443a-sidecar] eas-ar: stopped (pid 77)']
+    eas += [f'{TS}[d443a-sidecar] {e}: stopped (pid 77)' for e in ('eas-ar', 'eas-local-2')]
     eas += [f'{TA}EAS-REG eas={e} registrationId=r-{e} endPt=x' for e in ('eas-local', 'eas-regional', 'eas-cloud')]
     ees = [f'{TB}EES-INST armed mode={MODE[arm]} instantiable=["eas-ar"] wait_ms=15000 spool_dir=/run/d443b/spool']
     f.update({'netem.txt': ['relay'], 'before/eas.log': eas, 'before/ees.log': ees, 'before/ue.log': [TS + 'up']})
@@ -285,8 +423,56 @@ def fixture(arm):
         ue.append(TA + 'JOB job=1 eas=eas-ar rtt=7 predicted=? src=? deadline=15 mode=measured-budget result=ok')
         f['req-1.json'] = [json.dumps({'discoveredEas': [{'eas': {'easId': 'eas-ar'}}],
                                        'easInstInfos': {'eas-ar': {'status': 'INSTANTIATED'}}})]
-    f.update({'after/eas.log': eas, 'after/ees.log': ees, 'after/ue.log': ue})
+    out = {'control': 'control', 'no-standin': 'timeout'}.get(arm, 'ready')
+    fam = f'eees_d443b_{"subscription" if sub else "instantiation"}_total'
+    f['after/ees.prom'] = [f'{fam}{{outcome="{out}"}} 1', f'{fam}{{outcome="busy"}} 0']
+    f.update({'after/eas.log': list(eas), 'after/ees.log': list(ees), 'after/ue.log': list(ue)})
+    if arm != 'no-standin':
+        act2(f, arm, eas, ees, ue)
     return f
+
+
+def act2(f, arm, eas, ees, ue):
+    n = [1]
+    told = arm in ('lifecycle', 'lifecycle-sub')
+
+    def take(name, on, ue_first, ees_first, eas_first, selections):
+        ue.extend(ue_first)
+        ees.extend(ees_first)
+        eas.extend(eas_first)
+        for _ in range(3):
+            n[0] += 1
+            if arm == 'control':
+                ees.extend([TS + 'EEC Register', TS + 'EEC Deregister: r-1'])
+            eas.append(f'{TA}EAS-EXEC job={n[0]} src=127.45.0.2 eas={on} reqComp=100')
+            ue.append(f'{TA}JOB job={n[0]} eas={on} rtt=9 predicted=9 src=x deadline=15 mode=measured-budget result=ok')
+        ees.extend([f'{TA}EES-SEL ac=ac-d443a src=qos-mon selected=[{on}] result=201'] * (3 if arm == 'control' else selections))
+        f.update({f'{name}/ue.log': list(ue), f'{name}/ees.log': list(ees), f'{name}/eas.log': list(eas),
+                  f'{name}/restarts.txt': list(f['after/restarts.txt'])})
+
+    def note(status, seq):
+        return ([f'{TB}SHE: discovery notify subId=s-2 seq={seq} eas=eas-local-2 status={status}'],
+                [f'{TS}EAS discovery notification subId=s-2 seq={seq} event=EAS_AVAILABILITY_CHANGE easId="eas-local-2" statusVal={status} dest=x',
+                 f'{TS}EES notifier delivered EasDiscoveryNotification subId=s-2 seq={seq} status=204 attempt=1/3 dest=x'])
+
+    kept = arm != 'control'
+    take('load', 'eas-regional',
+         [TB + 'SHE: subscribed subId=s-2 ac=ac-d443a event=EAS_AVAILABILITY_CHANGE dest=<redacted>',
+          TB + 'SHE: selected eas=eas-regional predicted=13 src=qos-mon reg=kept'] if kept else [],
+         [TS + 'EEC Register'] if kept else [],
+         [TA + 'LOAD eas=eas-local avlComp 50 -> 1', TA + 'EAS-KPI-PATCH eas=eas-local svcKpi.avlComp=1 (200)'], 1)
+    s = '2026-12-23T08:01:00Z scaler: scale-'
+    reg = [TA + 'EAS-REG eas=eas-local-2 registrationId=r-2 endPt=x']
+    if arm == 'no-scaler':
+        take('out', 'eas-regional', [], [], [], 0)
+        return
+    f['scaler.log'] = [s + 'out eas-local-2 seq=1 avlComp=1', s + 'in eas-local-2 seq=2 avlComp=50']
+    u, e = note('ENABLED', 7) if told else ([], [])
+    take('out', 'eas-local-2' if told else 'eas-regional',
+         u + [TB + 'SHE: switch eas-regional -> eas-local-2 reason=notify'] if told else [], e, reg, 0)
+    u, e = note('DISABLED', 8) if told else ([], [])
+    take('in', 'eas-local', u + [TB + 'SHE: switch eas-local-2 -> eas-local reason=disabled'] if told else [], e,
+         [TA + 'EAS-DEREG eas=eas-local-2 http://x/r-2: 204'], 1)
 
 
 def edit(name, rx, new):
@@ -308,6 +494,11 @@ def add(name, line):
     return lambda f: f.__setitem__(name, f.get(name, []) + [line])
 
 
+def only(arms, change):   # a control for some arms only
+    change.arms = arms
+    return change
+
+
 def again(name, rx):
     return lambda f: f.__setitem__(name, f[name] + [x for x in f[name] if re.search(rx, x)][:1])
 
@@ -315,6 +506,7 @@ def again(name, rx):
 AR = TA + 'EAS-REG eas=eas-ar registrationId=r-ar endPt=x'
 JOB = TA + 'JOB job=1 eas=eas-ar rtt=7 predicted=? src=? deadline=15 mode=measured-budget result=ok'
 TRIG = TB + 'EES-INST trigger easId="eas-ar" reason=discovery-miss seq=5'
+TOLD = ('lifecycle', 'lifecycle-sub')
 NEG = {
     'c_run': [edit('meta.txt', '^arm=.*', 'arm=x'), edit('after/restarts.txt', '^ees 0', 'ees 1'),
               edit('after/restarts.txt', '^ue 0', None), edit('meta.txt', '^mode=.*', 'mode=x')],
@@ -324,7 +516,7 @@ NEG = {
     'c_armed': [edit('after/ees.log', 'armed mode=[a-z-]+', 'armed mode=other'), edit('after/ees.log', 'armed', None),
                 again('after/ees.log', 'armed'), edit('after/ees.log', 'wait_ms=15000 spool', 'wait_ms=5000 spool')],
     'c_before': [add('before/eas.log', AR), edit('before/eas.log', 'eas=eas-cloud', None),
-                 edit('before/eas.log', 'eas-ar: stopped', None), add('before/ees.log', TRIG),
+                 edit('before/eas.log', 'eas-ar: stopped', None), edit('before/eas.log', 'eas-local-2: stopped', None), add('before/ees.log', TRIG),
                  add('before/ue.log', TB + 'SHE: discovery req=1 ac=ac-ar')],
     'c_request': [edit('after/ue.log', 'easIntTrigSup=[a-z]+', 'easIntTrigSup=other'),
                   edit('after/ue.log', 'ac=ac-ar', None), edit('after/ue.log', 'suppFeat=8', 'suppFeat=0'),
@@ -357,6 +549,33 @@ NEG = {
                   edit('standin.log', 'spool=0', 'spool=1'),
                   add('standin.log', '2026-12-23T08:00:01Z ecsp-standin: start eas-ar seq=4')],
     'c_no_eas': [add('after/eas.log', AR), add('after/ue.log', JOB)],
+    'c_metrics': [edit('after/ees.prom', ' 1$', ' 2'), edit('after/ees.prom', ' 1$', ' 0'), edit('after/ees.prom', '"busy"} 0', '"busy"} 1'),
+                  edit('after/ees.prom', '_total', '_x')],
+    'c2_load': [edit('load/eas.log', 'LOAD eas=', None), edit('load/eas.log', 'EAS-KPI-PATCH', None),
+                edit('load/ue.log', 'JOB job=3 eas=eas-regional', 'JOB job=3 eas=eas-local'), edit('load/ue.log', 'JOB job=4 ', None),
+                edit('load/eas.log', 'EAS-EXEC job=4 ', None), edit('load/ees.log', 'EES-SEL', None),
+                add('load/ees.log', TS + 'EEC Register'), add('load/ees.log', TS + 'EEC Deregister: r-1'),
+                add('load/ue.log', TB + 'SHE: subscribed subId=s-9 ac=ac-d443a x'), edit('load/ue.log', '^.*', 'rotated'),
+                only(TOLD, edit('load/ue.log', 'reg=kept', 'reg=x'))],
+    'c2_out': [edit('out/ue.log', 'JOB job=6 eas=[a-z0-9-]+', 'JOB job=6 eas=eas-cloud'), edit('out/ue.log', 'JOB job=7 ', None),
+               edit('out/eas.log', 'EAS-EXEC job=7 ', None), edit('out/ue.log', '^.*', 'rotated'),
+               add('out/ue.log', TB + 'SHE: switch eas-regional -> eas-cloud reason=notify'),
+               add('out/eas.log', TA + 'EAS-REG eas=eas-local-2 registrationId=r-3 endPt=x'),
+               only(TOLD, edit('out/ue.log', 'SHE: switch', None)), only(TOLD, edit('out/ue.log', 'discovery notify', None)),
+               only(TOLD, edit('out/ue.log', 'notify subId=s-2 seq=7', 'notify subId=s-2 seq=6')),
+               only(TOLD, edit('out/ees.log', 'statusVal=ENABLED', None)), only(TOLD, edit('out/ees.log', 'delivered', None)),
+               only(TOLD, edit('out/ees.log', 'status=204', 'status=500')), only(TOLD, edit('scaler.log', 'scale-out', None)),
+               only(TOLD, add('out/ees.log', TS + 'EEC Register')), only(TOLD, add('out/ees.log', TS + 'EAS Discovery')),
+               only(TOLD, add('out/ees.log', TA + 'EES-SEL ac=ac-d443a')),
+               only(TOLD, edit('out/ue.log', r'(?<=job=5 eas=eas-local-2 rtt=9 predicted=9 src=x deadline=15 mode=measured-budget )result=ok', 'result=deadline-miss')),
+               only(('control',), edit('out/eas.log', 'EAS-REG eas=eas-local-2', None)),
+               only(('control',), add('out/ue.log', TB + 'SHE: discovery notify subId=s-2 seq=7 eas=eas-local-2 status=ENABLED'))],
+    'c2_in': [edit('scaler.log', 'scale-in', None), edit('in/eas.log', 'EAS-DEREG', None), edit('in/ue.log', 'JOB job=10 ', None),
+              edit('in/ue.log', 'JOB job=9 eas=eas-local ', 'JOB job=9 eas=eas-local-2 '), edit('in/eas.log', 'EAS-EXEC job=8 ', None),
+              edit('in/ue.log', '^.*', 'rotated'), again('scaler.log', 'scale-in'),
+              only(TOLD, edit('in/ue.log', 'reason=disabled', None)), only(TOLD, edit('in/ue.log', 'status=DISABLED', None)),
+              only(TOLD, edit('in/ees.log', 'seq=8 status=204', 'seq=8 status=error')), only(TOLD, edit('in/ees.log', 'statusVal=DISABLED', None)),
+              only(TOLD, add('in/ees.log', TS + 'EEC Register')), only(TOLD, add('in/ees.log', TA + 'EES-SEL ac=ac-d443a'))],
     'c_off': [add('after/ees.log', TRIG), add('after/ue.log', TS + 'DEMO MODE ACTIVE: x'), edit('after/smf.log', '.*', None),
               edit('off-cli.txt', 'Unknown command: ', ''), edit('off-eas.txt', 'rc=1', 'rc=0'),
               edit('off-eas.txt', 'runs only', 'runs')],
@@ -382,6 +601,8 @@ def self_test():
         for c in checks:
             used.add(c.__name__)
             for i, change in enumerate(NEG[c.__name__]):
+                if arm not in getattr(change, 'arms', ARMS):
+                    continue
                 f = copy.deepcopy(fixture(arm))
                 change(f)
                 with tempfile.TemporaryDirectory() as d:

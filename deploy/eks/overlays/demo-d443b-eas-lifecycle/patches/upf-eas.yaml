@@ -1,6 +1,6 @@
 # The she-eas sidecar for demo d443b-eas-lifecycle (nextgsim#472): the userspace
-# delay relay, the acIds (eas-config.yaml) and eas-ar's own NRF certificate, one
-# directory per EAS as D443A's (../demo-d443a-edge-budget/patches/upf-eas.yaml).
+# delay relay, the acIds (eas-config.yaml) and the two deferred EASes' own NRF certificates,
+# one directory per EAS as D443A's (../demo-d443a-edge-budget/patches/upf-eas.yaml).
 # A JSON patch: a strategic merge would move she-eas ahead of the UPF, which must
 # stay containers[0] (deploy/eks/lib/upf_dataplane_swap.py).
 - op: test
@@ -35,3 +35,19 @@
         - {key: ca.crt, path: ca.crt, mode: 0444}
         - {key: eas-ar.crt, path: eas-ar.crt, mode: 0444}
         - {key: eas-ar.key, path: eas-ar.key, mode: 0400}
+- op: add
+  path: /spec/template/spec/containers/1/volumeMounts/-
+  value:
+    name: nf-tls-eas-local-2
+    mountPath: /etc/nextgcore/certs/eas-local-2
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: nf-tls-eas-local-2
+    secret:
+      secretName: nf-tls-eas-local-2
+      items:
+        - {key: ca.crt, path: ca.crt, mode: 0444}
+        - {key: eas-local-2.crt, path: eas-local-2.crt, mode: 0444}
+        - {key: eas-local-2.key, path: eas-local-2.key, mode: 0400}
