@@ -2128,7 +2128,7 @@ mod audience_binding_guards {
             .join("bins");
         // Each file, and the profile-aware constructors its production code must
         // use instead (how many of each the fix introduced).
-        let files: [(&str, usize, usize); 15] = [
+        let files: [(&str, usize, usize); 16] = [
             ("nextgcore-bsfd/src/lib.rs", 0, 1),
             ("nextgcore-dccfd/src/coordination.rs", 1, 0),
             ("nextgcore-dccfd/src/main.rs", 1, 0),
@@ -2139,7 +2139,9 @@ mod audience_binding_guards {
             ("nextgcore-nefd/src/main.rs", 0, 1),
             ("nextgcore-nsacfd/src/main.rs", 0, 1),
             ("nextgcore-nssfd/src/main.rs", 0, 1),
-            ("nextgcore-nwdafd/src/model_retrain.rs", 0, 1),
+            ("nextgcore-nwdafd/src/model_artefact.rs", 0, 1),
+            // Its download moved to model_artefact.rs (nextgsim#482).
+            ("nextgcore-nwdafd/src/model_retrain.rs", 0, 0),
             ("nextgcore-nwdafd/src/notification_dispatcher.rs", 0, 1),
             ("nextgcore-pcfd/src/sbi_path.rs", 0, 2),
             ("nextgcore-ucmfd/src/main.rs", 0, 1),

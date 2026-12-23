@@ -57,8 +57,9 @@ demo-d441e-model-retrain = []
 ## enables d445e-nwdaf-hfl. Also serves /metrics (NEXTGCORE_METRICS_BIND,
 ## loopback by default; NWDAF_METRICS_PORT). Off by default.
 hfl = ["serde_json/float_roundtrip"]
-## nextgsim#482: the D445E demo pieces on top of `hfl` (the seeded data and
-## the scoring: nwdaf.hfl_data). Off by default.
+## nextgsim#482: the D445E demo pieces on top of `hfl` (the seeded data, the
+## scoring and the consumer: nwdaf.hfl_data and nwdaf.hfl_consumer). Off by
+## default.
 demo-d445e-nwdaf-hfl = ["hfl"]
 
 [dependencies]
@@ -93,6 +94,8 @@ hex.workspace = true
 proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 base64.workspace = true
+# nextgsim#482: the dev PKI for the test that runs the real nrfd as a process.
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
 # G2-1 strict-peer test: our REAL nrfd (registry + NF_PROFILE_CHANGED notify
 # builder + HTTP sender) is the conformant peer — no mocks.
 nextgcore-nrfd = { path = "../nextgcore-nrfd" }

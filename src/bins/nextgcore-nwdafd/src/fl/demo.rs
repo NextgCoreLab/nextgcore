@@ -1,6 +1,7 @@
 //! The D445E demo's pieces on top of the FL protocol (nextgsim#482 PR 5, cargo
 //! feature `demo-d445e-nwdaf-hfl`): the seeded data and its scoring ([`data`]),
-//! the FL client's trainer, and the FL server's global model and scorecard.
+//! the FL client's trainer, the FL server's global model and scorecard, and the
+//! FL model's consumer ([`consumer`]).
 //!
 //! Nothing here runs unless the `demo:` block enables `d445e-nwdaf-hfl` and
 //! `nwdaf.hfl_data` is present. Everything is synthetic and non-normative.
@@ -17,6 +18,7 @@
 //! model needs both clients' data, which a real FL server never has: it is a
 //! reference for the scorecard only. No client's data is ever sent.
 
+pub mod consumer;
 pub mod data;
 
 use std::sync::Arc;
@@ -108,6 +110,7 @@ pub fn data_config(root: &serde_yaml::Value) -> Result<Option<DataConfig>, Strin
 pub struct Pieces {
     pub trainer: Option<Arc<dyn Trainer>>,
     pub model: Option<Arc<dyn GlobalModel>>,
+    pub consumer: Option<consumer::Config>,
 }
 
 /// Start-up: read the demo's config and build what this NWDAF's part in it
@@ -117,12 +120,15 @@ pub fn resolve(
     mode: Option<&str>,
     plan: &Plan,
     root: &serde_yaml::Value,
+    role: crate::role::Role,
 ) -> Result<Pieces, String> {
     let mut pieces = Pieces::default();
     if mode.is_none() {
         return Ok(pieces);
     }
-    let Some(cfg) = data_config(root)? else {
+    let cfg = data_config(root)?;
+    pieces.consumer = consumer::config(root, role, cfg.as_ref())?;
+    let Some(cfg) = cfg else {
         return Ok(pieces);
     };
     let capability = match plan {
