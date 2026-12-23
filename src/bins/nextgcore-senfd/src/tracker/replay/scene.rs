@@ -31,18 +31,32 @@ pub fn sim_coord(p: &V3) -> V3 {
 #[derive(Debug, Clone, Default)]
 pub struct EchoSource {
     echoes: VecDeque<(u64, V3)>,
+    /// The velocity the last heartbeat carried, if it carried one.
+    carried: Option<V3>,
 }
 
 impl EchoSource {
+    /// A heartbeat that carries the UE's velocity (nextgsim#825).
+    pub fn echo_moving(&mut self, t_ms: u64, position: V3, velocity: V3) {
+        self.echo(t_ms, position);
+        self.carried = Some(velocity);
+    }
+
+    /// A heartbeat that carries the position only.
     pub fn echo(&mut self, t_ms: u64, position: V3) {
+        self.carried = None;
         self.echoes.push_back((t_ms, position));
         while self.echoes.len() > VELOCITY_WINDOW {
             self.echoes.pop_front();
         }
     }
 
-    /// The velocity over the window, m/s; `None` with fewer than two Echoes.
+    /// The velocity, m/s: the carried one, else the one over the window
+    /// (`None` with fewer than two Echoes).
     pub fn velocity(&self) -> Option<V3> {
+        if self.carried.is_some() {
+            return self.carried;
+        }
         let &(t1, p1) = self.echoes.back()?;
         let &(t0, p0) = self
             .echoes
