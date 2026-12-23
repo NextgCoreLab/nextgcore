@@ -314,14 +314,18 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
-- **D445E, federated learning among NWDAFs: the demo's data and scoring**
-  (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). It needs
-  `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and not from 3GPP.
+- **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
+  (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
+  run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and
+  not from 3GPP.
   - `nwdaf.hfl_data` (`seed`, and on an FL client `shard: 1|2`) gives the clients seeded, unequal,
     non-IID NF-load data and the server a global model. Each client logs what a model of its own
     data alone scores (`hfl local_only`), the server the federated model against one fitted on all
     the data (`hfl scorecard`). `delay` makes one round of a client late, with or without a Delay
     Event.
+  - `nwdaf.hfl_consumer` on an NWDAF with `role: anlf` finds the FL server at the NRF, subscribes to
+    its model, checks the download's sha256 and scores it itself. Its Notify comes on a callback
+    token that is given up once a model is verified.
   - The pinned seed's result is committed in `docker/rust/configs/demo-d445e/golden-digest`.
   - An `hfl` build reads JSON numbers exactly, so model weights cross each hop unchanged.
 - **D445E, federated learning among NWDAFs: the FL server engine** (NextgCoreLab/nextgsim#482,

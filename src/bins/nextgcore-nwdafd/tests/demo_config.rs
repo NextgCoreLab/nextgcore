@@ -576,6 +576,11 @@ fn d445e_bad_config_fails_startup() {
             r#"UnknownMode { demo: "d445e-nwdaf-hfl", mode: "bogus""#,
         ),
         ("  hfl_data:\n    seed: x\n", "federated", "nwdaf.hfl_data"),
+        (
+            "  hfl_data:\n    seed: 1\n  hfl_consumer:\n    analytics: NF_LOAD\n",
+            "local-only",
+            "nwdaf.hfl_consumer needs nwdaf.role anlf",
+        ),
     ] {
         let cfg =
             config("d445e-bad", &on(mode)).replacen("nwdaf:\n", &format!("nwdaf:\n{nwdaf}"), 1);
@@ -585,26 +590,42 @@ fn d445e_bad_config_fails_startup() {
     }
 }
 
-/// With the demo off or its kill switch set, `nwdaf.hfl_data` is not read (not
-/// even a malformed one) and no demo line is logged.
+/// With the demo off or its kill switch set, the FL blocks are not read (not
+/// even malformed ones), no demo line is logged and the consumer's callback is
+/// not served; with it on, it is.
 #[cfg(feature = "demo-d445e-nwdaf-hfl")]
 #[test]
 fn d445e_off_shapes_run_nothing() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let good = "  hfl_data:\n    seed: 1\n  hfl_consumer:\n    analytics: NF_LOAD\n";
+    let bad = "  hfl_data: 3\n  hfl_consumer: 3\n";
     let block = "  d445e-nwdaf-hfl:\n    enabled: true\n    mode: federated\n";
-    for (data, demo, on) in [
-        (
-            "{seed: 1}",
-            format!("demo:\n  enabled: true\n{block}"),
-            true,
-        ),
-        ("{seed: 1}", String::new(), false),
-        ("3", format!("demo:\n  enabled: false\n{block}"), false),
+    for (nwdaf, demo, on) in [
+        (good, format!("demo:\n  enabled: true\n{block}"), true),
+        (good, String::new(), false),
+        (bad, format!("demo:\n  enabled: false\n{block}"), false),
     ] {
-        let nwdaf = format!("nwdaf:\n  hfl_data: {data}\n");
-        let cfg = config("d445e-off", &demo).replacen("nwdaf:\n", &nwdaf, 1);
+        let cfg = config("d445e-off", &demo).replacen(
+            "nwdaf:\n",
+            &format!("nwdaf:\n  role: anlf\n{nwdaf}"),
+            1,
+        );
         let (child, _) = running(&cfg);
+        let status = rt.block_on(async {
+            let client = nextgcore_sbi::SbiClient::new(nextgcore_sbi::SbiClientConfig::new(
+                "127.0.0.1",
+                child.port(),
+            ));
+            // GET is 405 on a served callback path, 404 on an unknown one.
+            let path = "/nnwdaf-callback/v1/hfl-prov/x";
+            client.get(path).await.expect("an answer").status
+        });
+        assert_eq!(status, if on { 405 } else { 404 }, "{demo}");
         let log = child.log();
         assert_eq!(log.contains("DEMO MODE ACTIVE"), on, "{log}");
-        assert!(!log.contains("hfl "), "{log}");
+        assert_eq!(log.contains("[demo:"), on, "{log}");
     }
 }
