@@ -195,13 +195,30 @@ impl std::ops::AddAssign for TrackerStats {
     }
 }
 
-/// Where Object Ids come from: a counter from 1, never reused. Trackers that
-/// share one (the `per-sene` mode) never give two tracks the same Id.
+/// Where Object Ids come from: a counter, never reused. Trackers that share
+/// one (the `per-sene` mode) never give two tracks the same Id.
 pub type ObjectIds = Arc<AtomicU64>;
 
-/// A fresh Object Id source, starting at 1.
-pub fn object_ids() -> ObjectIds {
-    Arc::new(AtomicU64::new(1))
+/// Object Ids per millisecond of start time (see [`object_ids_from`]).
+const IDS_PER_MS: u64 = 1_000;
+
+/// The Object Id source of a senfd that started at `start_ms` (Unix-epoch
+/// ms). It counts from the start time in microseconds, plus 1.
+///
+/// senfd keeps no state over a restart, but its consumers (an Nsenf AF, a gNB
+/// with SEN2 HINTs) do, so an Id must not name another object after one
+/// (nextgcore#2548). A later start counts from above every Id the earlier one
+/// gave, unless that one confirmed over 1 000 tracks per millisecond of its
+/// life. If the clock was set back between the two starts, two Ids are equal
+/// only when the later start reads the earlier one's time again, to within a
+/// millisecond per 1 000 tracks confirmed.
+///
+/// The Ids stay the decimal u64 ≥ 1 of `docs/sen2-v0.md` §5.4, and below 2^53
+/// (until the year 2255), so a consumer that reads one as a double loses
+/// nothing.
+pub fn object_ids_from(start_ms: u64) -> ObjectIds {
+    let first = start_ms.saturating_mul(IDS_PER_MS).saturating_add(1);
+    Arc::new(AtomicU64::new(first))
 }
 
 /// What one report changed, for the caller's log lines.
@@ -314,8 +331,11 @@ fn dist(a: &V3, b: &V3) -> f64 {
 }
 
 impl Tracker {
+    /// A tracker whose Object Ids count from 1 (tests; senfd's own count from
+    /// its start time).
+    #[cfg(test)]
     pub fn new(cfg: TrackerConfig) -> Self {
-        Self::with_ids(cfg, object_ids())
+        Self::with_ids(cfg, object_ids_from(0))
     }
 
     /// A tracker that takes its Object Ids from `ids`, which other trackers

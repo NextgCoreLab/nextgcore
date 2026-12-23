@@ -31,7 +31,7 @@ use crate::nsenf::Clock;
 use crate::rolling::RollingVerdicts;
 use crate::tracker::reorder::{Push, ReorderBuffer};
 use crate::tracker::{
-    object_ids, ObjectEstimate, ObjectIds, Report, ReportOutcome, Tracker, TrackerConfig,
+    object_ids_from, ObjectEstimate, ObjectIds, Report, ReportOutcome, Tracker, TrackerConfig,
     TrackerStats,
 };
 use crate::validation::{MatchedEpoch, Verdict};
@@ -111,16 +111,17 @@ pub(crate) enum Trackers {
 }
 
 impl Trackers {
-    /// The trackers `mode` runs, `cfg` adjusted by the mode.
-    pub(crate) fn new(cfg: TrackerConfig, mode: TrackingMode) -> Self {
+    /// The trackers `mode` runs, `cfg` adjusted by the mode, with Object Ids
+    /// from `ids`.
+    pub(crate) fn new(cfg: TrackerConfig, mode: TrackingMode, ids: ObjectIds) -> Self {
         let cfg = mode.tracker_config(cfg);
         match mode {
             TrackingMode::PerSene => Self::PerSene {
                 cfg,
-                ids: object_ids(),
+                ids,
                 by_sene: BTreeMap::new(),
             },
-            _ => Self::One(Tracker::new(cfg)),
+            _ => Self::One(Tracker::with_ids(cfg, ids)),
         }
     }
 
@@ -265,12 +266,14 @@ impl Tracking {
     }
 
     /// The pipeline in `mode`; `cfg` is the story's tracker configuration,
-    /// which the mode adjusts.
+    /// which the mode adjusts. Object Ids count from `clock`'s time now
+    /// ([`object_ids_from`]).
     pub fn with_mode(cfg: TrackerConfig, mode: TrackingMode, clock: Clock) -> Self {
+        let ids = object_ids_from(clock_ms(clock()));
         Self {
             inner: Mutex::new(Pipeline {
                 reorder: ReorderBuffer::new(),
-                trackers: Trackers::new(cfg, mode),
+                trackers: Trackers::new(cfg, mode, ids),
             }),
             clock,
             mode,
@@ -611,6 +614,8 @@ pub(crate) mod tests {
             let now = now.clone();
             Arc::new(move || now.load(Ordering::SeqCst))
         };
+        // A start at 0: Object Ids count from 1.
+        now.store(0, Ordering::SeqCst);
         let t = Tracking::with_mode(TrackerConfig::default(), mode, clock);
         let mut processed = Vec::new();
         for seq in 0..reports {
@@ -729,6 +734,59 @@ pub(crate) mod tests {
         };
         assert_eq!(ids(TrackingMode::Honest), [1]);
         assert_eq!(ids(TrackingMode::PerSene), [1, 2]);
+    }
+
+    /// nextgcore#2548: a restarted senfd gives no Object Id its earlier life
+    /// gave, in either tracker layout, and every Id keeps the wire form of
+    /// `docs/sen2-v0.md` §5.4 and is exact as a double.
+    #[test]
+    fn a_restarted_senfd_reuses_no_object_id_2548() {
+        let still = |_t: f64| [60.0, 0.0, 30.0];
+        let senes = [
+            sene_at("gnb-west", [0.0, 22.0, 10.0]),
+            sene_at("gnb-east", [120.0, -22.0, 10.0]),
+        ];
+        // One life: senfd starts at `start`, and four rounds of reports
+        // follow. Its confirmed Object Ids, in order.
+        let life = |mode, start: i64| -> Vec<u64> {
+            let now = Arc::new(AtomicI64::new(start));
+            let clock: Clock = {
+                let now = now.clone();
+                Arc::new(move || now.load(Ordering::SeqCst))
+            };
+            let t = Tracking::with_mode(TrackerConfig::default(), mode, clock);
+            for seq in 0..4u64 {
+                now.fetch_add(300, Ordering::SeqCst);
+                let t_ms = clock_ms(now.load(Ordering::SeqCst));
+                for s in &senes {
+                    let report = Report {
+                        sene: s.clone(),
+                        seq,
+                        t_ms,
+                        detections: vec![detection(s, still(0.0))],
+                    };
+                    assert_eq!(t.push(report), Push::Buffered);
+                }
+                t.tick();
+            }
+            now.fetch_add(300, Ordering::SeqCst);
+            t.tick();
+            let at = clock_ms(now.load(Ordering::SeqCst));
+            t.objects(at).iter().map(|o| o.object_id).collect()
+        };
+        for (mode, objects) in [(TrackingMode::Honest, 1), (TrackingMode::PerSene, 2)] {
+            // A restart 1 ms after the start, one 5 s later, and one with
+            // the clock set back 1 ms.
+            let lives: Vec<Vec<u64>> = [T0, T0 + 1, T0 + 5_000, T0 - 1]
+                .map(|start| life(mode, start))
+                .into();
+            assert!(lives.iter().all(|l| l.len() == objects), "{lives:?}");
+            let all: Vec<u64> = lives.concat();
+            let distinct: std::collections::BTreeSet<u64> = all.iter().copied().collect();
+            assert_eq!(distinct.len(), all.len(), "{mode:?}: {lives:?}");
+            assert!(lives[0] < lives[1] && lives[1] < lives[2], "{lives:?}");
+            assert!(all.iter().all(|&id| (1..1 << 53).contains(&id)), "{all:?}");
+        }
     }
 
     /// `one-of-one` confirms on the first detection.
