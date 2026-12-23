@@ -66,7 +66,7 @@ impl Trainer for Halfway {
 }
 
 /// Accuracy is 100 × the first weight; a weight of 9 makes it panic.
-struct Model;
+pub(super) struct Model;
 
 impl GlobalModel for Model {
     fn initial(&self, _: AnalyticsId) -> Vec<f64> {
@@ -552,7 +552,9 @@ async fn the_full_procedure_with_two_real_clients() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_requests_carry_what_the_clause_asks() {
     let (wire, a, b) = two_scripted().await;
-    let w = World::federated(config(2, 2), wire, &[a.port, b.port]).await;
+    let mut cfg = config(2, 2);
+    cfg.sample_cap = 3;
+    let w = World::federated(cfg, wire, &[a.port, b.port]).await;
     let created = w.subscribe_with(
         json!({
             "mLEvent": "NF_LOAD",
@@ -574,7 +576,8 @@ async fn the_requests_carry_what_the_clause_asks() {
     assert_eq!(s1["mlCorreId"], s2["mlCorreId"], "one FL process");
     assert_ne!(token_of(&s1), token_of(&s2));
     assert_ne!(s1["notifCorreId"], s2["notifCorreId"]);
-    assert_eq!(w.send(&s1, &notify(&s1, &[0.5, 0.0], 3)), 204);
+    // 9 samples count as the cap of 3: the weights are 3 and 1.
+    assert_eq!(w.send(&s1, &notify(&s1, &[0.5, 0.0], 9)), 204);
     assert_eq!(w.send(&s2, &notify(&s2, &[0.1, 0.0], 1)), 204);
     // The consumer's accuracy threshold of 1 % is met, and does not stop the run.
     let put = a.round(2).await;
