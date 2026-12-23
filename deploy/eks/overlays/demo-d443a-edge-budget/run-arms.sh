@@ -67,7 +67,7 @@ done
   --features nextgcore-smfd/demo-d443a-edge-budget)
 mkdir -p "${T}/simbin"
 (cd "${SIM_SRC}" && export CARGO_TARGET_DIR="${T}/sim" &&
-  cargo build --release --locked -p nextgsim-gnb --bin nr-gnb &&
+  cargo build --release --locked -p nextgsim-gnb --features demo-d443a-edge-budget --bin nr-gnb &&
   cargo build --release --locked -p nextgsim-cli --bin nr-cli &&
   cargo build --release --locked -p nextgsim-ue --features demo-d443a-edge-budget --bin nr-ue &&
   cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas &&

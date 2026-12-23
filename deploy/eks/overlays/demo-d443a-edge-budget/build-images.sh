@@ -15,8 +15,8 @@
 #         --features nextgcore-pcfd/intent-loop --features nextgcore-udmd/nes
 #         --features nextgcore-eesd/demo-d443a-edge-budget
 #         --features nextgcore-smfd/demo-d443a-edge-budget
-#   SIM_BIN_DIR    nextgsim: nr-gnb (default), nr-cli, nr-ue (--features
-#       demo-d443a-edge-budget), nr-she-eas (nextgsim-she --features
+#   SIM_BIN_DIR    nextgsim: nr-gnb and nr-ue (each --features
+#       demo-d443a-edge-budget), nr-cli, nr-she-eas (nextgsim-she --features
 #       demo-d443a-edge-budget) and nr-delay-relay (nextgsim-delay-relay).
 # Each binary is checked for a string its feature compiles in, so a default
 # build cannot be packaged by mistake.
@@ -85,7 +85,7 @@ has "${CORE_BIN_DIR}/nextgcore-smfd" "+n6Delays upf="
 has "${SIM_BIN_DIR}/nr-ue" "no EEC client in this UE"
 has "${SIM_BIN_DIR}/nr-she-eas" "nr-she-eas runs only with demo"
 case "${D443_KEY}" in
-  d443a-edge-budget) ;;
+  d443a-edge-budget) has "${SIM_BIN_DIR}/nr-gnb" "N3 behind a userspace relay" ;;
   d443b-eas-lifecycle)
     has "${CORE_BIN_DIR}/nextgcore-eesd" "EES-INST armed mode="
     has "${SIM_BIN_DIR}/nr-ue" "no eec.act1 block: no Act 1"

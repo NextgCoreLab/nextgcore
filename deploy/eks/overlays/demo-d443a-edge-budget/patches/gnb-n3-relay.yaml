@@ -1,0 +1,97 @@
+# Act 3 of demo d443a-edge-budget: the UE's own path gets 20 ms slower, by a
+# userspace relay on N3 (nextgsim#795). No tc, no capability, nothing asked of the
+# node.
+#
+#     upfd  --DL--> <gnb pod IP>:2152 [n3-dl] --> 127.0.0.1:2152  gNB
+#     upfd  <------ [n3-ul] 127.0.0.1:2153 <--UL--  gNB
+#
+# It sits in the gnb pod because the gNB's N3 address is the one the demo can put
+# a listener on without changing what is announced: the gNB still gives the AMF
+# its pod IP and its own TEIDs, and still takes the UPF's address and TEIDs from
+# NGAP (sim-configs.yaml's n3_relay). upfd sees the answers come from the gNB's
+# pod IP, which its QoS monitoring checks. Each direction is delayed, so the
+# (T2-T1) + (T4-T3) round trip upfd measures grows by twice the delay. N2 and the
+# radio link do not pass here.
+#
+# 0 ms from the start; scenario.sh sets 10 ms each way for Act 3 over the control
+# socket (loopback in this pod). It re-resolves the UPF (gnb.yaml's upf_addr),
+# since an arm restarts it. Without the demo's block in gnb.yaml (DEMO_MODE=off,
+# and D443B, which overlays this one and does not run it on the gNB) the gNB owns
+# <pod IP>:2152 as usual and this container idles.
+#
+# An init container with restartPolicy Always (a native sidecar, Kubernetes 1.29 or
+# later): it starts before the gNB and stops after it, and the gNB stays the pod's
+# only entry in containers.
+- op: add
+  path: /spec/template/spec/initContainers/-
+  value:
+    name: n3-relay
+    restartPolicy: Always
+    # The demo UE image (build-images.sh) has nr-delay-relay.
+    image: nextgsim-ue:latest
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        say() { echo "$(date -u +%FT%TZ) [d443a-n3-relay] $*"; }
+        pid=""
+        trap 'kill $pid 2>/dev/null; exit 0' TERM
+        pause() { sleep "$1" & wait $!; }
+        if ! printf '%s\n' "$GNB_YAML" | grep -q '^  d443a-edge-budget:'; then
+          say "the gNB does not run demo d443a-edge-budget: no relay"
+          while :; do pause 3600; done
+        fi
+        key() { printf '%s\n' "$GNB_YAML" | sed -n "s/^$1: *\([^ #]*\).*/\1/p"; }
+        bind="$(key '  bind_ip')"; uplink="$(key '  uplink')"; upf="$(key upf_addr)"
+        for v in "$POD_IP" "$bind" "$uplink" "$upf"; do
+          [ -n "$v" ] || { say "FATAL: no pod IP, n3_relay.bind_ip, n3_relay.uplink or upf_addr"; exit 1; }
+        done
+        cur=""
+        while :; do
+          ips="$(getent ahostsv4 "$upf" | awk '{print $1}' | sort -u)" || ips=""
+          # Kept while it still resolves: a rollout can show the old and the new pod.
+          if [ -n "$ips" ] && ! printf '%s\n' "$ips" | grep -qxF "$cur"; then
+            if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+            cur="$(printf '%s\n' "$ips" | head -n 1)"
+            say "UPF $upf is $cur"
+            nr-delay-relay \
+              --route "name=n3-dl,proto=udp,listen=$POD_IP:2152,target=$bind:2152,delay_ms=0" \
+              --route "name=n3-ul,proto=udp,listen=$uplink,target=$cur:2152,delay_ms=0" \
+              --control 127.0.0.1:9478 &
+            pid=$!
+          fi
+          pause 3
+          if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then say "FATAL: nr-delay-relay exited"; exit 1; fi
+        done
+    env:
+      - name: POD_IP
+        valueFrom:
+          fieldRef:
+            fieldPath: status.podIP
+      - name: GNB_YAML
+        valueFrom:
+          configMapKeyRef:
+            name: nextgsim-configs
+            key: gnb.yaml
+      - name: RUST_LOG
+        value: info
+      - name: NO_COLOR
+        value: "1"
+    securityContext:
+      privileged: false
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      runAsUser: 65534
+      seccompProfile:
+        type: RuntimeDefault
+      capabilities:
+        drop: [ALL]
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        cpu: 500m
+        memory: 128Mi

@@ -339,6 +339,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` (or
   `UPF_MAX_SESSIONS`) ceiling. With the block off, the heartbeat is the `compute-aware-upf` one,
   byte for byte.
+- **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
+  distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
+  needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
 - **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd
@@ -348,6 +351,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
   `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
   are no lines and no families.
+- **Demo D443A runs Act 3 without `tc netem`** (nextgsim#795): the gNB's N3 runs through an unprivileged
+  `nr-delay-relay` in its pod, 10 ms each way for the act, and upfd's QoS monitoring measures it. The
+  same on EKS, kind and OpenShift; needs a gnb image built with `demo-d443a-edge-budget`. The OpenShift
+  limits check now counts a native sidecar.
 - **D443F, compute-aware UPF selection: the EES side** (NextgCoreLab/nextgsim#476, part P5, #2454).
   eesd's new `demo-d443f-compute-upf` feature (it implies `demo-d443a-edge-budget`, and the demo
   requires the d443a demo on) reads an `ees.edn_policy` map of request sources (IPs or headless
@@ -357,9 +364,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`EES-EDN src=<ip> edn=<edn> kept=[...] dropped=[...]`, `eees_d443f_edn_total{edn}`); a source in
   no EDN is ranked unfiltered with a rate-limited WARN and `edn="unmapped"`. eesd's `/metrics` now
   serves whichever demo is active (X3, #2450). With the block off, nothing changes.
-- **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
-  distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
-  needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
+- **Demos D443F and D445A no longer use calls an OpenShift node refuses** (#2588): their sidecars use a
+  routed veth pair and `nsenter --net` instead of a bridge, `ip netns exec` and `ip -n`, the same on
+  every platform. CI refuses those calls in any overlay.
 
 ## [0.2.0] — 2026-12-10
 
