@@ -289,6 +289,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
   decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
   each pass.
+- **The D442A and D442S runs on Kubernetes wait for senfd to drop the parked drone's track before the
+  new UE starts** (#2617). A new UE sensed while that track lived fed it, so no new object was
+  confirmed. The wait reads senfd's `track obj=<n> lost` line. A track not dropped within 20 s fails
+  the run, which names it.
 - **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
   that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
   digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision

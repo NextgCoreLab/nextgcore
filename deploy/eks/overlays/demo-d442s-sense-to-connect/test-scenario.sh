@@ -76,6 +76,8 @@
 #      each arm on its own image; refused are the plain image, another patch's,
 #      latest, one gNB of two, the patch on the wrong workload, and a revert
 #      image under any other arm. The wiring of steps 0 and 7, with controls.
+#  11. The UE's restart, D442A's d442a_restart_ue: its cases
+#      (../demo-d442a-senf-tracking/ue-restart-cases.sh) on this scenario.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1034,5 +1036,10 @@ cp "${HERE}/scenario.sh" "${T}/wiring.sh"
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 edit "${T}/wiring.sh" 's = s.replace("|| { say \"FAIL: ${why}\"; exit 1; }\nsay \"${why}\"", "|| say \"${why}\"", 1)'
 expect fail "revert wiring control: a wrong image only reported" revert_wiring "${T}/wiring.sh"
+
+# --- 11. the UE's restart ---------------------------------------------------------------------------
+# shellcheck source=/dev/null
+. "${C8}/ue-restart-cases.sh"
+ue_restart_cases "${HERE}/scenario.sh" "${C8}/scenario.sh"
 
 exit "${bad}"
