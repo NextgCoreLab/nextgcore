@@ -76,6 +76,9 @@ REF_ALLOW = [
     # nextgsim#476: reads the D443F stack's UE log filters to check them (CI
     # only); ships nothing.
     'docker/rust/check-d443f-ue-log.py',
+    # The self-test of the D443A compose stack's entry scripts (nextgcore#2571),
+    # against stubs: it starts nothing.
+    'docker/rust/test-demo-d443a-delay.sh',
 ]
 
 # `demo:` as a YAML mapping key (optionally quoted) at the start of a line, or

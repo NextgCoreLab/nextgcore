@@ -1267,6 +1267,10 @@ jobs:
           python3 check-d443f-ue-log.py
           kubectl kustomize ../../deploy/eks/overlays/demo-d443f-compute-upf > "$RUNNER_TEMP/d443f.yaml"
           python3 check-d443f-ue-log.py --render "$RUNNER_TEMP/d443f.yaml"
+      - name: D443A's compose delays are userspace relays (#2571)
+        # The entry scripts of the EASes, the gNB and n3-relay against stubs: no
+        # tc and no netem preflight unless D443_NETEM=required asks for them.
+        run: bash nextgcore/docker/rust/test-demo-d443a-delay.sh
       - name: Each demo stack runs on /24s of its own (#2337)
         # docker-compose.demo-{n2ho,d443a,d445a,d443f}.yml take their /24s from
         # variables (DEMO_N2HO_NET; DEMO_D443A_NET and _DN_NET; DEMO_D445A_NET

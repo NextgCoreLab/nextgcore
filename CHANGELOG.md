@@ -362,6 +362,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` (or
   `UPF_MAX_SESSIONS`) ceiling. With the block off, the heartbeat is the `compute-aware-upf` one,
   byte for byte.
+- **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
+  distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
+  needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
 - **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd
