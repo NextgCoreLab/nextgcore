@@ -2620,6 +2620,10 @@ zero C dependencies. Dual 5G-SA / 4G-EPS (5GS↔EPS interworking retained).
   serialized on a per-crate test guard (nsacfd, udmd, ausfd).
 
 ### Changed
+- **smfd enforces the PCF's PCC rules at the UPF by default** (#2507). `smf.policy.pcc_sdf_enforcement`
+  is `true` unless configured; until now smfd accepted the rules and enforced none unless told to. A
+  rule on the default QoS flow with a downlink MBR gets its DL PDRs and a QER; the PCF is told of a rule
+  smfd cannot enforce (uplink parts are only logged). **To keep the old behaviour set it to `false`.**
 - Documentation synced with the code (getting-started, docker/E2E, per-component gap docs, NF table).
 - Honesty pass: dropped "production-ready" framing; 6G/Rel-20 items are research prototypes.
 

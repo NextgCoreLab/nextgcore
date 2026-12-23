@@ -6,8 +6,8 @@
 //! For a Non-GBR QoS flow that MBR is optional and enforced in the UPF (§5.7.1.8).
 //! Before #2315 smfd parsed the rules and enforced none.
 //!
-//! This is the first slice, behind `smf.policy.pcc_sdf_enforcement` (off by default
-//! for 0.2.0, DECISIONS.md 2026-12-08): the rules of the PCF's create answer, put in
+//! This is the first slice, behind `smf.policy.pcc_sdf_enforcement` (on by default
+//! since #2507): the rules of the PCF's create answer, put in
 //! the PFCP Session Establishment. A rule is enforced when:
 //! - it is bound to the session's default QoS flow (TS 23.503 §6.1.3.2.4): its QoS
 //!   decision carries `defQosFlowIndication: true` (TS 29.512 §4.2.6.2.10), or the
@@ -88,6 +88,7 @@ use serde_json::{Map, Value};
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
 
+/// Set at start-up from the configuration ([`set_enabled`]).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// `smf_pcc_sdf_rule_failures_total{op,reason}`: PCC rule SDF enforcement
