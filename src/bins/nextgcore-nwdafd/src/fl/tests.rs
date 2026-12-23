@@ -352,7 +352,15 @@ fn the_fl_profile_adds_one_item_and_a_client_service() {
             );
             let services = p["nfServices"].as_array().expect("services");
             let base_services = base["nfServices"].as_array().expect("services");
-            assert_eq!(services[..base_services.len()], base_services[..]);
+            // A server's provisioning service names FederatedLearning as well.
+            let mut want = base_services.clone();
+            for s in &mut want {
+                if cap == Capability::Server && s["serviceName"] == "nnwdaf-mlmodelprovision" {
+                    assert_eq!(s["supportedFeatures"], "8");
+                    s["supportedFeatures"] = json!("9");
+                }
+            }
+            assert_eq!(services[..base_services.len()], want[..]);
             let added = &services[base_services.len()..];
             match cap {
                 Capability::Server => assert!(added.is_empty(), "a server consumes the service"),
@@ -400,20 +408,24 @@ fn a_time_interval_is_advertised_as_fl_time_interval() {
 }
 
 /// A profile advertises only what is served (issue #109): a client only with
-/// a trainer, a server not in this build, nothing for an off or ignored plan.
+/// a trainer, a server only while its engine runs, nothing for an off or
+/// ignored plan.
 #[test]
-fn fl_is_advertised_only_for_a_client_with_a_trainer() {
+fn fl_is_advertised_only_for_what_is_served() {
     let client = Plan::Configured(FlConfig::new(Capability::Client));
     let server = Plan::Configured(FlConfig::new(Capability::Server));
     assert_eq!(
-        live_advert(&client, true),
+        live_advert(&client, true, false),
         Some(&FlConfig::new(Capability::Client))
     );
-    assert_eq!(live_advert(&client, false), None, "no trainer");
-    assert_eq!(live_advert(&server, true), None, "the server engine");
-    assert_eq!(live_advert(&server, false), None);
-    assert_eq!(live_advert(&Plan::Off, true), None);
-    assert_eq!(live_advert(&Plan::Ignored, true), None);
+    assert_eq!(live_advert(&client, false, true), None, "no trainer");
+    assert_eq!(
+        live_advert(&server, false, true),
+        Some(&FlConfig::new(Capability::Server))
+    );
+    assert_eq!(live_advert(&server, true, false), None, "no engine runs");
+    assert_eq!(live_advert(&Plan::Off, true, true), None);
+    assert_eq!(live_advert(&Plan::Ignored, true, true), None);
 }
 
 /// The live registration does not advertise FL in this build, even with a

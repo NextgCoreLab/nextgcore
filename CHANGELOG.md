@@ -305,6 +305,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **D445E, federated learning among NWDAFs: the FL server engine** (NextgCoreLab/nextgsim#482,
+  part P4). In an `hfl` build with `demo.d445e-nwdaf-hfl` on and `nwdaf.fl.capability: server`,
+  nwdafd can run the horizontal FL of TS 23.288 §6.2C.2.2. An `Nnwdaf_MLModelProvision` Subscribe
+  for an FL event starts a run: nwdafd finds the FL clients at the NRF, subscribes to their
+  `Nnwdaf_MLModelTraining`, aggregates their models by sample count each round, gives a late client
+  more time once or skips it, and stops at `target_accuracy` or `rounds_max`. It then unsubscribes
+  the clients and provisions the new model. Until then the provision is held (its own local model is
+  not sent as the FL result), and a run without a result sends nothing. Each client has its own
+  callback token. **This build has no global model, so no server runs yet and none is advertised**;
+  the demo's data and scoring follow. With the demo off, nwdafd behaves as before.
+  - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
+    5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
+    subscription.
 - **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
   example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
   senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as

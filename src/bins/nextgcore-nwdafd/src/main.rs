@@ -26,6 +26,9 @@ pub mod federation;
 pub mod ml_service;
 pub mod notification_dispatcher;
 pub mod nrf_collector;
+/// Nnrf_NFDiscovery of another NWDAF (nextgsim#468, #482).
+#[cfg(any(feature = "demo-d441e-model-retrain", feature = "hfl"))]
+pub mod nrf_discovery;
 pub mod onnx_export; // issue #109: export the active model as an ONNX artefact
                      // The reader is no longer gated at the module level: #109 serves an ONNX model
                      // built by `onnx_export`, and the reader is how we prove those bytes round-trip
@@ -241,6 +244,8 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
 /// every other test).
 #[derive(Clone, Copy)]
 struct CallbackSources {
+    #[cfg(feature = "hfl")]
+    fl_server: fn() -> Option<Arc<fl::server::Server>>,
     #[cfg(feature = "demo-d441e-model-retrain")]
     monitor: fn() -> Option<&'static model_monitor::Monitor>,
     #[cfg(feature = "demo-d441e-model-retrain")]
@@ -249,6 +254,8 @@ struct CallbackSources {
 
 impl CallbackSources {
     const PROCESS: Self = Self {
+        #[cfg(feature = "hfl")]
+        fl_server: fl::server::server,
         #[cfg(feature = "demo-d441e-model-retrain")]
         monitor: model_monitor::monitor,
         #[cfg(feature = "demo-d441e-model-retrain")]
@@ -256,7 +263,10 @@ impl CallbackSources {
     };
 }
 
-#[cfg_attr(not(feature = "demo-d441e-model-retrain"), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "demo-d441e-model-retrain", feature = "hfl")),
+    allow(unused_variables)
+)]
 fn oauth2_callback_exemptions_from(
     sources: CallbackSources,
 ) -> Vec<nextgcore_sbi::server::OAuth2CallbackExemption> {
@@ -293,6 +303,17 @@ fn oauth2_callback_exemptions_from(
             "POST",
             route(model_retrain::CALLBACK_SEGMENT),
             move |cb| model_retrain::holds_callback_token(anlf(), cb.token),
+        ));
+    }
+    // nextgsim#482: only for an FL server that runs, so an `hfl` build with the
+    // demo off registers what a build without it does.
+    #[cfg(feature = "hfl")]
+    if (sources.fl_server)().is_some() {
+        let server = sources.fl_server;
+        list.push(OAuth2CallbackExemption::new(
+            "POST",
+            route(fl::server::CALLBACK_SEGMENT),
+            move |cb| fl::server::holds_callback_token(server().as_ref(), cb.token),
         ));
     }
     list
@@ -536,6 +557,18 @@ async fn main() -> Result<()> {
     };
     #[cfg(not(any(feature = "amf-mobility", feature = "demo-d441e-model-retrain")))]
     let _ = &sbi_base;
+    // nextgsim#482: the FL server. Installed before the SBI listener, which
+    // registers its callback, and before the NRF registration, which advertises
+    // it. This build has no global model, so none runs yet.
+    #[cfg(feature = "hfl")]
+    let fl_server = fl::server::start(
+        fl::installed(),
+        nextgcore_demo::active_mode(fl::DEMO_KEY),
+        None,
+        &nwdaf_self(),
+        &args.nrf_uri,
+        &nf_instance_id,
+    );
     // nextgsim#468: Nnwdaf_MLModelMonitor, while the demo is on: an MTLF takes
     // registrations and subscribes at AnLFs; an AnLF serves the subscriptions
     // and reports accuracy. Installed before the NRF registration, which
@@ -761,6 +794,11 @@ async fn main() -> Result<()> {
             nf_instance_id.clone(),
         );
     }
+    // nextgsim#482: a restored subscription that still waits for an FL model.
+    #[cfg(feature = "hfl")]
+    if let Some(server) = &fl_server {
+        server.resume();
+    }
     // This NWDAF's /metrics, in a build with a demo that exports any.
     #[cfg(any(
         feature = "amf-mobility",
@@ -796,6 +834,12 @@ async fn main() -> Result<()> {
     }
 
     log::info!("Shutting down...");
+
+    // nextgsim#482: tell the FL clients of a run in progress that it is over.
+    #[cfg(feature = "hfl")]
+    if let Some(server) = &fl_server {
+        server.shutdown().await;
+    }
 
     // #235: NFDeregister (TS 29.510 5.2.2.2.3) BEFORE the listener goes
     // away, so the NRF stops handing this profile to consumers instead of
@@ -884,6 +928,19 @@ async fn nwdaf_sbi_request_handler_with(
         #[cfg(feature = "hfl")]
         ["nnwdaf-mlmodeltraining", "v1", rest @ ..] if fl::client::client().is_some() => {
             fl::client::route_with(fl::client::client(), method, rest, &request, required)
+        }
+
+        // nextgsim#482: an FL client's Nnwdaf_MLModelTraining_Notify, on the
+        // notifUri this FL server gave it. 404 as without the feature when no
+        // FL server runs.
+        #[cfg(feature = "hfl")]
+        ["nnwdaf-callback", "v1", segment, token]
+            if *segment == fl::server::CALLBACK_SEGMENT && fl::server::server().is_some() =>
+        {
+            match method {
+                "POST" => fl::server::handle_notify(fl::server::server().as_ref(), token, &request),
+                _ => send_method_not_allowed(method, "fl-train/{token}"),
+            }
         }
 
         // Nnwdaf_MLModelProvision model artefact (issue #109). The Subscribe/
@@ -1074,7 +1131,11 @@ fn build_nf_profile(
     );
     // nextgsim#482: the FL item and service, only for what is served.
     #[cfg(feature = "hfl")]
-    if let Some(cfg) = fl::live_advert(fl::installed(), fl::client::trainer_installed()) {
+    if let Some(cfg) = fl::live_advert(
+        fl::installed(),
+        fl::client::trainer_installed(),
+        fl::server::server().is_some(),
+    ) {
         fl::advertise(
             &mut profile,
             cfg,
@@ -3149,7 +3210,12 @@ mod callback_oauth2_1421_tests {
         fn anlf() -> Option<&'static model_retrain::Anlf> {
             Some(TEST_ANLF.get_or_init(model_retrain::Anlf::new))
         }
-        let sources = CallbackSources { monitor, anlf };
+        let sources = CallbackSources {
+            #[cfg(feature = "hfl")]
+            fl_server: || None,
+            monitor,
+            anlf,
+        };
         let (server, port) = oauth2_listener_with(
             oauth2_callback_exemptions_from(sources),
             move |req: SbiRequest| async move {
@@ -3209,6 +3275,50 @@ mod callback_oauth2_1421_tests {
             "{:?}",
             resp.http.content
         );
+        server.stop().await.expect("stop");
+    }
+
+    /// nextgsim#482: over an OAuth2-required listener, an FL client's Notify is
+    /// admitted on the token of a live run only. A forged token, and the run's
+    /// own once the run is over, get 401 without a bearer. With no FL server the
+    /// callback is not registered at all.
+    #[cfg(feature = "hfl")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fl_notify_is_admitted_on_its_token_only() {
+        static FL: std::sync::OnceLock<Arc<fl::server::Server>> = std::sync::OnceLock::new();
+        fn fl_server() -> Option<Arc<fl::server::Server>> {
+            FL.get().cloned()
+        }
+        let sources = || {
+            let mut s = CallbackSources::PROCESS;
+            s.fl_server = fl_server;
+            s
+        };
+        let route = "POST /nnwdaf-callback/v1/fl-train/{token}";
+        let registered = |list: &[nextgcore_sbi::server::OAuth2CallbackExemption]| {
+            list.iter().any(|e| e.route() == route)
+        };
+        assert!(!registered(&oauth2_callback_exemptions_from(sources())));
+
+        let run = fl::server::tests::HeldRun::start().await;
+        let _ = FL.set(run.server());
+        let list = oauth2_callback_exemptions_from(sources());
+        assert!(registered(&list));
+        let (server, port) = oauth2_listener_with(list, move |req: SbiRequest| async move {
+            let token = req.header.uri.rsplit('/').next().unwrap_or("").to_string();
+            fl::server::handle_notify(fl_server().as_ref(), &token, &req)
+        })
+        .await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+        let post = |token: &str| {
+            SbiRequest::post(format!("/nnwdaf-callback/v1/fl-train/{token}"))
+                .with_body(run.notify().to_string(), "application/json")
+        };
+        let forged = uuid::Uuid::new_v4().simple().to_string();
+        assert_eq!(status(&client, post(&forged)).await, 401);
+        assert_eq!(status(&client, post(&run.token())).await, 204);
+        run.server().shutdown().await;
+        assert_eq!(status(&client, post(&run.token())).await, 401);
         server.stop().await.expect("stop");
     }
 

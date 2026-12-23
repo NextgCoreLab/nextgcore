@@ -534,12 +534,21 @@ fn events(v: Option<&Value>, cfg: &FlConfig) -> Result<(Vec<AnalyticsId>, Vec<St
             .ok_or_else(|| mandatory_missing(&at("mLEvent")))?
             .as_str()
             .ok_or_else(|| mandatory_incorrect(&at("mLEvent"), "mLEvent must be a string"))?;
-        for attr in ["mLEventFilter", "modelInterInfo"] {
+        // `modelInterInfo` is a string (TS 29.520 Table 5.4.6.2.3-1), its value
+        // vendor-specific and not checked here.
+        for (attr, is_type, what) in [
+            (
+                "mLEventFilter",
+                Value::is_object as fn(&Value) -> bool,
+                "an object",
+            ),
+            ("modelInterInfo", Value::is_string, "a string"),
+        ] {
             let v = item.get(attr).ok_or_else(|| mandatory_missing(&at(attr)))?;
-            if !v.is_object() {
+            if !is_type(v) {
                 return Err(mandatory_incorrect(
                     &at(attr),
-                    &format!("{attr} must be an object"),
+                    &format!("{attr} must be {what}"),
                 ));
             }
         }
@@ -1251,6 +1260,14 @@ impl Client {
                 Ok(Ok(r)) if (200..300).contains(&r.status) => return Ok(()),
                 Ok(Ok(r)) => {
                     outcome = format!("status {}", r.status);
+                    // The server no longer holds the subscription (TS 29.500
+                    // §6.2.3); its OAuth2 gate answers an unknown callback 401.
+                    if r.status == 401
+                        || crate::notification_dispatcher::notify_says_subscription_gone(&r)
+                    {
+                        lock(&self.subs).remove(&job.id);
+                        outcome.push_str(", subscription removed");
+                    }
                     if r.status < 500 {
                         break;
                     }

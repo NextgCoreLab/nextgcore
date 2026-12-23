@@ -929,6 +929,11 @@ pub struct MlProvSubscription {
     /// with no verified identity (`dev`) or restored from before #1865.
     #[serde(default)]
     pub owner: Option<String>,
+    /// `mlEvRepCon.modelMetric`, kept with FederatedLearning (nextgsim#482):
+    /// the FL server gives its clients the same metric (TS 23.288 §6.2C.2.2
+    /// NOTE 1). Not written when absent, so a snapshot is as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_metric: Option<String>,
 }
 
 impl MlProvSubscription {
@@ -949,6 +954,7 @@ impl MlProvSubscription {
             accuracy_thresholds: Vec::new(),
             consumer_id: None,
             owner: None,
+            model_metric: None,
         }
     }
 
@@ -965,6 +971,7 @@ impl MlProvSubscription {
         );
         sub.supp_feats = parsed.supp_feats;
         sub.accuracy_thresholds = parsed.accuracy_thresholds;
+        sub.model_metric = parsed.model_metric;
         sub
     }
 
@@ -1085,6 +1092,10 @@ pub struct NwdafContext {
     /// active predictor. LOCK ORDER: taken after `engine` is RELEASED, never
     /// while holding it.
     model_store: Mutex<crate::model_store::ModelStore>,
+    /// The FL server, if this NWDAF runs one (nextgsim#482). It is told of every
+    /// change of the ML-provision subscriptions, with only the outer lock held.
+    #[cfg(feature = "hfl")]
+    fl_server: std::sync::OnceLock<std::sync::Arc<crate::fl::server::Server>>,
     /// Next internal ID generator
     next_id: AtomicUsize,
     /// Maximum subscriptions
@@ -1131,6 +1142,8 @@ impl NwdafContext {
             nrf_collector_config: RwLock::new(None),
             sbi_base_uri: RwLock::new(None),
             model_store: Mutex::new(crate::model_store::ModelStore::new()),
+            #[cfg(feature = "hfl")]
+            fl_server: std::sync::OnceLock::new(),
             next_id: AtomicUsize::new(1),
             max_subscriptions: 0,
             initialized: AtomicBool::new(false),
@@ -1759,8 +1772,47 @@ impl NwdafContext {
             .expect("value expected")
     }
 
+    /// Install the FL server (nextgsim#482, start-up; the first one stays).
+    #[cfg(feature = "hfl")]
+    pub fn install_fl_server(&self, server: std::sync::Arc<crate::fl::server::Server>) {
+        let _ = self.fl_server.set(server);
+    }
+
+    /// The FL server, if one runs.
+    #[cfg(feature = "hfl")]
+    pub fn fl_server(&self) -> Option<std::sync::Arc<crate::fl::server::Server>> {
+        self.fl_server.get().cloned()
+    }
+
+    /// The Nnwdaf_MLModelProvision features served: FederatedLearning too while
+    /// an FL server runs (nextgsim#482).
+    pub fn ml_prov_supported_features(&self) -> &'static str {
+        #[cfg(feature = "hfl")]
+        if self.fl_server.get().is_some() {
+            return crate::ml_service::MLMODELPROVISION_FL_FEATURES;
+        }
+        crate::ml_service::MLMODELPROVISION_SUPPORTED_FEATURES
+    }
+
+    /// The ML-provision subscriptions `keep` accepts, by id.
+    #[cfg(feature = "hfl")]
+    pub fn ml_prov_subscriptions_matching(
+        &self,
+        keep: impl Fn(&MlProvSubscription) -> bool,
+    ) -> Vec<MlProvSubscription> {
+        let subs = self
+            .ml_prov_subscriptions
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<_> = subs.values().filter(|s| keep(s)).cloned().collect();
+        out.sort_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
+        out
+    }
+
     /// Add an Nnwdaf_MLModelProvision subscription (nwafd-05).
     pub fn add_ml_prov_subscription(&self, sub: MlProvSubscription) -> Option<String> {
+        #[cfg(feature = "hfl")]
+        let added = self.fl_server.get().map(|s| (s, sub.clone()));
         let id = {
             let mut subs = self.ml_prov_subscriptions.write().ok()?;
             if subs.len() >= self.max_subscriptions {
@@ -1777,6 +1829,10 @@ impl NwdafContext {
         };
         // Guard dropped first -- see add_subscription.
         self.persist();
+        #[cfg(feature = "hfl")]
+        if let Some((server, sub)) = added {
+            server.on_subscribed(&sub);
+        }
         Some(id)
     }
 
@@ -1792,6 +1848,8 @@ impl NwdafContext {
     /// Replace an existing ML-provision subscription (PUT). Returns false if the
     /// subscription does not exist (so the handler can answer 404).
     pub fn update_ml_prov_subscription(&self, sub: MlProvSubscription) -> bool {
+        #[cfg(feature = "hfl")]
+        let updated = self.fl_server.get().map(|s| (s, sub.clone()));
         let replaced = {
             let Ok(mut subs) = self.ml_prov_subscriptions.write() else {
                 return false;
@@ -1807,6 +1865,11 @@ impl NwdafContext {
         // Guard dropped first -- see add_subscription.
         if replaced {
             self.persist();
+            #[cfg(feature = "hfl")]
+            if let Some((server, sub)) = updated {
+                server.on_subscribed(&sub);
+                server.consumers_changed();
+            }
         }
         replaced
     }
@@ -1821,6 +1884,10 @@ impl NwdafContext {
         // callback is re-sent after a restart to a consumer that unsubscribed.
         if removed.is_some() {
             self.persist();
+            #[cfg(feature = "hfl")]
+            if let Some(server) = self.fl_server.get() {
+                server.consumers_changed();
+            }
         }
         removed
     }

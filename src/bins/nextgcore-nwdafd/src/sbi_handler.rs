@@ -1829,7 +1829,8 @@ pub fn handle_ml_prov_subscription_create_with_ctx(
         Err((detail, cause)) => return send_bad_request(detail, Some(cause)),
     };
 
-    let mut parsed = match crate::ml_service::parse_ml_model_prov_subsc(&data) {
+    let supported = context.ml_prov_supported_features();
+    let mut parsed = match crate::ml_service::parse_ml_model_prov_subsc_with(&data, supported) {
         Ok(p) => p,
         Err(detail) => return send_bad_request(&detail, Some("MANDATORY_IE_MISSING")),
     };
@@ -1879,7 +1880,11 @@ pub async fn handle_ml_prov_subscription_update(
         Err((detail, cause)) => return send_bad_request(detail, Some(cause)),
     };
 
-    let mut parsed = match crate::ml_service::parse_ml_model_prov_subsc(&data) {
+    let supported = nwdaf_self()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .ml_prov_supported_features();
+    let mut parsed = match crate::ml_service::parse_ml_model_prov_subsc_with(&data, supported) {
         Ok(p) => p,
         Err(detail) => return send_bad_request(&detail, Some("MANDATORY_IE_MISSING")),
     };

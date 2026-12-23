@@ -384,40 +384,11 @@ pub fn mtlf_from_search_result(result: &Value, own_id: &str) -> Option<MtlfTarge
         if inst.get("nfType").and_then(Value::as_str) != Some("NWDAF") || id == own_id {
             continue;
         }
-        let Some(service) = inst
-            .get("nfServices")
-            .and_then(Value::as_array)
-            .and_then(|s| {
-                s.iter().find(|s| {
-                    s.get("serviceName").and_then(Value::as_str) == Some("nnwdaf-mlmodelprovision")
-                })
-            })
-        else {
-            continue;
-        };
-        let ep = service
-            .get("ipEndPoints")
-            .and_then(Value::as_array)
-            .and_then(|e| e.first());
-        let host = ep
-            .and_then(|e| e.get("ipv4Address"))
-            .and_then(Value::as_str)
-            .or_else(|| service.get("fqdn").and_then(Value::as_str))
-            .or_else(|| {
-                inst.get("ipv4Addresses")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| inst.get("fqdn").and_then(Value::as_str));
-        let port = ep
-            .and_then(|e| e.get("port"))
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(80);
-        if let Some(host) = host {
+        if let Some((host, port)) =
+            crate::nrf_discovery::service_endpoint(inst, "nnwdaf-mlmodelprovision")
+        {
             return Some(MtlfTarget {
-                host: host.to_string(),
+                host,
                 port,
                 id: id.to_string(),
             });
@@ -449,24 +420,12 @@ pub async fn find_mtlf(
             id: uri.clone(),
         });
     }
-    let (_, _, nrf_base) = crate::notification_dispatcher::parse_notify_uri(nrf_uri)
-        .ok_or_else(|| format!("invalid NRF URI {nrf_uri:?}"))?;
-    let nrf = crate::notification_dispatcher::nrf_client(nrf_uri)
-        .ok_or_else(|| format!("invalid NRF URI {nrf_uri:?}"))?;
-    let disc = format!(
-        "{}/nnrf-disc/v1/nf-instances?target-nf-type=NWDAF&requester-nf-type=NWDAF\
-         &service-names=nnwdaf-mlmodelprovision",
-        nrf_base.trim_end_matches('/')
-    );
-    let resp = nrf
-        .get(&disc)
-        .await
-        .map_err(|e| format!("MTLF discovery at the NRF failed: {e}"))?;
-    if resp.status != 200 {
-        return Err(format!("MTLF discovery answered {}", resp.status));
-    }
-    let result: Value = serde_json::from_str(resp.http.content.as_deref().unwrap_or(""))
-        .map_err(|e| format!("MTLF discovery answer is not JSON: {e}"))?;
+    let result = crate::nrf_discovery::search_nwdafs(
+        nrf_uri,
+        "service-names=nnwdaf-mlmodelprovision",
+        "MTLF",
+    )
+    .await?;
     mtlf_from_search_result(&result, own_id)
         .ok_or_else(|| "the NRF knows no other NWDAF offering nnwdaf-mlmodelprovision".to_string())
 }
