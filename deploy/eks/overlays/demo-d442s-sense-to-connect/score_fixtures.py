@@ -25,6 +25,10 @@ cannot score):
   senf-restart-no-start-line   senf.log holds one life's start line;
   off-all-d442s-line     a [demo:d442s-sense-to-connect] line on gnb-west;
   main-wrong-path        run.json says p2 (scored with --path p1).
+Reverts, each what a revert arm's image does to its base arm's run: revert-hint-arm,
+revert-lead, revert-validation-gate and revert-consent are nextgsim's own (its
+test's revert_runs); revert-verdict is truth-offset with senfd's HINT at PASS and
+acted on.
 """
 import os
 import re
@@ -34,7 +38,10 @@ PASSING = ("main-p1", "main-p2", "no-hints", "runtime-switch", "truth-offset", "
            "senf-restart", "off-all")
 CONTROLS = ("main-two-ho", "main-hint-after-a3", "main-validation-fail", "consent-off-acted",
             "senf-restart-no-start-line", "off-all-d442s-line", "main-wrong-path")
-CASES = PASSING + CONTROLS
+REVERTS = {"revert-hint-arm": "451-hint-arm", "revert-lead": "451-lead",
+           "revert-validation-gate": "451-validation-gate", "revert-consent": "451-consent",
+           "revert-verdict": "451-validation-gate"}
+CASES = PASSING + CONTROLS + tuple(REVERTS)
 STAMP = re.compile(r"(?m)^\S+\s*\|\s*(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z ")
 
 
@@ -51,7 +58,13 @@ def build(sim, case, out):
     arm = {"main-p1": "main", "main-p2": "main", "main-two-ho": "main", "main-hint-after-a3": "main",
            "main-validation-fail": "main", "main-wrong-path": "main", "consent-off-acted": "consent-off",
            "senf-restart-no-start-line": "senf-restart", "off-all-d442s-line": "off-all"}.get(case, case)
-    r = t.Run(arm, "p2" if case in ("main-p2", "main-wrong-path") else "p1")
+    if case in REVERTS:
+        r = t.ScoreTest("revert_runs").revert_runs()[REVERTS[case]]()
+        if case == "revert-verdict":
+            r.senf = [x for x in r.senf if "mobility-hint" not in x[1]]
+            r.senf_hint(r.hint_at, validation="PASS")
+    else:
+        r = t.Run(arm, "p2" if case in ("main-p2", "main-wrong-path") else "p1")
     if case == "main-two-ho":
         r.a3_chain()
     elif case == "main-hint-after-a3":

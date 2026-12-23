@@ -67,6 +67,15 @@
 #      step, on that stub: gate 1 + the run-on <= the one SIGTERM <= gate 2.
 #      Controls: no confirmation (rc 1, no SIGTERM), no restart (rc 3), one
 #      SEN2 setup (rc 1, named), the drone moving before gate 2 (rc 1).
+#  10. The revert arms: each one's patch applies to the tree it patches, and
+#      every nextgsim 451 patch has an arm; each arm's run (the base arm's with
+#      its rule taken out) scored through d442s_score meets d442s_expected_fail.
+#      Controls: the base arm's healthy run, an unscorable one (rc 3), another
+#      revert's run, a lead run that is late (the A3's handover, a dead HINT
+#      chain), no HINT at all, a variant that is no revert. d442s_images_ok:
+#      each arm on its own image; refused are the plain image, another patch's,
+#      latest, one gNB of two, the patch on the wrong workload, and a revert
+#      image under any other arm. The wiring of steps 0 and 7, with controls.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -622,13 +631,21 @@ hints observe p2 --arm_runtime-switch_--path_p2
 hints truth-offset p1 --arm_truth-offset_--path_p1
 hints consent-off p1 --arm_consent-off_--path_p1
 hints senf-restart p2 --arm_senf-restart_--path_p2
+hints revert-hint-arm p1 --arm_main_--path_p1
+hints revert-lead p2 --arm_main_--path_p2
+hints revert-validation-gate p1 --arm_truth-offset_--path_p1
+hints revert-consent p1 --arm_consent-off_--path_p1
+hints revert-verdict p1 --arm_truth-offset_--path_p1
+hints revert-bogus p1 refused
+no-hints revert-lead p1 refused
+off revert-verdict p1 refused
 off - p1 --arm_off-all_--path_p1
 off observe p1 refused
 no-hints consent-off p1 refused
 hints biased p1 refused
 hints - p3 refused
 EOF
-  [[ ${rc} == 0 ]] && echo "the seven runs map to K's arms; a variant off hints, another variant and p3 are refused"
+  [[ ${rc} == 0 ]] && echo "the seven runs map to K's arms, the five reverts to their base arms; a variant off hints, another variant and p3 are refused"
   return "${rc}"
 }
 # shellcheck disable=SC2329  # called through expect
@@ -912,5 +929,110 @@ if [[ -f "${GATES_SH}" ]]; then
 else
   nok "no ${GATES_SH} (set NEXTGSIM_DIR): senf-restart's gates unchecked"
 fi
+
+# --- 10. the revert arms -----------------------------------------------------------------------
+REVERT_ARMS="revert-hint-arm revert-lead revert-validation-gate revert-consent revert-verdict"
+# shellcheck disable=SC2329  # called through expect
+revert_patches() {   # <arms>: each applies, and no nextgsim 451 patch is without an arm
+  local v r name app tree f n=0 used=" "
+  for v in $1; do
+    r="$(d442s_revert "${v}")" || { echo "${v} is no revert arm"; return 1; }
+    read -r name app _ <<<"${r}"
+    tree="${SIM}"; [[ "${app}" == senf ]] && tree="${ROOT}"
+    f="$(d442s_revert_patch "${name}" "${app}")"
+    git -C "${tree}" apply --check "$(cd "$(dirname "${f}")" && pwd)/${f##*/}" || { echo "${v}: ${f} does not apply to ${tree}"; return 1; }
+    used="${used}${name} "; n=$((n + 1))
+  done
+  for f in "${SIM}"/scripts/demo/reverts/451-*.patch; do
+    f="${f##*/}"; [[ "${used}" == *" ${f%.patch} "* ]] || { echo "${f} has no arm"; return 1; }
+  done
+  echo "${n} revert patches apply, and every nextgsim 451 patch has an arm"
+}
+# shellcheck disable=SC2329  # called through expect
+revert_run() {   # <variant> <fixture case> [<python over the run's files, d>]: scored, then judged
+  local d="${T}/revert-$1-$2" rc
+  rm -rf "${d}"
+  python3 -I "${HERE}/score_fixtures.py" "${SIM}" "$2" "${d}" >"${T}/fx.err" 2>&1 || { echo "no fixture: $(tail -1 "${T}/fx.err")"; return 9; }
+  [[ -z "${3:-}" ]] || python3 -c "import pathlib, re, sys; d = pathlib.Path(sys.argv[1]); $3" "${d}" || return 9
+  d442s_score hints "$1" p1 "${d}" >"${d}/score.txt" 2>&1; rc=$?
+  d442s_expected_fail "$1" "${rc}" "${d}/score.txt"
+}
+# shellcheck disable=SC2329  # called through expect
+revert_refused() {   # <text> <revert_run's arguments>: refused, naming the text
+  local text="$1" out rc; shift
+  out="$(revert_run "$@" 2>&1)"; rc=$?
+  [[ ${rc} == 1 ]] || { echo "rc ${rc}, want 1: ${out}"; return 1; }
+  grep -qF -- "${text}" <<<"${out}" || { echo "refused, but not on '${text}': ${out}"; return 1; }
+  echo "refused: ${out##*$'\n'}"
+}
+if [[ -f "${D442S_SCORE}" ]]; then
+  expect pass "revert patches" revert_patches "${REVERT_ARMS}"
+  expect fail "revert patches control: an arm missing" revert_patches "${REVERT_ARMS/revert-lead /}"
+  for v in ${REVERT_ARMS}; do
+    expect pass "revert ${v}" revert_run "${v}" "${v}"
+    base="$(d442s_base_variant "${v}")"
+    expect pass "revert ${v} control: the unpatched run" revert_refused "exited 0, want 1" "${v}" "${base:-main-p1}"
+  done
+  expect pass "revert control: an unscorable run" revert_refused "exited 3, want 1" revert-lead main-p1 '(d / "run.json").unlink()'
+  expect pass "revert control: the hint-arm run judged as lead" revert_refused "main: HandoverRequired at t_c-" revert-lead revert-hint-arm
+  expect pass "revert control: the lead run judged as hint-arm" revert_refused "0 sensing-hinted handover(s)" revert-hint-arm revert-lead
+  expect pass "revert control: the verdict run judged as validation-gate" revert_refused "HINT validation=FAIL" revert-validation-gate revert-verdict
+  expect pass "revert control: the validation-gate run judged as verdict" revert_refused "HINT validation=PASS, expected FAIL" revert-verdict revert-validation-gate
+  expect pass "revert control: senfd sent no HINT" revert_refused "main: HINT validation=PASS" revert-hint-arm revert-hint-arm \
+    'p = d / "senf.log"; t = p.read_text(); u = re.sub(r"(?m)^.*mobility-hint.*\n", "", t); assert t != u; p.write_text(u)'
+  expect fail "revert control: a variant that is no revert" d442s_expected_fail truth-offset 1 "${T}/revert-revert-lead-revert-lead/score.txt"
+else
+  nok "no scorer at ${D442S_SCORE} (set NEXTGSIM_DIR): the revert arms unchecked"
+fi
+
+R=registry/ns SHA=@sha256:0123
+PLAIN_GNB="${R}/gnb:demo-d442s-sense-to-connect-1-2" PLAIN_SENF="${R}/senf:demo-d442s-sense-to-connect-1-2"
+REV_SENF="${R}/senf:d442s-1-revert-451-verdict-always-pass"
+for v in "" observe truth-offset consent-off senf-restart; do
+  expect pass "images: ${v:-main} on plain images" d442s_images_ok "${v}" "${PLAIN_GNB}" "${PLAIN_GNB}" "${PLAIN_SENF}"
+done
+for v in ${REVERT_ARMS}; do
+  read -r name app _ <<<"$(d442s_revert "${v}")"
+  if [[ "${app}" == senf ]]; then a=("${PLAIN_GNB}" "${PLAIN_GNB}" "${REV_SENF}${SHA}"); else a=("${R}/gnb:d442s-2-revert-${name}" "${R}/gnb:d442s-2-revert-${name}" "${PLAIN_SENF}"); fi
+  expect pass "images: ${v}" d442s_images_ok "${v}" "${a[@]}"
+  expect fail "images control: ${v} on plain images" d442s_images_ok "${v}" "${PLAIN_GNB}" "${PLAIN_GNB}" "${PLAIN_SENF}"
+  expect fail "images control: main on ${v}'s" d442s_images_ok "" "${a[@]}"
+done
+LEAD="${R}/gnb:d442s-2-revert-451-lead"
+expect fail "images control: another patch's image" d442s_images_ok revert-consent "${LEAD}" "${LEAD}" "${PLAIN_SENF}"
+expect fail "images control: latest" d442s_images_ok revert-lead "${R}/gnb:latest" "${R}/gnb:latest" "${PLAIN_SENF}"
+expect fail "images control: no tag" d442s_images_ok revert-lead "${R}/revert-451-lead" "${R}/revert-451-lead" "${PLAIN_SENF}"
+expect fail "images control: gnb-east not patched" d442s_images_ok revert-lead "${LEAD}" "${PLAIN_GNB}" "${PLAIN_SENF}"
+expect fail "images control: a second revert on senf" d442s_images_ok revert-lead "${LEAD}" "${LEAD}" "${REV_SENF}"
+expect fail "images control: no gnb image read" d442s_images_ok "" "" "${PLAIN_GNB}" "${PLAIN_SENF}"
+
+# shellcheck disable=SC2329  # called through expect
+revert_wiring() {   # <scenario.sh>
+  python3 - "$1" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+body = s[s.index('SCORE_ARGS="$(d442s_score_args "${DEMO_MODE}"'):]
+order = ['ARM_VARIANT="${VARIANT}"', 'VARIANT="$(d442s_base_variant "${ARM_VARIANT}")"',
+         'd442s_images_ok "${ARM_VARIANT}" "${IMG_WEST}" "${IMG_EAST}" "${IMG_SENF}")" || { say "FAIL: ${why}"; exit 1; }',
+         "\nd442a_sen2_up\n", '"${UE_UP_MS}" "${ARM_VARIANT}" "${facts[@]}"', 'analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}"',
+         'd442s_expected_fail "${ARM_VARIANT}" "${score_rc}" "${S}/score.txt" | tee "${S}/expect.txt"\n  [[ "${PIPESTATUS[0]}" == 0 ]] || exit 1',
+         '[[ "${score_rc}" == 0 ]] || exit "${score_rc}"']
+at = -1
+for o in order:
+    i = body.find(o, at + 1)
+    assert i > at, f"missing or out of order: {o.strip()}"
+    at = i
+print("wiring: the images checked before step 1, the base arm's steps, the revert judged before the scorer's exit")
+PY
+}
+expect pass "revert wiring" revert_wiring "${HERE}/scenario.sh"
+cp "${HERE}/scenario.sh" "${T}/wiring.sh"
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/wiring.sh" 's = s.replace("  [[ \"${PIPESTATUS[0]}\" == 0 ]] || exit 1\n  exit \"${analyze_rc}\"", "  exit \"${analyze_rc}\"", 1)'
+expect fail "revert wiring control: the judgement unread" revert_wiring "${T}/wiring.sh"
+cp "${HERE}/scenario.sh" "${T}/wiring.sh"
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+edit "${T}/wiring.sh" 's = s.replace("|| { say \"FAIL: ${why}\"; exit 1; }\nsay \"${why}\"", "|| say \"${why}\"", 1)'
+expect fail "revert wiring control: a wrong image only reported" revert_wiring "${T}/wiring.sh"
 
 exit "${bad}"
