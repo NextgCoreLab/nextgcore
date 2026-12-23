@@ -2402,11 +2402,15 @@ jobs:
           # leaves ping running in the container.
           docker compose exec -T ue ping -c 20 -W 2 10.45.0.1 > /tmp/ping2446.txt 2>&1 &
           ping_pid=$!
-          # Exact `info!` texts: the UE's in nextgsim-ue/src/nas/mm/orchestrator.rs
+          # `info!` texts: the UE's in nextgsim-ue/src/nas/mm/orchestrator.rs
           # and main.rs, the gNB's in nextgsim-gnb/src/ngap/task.rs, the AMF's in
           # src/bins/nextgcore-amfd/src/ngap_path.rs (`start_connected_reactivations`,
           # `finish_connected_service_request`).
-          connected_sr="Initiating Service Request (data-triggered, CM-CONNECTED without user plane), uplink data status ${BIT}"
+          # The UE backs off 1 s after the failed setup. Then the next packet, or
+          # the backoff timer for the packet already held, starts the request,
+          # whichever comes first; each has its own line. An ERE for grep and awk.
+          connected_sr="Initiating Service Request [(]data-triggered, CM-CONNECTED without user plane[)], uplink data status ${BIT}"
+          connected_sr="${connected_sr}|User-plane re-establishment backoff over: starting the Service Request for held uplink data [(]${BIT}[)]"
           established="PSI ${PSI}: user plane established (lower layers)"
           reactivated="PSI ${PSI} user plane re-activated (connected-mode Service Request)"
           logs_since() {
@@ -2419,7 +2423,7 @@ jobs:
             logs_since amf "$amf_mark" /tmp/amf2446.log
             if grep -qF "TEST FAULT fired: PDU session resource setup of PSI ${PSI}" /tmp/gnb2446.log \
                && grep -qF "$reactivated" /tmp/amf2446.log \
-               && awk -v sr="$connected_sr" 'seen || index($0, sr) { seen = 1; print }' \
+               && awk -v sr="$connected_sr" 'seen || $0 ~ sr { seen = 1; print }' \
                     /tmp/ue2446.log | grep -qF "$established"; then ok=1; break; fi
             sleep 1
           done
@@ -2433,7 +2437,7 @@ jobs:
                  set up no PSI ${PSI}"; \
                  grep -iE 'Service Request|Initial Context|PDU session' /tmp/amf2446.log | tail -20; \
                  tail -40 /tmp/gnb2446.log; exit 1; }
-          grep -F "$connected_sr" /tmp/ue2446.log \
+          grep -E "$connected_sr" /tmp/ue2446.log \
             || { echo "::error::the UE sent no Service Request from CM-CONNECTED for PSI \
                  ${PSI} after its user plane setup failed"; \
                  grep -iE 'service|user plane|DRB' /tmp/ue2446.log | tail -30; exit 1; }
@@ -2455,11 +2459,11 @@ jobs:
                  connected-mode Service Request"; \
                  grep -iE 'service|user plane|DRB' /tmp/ue2446.log | tail -30; \
                  grep -iE 'PDU Session|GTP|setup' /tmp/gnb2446.log | tail -30; exit 1; }
-          awk -v sr="$connected_sr" 'seen || index($0, sr) { seen = 1; print }' /tmp/ue2446.log \
+          awk -v sr="$connected_sr" 'seen || $0 ~ sr { seen = 1; print }' /tmp/ue2446.log \
             | grep -F 'Service Accept received' \
             || { echo "::error::the UE received no Service Accept for its connected-mode \
                  Service Request"; exit 1; }
-          n=$(grep -cF "$connected_sr" /tmp/ue2446.log || true)
+          n=$(grep -cE "$connected_sr" /tmp/ue2446.log || true)
           [ "$n" -eq 1 ] \
             || { echo "::error::${n} Service Requests from CM-CONNECTED, expected 1"; exit 1; }
           # AFTER the Service Request the session must carry data again, on a fresh
