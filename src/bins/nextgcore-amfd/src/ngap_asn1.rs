@@ -5779,6 +5779,9 @@ pub struct RanConfigurationUpdateDecoded {
     pub ran_node_name: Option<String>,
     /// The new Supported TA List, if it sent one (already converted).
     pub supported_ta_list: Option<Vec<crate::context::SupportedTa>>,
+    /// The Global RAN Node ID: a gNB names itself with it on an additional association
+    /// (§8.7.2.2).
+    pub global_ran_node_id: Option<GlobalRanNodeId>,
 }
 
 /// What a RAN CONFIGURATION UPDATE decodes to (TS 38.413 §10.3.4.2 / §10.3.5
@@ -5824,11 +5827,11 @@ pub fn decode_ran_configuration_update_asn1(data: &[u8]) -> RanConfigurationUpda
             Ie::Id_SupportedTAList(v) => {
                 update.supported_ta_list = Some(context_supported_ta_list(&v))
             }
+            Ie::Id_GlobalRANNodeID(v) => update.global_ran_node_id = domain_global_ran_node_id(&v),
             // Comprehended; the AMF does not act on them. (Removing the TNL
             // associations an NGRAN-TNLAssociationToRemoveList names, §8.7.2,
             // is not implemented: this AMF runs one association per gNB.)
             Ie::Id_DefaultPagingDRX(_)
-            | Ie::Id_GlobalRANNodeID(_)
             | Ie::Id_NGRAN_TNLAssociationToRemoveList(_)
             | Ie::Id_NB_IoT_DefaultPagingDRX(_)
             | Ie::Id_Extended_RANNodeName(_) => {}

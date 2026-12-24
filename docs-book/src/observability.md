@@ -96,6 +96,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_ngap_messages_total` | counter | `direction` (`rx`, `tx`), `procedure` (TS 38.413 §9.4.7 name), `outcome` (`initiating`, `successful`, `unsuccessful`) | NGAP PDUs |
 | `amf_ngap_failures_total` | counter | `direction`, `procedure` | NGAP unsuccessful outcomes |
 | `amf_sctp_handshakes_refused_total` | counter | | SCTP handshakes refused because `amf.ngap.sctp.max_associations` is reached (`userspace` backend only, #2674) |
+| `amf_ng_setup_timeouts_total` | counter | `setup` (`none`: no NG SETUP REQUEST came, `refused`: each got NG SETUP FAILURE, `additional`: an additional association of a gNB, not supported) | SCTP associations ended because NG Setup did not succeed within `amf.ngap.setup_timeout_ms` (#3141) |
 | `amf_ng_reset_ue_idled` | counter | | registered UEs an NG Reset moved to CM-IDLE (#754) |
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |
 | `amf_nsac_ue_admissions` | gauge | | UE admissions (SUPI, access type, S-NSSAI) the NSACF granted and the AMF holds, each to be counted out on deregistration (#1876) |

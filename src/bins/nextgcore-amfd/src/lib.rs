@@ -591,6 +591,25 @@ struct ListenIfYaml {
 struct NgapYaml {
     server: Option<Vec<ListenServerYaml>>,
     sctp: Option<NgapSctpYaml>,
+    /// How long an association may exist without a successful NG Setup (#3141).
+    setup_timeout_ms: Option<u64>,
+}
+
+impl NgapYaml {
+    fn setup_timeout(&self) -> std::result::Result<std::time::Duration, String> {
+        let Some(ms) = self.setup_timeout_ms else {
+            return Ok(ngap_path::DEFAULT_NG_SETUP_TIMEOUT);
+        };
+        let timeout = std::time::Duration::from_millis(ms);
+        if timeout <= ngap_path::NG_SETUP_TIME_TO_WAIT {
+            return Err(format!(
+                "amf.ngap.setup_timeout_ms: {ms} leaves no time for another try after the \
+                 {:?} that a refused gNB is told to wait",
+                ngap_path::NG_SETUP_TIME_TO_WAIT
+            ));
+        }
+        Ok(timeout)
+    }
 }
 
 /// `amf.ngap.sctp`: when the userspace SCTP backend gives up a gNB that stopped answering
@@ -736,6 +755,8 @@ pub struct AmfApp {
     config_listen: ConfigListen,
     /// `amf.ngap.sctp`; `None` when the file does not have it.
     ngap_sctp: Option<ngap_path::NgapSctpConfig>,
+    /// `amf.ngap.setup_timeout_ms` (#3141).
+    ng_setup_timeout: std::time::Duration,
     /// The SBI bind and advertised host (#1322), resolved in `init`.
     sbi: nextgcore_core::sockaddr::SbiEndpoint,
 }
@@ -752,6 +773,7 @@ impl AmfApp {
             ngap_event_rx: Some(rx),
             config_listen: ConfigListen::default(),
             ngap_sctp: None,
+            ng_setup_timeout: ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
                 host: nextgcore_core::sockaddr::DEFAULT_LISTEN_HOST.to_string(),
                 port: 7777,
@@ -828,6 +850,12 @@ impl AmfApp {
         // leaves the AMF exactly as it was, rather than half-applied.
         let lists = Self::resolve_lists(&mut amf_section)
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        let ng_setup_timeout = match &amf_section.ngap {
+            Some(ngap) => ngap
+                .setup_timeout()
+                .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?,
+            None => ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
+        };
         self.ngap_sctp = amf_section
             .ngap
             .as_ref()
@@ -835,6 +863,7 @@ impl AmfApp {
             .map(NgapSctpYaml::resolve)
             .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        self.ng_setup_timeout = ng_setup_timeout;
 
         // Wave-6 H9 NAS-security canary (nas-06 Phase-6): seed the process-wide
         // runtime knob from `AMF_NAS_SECURITY` env (override) or the yaml
@@ -1325,7 +1354,14 @@ impl AmfApp {
         if sctp_backend == ngap_path::SctpBackend::Userspace {
             log::info!("N2 SCTP: {sctp:?}");
         }
-        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, sctp, event_tx).await?;
+        ngap_path::amf_ngap_open(
+            Some(ngap_addr),
+            sctp_backend,
+            sctp,
+            self.ng_setup_timeout,
+            event_tx,
+        )
+        .await?;
 
         log::info!("NGAP server initialized on {ngap_addr}");
         Ok(())
@@ -2070,6 +2106,22 @@ mod tests {
                     "{case}: the supported PLMN"
                 );
             }
+        }
+    }
+
+    /// #3141: the time for NG Setup has a default, and one within the Time to Wait of an NG
+    /// SETUP FAILURE is refused.
+    #[test]
+    fn the_ng_setup_time_leaves_room_for_another_try() {
+        let resolve = |yaml: &str| {
+            let ngap: NgapYaml = serde_yaml::from_str(yaml).unwrap();
+            ngap.setup_timeout()
+        };
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(resolve("{}").unwrap(), ms(30_000));
+        assert_eq!(resolve("{setup_timeout_ms: 1001}").unwrap(), ms(1001));
+        for bad in ["{setup_timeout_ms: 1000}", "{setup_timeout_ms: 0}"] {
+            assert!(resolve(bad).is_err(), "{bad}");
         }
     }
 

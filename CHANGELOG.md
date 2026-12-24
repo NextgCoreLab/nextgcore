@@ -63,6 +63,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and SBc). The next peer is refused with an ABORT, "Out of Resource". amfd reads another limit from
   `amf.ngap.sctp.max_associations` and counts the refusals in `amf_sctp_handshakes_refused_total`.
   At the limit an association that has left 2 probes in a row unanswered ends for a new peer.
+- **amfd ends an SCTP association without a successful NG Setup after 30 s** (#3141). The new
+  `amf.ngap.setup_timeout_ms` changes the time. An additional association of a gNB, which amfd did
+  not use (#2689), ends too, with its own log text and the label `setup="additional"`.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -405,6 +408,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
+  a SHUTDOWN after `amf.ngap.setup_timeout_ms` and counts it in `amf_ng_setup_timeouts_total`.
+  For a gNB whose NG Setup was refused the log names its address and the last cause.
 - **The default SCTP backend keeps nothing for an INIT** (#2674). An association began with the INIT
   and stayed if the peer went no further. Now its state travels in the State Cookie, signed and valid
   for 60 s, and the COOKIE ECHO sets the association up (RFC 9260 section 5.1.3). An INIT no longer

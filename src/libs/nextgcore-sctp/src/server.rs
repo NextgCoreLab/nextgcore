@@ -855,6 +855,21 @@ impl SctpServer {
         }
     }
 
+    /// End one association with a SHUTDOWN (RFC 9260 §9.2). Its end is reported with
+    /// [`ServerEvent::AssociationClosed`]; an unknown or ending one is left as it is.
+    pub async fn shutdown_association(&mut self, association_id: u64) {
+        let Some(&handle) = self.id_to_handle.get(&association_id) else {
+            return;
+        };
+        if let Some(managed) = self.associations.get_mut(&handle) {
+            if let Err(e) = managed.association.shutdown() {
+                debug!("Association {association_id} not shut down: {e}");
+            }
+        }
+        self.service(handle, Instant::now());
+        self.flush().await;
+    }
+
     /// Close a specific association. The caller ends it, so no
     /// [`ServerEvent::AssociationClosed`] follows. Nothing is sent now; the peer's next
     /// packet is answered with an ABORT (RFC 9260 §8.4).

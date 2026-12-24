@@ -749,6 +749,19 @@ pub fn set_refused_handshakes(n: u64) {
     REFUSED_HANDSHAKES.store(n, Ordering::Relaxed);
 }
 
+static NG_SETUP_NONE: AtomicU64 = AtomicU64::new(0);
+static NG_SETUP_REFUSED: AtomicU64 = AtomicU64::new(0);
+static NG_SETUP_ADDITIONAL: AtomicU64 = AtomicU64::new(0);
+
+/// Count associations ended because NG Setup did not succeed in time (#3141): `none` whose
+/// peer never sent an NG SETUP REQUEST, `refused` whose requests got NG SETUP FAILURE,
+/// `additional` that a gNB opened with a RAN CONFIGURATION UPDATE instead (#2689).
+pub fn count_ng_setup_timeouts(none: u64, refused: u64, additional: u64) {
+    NG_SETUP_NONE.fetch_add(none, Ordering::Relaxed);
+    NG_SETUP_REFUSED.fetch_add(refused, Ordering::Relaxed);
+    NG_SETUP_ADDITIONAL.fetch_add(additional, Ordering::Relaxed);
+}
+
 /// Publish the gNB census: NG associations, and those whose NG Setup succeeded.
 pub fn set_gnb_census(associations: usize, ng_setup: usize) {
     GNB_ASSOCIATIONS.store(associations, Ordering::Relaxed);
@@ -942,6 +955,24 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "SCTP handshakes refused because amf.ngap.sctp.max_associations is reached",
         REFUSED_HANDSHAKES.load(Ordering::Relaxed) as i64,
     );
+
+    write_header(
+        out,
+        "amf_ng_setup_timeouts_total",
+        "counter",
+        "SCTP associations ended because NG Setup did not succeed within amf.ngap.setup_timeout_ms",
+    );
+    for (setup, n) in [
+        ("none", &NG_SETUP_NONE),
+        ("refused", &NG_SETUP_REFUSED),
+        ("additional", &NG_SETUP_ADDITIONAL),
+    ] {
+        let _ = writeln!(
+            out,
+            "amf_ng_setup_timeouts_total{{setup=\"{setup}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
+    }
 
     // Named here, not through `GlobalMetric::name()`: these two are the only
     // `GlobalMetric` counters anything increments, and the CI series check reads
