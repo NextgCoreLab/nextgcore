@@ -85,7 +85,12 @@ has "${CORE_BIN_DIR}/nextgcore-smfd" "+n6Delays upf="
 has "${SIM_BIN_DIR}/nr-ue" "no EEC client in this UE"
 has "${SIM_BIN_DIR}/nr-she-eas" "nr-she-eas runs only with demo"
 case "${D443_KEY}" in
-  d443a-edge-budget) has "${SIM_BIN_DIR}/nr-gnb" "N3 behind a userspace relay" ;;
+  d443a-edge-budget)
+    has "${SIM_BIN_DIR}/nr-gnb" "N3 behind a userspace relay"
+    # The cascade arms (nextgsim#474).
+    has "${SIM_BIN_DIR}/nr-ue" "cascade weights verified id=small"
+    has "${SIM_BIN_DIR}/nr-she-eas" "cascade weights verified id=large"
+    ;;
   d443b-eas-lifecycle)
     has "${CORE_BIN_DIR}/nextgcore-eesd" "EES-INST armed mode="
     has "${SIM_BIN_DIR}/nr-ue" "no eec.act1 block: no Act 1"

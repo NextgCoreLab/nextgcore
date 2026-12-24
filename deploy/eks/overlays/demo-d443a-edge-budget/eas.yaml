@@ -52,6 +52,9 @@
 #     nr-delay-relay in each EAS namespace owns the EAS's <ip> ports, adds half
 #     the distance each way and forwards to the EAS on 127.0.0.1; $D/netem
 #     says `relay` once every relay has logged its routes.
+# For the cascade arms (nextgsim#474, cascade.sh) it also has D443A_INFER_PORT:
+# each EAS's config names that infer_port, and its relay gets a third route,
+# <id>-infer, for it. Unset (every other arm, and D443B), nothing changes.
 # test-sidecar.sh runs the sidecar against stubs (no netns, no cluster).
 apiVersion: v1
 kind: ConfigMap
@@ -133,6 +136,11 @@ data:
         ''|*[!0-9.]*|*.*.*|.*|*.) say "FATAL: D443_RELAY_JITTER_MS=\"$JITTER\": expected a number of ms"; exit 1 ;;
       esac
     fi
+    # D443A_INFER_PORT (unset but for the cascade arms): the EASes' infer port.
+    INFER_PORT="${D443A_INFER_PORT:-}"
+    case "$INFER_PORT" in
+      *[!0-9]*) say "FATAL: D443A_INFER_PORT=\"$INFER_PORT\": expected a port number"; exit 1 ;;
+    esac
     # eases rows: seven columns, and an optional eighth, `deferred`: an EAS whose
     # namespace is built at boot like the others but which only the watcher starts
     # (on $D/start-<id>), never $D/start. D443A's rows have none. Checked before
@@ -218,10 +226,13 @@ data:
     start_relay() {
       ru=$(($4 + 100)); h=$(($3 / 2))
       [ $(($3 % 2)) -eq 0 ] || h="$h.5"
+      infer=""
+      [ -z "$INFER_PORT" ] || infer="--route name=$1-infer,proto=udp,listen=$2:$INFER_PORT,target=127.0.0.1:$INFER_PORT,delay_ms=$h,jitter_ms=$JITTER"
+      # shellcheck disable=SC2086  # $infer: two words, or none
       ( in_ns "$1" setpriv --reuid="$ru" --regid="$ru" --clear-groups --inh-caps=-all --no-new-privs \
           nr-delay-relay \
           --route "name=$1-stamp,proto=udp,listen=$2:$STAMP_PORT,target=127.0.0.1:$STAMP_PORT,delay_ms=$h,jitter_ms=$JITTER" \
-          --route "name=$1-job,proto=udp,listen=$2:$JOB_PORT,target=127.0.0.1:$JOB_PORT,delay_ms=$h,jitter_ms=$JITTER" \
+          --route "name=$1-job,proto=udp,listen=$2:$JOB_PORT,target=127.0.0.1:$JOB_PORT,delay_ms=$h,jitter_ms=$JITTER" $infer \
           --control 127.0.0.1:9479 --src-map loopback24 2>&1 \
           | tee "$D/$1-relay.log" | sed -u "s/^/[$1-relay] /"
         echo "$1" >>"$D/relay-exited"
@@ -254,13 +265,14 @@ data:
     done <<EASES
     ${D443A_EASES}
     EASES
-    # relay: every relay's two route lines, within D443A_RELAY_WAIT_S (10 s), each
+    # relay: every relay's route lines (two, or three with an infer port), within D443A_RELAY_WAIT_S (10 s), each
     # read back into one line here. $D/netem says `relay` only when all were seen,
     # else `relay-failed <ids>`: the arms that need a delay are then refused, never
     # run without one. A relay that exits later is named in $D/relay-exited.
     if [ "$netem" = relay ]; then
       routes_of() { grep -q "relay route name=$1-stamp " "$D/$1-relay.log" 2>/dev/null \
-        && grep -q "relay route name=$1-job " "$D/$1-relay.log"; }
+        && grep -q "relay route name=$1-job " "$D/$1-relay.log" \
+        && { [ -z "$INFER_PORT" ] || grep -q "relay route name=$1-infer " "$D/$1-relay.log"; }; }
       n=0; missing="x"
       while [ -n "$missing" ]; do
         missing=""
@@ -309,6 +321,7 @@ data:
       { printf '%s\n' "${D443A_EAS_YAML}" | sed -e "s/@ID@/$nf/" -e "s/@EAS@/$id/"
         printf 'eas_id: %s\naddress: %s\nmax_resp_time_ms: %s\navl_comp: %s\n' "$id" "$ip" "$mr" "$av"
         [ "$netem" != relay ] || printf 'bind_address: 127.0.0.1\n'
+        [ -z "$INFER_PORT" ] || printf 'infer_port: %s\n' "$INFER_PORT"
         acs="$(printf '%s\n' "${D443A_AC_IDS:-}" | sed -n "s/^$id  *//p" | sed 's/  */, /g')"
         [ -z "$acs" ] || printf 'ac_ids: [%s]\n' "$acs"
       } >"$cfg"
