@@ -339,6 +339,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
+  `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
+  The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
+- **eesd's TARGET_INFORMATION names the selected T-EAS** (#2635). The profile was looked up by `easId`,
+  which all instances of an application share, so the notification could name the S-EAS. `determine`
+  also no longer selects the S-EAS itself when its endpoint is written with other address forms.
 
 ### Demos (feature-gated, off by default)
 - **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
