@@ -980,6 +980,14 @@ jobs:
             kubectl kustomize "$d" > "$r/overlay-$o.yaml"
             overlays+=(--render "$r/overlay-$o.yaml")
           done
+          # A verify-<component> overlay checks the base core and is no demo: it
+          # goes through both passes, like a shipped profile.
+          for d in deploy/eks/overlays/verify-*/; do
+            [ -d "$d" ] || continue
+            o="$(basename "$d")"
+            kubectl kustomize "$d" > "$r/overlay-$o.yaml"
+            args+=(--render "$r/overlay-$o.yaml")
+          done
           helm template ci deploy/helm/nextgcore --set global.siteId=ci > "$r/helm.yaml"
           args+=(--render "$r/helm.yaml")
           python3 deploy/check_no_exposure.py "${args[@]}" "${overlays[@]}"
@@ -1110,9 +1118,15 @@ jobs:
           # surviving token fails the run.
           k8s/demo-check-selftest.sh
           # nextgsim#463: each demo overlay's scenario self-test, which proves
-          # every scenario assertion fails on input missing its line.
+          # every scenario assertion fails on input missing its line. The same
+          # for a verify-<component> overlay, which must have one.
+          for d in deploy/eks/overlays/verify-*/; do
+            [ ! -d "$d" ] || [ -x "${d}test-scenario.sh" ] \
+              || { echo "::error::${d}test-scenario.sh is missing or not executable"; exit 1; }
+          done
           n=0
-          for t in deploy/eks/overlays/demo-*/test-scenario.sh; do
+          for t in deploy/eks/overlays/demo-*/test-scenario.sh \
+                   deploy/eks/overlays/verify-*/test-scenario.sh; do
             [ -e "$t" ] || continue
             echo "::group::$t"; "$t"; echo "::endgroup::"
             n=$((n + 1))

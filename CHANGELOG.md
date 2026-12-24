@@ -486,6 +486,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and three variants run an nwdaf image built with a patch of `reverts/`, which must break its check.
   `docker/rust/certs/nf-identities.txt` has two new rows, `agent-a` and `agent-b`. Not yet run on a
   cluster.
+- **`k8s/demo-check.sh verify-<component>`** runs `deploy/eks/overlays/verify-<component>/`: checks of one
+  component of the base core, with no demo mode and no `demo:` block. CI renders these overlays and runs
+  their self-tests.
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
   of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
   on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU
