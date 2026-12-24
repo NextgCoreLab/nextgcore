@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
@@ -389,9 +390,57 @@ struct AnchoredClientVerifier {
     by_name: HashMap<String, usize>,
     root_hints: Vec<DistinguishedName>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+    refusals: Mutex<RefusalWarnings>,
+}
+
+/// How often a refusal of certificates that name one peer is logged. Any client
+/// can cause one: the names are read before the certificate is verified.
+const REFUSAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When a refusal was last logged for each configured name, and how many were
+/// left out since. Only configured names get here, so it does not grow.
+#[derive(Debug, Default)]
+struct RefusalWarnings(HashMap<String, (Instant, u64)>);
+
+impl RefusalWarnings {
+    /// `Some(left out)` when a refusal for `name` is to be logged at `now`.
+    fn note(&mut self, name: &str, now: Instant) -> Option<u64> {
+        match self.0.get_mut(name) {
+            Some((last, left_out)) if now.duration_since(*last) < REFUSAL_WARN_INTERVAL => {
+                *left_out += 1;
+                None
+            }
+            Some((last, left_out)) => {
+                *last = now;
+                Some(std::mem::take(left_out))
+            }
+            None => {
+                self.0.insert(name.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    }
 }
 
 impl AnchoredClientVerifier {
+    /// Log a refused certificate that has the configured names `known`, at most
+    /// once per [`REFUSAL_WARN_INTERVAL`] and first name.
+    fn warn_refused(&self, known: &[&String], why: &str) {
+        let noted = known.first().and_then(|name| {
+            self.refusals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(name, Instant::now())
+        });
+        if let Some(left_out) = noted {
+            log::warn!(
+                "client certificate refused: {known:?}: {why} ({left_out} more refused since the \
+                 previous warning for this name, at most one warning per {}s)",
+                REFUSAL_WARN_INTERVAL.as_secs()
+            );
+        }
+    }
+
     fn new(common_ca_path: Option<&str>, anchors: &[ClientTrustAnchor]) -> SbiResult<Self> {
         let provider = provider();
         let mut root_hints: Vec<DistinguishedName> = Vec::new();
@@ -440,6 +489,7 @@ impl AnchoredClientVerifier {
             by_name,
             root_hints,
             provider,
+            refusals: Mutex::default(),
         })
     }
 }
@@ -464,7 +514,7 @@ impl ClientCertVerifier for AnchoredClientVerifier {
             .collect();
         let index = known.first().map_or(0, |name| self.by_name[*name]);
         if known.iter().any(|name| self.by_name[*name] != index) {
-            log::warn!("client certificate refused: {known:?} have different CAs");
+            self.warn_refused(&known, "these names have different CAs");
             return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
         }
         let verified = match &self.verifiers[index] {
@@ -472,7 +522,7 @@ impl ClientCertVerifier for AnchoredClientVerifier {
             None => Err(rustls::CertificateError::UnknownIssuer.into()),
         };
         if let (Err(e), false) = (&verified, known.is_empty()) {
-            log::warn!("client certificate refused: {known:?}, against the CA of that name: {e}");
+            self.warn_refused(&known, &format!("against the CA of that name: {e}"));
         }
         verified
     }
@@ -806,6 +856,23 @@ mod tests {
     fn test_build_client_config_insecure() {
         let config = build_client_config(None, true);
         assert!(config.is_ok());
+    }
+
+    /// One warning per name and interval, with the number of those left out.
+    #[test]
+    fn refused_client_certificates_are_logged_once_per_name_and_interval() {
+        let mut warnings = RefusalWarnings::default();
+        let start = Instant::now();
+        let inside = start + REFUSAL_WARN_INTERVAL - Duration::from_millis(1);
+        let next = start + REFUSAL_WARN_INTERVAL;
+        assert_eq!(warnings.note("a", start), Some(0));
+        assert_eq!(warnings.note("a", start), None);
+        assert_eq!(warnings.note("b", inside), Some(0), "another name");
+        assert_eq!(warnings.note("a", inside), None);
+        assert_eq!(warnings.note("a", next), Some(2));
+        assert_eq!(warnings.note("a", next), None, "a new interval");
+        assert_eq!(warnings.note("a", next + REFUSAL_WARN_INTERVAL), Some(1));
+        assert_eq!(warnings.0.len(), 2);
     }
 
     /// One name has one CA bundle, and a bundle that cannot be read is an error.
