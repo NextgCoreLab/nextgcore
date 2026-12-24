@@ -32,7 +32,7 @@
 //!
 //! - with this demo in `restrict`, each restored app session with the configured
 //!   `afAppId`, on a restored SM policy association, caps its session again
-//!   ([`reinstate_after_restart`]);
+//!   (`reinstate_after_restart`);
 //! - otherwise [`crate::sbi_path::pcf_restore_demo_capped_sessions`] restores the
 //!   subscribed value, as for any demo.
 
