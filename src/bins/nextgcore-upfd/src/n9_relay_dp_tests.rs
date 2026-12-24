@@ -110,7 +110,7 @@ async fn i_upf_with_ue(ue: Option<Ipv4Addr>) -> Rig {
             bars: HashMap::new(),
         },
     );
-    session.pdr_teids.write().unwrap().insert(2, N9_TEID);
+    Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(2, N9_TEID);
     dp.sessions.bind_ul_teid(N9_TEID, SEID);
     let (tx, reports) = mpsc::channel(16);
     dp.set_report_channel(tx);
@@ -783,7 +783,7 @@ async fn an_i_upf_sends_the_end_marker_on_2745() {
     let session = r.dp.sessions.find_by_seid(SEID).unwrap();
     // A second downlink PDR on the same F-TEID and FAR: still one End Marker.
     session.pdrs.write().unwrap().push(pdr(3, SRC_INTF_CORE, 2));
-    session.pdr_teids.write().unwrap().insert(3, N9_TEID);
+    Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(3, N9_TEID);
 
     let c = PduSessionContainer::dl(QFI);
     r.send_as_psa(&gpdu(N9_TEID, &c, &inner_ul())).await;

@@ -15,6 +15,8 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
@@ -2724,7 +2726,8 @@ pub struct DataPlaneSession {
     /// #583: the local F-TEID each PDR detects on, for PDRs a Session Modification
     /// created with their own F-TEID. A PDR absent here is an establishment PDR, which
     /// detects on the session's `ul_teid` as before.
-    pub pdr_teids: RwLock<HashMap<u16, u32>>,
+    /// Behind an `Arc`, so matching a packet clones a pointer, not the map (#2766).
+    pub pdr_teids: RwLock<Arc<HashMap<u16, u32>>>,
     /// #2208: each PDR's Source Interface Type (IE 160, TS 29.244 §8.2.118),
     /// when its PDI carried one: what tells an NG-RAN preceding peer from a UPF
     /// (an I-UPF) for Transport Delay Reporting.
@@ -2843,7 +2846,7 @@ impl DataPlaneSession {
             qers: RwLock::new(HashMap::new()),
             urrs: RwLock::new(HashMap::new()),
             bars: RwLock::new(HashMap::new()),
-            pdr_teids: RwLock::new(HashMap::new()),
+            pdr_teids: Default::default(),
             pdr_source_types: RwLock::new(HashMap::new()),
             remote_tunnels: Default::default(),
         }
@@ -2879,6 +2882,39 @@ enum DlRoute {
     NoEndpoint,
     /// Discarded.
     Drop,
+}
+
+/// The packets the kernel dropped at socket `fd`, mostly because its receive buffer was
+/// full (`SO_MEMINFO`, Linux 4.12).
+#[cfg(target_os = "linux")]
+fn socket_drops(fd: RawFd) -> Option<u64> {
+    /// `SK_MEMINFO_DROPS` of linux/sock_diag.h, the last of the nine values.
+    const DROPS: usize = 8;
+    let mut mem = [0u32; DROPS + 1];
+    let mut len = std::mem::size_of_val(&mem) as libc::socklen_t;
+    // SAFETY: `mem` is writable for the `len` bytes given.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            mem.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == std::mem::size_of_val(&mem)).then(|| mem[DROPS].into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn socket_drops(_fd: RawFd) -> Option<u64> {
+    None
+}
+
+/// The packets the kernel dropped on their way out through interface `name`; for a TUN,
+/// those its reader left no room for.
+fn interface_tx_drops(name: &str) -> Option<u64> {
+    let path = format!("/sys/class/net/{name}/statistics/tx_dropped");
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// Data plane session manager
@@ -3091,6 +3127,7 @@ impl SessionManager {
         let mut ul_map = self.ul_teid_map.write().unwrap();
         let mut extra = self.extra_ul_teids.write().unwrap();
         let mut tunnels = session.pdr_teids.write().unwrap();
+        let tunnels = Arc::make_mut(&mut tunnels);
         let before = tunnels.get(&pdr_id).copied();
         if let Some(t) = teid {
             let other_est = ul_map.get(&t).is_some_and(|s| s.upf_seid != seid);
@@ -4682,6 +4719,37 @@ impl DataPlane {
         *self.report_tx.write().unwrap() = Some(tx);
     }
 
+    /// The packets the kernel dropped before upfd read them, because the GTP-U sockets
+    /// or the TUN had no room left, in Prometheus text format (#2766). A counter the
+    /// system does not have is left out.
+    pub fn render_kernel_drops(&self) -> String {
+        let sockets = [&self.gtpu_socket, &self.gtpu_socket6];
+        let gtpu: Option<u64> = sockets
+            .into_iter()
+            .flatten()
+            .map(|s| socket_drops(s.as_raw_fd()))
+            .sum();
+        let tun = self.tun.as_ref().and_then(|t| interface_tx_drops(t.name()));
+        let mut out = String::new();
+        for (name, what, n) in [
+            (
+                "upf_gtpu_socket_dropped_packets_total",
+                "the GTP-U sockets",
+                gtpu,
+            ),
+            ("upf_tun_dropped_packets_total", "the TUN", tun),
+        ] {
+            if let Some(n) = n {
+                out.push_str(&format!(
+                    "# HELP {name} Packets the kernel dropped at {what} before the UPF read them\n\
+                     # TYPE {name} counter\n\
+                     {name} {n}\n"
+                ));
+            }
+        }
+        out
+    }
+
     /// Raise a report event toward the PFCP layer (best effort): whether it was queued.
     pub(crate) fn send_report_event(&self, event: UpfReportEvent) -> bool {
         let tx = self.report_tx.read().unwrap().clone();
@@ -4908,30 +4976,41 @@ impl DataPlane {
             })
         });
 
-        // Spawn TUN read task (downlink: TUN -> UPF -> gNB)
+        // Spawn TUN read task (downlink: TUN -> UPF -> gNB). It waits until the TUN has
+        // a packet (#2766): the sleep between two polls added about 1 ms to a downlink
+        // packet and woke an idle UPF all the time.
         let shutdown_dl = shutdown.clone();
         let dl_tx_clone = dl_tx.clone();
+        let tun = AsyncFd::with_interest(tun_fd, Interest::READABLE)?;
 
         let mut tun_read_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET_SIZE];
-            loop {
-                if shutdown_dl.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // Use non-blocking read with poll
-                let ret =
-                    unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-
-                if ret > 0 {
-                    let _ = dl_tx_clone.send(buf[..ret as usize].to_vec()).await;
-                } else if ret < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::WouldBlock {
-                        log::error!("TUN read error: {err}");
+            while !shutdown_dl.load(Ordering::Relaxed) {
+                let mut ready = match tun.readable().await {
+                    Ok(ready) => ready,
+                    // The runtime is shutting down.
+                    Err(e) => {
+                        log::error!("TUN wait error: {e}");
+                        break;
                     }
-                    // Small delay on would-block to prevent busy loop
-                    tokio::time::sleep(tokio::time::Duration::from_micros(100)).await;
+                };
+                let read = ready.try_io(|tun| {
+                    // SAFETY: `buf` is writable for the length given.
+                    let n =
+                        unsafe { libc::read(*tun.get_ref(), buf.as_mut_ptr().cast(), buf.len()) };
+                    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+                });
+                match read {
+                    // Read empty: wait for the next packet.
+                    Err(_) => {}
+                    Ok(Ok(0)) => ready.clear_ready(),
+                    Ok(Ok(n)) => {
+                        let _ = dl_tx_clone.send(buf[..n].to_vec()).await;
+                    }
+                    Ok(Err(e)) => {
+                        log::error!("TUN read error: {e}");
+                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    }
                 }
             }
         });
@@ -4949,6 +5028,9 @@ impl DataPlane {
             STATS_LOG_INTERVAL,
         );
         stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // An idle UPF receives nothing that would show it a requested shutdown.
+        let mut shutdown_check = tokio::time::interval(tokio::time::Duration::from_secs(1));
 
         // #3142: a receive task that ends while the UPF runs ends the forwarding in its
         // direction, so it ends this function with an error.
@@ -4972,6 +5054,8 @@ impl DataPlane {
                 Some(pkt) = dl_rx.recv() => {
                     self.handle_downlink_packet(&pkt, &gtpu_send).await;
                 }
+
+                _ = shutdown_check.tick() => {}
 
                 // Periodic stats logging
                 _ = stats_tick.tick() => {
@@ -5431,12 +5515,13 @@ impl DataPlane {
         // when the uplink FAR carries a Transport Level Marking (#2757, TS 29.244
         // §5.4.13); the ECN bits stay (§8.2.12 NOTE) and the IPv4 header checksum is
         // recomputed.
+        let mut marked;
         let ip_payload = if let Some(dscp) = dscp_to_apply {
-            let mut marked = ip_payload.to_vec();
+            marked = ip_payload.to_vec();
             apply_dscp_to_ip_packet(&mut marked, dscp);
-            marked
+            &marked[..]
         } else {
-            ip_payload.to_vec()
+            ip_payload
         };
 
         // Write to TUN device (decapsulated uplink)
@@ -9056,7 +9141,7 @@ mod tests {
                 qfis: Vec::new(),
             },
         );
-        session.pdr_teids.write().unwrap().insert(0x55, 0x833);
+        Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(0x55, 0x833);
         dp.sessions.bind_ul_teid(0x833, 0x83);
         session.fars.write().unwrap().insert(
             0x50,
@@ -13365,6 +13450,49 @@ mod tests {
         assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 1);
         assert!(rig.gnb_received(2000).await);
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+    }
+
+    /// **#2766**. A downlink packet that arrives at an idle data plane is forwarded, so
+    /// is one after it, and a requested shutdown ends the task though nothing arrives.
+    #[tokio::test]
+    async fn the_tun_is_read_when_it_has_a_packet_2766() {
+        let rig = drop_rig().await;
+        let (n6_r, mut n6_w) = n6_pipe();
+        let run = rig.dp.run_on(n6_r.as_raw_fd());
+        let test = async {
+            for _ in 0..2 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                std::io::Write::write_all(&mut n6_w, &rig.dl_to(rig.ue_ip)).unwrap();
+                assert!(rig.gnb_received(2000).await);
+            }
+            rig.dp.shutdown.store(true, Ordering::SeqCst);
+        };
+        let both = async { tokio::join!(run, test).0 };
+        tokio::time::timeout(std::time::Duration::from_secs(10), both)
+            .await
+            .expect("ends after the shutdown")
+            .unwrap();
+        assert_eq!(rig.dp.stats.dl_packets.load(Ordering::Relaxed), 2);
+    }
+
+    /// **#2766**. What a full receive buffer makes the kernel drop is counted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn packets_dropped_at_the_gtpu_socket_are_counted_2766() {
+        let rig = drop_rig().await;
+        let to = rig.gtpu.local_addr().unwrap();
+        let drops = || socket_drops(rig.gtpu.as_raw_fd()).expect("SO_MEMINFO");
+        assert_eq!(drops(), 0);
+        // Nobody reads the socket: 64 MB are more than any default buffer.
+        for _ in 0..1000 {
+            let _ = rig.gnb.send_to(&[0; 64_000], to).await;
+        }
+        assert!(drops() > 0);
+        let text = rig.dp.render_kernel_drops();
+        assert!(
+            text.contains("\nupf_gtpu_socket_dropped_packets_total "),
+            "{text}"
+        );
     }
 
     impl DropRig {

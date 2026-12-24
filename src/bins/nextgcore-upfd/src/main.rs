@@ -378,6 +378,10 @@ fn render_metrics() -> String {
         // session; reporting zero is accurate rather than a placeholder.
         None => (0, 0),
     };
+    let kernel_drops = METRICS_SOURCES
+        .get()
+        .map(|src| src.data_plane.render_kernel_drops())
+        .unwrap_or_default();
     // #581: the user-plane counters. Before install there is no data plane and no
     // packet has been forwarded, so a zeroed set is the accurate rendering.
     let dataplane = match METRICS_SOURCES.get() {
@@ -434,6 +438,7 @@ fn render_metrics() -> String {
     ));
     body.push_str(&apply_wait);
     body.push_str(&dataplane);
+    body.push_str(&kernel_drops);
     body.push_str(&per_session);
     // nextgsim#476: nothing unless the d443f demo is on.
     #[cfg(feature = "demo-d443f-compute-upf")]

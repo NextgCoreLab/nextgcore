@@ -549,6 +549,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             // F-TEID already (#583); removal and deletion unbind them.
             {
                 let mut tunnels = session.pdr_teids.write().unwrap();
+                let tunnels = Arc::make_mut(&mut tunnels);
                 for p in pdrs.iter() {
                     if let Some(f) = p
                         .pdi
@@ -695,6 +696,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 );
                 if !removed_pdr_ids.is_empty() {
                     let mut tunnels = session.pdr_teids.write().unwrap();
+                    let tunnels = Arc::make_mut(&mut tunnels);
                     for id in &removed_pdr_ids {
                         // #2197 review M1: a removed PDR's own F-TEID stops routing
                         // to the session once no PDR of it detects on that TEID
@@ -730,6 +732,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     // this session.
                     {
                         let mut tunnels = session.pdr_teids.write().unwrap();
+                        let tunnels = Arc::make_mut(&mut tunnels);
                         for p in &created_pdrs {
                             match p.pdi.local_f_teid.as_ref().filter(|f| !f.ch && f.teid != 0) {
                                 Some(f) => {
