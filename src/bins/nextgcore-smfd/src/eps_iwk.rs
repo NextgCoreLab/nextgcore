@@ -114,7 +114,8 @@ pub async fn request_ebi(
         log::warn!(
             "[{supi}] AMF refused EBI assignment for PSI {pdu_session_id}: status={}. \
              The session proceeds without EPS interworking.",
-            response.status
+            response.status,
+            supi = crate::context::log_ue(&supi)
         );
         return None;
     }
@@ -122,7 +123,8 @@ pub async fn request_ebi(
     parse_assigned_ebi(response.http.content.as_deref().unwrap_or_default()).or_else(|| {
         log::warn!(
             "[{supi}] AMF answered 200 to EBI assignment for PSI {pdu_session_id} but \
-             `assignedEbiList` named no usable EPS bearer identity"
+             `assignedEbiList` named no usable EPS bearer identity",
+            supi = crate::context::log_ue(&supi)
         );
         None
     })
@@ -167,7 +169,8 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
             "[{supi}] EPS bearer identity {ebi} (PSI {pdu_session_id}) could not be \
              returned to the AMF and is LEAKED until this UE deregisters: the UE has \
              eleven per its whole registration, so repeated releases like this one end \
-             in a 403 for a session with no live bearers"
+             in a 403 for a session with no live bearers",
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     };
@@ -176,11 +179,15 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
             "[{supi}] AMF refused to release EPS bearer identity {ebi} (PSI \
              {pdu_session_id}): status={}. The identity is LEAKED until this UE \
              deregisters.",
-            response.status
+            response.status,
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     }
-    log::info!("[{supi}] EPS bearer identity {ebi} (PSI {pdu_session_id}) returned to the AMF");
+    log::info!(
+        "[{supi}] EPS bearer identity {ebi} (PSI {pdu_session_id}) returned to the AMF",
+        supi = crate::context::log_ue(&supi)
+    );
     true
 }
 
@@ -208,12 +215,16 @@ async fn post_assign_ebi(
     let Some(amf_uri) = amf_uri else {
         log::warn!(
             "[{supi}] EPS interworking is on but the AMF supplied no callback URI: \
-             no EBI {what} is possible for PSI {pdu_session_id}"
+             no EBI {what} is possible for PSI {pdu_session_id}",
+            supi = crate::context::log_ue(&supi)
         );
         return None;
     };
     let Some((host, port)) = crate::policy::split_host_port(amf_uri) else {
-        log::warn!("[{supi}] AMF URI '{amf_uri}' is not a valid URI: no EBI {what} attempted");
+        log::warn!(
+            "[{supi}] AMF URI '{amf_uri}' is not a valid URI: no EBI {what} attempted",
+            supi = crate::context::log_ue(&supi)
+        );
         return None;
     };
 
@@ -233,7 +244,10 @@ async fn post_assign_ebi(
     match client.send_request(request).await {
         Ok(resp) => Some(resp),
         Err(e) => {
-            log::warn!("[{supi}] EBI {what} to {host}:{port} failed: {e}");
+            log::warn!(
+                "[{supi}] EBI {what} to {host}:{port} failed: {e}",
+                supi = crate::context::log_ue(&supi)
+            );
             None
         }
     }
@@ -321,14 +335,12 @@ pub fn record_mapped_eps_bearer(
                 flow.qos.arp_preempt_vuln = true;
             });
             log::info!(
-                "[{supi}] EPS bearer {ebi} mapped onto QoS flow QFI {qfi} (5QI {five_qi}) for session {sess_id}"
-            );
+                "[{supi}] EPS bearer {ebi} mapped onto QoS flow QFI {qfi} (5QI {five_qi}) for session {sess_id}", supi = crate::context::log_ue(&supi));
             Some(id)
         }
         None => {
             log::warn!(
-                "[{supi}] EBI {ebi} was assigned but no QoS flow could be stored (bearer table full): the session cannot be moved to EPS"
-            );
+                "[{supi}] EBI {ebi} was assigned but no QoS flow could be stored (bearer table full): the session cannot be moved to EPS", supi = crate::context::log_ue(&supi));
             None
         }
     }

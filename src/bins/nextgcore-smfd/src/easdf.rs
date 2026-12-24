@@ -145,6 +145,9 @@ pub async fn create_dns_context(
     notification_uri: &str,
 ) -> Option<String> {
     let cfg = config()?;
+    if crate::context::is_pei(supi) {
+        return None;
+    }
     if !should_create(Some(&cfg)) {
         // Not an edge-enabled deployment: TS 23.501 §5.6.7 applies to sessions
         // that need edge DNS handling, and creating a context with no rules would

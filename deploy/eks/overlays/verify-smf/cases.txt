@@ -18,6 +18,10 @@ pcf-ends ue=idle terminate=204 after=0\.[0-9] n1=REL-COMMAND-36 n2=no session=40
 # second-create (#2729): a second create for a PDU session that is there, or on its way.
 second-create first=404 second=200 upf=1 old_amf=RELEASED new_amf=0 pcf=1
 second-create emergency=201/EST-ACCEPT after=[0-5]\.[0-9] older=50[04]/EST-REJECT-38 upf=2
+# no-supi (#2730): emergency sessions of a UE that has no SUPI, or one that was not authenticated.
+no-supi emergency=201/EST-ACCEPT pcf=1/imeisv-3540910000027300 upf=1
+no-supi claimed_supi=201/EST-ACCEPT upf=1 to_the_pei=1 to_the_supi=0 udm=0
+no-supi normal=400/EST-REJECT-31 no_pei=400/EST-REJECT-31 upf=1
 # event-targets (#2718): whose sessions a subscription is about.
 event-targets all=201 dnn=201 gpsi=201 slice=201
 event-targets none=400 group=400

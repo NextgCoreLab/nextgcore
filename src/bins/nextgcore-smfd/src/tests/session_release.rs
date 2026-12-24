@@ -341,7 +341,7 @@ pub(super) fn create(supi: &str, psi: u8, pti: u8, amf: u16, path: &str, kind: &
     request
 }
 
-fn contexts_of(supi: &str) -> Vec<(String, context::PolicyBinding)> {
+pub(super) fn contexts_of(supi: &str) -> Vec<(String, context::PolicyBinding)> {
     let ctx = smf_self();
     let ctx = ctx.read().unwrap();
     let bindings = ctx.policy_bindings.read().unwrap();
