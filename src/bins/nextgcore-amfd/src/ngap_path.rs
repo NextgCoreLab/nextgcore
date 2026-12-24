@@ -37,8 +37,8 @@ use crate::sbi_path::{split_authority, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use nextgcore_ngap_gen::generated as ngap_gen;
 use registration_steps::{
-    Identified, RegistrationProcedure, RunningStep, StepKind, StepResult, TransferredContext,
-    MAX_REGISTRATION_STEPS,
+    Identified, RegistrationProcedure, RunningCompletion, RunningStep, StepKind, StepResult,
+    TransferredContext, MAX_REGISTRATION_STEPS,
 };
 
 // ============================================================================
@@ -1462,7 +1462,8 @@ pub struct UeNasContext {
     /// Identity Request for PEI outstanding
     pei_requested: bool,
     /// The registration is ready to be completed, and waits for the UDM to answer the purge
-    /// of an earlier one of this subscriber ([`NgapServer::process_udm_purges`]).
+    /// of an earlier one of this subscriber ([`NgapServer::process_udm_purges`]), or for the
+    /// end of another one's completion ([`NgapServer::await_completion`]).
     waits_for_udm_purge: bool,
     /// The registration procedure that runs, and the peer's answer it waits for (#2797).
     procedure: RegistrationProcedure,
@@ -2662,10 +2663,15 @@ pub struct NgapServer {
     registration_offload: crate::sbi_offload::SbiOffload,
     registration_steps: HashMap<u64, RunningStep>,
     next_registration_step: u64,
+    /// The completions of registrations that run, by SUPI: one at a time for each.
+    completions: HashMap<String, RunningCompletion>,
     /// Tests: the handlers do not wait for the steps they start
     /// ([`NgapServer::settle_steps`]).
     #[cfg(test)]
     steps_run_free: bool,
+    /// Tests: what [`NgapServer::settle_steps`] waits for as well.
+    #[cfg(test)]
+    cleanups: Vec<tokio::task::JoinHandle<()>>,
     /// #1329 review: the bound on the restore-time serving-AMF updates in flight, per
     /// SMF and overall, so a restore while an SMF is down leaves the offload's
     /// permits to regular signalling.
@@ -3055,6 +3061,50 @@ struct UdmPurge {
     waited: bool,
     /// Notified once something waits for the purge, so that it passes the queue.
     wanted: Arc<tokio::sync::Notify>,
+    /// It is not a purge but makes a registration again ([`NgapServer::spawn_udm_restore`]).
+    restore: bool,
+}
+
+/// [`NgapServer::spawn_udm_restore`]. `waited`: something waits for it already.
+async fn restore_udm_registration(
+    host: &str,
+    port: u16,
+    supi: &str,
+    guami: &crate::context::UecmGuami,
+    token: &str,
+    wanted: &tokio::sync::Notify,
+    waited: bool,
+) {
+    let what = format!("[{supi}] the restore of the registration at the UDM");
+    let mut n = 1;
+    loop {
+        let restored = crate::sbi_path::call_udm_uecm_registration(
+            host,
+            port,
+            supi,
+            &amf_instance_id(),
+            token,
+            &guami.mcc,
+            &guami.mnc,
+            &guami.amf_id,
+        )
+        .await;
+        let Err(e) = restored else {
+            return;
+        };
+        let Some(wait) = crate::sbi_path::peer_update_retry_wait(n, &e) else {
+            crate::sbi_path::log_peer_update_given_up(&what, n, &e);
+            return;
+        };
+        log::warn!("{what} failed (attempt {n}): {e}");
+        if waited {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait) => n += 1,
+            () = wanted.notified() => return,
+        }
+    }
 }
 
 /// Wait until the purge that `done` reports on has ended.
@@ -3428,8 +3478,11 @@ impl NgapServer {
             registration_offload: crate::sbi_offload::SbiOffload::new(MAX_REGISTRATION_STEPS),
             registration_steps: HashMap::new(),
             next_registration_step: 1,
+            completions: HashMap::new(),
             #[cfg(test)]
             steps_run_free: false,
+            #[cfg(test)]
+            cleanups: Vec::new(),
             restore_peer_limits: std::sync::Arc::new(ue_context_takeover::RestorePeerLimits::new(
                 RESTORE_PEER_UPDATES_MAX,
                 RESTORE_PEER_UPDATES_PER_SMF,
@@ -8484,8 +8537,9 @@ impl NgapServer {
             .await
     }
 
-    /// Run the three mandatory registration SBI calls and, only if all
-    /// succeed, send the protected Registration Accept
+    /// Make the mandatory SBI calls of the registration, off the NGAP task
+    /// ([`Self::begin_completion`]). Only if all succeed, the protected Registration Accept
+    /// is sent ([`Self::apply_completion`])
     /// (TS 23.502 Section 4.2.2.2.2 steps 14a/14b/14c/16)
     ///
     /// The future is boxed: it is large, and it runs at the end of long call chains, whose
@@ -8584,8 +8638,10 @@ impl NgapServer {
             return Ok(());
         };
 
-        // An earlier registration of this subscriber is being ended at the UDM.
-        state.waits_for_udm_purge = self.await_udm_purge(&supi).is_some();
+        // Another registration of this subscriber is being completed, or an earlier one is
+        // being ended at the UDM.
+        let completing = self.await_completion(&supi);
+        state.waits_for_udm_purge = completing || self.await_udm_purge(&supi).is_some();
         if state.waits_for_udm_purge {
             if let Some(purge) = self.udm_purges.get_mut(&supi) {
                 purge.waited = true;
@@ -8593,281 +8649,8 @@ impl NgapServer {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         }
-
-        let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&state.amf_ue.nr_tai.plmn_id);
-
-        // GUAMI of this AMF (for UECM registration)
-        let (guami_plmn, own_amf_id) = own_guami(&state.amf_ue);
-        let crate::context::UecmGuami {
-            mcc: guami_mcc,
-            mnc: guami_mnc,
-            amf_id: amf_id_hex,
-        } = uecm_guami(&guami_plmn, &own_amf_id);
-
-        let (udm_host, udm_port) = match self.pinned_udm() {
-            Some(udm) => udm,
-            None => crate::sbi_path::resolve_nf_endpoint_async(
-                crate::sbi_path::SbiServiceType::NudmUecm,
-            )
-            .await
-            .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
-        };
-
-        // 1) Nudm_UECM_Registration (amf-3gpp-access), under this AMF's pinnable
-        // nfInstanceId and a fresh deregCallbackUri token (#753).
-        if let Err(e) = register_with_udm_uecm(
-            &mut state.amf_ue,
-            &udm_host,
-            udm_port,
-            &supi,
-            &guami_mcc,
-            &guami_mnc,
-            &amf_id_hex,
-        )
-        .await
-        {
-            log::error!("[{supi}] Nudm_UECM_Registration failed: {e}");
-            let reject = gmm_build::build_registration_reject(gmm_cause_from_sbi_error(&e));
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                .await?;
-            return Ok(());
-        }
-
-        // 2) Nudm_SDM_Get (am-data) + Nudm_SDM_Subscribe
-        let am_data = match crate::sbi_path::call_udm_sdm_get_am_data(&udm_host, udm_port, &supi)
-            .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                log::error!("[{supi}] Nudm_SDM_Get failed: {e}");
-                let reject = gmm_build::build_registration_reject(gmm_cause_from_sbi_error(&e));
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
-                return Ok(());
-            }
-        };
-        // #2370 review: a UE registering again (a re-registration, or the registration
-        // that follows a message failing the integrity check) holds its previous
-        // registration's SDM subscription. The new one replaces it, and the old one is
-        // ended once the new one is in place, so no change goes unnotified. It is
-        // ended at the UDM that holds it (R2 M2), which need not be the one selected now.
-        let previous_sdm_subscription = state.sdm_subscription_id.clone();
-        let previous_sdm_udm = state.sdm_subscription_udm.clone();
-        match subscribe_to_udm_sdm(&mut state, &udm_host, udm_port, &supi).await {
-            Ok(()) => {
-                let replaced = previous_sdm_subscription
-                    .filter(|old| state.sdm_subscription_id.as_ref() != Some(old));
-                if let Some(old) = replaced {
-                    let (host, port) =
-                        previous_sdm_udm.unwrap_or_else(|| (udm_host.clone(), udm_port));
-                    end_replaced_sdm_subscription(&host, port, &supi, &old).await;
-                }
-            }
-            Err(e) => {
-                log::error!("[{supi}] Nudm_SDM_Subscribe failed: {e}");
-                let reject = gmm_build::build_registration_reject(gmm_cause_from_sbi_error(&e));
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
-                return Ok(());
-            }
-        }
-
-        // 3) Npcf_AMPolicyControl_Create
-        #[cfg(test)]
-        crate::test_support::assert_pcf_env_lock_held();
-        let (pcf_host, pcf_port) = crate::sbi_path::resolve_nf_endpoint_async(
-            crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
-        )
-        .await
-        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
-        // #1518: the association's own token for its notificationUri.
-        let am_policy_token = crate::sbi_path::new_callback_token();
-        // #2370 review: as for the SDM subscription above, a UE registering again holds
-        // its previous registration's AM policy association; the new one replaces it,
-        // and the old one is deleted at the PCF that holds it (R2 M2).
-        let previous_am_policy = state.policy_association_id.clone();
-        let previous_am_pcf = state.amf_ue.policy_association.pcf.clone();
-        match crate::sbi_path::call_pcf_am_policy_create(
-            &pcf_host,
-            pcf_port,
-            &supi,
-            &serving_mcc,
-            &serving_mnc,
-            &am_policy_token,
-        )
-        .await
-        {
-            Ok(assoc) => {
-                let replaced = previous_am_policy.filter(|old| *old != assoc);
-                state.policy_association_id = Some(assoc.clone());
-                state.amf_ue.policy_association.id = Some(assoc);
-                state.amf_ue.policy_association.notify_token = Some(am_policy_token);
-                state.amf_ue.policy_association.pcf = Some((pcf_host.clone(), pcf_port));
-                if let Some(old) = replaced {
-                    let (host, port) =
-                        previous_am_pcf.unwrap_or_else(|| (pcf_host.clone(), pcf_port));
-                    end_replaced_am_policy_association(&host, port, &supi, &old).await;
-                }
-            }
-            Err(e) => {
-                log::error!("[{supi}] Npcf_AMPolicyControl_Create failed: {e}");
-                let reject = gmm_build::build_registration_reject(gmm_cause_from_sbi_error(&e));
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
-                return Ok(());
-            }
-        }
-
-        // 3b) Npcf_UEPolicyControl_Create used to run HERE, at step 3b, which is
-        // before the Registration Accept egresses -- and the PCF spawns the DL
-        // MANAGE UE POLICY COMMAND the moment the association is created, so the
-        // URSP delivery could overtake the Accept (#91, TS 23.502 §4.2.4.3 vs
-        // §4.2.2.2.2). It now runs at the END of `send_registration_accept`, so the
-        // association -- and therefore the delivery -- cannot precede the Accept.
-        //
-        // The PCF endpoint and the identifiers it needs are recomputed there rather
-        // than threaded through: `send_registration_accept` already owns the state,
-        // and carrying five strings across two functions to save one NRF-cached
-        // lookup would be the more fragile arrangement.
-
-        // amfd-06 — Allowed NSSAI (TS 23.502 §4.2.2.2.3 / TS 24.501 §9.11.3.37):
-        // the authorized set comes ONLY from network-authoritative sources — the
-        // UDM subscription, else the AMF's configured PLMN slice support. The
-        // Requested NSSAI is the UE's *ask*, never an authorization, so it is
-        // NEVER echoed back as the Allowed NSSAI. If no S-NSSAI is authorized the
-        // registration is rejected with 5GMM cause #62 (No network slices
-        // available); no Registration Accept is emitted.
-        let subscribed: Vec<SNssai> = am_data
-            .nssai
-            .iter()
-            .map(|(sst, sd)| SNssai { sst: *sst, sd: *sd })
-            .collect();
-        let plmn_default: Vec<SNssai> = {
-            let ctx_arc = crate::context::amf_self();
-            // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
-            // which cannot poison, so bailing here would be a new failure mode
-            // rather than a preserved one (#363).
-            let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-            ctx.plmn_support
-                .first()
-                .map(|ps| ps.s_nssai.clone())
-                .unwrap_or_default()
-        };
-        let allowed = select_allowed_nssai(&subscribed, &plmn_default);
-        if allowed.is_empty() {
-            log::warn!(
-                "[{supi}] no authorized S-NSSAI (UDM subscription + PLMN support \
-                 both empty); rejecting registration with 5GMM #62"
-            );
-            let reject = gmm_build::build_registration_reject(GmmCause::NoNetworkSlicesAvailable);
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                .await?;
-            return Ok(());
-        }
-        state.amf_ue.allowed_nssai = allowed;
-
-        // Network Slice Admission Control (TS 29.536 / TS 23.501 §5.15.11):
-        // query the NSACF for each Allowed S-NSSAI subject to admission control
-        // before accepting the registration. The NSACF answers 204 when the
-        // S-NSSAI is admitted, and 403 (or 200 with this SUPI in acuFailureList)
-        // when the per-slice UE quota is exhausted; in that case the
-        // registration is rejected with 5GMM cause #69 (insufficient resources
-        // for the specific slice, TS 24.501 Annex A). A missing/unreachable
-        // NSACF degrades open (call_nsacf_ue_admission admits) so it never
-        // blocks attach.
-        {
-            let (nsacf_host, nsacf_port) = crate::sbi_path::resolve_nf_endpoint_async(
-                crate::sbi_path::SbiServiceType::NnsacfNsac,
-            )
-            .await
-            .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
-            let access_type = nsac_access_type(state.amf_ue.access_type);
-            let nf_id = amf_instance_id();
-            // #1876: counted in, and on a denial counted out again; an S-NSSAI the UE
-            // no longer has in its Allowed NSSAI is counted out too.
-            let admitted = crate::nsac::admit_registration(
-                &supi,
-                access_type,
-                &state.amf_ue.allowed_nssai,
-                &nsacf_host,
-                nsacf_port,
-                &nf_id,
-            )
-            .await;
-            state.amf_ue.slice_admission_granted = admitted.granted;
-            // #1942, TS 23.502 §4.2.11.2 / TS 24.501 §5.5.1.2.4: an S-NSSAI whose
-            // maximum number of UEs is reached is rejected, and the registration goes
-            // on with the others. This AMF does not offer the Extended rejected NSSAI
-            // (it does not read the UE's ER-NSSAI bit), so the cause is the one §5.5.1.2.4
-            // gives a UE without it: "S-NSSAI not available in the current registration
-            // area", in the Rejected NSSAI IE. It used to reject the whole registration
-            // on the first denial.
-            if let Some(reject) = apply_nsac_outcome(&mut state.amf_ue, &admitted) {
-                log::warn!(
-                    "[{supi}] NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the \
-                     registration with 5GMM #62"
-                );
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
-                return Ok(());
-            }
-            if !admitted.rejected.is_empty() {
-                log::warn!(
-                    "[{supi}] NSACF denied {:?}; they are rejected and the registration goes on \
-                     with the rest of the Allowed NSSAI",
-                    admitted.rejected
-                );
-            }
-        }
-
-        // Subscribed UE-AMBR (UDM am-data, TS 29.571 BitRate strings) — carried
-        // to the gNB in the Initial Context Setup Request (TS 38.413 §9.3.1.58).
-        if let Some(dl) = am_data
-            .ue_ambr_downlink
-            .as_deref()
-            .and_then(parse_bitrate_bps)
-        {
-            state.amf_ue.ue_ambr.downlink = dl;
-        }
-        if let Some(ul) = am_data
-            .ue_ambr_uplink
-            .as_deref()
-            .and_then(parse_bitrate_bps)
-        {
-            state.amf_ue.ue_ambr.uplink = ul;
-        }
-        // #1776 review: the subscribed value replaced the RedCap cap the Registration
-        // Request set; a RedCap UE stays capped.
-        state.amf_ue.cap_ue_ambr_for_redcap();
-
-        // GPSI (UDM am-data `gpsis`, TS 29.503 §5.2.2.2.1) — the UE's external
-        // identity, conveyed onward on N11 (issue #205). Assigned unconditionally
-        // from the response so that a subscription which STOPS carrying a GPSI
-        // clears the stale one on re-registration rather than keeping it; the
-        // parser has already dropped any entry that is not a well-formed
-        // TS 29.571 `Gpsi`, so this is never a placeholder.
-        state.amf_ue.gpsi = am_data.gpsi.clone();
-        // #1222: likewise for an MPS/MCX subscription that is withdrawn.
-        state.amf_ue.priority_subscription = am_data.priority_subscription;
-        // #1748: what a data change notification is applied to.
-        state.amf_ue.am_data = Some(am_data.document.clone()).filter(serde_json::Value::is_object);
-
-        // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)
-        state.amf_ue.generate_new_guti();
-        state.amf_ue.next_guti.plmn_id = guami_plmn;
-        state.amf_ue.next_guti.amf_region_id = own_amf_id.region;
-        state.amf_ue.next_guti.amf_set_id = own_amf_id.set;
-        state.amf_ue.next_guti.amf_pointer = own_amf_id.pointer;
-
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
-            .await
+        self.begin_completion(amf_ue_ngap_id, supi, state);
+        Ok(())
     }
 
     /// Release and re-activate a registration update's sessions (#759, TS 24.501
@@ -19268,6 +19051,24 @@ impl NgapServer {
     /// new registration replaces the old one at the UDM: the new one can still fail before
     /// that, and the old one would then stay.
     fn spawn_udm_purge(&mut self, supi: String, guami: crate::context::UecmGuami) {
+        self.spawn_udm_update(supi, guami, None);
+    }
+
+    /// Make the registration of `supi` at the UDM again, with the callback `token` it had.
+    /// It is tried again after a failure ([`crate::sbi_path::peer_update_retry_wait`]), until
+    /// a new registration or a purge waits for it: that one replaces it.
+    fn spawn_udm_restore(&mut self, supi: String, guami: crate::context::UecmGuami, token: String) {
+        self.spawn_udm_update(supi, guami, Some(token));
+    }
+
+    /// A purge, or a restore when there is a `token`. Those of one subscriber follow each
+    /// other.
+    fn spawn_udm_update(
+        &mut self,
+        supi: String,
+        guami: crate::context::UecmGuami,
+        token: Option<String>,
+    ) {
         let (running, done) = tokio::sync::watch::channel(());
         let earlier = self.udm_purges.remove(&supi);
         let waited = earlier.as_ref().is_some_and(|p| p.waited);
@@ -19281,6 +19082,7 @@ impl NgapServer {
                 done,
                 waited,
                 wanted: Arc::clone(&wanted),
+                restore: token.is_some(),
             },
         );
         let udm = self.pinned_udm();
@@ -19290,16 +19092,23 @@ impl NgapServer {
             // Dropped when this task ends, however it ends, which is what `done` reports.
             let _running = running;
             if let Some(earlier) = earlier {
+                if earlier.restore {
+                    earlier.wanted.notify_one();
+                }
                 udm_purge_ended(earlier.done).await;
             }
-            let _permit = tokio::select! {
-                permit = permits.acquire_owned() => permit,
+            let (_permit, waited) = tokio::select! {
+                permit = permits.acquire_owned() => (permit, false),
                 permit = async {
                     wanted.notified().await;
                     awaited_permits.acquire_owned().await
-                } => permit,
+                } => (permit, true),
             };
             let (host, port) = udm_or_selected(udm).await;
+            if let Some(token) = token {
+                restore_udm_registration(&host, port, &supi, &guami, &token, &wanted, waited).await;
+                return;
+            }
             if let Err(e) =
                 crate::sbi_path::call_udm_uecm_deregistration(&host, port, &supi, &guami).await
             {
@@ -19331,27 +19140,32 @@ impl NgapServer {
             .map(|(supi, _)| supi.clone())
             .collect();
         for supi in ended {
-            if !self.udm_purges.remove(&supi).is_some_and(|p| p.waited) {
-                continue;
+            if self.udm_purges.remove(&supi).is_some_and(|p| p.waited) {
+                self.continue_waiting_registrations(&supi).await;
             }
-            for (id, _) in self.ue_auth_state.find_all_by_supi(&supi) {
-                let connection = self
-                    .ue_auth_state
-                    .with_mut(id, |s| {
-                        let waits = std::mem::take(&mut s.waits_for_udm_purge);
-                        (waits && !s.is_cm_idle() && s.retx.is_none() && s.procedure.step.is_none())
-                            .then_some((s.association_id, s.ran_ue_ngap_id))
-                    })
-                    .flatten();
-                let Some((association_id, ran_ue_ngap_id)) = connection else {
-                    continue;
-                };
-                if let Err(e) = self
-                    .complete_registration(association_id, id, ran_ue_ngap_id)
-                    .await
-                {
-                    log::warn!("UE {id}: its registration, held for a UDM purge, failed: {e}");
-                }
+        }
+    }
+
+    /// Continue the registrations of `supi` that waited
+    /// ([`UeNasContext::waits_for_udm_purge`]).
+    async fn continue_waiting_registrations(&mut self, supi: &str) {
+        for (id, _) in self.ue_auth_state.find_all_by_supi(supi) {
+            let connection = self
+                .ue_auth_state
+                .with_mut(id, |s| {
+                    let waits = std::mem::take(&mut s.waits_for_udm_purge);
+                    (waits && !s.is_cm_idle() && s.retx.is_none() && s.procedure.step.is_none())
+                        .then_some((s.association_id, s.ran_ue_ngap_id))
+                })
+                .flatten();
+            let Some((association_id, ran_ue_ngap_id)) = connection else {
+                continue;
+            };
+            if let Err(e) = self
+                .complete_registration(association_id, id, ran_ue_ngap_id)
+                .await
+            {
+                log::warn!("UE {id}: its registration, held for a UDM purge, failed: {e}");
             }
         }
     }
@@ -25881,9 +25695,9 @@ fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
 /// The token is recorded on the UE only once the UDM has ACCEPTED the
 /// registration. After a failed PUT the UDM still holds the previous registration
 /// and its URI, and a genuine notification about it must still act. During the
-/// PUT the UE is out of the store (`complete_registration` holds it), so a
-/// notification the PUT provokes for an older registration gets 404 anyway.
-/// Afterwards it names an older token and is ignored.
+/// PUT no notification acts ([`AmfUe::uecm_registration_running`]): it would be one
+/// the PUT provokes for an older registration. Afterwards such a one names an older
+/// token and is ignored.
 async fn register_with_udm_uecm(
     amf_ue: &mut AmfUe,
     udm_host: &str,
@@ -27925,10 +27739,15 @@ pub async fn amf_ngap_open(
 }
 
 /// #686: store the UE contexts one last time before shutdown, waiting at most
-/// [`ue_context_store::SHUTDOWN_FLUSH_TIMEOUT`].
+/// [`ue_context_store::SHUTDOWN_FLUSH_TIMEOUT`]. The registrations that are being completed
+/// end first, for at most [`registration_steps::SHUTDOWN_LIMIT`] (#2797).
 pub async fn amf_ngap_flush_ue_contexts() {
     if let Some(handle) = NGAP_SERVER.get() {
         let mut server = handle.inner.lock().await;
+        // Before the flush: their results are part of the contexts.
+        server
+            .finish_registrations(registration_steps::SHUTDOWN_LIMIT)
+            .await;
         server
             .flush_ue_contexts(ue_context_store::SHUTDOWN_FLUSH_TIMEOUT)
             .await;

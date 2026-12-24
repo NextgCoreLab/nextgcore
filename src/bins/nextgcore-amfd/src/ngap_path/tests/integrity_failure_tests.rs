@@ -2369,7 +2369,9 @@ pub(super) async fn registering_udm_and_pcf() -> (
 /// subscription), `"am"` (the AM policy association) or `"ue"` (the UE policy
 /// association); `""` refuses nothing. With `"late purge"` it answers a purge after 2 s,
 /// and notes that as `"purged <uri>"`. With `"late put"` it answers a UECM registration
-/// after 400 ms, with `"silent put"` never.
+/// after 400 ms, with `"silent put"` never, and with `"one silent put"` not the first one,
+/// and the second with 503. For the latter and `"am"` it notes the callback URI of each
+/// registration as `"registered <uri>"`.
 pub(super) async fn registering_udm_and_pcf_refusing(
     refuse: &'static str,
 ) -> (
@@ -2416,12 +2418,31 @@ pub(super) async fn registering_udm_and_pcf_refusing(
                         created("/npcf-ue-policy-control/v1/policies/ue-new".to_string())
                     }
                     ("PUT", _) => {
-                        let wait = match refuse {
-                            "late put" => 400,
-                            "silent put" => 60_000,
+                        let nth = sink
+                            .lock()
+                            .expect("sink")
+                            .iter()
+                            .filter(|r| r.starts_with("PUT "))
+                            .count();
+                        let wait = match (refuse, nth) {
+                            ("late put", _) => 400,
+                            ("silent put", _) | ("one silent put", 1) => 60_000,
                             _ => 0,
                         };
                         tokio::time::sleep(Duration::from_millis(wait)).await;
+                        if refuse == "one silent put" && nth == 2 {
+                            return SResp::with_status(503);
+                        }
+                        if matches!(refuse, "one silent put" | "am") {
+                            let body: serde_json::Value = req
+                                .http
+                                .content
+                                .as_deref()
+                                .and_then(|c| serde_json::from_str(c).ok())
+                                .expect("json");
+                            let uri = body["deregCallbackUri"].as_str().expect("uri").to_string();
+                            sink.lock().expect("sink").push(format!("registered {uri}"));
+                        }
                         SResp::with_status(201)
                     }
                     ("PATCH", _) if refuse == "late purge" => {
@@ -3416,18 +3437,18 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
 
 /// #2370: the old SDM subscription, AM policy association or UE policy association is
 /// ended once its replacement exists (TS 23.502 §4.16.11.1: the old association is deleted
-/// "after the new is created"), or with the UE's record when the registration fails.
+/// "after the new is created").
 /// Checked with the old holder A and a selected NF B that refuses one create:
-/// - B refuses the SDM subscription or the AM policy association: the registration fails
-///   and the UE's record is dropped. All it held is ended, old and new, each once, and the
-///   registration at the UDM is purged. (Which PCF is asked is #2835.)
+/// - B refuses the SDM subscription or the AM policy association: the registration fails,
+///   and the UE keeps the one it had and all of its associations (#2797). Only what this
+///   registration made is ended, and nothing is purged. (Which PCF is asked is #2835.)
 /// - B refuses the UE policy association: AM policy and SDM are replaced, and ue-old is
 ///   kept, still recorded at A.
 ///
 /// REVERT-VERIFIED: with the old UE policy association deleted before (or whatever
 /// the outcome of) the create, A sees `DELETE .../ue-old` in the third case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replacement_that_fails_leaves_nothing_behind() {
+async fn a_replacement_that_fails_leaves_what_the_ue_had() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_old_nf, old_port, old_seen) = registering_udm_and_pcf().await;
     let old_nf = ("127.0.0.1".to_string(), old_port);
@@ -3467,13 +3488,8 @@ async fn a_replacement_that_fails_leaves_nothing_behind() {
             "ue-policy-control/v1/policies",
         );
         let mut expected: Vec<String> = match refuse {
-            "sdm" => vec![old.into(), format!("{am}/am-old"), format!("{ue}/ue-old")],
-            "am" => vec![
-                old.into(),
-                "sdm-subscriptions/sub-new".into(),
-                format!("{am}/am-old"),
-                format!("{ue}/ue-old"),
-            ],
+            "sdm" => vec![],
+            "am" => vec!["sdm-subscriptions/sub-new".into()],
             _ => vec![old.into(), format!("{am}/am-old")],
         };
         expected.sort();
@@ -3498,7 +3514,7 @@ async fn a_replacement_that_fails_leaves_nothing_behind() {
             (all, at_old, at(&new_seen, "PATCH ").len())
         };
         // The calls run in the background. Those not expected get time to show up too.
-        let purges = usize::from(refuse != "ue");
+        let purges = 0;
         for _ in 0..100 {
             let (all, _, purged) = ended();
             if all.len() >= expected.len() && purged >= purges {
@@ -3510,15 +3526,14 @@ async fn a_replacement_that_fails_leaves_nothing_behind() {
         let (all, at_old, purged) = ended();
         assert_eq!(all, expected, "refuse={refuse}");
         assert_eq!(purged, purges, "refuse={refuse}");
-        assert!(
-            at_old.iter().any(|c| c == old),
-            "refuse={refuse}: {at_old:?}"
-        );
-        assert_eq!(
-            server.ue_auth_state.get(id).is_some(),
-            refuse == "ue",
-            "refuse={refuse}"
-        );
+        let state = server.ue_auth_state.get(id).expect("kept");
+        assert!(state.registered, "refuse={refuse}");
+        if refuse != "ue" {
+            assert!(at_old.is_empty(), "refuse={refuse}: {at_old:?}");
+            assert_eq!(state.sdm_subscription_id.as_deref(), Some("sub-old"));
+            assert_eq!(state.policy_association_id.as_deref(), Some("am-old"));
+            assert_eq!(state.ue_policy_association_id.as_deref(), Some("ue-old"));
+        }
         if refuse == "ue" {
             assert_eq!(at_old.len(), 2, "both ended where they were: {at_old:?}");
             let state = server.ue_auth_state.get(id).expect("registered");

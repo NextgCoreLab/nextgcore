@@ -4929,6 +4929,10 @@ pub struct AmfUe {
     /// longer holds (one made before a restart, under a different
     /// `amfInstanceId`). Acting on it would tear down the UE's new registration.
     pub uecm_dereg_token: Option<String>,
+    /// A new Nudm_UECM registration of this UE is on its way to the UDM (#2797). Until its
+    /// answer is applied `uecm_dereg_token` acts on nothing: the UDM can be ending the
+    /// registration it belongs to because of the new one.
+    pub uecm_registration_running: bool,
     /// The GUAMI of that registration, which ends it (TS 29.503 §6.2.6.2.7).
     pub uecm_guami: Option<UecmGuami>,
     /// #1748: the token in the `callbackReference` of this UE's CURRENT Nudm_SDM
@@ -5828,6 +5832,7 @@ impl AmfUe {
         Self {
             id,
             uecm_dereg_token: None,
+            uecm_registration_running: false,
             uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
