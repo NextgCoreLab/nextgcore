@@ -136,7 +136,7 @@ with open(path(f'{name}.args'), 'w') as f:
     f.write('\n'.join(args[6:]) + '\n')
 with open(path(f'{name}.body'), 'wb') as f:
     f.write(body)
-URI = 'https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443/nnrf-nfm/v1/subscriptions'
+URI = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444/nnrf-nfm/v1/subscriptions'
 if fault == 'refused':
     status, cause, via, location, arrived = '403', 'CONTEXT_NOT_FOUND', '-', '-', '-'
 elif fault in ('forwarded', 'followed'):

@@ -187,7 +187,7 @@ spec:
               subPath: nrf-home.yaml
               readOnly: true
         # No UDM runs here: target.sh with the openssl of the image, to redirect and to
-        # tell what arrived.
+        # tell what arrived. The second UDM is only a name in the answer.
         - name: target
           image: nextgcore-rust/nrf:latest
           imagePullPolicy: IfNotPresent
@@ -195,7 +195,7 @@ spec:
             - bash
             - /verify/target.sh
             - "7444"
-            - https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443/nnrf-nfm/v1/subscriptions
+            - https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444/nnrf-nfm/v1/subscriptions
           resources:
             requests:
               cpu: 20m

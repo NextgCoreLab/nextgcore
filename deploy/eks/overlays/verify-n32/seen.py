@@ -24,7 +24,7 @@ SEPP = '2.0 SEPP-sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
 VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', None: '-'}
 SUBSCRIPTIONS = '/nnrf-nfm/v1/subscriptions'
-REDIRECT = 'https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443' + SUBSCRIPTIONS
+REDIRECT = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444' + SUBSCRIPTIONS
 # curl's exit codes for a connection that the server ends in the TLS handshake. With
 # TLS 1.3 the client sees that at its first read or write, not in the handshake. A
 # server that is not there is 7, a timeout 28.
