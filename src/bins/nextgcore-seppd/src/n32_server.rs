@@ -27,7 +27,7 @@ use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
 
 use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
-use crate::jose::json_error;
+use crate::jose::{json_error, JoseError};
 use crate::n32c_build::{
     build_security_capability_request, build_security_capability_response, PlmnIdJson,
     SecurityCapabilityRequestJson, SecurityCapabilityResponseJson,
@@ -877,19 +877,6 @@ fn body_of(http: &nextgcore_sbi::message::SbiHttpMessage) -> Option<Vec<u8>> {
     }
 }
 
-/// Whether these headers announce a multipart body. In PRINS mode each part is a
-/// payload element of its own (TS 29.573 Table 6.1.5.3.6-1, `MULTIPART_BINARY`),
-/// which this SEPP does not write or read yet.
-fn is_multipart<'a>(headers: impl IntoIterator<Item = (&'a String, &'a String)>) -> bool {
-    headers.into_iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-type")
-            && value
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/")
-    })
-}
-
 /// The SEPP that a `Via` value names last: the one that sent the message
 /// (TS 29.500 Table 5.2.2.2-2, `<protocol> SEPP-<FQDN>`).
 fn last_sepp(via: &str) -> Option<&str> {
@@ -1356,22 +1343,23 @@ async fn forward_and_protect_response(
     prins_ctx: &prins::PrinsContext,
     rec: prins::ReconstructedRequest,
 ) -> HttpResponse {
-    let (mut status, mut resp_headers, mut resp_body) = forward_to_target_nf(&rec).await;
-    if is_multipart(resp_headers.iter().map(|(name, value)| (name, value))) {
-        log::warn!("N32-f: the target NF answered {status} with a multipart body, not relayed");
-        (status, resp_headers, resp_body) = problem_response(
-            502,
-            "The target NF processed the request; its answer has a multipart body, which this \
-             SEPP does not carry in PRINS mode",
-        );
-    }
-    let answer = prins::protect_response_message(
-        prins_ctx,
-        &rec.message_id,
-        status,
-        &resp_headers,
-        resp_body.as_deref(),
-    );
+    let (status, headers, body) = forward_to_target_nf(&rec).await;
+    let protect = |status, headers: &[(String, String)], body: Option<&[u8]>| {
+        prins::protect_response_message(prins_ctx, &rec.message_id, status, headers, body)
+    };
+    let answer = match protect(status, &headers, body.as_deref()) {
+        Err(JoseError::UnsupportedBody(reason)) => {
+            log::warn!("N32-f: the answer ({status}) of the target NF is not relayed: {reason}");
+            let (status, headers, body) = problem_response(
+                502,
+                &format!(
+                    "The target NF processed the request; its answer is not relayed: {reason}"
+                ),
+            );
+            protect(status, &headers, body.as_deref())
+        }
+        answer => answer,
+    };
     match answer {
         Ok(reformatted) => HttpResponse::ok()
             .with_json_body(&reformatted)
@@ -2096,6 +2084,8 @@ pub async fn initiate_n32c_handshake(
 pub enum ForwardError {
     /// The request did not leave this SEPP.
     NotSent(String),
+    /// Nor did this one: its body has no form in a PRINS message.
+    UnsupportedBody(&'static str),
     /// The request was sent, and there is no answer that can be trusted: the
     /// target NF may have processed it.
     OutcomeUnknown(String),
@@ -2127,8 +2117,10 @@ impl From<&str> for ForwardError {
 
 impl std::fmt::Display for ForwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::NotSent(text) | Self::OutcomeUnknown(text)) = self;
-        f.write_str(text)
+        f.write_str(match self {
+            Self::NotSent(text) | Self::OutcomeUnknown(text) => text,
+            Self::UnsupportedBody(text) => text,
+        })
     }
 }
 
@@ -2305,8 +2297,12 @@ pub async fn forward_via_n32f(
         SecurityCapability::Prins => {
             let prins_ctx = crate::sbi_path::build_prins_context(node_id)
                 .ok_or("PRINS negotiated but no N32-f security context")?;
-            let msg = prins::protect_message(&prins_ctx, method, url, &headers, body)
-                .map_err(|e| format!("PRINS protection failed: {e}"))?;
+            let msg = prins::protect_message(&prins_ctx, method, url, &headers, body).map_err(
+                |e| match e {
+                    JoseError::UnsupportedBody(reason) => ForwardError::UnsupportedBody(reason),
+                    e => format!("PRINS protection failed: {e}").into(),
+                },
+            )?;
             let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
             let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
             (prins_ctx, id, message)
@@ -2565,15 +2561,6 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     if let Err(refused) = state_originating_network(&mut headers, production) {
         return *refused;
     }
-    let prins = node.negotiated_security_scheme == SecurityCapability::Prins;
-    if prins && is_multipart(&request.http.headers) {
-        return send_error(
-            415,
-            "Unsupported Media Type",
-            "This SEPP does not carry a multipart body in PRINS mode",
-            None,
-        );
-    }
     let body = body_of(&request.http);
     // Not logged: the query can have subscriber identifiers in it.
     let url = path_and_query(&request);
@@ -2593,6 +2580,9 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
                 answer.http.content = None;
             }
             answer
+        }
+        Err(ForwardError::UnsupportedBody(reason)) => {
+            send_error(415, "Unsupported Media Type", reason, None)
         }
         Err(ForwardError::NotSent(e)) => {
             log::error!(

@@ -549,12 +549,13 @@ async fn the_answer_of_the_target_nf_keeps_its_headers() {
     }
 }
 
-/// #2941: bytes that are not UTF-8 reach the target NF and come back through two
-/// SEPPs in TLS mode, multipart included. In PRINS mode the multipart answer of
-/// an NF is an error for the consumer, not an answer without its parts.
+/// #2941: the parts of a multipart body, not UTF-8, reach the target NF and come
+/// back through two SEPPs: byte for byte in TLS mode, as the same parts in PRINS
+/// mode. An answer that has no form in PRINS is an error for the consumer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_multipart_body_crosses_two_sepps() {
-    const PARTS: &[u8] = b"--b\r\nContent-Type: application/json\r\n\r\n{\"n2\":\"a\"}\r\n\
+    const PARTS: &[u8] = b"--b\r\nContent-Type: application/json\r\n\r\n\
+        {\"n2\":{\"contentId\":\"a\"}}\r\n\
         --b\r\nContent-Id: a\r\nContent-Type: application/vnd.3gpp.ngap\r\n\r\n\
         \x00\xff\x80\r\n--b--\r\n";
     let _one = ONE_AT_A_TIME.lock().await;
@@ -562,14 +563,20 @@ async fn a_multipart_body_crosses_two_sepps() {
         raw_body: true,
         ..SbiServerConfig::new(addr)
     };
+    // It answers with the body it got.
     let (_nf, nf) = sbi_server_on_free_port_with(raw, |req: SbiRequest| async move {
         let mut answer = SbiResponse::with_status(200);
-        // A request without a body is answered with the same parts.
-        let body = req.http.binary_content.unwrap_or(PARTS.into());
-        answer.http.binary_content = Some(body);
-        answer
-            .http
-            .set_header("Content-Type", "multipart/related; boundary=b");
+        let content_type = req.http.get_header("content-type").unwrap();
+        answer.http.set_header("Content-Type", content_type);
+        answer.http.set_header("X-Forwarded-Client-Cert", "Hash=1");
+        answer.http.binary_content = req.http.binary_content;
+        if req.header.uri == "/no-reference" {
+            let body = nextgcore_sbi::multipart::encode(Some("{}"), &[a_part()], "b");
+            answer.http.binary_content = Some(body.into());
+            answer
+                .http
+                .set_header("Content-Type", "multipart/related; boundary=b");
+        }
         answer
     })
     .await;
@@ -583,26 +590,45 @@ async fn a_multipart_body_crosses_two_sepps() {
             "multipart/related; boundary=b".to_string(),
         ),
     ];
-    for (name, prins, plmn, body) in [
-        ("sepp-m1.example.com", false, "999:75", Some(PARTS)),
-        ("sepp-m2.example.com", true, "999:76", None),
+    for (name, prins, plmn) in [
+        ("sepp-m1.example.com", false, "999:75"),
+        ("sepp-m2.example.com", true, "999:76"),
     ] {
         configure_local_sepp(!prins, prins);
         let peer = ChildSepp::spawn(name, prins, plmn).await;
         let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
             .await
             .expect("handshake");
-        let sent = &headers[..if prins { 1 } else { 2 }];
-        let answer = forward_via_n32f(outcome.node_id, "POST", "/x", sent, body, None)
-            .await
-            .expect("N32-f");
-        if prins {
-            assert_eq!(answer.status, 502);
-            let text = answer.http.content.unwrap();
-            assert!(text.contains("multipart"), "{text}");
-        } else {
-            assert_eq!(answer.status, 200);
-            assert_eq!(answer.http.binary_content.as_deref(), Some(PARTS));
+        let send =
+            |path| forward_via_n32f(outcome.node_id, "POST", path, &headers, Some(PARTS), None);
+        let answer = send("/x").await.expect("N32-f");
+        assert_eq!(answer.status, 200, "{name}");
+        // The peer SEPP does not relay it, in either mode.
+        assert_eq!(answer.http.get_header("x-forwarded-client-cert"), None);
+        let body = answer.http.binary_content.as_deref().unwrap();
+        if !prins {
+            assert_eq!(body, PARTS);
+            continue;
         }
+        let content_type = answer.http.get_header("content-type").unwrap();
+        let got = nextgcore_sbi::multipart::decode(content_type, body).unwrap();
+        assert_eq!(got.json.as_deref(), Some("{\"n2\":{\"contentId\":\"a\"}}"));
+        assert_eq!(got.parts.len(), 1);
+        assert_eq!(got.parts[0].content_id, a_part().content_id);
+        assert_eq!(got.parts[0].content_type, a_part().content_type);
+        assert_eq!(got.parts[0].data, a_part().data);
+
+        let answer = send("/no-reference").await.expect("N32-f");
+        assert_eq!(answer.status, 502);
+        let text = answer.http.content.unwrap();
+        assert!(text.contains("processed the request"), "{text}");
+    }
+}
+
+fn a_part() -> nextgcore_sbi::message::SbiPart {
+    nextgcore_sbi::message::SbiPart {
+        content_id: Some("a".to_string()),
+        content_type: Some("application/vnd.3gpp.ngap".to_string()),
+        data: b"\x00\xff\x80"[..].into(),
     }
 }

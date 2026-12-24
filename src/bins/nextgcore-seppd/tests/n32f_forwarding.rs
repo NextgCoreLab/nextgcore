@@ -12,9 +12,10 @@ use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
 use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
 
-use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability};
+use nextgcore_seppd::context::{sepp_self, N32fSecurityInfo, PlmnId, SecurityCapability};
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{forward_via_n32f, start_sbi_server};
+use nextgcore_seppd::n32c_handler::{derive_n32f_key_material, N32fRole};
 
 const HOME: &str = "sepp.home.example";
 const PEER: &str = "sepp.peer.example";
@@ -360,9 +361,10 @@ async fn a_body_crosses_byte_for_byte() {
     }
 }
 
-/// In PRINS mode a multipart body is refused, and not sent without its parts.
+/// In PRINS mode a multipart body is refused when a part cannot be named, and not
+/// sent without it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_multipart_body_is_refused_in_prins_mode() {
+async fn a_multipart_body_without_a_reference_is_refused_in_prins_mode() {
     let _one = ONE_AT_A_TIME.lock().await;
     let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(204)).await;
     reset_home(&root);
@@ -371,16 +373,32 @@ async fn a_multipart_body_is_refused_in_prins_mode() {
         let c = ctx.read().unwrap();
         let mut node = c.node_find_by_receiver(PEER).unwrap();
         node.negotiated_security_scheme = SecurityCapability::Prins;
+        node.n32f_security = Some(N32fSecurityInfo {
+            local_context_id: "0a".to_string(),
+            peer_context_id: "0b".to_string(),
+            key_material: derive_n32f_key_material(&[1; 64], "0a0b"),
+            role: N32fRole::Initiator,
+            kid: "0a0b".to_string(),
+            jwe_cipher_suite: "A256GCM".to_string(),
+            jws_cipher_suite: "ES256".to_string(),
+            enc_profiles: Vec::new(),
+        });
         c.node_update(&node);
     }
     let (_sbi, nf) = consumer().await;
-    let mut request = SbiRequest::post("/nsmf-pdusession/v1/pdu-sessions");
-    request.http.binary_content = Some(PARTS.to_vec().into());
-    request.http.set_header("Content-Type", MULTIPART);
-    request
-        .http
-        .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
-    let answer = nf.send_request(request).await.unwrap();
-    assert_eq!(answer.status, 415, "{:?}", answer.http.content);
+    let text = String::from_utf8_lossy(PARTS);
+    let unnamed = text.replace("\"contentId\":\"n2\"", "\"other\":\"n2\"");
+    assert_ne!(text, unnamed);
+    let form = MULTIPART.replace("related", "form-data");
+    for (content_type, body) in [(MULTIPART, unnamed.as_bytes()), (&form, PARTS)] {
+        let mut request = SbiRequest::post("/nsmf-pdusession/v1/pdu-sessions");
+        request.http.binary_content = Some(body.to_vec().into());
+        request.http.set_header("Content-Type", content_type);
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        let answer = nf.send_request(request).await.unwrap();
+        assert_eq!(answer.status, 415, "{:?}", answer.http.content);
+    }
     assert!(seen.lock().unwrap().is_empty(), "not sent");
 }

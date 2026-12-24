@@ -20,6 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use nextgcore_sbi::message::SbiPart;
+use nextgcore_sbi::multipart;
 use nextgcore_sbi::types::SbiServiceType;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
@@ -573,8 +577,11 @@ pub struct HttpHeader {
 /// One HttpPayload element (TS 29.573 §6.2.5.2.8): a single leaf of the body
 /// addressed by an RFC 6901 JSON Pointer `iePath`. A cleartext leaf carries
 /// its JSON value; an encrypted leaf carries `{"encBlockIndex": i}` referencing
-/// the `dataToEncrypt` array. A non-JSON body is a single `MULTIPART_BINARY`
-/// element whose value is the base64url-encoded bytes.
+/// the `dataToEncrypt` array. A binary part of a `multipart/related` body is two
+/// `MULTIPART_BINARY` elements, `<pointer>/contenttype` and `<pointer>/data`,
+/// after the `<pointer>/contentId` that refers to it. Another body that is not
+/// JSON is a single `MULTIPART_BINARY` element with an empty `iePath`, whose
+/// value is the base64url-encoded bytes. TS 29.573 does not define that one.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct N32fPayloadElement {
@@ -800,7 +807,7 @@ pub fn protect_message(
                 .collect()
         })
         .unwrap_or_default();
-    let payload = body_payload(body, &encrypt_paths, &mut cipher_block);
+    let payload = body_payload(headers, body, &encrypt_paths, &mut cipher_block)?;
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
@@ -857,7 +864,7 @@ pub fn protect_response_message(
     body: Option<&[u8]>,
 ) -> Result<N32fReformattedMessage, JoseError> {
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let payload = body_payload(body, &HashSet::new(), &mut cipher_block);
+    let payload = body_payload(headers, body, &HashSet::new(), &mut cipher_block)?;
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
@@ -894,27 +901,67 @@ pub fn protect_response_message(
     Ok(msg)
 }
 
-/// The payload elements of `body`: one per leaf of a JSON body (RFC 6901
+/// The value of the `Content-Type` header.
+fn content_type<'a>(
+    headers: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Option<&'a str> {
+    headers
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.trim())
+}
+
+fn is_multipart(content_type: &str) -> bool {
+    content_type
+        .get(..10)
+        .is_some_and(|t| t.eq_ignore_ascii_case("multipart/"))
+}
+
+/// The payload elements of `body`: one per leaf of the JSON body (RFC 6901
 /// pointers), and those at `encrypt_paths` as an `{encBlockIndex}` reference
-/// into `cipher_block`.
+/// into `cipher_block`. The binary parts of a `multipart/related` body follow
+/// the leaf that refers to them ([`with_binary_parts`]).
 fn body_payload(
+    headers: &[(String, String)],
     body: Option<&[u8]>,
     encrypt_paths: &HashSet<&str>,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
-) -> Vec<N32fPayloadElement> {
-    let mut payload = Vec::new();
+) -> Result<Vec<N32fPayloadElement>, JoseError> {
     let Some(body) = body else {
-        return payload;
+        return Ok(Vec::new());
     };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
-        // Not JSON: a single element, base64url-encoded.
-        payload.push(N32fPayloadElement {
-            ie_path: String::new(),
-            ie_value_location: IeLocation::MultipartBinary,
-            value: serde_json::Value::String(b64url_encode(body)),
-        });
-        return payload;
+    let multipart_type =
+        content_type(headers.iter().map(|(k, v)| (k, v))).filter(|t| is_multipart(t));
+    let (json, parts) = match multipart_type {
+        Some(t) if multipart::is_multipart_related(t) => {
+            let message = multipart::decode(t, body).map_err(|_| {
+                JoseError::UnsupportedBody("the multipart/related body is not valid")
+            })?;
+            let json = message
+                .json
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .ok_or(JoseError::UnsupportedBody(
+                    "the multipart/related body has no valid JSON part",
+                ))?;
+            (json, message.parts)
+        }
+        Some(_) => {
+            return Err(JoseError::UnsupportedBody(
+                "a multipart body must be multipart/related",
+            ))
+        }
+        None => match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(json) => (json, Vec::new()),
+            Err(_) => {
+                return Ok(vec![N32fPayloadElement {
+                    ie_path: String::new(),
+                    ie_value_location: IeLocation::MultipartBinary,
+                    value: serde_json::Value::String(b64url_encode(body)),
+                }])
+            }
+        },
     };
+    let mut payload = Vec::new();
     flatten_body_leaves(
         &json,
         String::new(),
@@ -922,7 +969,116 @@ fn body_payload(
         cipher_block,
         &mut payload,
     );
-    payload
+    with_binary_parts(payload, &parts, cipher_block)
+}
+
+/// `payload` with the binary parts of the message (TS 29.573 Table 6.2.5.2.8-1,
+/// Annex B.3): after the leaf with a `contentId` (RefToBinaryData of TS 29.571)
+/// come the content type of that part in the clear, and its data encrypted.
+///
+/// A part is named by the attribute that refers to it. One without a reference,
+/// a `Content-Id` or a `Content-Type` has no such form, so the message is
+/// refused rather than sent without it.
+fn with_binary_parts(
+    payload: Vec<N32fPayloadElement>,
+    parts: &[SbiPart],
+    cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
+) -> Result<Vec<N32fPayloadElement>, JoseError> {
+    if parts.is_empty() {
+        return Ok(payload);
+    }
+    let mut by_id = HashMap::new();
+    for part in parts {
+        let (Some(id), Some(content_type)) = (&part.content_id, &part.content_type) else {
+            return Err(JoseError::UnsupportedBody(
+                "a binary part has no Content-Id or no Content-Type",
+            ));
+        };
+        if by_id
+            .insert(bare_content_id(id), (content_type, &part.data))
+            .is_some()
+        {
+            return Err(JoseError::UnsupportedBody(
+                "two binary parts have the same Content-Id",
+            ));
+        }
+    }
+    let mut sent = HashSet::new();
+    let mut out = Vec::new();
+    for element in payload {
+        let mut references = Vec::new();
+        let value = match enc_block_index(&element.value) {
+            Some(index) => cipher_block.data_to_encrypt.get(index),
+            None => Some(&element.value),
+        };
+        if let Some(value) = value {
+            binary_references(value, &element.ie_path, &mut references);
+        }
+        out.push(element);
+        for (pointer, id) in references {
+            let id = bare_content_id(&id);
+            let Some((&known, (content_type, data))) = by_id.get_key_value(id) else {
+                continue;
+            };
+            sent.insert(known);
+            let index = cipher_block.data_to_encrypt.len();
+            cipher_block
+                .data_to_encrypt
+                .push(serde_json::Value::String(STANDARD.encode(data)));
+            for (name, value) in [
+                ("contenttype", serde_json::json!(content_type)),
+                ("data", serde_json::json!({ "encBlockIndex": index })),
+            ] {
+                out.push(N32fPayloadElement {
+                    ie_path: format!("{pointer}/{name}"),
+                    ie_value_location: IeLocation::MultipartBinary,
+                    value,
+                });
+            }
+        }
+    }
+    if sent.len() != by_id.len() {
+        return Err(JoseError::UnsupportedBody(
+            "no attribute of the JSON body refers to a binary part",
+        ));
+    }
+    Ok(out)
+}
+
+/// A Content-ID without the angle brackets that RFC 2045 §7 puts around it.
+fn bare_content_id(id: &str) -> &str {
+    let id = id.trim();
+    id.strip_prefix('<')
+        .and_then(|id| id.strip_suffix('>'))
+        .unwrap_or(id)
+}
+
+/// The attributes `contentId` at and below `value`, which is at `pointer`: the
+/// pointer of the attribute they are in, and their value.
+fn binary_references(value: &serde_json::Value, pointer: &str, out: &mut Vec<(String, String)>) {
+    match value {
+        serde_json::Value::String(id) => {
+            if let Some(parent) = pointer.strip_suffix("/contentId") {
+                out.push((parent.to_string(), id.clone()));
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                binary_references(v, &format!("{pointer}/{}", rfc6901_escape(k)), out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                binary_references(v, &format!("{pointer}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The index of an `{encBlockIndex}` reference.
+fn enc_block_index(value: &serde_json::Value) -> Option<usize> {
+    value.get("encBlockIndex")?.as_u64()?.try_into().ok()
 }
 
 /// The protected message of the two blocks, as this SEPP sends it in
@@ -1237,48 +1393,43 @@ fn unprotect_common(
     // --- Reassemble the original request ---
     // Each HttpPayload leaf is applied back to the rebuilt body at its RFC 6901
     // pointer; encrypted leaves resolve `{encBlockIndex}` from the cipher block.
+    let broken = |detail: String| {
+        N32fUnprotectError::new(
+            N32fErrorType::MessageReconstructionFailed,
+            Some(message_id.clone()),
+            detail,
+        )
+    };
+    let resolve = |value: &serde_json::Value| match value.get("encBlockIndex") {
+        Some(serde_json::Value::Number(index)) => enc_block_index(value)
+            .and_then(|i| cipher_block.data_to_encrypt.get(i).cloned())
+            .ok_or_else(|| broken(format!("encBlockIndex {index} out of range"))),
+        _ => Ok(value.clone()),
+    };
     let mut body_json: Option<serde_json::Value> = None;
     let mut body_raw: Option<Vec<u8>> = None;
+    let mut parts = BinaryParts::default();
 
     for (n, element) in integrity_block.payload.iter().enumerate() {
         match element.ie_value_location {
             IeLocation::Body => {
-                // Encrypted leaf: `{encBlockIndex}` ref; else cleartext value.
-                let resolved = if let Some(idx) =
-                    element.value.get("encBlockIndex").and_then(|v| v.as_u64())
-                {
-                    cipher_block
-                        .data_to_encrypt
-                        .get(idx as usize)
-                        .cloned()
-                        .ok_or_else(|| {
-                            N32fUnprotectError::new(
-                                N32fErrorType::MessageReconstructionFailed,
-                                Some(message_id.clone()),
-                                format!("encBlockIndex {idx} out of range"),
-                            )
-                        })?
-                } else {
-                    element.value.clone()
-                };
+                let resolved = resolve(&element.value)?;
                 let root = body_json.get_or_insert(serde_json::Value::Null);
                 set_at_json_pointer(root, &element.ie_path, resolved).map_err(|detail| {
-                    N32fUnprotectError::new(
-                        N32fErrorType::MessageReconstructionFailed,
-                        Some(message_id.clone()),
-                        format!("INVALID_JSON_POINTER of payload element {n}: {detail}"),
-                    )
+                    broken(format!(
+                        "INVALID_JSON_POINTER of payload element {n}: {detail}"
+                    ))
                 })?;
             }
             IeLocation::MultipartBinary => {
-                let encoded = element.value.as_str().unwrap_or("");
-                body_raw = Some(b64url_decode(encoded).map_err(|e| {
-                    N32fUnprotectError::new(
-                        N32fErrorType::MessageReconstructionFailed,
-                        Some(message_id.clone()),
-                        e.to_string(),
-                    )
-                })?);
+                let serde_json::Value::String(value) = resolve(&element.value)? else {
+                    return Err(broken("a MULTIPART_BINARY value is not a string".into()));
+                };
+                if element.ie_path.is_empty() {
+                    body_raw = Some(b64url_decode(&value).map_err(|e| broken(e.to_string()))?);
+                } else {
+                    parts.add(&element.ie_path, value).map_err(broken)?;
+                }
             }
             // URI_PARAM / HEADER / URI_PATH IEs are not carried in the body
             // payload by this SEPP; ignore for body reconstruction.
@@ -1298,18 +1449,6 @@ fn unprotect_common(
             })?;
         }
     }
-
-    let body = match (body_json, body_raw) {
-        (Some(json), _) => Some(serde_json::to_vec(&json).map_err(|e| {
-            N32fUnprotectError::new(
-                N32fErrorType::MessageReconstructionFailed,
-                Some(message_id.clone()),
-                e.to_string(),
-            )
-        })?),
-        (None, Some(raw)) => Some(raw),
-        (None, None) => None,
-    };
 
     // sepp-06: reconstruct each header from its EncodedHttpHeaderValue. A
     // cleartext value is used as-is; an `{encBlockIndex}` reference resolves to
@@ -1338,7 +1477,100 @@ fn unprotect_common(
         headers.insert(h.header.clone(), value);
     }
 
+    let multipart_type = content_type(&headers).is_some_and(is_multipart);
+    let body = if integrity_block.payload.is_empty() {
+        None
+    } else if multipart_type || !parts.0.is_empty() {
+        let (true, Some(json), None) = (multipart_type, &body_json, &body_raw) else {
+            return Err(broken(
+                "the payload and the Content-Type do not agree on a multipart body".into(),
+            ));
+        };
+        let (content_type, body) = parts.message(json).map_err(broken)?;
+        headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+        headers.insert("content-type".to_string(), content_type);
+        Some(body)
+    } else {
+        match body_json {
+            Some(json) => Some(serde_json::to_vec(&json).map_err(|e| broken(e.to_string()))?),
+            None => body_raw,
+        }
+    };
+
     Ok((integrity_block, headers, body, message_id))
+}
+
+/// The binary parts of a received message, by the pointer of the attribute that
+/// refers to each: its content type and its data.
+#[derive(Default)]
+struct BinaryParts(Vec<(String, Option<String>, Option<Vec<u8>>)>);
+
+impl BinaryParts {
+    /// Take the value of a `MULTIPART_BINARY` element with a path.
+    fn add(&mut self, path: &str, value: String) -> Result<(), String> {
+        let (pointer, name) = path.rsplit_once('/').unwrap_or_default();
+        let at = match self.0.iter().position(|(p, ..)| p == pointer) {
+            Some(at) => at,
+            None => {
+                self.0.push((pointer.to_string(), None, None));
+                self.0.len() - 1
+            }
+        };
+        let (_, content_type, data) = &mut self.0[at];
+        let twice = match name {
+            "contenttype" => content_type.replace(value).is_some(),
+            "data" => {
+                let bytes = STANDARD
+                    .decode(value)
+                    .map_err(|_| "the data of a binary part is not base64")?;
+                data.replace(bytes).is_some()
+            }
+            _ => return Err("a MULTIPART_BINARY path without contenttype or data".into()),
+        };
+        if twice {
+            return Err("two values for one binary part".into());
+        }
+        Ok(())
+    }
+
+    /// The `multipart/related` body of `json` and these parts, with the
+    /// `Content-Type` that names its boundary. The attributes of `json` have the
+    /// Content-ID of each part.
+    fn message(self, json: &serde_json::Value) -> Result<(String, Vec<u8>), String> {
+        let mut parts: Vec<SbiPart> = Vec::new();
+        for (pointer, content_type, data) in self.0 {
+            let id = json
+                .pointer(&format!("{pointer}/contentId"))
+                .and_then(|id| id.as_str())
+                .ok_or("no contentId for a binary part")?;
+            let (Some(content_type), Some(data)) = (content_type, data) else {
+                return Err("a binary part without its content type or its data".into());
+            };
+            // Both become header fields of the part.
+            if [id, content_type.as_str()]
+                .iter()
+                .any(|v| v.is_empty() || v.chars().any(char::is_control))
+            {
+                return Err("a header field of a binary part is not valid".into());
+            }
+            let part = SbiPart {
+                content_id: Some(id.to_string()),
+                content_type: Some(content_type),
+                data: data.into(),
+            };
+            // Several attributes can refer to one part.
+            match parts.iter().find(|p| p.content_id == part.content_id) {
+                Some(p) if p.content_type == part.content_type && p.data == part.data => {}
+                Some(_) => return Err("two binary parts have the same Content-ID".into()),
+                None => parts.push(part),
+            }
+        }
+        let boundary = multipart::generate_boundary();
+        Ok((
+            multipart::content_type_with_boundary(&boundary),
+            multipart::encode(Some(&json.to_string()), &parts, &boundary),
+        ))
+    }
 }
 
 /// Verify and remove PRINS protection from a received N32-f *request*
@@ -2226,6 +2458,302 @@ mod tests {
             ("", "unknown"),
         ] {
             assert_eq!(logged_service(url), service, "{url:?}");
+        }
+    }
+
+    const MULTIPART: &str = "multipart/related; boundary=b";
+    /// Bytes that are not UTF-8, with a line that looks like a delimiter.
+    const NGAP: &[u8] = b"\x00\xff\r\n--c\r\n\x80";
+
+    fn typed(content_type: &str) -> Vec<(String, String)> {
+        vec![("Content-Type".to_string(), content_type.to_string())]
+    }
+
+    fn part(id: &str, content_type: &str, data: &'static [u8]) -> SbiPart {
+        SbiPart {
+            content_id: Some(id.to_string()),
+            content_type: Some(content_type.to_string()),
+            data: data.into(),
+        }
+    }
+
+    /// A binary part is two elements after its `contentId`, its data encrypted
+    /// (TS 29.573 Table 6.2.5.2.8-1), and the target NF gets the same parts.
+    #[test]
+    fn a_multipart_body_has_the_form_of_ts_29_573() {
+        let (sender, receiver) = ctx_pair();
+        let json = r#"{"a":1,"n1":{"contentId":"one"},"other":[{"n2":{"contentId":"two"}}],"z":{"contentId":"one"}}"#;
+        let parts = [
+            part("<one>", "application/vnd.3gpp.5gnas", b"nas"),
+            part("two", "application/vnd.3gpp.ngap", NGAP),
+        ];
+        let body = multipart::encode(Some(json), &parts, "b");
+        let msg = protect_message(
+            &sender,
+            "POST",
+            "/nsmf-pdusession/v1/pdu-sessions",
+            &typed(MULTIPART),
+            Some(&body),
+        )
+        .unwrap();
+
+        let aad = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
+        let block: serde_json::Value = serde_json::from_slice(&aad).unwrap();
+        let got: Vec<(&str, &str, &serde_json::Value)> = block["payload"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["iePath"].as_str().unwrap(),
+                    e["ieValueLocation"].as_str().unwrap(),
+                    &e["value"],
+                )
+            })
+            .collect();
+        let nas = serde_json::json!("application/vnd.3gpp.5gnas");
+        let ngap = serde_json::json!("application/vnd.3gpp.ngap");
+        let index = |i: usize| serde_json::json!({ "encBlockIndex": i });
+        let other = serde_json::json!([{ "n2": { "contentId": "two" } }]);
+        let (one, a) = (serde_json::json!("one"), serde_json::json!(1));
+        assert_eq!(
+            got,
+            [
+                ("/a", "BODY", &a),
+                ("/n1/contentId", "BODY", &one),
+                ("/n1/contenttype", "MULTIPART_BINARY", &nas),
+                ("/n1/data", "MULTIPART_BINARY", &index(0)),
+                ("/other", "BODY", &other),
+                ("/other/0/n2/contenttype", "MULTIPART_BINARY", &ngap),
+                ("/other/0/n2/data", "MULTIPART_BINARY", &index(1)),
+                ("/z/contentId", "BODY", &one),
+                ("/z/contenttype", "MULTIPART_BINARY", &nas),
+                ("/z/data", "MULTIPART_BINARY", &index(2)),
+            ]
+        );
+
+        let rec = unprotect_message(&receiver, &msg).unwrap();
+        let content_type = content_type(&rec.headers).unwrap();
+        assert_eq!(rec.headers.len(), 1, "one Content-Type");
+        let got = multipart::decode(content_type, &rec.body.unwrap()).unwrap();
+        assert_eq!(got.json.as_deref(), Some(json));
+        let got: Vec<_> = got
+            .parts
+            .iter()
+            .map(|p| {
+                (
+                    p.content_id.as_deref(),
+                    p.content_type.as_deref(),
+                    &p.data[..],
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("one"), nas.as_str(), &b"nas"[..]),
+                (Some("two"), ngap.as_str(), NGAP),
+            ]
+        );
+    }
+
+    /// A multipart body with no binary part stays one.
+    #[test]
+    fn a_multipart_body_of_only_json_crosses() {
+        let (sender, receiver) = ctx_pair();
+        let body = multipart::encode(Some("{}"), &[], "b");
+        let msg = protect_message(&sender, "POST", "/x", &typed(MULTIPART), Some(&body)).unwrap();
+        let rec = unprotect_message(&receiver, &msg).unwrap();
+        let content_type = content_type(&rec.headers).unwrap();
+        let got = multipart::decode(content_type, &rec.body.unwrap()).unwrap();
+        assert_eq!((got.json.as_deref(), got.parts.len()), (Some("{}"), 0));
+    }
+
+    /// What has no form in a PRINS message is refused, not sent in part.
+    #[test]
+    fn a_multipart_body_without_a_form_in_prins_is_refused() {
+        let (sender, _) = ctx_pair();
+        let json = r#"{"n2":{"contentId":"two"}}"#;
+        let two = || part("two", "application/vnd.3gpp.ngap", NGAP);
+        let encode = |json, parts: &[SbiPart]| multipart::encode(json, parts, "b");
+        let mut no_id = two();
+        no_id.content_id = None;
+        let raw = |head: &str| {
+            format!("--b\r\nContent-Type: application/json\r\n\r\n{json}\r\n--b\r\n{head}\r\n\r\nx\r\n--b--\r\n").into_bytes()
+        };
+        for (what, content_type, body) in [
+            ("no reference", MULTIPART, encode(Some("{}"), &[two()])),
+            (
+                "one without a reference",
+                MULTIPART,
+                encode(Some(json), &[two(), part("three", "a/b", b"x")]),
+            ),
+            (
+                "no Content-Id",
+                MULTIPART,
+                encode(Some(json), &[two(), no_id]),
+            ),
+            ("no Content-Type", MULTIPART, raw("Content-Id: two")),
+            (
+                "same Content-Id",
+                MULTIPART,
+                encode(Some(json), &[two(), two()]),
+            ),
+            ("no JSON part", MULTIPART, encode(None, &[two()])),
+            ("invalid JSON", MULTIPART, encode(Some("{"), &[two()])),
+            (
+                "no boundary",
+                "multipart/related",
+                encode(Some(json), &[two()]),
+            ),
+            (
+                "another multipart type",
+                "Multipart/Form-Data; boundary=b",
+                encode(Some(json), &[two()]),
+            ),
+        ] {
+            for refused in [
+                protect_message(&sender, "POST", "/x", &typed(content_type), Some(&body)),
+                protect_response_message(&sender, "00ab", 200, &typed(content_type), Some(&body)),
+            ] {
+                assert!(
+                    matches!(refused, Err(JoseError::UnsupportedBody(_))),
+                    "{what}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    /// A message of the peer whose payload is `payload`.
+    fn with_payload(
+        ctx: &PrinsContext,
+        content_type: &str,
+        payload: serde_json::Value,
+    ) -> N32fReformattedMessage {
+        let msg = protect_message(ctx, "POST", "/x", &typed(content_type), None).unwrap();
+        let aad = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
+        let mut block: DataToIntegrityProtectBlock = serde_json::from_slice(&aad).unwrap();
+        block.payload = serde_json::from_value(payload).unwrap();
+        let cipher = DataToIntegrityProtectAndCipherBlock {
+            data_to_encrypt: vec![serde_json::json!("AP8="), serde_json::json!(5)],
+        };
+        seal(ctx, N32fDirection::Request, &block, &cipher).unwrap()
+    }
+
+    /// A payload that gives no whole body is MESSAGE_RECONSTRUCTION_FAILED. The
+    /// peer may leave the data of a part in the clear (Table 6.2.5.2.8-1 NOTE 1).
+    #[test]
+    fn a_payload_without_a_whole_body_is_refused() {
+        let (sender, receiver) = ctx_pair();
+        let body = |path: &str, value: serde_json::Value| serde_json::json!({ "iePath": path, "ieValueLocation": "BODY", "value": value });
+        let binary = |path: &str, value: serde_json::Value| serde_json::json!({ "iePath": path, "ieValueLocation": "MULTIPART_BINARY", "value": value });
+        let id = || body("/n2/contentId", serde_json::json!("two"));
+        let kind = || binary("/n2/contenttype", serde_json::json!("a/b"));
+        let data = || binary("/n2/data", serde_json::json!("AP8="));
+        let index = |i: i64| serde_json::json!({ "encBlockIndex": i });
+
+        for data in [data(), binary("/n2/data", index(0))] {
+            let msg = with_payload(&sender, MULTIPART, serde_json::json!([id(), kind(), data]));
+            let rec = unprotect_message(&receiver, &msg).unwrap();
+            let content_type = content_type(&rec.headers).unwrap();
+            let got = multipart::decode(content_type, &rec.body.unwrap()).unwrap();
+            assert_eq!(&got.parts[0].data[..], b"\x00\xff");
+        }
+
+        let clash = body("/z/contentId", serde_json::json!("two"));
+        for (what, content_type, payload) in [
+            ("no data", MULTIPART, vec![id(), kind()]),
+            ("no content type", MULTIPART, vec![id(), data()]),
+            (
+                "no contentId",
+                MULTIPART,
+                vec![body("/a", index(0)), kind(), data()],
+            ),
+            ("no JSON", MULTIPART, vec![kind(), data()]),
+            ("data twice", MULTIPART, vec![id(), kind(), data(), data()]),
+            (
+                "one Content-ID for two parts",
+                MULTIPART,
+                vec![
+                    id(),
+                    kind(),
+                    data(),
+                    clash,
+                    binary("/z/contenttype", serde_json::json!("a/b")),
+                    binary("/z/data", serde_json::json!("AAAA")),
+                ],
+            ),
+            (
+                "a value that is not a string",
+                MULTIPART,
+                vec![id(), kind(), binary("/n2/data", index(1))],
+            ),
+            (
+                "an index out of range",
+                MULTIPART,
+                vec![id(), kind(), binary("/n2/data", index(2))],
+            ),
+            (
+                "a negative index",
+                MULTIPART,
+                vec![id(), kind(), binary("/n2/data", index(-1))],
+            ),
+            (
+                "not base64",
+                MULTIPART,
+                vec![id(), kind(), binary("/n2/data", serde_json::json!("%"))],
+            ),
+            (
+                "another path",
+                MULTIPART,
+                vec![
+                    id(),
+                    kind(),
+                    data(),
+                    binary("/n2/x", serde_json::json!("a")),
+                ],
+            ),
+            (
+                "a line break in the content type",
+                MULTIPART,
+                vec![
+                    id(),
+                    binary("/n2/contenttype", serde_json::json!("a/b\r\nX: y")),
+                    data(),
+                ],
+            ),
+            (
+                "a line break in the contentId",
+                MULTIPART,
+                vec![
+                    body("/n2/contentId", serde_json::json!("two\r\nX: y")),
+                    kind(),
+                    data(),
+                ],
+            ),
+            (
+                "parts of a JSON body",
+                "application/json",
+                vec![id(), kind(), data()],
+            ),
+            (
+                "a multipart body in one element",
+                MULTIPART,
+                vec![binary("", serde_json::json!("LS0"))],
+            ),
+            (
+                "one element that is not a string",
+                "a/b",
+                vec![binary("", serde_json::json!({}))],
+            ),
+        ] {
+            let msg = with_payload(&sender, content_type, serde_json::json!(payload));
+            let error = unprotect_message(&receiver, &msg).expect_err(what);
+            assert_eq!(
+                error.error_type,
+                N32fErrorType::MessageReconstructionFailed,
+                "{what}: {error}"
+            );
         }
     }
 

@@ -82,6 +82,8 @@ pub enum JoseError {
     Tampered,
     /// Key has the wrong size or the cipher failed internally
     Crypto(String),
+    /// The body has no form in a PRINS message
+    UnsupportedBody(&'static str),
 }
 
 impl std::fmt::Display for JoseError {
@@ -91,6 +93,7 @@ impl std::fmt::Display for JoseError {
             JoseError::UnsupportedAlgorithm(s) => write!(f, "unsupported JOSE algorithm: {s}"),
             JoseError::Tampered => write!(f, "JOSE integrity verification failed"),
             JoseError::Crypto(s) => write!(f, "JOSE crypto error: {s}"),
+            JoseError::UnsupportedBody(s) => write!(f, "{s}"),
         }
     }
 }
