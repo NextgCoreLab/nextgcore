@@ -7795,9 +7795,9 @@ mod tests {
     /// A gets its token by proving its ID. B cannot get it by naming A: signing
     /// with its own key, or presenting its own certificate, is refused; and with
     /// `require_client_auth` off, where naming A is enough to be served, the
-    /// instance grant is refused.
-    #[tokio::test]
-    async fn an_instance_grant_needs_the_instance_s_own_proof_485() {
+    /// instance grant is refused. The log line of each refusal says which it was.
+    #[test]
+    fn an_instance_grant_needs_the_instance_s_own_proof_485() {
         let a = uuid::Uuid::new_v4().to_string();
         let b = uuid::Uuid::new_v4().to_string();
         let producer = uuid::Uuid::new_v4().to_string();
@@ -7848,47 +7848,58 @@ mod tests {
             require_client_auth: false,
             ..policy.clone()
         };
-        for (what, policy, request, expected) in [
-            ("A", &policy, ask(&a, Some(cca(&key_a, &a)), None), None),
-            ("A, certificate", &policy, ask(&a, None, Some(&a)), None),
+        for (what, policy, request, expected, proof) in [
+            ("A", &policy, ask(&a, Some(cca(&key_a, &a)), None), None, ""),
+            ("A, certificate", &policy, ask(&a, None, Some(&a)), None, ""),
             (
                 "B as itself",
                 &policy,
                 ask(&b, Some(cca(&key_b, &b)), None),
                 Some("unauthorized_client"),
+                "verified by its client credentials assertion",
             ),
             (
                 "B claims A, own key",
                 &policy,
                 ask(&a, Some(cca(&key_b, &a)), None),
                 Some("invalid_client"),
+                "claimed, not verified",
             ),
             (
                 "B claims A, own assertion",
                 &policy,
                 ask(&a, Some(cca(&key_b, &b)), None),
                 Some("invalid_client"),
+                "claimed, not verified",
             ),
             (
                 "B claims A, own certificate",
                 &policy,
                 ask(&a, None, Some(&b)),
                 Some("invalid_client"),
+                "claimed, not verified",
             ),
             (
                 "B claims A, no proof asked",
                 &opted_out,
                 ask(&a, None, None),
                 Some("unauthorized_client"),
+                "claimed, not verified",
             ),
             (
                 "A proves itself, no proof asked",
                 &opted_out,
                 ask(&a, Some(cca(&key_a, &a)), None),
                 None,
+                "",
             ),
         ] {
-            let response = handle_access_token_request_with_policy(&request, policy).await;
+            let (response, line) = answer_access_token_request(
+                &request,
+                policy,
+                &TokenRefusalLog::default(),
+                Instant::now(),
+            );
             let body: serde_json::Value =
                 serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
             assert_eq!(
@@ -7902,6 +7913,17 @@ mod tests {
                 if expected.is_none() { 200 } else { 400 },
                 "{what}"
             );
+            // The refusal line calls an ID proven only when the decision did.
+            let id = if what == "B as itself" { &b } else { &a };
+            let start = expected.map(|error| {
+                format!("Access token refused ({error}): nfInstanceId \"{id}\" ({proof});")
+            });
+            match (start, line) {
+                (Some(start), Some(line)) => {
+                    assert!(line.starts_with(&start), "{what}: {line}");
+                }
+                (start, line) => assert_eq!(start, line, "{what}"),
+            }
         }
         for id in [&a, &b, &producer] {
             nf_manager().deregister(id).ok();
