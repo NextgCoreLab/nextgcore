@@ -913,10 +913,11 @@ impl TeidPool {
     /// configured tunnels.
     const FIRST: u32 = 0x10000;
 
-    fn new() -> Self {
+    /// A pool that hands out `first` first, or [`Self::FIRST`] when it is lower.
+    fn starting_at(first: u32) -> Self {
         Self {
             inner: std::sync::Mutex::new(TeidPoolInner {
-                next: Self::FIRST,
+                next: first.max(Self::FIRST),
                 in_use: std::collections::HashSet::new(),
             }),
         }
@@ -979,6 +980,17 @@ impl TeidPool {
             .in_use
             .len()
     }
+}
+
+/// #2747: the TEID and the UP SEID this run hands out first, at random. TS 23.527
+/// §4.3.2: "the UPF shall ensure that previously used F-TEID values [...] are not
+/// immediately reused after a UPF restart". Both used to start at a constant, so after
+/// a restart the uplink of a UE whose gNB still held the old tunnel went into a new
+/// session. The SEIDs stay below 2^49.
+fn first_ids() -> (u32, u64) {
+    let random = uuid::Uuid::new_v4().as_u128();
+    let seid = (random as u64) & 0xFFFF_FFFF_FFFF;
+    ((random >> 96) as u32, seid.max(1))
 }
 
 /// Async PFCP server for handling SMF requests
@@ -1624,14 +1636,15 @@ impl PfcpServer {
 
         // #995: NTP-era seconds (TS 29.244 §8.2.65), not Unix seconds.
         let recovery_time_stamp = nextgcore_pfcp::recovery_time::now();
+        let (first_teid, first_seid) = first_ids();
 
         Ok(Self {
             socket: Arc::new(socket),
             _local_addr: local_addr,
             local_node_id,
             recovery_time_stamp,
-            next_seid: AtomicU64::new(1),
-            teids: TeidPool::new(),
+            next_seid: AtomicU64::new(first_seid),
+            teids: TeidPool::starting_at(first_teid),
             next_seq: AtomicU32::new(1),
             shutdown,
             session_tx,
@@ -8806,7 +8819,7 @@ mod tests {
         let (server, smf, addr, _rx) = spawn_test_server().await;
         let assoc = build_association_setup_request_payload(Some(1));
         let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
-        let next = TeidPool::FIRST;
+        let next = server.teids.inner.lock().unwrap().next;
         let resp = exchange(
             &smf,
             addr,
@@ -8929,11 +8942,38 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
     }
 
+    /// #2747 (TS 23.527 §4.3.2): a UPF started again does not choose the TEIDs and UP
+    /// SEIDs of its last run again.
+    ///
+    /// REVERT-VERIFIED: with the constant start both servers choose the same ones.
+    #[tokio::test]
+    async fn a_restarted_upf_does_not_reuse_teids_and_seids_2747() {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let (_server, smf, addr, _rx) = spawn_test_server().await;
+            let assoc = build_association_setup_request_payload(Some(1));
+            let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+            let body = establishment_1834(0xA, &[None]);
+            let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &body)).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            let teid = created_teid_1834(&resp, 1).expect("a chosen F-TEID");
+            assert!(teid >= TeidPool::FIRST);
+            let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+            let ies = ParsedIe::parse_all(body);
+            let f_seid = ParsedIe::find_ie(&ies, pfcp_ie::F_SEID).unwrap();
+            let seid = u64::from_be_bytes(f_seid.value[1..9].try_into().unwrap());
+            assert_ne!(seid, 0);
+            runs.push((teid, seid));
+        }
+        assert_ne!(runs[0].0, runs[1].0, "the chosen TEIDs");
+        assert_ne!(runs[0].1, runs[1].1, "the UP SEIDs");
+    }
+
     /// **#1815.** The pool skips a TEID still held when its cursor wraps, and
     /// wraps to its first TEID, never to 0.
     #[test]
     fn the_teid_pool_wraps_past_held_teids_1815() {
-        let pool = TeidPool::new();
+        let pool = TeidPool::starting_at(0);
         let first = pool.alloc().unwrap();
         assert_eq!(first, TeidPool::FIRST);
         pool.inner.lock().unwrap().next = u32::MAX;
