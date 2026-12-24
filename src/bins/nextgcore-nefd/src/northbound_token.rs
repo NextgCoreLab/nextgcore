@@ -35,6 +35,29 @@ use nextgcore_sbi::server::{bearer_decision, bearer_presented, BearerRefusal};
 /// service of its own; both APIs reach the same subscriptions.
 pub(crate) const SCOPE: &str = "nnef-eventexposure";
 
+/// #2640: the scope an enforcing listener asks for on the AF-facing APIs of TS
+/// 29.122 and TS 29.522. *"The NEF northbound APIs do not define any scopes for
+/// OAuth2 authorization"* (TS 29.522 §7.2), so which one they need is this NEF's
+/// own choice: [`SCOPE`], which the NRF grants to an AF because the NEF's profile
+/// offers that service to it.
+///
+/// `None` leaves the apiName: the `nnef-*` services, whose scope it is, and every
+/// path that is no route of this NEF. The scope says only that the caller may use
+/// the NEF. What it may do there is each route's own check of its identity.
+pub(crate) fn required_scope(uri: &str) -> Option<&'static str> {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let mut parts = path.trim_start_matches('/').split('/');
+    match (parts.next()?, parts.next()?, parts.next()?, parts.next()) {
+        ("3gpp-monitoring-event", "v1", _, Some("subscriptions"))
+        | ("3gpp-device-triggering", "v1", _, Some("transactions"))
+        | ("3gpp-ueid", "v1", _, Some("pp")) => Some(SCOPE),
+        // The route's own check asks for the same one (`ueid`).
+        #[cfg(feature = "demo-d445a-fl-t8")]
+        ("3gpp-ueid", "v1", "retrieve", None) => Some(crate::ueid::SERVICE_NAME),
+        _ => None,
+    }
+}
+
 /// The keys of the configured NRF, `None` with no NRF.
 static KEYS: OnceLock<Option<Arc<JwksCache>>> = OnceLock::new();
 
@@ -115,5 +138,39 @@ fn without_token_content(refusal: BearerRefusal) -> BearerRefusal {
         BearerRefusal::KeysUnavailable(_) => BearerRefusal::KeysUnavailable(
             "the access token cannot be verified at present".to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{required_scope, SCOPE};
+
+    /// #2640: the AF-facing routes, as the router reads them, and nothing else.
+    #[test]
+    fn the_af_facing_routes_need_the_event_exposure_scope_2640() {
+        for uri in [
+            "/3gpp-monitoring-event/v1/af/subscriptions",
+            "/3gpp-monitoring-event/v1/af/subscriptions/s-1?x=/nnef-ueid/v1",
+            "/3gpp-device-triggering/v1/af/transactions",
+            "/3gpp-device-triggering/v1/af/transactions/t-1",
+            "/3gpp-ueid/v1/af/pp",
+            "/3gpp-ueid/v1/af/pp/p-1",
+        ] {
+            assert_eq!(required_scope(uri), Some(SCOPE), "{uri}");
+        }
+        for uri in [
+            "/nnef-eventexposure/v1/subscriptions",
+            "/nnef-ueid/v1/get-ueid-mapping",
+            "/3gpp-ueid/v1/fetch",
+            "/3gpp-monitoring-event/v2/af/subscriptions",
+            "/3gpp-monitoring-event/v1/af",
+            "/3gpp-chargeable-party/v1/af/transactions",
+            "/",
+            "",
+        ] {
+            assert_eq!(required_scope(uri), None, "{uri}");
+        }
+        let retrieve = cfg!(feature = "demo-d445a-fl-t8").then_some("nnef-ueid");
+        assert_eq!(required_scope("/3gpp-ueid/v1/retrieve"), retrieve);
     }
 }

@@ -168,7 +168,17 @@ location() {   # -> the gate rows; nefd's config is the overlay's own
           [[ "${WRONG}" == silent ]] || printf 'PRI * HTTP/2.0\001{"monitoringEventReports":[{"locationInfo":{%s}}]}' "${text}" ;;
         *curl*)
           text="$(cat)"
-          case "$* ${text}" in
+          if python3 -c 'import sys, yaml
+sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2", {}).get("require"))' "${S}/nef-now.yaml"; then
+            case "$* ${text}" in   # nefd requires OAuth2
+              *token-nnef-eventexposure*) code=200
+                [[ "$*" != */subscriptions/none* ]] || code=404
+                [[ "$*" != */d445a-fl-af/* || "${WRONG}" == foreign ]] || code=403
+                [[ "${WRONG}" != refused ]] || code=403 ;;
+              *Bearer*) code=403; [[ "${WRONG}" != anyscope ]] || code=200 ;;
+              *) code=401; [[ "${WRONG}" != open ]] || code=200 ;;
+            esac
+          else case "$* ${text}" in
             *"-X DELETE"*Bearer*) code=204 ;;
             *"-X DELETE"*) code=404; [[ "${WRONG}" != delete ]] || code=204 ;;
             *garbage*) code=401; [[ "${WRONG}" != verify ]] || code=201 ;;
@@ -183,7 +193,7 @@ location() {   # -> the gate rows; nefd's config is the overlay's own
               else code=201 more="$(sed -nE 's/^data = "(.*)"$/\1/p' <<<"${text}" | sed 's/\\"/"/g')"
               python3 "${work}/nef-has.py" "${S}/nef-now.yaml" cell_location_afs "${AF2}" || more="${more//CGI_ECGI/TA_RA}"
               [[ "${WRONG}" != accuracy ]] || more="${more//CGI_ECGI/TA_RA}"; fi ;;
-          esac
+          esac; fi
           printf 'HTTP/2 %s \r\nlocation: http://nef:7777/3gpp-monitoring-event/v1/x/subscriptions/s1\r\n\r\n%s' "${code}" "${more}" ;;
       esac
     }
@@ -191,12 +201,13 @@ location() {   # -> the gate rows; nefd's config is the overlay's own
     d445a_location "${S}"; cmp "${S}/nef-now.yaml" "${S}/nef-on.yaml" || gate FAIL "the config is not put back" )
 }
 WRONG=none; location >"${work}/rows"
-[[ "$(grep -c '^PASS' "${work}/rows")" == 12 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 12 ]] \
+[[ "$(grep -c '^PASS' "${work}/rows")" == 16 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 16 ]] \
   && ok "the monitoring checks pass on right answers" || not_ok "the monitoring checks: $(cat "${work}/rows")"
 for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:1 delete:1 accuracy:1 silent:3 \
-    AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1; do
+    AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1 \
+    open:3 anyscope:3 refused:3 foreign:1; do
   fails="${WRONG#*:}" WRONG="${WRONG%:*}"; location >"${work}/rows"
-  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 12 ]] \
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 16 ]] \
     && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
 echo "1..${n} all passed"

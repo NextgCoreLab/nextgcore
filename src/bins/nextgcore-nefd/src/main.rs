@@ -493,7 +493,9 @@ fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
 /// access token required, with NEF as the audience and the NRF's JWKS unless
 /// the NF configured its own (TS 33.501 §13.1.0, §13.3, §13.4.1). A missing
 /// certificate fails startup, naming it, rather than serving cleartext. Under
-/// `dev` the config is left as the NF's own settings made it.
+/// `dev` the config is left as the NF's own settings made it. Wherever a token is
+/// required, the AF-facing routes need [`northbound_token::required_scope`]
+/// (#2640).
 fn sbi_listener_config(
     config: SbiServerConfig,
     profile: nextgcore_sbi::security::SbiProfile,
@@ -507,6 +509,7 @@ fn sbi_listener_config(
         nextgcore_sbi::types::NfType::Nef,
         nrf_uri,
     )
+    .map(|config| config.with_oauth2_service_scopes(northbound_token::required_scope))
 }
 
 #[tokio::main]
@@ -9751,6 +9754,9 @@ mod northbound_auth_tests {
         cfg.require_oauth2 = true;
         cfg.oauth2_jwks = Some(jwks);
         cfg = cfg.with_expected_audience_nf_type(NfType::Nef);
+        let dev = nextgcore_sbi::security::SbiProfile::Dev;
+        let policy = nextgcore_sbi::security::SbiSecurityPolicy::for_profile(dev);
+        let cfg = super::sbi_listener_config(cfg, dev, &policy, "").expect("dev listener");
         let server = SbiServer::on_listener(cfg, port_listener);
         server
             .start(super::nef_sbi_request_handler)
@@ -9769,6 +9775,8 @@ mod northbound_auth_tests {
             SbiRequest::get("/3gpp-device-triggering/v1/af1/transactions"),
             SbiRequest::get("/3gpp-device-triggering/v1/af1/transactions/t-1"),
             SbiRequest::delete("/3gpp-device-triggering/v1/af1/transactions/t-1"),
+            SbiRequest::post("/3gpp-ueid/v1/af1/pp"),
+            SbiRequest::delete("/3gpp-ueid/v1/af1/pp/p-1"),
             SbiRequest::post("/nnef-eventexposure/v1/notify/sub-1"),
         ]
     }
@@ -9801,7 +9809,7 @@ mod northbound_auth_tests {
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
         // A token minted for the AMF must not open the NEF.
-        let token = build_es256_token(&sk, "nrf-es256", "AMF", "3gpp-monitoring-event", "client-a");
+        let token = build_es256_token(&sk, "nrf-es256", "AMF", "nnef-eventexposure", "client-a");
         let request = SbiRequest::post("/3gpp-monitoring-event/v1/af1/subscriptions")
             .with_header("Authorization", format!("Bearer {token}"));
         let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(request))
