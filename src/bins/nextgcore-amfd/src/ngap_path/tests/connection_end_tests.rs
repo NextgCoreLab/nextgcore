@@ -456,6 +456,141 @@ async fn a_returning_subscriber_does_not_wait_for_the_whole_queue() {
     nf.stop().await.expect("stop");
 }
 
+/// A UDM that keeps the body of each PATCH and answers it with `status` and `cause`.
+async fn udm_answering_purges(
+    status: u16,
+    cause: &'static str,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+    let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SbiRequest| {
+            let sink = Arc::clone(&sink);
+            async move {
+                if req.header.method.to_string() == "PATCH" {
+                    let body = req.http.content.as_deref().unwrap_or_default();
+                    sink.lock()
+                        .expect("sink")
+                        .push(serde_json::from_str(body).expect("json"));
+                }
+                if status == 204 {
+                    return SbiResponse::no_content();
+                }
+                SbiResponse::with_status(status)
+                    .with_json_body(&serde_json::json!({ "status": status, "cause": cause }))
+                    .expect("json")
+            }
+        })
+        .await
+        .expect("stand-in starts");
+    (server, addr.port(), seen)
+}
+
+/// Each purge names the GUAMI the UE was registered with, also when the AMF would register
+/// with another one now (TS 29.503 §6.2.6.2.7, `guami` mandatory).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_names_the_registered_guami() {
+    let mut rig = rig().await;
+    let (nf, port, seen) = udm_answering_purges(204, "").await;
+    rig.server.udm_override = Some(("127.0.0.1".to_string(), port));
+    let purge = serde_json::json!({
+        "guami": { "plmnId": { "mcc": "999", "mnc": "71" }, "amfId": "fe0fc1" },
+        "purgeFlag": true,
+    });
+    for (n, how) in (0u32..).zip(["deregistration", "connection end"]) {
+        let (id, ran) = (28_520_000 + u64::from(n), 2_852_000 + n);
+        let mut s = UeNasContext::new(id, ran, ASSOC, false);
+        s.amf_ue.supi = Some(SUPI.to_string());
+        register_with_udm_uecm(
+            &mut s.amf_ue,
+            "127.0.0.1",
+            port,
+            SUPI,
+            "999",
+            "71",
+            "fe0fc1",
+        )
+        .await
+        .expect("registered");
+        let (plmn, amf_id) = own_guami(&s.amf_ue);
+        assert_ne!(Some(uecm_guami(&plmn, &amf_id)), s.amf_ue.uecm_guami);
+        rig.server.ue_auth_state.insert(id, s);
+        if how == "deregistration" {
+            // UE-originating, switch off, 3GPP access.
+            rig.server
+                .handle_deregistration_request_nas(ASSOC, id, ran, &[0x7E, 0x00, 0x45, 0x09])
+                .await
+                .expect("handled");
+        } else {
+            rig.server.forget_unregistered_ue(id);
+        }
+        for _ in 0..250 {
+            if !seen.lock().expect("seen").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let bodies = std::mem::take(&mut *seen.lock().expect("seen"));
+        assert_eq!(bodies, vec![purge.clone()], "{how}");
+    }
+    nf.stop().await.expect("stop");
+}
+
+/// INVALID_GUAMI says another AMF serves the subscriber: the purge has nothing to do. Any
+/// other refusal is a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_after_another_amf_registered_succeeds() {
+    let _rig = rig().await;
+    let guami = crate::context::UecmGuami {
+        mcc: "999".to_string(),
+        mnc: "70".to_string(),
+        amf_id: "020040".to_string(),
+    };
+    for (status, cause, ok) in [
+        (403, "INVALID_GUAMI", true),
+        (403, "MODIFICATION_NOT_ALLOWED", false),
+        (404, "INVALID_GUAMI", false),
+    ] {
+        let (nf, port, seen) = udm_answering_purges(status, cause).await;
+        let answer =
+            crate::sbi_path::call_udm_uecm_deregistration("127.0.0.1", port, SUPI, &guami).await;
+        assert_eq!(answer.is_ok(), ok, "{status} {cause}: {answer:?}");
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        nf.stop().await.expect("stop");
+    }
+}
+
+/// The SDM unsubscriptions of UEs that did not register are limited together with the purges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsubscription_takes_a_purge_permit() {
+    let mut rig = rig().await;
+    let (nf, _, seen) = peers(&mut rig, "").await;
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    rig.server.udm_purge_permits = Arc::clone(&permits);
+    let (id, ran) = (28_530_000, 2_853_000);
+    rig.server
+        .ue_auth_state
+        .insert(id, registered_at_peers(id, ran));
+    rig.server.forget_unregistered_ue(id);
+    assert_eq!(ended(&seen, 2).await, [END_AM_POLICY, END_UE_POLICY]);
+    permits.add_permits(1);
+    assert_eq!(
+        ended(&seen, 4).await,
+        [END_AM_POLICY, END_UE_POLICY, UNSUBSCRIBE, PURGE]
+    );
+    nf.stop().await.expect("stop");
+}
+
 /// The UDM registration and the admissions are the subscriber's: they stay while another
 /// record serves it. A record this AMF registered nowhere ends nothing: what it names
 /// belongs to the AMF the UE comes from.
@@ -730,6 +865,17 @@ async fn the_limit_holds_after_a_service_reject() {
     assert_eq!(rig.server.ue_auth_state.snapshot_ids(), vec![oldest]);
     uplink(&mut rig.server, refused, ran, &as_itself(40)).await;
     assert_eq!(rig.server.ue_auth_state.snapshot_ids(), vec![refused]);
+
+    // An emergency registration takes nobody's place here either.
+    let service = super::handler_tests::service_request(None);
+    let (calling, ran) = rig.connect(ASSOC, 242, service).await;
+    let mut emergency = as_itself(42);
+    emergency[3] = 0x70 | crate::gmm_build::registration_type::EMERGENCY;
+    uplink(&mut rig.server, calling, ran, &emergency).await;
+    assert_eq!(
+        rig.server.ue_auth_state.snapshot_ids(),
+        vec![refused, calling]
+    );
 }
 
 /// Emergency registrations have a limit of their own. The oldest without an authenticated

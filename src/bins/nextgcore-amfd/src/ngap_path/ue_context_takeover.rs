@@ -63,6 +63,8 @@ pub(crate) struct TakeoverUecmAnswer {
     pub(crate) supi: String,
     /// The `deregCallbackUri` token registered, kept only if the UDM accepted it (#753).
     pub(crate) token: String,
+    /// The GUAMI registered, kept with the token.
+    pub(crate) guami: crate::context::UecmGuami,
     pub(crate) accepted: bool,
     /// #1210: the SDM subscription this AMF made after the registration, if the UDM
     /// accepted it. #1748: with the token its `callbackReference` ends in, the UE's
@@ -439,6 +441,11 @@ impl NgapServer {
                 TakeoverUecmAnswer {
                     supi: uecm_supi,
                     token,
+                    guami: crate::context::UecmGuami {
+                        mcc: uecm_mcc,
+                        mnc: uecm_mnc,
+                        amf_id: uecm_amf_id,
+                    },
                     accepted: result.is_ok(),
                     sdm_subscription,
                 },
@@ -797,6 +804,7 @@ impl NgapServer {
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
+                s.amf_ue.uecm_guami = Some(answer.guami.clone());
                 // #1210: this AMF's own SDM subscription replaces the old AMF's.
                 // #1748: and its token replaces the old one, so a notification on the
                 // old subscription's URI is refused from now on.

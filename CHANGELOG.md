@@ -393,6 +393,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **amfd undoes a registration that does not complete.** The UDM registration, the SDM subscription,
   the policy associations, the NSACF admissions and the SMF sessions made for it are ended when the
   UE's record is dropped.
+- **amfd names the GUAMI it registered with when it ends a UDM registration** (`guami`, mandatory in
+  TS 29.503 §6.2.6.2.7). An answer 403 `INVALID_GUAMI` means another AMF serves the subscriber, so
+  there is nothing to end.
+- **amfd accepts an emergency REGISTRATION REQUEST on an NG connection that has no NAS context**, as
+  it does an initial one, for example after a SERVICE REJECT.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2

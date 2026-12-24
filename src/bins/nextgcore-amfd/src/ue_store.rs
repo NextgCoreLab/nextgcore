@@ -235,6 +235,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
             .filter(|ue| !ue.is_provisional() && ue.amf_ue().uecm_dereg_token.is_some())?;
         let before = ue.clone();
         ue.amf_ue_mut().uecm_dereg_token = None;
+        ue.amf_ue_mut().uecm_guami = None;
         let supi = &before.amf_ue().supi;
         let last = !guard.ues.values().any(|ue| {
             !ue.is_provisional()

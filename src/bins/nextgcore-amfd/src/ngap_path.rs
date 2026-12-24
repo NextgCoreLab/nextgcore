@@ -5150,13 +5150,16 @@ impl NgapServer {
                     match fresh_context_for_initial_registration(association_id, &ul_nas) {
                         Some(state) => {
                             log::info!(
-                                "UE {}: initial Registration Request on an NG connection with \
+                                "UE {}: Registration Request on an NG connection with \
                                  no NAS context; creating one (TS 24.501 §5.5.1.2)",
                                 ul_nas.amf_ue_ngap_id
                             );
                             self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
-                            self.make_room_for_unauthenticated_ue(ul_nas.amf_ue_ngap_id)
-                                .await;
+                            // An emergency registration takes nobody's place.
+                            if !asks_for_emergency_registration(&ul_nas.nas_pdu) {
+                                self.make_room_for_unauthenticated_ue(ul_nas.amf_ue_ngap_id)
+                                    .await;
+                            }
                         }
                         // Not (yet) an initial registration: the connection keeps its
                         // allocation for the one that follows.
@@ -8052,34 +8055,12 @@ impl NgapServer {
         let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&state.amf_ue.nr_tai.plmn_id);
 
         // GUAMI of this AMF (for UECM registration)
-        let (guami_plmn, amf_region, amf_set, amf_pointer) = {
-            let ctx_arc = crate::context::amf_self();
-            // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
-            // which cannot poison, so bailing here would be a new failure mode
-            // rather than a preserved one (#363).
-            let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-            match ctx.served_guami.first() {
-                Some(g) => (
-                    g.plmn_id.clone(),
-                    g.amf_id.region,
-                    g.amf_id.set,
-                    g.amf_id.pointer,
-                ),
-                None => (state.amf_ue.nr_tai.plmn_id.clone(), 2, 1, 0),
-            }
-        };
-        // #92: through the SHARED packer, not a local `format!`. The PCF matches this
-        // `amfId` against the `amfInfo.guamiList` this AMF registered with the NRF, so
-        // two independent renderings of one AMF ID would never match and GUAMI-based
-        // targeting would fall back to the first discovered AMF on every delivery — the
-        // defect #92 is about, restored by a copy-paste that no test would catch. There
-        // were TWO copies of this packing here, which is the argument by itself.
-        let amf_id_hex = crate::sbi_path::amf_id_hex(&crate::context::AmfId {
-            region: amf_region,
-            set: amf_set,
-            pointer: amf_pointer,
-        });
-        let (guami_mcc, guami_mnc) = plmn_mcc_mnc_strings(&guami_plmn);
+        let (guami_plmn, own_amf_id) = own_guami(&state.amf_ue);
+        let crate::context::UecmGuami {
+            mcc: guami_mcc,
+            mnc: guami_mnc,
+            amf_id: amf_id_hex,
+        } = uecm_guami(&guami_plmn, &own_amf_id);
 
         let (udm_host, udm_port) = match self.pinned_udm() {
             Some(udm) => udm,
@@ -8338,9 +8319,9 @@ impl NgapServer {
         // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)
         state.amf_ue.generate_new_guti();
         state.amf_ue.next_guti.plmn_id = guami_plmn;
-        state.amf_ue.next_guti.amf_region_id = amf_region;
-        state.amf_ue.next_guti.amf_set_id = amf_set;
-        state.amf_ue.next_guti.amf_pointer = amf_pointer;
+        state.amf_ue.next_guti.amf_region_id = own_amf_id.region;
+        state.amf_ue.next_guti.amf_set_id = own_amf_id.set;
+        state.amf_ue.next_guti.amf_pointer = own_amf_id.pointer;
 
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
@@ -12335,13 +12316,12 @@ impl NgapServer {
         // Purge the AMF registration at UDM
         if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
             if let Some(supi) = state.amf_ue.supi.clone() {
-                let (udm_host, udm_port) = crate::sbi_path::resolve_nf_endpoint_async(
-                    crate::sbi_path::SbiServiceType::NudmUecm,
+                let (udm_host, udm_port) = udm_or_selected(self.pinned_udm()).await;
+                let guami = registered_uecm_guami(&state.amf_ue);
+                if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(
+                    &udm_host, udm_port, &supi, &guami,
                 )
                 .await
-                .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
-                if let Err(e) =
-                    crate::sbi_path::call_udm_uecm_deregistration(&udm_host, udm_port, &supi).await
                 {
                     log::warn!("[{supi}] UDM purge on deregistration failed: {e}");
                 }
@@ -18533,7 +18513,10 @@ impl NgapServer {
         if let Some(subscription) = state.sdm_subscription_id {
             let udm = state.sdm_subscription_udm.or_else(|| self.pinned_udm());
             let supi = supi.clone();
+            // As many at once as purges, together with them.
+            let permits = Arc::clone(&self.udm_purge_permits);
             tokio::spawn(async move {
+                let _permit = permits.acquire_owned().await;
                 let (host, port) = udm_or_selected(udm).await;
                 if let Err(e) =
                     crate::sbi_path::call_udm_sdm_unsubscribe(&host, port, &supi, &subscription)
@@ -18545,7 +18528,7 @@ impl NgapServer {
         }
         if last {
             self.count_out_at_nsacf(amf_ue_ngap_id);
-            self.spawn_udm_purge(supi);
+            self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue));
         }
         true
     }
@@ -18557,7 +18540,7 @@ impl NgapServer {
     /// longer than the UE's T3510 (15 s, TS 24.501 §10.2). It is not left out, although the
     /// new registration replaces the old one at the UDM: the new one can still fail before
     /// that, and the old one would then stay.
-    fn spawn_udm_purge(&mut self, supi: String) {
+    fn spawn_udm_purge(&mut self, supi: String, guami: crate::context::UecmGuami) {
         let (running, done) = tokio::sync::watch::channel(());
         let earlier = self.udm_purges.remove(&supi);
         let waited = earlier.as_ref().is_some_and(|p| p.waited);
@@ -18590,7 +18573,8 @@ impl NgapServer {
                 } => permit,
             };
             let (host, port) = udm_or_selected(udm).await;
-            if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(&host, port, &supi).await
+            if let Err(e) =
+                crate::sbi_path::call_udm_uecm_deregistration(&host, port, &supi, &guami).await
             {
                 log::warn!("[{supi}] UDM purge for a registration that ended failed: {e}");
             }
@@ -25101,6 +25085,45 @@ fn amf_instance_id() -> String {
     nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf).to_string()
 }
 
+/// The GUAMI this AMF serves `amf_ue` under.
+fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
+    let ctx_arc = crate::context::amf_self();
+    // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`, which cannot
+    // poison, so bailing here would be a new failure mode rather than a preserved one
+    // (#363).
+    let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
+    match ctx.served_guami.first() {
+        Some(g) => (g.plmn_id.clone(), g.amf_id.clone()),
+        None => (
+            amf_ue.nr_tai.plmn_id.clone(),
+            crate::context::AmfId {
+                region: 2,
+                set: 1,
+                pointer: 0,
+            },
+        ),
+    }
+}
+
+/// A GUAMI as the UDM is given it.
+fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::UecmGuami {
+    let (mcc, mnc) = plmn_mcc_mnc_strings(plmn);
+    // #92: through the shared packer. The PCF matches this `amfId` against the
+    // `amfInfo.guamiList` this AMF registered with the NRF, so two renderings of one AMF ID
+    // would never match.
+    let amf_id = crate::sbi_path::amf_id_hex(amf_id);
+    crate::context::UecmGuami { mcc, mnc, amf_id }
+}
+
+/// The GUAMI of `amf_ue`'s registration at the UDM. A record written before it was kept has
+/// none, and was registered with this AMF's own.
+fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
+    amf_ue.uecm_guami.clone().unwrap_or_else(|| {
+        let (plmn, amf_id) = own_guami(amf_ue);
+        uecm_guami(&plmn, &amf_id)
+    })
+}
+
 /// Nudm_UECM_Registration (amf-3gpp-access) for `amf_ue` under this AMF's
 /// `nfInstanceId` (#753), with a fresh `deregCallbackUri` token.
 ///
@@ -25132,6 +25155,11 @@ async fn register_with_udm_uecm(
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
+    amf_ue.uecm_guami = Some(crate::context::UecmGuami {
+        mcc: guami_mcc.to_string(),
+        mnc: guami_mnc.to_string(),
+        amf_id: amf_id_hex.to_string(),
+    });
     Ok(())
 }
 
@@ -26934,8 +26962,8 @@ fn asks_for_emergency_registration(nas: &[u8]) -> bool {
         .is_some_and(|o| o & 0x07 == crate::gmm_build::registration_type::EMERGENCY)
 }
 
-/// The NAS context an Uplink-NAS-borne PLAIN initial REGISTRATION REQUEST gets
-/// when its NG connection has none (#675), or `None` for anything else. Mirrors the
+/// The NAS context an Uplink-NAS-borne PLAIN REGISTRATION REQUEST for an initial or an
+/// emergency registration gets when its NG connection has none (#675), or `None` for anything else. Mirrors the
 /// Initial UE Message path: location from the message's mandatory User Location
 /// Information, 3GPP access, a fresh security canary.
 fn fresh_context_for_initial_registration(
@@ -26947,7 +26975,8 @@ fn fresh_context_for_initial_registration(
         && nas[0] == 0x7E
         && nas[1] == security_header::PLAIN_NAS_MESSAGE
         && nas[2] == message_type::REGISTRATION_REQUEST
-        && nas[3] & 0x07 == crate::gmm_build::registration_type::INITIAL;
+        && (nas[3] & 0x07 == crate::gmm_build::registration_type::INITIAL
+            || asks_for_emergency_registration(nas));
     if !is_plain_initial_registration {
         return None;
     }

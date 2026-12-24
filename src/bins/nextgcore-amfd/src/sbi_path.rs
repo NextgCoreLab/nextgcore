@@ -5723,22 +5723,36 @@ async fn nsacf_ue_decrease_on(
     }
 }
 
-/// Nudm_UECM_DeregistrationNotification cleanup: PATCH purge on deregistration
-/// (TS 29.503 5.3.2.4: AMF sets purgeFlag when the UE deregisters).
+/// Nudm_UECM_Deregistration: PATCH purge when the UE deregisters (TS 29.503 §5.3.2.4),
+/// with `guami`, the one this AMF registered with. When another AMF has registered for the
+/// subscriber since, the UDM answers INVALID_GUAMI: there is nothing of this AMF to end.
 pub async fn call_udm_uecm_deregistration(
     udm_host: &str,
     udm_port: u16,
     supi: &str,
+    guami: &crate::context::UecmGuami,
 ) -> SbiResult<()> {
     let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
 
-    let body = serde_json::json!({ "purgeFlag": true });
+    let body = serde_json::json!({
+        "guami": {
+            "plmnId": { "mcc": guami.mcc, "mnc": guami.mnc },
+            "amfId": guami.amf_id,
+        },
+        "purgeFlag": true,
+    });
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
     let response = client
         .patch_json(&path, &body)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("UECM deregistration failed: {e}")))?;
 
+    if response.status == 403
+        && problem_cause(response.http.content.as_deref()).as_deref() == Some("INVALID_GUAMI")
+    {
+        log::info!("[{supi}] Nudm_UECM amf-3gpp-access: another AMF is registered, none purged");
+        return Ok(());
+    }
     if !response.is_success() {
         return Err(status_failure("UECM deregistration", &response));
     }
@@ -9195,7 +9209,12 @@ mod body_cap_tests {
         })
         .await;
         assert_capped_at("UECM deregistration", &len, cap, || async {
-            s(call_udm_uecm_deregistration("127.0.0.1", port, "imsi-1674").await)
+            let guami = crate::context::UecmGuami {
+                mcc: "001".to_string(),
+                mnc: "01".to_string(),
+                amf_id: "020040".to_string(),
+            };
+            s(call_udm_uecm_deregistration("127.0.0.1", port, "imsi-1674", &guami).await)
         })
         .await;
         server.stop().await.expect("stop");
