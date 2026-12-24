@@ -154,7 +154,14 @@ fn connected(now: Instant) -> [Association; 2] {
                 None => {}
             }
         }
-        for p in server.iter_mut().flat_map(|s| drain(s, now)) {
+        let mut to_client: Vec<Bytes> = vec![];
+        while let Some(t) = server_ep.poll_transmit() {
+            if let Payload::RawEncode(packets) = t.payload {
+                to_client.extend(packets);
+            }
+        }
+        to_client.extend(server.iter_mut().flat_map(|s| drain(s, now)));
+        for p in to_client {
             if let Some((_, DatagramEvent::AssociationEvent(e))) =
                 client_ep.handle(now, addr, None, None, p)
             {

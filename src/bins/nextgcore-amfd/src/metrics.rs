@@ -758,6 +758,13 @@ fn registration_type_label(v: usize) -> &'static str {
 static GNB_ASSOCIATIONS: AtomicUsize = AtomicUsize::new(0);
 static GNB_SETUP: AtomicUsize = AtomicUsize::new(0);
 
+static REFUSED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Publish how many SCTP handshakes the association limit has refused so far (#2674).
+pub fn set_refused_handshakes(n: u64) {
+    REFUSED_HANDSHAKES.store(n, Ordering::Relaxed);
+}
+
 /// Publish the gNB census: NG associations, and those whose NG Setup succeeded.
 pub fn set_gnb_census(associations: usize, ng_setup: usize) {
     GNB_ASSOCIATIONS.store(associations, Ordering::Relaxed);
@@ -943,6 +950,14 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
             "amf_ngap_failures_total{{direction=\"{dir}\",procedure=\"{name}\"}} {n}"
         );
     }
+
+    write_metric(
+        out,
+        "amf_sctp_handshakes_refused_total",
+        "counter",
+        "SCTP handshakes refused because amf.ngap.sctp.max_associations is reached",
+        REFUSED_HANDSHAKES.load(Ordering::Relaxed) as i64,
+    );
 
     // Named here, not through `GlobalMetric::name()`: these four are the only
     // `GlobalMetric` counters anything increments, and the CI series check reads

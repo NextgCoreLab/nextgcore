@@ -146,7 +146,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 - **Empty security lists:** if `security` is omitted, the integrity/ciphering preference lists in the AMF context stay empty; supply explicit orders (as in the example) for deterministic algorithm selection.
 - **Multiple NRF entries** in `sbi.client.nrf` are parsed but only the first is used — additional entries are currently inert.
 - `amf.ngap.server[0]` and `amf.sbi.server[0]` are the NGAP and SBI listen addresses (#1311). `--ngap-addr` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` override them; with neither, loopback (#1308). There is no `amf.metrics.server` (#1312); the metrics endpoint is `NEXTGCORE_METRICS_BIND`:`AMF_METRICS_PORT`.
-- `amf.ngap.sctp` sets when the `userspace` SCTP backend gives up a gNB that stopped answering (#2673). Every key is optional, and an unknown key or a value that cannot work (0, over an hour, `rto_max_ms` below `rto_min_ms`, `rto_initial_ms` outside them) stops the start.
+- `amf.ngap.sctp` sets when the `userspace` SCTP backend gives up a gNB that stopped answering (#2673), and how many associations it holds (#2674). Every key is optional, and an unknown key or a value that cannot work (0, over an hour, `rto_max_ms` below `rto_min_ms`, `rto_initial_ms` outside them) stops the start.
 
   | Key | Default | RFC 9260 §16 | Meaning |
   |-----|---------|--------------|---------|
@@ -155,6 +155,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
   | `rto_min_ms` | `1000` | 1 s | Lower limit of the timeout. |
   | `rto_max_ms` | `5000` | 60 s | Upper limit; the timeout doubles with each retransmission up to it. |
   | `max_retransmissions` | `5` | 10 | Unanswered retransmissions and HEARTBEATs in a row after which the association is lost. |
+  | `max_associations` | `1024` | - | Associations held at once. The handshake of one more is refused with an ABORT ("Out of Resource") and counted in `amf_sctp_handshakes_refused_total`. A gNB that restarted and connects from the same address and port takes the place it had. From another one it takes the place of the association with the most unanswered probes in a row, if there is one with at least 2, about 20 s after its gNB went silent. |
 
   The first, fourth and fifth differ from the RFC because its values take minutes to notice a dead gNB, and until then the AMF pages through it and keeps its UEs connected. `rto_initial_ms` is what this backend always used. An association here has one path, and its limit should not be above that path's own, which is 5 (§8.2). On a slow or lossy backhaul raise `rto_max_ms` and `max_retransmissions`. The `kernel` backend ignores this section, with a warning, and follows the host: `net.sctp.hb_interval`, `rto_initial`, `rto_min`, `rto_max`, `association_max_retrans`.
 

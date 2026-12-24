@@ -66,3 +66,29 @@ For every user of the crate:
 
 `src/malformed_test.rs` has the tests. Of what the crate sends,
 only the gap blocks of a SACK change, when the TSN wraps around between them.
+
+## Fifth patch: stateless handshake (nextgcore #2674)
+
+- The endpoint answers an INIT itself, with an INIT ACK, and keeps nothing (RFC 9260 section
+  5.1.3). Upstream made an `Association` for each INIT and gave an INIT to a live association
+  whose local tag equalled its Initiate Tag. The packets to send come from
+  `Endpoint::poll_transmit()`, which the owner must call after each `Endpoint::handle()`.
+- `src/endpoint/cookie.rs` is the State Cookie: what the association needs, the time, and an
+  HMAC-SHA-256 over both and the peer's address. The key is random and changes hourly. A cookie
+  is valid for 60 s; an older one is answered with a "Stale Cookie" ERROR.
+- `DatagramEvent::NewAssociation` comes with the COOKIE ECHO. The association is established
+  then, and the DATA in the same packet is delivered.
+- A repeated COOKIE ECHO of a live association gets a COOKIE ACK again (section 5.2.4 D). A
+  peer that restarted gets a new association whose `replaces()` names its old one: the owner
+  closes that first (A). A late cookie is dropped (C). Case B needs both sides to connect to
+  each other from the same ports and is not handled. For a restart in SHUTDOWN-ACK-SENT the
+  RFC has the endpoint repeat its SHUTDOWN ACK; here the new association is set up.
+- `ServerConfig::with_concurrent_associations` is enforced at the COOKIE ECHO, with an ABORT,
+  "Out of Resource". `Endpoint::num_refused()` counts them. Upstream never read the setting. Its
+  default is still 100,000. At the limit the association that the owner named with
+  `Endpoint::set_yielding()` ends for the new one, whose `replaces()` names it;
+  `Association::num_unanswered()` tells the owner which peers are silent.
+- New dependencies: `hmac` and `sha2`, which nextgcore uses already.
+
+`src/endpoint/handshake_test.rs` has the tests. Upstream's `test_assoc_handle_init` is replaced
+by `an_accepted_association_has_what_the_cookie_says`.

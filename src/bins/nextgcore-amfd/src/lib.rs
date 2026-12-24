@@ -593,8 +593,9 @@ struct NgapYaml {
     sctp: Option<NgapSctpYaml>,
 }
 
-/// `amf.ngap.sctp` (#2673): when the userspace SCTP backend gives up a gNB that stopped
-/// answering. A key left out keeps its default; an unknown one is a mistake.
+/// `amf.ngap.sctp`: when the userspace SCTP backend gives up a gNB that stopped answering
+/// (#2673), and how many associations it holds (#2674). A key left out keeps its default; an
+/// unknown one is a mistake.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NgapSctpYaml {
@@ -603,11 +604,13 @@ struct NgapSctpYaml {
     rto_min_ms: Option<u64>,
     rto_max_ms: Option<u64>,
     max_retransmissions: Option<usize>,
+    max_associations: Option<u32>,
 }
 
 impl NgapSctpYaml {
-    fn resolve(&self) -> std::result::Result<nextgcore_sctp::FailureDetection, String> {
-        let mut detection = nextgcore_sctp::FailureDetection::default();
+    fn resolve(&self) -> std::result::Result<ngap_path::NgapSctpConfig, String> {
+        let mut config = ngap_path::NgapSctpConfig::default();
+        let detection = &mut config.failure_detection;
         for (value, field) in [
             (
                 self.heartbeat_interval_ms,
@@ -627,7 +630,13 @@ impl NgapSctpYaml {
         detection
             .check()
             .map_err(|why| format!("amf.ngap.sctp: {why}"))?;
-        Ok(detection)
+        if let Some(max) = self.max_associations {
+            if max == 0 {
+                return Err("amf.ngap.sctp: max_associations must be at least 1".to_string());
+            }
+            config.max_associations = max;
+        }
+        Ok(config)
     }
 }
 
@@ -725,8 +734,8 @@ pub struct AmfApp {
     ngap_event_rx: Option<mpsc::Receiver<event::AmfEvent>>,
     /// The listen addresses the config file names, read with the rest of it.
     config_listen: ConfigListen,
-    /// `amf.ngap.sctp` (#2673); `None` when the file does not have it.
-    ngap_sctp: Option<nextgcore_sctp::FailureDetection>,
+    /// `amf.ngap.sctp`; `None` when the file does not have it.
+    ngap_sctp: Option<ngap_path::NgapSctpConfig>,
     /// The SBI bind and advertised host (#1322), resolved in `init`.
     sbi: nextgcore_core::sockaddr::SbiEndpoint,
 }
@@ -1309,14 +1318,14 @@ impl AmfApp {
         if self.ngap_sctp.is_some() && sctp_backend == ngap_path::SctpBackend::Kernel {
             log::warn!(
                 "amf.ngap.sctp applies to the userspace SCTP backend only; the kernel one \
-                 follows the host's net.sctp settings"
+                 follows the host's net.sctp settings and has no association limit"
             );
         }
-        let detection = self.ngap_sctp.unwrap_or_default();
+        let sctp = self.ngap_sctp.unwrap_or_default();
         if sctp_backend == ngap_path::SctpBackend::Userspace {
-            log::info!("N2 failure detection: {detection:?}");
+            log::info!("N2 SCTP: {sctp:?}");
         }
-        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, detection, event_tx).await?;
+        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, sctp, event_tx).await?;
 
         log::info!("NGAP server initialized on {ngap_addr}");
         Ok(())
@@ -2074,28 +2083,29 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .and_then(|y| y.resolve())
         };
-        assert_eq!(
-            resolve("{}").unwrap(),
-            nextgcore_sctp::FailureDetection::default()
-        );
+        assert_eq!(resolve("{}").unwrap(), ngap_path::NgapSctpConfig::default());
         assert_eq!(
             resolve(
                 "{heartbeat_interval_ms: 30000, rto_initial_ms: 2000, rto_min_ms: 1500, \
-                 rto_max_ms: 60000, max_retransmissions: 10}"
+                 rto_max_ms: 60000, max_retransmissions: 10, max_associations: 64}"
             )
             .unwrap(),
-            nextgcore_sctp::FailureDetection {
-                heartbeat_interval: ms(30_000),
-                rto_initial: ms(2_000),
-                rto_min: ms(1_500),
-                rto_max: ms(60_000),
-                max_retransmissions: 10,
+            ngap_path::NgapSctpConfig {
+                failure_detection: nextgcore_sctp::FailureDetection {
+                    heartbeat_interval: ms(30_000),
+                    rto_initial: ms(2_000),
+                    rto_min: ms(1_500),
+                    rto_max: ms(60_000),
+                    max_retransmissions: 10,
+                },
+                max_associations: 64,
             }
         );
         for bad in [
             "{heartbeat_interval_ms: 0}",
             "{rto_min_ms: 0}",
             "{max_retransmissions: 0}",
+            "{max_associations: 0}",
             "{rto_max_ms: 900}",
             "{heartbeat_ms: 5000}",
             "{heartbeat_interval_ms: 5s}",

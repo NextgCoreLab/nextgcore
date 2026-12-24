@@ -2,6 +2,7 @@
 //! (RFC 9260 §8.1, §8.3). Time is passed in, so nothing here waits.
 use super::*;
 use crate::packet::PartialDecode;
+use crate::{DatagramEvent, Endpoint, EndpointConfig};
 
 const INTERVAL_MS: u64 = 5_000;
 const RTO_MS: u64 = 1_000;
@@ -16,17 +17,28 @@ fn pair(now: Instant) -> (Association, Association) {
         .with_max_association_retransmits(Some(MAX_RETRANS))
         .with_rto_initial_ms(RTO_MS)
         .with_rto_max_ms(RTO_MAX_MS);
-    let new = |config, tag| {
-        let addr = SocketAddr::from_str("192.0.2.1:5000").unwrap();
-        Association::new(None, Arc::new(config), 1200, tag, addr, None, now)
-    };
-    let mut a = new(watching, 0xA);
-    let mut b = new(TransportConfig::default(), 0xB);
-    // `b` answers: it is the side that got no INIT of its own out.
-    b.set_state(AssociationState::Closed);
-    b.close_all_timers();
-    b.control_queue.clear();
-    b.stored_init = None;
+    let addr = SocketAddr::from_str("192.0.2.1:5000").unwrap();
+    let mut a = Association::new(None, Arc::new(watching), 1200, 0xA, addr, None, now);
+    let mut server = Endpoint::new(
+        Arc::new(EndpointConfig::new()),
+        Some(Arc::new(ServerConfig::new())),
+    );
+    let mut b = None;
+    while b.is_none() {
+        for p in sent(&mut a, now) {
+            if let Some((_, DatagramEvent::NewAssociation(new))) =
+                server.handle(now, addr, None, None, p)
+            {
+                b = Some(new);
+            }
+        }
+        while let Some(t) = server.poll_transmit() {
+            if let Payload::RawEncode(packets) = t.payload {
+                packets.iter().for_each(|p| deliver(&mut a, p, now));
+            }
+        }
+    }
+    let mut b = b.unwrap();
     exchange(&mut a, &mut b, now);
     assert_eq!(a.state(), AssociationState::Established);
     assert_eq!(b.state(), AssociationState::Established);
@@ -122,8 +134,12 @@ fn a_silent_peer_of_an_idle_association_is_given_up_in_bounded_time() {
     let (mut a, _b) = pair(start);
     let mut heartbeats = 0;
     let mut at = start;
+    let mut two_unanswered = None;
     while !a.is_closed() {
         at = next_timer(&mut a);
+        if a.num_unanswered() == 2 {
+            two_unanswered.get_or_insert(at - start);
+        }
         heartbeats += count(&sent(&mut a, at), 4);
         assert!(heartbeats <= MAX_RETRANS + 1, "never given up");
     }
@@ -133,6 +149,9 @@ fn a_silent_peer_of_an_idle_association_is_given_up_in_bounded_time() {
     let took = (at - start).as_millis() as u64;
     assert!((46_500..=69_600).contains(&took), "{took} ms");
     assert!(a.poll_timeout().is_none(), "no timer is left");
+    // Three waits and RTOs of 1, 1 and 2 s. From then on it can end for a new peer (#2674).
+    let took = two_unanswered.unwrap().as_millis() as u64;
+    assert!((17_000..=21_000).contains(&took), "{took} ms");
 }
 
 /// Single losses do not add up: the limit is on HEARTBEATs in a row without an answer.

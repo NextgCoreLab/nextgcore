@@ -84,7 +84,17 @@ pub struct SctpServerConfig {
     /// When a peer that stopped answering is given up. The userspace backend applies it;
     /// the kernel backend uses the host's `net.sctp` settings.
     pub failure_detection: FailureDetection,
+    /// How many associations the userspace backend holds at once (#2674). The handshake of
+    /// one more is answered with an ABORT, "Out of Resource".
+    pub max_associations: u32,
 }
+
+/// The default of [`SctpServerConfig::max_associations`].
+pub const DEFAULT_MAX_ASSOCIATIONS: u32 = 1024;
+
+/// Unanswered probes in a row after which an association ends for a new one at the limit.
+/// One can be a lost packet.
+const YIELDS_AFTER: usize = 2;
 
 /// How the userspace backend finds out that a peer is gone (RFC 9260 §8.1, §8.3): it
 /// repeats DATA, and on an idle association sends a HEARTBEAT, and gives the peer up after
@@ -171,6 +181,7 @@ impl Default for SctpServerConfig {
             receive_buffer_size: 262144,
             ppid: crate::NGAP_PPID,
             failure_detection: FailureDetection::default(),
+            max_associations: DEFAULT_MAX_ASSOCIATIONS,
         }
     }
 }
@@ -259,6 +270,11 @@ impl SctpServer {
     pub async fn bind(addr: SocketAddr, config: SctpServerConfig) -> Result<Self> {
         let detection = config.failure_detection;
         detection.check().map_err(ServerError::Config)?;
+        if config.max_associations == 0 {
+            return Err(ServerError::Config(
+                "the SCTP association limit must be at least 1".to_string(),
+            ));
+        }
         let socket = UdpSocket::bind(addr).await?;
         let local_addr = socket.local_addr()?;
 
@@ -282,7 +298,8 @@ impl SctpServer {
             .with_rto_min_ms(millis(detection.rto_min))
             .with_rto_max_ms(millis(detection.rto_max));
 
-        let mut server_config = ServerConfig::new();
+        let mut server_config =
+            ServerConfig::new().with_concurrent_associations(config.max_associations);
         server_config.transport = Arc::new(transport_config);
 
         let endpoint = Endpoint::new(Arc::new(endpoint_config), Some(Arc::new(server_config)));
@@ -328,6 +345,11 @@ impl SctpServer {
     /// [`Self::num_associations`], or state has leaked (#2673).
     pub fn num_endpoint_associations(&self) -> usize {
         self.endpoint.num_associations()
+    }
+
+    /// Handshakes refused because [`SctpServerConfig::max_associations`] is reached (#2674).
+    pub fn refused_handshakes(&self) -> u64 {
+        self.endpoint.num_refused()
     }
 
     /// Number the next associations from `first`. For tests that share process-wide state
@@ -424,9 +446,22 @@ impl SctpServer {
         let now = Instant::now();
 
         let raw = data.clone();
+        let refused = self.endpoint.num_refused();
+        // Chunk type 10 is COOKIE ECHO; the endpoint checks the packet.
+        if self.associations.len() >= self.config.max_associations as usize
+            && raw.get(12) == Some(&10)
+        {
+            let silent = self.most_silent();
+            self.endpoint.set_yielding(silent);
+        }
         match self.endpoint.handle(now, from, None, None, data) {
             None => self.answer_out_of_the_blue(from, &raw).await,
             Some((handle, DatagramEvent::NewAssociation(association))) => {
+                // The association it replaces ends before the new one is reported, so that
+                // the owner never sees two of a peer that restarted (#2674).
+                if let Some(old) = association.replaces() {
+                    self.end_replaced(old, from);
+                }
                 self.handle_new_association(handle, association, from);
                 self.service(handle, now);
             }
@@ -438,7 +473,55 @@ impl SctpServer {
             }
         }
 
+        let refused_now = self.endpoint.num_refused();
+        // Logged at 1, 2, 4, 8, ... refusals.
+        if refused_now > refused && refused_now.is_power_of_two() {
+            warn!(
+                "SCTP association limit ({}) reached: {refused_now} handshake(s) refused so \
+                 far, the latest from {from}",
+                self.config.max_associations
+            );
+        }
+
         self.process_timeouts().await;
+    }
+
+    /// The association whose peer has left the most probes in a row unanswered, at least
+    /// [`YIELDS_AFTER`]. At the limit it ends for a peer that is there: a gNB that comes back
+    /// from another address after a crash must not wait until its old association is given up.
+    fn most_silent(&self) -> Option<AssociationHandle> {
+        self.associations
+            .iter()
+            .map(|(handle, m)| (m.association.num_unanswered(), *handle))
+            .filter(|(unanswered, _)| *unanswered >= YIELDS_AFTER)
+            .max_by_key(|(unanswered, _)| *unanswered)
+            .map(|(_, handle)| handle)
+    }
+
+    /// End the association that the one from `from` takes the place of: the peer restarted
+    /// (RFC 9260 §5.2.4 A), or the limit is reached. Nothing is sent: the peer does not know
+    /// it any more, or does not answer.
+    fn end_replaced(&mut self, old: AssociationHandle, from: SocketAddr) {
+        let Some(managed) = self.associations.get_mut(&old) else {
+            return;
+        };
+        if let Err(e) = managed.association.close() {
+            debug!("Closing the replaced association {old:?}: {e}");
+        }
+        let restarted = managed.remote_addr == from;
+        if let Some(association_id) = self.release_if_ended(old) {
+            let reason = if restarted {
+                "restarted by the peer"
+            } else {
+                "not answering, and the association limit is reached"
+            }
+            .to_string();
+            warn!("SCTP association {association_id} lost: {reason}");
+            self.emit(ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            });
+        }
     }
 
     /// #1142, RFC 9260 §8.4: a packet no association claims. A peer still talking on an
