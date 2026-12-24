@@ -270,8 +270,7 @@ print(int(sys.argv[2]) - calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%dT%H
     wait_for $((D445D_DEADLINE_MS / 1000 + 30)) af_has "round=$((hold + 1)) done " || bad "round $((hold + 1)) did not end"
     pkts="$(d445d_af iptables -w 5 -nvxL FORWARD 2>/dev/null \
       | awk -v ue="${ue3}" '$3 == "DROP" && $6 == "fl-up" && $7 == "ogstun" && $9 == ue {print $1; exit}')"
-    echo "packets=${pkts:-0}" >>"${S}/dl-block.txt"
-    d445d_unblock || bad "the rule on ue3 could not be deleted"
+    echo "packets=${pkts:-0}" >>"${S}/dl-block.txt"   # the rule itself goes with d445d_cleanup
   else
     wait_for 240 af_has 'all arms done' || bad "the AF did not finish within 240 s"
   fi

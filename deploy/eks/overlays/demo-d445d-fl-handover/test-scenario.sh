@@ -222,6 +222,8 @@ expect "handover: the checks of handover, and the run passes" t '[[ ${RC} == 0 &
 expect "handover: the capture starts before the AF and ue3" t 'before "tcpdump -Z root" "start.tmp" && before "start.tmp" "scale deploy/ue-3"'
 expect "handover: the release comes after the handover, then ue3 leaves" t \
   'before "logs deploy/amf" "fl-release 4" && before "fl-release 4" nr-ue-deregister && ! called iptables'
+expect "handover: whole packets, on the interface of the route to gnb-east" t \
+  'called "ip -4 route get .* -i \"[$]dev\" .* -s 0 .* _ 10[.]128[.]1[.]2$" && ! called "tcpdump.*-i any"'
 expect "handover: tcpdump is stopped with SIGINT before the copy" t 'before "kill -INT" "cat /tmp/d445a/n3.pcap" && [[ "$(cat "${S}/n3.pcap")" == pcap ]] && grep -q "0 packets dropped by kernel" "${OUTPUT}"'
 expect "handover: ten rounds, no pause, the AF's own holds gone" t '[[ "$(af)" == "10 0 90000 t8-exclusion" ]] && [[ "$(cat "${F}/start")" == nr-fl-server ]]'
 expect "handover: the addresses and the demo's series are kept" t \
