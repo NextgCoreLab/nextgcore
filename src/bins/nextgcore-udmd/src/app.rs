@@ -1100,9 +1100,8 @@ async fn route_nudm_sdm(
         ("sdm-subscriptions", subscription_id, "DELETE") if !subscription_id.is_empty() => {
             handle_sdm_unsubscribe(supi, subscription_id, request).await
         }
-        // udmd-12: SDM subscription modification PATCH is not implemented.
         ("sdm-subscriptions", subscription_id, "PATCH") if !subscription_id.is_empty() => {
-            send_not_implemented("sdm-subscriptions PATCH is not yet implemented")
+            handle_sdm_modify(supi, subscription_id, request).await
         }
         // GetSupiOrGpsi (TS 29.503 §5.2.2.2.14 / §6.1.3.16). This is a Nudm_SDM
         // operation, not a UECM one — it was routed under nudm-uecm before #85,
@@ -2781,6 +2780,100 @@ async fn sdm_lifetime(
         implicit,
         expiry: (!implicit || proposed.is_some()).then_some(granted),
     })
+}
+
+/// #2770: Nudm_SDM_ModifySubscription (TS 29.503 §5.2.2.7.2): a new `expires`, granted
+/// as at the subscribe, and a new list of `monitoredResourceUris`. The answer is the
+/// subscription as it is held now, with the expiry granted.
+pub async fn handle_sdm_modify(
+    supi: &str,
+    subscription_id: &str,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let now = crate::context::now_unix_secs();
+    let held = crate::sdm_udr::state_lock().await;
+    let found = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.sdm_subscription_find_by_id(subscription_id))
+        .filter(|sub| sub.supi == supi && !sub.is_expired(now));
+    let Some(sub) = found else {
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
+    };
+    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
+        sub.owner.as_deref(),
+        request,
+        "SDM ModifySubscription",
+    ) {
+        return refused;
+    }
+    let content = request.http.content.as_deref().unwrap_or_default();
+    let Ok(serde_json::Value::Object(patch)) = serde_json::from_str(content) else {
+        return send_bad_request("the body is not a JSON object", Some("INVALID_MSG_FORMAT"));
+    };
+    let fixed = ["nfInstanceId", "callbackReference", "implicitUnsubscribe"];
+    if let Some(member) = fixed.iter().find(|member| patch.contains_key(**member)) {
+        // TS 29.503 Table 6.1.6.2.31-1 has no such member.
+        let detail = format!("{member} cannot be modified");
+        return send_problem(403, "MODIFICATION_NOT_ALLOWED", &detail);
+    }
+    let incorrect = |detail: &str| send_bad_request(detail, Some("OPTIONAL_IE_INCORRECT"));
+    let expiry = match patch.get("expires") {
+        None => sub.expiry,
+        proposed => match crate::context::sdm_grant_expiry(proposed, now) {
+            Ok(granted) => Some(granted),
+            Err(detail) => return incorrect(&detail),
+        },
+    };
+    let monitored = match patch.get("monitoredResourceUris") {
+        None => sub.monitored_resource_uris,
+        Some(uris) => match serde_json::from_value::<Vec<String>>(uris.clone()) {
+            Ok(uris) if !uris.is_empty() => uris,
+            _ => return incorrect("monitoredResourceUris is not a list of URIs"),
+        },
+    };
+
+    let changed = udm_self().read().ok().and_then(|context| {
+        context.sdm_subscription_modify(subscription_id, |sub| {
+            sub.expiry = expiry;
+            sub.monitored_resource_uris = monitored;
+        })
+    });
+    let Some((before, sub)) = changed else {
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
+    };
+    // #1836: in the state file before the answer, or not changed.
+    let record = [crate::sdm_udr::Rec::Sub(subscription_id)];
+    if let Err(e) = crate::sdm_udr::persist_locked(&held, &record).await {
+        log::error!("SDM subscription change not written to the state file: {e}");
+        if let Ok(context) = udm_self().read() {
+            context.sdm_subscription_modify(subscription_id, |sub| {
+                sub.expiry = before.expiry;
+                sub.monitored_resource_uris = before.monitored_resource_uris;
+            });
+        }
+        return send_problem(
+            500,
+            "INSUFFICIENT_RESOURCES",
+            "the SDM subscription change could not be stored",
+        );
+    }
+    drop(held);
+    crate::sdm_udr::spawn_reconcile(supi);
+
+    let mut modified = serde_json::json!({
+        "subscriptionId": sub.id,
+        "nfInstanceId": sub.nf_instance_id,
+        "callbackReference": sub.callback_reference,
+        "monitoredResourceUris": sub.monitored_resource_uris,
+        "implicitUnsubscribe": sub.implicit,
+    });
+    if let Some(at) = sub.expiry {
+        modified["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
+    }
+    SbiResponse::with_status(200)
+        .with_json_body(&modified)
+        .unwrap_or_else(|_| SbiResponse::with_status(500))
 }
 
 pub async fn handle_sdm_unsubscribe(

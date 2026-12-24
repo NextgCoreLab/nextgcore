@@ -130,7 +130,8 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
   SMSF is not registered for the UE any more over either access, or with the last PDU session of its SMF
   (TS 29.503 Table 6.1.6.2.3-1, #2770). An NF that is not registered, or that asks for no `implicitUnsubscribe`,
   gets the `expires` it proposed, at most `NEXTGCORE_UDM_SDM_MAX_LIFETIME_SECS` ahead (default 86400, minimum 60),
-  in the 201. A request with neither member lasts as long as its NF is registered, if it is. A subscription
+  in the 201. `PATCH` prolongs it the same way, and changes `monitoredResourceUris` (TS 29.503 §5.2.2.7.2).
+  A request with neither member lasts as long as its NF is registered, if it is. A subscription
   that ended is told nothing more, not even a change that was queued, and the UDM's own subscription at the UDR
   goes with the UE's last one. While the UDR cannot say who is registered, nothing ends; it is asked again every
   30 s, and after a restart. When the store is full, the oldest subscription of the NF with the most for one UE

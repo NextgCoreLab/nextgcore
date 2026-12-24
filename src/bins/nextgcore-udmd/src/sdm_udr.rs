@@ -3885,6 +3885,101 @@ mod tests {
         assert!(leg_token(supi).is_none());
     }
 
+    /// #2770, TS 29.503 §5.2.2.7.2: a consumer prolongs its subscription and changes what
+    /// it monitors, also in the state file; what may not be changed, or is wrong,
+    /// changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_subscription_is_modified_2770() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let path = temp_state_path("2770-modify");
+        init_state(Some(path.clone())).await.expect("state file");
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027709";
+        let now = crate::context::now_unix_secs();
+        let at = |secs: u64| nextgcore_sbi::datetime::epoch_to_rfc3339(now + secs);
+        let soon = json!({"expires": at(60)});
+        let id = id_of(subscribe_as(&udm, supi, "nef", "am-data", NOWHERE, soon).await);
+        wait_idle().await;
+        let resource = |supi: &str, id: &str| format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}");
+        let own = resource(supi, &id);
+
+        let mut refused = Vec::new();
+        for (path, patch) in [
+            (&own, json!({"expires": "2020-01-01T00:00:00Z"})),
+            (&own, json!({"expires": null})),
+            (
+                &own,
+                json!({"expires": at(7_200), "monitoredResourceUris": []}),
+            ),
+            (&own, json!(["expires"])),
+            (
+                &own,
+                json!({"callbackReference": "http://127.0.0.1:9/other"}),
+            ),
+            (&resource(supi, "none"), json!({"expires": at(7_200)})),
+            (
+                &resource("imsi-001010000027700", &id),
+                json!({"expires": at(7_200)}),
+            ),
+        ] {
+            let (status, body) = on_udm(&udm, "PATCH", path, patch).await;
+            refused.push((
+                status,
+                body["cause"].as_str().unwrap_or_default().to_string(),
+            ));
+        }
+        let held = || {
+            let ctx = udm_self();
+            let context = ctx.read().expect("ctx");
+            let sub = context.sdm_subscription_find_by_id(&id).expect("held");
+            (sub.expiry, sub.monitored_resource_uris)
+        };
+        let after_refusals = held();
+
+        let am_data = format!("/nudm-sdm/v2/{supi}/am-data");
+        let sm_data = format!("/nudm-sdm/v2/{supi}/sm-data");
+        let longer = on_udm(&udm, "PATCH", &own, json!({"expires": at(7_200)})).await;
+        let capped = on_udm(&udm, "PATCH", &own, json!({"expires": at(864_000)})).await;
+        let patch = json!({"monitoredResourceUris": [&sm_data]});
+        let other = on_udm(&udm, "PATCH", &own, patch).await;
+        wait_idle().await;
+        crash().await;
+        let restored = init_state(Some(path.clone())).await;
+        let after = held();
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
+
+        let incorrect = (400, "OPTIONAL_IE_INCORRECT".to_string());
+        assert_eq!(
+            refused[..3],
+            [incorrect.clone(), incorrect.clone(), incorrect]
+        );
+        assert_eq!(refused[3], (400, "INVALID_MSG_FORMAT".to_string()));
+        assert_eq!(refused[4], (403, "MODIFICATION_NOT_ALLOWED".to_string()));
+        assert_eq!(refused[5], (404, "SUBSCRIPTION_NOT_FOUND".to_string()));
+        assert_eq!(refused[6], refused[5]);
+        assert_eq!(after_refusals, (Some(now + 60), vec![am_data.clone()]));
+        assert_eq!((longer.0, capped.0, other.0), (200, 200, 200));
+        assert_eq!(longer.1["expires"], at(7_200));
+        assert_eq!(longer.1["monitoredResourceUris"], json!([am_data]));
+        assert_eq!(other.1["monitoredResourceUris"], json!([sm_data]));
+        let granted = after.0.expect("an expiry") - now;
+        assert!((86_400..86_430).contains(&granted), "{granted}");
+        assert_eq!(other.1["expires"], capped.1["expires"]);
+        assert_eq!(after.1, [sm_data]);
+        assert_eq!(restored, Ok(1));
+        let udr = udr.lock().expect("udr");
+        assert_eq!(
+            (udr.subscribed, udr.unsubscribed),
+            (1, 1),
+            "no am-data any more"
+        );
+    }
+
     /// #2770: both members survive a restart. A record from before them is looked up
     /// too. While the UDR cannot answer nothing ends; then the one whose NF is gone does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1341,6 +1341,19 @@ impl UdmContext {
         Some(dropped)
     }
 
+    /// Change the subscription `id` with `change`: as it was and as it is.
+    pub(crate) fn sdm_subscription_modify(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut UdmSdmSubscription),
+    ) -> Option<(UdmSdmSubscription, UdmSdmSubscription)> {
+        let mut sdm_list = self.sdm_subscription_list.write().ok()?;
+        let sub = sdm_list.get_mut(id)?;
+        let before = sub.clone();
+        change(sub);
+        Some((before, sub.clone()))
+    }
+
     /// #2770: note that the registration `sub` depends on was seen, or not.
     pub(crate) fn sdm_subscription_note_registration(&self, id: &str, seen: bool) {
         if let Ok(mut sdm_list) = self.sdm_subscription_list.write() {
