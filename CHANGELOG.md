@@ -364,6 +364,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
   the cause was `PAYLOAD_TOO_LARGE`, which TS 29.500 does not define. The server's WARN line says
   `reason=MAX_JSON_SIZE_EXCEEDED` to match. No NF and no nextgsim client read the old cause.
+- **amfd treats the subscriber named by a 5G-GUTI as a claim until it is proven.** It becomes the
+  connection's identity when the UE is authenticated, or when a message passes the integrity check
+  with the held security context. Until then the subscriber's context stays unchanged and nothing is
+  reported about it (TS 24.501 §5.5.1.2.8 f)). The same holds for a context from an old AMF, which is
+  handed back unless its subscriber authenticates.
+- **amfd processes a DEREGISTRATION ACCEPT only as the answer to its own DEREGISTRATION REQUEST**
+  (TS 24.501 §5.5.2.3). Any other one is logged and discarded.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2

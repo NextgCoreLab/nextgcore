@@ -1271,6 +1271,11 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
         let (id, ran, tmsi) = (base + 3, base as u32 + 3, tmsi_base + 3);
         seed_secured_ue(&mut server, id, ran, tmsi, n_base + 3, canary, false);
         let ue_side = desynchronised_ue_side(&server, id);
+        server
+            .send_network_initiated_deregistration(id, false, None)
+            .await
+            .expect("DEREGISTRATION REQUEST sent");
+        let _ = sent(&mut server);
         let accept = [
             0x7E,
             security_header::PLAIN_NAS_MESSAGE,
