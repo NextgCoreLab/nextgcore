@@ -1693,6 +1693,93 @@ struct ReauthRollback {
     /// Whether the UE had an emergency context (`NgapServer::emergency`) before: one an
     /// EMERGENCY registration request created on the way is released with the rollback.
     had_emergency_context: bool,
+    /// The UE radio capability ID the request wrote, if it changed the one of the context.
+    /// The UCMF can assign another one meanwhile, which stays.
+    requested_capability_id: Option<Vec<u8>>,
+}
+
+/// Put back in `live` what a §4.4.4.3 re-authentication that did not succeed wrote to it,
+/// from `kept`, the context of before: what the request presented, unverified, and the
+/// authentication's own state. A context transfer from an old AMF the request started is
+/// returned; it is not to be committed.
+///
+/// Everything else stays as it is in `live`, because it changed for another reason:
+/// - the 5G NAS security context. It is in use all the time: the AUSF's confirmation drops
+///   the snapshot, before there is a new K_AMF. So its NAS COUNTs go on. A COUNT taken back
+///   would be used twice with one key (TS 33.501 §6.4.3.1), and an uplink message accepted
+///   twice (TS 24.501 §4.4.3.2). A snapshot kept longer would have to put the keys back,
+///   with the last COUNTs used under them;
+/// - what other NFs wrote: policy associations, SDM subscription, EPS bearer identities;
+/// - the connection: a handover moves it, and K_gNB, NH and NCC with it.
+fn put_back_reauthentication(
+    live: &mut UeNasContext,
+    kept: UeNasContext,
+    requested_capability_id: Option<Vec<u8>>,
+) -> Option<PendingContextTransfer> {
+    // The procedure.
+    live.auth_ctx_id = kept.auth_ctx_id;
+    live.autn = kept.autn;
+    live.auth_failure_count = kept.auth_failure_count;
+    live.retx = kept.retx;
+    live.gmm_fsm = kept.gmm_fsm;
+    live.pei_requested = kept.pei_requested;
+    live.identity_requested = kept.identity_requested;
+    live.emergency_service_request = kept.emergency_service_request;
+    live.claimed_identity = kept.claimed_identity;
+    // The request.
+    live.suci = kept.suci;
+    live.ue_policy_container = kept.ue_policy_container;
+    live.registration_session_ies = kept.registration_session_ies;
+    live.registration_follow_on = kept.registration_follow_on;
+    live.left_cm_idle = kept.left_cm_idle;
+    let started = std::mem::replace(
+        &mut live.pending_context_transfer,
+        kept.pending_context_transfer,
+    );
+
+    // Swapped, not moved: `AmfUe` wipes its keys when it is dropped, with what was replaced.
+    let (u, mut k) = (&mut live.amf_ue, kept.amf_ue);
+    // The authentication vector and the ngKSI offered with it.
+    std::mem::swap(&mut u.rand, &mut k.rand);
+    std::mem::swap(&mut u.autn, &mut k.autn);
+    std::mem::swap(&mut u.xres_star, &mut k.xres_star);
+    std::mem::swap(&mut u.hxres_star, &mut k.hxres_star);
+    std::mem::swap(&mut u.abba, &mut k.abba);
+    std::mem::swap(&mut u.abba_len, &mut k.abba_len);
+    std::mem::swap(&mut u.nas_tsc, &mut k.nas_tsc);
+    std::mem::swap(&mut u.nas_ksi, &mut k.nas_ksi);
+    // The request, and the identity it named.
+    std::mem::swap(&mut u.nas_ue_tsc, &mut k.nas_ue_tsc);
+    std::mem::swap(&mut u.nas_ue_ksi, &mut k.nas_ue_ksi);
+    std::mem::swap(&mut u.registration_type, &mut k.registration_type);
+    std::mem::swap(&mut u.ue_security_capability, &mut k.ue_security_capability);
+    std::mem::swap(&mut u.gmm_capability, &mut k.gmm_capability);
+    std::mem::swap(&mut u.racs_supported, &mut k.racs_supported);
+    if requested_capability_id.is_some() && u.ue_radio_capability_id == requested_capability_id {
+        std::mem::swap(&mut u.ue_radio_capability_id, &mut k.ue_radio_capability_id);
+        std::mem::swap(
+            &mut u.ue_radio_capability_id_known_to_ue,
+            &mut k.ue_radio_capability_id_known_to_ue,
+        );
+    }
+    std::mem::swap(&mut u.suci, &mut k.suci);
+    std::mem::swap(&mut u.supi, &mut k.supi);
+    std::mem::swap(&mut u.pei, &mut k.pei);
+    std::mem::swap(&mut u.home_plmn_id, &mut k.home_plmn_id);
+    std::mem::swap(&mut u.current_guti, &mut k.current_guti);
+    std::mem::swap(&mut u.next_guti, &mut k.next_guti);
+    std::mem::swap(&mut u.current_m_tmsi, &mut k.current_m_tmsi);
+    std::mem::swap(&mut u.old_guti, &mut k.old_guti);
+    std::mem::swap(&mut u.mapped_eps_guti, &mut k.mapped_eps_guti);
+    std::mem::swap(
+        &mut u.amf_ue_context_transfer_state,
+        &mut k.amf_ue_context_transfer_state,
+    );
+    std::mem::swap(&mut u.snpn_nid, &mut k.snpn_nid);
+    std::mem::swap(&mut u.uav_auth, &mut k.uav_auth);
+    std::mem::swap(&mut u.redcap_indication, &mut k.redcap_indication);
+    std::mem::swap(&mut u.ue_ambr, &mut k.ue_ambr);
+    started
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -6188,6 +6275,11 @@ impl NgapServer {
         // an ID the UE presents is one it already holds.
         state.amf_ue.racs_supported = req.racs_supported;
         if let Some(id) = req.ue_radio_capability_id.clone() {
+            if state.amf_ue.ue_radio_capability_id.as_ref() != Some(&id) {
+                if let Some(rollback) = state.reauth_rollback.as_mut() {
+                    rollback.requested_capability_id = Some(id.clone());
+                }
+            }
             state.amf_ue.ue_radio_capability_id = Some(id);
             state.amf_ue.ue_radio_capability_id_known_to_ue = true;
         }
@@ -12348,6 +12440,7 @@ impl NgapServer {
                 s.reauth_rollback = Some(Box::new(ReauthRollback {
                     context: s.clone(),
                     had_emergency_context,
+                    requested_capability_id: None,
                 }));
             }
         });
@@ -12520,11 +12613,20 @@ impl NgapServer {
         let ReauthRollback {
             context,
             had_emergency_context,
+            requested_capability_id,
         } = *rollback;
         if !had_emergency_context {
             self.emergency.release_emergency(amf_ue_ngap_id);
         }
-        self.ue_auth_state.insert(amf_ue_ngap_id, context);
+        let started = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                put_back_reauthentication(s, context, requested_capability_id)
+            })
+            .flatten();
+        if let Some(pending) = started {
+            spawn_registration_status_update(pending, false);
+        }
         log::info!(
             "UE {amf_ue_ngap_id}: the re-authentication after an integrity check failure did \
              not succeed; its 5GMM context and 5G NAS security context are kept unchanged \

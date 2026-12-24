@@ -1297,6 +1297,146 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
     }
 }
 
+/// A registered UE whose REGISTRATION REQUEST failed the integrity check is authenticated
+/// again, and meanwhile its context stays in use: the AMF sends two protected messages and
+/// accepts one, the PCF ends a policy association, the SMF has an EPS bearer identity
+/// assigned, the UCMF a UE radio capability ID, and a handover moves the connection's keys.
+/// The authentication does not succeed. What the request wrote is gone. All the rest stays,
+/// and no NAS COUNT is used again (TS 33.501 §6.4.3.1, TS 24.501 §4.4.3.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reauthentication_takes_back_only_its_own_changes() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+    const TARGET: u64 = 26_002;
+    let plain = [0x7E, 0x00, message_type::GMM_STATUS, 0x6F];
+    let sqn = |server: &mut NgapServer, id: u64| {
+        let pdu = server.protect_nas(id, &plain).expect("protected");
+        pdu[6]
+    };
+
+    for (n, (how, canary)) in [
+        ("wrong RES*", false),
+        ("wrong RES*", true),
+        ("connection released", false),
+        ("connection released", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{how}, canary={canary}");
+        let (id, ran) = (26_000_001 + n as u64, 2_600_001 + n as u32);
+        let (tmsi, target_ran) = (0x2600_0001 + n as u32, 2_600_101 + n as u32);
+        seed_secured_ue(&mut server, id, ran, tmsi, (60 + n) as u8, canary, false);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.policy_association_id = Some("am-26".to_string());
+            s.amf_ue.ue_radio_capability_id = Some(vec![0x01]);
+        });
+        let before = server.ue_auth_state.get(id).expect("UE");
+        let mut used = vec![sqn(&mut server, id)];
+
+        // With a UE radio capability ID of its own (IEI 0x67).
+        let mut rr = local_guti_registration_request(
+            crate::gmm_build::registration_type::PERIODIC_UPDATING,
+            tmsi,
+        );
+        rr.extend_from_slice(&[0x67, 0x01, 0x02]);
+        let mut nas = protect_uplink(&before.amf_ue, &rr, security_header::INTEGRITY_PROTECTED, 5);
+        nas[2] ^= 0xFF;
+        uplink(&mut server, id, ran, &nas).await;
+        assert_eq!(
+            downlink_nas(&mut server)[0][2],
+            message_type::AUTHENTICATION_REQUEST,
+            "{what}"
+        );
+        let running = server.ue_auth_state.get(id).expect("UE");
+        assert_ne!(running.amf_ue.rand, before.amf_ue.rand, "{what}");
+        assert_eq!(
+            running.amf_ue.ue_radio_capability_id,
+            Some(vec![0x02]),
+            "{what}: precondition"
+        );
+
+        used.push(sqn(&mut server, id));
+        used.push(sqn(&mut server, id));
+        let sht = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        let accepted = protect_uplink(&before.amf_ue, &plain, sht, 5);
+        uplink(&mut server, id, ran, &accepted).await;
+        let assigned = n % 2 == 1;
+        server.ue_auth_state.with_mut(id, |s| {
+            assert_eq!(s.amf_ue.ul_count, 5, "{what}: accepted");
+            s.policy_association_id = None;
+            s.amf_ue.assigned_ebis.push(crate::context::AssignedEbi {
+                ebi: 6,
+                pdu_session_id: 5,
+                arp: crate::context::EbiArp {
+                    priority_level: 8,
+                    preempt_cap: "NOT_PREEMPT".to_string(),
+                    preempt_vuln: "PREEMPTABLE".to_string(),
+                },
+            });
+            // The handover: another gNB, its RAN UE NGAP ID and the next NH.
+            s.association_id = TARGET;
+            s.ran_ue_ngap_id = target_ran;
+            s.amf_ue.nhcc = 3;
+            s.amf_ue.nh = [0x26; 32];
+            if assigned {
+                s.amf_ue.ue_radio_capability_id = Some(vec![0x03]);
+            }
+        });
+
+        if how == "wrong RES*" {
+            // Protected: the message accepted above established the secure exchange.
+            let answer = authentication_response_with([0xA5; 16]);
+            let nas = protect_uplink(&before.amf_ue, &answer, sht, 6);
+            server
+                .handle_uplink_nas_transport(TARGET, &uplink_nas_transport(id, target_ran, &nas))
+                .await
+                .expect("handled");
+        } else {
+            server
+                .apply_release_complete(TARGET, Some(id), Some(target_ran), None)
+                .await
+                .expect("release complete handled");
+        }
+        sent(&mut server);
+        let after = server.ue_auth_state.get(id).expect("kept");
+        assert!(
+            after.registered && after.reauth_rollback.is_none(),
+            "{what}"
+        );
+        assert_eq!(after.amf_ue.rand, before.amf_ue.rand, "{what}");
+        assert_eq!(after.amf_ue.nas_ksi, before.amf_ue.nas_ksi, "{what}");
+        assert_eq!(after.policy_association_id, None, "{what}");
+        assert_eq!(after.amf_ue.assigned_ebis.len(), 1, "{what}");
+        assert_eq!(
+            (after.association_id, after.ran_ue_ngap_id),
+            (TARGET, target_ran),
+            "{what}: the handover stays completed"
+        );
+        assert_eq!((after.amf_ue.nhcc, after.amf_ue.nh), (3, [0x26; 32]));
+        let id_held = if assigned { 0x03 } else { 0x01 };
+        assert_eq!(
+            after.amf_ue.ue_radio_capability_id,
+            Some(vec![id_held]),
+            "{what}"
+        );
+        let last = if how == "wrong RES*" { 6 } else { 5 };
+        assert_eq!(after.amf_ue.ul_count, last, "{what}: uplink COUNT");
+        assert!(after.amf_ue.ul_count_established, "{what}");
+        used.push(sqn(&mut server, id));
+        assert!(
+            used.windows(2).all(|w| w[0] < w[1]),
+            "{what}: downlink COUNT {used:?}"
+        );
+        server.ue_auth_state.remove(id);
+    }
+}
+
 /// #2370 review M1 / m3: TS 24.501 §4.4.4.3, "If authentication procedure is not
 /// successful the AMF shall maintain, if any, the 5GMM-context and 5G NAS security
 /// context unchanged". A registered UE's MAC-failed periodic update starts a
@@ -1389,6 +1529,12 @@ async fn failed_reauthentication_keeps_the_context_unchanged() {
         assert!(!after.registration_follow_on);
         assert!(after.reauth_rollback.is_none());
         assert!(after.retx.is_none());
+        // Nothing else differs, but for the location the messages came from.
+        let mut expected = before.clone();
+        expected.amf_ue.nr_tai = after.amf_ue.nr_tai.clone();
+        expected.amf_ue.nr_cgi = after.amf_ue.nr_cgi.clone();
+        expected.amf_ue.ue_location_timestamp = after.amf_ue.ue_location_timestamp;
+        assert_eq!(format!("{after:#?}"), format!("{expected:#?}"));
         assert_eq!(
             server.sm_context_refs.get(&(id, 5)).map(String::as_str),
             Some("rb2370-5"),
