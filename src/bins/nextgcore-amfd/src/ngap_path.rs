@@ -362,6 +362,10 @@ fn poll_again_at_once(outcome: nextgcore_sctp::RecvOutcome) -> bool {
 /// How often the NGAP task sweeps orphaned per-session state (#756).
 const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often the UE records are searched for expired NAS and reachability timers, which run
+/// for seconds and minutes. [`NgapServer::poll`] itself runs once for each NGAP message.
+const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
 /// KgNB access type distinguisher for 3GPP access (TS 33.501 Annex A.9).
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
@@ -1439,6 +1443,8 @@ struct Reachability {
 /// plain-NAS path.
 #[derive(Clone)]
 pub struct UeNasContext {
+    #[cfg(test)]
+    clones: crate::test_support::CountedClones,
     /// Full AMF UE context (security keys, capabilities, GUTI, NSSAI).
     ///
     /// `pub(crate)` so `AmfContext::amf_ue_update` can write THROUGH to the live
@@ -2156,6 +2162,17 @@ impl UeNasContext {
         }
     }
 
+    /// The record of the registered UE that holds the 5G-S-TMSI (AMF Set ID, AMF Pointer,
+    /// 5G-TMSI).
+    fn is_registered_with(&self, (set, pointer, tmsi): (u16, u8, u32)) -> bool {
+        let guti = &self.amf_ue.current_guti;
+        self.registered
+            && !self.is_provisional()
+            && guti.amf_set_id == set
+            && guti.amf_pointer == pointer
+            && guti.tmsi == tmsi
+    }
+
     /// Whether the UE is registered: the record a CM-IDLE UE is paged by (#1087).
     pub(crate) fn is_registered(&self) -> bool {
         self.registered
@@ -2193,6 +2210,8 @@ impl UeNasContext {
         let mut amf_ue = AmfUe::new(amf_ue_ngap_id, ran_ue_ngap_id as u64);
         amf_ue.use_nextgcore_nas_security = use_nextgcore_nas_security;
         Self {
+            #[cfg(test)]
+            clones: Default::default(),
             amf_ue,
             auth_ctx_id: String::new(),
             ran_ue_ngap_id,
@@ -2620,6 +2639,8 @@ pub struct NgapServer {
     ng_setup_timeout: Duration,
     /// When `end_associations_without_ng_setup` last looked.
     last_ng_setup_check: Option<Instant>,
+    /// The last search for expired UE timers ([`UE_TIMER_SWEEP_INTERVAL`]).
+    last_ue_timer_sweep: Option<Instant>,
     /// #686: the UE context storage, when armed ([`ue_context_store`]).
     ue_context_store: Option<ue_context_store::UeContextStore>,
     /// #686 PR 2: the Initial UE Messages held for each 5G-S-TMSI whose stored context is
@@ -3450,6 +3471,7 @@ impl NgapServer {
             last_session_sweep: std::time::Instant::now(),
             ng_setup_timeout: DEFAULT_NG_SETUP_TIMEOUT,
             last_ng_setup_check: None,
+            last_ue_timer_sweep: None,
             ue_context_store: None,
             pending_takeovers: HashMap::new(),
             #[cfg(test)]
@@ -3537,12 +3559,18 @@ impl NgapServer {
     async fn process_local_timers(&mut self) -> Result<()> {
         self.end_associations_without_ng_setup().await?;
 
-        // Check GMM procedure timers (T3550/T3555/T3560/T3570/T3522 retransmission)
-        self.process_nas_timers().await?;
+        if self
+            .last_ue_timer_sweep
+            .is_none_or(|last| last.elapsed() >= UE_TIMER_SWEEP_INTERVAL)
+        {
+            self.last_ue_timer_sweep = Some(Instant::now());
+            // Check GMM procedure timers (T3550/T3555/T3560/T3570/T3522 retransmission)
+            self.process_nas_timers().await?;
 
-        // Reachability supervision for idle registered UEs (TS 24.501 §5.3.7):
-        // mobile reachable -> implicit deregistration. Dormant when no UE is idle.
-        self.process_reachability_timers().await?;
+            // Reachability supervision for idle registered UEs (TS 24.501 §5.3.7):
+            // mobile reachable -> implicit deregistration. Dormant when no UE is idle.
+            self.process_reachability_timers().await?;
+        }
 
         // #806: source NG-RAN releases waiting for the step 6a timer.
         self.process_pending_source_releases().await;
@@ -4822,8 +4850,6 @@ impl NgapServer {
         // gNB cannot list another gNB's UE (the NG Reset site of #739). When an item
         // carries both ids the pair must match.
         let affected: Vec<u64> = match &reset.reset_type {
-            // `snapshot` and not `iter`: the loop below re-enters the store, so a live
-            // guard here would DEADLOCK. See `ue_store`'s module docs.
             ResetType::NgInterface => {
                 #[cfg(test)]
                 crate::test_support::refuse_releasing_the_shared_test_association(
@@ -4831,20 +4857,12 @@ impl NgapServer {
                     "a whole-interface NG Reset",
                 );
                 self.ue_auth_state
-                    .snapshot()
-                    .into_iter()
-                    .filter(|(_, state)| state.association_id == association_id)
-                    .map(|(amf_ue_ngap_id, _)| amf_ue_ngap_id)
-                    .collect()
+                    .ids_matching(|state| state.association_id == association_id)
             }
             ResetType::PartOfNgInterface(connections) => {
-                let on_this_gnb: Vec<(u64, u32)> = self
-                    .ue_auth_state
-                    .snapshot()
-                    .into_iter()
-                    .filter(|(_, state)| state.association_id == association_id)
-                    .map(|(id, state)| (id, state.ran_ue_ngap_id))
-                    .collect();
+                let on_this_gnb: Vec<(u64, u32)> = self.ue_auth_state.read_matching(|state| {
+                    (state.association_id == association_id).then_some(state.ran_ue_ngap_id)
+                });
                 connections
                     .iter()
                     .filter_map(|item| {
@@ -9875,7 +9893,7 @@ impl NgapServer {
         plain: &[u8],
     ) -> Result<()> {
         let resolved = deregistration_request_guti(plain).and_then(|guti| {
-            self.ue_auth_state.snapshot().into_iter().find(|(_, st)| {
+            self.ue_auth_state.find_matching(|st| {
                 st.registered
                     && !st.is_provisional()
                     && st.amf_ue.security_context_available
@@ -10006,7 +10024,7 @@ impl NgapServer {
             .filter(|req| req.identity_type == mobile_identity_type::GUTI)
             .and_then(|req| req.guti);
         let resolved = guti.and_then(|guti| {
-            self.ue_auth_state.snapshot().into_iter().find(|(_, st)| {
+            self.ue_auth_state.find_matching(|st| {
                 st.registered
                     && !st.is_provisional()
                     && st.amf_ue.security_context_available
@@ -10547,14 +10565,9 @@ impl NgapServer {
             "Service Request from CM-IDLE (initial UE {amf_ue_ngap_id}): service_type={}",
             service_request_service_type(plain).unwrap_or(0)
         );
-        let resolved = service_request_s_tmsi(plain).and_then(|(set, ptr, tmsi)| {
-            self.ue_auth_state.snapshot().into_iter().find(|(_, st)| {
-                st.registered
-                    && !st.is_provisional()
-                    && st.amf_ue.current_guti.amf_set_id == set
-                    && st.amf_ue.current_guti.amf_pointer == ptr
-                    && st.amf_ue.current_guti.tmsi == tmsi
-            })
+        let resolved = service_request_s_tmsi(plain).and_then(|s_tmsi| {
+            self.ue_auth_state
+                .find_matching(|st| st.is_registered_with(s_tmsi))
         });
         let Some((old_id, mut state)) = resolved else {
             return self
@@ -18062,11 +18075,7 @@ impl NgapServer {
         let now = Instant::now();
         let due: Vec<u64> = self
             .ue_auth_state
-            .snapshot()
-            .into_iter()
-            .filter(|(_, s)| s.reachability.is_some_and(|r| r.deadline <= now))
-            .map(|(id, _)| id)
-            .collect();
+            .ids_matching(|s| s.reachability.is_some_and(|r| r.deadline <= now));
 
         for amf_ue_ngap_id in due {
             let Some(reachability) = self
@@ -18209,11 +18218,7 @@ impl NgapServer {
             .ue_auth_state
             // The per-UE work in the loop sends NGAP PDUs and therefore `.await`s,
             // so the lock must be gone before it starts (#341).
-            .snapshot()
-            .into_iter()
-            .filter(|(_, s)| s.retx.as_ref().is_some_and(|r| r.deadline <= now))
-            .map(|(id, _)| id)
-            .collect();
+            .ids_matching(|s| s.retx.as_ref().is_some_and(|r| r.deadline <= now));
 
         for amf_ue_ngap_id in due {
             let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
@@ -18629,9 +18634,9 @@ impl NgapServer {
     /// (#1692).
     fn live_tmsis(&self) -> std::collections::HashSet<u32> {
         self.ue_auth_state
-            .snapshot()
-            .iter()
-            .flat_map(|(_, s)| [s.amf_ue.current_guti.tmsi, s.amf_ue.next_guti.tmsi])
+            .read_matching(|s| Some([s.amf_ue.current_guti.tmsi, s.amf_ue.next_guti.tmsi]))
+            .into_iter()
+            .flat_map(|(_, tmsis)| tmsis)
             .filter(|t| *t != 0)
             .collect()
     }
@@ -28142,6 +28147,8 @@ mod tests {
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
+    /// #2808: a search of the UE store copies no other UE.
+    mod ue_store_scan_tests;
     /// A connection that names a subscriber by 5G-GUTI is not that subscriber until it
     /// proves it.
     mod unconfirmed_identity_tests;

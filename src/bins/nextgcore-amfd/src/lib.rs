@@ -82,6 +82,30 @@ pub mod test_support {
     /// test_ue_context_transfer_error_paths`).
     pub static CONTEXT_GUARD: Mutex<()> = Mutex::const_new(());
 
+    #[cfg(test)]
+    thread_local! {
+        static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// In a record, counts how often this thread clones it.
+    #[cfg(test)]
+    #[derive(Default)]
+    pub(crate) struct CountedClones;
+
+    #[cfg(test)]
+    impl Clone for CountedClones {
+        fn clone(&self) -> Self {
+            CLONES.set(CLONES.get() + 1);
+            Self
+        }
+    }
+
+    /// How many records this thread has cloned.
+    #[cfg(test)]
+    pub(crate) fn clones_on_this_thread() -> usize {
+        CLONES.get()
+    }
+
     /// Serialises tests that set the SMF endpoint environment variables
     /// (`SMF_SBI_ADDR` / `SMF_SBI_PORT`). The process environment is global, so the
     /// lock lives here beside the other shared-state guards rather than in one

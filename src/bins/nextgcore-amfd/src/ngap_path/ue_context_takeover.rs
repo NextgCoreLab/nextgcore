@@ -183,14 +183,9 @@ impl NgapServer {
         // #1185 review m3: looked up by 5G-GUTI under each served GUAMI of the set, not by
         // copying every UE context.
         let held = if served.is_empty() {
-            self.ue_auth_state.snapshot().into_iter().any(|(_, st)| {
-                let g = &st.amf_ue.current_guti;
-                st.registered
-                    && !st.is_provisional()
-                    && g.amf_set_id == set
-                    && g.amf_pointer == pointer
-                    && g.tmsi == tmsi
-            })
+            self.ue_auth_state
+                .count_matching(|st| st.is_registered_with(s_tmsi))
+                > 0
         } else {
             served
                 .iter()

@@ -2206,13 +2206,7 @@ impl AmfContext {
             return None;
         }
 
-        for (_, record) in self.ue_store.snapshot() {
-            // #2370 review R2 B1: a provisional copy is not the UE (yet).
-            if record.is_provisional() {
-                continue;
-            }
-            let ue = record.amf_ue();
-
+        let holds = |ue: &AmfUe| {
             // 1. The native 5G-GUTI, mapped forward into the EPS space.
             if ue.current_guti.tmsi != 0 {
                 let mapped = five_g_guti_to_eps_guti(&nextgcore_nas::fiveg::types::FiveGGuti {
@@ -2223,16 +2217,17 @@ impl AmfContext {
                     tmsi: ue.current_guti.tmsi,
                 });
                 if &mapped == guti {
-                    return Some(ue.clone());
+                    return true;
                 }
             }
 
             // 2. A 4G-GUTI this UE arrived with, recorded by #116.
-            if ue.mapped_eps_guti.as_ref() == Some(guti) {
-                return Some(ue.clone());
-            }
-        }
-        None
+            ue.mapped_eps_guti.as_ref() == Some(guti)
+        };
+        // #2370 review R2 B1: a provisional copy is not the UE (yet).
+        self.ue_store
+            .find_matching(|record| !record.is_provisional() && holds(record.amf_ue()))
+            .map(|(_, record)| record.amf_ue)
     }
 
     /// Find an AMF UE by a 5G-GUTI this AMF issued but the UE has not yet
@@ -2260,11 +2255,8 @@ impl AmfContext {
             return None;
         }
         self.ue_store
-            .snapshot()
-            .into_iter()
-            .map(|(_, ue)| ue)
-            .find(|ue| !ue.is_provisional() && ue.amf_ue().next_guti == *guti)
-            .map(|ue| ue.amf_ue().clone())
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().next_guti == *guti)
+            .map(|(_, ue)| ue.amf_ue)
     }
 
     /// Set SUCI for an AMF UE
