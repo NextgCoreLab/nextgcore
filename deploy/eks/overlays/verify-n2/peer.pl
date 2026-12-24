@@ -8,6 +8,11 @@
 #                                     port with a new tag, as after a restart of the peer
 #   peer.pl HOST PORT handshake N AGE N INITs without a COOKIE ECHO, then three cookies: an
 #                                     altered one, one that is AGE seconds old, and a fresh one
+#   peer.pl ADDRESS PORT take-back SECS
+#                                     the other side: an AMF for one gNB. It reports the gNB's
+#                                     second message in a gap block, then takes it back (RFC
+#                                     9260 section 6.2.1), keeps nothing from there on, and
+#                                     waits SECS for the message to be sent again
 #
 # One line per result on stdout, `key=value` pairs. Exit 1 if the handshake is not answered.
 use strict;
@@ -16,7 +21,7 @@ use IO::Socket::INET;
 
 $| = 1;
 my ($host, $port, $mode, @args) = @ARGV;
-die "usage: $0 HOST PORT wait|restart|handshake ...\n" unless defined $mode;
+die "usage: $0 HOST PORT wait|restart|handshake|take-back ...\n" unless defined $mode;
 
 my @crc = map { my $c = $_; $c = $c & 1 ? ($c >> 1) ^ 0x82F63B78 : $c >> 1 for 1 .. 8; $c } 0 .. 255;
 sub crc32c {
@@ -112,7 +117,61 @@ sub connected {
     exit 1;
 }
 
-if ($mode eq 'wait') {
+# As the server: takes an INIT and a COOKIE ECHO. Returns the TSN of the peer's first DATA.
+sub accepted {
+    my ($e, $secs) = @_;
+    my $end = time + $secs;
+    while (time < $end) {
+        $e->{tag} = 0;
+        my ($init) = grep { $_->[0] == 1 and length $_->[1] >= 16 } receive($e, 1) or next;
+        ($e->{peer}, my $tsn) = unpack 'Nx8N', $init->[1];
+        $e->{tag} = 1 + int rand 0xFFFFFFFE;
+        transmit($e, $e->{peer}, chunk(2, pack('NNnnN', $e->{tag}, 65536, 2, 2, 1) . pack('nnN', 7, 8, $e->{tag})));
+        next unless grep { $_->[0] == 10 } receive($e, 2);
+        transmit($e, $e->{peer}, chunk(11, ''));
+        return $tsn;
+    }
+    print "connect=none\n";
+    exit 1;
+}
+
+if ($mode eq 'take-back') {
+    my $socket = IO::Socket::INET->new(LocalAddr => $host, LocalPort => $port, Proto => 'udp')
+        or die "no socket at $host:$port: $@\n";
+    my $e = { socket => $socket, port => $port };
+    my $first = accepted($e, 90);
+    print "connect=COOKIE-ACK\n";
+    my ($start, $taken, $second, $others) = (time, undef, undef, 0);
+    # Up to the first TSN: nothing is kept. `held` is a gap block with the second message.
+    my $sack = sub {
+        my $held = shift;
+        transmit($e, $e->{peer}, chunk(3, pack('NNnn', ($first - 1) & 0xFFFFFFFF, 65536, $held, 0) . pack('nn', 2, 2) x $held));
+    };
+    my ($again, $same, $end) = ('no', 'no', 'none');
+    while ($end eq 'none' and $again eq 'no' and time - ($taken // $start) < $args[0]) {
+        for my $c (receive($e, 1)) {
+            my ($type, $value) = @$c;
+            if ($type == 4) { transmit($e, $e->{peer}, chunk(5, $value)); }
+            elsif ($type == 6) { $end = 'ABORT'; }
+            elsif ($type == 7) { $end = 'SHUTDOWN'; }
+            next unless $type == 0 and length $value > 14;
+            my $n = (unpack('N', $value) - $first) & 0xFFFFFFFF;
+            if ($n != 1) { $others++; }
+            elsif (!defined $taken) {
+                ($taken, $second) = (time, $value);
+                # After the TSN, stream, sequence number and PPID: the first octets of the NGAP PDU.
+                printf "second after=%d ngap=%s bytes=%d\n", $taken - $start, unpack('x12H4', $value), length($value) - 12;
+                $sack->(1);
+            } else {
+                ($again, $same) = ('yes', $value eq $second ? 'yes' : 'no');
+                last;
+            }
+            $sack->(0);
+        }
+    }
+    printf "again=%s same=%s after=%d others=%d end=%s\n", $again, $same, time - ($taken // $start), $others, $end;
+    transmit($e, $e->{peer}, chunk(6, '')) if $end eq 'none';
+} elsif ($mode eq 'wait') {
     my $e = endpoint();
     connected($e);
     my ($start, $heartbeats, $end) = (time, 0, '');
