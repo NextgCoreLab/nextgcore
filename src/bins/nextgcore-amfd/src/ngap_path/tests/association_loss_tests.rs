@@ -283,13 +283,13 @@ async fn a_restarted_gnb_replaces_its_session() {
     server.forget_ue(ue);
 
     assert_eq!(
-        server.transport.refused_handshakes(),
+        server.transport.refusals().handshakes,
         0,
         "a restart is within the limit"
     );
     let mut third = Gnb::start(server.local_addr()).await;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while server.transport.refused_handshakes() == 0 {
+    while server.transport.refusals().handshakes == 0 {
         assert!(Instant::now() < deadline, "refused within 5 s");
         third.pump().await;
         turn(&mut server).await;

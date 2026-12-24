@@ -420,6 +420,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
   FORWARD TSN moves the cumulative TSN in one step.
+- **The default SCTP backend limits what it stores of received data**, in amfd (N2) and in mmed (S1
+  and SBc). An association stores twice its receive buffer (512 KiB in amfd) at most, bookkeeping
+  included, and the advertised window follows that. If the store is full and nothing in it can be
+  read, the association ends with an ABORT and is counted in
+  `amf_sctp_associations_out_of_room_total`. DATA without user data ends it too, and DATA on a
+  stream that was not negotiated is answered with an ERROR (RFC 9260 sections 6.2 and 6.5). A peer
+  has one stream reset outstanding at a time (RFC 6525 section 5.1.1). INITs from one address are
+  answered up to 64 per second; `amf_sctp_inits_dropped_total` counts the others.
+- **The default SCTP backend sends data again that its peer took back.** It threw a chunk away when
+  a gap block acknowledged it, though the peer may drop it until the cumulative TSN covers it (RFC
+  9260 section 6.2).
 - **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the

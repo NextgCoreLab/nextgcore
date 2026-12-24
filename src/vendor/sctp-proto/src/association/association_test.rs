@@ -158,18 +158,7 @@ fn test_handle_forward_tsn_forward_1for1_missing() -> Result<()> {
     let prev_tsn = a.peer_last_tsn;
 
     // this chunk is blocked by the missing chunk at tsn=1
-    a.payload_queue.push(
-        ChunkPayloadData {
-            beginning_fragment: true,
-            ending_fragment: true,
-            tsn: a.peer_last_tsn + 2,
-            stream_identifier: 0,
-            stream_sequence_number: 1,
-            user_data: Bytes::from_static(b"ABC"),
-            ..Default::default()
-        },
-        a.peer_last_tsn,
-    );
+    a.received_tsns.insert(a.peer_last_tsn + 2, a.peer_last_tsn);
 
     let fwdtsn = ChunkForwardTsn {
         new_cumulative_tsn: a.peer_last_tsn + 1,
@@ -209,18 +198,7 @@ fn test_handle_forward_tsn_forward_1for2_missing() -> Result<()> {
     let prev_tsn = a.peer_last_tsn;
 
     // this chunk is blocked by the missing chunk at tsn=1
-    a.payload_queue.push(
-        ChunkPayloadData {
-            beginning_fragment: true,
-            ending_fragment: true,
-            tsn: a.peer_last_tsn + 3,
-            stream_identifier: 0,
-            stream_sequence_number: 1,
-            user_data: Bytes::from_static(b"ABC"),
-            ..Default::default()
-        },
-        a.peer_last_tsn,
-    );
+    a.received_tsns.insert(a.peer_last_tsn + 3, a.peer_last_tsn);
 
     let fwdtsn = ChunkForwardTsn {
         new_cumulative_tsn: a.peer_last_tsn + 1,
@@ -293,7 +271,7 @@ fn test_assoc_create_new_stream() -> Result<()> {
     let result = a.streams.get(&new_si);
     assert!(result.is_none(), "should NOT be in a.streams map");
 
-    let to_be_ignored = ChunkPayloadData {
+    let to_be_refused = ChunkPayloadData {
         beginning_fragment: true,
         ending_fragment: true,
         tsn: a.peer_last_tsn + 1,
@@ -302,8 +280,11 @@ fn test_assoc_create_new_stream() -> Result<()> {
         ..Default::default()
     };
 
-    let p = a.handle_data(&to_be_ignored)?;
-    assert!(p.is_empty(), "should return empty");
+    let p = a.handle_data(&to_be_refused)?;
+    // nextgcore patch: RFC 9260 section 6.5.
+    assert_eq!(p.len(), 1, "the ERROR");
+    assert!(!a.streams.contains_key(&new_si));
+    assert_eq!(a.peer_last_tsn, to_be_refused.tsn, "acknowledged");
 
     Ok(())
 }

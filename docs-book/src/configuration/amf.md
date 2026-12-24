@@ -158,6 +158,8 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 
   The first, fourth and fifth differ from the RFC because its values take minutes to notice a dead gNB, and until then the AMF pages through it and keeps its UEs connected. `rto_initial_ms` is what this backend always used. An association here has one path, and its limit should not be above that path's own, which is 5 (§8.2). On a slow or lossy backhaul raise `rto_max_ms` and `max_retransmissions`. The `kernel` backend ignores this section, with a warning, and follows the host: `net.sctp.hb_interval`, `rto_initial`, `rto_min`, `rto_max`, `association_max_retrans`.
 
+  The `userspace` backend stores at most 512 KiB of received data for one association, its own bookkeeping of 256 bytes for each DATA chunk included. The window it advertises closes before that, so a gNB that follows RFC 9260 waits and loses nothing. If the store is full and nothing in it can be read, because a message is longer than that or never ends, the association is ended with an ABORT ("Out of Resource") and counted in `amf_sctp_associations_out_of_room_total`. INITs from one address are answered up to 64 per second, after a burst of 256; `amf_sctp_inits_dropped_total` counts the others. These limits cannot be configured.
+
 ## Network Slice Admission Control (#1876)
 
 With an NSACF configured or discoverable, a registering UE is counted in on each Allowed S-NSSAI with Nnsacf_NSAC_NumOfUEsUpdate INCREASE, and counted out again with DECREASE (TS 23.502 §4.2.11.2). Before #1876 the AMF only ever sent the INCREASE.

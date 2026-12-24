@@ -195,12 +195,12 @@ impl NgapTransport {
         }
     }
 
-    /// Handshakes the association limit has refused (#2674); the kernel backend has none.
-    fn refused_handshakes(&self) -> u64 {
+    /// What the limits of the SCTP server have turned away; the kernel backend has none.
+    fn refusals(&self) -> nextgcore_sctp::Refusals {
         match self {
-            Self::Userspace(s) => s.refused_handshakes(),
+            Self::Userspace(s) => s.refusals(),
             #[cfg(feature = "kernel-sctp")]
-            Self::Kernel(_) => 0,
+            Self::Kernel(_) => Default::default(),
         }
     }
 
@@ -3287,7 +3287,7 @@ impl NgapServer {
             .recv_or_wake(timeout, self.sbi_offload.report_arrived())
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
-        crate::metrics::set_refused_handshakes(self.transport.refused_handshakes());
+        crate::metrics::set_sctp_refusals(self.transport.refusals());
         if outcome == nextgcore_sctp::RecvOutcome::Data {
             // Data was received, process any new events
             while let Ok(event) = self.server_event_rx.try_recv() {

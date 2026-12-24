@@ -743,10 +743,14 @@ static GNB_ASSOCIATIONS: AtomicUsize = AtomicUsize::new(0);
 static GNB_SETUP: AtomicUsize = AtomicUsize::new(0);
 
 static REFUSED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static DROPPED_INITS: AtomicU64 = AtomicU64::new(0);
+static OUT_OF_ROOM: AtomicU64 = AtomicU64::new(0);
 
-/// Publish how many SCTP handshakes the association limit has refused so far (#2674).
-pub fn set_refused_handshakes(n: u64) {
-    REFUSED_HANDSHAKES.store(n, Ordering::Relaxed);
+/// Publish what the limits of the SCTP server have turned away so far (#2674).
+pub fn set_sctp_refusals(n: nextgcore_sctp::Refusals) {
+    REFUSED_HANDSHAKES.store(n.handshakes, Ordering::Relaxed);
+    DROPPED_INITS.store(n.inits, Ordering::Relaxed);
+    OUT_OF_ROOM.store(n.out_of_room, Ordering::Relaxed);
 }
 
 static NG_SETUP_NONE: AtomicU64 = AtomicU64::new(0);
@@ -954,6 +958,20 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         "SCTP handshakes refused because amf.ngap.sctp.max_associations is reached",
         REFUSED_HANDSHAKES.load(Ordering::Relaxed) as i64,
+    );
+    write_metric(
+        out,
+        "amf_sctp_inits_dropped_total",
+        "counter",
+        "SCTP INITs not answered because their source address sent too many",
+        DROPPED_INITS.load(Ordering::Relaxed) as i64,
+    );
+    write_metric(
+        out,
+        "amf_sctp_associations_out_of_room_total",
+        "counter",
+        "SCTP associations ended because their unread data had no room left and could not be read",
+        OUT_OF_ROOM.load(Ordering::Relaxed) as i64,
     );
 
     write_header(

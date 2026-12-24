@@ -11,8 +11,9 @@
 
 use bytes::Bytes;
 use sctp_proto::{
-    Association, AssociationHandle, DatagramEvent, Endpoint, EndpointConfig, Event, Payload,
-    PayloadProtocolIdentifier, ServerConfig, StreamEvent, Transmit, TransportConfig,
+    Association, AssociationError, AssociationHandle, DatagramEvent, Endpoint, EndpointConfig,
+    Event, Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent, Transmit,
+    TransportConfig,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -228,6 +229,21 @@ struct ManagedAssociation {
     remote_addr: SocketAddr,
 }
 
+/// What the server has turned away so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// Handshakes over [`SctpServerConfig::max_associations`] (#2674).
+    pub handshakes: u64,
+    /// INITs dropped because their source sent too many ([`crate::ootb::InitLimiter`]).
+    pub inits: u64,
+    /// Associations ended because the data received filled its store and none of it could be
+    /// read before more arrived.
+    pub out_of_room: u64,
+}
+
+/// The longest UDP datagram.
+const LONGEST_DATAGRAM: usize = 65_535;
+
 /// SCTP Server using sctp-proto
 ///
 /// This server accepts SCTP connections and manages multiple associations.
@@ -263,6 +279,10 @@ pub struct SctpServer {
     running: bool,
     /// #1142 review: the bound on out-of-the-blue answers (RFC 9260 §8.4).
     ootb_limiter: crate::ootb::OotbLimiter,
+    init_limiter: crate::ootb::InitLimiter,
+    out_of_room: u64,
+    /// Datagrams are read into this and handled from a copy of their own length.
+    recv_buf: Vec<u8>,
 }
 
 impl SctpServer {
@@ -323,6 +343,9 @@ impl SctpServer {
                 crate::ootb::OOTB_ANSWERS_PER_SEC,
                 std::time::Instant::now(),
             ),
+            init_limiter: crate::ootb::InitLimiter::new(Instant::now()),
+            out_of_room: 0,
+            recv_buf: vec![0; LONGEST_DATAGRAM],
         })
     }
 
@@ -347,9 +370,13 @@ impl SctpServer {
         self.endpoint.num_associations()
     }
 
-    /// Handshakes refused because [`SctpServerConfig::max_associations`] is reached (#2674).
-    pub fn refused_handshakes(&self) -> u64 {
-        self.endpoint.num_refused()
+    /// What was turned away so far.
+    pub fn refusals(&self) -> Refusals {
+        Refusals {
+            handshakes: self.endpoint.num_refused(),
+            inits: self.init_limiter.dropped,
+            out_of_room: self.out_of_room,
+        }
     }
 
     /// Number the next associations from `first`. For tests that share process-wide state
@@ -371,14 +398,12 @@ impl SctpServer {
         }
 
         // Try to receive incoming packets
-        let mut buf = vec![0u8; self.config.receive_buffer_size as usize];
-
-        match self.socket.try_recv_from(&mut buf) {
+        match self.socket.try_recv_from(&mut self.recv_buf) {
             Ok((len, from)) => {
-                buf.truncate(len);
+                let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await;
+                self.handle_datagram(from, data).await;
                 Ok(true)
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -412,18 +437,16 @@ impl SctpServer {
             return Err(ServerError::NotRunning);
         }
 
-        let mut buf = vec![0u8; self.config.receive_buffer_size as usize];
-
         let read = tokio::select! {
-            r = timeout(recv_timeout, self.socket.recv_from(&mut buf)) => Some(r),
+            r = timeout(recv_timeout, self.socket.recv_from(&mut self.recv_buf)) => Some(r),
             () = wake => None,
         };
         match read {
             Some(Ok(Ok((len, from)))) => {
-                buf.truncate(len);
+                let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await;
+                self.handle_datagram(from, data).await;
                 Ok(RecvOutcome::Data)
             }
             Some(Ok(Err(e))) => Err(ServerError::Io(e)),
@@ -444,6 +467,22 @@ impl SctpServer {
     /// sending must not hold up the timers of the others (#2677).
     async fn handle_datagram(&mut self, from: SocketAddr, data: Bytes) {
         let now = Instant::now();
+
+        // Chunk type 1 is INIT.
+        if data.get(12) == Some(&1) && !self.init_limiter.allow(from.ip(), now) {
+            // Logged at 1, 2, 4, 8, ... drops.
+            let dropped = self.init_limiter.dropped;
+            if dropped.is_power_of_two() {
+                warn!(
+                    "SCTP INITs over the limit ({} per s from one address, burst {}): {dropped} \
+                     dropped so far, the latest from {from}",
+                    crate::ootb::INIT_ANSWERS_PER_SEC,
+                    crate::ootb::INIT_ANSWER_BURST,
+                );
+            }
+            self.process_timeouts().await;
+            return;
+        }
 
         let raw = data.clone();
         let refused = self.endpoint.num_refused();
@@ -619,6 +658,7 @@ impl SctpServer {
             }
         }
         if let Some(association_id) = self.release_if_ended(handle) {
+            self.out_of_room += u64::from(lost == Some(AssociationError::OutOfRoom));
             let reason = lost.map_or_else(|| "closed".to_string(), |r| r.to_string());
             warn!("SCTP association {association_id} lost: {reason}");
             self.emit(ServerEvent::AssociationClosed {
