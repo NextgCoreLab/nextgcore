@@ -1497,6 +1497,10 @@ async fn a_log_line_has_no_part_of_a_message() {
     let as_json = |msg| serde_json::to_value(msg).unwrap();
     assert_eq!(a.post(process, as_json(message(&home.target))).await.0, 200);
     assert_eq!(home.hits(), 1);
+    let registration = format!("/nudm-uecm/v1/{SUPI}/registrations/smf-registrations/1");
+    let to = headers(&home.target);
+    let registering = prins::protect_message(&ctx, "PUT", &registration, &to, None).unwrap();
+    assert_eq!(a.post(process, as_json(registering)).await.0, 200);
     let mut altered = as_json(message(&home.target));
     altered["reformattedData"]["ciphertext"] = json!(SUPI);
     let mut unknown = json!({ "reformattedData": SUPI });
@@ -1611,7 +1615,12 @@ async fn a_log_line_has_no_part_of_a_message() {
         ("no target", "", 400),
     ] {
         *kind.lock().unwrap() = what;
-        let mut request = SbiRequest::post(url.as_str());
+        let uri = if what == "answer" {
+            &registration
+        } else {
+            &url
+        };
+        let mut request = SbiRequest::post(uri.as_str());
         request.http.set_content(body.clone());
         request
             .http
@@ -1643,7 +1652,10 @@ async fn a_log_line_has_no_part_of_a_message() {
         "for unknown context [malformed]",
         "PRINS unprotect OK: unknown",
         "n32f-terminate of malformed",
-        "SBI forward POST -> peer",
+        "N32-f PRINS request verified: POST unknown (peer",
+        "N32-f PRINS request verified: PUT nudm-uecm (peer",
+        "SBI forward POST nudm-uecm -> peer",
+        "SBI forward POST unknown to peer",
         "outcome unknown",
     ] {
         assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
@@ -1679,8 +1691,12 @@ async fn a_log_line_has_no_part_of_a_request_in_tls_mode() {
     let a = home.peer(&[A]);
     assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
     let refused = format!("https://nf/{SUPI}/{TOKEN}");
-    for (target, status) in [(home.target.as_str(), 204), (refused.as_str(), 400)] {
-        let mut request = SbiRequest::post(format!("/namf-callback/v1/{SUPI}/{TOKEN}?t={TOKEN}"));
+    for (service, target, status) in [
+        ("nudm-uecm", home.target.as_str(), 204),
+        ("namf-callback", home.target.as_str(), 204),
+        ("nudm-uecm", refused.as_str(), 400),
+    ] {
+        let mut request = SbiRequest::post(format!("/{service}/v1/{SUPI}/{TOKEN}?t={TOKEN}"));
         request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
         request
             .http
@@ -1692,8 +1708,22 @@ async fn a_log_line_has_no_part_of_a_request_in_tls_mode() {
         assert_eq!(got, status, "{answer}");
         assert!(!answer.to_string().contains(SUPI), "{answer}");
     }
+    // Names that are not those of the certificate.
+    for (status, answer) in [
+        a.negotiate(SUPI, Value::Null).await,
+        a.send_tls(&home.target, Some(SUPI)).await,
+    ] {
+        assert_eq!(status, 403, "{answer}");
+        assert!(!answer.to_string().contains(SUPI), "{answer}");
+    }
     let seen = all.records();
-    for line in ["N32-f request in TLS mode", "N32-f: refusing target NF"] {
+    for line in [
+        "forwarding to the target NF: POST nudm-uecm",
+        "forwarding to the target NF: POST unknown",
+        "N32-f: refusing target NF",
+        "it claims SEPP [malformed]",
+        "stated sender [malformed]",
+    ] {
         assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
     }
     for watch in &watches {

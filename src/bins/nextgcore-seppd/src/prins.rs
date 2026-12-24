@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use nextgcore_sbi::types::SbiServiceType;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
 use crate::context::PlmnId;
@@ -1668,6 +1669,42 @@ pub(crate) fn logged_id(id: &str) -> &str {
     }
 }
 
+/// A name that the peer gives a SEPP or an RI, for a log line and an error text:
+/// an FQDN (TS 29.571 Table 5.2.2-1), or "malformed".
+pub(crate) fn logged_fqdn(name: &str) -> &str {
+    let (host, top) = name
+        .strip_suffix('.')
+        .unwrap_or(name)
+        .rsplit_once('.')
+        .unwrap_or_default();
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let well_formed = name.len() <= 253
+        && host.split('.').all(label)
+        && (2..=63).contains(&top.len())
+        && top.bytes().all(|b| b.is_ascii_alphabetic());
+    if well_formed {
+        name
+    } else {
+        "malformed"
+    }
+}
+
+/// The service that a request URI is for, for a log line: the first path segment
+/// that is the name of a 3GPP service, or "unknown".
+pub(crate) fn logged_service(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.split('/')
+        .find_map(SbiServiceType::from_name)
+        .map_or("unknown", |service| service.to_name())
+}
+
 /// The method of a message, for a log line: a known one (RFC 9110 §9.3,
 /// RFC 5789), or "unknown".
 pub(crate) fn logged_method(method: &str) -> &'static str {
@@ -2179,6 +2216,42 @@ mod tests {
         }
         assert_eq!(logged_method("post"), "POST");
         assert_eq!(logged_method("imsi-1"), "unknown");
+    }
+
+    /// So are the names of a SEPP and of a service.
+    #[test]
+    fn a_malformed_name_is_not_logged() {
+        let longest = format!("{}org", "a.".repeat(125));
+        assert_eq!(longest.len(), 253);
+        for name in ["sepp.example.com", "SEPP-1.5gc.org.", &longest] {
+            assert_eq!(logged_fqdn(name), name);
+        }
+        for name in [
+            "",
+            "org",
+            ".org",
+            "imsi-001010000000001",
+            "imsi-1@example.com",
+            "a..org",
+            "-a.org",
+            "a.org\n",
+            "example.1",
+            &format!("{}.org", "a".repeat(64)),
+            &format!("a{longest}"),
+            &format!("a.{longest}"),
+        ] {
+            assert_eq!(logged_fqdn(name), "malformed", "{name:?}");
+        }
+        for (url, service) in [
+            ("/nudm-sdm/v2/imsi-1/am-data", "nudm-sdm"),
+            ("https://nf.example.com/prefix/nausf-auth/v1", "nausf-auth"),
+            ("/nudm-uecm?supi=imsi-1", "nudm-uecm"),
+            ("/imsi-1/v1", "unknown"),
+            ("/x?a=/nudm-sdm/", "unknown"),
+            ("", "unknown"),
+        ] {
+            assert_eq!(logged_service(url), service, "{url:?}");
+        }
     }
 
     #[test]

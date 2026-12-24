@@ -61,7 +61,8 @@ pub fn handle_security_capability_request(
     if !same_sepp(&req_data.sender, &node.receiver) {
         return Err(format!(
             "FQDN mismatch: expected [{}], got [{}]",
-            node.receiver, req_data.sender
+            node.receiver,
+            crate::prins::logged_fqdn(&req_data.sender)
         ));
     }
 
@@ -161,7 +162,8 @@ pub fn handle_security_capability_response(
     if !same_sepp(&rsp_data.sender, &node.receiver) {
         return Err(format!(
             "FQDN mismatch: expected [{}], got [{}]",
-            node.receiver, rsp_data.sender
+            node.receiver,
+            crate::prins::logged_fqdn(&rsp_data.sender)
         ));
     }
 
@@ -772,8 +774,9 @@ pub fn handle_exchange_params_request(
     let sender = match req.sender.as_deref().filter(|s| !s.is_empty()) {
         Some(s) if !same_sepp(s, &node.receiver) => {
             return Err(ExchangeParamsError::NotNegotiated(format!(
-                "FQDN mismatch: expected [{}], got [{s}]",
-                node.receiver
+                "FQDN mismatch: expected [{}], got [{}]",
+                node.receiver,
+                crate::prins::logged_fqdn(s)
             )));
         }
         _ => node.receiver.clone(),
@@ -869,8 +872,9 @@ pub fn handle_exchange_params_response(
     let sender = match rsp.sender.as_deref().filter(|s| !s.is_empty()) {
         Some(s) if !same_sepp(s, &node.receiver) => {
             return Err(format!(
-                "FQDN mismatch: expected [{}], got [{s}]",
-                node.receiver
+                "FQDN mismatch: expected [{}], got [{}]",
+                node.receiver,
+                crate::prins::logged_fqdn(s)
             ));
         }
         _ => node.receiver.clone(),
@@ -1009,7 +1013,7 @@ fn register_peer_ipx_sec_info(
                 let vk = crate::jose::parse_es256_public_key_pem(pem).map_err(|e| {
                     format!(
                         "peer [{peer}] RI [{}] sent bad ES256 raw public key: {e}",
-                        info.ipx_provider_id
+                        crate::prins::logged_fqdn(&info.ipx_provider_id)
                     )
                 })?;
                 crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);
@@ -1023,7 +1027,7 @@ fn register_peer_ipx_sec_info(
                 let vk = crate::jose::parse_es256_public_key_from_cert(cert).map_err(|e| {
                     format!(
                         "peer [{peer}] RI [{}] sent bad X.509 signing certificate: {e}",
-                        info.ipx_provider_id
+                        crate::prins::logged_fqdn(&info.ipx_provider_id)
                     )
                 })?;
                 crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);

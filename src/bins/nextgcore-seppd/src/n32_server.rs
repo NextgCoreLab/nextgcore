@@ -38,8 +38,8 @@ use crate::n32c_handler::{
 use crate::network_id::{self, Originating};
 use crate::peer_policy::{plmn_from_digits, plmn_text, PeerPolicy, PeerRefusal};
 use crate::prins::{
-    self, logged_id, logged_method, N32fErrorInfo, N32fErrorType, N32fReformattedMessage,
-    N32fUnprotectError,
+    self, logged_fqdn, logged_id, logged_method, logged_service, N32fErrorInfo, N32fErrorType,
+    N32fReformattedMessage, N32fUnprotectError,
 };
 
 /// Bounded timeouts for all N32 client calls
@@ -324,7 +324,9 @@ fn refuse_unbound_peer(
     operation: &str,
 ) -> Option<HttpResponse> {
     let claimed = normalized_sepp_fqdn(claimed);
-    match peer_binding_of(request, &claimed) {
+    let binding = peer_binding_of(request, &claimed);
+    let claimed = logged_fqdn(&claimed);
+    match binding {
         PeerBinding::Bound => return None,
         PeerBinding::NoCertificate => {
             log::warn!("{operation} from [{claimed}] refused: no verified peer SEPP certificate");
@@ -516,7 +518,10 @@ fn resolve_exchange_params_peer(req: &SecParamExchReqData) -> Option<String> {
     if let Some(root) = req.sender_api_root.as_deref() {
         if let Ok((_tls, host, _port)) = parse_api_root(root) {
             if !host.is_empty() {
-                log::debug!("exchange-params omitted sender; using senderApiRoot host [{host}]");
+                log::debug!(
+                    "exchange-params omitted sender; using senderApiRoot host [{}]",
+                    logged_fqdn(&host)
+                );
                 return Some(host);
             }
         }
@@ -850,9 +855,10 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
         return *refused;
     }
     log::info!(
-        "N32-f request in TLS mode from [{}], forwarding to the target NF: {}",
+        "N32-f request in TLS mode from [{}], forwarding to the target NF: {} {}",
         peer.receiver,
-        logged_method(&rec.method)
+        logged_method(&rec.method),
+        logged_service(&rec.url)
     );
     let (status, headers, body) = forward_to_target_nf(&rec).await;
     let mut answer = HttpResponse::with_status(status);
@@ -1058,8 +1064,9 @@ fn n32f_tls_peer(
 ) -> Result<SeppNode, Box<HttpResponse>> {
     find_n32f_tls_peer(request, named).map_err(|reason| {
         log::warn!(
-            "[DROP] N32-f message in TLS mode: {reason} (stated sender {named:?}, certificate \
+            "[DROP] N32-f message in TLS mode: {reason} (stated sender [{}], certificate \
              names {:?})",
+            named.map_or("none", logged_fqdn),
             request.peer_cert_dns_sans
         );
         Box::new(send_error(
@@ -1309,8 +1316,9 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
     match prins::unprotect_message(&prins_ctx, msg) {
         Ok(mut rec) => {
             log::info!(
-                "N32-f PRINS request verified: {} (peer [{}], msg_id={})",
+                "N32-f PRINS request verified: {} {} (peer [{}], msg_id={})",
                 logged_method(&rec.method),
+                logged_service(&rec.url),
                 node.receiver,
                 logged_id(&rec.message_id)
             );
@@ -2573,8 +2581,9 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     match forward_via_n32f(node.id, &method, &url, &headers, body.as_deref(), None).await {
         Ok(mut answer) => {
             log::info!(
-                "SBI forward {} -> peer [{}] status={}",
+                "SBI forward {} {} -> peer [{}] status={}",
                 logged_method(&method),
+                logged_service(&url),
                 node.receiver,
                 answer.status
             );
@@ -2586,7 +2595,12 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
             answer
         }
         Err(ForwardError::NotSent(e)) => {
-            log::error!("SBI forward to peer [{}] failed: {e}", node.receiver);
+            log::error!(
+                "SBI forward {} {} to peer [{}] failed: {e}",
+                logged_method(&method),
+                logged_service(&url),
+                node.receiver
+            );
             send_error(502, "Bad Gateway", &e, Some("TARGET_NF_NOT_REACHABLE"))
         }
         // No cause: those of TS 29.500 §5.2.7.4 for a gateway say that the
@@ -2594,8 +2608,9 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         // is not idempotent (§5.2.8). This SEPP does not repeat it either.
         Err(ForwardError::OutcomeUnknown(e)) => {
             log::error!(
-                "SBI forward {} to peer [{}]: outcome unknown: {e}",
+                "SBI forward {} {} to peer [{}]: outcome unknown: {e}",
                 logged_method(&method),
+                logged_service(&url),
                 node.receiver
             );
             send_error(
