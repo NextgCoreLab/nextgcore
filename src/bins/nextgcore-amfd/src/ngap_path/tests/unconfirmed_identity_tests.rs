@@ -94,10 +94,10 @@ impl Rig {
         let guamis = super::serve_only_local_guami();
         let (nf, nf_port, seen) = super::recording_nf().await;
         let smf = super::SmfEnvGuard::acquire(nf_port).await;
-        let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
-        let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (ausf, ausf_port) = authenticating_ausf().await;
         let ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+        let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+        let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (nsacf, nsacf_port, counted) =
             crate::nsac::tests::nsacf(&[], Arc::new(AtomicU16::new(204))).await;
         Self {

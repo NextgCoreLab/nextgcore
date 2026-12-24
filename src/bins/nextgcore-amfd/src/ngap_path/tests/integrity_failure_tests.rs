@@ -887,9 +887,9 @@ async fn smc_bad_mac_discarded_and_registration_request_recovers_through_new_smc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1308,10 +1308,10 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reauthentication_keeps_the_context_unchanged() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1685,10 +1685,10 @@ async fn authenticate_to_rinmr_smc(server: &mut NgapServer, id: u64, ran: u32, l
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1862,10 +1862,10 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2299,9 +2299,9 @@ fn whereabouts(server: &NgapServer, id: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mac_failed_initial_message_naming_another_ues_context_leaves_it_alone() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2562,9 +2562,9 @@ async fn the_secure_exchange_ends_with_the_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2634,9 +2634,9 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
 async fn a_provisional_context_ends_with_its_connection_and_is_never_unauthenticated() {
     let _policy = crate::emergency::emergency_policy_test_guard().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     // Held with no AUSF set: "cannot obtain authentication vector".
     let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2778,9 +2778,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
     // taken before CONTEXT_GUARD, as the other sweeping tests take it.
     let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2889,9 +2889,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2964,9 +2964,9 @@ async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -3223,9 +3223,9 @@ async fn a_replacement_that_fails_leaves_nothing_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_registration_supersedes_only_once_secured() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
