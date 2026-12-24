@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Self-tests of verify-n32, no cluster (CI runs every overlay's):
+#   1. pki.sh: each certificate is of the CA it should be of, and no CA key is left;
+#   2. target.sh: against a stub openssl, it takes a request apart and answers it;
+#   3. scenario.sh against a stub kubectl that answers like the SEPPs and the home NFs:
+#      it passes, each request has what cases.txt says, one case can be run alone, and it
+#      fails on each request that is answered otherwise, on a refused request that reaches
+#      a home NF, on a followed redirect, on an altered body, and on a bad start;
+#   4. the render: ClusterIP, no NF started before its certificates, the production
+#      profile, no privilege, and each peer with its own CA and PLMN ID.
+# Needs kubectl (kustomize only), openssl and python3 with PyYAML.
+# shellcheck disable=SC2015,SC2016  # ok and nok never fail; the stubs expand later
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_KUBECTL="$(command -v kubectl)" || { echo "kubectl is needed" >&2; exit 1; }
+T="$(mktemp -d)" || exit 1
+trap 'rm -rf "${T}"' EXIT
+n=0 bad=0
+ok() { n=$((n + 1)); echo "ok ${n} - $*"; }
+nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
+
+# --- 1. pki.sh -----------------------------------------------------------------------
+"${here}/pki.sh" "${T}/pki" && ok "pki.sh runs" || nok "pki.sh runs"
+issuer() { openssl x509 -in "${T}/pki/$1.crt" -noout -issuer | sed 's/.*CN *= *//'; }
+names() { openssl x509 -in "${T}/pki/$1.crt" -noout -text | grep -o 'DNS:[^,]*'; }
+while read -r cert ca name; do
+  [[ "$(issuer "${cert}")" == "verify-n32 ${ca} CA" && "$(names "${cert}")" == "DNS:${name}.3gppnetwork.org" ]] \
+    && ok "${cert} is ${name}, of the ${ca} CA" || nok "${cert}: $(issuer "${cert}"), $(names "${cert}")"
+done <<'CERTS'
+sepp-home/sepp home sepp.5gc.mnc070.mcc999
+sepp-home/nrf home nrf.5gc.mnc070.mcc999
+sepp-home/udm home udm.5gc.mnc070.mcc999
+sepp-visited/sepp visited sepp.5gc.mnc001.mcc001
+n32-peer/visited visited sepp.5gc.mnc001.mcc001
+n32-peer/other other sepp.5gc.mnc002.mcc002
+n32-peer/wrong-ca other sepp.5gc.mnc001.mcc001
+n32-peer/nf visited amf.5gc.mnc001.mcc001
+CERTS
+[[ -z "$(find "${T}/pki" -name '*ca*.key' ! -name wrong-ca.key)" && ! -e "${T}/pki/ca" ]] \
+  && ok "no CA key is left" || nok "a CA key is left"
+
+# --- 2. target.sh ----------------------------------------------------------------------
+# The stub writes the request, in two parts, and keeps what target.sh answers.
+mkdir -p "${T}/tls" "${T}/work"
+REAL_OPENSSL="$(command -v openssl)"; export REAL_OPENSSL
+cat >"${T}/tls/openssl" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == s_server ]] || exec "${REAL_OPENSSL}" "$@"
+[[ ! -e "${STUB_DIR}/served" ]] || exec sleep 60
+touch "${STUB_DIR}/served"
+printf '%s\n' "$@" >"${STUB_DIR}/args"
+head -c 60 "${STUB_DIR}/request"; sleep 0.3; tail -c +61 "${STUB_DIR}/request"
+head -c "$(cat "${STUB_DIR}/length")" >"${STUB_DIR}/answer"
+STUB
+chmod +x "${T}/tls/openssl"
+target() { # STATUS BODY
+  local d="${T}/work/$1" pid
+  mkdir -p "${d}"
+  python3 - "${d}" "$1" "$2" <<'PY'
+import sys
+d, status, body = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
+f = lambda kind, flags, stream, data=b'': len(data).to_bytes(3, 'big') + bytes([kind, flags]) + stream.to_bytes(4, 'big') + data
+# SETTINGS, WINDOW_UPDATE, HEADERS, and the body in two DATA frames.
+open(f'{d}/request', 'wb').write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + f(4, 0, 0, b'\0\2\0\0\0\0') + f(8, 0, 0, b'\0\1\0\0')
+                                 + f(1, 4, 1, b'\x83\x87') + f(0, 0, 1, body[:5]) + f(0, 1, 1, body[5:]))
+head = b'\x08\x03' + status + (b'' if status == b'204' else b'\x0f\x1f\x09https://x')
+want = f(4, 0, 0) + f(4, 1, 0) + f(1, 5, 1, head) + f(7, 0, 0, b'\0\0\0\1\0\0\0\0')
+open(f'{d}/want', 'wb').write(want)
+open(f'{d}/length', 'w').write(str(len(want)))
+PY
+  STUB_DIR="${d}" WORK="${d}" PKI=/pki PATH="${T}/tls:${PATH}" bash "${here}/target.sh" 7444 https://x >"${d}/log" 2>&1 &
+  pid=$!
+  for _ in $(seq 50); do [[ -s "${d}/answer" ]] && break; sleep 0.1; done
+  kill "${pid}"; wait "${pid}" 2>/dev/null
+  if cmp -s "${d}/answer" "${d}/want" && grep -qxF "[target] request: ${#2} bytes sha256=$(printf '%s' "$2" | openssl dgst -sha256 -r | cut -d' ' -f1)" "${d}/log"; then
+    ok "target.sh answers $1 and logs the hash of the body"
+  else nok "target.sh, $1: $(cat "${d}/log")"; fi
+}
+target 307 'body with redirect-307 in it'
+target 308 'body with redirect-308 in it'
+target 204 'another body'
+grep -qx -- -Verify "${T}/work/204/args" && ok "target.sh requires a client certificate" || nok "target.sh takes any client"
+
+# --- 3. scenario.sh ----------------------------------------------------------------------
+mkdir "${T}/bin"
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env python3
+"""Answers as cases.txt says, and keeps its calls and the logs in STUB_DIR. STUB_CASE is
+the case that runs. STUB_BREAK: secret | target | handshake | leak | restart, or
+<request>:<fault>, where a request is answered otherwise."""
+import hashlib, json, os, re, sys
+args = sys.argv[3:]  # -n NAMESPACE
+D, BREAK, CASE = (os.environ.get(k, '') for k in ('STUB_DIR', 'STUB_BREAK', 'STUB_CASE'))
+path = lambda name: os.path.join(D, name)
+def text(name):
+    return open(path(name)).read() if os.path.exists(path(name)) else ''
+def add(name, line):
+    with open(path(name), 'a') as f:
+        f.write(line + '\n')
+add('calls', ' '.join(args))
+SEPP = 'sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
+HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
+if args[0] == 'create':
+    sys.exit(BREAK == 'secret' or not os.path.isdir(args[4].split('=')[1]))
+elif args[0] in ('scale', 'rollout'):
+    sys.exit(0)
+elif args[0] == 'logs':
+    if args[1] == 'deploy/sepp-visited':
+        if BREAK != 'handshake':
+            print(f'[t INFO  nextgcore_seppd::n32_server] [{HOME}] N32-c handshake complete: TLS')
+        if BREAK == 'leak':
+            print('GET /x?supi=imsi-001010000000001')
+    else:
+        if args[3] == 'target' and BREAK != 'target':
+            print('[target] listening on 7444')
+        sys.stdout.write(text(args[3]))
+    sys.exit(0)
+elif args[0] == 'get':
+    print(f'sepp=0 nrf={int(BREAK == "restart")} target=0 sepp=0 peer=0 ', end='')
+    sys.exit(0)
+assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'peer', '--'], args
+rows = [r.split(None, 9) for r in open(os.environ['STUB_CASES']) if r.strip() and r[0] != '#']
+rows = [r for r in rows if CASE in ('all', r[1])]
+i = len(text('sent').splitlines())
+name, _, to, cert, status, cause, via, location, arrived, why = rows[i // 2]
+why, after = why.strip(), i % 2 == 1
+fault = BREAK.partition(':')[2] if BREAK.partition(':')[0] == name else ''
+if after:
+    name, status, cause, via, location, arrived, why = f'{name}.after', '201', '-', 'home', 'nrf', 'body', '-'
+    if fault == 'after':
+        status, cause = '403', 'CONTEXT_NOT_FOUND'
+    fault = ''
+body = sys.stdin.buffer.read()
+add('sent', name)
+with open(path(f'{name}.args'), 'w') as f:
+    f.write('\n'.join(args[6:]) + '\n')
+with open(path(f'{name}.body'), 'wb') as f:
+    f.write(body)
+URI = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444/nnrf-nfm/v1/subscriptions'
+if fault == 'refused':
+    status, cause, via, location, arrived = '403', 'CONTEXT_NOT_FOUND', '-', '-', '-'
+elif fault in ('forwarded', 'followed'):
+    status, cause, why, location, arrived = '201', '-', '-', 'nrf', 'body'
+    if fault == 'followed':
+        add('target', '[target] request: 1 bytes sha256=' + hashlib.sha256(body).hexdigest())
+head, answer = {}, {}
+subscribed = fault == 'reached' or status == '201'
+if subscribed:
+    ident = f'{i:08x}-0000-4000-8000-000000000000'
+    add('nrf', '[t INFO  nextgcore_nrfd] Subscription Create')
+    add('nrf', f'[t INFO  nextgcore_nrfd] Created subscription: {ident} (validity=86400s)')
+if status == '201':
+    uri = 'https://x/verify' if fault == 'altered' else json.loads(body)['nfStatusNotificationUri']
+    answer = {'nfStatusNotificationUri': uri, 'subscriptionId': ident}
+    head['location'] = f'/nnrf-nfm/v1/subscriptions/{ident}'
+elif status == '200':
+    add('nrf', '[t INFO  nextgcore_nrfd] NF Discovery: target=AMF, requester=' + ('' if fault == 'altered' else 'SMF'))
+    answer = {'nfInstances': []}
+elif arrived == 'body':
+    add('target', f'[target] request: {len(body)} bytes sha256=' + hashlib.sha256(body + b'x' * (fault == 'altered')).hexdigest())
+    if location == 'redirect':
+        head['location'] = URI
+elif status[0] == '4':
+    answer = {'status': int(status), 'detail': 'another reason' if fault == 'reason' else f'x {why} x'}
+    if cause != '-':
+        answer['cause'] = 'X' if fault == 'cause' else cause
+elif fault != 'reason':
+    add('sepp', f'[t WARN  nextgcore_sbi::tls] client certificate refused: {why}: UnknownIssuer')
+if via != '-':
+    head['via'] = f'2.0 SEPP-{HOME}' + f', 2.0 SEPP-{VISITED}' * (via == 'both')
+if fault in head:
+    del head[fault]
+if status == 'tls':
+    print('\n[curl] status=000 exit=' + ('7' if fault == 'absent' else '56'))
+    sys.exit(56)
+print(f'HTTP/2 {status} \r\n' + ''.join(f'{k}: {v}\r\n' for k, v in head.items()) + '\r\n' + (json.dumps(answer) if answer else ''), end='')
+print(f'\n[curl] status={status} exit=0')
+STUB
+# Time passes only in `sleep`, so a timeout is quick to reach.
+printf '#!/usr/bin/env bash\necho $(($(cat "${STUB_DIR}/now") + $1)) >"${STUB_DIR}/now"\n' >"${T}/bin/sleep"
+printf '#!/usr/bin/env bash\ncat "${STUB_DIR}/now"\n' >"${T}/bin/date"
+chmod +x "${T}"/bin/*
+run() { # NAME CASE [BREAK]: scenario.sh with the stub; its output in $T/NAME/log
+  local d="${T}/$1"
+  mkdir -p "${d}/stub" "${d}/out"; echo 0 >"${d}/stub/now"
+  PATH="${T}/bin:${PATH}" STUB_DIR="${d}/stub" STUB_CASES="${here}/cases.txt" STUB_CASE="$2" STUB_BREAK="${3:-}" \
+    NAMESPACE=t VERIFY_CASE="$2" OUT="${d}/out" "${here}/scenario.sh" >"${d}/log" 2>&1
+  echo $? >"${d}/rc"
+  return "$(cat "${d}/rc")"
+}
+# A run that must fail and say TEXT: planned with fails, all run by judge, eight at a time.
+planned=()
+fails() { planned+=("$2|${3:-}|$1"); } # TEXT CASE [BREAK]
+judge() {
+  local plan c b text d i=0
+  for plan in "${planned[@]}"; do
+    IFS='|' read -r c b _ <<<"${plan}"
+    run "${c}-${b//:/-}" "${c}" "${b}" &
+    ((++i % 8)) || wait
+  done
+  wait
+  for plan in "${planned[@]}"; do
+    IFS='|' read -r c b text <<<"${plan}"
+    d="${T}/${c}-${b//:/-}"
+    if [[ "$(cat "${d}/rc")" != 0 ]] && grep -qF -- "${text}" "${d}/log" \
+      && { [[ "${text}" != "FAIL "* ]] || [[ "$(grep -c '^FAIL' "${d}/out/scenario/results.txt")" == 1 ]]; }; then
+      ok "fails: ${c} ${b}"
+    else nok "fails: ${c} ${b}"; cat "${d}/log"; fi
+  done
+}
+total="$(grep -cvE '^(#|$)' "${here}/cases.txt")"
+run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+[[ "$(grep -cE '^\[scenario\] case [a-z]+: PASS$' "${T}/good/log")" == 7 ]] && ok "seven cases" || nok "seven cases"
+A="${T}/good/stub"
+order="$(sed -n 's/^scale deployment\/\([^ ]*\) .*/\1/p' "${A}/calls" | xargs)"
+[[ "${order}" == "sepp-home sepp-visited n32-peer" ]] && ok "the home SEPP starts first" || nok "started: ${order}"
+grep -rqE 'eyJ|PRIVATE KEY' "${T}/good/out" "${T}/good/log" && nok "a key or a token is in the captures" || ok "no key and no token in the captures"
+
+# What is sent. has NAME LINE...: the request has every line; lacks NAME TEXT...: none.
+has() { local c="$1" t; shift; for t in "$@"; do grep -qxF -- "${t}" "${A}/${c}.args" || { nok "${c} has ${t}"; return; }; done; ok "the request ${c}"; }
+lacks() { local c="$1" t; shift; for t in "$@"; do ! grep -qi -- "${t}" "${A}/${c}.args" || { nok "${c} has ${t}"; return; }; done; ok "${c} has no $*"; }
+P=/etc/nextgcore/pki
+VIA='Via: 2.0 SEPP-sepp.5gc.mnc001.mcc001.3gppnetwork.org'
+NRF='3gpp-Sbi-Target-apiRoot: https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443'
+UDM='3gpp-Sbi-Target-apiRoot: https://udm.5gc.mnc070.mcc999.3gppnetwork.org:7444'
+ORIGIN='3gpp-Sbi-Originating-Network-Id'
+while read -r name _ to cert _; do
+  [[ "${to}" == sepps ]] && at=::sepp-visited:7777 || at=::sepp-home:7778
+  has "${name}" "${P}/${cert}.crt" "${P}/${cert}.key" "${at}"
+done < <(grep -vE '^(#|$)' "${here}/cases.txt")
+for c in get post direct other-cert wrong-ca token-plmn origin-plmn; do has "${c}" "${NRF}"; done
+for c in redirect-307 redirect-308 multipart; do has "${c}" "${UDM}"; done
+for c in direct other-cert wrong-ca token-plmn origin-plmn multipart.after; do has "${c}" "${VIA}"; done
+for c in direct other-cert wrong-ca multipart.after; do lacks "${c}" Authorization "${ORIGIN}"; done
+lacks post "${VIA}"
+lacks token-plmn "${ORIGIN}"
+has origin-plmn "${ORIGIN}: 002-02"
+lacks origin-plmn Authorization
+claims="$(sed -n 's/^Authorization: Bearer [^.]*\.\([^.]*\)\..*/\1/p' "${A}/token-plmn.args" \
+  | python3 -c 'import base64, json, sys; t = sys.stdin.read().strip(); print(json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)))["consumerPlmnId"])')"
+[[ "${claims}" == "{'mcc': '002', 'mnc': '02'}" ]] && ok "the token is of 002-02" || nok "the token: ${claims}"
+sends() { [[ "$(cat "${A}/$1.body")" == "$2" ]] && ok "the body of $1" || nok "the body of $1: $(cat "${A}/$1.body")"; }
+sends handshake-name '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "002", "mnc": "02"}]}'
+sends handshake-plmn '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
+sends redirect-308 '{"nfStatusNotificationUri": "https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/redirect-308"}'
+has multipart 'Content-Type: multipart/related; boundary=n32'
+python3 - "${A}/multipart.body" <<'PY' && ok "the multipart body has every byte value" || nok "the multipart body"
+import sys
+parts = open(sys.argv[1], 'rb').read().split(b'--n32')
+assert len(parts) == 4 and parts[3] == b'--\r\n' and b'"contentId": "n1"' in parts[1]
+head, data = parts[2].split(b'\r\n\r\n', 1)
+assert b'Content-Id: n1' in head and data == bytes(range(256)) * 8 + b'\r\n'
+PY
+
+# One case alone, and each request answered otherwise: that one fails, and no other.
+run alone redirect && grep -qxF '[scenario] PASS: 2 requests' "${T}/alone/log" && ok "one case alone" || { nok "one case alone"; cat "${T}/alone/log"; }
+while read -r name case _ _ status _; do
+  case "${status}" in
+    201) faults="refused altered via location" ;;
+    200) faults="refused altered via" ;;
+    204) faults="refused altered via" ;;
+    30*) faults="refused altered via location followed" ;;
+    tls) faults="forwarded reached reason absent" ;;
+    *) faults="forwarded reached reason" ;;
+  esac
+  for f in ${faults} after; do
+    fails "FAIL ${case}/${name}: " "${case}" "${name}:${f}"
+  done
+done < <(grep -vE '^(#|$)' "${here}/cases.txt")
+fails "FAIL token/token-plmn: " token token-plmn:cause
+fails "cannot create Secret" origin secret
+fails "the target NF does not listen" origin target
+fails "the N32-c handshake did not complete" origin handshake
+fails "a subscriber identifier or a token is in sepp-visited.log" origin leak
+fails "containers restarted" origin restart
+fails "no case 'nothing'" nothing
+judge
+
+# --- 4. the render -----------------------------------------------------------------------
+"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+python3 - "${T}/render.yaml" "${here}/target.sh" <<'PY' && ok "the render" || nok "the render"
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
+for name in ('sepp-home', 'sepp-visited'):
+    assert get('Service', name)['spec'].get('type', 'ClusterIP') == 'ClusterIP', name
+for name in ('sepp-home', 'sepp-visited', 'n32-peer'):
+    d = get('Deployment', name)
+    assert d['spec']['replicas'] == 0, f'{name} starts before its certificates exist'
+    pod = d['spec']['template']['spec']
+    assert not pod.get('hostNetwork')
+    for c in pod['containers']:
+        assert 'securityContext' not in c, (name, c['name'])
+        assert not any('hostPort' in p for p in c.get('ports', [])), (name, c['name'])
+script = get('ConfigMap', 'verify-n32-target')['data']['target.sh']
+assert script == open(sys.argv[2]).read()
+target = next(c for c in get('Deployment', 'sepp-home')['spec']['template']['spec']['containers'] if c['name'] == 'target')
+assert target['command'][:2] == ['bash', '/verify/target.sh'] and target['command'][2] == '7444', target
+assert not any((d.get('metadata') or {}).get('name') == 'nextg-demo-toggles' for d in docs)
+def sepp(name):
+    c = next(c for c in get('Deployment', name)['spec']['template']['spec']['containers'] if c['name'] == 'sepp')
+    env = {e['name']: e.get('value') for e in c['env']}
+    assert env['NEXTGCORE_SBI_PROFILE'] == 'production', name
+    assert not any('insecure' in a for a in c['args']), name
+    pairs = list(zip(c['args'], c['args'][1:]))
+    values = lambda flag: dict(v.split('=', 1) for f, v in pairs if f == flag)
+    return values('--peer-plmn'), values('--peer-ca')
+H, V, O = (f'sepp.5gc.mnc{n}.mcc{c}.3gppnetwork.org' for n, c in (('070', '999'), ('001', '001'), ('002', '002')))
+P = '/etc/nextgcore/pki'
+assert sepp('sepp-home') == ({V: '001:01', O: '002:02'}, {V: f'{P}/visited-ca.crt', O: f'{P}/other-ca.crt'})
+assert sepp('sepp-visited') == ({H: '999:70'}, {H: f'{P}/home-ca.crt'})
+PY
+
+echo "1..${n}"
+[[ "${bad}" == 0 ]] || { echo "${bad} self-test(s) failed"; exit 1; }

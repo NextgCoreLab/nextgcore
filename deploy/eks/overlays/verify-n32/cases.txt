@@ -1,0 +1,34 @@
+# The requests of verify-n32, sent in this order, and what must be seen.
+#
+#   name      what the request is about; request() in scenario.sh makes it
+#   case      the VERIFY_CASE that sends it
+#   to        sepps  from an NF of the visited PLMN through both SEPPs
+#             home   straight to the N32 listener of the home SEPP
+#   cert      whose client certificate the connection has: nf (an NF of 001-01), visited
+#             (the visited SEPP), other (the SEPP of 002-02), wrong-ca (it names the
+#             visited SEPP, but is of the CA of 002-02)
+#   status    the HTTP status; tls: the server ended the TLS handshake
+#   cause     the cause of the ProblemDetails
+#   via       the SEPPs in the Via header of the answer: both, home
+#   location  nrf: the subscription that the NRF created; redirect: the URI that the NF
+#             redirects to, unchanged
+#   arrived   what the home NF got unchanged: the query, the body
+#   target    how many requests the home NFs got
+#   why       a part of the answer's detail or of the home SEPP's log
+#
+# - is none. After each request the visited SEPP's own subscription is sent (direct),
+# which must be accepted: a refused request differs from it in one thing.
+#
+# name          case         to     cert      status cause                            via   location  arrived  target  why
+get             forward      sepps  nf        200    -                                both  -         query    1       -
+post            forward      sepps  nf        201    -                                both  nrf       body     1       -
+direct          forward      home   visited   201    -                                home  nrf       body     1       -
+other-cert      certificate  home   other     403    CONTEXT_NOT_FOUND                -     -         -        0       No established N32-c context
+wrong-ca        certificate  home   wrong-ca  tls    -                                -     -         -        0       ["sepp.5gc.mnc001.mcc001.3gppnetwork.org"]: against the CA of that name
+token-plmn      token        home   visited   403    PLMNID_MISMATCH                  -     -         -        0       consumerPlmnId
+origin-plmn     origin       home   visited   403    ORIGINATING_NETWORK_ID_MISMATCH  -     -         -        0       3gpp-Sbi-Originating-Network-Id
+handshake-name  handshake    home   other     403    -                                -     -         -        0       the peer certificate does not name SEPP
+handshake-plmn  handshake    home   other     403    NEGOTIATION_NOT_ALLOWED          -     -         -        0       may not represent PLMN 001-01
+redirect-307    redirect     sepps  nf        307    -                                both  redirect  body     1       -
+redirect-308    redirect     sepps  nf        308    -                                both  redirect  body     1       -
+multipart       multipart    sepps  nf        204    -                                both  -         body     1       -

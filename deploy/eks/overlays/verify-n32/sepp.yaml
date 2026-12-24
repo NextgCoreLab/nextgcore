@@ -1,0 +1,398 @@
+# The two SEPPs, the home NFs and the peer pod of verify-n32 (kustomization.yaml).
+# Host names say nextg-system; the 6G post-render rewrites them to this namespace.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-n32-configs
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  # seppd takes its settings from the command line; of the file it reads the logger.
+  sepp-home.yaml: |
+    logger:
+      level: info
+  sepp-visited.yaml: |
+    logger:
+      level: info
+  nrf-home.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sepp-home
+  labels:
+    app.kubernetes.io/name: sepp-home
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sepp-home
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
+    - name: n32
+      port: 7778
+      targetPort: 7778
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sepp-home
+  labels:
+    app.kubernetes.io/name: sepp-home
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # scenario.sh starts it once Secret sepp-home-pki exists.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sepp-home
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sepp-home
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The key files are group fsGroup, mode 0440 (#1617); 999 is the image's group.
+      securityContext:
+        fsGroup: 999
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames:
+            - nrf.5gc.mnc070.mcc999.3gppnetwork.org
+            - udm.5gc.mnc070.mcc999.3gppnetwork.org
+      containers:
+        - name: sepp
+          image: nextgcore-rust/sepp:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/etc/nextgcore/sepp-home.yaml"
+            - "--sbi-addr"
+            - "0.0.0.0"
+            - "--n32-addr"
+            - "0.0.0.0"
+            - "--n32-port"
+            - "7778"
+            - "--tls"
+            - "--tls-cert"
+            - "/etc/nextgcore/pki/sepp.crt"
+            - "--tls-key"
+            - "/etc/nextgcore/pki/sepp.key"
+            - "--sender"
+            - "sepp.5gc.mnc070.mcc999.3gppnetwork.org"
+            - "--serving-plmn"
+            - "999:70"
+            - "--peer-plmn"
+            - "sepp.5gc.mnc001.mcc001.3gppnetwork.org=001:01"
+            - "--peer-ca"
+            - "sepp.5gc.mnc001.mcc001.3gppnetwork.org=/etc/nextgcore/pki/visited-ca.crt"
+            - "--peer-plmn"
+            - "sepp.5gc.mnc002.mcc002.3gppnetwork.org=002:02"
+            - "--peer-ca"
+            - "sepp.5gc.mnc002.mcc002.3gppnetwork.org=/etc/nextgcore/pki/other-ca.crt"
+            - "--n32f-target-port"
+            - "7443"
+            - "--n32f-target-port"
+            - "7444"
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 7778
+              name: n32
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "production"
+            # Of its own PLMN: the NFs that this SEPP serves and forwards to.
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: /etc/nextgcore/pki/sepp.crt
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: /etc/nextgcore/pki/sepp.key
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/pki/home-ca.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/pki/sepp.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/pki/sepp.key
+            - name: RUST_LOG
+              value: info
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/sepp-home.yaml
+              subPath: sepp-home.yaml
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 7778
+            initialDelaySeconds: 2
+            periodSeconds: 5
+        # The home NFs that the SEPP forwards to. In this pod, so that their names in the
+        # home network domain need no DNS entry (hostAliases); on loopback, so that
+        # nothing but the SEPP reaches them.
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/etc/nextgcore/nrf-home.yaml"
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7443"
+            - "--tls"
+            - "--tls-cert"
+            - "/etc/nextgcore/pki/nrf.crt"
+            - "--tls-key"
+            - "/etc/nextgcore/pki/nrf.key"
+            - "--tls-ca-cert"
+            - "/etc/nextgcore/pki/home-ca.crt"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/nrf-home.yaml
+              subPath: nrf-home.yaml
+              readOnly: true
+        # No UDM runs here: target.sh with the openssl of the image, to redirect and to
+        # tell what arrived. The second UDM is only a name in the answer.
+        - name: target
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - bash
+            - /verify/target.sh
+            - "7444"
+            - https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444/nnrf-nfm/v1/subscriptions
+          resources:
+            requests:
+              cpu: 20m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+            - name: target
+              mountPath: /verify
+              readOnly: true
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: target
+          configMap:
+            name: verify-n32-target
+        - name: work
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Mi
+        - name: pki
+          secret:
+            secretName: sepp-home-pki
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-n32-configs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sepp-visited
+  labels:
+    app.kubernetes.io/name: sepp-visited
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sepp-visited
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
+    - name: n32
+      port: 7778
+      targetPort: 7778
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sepp-visited
+  labels:
+    app.kubernetes.io/name: sepp-visited
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # scenario.sh starts it once Secret sepp-visited-pki exists.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sepp-visited
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sepp-visited
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The key files are group fsGroup, mode 0440 (#1617); 999 is the image's group.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: sepp
+          image: nextgcore-rust/sepp:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/etc/nextgcore/sepp-visited.yaml"
+            - "--sbi-addr"
+            - "0.0.0.0"
+            - "--n32-addr"
+            - "0.0.0.0"
+            - "--n32-port"
+            - "7778"
+            - "--tls"
+            - "--tls-cert"
+            - "/etc/nextgcore/pki/sepp.crt"
+            - "--tls-key"
+            - "/etc/nextgcore/pki/sepp.key"
+            - "--sender"
+            - "sepp.5gc.mnc001.mcc001.3gppnetwork.org"
+            - "--serving-plmn"
+            - "001:01"
+            - "--peer-sepp"
+            - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=https://sepp-home.nextg-system.svc.cluster.local:7778"
+            - "--peer-plmn"
+            - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=999:70"
+            - "--peer-ca"
+            - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=/etc/nextgcore/pki/home-ca.crt"
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 7778
+              name: n32
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "production"
+            # Of its own PLMN: the NFs that this SEPP serves and forwards to.
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: /etc/nextgcore/pki/sepp.crt
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: /etc/nextgcore/pki/sepp.key
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/pki/visited-ca.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/pki/sepp.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/pki/sepp.key
+            - name: RUST_LOG
+              value: info
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/sepp-visited.yaml
+              subPath: sepp-visited.yaml
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 7778
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: pki
+          secret:
+            secretName: sepp-visited-pki
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-n32-configs
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: n32-peer
+  labels:
+    app.kubernetes.io/name: n32-peer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # scenario.sh starts it once Secret n32-peer-pki exists.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: n32-peer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: n32-peer
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The key files are group fsGroup, mode 0440 (#1617); 999 is the image's group.
+      securityContext:
+        fsGroup: 999
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: peer
+          # For its curl. No SEPP runs here.
+          image: nextgcore-rust/sepp:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+      volumes:
+        - name: pki
+          secret:
+            secretName: n32-peer-pki
+            defaultMode: 0440
