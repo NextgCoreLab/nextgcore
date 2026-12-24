@@ -726,7 +726,7 @@ pub struct N32fUnprotectError {
 }
 
 impl N32fUnprotectError {
-    fn new(
+    pub(crate) fn new(
         error_type: N32fErrorType,
         message_id: Option<String>,
         detail: impl Into<String>,
