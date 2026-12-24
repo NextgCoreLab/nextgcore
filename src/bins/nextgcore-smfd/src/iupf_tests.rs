@@ -35,6 +35,18 @@ fn ohc_of(update_far: &[u8]) -> Option<(u32, [u8; 4])> {
     ))
 }
 
+/// The PFCPSMReq-Flags of an Update FAR's Update Forwarding Parameters (#2761).
+fn sndem_of(update_far: &[u8]) -> Option<u8> {
+    let fp = tlvs(update_far)
+        .into_iter()
+        .find(|(t, _)| *t == pfcp_ie::UPDATE_FORWARDING_PARAMETERS)?
+        .1;
+    tlvs(fp)
+        .into_iter()
+        .find(|(t, _)| *t == pfcp_ie::PFCPSMREQ_FLAGS)
+        .map(|(_, v)| v[0])
+}
+
 /// The leg SEID is the PSA's with bit 47, and the two map back and forth;
 /// a CP SEID (`FIVE_G_CP_SEID_BASE` + derivation) never has it.
 #[test]
@@ -65,11 +77,6 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
     let sp = split_modification(&body, &LEG);
     let (psa, iupf) = (sp.psa.clone(), sp.iupf.clone());
     let iupf = top(&iupf.expect("the I-UPF gets the tunnel"));
-    assert_eq!(
-        iupf[0].0,
-        pfcp_ie::PFCPSMREQ_FLAGS,
-        "SNDEM goes with the tunnel"
-    );
     let far = &iupf
         .iter()
         .find(|(t, _)| *t == pfcp_ie::UPDATE_FAR)
@@ -80,6 +87,8 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
         Some((0x77, [10, 0, 0, 5])),
         "the NG-RAN tunnel"
     );
+    assert_eq!(sndem_of(far), Some(0x02), "SNDEM goes with the tunnel");
+    assert!(iupf.iter().all(|(t, _)| *t != pfcp_ie::PFCPSMREQ_FLAGS));
     assert!(iupf.iter().all(|(t, _)| *t != pfcp_ie::UPDATE_QER));
 
     let psa = top(&psa);
@@ -94,6 +103,7 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
         Some(LEG.n9),
         "the PSA forwards to the I-UPF over N9"
     );
+    assert_eq!(sndem_of(far), None, "the N9 tunnel does not move");
     assert!(psa.iter().any(|(t, _)| *t == pfcp_ie::UPDATE_QER));
     // R43 M1: toward active, and what undoes the I-UPF's half: its previous tunnel.
     assert_eq!(sp.direction, Direction::TowardActive((0x77, [10, 0, 0, 5])));
@@ -105,14 +115,13 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
     );
 }
 
-/// R43 minor 2: PFCPSMReq-Flags go by flag: SNDEM to the I-UPF (its NG-RAN
-/// tunnel), DROBU and QAURR to the PSA (its buffer and URRs).
+/// R43 minor 2: DROBU and QAURR go to the PSA (its buffer and URRs), not to the I-UPF.
 #[test]
 fn pfcpsmreq_flags_go_to_the_upf_that_acts_on_them_2208() {
     let mut body = Vec::new();
     body.extend_from_slice(&pfcp_ie::PFCPSMREQ_FLAGS.to_be_bytes());
     body.extend_from_slice(&1u16.to_be_bytes());
-    body.push(0x07);
+    body.push(0x05);
     body.extend(build_session_modification_request(
         &SessionModificationParams {
             update_fars_activate: vec![(
@@ -131,7 +140,7 @@ fn pfcpsmreq_flags_go_to_the_upf_that_acts_on_them_2208() {
             .find(|(t, _)| *t == pfcp_ie::PFCPSMREQ_FLAGS)
             .map(|(_, v)| v[0])
     };
-    assert_eq!(flag(sp.iupf.as_deref().unwrap()), Some(0x02), "SNDEM");
+    assert_eq!(flag(sp.iupf.as_deref().unwrap()), None);
     assert_eq!(flag(&sp.psa), Some(0x05), "DROBU and QAURR");
 }
 

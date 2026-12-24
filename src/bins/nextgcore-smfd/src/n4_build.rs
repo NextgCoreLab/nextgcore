@@ -1222,16 +1222,6 @@ pub fn build_update_pdr_transport_delay(
 pub fn build_session_modification_request(params: &SessionModificationParams) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
 
-    // PFCPSMReq-Flags (TS 29.244 §8.2.31): SNDEM (0x02) when any updated FAR
-    // requires End Marker packets on the old tunnel. Message-level IE.
-    if params
-        .update_fars_activate
-        .iter()
-        .any(|(_, _, _, send_em)| *send_em)
-    {
-        builder.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, 0x02);
-    }
-
     // Create PDRs
     for pdr in &params.create_pdrs {
         let pdr_bytes = build_create_pdr(pdr);
@@ -1652,6 +1642,9 @@ pub fn build_create_far(params: &FarParams) -> Vec<u8> {
     builder.build()
 }
 
+/// SNDEM of the PFCPSMReq-Flags IE (TS 29.244 §8.2.31): send End Marker packets.
+pub const PFCPSMREQ_SNDEM: u8 = 0x02;
+
 /// Build Update FAR IE for activation
 pub fn build_update_far_activate(
     far_id: u32,
@@ -1678,11 +1671,11 @@ pub fn build_update_far_activate(
         ufp_builder.add_outer_header_creation(desc, teid, ipv4, ipv6);
     }
 
-    // NOTE: the End Marker request (SNDEM) is a message-level
-    // PFCPSMReq-Flags IE (type 49, bit 0x02), not part of Update
-    // Forwarding Parameters — it is added by
-    // build_session_modification_request().
-    let _ = send_end_marker;
+    // SNDEM (#2761, TS 29.244 Table 7.5.4.3-2): End Markers toward the tunnel this
+    // FAR leaves. The PFCPSMReq-Flags of the message (Table 7.5.4.1-1) is not for it.
+    if send_end_marker {
+        ufp_builder.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, PFCPSMREQ_SNDEM);
+    }
 
     builder.add_tlv(pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp_builder.build());
 
@@ -2976,6 +2969,28 @@ mod tests {
         let data = builder.build();
 
         assert!(!data.is_empty());
+    }
+
+    /// #2761 (TS 29.244 Tables 7.5.4.3-1 and 7.5.4.3-2): SNDEM is in the Update
+    /// Forwarding Parameters of the FAR whose tunnel changes, not in the message.
+    #[test]
+    fn sndem_is_in_the_update_forwarding_parameters_2761() {
+        let ohc = Some((0x0100, 0x77, Some([10, 0, 0, 5]), None));
+        let body = build_session_modification_request(&SessionModificationParams {
+            update_fars_activate: vec![(2, 0, ohc, true), (0x71, 0, ohc, false)],
+            ..Default::default()
+        });
+        let far = |id: u8, flags: &[u8]| {
+            let ohc = [0, 84, 0, 10, 1, 0, 0, 0, 0, 0x77, 10, 0, 0, 5];
+            let ufp = [&[0, 42, 0, 1, 0][..], &ohc, flags].concat();
+            let head = [0, 108, 0, 4, 0, 0, 0, id, 0, 44, 0, 2, 0x02, 0];
+            let far = [&head[..], &[0, 11, 0, ufp.len() as u8], &ufp].concat();
+            [&[0, 10, 0, far.len() as u8][..], &far].concat()
+        };
+        assert_eq!(
+            body,
+            [far(2, &[0, 49, 0, 1, 0x02]), far(0x71, &[])].concat()
+        );
     }
 
     #[test]

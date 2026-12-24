@@ -73,7 +73,7 @@ The gNB accepts the resource and reports its own downlink GTP-U endpoint. The AM
 - `PDU_RES_SETUP_RSP` → `decode_setup_response_dl_endpoint` (generated-codec `PDUSessionResourceSetupResponseTransfer`) extracts the gNB DL TEID + address + QFI.
 - `PATH_SWITCH_REQ` → `decode_path_switch_dl_endpoint` (generated-codec `PathSwitchRequestTransfer`) for an Xn handover.
 
-Either way the SMF then calls `pfcp_session_modify` (`main.rs`), which sends a PFCP **Session Modification** that flips the downlink FAR from BUFF to FORW and installs an `OuterHeaderCreation` (GTP-U/UDP/IPv4, description `0x0100`) pointing at the gNB TEID, with the SNDEM flag to emit End Markers on any old tunnel. Only after this does downlink traffic actually flow to the UE.
+Either way the SMF then calls `pfcp_session_modify` (`main.rs`), which sends a PFCP **Session Modification** that flips the downlink FAR from BUFF to FORW and installs an `OuterHeaderCreation` (GTP-U/UDP/IPv4, description `0x0100`) pointing at the gNB TEID. At a path switch or a handover of an active user plane it also asks for End Markers on the old tunnel (SNDEM); after an AN release it does not, because the gNB has released that tunnel. Only after this does downlink traffic actually flow to the UE.
 
 ## The PFCP session, as built
 

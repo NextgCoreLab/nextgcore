@@ -25,8 +25,8 @@
 //!   #1707's policy) goes to both: the PSA buffers and reports downlink data
 //!   (TS 23.502 §4.2.6, the PSA buffering because this tree's I-UPF does not),
 //!   and the I-UPF's NG-RAN tunnel stops;
-//! - PFCPSMReq-Flags (SNDEM) go with the tunnel change to the I-UPF, which sends
-//!   the End Markers toward the old NG-RAN;
+//! - SNDEM is in that Update FAR (#2761), so it goes to the I-UPF, which sends the
+//!   End Markers toward the old NG-RAN;
 //! - everything else (QERs, URRs, SRRs, TSC, the PSA's IE 271) stays at the PSA.
 //!
 //! A Session Deletion deletes the I-UPF's session first. The record of the I-UPF
@@ -833,17 +833,11 @@ fn far2_to(tunnel: Option<(u32, [u8; 4])>, idle_action: Option<u16>) -> Vec<u8> 
     b.build()
 }
 
-/// PFCPSMReq-Flags (TS 29.244 §8.2.31) bits: SNDEM (End Markers on the old
-/// tunnel) is the I-UPF's, which holds the NG-RAN tunnel; DROBU and QAURR are the
-/// PSA's, which holds the buffer and the URRs (R43 minor 2 on #2243).
-const SNDEM: u8 = 0x02;
-
 /// Split a Session Modification Request `body` for the PSA session with I-UPF
 /// `leg` (see the module docs).
 pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
     let mut psa = Vec::new();
     let mut iupf = Vec::new();
-    let mut flags: u8 = 0;
     let mut direction = Direction::PsaOnly;
     let push = |out: &mut Vec<u8>, t: u16, v: &[u8]| {
         out.extend_from_slice(&t.to_be_bytes());
@@ -851,10 +845,8 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
         out.extend_from_slice(v);
     };
     for (t, v) in tlvs(body) {
-        if t == pfcp_ie::PFCPSMREQ_FLAGS {
-            flags |= v.first().copied().unwrap_or(0);
-            continue;
-        }
+        // The message's PFCPSMReq-Flags too: DROBU and QAURR are for the PSA, which
+        // holds the buffer and the URRs. SNDEM is in the Update FAR (#2761).
         if t != pfcp_ie::UPDATE_FAR {
             push(&mut psa, t, v);
             continue;
@@ -909,24 +901,7 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
             push(&mut psa, t, v);
         }
     }
-    let psa_flags = flags & !SNDEM;
-    let iupf_flags = flags & SNDEM;
-    let with_flags = |f: u8, rest: Vec<u8>| {
-        if f == 0 {
-            return rest;
-        }
-        let mut out = Vec::new();
-        push(&mut out, pfcp_ie::PFCPSMREQ_FLAGS, &[f]);
-        out.extend_from_slice(&rest);
-        out
-    };
-    let iupf = if iupf.is_empty() {
-        None
-    } else {
-        Some(with_flags(iupf_flags, iupf))
-    };
-    // SNDEM with nothing for the I-UPF has no tunnel to send End Markers on.
-    let psa = with_flags(if iupf.is_none() { flags } else { psa_flags }, psa);
+    let iupf = (!iupf.is_empty()).then_some(iupf);
     if iupf.is_none() {
         direction = Direction::PsaOnly;
     }

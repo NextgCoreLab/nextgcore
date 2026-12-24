@@ -616,12 +616,8 @@ pub enum PfcpSessionEvent {
         updated_urrs: Vec<ParsedCreateUrr>,
         /// Created/updated BARs, each the changes to merge (#2743)
         updated_bars: Vec<crate::n4_build::ParsedUpdateBar>,
-        /// SMF requested End Marker packets on the old DL tunnel (SNDEM)
-        send_end_marker: bool,
         /// SMF requested buffered packets to be dropped (DROBU)
         drop_buffered: bool,
-        /// DL tunnel endpoint before this modification (TEID, gNB address)
-        old_dl_tunnel: Option<(u32, Ipv4Addr)>,
         /// The SDF filters, compiled, of each PDR the message does not touch that
         /// names a bidirectional SDF filter the message redefines (TS 29.244
         /// §5.2.1A.3, [`crate::session_apply::BidSdfFilters`]).
@@ -3730,7 +3726,7 @@ impl PfcpServer {
             parse_create_far,
             &mut failure,
         );
-        let mod_fars = parse_rule_list(
+        let mut mod_fars = parse_rule_list(
             &ies,
             pfcp_ie::UPDATE_FAR,
             RuleIdPresence::Conditional,
@@ -3916,12 +3912,17 @@ impl PfcpServer {
         }
 
         // PFCPSMReq-Flags (TS 29.244 8.2.50): SNDEM → emit End Marker on the
-        // old DL tunnel; DROBU → discard buffered DL packets; QAURR → report every
-        // URR immediately in this response. QAURR was declared as a constant and
-        // read nowhere until #306, so an SMF asking for all usage reports got a
-        // bare acceptance and no reports.
+        // old tunnel of each FAR the message moves (its place is in the FAR, #2761;
+        // smfd builds before that sent it here); DROBU → discard buffered DL packets;
+        // QAURR → report every URR immediately in this response. QAURR was declared
+        // as a constant and read nowhere until #306, so an SMF asking for all usage
+        // reports got a bare acceptance and no reports.
         let smreq_flags = parse_pfcpsmreq_flags(payload).unwrap_or(0);
-        let send_end_marker = smreq_flags & pfcpsmreq_flags::SNDEM != 0;
+        if smreq_flags & pfcpsmreq_flags::SNDEM != 0 {
+            for far in &mut mod_fars {
+                far.send_end_marker |= far.outer_header_creation.is_some();
+            }
+        }
         let drop_buffered = smreq_flags & pfcpsmreq_flags::DROBU != 0;
         let query_all_urrs = smreq_flags & pfcpsmreq_flags::QAURR != 0;
         // #1816: QAURR and the Query URR IE are EXCLUSIVE in one Session Modification
@@ -3984,7 +3985,6 @@ impl PfcpServer {
                 })
                 .collect();
             if let Some(session) = sessions.get_mut(&upf_seid) {
-                let old_tunnel = session.gnb_addr.map(|addr| (session.dl_teid, addr));
                 // #1682 review M1: a collision is known before anything is written, so
                 // a colliding modification writes NOTHING here: no rule IDs removed or
                 // created, no `dl_teid`/`gnb_addr` moved, no TSC applied. TS 29.244
@@ -4422,7 +4422,6 @@ impl PfcpServer {
 
                 Some((
                     session.smf_seid,
-                    old_tunnel,
                     session
                         .tsn_bridge
                         .as_ref()
@@ -4437,7 +4436,7 @@ impl PfcpServer {
         // SEID) gives back every TEID it chose; an accepted one drained them into
         // the session above.
         self.release_teids(chosen_teids);
-        let (smf_seid, old_dl_tunnel, tsc_echo) = match lookup {
+        let (smf_seid, tsc_echo) = match lookup {
             Some(v) => v,
             None => {
                 log::warn!("Session Modification for unknown SEID {upf_seid:#x} — rejecting");
@@ -4587,7 +4586,6 @@ impl PfcpServer {
             || !mod_qers.is_empty()
             || !mod_urrs.is_empty()
             || !mod_bars.is_empty()
-            || send_end_marker
             || drop_buffered;
 
         let event = has_changes.then_some(PfcpSessionEvent::SessionModified {
@@ -4607,9 +4605,7 @@ impl PfcpServer {
             updated_qers: mod_qers,
             updated_urrs: mod_urrs,
             updated_bars: mod_bars,
-            send_end_marker,
             drop_buffered,
-            old_dl_tunnel,
             refiltered_pdrs,
         });
 
@@ -15494,6 +15490,70 @@ mod tests {
         let mut b2 = crate::n4_build::PfcpMessageBuilder::new();
         b2.add_u8(pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT, 16);
         assert!(parse_create_bar(&b2.build()).is_err());
+    }
+
+    /// #2761 (TS 29.244 Table 7.5.4.3-2): SNDEM in an Update FAR asks for that FAR's
+    /// End Marker. At the message level, as smfd sent it before, it stands for every
+    /// FAR the message gives an Outer Header Creation.
+    #[tokio::test]
+    async fn sndem_is_read_in_the_update_far_and_at_the_message_level_2761() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let mut create = downlink_rule(2, 2, Some((0x0A, [127, 0, 0, 1])));
+        create.extend(downlink_rule(3, 3, Some((0x0B, [127, 0, 0, 1]))));
+        let resp = exchange(&smf, addr, &encode_pfcp(52, Some(upf_seid), 10, &create)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+
+        let update_far = |id: u32, ohc: Option<u32>, flags: Option<u8>| {
+            let mut ufp = crate::n4_build::PfcpMessageBuilder::new();
+            if let Some(teid) = ohc {
+                let mut v = vec![0x01, 0x00];
+                v.extend_from_slice(&teid.to_be_bytes());
+                v.extend_from_slice(&[127, 0, 0, 1]);
+                ufp.add_tlv(pfcp_ie::OUTER_HEADER_CREATION, &v);
+            }
+            if let Some(flags) = flags {
+                ufp.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, flags);
+            }
+            let mut far = crate::n4_build::PfcpMessageBuilder::new();
+            far.add_u32(pfcp_ie::FAR_ID, id);
+            far.add_tlv(pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp.build());
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_tlv(pfcp_ie::UPDATE_FAR, &far.build());
+            b.build()
+        };
+        let mut message_level = crate::n4_build::PfcpMessageBuilder::new();
+        message_level.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, pfcpsmreq_flags::SNDEM);
+        let cases = [
+            (
+                [
+                    update_far(2, Some(0x1A), Some(pfcpsmreq_flags::SNDEM)),
+                    update_far(3, Some(0x1B), Some(0)),
+                ]
+                .concat(),
+                [true, false],
+            ),
+            (
+                [
+                    message_level.build(),
+                    update_far(2, Some(0x2A), None),
+                    update_far(3, None, None),
+                ]
+                .concat(),
+                [true, false],
+            ),
+        ];
+        for (i, (body, expected)) in cases.into_iter().enumerate() {
+            let msg = encode_pfcp(52, Some(upf_seid), 11 + i as u32, &body);
+            let resp = exchange(&smf, addr, &msg).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            let Some(PfcpSessionEvent::SessionModified { updated_fars, .. }) = rx.recv().await
+            else {
+                panic!("no modification");
+            };
+            let asked: Vec<bool> = updated_fars.iter().map(|f| f.send_end_marker).collect();
+            assert_eq!(asked, expected, "case {i}");
+        }
     }
 
     #[test]

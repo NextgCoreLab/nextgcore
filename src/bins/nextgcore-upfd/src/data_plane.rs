@@ -2796,6 +2796,22 @@ impl DataPlaneSession {
         *self.dl_tunnel.read().unwrap()
     }
 
+    /// The tunnel FAR `far_id` sends to, `(TEID, peer)`: its Outer Header Creation, or
+    /// toward the access side the session's downlink tunnel for what that lacks. `None`
+    /// for a FAR without a tunnel, or without one yet.
+    pub fn far_tunnel(&self, far_id: u32) -> Option<(u32, SocketAddr)> {
+        // Lock order `fars` -> `dl_tunnel`, as in `update_session_from_pfcp`.
+        let fars = self.fars.read().unwrap();
+        let far = fars.get(&far_id)?;
+        let session = (far.destination_interface == SRC_INTF_ACCESS).then(|| self.dl_tunnel());
+        let teid = far.ohc_teid.or(session.map(|(teid, _)| teid))?;
+        let peer = far
+            .ohc_addr
+            .map(|ip| SocketAddr::new(ip, GTPU_PORT))
+            .or(session.map(|(_, peer)| peer))?;
+        (teid != 0 && !peer.ip().is_unspecified()).then_some((teid, peer))
+    }
+
     /// The DL TEID the UPF sends with.
     pub fn dl_teid(&self) -> u32 {
         self.dl_tunnel().0
@@ -5924,9 +5940,8 @@ impl DataPlane {
         sent
     }
 
-    /// Send a GTP-U End Marker on the old DL tunnel after a tunnel endpoint
-    /// change (TS 23.502 handover, TS 29.281 7.3.2). Triggered by the SNDEM
-    /// flag in the PFCP Session Modification Request.
+    /// Send a GTP-U End Marker on the tunnel a FAR has left (TS 23.501 §5.8.2.9.1,
+    /// TS 29.281 §7.3.2), asked for by SNDEM in the PFCP Session Modification Request.
     pub async fn send_end_marker(&self, old_teid: u32, old_addr: SocketAddr) {
         if let Some(gtpu) = self.socket_for(&old_addr) {
             let pkt = build_gtpu_end_marker(old_teid);
@@ -10782,6 +10797,103 @@ mod tests {
             0,
             "marked on the datagram, not the socket"
         );
+    }
+
+    /// #2761 (TS 29.244 Table 7.5.4.3-2, TS 23.501 §5.8.2.9.1): the End Marker goes to
+    /// the tunnel each flagged FAR leaves: an IPv6 gNB's, and that of a FAR with its
+    /// own tunnel. A FAR whose tunnel stays gets none, nor does one without the flag.
+    #[tokio::test]
+    async fn an_end_marker_goes_to_the_tunnel_each_far_leaves_2761() {
+        if ipv6_loopback_socket().await.is_none() {
+            return;
+        }
+        let gnb = TokioUdpSocket::bind(("::1", GTPU_PORT)).await.unwrap();
+        let mut dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        dp.bind_gtpu6("[::1]:0".parse().unwrap()).await.unwrap();
+        let seid = 0x2761;
+        dp.add_session_from_pfcp(
+            seid,
+            0x12761,
+            Ipv4Addr::new(10, 45, 27, 61),
+            0x27611,
+            0x0A,
+            gnb.local_addr().unwrap(),
+            Some(1),
+            Some(9),
+        );
+        let session = dp.sessions.find_by_seid(seid).unwrap();
+        // FAR 2 follows the session's tunnel, FAR 0x71 has one of its own.
+        for (far_id, ohc_teid, ohc_addr) in [
+            (2, None, None),
+            (0x71, Some(0x0B), Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+        ] {
+            session.fars.write().unwrap().insert(
+                far_id,
+                DataPlaneFar {
+                    far_id,
+                    apply_action: FAR_ACTION_FORW,
+                    destination_interface: SRC_INTF_ACCESS,
+                    ohc_teid,
+                    ohc_addr,
+                    bar_id: None,
+                },
+            );
+        }
+        let update = |far_id: u32, teid: u32, send_end_marker: bool| {
+            let mut ohc = vec![0x02, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            crate::n4_build::ParsedUpdateFar {
+                far_id,
+                outer_header_creation: Some(Some(
+                    crate::n4_build::ParsedOuterHeaderCreation::parse(&ohc).unwrap(),
+                )),
+                send_end_marker,
+                ..Default::default()
+            }
+        };
+        let mut left = Vec::new();
+        for updated_fars in [
+            vec![update(2, 0x1A, true), update(0x71, 0x1B, true)],
+            vec![update(2, 0x1A, true), update(0x71, 0x2B, false)], // no End Marker
+            vec![update(2, 0x3A, true)],
+        ] {
+            crate::handle_pfcp_session_event(
+                &dp,
+                crate::pfcp_path::PfcpSessionEvent::SessionModified {
+                    upf_seid: seid,
+                    dl_teid: None,
+                    gnb_addr: None,
+                    removed_pdr_ids: Vec::new(),
+                    removed_far_ids: Vec::new(),
+                    removed_qer_ids: Vec::new(),
+                    removed_urr_ids: Vec::new(),
+                    created_pdrs: Vec::new(),
+                    created_fars: Vec::new(),
+                    created_qers: Vec::new(),
+                    created_urrs: Vec::new(),
+                    updated_pdrs: Vec::new(),
+                    updated_fars,
+                    updated_qers: Vec::new(),
+                    updated_urrs: Vec::new(),
+                    updated_bars: Vec::new(),
+                    drop_buffered: false,
+                    refiltered_pdrs: Vec::new(),
+                },
+            )
+            .await;
+        }
+        let mut buf = [0u8; 64];
+        while left.len() < 3 {
+            let wait = std::time::Duration::from_secs(2);
+            let (n, _) = tokio::time::timeout(wait, gnb.recv_from(&mut buf))
+                .await
+                .expect("an End Marker for each tunnel left")
+                .unwrap();
+            assert_eq!((n >= 8, buf[1]), (true, gtpu_msg_type::END_MARKER));
+            left.push(u32::from_be_bytes(buf[4..8].try_into().unwrap()));
+        }
+        assert_eq!(left, [0x0A, 0x0B, 0x1A]);
     }
 
     /// #985: downlink DSCP to an IPv6 gNB marks the outer IPv6 Traffic Class

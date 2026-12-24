@@ -1787,6 +1787,9 @@ pub struct ParsedUpdateFar {
     pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
     /// `Some(None)`: removed (null length).
     pub bar_id: Option<Option<u8>>,
+    /// SNDEM of the PFCPSMReq-Flags in the Update Forwarding Parameters (#2761,
+    /// Table 7.5.4.3-2): send End Markers to the tunnel this update moves the FAR from.
+    pub send_end_marker: bool,
 }
 
 /// Parse an Update FAR IE: see [`ParsedUpdateFar`].
@@ -1819,6 +1822,9 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
                 Some(ParsedOuterHeaderCreation::parse(&ie.value)?)
             });
         }
+        far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
+            .and_then(|ie| ie.value.first())
+            .is_some_and(|flags| flags & pfcpsmreq_flags::SNDEM != 0);
     }
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::BAR_ID) {
         far.bar_id = Some(ie.value.first().copied());

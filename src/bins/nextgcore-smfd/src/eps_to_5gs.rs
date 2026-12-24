@@ -1876,7 +1876,9 @@ async fn handle_completed_inner(
         )
         .await
     } else {
-        crate::pfcp_session_modify(smf_n4_seid, upf_seid, teid, addr).await
+        // #2761: none when the source's AN release came first (#805).
+        let end_marker = crate::an_tunnel_in_use(sess.as_ref().map(|s| s.up_cnx_state));
+        crate::pfcp_session_modify(smf_n4_seid, upf_seid, teid, addr, end_marker).await
     };
     if let Err(e) = switched {
         log::warn!("SM Context Update (COMPLETED) for ref={sm_context_ref}: DL switch failed: {e}");
@@ -4050,6 +4052,7 @@ mod tests {
             upf_seid,
             TARGET.0,
             TARGET.1,
+            true,
         )
         .await;
         let after_switch = settled((Some(TARGET), None, Some(2))).await;
@@ -4263,6 +4266,7 @@ mod tests {
             upf_seid,
             TARGET.0,
             TARGET.1,
+            true,
         )
         .await
         .expect("the path switch");
@@ -4290,9 +4294,15 @@ mod tests {
 
         // A second move of the now single-tunnel session is a plain Update FAR 2.
         upf.clear_seen();
-        crate::pfcp_session_modify(crate::smf_n4_seid_for(&reference), upf_seid, MN.0, MN.1)
-            .await
-            .expect("the second move");
+        crate::pfcp_session_modify(
+            crate::smf_n4_seid_for(&reference),
+            upf_seid,
+            MN.0,
+            MN.1,
+            true,
+        )
+        .await
+        .expect("the second move");
         let mods = upf.modification_bodies();
         assert!(
             !n4_has(&mods[0], 16, &[0x00, 0x6C]) && !n4_has(&mods[0], 1, &[0x00, 0x38]),
