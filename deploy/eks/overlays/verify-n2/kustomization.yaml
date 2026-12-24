@@ -1,0 +1,34 @@
+# verify-n2: the SCTP associations of the N2 interface, checked on running pods. Not a demo,
+# so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-n2                         every case
+#   VERIFY_CASE=no-setup k8s/demo-check.sh verify-n2    one of them (scenario.sh lists them)
+#
+#   peer.yaml          n2-peer, a pod with the stock AMF image that only waits
+#   peer.pl            the SCTP peer that scenario.sh runs in it
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The AMF, the gNB and their settings are those of the demo base. The gNB's pod shares its
+# process namespace, so that scenario.sh can stop the gNB: PID 1 takes no SIGSTOP. ClusterIP only, no
+# privilege, no host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - peer.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: gnb
+    patch: |-
+      - op: add
+        path: /spec/template/spec/shareProcessNamespace
+        value: true
+configMapGenerator:
+  - name: verify-n2-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true
