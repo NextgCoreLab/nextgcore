@@ -57,6 +57,11 @@ fn a_malformed_cell_location_afs_fails_startup_2323() {
             "nef:\n  cell_location_afs: [af-1, '']\n",
             "nef.cell_location_afs entries must be non-empty strings",
         ),
+        (
+            "af-policy",
+            "nef:\n  af_policy:\n    - af: af-1\n      events: [LOCATION]\n",
+            "nef.af_policy[0].events must be a list of monitoring types",
+        ),
     ] {
         let (ok, err) = run(tag, text).expect("nefd exits on a malformed allow-list");
         assert!(!ok, "{tag}: {err}");

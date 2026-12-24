@@ -70,6 +70,8 @@
 #   probe-nwdaf       consumers (an AF and a non-AF), registered by curl from the
 #                     nrf pod's `probe` sidecar (nrf-probe.yaml), since #1617
 #                     step f with their own certificates
+#   probe-af,         deploy/eks/overlays/demo-d443a-edge-budget: the two consumers of
+#   probe-eec         its `callers` arm (callers.yaml), an EAS provider and an EEC
 # Outside this repo (docker-compose.sbi-roundtrip.yml fills their volumes):
 #   sbi-rt-af,        nextgsim's interop-e2e nightly: its sbi-roundtrip client
 #   sbi-rt-nef,       registers at the default stack's NRF as an AF, a NEF and
@@ -120,6 +122,7 @@ agent-b             AF     d446c000-0485-4000-8000-00000000000b  -
 gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -
 probe-nwdaf   NWDAF   6b1d7e3c-0000-4000-8000-0000000480bb  -
+probe-eec     AF      6b1d7e3c-0000-4000-8000-0000000471ed  -
 sbi-rt-af     AF      6b1d7e3c-0000-4000-8000-00000000457a  -
 sbi-rt-nef    NEF     6b1d7e3c-0000-4000-8000-00000000457e  -
 sbi-rt-chf    CHF     6b1d7e3c-0000-4000-8000-00000000c4f0  -

@@ -2,6 +2,14 @@
 # (D445A_MODE, default t8-exclusion), substituted at container start.
 logger:
   level: info
+nef:
+  af_policy:
+    # The demo's FL application function (af.yaml): loss of connectivity of the
+    # clients it knows by external identifier.
+    - af: 6b1d7e3c-0000-4000-8000-00000000480a
+      scs_as_ids: [d445a-fl-af]
+      events: [LOSS_OF_CONNECTIVITY]
+      external_id_domains: [fl.nextg]
 demo:
   enabled: true
   d445a-fl-t8:

@@ -22,6 +22,10 @@
 #   gates         measured-budget: `mode: bogus` fails nr-she-eas, eesd, smfd and
 #                 nr-ue at startup (UnknownMode), and `nr-cli ... demo
 #                 d443a-edge-budget set mode=bogus` is refused and audited.
+#   callers       measured-budget: eesd's checks of its consumers (callers.py). Two
+#                 consumers of the arm's own register an EAS and an EEC, listed in
+#                 ees.eas_policy and ees.eec_policy for the run, and each asks for
+#                 what is its own and for what is not. Before the UE is up.
 #   off           off (default): no demo: block anywhere. eesd answers in eass
 #                 order, smfd still provisions N6 delay measurement (#1502, config
 #                 only) and adds no n6Delays; no EAS sidecar can start (they are
@@ -87,6 +91,7 @@ d443a_main() {
     cascade:measured-budget|cascade-tau0:measured-budget|cascade-small-sha:measured-budget) ;;
     cascade-large-sha:measured-budget|cascade-static-eas:measured-budget) ;;
     cascade-no-deadline-gate:measured-budget) ;;
+    callers:measured-budget) ;;
     static:static|off:off) ;;
     *) echo "[scenario] FAIL: arm ${ARM} does not run in mode ${DEMO_MODE}"; return 1 ;;
   esac
@@ -289,6 +294,10 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   # shellcheck disable=SC2064  # expand now: the directory is this run's
   trap "rm -rf '${keys}'" EXIT
   python3 "${HERE}/cca.py" keygen "${keys}" "${D443A_EEC_ID}" >/dev/null || bad "CCA key generation"
+  if [[ "${ARM}" == callers ]]; then
+    # shellcheck disable=SC2046  # two IDs
+    python3 "${HERE}/cca.py" keygen "${keys}" $(python3 "${HERE}/callers.py" ids) >/dev/null || bad "the consumers' CCA keys"
+  fi
 
   # --- 1b. per-arm records: the delay, and the node modules, before anything else -
   # Under netem, which of sch_netem, sch_prio and cls_u32 each node had loaded BEFORE the
@@ -330,6 +339,12 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
       "${K[@]}" set env deploy/ue -c d443a-eec-config EEC_DEVICE=eth0 >/dev/null || bad "ue EEC_DEVICE"
       ;;
     cascade*) d443a_cascade_setup || return 1 ;;
+    callers)
+      # Before eesd starts (step 2): both lists are read at start-up only.
+      "${K[@]}" get configmap ees-config -o json | python3 "${HERE}/callers.py" config | "${K[@]}" apply -f - >/dev/null \
+        || bad "ees-config for the consumers"
+      "${K[@]}" scale deploy/ees-callers --replicas=1 >/dev/null || bad "scale ees-callers"
+      ;;
     no-qos-mon|wrong-callback-token)
       ees_config_edit 're.sub(r"(?m)^[ \t]*smf_uri:.*\n", "", y)' no-smf-uri || bad "ees-config without smf_uri"
       ;;
@@ -464,6 +479,10 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   fi
   wait_for 240 has_in upf she-eas '\[demo:d443a-edge-budget\] EAS-REG eas=[a-z-]+ registrationId=' 3 \
     || bad "the three EASes did not register at eesd within 240 s"
+  if [[ "${ARM}" == callers ]]; then
+    d443a_callers
+    return $(( FAILS > 0 ))
+  fi
   case "${ARM}" in
     no-qos-mon|wrong-callback-token)
       wait_for 60 has_in ees ees 'no ees.edge_budget.smf_uri: no QOS_MON subscription' \
@@ -624,6 +643,18 @@ d443a_gate() {   # S g name case output
   printf '%s\n' "$5" >"$1/gates-out/$3-$4.txt"
   printf '%s %s: %s\n' "$3" "$4" \
     "$(grep -E 'unknown mode|rc=|demo=|mode=|Error' <<<"$5" | tr '\n' ' ' | head -c 1200)" >>"$2"
+}
+
+d443a_callers() {
+  local K=(kubectl -n "${NAMESPACE}" --request-timeout=120s) S="${OUT}/scenario" id
+  "${K[@]}" rollout status deploy/ees-callers --timeout=180s >/dev/null || bad "ees-callers rollout"
+  for id in $(python3 "${HERE}/callers.py" ids); do
+    wait_for 180 "${K[@]}" exec deploy/nrf -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
+      || bad "the NRF does not see the JWK of ${id} within 180 s"
+  done
+  python3 "${HERE}/callers.py" run "${NAMESPACE}" "${keys}" "${S}" || bad "callers.py"
+  snapshot callers
+  "${K[@]}" scale deploy/ees-callers --replicas=0 >/dev/null || bad "scale ees-callers back"
 }
 
 d443a_off() {
