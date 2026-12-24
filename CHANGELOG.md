@@ -217,6 +217,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   errors of a confirmed track all point one way, the tracker now takes it to manoeuvre and makes its
   velocity uncertain again (2 m/s, 1σ). A track that does not manoeuvre is unchanged.
   `senf_tracker_manoeuvres_total` counts these.
+- **senfd: a track goes 5 s after its last detection, reports or not** (#2630). senfd deleted such a
+  track only while processing a report. When every SenE stopped reporting, the object stayed listed
+  for ever, moved on at its last velocity, and area watches sent events for that movement.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
