@@ -139,6 +139,9 @@ struct SbiYaml {
 
 #[derive(Debug, Default, Deserialize)]
 struct AusfSection {
+    /// Whether an authentication for disaster roaming is served (#2651)
+    #[serde(default)]
+    disaster_roaming: bool,
     sbi: Option<SbiYaml>,
 }
 
@@ -310,6 +313,9 @@ pub async fn run() -> Result<()> {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
                     if let Some(ausf) = yaml.ausf {
+                        if let Ok(mut context) = ausf_self().write() {
+                            context.set_disaster_roaming(ausf.disaster_roaming);
+                        }
                         if let Some(sbi) = ausf.sbi {
                             // Override the advertised/bind SBI address with the
                             // routable address from config so the NRF NFProfile
@@ -790,7 +796,26 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         Some(crate::ResynchronizationInfo { rand, auts })
     });
 
+    let for_udm = match crate::nudm_build::ForUdm::parse(&auth_info) {
+        Ok(for_udm) => for_udm,
+        Err(name) => {
+            return send_bad_request(
+                &format!("{name} is not of its type (TS 29.509 §6.1.6.2.2)"),
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+    };
+
     let ctx = ausf_self();
+    // TS 33.501 §6.1.2: disaster roaming only if the configuration allows it.
+    if for_udm.disaster_roaming() && !ctx.read().is_ok_and(|context| context.disaster_roaming()) {
+        log::warn!("Disaster roaming asked for, and ausf.disaster_roaming is not set");
+        return send_problem(
+            403,
+            "SERVING_NETWORK_NOT_AUTHORIZED",
+            "Disaster roaming is not allowed",
+        );
+    }
     // #2642: a resynchronisation belongs to the authentication whose challenge
     // the UE refused, and ends it. Its place is free for the new one.
     let refused_rand = resync_info
@@ -806,6 +831,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     let mut ausf_ue = crate::AusfUe::new(supi_or_suci);
     ausf_ue.serving_network_name = Some(serving_network_name.to_string());
     ausf_ue.owner = owner;
+    ausf_ue.for_udm = for_udm;
     // #2656: log lines name an authentication by its authCtxId. The subscriber
     // is in debug lines only.
     log::info!(
@@ -815,8 +841,13 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     log::debug!("[{}] SUPI/SUCI={supi_or_suci}", ausf_ue.ctx_id);
 
     // Try to get auth vector from UDM via SBI client
-    let udm_response =
-        send_udm_generate_auth_data(supi_or_suci, serving_network_name, resync_info.as_ref()).await;
+    let udm_response = send_udm_generate_auth_data(
+        supi_or_suci,
+        serving_network_name,
+        resync_info.as_ref(),
+        &ausf_ue.for_udm,
+    )
+    .await;
 
     match udm_response {
         Ok(UdmAuthData::FiveGAka {
@@ -1730,7 +1761,9 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
             let identity = ausf_ue.supi.clone().unwrap_or_else(|| ausf_ue.suci.clone());
             let snn = session.serving_network_name.clone();
 
-            match send_udm_generate_auth_data(&identity, &snn, Some(&resync)).await {
+            match send_udm_generate_auth_data(&identity, &snn, Some(&resync), &ausf_ue.for_udm)
+                .await
+            {
                 Ok(UdmAuthData::EapAkaPrime {
                     rand,
                     xres,
@@ -1990,6 +2023,7 @@ async fn send_udm_generate_auth_data(
     supi_or_suci: &str,
     serving_network_name: &str,
     resync_info: Option<&crate::ResynchronizationInfo>,
+    for_udm: &crate::nudm_build::ForUdm,
 ) -> Result<UdmAuthData, UdmFailure> {
     let sbi_ctx = nextgcore_sbi::context::global_context();
 
@@ -2041,7 +2075,9 @@ async fn send_udm_generate_auth_data(
 
     // ausfd-09: populate ausfInstanceId from the real registered NF instance id.
     let ausf_instance_id = resolve_ausf_instance_id().await;
-    let body = build_generate_auth_data_body(serving_network_name, &ausf_instance_id, resync_info);
+    let mut body =
+        build_generate_auth_data_body(serving_network_name, &ausf_instance_id, resync_info);
+    for_udm.add_to(&mut body);
 
     let path = format!("/nudm-ueau/v1/{supi_or_suci}/security-information/generate-auth-data");
 
@@ -4785,6 +4821,8 @@ mod tests {
             UDM_TOLD_2642.lock().unwrap().push(success);
         }
         if request.header.uri.contains("/generate-auth-data") {
+            let body = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
+            UDM_ASKED_2651.lock().unwrap().push(body);
             if let Some((status, body)) = UDM_REFUSES_2644.lock().unwrap().clone() {
                 return SbiResponse::with_status(status)
                     .with_body(body, "application/problem+json");
@@ -4947,6 +4985,9 @@ mod tests {
         .expect("no hang");
     }
 
+    /// The bodies of the generate-auth-data requests the mock UDM got
+    static UDM_ASKED_2651: std::sync::Mutex<Vec<serde_json::Value>> =
+        std::sync::Mutex::new(Vec::new());
     /// What the mock UDM answers instead of a vector: a status and its body
     static UDM_REFUSES_2644: std::sync::Mutex<Option<(u16, String)>> = std::sync::Mutex::new(None);
 
@@ -5110,6 +5151,86 @@ mod tests {
         })
         .await
         .expect("no hang");
+    }
+
+    /// #2651: what the AMF says for the UDM reaches it, also with the
+    /// resynchronisation of an EAP session. Disaster roaming is refused unless
+    /// the configuration allows it, and the UDM is not asked.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn the_udm_gets_what_the_amf_says_for_it_2651() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let request = |extra: &serde_json::Value| {
+            let mut info =
+                serde_json::json!({"supiOrSuci": SUPI_EAP, "servingNetworkName": TEST_SNN});
+            for (name, value) in extra.as_object().unwrap() {
+                info[name] = value.clone();
+            }
+            amf_a_2642().with_body(info.to_string(), "application/json")
+        };
+        // Without what every request has
+        let asked = || {
+            let mut asked = std::mem::take(&mut *UDM_ASKED_2651.lock().unwrap());
+            for body in &mut asked {
+                let body = body.as_object_mut().unwrap();
+                assert!(body.remove("servingNetworkName").is_some());
+                assert!(body.remove("ausfInstanceId").is_some());
+                body.remove("resynchronizationInfo");
+            }
+            asked
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            asked();
+            for extra in [
+                serde_json::json!({}),
+                serde_json::json!({"cellCagInfo": ["0000aBcD"], "n5gcInd": true, "nswoInd": false,
+                    "disasterRoamingInd": false, "aun3Ind": true}),
+            ] {
+                let r = handle_ue_authentication(&request(&extra)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap();
+                let mut packet = vec![2, 1, 0, 24, 50, 4, 0, 0, 4, 4];
+                packet.extend([0u8; 14]);
+                assert_eq!(send_eap_2646(ctx_id, &packet).await.status, 200);
+                assert_eq!(asked(), [extra.clone(), extra]);
+            }
+
+            let r = handle_ue_authentication(&request(&serde_json::json!({"aun3Ind": 1}))).await;
+            assert_eq!(
+                (r.status, &cause_2642(&r)[..]),
+                (400, "OPTIONAL_IE_INCORRECT")
+            );
+
+            let disaster = serde_json::json!({"disasterRoamingInd": true});
+            let r = handle_ue_authentication(&request(&disaster)).await;
+            let refused = (403, "SERVING_NETWORK_NOT_AUTHORIZED");
+            assert_eq!((r.status, &cause_2642(&r)[..]), refused);
+            assert!(asked().is_empty());
+            ausf_self().write().unwrap().set_disaster_roaming(true);
+            let r = handle_ue_authentication(&request(&disaster)).await;
+            assert_eq!(r.status, 201, "{:?}", r.http.content);
+            assert_eq!(asked(), [disaster]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    #[test]
+    fn disaster_roaming_is_off_unless_configured_2651() {
+        for (yaml, allowed) in [
+            ("ausf: {}", false),
+            ("ausf: {disaster_roaming: false}", false),
+            ("ausf: {disaster_roaming: true}", true),
+        ] {
+            let yaml: AusfYaml = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(yaml.ausf.unwrap().disaster_roaming, allowed);
+        }
     }
 
     /// #2646: an unsupported KDF, a bidding down and a UE that rejects the
