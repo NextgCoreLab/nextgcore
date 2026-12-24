@@ -167,12 +167,8 @@ impl SeppSmContext {
 
         // Check API version
         if api_version != "v1" {
-            log::error!("Not supported version [{api_version}], expected [v1]");
-            send_error_response(
-                stream_id,
-                400,
-                &format!("Unsupported API version: {api_version}"),
-            );
+            log::error!("Not supported version, expected [v1]");
+            send_error_response(stream_id, 400, "Unsupported API version");
             return;
         }
 
@@ -184,7 +180,7 @@ impl SeppSmContext {
                 self.handle_n32c_handshake_request(event, stream_id, &method, &resource_components);
             }
             _ => {
-                log::error!("Invalid API name [{service_name}]");
+                log::error!("Invalid API name");
             }
         }
     }
@@ -206,11 +202,11 @@ impl SeppSmContext {
                     // Updates NF instance status based on notification type (registered/deregistered/profile changed)
                 }
                 _ => {
-                    log::error!("Invalid HTTP method [{method}]");
+                    log::error!("Invalid HTTP method");
                 }
             },
             _ => {
-                log::error!("Invalid resource name [{resource:?}]");
+                log::error!("Invalid resource name");
             }
         }
     }
@@ -247,11 +243,11 @@ impl SeppSmContext {
                     }
                 }
                 _ => {
-                    log::error!("Invalid HTTP method [{method}]");
+                    log::error!("Invalid HTTP method");
                 }
             },
             _ => {
-                log::error!("Invalid resource name [{resource:?}]");
+                log::error!("Invalid resource name");
             }
         }
     }
@@ -296,7 +292,7 @@ impl SeppSmContext {
 
         // Check API version
         if api_version != "v1" {
-            log::error!("Not supported version [{api_version}]");
+            log::error!("Not supported version, expected [v1]");
             return;
         }
 
@@ -308,7 +304,7 @@ impl SeppSmContext {
                 self.handle_n32c_handshake_response(event, &resource_components);
             }
             _ => {
-                log::error!("Invalid service name [{service_name}]");
+                log::error!("Invalid service name");
             }
         }
     }
@@ -330,7 +326,7 @@ impl SeppSmContext {
                 log::debug!("Subscriptions response received");
             }
             _ => {
-                log::error!("Invalid resource name [{resource:?}]");
+                log::error!("Invalid resource name");
             }
         }
     }
@@ -351,7 +347,7 @@ impl SeppSmContext {
                 }
             }
             _ => {
-                log::error!("Invalid resource name [{resource:?}]");
+                log::error!("Invalid resource name");
             }
         }
     }

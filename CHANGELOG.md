@@ -31,6 +31,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
   certificate of any other NF type still speaks only for its own instance, and
   `require_client_cert_binding` still needs a certificate of the consumer.
+- **seppd gives a consumer NF only a verified answer in PRINS mode** (TS 33.501 §5.9.3.3). Any other
+  answer of the peer SEPP is `502` without a cause, with the detail that the request may have been
+  processed. In TLS mode too, a request that was sent and got no answer is this `502`;
+  `TARGET_NF_NOT_REACHABLE` now means that the request was not sent. An answer needs the message ID of
+  its request (TS 33.501 §13.2.4.3.1.2), so in PRINS mode upgrade both SEPPs: one without this
+  change answers with an ID of its own and is refused.
+- **seppd verifies a peer SEPP against its own CA** (TS 33.501 §13.1.2) when `--peer-ca <fqdn>=<path>`
+  gives one. A peer without it is verified against the common bundle, as before. Under `production`
+  with several peers a start-up warning lists those peers; give each its own CA.
 - **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
   profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
   seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
@@ -48,6 +57,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
   error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
   whose context it is about.
+- **seppd's log lines name a message by its method, `n32fContextId` and message ID** (#2961). They have
+  no URL, path, query, header value, `Location` or body, at any log level (lines of the shared SBI
+  library are not covered). An error text has none of these either, but may name the scheme, host and
+  port of a target NF. The details of a received `n32f-error` report are counted in the log, not
+  quoted.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected

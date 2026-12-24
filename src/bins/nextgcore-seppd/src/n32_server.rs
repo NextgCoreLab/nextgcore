@@ -19,11 +19,14 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use nextgcore_sbi::error::SbiError;
+use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpResponse};
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
 
 use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
+use crate::jose::json_error;
 use crate::n32c_build::{
     build_security_capability_request, build_security_capability_response, PlmnIdJson,
     SecurityCapabilityRequestJson, SecurityCapabilityResponseJson,
@@ -33,7 +36,10 @@ use crate::n32c_handler::{
 };
 use crate::network_id::{self, Originating};
 use crate::peer_policy::{plmn_from_digits, plmn_text, PeerPolicy, PeerRefusal};
-use crate::prins::{self, N32fErrorInfo, N32fErrorType, N32fReformattedMessage};
+use crate::prins::{
+    self, logged_id, logged_method, N32fErrorInfo, N32fErrorType, N32fReformattedMessage,
+    N32fUnprotectError,
+};
 
 /// Bounded timeouts for all N32 client calls
 const N32_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -77,7 +83,8 @@ impl N32TlsConfig {
     }
 }
 
-/// Start the N32 listener. Returns the server handle (caller stops it).
+/// Start the N32 listener. Returns the server handle (caller stops it). The CAs
+/// of the peer SEPPs are those of the context's `peer_policy` at this moment.
 pub async fn start_n32_listener(
     host: &str,
     port: u16,
@@ -93,10 +100,19 @@ pub async fn start_n32_listener(
             // N32-c MUST be mutually-authenticated TLS (TS 33.501). mTLS is
             // ON by default whenever TLS is configured; it is only skipped
             // when explicitly opted out, and even then we warn loudly.
+            // TS 33.501 §13.1.2: a peer with its own CA is verified against
+            // that CA only.
+            let anchors = peer_policy().trust_anchors();
             match tls_cfg.effective_client_cacert() {
                 Some(ca) if !tls_cfg.allow_insecure_no_mtls => {
                     config.verify_client = true;
                     config.verify_client_cacert = Some(ca.to_string());
+                    config.client_trust_anchors = anchors;
+                    mtls_on = true;
+                }
+                None if !tls_cfg.allow_insecure_no_mtls && !anchors.is_empty() => {
+                    config.verify_client = true;
+                    config.client_trust_anchors = anchors;
                     mtls_on = true;
                 }
                 Some(_) => {
@@ -141,19 +157,11 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
     // T6.4: correlation id from inbound request.
     let cid = request.correlation_id.clone();
 
-    if !cid.is_empty() {
-        log::debug!(
-            "N32 request: cid={cid} {method} {path} ({}B)",
-            body.len(),
-            path = nextgcore_sbi::log_redact::redact_callback_tokens(&path)
-        );
-    } else {
-        log::debug!(
-            "N32 request: {method} {path} ({}B)",
-            body.len(),
-            path = nextgcore_sbi::log_redact::redact_callback_tokens(&path)
-        );
-    }
+    log::debug!(
+        "N32 request: cid={cid} {} ({}B)",
+        logged_method(&method),
+        body.len()
+    );
 
     match (method.as_str(), path.as_str()) {
         ("POST", "/n32c-handshake/v1/exchange-capability") => {
@@ -171,7 +179,7 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
         _ => send_error(
             404,
             "Not Found",
-            &format!("No N32 resource at {method} {path}"),
+            "No such N32 resource",
             Some("RESOURCE_NOT_FOUND"),
         ),
     }
@@ -371,11 +379,14 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
     let json: SecurityCapabilityRequestJson = match serde_json::from_str(body) {
         Ok(j) => j,
         Err(e) => {
-            log::warn!("cid={cid} reason=MALFORMED_EXCHANGE_CAPABILITY: {e}");
+            log::warn!(
+                "cid={cid} reason=MALFORMED_EXCHANGE_CAPABILITY: {}",
+                json_error(&e)
+            );
             return send_error(
                 400,
                 "Bad Request",
-                &format!("Malformed SecNegotiateReqData: {e}"),
+                &format!("Malformed SecNegotiateReqData: {}", json_error(&e)),
                 Some("MANDATORY_IE_INCORRECT"),
             );
         }
@@ -540,11 +551,14 @@ fn handle_exchange_params(
     let req: SecParamExchReqData = match serde_json::from_str(body) {
         Ok(j) => j,
         Err(e) => {
-            log::warn!("cid={cid} reason=MALFORMED_EXCHANGE_PARAMS: {e}");
+            log::warn!(
+                "cid={cid} reason=MALFORMED_EXCHANGE_PARAMS: {}",
+                json_error(&e)
+            );
             return send_error(
                 400,
                 "Bad Request",
-                &format!("Malformed SecParamExchReqData: {e}"),
+                &format!("Malformed SecParamExchReqData: {}", json_error(&e)),
                 Some("MANDATORY_IE_INCORRECT"),
             );
         }
@@ -685,7 +699,7 @@ fn handle_n32f_error_report(body: &str, request: &HttpRequest) -> HttpResponse {
             return send_error(
                 400,
                 "Bad Request",
-                &format!("Malformed N32fErrorInfo: {e}"),
+                &format!("Malformed N32fErrorInfo: {}", json_error(&e)),
                 Some("MANDATORY_IE_INCORRECT"),
             )
         }
@@ -712,12 +726,12 @@ fn handle_n32f_error_report(body: &str, request: &HttpRequest) -> HttpResponse {
             .is_none_or(|at| at.elapsed() >= N32F_ERROR_LOG_INTERVAL)
         {
             log::error!(
-                "Peer SEPP [{}] reported N32-f failure: msg_id={:?} type={:?} details={:?} \
+                "Peer SEPP [{}] reported N32-f failure: msg_id={} type={:?} ({} details) \
                  ({} earlier reports not logged)",
                 node.receiver,
-                info.n32f_message_id,
+                logged_id(&info.n32f_message_id),
                 info.n32f_error_type,
-                info.error_details_list,
+                info.error_details_list.len(),
                 received.unlogged
             );
             received.logged = Some(std::time::Instant::now());
@@ -753,7 +767,7 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
             return send_error(
                 400,
                 "Bad Request",
-                &format!("Malformed N32-f message: {e}"),
+                &format!("Malformed N32-f message: {}", json_error(&e)),
                 Some("MANDATORY_IE_INCORRECT"),
             )
         }
@@ -767,7 +781,7 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
                 return send_error(
                     400,
                     "Bad Request",
-                    &format!("Malformed N32fReformattedMessage: {e}"),
+                    &format!("Malformed N32fReformattedMessage: {}", json_error(&e)),
                     Some("MANDATORY_IE_INCORRECT"),
                 )
             }
@@ -812,10 +826,9 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
                     message_id: String::new(),
                 };
                 log::info!(
-                    "N32-f TLS-mode message from [{}] accepted, forwarding to target NF: {} {}",
+                    "N32-f TLS-mode message from [{}] accepted, forwarding to target NF: {}",
                     peer.receiver,
-                    rec.method,
-                    rec.url
+                    logged_method(&rec.method)
                 );
                 if let Err(refused) = check_originating_network(&peer, &mut rec) {
                     return *refused;
@@ -875,7 +888,7 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
             return send_error(
                 400,
                 "Bad Request",
-                &format!("Malformed N32fContextInfo: {e}"),
+                &format!("Malformed N32fContextInfo: {}", json_error(&e)),
                 Some("MANDATORY_IE_INCORRECT"),
             )
         }
@@ -920,13 +933,14 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
         found.filter(|node| peer_binding(request, &node.receiver) == PeerBinding::Bound)
     else {
         log::debug!(
-            "n32f-terminate of {context_id} answered 404: the calling SEPP has no N32-f \
-             context with that id"
+            "n32f-terminate of {} answered 404: the calling SEPP has no N32-f \
+             context with that id",
+            logged_id(context_id)
         );
         return send_error(
             404,
             "Not Found",
-            &format!("Unknown n32fContextId {context_id}"),
+            "Unknown n32fContextId",
             Some("CONTEXT_NOT_FOUND"),
         );
     };
@@ -1136,23 +1150,46 @@ fn state_originating_network(
     }
 }
 
-/// Extract the n32fContextId from the (not yet authenticated) JWE AAD so
-/// the security context can be located. Authenticity is established later
-/// by AEAD decryption.
-fn peek_context_id(msg: &N32fReformattedMessage) -> Option<String> {
+/// A field of `metaData` in the (not yet authenticated) JWE AAD, as the
+/// n32fContextId to locate the security context. Authenticity is established
+/// later by AEAD decryption.
+fn peek_meta_data(msg: &N32fReformattedMessage, field: &str) -> Option<String> {
     let aad = msg.reformatted_data.aad.as_ref()?;
     let bytes = crate::jose::b64url_decode(aad).ok()?;
     let block: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     block
         .get("metaData")?
-        .get("n32fContextId")?
+        .get(field)?
         .as_str()
         .map(|s| s.to_string())
 }
 
+/// Report a message of `node` that failed verification to that SEPP
+/// (TS 29.573 §5.2.5), in the background.
+fn report_n32f_error(node: &SeppNode, error: &N32fUnprotectError) {
+    // Issue #99: name the context the failure relates to, so a peer holding
+    // several can tell which one broke: by the id that peer gave it (TS 29.573
+    // §6.1.5.2.11).
+    let report = error.to_error_info(
+        node.n32f_security
+            .as_ref()
+            .map(|sec| sec.peer_context_id.as_str()),
+    );
+    let peer = node.receiver.clone();
+    let Some(api_root) = node.peer_api_root.clone() else {
+        log::warn!("No peer apiRoot for node [{peer}]; n32f-error not deliverable");
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(err) = send_n32f_error(&peer, &api_root, &report).await {
+            log::warn!("n32f-error report to [{peer}] failed: {err}");
+        }
+    });
+}
+
 async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
     // Locate the node by the context ID we allocated
-    let context_id = peek_context_id(msg);
+    let context_id = peek_meta_data(msg, "n32fContextId");
     let node = context_id.as_ref().and_then(|id| {
         let ctx = sepp_self();
         let context = ctx.read().ok()?;
@@ -1170,7 +1207,10 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
         )
     };
     let Some(node) = node else {
-        log::error!("N32-f PRINS message for unknown context [{context_id:?}]");
+        log::error!(
+            "N32-f PRINS message for unknown context [{}]",
+            context_id.as_deref().map_or("none", logged_id)
+        );
         return no_context();
     };
 
@@ -1202,7 +1242,12 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
 
     match prins::unprotect_message(&prins_ctx, msg) {
         Ok(mut rec) => {
-            log::info!("N32-f PRINS request verified: {} {}", rec.method, rec.url);
+            log::info!(
+                "N32-f PRINS request verified: {} (peer [{}], msg_id={})",
+                logged_method(&rec.method),
+                node.receiver,
+                logged_id(&rec.message_id)
+            );
             // The message itself is sound, so this is no N32-f error to report
             // (TS 29.573 §5.3.2.1 NOTE 1).
             if let Err(refused) = check_originating_network(&node, &mut rec) {
@@ -1215,30 +1260,7 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
         }
         Err(e) => {
             log::error!("N32-f PRINS verification failed: {e}");
-
-            // Produce the n32f-error report towards the sending SEPP
-            // Issue #99: name the context the failure relates to, so a peer
-            // holding several can tell which one broke: by the id that peer gave
-            // it (TS 29.573 §6.1.5.2.11).
-            let info = e.to_error_info(
-                node.n32f_security
-                    .as_ref()
-                    .map(|sec| sec.peer_context_id.as_str()),
-            );
-            if let Some(api_root) = node.peer_api_root.clone() {
-                let report = info.clone();
-                let peer = node.receiver.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = send_n32f_error(&peer, &api_root, &report).await {
-                        log::warn!("n32f-error report to {api_root} failed: {err}");
-                    }
-                });
-            } else {
-                log::warn!(
-                    "No peer apiRoot for node [{}]; n32f-error not deliverable",
-                    node.receiver
-                );
-            }
+            report_n32f_error(&node, &e);
 
             // TS 29.573 Table 6.2.4.2.2-2: the type of the failure is in the
             // n32f-error report, not in this answer, but for a policy mismatch.
@@ -1261,7 +1283,14 @@ async fn forward_and_protect_response(
     rec: prins::ReconstructedRequest,
 ) -> HttpResponse {
     let (status, resp_headers, resp_body) = forward_to_target_nf(&rec).await;
-    match prins::protect_response_message(prins_ctx, status, &resp_headers, resp_body.as_deref()) {
+    let answer = prins::protect_response_message(
+        prins_ctx,
+        &rec.message_id,
+        status,
+        &resp_headers,
+        resp_body.as_deref(),
+    );
+    match answer {
         Ok(reformatted) => HttpResponse::ok()
             .with_json_body(&reformatted)
             .unwrap_or_else(|_| HttpResponse::internal_error()),
@@ -1405,7 +1434,7 @@ impl N32fForwardPolicy {
         }
         let (https, host, port) = parse_api_root(api_root)?;
         self.check_target(https, &host, port)
-            .map_err(|e| format!("target apiRoot {api_root} {e}"))?;
+            .map_err(|e| format!("target apiRoot {} {e}", target_origin(api_root)))?;
         let mut config = nextgcore_sbi::client::SbiClientConfig::new(&host, port)
             .with_connect_timeout(N32_CONNECT_TIMEOUT)
             .with_request_timeout(N32_REQUEST_TIMEOUT)
@@ -1603,7 +1632,10 @@ async fn forward_to_target_nf_under(
     let client = match policy.client_for(&api_root) {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("N32-f: refusing target NF [{api_root}]: {e}");
+            log::warn!(
+                "N32-f: refusing target NF [{}]: {e}",
+                target_origin(&api_root)
+            );
             return problem_response(400, &format!("bad target apiRoot: {e}"));
         }
     };
@@ -1615,7 +1647,7 @@ async fn forward_to_target_nf_under(
         "PUT" => HttpRequest::put(&path),
         "PATCH" => HttpRequest::patch(&path),
         "DELETE" => HttpRequest::delete(&path),
-        other => return problem_response(405, &format!("unsupported method {other}")),
+        _ => return problem_response(405, "unsupported method"),
     };
     // #1870: hop-by-hop fields and the SEPP routing header stay on this hop.
     for (k, v) in forwardable_n32f_headers(&rec.headers) {
@@ -1646,7 +1678,10 @@ async fn forward_to_target_nf_under(
             (resp.status, headers, body)
         }
         Err(e) => {
-            log::warn!("N32-f: forward to target NF [{api_root}] failed: {e}");
+            log::warn!(
+                "N32-f: forward to target NF [{}] failed: {e}",
+                target_origin(&api_root)
+            );
             problem_response(504, &format!("target NF unreachable: {e}"))
         }
     }
@@ -1704,7 +1739,7 @@ fn parse_api_root(api_root: &str) -> Result<(bool, String, u16), String> {
     } else if let Some(r) = api_root.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err(format!("Unsupported apiRoot scheme: {api_root}"));
+        return Err("Unsupported apiRoot scheme".to_string());
     };
     let rest = rest.trim_end_matches('/');
     let (host, port) = match rest.rsplit_once(':') {
@@ -1773,6 +1808,10 @@ fn n32_client_with(
             config.client_key = tls_cfg.client_key.clone();
             config.ca_cert = tls_cfg.ca_cert.clone();
         }
+        // TS 33.501 §13.1.2: only the CA of this peer, when it has its own.
+        if let Some(ca) = server_name.and_then(|name| peer_policy().ca_of(name).map(String::from)) {
+            config.ca_cert = Some(ca);
+        }
     }
     Ok(nextgcore_sbi::client::SbiClient::new(config))
 }
@@ -1782,13 +1821,20 @@ async fn post_json(
     path: &str,
     body: String,
 ) -> Result<(u16, String), String> {
+    post_n32(client, path, body)
+        .await
+        .map_err(|e| format!("N32 request to {path} failed: {e}"))
+}
+
+async fn post_n32(
+    client: &nextgcore_sbi::client::SbiClient,
+    path: &str,
+    body: String,
+) -> Result<(u16, String), SbiError> {
     let mut request = HttpRequest::post(path);
     request.http.set_content(body);
     request.http.set_header("Content-Type", "application/json");
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| format!("N32 request to {path} failed: {e}"))?;
+    let response = client.send_request(request).await?;
     Ok((response.status, response.http.content.unwrap_or_default()))
 }
 
@@ -1822,8 +1868,9 @@ fn register_n32f_client_for_node(node: &SeppNode, tls_enabled: bool) {
             );
         }
         Err(e) => log::warn!(
-            "[{}] cannot register N32-f client (bad apiRoot [{api_root}]): {e}",
-            node.receiver
+            "[{}] cannot register N32-f client (bad apiRoot [{}]): {e}",
+            node.receiver,
+            target_origin(api_root)
         ),
     }
 }
@@ -1853,12 +1900,13 @@ pub async fn initiate_n32c_handshake(
     if status != 200 {
         update_node(&node);
         return Err(format!(
-            "exchange-capability rejected by peer: HTTP {status} ({body})"
+            "exchange-capability rejected by peer: HTTP {status}, cause {}",
+            stated_cause(&body)
         ));
     }
 
-    let rsp_json: SecurityCapabilityResponseJson =
-        serde_json::from_str(&body).map_err(|e| format!("bad SecNegotiateRspData: {e}"))?;
+    let rsp_json: SecurityCapabilityResponseJson = serde_json::from_str(&body)
+        .map_err(|e| format!("bad SecNegotiateRspData: {}", json_error(&e)))?;
     let mut rsp_data =
         rsp_data_from_json(&rsp_json).map_err(|e| format!("bad SecNegotiateRspData: {e}"))?;
     // TS 33.501 §5.9.3.2: the answering SEPP may represent the PLMN IDs it
@@ -1916,11 +1964,12 @@ pub async fn initiate_n32c_handshake(
             if status != 200 {
                 store_negotiated_node(&node).map_err(refused)?;
                 return Err(format!(
-                    "exchange-params rejected by peer: HTTP {status} ({body})"
+                    "exchange-params rejected by peer: HTTP {status}, cause {}",
+                    stated_cause(&body)
                 ));
             }
-            let params_rsp: SecParamExchRspData =
-                serde_json::from_str(&body).map_err(|e| format!("bad SecParamExchRspData: {e}"))?;
+            let params_rsp: SecParamExchRspData = serde_json::from_str(&body)
+                .map_err(|e| format!("bad SecParamExchRspData: {}", json_error(&e)))?;
             n32c_handler::handle_exchange_params_response(&mut node, &params_req, &params_rsp)?;
 
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
@@ -1939,6 +1988,112 @@ pub async fn initiate_n32c_handshake(
     }
 }
 
+/// Why [`forward_via_n32f`] has no answer of the target NF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardError {
+    /// The request did not leave this SEPP.
+    NotSent(String),
+    /// The request was sent, and there is no answer that can be trusted: the
+    /// target NF may have processed it.
+    OutcomeUnknown(String),
+}
+
+impl From<String> for ForwardError {
+    fn from(text: String) -> Self {
+        Self::NotSent(text)
+    }
+}
+
+impl From<&str> for ForwardError {
+    fn from(text: &str) -> Self {
+        Self::NotSent(text.to_string())
+    }
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotSent(text) | Self::OutcomeUnknown(text)) = self;
+        f.write_str(text)
+    }
+}
+
+/// Whether the client failed before it handed the request to the peer. Any
+/// error that is not known to be one of these counts as sent.
+fn never_sent(error: &SbiError) -> bool {
+    error.is_undelivered()
+        || matches!(
+            error,
+            SbiError::TlsError(_) | SbiError::InvalidUri(_) | SbiError::OverloadShed(_)
+        )
+}
+
+/// The `cause` in an error answer of a peer SEPP, for a log line or an error
+/// text. Only what has the form of a cause: nothing else of the body is quoted.
+fn stated_cause(body: &str) -> String {
+    let form = |cause: &str| {
+        cause.len() <= 64
+            && cause.starts_with(|c: char| c.is_ascii_uppercase())
+            && cause
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    };
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|b| b.get("cause")?.as_str().map(str::to_string))
+        .filter(|cause| form(cause))
+        .unwrap_or_else(|| "none".to_string())
+}
+
+/// The target NF's answer in the peer SEPP's answer to a PRINS request
+/// (TS 29.573 §6.2.4.2). Integrity protection covers all attributes on N32-f
+/// (TS 33.501 §5.9.3.3), so only a `200` with a valid protected message is an
+/// answer of the target NF. Another status is an error of the peer SEPP or of an
+/// intermediary. An invalid `200` is reported to the peer SEPP, by its message
+/// ID or, when it has none, by the `request_id` it answers.
+///
+/// `prins_ctx` is the context the request was protected with, as the handshake
+/// can be renewed meanwhile. Its replay window is shared by key ID, not a copy.
+fn prins_answer(
+    node: &SeppNode,
+    prins_ctx: &prins::PrinsContext,
+    request_id: String,
+    status: u16,
+    body: &str,
+) -> Result<(u16, String), ForwardError> {
+    let unknown = |text: String| {
+        ForwardError::OutcomeUnknown(format!("N32-f answer of [{}]: {text}", node.receiver))
+    };
+    if status != 200 {
+        return Err(unknown(format!(
+            "HTTP {status}, cause {}",
+            stated_cause(body)
+        )));
+    }
+    let answer = serde_json::from_str::<N32fReformattedMessage>(body)
+        .map_err(|_| {
+            N32fUnprotectError::new(
+                N32fErrorType::IntegrityCheckFailed,
+                None,
+                "the answer is not a protected message",
+            )
+        })
+        .and_then(|msg| prins::unprotect_response_message(prins_ctx, &msg, &request_id));
+    match answer {
+        Ok(rec) => {
+            let body = rec
+                .body
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            Ok((rec.status_code, body))
+        }
+        Err(mut e) => {
+            e.message_id = e.message_id.or(Some(request_id));
+            report_n32f_error(node, &e);
+            Err(unknown(e.to_string()))
+        }
+    }
+}
+
 /// Forward an SBI request to the peer SEPP over N32-f, applying the
 /// negotiated protection (PRINS JWE/JWS or TLS pass-through envelope).
 pub async fn forward_via_n32f(
@@ -1948,7 +2103,7 @@ pub async fn forward_via_n32f(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     tls: Option<&N32TlsConfig>,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String), ForwardError> {
     let node = {
         let ctx = sepp_self();
         let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
@@ -1961,12 +2116,15 @@ pub async fn forward_via_n32f(
         .clone()
         .ok_or("Peer apiRoot not configured")?;
 
+    let mut prins_request = None;
     let n32f_body = match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
             let prins_ctx = crate::sbi_path::build_prins_context(node_id)
                 .ok_or("PRINS negotiated but no N32-f security context")?;
             let msg = prins::protect_message(&prins_ctx, method, url, headers, body)
                 .map_err(|e| format!("PRINS protection failed: {e}"))?;
+            let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
+            prins_request = Some((prins_ctx, id));
             serde_json::to_string(&msg).map_err(|e| e.to_string())?
         }
         SecurityCapability::Tls => {
@@ -1988,28 +2146,23 @@ pub async fn forward_via_n32f(
             let msg = crate::n32c_build::build_n32f_tls_message(method, url, &tls_headers, body);
             serde_json::to_string(&msg).map_err(|e| e.to_string())?
         }
-        other => return Err(format!("No N32-f security established ({other:?})")),
+        other => return Err(format!("No N32-f security established ({other:?})").into()),
     };
 
     let client = n32_client(&node.receiver, &api_root, tls)?;
-    let (status, resp_body) =
-        post_json(&client, "/n32f-forward/v1/n32f-process", n32f_body).await?;
+    let (status, resp_body) = post_n32(&client, "/n32f-forward/v1/n32f-process", n32f_body)
+        .await
+        .map_err(|e| {
+            let text = format!("N32-f request to [{}] failed: {e}", node.receiver);
+            if never_sent(&e) {
+                ForwardError::NotSent(text)
+            } else {
+                ForwardError::OutcomeUnknown(text)
+            }
+        })?;
 
-    // TS 29.573 §6.2.4.2: in PRINS the peer SEPP returns a protected
-    // N32fReformattedRspMsg carrying the target NF's HTTP response. Unprotect
-    // it to recover the real (status, body) before returning to the caller.
-    if node.negotiated_security_scheme == SecurityCapability::Prins && status == 200 {
-        if let Ok(reformatted) = serde_json::from_str::<N32fReformattedMessage>(&resp_body) {
-            let prins_ctx = crate::sbi_path::build_prins_context(node_id)
-                .ok_or("PRINS negotiated but no N32-f security context")?;
-            let rec = prins::unprotect_response_message(&prins_ctx, &reformatted)
-                .map_err(|e| format!("N32-f response unprotect failed: {e}"))?;
-            let body = rec
-                .body
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            return Ok((rec.status_code, body));
-        }
+    if let Some((prins_ctx, request_id)) = prins_request {
+        return prins_answer(&node, &prins_ctx, request_id, status, &resp_body);
     }
     Ok((status, resp_body))
 }
@@ -2143,7 +2296,7 @@ fn handle_telescopic_mapping(uri: &str) -> HttpResponse {
             };
             let mapping = crate::telescopic::map_foreign_fqdn(fqdn, &sepp_domain);
             log::info!(
-                "telescopic mapping: [{fqdn}] -> [{}.{sepp_domain}]",
+                "telescopic mapping: label [{}]",
                 mapping.telescopic_label.as_deref().unwrap_or("")
             );
             HttpResponse::ok()
@@ -2165,7 +2318,7 @@ fn handle_telescopic_mapping(uri: &str) -> HttpResponse {
             None => send_error(
                 404,
                 "Not Found",
-                &format!("No telescopic mapping for label [{label}]"),
+                "No telescopic mapping for this label",
                 Some("DATA_NOT_FOUND"),
             ),
         },
@@ -2193,7 +2346,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
             return send_error(
                 405,
                 "Method Not Allowed",
-                &format!("Method {method} not allowed for {TELESCOPIC_MAPPING_PATH}"),
+                &format!("Only GET is allowed for {TELESCOPIC_MAPPING_PATH}"),
                 Some("MANDATORY_IE_INCORRECT"),
             );
         }
@@ -2211,8 +2364,8 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
 
     let Some(target_apiroot) = target_apiroot else {
         log::debug!(
-            "SBI request without target-apiRoot handled locally: {method} {}",
-            nextgcore_sbi::log_redact::redact_callback_tokens(&uri)
+            "SBI request without target-apiRoot refused: {}",
+            logged_method(&method)
         );
         return send_error(
             400,
@@ -2255,8 +2408,8 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     match forward_via_n32f(node.id, &method, &uri, &headers, body.as_deref(), None).await {
         Ok((status, rsp_body)) => {
             log::info!(
-                "SBI forward {method} {} -> peer [{}] status={status}",
-                nextgcore_sbi::log_redact::redact_callback_tokens(&uri),
+                "SBI forward {} -> peer [{}] status={status}",
+                logged_method(&method),
                 node.receiver
             );
             let mut resp = HttpResponse::with_status(status);
@@ -2264,9 +2417,25 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
             resp.http.set_header("Content-Type", "application/json");
             resp
         }
-        Err(e) => {
+        Err(ForwardError::NotSent(e)) => {
             log::error!("SBI forward to peer [{}] failed: {e}", node.receiver);
             send_error(502, "Bad Gateway", &e, Some("TARGET_NF_NOT_REACHABLE"))
+        }
+        // No cause: those of TS 29.500 §5.2.7.4 for a gateway say that the
+        // request was not served, which would invite a repeat of a request that
+        // is not idempotent (§5.2.8). This SEPP does not repeat it either.
+        Err(ForwardError::OutcomeUnknown(e)) => {
+            log::error!(
+                "SBI forward {} to peer [{}]: outcome unknown: {e}",
+                logged_method(&method),
+                node.receiver
+            );
+            send_error(
+                502,
+                "Bad Gateway",
+                "No valid answer from the peer SEPP; the request may have been processed",
+                None,
+            )
         }
     }
 }
@@ -2368,6 +2537,21 @@ mod tests {
         assert_eq!(resp.status, 405);
 
         crate::telescopic::clear_mappings();
+    }
+
+    /// Only what has the form of a cause is quoted from an answer.
+    #[test]
+    fn only_a_cause_is_quoted_from_an_answer() {
+        for (body, cause) in [
+            (r#"{"cause":"CONTEXT_NOT_FOUND"}"#, "CONTEXT_NOT_FOUND"),
+            (r#"{"cause":"imsi-1"}"#, "none"),
+            (r#"{"cause":"001019999999999"}"#, "none"),
+            (r#"{"cause":"A\nB"}"#, "none"),
+            (r#"{"detail":"imsi-1"}"#, "none"),
+            ("imsi-1", "none"),
+        ] {
+            assert_eq!(stated_cause(body), cause, "{body}");
+        }
     }
 
     /// #100: `sender` is optional in `SecParamExchReqData`
@@ -2965,7 +3149,7 @@ mod tests {
             "the no-certificate case needs the production profile (the default)"
         );
         let a = "sepp-a-2112.example.com";
-        let node_id = tls_peer_with_context(a, "ctx-2112-a");
+        let node_id = tls_peer_with_context(a, "2112aaaaaaaaaaaa");
         let terminate = |id: &str, from: &HttpRequest| {
             handle_n32f_terminate(
                 &serde_json::json!({ "n32fContextId": id }).to_string(),
@@ -3021,8 +3205,8 @@ mod tests {
             ),
             ("no certificate", None, None),
         ] {
-            let foreign = call("ctx-2112-a", foreign_from);
-            let unknown = call(&format!("ctx-2112-none-{}", case.len()), unknown_from);
+            let foreign = call("2112aaaaaaaaaaaa", foreign_from);
+            let unknown = call(&format!("2112{:012x}", case.len()), unknown_from);
             assert_eq!(foreign.0, 404, "{case}");
             assert_eq!(
                 (&foreign.0, &foreign.1, &foreign.2),
@@ -3467,9 +3651,25 @@ mod tests {
             .unwrap_err();
         set_n32_client_tls(None);
         assert!(
-            err.contains(cert),
+            err.to_string().contains(cert),
             "the forward must dial with the SEPP certificate: {err}"
         );
+    }
+
+    /// TS 29.500 §5.2.8: only a request that was not handed to the peer counts as
+    /// not sent.
+    #[test]
+    fn a_request_without_an_answer_may_have_been_processed() {
+        for (error, unsent) in [
+            (SbiError::ConnectionError("refused".to_string()), true),
+            (SbiError::TlsError("bad certificate".to_string()), true),
+            (SbiError::Timeout, false),
+            (SbiError::SentButFailed("reset".to_string()), false),
+            (SbiError::HyperError("closed".to_string()), false),
+            (SbiError::InvalidResponse("cut off".to_string()), false),
+        ] {
+            assert_eq!(never_sent(&error), unsent, "{error}");
+        }
     }
 
     /// #1870 review: under production the forwarding TLS files must exist at

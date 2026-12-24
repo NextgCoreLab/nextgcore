@@ -116,19 +116,16 @@ pub fn map_foreign_fqdn(foreign_fqdn: &str, sepp_domain: &str) -> TelescopicMapp
             // Already known: nothing to do, and re-inserting must not count
             // against the cap.
             Some(existing) if *existing == normalised => {}
-            Some(existing) => {
+            Some(_) => {
                 // 128 bits of digest; reaching here means either a genuine
                 // collision or a bug. Either way the stored mapping is the one a
                 // sibling SEPP may already have handed out, so it is NOT replaced.
-                log::error!(
-                    "telescopic label collision on [{label}]: kept [{existing}], refused \
-                     [{normalised}]"
-                );
+                log::error!("telescopic label collision on [{label}]: the first FQDN is kept");
             }
             None if map.len() >= MAX_TELESCOPIC_MAPPINGS => {
                 log::warn!(
                     "telescopic mapping store full ({MAX_TELESCOPIC_MAPPINGS}); not storing \
-                     [{label}] -> [{normalised}], so a reverse lookup for it will 404"
+                     [{label}], so a reverse lookup for it will 404"
                 );
             }
             None => {
