@@ -53,8 +53,9 @@ head -c 60 "${STUB_DIR}/request"; sleep 0.3; tail -c +61 "${STUB_DIR}/request"
 head -c "$(cat "${STUB_DIR}/length")" >"${STUB_DIR}/answer"
 STUB
 chmod +x "${T}/tls/openssl"
-target() { # STATUS BODY
+target() { # STATUS BODY [PARTS]
   local d="${T}/work/$1" pid
+  rm -rf "${d}"
   mkdir -p "${d}"
   python3 - "${d}" "$1" "$2" <<'PY'
 import sys
@@ -72,10 +73,12 @@ PY
   pid=$!
   for _ in $(seq 50); do [[ -s "${d}/answer" ]] && break; sleep 0.1; done
   kill "${pid}"; wait "${pid}" 2>/dev/null
-  if cmp -s "${d}/answer" "${d}/want" && grep -qxF "[target] request: ${#2} bytes sha256=$(printf '%s' "$2" | openssl dgst -sha256 -r | cut -d' ' -f1)" "${d}/log"; then
+  if cmp -s "${d}/answer" "${d}/want" && grep -qxF "[target] request: ${#2} bytes${3:-} sha256=$(printf '%s' "$2" | openssl dgst -sha256 -r | cut -d' ' -f1)" "${d}/log"; then
     ok "target.sh answers $1 and logs the hash of the body"
   else nok "target.sh, $1: $(cat "${d}/log")"; fi
 }
+# A multipart body also has the hash of what is between its delimiters.
+target 204 $'--b1\r\nA: b\r\n\r\nx\ny\r\n--b1\r\n\r\nz\r\n--b1--\r\n' " parts=$(printf '\r\nA: b\r\n\r\nx\ny\r\n\r\n\r\nz\r\n--\r\n' | openssl dgst -sha256 -r | cut -d' ' -f1)"
 target 307 'body with redirect-307 in it'
 target 308 'body with redirect-308 in it'
 target 204 'another body'
@@ -85,12 +88,14 @@ grep -qx -- -Verify "${T}/work/204/args" && ok "target.sh requires a client cert
 mkdir "${T}/bin"
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
-"""Answers as cases.txt says, and keeps its calls and the logs in STUB_DIR. STUB_CASE is
-the case that runs. STUB_BREAK: secret | target | handshake | leak | restart, or
+"""Answers as cases.txt says, and keeps its calls and the logs in STUB_DIR/<case that
+runs>. STUB_BREAK: secret | patch | target | handshake | leak | restart | stays, or
 <request>:<fault>, where a request is answered otherwise."""
 import hashlib, json, os, re, sys
 args = sys.argv[3:]  # -n NAMESPACE
-D, BREAK, CASE = (os.environ.get(k, '') for k in ('STUB_DIR', 'STUB_BREAK', 'STUB_CASE'))
+D, BREAK, CASE = (os.environ.get(k, '') for k in ('STUB_DIR', 'STUB_BREAK', 'VERIFY_CASE'))
+D = os.path.join(D, CASE)
+os.makedirs(D, exist_ok=True)
 path = lambda name: os.path.join(D, name)
 def text(name):
     return open(path(name)).read() if os.path.exists(path(name)) else ''
@@ -102,12 +107,15 @@ SEPP = 'sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
 if args[0] == 'create':
     sys.exit(BREAK == 'secret' or not os.path.isdir(args[4].split('=')[1]))
+elif args[0] == 'patch':
+    sys.exit(BREAK == 'patch')
 elif args[0] in ('scale', 'rollout'):
     sys.exit(0)
 elif args[0] == 'logs':
     if args[1] == 'deploy/sepp-visited':
         if BREAK != 'handshake':
-            print(f'[t INFO  nextgcore_seppd::n32_server] [{HOME}] N32-c handshake complete: TLS')
+            mode = 'PRINS (keys established)' if '=prins' in text('calls') else 'TLS'
+            print(f'[t INFO  nextgcore_seppd::n32_server] [{HOME}] N32-c handshake complete: {mode}')
         if BREAK == 'leak':
             print('GET /x?supi=imsi-001010000000001')
     else:
@@ -115,14 +123,19 @@ elif args[0] == 'logs':
             print('[target] listening on 7444')
         sys.stdout.write(text(args[3]))
     sys.exit(0)
+elif args[0] == 'delete':
+    sys.exit(0)
+elif args[0] == 'get' and args[-1] == 'name':
+    print('pod/x' if BREAK == 'stays' else '', end='')
+    sys.exit(0)
 elif args[0] == 'get':
     print(f'sepp=0 nrf={int(BREAK == "restart")} target=0 sepp=0 peer=0 ', end='')
     sys.exit(0)
 assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'peer', '--'], args
-rows = [r.split(None, 9) for r in open(os.environ['STUB_CASES']) if r.strip() and r[0] != '#']
-rows = [r for r in rows if CASE in ('all', r[1])]
+rows = [r.split(None, 10) for r in open(os.environ['STUB_CASES']) if r.strip() and r[0] != '#']
+rows = [r for r in rows if r[1] == CASE or CASE == 'tls' and r[1] != 'prins']
 i = len(text('sent').splitlines())
-name, _, to, cert, status, cause, via, location, arrived, why = rows[i // 2]
+name, _, to, cert, status, cause, via, location, arrived, _, why = rows[i // 2]
 why, after = why.strip(), i % 2 == 1
 fault = BREAK.partition(':')[2] if BREAK.partition(':')[0] == name else ''
 if after:
@@ -157,7 +170,9 @@ elif status == '200':
     add('nrf', '[t INFO  nextgcore_nrfd] NF Discovery: target=AMF, requester=' + ('' if fault == 'altered' else 'SMF'))
     answer = {'nfInstances': []}
 elif arrived == 'body':
-    add('target', f'[target] request: {len(body)} bytes sha256=' + hashlib.sha256(body + b'x' * (fault == 'altered')).hexdigest())
+    got = body + b'x' * (fault == 'altered')
+    parts = ' parts=' + hashlib.sha256(got.replace(b'--n32', b'')).hexdigest() if name == 'prins-multipart' else ''
+    add('target', f'[target] request: {len(body)} bytes{parts} sha256=' + ('-' if parts else hashlib.sha256(got).hexdigest()))
     if location == 'redirect':
         head['location'] = URI
 elif status[0] == '4':
@@ -166,6 +181,8 @@ elif status[0] == '4':
         answer['cause'] = 'X' if fault == 'cause' else cause
 elif fault != 'reason':
     add('sepp', f'[t WARN  nextgcore_sbi::tls] client certificate refused: {why}: UnknownIssuer')
+if status[0] in '23' and why != '-' and fault != 'reason':
+    add('sepp', f'[t INFO  nextgcore_seppd::n32_server] {why} (peer')
 if via != '-':
     head['via'] = f'2.0 SEPP-{HOME}' + f', 2.0 SEPP-{VISITED}' * (via == 'both')
 if fault in head:
@@ -183,7 +200,7 @@ chmod +x "${T}"/bin/*
 run() { # NAME CASE [BREAK]: scenario.sh with the stub; its output in $T/NAME/log
   local d="${T}/$1"
   mkdir -p "${d}/stub" "${d}/out"; echo 0 >"${d}/stub/now"
-  PATH="${T}/bin:${PATH}" STUB_DIR="${d}/stub" STUB_CASES="${here}/cases.txt" STUB_CASE="$2" STUB_BREAK="${3:-}" \
+  PATH="${T}/bin:${PATH}" STUB_DIR="${d}/stub" STUB_CASES="${here}/cases.txt" STUB_BREAK="${3:-}" \
     NAMESPACE=t VERIFY_CASE="$2" OUT="${d}/out" "${here}/scenario.sh" >"${d}/log" 2>&1
   echo $? >"${d}/rc"
   return "$(cat "${d}/rc")"
@@ -208,11 +225,15 @@ judge() {
     else nok "fails: ${c} ${b}"; cat "${d}/log"; fi
   done
 }
-total="$(grep -cvE '^(#|$)' "${here}/cases.txt")"
-run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-[[ "$(grep -cE '^\[scenario\] case [a-z]+: PASS$' "${T}/good/log")" == 7 ]] && ok "seven cases" || nok "seven cases"
-A="${T}/good/stub"
+total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 != "prins"' | wc -l | tr -d ' ')"
+run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
+  && grep -qxF '[scenario] PASS: 7 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+[[ "$(grep -cE '^\[scenario\] case [a-z]+: PASS$' "${T}/good/log")" == 8 ]] && ok "eight cases" || nok "eight cases"
+stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
+[[ "${stopped}" == "scale delete get" ]] && ok "new pods for PRINS mode" || nok "between the modes: ${stopped}"
+A="${T}/good/stub/tls"
 order="$(sed -n 's/^scale deployment\/\([^ ]*\) .*/\1/p' "${A}/calls" | xargs)"
+grep -q '^patch' "${A}/calls" && nok "TLS mode has no patch" || ok "TLS mode has no patch"
 [[ "${order}" == "sepp-home sepp-visited n32-peer" ]] && ok "the home SEPP starts first" || nok "started: ${order}"
 grep -rqE 'eyJ|PRIVATE KEY' "${T}/good/out" "${T}/good/log" && nok "a key or a token is in the captures" || ok "no key and no token in the captures"
 
@@ -227,7 +248,7 @@ ORIGIN='3gpp-Sbi-Originating-Network-Id'
 while read -r name _ to cert _; do
   [[ "${to}" == sepps ]] && at=::sepp-visited:7777 || at=::sepp-home:7778
   has "${name}" "${P}/${cert}.crt" "${P}/${cert}.key" "${at}"
-done < <(grep -vE '^(#|$)' "${here}/cases.txt")
+done < <(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 != "prins"')
 for c in get post direct other-cert wrong-ca token-plmn origin-plmn; do has "${c}" "${NRF}"; done
 for c in redirect-307 redirect-308 multipart; do has "${c}" "${UDM}"; done
 for c in direct other-cert wrong-ca token-plmn origin-plmn multipart.after; do has "${c}" "${VIA}"; done
@@ -244,17 +265,38 @@ sends handshake-name '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supp
 sends handshake-plmn '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
 sends redirect-308 '{"nfStatusNotificationUri": "https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/redirect-308"}'
 has multipart 'Content-Type: multipart/related; boundary=n32'
-python3 - "${A}/multipart.body" <<'PY' && ok "the multipart body has every byte value" || nok "the multipart body"
+multipart() { python3 - "${A}/$1.body" "$2" <<'PY' && ok "the body of $1" || nok "the body of $1"; }
 import sys
 parts = open(sys.argv[1], 'rb').read().split(b'--n32')
-assert len(parts) == 4 and parts[3] == b'--\r\n' and b'"contentId": "n1"' in parts[1]
+assert len(parts) == 4 and parts[3] == b'--\r\n' and parts[1].endswith(b'\r\n\r\n' + sys.argv[2].encode() + b'\r\n')
 head, data = parts[2].split(b'\r\n\r\n', 1)
 assert b'Content-Id: n1' in head and data == bytes(range(256)) * 8 + b'\r\n'
 PY
+multipart multipart '{"empty": {}, "n1SmMsg": {"contentId": "n1"}}'
+
+# PRINS mode: both SEPPs are set to it before they start, and the requests.
+run prins prins && grep -qxF '[scenario] PASS: 7 requests' "${T}/prins/log" && ok "PRINS mode" || { nok "PRINS mode"; cat "${T}/prins/log"; }
+A="${T}/prins/stub/prins"
+patched="$(sed -n '/^patch/{s/^patch deployment.\([^ ]*\) --type=json -p /\1 /;p;}' "${A}/calls" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    name, _, ops = line.partition(" ")
+    ops = json.loads(ops)
+    assert all(o["op"] == "add" and o["path"] == "/spec/template/spec/containers/0/args/-" for o in ops)
+    print(name, *(o["value"] for o in ops))')"
+[[ "${patched}" == "sepp-home --prins --peer-security sepp.5gc.mnc001.mcc001.3gppnetwork.org=prins
+sepp-visited --prins --peer-security sepp.5gc.mnc070.mcc999.3gppnetwork.org=prins" ]] && ok "both SEPPs only take PRINS" || nok "patched: ${patched}"
+[[ "$(sed -nE 's/^(patch|scale) .*/\1/p' "${A}/calls" | xargs)" == "patch patch scale scale scale" ]] && ok "set before they start" || nok "set before they start"
+for c in prins-get prins-post prins-multipart prins-direct.after; do has "${c}" "${P}/nf.crt" ::sepp-visited:7777; lacks "${c}" "${VIA}"; done
+for c in prins-direct prins-tls-offer; do has "${c}" "${P}/visited.crt" ::sepp-home:7778; done
+has prins-direct "${NRF}" "${VIA}"
+sends prins-tls-offer '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
+sends prins-redirect-307 '{"nfStatusNotificationUri":"https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/prins-redirect-307"}'
+multipart prins-multipart '{"empty":{},"n1SmMsg":{"contentId":"n1"}}'
 
 # One case alone, and each request answered otherwise: that one fails, and no other.
 run alone redirect && grep -qxF '[scenario] PASS: 2 requests' "${T}/alone/log" && ok "one case alone" || { nok "one case alone"; cat "${T}/alone/log"; }
-while read -r name case _ _ status _; do
+while read -r name case _ _ status _ _ _ _ _ why; do
   case "${status}" in
     201) faults="refused altered via location" ;;
     200) faults="refused altered via" ;;
@@ -263,17 +305,23 @@ while read -r name case _ _ status _; do
     tls) faults="forwarded reached reason absent" ;;
     *) faults="forwarded reached reason" ;;
   esac
+  [[ "${status}" != 2* && "${status}" != 3* || "${why}" == - ]] || faults+=" reason"
   for f in ${faults} after; do
     fails "FAIL ${case}/${name}: " "${case}" "${name}:${f}"
   done
 done < <(grep -vE '^(#|$)' "${here}/cases.txt")
 fails "FAIL token/token-plmn: " token token-plmn:cause
 fails "cannot create Secret" origin secret
+fails "cannot set sepp-home to PRINS mode" prins patch
+fails "did not complete in PRINS mode" prins handshake
 fails "the target NF does not listen" origin target
 fails "the N32-c handshake did not complete" origin handshake
 fails "a subscriber identifier or a token is in sepp-visited.log" origin leak
 fails "containers restarted" origin restart
 fails "no case 'nothing'" nothing
+fails "did not end" all stays
+fails "of tls and prins: tls" all post:refused
+fails "of tls and prins: prins" all prins-post:refused
 judge
 
 # --- 4. the render -----------------------------------------------------------------------
@@ -288,6 +336,8 @@ for name in ('sepp-home', 'sepp-visited', 'n32-peer'):
     d = get('Deployment', name)
     assert d['spec']['replicas'] == 0, f'{name} starts before its certificates exist'
     pod = d['spec']['template']['spec']
+    # scenario.sh adds the arguments of PRINS mode to the first container.
+    assert pod['containers'][0]['name'] == ('peer' if name == 'n32-peer' else 'sepp')
     assert not pod.get('hostNetwork')
     for c in pod['containers']:
         assert 'securityContext' not in c, (name, c['name'])

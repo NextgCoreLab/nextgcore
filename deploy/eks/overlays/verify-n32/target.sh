@@ -7,6 +7,9 @@
 #
 #   [target] request: <n> bytes sha256=<hash of the body>
 #
+# and before the hash, for a multipart body, parts=<hash of the body without its
+# delimiters>, as a SEPP in PRINS mode writes a new boundary,
+#
 # and answers by the text in the body: redirect-307 and redirect-308 with that status and
 # LOCATION, anything else with 204. The headers of the request are not read.
 set -uo pipefail
@@ -42,6 +45,22 @@ complete() {
   return 1
 }
 
+# parts: " parts=<hash>" of a multipart body.
+parts() {
+  local mark="" at=0 next
+  IFS= read -r mark <body 2>/dev/null
+  mark="${mark%$'\r'}"
+  [[ "${mark}" == --?* ]] || return 0
+  printf ' parts=%s' "$({
+    # shellcheck disable=SC2013  # numbers
+    for next in $(LC_ALL=C grep -aboF -e "${mark}" body | cut -d: -f1); do
+      ((next == at)) || tail -c +$((at + 1)) body | head -c $((next - at))
+      at=$((next + ${#mark}))
+    done
+    tail -c +$((at + 1)) body
+  } | openssl dgst -sha256 -r | cut -d' ' -f1)"
+}
+
 answer() {
   local status=204 headers
   if grep -aq redirect-307 body; then status=307; elif grep -aq redirect-308 body; then status=308; fi
@@ -65,7 +84,7 @@ while :; do
   answered=0
   while kill -0 "${server}" 2>/dev/null; do
     if ((answered == 0)) && [[ -s got ]] && complete; then
-      echo "[target] request: $(wc -c <body | tr -d ' ') bytes sha256=$(openssl dgst -sha256 -r body | cut -d' ' -f1)"
+      echo "[target] request: $(wc -c <body | tr -d ' ') bytes$(parts) sha256=$(openssl dgst -sha256 -r body | cut -d' ' -f1)"
       answer >&3
       answered=1
     elif ((answered > 0 && ++answered > 20)); then

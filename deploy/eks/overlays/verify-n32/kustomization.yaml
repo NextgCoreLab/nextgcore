@@ -1,8 +1,10 @@
-# verify-n32: two SEPPs over N32 in TLS mode, checked on running pods: what crosses, and
-# what the receiving SEPP refuses. Not a demo, so no mode and no toggles:
+# verify-n32: two SEPPs over N32, checked on running pods: what crosses, and what the
+# receiving SEPP refuses. In TLS mode, and in the case prins in PRINS mode. Not a demo, so
+# no mode and no toggles:
 #
 #   k8s/demo-check.sh verify-n32                      every case
 #   VERIFY_CASE=redirect k8s/demo-check.sh verify-n32    one of them (cases.txt)
+#   VERIFY_CASE=tls k8s/demo-check.sh verify-n32         every case but prins
 #
 #   sepp.yaml          the home SEPP (PLMN 999-70) with two home NFs beside it, the
 #                      visited SEPP (001-01), and n32-peer, a pod with curl and the
