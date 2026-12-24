@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
-use crate::dl_buffer::{DlBuffers, Pushed};
+use crate::dl_buffer::{DlBuffers, Flow};
 use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
 
 // ============================================================================
@@ -5568,12 +5568,9 @@ impl DataPlane {
             DlRoute::NoEndpoint => {
                 self.drop_downlink(&session, DropReason::NoDlEndpoint, m.far_id, pkt)
             }
-            DlRoute::Buffer {
-                far_id,
-                nocp,
-                bar_id,
-            } => {
-                self.buffer_downlink(&session, far_id, pkt, nocp, bar_id, session.dl_qfi(&m))
+            DlRoute::Buffer { far_id, bar_id, .. } => {
+                let flow = (far_id, session.dl_qfi(&m));
+                self.buffer_downlink(&session, flow, m.pdr_id, bar_id, pkt)
                     .await;
             }
         }
@@ -5728,37 +5725,31 @@ impl DataPlane {
         }
     }
 
-    /// Queue a downlink packet under a BUFF FAR (TS 29.244 §5.2.3), raising the
-    /// Downlink Data Report on the first packet of an episode when NOCP is set.
+    /// Queue a downlink packet of `flow` under its BUFF FAR (TS 29.244 §5.2.3.1), and
+    /// report it when it is the flow's first and the FAR has NOCP.
     ///
-    /// Called once [`DataPlaneSession::apply_far`] said BUFF. Split out of
+    /// Called once [`DataPlaneSession::dl_route`] said BUFF. Split out of
     /// [`Self::handle_downlink_packet`] so the race #1345 found -- the FAR switching
     /// to FORW between that decision and the enqueue -- is reachable from a test.
     async fn buffer_downlink(
         &self,
-        session: &Arc<DataPlaneSession>,
-        fid: u32,
-        pkt: &[u8],
-        nocp: bool,
+        session: &DataPlaneSession,
+        flow: Flow,
+        pdr_id: u16,
         bar_id: Option<u8>,
-        qfi: Option<u8>,
+        pkt: &[u8],
     ) {
-        // TS 29.244 5.2.3: BUFF — queue the packet instead of
-        // dropping. On the first buffered packet with NOCP set,
-        // notify the CP via a Downlink Data Report.
         let seid = session.upf_seid;
+        let far_id = Some(flow.0);
         let capacity = session.dl_buffer_capacity(bar_id);
-        let first = match self.dl_buffers.push(seid, pkt, capacity) {
-            Pushed::Buffered { first } => first,
-            Pushed::Full => {
-                return self.drop_downlink(session, DropReason::BufferOverflow, Some(fid), pkt)
-            }
-        };
+        if !self.dl_buffers.push(seid, flow, pkt, capacity) {
+            return self.drop_downlink(session, DropReason::BufferOverflow, far_id, pkt);
+        }
         // The session was deleted meanwhile, and its buffer with it: nobody would
         // empty the one this packet started.
         if self.sessions.find_by_seid(seid).is_none() {
             self.dl_buffers.clear(seid);
-            return self.drop_downlink(session, DropReason::NoSession, Some(fid), pkt);
+            return self.drop_downlink(session, DropReason::NoSession, far_id, pkt);
         }
         // #1345: the BUFF decision above and this enqueue are not atomic
         // with the Session Modification that switches the FAR to FORW and
@@ -5769,60 +5760,34 @@ impl DataPlane {
         // i.e. be lost. Re-read the FAR after enqueueing: the PFCP side
         // writes the FAR before it drains, so either its drain sees this
         // packet or this read sees FORW and flushes it here.
-        if !matches!(session.apply_far(fid), FarDecision::Buffer { .. }) {
-            self.flush_buffered_dl(seid).await;
-            return;
+        match session.apply_far(flow.0) {
+            FarDecision::Buffer { nocp: true, .. } => self.report_downlink(session, flow, pdr_id),
+            FarDecision::Buffer { .. } => {}
+            _ => {
+                self.flush_buffered_dl(seid).await;
+            }
         }
-        if first && nocp {
-            let pdr_id = {
-                let pdrs = session.pdrs.read().unwrap();
-                pdrs.iter()
-                    .find(|p| p.source_interface == SRC_INTF_CORE && p.far_id == Some(fid))
-                    .map(|p| p.pdr_id)
-                    .unwrap_or(0)
-            };
+    }
+
+    /// Raise the Downlink Data Report of `flow`, whose FAR says BUFF and NOCP, unless
+    /// this buffering episode has had it.
+    fn report_downlink(&self, session: &DataPlaneSession, flow: Flow, pdr_id: u16) {
+        if self.dl_buffers.claim_report(session.upf_seid, flow) {
             self.send_report_event(UpfReportEvent::DownlinkDataReport {
                 upf_seid: session.upf_seid,
                 smf_seid: session.smf_seid,
                 pdr_id,
-                qfi,
+                qfi: flow.1,
             });
         }
-        log::trace!(
-            "DL packet buffered for SEID 0x{:x} (first={first})",
-            session.upf_seid
-        );
-    }
-
-    /// Raise the Downlink Data Report for packets `session` buffered under FAR
-    /// `far_id` before the SMF instructed it to buffer and notify (#1631): the PDR ID
-    /// and QFI the first such packet would have been reported with.
-    pub fn report_dl_backlog(&self, session: &DataPlaneSession, far_id: u32) {
-        let (pdr_id, qfi) = {
-            let pdrs = session.pdrs.read().unwrap();
-            pdrs.iter()
-                .find(|p| p.source_interface == SRC_INTF_CORE && p.far_id == Some(far_id))
-                .map(|p| (p.pdr_id, session.qer_marking(&p.qer_ids).qfi))
-                .unwrap_or((0, None))
-        };
-        log::info!(
-            "Downlink Data Report for SEID 0x{:x}: packets buffered before the BUFF|NOCP \
-             instruction",
-            session.upf_seid
-        );
-        self.send_report_event(UpfReportEvent::DownlinkDataReport {
-            upf_seid: session.upf_seid,
-            smf_seid: session.smf_seid,
-            pdr_id,
-            qfi: qfi.or(session.qfi),
-        });
     }
 
     /// Take the buffered downlink packets of a session through its rules as they are
     /// now (TS 23.502 §4.2.3.3: the tunnel is activated). Each is matched again and
     /// handled by the FAR of its own PDR, since "Different FARs of a same PFCP session
     /// may be provisioned with a different Apply Action flags" (TS 29.244 §5.2.3.1): one
-    /// whose FAR still buffers, or has no endpoint yet (#1345), stays; one that forwards
+    /// whose FAR still buffers, or has no endpoint yet (#1345), stays, and is reported
+    /// if its FAR asks for that now (#1631); one that forwards
     /// is sent as any other packet of its PDR, with its QFI and markings and charged to
     /// its URRs (#2748); one that no rule carries any more is dropped. Returns how many
     /// were sent.
@@ -5830,16 +5795,22 @@ impl DataPlane {
         let Some(session) = self.sessions.find_by_seid(upf_seid) else {
             return 0;
         };
-        let Some(gtpu) = self.gtpu_socket.clone() else {
-            return 0;
-        };
         let mut sent = 0usize;
         for (seq, pkt) in self.dl_buffers.peek(upf_seid) {
             let tuple = PacketTuple::from_ip_packet(&pkt);
             let m = session.match_downlink(tuple.as_ref());
             let route = m.as_ref().map(|m| session.dl_route(m.far_id));
-            if matches!(route, Some(DlRoute::Buffer { .. } | DlRoute::NoEndpoint)) {
-                continue;
+            match (route, &m) {
+                (Some(DlRoute::Buffer { far_id, nocp, .. }), Some(m)) => {
+                    let flow = (far_id, session.dl_qfi(m));
+                    self.dl_buffers.regroup(upf_seid, seq, flow);
+                    if nocp {
+                        self.report_downlink(&session, flow, m.pdr_id);
+                    }
+                    continue;
+                }
+                (Some(DlRoute::NoEndpoint), _) => continue,
+                _ => {}
             }
             // Another flush may have taken it since.
             if !self.dl_buffers.take(upf_seid, seq) {
@@ -5860,8 +5831,12 @@ impl DataPlane {
                 self.drop_downlink(&session, DropReason::QerGate, far_id, &pkt);
                 continue;
             }
+            let Some(gtpu) = &self.gtpu_socket else {
+                self.drop_downlink(&session, DropReason::NoGtpuSocket, far_id, &pkt);
+                continue;
+            };
             if self
-                .send_downlink(&session, &pkt, &gtpu, (teid, addr), &m)
+                .send_downlink(&session, &pkt, gtpu, (teid, addr), &m)
                 .await
             {
                 sent += 1;
@@ -13259,7 +13234,7 @@ mod tests {
 
         let pkt = rig.dl_to(rig.ue_ip);
         rig.dp
-            .buffer_downlink(&session, 2, &pkt, true, None, Some(9))
+            .buffer_downlink(&session, (2, Some(9)), 2, None, &pkt)
             .await;
 
         assert!(
@@ -13415,6 +13390,45 @@ mod tests {
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
     }
 
+    /// **#2750** (TS 29.244 §5.2.3.1). The first packet of each QoS flow of a FAR is
+    /// reported with its PDR and QFI, a repeat is not; a PDR moved to another buffering
+    /// FAR has its packets reported for that one.
+    #[tokio::test]
+    async fn each_flow_is_reported_once_2750() {
+        let rig = drop_rig().await;
+        let (tx, mut rx) = mpsc::channel(16);
+        rig.dp.set_report_channel(tx);
+        let mut reports = || {
+            let mut got = Vec::new();
+            while let Ok(UpfReportEvent::DownlinkDataReport { pdr_id, qfi, .. }) = rx.try_recv() {
+                got.push((pdr_id, qfi));
+            }
+            got
+        };
+        let default_qfi = rig.session().qfi;
+        rig.add_voice_flow();
+        for far_id in [2, 12] {
+            rig.set_action(far_id, FAR_ACTION_BUFF | FAR_ACTION_NOCP);
+        }
+        // Both flows under FAR 2.
+        let voice_far = |far_id| {
+            rig.session().pdrs.write().unwrap()[0].far_id = Some(far_id);
+        };
+        voice_far(2);
+        for _ in 0..2 {
+            rig.dl(&rig.dl_to(rig.ue_ip)).await;
+            rig.dl(&rig.voice()).await;
+        }
+        assert_eq!(reports(), [(2, default_qfi), (12, Some(2))]);
+
+        voice_far(12);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 0);
+        assert_eq!(reports(), [(12, Some(2))], "the first packet under FAR 12");
+        rig.dl(&rig.voice()).await;
+        assert!(reports().is_empty());
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 5);
+    }
+
     /// **#2748** (TS 29.244 §5.2.2.2.2). A buffered packet is charged when it is
     /// forwarded, not when it is buffered, and an exhausted quota stops it.
     #[tokio::test]
@@ -13453,7 +13467,7 @@ mod tests {
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
         // One that was on its way into the buffer.
         rig.dp
-            .buffer_downlink(&session, 2, &rig.voice(), true, None, None)
+            .buffer_downlink(&session, (2, None), 2, None, &rig.voice())
             .await;
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
     }

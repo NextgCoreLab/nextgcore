@@ -893,9 +893,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                 }
 
-                // #1631: the FAR this modification set to BUFF|NOCP, for the backlog
-                // report below.
-                let mut rearmed_far: Option<u32> = None;
                 if !created_fars.is_empty() || !updated_fars.is_empty() {
                     let mut dp_fars = session.fars.write().unwrap();
                     // Each FAR written, with the Apply Action the message gives it.
@@ -925,8 +922,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         // which starts a new buffering episode.
                         let buff_nocp = data_plane::FAR_ACTION_BUFF | data_plane::FAR_ACTION_NOCP;
                         if action.is_some_and(|a| a & buff_nocp == buff_nocp) {
-                            data_plane.dl_buffers.rearm(upf_seid);
-                            rearmed_far.get_or_insert(*far_id);
+                            data_plane.dl_buffers.rearm(upf_seid, *far_id);
                         }
                     }
                     log::info!("Installed {} FARs for SEID={upf_seid:#x}", written.len());
@@ -1022,17 +1018,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         );
                     }
                 }
-
-                // #1631 (#1635 review m3): the instruction to buffer and notify makes
-                // the packets already buffered the episode's first (TS 29.244
-                // §5.2.3.1), so they are reported now, once, rather than when a later
-                // packet arrives, which may be never. After DROBU, so a discarded
-                // buffer is not reported.
-                if let Some(far_id) = rearmed_far {
-                    if data_plane.dl_buffers.claim_backlog(upf_seid) {
-                        data_plane.report_dl_backlog(&session, far_id);
-                    }
-                }
             }
 
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
@@ -1060,7 +1045,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             }
 
             // The buffered packets go by the rules as they are now: a FAR switched to
-            // FORW, a PDR moved to another FAR, a tunnel given (#2748).
+            // FORW, a PDR moved to another FAR, a tunnel given (#2748). After DROBU, so
+            // that a discarded packet is not reported (#1631, #1635 review m3).
             data_plane.flush_buffered_dl(upf_seid).await;
         }
 
@@ -1094,15 +1080,15 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dl_buffer::Pushed;
     use crate::pfcp_path::PfcpSessionEvent;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    /// Buffer a packet of session `seid`: whether it is an episode's first.
+    /// Buffer a packet of session `seid` under FAR 2: whether it is an episode's first.
     fn push_first(dp: &DataPlane, seid: u64, n: u8) -> bool {
-        dp.dl_buffers.push(seid, &[n], 512) == Pushed::Buffered { first: true }
+        let flow = (2, None);
+        dp.dl_buffers.push(seid, flow, &[n], 512) && dp.dl_buffers.claim_report(seid, flow)
     }
 
     fn far_with_ohc(
@@ -1649,7 +1635,15 @@ mod tests {
                 ul_teid: 0x1629,
                 dl_teid: 0,
                 gnb_addr: None,
-                pdrs: Vec::new(),
+                pdrs: vec![crate::n4_build::ParsedCreatePdr {
+                    pdr_id: 9,
+                    pdi: crate::n4_build::ParsedPdi {
+                        source_interface: data_plane::SRC_INTF_CORE,
+                        ..Default::default()
+                    },
+                    far_id: Some(2),
+                    ..Default::default()
+                }],
                 fars: vec![far(data_plane::FAR_ACTION_BUFF)],
                 qers: Vec::new(),
                 urrs: Vec::new(),
@@ -1801,8 +1795,9 @@ mod tests {
         };
 
         // Buffered under the create's BUFF (no NOCP): nothing was reported.
-        dp.dl_buffers.push(seid, &[1], 512);
-        dp.dl_buffers.push(seid, &[2], 512);
+        for n in [1, 2] {
+            dp.dl_buffers.push(seid, (2, None), &[n], 512);
+        }
         handle_pfcp_session_event(&dp, modify(false)).await;
         let got = drain();
         assert_eq!(got.len(), 1, "one report for the backlog: {got:?}");
