@@ -436,13 +436,22 @@ impl std::fmt::Debug for EapAkaPrimeKeys {
     }
 }
 
+/// The Identity of the EAP-AKA' key derivation (TS 33.501 Annex F.3): the IMSI
+/// digits, or the NAI of the other SUPI types. That is the SUPI without the
+/// type prefix it has on the SBI (TS 29.571 `Supi`), which the UE does not use.
+pub fn key_identity(supi: &str) -> &str {
+    ["imsi-", "nai-", "gci-", "gli-"]
+        .iter()
+        .find_map(|prefix| supi.strip_prefix(prefix))
+        .unwrap_or(supi)
+}
+
 /// Derive the full EAP-AKA' key hierarchy per RFC 5448 §3.3:
 ///
 /// `MK = PRF'(IK' | CK', "EAP-AKA'" | Identity)` and
 /// `K_encr(16) | K_aut(32) | K_re(32) | MSK(64) | EMSK(64) = MK` (208 bytes).
 ///
-/// In 5G the peer identity used for key derivation is the SUPI
-/// (TS 33.501 Annex F).
+/// In 5G the Identity is [`key_identity`] of the SUPI (TS 33.501 Annex F.3).
 pub fn derive_keys_aka_prime(
     ck_prime: &[u8; 16],
     ik_prime: &[u8; 16],
@@ -593,7 +602,7 @@ pub struct EapAkaSession {
     pub kausf: [u8; 32],
     /// K_aut for AT_MAC computation (RFC 5448 key hierarchy)
     pub k_aut: [u8; 32],
-    /// Peer identity used in the RFC 5448 key derivation (the SUPI in 5G)
+    /// The SUPI, in its TS 29.571 form; the keys use its [`key_identity`]
     pub identity: String,
     /// Serving network name
     pub serving_network_name: String,
@@ -700,8 +709,8 @@ impl EapAkaSession {
     /// Initialize session with the EAP-AKA' transformed authentication vector
     /// received from the UDM (TS 33.501 §6.1.3.1: RAND, AUTN, XRES, CK', IK').
     ///
-    /// Derives the RFC 5448 key hierarchy from CK'/IK' and the peer identity
-    /// (the SUPI), sets K_aut for AT_MAC and KAUSF = MSB256(EMSK).
+    /// Derives the RFC 5448 key hierarchy from CK'/IK' and the
+    /// [`key_identity`] of `supi`, sets K_aut for AT_MAC and KAUSF = MSB256(EMSK).
     pub fn init_from_transformed_av(
         &mut self,
         rand: &[u8; 16],
@@ -709,16 +718,16 @@ impl EapAkaSession {
         xres: &[u8],
         ck_prime: &[u8; 16],
         ik_prime: &[u8; 16],
-        identity: &str,
+        supi: &str,
     ) {
         self.rand = *rand;
         self.autn = *autn;
         self.xres = xres.to_vec();
         self.ck_prime = *ck_prime;
         self.ik_prime = *ik_prime;
-        self.identity = identity.to_string();
+        self.identity = supi.to_string();
 
-        let keys = derive_keys_aka_prime(ck_prime, ik_prime, identity);
+        let keys = derive_keys_aka_prime(ck_prime, ik_prime, key_identity(supi));
         self.k_aut = keys.k_aut;
         self.kausf = kausf_from_emsk(&keys.emsk);
 
@@ -1170,6 +1179,46 @@ mod tests {
         // KAUSF = MSB 256 bits of EMSK (TS 33.501 Annex F)
         let kausf = kausf_from_emsk(&keys.emsk);
         assert_eq!(&kausf[..], &keys.emsk[..32]);
+    }
+
+    /// #2643: the keys of an IMSI are those of its digits. The expected values
+    /// come from Python's hmac, which also gave the K_aut of RFC 5448 vector 1.
+    #[test]
+    fn the_keys_of_an_imsi_are_those_of_its_digits_2643() {
+        let mut session = EapAkaSession::new("5G:mnc001.mcc001.3gppnetwork.org");
+        session.init_from_transformed_av(
+            &[0x10u8; 16],
+            &[0x20u8; 16],
+            &[0x30u8; 8],
+            &[0x40u8; 16],
+            &[0x50u8; 16],
+            "imsi-001010000000001",
+        );
+        assert_eq!(
+            &session.k_aut[..],
+            &unhex("308a9f84bf56dca4856d46b796f4cee2a63305480bd0e9a1a106049c1010b1fe")[..]
+        );
+        assert_eq!(
+            &session.kausf[..],
+            &unhex("62d29195967d20e11fe3873c36ce2b33e001ad3ee1eb8ec802d8c0cc5fe4794a")[..]
+        );
+    }
+
+    #[test]
+    fn the_key_identity_of_each_supi_type_2643() {
+        for (supi, identity) in [
+            ("imsi-001010000000001", "001010000000001"),
+            ("nai-user@example.com", "user@example.com"),
+            (
+                "gci-00-00-5E-00-53-00@operator.com",
+                "00-00-5E-00-53-00@operator.com",
+            ),
+            ("gli-line1@operator.com", "line1@operator.com"),
+            ("nai-imsi-1@example.com", "imsi-1@example.com"),
+            ("user@example.com", "user@example.com"),
+        ] {
+            assert_eq!(key_identity(supi), identity);
+        }
     }
 
     /// Challenge AT_MAC is computed over the full packet with a zeroed MAC

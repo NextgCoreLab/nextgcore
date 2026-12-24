@@ -878,8 +878,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
             ik_prime,
         }) => {
             // TS 33.501 §6.1.3.1: build EAP-Request/AKA'-Challenge from the
-            // transformed AV. The peer identity for the RFC 5448 key schedule
-            // is the SUPI.
+            // transformed AV, with the keys of the SUPI.
             ausf_ue.auth_type = crate::AuthType::EapAkaPrime;
             ausf_ue.supi = supi;
             let identity = ausf_ue
@@ -2796,6 +2795,8 @@ mod tests {
     ];
     const SUPI_5G_AKA: &str = "imsi-001010000000001";
     const SUPI_EAP: &str = "imsi-001010000000002";
+    /// The digits of [`SUPI_EAP`]: what the UE derives its keys from (#2643)
+    const IMSI_EAP: &str = "001010000000002";
     const TEST_SNN: &str = "5G:mnc001.mcc001.3gppnetwork.org";
 
     /// Spec-shaped mock UDM: real Milenage + TS 33.501 KDFs, AMF separation
@@ -3107,7 +3108,7 @@ mod tests {
             sqn_xor_ak.copy_from_slice(&autn[..6]);
             let (ck_prime, ik_prime) =
                 nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
-            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, SUPI_EAP);
+            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
 
             // UE side: verify the network's AT_MAC over the challenge
             let at_mac = challenge.find_attribute(AkaPrimeAttribute::AtMac).unwrap();
@@ -3201,7 +3202,7 @@ mod tests {
             sqn_xor_ak.copy_from_slice(&autn[..6]);
             let (ck_prime, ik_prime) =
                 nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
-            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, SUPI_EAP);
+            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
             let build_eap_response2 = |res: &[u8], identifier: u8| -> Vec<u8> {
                 let mut response = EapPacket {
                     code: EapCode::Response,
@@ -4762,6 +4763,99 @@ mod tests {
         let payload = nextgcore_crypt::base64::encode(packet);
         let body = serde_json::json!({ "eapPayload": payload }).to_string();
         handle_eap_session(ctx_id, &amf_a_2642().with_body(body, "application/json")).await
+    }
+
+    /// The UE's answer to an EAP-Request/AKA'-Challenge, and its KSEAF. The UE
+    /// has the IMSI digits, and checks the network's AT_MAC first.
+    fn ue_answers_2643(challenge: &[u8]) -> (Vec<u8>, String) {
+        use crate::eap_aka_prime::*;
+        use nextgcore_crypt::{kdf, milenage};
+        let packet = EapPacket::decode(challenge).expect("a challenge");
+        let value = |attribute| -> [u8; 16] {
+            packet.find_attribute(attribute).unwrap()[2..18]
+                .try_into()
+                .unwrap()
+        };
+        let (rand, autn) = (
+            value(AkaPrimeAttribute::AtRand),
+            value(AkaPrimeAttribute::AtAutn),
+        );
+        let (res, ck, ik, _, _) =
+            milenage::milenage_f2345(&TEST_OPC, &TEST_K, &rand).expect("milenage");
+        let sqn_xor_ak = autn[..6].try_into().unwrap();
+        let (ck_prime, ik_prime) = kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
+        let keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
+        assert!(
+            verify_mac(
+                &keys.k_aut,
+                &zero_at_mac(challenge).unwrap(),
+                &value(AkaPrimeAttribute::AtMac)
+            ),
+            "the UE accepts the network's AT_MAC"
+        );
+        let mut answer = EapPacket {
+            code: EapCode::Response,
+            identifier: packet.identifier,
+            eap_type: Some(EapType::AkaPrime),
+            subtype: Some(AkaPrimeSubtype::Challenge),
+            attributes: vec![
+                (
+                    AkaPrimeAttribute::AtRes as u8,
+                    [&(res.len() as u16 * 8).to_be_bytes()[..], &res].concat(),
+                ),
+                (AkaPrimeAttribute::AtMac as u8, vec![0; 18]),
+            ],
+        };
+        let mac = compute_mac(&keys.k_aut, &answer.encode());
+        answer.set_mac(&mac);
+        let kseaf = kdf::nextgcore_kdf_kseaf(TEST_SNN, &kausf_from_emsk(&keys.emsk));
+        (answer.encode(), crate::nudm_handler::bytes_to_hex(&kseaf))
+    }
+
+    fn json_2643(r: &SbiResponse) -> serde_json::Value {
+        serde_json::from_str(r.http.content.as_deref().expect("a body")).expect("JSON")
+    }
+
+    fn eap_packet_2643(payload: &serde_json::Value) -> Vec<u8> {
+        nextgcore_crypt::base64::decode(payload.as_str().expect("an EAP packet")).expect("base64")
+    }
+
+    /// #2643: a UE that has only the digits of its IMSI completes EAP-AKA', at
+    /// once and after a synchronisation failure, with the same KSEAF.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_ue_completes_eap_aka_prime_with_its_imsi_digits_2643() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            for resync in [false, true] {
+                let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap().to_string();
+                let mut challenge = eap_packet_2643(&json_2643(&r)["5gAuthData"]);
+                if resync {
+                    // AT_AUTS (4), 4 words: 14 octets of AUTS
+                    let mut packet = vec![2, challenge[1], 0, 24, 50, 4, 0, 0, 4, 4];
+                    packet.extend([0u8; 14]);
+                    let r = send_eap_2646(&ctx_id, &packet).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    let fresh = eap_packet_2643(&json_2643(&r)["eapPayload"]);
+                    assert_ne!(fresh, challenge);
+                    challenge = fresh;
+                }
+                let (answer, kseaf) = ue_answers_2643(&challenge);
+                let r = json_2643(&send_eap_2646(&ctx_id, &answer).await);
+                assert_eq!(r["authResult"], "AUTHENTICATION_SUCCESS", "resync {resync}");
+                assert_eq!(r["kSeaf"], kseaf);
+            }
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
     }
 
     /// #2646: an unsupported KDF, a bidding down and a UE that rejects the
