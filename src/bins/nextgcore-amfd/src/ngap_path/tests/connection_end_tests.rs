@@ -1002,3 +1002,53 @@ fn the_default_limit_is_worth_the_memory_it_says() {
     let size = std::mem::size_of::<UeNasContext>();
     assert!(size <= 3 * 1024, "a record grew to {size} octets");
 }
+
+/// `amf_ng_reset_ue_idled` counts each UE that an NG RESET moves to CM-IDLE once, also one
+/// that the message names twice. A UE that is CM-IDLE already, one that is not registered
+/// and one of another gNB are not counted (TS 38.413 §8.7.4.2.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ng_reset_counts_each_ue_it_idles_once() {
+    use crate::ngap_types::{ResetType, UeAssociatedLogicalNgConnectionItem};
+    let mut rig = rig().await;
+    let other = ASSOC + 1;
+    for assoc in [ASSOC, other] {
+        seed_gnb_session(&rig.server, assoc).await;
+    }
+    let item = |ue: u64| UeAssociatedLogicalNgConnectionItem {
+        amf_ue_ngap_id: Some(ue),
+        ran_ue_ngap_id: Some(ue as u32),
+    };
+    let all = (1..=6).map(item).collect();
+    for (what, reset, idled) in [
+        ("whole interface", ResetType::NgInterface, vec![1, 2, 3]),
+        (
+            "part of it",
+            ResetType::PartOfNgInterface([2, 2, 4, 5, 6].map(item).to_vec()),
+            vec![2],
+        ),
+        (
+            "all by name",
+            ResetType::PartOfNgInterface(all),
+            vec![1, 2, 3],
+        ),
+    ] {
+        rig.server.ue_auth_state.clear();
+        // 4 is CM-IDLE, 5 is not registered, 6 is another gNB's.
+        for ue in 1..=6 {
+            let assoc = if ue == 6 { other } else { ASSOC };
+            let mut state = UeNasContext::new(ue, ue as u32, assoc, false);
+            state.registered = ue != 5;
+            state.cm_idle = ue == 4;
+            rig.server.ue_auth_state.insert(ue, state);
+        }
+        let before = ng_reset_idled();
+        rig.server
+            .handle_ng_reset(ASSOC, &ng_reset_pdu(reset))
+            .await
+            .expect("handled");
+        assert_eq!(ng_reset_idled() - before, idled.len() as u64, "{what}");
+        let store = &rig.server.ue_auth_state;
+        let idle = store.ids_matching(|ue| ue.cm_idle && ue.ran_ue_ngap_id != 4);
+        assert_eq!(idle, idled, "{what}");
+    }
+}

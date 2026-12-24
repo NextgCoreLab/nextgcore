@@ -5022,7 +5022,6 @@ impl NgapServer {
         }
         // #778: the reset ended every user plane on the NG connections.
         self.up_active.retain(|(ue, _)| !went_idle.contains(ue));
-        crate::metrics::global().add(crate::metrics::GlobalMetric::NgResetUeIdled, idled as u64);
         (idled, smf_work)
     }
 
@@ -40842,6 +40841,11 @@ mod tests {
             .insert((ue, 1), ("127.0.0.1".to_string(), smf_port).into());
     }
 
+    /// What this test's NG RESETs added to `amf_ng_reset_ue_idled`.
+    fn ng_reset_idled() -> u64 {
+        crate::metrics::added_on_this_thread(crate::metrics::GlobalMetric::NgResetUeIdled)
+    }
+
     /// The UE `ue` was released as by an NG Reset: CM-IDLE, the mobile reachable timer
     /// armed, and a `upCnxState: DEACTIVATED` for its session at the SMF.
     fn assert_released_as_by_ng_reset(
@@ -40878,6 +40882,7 @@ mod tests {
     /// REVERT-VERIFIED: without the reset at either event the UE stays CM-CONNECTED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_association_restart_or_loss_releases_the_gnbs_ues() {
+        let before = ng_reset_idled();
         let (_smf, smf_port, seen) = handover_smf().await;
         let mut server = capturing_ngap_server().await;
         let other = 91_039u64;
@@ -40912,6 +40917,7 @@ mod tests {
                 !steps.iter().any(|s| s.0 == "rst1039-other"),
                 "{what}: nothing for another gNB's UE"
             );
+            assert_eq!(ng_reset_idled(), before, "{what}: no NG RESET was received");
             for id in [ue, bystander] {
                 server.forget_ue(id);
             }
@@ -40933,6 +40939,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ng_setup_releases_the_ue_contexts_of_the_gnbs_previous_incarnation() {
+        let before = ng_reset_idled();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         serve_tai_999_70_tac_1();
         let saved = {
@@ -41001,6 +41008,7 @@ mod tests {
             "setup1039-b",
             "the same gNB on a new association",
         );
+        assert_eq!(ng_reset_idled(), before, "no NG RESET was received");
         // #1048 review m1: the new association replaces the old one, so the Global RAN
         // Node ID names one association only.
         let sessions = server.sessions.read().await;
