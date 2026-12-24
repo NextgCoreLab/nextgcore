@@ -343,6 +343,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
   never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
   a cluster.
+- **An overlay for nextgsim's NKEF knowledge demo** (NextgCoreLab/nextgsim#491).
+  `deploy/eks/overlays/demo-d447f-nkef-knowledge/` runs two gNBs with NKEF and a UE that walks from
+  one to the other, and leaves a run which nextgsim's `scripts/demo/d447f_score.py` judges. Not yet
+  run on a cluster.
 - **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
   (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
   run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and

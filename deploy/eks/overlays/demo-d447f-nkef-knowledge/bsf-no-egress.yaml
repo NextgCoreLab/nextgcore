@@ -1,0 +1,16 @@
+# Applied by scenario.sh mid-run (not a kustomize resource): denies all egress
+# from the BSF pod, so bsfd stops heartbeating to the NRF without the
+# NFDeregister that a graceful stop sends. Whether the cluster's network plugin
+# enforces it is probed from the BSF pod, before and after. It lives only in the
+# run's temporary namespace and opens nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bsf-no-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bsf
+  policyTypes:
+    - Egress
+  egress: []

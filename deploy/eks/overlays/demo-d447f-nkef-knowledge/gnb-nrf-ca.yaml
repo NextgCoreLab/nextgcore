@@ -1,0 +1,26 @@
+# Both gNBs' NKEF reads the NRF over TLS (#1617): discovery only, so it presents
+# no certificate. Secret nf-tls-ca is the CA certificate alone; the NRF's
+# certificate carries the name nrf.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: any-gnb
+spec:
+  template:
+    spec:
+      containers:
+        - name: gnb
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-ca
+            defaultMode: 0440
