@@ -122,6 +122,7 @@ mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, d
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
 mod eec;
+mod eec_policy; // ees.eec_policy: which consumer registers for which UE
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
 mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
 mod notifier;
@@ -441,6 +442,13 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eas_policy::set_policies(eas_policies);
+    // Who may register an EEC for which UE (TS 24.558 §5.2.2.2), likewise.
+    let eec_policies = eec_policy::EecPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for warning in eec_policies.startup_warnings() {
+        log::warn!("{warning}");
+    }
+    eec_policy::set_policies(eec_policies);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -1158,6 +1166,7 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
         ),
         UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
         UpdateError::NotAuthorized => eas_not_authorized(),
+        UpdateError::EecNotAuthorized => eec_not_authorized(),
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -2065,6 +2074,30 @@ async fn retrieve_relocated_eec_context(reg: &EecRegistration) {
     }
 }
 
+/// Whether `caller` may hold the registration `reg` (`ees.eec_policy`). The log says
+/// what is not covered, without the `ueId`; the answer is the same for every reason.
+fn may_register_eec(caller: Option<&str>, reg: &EecRegistration) -> bool {
+    let refused = eec_policy::policies()
+        .check(caller, reg.ue_id.as_deref())
+        .err();
+    if let Some(what) = refused {
+        log::info!(
+            "EEC registration refused: {what} not covered by ees.{} for consumer {caller:?}",
+            eec_policy::EEC_POLICY_KEY
+        );
+    }
+    refused.is_none()
+}
+
+fn eec_not_authorized() -> SbiResponse {
+    send_error(
+        403,
+        "Forbidden",
+        "The consumer is not authorized to register an EEC for this UE",
+        None,
+    )
+}
+
 /// `CreateEECReg` (POST /registrations): register an EEC with a server-minted
 /// `registrationId` and an `expTime` lifecycle (minted when absent, eesd-12).
 ///
@@ -2095,6 +2128,9 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     };
     if let Err(detail) = reg.validate() {
         return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
+    }
+    if !may_register_eec(owner.as_deref(), &reg) {
+        return eec_not_authorized();
     }
     // §5.2.2.2 step 1: match the AC profiles before anything is created.
     if let Ok(guard) = ees_self().read() {
@@ -2220,6 +2256,9 @@ async fn handle_eec_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     if let Err(detail) = reg.validate() {
         return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
     }
+    if !may_register_eec(verified_consumer(request).as_deref(), &reg) {
+        return eec_not_authorized();
+    }
     // §5.2.2.3 applies the same matching to an update: *"when a matching EAS is
     // identified for atleast one AC profile ... shall update the resource"*, and
     // the same partial-fulfilment report goes in the response. Checked BEFORE the
@@ -2265,10 +2304,12 @@ async fn handle_eec_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
         Err(resp) => return *resp,
     };
     let ctx = ees_self();
-    let result = ctx
-        .read()
-        .map_err(|_| UpdateError::Internal)
-        .and_then(|c| c.eec_modify(registration_id, &patch));
+    let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
+        let caller = verified_consumer(request);
+        c.eec_modify(registration_id, &patch, |reg| {
+            may_register_eec(caller.as_deref(), reg)
+        })
+    });
     match result {
         Ok(updated) => SbiResponse::with_status(200)
             .with_json_body(&updated)

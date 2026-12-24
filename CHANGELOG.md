@@ -78,6 +78,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   registration, PUT or PATCH that the list does not cover is answered 403, and without a list that
   is every one. Under `dev` without a list nothing changes but a start-up warning. The configs of
   demos D443A, D443B and D443F set the list.
+- **eesd needs `ees.eec_policy`, the list of which consumer may register an EEC for which UE** (TS
+  24.558 §5.2.2.2). Under the `production` SBI profile set it before upgrading: per consumer its NF
+  instance ID and the `ueId`s of its EECs. An EEC registration, PUT or PATCH with a `ueId` that the
+  list does not cover is answered 403, and without a list that is every one with a `ueId`. Without
+  a `ueId` nothing changes. Under `dev` without a list nothing changes but a start-up warning.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare

@@ -149,7 +149,7 @@ fn a_malformed_policy_is_an_error_that_names_the_member() {
         ),
         (
             "ees: {eas_policy: [a]}".into(),
-            "ees.eas_policy[0] must have",
+            "ees.eas_policy[0] must have the members",
         ),
         (
             "ees: {eas_policy: [{nf_instance_id: eas-1}]}".into(),

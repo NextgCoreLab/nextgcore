@@ -187,8 +187,12 @@ pub enum UpdateError {
     /// reason given) → 400 `MANDATORY_IE_INCORRECT`, as a POST or PUT of the
     /// same body gets.
     Incorrect(String),
-    /// The result is not what the caller may register (`ees.eas_policy`) → 403.
+    /// The resulting EAS registration is not the caller's to make
+    /// (`ees.eas_policy`) → 403.
     NotAuthorized,
+    /// The resulting EEC registration is not the caller's to make
+    /// (`ees.eec_policy`) → 403.
+    EecNotAuthorized,
     /// Internal lock/serialization failure → 500.
     Internal,
 }
@@ -1104,11 +1108,13 @@ impl EesContext {
         Ok(reg)
     }
 
-    /// PATCH merge an EEC registration; rejects an `eecId` change.
+    /// PATCH merge an EEC registration; rejects an `eecId` change. `may_register`
+    /// decides on the result before it is stored.
     pub fn eec_modify(
         &self,
         registration_id: &str,
         patch: &serde_json::Value,
+        may_register: impl FnOnce(&EecRegistration) -> bool,
     ) -> Result<EecRegistration, UpdateError> {
         let mut eecs = self
             .eec_registrations
@@ -1126,6 +1132,9 @@ impl EesContext {
         }
         if updated.validate().is_err() {
             return Err(UpdateError::Invalid);
+        }
+        if !may_register(&updated) {
+            return Err(UpdateError::EecNotAuthorized);
         }
         updated.registration_id = Some(registration_id.to_string());
         eecs.insert(registration_id.to_string(), updated.clone());
@@ -3072,7 +3081,10 @@ mod tests {
         // PATCH merge.
         let patch = serde_json::json!({"ueId": "gpsi-3"});
         assert_eq!(
-            ctx.eec_modify(&reg_id, &patch).unwrap().ue_id.as_deref(),
+            ctx.eec_modify(&reg_id, &patch, |_| true)
+                .unwrap()
+                .ue_id
+                .as_deref(),
             Some("gpsi-3")
         );
 

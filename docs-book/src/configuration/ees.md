@@ -29,12 +29,13 @@ The docker deployment does its real configuration on the command line: `command:
 
 ## YAML parameters
 
-The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
+The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `ees.peer_ees` | list | empty | The EESs this EES exchanges EEC contexts with; see EEC context relocation below. |
 | `ees.eas_policy` | list | not set | Which consumer may register which EAS, and at which addresses; see EAS policy below. Not set: the `production` SBI profile refuses every EAS registration, `dev` admits them all. |
+| `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. |
 
 ### Parsed-but-inert / decorative YAML fields
 
@@ -99,6 +100,19 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   - `0.0.0.0/0` and `::/0` allow every address of that family, for a list that is to control `easId` only; a warning at start-up names the entry. Another warning names each pair of entries with addresses in common, up to ten: at such an address the endpoint alone does not tell the two consumers apart.
   - With a list, also an empty one, a consumer without a verified identity is refused in every profile.
   - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EAS registers again under it.
+- **EEC policy (TS 24.558 §5.2.2.2).** An EEC registration that names a UE (`ueId`) is checked against `ees.eec_policy` on create, and the resulting registration again on PUT and PATCH, also where the `ueId` stays. One that the list does not cover gets **403** with one text for every reason, and nothing is stored; the log names what is not covered (`consumer` or `ueId`), without the `ueId`. One entry per consumer:
+  ```yaml
+  ees:
+    eec_policy:
+      - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471e1  # the verified identity
+        ue_ids: [msisdn-821000000001, extid-ue1@example.com]
+  ```
+  - **What the list proves:** the operator assigned this UE to this consumer. It does not prove that the request comes from the UE. The list needs one identifier per UE, so it suits managed devices rather than a mass-market service.
+  - `ue_ids` compare exactly, with the prefix the EEC sends. A malformed entry, or a second one for the same consumer, fails start-up. A `ueId` listed for two consumers is allowed, and a warning at start-up names the two entries (up to ten pairs).
+  - A registration without `ueId` is admitted, as the attribute is optional. It gives no right to act for a UE.
+  - With a list, also an empty one, a consumer without a verified identity cannot name a UE in any profile.
+  - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EEC registers again under it.
+  - The `ueId` of a discovery request or discovery subscription is not checked: the EES decides nothing by it. EEC contexts from a peer EES rest on `ees.peer_ees`.
 - **OAuth2 is fail-closed and per-operation** (eesd-08, `auth.rs`): every `eees-*` route runs `require_oauth2` *before* method dispatch. No JWKS configured, or a missing/invalid/expired bearer → 401; a valid token whose space-delimited `scope` lacks the per-API scope (the scope string equals the apiName, e.g. `eees-easregistration`) → 403 `INSUFFICIENT_SCOPE`. The shipped docker-compose command passes no `--oauth2-jwks-file`, so in that deployment every protected EES operation answers 401; `main.rs` logs a startup warning to that effect.
 - **ECS, not NRF**: with `--ecs-uri` set, the EES POSTs an `EESRegistration` to `{ecsApiRoot}/eecs-eesregistration/v1/registrations` and, on 200/201, spawns a refresh task that PUTs the resource every 60 s; without `--ecs-uri` the daemon runs standalone. As of #107 the initial POST is **retried with capped exponential backoff** (5 attempts, 500 ms doubling to a 30 s cap) instead of being abandoned after one failure, the refresh **re-POSTs** on any non-2xx instead of looping on a resource the ECS no longer has, and the body carries live `easIds` and an `expTime` instead of `null` — see *Restoring a lost registration* below.
 

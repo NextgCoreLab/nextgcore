@@ -24,8 +24,8 @@ use crate::types::{EasProfile, EndPoint};
 /// The config key, under the `ees:` block.
 pub const EAS_POLICY_KEY: &str = "eas_policy";
 
-/// How many pairs of entries with common addresses are named at start-up.
-const MAX_OVERLAP_WARNINGS: usize = 10;
+/// How many pairs of entries with something in common are named at start-up.
+pub(crate) const MAX_OVERLAP_WARNINGS: usize = 10;
 
 /// One address, in a form that compares by value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,79 +248,135 @@ impl EasPolicies {
                 }
             }
         }
-        let mut overlaps = 0;
-        for (i, a) in list.iter().enumerate() {
-            for (j, b) in list.iter().enumerate().skip(i + 1) {
+        warnings.extend(pair_warnings(
+            key,
+            list,
+            |a, b| {
                 let common = |x: &Allowed| b.addresses.iter().any(|y| x.overlaps(y));
-                if a.addresses.iter().any(common) {
-                    overlaps += 1;
-                    if overlaps <= MAX_OVERLAP_WARNINGS {
-                        warnings.push(format!(
-                            "ees.{key}[{i}] and [{j}] have addresses in common: an EAS endpoint \
-                             there does not tell the two consumers apart"
-                        ));
-                    }
-                }
-            }
-        }
-        if overlaps > MAX_OVERLAP_WARNINGS {
-            warnings.push(format!(
-                "ees.{key}: {} more pairs of entries have addresses in common",
-                overlaps - MAX_OVERLAP_WARNINGS
-            ));
-        }
+                a.addresses.iter().any(common)
+            },
+            "addresses in common: an EAS endpoint there does not tell the two consumers apart",
+        ));
         warnings
     }
 }
 
-fn entries(items: &[Value]) -> Result<Vec<EasPolicy>, String> {
-    const MEMBERS: [&str; 3] = ["nf_instance_id", "eas_ids", "addresses"];
-    let mut policies: Vec<EasPolicy> = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let at = format!("ees.{EAS_POLICY_KEY}[{i}]");
+/// A line for each pair of entries of `ees.<key>` that `overlap`, up to
+/// [`MAX_OVERLAP_WARNINGS`], and one for the rest.
+pub(crate) fn pair_warnings<T>(
+    key: &str,
+    list: &[T],
+    overlap: impl Fn(&T, &T) -> bool,
+    what: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut overlaps = 0;
+    for (i, a) in list.iter().enumerate() {
+        for (j, b) in list.iter().enumerate().skip(i + 1) {
+            if overlap(a, b) {
+                overlaps += 1;
+                if overlaps <= MAX_OVERLAP_WARNINGS {
+                    warnings.push(format!("ees.{key}[{i}] and [{j}] have {what}"));
+                }
+            }
+        }
+    }
+    if overlaps > MAX_OVERLAP_WARNINGS {
+        warnings.push(format!(
+            "ees.{key}: {} more pairs of entries like that",
+            overlaps - MAX_OVERLAP_WARNINGS
+        ));
+    }
+    warnings
+}
+
+/// An entry of a list of what each consumer may register.
+pub(crate) struct Entry<'a> {
+    /// Its place in the config, for errors.
+    at: String,
+    map: &'a serde_yaml::Mapping,
+}
+
+impl<'a> Entry<'a> {
+    /// Entry `i` of `ees.<key>`: a mapping with no member but `members`.
+    pub(crate) fn parse(
+        key: &str,
+        i: usize,
+        item: &'a Value,
+        members: &[&str],
+    ) -> Result<Self, String> {
+        let at = format!("ees.{key}[{i}]");
         let map = item
             .as_mapping()
-            .ok_or_else(|| format!("{at} must have nf_instance_id, eas_ids and addresses"))?;
-        let known = |k: &&Value| k.as_str().is_some_and(|k| MEMBERS.contains(&k));
+            .ok_or_else(|| format!("{at} must have the members {members:?}"))?;
+        let known = |k: &&Value| k.as_str().is_some_and(|k| members.contains(&k));
         if let Some(unknown) = map.keys().find(|k| !known(k)) {
             return Err(format!("{at}: unknown member {unknown:?}"));
         }
-        let nf_instance_id = map
+        Ok(Self { at, map })
+    }
+
+    pub(crate) fn nf_instance_id(&self) -> Result<String, String> {
+        self.map
             .get("nf_instance_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .ok_or_else(|| format!("{at}.nf_instance_id must be a UUID"))?
-            .to_string();
-        let strings = |name: &str| {
-            map.get(name)
-                .and_then(Value::as_sequence)
-                .filter(|values| !values.is_empty())
-                .and_then(|values| values.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
-                .ok_or_else(|| format!("{at}.{name} must be a non-empty list of strings"))
-        };
-        let eas_ids = strings("eas_ids")?;
-        if eas_ids.iter().any(|id| id.is_empty() || id.trim() != *id) {
-            return Err(format!("{at}.eas_ids has an empty or padded entry"));
+            .map(str::to_string)
+            .ok_or_else(|| format!("{}.nf_instance_id must be a UUID", self.at))
+    }
+
+    fn strings(&self, name: &str) -> Result<Vec<&'a str>, String> {
+        self.map
+            .get(name)
+            .and_then(Value::as_sequence)
+            .filter(|values| !values.is_empty())
+            .and_then(|values| values.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| format!("{}.{name} must be a non-empty list of strings", self.at))
+    }
+
+    /// A list of identifiers, which compare exactly.
+    pub(crate) fn identifiers(&self, name: &str) -> Result<Vec<String>, String> {
+        let ids = self.strings(name)?;
+        if ids.iter().any(|id| id.is_empty() || id.trim() != *id) {
+            return Err(format!("{}.{name} has an empty or padded entry", self.at));
         }
-        let addresses = strings("addresses")?
+        Ok(ids.into_iter().map(str::to_string).collect())
+    }
+
+    /// The error for a second entry of one consumer.
+    pub(crate) fn second(&self, nf_instance_id: &str) -> String {
+        format!("{}: a second entry for {nf_instance_id}", self.at)
+    }
+}
+
+fn entries(items: &[Value]) -> Result<Vec<EasPolicy>, String> {
+    let mut policies: Vec<EasPolicy> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let members = ["nf_instance_id", "eas_ids", "addresses"];
+        let entry = Entry::parse(EAS_POLICY_KEY, i, item, &members)?;
+        let nf_instance_id = entry.nf_instance_id()?;
+        let eas_ids = entry.identifiers("eas_ids")?;
+        let addresses = entry
+            .strings("addresses")?
             .into_iter()
-            .map(|entry| {
-                Allowed::parse(entry).ok_or_else(|| {
+            .map(|address| {
+                Allowed::parse(address).ok_or_else(|| {
                     format!(
-                        "{at}.addresses: {entry:?} is not an IP address, a prefix without bits \
-                         after its length, or an FQDN"
+                        "{}.addresses: {address:?} is not an IP address, a prefix without bits \
+                         after its length, or an FQDN",
+                        entry.at
                     )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let same = |p: &EasPolicy| same_nf_instance_id(&p.nf_instance_id, &nf_instance_id);
         if policies.iter().any(same) {
-            return Err(format!("{at}: a second entry for {nf_instance_id}"));
+            return Err(entry.second(&nf_instance_id));
         }
         policies.push(EasPolicy {
             nf_instance_id,
-            eas_ids: eas_ids.into_iter().map(str::to_string).collect(),
+            eas_ids,
             addresses,
         });
     }

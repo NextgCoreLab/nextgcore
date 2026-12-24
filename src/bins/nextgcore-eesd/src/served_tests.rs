@@ -81,6 +81,7 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         relocation::set_peers(Vec::new());
+        eec_policy::unset_policies();
         auth::clear_auth_jwks();
     }
 }
@@ -586,4 +587,128 @@ fn an_eec_id_has_one_holder() {
     let later = json!({"expTime": types::epoch_to_rfc3339(types::now_epoch() + 600)});
     assert_eq!(send(EEC, API, patch, &later).status, 404);
     assert_eq!(register(EEC, "eec-e", None), 403);
+}
+
+// ---- ees.eec_policy --------------------------------------------------------
+
+/// `EEC` may register for `UE`, `OTHER` for `msisdn-other`.
+fn have_eec_policy() {
+    let text = format!(
+        "ees: {{eec_policy: [{{nf_instance_id: {EEC}, ue_ids: [{UE}]}}, \
+         {{nf_instance_id: {OTHER}, ue_ids: [msisdn-other]}}]}}"
+    );
+    let root = serde_yaml::from_str(&text).unwrap();
+    eec_policy::set_policies(eec_policy::EecPolicies::from_root(&root, true).unwrap());
+}
+
+/// With the list in force, an EEC registration names a UE of its consumer or none:
+/// one answer for every refusal, and nothing is stored.
+#[test]
+fn an_eec_registers_for_the_ues_of_its_consumer() {
+    let _rig = Rig::new();
+    have_eec_policy();
+    let api = "eees-eecregistration";
+    let path = format!("/{api}/v1/registrations");
+    let create = |who: &str, eec: &str, ue: &str| {
+        let body = json!({"eecId": eec, "ueId": ue});
+        send(who, api, SbiRequest::post(path.clone()), &body)
+    };
+    let stored = || ees_self().read().unwrap().eec_list().len();
+    let before = stored();
+    let refused = [
+        create(OTHER, "eec-n", UE),
+        create(OTHER, "eec-n", "msisdn-nobody"),
+        create(EAS, "eec-n", UE),
+        create(EEC, "eec-n", "msisdn-other"),
+        create(EEC, "eec-n", "MSISDN-SERVED"),
+    ];
+    for (i, answer) in refused.iter().enumerate() {
+        assert_eq!(answer.status, 403, "{i}");
+        assert_eq!(answer.http.content, refused[0].http.content, "{i}");
+    }
+    assert_eq!(stored(), before);
+    assert_eq!(create(EEC, "eec-n", UE).status, 201);
+}
+
+/// PUT and PATCH: the resulting registration counts, also where the `ueId` stays,
+/// so an update does not carry on a registration that the list does not cover.
+#[test]
+fn an_update_of_an_eec_registration_is_checked_as_a_whole() {
+    let _rig = Rig::new();
+    let api = "eees-eecregistration";
+    let create = |who: &str, eec: &str, ue: &str| {
+        let body = json!({"eecId": eec, "ueId": ue});
+        let request = SbiRequest::post(format!("/{api}/v1/registrations"));
+        let resp = send(who, api, request, &body);
+        assert_eq!(resp.status, 201);
+        resp.http.get_header("location").cloned().unwrap()
+    };
+    let put = |who: &str, at: &str, body: Value| {
+        send(who, api, SbiRequest::put(at.to_string()), &body).status
+    };
+    let patch = |who: &str, at: &str, body: Value| {
+        send(who, api, SbiRequest::patch(at.to_string()), &body).status
+    };
+    let own = create(EEC, "eec-own", UE);
+    let old = create(OTHER, "eec-old", UE);
+    have_eec_policy();
+
+    // Not covered any more, the `ueId` unchanged.
+    let later = types::epoch_to_rfc3339(types::now_epoch() + 9000);
+    let find = |at: &str| {
+        let id = at.rsplit('/').next().unwrap().to_string();
+        ees_self().read().unwrap().eec_find(&id).unwrap()
+    };
+    let before = find(&old);
+    assert_eq!(patch(OTHER, &old, json!({"expTime": later})), 403);
+    let whole = json!({"eecId": "eec-old", "ueId": UE, "expTime": later});
+    assert_eq!(put(OTHER, &old, whole), 403);
+    assert_eq!(find(&old), before, "a refused update changes nothing");
+
+    // Covered: its own UE stays, another's does not come in.
+    assert_eq!(patch(EEC, &own, json!({"expTime": later})), 200);
+    assert_eq!(patch(EEC, &own, json!({"ueId": "msisdn-other"})), 403);
+    let whole = |ue: &str| json!({"eecId": "eec-own", "ueId": ue});
+    assert_eq!(put(EEC, &own, whole("msisdn-other")), 403);
+    assert_eq!(find(&own).ue_id.as_deref(), Some(UE));
+    assert_eq!(put(EEC, &own, whole(UE)), 200);
+    // Without a `ueId` there is nothing to check.
+    assert_eq!(patch(OTHER, &old, json!({"ueId": null})), 200);
+}
+
+/// A registration without `ueId` is admitted under the list and gives no right for
+/// any UE: not to its owner, and not to the EAS its AC profile names.
+#[test]
+fn an_eec_without_a_ue_has_no_right_for_one() {
+    let rig = Rig::new();
+    have_eec_policy();
+    let app = "app.no-ue.example.com";
+    rig.eas(app, "n-eas", OTHER);
+    // `OTHER` twice over: the EEC without a UE, and the EAS its profile names.
+    rig.eec("eec-no-ue", None, app, EEC);
+    rig.eec("eec-no-ue-2", None, app, OTHER);
+    for (who, operation, body) in [
+        (
+            OTHER,
+            "determine",
+            determine("eec-no-ue-2", Some(UE), "s-eas"),
+        ),
+        (OTHER, "initiate", initiate("eec-no-ue-2", UE)),
+        (OTHER, "declare", declare(Some(app), UE)),
+        (OTHER, "declare", declare(Some("eec-no-ue-2"), UE)),
+    ] {
+        assert_eq!(rig.acr(who, operation, body), 403, "{operation}");
+    }
+    let eel = json!({"ueId": UE, "easCharacs": [{"easId": app}]});
+    assert_eq!(rig.post(OTHER, "eees-eel-acr", "request-eelacr", eel), 403);
+    let params = json!({"requestorId": app, "eecId": "eec-no-ue", "acId": "ac-1",
+        "sAsEndPoint": {"fqdn": "n-eas"}, "tAsEndPoint": {"fqdn": "t-eas"}, "acrParams": {}});
+    let api = "eees-acr-param";
+    assert_eq!(rig.post(OTHER, api, "send-acrparamsinfo", params), 403);
+    assert!(rig.untouched());
+
+    let sub = events("eec-no-ue-2", Some(UE), "ACR_COMPLETE", "http://cb");
+    assert_eq!(subscribe(OTHER, "eees-acrevents", &sub).0, 403);
+    let ids = json!({"ueId": UE, "easIds": [app]});
+    assert_eq!(rig.post(OTHER, "eees-ueidentifier", "fetch", ids), 404);
 }
