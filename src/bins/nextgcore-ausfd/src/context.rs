@@ -841,7 +841,7 @@ impl AusfContext {
     /// Store `ue` as a running authentication. The finished ones of its SUPI
     /// go; running ones stay, since a replayed SUCI starts one too. A full
     /// table never refuses: the oldest finished one makes room, else the oldest
-    /// running one ([`AuthTable::oldest_running`]). `false`: the lock is
+    /// running one (`AuthTable::oldest_running`). `false`: the lock is
     /// poisoned.
     pub fn auth_start(&self, ue: &AusfUe) -> bool {
         self.auth_start_at(ue, Instant::now())
