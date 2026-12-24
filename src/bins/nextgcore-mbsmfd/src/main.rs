@@ -28,6 +28,7 @@ mod n2_mbs_transfer; // #417: the N2 MBS SM transfers, on the generated NGAP cod
 mod n4mb;
 mod namf_client;
 mod reconcile; // #1817: ContextDeletes that outlived their retry budget
+mod service_info;
 mod subscription;
 mod types;
 
@@ -700,6 +701,22 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         }
     };
 
+    // What the session is to carry and where, checked before a TMGI is taken.
+    let qos_flows = match &req.mbs_session.mbs_serv_info {
+        Some(info) => service_info::qos_flows(info, &[]),
+        None => Ok(service_info::default_flows()),
+    };
+    let area_ok = match &req.mbs_session.mbs_service_area {
+        Some(area) => service_info::check_service_area(area),
+        None => Ok(()),
+    };
+    let qos_flows = match (qos_flows, area_ok) {
+        (Ok(flows), Ok(())) => flows,
+        (Err(refused), _) | (_, Err(refused)) => {
+            return send_bad_request(&refused.detail, Some(refused.cause))
+        }
+    };
+
     let ctx = mbsmf_self();
 
     // #76: resolve the TMGI. TS 29.571 makes `MbsSession` `anyOf [mbsSessionId,
@@ -787,17 +804,24 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // #76: remember the SSM the consumer identified this session with, so an
             // SSM-identified ContextUpdate can resolve it. `MbsSessionId` is
             // `anyOf(tmgi, ssm)`, and the SSM form used to be unresolvable at all.
-            if let Some(ssm) = req
+            let ssm = req
                 .mbs_session
                 .mbs_session_id
                 .as_ref()
                 .and_then(|id| id.ssm.as_ref())
-                .or(req.mbs_session.ssm.as_ref())
-            {
-                session.ssm = Some(ssm.clone());
-                if let Ok(context) = ctx.read() {
-                    context.session_update(&session);
-                }
+                .or(req.mbs_session.ssm.as_ref());
+            let stored = ctx.read().ok().and_then(|c| {
+                c.session_modify(session.id, |s| {
+                    s.ssm = ssm.cloned();
+                    s.service_area = req.mbs_session.mbs_service_area.clone();
+                    s.serv_info = req.mbs_session.mbs_serv_info.clone();
+                    s.qos_flows = qos_flows;
+                    s.security_context =
+                        SecurityContext(req.mbs_session.mbs_security_context.clone());
+                })
+            });
+            if let Some(((), updated)) = stored {
+                session = updated;
             }
 
             // #75: discover the serving AMF and create the MBS context on it
@@ -815,12 +839,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // that disconnects mid-ContextCreate cannot leave an AMF context no
             // release will ever delete; see [`create_amf_mbs_context`].
             // #1796: see [`amf_leg_for`].
-            let amf_leg = amf_leg_for(
-                session_type,
-                req.mbs_session.mbs_service_area.clone(),
-                body,
-                &session,
-            );
+            let amf_leg = amf_leg_for(body, &session);
             if amf_leg.is_none() && session_type == MbsSessionType::Broadcast {
                 log::warn!(
                     "MBS session {session_id}: a broadcast session without an mbsServiceArea \
@@ -1003,9 +1022,8 @@ async fn handle_mbs_session_get(session_id: &str) -> SbiResponse {
 
 /// Handle MBS Session Update (TS 29.532 §5.3.2.3, PATCH with PatchData)
 ///
-/// Parses the spec `PatchData` (RFC 6902 `PatchItem` array) and applies the
-/// modifiable attributes. Returns 204 No Content on success, or 200 with
-/// `redMbsServArea` when the MBS service area is reduced.
+/// Applies the `PatchData` (RFC 6902 `PatchItem` array) to the modifiable
+/// attributes, all of it or nothing: see [`service_info::apply_patch`].
 async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("MBS Session Update: {session_id}");
 
@@ -1015,7 +1033,7 @@ async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> Sb
     };
 
     // mbsmfd-08: parse the spec PatchData (array of PatchItem).
-    let patch: types::PatchData = match serde_json::from_str(body) {
+    let patch: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => {
             return send_bad_request(&format!("Invalid PatchData: {e}"), Some("INVALID_JSON"))
@@ -1044,62 +1062,14 @@ async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> Sb
         return refused;
     }
 
-    match session {
-        Some(mut session) => {
-            // #76: `activityStatus`, `mbsServInfo` (QoS) and `mbsSecurityContext`
-            // used to be silently ignored, so a PATCH activating a session answered
-            // 204 and changed nothing. They are collected here and persisted below.
-            let mut changes = types::PatchChanges::default();
-            let outcome =
-                types::apply_patch_data(&patch, &mut session.service_area_tacs, &mut changes);
-
-            // TS 23.247 §7.2.5: `activityStatus` drives whether distribution is
-            // active. Applied to the session state so a subsequent GET and the N4mb
-            // driver both see it, rather than being acknowledged and dropped.
-            if let Some(ref status) = changes.activity_status {
-                session.state = match status.as_str() {
-                    "ACTIVE" => MbsSessionState::Active,
-                    "INACTIVE" => MbsSessionState::Suspended,
-                    other => {
-                        log::warn!(
-                            "MBS session {session_id} PATCH: unrecognised activityStatus \
-                             '{other}'; state left unchanged"
-                        );
-                        session.state
-                    }
-                };
-            }
-            // The QoS request: 5QI and maximum bit rate, when the patch names them.
-            if let Some(ref info) = changes.mbs_serv_info {
-                if let Some(five_qi) = info
-                    .pointer("/mbsQoSReq/5qi")
-                    .or_else(|| info.get("5qi"))
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    session.fiveqi = five_qi as u8;
-                }
-                if let Some(mbr) = info
-                    .pointer("/mbsQoSReq/mbrDl")
-                    .or_else(|| info.get("mbrDl"))
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    session.max_bitrate = mbr;
-                }
-            }
-
-            if let Ok(context) = ctx.read() {
-                context.session_update(&session);
-            }
-
-            match outcome {
-                // Service area reduced -> 200 + redMbsServArea (TS 29.532 §5.3.2.3).
-                types::PatchOutcome::ReducedArea(area) => SbiResponse::with_status(200)
-                    .with_json_body(&serde_json::json!({ "redMbsServArea": area }))
-                    .unwrap_or_else(|_| SbiResponse::with_status(200)),
-                // Otherwise success is 204 No Content.
-                types::PatchOutcome::NoContent => SbiResponse::with_status(204),
-            }
-        }
+    let modified = session.and_then(|s| {
+        ctx.read()
+            .ok()?
+            .session_modify(s.id, |s| service_info::apply_patch(s, &patch))
+    });
+    match modified {
+        Some((Ok(()), _)) => SbiResponse::with_status(204),
+        Some((Err(refused), _)) => send_bad_request(&refused.detail, Some(refused.cause)),
         None => send_not_found(
             &format!("MBS Session {session_id} not found"),
             Some("SESSION_NOT_FOUND"),
@@ -1112,18 +1082,12 @@ async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> Sb
 /// (Namf_MBSBroadcast is TS 23.247 §7.3's procedure; a multicast session reaches
 /// the RAN through the SMF and Namf_MBSCommunication, §7.2), and only with an MBS
 /// service area: without it the AMF has no NG-RAN to set up.
-fn amf_leg_for(
-    session_type: MbsSessionType,
-    mbs_service_area: Option<serde_json::Value>,
-    body: &str,
-    session: &MbsSession,
-) -> Option<namf_client::AmfLeg> {
-    match (session_type, mbs_service_area) {
+fn amf_leg_for(body: &str, session: &MbsSession) -> Option<namf_client::AmfLeg> {
+    match (session.session_type, &session.service_area) {
         (MbsSessionType::Broadcast, Some(area)) => Some(namf_client::AmfLeg {
-            mbs_service_area: area,
+            mbs_service_area: area.clone(),
             snssai: requested_snssai(body),
-            qfi: session.qfi,
-            five_qi: session.fiveqi,
+            qos_flows: session.qos_flows.clone(),
         }),
         _ => None,
     }
@@ -2394,14 +2358,7 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
         source_address: n4mb.ll_ssm_src.unwrap_or(upf_addr).octets(),
         teid: n4mb.dl_teid,
     };
-    // Single QoS flow derived from the session model (default QFI 1 / 5QI 9
-    // when the create carried no mbsServiceInfo) — documented minimal scope.
-    match n2_mbs_transfer::setup_response_transfer(
-        ngap_tmgi,
-        tunnel,
-        session.qfi.min(63),
-        session.fiveqi,
-    ) {
+    match n2_mbs_transfer::setup_response_transfer(ngap_tmgi, tunnel, &session.qos_flows) {
         Ok(bytes) => {
             log::info!(
                 "ContextUpdate AMF setup (TMGI {:02x?}): cTeid={:#010x}, llSsm dst={:?}",
@@ -3451,32 +3408,23 @@ mod tests {
     #[test]
     fn only_a_broadcast_session_with_an_area_gets_an_amf_context_1796() {
         let tmgi = Tmgi::default();
-        let session = MbsSession::new(1, tmgi, MbsSessionType::Broadcast);
+        let mut session = MbsSession::new(1, tmgi, MbsSessionType::Broadcast);
         let area = serde_json::json!({ "taiList": [ { "plmnId": { "mcc": "001", "mnc": "01" },
                                                        "tac": "000001" } ] });
         let body = r#"{"mbsSession":{"serviceType":"BROADCAST","snssai":{"sst":2,"sd":"0000aa"}}}"#;
+        assert!(amf_leg_for(body, &session).is_none(), "no area");
+        session.service_area = Some(area.clone());
+        session.session_type = MbsSessionType::Multicast;
         assert!(
-            amf_leg_for(
-                MbsSessionType::Multicast,
-                Some(area.clone()),
-                body,
-                &session
-            )
-            .is_none(),
+            amf_leg_for(body, &session).is_none(),
             "a multicast session has no AMF broadcast context"
         );
-        assert!(amf_leg_for(MbsSessionType::Broadcast, None, body, &session).is_none());
-        let leg = amf_leg_for(
-            MbsSessionType::Broadcast,
-            Some(area.clone()),
-            body,
-            &session,
-        )
-        .expect("a broadcast session with an area");
+        session.session_type = MbsSessionType::Broadcast;
+        let leg = amf_leg_for(body, &session).expect("a broadcast session with an area");
         assert_eq!(leg.mbs_service_area, area);
         assert_eq!(leg.snssai, serde_json::json!({ "sst": 2, "sd": "0000aa" }));
-        assert_eq!((leg.qfi, leg.five_qi), (session.qfi, session.fiveqi));
-        let leg = amf_leg_for(MbsSessionType::Broadcast, Some(area), "{}", &session).unwrap();
+        assert_eq!(leg.qos_flows, session.qos_flows);
+        let leg = amf_leg_for("{}", &session).unwrap();
         assert_eq!(leg.snssai, serde_json::json!({ "sst": 1 }));
     }
 
@@ -4739,11 +4687,11 @@ mod tests {
         assert_eq!(tnl.multicast_address, n4mb.ll_ssm_dst.unwrap().octets());
         assert_eq!(tnl.source_address, n4mb.ll_ssm_src.unwrap().octets());
         // One QoS flow derived from the session model (QFI 1 / 5QI 9 default).
-        assert_eq!(decoded.qfis, vec![session.qfi]);
+        assert_eq!(decoded.qfis, vec![1]);
         // The whole part is the hand-derived §9.3.5.8 octets for these values.
         assert_eq!(
             part.data[..],
-            golden::setup_response_octets(decoded.tmgi, tnl, session.qfi, session.fiveqi)[..]
+            golden::setup_response_octets(decoded.tmgi, tnl, 1, 9)[..]
         );
 
         // Acceptance cross-check: the SMF Start path of the SAME session
@@ -5311,9 +5259,12 @@ mod tests {
                 "serviceType": "MULTICAST",
                 "ssm": { "sourceIpAddr": {"ipv4Addr": "10.1.1.1"},
                          "destIpAddr": {"ipv4Addr": "232.0.0.1"} },
-                "mbsServiceArea": { "ncgiList": [{ "plmnId": {"mcc":"001","mnc":"01"},
-                                                    "nrCellId": "000000001" }] },
-                "mbsServInfo": { "mbsQoSReq": { "5qi": 7 } },
+                "mbsServiceArea": { "ncgiList": [{
+                    "tai": { "plmnId": {"mcc":"001","mnc":"01"}, "tac": "000001" },
+                    "cellList": [{ "plmnId": {"mcc":"001","mnc":"01"},
+                                   "nrCellId": "000000001" }] }] },
+                "mbsServInfo": { "mbsMediaComps": { "1": {
+                    "mbsMedCompNum": 1, "mbsQoSReq": { "5qi": 7 } } } },
                 "mbsSecurityContext": { "keyList": ["k1"] },
                 "contactPcfInd": true,
                 "areaSessionPolicyId": 42,
@@ -5330,7 +5281,10 @@ mod tests {
             s["mbsServiceArea"]["ncgiList"].is_array(),
             "serviceArea dropped"
         );
-        assert_eq!(s["mbsServInfo"]["mbsQoSReq"]["5qi"], serde_json::json!(7));
+        assert_eq!(
+            s["mbsServInfo"]["mbsMediaComps"]["1"]["mbsQoSReq"]["5qi"],
+            serde_json::json!(7)
+        );
         assert!(
             s["mbsSecurityContext"]["keyList"].is_array(),
             "security dropped"

@@ -257,6 +257,21 @@ pub const MAX_AMF_NOTIFY_TOKENS: usize = 4096;
 /// `MAX_AMF_NOTIFY_TOKENS + MAX_PENDING_NOTIFY_TOKENS`.
 pub const MAX_PENDING_NOTIFY_TOKENS: usize = crate::reconcile::MAX_PENDING;
 
+/// The `mbsSecurityContext` of a session. It holds the MBS keys (TS 29.571
+/// `MbsSecurityContext`), so its `Debug` says only whether there is one.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecurityContext(pub Option<serde_json::Value>);
+
+impl std::fmt::Debug for SecurityContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SecurityContext(set)"
+        } else {
+            "SecurityContext(none)"
+        })
+    }
+}
+
 /// MBS Session Context (TS 23.247 5.3)
 #[derive(Debug, Clone)]
 pub struct MbsSession {
@@ -276,14 +291,13 @@ pub struct MbsSession {
     pub s_nssai: SNssai,
     /// DNN
     pub dnn: Option<String>,
-    /// MBS service area (list of TAIs)
-    pub service_area_tacs: Vec<u32>,
-    /// QoS flow ID
-    pub qfi: u8,
-    /// 5QI for the MBS QoS flow
-    pub fiveqi: u8,
-    /// Maximum bitrate (bps)
-    pub max_bitrate: u64,
+    /// The MBS service area (TS 29.571 `MbsServiceArea`), as the consumer gave it.
+    pub service_area: Option<serde_json::Value>,
+    /// The MBS Service Information (TS 29.571 `MbsServiceInfo`), as given.
+    pub serv_info: Option<serde_json::Value>,
+    /// The QoS flows derived from [`Self::serv_info`]; at least one.
+    pub qos_flows: Vec<crate::service_info::MbsQosFlow>,
+    pub security_context: SecurityContext,
     /// Multicast transport address (for NGAP)
     pub transport_address: Option<String>,
     /// GTP-U TEID for multicast data
@@ -473,10 +487,10 @@ impl MbsSession {
             state: MbsSessionState::Created,
             s_nssai: SNssai::default(),
             dnn: None,
-            service_area_tacs: Vec::new(),
-            qfi: 1,
-            fiveqi: 9,
-            max_bitrate: 10_000_000, // 10 Mbps default
+            service_area: None,
+            serv_info: None,
+            qos_flows: crate::service_info::default_flows(),
+            security_context: SecurityContext::default(),
             transport_address: None,
             gtp_teid: 0,
             joined_ue_count: 0,
@@ -1456,6 +1470,7 @@ impl MbSmfContext {
         session_list.get(&id).cloned()
     }
 
+    #[cfg(test)]
     pub fn session_update(&self, session: &MbsSession) -> bool {
         if let Ok(mut session_list) = self.session_list.write() {
             if let Some(existing) = session_list.get_mut(&session.id) {
@@ -1464,6 +1479,20 @@ impl MbSmfContext {
             }
         }
         false
+    }
+
+    /// Change session `id` in place under the store's lock, so two changes never
+    /// overwrite each other. Returns what `change` returns with the session as it
+    /// is afterwards, or `None` when there is no such session.
+    pub fn session_modify<R>(
+        &self,
+        id: u64,
+        change: impl FnOnce(&mut MbsSession) -> R,
+    ) -> Option<(R, MbsSession)> {
+        let mut session_list = self.session_list.write().ok()?;
+        let session = session_list.get_mut(&id)?;
+        let result = change(session);
+        Some((result, session.clone()))
     }
 
     pub fn session_count(&self) -> usize {

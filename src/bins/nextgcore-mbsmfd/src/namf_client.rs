@@ -154,9 +154,8 @@ pub struct AmfLeg {
     pub mbs_service_area: Value,
     /// The session's TS 29.571 `Snssai`.
     pub snssai: Value,
-    /// The MBS QoS flow of the N2 SM information.
-    pub qfi: u8,
-    pub five_qi: u8,
+    /// The MBS QoS flows of the N2 SM information.
+    pub qos_flows: Vec<crate::service_info::MbsQosFlow>,
 }
 
 /// `POST /namf-mbs-bc/v1/mbs-contexts` — Namf_MBSBroadcast ContextCreate
@@ -240,8 +239,7 @@ fn context_create_request(
     notify_base: &str,
     notify_token: &str,
 ) -> Option<nextgcore_sbi::message::SbiRequest> {
-    let transfer = match crate::n2_mbs_transfer::setup_or_mod_request_transfer(leg.qfi, leg.five_qi)
-    {
+    let transfer = match crate::n2_mbs_transfer::setup_or_mod_request_transfer(&leg.qos_flows) {
         Ok(t) => t,
         Err(e) => {
             log::warn!("MBS: no ContextCreate: the N2 MBS SM container could not be built: {e}");
@@ -350,8 +348,7 @@ mod tests {
             mbs_service_area: json!({ "taiList": [ { "plmnId": { "mcc": "001", "mnc": "01" },
                                                      "tac": format!("{AREA_TAC:06x}") } ] }),
             snssai: json!({ "sst": 1 }),
-            qfi: 1,
-            five_qi: 9,
+            qos_flows: crate::service_info::default_flows(),
         }
     }
 
@@ -1597,7 +1594,10 @@ mod tests {
         let transfer = transfer.expect("the MB-SMF's container");
         assert_eq!(
             transfer,
-            crate::n2_mbs_transfer::setup_or_mod_request_transfer(1, 9).unwrap()
+            crate::n2_mbs_transfer::setup_or_mod_request_transfer(
+                &crate::service_info::default_flows()
+            )
+            .unwrap()
         );
         let decoded =
             nextgcore_ngap_gen::decode_contained::<g::MBSSessionSetupOrModRequestTransfer>(

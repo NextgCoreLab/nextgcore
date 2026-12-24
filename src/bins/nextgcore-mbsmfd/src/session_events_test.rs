@@ -148,3 +148,142 @@ async fn a_subscription_without_a_session_is_refused_3111() {
         assert_eq!(rsp.status, 400, "{collection}, no mbsSessionId");
     }
 }
+
+fn n2_setup_request(service: [u8; 3]) -> Vec<u8> {
+    n2_mbs_transfer::golden::setup_request_minimal_octets(([0x00, 0xf1, 0x10], service))
+}
+
+/// The QoS flows an NG-RAN is given when it sets up `service`: (QFI, 5QI,
+/// guaranteed and maximum downlink rate).
+async fn flows_at_the_ran(service: &str) -> Vec<(u8, u8, Option<(u64, u64)>)> {
+    use nextgcore_ngap_gen::generated as g;
+    let bytes = hex::decode(service).unwrap().try_into().unwrap();
+    let rsp = send(
+        SbiRequest::post(format!("{SESSIONS}/contexts/update"))
+            .with_body(
+                json!({
+                    "nfcInstanceId": TEST_CONSUMER_1863,
+                    "mbsSessionId": { "tmgi": tmgi(service) },
+                    "ranNodeId": { "plmnId": { "mcc": "001", "mnc": "01" },
+                                   "gNbId": { "bitLength": 24, "gNBValue": "000001" } },
+                    "n2MbsSmInfo": { "ngapIeType": "MBS_DIS_SETUP_REQ",
+                                     "ngapData": { "contentId": "n2" } },
+                })
+                .to_string(),
+                "application/json",
+            )
+            .with_part(nextgcore_sbi::message::SbiPart::with_content(
+                "n2",
+                nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+                bytes::Bytes::from(n2_setup_request(bytes)),
+            )),
+    )
+    .await;
+    assert_eq!(rsp.status, 200, "{:?}", rsp.http.content);
+    nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(
+        &rsp.http.parts[0].data,
+    )
+    .expect("a Distribution Setup Response Transfer")
+    .mbs_qo_s_flows_to_be_setup_list
+    .0
+    .iter()
+    .map(|f| {
+        let qos = &f.mb_sqos_flow_level_qos_parameters;
+        let g::QosCharacteristics::NonDynamic5QI(five_qi) = &qos.qos_characteristics else {
+            panic!("a 5QI");
+        };
+        (
+            f.mb_sqos_flow_identifier.0,
+            five_qi.five_qi.0,
+            qos.gbr_qos_information.as_ref().map(|r| {
+                (
+                    r.guaranteed_flow_bit_rate_dl.0,
+                    r.maximum_flow_bit_rate_dl.0,
+                )
+            }),
+        )
+    })
+    .collect()
+}
+
+/// #3110: the NG-RAN gets the QoS the AF asked for, at create and after a PATCH;
+/// a replaced service area is answered with 204.
+#[tokio::test]
+async fn the_ran_gets_the_qos_the_af_asked_for_3110() {
+    mbsmf_context_init(256);
+    let tai = json!({ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" });
+    let rsp = post(
+        SESSIONS,
+        json!({ "mbsSession": {
+            "mbsSessionId": { "tmgi": tmgi("311001") },
+            "serviceType": "MULTICAST",
+            "mbsServiceArea": { "taiList": [tai] },
+            "mbsServInfo": { "mbsMediaComps": {
+                "1": { "mbsMedCompNum": 1, "mbsQoSReq": {
+                    "5qi": 2, "guarBitRate": "3 Mbps", "maxBitRate": "5 Mbps" } },
+                "2": { "mbsMedCompNum": 2, "mbsQoSReq": { "5qi": 7 } },
+            } },
+        } }),
+    )
+    .await;
+    assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
+    let session = location(&rsp);
+    assert_eq!(
+        flows_at_the_ran("311001").await,
+        [(1, 2, Some((3_000_000, 5_000_000))), (2, 7, None)]
+    );
+
+    let patch = |ops: Value| {
+        send(
+            SbiRequest::patch(session.clone())
+                .with_body(ops.to_string(), "application/json-patch+json"),
+        )
+    };
+    let area = json!({ "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000002" }] });
+    let rsp = patch(json!([
+        { "op": "replace", "path": "/mbsServiceArea", "value": area },
+        { "op": "replace", "path": "/mbsServInfo/mbsMediaComps/2/mbsQoSReq/5qi", "value": 6 },
+    ]))
+    .await;
+    assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+    assert_eq!(
+        flows_at_the_ran("311001").await,
+        [(1, 2, Some((3_000_000, 5_000_000))), (2, 6, None)]
+    );
+    let id = parse_session_id(session.rsplit('/').next().unwrap()).unwrap();
+    let stored = mbsmf_self().read().unwrap().session_find_by_id(id).unwrap();
+    assert_eq!(stored.service_area, Some(area));
+
+    let rsp = patch(json!([
+        { "op": "replace", "path": "/mbsServInfo/mbsMediaComps/2/mbsQoSReq/5qi", "value": 263 },
+    ]))
+    .await;
+    assert_eq!(rsp.status, 400);
+    assert_eq!(body_of(&rsp)["cause"], "INVALID_MBS_SERVICE_INFO");
+    assert_eq!(flows_at_the_ran("311001").await[1], (2, 6, None));
+}
+
+/// #3110: a create whose service information or area cannot be used is refused,
+/// and takes no TMGI.
+#[tokio::test]
+async fn a_create_with_unusable_service_information_is_refused_3110() {
+    mbsmf_context_init(256);
+    for (member, value) in [
+        ("mbsServInfo", json!({ "mbsQoSReq": { "5qi": 7 } })),
+        ("mbsServiceArea", json!([1, 2, 3])),
+    ] {
+        let rsp = post(
+            SESSIONS,
+            json!({ "mbsSession": { "mbsSessionId": { "tmgi": tmgi("311002") },
+                                    "serviceType": "MULTICAST", member: value } }),
+        )
+        .await;
+        assert_eq!(rsp.status, 400, "{member}");
+        let named: types::Tmgi = serde_json::from_value(tmgi("311002")).unwrap();
+        let held = mbsmf_self()
+            .read()
+            .unwrap()
+            .tmgi_allocation(&context_tmgi_from(Some(&named)));
+        assert_eq!(held, None, "{member}");
+    }
+}
