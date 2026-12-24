@@ -179,7 +179,7 @@ pub(super) fn authentication_response() -> Vec<u8> {
 /// What the UE sends once it has taken the new 5G NAS security context into use
 /// (TS 24.501 §5.4.2.3): a SECURITY MODE COMPLETE, ciphered and integrity protected under
 /// the algorithms and keys of `ue`, security header type 4 (§9.3), uplink NAS COUNT 0.
-fn security_mode_complete(ue: &AmfUe) -> Vec<u8> {
+pub(super) fn security_mode_complete(ue: &AmfUe) -> Vec<u8> {
     let mut body = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
