@@ -1726,6 +1726,8 @@ pub struct PolicyBinding {
     /// smPolicyId returned by the PCF (None = config-default fallback)
     pub sm_policy_id: Option<String>,
     pub supi: String,
+    /// The UE's GPSI, when the AMF sent one (#2718).
+    pub gpsi: Option<String>,
     pub psi: u8,
     /// PTI from the UE's N1 SM container (echoed in network responses)
     pub pti: u8,
@@ -2042,6 +2044,7 @@ impl PolicyBinding {
         Self {
             sm_policy_id: None,
             supi: String::new(),
+            gpsi: None,
             psi: 0,
             pti: 0,
             pdu_session_type: 0,

@@ -5775,6 +5775,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         );
     };
     let supi = supi.to_string();
+    let gpsi = req_body["gpsi"].as_str().map(str::to_string);
 
     // ---- DNN: the UE's, else the SUBSCRIBED DEFAULT (issue #204) ----
     // `dnn` is optional in SmContextCreateData; when the UE omits the DNN IE the
@@ -6890,6 +6891,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     sm_policy_id: (!decision.is_config_default)
                         .then_some(decision.sm_policy_id.clone()),
                     supi: supi.clone(),
+                    gpsi: gpsi.clone(),
                     psi: pdu_session_id,
                     pti,
                     pdu_session_type: selected_type,
@@ -6950,7 +6952,18 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #79: Nsmf_EventExposure_Notify for PDU_SES_EST (TS 29.508 §4.2.3.2). After
     // the binding is stored, so the session a consumer is told about exists by the
     // time the notification lands.
-    event_exposure::notify(event_exposure::event::PDU_SES_EST, &supi, pdu_session_id).await;
+    event_exposure::notify(
+        event_exposure::event::PDU_SES_EST,
+        &event_exposure::EventSession {
+            supi: &supi,
+            gpsi: gpsi.as_deref(),
+            psi: pdu_session_id,
+            dnn: &dnn,
+            sst,
+            sd: snssai_sd.as_deref(),
+        },
+    )
+    .await;
 
     // #2315: if the UPF rejected the establishment with SDF rules and the bare
     // establishment succeeded, or a rule is not enforced (R2 m6), report the
@@ -10581,12 +10594,7 @@ async fn release_side_effects(
     // #79: Nsmf_EventExposure_Notify for PDU_SES_REL (TS 29.508 §4.2.3.2). Not for
     // a create rolled back before it answered: that session was never established.
     if announce {
-        event_exposure::notify(
-            event_exposure::event::PDU_SES_REL,
-            &binding.supi,
-            binding.psi,
-        )
-        .await;
+        event_exposure::notify(event_exposure::event::PDU_SES_REL, &binding.into()).await;
     }
     log::debug!("ref={sm_context_ref}: release side effects done");
 }
@@ -15170,6 +15178,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod event_targets;
     mod session_release;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
@@ -20771,6 +20780,7 @@ mod tests {
                     context::PolicyBinding {
                         sm_policy_id: None,
                         supi: "imsi-001010000000001".to_string(),
+                        gpsi: None,
                         psi,
                         pti: 2,
                         pdu_session_type: policy::pdu_session_type::IPV4,
@@ -31266,8 +31276,9 @@ mod tests {
             "notifUri": notif_uri,
             "eventSubs": [{ "event": "PDU_SES_REL" }],
         });
-        if let Some(supi) = supi {
-            body["supi"] = serde_json::json!(supi);
+        match supi {
+            Some(supi) => body["supi"] = serde_json::json!(supi),
+            None => body["anyUeInd"] = serde_json::json!(true),
         }
         body
     }

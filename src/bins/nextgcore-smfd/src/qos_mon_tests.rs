@@ -184,6 +184,17 @@ fn a_session_report_s_qos_monitoring_reports_are_read_by_srr() {
     assert!(reports_in(&[0, 39, 0, 1, 0x20]).is_empty());
 }
 
+fn session_1390() -> event_exposure::EventSession<'static> {
+    event_exposure::EventSession {
+        supi: "imsi-001010000001390",
+        gpsi: None,
+        psi: 5,
+        dnn: "internet",
+        sst: 1,
+        sd: None,
+    }
+}
+
 #[test]
 fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
     let sub = event_exposure::parse_subscription(
@@ -203,8 +214,7 @@ fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
         ..Default::default()
     };
     let n =
-        event_exposure::build_qos_mon_notification(&sub, "imsi-001010000001390", 5, &result_of(&m))
-            .unwrap();
+        event_exposure::build_qos_mon_notification(&sub, &session_1390(), &result_of(&m)).unwrap();
     let e = &n["eventNotifs"][0];
     assert_eq!(n["notifId"], "n-1390");
     assert_eq!(e["event"], "QOS_MON");
@@ -218,14 +228,13 @@ fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
         ..Default::default()
     };
     let n =
-        event_exposure::build_qos_mon_notification(&sub, "imsi-001010000001390", 5, &result_of(&f))
-            .unwrap();
+        event_exposure::build_qos_mon_notification(&sub, &session_1390(), &result_of(&f)).unwrap();
     let e = &n["eventNotifs"][0];
     assert_eq!(e["pdmf"], true);
     assert!(e.get("dlDelays").is_none());
     // Not PERIODIC: the default period.
     let on_event = event_exposure::parse_subscription(
-        &serde_json::json!({ "notifId": "x", "notifUri": "http://h/", "eventSubs": [{ "event": "QOS_MON" }] }),
+        &serde_json::json!({ "notifId": "x", "notifUri": "http://h/", "eventSubs": [{ "event": "QOS_MON" }], "anyUeInd": true }),
         "t".into(),
     )
     .unwrap();
@@ -257,7 +266,7 @@ fn qos_monitoring_and_packet_delay_failure_report_are_negotiated() {
     let parse = |extra: serde_json::Value| {
         let mut doc = serde_json::json!({
             "notifId": "n", "notifUri": "http://127.0.0.1:1/cb",
-            "eventSubs": [{ "event": "QOS_MON" }],
+            "eventSubs": [{ "event": "QOS_MON" }], "anyUeInd": true,
         });
         doc.as_object_mut()
             .unwrap()
@@ -284,7 +293,7 @@ fn qos_monitoring_and_packet_delay_failure_report_are_negotiated() {
         ..Default::default()
     };
     let build = |s: &EventSubscription, r: &QosMonResult| {
-        event_exposure::build_qos_mon_notification(s, "imsi-001010000001390", 5, r)
+        event_exposure::build_qos_mon_notification(s, &session_1390(), r)
     };
     assert!(
         build(&none, &delays).is_none(),

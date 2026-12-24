@@ -4,10 +4,12 @@
 use super::*;
 use gsm_build::message_type as mt;
 
-type Posts = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+pub(super) type Posts = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 
 /// An AMF that records every request and answers an N1N2MessageTransfer with `answer`.
-async fn amf(answer: (u16, &'static str)) -> (nextgcore_sbi::server::SbiServer, u16, Posts) {
+pub(super) async fn amf(
+    answer: (u16, &'static str),
+) -> (nextgcore_sbi::server::SbiServer, u16, Posts) {
     let posts: Posts = Default::default();
     let sink = posts.clone();
     let (srv, addr) =
@@ -32,7 +34,7 @@ async fn amf(answer: (u16, &'static str)) -> (nextgcore_sbi::server::SbiServer, 
     (srv, addr.port(), posts)
 }
 
-fn sent(posts: &Posts, path_end: &str) -> Vec<serde_json::Value> {
+pub(super) fn sent(posts: &Posts, path_end: &str) -> Vec<serde_json::Value> {
     posts
         .lock()
         .unwrap()
@@ -323,7 +325,7 @@ fn the_ue_is_told_the_pcfs_cause_2735() {
     }
 }
 
-fn create(supi: &str, psi: u8, pti: u8, amf: u16, path: &str, kind: &str) -> SbiRequest {
+pub(super) fn create(supi: &str, psi: u8, pti: u8, amf: u16, path: &str, kind: &str) -> SbiRequest {
     let n1 = n1(
         psi,
         pti,

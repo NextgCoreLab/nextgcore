@@ -565,6 +565,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   session and its address, and is refused with 5GSM cause #54 when there is none.
   A create waits at most 10 s for an earlier one of the same session, an emergency create 5 s, after
   which it stops the earlier one and goes ahead.
+- **smfd reports events only for the sessions a subscription is about** (#2718, TS 29.508 Table
+  5.6.2.2-1). `gpsi`, `dnn` and `snssai` are compared with the session, for `QOS_MON` too. A
+  subscription that names no UE and has no `anyUeInd: true`, or whose target is malformed, is refused
+  with 400. So is one with `groupId`: smfd does not know the groups of a UE. A consumer that named its
+  UE by GPSI gets the GPSI in the notification and not the SUPI.
 - **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
   was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is

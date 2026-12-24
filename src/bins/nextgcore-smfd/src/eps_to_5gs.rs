@@ -1293,6 +1293,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                     context::PolicyBinding {
                         sm_policy_id: None,
                         supi: supi.to_string(),
+                        gpsi: None,
                         psi,
                         pti: 0,
                         pdu_session_type: crate::policy::pdu_session_type::IPV4,
