@@ -59,6 +59,10 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 10;
 /// Each tick: run analytics + check subscriptions + POST any due notifications.
 pub const DEFAULT_DISPATCH_INTERVAL_SECS: u64 = 30;
 
+/// How many ticks the termination notice of an ended subscription is tried (#2878)
+/// before the subscription is removed without it. No clause gives a number.
+pub const TERMINATION_NOTICE_TRIES: u32 = 3;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // URI parsing (mirrors namf_server.rs:701-730)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -554,43 +558,22 @@ pub async fn dispatch_notifications(ctx: Arc<RwLock<NwdafContext>>) {
     };
 
     for sub in &subscriptions {
-        // Issue #108: a subscription that has hit a stop condition gets ONE
-        // termination notification carrying termCause, then nothing. It is still
-        // in `subscriptions` precisely so this can be sent; previously it just
-        // stopped appearing and the consumer was never told.
+        // Issue #108: a subscription that has hit a stop condition gets a
+        // termination notification carrying termCause, then nothing. #2878: once
+        // the consumer took it, or did not in TERMINATION_NOTICE_TRIES ticks, the
+        // subscription is removed.
         if let Some(cause) = sub.termination_cause() {
-            if !sub.termination_notified {
-                let body = build_termination_callback_body(sub, cause);
-                if let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) {
-                    let client = notify_client(&host, port);
-                    match client.post_json(&path, &body).await {
-                        Ok(resp) if resp.is_success() => log::info!(
-                            "dispatch: termination notified sub={} cause={}",
-                            sub.subscription_id,
-                            cause.as_str()
-                        ),
-                        Ok(resp) => log::warn!(
-                            "dispatch: termination notify non-success status={} sub={}",
-                            resp.status,
-                            sub.subscription_id
-                        ),
-                        Err(e) => log::warn!(
-                            "dispatch: termination notify POST failed sub={}: {e}",
-                            sub.subscription_id
-                        ),
-                    }
-                } else {
+            let handled = notify_termination(sub, cause).await;
+            if let Ok(guard) = ctx.read() {
+                let id = &sub.subscription_id;
+                if handled {
+                    guard.remove_ended_subscription(id);
+                } else if guard.note_termination_try(id) >= TERMINATION_NOTICE_TRIES {
                     log::warn!(
-                        "dispatch: invalid notificationUri '{}' for terminating sub={}",
-                        nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri),
-                        sub.subscription_id
+                        "dispatch: termination notice for sub={id} given up after \
+                         {TERMINATION_NOTICE_TRIES} tries"
                     );
-                }
-                // Marked regardless of delivery outcome: retrying forever would
-                // keep a finished subscription alive indefinitely, and the
-                // consumer's own subscription has already lapsed.
-                if let Ok(guard) = ctx.read() {
-                    guard.mark_subscription_terminated(&sub.subscription_id);
+                    guard.remove_ended_subscription(id);
                 }
             }
             continue;
@@ -689,7 +672,7 @@ pub async fn dispatch_notifications(ctx: Arc<RwLock<NwdafContext>>) {
 
     // Issue #66/#192: write the tick's bookkeeping ONCE.
     //
-    // `update_subscription_last_notification`, `mark_subscription_terminated`,
+    // `update_subscription_last_notification`, `remove_ended_subscription`,
     // `mark_ml_prov_notified` and `set_event_level` are all called per
     // subscription above and only mark the context dirty; a snapshot rewrite per
     // call would rewrite the whole store (with two fsyncs) up to
@@ -826,6 +809,44 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
                 sub.subscription_id,
                 nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri)
             ),
+        }
+    }
+}
+
+/// Tell the consumer of `sub` that it ended. `false` when the next tick has to try
+/// again: no answer, or one that neither takes the notice nor says that the
+/// subscription is unknown there.
+async fn notify_termination(
+    sub: &AnalyticsSubscription,
+    cause: crate::context::TerminationCause,
+) -> bool {
+    let id = &sub.subscription_id;
+    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
+        log::warn!(
+            "dispatch: invalid notificationUri '{}' for terminating sub={id}",
+            nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
+        );
+        return true;
+    };
+    let body = build_termination_callback_body(sub, cause);
+    match notify_client(&host, port).post_json(&path, &body).await {
+        Ok(resp) if resp.is_success() => {
+            log::info!(
+                "dispatch: termination notified sub={id} cause={}",
+                cause.as_str()
+            );
+            true
+        }
+        Ok(resp) => {
+            log::warn!(
+                "dispatch: termination notify non-success status={} sub={id}",
+                resp.status
+            );
+            notify_says_subscription_gone(&resp)
+        }
+        Err(e) => {
+            log::warn!("dispatch: termination notify POST failed sub={id}: {e}");
+            false
         }
     }
 }
@@ -2210,5 +2231,95 @@ mod ml_prov_version_tests {
             .unwrap()
             .get_subscription("sub-1571-down")
             .is_some());
+    }
+
+    /// #2878: a subscription ends with its last report (`maxReportNbr`), its
+    /// consumer is told once, and it leaves the store and the state file. So more
+    /// of them than the limit can follow each other, a live one stays, and a
+    /// restart brings none back.
+    #[tokio::test]
+    async fn finished_subscriptions_make_room_for_new_ones() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let path =
+            std::env::temp_dir().join(format!("nextgcore-nwdaf-2878-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (server, port, posts) = consumer_answering(204, None).await;
+        let mut ctx = NwdafContext::new("nwdaf-2878".to_string());
+        ctx.init(2);
+        ctx.set_state_file(path.clone()).expect("state file");
+        for load in [30.0, 32.0] {
+            ctx.lock_engine()
+                .ingest_nf_load(crate::analytics::NfLoadSample::now(
+                    "AMF", "amf-1", load, 0.0, 0,
+                ));
+        }
+        let ctx = Arc::new(RwLock::new(ctx));
+        let add = |id: String, max: Option<u64>| {
+            let mut sub = AnalyticsSubscription::new(
+                id,
+                AnalyticsId::NfLoad,
+                format!("http://127.0.0.1:{port}/n"),
+                u64::MAX,
+            );
+            sub.repetition_period_secs = Some(3600);
+            sub.max_report_nbr = max;
+            ctx.read().unwrap().add_subscription(sub).is_some()
+        };
+        let held = |id: &str| ctx.read().unwrap().get_subscription(id).is_some();
+        assert!(add("live".into(), None));
+        for i in 0..5 {
+            let id = format!("sub-{i}");
+            assert!(add(id.clone(), Some(1)), "{id} refused");
+            assert!(!add("one-more".into(), Some(1)), "two are live");
+            dispatch_notifications(ctx.clone()).await;
+            assert!(held(&id), "{id}: reported, not told of the end yet");
+            dispatch_notifications(ctx.clone()).await;
+            assert!(!held(&id), "{id} ended");
+        }
+        dispatch_notifications(ctx.clone()).await;
+        assert_eq!(
+            *posts.lock().unwrap(),
+            1 + 5 * 2,
+            "one report of the live one; a report and a notice of each other"
+        );
+        assert!(held("live"));
+        server.stop().await.expect("stop");
+
+        let mut restarted = NwdafContext::new("nwdaf-2878".to_string());
+        restarted.init(2);
+        assert_eq!(restarted.set_state_file(path.clone()).expect("restore"), 1);
+        assert!(restarted.get_subscription("live").is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2878: a termination notice that is not taken is tried on the next ticks,
+    /// TERMINATION_NOTICE_TRIES in all, before the subscription goes without it. A
+    /// consumer that no longer knows the subscription gets one only.
+    #[tokio::test]
+    async fn a_termination_notice_is_retried_before_the_subscription_goes() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        for (status, tries) in [(500, TERMINATION_NOTICE_TRIES), (404, 1)] {
+            let (server, port, posts) = consumer_answering(status, None).await;
+            let id = "sub-2878";
+            let ctx = events_ctx(port, id, None);
+            {
+                let guard = ctx.read().unwrap();
+                let mut sub = guard.get_subscription(id).unwrap();
+                sub.expiry = 1;
+                assert!(guard.update_subscription(sub));
+            }
+            for n in 1..=tries {
+                assert!(
+                    ctx.read().unwrap().get_subscription(id).is_some(),
+                    "{status}: held before try {n}"
+                );
+                dispatch_notifications(ctx.clone()).await;
+                assert_eq!(*posts.lock().unwrap(), n as usize, "{status}");
+            }
+            assert!(ctx.read().unwrap().get_subscription(id).is_none());
+            dispatch_notifications(ctx.clone()).await;
+            assert_eq!(*posts.lock().unwrap(), tries as usize, "{status}: no more");
+            server.stop().await.expect("stop");
+        }
     }
 }
