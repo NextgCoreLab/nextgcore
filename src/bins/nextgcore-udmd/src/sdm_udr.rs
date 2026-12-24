@@ -307,6 +307,8 @@ struct SavedSdmSubscription {
     implicit: bool,
     #[serde(default)]
     expiry: Option<u64>,
+    #[serde(default)]
+    unregistered_expiry: Option<u64>,
 }
 
 fn implicit_before_2770() -> bool {
@@ -371,6 +373,7 @@ fn saved(s: UdmSdmSubscription) -> SavedSdmSubscription {
         owner: s.owner,
         implicit: s.implicit,
         expiry: s.expiry,
+        unregistered_expiry: s.unregistered_expiry,
     }
 }
 
@@ -587,6 +590,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                 sub.owner = owner;
                 sub.implicit = s.implicit;
                 sub.expiry = s.expiry;
+                sub.unregistered_expiry = s.unregistered_expiry;
                 let dropped = context.sdm_subscription_store(sub);
                 note_dropped(&dropped.unwrap_or_default());
             }
@@ -1374,35 +1378,103 @@ async fn end(subs: &[UdmSdmSubscription], why: &str) {
     }
 }
 
-/// End the subscriptions of `supi` that last as long as their NF is registered for
-/// it, where it is not any more (TS 29.503 Table 6.1.6.2.3-1, §5.3.2.4.4). Called
-/// after a registration was removed or replaced. `false`: the UDR could not answer;
-/// the subscriptions stay, and the sweep looks again.
+/// Whether subscription `sub` lasts as long as NF `nf` is registered for its SUPI.
+fn depends_on(sub: &UdmSdmSubscription, nf: &str) -> bool {
+    let of = sub.nf_instance_id.as_deref();
+    sub.implicit && of.is_some_and(|of| of.eq_ignore_ascii_case(nf))
+}
+
+/// The subscriptions of `supi` that last as long as their NF is registered for it.
+fn implicit_subscriptions(supi: &str) -> Vec<UdmSdmSubscription> {
+    let mut subs = udm_self()
+        .read()
+        .map(|context| context.sdm_subscriptions_for_supi(supi))
+        .unwrap_or_default();
+    subs.retain(|sub| sub.implicit && sub.nf_instance_id.is_some());
+    subs
+}
+
+/// Whether a registration that goes can end a subscription of `supi`.
+pub(crate) fn any_implicit(supi: &str) -> bool {
+    !implicit_subscriptions(supi).is_empty()
+}
+
+/// Whether the registration `subs` depend on is there. If not, they end after the
+/// longest lifetime, or when they would have before; if it is, they go on.
+async fn note_registration(subs: &[UdmSdmSubscription], registered: bool) {
+    let latest = crate::context::now_unix_secs() + crate::context::sdm_max_lifetime_secs();
+    let held = STATE_LOCK.lock().await;
+    let mut changed = Vec::new();
+    if let Ok(context) = udm_self().read() {
+        for sub in subs {
+            let was_and_is = context.sdm_subscription_modify(&sub.id, |sub| {
+                sub.looked_up = true;
+                sub.unregistered_expiry =
+                    (!registered).then(|| sub.unregistered_expiry.unwrap_or(latest));
+            });
+            if was_and_is.is_some_and(|(was, is)| was.unregistered_expiry != is.unregistered_expiry)
+            {
+                changed.push(Rec::Sub(&sub.id));
+            }
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    if let Err(e) = persist_locked(&held, &changed).await {
+        log::error!("SDM subscription lifetimes not written to the state file: {e}");
+    }
+}
+
+/// NF `nf` was registered for `supi`: its subscriptions go on.
+pub(crate) async fn registered(supi: &str, nf: &str) {
+    let mut subs = implicit_subscriptions(supi);
+    subs.retain(|sub| depends_on(sub, nf) && (!sub.looked_up || sub.unregistered_expiry.is_some()));
+    if !subs.is_empty() {
+        note_registration(&subs, true).await;
+    }
+}
+
+/// See to the subscriptions of `supi` that last as long as their NF is registered for
+/// it (TS 29.503 Table 6.1.6.2.3-1, §5.3.2.4.4), after a registration was removed or
+/// replaced. `left` is the NF it was of, if that is known.
 ///
-/// Only the subscriptions held before the UDR is asked can end: an NF that comes back
-/// meanwhile registers first and subscribes then.
-pub(crate) async fn end_unregistered(supi: &str, client: &crate::uecm::UdrClient) -> bool {
+/// Those of `left` end now, unless the UDR has another registration of it. Any other
+/// one whose NF is not found gets an expiry: a UDR that lost its data answers as if
+/// nobody had ever registered (#2965), and that NF may still serve the UE.
+///
+/// `false`: the UDR could not answer; the subscriptions stay, and the sweep looks
+/// again. Only the subscriptions held before the UDR is asked can end: an NF that
+/// comes back meanwhile registers first and subscribes then.
+pub(crate) async fn end_unregistered(
+    supi: &str,
+    left: Option<&str>,
+    client: &crate::uecm::UdrClient,
+) -> bool {
     use crate::uecm::NfRegistration;
     let mut of_nf: HashMap<String, Vec<UdmSdmSubscription>> = HashMap::new();
-    if let Ok(context) = udm_self().read() {
-        for sub in context.sdm_subscriptions_for_supi(supi) {
-            if let Some(nf) = sub.nf_instance_id.clone().filter(|_| sub.implicit) {
-                of_nf.entry(nf).or_default().push(sub);
-            }
+    for sub in implicit_subscriptions(supi) {
+        if let Some(nf) = sub.nf_instance_id.clone() {
+            of_nf.entry(nf).or_default().push(sub);
         }
     }
     let mut answered = true;
     for (nf, subs) in of_nf {
-        let registration = crate::uecm::nf_registration(supi, &nf, client).await;
-        if registration == NfRegistration::NotRegistered {
-            end(&subs, "its NF is not registered for the UE any more").await;
-            continue;
-        }
-        answered &= registration == NfRegistration::Registered;
-        if let Ok(context) = udm_self().read() {
-            for sub in &subs {
-                let seen = registration == NfRegistration::Registered;
-                context.sdm_subscription_note_registration(&sub.id, seen);
+        match crate::uecm::nf_registration(supi, &nf, client).await {
+            NfRegistration::Registered => note_registration(&subs, true).await,
+            NfRegistration::NotRegistered
+                if left.is_some_and(|left| left.eq_ignore_ascii_case(&nf)) =>
+            {
+                end(&subs, "its NF is not registered for the UE any more").await;
+            }
+            NfRegistration::NotRegistered => note_registration(&subs, false).await,
+            NfRegistration::Unknown => {
+                answered = false;
+                if let Ok(context) = udm_self().read() {
+                    for sub in &subs {
+                        context.sdm_subscription_modify(&sub.id, |sub| sub.looked_up = false);
+                    }
+                }
             }
         }
     }
@@ -1418,8 +1490,9 @@ const SWEEP_MAX_LOOKUPS: usize = 256;
 static SWEPT_TO: Mutex<Option<String>> = Mutex::new(None);
 
 /// End the subscriptions lapsed at `now`, and look for the registrations that were
-/// not seen yet: after a restart, or when the UDR could not answer. Stops at a UE the
-/// UDR cannot answer for; the next sweep starts with the one after it.
+/// not looked for yet: after a restart, or when the UDR could not answer. One that is
+/// not found gives its subscriptions an expiry, and is not looked for again. Stops at
+/// a UE the UDR cannot answer for; the next sweep starts with the one after it.
 pub(crate) async fn sweep(now: u64, client: &crate::uecm::UdrClient) {
     let all = udm_self()
         .read()
@@ -1429,7 +1502,7 @@ pub(crate) async fn sweep(now: u64, client: &crate::uecm::UdrClient) {
     end(&lapsed, "its expiry has passed").await;
     let unseen: BTreeSet<String> = held
         .into_iter()
-        .filter(|sub| sub.implicit && !sub.registration_seen)
+        .filter(|sub| sub.implicit && !sub.looked_up)
         .map(|sub| sub.supi)
         .collect();
     let from = lock(&SWEPT_TO).clone().unwrap_or_default();
@@ -1437,7 +1510,7 @@ pub(crate) async fn sweep(now: u64, client: &crate::uecm::UdrClient) {
         unseen.into_iter().partition(|supi| *supi <= from);
     for supi in after.iter().chain(&before).take(SWEEP_MAX_LOOKUPS) {
         *lock(&SWEPT_TO) = Some(supi.clone());
-        if !end_unregistered(supi, client).await {
+        if !end_unregistered(supi, None, client).await {
             return;
         }
     }
@@ -1823,6 +1896,7 @@ mod tests {
             owner: owner.map(str::to_string),
             implicit: false,
             expiry: None,
+            unregistered_expiry: None,
         };
         let amf = "aaaaaaaa-1865-4000-8000-0000000000a1";
         assert_eq!(
@@ -3182,6 +3256,7 @@ mod tests {
             owner: None,
             implicit: false,
             expiry: None,
+            unregistered_expiry: None,
         };
         let token = "0123456789abcdef0123456789a18961";
         let snapshot = Snapshot {
@@ -3305,6 +3380,7 @@ mod tests {
                 owner: None,
                 implicit: false,
                 expiry: None,
+                unregistered_expiry: None,
             }],
             legs: HashMap::new(),
             queues: HashMap::from([(
@@ -3407,6 +3483,7 @@ mod tests {
                 owner: None,
                 implicit: false,
                 expiry: None,
+                unregistered_expiry: None,
             }],
             legs: HashMap::from([(
                 supi.to_string(),
@@ -3512,6 +3589,8 @@ mod tests {
     #[derive(Default)]
     struct KeepingUdr {
         docs: std::collections::BTreeMap<String, Value>,
+        /// The GETs of registrations.
+        asked: usize,
         down: bool,
         subscribed: usize,
         unsubscribed: usize,
@@ -3558,6 +3637,7 @@ mod tests {
         if path.ends_with("/am-data") {
             return SbiResponse::ok().with_json_body(&gpsis(1)).unwrap();
         }
+        udr.asked += usize::from(method == "GET");
         match method {
             "PUT" => {
                 let body = req.http.content.as_deref().unwrap_or("null");
@@ -3648,6 +3728,15 @@ mod tests {
     }
 
     const NOWHERE: &str = "http://127.0.0.1:9/cb/sdm-notify/n";
+
+    /// When the first subscription of `supi` ends for want of a registration.
+    fn unregistered_expiry(supi: &str) -> Option<u64> {
+        let subs = udm_self()
+            .read()
+            .expect("ctx")
+            .sdm_subscriptions_for_supi(supi);
+        subs.iter().filter_map(|sub| sub.unregistered_expiry).min()
+    }
 
     fn dropped_total() -> f64 {
         let metrics = crate::metrics::render_prometheus();
@@ -4028,9 +4117,18 @@ mod tests {
             sweep(now, &client).await;
         }
         let after = (held_ids(stays).len(), held_ids(gone).len());
+        let lapses = (unregistered_expiry(stays), unregistered_expiry(gone));
         wait_idle().await;
         crash().await;
         let written = init_state(Some(path.clone())).await;
+        sweep(now, &client).await;
+        let lapses_again = unregistered_expiry(gone);
+        let asked = udr.lock().expect("udr").asked;
+        sweep(now, &client).await;
+        let lookups = udr.lock().expect("udr").asked - asked;
+        sweep(now + 86_430, &client).await;
+        let at_the_end = held_ids(gone).len();
+        wait_idle().await;
         clear_legs();
         init_state(None).await.expect("memory-only");
         let _ = std::fs::remove_file(&path);
@@ -4038,8 +4136,14 @@ mod tests {
         assert!(granted.is_some());
         assert_eq!(restored, granted);
         assert_eq!(while_down, (2, 1));
-        assert_eq!(after, (2, 0));
-        assert_eq!(written, Ok(2), "the end is in the state file");
+        assert_eq!(after, (2, 1), "the UDR may have lost the registration");
+        assert!(lapses.0.is_none());
+        let ahead = lapses.1.expect("an expiry") - now;
+        assert!((86_400..86_430).contains(&ahead), "{ahead}");
+        assert_eq!(written, Ok(3));
+        assert_eq!(lapses_again, lapses.1, "a restart does not prolong it");
+        assert_eq!(lookups, 0, "not looked for in every sweep");
+        assert_eq!(at_the_end, 0);
         let before_2770: SavedSdmSubscription = serde_json::from_value(json!({
             "id": "1", "supi": gone, "nfInstanceId": "amf-a", "monitoredResourceUris": ["/x"],
         }))
@@ -4082,5 +4186,92 @@ mod tests {
         assert_eq!(of_3, [ids[5].clone()]);
         assert_eq!(counted, 2.0);
         assert_eq!(restored, Ok(8));
+    }
+
+    /// #2770, #2965: the UDR lost its data and answers as if nobody had registered.
+    /// Only the subscriptions of the NF that left end; the ones of the others get an
+    /// expiry, which goes when their NF registers again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_udr_that_lost_its_data_ends_nothing_of_others_2770() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027710";
+        let uecm = format!("/nudm-uecm/v1/{supi}/registrations");
+        let register = |nf: &'static str, psi: u8| {
+            let (path, body) = if nf.starts_with("smsf") {
+                let body = json!({
+                    "smsfInstanceId": nf, "plmnId": {"mcc": "001", "mnc": "01"},
+                });
+                (format!("{uecm}/smsf-3gpp-access"), body)
+            } else {
+                let body = json!({
+                    "smfInstanceId": nf, "pduSessionId": psi, "dnn": "internet",
+                    "singleNssai": {"sst": 1}, "plmnId": {"mcc": "001", "mnc": "01"},
+                });
+                (format!("{uecm}/smf-registrations/{psi}"), body)
+            };
+            let udm = udm.clone();
+            async move {
+                let status = on_udm(&udm, "PUT", &path, body).await.0;
+                assert!(matches!(status, 200 | 201), "{nf}: {status}");
+            }
+        };
+        register_amf(&udm, supi, "amf-3gpp-access", "amf-a").await;
+        for (nf, psi) in [("smf-1", 1), ("smf-2", 2), ("smsf", 0)] {
+            register(nf, psi).await;
+        }
+        let mut ids = HashMap::new();
+        for nf in ["amf-a", "smf-1", "smf-2", "smsf"] {
+            let asked = json!({"implicitUnsubscribe": true});
+            ids.insert(
+                nf,
+                id_of(subscribe_as(&udm, supi, nf, "am-data", NOWHERE, asked).await),
+            );
+        }
+        // Which are held, and which of those end for want of a registration.
+        let state = || {
+            let ctx = udm_self();
+            let context = ctx.read().expect("ctx");
+            let of = |nf: &str| context.sdm_subscription_find_by_id(&ids[nf]);
+            ["amf-a", "smf-1", "smf-2", "smsf"]
+                .map(|nf| of(nf).map(|sub| sub.unregistered_expiry.is_some()))
+        };
+        let client = crate::uecm::UdrClient::Live;
+        let now = crate::context::now_unix_secs();
+        assert_eq!(state(), [Some(false); 4]);
+
+        // All is lost but the registration of the session SMF 1 releases now.
+        let of_smf_1 = "/smf-registrations/1";
+        udr.lock()
+            .expect("udr")
+            .docs
+            .retain(|p, _| p.ends_with(of_smf_1));
+        let path = format!("{uecm}{of_smf_1}");
+        assert_eq!(on_udm(&udm, "DELETE", &path, Value::Null).await.0, 204);
+        let released = state();
+        register("smf-2", 2).await;
+        register("smsf", 0).await;
+        let seen_again = state();
+
+        // Lost again: the AMF is replaced.
+        udr.lock().expect("udr").docs.clear();
+        register_amf(&udm, supi, "amf-3gpp-access", "amf-b").await;
+        let replaced = state();
+
+        // Another session of SMF 2 whose registration was lost: who left is not known.
+        let path = format!("{uecm}/smf-registrations/2");
+        assert_eq!(on_udm(&udm, "DELETE", &path, Value::Null).await.0, 204);
+        sweep(now, &client).await;
+        let not_known = state();
+        wait_idle().await;
+
+        // The AMF is the one this UDM has in its context.
+        assert_eq!(released, [Some(false), None, Some(true), Some(true)]);
+        assert_eq!(seen_again, [Some(false), None, Some(false), Some(false)]);
+        assert_eq!(replaced, [None, None, Some(true), Some(true)]);
+        assert_eq!(not_known, replaced);
     }
 }

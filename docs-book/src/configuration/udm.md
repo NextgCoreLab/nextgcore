@@ -134,7 +134,9 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
   A request with neither member lasts as long as its NF is registered, if it is. A subscription
   that ended is told nothing more, not even a change that was queued, and the UDM's own subscription at the UDR
   goes with the UE's last one. While the UDR cannot say who is registered, nothing ends; it is asked again every
-  30 s, and after a restart. When the store is full, the oldest subscription of the NF with the most for one UE
+  30 s, and after a restart. A UDR without a state file has lost the registrations after its own restart, so only
+  the subscriptions of the NF that left end at once. The ones of another NF whose registration is not found end
+  after `NEXTGCORE_UDM_SDM_MAX_LIFETIME_SECS`, unless it registers again. When the store is full, the oldest subscription of the NF with the most for one UE
   makes room, counted by `udm_sdm_subscriptions_dropped_total`.
 - **The UDR decides who served the UE before.** An AMF registration that finds the UDR unable to answer gets 503
   and changes nothing, so the old AMF is always told of a change.

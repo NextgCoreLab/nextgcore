@@ -661,9 +661,7 @@ pub async fn process_amf_registration(
     }
 
     // udmd-02: notify the old AMF if the serving AMF changed.
-    let replaced = prior
-        .as_ref()
-        .is_some_and(|prior| prior.get("amfInstanceId") != body.get("amfInstanceId"));
+    let replaced = replaced_nf(prior.as_ref(), body, "amfInstanceId");
     if let Some(prior) = prior {
         notify_old_amf_if_changed(supi, &prior, body, client, access).await;
     }
@@ -672,8 +670,9 @@ pub async fn process_amf_registration(
     cache_amf_registration(supi, Some(body), access);
 
     // #2770: the old AMF's subscriptions end with its registration.
-    if replaced {
-        crate::sdm_udr::end_unregistered(supi, client).await;
+    note_registered(supi, body, "amfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
 
     // #1440 (TS 23.502 §4.15.3.2.3 step 3a): the serving AMF is now known, or
@@ -877,6 +876,38 @@ pub async fn process_dereg_amf(supi: &str, body: &Value, client: &UdrClient) -> 
     process_amf_deregistration(supi, client, UecmAccess::ThreeGpp).await
 }
 
+/// The NF instance that `member` of the registration `doc` names.
+fn nf_of(doc: &Value, member: &str) -> Option<String> {
+    doc.get(member)?.as_str().map(String::from)
+}
+
+/// The NF of the registration `prior` that the one in `body` takes the place of.
+fn replaced_nf(prior: Option<&Value>, body: &Value, member: &str) -> Option<String> {
+    nf_of(prior?, member).filter(|prior| Some(prior) != nf_of(body, member).as_ref())
+}
+
+/// #2770: the NF whose registration `resource` is about to be removed, for the
+/// subscriptions that end with it. `None`: there are none, or the UDR does not say.
+async fn leaving_nf(
+    supi: &str,
+    client: &UdrClient,
+    resource: &str,
+    member: &str,
+) -> Option<String> {
+    if !crate::sdm_udr::any_implicit(supi) {
+        return None;
+    }
+    let doc = read_context_resource(supi, client, resource).await.ok()??;
+    nf_of(&doc, member)
+}
+
+/// #2770: the NF that `member` of `body` names is registered for `supi` now.
+async fn note_registered(supi: &str, body: &Value, member: &str) {
+    if let Some(nf) = nf_of(body, member) {
+        crate::sdm_udr::registered(supi, &nf).await;
+    }
+}
+
 /// The UDR `context-data` resource for one PDU session's SMF registration.
 fn smf_registration_resource(pdu_session_id: &str) -> String {
     format!("smf-registrations/{pdu_session_id}")
@@ -900,8 +931,8 @@ pub async fn process_smf_registration(
     // udmd-06: check whether a prior registration exists.
     let prior = read_context_resource(supi, client, &resource).await;
     let is_update = matches!(prior, Ok(Some(_)));
-    let replaced = matches!(&prior, Ok(Some(prior))
-        if prior.get("smfInstanceId") != body.get("smfInstanceId"));
+    let prior = prior.ok().flatten();
+    let replaced = replaced_nf(prior.as_ref(), body, "smfInstanceId");
 
     // udmd-01: persist the per-PDU-session registration to UDR.
     if let Some(resp) = udr_write_outcome(
@@ -912,8 +943,9 @@ pub async fn process_smf_registration(
         return resp;
     }
     // #2770: another SMF took over the PDU session; it may have been the old one's last.
-    if replaced {
-        crate::sdm_udr::end_unregistered(supi, client).await;
+    note_registered(supi, body, "smfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
 
     // #83: the UE's SMF context data set just changed, so SDM subscribers
@@ -960,6 +992,13 @@ pub async fn process_amf_deregistration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    let left = leaving_nf(supi, client, access.amf_resource(), "amfInstanceId").await;
+    let left = left.or_else(|| {
+        nf_of(
+            &cached_prior_amf_registration(supi, access)?,
+            "amfInstanceId",
+        )
+    });
     if let Some(resp) = udr_write_outcome(
         supi,
         "AMF context DELETE",
@@ -983,7 +1022,7 @@ pub async fn process_amf_deregistration(
         }
     }
     // #2770: and so do the subscriptions the AMF had for this registration.
-    crate::sdm_udr::end_unregistered(supi, client).await;
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
 
     // #83: the UE's AMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
@@ -1006,6 +1045,7 @@ pub async fn process_smf_deregistration(
     client: &UdrClient,
 ) -> SbiResponse {
     let relative = smf_registration_resource(pdu_session_id);
+    let left = leaving_nf(supi, client, &relative, "smfInstanceId").await;
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMF context DELETE",
@@ -1015,7 +1055,7 @@ pub async fn process_smf_deregistration(
     }
     // #2770 (TS 29.503 §5.3.2.4.4): with the last PDU session of an SMF, its
     // subscriptions end.
-    crate::sdm_udr::end_unregistered(supi, client).await;
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
 
     // #83: the SMF context data set changed; see the AMF sites above.
     crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfDeregistered)
@@ -1177,8 +1217,8 @@ pub async fn process_smsf_registration(
     let resource = access.smsf_resource();
     let prior = read_context_resource(supi, client, resource).await;
     let is_update = matches!(prior, Ok(Some(_)));
-    let replaced = matches!(&prior, Ok(Some(prior))
-        if prior.get("smsfInstanceId") != body.get("smsfInstanceId"));
+    let prior = prior.ok().flatten();
+    let replaced = replaced_nf(prior.as_ref(), body, "smsfInstanceId");
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMSF context PUT",
@@ -1186,8 +1226,9 @@ pub async fn process_smsf_registration(
     ) {
         return resp;
     }
-    if replaced {
-        crate::sdm_udr::end_unregistered(supi, client).await;
+    note_registered(supi, body, "smsfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
     let status = if is_update { 200 } else { 201 };
     let mut resp = SbiResponse::with_status(status)
@@ -1225,6 +1266,7 @@ pub async fn process_smsf_deregistration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    let left = leaving_nf(supi, client, access.smsf_resource(), "smsfInstanceId").await;
     // #2109: as the AMF and SMF deregistrations.
     if let Some(resp) = udr_write_outcome(
         supi,
@@ -1233,7 +1275,7 @@ pub async fn process_smsf_deregistration(
     ) {
         return resp;
     }
-    crate::sdm_udr::end_unregistered(supi, client).await;
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
     SbiResponse::with_status(204)
 }
 

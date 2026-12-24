@@ -2836,6 +2836,10 @@ pub async fn handle_sdm_modify(
     let changed = udm_self().read().ok().and_then(|context| {
         context.sdm_subscription_modify(subscription_id, |sub| {
             sub.expiry = expiry;
+            if patch.contains_key("expires") {
+                // The expiry granted now bounds it.
+                sub.unregistered_expiry = None;
+            }
             sub.monitored_resource_uris = monitored;
         })
     });
@@ -2849,6 +2853,7 @@ pub async fn handle_sdm_modify(
         if let Ok(context) = udm_self().read() {
             context.sdm_subscription_modify(subscription_id, |sub| {
                 sub.expiry = before.expiry;
+                sub.unregistered_expiry = before.unregistered_expiry;
                 sub.monitored_resource_uris = before.monitored_resource_uris;
             });
         }
@@ -2868,7 +2873,7 @@ pub async fn handle_sdm_modify(
         "monitoredResourceUris": sub.monitored_resource_uris,
         "implicitUnsubscribe": sub.implicit,
     });
-    if let Some(at) = sub.expiry {
+    if let Some(at) = sub.ends_at() {
         modified["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
     }
     SbiResponse::with_status(200)

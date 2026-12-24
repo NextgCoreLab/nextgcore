@@ -511,9 +511,12 @@ pub struct UdmSdmSubscription {
     pub implicit: bool,
     /// #2770: the granted `expires`, in UNIX seconds; `None` never lapses.
     pub expiry: Option<u64>,
-    /// #2770: that registration was seen after the subscription was made. The
-    /// sweep looks for the ones where it was not.
-    pub(crate) registration_seen: bool,
+    /// #2770: when it ends because that registration was not found (UNIX seconds).
+    /// The UDR may have lost it (#2965), so the subscription does not end at once.
+    pub unregistered_expiry: Option<u64>,
+    /// #2770: this process knows whether that registration is there. The sweep
+    /// looks for the ones where it does not.
+    pub(crate) looked_up: bool,
     /// The order of creation in this process, set by the store.
     pub(crate) order: u64,
 }
@@ -549,7 +552,13 @@ pub fn sdm_grant_expiry(proposed: Option<&serde_json::Value>, now: u64) -> Resul
 impl UdmSdmSubscription {
     /// #2770: whether its expiry has passed at `now`.
     pub fn is_expired(&self, now: u64) -> bool {
-        self.expiry.is_some_and(|at| at <= now)
+        self.ends_at().is_some_and(|at| at <= now)
+    }
+
+    /// #2770: when it ends, unless something ends it before; `None`: not known.
+    pub fn ends_at(&self) -> Option<u64> {
+        let both = self.expiry.into_iter().chain(self.unregistered_expiry);
+        both.min()
     }
 
     /// Create a new SDM subscription
@@ -565,7 +574,8 @@ impl UdmSdmSubscription {
             owner: None,
             implicit: false,
             expiry: None,
-            registration_seen: false,
+            unregistered_expiry: None,
+            looked_up: false,
             order: 0,
         }
     }
@@ -588,7 +598,8 @@ impl UdmSdmSubscription {
             owner: None,
             implicit: false,
             expiry: None,
-            registration_seen: false,
+            unregistered_expiry: None,
+            looked_up: false,
             order: 0,
         }
     }
@@ -1393,15 +1404,6 @@ impl UdmContext {
         let before = sub.clone();
         change(sub);
         Some((before, sub.clone()))
-    }
-
-    /// #2770: note that the registration `sub` depends on was seen, or not.
-    pub(crate) fn sdm_subscription_note_registration(&self, id: &str, seen: bool) {
-        if let Ok(mut sdm_list) = self.sdm_subscription_list.write() {
-            if let Some(sub) = sdm_list.get_mut(id) {
-                sub.registration_seen = seen;
-            }
-        }
     }
 
     /// Provision a home network private key for SUCI deconcealment.
