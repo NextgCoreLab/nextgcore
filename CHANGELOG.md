@@ -534,6 +534,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
   moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
   `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
+- **bsfd takes 100,000 bindings of each kind** (#3011), no longer 1024 PDU session bindings and any
+  number of UE and MBS bindings. `bsf.limits` sets each limit, and `--max-sess` still sets the first.
+  A full table is answered 500 `INSUFFICIENT_RESOURCES`, not 400, and the new gauge
+  `bsf_pcf_bindings_limit` shows the limits.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

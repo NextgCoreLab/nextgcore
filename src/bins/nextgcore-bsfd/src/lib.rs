@@ -104,9 +104,9 @@ struct Args {
     #[arg(long)]
     nrf_uri: Option<String>,
 
-    /// Maximum number of sessions
-    #[arg(long, default_value = "1024")]
-    max_sess: usize,
+    /// Most PDU session bindings held; beats bsf.limits.pdu_session_bindings
+    #[arg(long)]
+    max_sess: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -153,9 +153,35 @@ struct StaleRegistrationYaml {
     check_interval: Option<u32>,
 }
 
+/// `bsf.limits` (#3011): the most bindings held of each kind.
+#[derive(Debug, Default, Deserialize)]
+struct LimitsYaml {
+    pdu_session_bindings: Option<usize>,
+    ue_bindings: Option<usize>,
+    mbs_bindings: Option<usize>,
+}
+
+/// The limits: the `--max-sess` flag, then the YAML, then the default. A limit of 0
+/// would refuse every binding, so it is an error.
+fn binding_limits(max_sess: Option<usize>, yaml: &LimitsYaml) -> Result<context::BindingLimits> {
+    let default = context::BindingLimits::default();
+    let limits = context::BindingLimits {
+        pdu_session: max_sess
+            .or(yaml.pdu_session_bindings)
+            .unwrap_or(default.pdu_session),
+        ue: yaml.ue_bindings.unwrap_or(default.ue),
+        mbs: yaml.mbs_bindings.unwrap_or(default.mbs),
+    };
+    if limits.pdu_session == 0 || limits.ue == 0 || limits.mbs == 0 {
+        anyhow::bail!("a binding limit is 0 (--max-sess, bsf.limits): {limits:?}");
+    }
+    Ok(limits)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct BsfSection {
     sbi: Option<SbiYaml>,
+    limits: Option<LimitsYaml>,
     /// #3009: the questions to a PCF whether its bindings are still valid.
     stale_registration: Option<StaleRegistrationYaml>,
 }
@@ -249,14 +275,6 @@ pub async fn run() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone())?;
 
-    // Initialize BSF context
-    bsf_context_init(args.max_sess);
-    log::info!("BSF context initialized (max_sess={})", args.max_sess);
-
-    // Load persisted bindings from database (if available) without blocking
-    // the async runtime (sync -> async Mongo).
-    context::load_persisted_bindings_async().await;
-
     // Initialize BSF state machine
     let mut bsf_sm = BsfSmContext::new();
     bsf_sm.init();
@@ -265,6 +283,7 @@ pub async fn run() -> Result<()> {
     // Parse configuration (if file exists) and seed NRF URI
     let mut nrf_uri_cfg: Option<String> = args.nrf_uri.clone();
     let mut require_oauth2 = false;
+    let mut limits_yaml = LimitsYaml::default();
     // #1312: the YAML `server[0]`, used once the command line has had its say.
     let mut yaml_sbi = nextgcore_core::sockaddr::YamlServer::default();
     if std::path::Path::new(&args.config).exists() {
@@ -280,6 +299,7 @@ pub async fn run() -> Result<()> {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
                     if let Some(bsf) = yaml.bsf {
+                        limits_yaml = bsf.limits.unwrap_or_default();
                         if let Some(secs) = bsf.stale_registration.and_then(|s| s.check_interval) {
                             stale::set_interval(secs).map_err(|e| anyhow::anyhow!(e))?;
                         }
@@ -318,6 +338,13 @@ pub async fn run() -> Result<()> {
     } else {
         log::debug!("Configuration file not found: {}", args.config);
     }
+
+    // Initialize BSF context
+    context::bsf_context_init_with(binding_limits(args.max_sess, &limits_yaml)?);
+
+    // Load persisted bindings from database (if available) without blocking
+    // the async runtime (sync -> async Mongo).
+    context::load_persisted_bindings_async().await;
 
     // Build SBI server configuration (legacy, for context)
     // #1312: bind CLI, then YAML, then loopback; advertise --sbi-advertise, then
@@ -1041,14 +1068,13 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
 
     // Add session to context
     let ctx = bsf_self();
-    let sess = if let Ok(context) = ctx.read() {
-        context.sess_add_binding(ipv4addr, ipv6prefix, mac_addr48)
-    } else {
-        None
-    };
+    let sess = ctx
+        .read()
+        .map_err(|_| context::BindingRefused::Full)
+        .and_then(|context| context.sess_add_binding(ipv4addr, ipv6prefix, mac_addr48));
 
     match sess {
-        Some(mut sess) => {
+        Ok(mut sess) => {
             sess.owner = owner;
             sess.dnn = Some(dnn.to_string());
             let sd = binding_data
@@ -1170,8 +1196,23 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
                 .with_json_body(&binding_json(&sess))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        None => send_bad_request("Failed to create PCF binding", Some("SYSTEM_FAILURE")),
+        Err(context::BindingRefused::Address) => send_bad_request(
+            "ipv4Addr, ipv6Prefix or macAddr48 does not parse",
+            Some("MANDATORY_IE_INCORRECT"),
+        ),
+        Err(context::BindingRefused::Full) => table_full("PDU session"),
     }
+}
+
+/// #3011: 500 INSUFFICIENT_RESOURCES (TS 29.500 Table 5.2.7.2-1), as for a full
+/// subscription table. The request was good, so it is not a 400.
+fn table_full(kind: &str) -> SbiResponse {
+    nextgcore_sbi::server::send_error(
+        500,
+        "Internal Server Error",
+        &format!("the BSF holds the maximum number of {kind} bindings"),
+        Some("INSUFFICIENT_RESOURCES"),
+    )
 }
 
 /// 400 when a `cleanUpCallbackUri` is not one the BSF can POST to. The value is not
@@ -2271,16 +2312,12 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
     };
 
     let ctx = bsf_self();
-    if let Ok(context) = ctx.read() {
-        context.ue_binding_add(binding.clone());
+    let stored = ctx.read().map(|c| c.ue_binding_add(binding.clone()));
+    if !matches!(stored, Ok(Ok(()))) {
+        return table_full("UE");
     }
 
-    log::info!(
-        "PCF UE Binding created (id={}, supi={:?}, gpsi={:?})",
-        binding_id,
-        supi,
-        gpsi
-    );
+    log::info!("PCF UE Binding created (id={binding_id})");
 
     // #98: the UE-binding half of the event surface. `pcfForUeInfo` rather than
     // `pcfForPduSessInfos`, because BsfEventNotification models the two binding
@@ -2730,8 +2767,9 @@ async fn handle_pcf_mbs_binding_create(request: &SbiRequest) -> SbiResponse {
         management_features: consumer_feat & BSF_SUPPORTED_FEATURES,
     };
 
-    if let Ok(g) = ctx.read() {
-        g.mbs_binding_add(binding.clone());
+    let stored = ctx.read().map(|g| g.mbs_binding_add(binding.clone()));
+    if !matches!(stored, Ok(Ok(()))) {
+        return table_full("MBS session");
     }
 
     log::info!(
@@ -3301,7 +3339,7 @@ mod tests {
         assert_eq!(args.sbi_addr, None);
         assert_eq!(args.sbi_port, None);
         assert!(!args.tls);
-        assert_eq!(args.max_sess, 1024);
+        assert_eq!(args.max_sess, None);
     }
 
     #[test]
@@ -3323,7 +3361,7 @@ mod tests {
         assert_eq!(args.log_level.as_deref(), Some("debug"));
         assert_eq!(args.sbi_addr.as_deref(), Some("0.0.0.0"));
         assert_eq!(args.sbi_port, Some(8080));
-        assert_eq!(args.max_sess, 2048);
+        assert_eq!(args.max_sess, Some(2048));
     }
 
     #[test]
@@ -5382,6 +5420,34 @@ mod tests {
             Some(B)
         );
         let _ = guard.sess_remove(b.id);
+    }
+
+    /// #3011: the limit comes from the flag, then the YAML, then the default, and 0 is
+    /// refused. The answer of a full table is a 500 and not the 400 of a bad request.
+    #[test]
+    fn the_binding_limits_come_from_the_flag_then_the_file_3011() {
+        let yaml: BsfYaml = serde_yaml::from_str(
+            "bsf:\n  limits:\n    pdu_session_bindings: 500\n    mbs_bindings: 7\n",
+        )
+        .expect("parses");
+        let file = yaml.bsf.and_then(|b| b.limits).expect("limits");
+        let default = context::DEFAULT_MAX_BINDINGS;
+        let of = |flag, yaml: &LimitsYaml| {
+            let l = binding_limits(flag, yaml).expect("valid");
+            (l.pdu_session, l.ue, l.mbs)
+        };
+        assert_eq!(
+            of(None, &LimitsYaml::default()),
+            (default, default, default)
+        );
+        assert_eq!(of(None, &file), (500, default, 7));
+        assert_eq!(of(Some(9), &file), (9, default, 7));
+        assert!(binding_limits(Some(0), &file).is_err());
+
+        let full = table_full("UE");
+        assert_eq!(full.status, 500);
+        let body = full.http.content.unwrap_or_default();
+        assert!(body.contains("INSUFFICIENT_RESOURCES"), "{body}");
     }
 
     /// #3010: DELETE and PATCH with a binding id this BSF did not give answer 404

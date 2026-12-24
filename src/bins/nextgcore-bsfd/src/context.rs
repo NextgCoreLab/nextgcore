@@ -779,6 +779,38 @@ impl BsfSubscription {
     }
 }
 
+/// The most bindings held of each kind unless configured (#3011). Above the 65,534 UE
+/// addresses of a /16 pool.
+pub const DEFAULT_MAX_BINDINGS: usize = 100_000;
+
+/// The most bindings held, by kind. A create past one is refused with 500
+/// INSUFFICIENT_RESOURCES (TS 29.500 Table 5.2.7.2-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingLimits {
+    pub pdu_session: usize,
+    pub ue: usize,
+    pub mbs: usize,
+}
+
+impl Default for BindingLimits {
+    fn default() -> Self {
+        Self {
+            pdu_session: DEFAULT_MAX_BINDINGS,
+            ue: DEFAULT_MAX_BINDINGS,
+            mbs: DEFAULT_MAX_BINDINGS,
+        }
+    }
+}
+
+/// Why a binding was not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingRefused {
+    /// No UE address, or one that does not parse.
+    Address,
+    /// The table is full.
+    Full,
+}
+
 pub struct BsfContext {
     /// IPv4 address -> session ID hash
     ipv4addr_hash: RwLock<HashMap<u32, u64>>,
@@ -792,8 +824,8 @@ pub struct BsfContext {
     sess_list: RwLock<HashMap<u64, BsfSess>>,
     /// Next session ID
     next_sess_id: AtomicUsize,
-    /// Maximum number of sessions (pool size)
-    max_num_of_sess: usize,
+    /// The most bindings held of each kind
+    limits: BindingLimits,
     /// Context initialized flag
     initialized: AtomicBool,
     /// UE policy bindings (pcf-ue-bindings, keyed by binding_id, bsfd-11)
@@ -938,7 +970,7 @@ impl BsfContext {
             binding_id_hash: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             next_sess_id: AtomicUsize::new(1),
-            max_num_of_sess: 0,
+            limits: BindingLimits::default(),
             initialized: AtomicBool::new(false),
             ue_binding_list: RwLock::new(HashMap::new()),
             mbs_binding_list: RwLock::new(HashMap::new()),
@@ -947,13 +979,28 @@ impl BsfContext {
         }
     }
 
+    /// Initialize with room for `max_sess` PDU session bindings and the default for
+    /// the other kinds.
     pub fn init(&mut self, max_sess: usize) {
+        self.init_with(BindingLimits {
+            pdu_session: max_sess,
+            ..Default::default()
+        });
+    }
+
+    /// Initialize with these limits.
+    pub fn init_with(&mut self, limits: BindingLimits) {
         if self.initialized.load(Ordering::SeqCst) {
             return;
         }
-        self.max_num_of_sess = max_sess;
+        self.limits = limits;
         self.initialized.store(true, Ordering::SeqCst);
-        log::info!("BSF context initialized with max {max_sess} sessions");
+        log::info!("BSF context initialized with {limits:?}");
+    }
+
+    /// The most bindings held of each kind.
+    pub fn limits(&self) -> BindingLimits {
+        self.limits
     }
 
     pub fn fini(&mut self) {
@@ -975,7 +1022,7 @@ impl BsfContext {
         &self,
         ipv4addr_string: Option<&str>,
         ipv6prefix_string: Option<&str>,
-    ) -> Option<BsfSess> {
+    ) -> Result<BsfSess, BindingRefused> {
         self.sess_add_binding(ipv4addr_string, ipv6prefix_string, None)
     }
 
@@ -988,20 +1035,20 @@ impl BsfContext {
         ipv4addr_string: Option<&str>,
         ipv6prefix_string: Option<&str>,
         mac_addr48: Option<&str>,
-    ) -> Option<BsfSess> {
+    ) -> Result<BsfSess, BindingRefused> {
         if ipv4addr_string.is_none() && ipv6prefix_string.is_none() && mac_addr48.is_none() {
             log::error!("At least one of IPv4 address, IPv6 prefix, or MAC address is required");
-            return None;
+            return Err(BindingRefused::Address);
         }
 
-        let mut sess_list = self.sess_list.write().ok()?;
+        let mut sess_list = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
 
-        if sess_list.len() >= self.max_num_of_sess {
+        if sess_list.len() >= self.limits.pdu_session {
             log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
+                "PDU session binding refused: {} are already held",
+                self.limits.pdu_session
             );
-            return None;
+            return Err(BindingRefused::Full);
         }
 
         let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
@@ -1014,7 +1061,7 @@ impl BsfContext {
             || ipv6prefix_string.is_some_and(|v| !sess.set_ipv6prefix(v))
             || mac_addr48.is_some_and(|v| !sess.set_mac_addr48(v))
         {
-            return None;
+            return Err(BindingRefused::Address);
         }
         self.index_sess(&sess);
 
@@ -1023,7 +1070,7 @@ impl BsfContext {
             "BSF session added (id={id}, ipv4={ipv4addr_string:?}, ipv6={ipv6prefix_string:?}, mac={mac_addr48:?})"
         );
 
-        Some(sess)
+        Ok(sess)
     }
 
     /// Point the lookup indexes at `sess`. Called with `sess_list` locked, which
@@ -1424,10 +1471,10 @@ impl BsfContext {
     /// Get session load percentage
     pub fn get_sess_load(&self) -> i32 {
         let sess_count = self.sess_list.read().map(|l| l.len()).unwrap_or(0);
-        if self.max_num_of_sess == 0 {
+        if self.limits.pdu_session == 0 {
             return 0;
         }
-        ((sess_count * 100) / self.max_num_of_sess) as i32
+        ((sess_count * 100) / self.limits.pdu_session) as i32
     }
 
     /// Get session count
@@ -1467,10 +1514,18 @@ impl BsfContext {
     // bsfd-11: pcf-ue-bindings CRUD
     // ------------------------------------------------------------------
 
-    pub fn ue_binding_add(&self, binding: PcfUeBinding) {
-        if let Ok(mut list) = self.ue_binding_list.write() {
-            list.insert(binding.binding_id.clone(), binding);
+    /// Store a new binding; `Err` when the table is full (#3011).
+    pub fn ue_binding_add(&self, binding: PcfUeBinding) -> Result<(), BindingRefused> {
+        let mut list = self
+            .ue_binding_list
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if list.len() >= self.limits.ue {
+            log::error!("UE binding refused: {} are already held", self.limits.ue);
+            return Err(BindingRefused::Full);
         }
+        list.insert(binding.binding_id.clone(), binding);
+        Ok(())
     }
 
     pub fn ue_binding_find_by_id(&self, id: &str) -> Option<PcfUeBinding> {
@@ -1533,10 +1588,18 @@ impl BsfContext {
     // bsfd-12: pcf-mbs-bindings CRUD
     // ------------------------------------------------------------------
 
-    pub fn mbs_binding_add(&self, binding: PcfMbsBinding) {
-        if let Ok(mut list) = self.mbs_binding_list.write() {
-            list.insert(binding.binding_id.clone(), binding);
+    /// Store a new binding; `Err` when the table is full (#3011).
+    pub fn mbs_binding_add(&self, binding: PcfMbsBinding) -> Result<(), BindingRefused> {
+        let mut list = self
+            .mbs_binding_list
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if list.len() >= self.limits.mbs {
+            log::error!("MBS binding refused: {} are already held", self.limits.mbs);
+            return Err(BindingRefused::Full);
         }
+        list.insert(binding.binding_id.clone(), binding);
+        Ok(())
     }
 
     pub fn mbs_binding_find_by_id(&self, id: &str) -> Option<PcfMbsBinding> {
@@ -1943,6 +2006,14 @@ pub fn bsf_self() -> Arc<RwLock<BsfContext>> {
         .clone()
 }
 
+/// Initialize the global BSF context with these limits (#3011).
+pub fn bsf_context_init_with(limits: BindingLimits) {
+    let ctx = bsf_self();
+    if let Ok(mut context) = ctx.write() {
+        context.init_with(limits);
+    };
+}
+
 /// Initialize the global BSF context
 pub fn bsf_context_init(max_sess: usize) {
     let ctx = bsf_self();
@@ -2261,13 +2332,69 @@ mod tests {
         let held = ctx
             .sess_add_by_ip_address(Some("10.30.10.3"), None)
             .unwrap();
-        assert!(ctx
-            .sess_add_by_ip_address(Some("10.30.10.3"), Some("not-a-prefix"))
-            .is_none());
+        assert_eq!(
+            ctx.sess_add_by_ip_address(Some("10.30.10.3"), Some("not-a-prefix"))
+                .err(),
+            Some(BindingRefused::Address)
+        );
         assert_eq!(
             ctx.sess_find_by_ipv4addr("10.30.10.3").map(|s| s.id),
             Some(held.id)
         );
+    }
+
+    /// #3011: each table refuses a create at its own limit, says that it is full, and
+    /// takes one again after a removal.
+    #[test]
+    fn each_table_has_its_own_limit_3011() {
+        let mut ctx = BsfContext::new();
+        assert_eq!(ctx.limits(), BindingLimits::default());
+        ctx.init_with(BindingLimits {
+            pdu_session: 2,
+            ue: 1,
+            mbs: 1,
+        });
+        let add = |n: u8| ctx.sess_add_by_ip_address(Some(&format!("10.30.11.{n}")), None);
+        let first = add(1).unwrap();
+        add(2).unwrap();
+        assert_eq!(ctx.get_sess_load(), 100);
+        assert_eq!(add(3).err(), Some(BindingRefused::Full));
+        assert_eq!(ctx.sess_count(), 2);
+        ctx.sess_remove(first.id);
+        assert!(add(3).is_ok());
+
+        let ue = |id: &str| PcfUeBinding {
+            binding_id: id.to_string(),
+            supi: None,
+            gpsi: None,
+            pcf_fqdn: None,
+            pcf_ip: Vec::new(),
+            pcf_id: None,
+            pcf_set_id: None,
+            bind_level: None,
+            recovery_time: None,
+            management_features: 0,
+            owner: None,
+        };
+        assert!(ctx.ue_binding_add(ue("a")).is_ok());
+        assert_eq!(ctx.ue_binding_add(ue("b")), Err(BindingRefused::Full));
+        assert_eq!(ctx.ue_binding_count(), 1);
+
+        let mbs = |id: &str| PcfMbsBinding {
+            binding_id: id.to_string(),
+            mbs_session_id: serde_json::json!({ "ssm": id }),
+            pcf_fqdn: None,
+            pcf_ip: Vec::new(),
+            pcf_id: None,
+            pcf_set_id: None,
+            bind_level: None,
+            recovery_time: None,
+            management_features: 0,
+            owner: None,
+        };
+        assert!(ctx.mbs_binding_add(mbs("a")).is_ok());
+        assert_eq!(ctx.mbs_binding_add(mbs("b")), Err(BindingRefused::Full));
+        assert!(ctx.mbs_binding_find_by_id("b").is_none());
     }
 
     #[test]
@@ -2279,7 +2406,8 @@ mod tests {
 
         // Add 10 sessions
         for i in 0..10 {
-            ctx.sess_add_by_ip_address(Some(&format!("192.168.1.{i}")), None);
+            ctx.sess_add_by_ip_address(Some(&format!("192.168.1.{i}")), None)
+                .unwrap();
         }
 
         assert_eq!(ctx.get_sess_load(), 10); // 10/100 = 10%
@@ -2475,7 +2603,10 @@ mod tests {
         assert!(ctx.sess_find_by_mac("00-1b-44-11-3a-b7").is_none());
 
         // No address at all is rejected.
-        assert!(ctx.sess_add_binding(None, None, None).is_none());
+        assert_eq!(
+            ctx.sess_add_binding(None, None, None).err(),
+            Some(BindingRefused::Address)
+        );
     }
 
     #[test]
@@ -2867,7 +2998,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.ue_binding_add(b.clone());
+        ctx.ue_binding_add(b.clone()).unwrap();
 
         // Find by ID.
         assert!(ctx.ue_binding_find_by_id("ue-1").is_some());
@@ -2929,7 +3060,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.mbs_binding_add(b1.clone());
+        ctx.mbs_binding_add(b1.clone()).unwrap();
 
         // Find by id.
         assert!(ctx.mbs_binding_find_by_id("mbs-1").is_some());
@@ -2951,7 +3082,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.mbs_binding_add(b2);
+        ctx.mbs_binding_add(b2).unwrap();
         assert_eq!(ctx.mbs_binding_find_by_mbs_session_id(&id_abc).len(), 2);
 
         // Remove one; only one left.
