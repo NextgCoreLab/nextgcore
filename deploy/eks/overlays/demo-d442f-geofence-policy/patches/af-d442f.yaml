@@ -1,0 +1,50 @@
+# The D442F AF (nextgsim#798): D442A's AF Job (af.yaml), its command unchanged but
+# for the geofence flags, which go on when D442F_AF_GEOFENCE is not empty
+# (ConfigMap d442f-af-env, read when the pod starts):
+#   --geofence-pcf         pcfd's Npcf_PolicyAuthorization;
+#   --geofence-ue-ipv4     a file, read at each create: the UE of the flight
+#                          starts after this AF, and scenario.sh writes its address;
+#   --geofence-origin      the tracking origin of senf.yaml;
+#   --geofence-af-app-id   pcf.yaml's pcf.geofence_policy.af_app_id;
+#   --geofence-hold-s      how long the AF waits for a lost drone before it lifts
+#                          the restriction. This fails open.
+# test-scenario.sh holds the command to D442A's with only that addition, and the
+# origin and the afAppId to the configs they name.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: af
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: af
+          args:
+            - |
+              /usr/local/bin/nf-binary \
+                --senf http://senf.nextg-system.svc.cluster.local:7820 \
+                --af-id d442a-af \
+                --notify-bind 0.0.0.0:8090 \
+                --notify-base http://af.nextg-system.svc.cluster.local:8090 \
+                --target-area @/etc/d442a/target-area.json \
+                --event-area @/etc/d442a/no-fly-area.json \
+                --period-ms 1000 --window-s 240 \
+                --truth /truth/truth.jsonl --out-dir /out --wait-s 60 \
+                ${D442F_AF_GEOFENCE:+--geofence-pcf http://pcf.nextg-system.svc.cluster.local:7777 --geofence-ue-ipv4 @/truth/ue-ipv4 --geofence-origin 37.5665,126.978 --geofence-af-app-id d442f-no-fly --geofence-hold-s 10}
+              rc=$?
+              echo "${rc}" > /out/exit
+              echo "AF: probe exited ${rc}; holding /out for scenario.sh"
+              i=0
+              while [ ! -e /out/.collected ] && [ "${i}" -lt "${D442A_AF_HOLD_S}" ]; do
+                sleep 1
+                i=$((i + 1))
+              done
+              exit "${rc}"
+          env:
+            - name: D442F_AF_GEOFENCE
+              valueFrom:
+                configMapKeyRef:
+                  name: d442f-af-env
+                  key: geofence
+                  optional: true

@@ -1,0 +1,16 @@
+# amf, gnb, gnb-east, pcf, senf, smf and ue on the upf pod's node (nextgsim#798;
+# clock-upf.yaml says why). Each stays Pending until upf is placed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: follow
+spec:
+  template:
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  nextg-demo/clock-anchor: d442f
+              topologyKey: kubernetes.io/hostname

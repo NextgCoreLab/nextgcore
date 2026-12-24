@@ -471,6 +471,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` (or
   `UPF_MAX_SESSIONS`) ceiling. With the block off, the heartbeat is the `compute-aware-upf` one,
   byte for byte.
+- **D442F, a geofence breach lowers the drone's rate: the Kubernetes overlay** (part of
+  NextgCoreLab/nextgsim#798). `deploy/eks/overlays/demo-d442f-geofence-policy/` runs D442A's flight
+  with pcfd's geofence policy and the AF's geofence flags, the same on EKS, kind and OpenShift: the
+  uplink of the drone falls to 1 Mbps inside the no-fly area and recovers after it. `k8s/demo-check.sh
+  d442f-geofence-policy restrict|observe|off` runs an arm; `DEMO_VARIANT` adds `track-lost`,
+  `pcf-restart`, `policy-off`, `invalid`, and the revert arms `revert-cap` and `revert-restore`. The
+  verdict is nextgsim's `d442f_score.py`. Self-tested in CI without a cluster.
 - **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
   distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
   needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
