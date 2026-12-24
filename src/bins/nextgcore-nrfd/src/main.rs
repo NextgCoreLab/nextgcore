@@ -6,6 +6,8 @@
 //! - NF status notifications
 //! - Subscription management
 
+mod retrieve_key;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_nrfd::nnrf_handler::{
@@ -2526,6 +2528,15 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
     // - /nnrf-nfm/v1/subscriptions/{subscriptionId}
     // - /nnrf-disc/v1/nf-instances
 
+    // The access token service has no version segment either (TS 29.510 §5.4.2).
+    if let ["oauth2", operation @ ("token" | "retrieve-key")] = parts[..] {
+        return match (operation, method) {
+            ("token", "POST") => serve_access_token(&request).await,
+            ("retrieve-key", "POST") => retrieve_key::handle_retrieve_key(&request),
+            _ => send_method_not_allowed(method, uri),
+        };
+    }
+
     if parts.len() < 3 {
         return send_not_found("Invalid path", None);
     }
@@ -2543,7 +2554,6 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
             Some(NrfOperation::Deregister)
         }
         ("nnrf-nfm", "subscriptions", "POST") => Some(NrfOperation::Subscribe),
-        ("nnrf-oauth2", "access-token", "POST") => Some(NrfOperation::AccessToken),
         _ => None,
     };
     let discovery = (service, resource, method) == ("nnrf-disc", "nf-instances", "GET");
@@ -2599,8 +2609,9 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
 
         // OAuth2 Access Token Service (nnrf-oauth2)
         ("nnrf-oauth2", "access-token", "POST") => {
-            // Access Token Request: POST /nnrf-oauth2/v1/access-token
-            handle_access_token_request(&request).await
+            // Access Token Request at the URI this NRF had before the standard
+            // `/oauth2/token`: the same endpoint, for the clients that still use it.
+            serve_access_token(&request).await
         }
         // JWKS: GET /nnrf-oauth2/v1/jwks — publishes the ES256 public key so
         // consumers can verify access tokens (no shared secret needed).
@@ -3466,8 +3477,8 @@ fn handle_bootstrapping(request: &SbiRequest) -> SbiResponse {
             "manage": { "href": format!("{api_root}/nnrf-nfm/v1/nf-instances") },
             "subscribe": { "href": format!("{api_root}/nnrf-nfm/v1/subscriptions") },
             "discover": { "href": format!("{api_root}/nnrf-disc/v1/nf-instances") },
-            "authorize": { "href": format!("{api_root}/nnrf-oauth2/v1/access-token") },
-            "retrieve-key": { "href": format!("{api_root}/nnrf-oauth2/v1/jwks") },
+            "authorize": { "href": format!("{api_root}/oauth2/token") },
+            "retrieve-key": { "href": format!("{api_root}/oauth2/retrieve-key") },
         },
         // Keyed by NRF service name per §6.1.6.3.11. Reports the posture this
         // NRF actually enforces (`require_oauth2_server`), so the answer cannot
@@ -6128,6 +6139,14 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
     }
 }
 
+/// The token endpoint, at either of its URIs, with its outcome counted.
+async fn serve_access_token(request: &SbiRequest) -> SbiResponse {
+    use nextgcore_nrfd::metrics::{observe, NrfOperation};
+    let response = handle_access_token_request(request).await;
+    observe(NrfOperation::AccessToken, response.status);
+    response
+}
+
 async fn handle_access_token_request(request: &SbiRequest) -> SbiResponse {
     handle_access_token_request_with_policy(request, nrf_policy()).await
 }
@@ -6831,6 +6850,9 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
 
 #[cfg(test)]
 mod profile_limit_tests;
+
+#[cfg(test)]
+mod standard_oauth2_uri_tests;
 
 #[cfg(test)]
 mod subscription_validity_tests;
@@ -13730,7 +13752,11 @@ mod tests {
         );
         assert_eq!(
             body["_links"]["authorize"]["href"],
-            format!("{api_root}/nnrf-oauth2/v1/access-token")
+            format!("{api_root}/oauth2/token")
+        );
+        assert_eq!(
+            body["_links"]["retrieve-key"]["href"],
+            format!("{api_root}/oauth2/retrieve-key")
         );
 
         // oauth2Required must report the posture actually enforced, keyed by NRF
