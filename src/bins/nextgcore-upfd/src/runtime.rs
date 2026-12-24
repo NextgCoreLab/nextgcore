@@ -42,10 +42,78 @@ pub struct RuntimeOptions {
 /// The tasks [`start`] spawned that [`Runtime::abort`] stops (the optional
 /// measurement tasks end with `shutdown`, as they always did).
 pub struct Runtime {
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    handles: Vec<tokio::task::AbortHandle>,
+    shutdown: Arc<AtomicBool>,
+    ended_tx: tokio::sync::mpsc::UnboundedSender<TaskEnded>,
+    ended_rx: tokio::sync::mpsc::UnboundedReceiver<TaskEnded>,
 }
 
+/// #3142: a task the UPF cannot serve without has ended with no shutdown requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskEnded {
+    pub task: &'static str,
+    pub reason: String,
+}
+
+impl std::fmt::Display for TaskEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the {} task ended: {}", self.task, self.reason)
+    }
+}
+
+impl std::error::Error for TaskEnded {}
+
 impl Runtime {
+    /// A runtime with no task yet; its tasks may end once `shutdown` is set.
+    pub fn new(shutdown: Arc<AtomicBool>) -> Self {
+        let (ended_tx, ended_rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            handles: Vec::new(),
+            shutdown,
+            ended_tx,
+            ended_rx,
+        }
+    }
+
+    /// Spawn `work` as the task `task`, which runs until the shutdown: when it ends
+    /// before, by itself, with an error or a panic, [`Self::task_ended`] tells (#3142).
+    pub fn spawn_watched<E: std::fmt::Display + Send + 'static>(
+        &mut self,
+        task: &'static str,
+        work: impl std::future::Future<Output = Result<(), E>> + Send + 'static,
+    ) {
+        let handle = tokio::spawn(work);
+        self.handles.push(handle.abort_handle());
+        let shutdown = self.shutdown.clone();
+        let ended = self.ended_tx.clone();
+        tokio::spawn(async move {
+            let reason = match handle.await {
+                Ok(Ok(())) => "it returned".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Err(e) if e.is_cancelled() => return, // `abort`
+                Err(e) => match e.into_panic().downcast::<String>() {
+                    Ok(message) => format!("panic: {message}"),
+                    Err(other) => format!(
+                        "panic: {}",
+                        other.downcast_ref::<&str>().unwrap_or(&"no message")
+                    ),
+                },
+            };
+            if !shutdown.load(Ordering::SeqCst) {
+                let _ = ended.send(TaskEnded { task, reason });
+            }
+        });
+    }
+
+    /// Waits until a watched task has ended without a requested shutdown.
+    pub async fn task_ended(&mut self) -> TaskEnded {
+        match self.ended_rx.recv().await {
+            Some(ended) => ended,
+            // Not reached: `self` holds a sender.
+            None => std::future::pending().await,
+        }
+    }
+
     /// Stop the tasks.
     pub fn abort(&self) {
         for h in &self.handles {
@@ -63,6 +131,7 @@ pub fn start(
     shutdown: Arc<AtomicBool>,
     opts: RuntimeOptions,
 ) -> Runtime {
+    let mut runtime = Runtime::new(shutdown.clone());
     // #2742, #985: a local F-TEID the UPF chooses carries the address of the GTP-U
     // socket, as the data plane has it, so uplink arrives where it is read.
     pfcp_server.set_n3_ipv4(Some(*data_plane.local_gtpu_addr.read().unwrap()));
@@ -79,7 +148,7 @@ pub fn start(
     let (report_tx, mut report_rx) = tokio::sync::mpsc::channel::<data_plane::UpfReportEvent>(100);
     data_plane.set_report_channel(report_tx);
     let pfcp_for_reports = pfcp_server.clone();
-    let report_handle = tokio::spawn(async move {
+    runtime.spawn_watched("report", async move {
         while let Some(event) = report_rx.recv().await {
             match event {
                 data_plane::UpfReportEvent::DownlinkDataReport {
@@ -158,6 +227,7 @@ pub fn start(
                 }
             }
         }
+        Ok::<(), std::io::Error>(())
     });
 
     // UPF-initiated PFCP heartbeats toward the associated CP function
@@ -217,34 +287,28 @@ pub fn start(
         });
     }
 
-    let data_plane_handle = match opts.n6 {
-        N6::Disabled => None,
-        n6 => {
-            log::info!("Starting data plane task...");
-            let dp_clone = data_plane.clone();
-            Some(tokio::spawn(async move {
-                log::info!("Data plane task spawned, calling run()");
-                let result = match n6 {
-                    N6::Fd(fd) => dp_clone.run_on(fd).await,
-                    _ => dp_clone.run().await,
-                };
-                if let Err(e) = result {
-                    log::error!("Data plane error: {e}");
-                }
-                log::info!("Data plane task finished");
-            }))
-        }
-    };
+    if opts.n6 != N6::Disabled {
+        log::info!("Starting data plane task...");
+        let dp_clone = data_plane.clone();
+        runtime.spawn_watched("data plane", async move {
+            log::info!("Data plane task spawned, calling run()");
+            let result = match opts.n6 {
+                N6::Fd(fd) => dp_clone.run_on(fd).await,
+                _ => dp_clone.run().await,
+            };
+            log::info!("Data plane task finished");
+            result
+        });
+    }
 
     // Run PFCP server
     log::info!("Starting PFCP server task...");
     let pfcp_server_clone = pfcp_server.clone();
-    let pfcp_server_handle = tokio::spawn(async move {
+    runtime.spawn_watched("PFCP server", async move {
         log::info!("PFCP server task spawned");
-        if let Err(e) = pfcp_server_clone.run().await {
-            log::error!("PFCP server error: {e}");
-        }
+        let result = pfcp_server_clone.run().await;
         log::info!("PFCP server task finished");
+        result
     });
 
     // Run PFCP session event handler (connects PFCP to data plane)
@@ -252,7 +316,7 @@ pub fn start(
     let dp_for_pfcp = data_plane.clone();
     let shutdown_events = shutdown.clone();
     let mut pfcp_session_rx = pfcp_session_rx;
-    let pfcp_event_handle = tokio::spawn(async move {
+    runtime.spawn_watched("PFCP session event", async move {
         log::info!("PFCP session event handler started");
         while let Some(event) = pfcp_session_rx.recv().await {
             if shutdown_events.load(Ordering::SeqCst) {
@@ -270,6 +334,7 @@ pub fn start(
             events_applied.mark_applied();
         }
         log::info!("PFCP session event handler finished");
+        Ok::<(), std::io::Error>(())
     });
 
     // Run URR threshold check task (periodic usage report generation)
@@ -277,7 +342,7 @@ pub fn start(
     let dp_for_urr = data_plane.clone();
     let pfcp_for_urr = pfcp_server.clone();
     let shutdown_urr = shutdown.clone();
-    let urr_check_handle = tokio::spawn(async move {
+    runtime.spawn_watched("URR check", async move {
         // #772: every second, so a periodic report goes out within 1 s of its period
         // boundary (it was up to 10 s, and the old reset-anchored check added that
         // lateness to every following period). Detection is a read of atomics and one
@@ -299,18 +364,45 @@ pub fn start(
                 }
             }
         }
+        Ok::<(), std::io::Error>(())
     });
 
-    // Main async event loop (control plane)
+    runtime
+        .handles
+        .extend([heartbeat_handle, path_mgmt_handle].map(|h| h.abort_handle()));
+    runtime
+}
 
-    let mut handles = vec![
-        pfcp_server_handle,
-        pfcp_event_handle,
-        urr_check_handle,
-        report_handle,
-        heartbeat_handle,
-        path_mgmt_handle,
-    ];
-    handles.extend(data_plane_handle);
-    Runtime { handles }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **#3142.** The data plane task that [`start`] spawns is watched: without a
+    /// GTP-U socket its `run_on` returns an error, and `task_ended` tells it.
+    #[tokio::test]
+    async fn an_ended_data_plane_is_told_3142() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let server = PfcpServer::new(addr, shutdown.clone(), tx).await.unwrap();
+        let mut runtime = start(
+            Arc::new(server),
+            Arc::new(DataPlane::new(shutdown.clone())),
+            rx,
+            shutdown.clone(),
+            RuntimeOptions {
+                n6: N6::Fd(-1),
+                path_qos_probe_interval: None,
+                qos_flow_monitoring: None,
+                n6_delay_probe_interval: None,
+            },
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), runtime.task_ended())
+            .await
+            .expect("told at once");
+        assert_eq!(ended.task, "data plane");
+        assert!(ended.reason.contains("GTP-U socket"), "{ended}");
+        shutdown.store(true, Ordering::SeqCst);
+        runtime.abort();
+    }
 }

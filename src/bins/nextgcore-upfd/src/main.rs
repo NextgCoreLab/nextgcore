@@ -687,7 +687,7 @@ async fn main() -> Result<()> {
 
     // #2208: the UPF's tasks, started by the library so an in-process test runs the
     // same ones.
-    let runtime = runtime::start(
+    let mut runtime = runtime::start(
         pfcp_server.clone(),
         data_plane.clone(),
         pfcp_session_rx,
@@ -715,7 +715,11 @@ async fn main() -> Result<()> {
         },
     );
 
-    run_async_event_loop(&mut upf_sm, &mut pfcp_ctx, shutdown.clone()).await?;
+    // #3142: `Err` when a task the UPF cannot serve without has ended: the UPF then
+    // shuts down in the same order, and exits with a failure for its supervisor.
+    let served =
+        run_async_event_loop(&mut upf_sm, &mut pfcp_ctx, shutdown.clone(), &mut runtime).await;
+    shutdown.store(true, Ordering::SeqCst);
 
     // Stop all tasks, the data plane among them
     runtime.abort();
@@ -750,7 +754,7 @@ async fn main() -> Result<()> {
     log::info!("UPF context finalized");
 
     log::info!("NextGCore UPF stopped");
-    Ok(())
+    served
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +899,7 @@ async fn run_async_event_loop(
     upf_sm: &mut UpfSmContext,
     pfcp_ctx: &mut PfcpPathContext,
     shutdown: Arc<AtomicBool>,
+    runtime: &mut runtime::Runtime,
 ) -> Result<()> {
     log::debug!("Entering async event loop");
 
@@ -904,6 +909,11 @@ async fn run_async_event_loop(
 
     loop {
         tokio::select! {
+            ended = runtime.task_ended() => {
+                log::error!("{ended}; the UPF shuts down");
+                return Err(ended.into());
+            }
+
             // Periodic heartbeat and transaction maintenance
             _ = heartbeat_interval.tick() => {
                 if shutdown.load(Ordering::SeqCst) || SHUTDOWN.load(Ordering::SeqCst) {
@@ -983,6 +993,54 @@ async fn update_session_stats() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the main loop over one watched task `work`, with the shutdown requested
+    /// or not.
+    async fn main_loop_over_3142(
+        shutdown: bool,
+        work: impl std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+    ) -> Result<()> {
+        let shutdown = Arc::new(AtomicBool::new(shutdown));
+        let mut runtime = runtime::Runtime::new(shutdown.clone());
+        runtime.spawn_watched("data plane", work);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_async_event_loop(
+                &mut UpfSmContext::new(),
+                &mut PfcpPathContext::new(),
+                shutdown,
+                &mut runtime,
+            ),
+        )
+        .await
+        .expect("the main loop ends")
+    }
+
+    /// **#3142.** A data plane task that returns an error, or panics, ends the main
+    /// loop with an error, which `main` returns after the ordered shutdown. Before,
+    /// the UPF went on answering PFCP and forwarded nothing.
+    #[tokio::test]
+    async fn an_ended_task_ends_the_main_loop_3142() {
+        let failed = main_loop_over_3142(false, async { Err(std::io::Error::other("no TUN")) });
+        let e = failed.await.unwrap_err().to_string();
+        assert_eq!(e, "the data plane task ended: no TUN");
+        let e = main_loop_over_3142(false, async { panic!("bad packet") })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "the data plane task ended: panic: bad packet");
+        let e = main_loop_over_3142(false, async { Ok(()) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "the data plane task ended: it returned");
+    }
+
+    /// **#3142.** A requested shutdown, on which the tasks end, is still no error.
+    #[tokio::test]
+    async fn a_requested_shutdown_is_no_error_3142() {
+        assert!(main_loop_over_3142(true, async { Ok(()) }).await.is_ok());
+    }
 
     #[test]
     fn test_args_default() {

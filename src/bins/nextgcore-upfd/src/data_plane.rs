@@ -4840,7 +4840,7 @@ impl DataPlane {
         let ul_tx_clone = ul_tx.clone();
         let shutdown_ul = shutdown.clone();
 
-        let gtpu_recv_task = tokio::spawn(async move {
+        let mut gtpu_recv_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET_SIZE];
             log::info!("GTP-U receive task started");
             loop {
@@ -4865,7 +4865,7 @@ impl DataPlane {
         });
 
         // #918: the IPv6 GTP-U socket feeds the same uplink queue.
-        let gtpu6_recv_task = self.gtpu_socket6.clone().map(|sock6| {
+        let mut gtpu6_recv_task = self.gtpu_socket6.clone().map(|sock6| {
             let ul_tx6 = ul_tx.clone();
             let shutdown6 = shutdown.clone();
             tokio::spawn(async move {
@@ -4891,7 +4891,7 @@ impl DataPlane {
         let shutdown_dl = shutdown.clone();
         let dl_tx_clone = dl_tx.clone();
 
-        let tun_read_task = tokio::spawn(async move {
+        let mut tun_read_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET_SIZE];
             loop {
                 if shutdown_dl.load(Ordering::Relaxed) {
@@ -4929,12 +4929,19 @@ impl DataPlane {
         );
         stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
+        // #3142: a receive task that ends while the UPF runs ends the forwarding in its
+        // direction, so it ends this function with an error.
+        let ended = loop {
             if shutdown_proc_ul.load(Ordering::Relaxed) {
-                break;
+                break None;
             }
 
             tokio::select! {
+                r = &mut gtpu_recv_task => break Some(("GTP-U receive", r)),
+                r = async { gtpu6_recv_task.as_mut().expect("the branch's condition").await },
+                    if gtpu6_recv_task.is_some() => break Some(("IPv6 GTP-U receive", r)),
+                r = &mut tun_read_task => break Some(("TUN read", r)),
+
                 // Handle uplink packets from GTP-U
                 Some((pkt, from)) = ul_rx.recv() => {
                     self.handle_uplink_packet(&pkt, from, tun_fd).await;
@@ -4950,7 +4957,7 @@ impl DataPlane {
                     log::info!("Data plane stats: {}", stats.summary());
                 }
             }
-        }
+        };
 
         // Cleanup
         gtpu_recv_task.abort();
@@ -4959,7 +4966,13 @@ impl DataPlane {
         }
         tun_read_task.abort();
 
-        Ok(())
+        match ended {
+            Some((task, result)) if !shutdown_proc_ul.load(Ordering::Relaxed) => {
+                let why = result.map_or_else(|e| e.to_string(), |()| "it returned".into());
+                Err(io::Error::other(format!("the {task} task ended: {why}")))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// #2744: a peer has no context for a TEID this UPF sends to (TS 29.281 §7.3.1).
