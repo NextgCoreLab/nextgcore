@@ -365,6 +365,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
   never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
   a cluster.
+- **D447A's scenario deletes the NetworkPolicy it applies** (#2632). It cut the BSF's egress and
+  left the policy behind, so in an OpenShift project, which outlives the run, every later deploy had
+  a BSF without egress. The policy now goes on every exit; a run fails if it cannot be deleted, or if
+  an earlier one left it.
 - **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
   (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
   run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and
