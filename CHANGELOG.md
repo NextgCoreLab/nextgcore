@@ -130,6 +130,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `GEO_AREA` and `CIVIC_ADDR` are still subscribed, and the 201 now says the accuracy applied
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
+- **nefd's T8 location reports have the TS 29.122 form** (#2636). `locationInfo` was the AMF's
+  `UserLocation` (`{"nrLocation": ...}`). It is now a `LocationInfo`: `cellId`, `trackingAreaId`,
+  `plmnId` and `ageOfLocationInfo`, or `{"userLocation": ...}` for an AF that offers the feature
+  `enNB1` in `supportedFeatures`. A subscription at TA level no longer gets the cell; before, every
+  report named it, whatever accuracy the 201 said. An AF that read `locationInfo.nrLocation` must
+  offer `enNB1` and read `locationInfo.userLocation.nrLocation`, or read the attributes. The 201 now
+  carries the common `supportedFeatures` instead of echoing the offer.
+- **nefd refuses a monitoring request whose access token does not verify, also when no token is
+  required** (#2637). Before, a listener without OAuth2 enforcement ignored the token. An AF that
+  sends none is served as before.
 - **lmfd reports `velocityEstimate` speeds in km/h** (#2467). The `hSpeed` of the velocity lmfd
   derives from two fixes (DetermineLocation with `velocityRequested`) is now in kilometres per hour,
   as TS 29.572 §6.1.6.2.18 defines it; before, it was metres per second, so 3.6 times too low. The
@@ -408,6 +418,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `MISSING_BODY`), else `(unknown code)`; the NRF's own log has the reason. The SCP chooses 400
   `MISSING_ACCESS_TOKEN_INFO` or 403 `ACCESS_TOKEN_DENIED` by that code, not by searching the text.
   The `Debug` output of the token request, response and consumer shows no token and no assertion.
+- **nefd identifies an AF by the access token it presents, without requiring one** (#2637). Under the
+  `dev` SBI profile no caller had an identity, so no AF could have the cell-level location
+  `nef.cell_location_afs` lists it for, and its subscriptions were anyone's to delete. A token
+  presented to the monitoring APIs is now verified (the NRF's signature, expiry, audience `NEF`, scope
+  `nnef-eventexposure`) and its subject owns what it creates.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
