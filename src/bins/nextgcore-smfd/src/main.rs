@@ -8120,7 +8120,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 kind: GsmN2Kind::ModifyRequest,
                 paged,
                 qos_monitoring: false,
-                before: Some(session_modification::DefaultQos::of(enforced)),
+                before: vec![session_modification::DefaultQos::of(enforced)],
             }),
         );
     }
@@ -9466,9 +9466,9 @@ struct GsmN2 {
     /// session's `qos_mon` RAN-leg owner, so none can overtake a later request
     /// (#1390 review round 4).
     qos_monitoring: bool,
-    /// #2663: what a modification goes back to when the NG-RAN refuses it, until the
-    /// NG-RAN has taken it.
-    before: Option<session_modification::DefaultQos>,
+    /// #2663: what each modification that the NG-RAN has not answered goes back to when
+    /// it is refused, the oldest first: one that replaced another is behind it.
+    before: Vec<session_modification::DefaultQos>,
 }
 
 /// The N2 SM information a 5GSM command went out with (TS 29.518 §6.1.6.3.x
@@ -9492,7 +9492,7 @@ impl GsmN2 {
             kind: GsmN2Kind::ReleaseCommand,
             paged: None,
             qos_monitoring: false,
-            before: None,
+            before: Vec::new(),
         }
     }
 }
@@ -9592,11 +9592,9 @@ fn arm_gsm_timer_with_n2(
                 );
                 return;
             }
-            // #2663: the NG-RAN has not taken the change this one replaces, so what is
-            // in force there is what was before both.
-            let not_taken = running.n2.as_ref().and_then(|n2| n2.before.clone());
-            if let (Some(n2), Some(before)) = (entry.n2.as_mut(), not_taken) {
-                n2.before = Some(before);
+            // #2663: the NG-RAN has yet to answer the one this replaces.
+            if let (Some(n2), Some(replaced)) = (entry.n2.as_mut(), running.n2.as_ref()) {
+                n2.before.splice(0..0, replaced.before.iter().cloned());
             }
         }
         if let Some(prev) = timers.insert(sm_context_ref.to_string(), entry) {
@@ -14056,7 +14054,7 @@ pub(crate) async fn signal_qos_monitoring(
             kind: GsmN2Kind::ModifyRequest,
             paged,
             qos_monitoring: true,
-            before: None,
+            before: Vec::new(),
         }),
     );
     // Awaited, not spawned (#1390 review round 3): `qos_mon` sends one at a time
@@ -14346,7 +14344,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
             kind: GsmN2Kind::ModifyRequest,
             paged,
             qos_monitoring: false,
-            before: Some(session_modification::DefaultQos::of(before)),
+            before: vec![session_modification::DefaultQos::of(before)],
         }),
     );
     let sm_context_ref = sm_context_ref.to_string();

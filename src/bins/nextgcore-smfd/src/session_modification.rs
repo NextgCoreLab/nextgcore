@@ -57,11 +57,14 @@ pub(crate) fn collision(sm_context_ref: &str, message_type: u8, pti: u8) -> Opti
     }
 }
 
-/// The NG-RAN took the change (`PDU_RES_MOD_RSP`): there is nothing to go back to.
+/// The NG-RAN took a change (`PDU_RES_MOD_RSP`): there is nothing to go back to from it. An
+/// answer does not name its request, so it is the oldest one's (NGAP keeps the order).
 pub(crate) fn accepted_by_ran(sm_context_ref: &str) {
     if let Ok(mut timers) = gsm_procedure_timers().lock() {
         if let Some(n2) = timers.get_mut(sm_context_ref).and_then(|t| t.n2.as_mut()) {
-            n2.before = None;
+            if !n2.before.is_empty() {
+                n2.before.remove(0);
+            }
         }
     }
 }
@@ -74,6 +77,9 @@ pub(crate) fn accepted_by_ran(sm_context_ref: &str) {
 /// The PCC rules on the default flow stay. One that is on it only with the refused default
 /// QoS would need a flow of its own again: the UPF removes it and the PCF is told
 /// (`NO_QOS_FLOW_BOUND`).
+///
+/// With a later modification out as well, which carries the whole QoS, that one goes on. It
+/// goes back to what was before both.
 pub(crate) async fn refused_by_ran(sm_context_ref: &str) -> SbiResponse {
     let running = gsm_procedure_timers()
         .lock()
@@ -85,9 +91,14 @@ pub(crate) async fn refused_by_ran(sm_context_ref: &str) -> SbiResponse {
         return SbiResponse::with_status(200)
             .with_body(serde_json::json!({}).to_string(), "application/json");
     };
+    if replaced_one_refused(sm_context_ref) {
+        log::warn!("ref={sm_context_ref}: the NG-RAN refused a modification, the next goes on");
+        return SbiResponse::with_status(200)
+            .with_body(serde_json::json!({}).to_string(), "application/json");
+    }
     cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
     log::warn!("ref={sm_context_ref}: the NG-RAN refused the modification, it is aborted");
-    if let Some(before) = running.n2.as_ref().and_then(|n2| n2.before.as_ref()) {
+    if let Some(before) = running.n2.as_ref().and_then(|n2| n2.before.first()) {
         restore(sm_context_ref, before).await;
     }
     let pti = policy::parse_n1_sm_header(&running.command).map_or(PTI_UNASSIGNED, |h| h.pti);
@@ -102,6 +113,22 @@ pub(crate) async fn refused_by_ran(sm_context_ref: &str) -> SbiResponse {
     );
     let body = serde_json::json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
     sbi_response_with_n1(200, body, &reject)
+}
+
+/// Whether the refused modification has been replaced by one the NG-RAN has yet to answer.
+fn replaced_one_refused(sm_context_ref: &str) -> bool {
+    let Ok(mut timers) = gsm_procedure_timers().lock() else {
+        return false;
+    };
+    let n2 = timers.get_mut(sm_context_ref).and_then(|t| t.n2.as_mut());
+    match n2 {
+        Some(n2) if n2.before.len() > 1 => {
+            // The oldest `before` stays, now as the next one's.
+            n2.before.remove(1);
+            true
+        }
+        _ => false,
+    }
 }
 
 async fn restore(sm_context_ref: &str, before: &DefaultQos) {

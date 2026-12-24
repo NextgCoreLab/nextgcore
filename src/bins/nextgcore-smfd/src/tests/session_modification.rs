@@ -233,8 +233,8 @@ async fn a_failure_leaves_the_user_plane_state_that_is_answered_2662() {
 }
 
 /// #2663: the NG-RAN refuses the PCF's modification: its command is not sent again, and
-/// the UPF and the binding hold the QoS of before, also when a second change replaced the
-/// first one. Once the NG-RAN took a change, it stays.
+/// the UPF and the binding hold the QoS of before. With two out, each answer is for the
+/// older one: both refused, only the second, or none.
 #[tokio::test]
 async fn a_modification_the_ran_refuses_is_undone_2663() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -249,7 +249,10 @@ async fn a_modification_the_ran_refuses_is_undone_2663() {
         rig.timer().is_some_and(|t| t.command != first)
     })
     .await;
-    assert_eq!(enforced_1387(&rig.r).0, 11_000_000);
+    let (status, _) = rig.ran_sends("PDU_RES_MOD_FAIL", &refused).await;
+    assert_eq!(status, 200);
+    assert_eq!(enforced_1387(&rig.r).0, 11_000_000, "the second is out");
+    assert!(rig.timer().is_some());
     let (status, body) = rig.ran_sends("PDU_RES_MOD_FAIL", &refused).await;
     assert_eq!(status, 200);
     assert!(body["n1SmMsg"].is_null(), "the UE asked for nothing");
@@ -262,10 +265,16 @@ async fn a_modification_the_ran_refuses_is_undone_2663() {
     assert_eq!(rig.ran_sends("PDU_RES_MOD_FAIL", &refused).await.0, 200);
     assert!(rig.upf.seen().is_empty());
 
-    // The NG-RAN took the change: a later refusal does not go behind it.
+    // The NG-RAN takes the first and refuses the second.
     rig.pcf_changes_the_ambr("12 Mbps").await;
     until("T3591", || rig.timer().is_some()).await;
-    crate::session_modification::accepted_by_ran(&rig.r);
+    let first = rig.timer().unwrap().command;
+    rig.pcf_changes_the_ambr("13 Mbps").await;
+    until("the second", || {
+        rig.timer().is_some_and(|t| t.command != first)
+    })
+    .await;
+    assert_eq!(rig.ran_sends("PDU_RES_MOD_RSP", &[0]).await.0, 200);
     assert_eq!(rig.ran_sends("PDU_RES_MOD_FAIL", &refused).await.0, 200);
     assert_eq!(enforced_1387(&rig.r).0, 12_000_000);
 }
