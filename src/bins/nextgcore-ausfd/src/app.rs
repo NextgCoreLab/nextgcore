@@ -1671,12 +1671,16 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                 "[{}] EAP-AKA' synchronization failure, resyncing with UDM",
                 ausf_ue.suci
             );
-            let packet = crate::eap_aka_prime::EapPacket::decode(&eap_bytes);
-            let auts = packet.as_ref().and_then(|p| {
-                p.find_attribute(crate::eap_aka_prime::AkaPrimeAttribute::AtAuts)
-                    .filter(|d| d.len() >= 14)
-                    .map(|d| d[..14].to_vec())
-            });
+            // #2648: a packet that is not well formed fails the authentication,
+            // as one with a wrong AT_MAC does.
+            let Some(packet) = crate::eap_aka_prime::EapPacket::decode(&eap_bytes) else {
+                ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+                return end_eap_session(&ausf_ue, eap_id);
+            };
+            let auts = packet
+                .find_attribute(crate::eap_aka_prime::AkaPrimeAttribute::AtAuts)
+                .filter(|d| d.len() >= 14)
+                .map(|d| d[..14].to_vec());
             let auts = match auts {
                 Some(a) => a,
                 None => {
@@ -4788,7 +4792,19 @@ mod tests {
                     assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
                 }
             }
-            assert_eq!(told_2642(3).await, [false; 3]);
+            // #2648: so does a response that is not well formed: an attribute of
+            // length 0, first or last, and one past the end of the packet.
+            for subtype in [1, 4] {
+                for attributes in [&[4, 0][..], &[24, 1, 0, 1, 4, 0], &[24, 1, 0, 1, 4, 5]] {
+                    let ctx_id = start_eap_2646().await;
+                    let length = 8 + attributes.len() as u8;
+                    let header = [2, 1, 0, length, 50, subtype, 0, 0];
+                    let r = send_eap_2646(&ctx_id, &[&header, attributes].concat()).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
+                }
+            }
+            assert_eq!(told_2642(9).await, [false; 9]);
             udm.stop().await.ok();
         })
         .await

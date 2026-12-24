@@ -259,7 +259,9 @@ impl EapPacket {
         }
     }
 
-    /// Decode from bytes.
+    /// Decode from bytes. They come from the UE before anything is verified:
+    /// `None` for a packet that is not well formed, one with an attribute of
+    /// length 0 or past the end, or with bytes left over, included (#2648).
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < 4 {
             return None;
@@ -288,19 +290,16 @@ impl EapPacket {
                 let eap_type = EapType::from_u8(data[4])?;
                 let subtype = AkaPrimeSubtype::from_u8(data[5])?;
 
-                // Parse attributes
+                // Attributes: type, length in 4-byte words, value (RFC 4187 §8.1)
                 let mut attributes = Vec::new();
-                let mut offset = 8;
-                while offset + 2 <= length {
-                    let attr_type = data[offset];
-                    let attr_len_words = data[offset + 1] as usize;
-                    let attr_len_bytes = attr_len_words * 4;
-                    if offset + attr_len_bytes > length {
-                        break;
+                let mut rest = &data[8..length];
+                while !rest.is_empty() {
+                    let len = usize::from(*rest.get(1)?) * 4;
+                    if len == 0 || len > rest.len() {
+                        return None;
                     }
-                    let attr_data = data[offset + 2..offset + attr_len_bytes].to_vec();
-                    attributes.push((attr_type, attr_data));
-                    offset += attr_len_bytes;
+                    attributes.push((rest[0], rest[2..len].to_vec()));
+                    rest = &rest[len..];
                 }
 
                 Some(Self {
@@ -1394,5 +1393,52 @@ mod tests {
         let result = session.process_challenge_response(&response);
         assert!(!result);
         assert_eq!(session.state, EapAkaState::Failure);
+    }
+
+    /// #2648: a packet with these attribute bytes.
+    fn raw_packet(subtype: u8, attributes: &[u8]) -> Vec<u8> {
+        let length = 8 + attributes.len() as u8;
+        [&[2, 1, 0, length, 50, subtype, 0, 0], attributes].concat()
+    }
+
+    #[test]
+    fn malformed_attributes_are_refused_2648() {
+        let good = [24, 1, 0, 1];
+        let decode = |attributes: &[u8]| EapPacket::decode(&raw_packet(1, attributes));
+        assert_eq!(decode(&good).unwrap().attributes, [(24, vec![0, 1])]);
+        assert_eq!(decode(&[]).unwrap().attributes, []);
+        for bad in [
+            &[3, 0][..],   // length 0
+            &[3, 0, 0, 0], // length 0, a whole word
+            &[3, 2, 0, 0], // past the end
+            &[3, 255],     // far past the end
+            &[3],          // no length
+        ] {
+            assert!(decode(bad).is_none(), "first: {bad:?}");
+            assert!(decode(&[&good, bad].concat()).is_none(), "last: {bad:?}");
+            assert!(decode(&[bad, &good].concat()).is_none() || bad == [3, 2, 0, 0]);
+        }
+    }
+
+    /// Whatever the UE sends, decoding ends without a panic.
+    #[test]
+    fn random_packets_do_not_panic_2648() {
+        let mut state = 0x2648_u32;
+        let mut byte = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        for _ in 0..100_000 {
+            let attributes: Vec<u8> = (0..byte() % 40)
+                .map(|i| if i % 4 == 1 { byte() % 4 } else { byte() })
+                .collect();
+            let mut raw = raw_packet([1, 2, 4][usize::from(byte() % 3)], &attributes);
+            if byte() % 4 == 0 {
+                let at = usize::from(byte()) % raw.len();
+                raw[at] = byte();
+            }
+            let _ = EapPacket::decode(&raw);
+            let _ = zero_at_mac(&raw);
+        }
     }
 }
