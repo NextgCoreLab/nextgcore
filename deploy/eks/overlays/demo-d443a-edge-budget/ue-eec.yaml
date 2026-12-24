@@ -58,4 +58,12 @@ data:
         cca_key_file: /tmp/d443a-cca/eec.key
         register: true
     YAML
+    # The cascade arms only (nextgsim#474, cascade.sh sets both).
+    if [ -n "${EEC_CASCADE_SHA256:-}" ]; then
+      cat >>"$f" <<YAML
+      cascade:
+        small_sha256: "${EEC_CASCADE_SHA256}"
+        tau_percent: ${EEC_CASCADE_TAU:?}
+    YAML
+    fi
     grep -nE '^(she_enabled|eec:|demo:)' -A3 "$f"
