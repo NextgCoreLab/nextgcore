@@ -28,12 +28,16 @@ compose files in step:
      in a volume the stack's `configs` service renders, read from that file's
      source, as are the files those name; #2337) is that row's nfInstanceId,
      and there is one:
-     whatever pins its ID, the certificate names the same. The one exception
-     is a PEER TARGET (nextgsim#580/#596): the producer instance an NF asks
+     whatever pins its ID, the certificate names the same. There are two
+     exceptions. One is a PEER TARGET (nextgsim#580/#596): the producer instance an NF asks
      the NRF for a token for (TS 29.510 targetNfInstanceId), under the key
      `ees_nf_instance_id`, or `nf_instance_id` directly in an `ees:` block
      (D443A's EAS and EEC naming the EES stand-in). It is exempt only where
-     it is so named, and it must itself be a table row's ID;
+     it is so named, and it must itself be a table row's ID. The other is a
+     POLICY ENTRY of an EES (rows ees and ees-standin): the consumer that an
+     entry of `ees.eas_policy` or `ees.eec_policy` names in `nf_instance_id`.
+     Only that value is exempt, and it must be a row's ID; every other UUID of
+     the EES's config is still its own;
    - an NRF client other than the NRF names its pair and the trust anchor
      with NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / NEXTGCORE_NRF_TLS_CA.
    And every volume sbi-tls itself fills, in any compose file, is mounted
@@ -57,7 +61,8 @@ compose files in step:
      that only discovers);
    - the container mounting it pins that row's nfInstanceId and no other
      UUID (its env, args, command and the ConfigMap keys it reads; a peer
-     target as in rule 3 excepted, and checked to be a row), or, when
+     target and an EES's policy entries as in rule 3 excepted, and checked to
+     be rows), or, when
      one container hands several rows to processes of their own (the d443a
      EAS sidecar), each mounted row's ID is in what it configures. Two keys name
      an ID that is not the container's own (nextgsim#485), exempt at that key only:
@@ -251,9 +256,10 @@ def rendered_source(services, volume, rel, read_file):
     return None
 
 
-def configured_text(service, read_file, services=None):
+def configured_texts(service, read_file, services=None):
     """The environment values, the command, the bind-mounted host files, and
-    the rendered files the entrypoint or command names (and those name)."""
+    the rendered files the entrypoint or command names (and those name), as a
+    list of texts."""
     parts = list(environment(service).values())
     parts += as_list(service.get('command'))
     for source, _ in mounts(service):
@@ -281,7 +287,7 @@ def configured_text(service, read_file, services=None):
                 if text is not None:
                     parts.append(text)
                     todo += CONTAINER_PATH.findall(text)
-    return '\n'.join(parts)
+    return parts
 
 
 # nextgsim#580/#596: a PEER TARGET nfInstanceId, the producer instance an NF asks
@@ -333,6 +339,63 @@ def check_peer_targets(where, table, text):
     return ['%s names %s as a peer target (ees_nf_instance_id / ees.nf_instance_id), '
             'which no row of certs/nf-identities.txt has' % (where, u)
             for _, u in peer_target_lines(text) if u not in ids]
+
+
+# The operator lists that name OTHER NFs: (rows whose config has the list, block,
+# list, the key of an entry that holds the nfInstanceId).
+POLICY_LISTS = (
+    (('ees', 'ees-standin'), 'ees', 'eas_policy', 'nf_instance_id'),
+    (('ees', 'ees-standin'), 'ees', 'eec_policy', 'nf_instance_id'),
+)
+# A template's placeholder (mode: @MODE@), which no YAML scalar may start with.
+PLACEHOLDER = re.compile(r'@([A-Z][A-Z0-9_]*)@')
+
+
+def policy_ids(row, text):
+    """[(list path, value, start, end)] of the nfInstanceIds that the policy lists of
+    `row` name in `text`, found by YAML structure; start and end are its place in
+    `text`. A node is followed only where it is written, not through an alias, so an
+    ID anchored at another key stays that key's. A text that is not YAML has none."""
+    def children(node, key):
+        if not isinstance(node, yaml.MappingNode):
+            return []
+        return [v for k, v in node.value if k.value == key
+                and node.start_mark.index <= v.start_mark.index
+                and v.end_mark.index <= node.end_mark.index]
+    lists = [p for p in POLICY_LISTS if row in p[0]]
+    if not lists:
+        return []
+    try:
+        docs = list(yaml.compose_all(PLACEHOLDER.sub(r'_\1_', text), Loader=yaml.SafeLoader))
+    except yaml.YAMLError:
+        return []
+    out = []
+    for doc in docs:
+        for _, block, name, key in lists:
+            for policy in (p for b in children(doc, block) for p in children(b, name)):
+                for entry in policy.value if isinstance(policy, yaml.SequenceNode) else []:
+                    if not policy.start_mark.index <= entry.start_mark.index < policy.end_mark.index:
+                        continue
+                    out += [('%s.%s' % (block, name), v.value, v.start_mark.index, v.end_mark.index)
+                            for v in children(entry, key) if isinstance(v, yaml.ScalarNode)]
+    return out
+
+
+def without_policy_ids(row, text):
+    """`text` without the nfInstanceIds that `row`'s policy lists name, and nothing
+    else: the same ID at any other key still counts as the NF's own."""
+    for start, end in sorted({i[2:] for i in policy_ids(row, text)}, reverse=True):
+        text = text[:start] + text[end:]
+    return text
+
+
+def check_policy_ids(where, row, table, texts):
+    """Every consumer a policy list names is a row of certs/nf-identities.txt: no
+    other NF can prove that identity, so the entry would admit nobody."""
+    rows = {want.lower() for _, want in table.values()}
+    return ['%s: %s names %s, which no row of certs/nf-identities.txt has' % (where, path, value)
+            for t in texts for path, value, _, _ in policy_ids(row, t)
+            if value.strip().lower() not in rows]
 
 
 def depends_on(service):
@@ -387,9 +450,11 @@ def check_certificates(table, fname, services, read_file):
                               % (where, INIT, row, row))
             if INIT not in depends_on(service):
                 errors.append('%s does not depend on %s' % (where, INIT))
-            text = configured_text(service, read_file, services)
-            errors += check_peer_targets(where, table, text)
-            ids = {u.lower() for u in UUID.findall(without_peer_targets(text))}
+            texts = configured_texts(service, read_file, services)
+            errors += check_peer_targets(where, table, '\n'.join(texts))
+            errors += check_policy_ids(where, row, table, texts)
+            ids = {u.lower() for t in texts
+                   for u in UUID.findall(without_peer_targets(without_policy_ids(row, t)))}
             if not ids:
                 errors.append('%s pins no nfInstanceId; its certificate names urn:uuid:%s'
                               % (where, want))
@@ -658,6 +723,11 @@ def check_k8s(table, fname, docs):
                     errors += check_granted_instances(w, table, texts)
                     ids = {u.lower() for t in texts
                            for u in UUID.findall(without_peer_targets(without_granted_instances(t)))}
+                if any(row in p[0] for p in POLICY_LISTS):
+                    texts = k8s_texts(c, pod, configmaps)
+                    errors += check_policy_ids(w, row, table, texts)
+                    ids = {u.lower() for t in texts
+                           for u in UUID.findall(without_peer_targets(without_policy_ids(row, t)))}
                 if not ids:
                     errors.append('%s pins no nfInstanceId; its certificate names urn:uuid:%s'
                                   % (w, want))
@@ -1145,6 +1215,48 @@ def self_test():
         f = {'./configs/ue-entry.sh': text}
         errs = check(table3p, ok3, f.get)
         assert any(needle in e for e in errs), (name, errs)
+    # The policy lists of an EES name other NFs: each entry's nf_instance_id is exempt
+    # there and must be a row. The template is read as it is, placeholder included.
+    own, listed = 'NEXTGCORE_NF_INSTANCE_ID=' + ees_id, table3['eec'][1]
+    ees_init = dict(good_init, volumes=good_init['volumes'] + ['tls-ees-standin:/tls/ees-standin'])
+    policy = ('# the EES\nees:\n%%s  eas_policy:\n    - nf_instance_id: %s\n      eas_ids: [e]\n'
+              '  eec_policy:\n    - ue_ids: [u]\n      nf_instance_id: "%s"\n%%s'
+              'demo:\n  mode: @MODE@\n' % (listed, table3['amf'][1]))
+
+    def ees_stack(text, env=own, row='ees-standin'):
+        service = {'environment': [env] + ['NEXTGCORE_NRF_TLS_%s=%s/%s' % (k, CERT_DIR, v) for k, v in (
+            ('CLIENT_CERT', row + '.crt'), ('CLIENT_KEY', row + '.key'), ('CA', 'ca.crt'))],
+                   'volumes': ['./ees.yaml.in:/e.in:ro', 'tls-%s:/etc/nextgcore/certs:ro' % row],
+                   'depends_on': [INIT]}
+        return check(table3p, {other: {'services': {INIT: ees_init, 'x': service}}},
+                     {'./ees.yaml.in': text}.get)
+    assert ees_stack(policy % ('', '')) == [], ees_stack(policy % ('', ''))
+    # Two lists that are one node, through an alias.
+    shared = 'ees:\n  eas_policy: &p\n    - nf_instance_id: %s\n  eec_policy: *p\n' % listed
+    assert ees_stack(shared) == [], ees_stack(shared)
+    not_own = 'configures %s, but its certificate names'
+    for name, errs, needle in (
+            ('a wrong own ID next to a policy',
+             ees_stack(policy % ('', ''), 'NEXTGCORE_NF_INSTANCE_ID=' + unknown), not_own % unknown),
+            ('an unknown policy ID', ees_stack((policy % ('', '')).replace(listed, unknown)),
+             'ees.eas_policy names %s, which no row' % unknown),
+            ('a policy ID that is not a UUID', ees_stack((policy % ('', '')).replace(listed, 'eec')),
+             'ees.eas_policy names eec, which no row'),
+            ('a listed ID under ees, outside the lists',
+             ees_stack(policy % ('', '  oauth2:\n    nf_instance_id: %s\n' % listed)), not_own % listed),
+            ('a listed ID outside ees',
+             ees_stack(policy % ('', '') + 'eas_policy:\n  - nf_instance_id: %s\n' % listed), not_own % listed),
+            ('a listed ID at another key of an entry',
+             ees_stack((policy % ('', '')).replace('[e]', '[%s]' % listed)), not_own % listed),
+            ('another ID after a listed one, in lists that are one node',
+             ees_stack('ees:\n  eas_policy: &p [{nf_instance_id: %s, id: %s}]\n  eec_policy: *p\n'
+                       % (listed, unknown)), not_own % unknown),
+            ('an own ID that a policy names through an alias',
+             ees_stack('ees:\n  own: &i %s\n  eas_policy:\n    - nf_instance_id: *i\n' % listed),
+             not_own % listed),
+            ('another NF\'s config', ees_stack(shared, 'NEXTGCORE_NF_INSTANCE_ID=' + table3['amf'][1], 'amf'),
+             not_own % listed)):
+        assert len(errs) == 1 and needle in errs[0], (name, errs)
     # Rule 3, sbi-tls on its own: an overlay that only adds volumes to it.
     overlay = 'docker-compose.overlay.yml'
     assert check(table3, {overlay: {'services': {INIT: {'volumes': ['tls-eec:/tls/eec']}}}}) == []
@@ -1360,6 +1472,32 @@ def self_test():
     # Only an NWDAF grants: in the AMF's config the same key names an ID of its own.
     errs = broken6(lambda d: d[0]['data'].update({'amf.yaml': yaml.safe_dump(
         {'nwdaf': {'demo_d446c': {'granted_instances': [a_id]}}})}))
+    assert len(errs) == 1 and 'configures %s, but its certificate' % a_id in errs[0], errs
+    # The policy lists of an EES, as in rule 3.
+    tees = dict(t6, ees=('AF', '6b1d7e3c-0000-4000-8000-0000000000e5'))
+
+    def ees6(extra=None, listed=a_id):
+        docs = copy.deepcopy(good6)
+        docs[0]['data']['ees.yaml'] = yaml.safe_dump({'ees': dict(
+            {n: [{'nf_instance_id': i}] for n, i in (('eas_policy', listed), ('eec_policy', t6['eas-b'][1]))},
+            **(extra or {}))})
+        c = copy.deepcopy(amf_c)
+        c['env'] = [{'name': e['name'].replace('AMF', 'NF'),
+                     'value': e['value'].replace('amf.', 'ees.').replace(t6['amf'][1], tees['ees'][1])}
+                    for e in c['env']]
+        c['volumeMounts'][1] = {'name': 'config', 'mountPath': '/etc/nextgcore/ees.yaml',
+                                'subPath': 'ees.yaml'}
+        docs.append(dep('ees', [c], [tls_vol('ees'), cfg_vol]))
+        return check_k8s(tees, 'r', docs)
+    assert ees6() == [], ees6()
+    for errs, needle in (
+            (ees6(listed=no_row), 'ees.eas_policy names %s, which no row' % no_row),
+            (ees6({'peer': {'nf_instance_id': no_row}}), 'configures %s, but its certificate' % no_row),
+            (ees6({'peer': {'nf_instance_id': a_id}}), 'configures %s, but its certificate' % a_id)):
+        assert len(errs) == 1 and needle in errs[0], (needle, errs)
+    # Only an EES has the lists: in the AMF's config their IDs are its own.
+    errs = broken6(lambda d: d[0]['data'].update({'amf.yaml': yaml.safe_dump(
+        {'ees': {'eas_policy': [{'nf_instance_id': a_id}]}})}))
     assert len(errs) == 1 and 'configures %s, but its certificate' % a_id in errs[0], errs
     # #2052: the NRF's nf_set_allowlist names the AMF's ID; that is not the NRF
     # configuring another identity, but it must name a row of a type it admits.
