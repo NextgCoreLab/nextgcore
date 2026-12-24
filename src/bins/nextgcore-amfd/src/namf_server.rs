@@ -2501,48 +2501,26 @@ fn periodic_location_report(ue: &AmfUe, cm_idle: bool) -> Value {
     report
 }
 
-/// POST /namf-evts/v1/subscriptions — Namf_EventExposure_Subscribe
-/// (TS 29.518 §5.3.2.2.2). Persists the subscription in the AMF context and
-/// returns 201 with Location + AmfCreatedEventSubscription.
-fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
-    // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
-    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
-        request,
-        "Namf_EventExposure Subscribe",
-    ) {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
-    let Some(body) = parse_json_body(request) else {
-        return malformed_body();
-    };
-    let Some(subscription) = body.get("subscription") else {
-        return mandatory_ie_missing("subscription");
-    };
+/// What the `eventList` of a subscription says, over all its events.
+struct EventListFields {
+    event_types: Vec<String>,
+    /// The types whose event has `immediateFlag` set.
+    immediate_types: Vec<String>,
+    areas: Vec<EventArea>,
+    reporting_threshold: Option<i64>,
+    location_filters: Vec<String>,
+    reachability_filter: Option<crate::context::ReachabilityFilter>,
+}
 
-    // Mandatory attributes per TS 29.518 Table 6.2.6.2.3-1
-    let Some(notify_uri) = subscription.get("eventNotifyUri").and_then(Value::as_str) else {
-        return mandatory_ie_missing("subscription.eventNotifyUri");
-    };
-    let Some(correlation_id) = subscription
-        .get("notifyCorrelationId")
-        .and_then(Value::as_str)
-    else {
-        return mandatory_ie_missing("subscription.notifyCorrelationId");
-    };
-    let Some(nf_id) = subscription.get("nfId").and_then(Value::as_str) else {
-        return mandatory_ie_missing("subscription.nfId");
-    };
-    let Some(event_list) = subscription.get("eventList").and_then(Value::as_array) else {
-        return mandatory_ie_missing("subscription.eventList");
-    };
+/// Read an `eventList` (TS 29.518 Table 6.2.6.2.3-1), of a new subscription or as a
+/// modification leaves it.
+fn parse_event_list(event_list: &[Value]) -> Result<EventListFields, Box<SbiResponse>> {
     if event_list.is_empty() {
-        return mandatory_ie_incorrect("subscription.eventList", "must contain at least one event");
+        return Err(Box::new(mandatory_ie_incorrect(
+            "subscription.eventList",
+            "must contain at least one event",
+        )));
     }
-    if parse_http_uri(notify_uri).is_none() {
-        return mandatory_ie_incorrect("subscription.eventNotifyUri", "not a valid HTTP URI");
-    }
-
     let mut event_types = Vec::new();
     let mut immediate_types = Vec::new();
     // #400: the subscribed Areas of Interest, and the OBGAD threshold. Collected across
@@ -2558,13 +2536,15 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let mut reachability_filter = None;
     for event in event_list {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
-            return mandatory_ie_missing("subscription.eventList[].type");
+            return Err(Box::new(mandatory_ie_missing(
+                "subscription.eventList[].type",
+            )));
         };
         if !AMF_EVENT_TYPES.contains(&event_type) {
-            return mandatory_ie_incorrect(
+            return Err(Box::new(mandatory_ie_incorrect(
                 "subscription.eventList[].type",
                 &format!("unknown event type '{event_type}'"),
-            );
+            )));
         }
         if event
             .get("immediateFlag")
@@ -2583,7 +2563,7 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         if event_type == "REACHABILITY_REPORT" {
             match parse_reachability_filter(event) {
                 Ok(f) => reachability_filter = f,
-                Err(resp) => return resp,
+                Err(resp) => return Err(Box::new(resp)),
             }
         }
         // #400: the AOIEF filter IEs (`29518-k00.txt:21630-21707`, feature AOIEF) are
@@ -2645,6 +2625,165 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         }
         event_types.push(event_type.to_string());
     }
+    Ok(EventListFields {
+        event_types,
+        immediate_types,
+        areas,
+        reporting_threshold,
+        location_filters,
+        reachability_filter,
+    })
+}
+
+/// The `eventList` of `subscription` as [`EventSubscription::events`] keeps it. An event's
+/// `maxReports` is left out where `options.maxReports` has precedence over it (NOTE 2).
+fn stored_events(subscription: &Value) -> Vec<Value> {
+    let mut events = subscription
+        .get("eventList")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if subscription
+        .pointer("/options/maxReports")
+        .is_some_and(|m| !m.is_null())
+    {
+        for event in events.iter_mut().filter_map(Value::as_object_mut) {
+            event.remove("maxReports");
+        }
+    }
+    events
+}
+
+/// The first reports of newly subscribed events ([`first_reports`]).
+struct FirstReports {
+    /// The immediate reports, for the response's `reportList`.
+    in_answer: Vec<Value>,
+    reachability: Option<FirstReachability>,
+    location: FirstLocation,
+}
+
+/// Make the first reports of the events of `sub`, and record in `sub` what they tell. The
+/// record must be stored before they are delivered, so that no fire point sees the
+/// subscription without it (#1641 review m1).
+fn first_reports(sub: &mut EventSubscription, immediate_types: &[String]) -> FirstReports {
+    let supi = sub.supi.clone();
+    let supi = supi.as_deref();
+    let immediate = |event_type: &str| immediate_types.iter().any(|t| t == event_type);
+    // Immediate reports for events with immediateFlag (current state)
+    let in_answer = build_immediate_reports(immediate_types, supi, sub);
+    // #1645 review: an immediate CONNECTIVITY_STATE_REPORT is a report, recorded as the
+    // state this subscription last heard, so the change gate knows it.
+    if let Some(state) = in_answer
+        .iter()
+        .find(|r| r["type"] == "CONNECTIVITY_STATE_REPORT")
+        .and_then(|r| r.pointer("/cmInfoList/0/cmState"))
+        .and_then(Value::as_str)
+    {
+        if let Some(key) = supi
+            .and_then(find_ue_by_context_id)
+            .as_ref()
+            .and_then(|ue| reachability_key(ue).map(str::to_string))
+        {
+            sub.reported_connectivity.insert(key, state.to_string());
+        }
+    }
+    // #1641: the first REACHABILITY_REPORT.
+    let reachability =
+        first_reachability_report(sub, immediate("REACHABILITY_REPORT"), supi, &in_answer);
+    // #1737: the first LOCATION_REPORT, its location the subscription's baseline.
+    let location = first_location_report(sub, immediate("LOCATION_REPORT"), supi);
+    FirstReports {
+        in_answer,
+        reachability,
+        location,
+    }
+}
+
+/// Deliver the first reports of the stored subscription `sub`, those of the answer
+/// counted in, and end the subscription when they were all it asked for. Returns whether
+/// it ended by its `maxReports`.
+fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> bool {
+    let subscription_id = &sub.subscription_id;
+    // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
+    let mut reported = !first.in_answer.is_empty();
+    if let Some(first) = first.reachability.take() {
+        if sub.one_time {
+            if let Some(report) = first.notify {
+                reported = true;
+                deliver_reachability_report(sub.clone(), report);
+            }
+        } else {
+            first.deliver_and_recheck(sub);
+        }
+    }
+    match std::mem::replace(&mut first.location, FirstLocation::None) {
+        FirstLocation::Notify(report) if !(sub.one_time && reported) => {
+            reported = true;
+            deliver_location_report(sub.clone(), report);
+        }
+        FirstLocation::Page(ue) if !(sub.one_time && reported) => {
+            page_for_first_location(&ue, subscription_id);
+        }
+        _ => {}
+    }
+    if sub.one_time && reported {
+        if let Ok(guard) = amf_self().read() {
+            guard.event_subscription_remove(subscription_id);
+        }
+        log::info!("Event subscription {subscription_id} is ONE_TIME and was reported: removed");
+    }
+    // #1832: the reports in the response count against maxReports; the last one
+    // ends the subscription.
+    let mut ended = false;
+    for report in &first.in_answer {
+        ended |= claim_report(sub, report) == crate::context::ReportClaim::Granted { ended: true };
+    }
+    ended
+}
+
+/// POST /namf-evts/v1/subscriptions — Namf_EventExposure_Subscribe
+/// (TS 29.518 §5.3.2.2.2). Persists the subscription in the AMF context and
+/// returns 201 with Location + AmfCreatedEventSubscription.
+fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
+    // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_EventExposure Subscribe",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
+    let Some(body) = parse_json_body(request) else {
+        return malformed_body();
+    };
+    let Some(subscription) = body.get("subscription") else {
+        return mandatory_ie_missing("subscription");
+    };
+
+    // Mandatory attributes per TS 29.518 Table 6.2.6.2.3-1
+    let Some(notify_uri) = subscription.get("eventNotifyUri").and_then(Value::as_str) else {
+        return mandatory_ie_missing("subscription.eventNotifyUri");
+    };
+    let Some(correlation_id) = subscription
+        .get("notifyCorrelationId")
+        .and_then(Value::as_str)
+    else {
+        return mandatory_ie_missing("subscription.notifyCorrelationId");
+    };
+    let Some(nf_id) = subscription.get("nfId").and_then(Value::as_str) else {
+        return mandatory_ie_missing("subscription.nfId");
+    };
+    let Some(event_list) = subscription.get("eventList").and_then(Value::as_array) else {
+        return mandatory_ie_missing("subscription.eventList");
+    };
+    if parse_http_uri(notify_uri).is_none() {
+        return mandatory_ie_incorrect("subscription.eventNotifyUri", "not a valid HTTP URI");
+    }
+
+    let events = match parse_event_list(event_list) {
+        Ok(events) => events,
+        Err(refused) => return *refused,
+    };
 
     // Targeting (#74 criterion 4, TS 29.518 §5.3.2.2.2).
     //
@@ -2771,11 +2910,12 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let subscription_id = format!("sub-{}", uuid::Uuid::new_v4());
     let sub = EventSubscription {
         owner,
+        events: stored_events(subscription),
         subscription_id: subscription_id.clone(),
         notify_uri: notify_uri.to_string(),
         notify_correlation_id: correlation_id.to_string(),
         nf_id: nf_id.to_string(),
-        event_types,
+        event_types: events.event_types,
         supi: supi.clone(),
         gpsi,
         pei,
@@ -2784,9 +2924,9 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         expiry,
         subs_change_notify_uri,
         subs_change_notify_correlation_id,
-        areas,
+        areas: events.areas,
         reported_presence: std::collections::HashMap::new(),
-        reachability_filter,
+        reachability_filter: events.reachability_filter,
         reported_reachability: std::collections::HashMap::new(),
         reported_connectivity: std::collections::HashMap::new(),
         reported_location: None,
@@ -2796,45 +2936,12 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         reports_made: std::collections::HashMap::new(),
         one_time,
         first_location_pending: false,
-        reporting_threshold,
-        location_filters,
+        reporting_threshold: events.reporting_threshold,
+        location_filters: events.location_filters,
     };
 
-    // Immediate reports for events with immediateFlag (current state)
-    let report_list = build_immediate_reports(&immediate_types, supi.as_deref(), &sub);
-    // #1641: the first REACHABILITY_REPORT, recorded in the subscription before it is
-    // stored, so no fire point can see it without its first state (review m1).
     let mut sub = sub;
-    // #1645 review: an immediate CONNECTIVITY_STATE_REPORT is a report, recorded as the
-    // state this subscription last heard, so the change gate knows it.
-    if let Some(state) = report_list
-        .iter()
-        .find(|r| r["type"] == "CONNECTIVITY_STATE_REPORT")
-        .and_then(|r| r.pointer("/cmInfoList/0/cmState"))
-        .and_then(Value::as_str)
-    {
-        if let Some(key) = supi
-            .as_deref()
-            .and_then(find_ue_by_context_id)
-            .as_ref()
-            .and_then(|ue| reachability_key(ue).map(str::to_string))
-        {
-            sub.reported_connectivity.insert(key, state.to_string());
-        }
-    }
-    let first_reach = first_reachability_report(
-        &mut sub,
-        immediate_types.iter().any(|t| t == "REACHABILITY_REPORT"),
-        supi.as_deref(),
-        &report_list,
-    );
-    // #1737: the first LOCATION_REPORT, its location recorded as the subscription's
-    // baseline before the subscription is stored.
-    let first_location = first_location_report(
-        &mut sub,
-        immediate_types.iter().any(|t| t == "LOCATION_REPORT"),
-        supi.as_deref(),
-    );
+    let mut first = first_reports(&mut sub, &events.immediate_types);
 
     {
         let Ok(guard) = ctx.read() else {
@@ -2851,40 +2958,7 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
             );
         }
     }
-    // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
-    let mut reported = !report_list.is_empty();
-    if let Some(first) = first_reach {
-        if sub.one_time {
-            if let Some(report) = first.notify {
-                reported = true;
-                deliver_reachability_report(sub.clone(), report);
-            }
-        } else {
-            first.deliver_and_recheck(&sub);
-        }
-    }
-    match first_location {
-        FirstLocation::Notify(report) if !(sub.one_time && reported) => {
-            reported = true;
-            deliver_location_report(sub.clone(), report);
-        }
-        FirstLocation::Page(ue) if !(sub.one_time && reported) => {
-            page_for_first_location(&ue, &subscription_id);
-        }
-        _ => {}
-    }
-    if sub.one_time && reported {
-        if let Ok(guard) = ctx.read() {
-            guard.event_subscription_remove(&subscription_id);
-        }
-        log::info!("Event subscription {subscription_id} is ONE_TIME and was reported: removed");
-    }
-    // #1832: the reports in the response count against maxReports; the last one
-    // ends the subscription.
-    let mut ended = false;
-    for report in &report_list {
-        ended |= claim_report(&sub, report) == crate::context::ReportClaim::Granted { ended: true };
-    }
+    let ended = deliver_first_reports(&sub, &mut first);
     // #1819, #1832: a PERIODIC subscription is then reported every repPeriod.
     if !ended {
         spawn_periodic_reports(&sub);
@@ -2900,8 +2974,8 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         "subscription": subscription_echo_json(&sub),
         "subscriptionId": subscription_id,
     });
-    if !report_list.is_empty() {
-        response_body["reportList"] = json!(report_list);
+    if !first.in_answer.is_empty() {
+        response_body["reportList"] = json!(first.in_answer);
     }
 
     let location = format!("/namf-evts/v1/subscriptions/{subscription_id}");
@@ -3032,9 +3106,20 @@ fn build_immediate_reports(
 
 /// PATCH /namf-evts/v1/subscriptions/{subscriptionId} —
 /// Namf_EventExposure_Subscribe (modify). Accepts the
-/// AmfUpdateEventSubscriptionItem array form (op/path/value); only
-/// `replace` of eventNotifyUri, eventList and options/expiry is supported.
+/// AmfUpdateEventSubscriptionItem array form (op/path/value): `add`, `remove` and
+/// `replace` of one event of `/eventList`, and `replace` of `/options/expiry`. The whole
+/// eventList and the eventNotifyUri can be replaced under `/subscription/`, which is not
+/// in the API.
+///
+/// Refused, since they depend on features this AMF does not support (TS 29.518 §6.2.8):
+/// the group member lists (DGEM), `notifFlag` (EneNA), `presenceInfoList` (MPRA) and the
+/// `notifyFor...` lists (AOIEF).
+///
+/// All items apply or none does.
 fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest) -> SbiResponse {
+    // One modification at a time: each is made on a copy, from what it read here.
+    static MODIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _modifying = MODIFYING.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = amf_self();
     let existing = {
         let Ok(guard) = ctx.read() else {
@@ -3081,6 +3166,11 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
         return malformed_body();
     };
 
+    if sub.events.is_empty() {
+        // Stored without its request: what the AMF tells the consumer it has.
+        sub.events = stored_events(&subscription_echo_json(&sub));
+    }
+    let before = sub.events.clone();
     for item in items {
         let op = item.get("op").and_then(Value::as_str).unwrap_or("");
         let path = item.get("path").and_then(Value::as_str).unwrap_or("");
@@ -3099,36 +3189,13 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
                 let Some(list) = value.and_then(Value::as_array) else {
                     return mandatory_ie_incorrect("value", "eventList must be an array");
                 };
-                let mut event_types = Vec::new();
-                for event in list {
-                    let Some(t) = event.get("type").and_then(Value::as_str) else {
-                        return mandatory_ie_missing("value[].type");
-                    };
-                    if !AMF_EVENT_TYPES.contains(&t) {
-                        return mandatory_ie_incorrect("value[].type", "unknown event type");
-                    }
-                    event_types.push(t.to_string());
+                sub.events.clone_from(list);
+            }
+            (_, path) if path.starts_with("/eventList/") => {
+                let index = &path["/eventList/".len()..];
+                if let Err(refused) = patch_event_list(&mut sub.events, op, index, value) {
+                    return *refused;
                 }
-                if event_types.is_empty() {
-                    return mandatory_ie_incorrect("value", "eventList must not be empty");
-                }
-                // nextgsim#466: the replacement list carries its own filter.
-                sub.location_filters = list
-                    .iter()
-                    .find(|e| e.get("type").and_then(Value::as_str) == Some("LOCATION_REPORT"))
-                    .map(parse_location_filters)
-                    .unwrap_or_default();
-                // #1641: and its own reachabilityFilter.
-                sub.reachability_filter = match list
-                    .iter()
-                    .find(|e| e.get("type").and_then(Value::as_str) == Some("REACHABILITY_REPORT"))
-                    .map(parse_reachability_filter)
-                {
-                    Some(Ok(f)) => f,
-                    Some(Err(resp)) => return resp,
-                    None => None,
-                };
-                sub.event_types = event_types;
             }
             // #2102: `/options/expiry` is TS 29.518's AmfUpdateEventOptionItem
             // (§6.2.6.2.7), the form a consumer refreshing its subscription
@@ -3152,11 +3219,19 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
         }
     }
 
+    let mut first = None;
+    if sub.events != before {
+        match change_events(&mut sub, &before) {
+            Ok(reports) => first = Some(reports),
+            Err(refused) => return *refused,
+        }
+    }
+
     let updated = {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
         };
-        guard.event_subscription_update(sub.clone())
+        guard.event_subscription_update(sub.clone(), &before)
     };
     if !updated {
         return send_error(
@@ -3166,16 +3241,112 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
             Some("SUBSCRIPTION_NOT_FOUND"),
         );
     }
+    let mut ended = false;
+    if let Some(first) = &mut first {
+        ended = deliver_first_reports(&sub, first);
+    }
     // R27: the PERIODIC timer follows the modified subscription (its eventList and
     // its expiry).
     cancel_periodic_location_reports(subscription_id);
-    spawn_periodic_reports(&sub);
+    if !ended {
+        spawn_periodic_reports(&sub);
+    }
 
-    let response_body = json!({ "subscription": subscription_echo_json(&sub) });
+    let mut response_body = json!({ "subscription": subscription_echo_json(&sub) });
+    if let Some(first) = first.filter(|f| !f.in_answer.is_empty()) {
+        response_body["reportList"] = json!(first.in_answer);
+    }
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
+}
+
+/// Apply one JSON Patch operation to an eventList: `index` is what follows `/eventList/`,
+/// an array index, or `-` for the end with `add` (RFC 6902 §4, RFC 6901 §4).
+fn patch_event_list(
+    events: &mut Vec<Value>,
+    op: &str,
+    index: &str,
+    value: Option<&Value>,
+) -> Result<(), Box<SbiResponse>> {
+    let refuse = |detail: String| Err(Box::new(mandatory_ie_incorrect("op/path", &detail)));
+    let len = events.len();
+    let at = match index {
+        "-" if op == "add" => len,
+        _ => {
+            let canonical = index == "0" || !index.starts_with('0');
+            let digits = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+            match index.parse::<usize>() {
+                Ok(at) if canonical && digits => at,
+                _ => return refuse(format!("unsupported path '/eventList/{index}'")),
+            }
+        }
+    };
+    let end = if op == "add" { len + 1 } else { len };
+    if at >= end {
+        return refuse(format!("no event {at} in an eventList of {len}"));
+    }
+    if op == "remove" {
+        events.remove(at);
+        return Ok(());
+    }
+    let Some(event) = value.filter(|v| !v.is_null()) else {
+        return Err(Box::new(mandatory_ie_missing("value")));
+    };
+    match op {
+        "add" => events.insert(at, event.clone()),
+        "replace" => events[at] = event.clone(),
+        _ => return refuse(format!("unsupported op '{op}'")),
+    }
+    Ok(())
+}
+
+/// Bring `sub` in line with its changed `events`, `before` being the list until now: the
+/// new list brings its own areas, filters and limits. An event that is not in `before` is
+/// newly subscribed: what `sub` had told and counted for its type is forgotten, and its
+/// first reports are returned.
+fn change_events(
+    sub: &mut EventSubscription,
+    before: &[Value],
+) -> Result<FirstReports, Box<SbiResponse>> {
+    let fields = parse_event_list(&sub.events)?;
+    let added: Vec<Value> = sub
+        .events
+        .iter()
+        .filter(|e| !before.contains(e))
+        .cloned()
+        .collect();
+    // `options.maxReports` stays; a limit that came with the events changes with them.
+    let max_from_events = before.iter().any(|e| e.get("maxReports").is_some());
+    if !sub.one_time && (max_from_events || sub.max_reports.is_none()) {
+        sub.max_reports = parse_max_reports(&json!({ "eventList": sub.events }))?;
+    }
+    sub.event_types = fields.event_types;
+    sub.areas = fields.areas;
+    sub.reporting_threshold = fields.reporting_threshold;
+    sub.location_filters = fields.location_filters;
+    sub.reachability_filter = fields.reachability_filter;
+    sub.forget_reports_of_changed_events(before);
+    if added.is_empty() {
+        return Ok(FirstReports {
+            in_answer: Vec::new(),
+            reachability: None,
+            location: FirstLocation::None,
+        });
+    }
+    let new = parse_event_list(&added)?;
+    let mut only_new = EventSubscription {
+        event_types: new.event_types,
+        areas: new.areas,
+        ..sub.clone()
+    };
+    let first = first_reports(&mut only_new, &new.immediate_types);
+    sub.reported_reachability = only_new.reported_reachability;
+    sub.reported_connectivity = only_new.reported_connectivity;
+    sub.reported_location = only_new.reported_location;
+    sub.first_location_pending = only_new.first_location_pending;
+    Ok(first)
 }
 
 /// DELETE /namf-evts/v1/subscriptions/{subscriptionId} —
@@ -4976,6 +5147,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
                 .unwrap_or("")
                 .to_string(),
             event_types,
+            events: stored_events(entry),
             // The transferred subscription is for THIS UE. The `supi` the source sent
             // is preferred, but this AMF's own resolution wins when the source omitted
             // it, because the context it just created is what the reports will be about.
@@ -10302,6 +10474,180 @@ mod tests {
         assert_eq!(parse_http_uri(""), None);
     }
 
+    async fn patch_subscription(id: &str, items: Value) -> SbiResponse {
+        namf_request_handler(
+            SbiRequest::patch(format!("/namf-evts/v1/subscriptions/{id}"))
+                .with_json_body(&items)
+                .expect("json"),
+        )
+        .await
+    }
+
+    fn event_types_of(resp: &SbiResponse) -> Vec<String> {
+        body_json(resp)["subscription"]["eventList"]
+            .as_array()
+            .expect("eventList")
+            .iter()
+            .map(|e| e["type"].as_str().expect("type").to_string())
+            .collect()
+    }
+
+    /// #2834: single events of a subscription are added, replaced and removed by the paths
+    /// of the API, and the changed list brings its own filters and limits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_of_a_subscription_are_patched_by_index_2834() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000283401";
+        let _ue = setup_ue(supi, true, true);
+        let area = |tac: &str| {
+            json!([{ "presenceInfo": { "trackingAreaList": [
+                { "plmnId": { "mcc": "001", "mnc": "01" }, "tac": tac }
+            ]}}])
+        };
+        let resp = namf_request_handler(
+            SbiRequest::post("/namf-evts/v1/subscriptions")
+                .with_json_body(&json!({ "subscription": {
+                    "eventList": [
+                        { "type": "REGISTRATION_STATE_REPORT", "maxReports": 4 },
+                        { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000074") },
+                    ],
+                    "eventNotifyUri": "http://127.0.0.1:9/notify/corr-2834",
+                    "notifyCorrelationId": "corr-2834",
+                    "nfId": "3fa85f64-5717-4562-b3fc-2c963f662834",
+                    "supi": supi,
+                }}))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let guard = EventSubscriptionGuard::of(&resp);
+        let stored = || {
+            amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscription_find(&guard.0)
+                .expect("stored")
+        };
+        assert_eq!((stored().areas.len(), stored().max_reports), (1, Some(4)));
+
+        // Added at the end, and reported in the answer as its immediateFlag asks.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "add", "path": "/eventList/-",
+                     "value": { "type": "CONNECTIVITY_STATE_REPORT", "immediateFlag": true } }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            event_types_of(&resp),
+            [
+                "REGISTRATION_STATE_REPORT",
+                "PRESENCE_IN_AOI_REPORT",
+                "CONNECTIVITY_STATE_REPORT"
+            ]
+        );
+        let reports = body_json(&resp)["reportList"].clone();
+        assert_eq!(reports.as_array().map(Vec::len), Some(1), "{reports}");
+        assert_eq!(reports[0]["type"], "CONNECTIVITY_STATE_REPORT");
+        assert_eq!(stored().reported_connectivity.len(), 1, "told");
+        assert_eq!(stored().reports_made.len(), 1, "and counted");
+
+        // Replaced: the new event's area only. The others are not reported again.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "replace", "path": "/eventList/1",
+                     "value": { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000075") } }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert!(body_json(&resp).get("reportList").is_none());
+        assert_eq!(stored().areas.len(), 1);
+        assert_eq!(stored().areas[0].tracking_area_list[0].tac, 0x75);
+        assert_eq!(
+            stored().reports_made.len(),
+            1,
+            "an unchanged event keeps its count"
+        );
+
+        // Two removals, applied in order. The limit goes with the event that had it.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "remove", "path": "/eventList/0" },
+                   { "op": "remove", "path": "/eventList/0" }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(event_types_of(&resp), ["CONNECTIVITY_STATE_REPORT"]);
+        assert_eq!((stored().areas.len(), stored().max_reports), (0, None));
+
+        // The private path brings its own fields too.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "replace", "path": "/subscription/eventList", "value": [
+                { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000076"), "maxReports": 2 },
+            ]}]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!((stored().areas.len(), stored().max_reports), (1, Some(2)));
+        assert!(
+            stored().reported_connectivity.is_empty(),
+            "no longer subscribed"
+        );
+        assert!(stored().reports_made.is_empty());
+    }
+
+    /// #2834: a modification that cannot be made in full changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_patch_leaves_the_subscription_2834() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000283402";
+        let _ue = setup_ue(supi, true, true);
+        let resp = namf_request_handler(
+            SbiRequest::post("/namf-evts/v1/subscriptions")
+                .with_json_body(&subscription_body(
+                    supi,
+                    "http://127.0.0.1:9/notify/corr-2834-2",
+                    "REGISTRATION_STATE_REPORT",
+                ))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let guard = EventSubscriptionGuard::of(&resp);
+        let event = json!({ "type": "CONNECTIVITY_STATE_REPORT", "immediateFlag": true });
+        for bad in [
+            json!({ "op": "add", "path": "/eventList/2", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/1", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/-", "value": event }),
+            json!({ "op": "remove", "path": "/eventList/1" }),
+            json!({ "op": "remove", "path": "/eventList/0" }),
+            json!({ "op": "add", "path": "/eventList/00", "value": event }),
+            json!({ "op": "add", "path": "/eventList/+0", "value": event }),
+            json!({ "op": "add", "path": "/eventList/-" }),
+            json!({ "op": "add", "path": "/eventList/-", "value": { "type": "NOT_AN_EVENT" } }),
+            json!({ "op": "move", "path": "/eventList/0", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/0/presenceInfoList/1", "value": {} }),
+            json!({ "op": "add", "path": "/excludeSupiList", "value": [supi] }),
+            json!({ "op": "replace", "path": "/options/notifFlag", "value": "DEACTIVATE" }),
+        ] {
+            // Behind an item that would apply, which must not stay either.
+            let items = json!([
+                { "op": "replace", "path": "/options/expiry", "value": "2099-01-01T00:00:00Z" },
+                bad,
+            ]);
+            let resp = patch_subscription(&guard.0, items).await;
+            assert_eq!(resp.status, 400, "{bad}");
+            let stored = amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscription_find(&guard.0)
+                .expect("stored");
+            assert_eq!(stored.event_types, ["REGISTRATION_STATE_REPORT"], "{bad}");
+            assert!(stored.expiry.is_none(), "{bad}");
+        }
+    }
+
     // ------------------------------------------------------------------
     // Namf_EventExposure — handler round-trips + strict mandatory attrs
     // ------------------------------------------------------------------
@@ -10584,6 +10930,7 @@ mod tests {
             // non-area-scoped event type, so there is nothing to be present IN.
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -19471,6 +19818,7 @@ mod tests {
             subs_change_notify_correlation_id: Some("ee-1".to_string()),
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),

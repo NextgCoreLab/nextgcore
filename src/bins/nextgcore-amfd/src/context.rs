@@ -1397,6 +1397,10 @@ pub struct EventSubscription {
     /// de-duplication: a consumer's own subscription to this AMF is a different
     /// resource, even when it is the one the transferred copy came from.
     pub taken_over: bool,
+    /// The `eventList` as the consumer gave it, one `AmfEvent` each, so that one event
+    /// can be added, replaced or removed. The fields above say the same over all events.
+    /// Empty on a subscription stored without its request.
+    pub events: Vec<serde_json::Value>,
     /// #1819: `options.repPeriod` of a PERIODIC subscription (TS 29.518 Table
     /// 6.2.6.2.6-1 AmfEventMode, `29518-k00.txt:22306-22307`: "shall be present if
     /// the trigger is set to PERIODIC"). Set, its LOCATION_REPORT is made every
@@ -1513,6 +1517,33 @@ impl LocationChange {
 }
 
 impl EventSubscription {
+    /// The types of the events that are in only one of `before` and this event list.
+    fn changed_event_types(&self, before: &[serde_json::Value]) -> Vec<String> {
+        let gone = before.iter().filter(|e| !self.events.contains(e));
+        let new = self.events.iter().filter(|e| !before.contains(e));
+        gone.chain(new)
+            .filter_map(|e| e.get("type").and_then(serde_json::Value::as_str))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Forget what was reported for the events changed since `before`: an event that is
+    /// subscribed anew has told nothing yet.
+    pub fn forget_reports_of_changed_events(&mut self, before: &[serde_json::Value]) {
+        for event_type in self.changed_event_types(before) {
+            match event_type.as_str() {
+                "REACHABILITY_REPORT" => self.reported_reachability.clear(),
+                "CONNECTIVITY_STATE_REPORT" => self.reported_connectivity.clear(),
+                "LOCATION_REPORT" => {
+                    self.reported_location = None;
+                    self.first_location_pending = false;
+                }
+                "PRESENCE_IN_AOI_REPORT" => self.reported_presence.clear(),
+                _ => {}
+            }
+        }
+    }
+
     /// Whether this subscription's REACHABILITY_REPORT is for "UE Reachable for DL
     /// Traffic" (#1641). Otherwise, the IE absent included, it is for "UE
     /// Reachability Status Change" (Table 6.2.6.2.3-1, `29518-k00.txt:21480-21482`).
@@ -3523,30 +3554,44 @@ impl AmfContext {
             .and_then(|subs| subs.get(subscription_id).cloned())
     }
 
-    /// Replace an existing subscription (modify). Returns false when the
-    /// subscription does not exist.
-    pub fn event_subscription_update(&self, sub: EventSubscription) -> bool {
-        if let Ok(mut subs) = self.event_subscriptions.write() {
-            if let std::collections::hash_map::Entry::Occupied(mut e) =
-                subs.entry(sub.subscription_id.clone())
-            {
-                // #1641 review (m2): the reachability last reported is the store's, not
-                // the caller's clone. A PATCH never sets it, and a fire point may have
-                // recorded a report between the caller's read and this write.
-                let mut sub = sub;
-                sub.reported_reachability = std::mem::take(&mut e.get_mut().reported_reachability);
-                sub.reported_connectivity = std::mem::take(&mut e.get_mut().reported_connectivity);
-                // #1737: and so is the location its first report told.
-                sub.reported_location = e.get_mut().reported_location.take();
-                // #1760: and whether its first report still waits on a page.
-                sub.first_location_pending = e.get().first_location_pending;
-                // #1832: and the reports it has generated.
-                sub.reports_made = std::mem::take(&mut e.get_mut().reports_made);
-                e.insert(sub);
-                return true;
-            }
+    /// Store the modified subscription `sub`, whose event list was `before`. Returns false
+    /// when the subscription does not exist.
+    ///
+    /// What was reported and counted for an event that is not modified is the store's, not
+    /// the caller's: a fire point may have recorded a report since the caller read it
+    /// (#1641 review m2).
+    pub fn event_subscription_update(
+        &self,
+        mut sub: EventSubscription,
+        before: &[serde_json::Value],
+    ) -> bool {
+        let Ok(mut subs) = self.event_subscriptions.write() else {
+            return false;
+        };
+        let Some(stored) = subs.get_mut(&sub.subscription_id) else {
+            return false;
+        };
+        let changed = sub.changed_event_types(before);
+        let kept = |t: &str| !changed.iter().any(|c| c == t);
+        if kept("REACHABILITY_REPORT") {
+            sub.reported_reachability = std::mem::take(&mut stored.reported_reachability);
         }
-        false
+        if kept("CONNECTIVITY_STATE_REPORT") {
+            sub.reported_connectivity = std::mem::take(&mut stored.reported_connectivity);
+        }
+        if kept("LOCATION_REPORT") {
+            // #1737, #1760
+            sub.reported_location = stored.reported_location.take();
+            sub.first_location_pending = stored.first_location_pending;
+        }
+        if kept("PRESENCE_IN_AOI_REPORT") {
+            sub.reported_presence = std::mem::take(&mut stored.reported_presence);
+        }
+        // #1832
+        sub.reports_made = std::mem::take(&mut stored.reports_made);
+        sub.reports_made.retain(|(t, _), _| kept(t));
+        *stored = sub;
+        true
     }
 
     /// Collect subscriptions matching an event type and (optionally) a SUPI.

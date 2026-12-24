@@ -42524,6 +42524,7 @@ mod tests {
             subs_change_notify_correlation_id: None,
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -43813,7 +43814,7 @@ mod tests {
             let guard = ctx.read().expect("ctx lock");
             let mut sub = guard.event_subscription_find(&sub_id).expect("stored");
             sub.expiry = Some(std::time::SystemTime::now() + Duration::from_secs(60));
-            assert!(guard.event_subscription_update(sub));
+            assert!(guard.event_subscription_update(sub.clone(), &sub.events));
         }
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(
@@ -44562,6 +44563,7 @@ mod tests {
                     subs_change_notify_correlation_id: None,
                     areas: Vec::new(),
                     reported_presence: std::collections::HashMap::new(),
+                    events: Vec::new(),
                     reachability_filter: None,
                     reported_reachability: std::collections::HashMap::new(),
                     reported_connectivity: std::collections::HashMap::new(),
@@ -45739,6 +45741,7 @@ mod tests {
             subs_change_notify_correlation_id: None,
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -45813,7 +45816,10 @@ mod tests {
             .read()
             .expect("ctx")
             .event_subscription_record_connectivity(&id, "imsi-x", "CONNECTED"));
-        assert!(ctx.read().expect("ctx").event_subscription_update(stale));
+        assert!(ctx
+            .read()
+            .expect("ctx")
+            .event_subscription_update(stale.clone(), &stale.events));
         let kept = ctx
             .read()
             .expect("ctx")
@@ -51016,6 +51022,7 @@ mod tests {
                 // non-area-scoped event type, so there is nothing to be present IN.
                 areas: Vec::new(),
                 reported_presence: std::collections::HashMap::new(),
+                events: Vec::new(),
                 reachability_filter: None,
                 reported_reachability: std::collections::HashMap::new(),
                 reported_connectivity: std::collections::HashMap::new(),
@@ -51154,6 +51161,7 @@ mod tests {
                 // non-area-scoped event type, so there is nothing to be present IN.
                 areas: Vec::new(),
                 reported_presence: std::collections::HashMap::new(),
+                events: Vec::new(),
                 reachability_filter: None,
                 reported_reachability: std::collections::HashMap::new(),
                 reported_connectivity: std::collections::HashMap::new(),
