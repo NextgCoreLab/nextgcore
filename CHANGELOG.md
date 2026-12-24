@@ -21,7 +21,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
   `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
   arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
-  certificate an assertion too. No shipped NF sends Model D requests.
+  certificate an assertion too. No shipped NF sends Model D requests. The client certificate that
+  scpd verified on the consumer's connection goes with the token request in
+  `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
+  (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an

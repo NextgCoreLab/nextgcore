@@ -14,7 +14,7 @@ use nextgcore_sbi::oauth::TokenConsumer;
 use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::types::NfType;
 
-use crate::proxy::nf_type_from_str;
+use crate::proxy::{forwarded_client_cert, nf_type_from_str};
 
 /// The NF type a CCA for a token request names as audience (TS 33.501 §13.3.8.2).
 const CCA_AUDIENCE: &str = "NRF";
@@ -33,7 +33,7 @@ pub enum Proof {
 /// The consumer of a request, and what shows it.
 #[derive(Clone)]
 pub struct Consumer {
-    /// The identity, and the CCA to pass on, for the token request.
+    /// The identity, and the CCA and certificate to pass on, for the token request.
     pub token: TokenConsumer,
     pub proof: Proof,
 }
@@ -130,7 +130,15 @@ pub fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Co
             if let Some(cca) = cca {
                 claims_name_consumer(cca)?;
             }
-            return accepted(Proof::Certificate);
+            // The NRF cannot see this certificate on the SCP's connection, so it
+            // goes with the token request. Only here: another SCP's certificate
+            // would name that SCP as the consumer.
+            return Ok(Consumer {
+                token: token
+                    .clone()
+                    .with_forwarded_cert(forwarded_client_cert(request)),
+                proof: Proof::Certificate,
+            });
         }
 
         // Another SCP relays the request, so its certificate says nothing about

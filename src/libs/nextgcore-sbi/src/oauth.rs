@@ -899,6 +899,11 @@ pub struct TokenConsumer {
     /// `sub` disagrees with the body, which a conformant NRF rejects — see
     /// [`OAuth2Client::request_token_on_behalf_of`].
     pub cca: Option<String>,
+    /// The consumer's own client certificate, as an `x-forwarded-client-cert`
+    /// value, when the requesting SCP verified it on the consumer's connection.
+    /// Sent with the token request; an NRF believes it only from a TLS terminator
+    /// it trusts. Never a value the consumer sent.
+    pub forwarded_cert: Option<String>,
 }
 
 /// Says whether there is a CCA, never what it is.
@@ -908,6 +913,7 @@ impl std::fmt::Debug for TokenConsumer {
             .field("nf_instance_id", &self.nf_instance_id)
             .field("nf_type", &self.nf_type)
             .field("has_cca", &self.cca.is_some())
+            .field("has_forwarded_cert", &self.forwarded_cert.is_some())
             .finish()
     }
 }
@@ -919,12 +925,19 @@ impl TokenConsumer {
             nf_instance_id: nf_instance_id.into(),
             nf_type,
             cca: None,
+            forwarded_cert: None,
         }
     }
 
     /// Attach the consumer's own CCA (TS 29.500 `3gpp-Sbi-Client-Credentials`).
     pub fn with_cca(mut self, cca: impl Into<String>) -> Self {
         self.cca = Some(cca.into());
+        self
+    }
+
+    /// Attach the consumer's certificate, see [`Self::forwarded_cert`].
+    pub fn with_forwarded_cert(mut self, forwarded_cert: Option<String>) -> Self {
+        self.forwarded_cert = forwarded_cert;
         self
     }
 
@@ -1716,10 +1729,14 @@ impl OAuth2Client {
         )
         .await?;
 
-        let http_request = hyper::Request::builder()
+        let mut http_request = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri(&uri)
-            .header("content-type", "application/x-www-form-urlencoded")
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(cert) = &consumer.forwarded_cert {
+            http_request = http_request.header("x-forwarded-client-cert", cert);
+        }
+        let http_request = http_request
             .body(http_body_util::Full::new(bytes::Bytes::from(body)))
             .map_err(|e| SbiError::ClientError(e.to_string()))?;
 

@@ -19,6 +19,7 @@ use crate::proxy::{ScpProxy, ScpProxyConfig};
 
 const AMF: &str = "0a000000-0000-4000-8000-000000000001";
 const SMF: &str = "0b000000-0000-4000-8000-000000000002";
+const XFCC: &str = "x-forwarded-client-cert";
 const OTHER_SCP: &str = "0c000000-0000-4000-8000-000000000003";
 
 fn now() -> u64 {
@@ -107,6 +108,14 @@ impl Pki {
         mint_cca(&key, subject, "NRF", iat, lifetime, &[leaf.der().to_vec()])
     }
 
+    /// The `x-forwarded-client-cert` value for `<name>.crt`.
+    fn xfcc(&self, name: &str) -> String {
+        let certs = nextgcore_sbi::tls::load_certs(&self.file(&format!("{name}.crt"))).unwrap();
+        let mut request = SbiRequest::get("/x");
+        request.peer_cert_der = Some(Arc::new(certs[0].to_vec()));
+        crate::proxy::forwarded_client_cert(&request).unwrap()
+    }
+
     fn anchors(&self) -> Option<Vec<Vec<u8>>> {
         Some(vec![self.ca.der().to_vec()])
     }
@@ -120,6 +129,8 @@ struct Seen {
     tokens: Mutex<Vec<(String, Option<String>)>>,
     /// The `Authorization` of each request at the producer.
     producer: Mutex<Vec<Option<String>>>,
+    /// The `x-forwarded-client-cert` of the last request at the producer.
+    producer_xfcc: Mutex<Option<String>>,
     nrf_refuses: AtomicBool,
     producer_refuses: AtomicBool,
 }
@@ -180,6 +191,7 @@ impl Net {
                 async move {
                     let bearer = request.http.get_header("Authorization").cloned();
                     state.producer.lock().unwrap().push(bearer.clone());
+                    *state.producer_xfcc.lock().unwrap() = request.http.get_header(XFCC).cloned();
                     if state.producer_refuses.load(Ordering::SeqCst) {
                         return SbiResponse::with_status(401)
                             .with_header("WWW-Authenticate", "Bearer error=\"invalid_token\"");
@@ -199,7 +211,7 @@ impl Net {
             async move {
                 if request.header.uri == "/nnrf-oauth2/v1/access-token" {
                     let body = request.http.content.clone().unwrap_or_default();
-                    let xfcc = request.http.get_header("x-forwarded-client-cert").cloned();
+                    let xfcc = request.http.get_header(XFCC).cloned();
                     let n = {
                         let mut tokens = state.tokens.lock().unwrap();
                         tokens.push((body, xfcc));
@@ -479,6 +491,42 @@ async fn a_request_relayed_by_another_scp_needs_a_verified_assertion() {
     let good = with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
     let response = net.send("scp", good).await;
     net.assert_refused(&response, (0, 0, 0), "nothing to verify it with");
+}
+
+/// The NRF gets the certificate this SCP verified on the consumer's connection.
+/// An `x-forwarded-client-cert` in the consumer's request reaches nobody.
+#[tokio::test]
+async fn only_the_verified_certificate_is_passed_on() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+    let forged = net.pki.xfcc("smf");
+    let last_xfcc = |net: &Net| net.seen.tokens.lock().unwrap().last().unwrap().1.clone();
+
+    let sent = request(AMF, "AMF").with_header(XFCC, forged.as_str());
+    Net::bearer(&net.send("amf", sent).await);
+    let own = Some(net.pki.xfcc("amf"));
+    assert_eq!(last_xfcc(&net), own, "the NRF");
+    assert_eq!(*net.seen.producer_xfcc.lock().unwrap(), own, "the producer");
+
+    // Behind another SCP the certificate is that SCP's: not the consumer's, so
+    // the NRF gets none and goes by the assertion.
+    let sent = with_cca(request(SMF, "SMF"), &net.pki.cca(SMF));
+    let sent = sent.with_header(XFCC, forged.as_str());
+    Net::bearer(&net.send("scp", sent).await);
+    assert_eq!(last_xfcc(&net), None, "the NRF, request relayed");
+    assert_eq!(
+        *net.seen.producer_xfcc.lock().unwrap(),
+        Some(net.pki.xfcc("scp")),
+        "the producer, request relayed"
+    );
+
+    // No certificate on the connection: none is passed on.
+    let net = Net::dev(true).await;
+    let sent = with_cca(request(SMF, "SMF"), &net.pki.cca(SMF));
+    Net::bearer(&net.send("", sent.with_header(XFCC, forged)).await);
+    assert_eq!(last_xfcc(&net), None, "the NRF, no certificate");
+    assert_eq!(*net.seen.producer_xfcc.lock().unwrap(), None);
 }
 
 /// Dev without trust anchors: the NRF decides on every request, and what it once
