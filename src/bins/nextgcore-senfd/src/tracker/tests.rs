@@ -384,6 +384,37 @@ fn three_hits_in_the_first_four_confirm_at_one_report_a_second_2504() {
     }
 }
 
+/// Two SenEs that each report once a second, half a second apart, both seeing
+/// the object: the third hit can come after 1 s, and 3 of 4 is taken over all
+/// opportunities since the track's first detection. An object missed twice at
+/// the start is below that for 3 s, so its track is dropped and the next one is
+/// confirmed. (Before nextgcore#2504 the last four opportunities counted, and
+/// it was confirmed at 2.5 s.)
+#[test]
+fn two_senes_half_a_second_apart_confirm_on_three_of_four_2504() {
+    let senes = [west(), east()];
+    let p = [60.0, 0.0, 30.0];
+    for (missed, confirmed_ms) in [
+        (&[][..], 1_000),
+        (&[1], 1_500),
+        (&[2], 1_500),
+        (&[1, 2], 4_500),
+    ] {
+        let mut tr = Tracker::new(TrackerConfig::default());
+        let first = (0..12u64).find(|&k| {
+            let s = &senes[(k % 2) as usize];
+            let dets = if missed.contains(&k) {
+                vec![]
+            } else {
+                vec![det(s, p, None)]
+            };
+            let out = tr.process(&report(s, k, T0 + 500 * k, dets));
+            !out.confirmed.is_empty()
+        });
+        assert_eq!(first.map(|k| 500 * k), Some(confirmed_ms), "{missed:?}");
+    }
+}
+
 /// An object drifting slowly past due south of a SenE, where the bearing
 /// wraps from −180° to 180°: with noise, the measured and the predicted
 /// bearings fall on opposite sides of the wrap again and again, and the
