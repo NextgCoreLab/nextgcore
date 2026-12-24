@@ -184,6 +184,17 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
     // across an outbound HTTP call would deadlock the subscribe path.
     drop(ctx);
 
+    // #2769: the context may have gone while the UE is registered; the UDR then
+    // says which AMF serves it. After a deregistration none does.
+    let serving_amf = if serving_amf.is_none()
+        && !matches!(event, UeContextEvent::AmfDeregistered)
+        && ee_subs.iter().any(|sub| sub.amf_leg.is_some())
+    {
+        crate::uecm::serving_amf(supi).await.unwrap_or_default()
+    } else {
+        serving_amf
+    };
+
     let mut sdm_delivered = 0usize;
     let changed = event.changed_data_set();
     for sub in &sdm_subs {

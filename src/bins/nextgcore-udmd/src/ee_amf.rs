@@ -900,7 +900,7 @@ pub async fn reconcile(id: &str) {
     }
     let lock = leg_lock(id);
     let _held = lock.lock().await;
-    let (sub, serving_amf) = {
+    let sub = {
         let ctx = udm_self();
         let Ok(context) = ctx.read() else {
             return;
@@ -911,10 +911,7 @@ pub async fn reconcile(id: &str) {
             drop_leg_lock(id);
             return;
         };
-        let serving = context
-            .ue_find_by_supi(&sub.ue_identity)
-            .and_then(|ue| ue.amf_instance_id);
-        (sub, serving)
+        sub
     };
     let events = amf_event_types(&sub);
     if events.is_empty() || !is_supi(&sub.ue_identity) {
@@ -922,8 +919,9 @@ pub async fn reconcile(id: &str) {
         return;
     }
     // A deregistered UE keeps its leg: the AMF subscription outlives the UE
-    // context, and the UE most often returns to the same AMF.
-    let Some(serving_amf) = serving_amf else {
+    // context, and the UE most often returns to the same AMF. So does one whose
+    // serving AMF the UDR cannot name now (#2769).
+    let Ok(Some(serving_amf)) = crate::uecm::serving_amf(&sub.ue_identity).await else {
         return;
     };
     let fits = |leg: &AmfEeLeg| leg.notify_uri == sub.callback_reference && leg.events == events;

@@ -2,9 +2,10 @@
 //!
 //! Port of src/udm/context.c - UDM context with UE list, session list, and hash tables
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Authentication type (from OpenAPI)
@@ -201,6 +202,119 @@ pub struct UdmUe {
     /// Wave-6 F-06: recorded UPU acknowledgement state (TS 33.501 §6.15.2.1
     /// step 9) — the UPU mirror of `sor_ack`.
     pub upu_ack: Option<SorUpuAckState>,
+    /// #2769: when the outstanding SoR or UPU container was sent; for
+    /// [`ACK_WAIT`] from then on this context is the last to make room.
+    ack_awaited_since: Option<Instant>,
+    /// #2769: when the context was last looked up, in µs of [`uptime_micros`].
+    /// Shared by the clones, so a lookup needs no write lock.
+    last_used: Arc<AtomicU64>,
+}
+
+/// #2769: the UE contexts held at once when neither `--max-ue` nor
+/// `global.max.ue` says otherwise.
+pub const DEFAULT_MAX_UE: usize = 1024;
+
+/// #2769: how long a context without an AMF registration is kept after its last
+/// use. A UE registers within seconds of its authentication.
+pub const UNREGISTERED_IDLE: Duration = Duration::from_secs(600);
+
+/// #2769: how long the acknowledgement of a SoR or UPU container protects its
+/// context. The UE sends it in its Registration Complete.
+const ACK_WAIT: Duration = Duration::from_secs(300);
+
+/// µs since the first call: the clock of [`UdmUe::last_used`].
+fn uptime_micros() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// #2769: what only this UDM knows of a UE, kept when its context goes. The
+/// rest of a context is in the UDR (the serving AMF, the keys, the SQN).
+#[derive(Clone, Default)]
+struct UeRemainder {
+    ausf_instance_id: Option<String>,
+    auth_event_id: Option<String>,
+    expected_sor_xmac_iue: Option<[u8; 16]>,
+    last_sor_counter: Option<u16>,
+    expected_upu_xmac_iue: Option<[u8; 16]>,
+    last_upu_counter: Option<u16>,
+    sor_ack: Option<SorUpuAckState>,
+    upu_ack: Option<SorUpuAckState>,
+    ack_awaited_since: Option<Instant>,
+}
+
+impl UeRemainder {
+    /// The remainder of `ue`, `None` when it holds nothing to keep.
+    fn of(ue: &UdmUe) -> Option<Self> {
+        let worth_keeping = ue.ausf_instance_id.is_some()
+            || ue.auth_event_id.is_some()
+            || ue.expected_sor_xmac_iue.is_some()
+            || ue.expected_upu_xmac_iue.is_some()
+            || ue.sor_ack.is_some()
+            || ue.upu_ack.is_some();
+        worth_keeping.then(|| Self {
+            ausf_instance_id: ue.ausf_instance_id.clone(),
+            auth_event_id: ue.auth_event_id.clone(),
+            expected_sor_xmac_iue: ue.expected_sor_xmac_iue,
+            last_sor_counter: ue.last_sor_counter,
+            expected_upu_xmac_iue: ue.expected_upu_xmac_iue,
+            last_upu_counter: ue.last_upu_counter,
+            sor_ack: ue.sor_ack.clone(),
+            upu_ack: ue.upu_ack.clone(),
+            ack_awaited_since: ue.ack_awaited_since,
+        })
+    }
+
+    fn restore(self, ue: &mut UdmUe) {
+        ue.ausf_instance_id = self.ausf_instance_id;
+        ue.auth_event_id = self.auth_event_id;
+        ue.expected_sor_xmac_iue = self.expected_sor_xmac_iue;
+        ue.last_sor_counter = self.last_sor_counter;
+        ue.expected_upu_xmac_iue = self.expected_upu_xmac_iue;
+        ue.last_upu_counter = self.last_upu_counter;
+        ue.sor_ack = self.sor_ack;
+        ue.upu_ack = self.upu_ack;
+        ue.ack_awaited_since = self.ack_awaited_since;
+    }
+}
+
+/// #2769: the [`UeRemainder`]s by SUPI, the oldest first in `order`.
+#[derive(Default)]
+struct UeRemainders {
+    by_supi: HashMap<String, (u64, UeRemainder)>,
+    order: BTreeMap<u64, String>,
+    next: u64,
+}
+
+impl UeRemainders {
+    /// Keep `ue`'s remainder. Over `limit` the oldest one goes.
+    fn keep(&mut self, ue: &UdmUe, limit: usize) {
+        let (Some(supi), Some(remainder)) = (ue.supi.as_ref(), UeRemainder::of(ue)) else {
+            return;
+        };
+        self.take(supi);
+        let n = self.next;
+        self.next += 1;
+        self.order.insert(n, supi.clone());
+        self.by_supi.insert(supi.clone(), (n, remainder));
+        while self.by_supi.len() > limit {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                return;
+            };
+            self.by_supi.remove(&oldest);
+        }
+    }
+
+    fn take(&mut self, supi: &str) -> Option<UeRemainder> {
+        let (n, remainder) = self.by_supi.remove(supi)?;
+        self.order.remove(&n);
+        Some(remainder)
+    }
+
+    fn clear(&mut self) {
+        self.by_supi.clear();
+        self.order.clear();
+    }
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -284,7 +398,27 @@ impl UdmUe {
             last_upu_counter: None,
             sor_ack: None,
             upu_ack: None,
+            ack_awaited_since: None,
+            last_used: Arc::new(AtomicU64::new(uptime_micros())),
         }
+    }
+
+    /// #2769: whether an AMF is registered for the UE, over either access.
+    pub fn is_amf_registered(&self) -> bool {
+        self.amf_instance_id.is_some() || self.non_3gpp_amf_instance_id.is_some()
+    }
+
+    /// #2769: whether the UE's acknowledgement of a SoR or UPU container is
+    /// still to be expected.
+    fn awaits_ack(&self) -> bool {
+        (self.expected_sor_xmac_iue.is_some() || self.expected_upu_xmac_iue.is_some())
+            && self
+                .ack_awaited_since
+                .is_some_and(|since| since.elapsed() < ACK_WAIT)
+    }
+
+    fn touch(&self) {
+        self.last_used.store(uptime_micros(), Ordering::Relaxed);
     }
 
     /// Set authentication event
@@ -786,6 +920,12 @@ pub struct UdmContext {
     suci_hash: RwLock<HashMap<String, u64>>,
     /// SUPI hash (SUPI -> pool ID)
     supi_hash: RwLock<HashMap<String, u64>>,
+    /// #2769: what is left of contexts that went. Taken last, after the three
+    /// UE maps.
+    remainders: Mutex<UeRemainders>,
+    /// #2769: contexts dropped for the limit since the last warning, and when
+    /// that was.
+    dropped: Mutex<(Option<Instant>, u64)>,
     /// Home network private keys for SUCI deconcealment (key id -> key)
     hnet_keys: RwLock<HashMap<u8, HnetKey>>,
     /// Next UE ID
@@ -854,6 +994,8 @@ impl UdmContext {
             ee_subscription_list: RwLock::new(HashMap::new()),
             suci_hash: RwLock::new(HashMap::new()),
             supi_hash: RwLock::new(HashMap::new()),
+            remainders: Mutex::new(UeRemainders::default()),
+            dropped: Mutex::new((None, 0)),
             hnet_keys: RwLock::new(HashMap::new()),
             next_ue_id: AtomicUsize::new(1),
             next_sess_id: AtomicUsize::new(1),
@@ -878,10 +1020,8 @@ impl UdmContext {
             return;
         }
 
-        self.max_num_of_ue = max_ue;
+        self.set_max_ue(max_ue);
         self.max_num_of_sess = max_sess;
-        // 4 SDM subscriptions per UE
-        self.max_num_of_sdm_subscriptions = max_ue * 4;
         self.initialized.store(true, Ordering::SeqCst);
 
         log::info!(
@@ -889,6 +1029,18 @@ impl UdmContext {
             self.max_num_of_ue,
             self.max_num_of_sess
         );
+    }
+
+    /// #2769: hold at most `max_ue` UE contexts, and four SDM subscriptions for
+    /// each.
+    pub fn set_max_ue(&mut self, max_ue: usize) {
+        self.max_num_of_ue = max_ue;
+        self.max_num_of_sdm_subscriptions = max_ue.saturating_mul(4);
+    }
+
+    /// The limit of UE contexts.
+    pub fn max_ue(&self) -> usize {
+        self.max_num_of_ue
     }
 
     /// Finalize the UDM context
@@ -965,6 +1117,7 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_find_by_supi(supi) {
             ue.expected_sor_xmac_iue = Some(xmac);
             ue.last_sor_counter = Some(counter);
+            ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
         // Create-or-find: `ue_add` accepts the `imsi-...` SUPI via the
@@ -972,6 +1125,7 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_add(supi) {
             ue.expected_sor_xmac_iue = Some(xmac);
             ue.last_sor_counter = Some(counter);
+            ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
         false
@@ -1040,6 +1194,7 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_find_by_supi(supi) {
             ue.expected_upu_xmac_iue = Some(xmac);
             ue.last_upu_counter = Some(counter);
+            ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
         // Create-or-find: `ue_add` accepts the `imsi-...` SUPI via the
@@ -1047,6 +1202,7 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_add(supi) {
             ue.expected_upu_xmac_iue = Some(xmac);
             ue.last_upu_counter = Some(counter);
+            ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
         false
@@ -1230,24 +1386,43 @@ impl UdmContext {
         Some(format!("imsi-{}{}{}", parsed.mcc, parsed.mnc, msin))
     }
 
-    /// Add a new UE by SUCI
+    /// The context for `suci` (a SUCI or a SUPI), added when there is none.
     pub fn ue_add(&self, suci: &str) -> Option<UdmUe> {
         // Deconceal before taking any write guards (deconceal_suci locks the
         // hnet key map; never hold one map guard while locking another).
-        let supi = self.deconceal_suci(suci);
+        let supi = self
+            .deconceal_suci(suci)
+            .or_else(|| (!suci.starts_with("suci-")).then(|| suci.to_string()));
+        self.ue_add_known(suci, supi)
+    }
 
+    /// As [`Self::ue_add`], for a SUCI already de-concealed to `supi`. A full
+    /// table never refuses (#2769): see `make_room`.
+    pub fn ue_add_known(&self, suci: &str, supi: Option<String>) -> Option<UdmUe> {
         let mut ue_list = self.ue_list.write().ok()?;
         let mut suci_hash = self.suci_hash.write().ok()?;
         let mut supi_hash = self.supi_hash.write().ok()?;
 
-        if ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
+        // Another request for the same UE was faster.
+        let known = suci_hash
+            .get(suci)
+            .or_else(|| supi.as_ref().and_then(|supi| supi_hash.get(supi)));
+        if let Some(ue) = known.and_then(|id| ue_list.get(id)) {
+            ue.touch();
+            return Some(ue.clone());
         }
+
+        self.make_room(&mut ue_list, &mut suci_hash, &mut supi_hash);
 
         let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut ue = UdmUe::new(id, suci);
         ue.supi = supi;
+        if let Some(ref supi) = ue.supi {
+            let left = self.remainders.lock().ok().and_then(|mut r| r.take(supi));
+            if let Some(left) = left {
+                left.restore(&mut ue);
+            }
+        }
 
         suci_hash.insert(suci.to_string(), id);
         if let Some(ref supi) = ue.supi {
@@ -1257,6 +1432,114 @@ impl UdmContext {
 
         log::debug!("[{suci}] UDM UE added (id={id}, supi={:?})", ue.supi);
         Some(ue)
+    }
+
+    /// #2769: make room for one more context: the longest idle one without an
+    /// AMF registration goes, else the longest idle registered one, and only
+    /// when there is no other one that waits for a SoR or UPU acknowledgement.
+    fn make_room(
+        &self,
+        ue_list: &mut HashMap<u64, UdmUe>,
+        suci_hash: &mut HashMap<String, u64>,
+        supi_hash: &mut HashMap<String, u64>,
+    ) {
+        while ue_list.len() >= self.max_num_of_ue.max(1) {
+            let first_to_go = ue_list
+                .values()
+                .min_by_key(|ue| {
+                    (
+                        ue.awaits_ack(),
+                        ue.is_amf_registered(),
+                        ue.last_used.load(Ordering::Relaxed),
+                        ue.id,
+                    )
+                })
+                .map(|ue| ue.id);
+            let Some(id) = first_to_go else {
+                return;
+            };
+            self.release_locked(id, ue_list, suci_hash, supi_hash);
+            crate::metrics::ue_context_dropped();
+            if let Ok(mut dropped) = self.dropped.lock() {
+                dropped.1 += 1;
+                if dropped
+                    .0
+                    .is_none_or(|warned| warned.elapsed() >= Duration::from_secs(60))
+                {
+                    log::warn!(
+                        "All {} UE contexts (global.max.ue) are in use: {} dropped since the \
+                         last warning, the longest idle first",
+                        self.max_num_of_ue,
+                        dropped.1
+                    );
+                    *dropped = (Some(Instant::now()), 0);
+                }
+            }
+        }
+    }
+
+    /// Remove context `id`, keeping its [`UeRemainder`]. Its SDM subscriptions
+    /// stay: they are the consumer's, not the context's.
+    fn release_locked(
+        &self,
+        id: u64,
+        ue_list: &mut HashMap<u64, UdmUe>,
+        suci_hash: &mut HashMap<String, u64>,
+        supi_hash: &mut HashMap<String, u64>,
+    ) -> bool {
+        let Some(ue) = ue_list.remove(&id) else {
+            return false;
+        };
+        if suci_hash.get(&ue.suci) == Some(&id) {
+            suci_hash.remove(&ue.suci);
+        }
+        if let Some(ref supi) = ue.supi {
+            if supi_hash.get(supi) == Some(&id) {
+                supi_hash.remove(supi);
+            }
+        }
+        if let Ok(mut remainders) = self.remainders.lock() {
+            remainders.keep(&ue, self.max_num_of_ue.max(1).saturating_mul(4));
+        }
+        true
+    }
+
+    /// #2769: end context `id`, keeping what only this UDM knows of the UE.
+    pub fn ue_release(&self, id: u64) -> bool {
+        let (Ok(mut ue_list), Ok(mut suci_hash), Ok(mut supi_hash)) = (
+            self.ue_list.write(),
+            self.suci_hash.write(),
+            self.supi_hash.write(),
+        ) else {
+            return false;
+        };
+        self.release_locked(id, &mut ue_list, &mut suci_hash, &mut supi_hash)
+    }
+
+    /// #2769: end the contexts without an AMF registration that were not used
+    /// for `idle`. Returns how many.
+    pub fn ue_release_idle(&self, idle: Duration) -> usize {
+        let (Ok(mut ue_list), Ok(mut suci_hash), Ok(mut supi_hash)) = (
+            self.ue_list.write(),
+            self.suci_hash.write(),
+            self.supi_hash.write(),
+        ) else {
+            return 0;
+        };
+        let now = uptime_micros();
+        let ended: Vec<u64> = ue_list
+            .values()
+            .filter(|ue| !ue.is_amf_registered() && !ue.awaits_ack())
+            .filter(|ue| {
+                let unused = now.saturating_sub(ue.last_used.load(Ordering::Relaxed));
+                Duration::from_micros(unused) >= idle
+            })
+            .map(|ue| ue.id)
+            .collect();
+        for id in &ended {
+            self.release_locked(*id, &mut ue_list, &mut suci_hash, &mut supi_hash);
+        }
+        ended.len()
     }
 
     /// Remove a UE by ID
@@ -1293,6 +1576,9 @@ impl UdmContext {
             suci_hash.clear();
             supi_hash.clear();
         }
+        if let Ok(mut remainders) = self.remainders.lock() {
+            remainders.clear();
+        }
 
         // Clear sessions and subscriptions
         if let Ok(mut sess_list) = self.sess_list.write() {
@@ -1312,22 +1598,29 @@ impl UdmContext {
         let ue_list = self.ue_list.read().ok()?;
         let suci_hash = self.suci_hash.read().ok()?;
 
-        if let Some(&id) = suci_hash.get(suci) {
-            return ue_list.get(&id).cloned();
-        }
-        None
+        let ue = suci_hash.get(suci).and_then(|id| ue_list.get(id))?;
+        ue.touch();
+        Some(ue.clone())
     }
 
-    /// Find UE by SUPI
+    /// Find UE by SUPI. A context that went (#2769) is made again from its
+    /// `UeRemainder`; its serving AMF is then in the UDR only
+    /// (`crate::uecm::serving_amf`).
     pub fn ue_find_by_supi(&self, supi: &str) -> Option<UdmUe> {
-        // Canonical lock order: ue_list before supi_hash (see ue_find_by_suci).
-        let ue_list = self.ue_list.read().ok()?;
-        let supi_hash = self.supi_hash.read().ok()?;
-
-        if let Some(&id) = supi_hash.get(supi) {
-            return ue_list.get(&id).cloned();
+        {
+            // Canonical lock order: ue_list before supi_hash (see ue_find_by_suci).
+            let ue_list = self.ue_list.read().ok()?;
+            let supi_hash = self.supi_hash.read().ok()?;
+            if let Some(ue) = supi_hash.get(supi).and_then(|id| ue_list.get(id)) {
+                ue.touch();
+                return Some(ue.clone());
+            }
         }
-        None
+        let left = self
+            .remainders
+            .lock()
+            .is_ok_and(|r| r.by_supi.contains_key(supi));
+        left.then(|| self.ue_add_known(supi, Some(supi.to_string())))?
     }
 
     /// Find UE by context ID
@@ -1778,6 +2071,146 @@ mod tests {
 
         ctx.ue_remove(ue.id);
         assert_eq!(ctx.ue_count(), 0);
+    }
+
+    fn limited(max_ue: usize) -> UdmContext {
+        let mut ctx = UdmContext::new();
+        ctx.init(max_ue, 200);
+        ctx
+    }
+
+    fn change(ctx: &UdmContext, supi: &str, f: impl FnOnce(&mut UdmUe)) {
+        let mut ue = ctx.ue_find_by_supi(supi).expect("known UE");
+        f(&mut ue);
+        assert!(ctx.ue_update(&ue));
+    }
+
+    /// The SUPIs with a context now; looks nothing up.
+    fn held(ctx: &UdmContext) -> Vec<String> {
+        let mut supis: Vec<String> = ctx.supi_hash.read().unwrap().keys().cloned().collect();
+        supis.sort();
+        supis
+    }
+
+    /// #2769: a full table serves every further subscriber. The longest idle
+    /// context without a registration makes room, then the longest idle
+    /// registered one; one that waits for a SoR or UPU acknowledgement stays.
+    #[test]
+    fn a_full_table_makes_room_2769() {
+        let ctx = limited(4);
+        for supi in ["imsi-ack", "imsi-reg1", "imsi-reg2", "imsi-new"] {
+            ctx.ue_add(supi).unwrap();
+        }
+        assert!(ctx.sor_store_expected_xmac("imsi-ack", [7; 16], 1));
+        for supi in ["imsi-reg1", "imsi-reg2"] {
+            change(&ctx, supi, |ue| ue.amf_instance_id = Some("amf".into()));
+        }
+
+        ctx.ue_add("imsi-n1").unwrap();
+        assert_eq!(
+            held(&ctx),
+            ["imsi-ack", "imsi-n1", "imsi-reg1", "imsi-reg2"]
+        );
+        change(&ctx, "imsi-n1", |ue| {
+            ue.non_3gpp_amf_instance_id = Some("amf".into())
+        });
+        ctx.ue_add("imsi-n2").unwrap();
+        assert_eq!(held(&ctx), ["imsi-ack", "imsi-n1", "imsi-n2", "imsi-reg2"]);
+        for i in 0..20 {
+            assert!(ctx.ue_add(&format!("imsi-more{i}")).is_some());
+        }
+        assert_eq!(ctx.ue_count(), 4);
+        assert!(held(&ctx).contains(&"imsi-ack".to_string()));
+        assert!(ctx.sor_expected_xmac("imsi-ack").is_some());
+
+        // Nothing but contexts that wait for one: still nobody is refused.
+        let ctx = limited(2);
+        for i in 0..5u8 {
+            assert!(ctx.upu_store_expected_xmac(&format!("imsi-{i}"), [i; 16], 1));
+        }
+        assert_eq!(held(&ctx), ["imsi-3", "imsi-4"]);
+    }
+
+    /// #2769: a context that made room loses nothing that only this UDM knows, and
+    /// its SDM subscriptions stay.
+    #[test]
+    fn a_dropped_context_keeps_what_the_udr_does_not_have_2769() {
+        let ctx = limited(1);
+        let supi = "imsi-001010000002769";
+        ctx.ue_add(supi).unwrap();
+        assert!(ctx.sor_store_expected_xmac(supi, [1; 16], 11));
+        assert!(ctx.upu_store_expected_xmac(supi, [2; 16], 22));
+        change(&ctx, supi, |ue| {
+            ue.ausf_instance_id = Some("ausf-b".into());
+            ue.auth_event_id = Some("event".into());
+        });
+        let sub = UdmSdmSubscription::for_supi(supi, None, None, vec![]);
+        assert!(ctx.sdm_subscription_insert(sub));
+
+        ctx.ue_add("imsi-other").unwrap();
+        assert_eq!(held(&ctx), ["imsi-other"]);
+        assert_eq!(ctx.sdm_subscriptions_for_supi(supi).len(), 1);
+        assert_eq!(ctx.sor_expected_xmac(supi), Some(([1; 16], 11)));
+        assert_eq!(ctx.upu_expected_xmac(supi), Some(([2; 16], 22)));
+        let ue = ctx.ue_find_by_supi(supi).unwrap();
+        assert_eq!(ue.ausf_instance_id.as_deref(), Some("ausf-b"));
+        assert_eq!(ue.auth_event_id.as_deref(), Some("event"));
+
+        // An acknowledgement is still good for one time only.
+        assert!(ctx.sor_record_ack(supi, "t", Some(11), false));
+        ctx.ue_add("imsi-other").unwrap();
+        assert_eq!(held(&ctx), ["imsi-other"]);
+        assert_eq!(ctx.sor_expected_xmac(supi), None);
+    }
+
+    /// #2769: what is kept is bounded too, and a UE that left nothing is unknown.
+    #[test]
+    fn what_dropped_contexts_leave_is_bounded_2769() {
+        let ctx = limited(1);
+        for i in 0..10 {
+            let supi = format!("imsi-{i}");
+            ctx.ue_add(&supi).unwrap();
+            change(&ctx, &supi, |ue| ue.ausf_instance_id = Some("a".into()));
+        }
+        let left = ctx.remainders.lock().unwrap();
+        assert_eq!(left.by_supi.len(), 4);
+        assert_eq!(left.order.len(), 4);
+        drop(left);
+        assert!(ctx.ue_find_by_supi("imsi-0").is_none());
+        assert!(ctx.ue_find_by_supi("imsi-8").is_some());
+    }
+
+    /// #2769: a context without a registration ends when it is not used any more.
+    #[test]
+    fn an_idle_context_without_a_registration_ends_2769() {
+        let ctx = limited(10);
+        for supi in ["imsi-idle", "imsi-reg", "imsi-ack"] {
+            ctx.ue_add(supi).unwrap();
+        }
+        change(&ctx, "imsi-idle", |ue| {
+            ue.ausf_instance_id = Some("a".into())
+        });
+        change(&ctx, "imsi-reg", |ue| {
+            ue.amf_instance_id = Some("amf".into())
+        });
+        assert!(ctx.sor_store_expected_xmac("imsi-ack", [1; 16], 1));
+
+        assert_eq!(ctx.ue_release_idle(UNREGISTERED_IDLE), 0);
+        assert_eq!(ctx.ue_release_idle(Duration::ZERO), 1);
+        assert_eq!(held(&ctx), ["imsi-ack", "imsi-reg"]);
+        let back = ctx.ue_find_by_supi("imsi-idle").unwrap();
+        assert_eq!(back.ausf_instance_id.as_deref(), Some("a"));
+    }
+
+    /// Every identity that is not a SUCI is found again under itself.
+    #[test]
+    fn a_context_of_a_nai_supi_is_found_again() {
+        let ctx = limited(10);
+        let ue = ctx.ue_add("nai-user@example.org").unwrap();
+        let found = ctx.ue_find_by_supi("nai-user@example.org").unwrap();
+        assert_eq!(found.id, ue.id);
+        assert_eq!(ctx.ue_add("nai-user@example.org").unwrap().id, ue.id);
+        assert_eq!(ctx.ue_count(), 1);
     }
 
     #[test]

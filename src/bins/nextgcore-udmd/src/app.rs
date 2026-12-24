@@ -79,9 +79,10 @@ struct Args {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Maximum number of UEs
-    #[arg(long, default_value = "1024")]
-    max_ue: usize,
+    /// UE contexts held at once, 1024 by default; beats `global.max.ue` of the
+    /// configuration (#2769).
+    #[arg(long)]
+    max_ue: Option<usize>,
 
     /// Maximum number of sessions
     #[arg(long, default_value = "4096")]
@@ -201,8 +202,36 @@ struct UdmSection {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct MaxYaml {
+    ue: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlobalYaml {
+    max: Option<MaxYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct UdmYaml {
     udm: Option<UdmSection>,
+    /// #2769: `global.max.ue`, unless `--max-ue` is given.
+    global: Option<GlobalYaml>,
+}
+
+/// #2769: the limit of UE contexts: `--max-ue`, then `global.max.ue`, then the
+/// default. 0 is not a limit of no UEs: it is taken as unset.
+fn resolve_max_ue(cli: Option<usize>, global: Option<GlobalYaml>) -> usize {
+    let yaml = global.and_then(|g| g.max).and_then(|m| m.ue);
+    [cli, yaml]
+        .into_iter()
+        .flatten()
+        .find(|limit| {
+            if *limit == 0 {
+                log::warn!("A limit of 0 UE contexts is taken as not set");
+            }
+            *limit > 0
+        })
+        .unwrap_or(crate::context::DEFAULT_MAX_UE)
 }
 
 /// Global shutdown flag
@@ -382,10 +411,10 @@ pub async fn run() -> Result<()> {
     setup_signal_handlers(shutdown.clone())?;
 
     // Initialize UDM context
-    udm_context_init(args.max_ue, args.max_sess);
+    let max_ue = resolve_max_ue(args.max_ue, None);
+    udm_context_init(max_ue, args.max_sess);
     log::info!(
-        "UDM context initialized (max_ue={}, max_sess={})",
-        args.max_ue,
+        "UDM context initialized (max_ue={max_ue}, max_sess={})",
         args.max_sess
     );
 
@@ -411,6 +440,11 @@ pub async fn run() -> Result<()> {
                     let yaml: UdmYaml = serde_yaml::from_str(&content).map_err(|e| {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
+                    let max_ue = resolve_max_ue(args.max_ue, yaml.global);
+                    log::info!("At most {max_ue} UE contexts are held");
+                    if let Ok(mut context) = udm_self().write() {
+                        context.set_max_ue(max_ue);
+                    }
                     if let Some(udm) = yaml.udm {
                         #[cfg(feature = "nes")]
                         {
@@ -2974,13 +3008,26 @@ const EE_SWEEP_MAX_AMFS: usize = 8;
 /// #2125: how often lapsed EE subscriptions are swept.
 const EE_EXPIRY_SWEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// #2125: sweep lapsed EE subscriptions every [`EE_EXPIRY_SWEEP`].
+/// #2769: end the UE contexts without an AMF registration that are not used any more.
+fn release_idle_ue_contexts() {
+    let ended = udm_self()
+        .read()
+        .map(|c| c.ue_release_idle(crate::context::UNREGISTERED_IDLE))
+        .unwrap_or(0);
+    if ended > 0 {
+        log::info!("{ended} idle UE contexts without an AMF registration ended");
+    }
+}
+
+/// #2125: sweep lapsed EE subscriptions every [`EE_EXPIRY_SWEEP`], and the idle UE
+/// contexts (#2769).
 fn spawn_ee_expiry_sweep() {
     tokio::spawn(async {
         let mut tick = tokio::time::interval(EE_EXPIRY_SWEEP);
         tick.tick().await;
         loop {
             tick.tick().await;
+            release_idle_ue_contexts();
             sweep_expired_ee_subscriptions(crate::context::now_unix_secs()).await;
         }
     });
@@ -3737,7 +3784,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         let ue = match context
             .ue_find_by_suci(supi_or_suci)
             .or_else(|| context.ue_find_by_supi(&supi))
-            .or_else(|| context.ue_add(supi_or_suci))
+            .or_else(|| context.ue_add_known(supi_or_suci, Some(supi.clone())))
         {
             Some(ue) => ue,
             None => {
@@ -3889,7 +3936,14 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     {
         let ctx = udm_self();
         let context = ctx.read().unwrap();
-        context.ue_update(&ue);
+        if !context.ue_update(&ue) {
+            // #2769: it made room for another one meanwhile.
+            if let Some(again) = context.ue_add_known(supi_or_suci, Some(supi.clone())) {
+                ue.id = again.id;
+                ue.ctx_id = again.ctx_id;
+                context.ue_update(&ue);
+            }
+        }
         context.ue_set_supi(ue.id, &supi);
     }
 
@@ -4642,7 +4696,7 @@ mod tests {
         assert_eq!(args.sbi_addr, None);
         assert_eq!(args.sbi_port, None);
         assert!(!args.tls);
-        assert_eq!(args.max_ue, 1024);
+        assert_eq!(args.max_ue, None);
         assert_eq!(args.max_sess, 4096);
     }
 
@@ -4667,8 +4721,24 @@ mod tests {
         assert_eq!(args.log_level.as_deref(), Some("debug"));
         assert_eq!(args.sbi_addr.as_deref(), Some("0.0.0.0"));
         assert_eq!(args.sbi_port, Some(8080));
-        assert_eq!(args.max_ue, 2048);
+        assert_eq!(args.max_ue, Some(2048));
         assert_eq!(args.max_sess, 8192);
+    }
+
+    /// #2769: `--max-ue`, then `global.max.ue`, then the default; 0 is not set.
+    #[test]
+    fn the_ue_limit_is_taken_from_the_configuration_2769() {
+        let global = |yaml: &str| serde_yaml::from_str::<UdmYaml>(yaml).unwrap().global;
+        let four = "global: {max: {ue: 4, peer: 64}}";
+        assert_eq!(resolve_max_ue(None, global(four)), 4);
+        assert_eq!(resolve_max_ue(Some(9), global(four)), 9);
+        assert_eq!(resolve_max_ue(Some(0), global(four)), 4);
+        let default = crate::context::DEFAULT_MAX_UE;
+        for yaml in ["udm: {}", "global: {max: {ue: 0}}", "global: {}"] {
+            assert_eq!(resolve_max_ue(None, global(yaml)), default, "{yaml}");
+        }
+        let shipped = include_str!("../../../../docker/rust/configs/5gc/udm.yaml");
+        assert!(global(shipped).and_then(|g| g.max).unwrap().ue.is_some());
     }
 
     #[test]
@@ -7648,6 +7718,109 @@ mod tests {
                 "sequenceNumber": { "sqn": "000000000021", "sqnScheme": "NON_TIME_BASED" }
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(500))
+    }
+
+    /// #2769: with room for two UE contexts, every one of five subscribers gets a
+    /// vector. The first one's context went; its steering list is still protected by
+    /// the AUSF that authenticated it, and its authentication can still be revoked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn more_subscribers_than_the_limit_are_all_served_2769() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let limit = udm_self().read().unwrap().max_ue();
+        let set_limit = |n| udm_self().write().unwrap().set_max_ue(n);
+
+        // The UDR knows the last authentication of each subscriber, by ausf-b.
+        let state = Arc::new(UeauUdrState::default());
+        state.patch_status.store(204, SeqCst);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let udr = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        udr.start(move |req: SbiRequest| {
+            let state = Arc::clone(&state);
+            async move {
+                let status = req.header.uri.contains("authentication-status");
+                if status && req.header.method == "GET" {
+                    let event = serde_json::json!({"nfInstanceId": "ausf-b", "success": true});
+                    return SbiResponse::ok().with_json_body(&event).unwrap();
+                }
+                mock_udr_ueau(state, req).await
+            }
+        })
+        .await
+        .expect("mock UDR starts");
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+        remove_stub_ausfs().await;
+        let (_ausf_a, a_hits) = start_stub_ausf("ausf-a").await;
+        let (_ausf_b, b_hits) = start_stub_ausf("ausf-b").await;
+
+        set_limit(2);
+        let supi = |i: usize| format!("imsi-00101000027692{i}");
+        let mut statuses = Vec::new();
+        let mut event_id = String::new();
+        for i in 0..5 {
+            let ausf = if i == 0 { "ausf-b" } else { "ausf-a" };
+            let request = SbiRequest::post("/")
+                .with_json_body(&serde_json::json!({
+                    "servingNetworkName": TEST_SNN, "ausfInstanceId": ausf
+                }))
+                .unwrap();
+            statuses.push(handle_generate_auth_data(&supi(i), &request).await.status);
+            if i == 0 {
+                let request = SbiRequest::post("/").with_json_body(&auth_event()).unwrap();
+                let created = handle_auth_event(&supi(0), &request).await;
+                let location = created.http.headers.get("location").cloned();
+                event_id = location.unwrap().rsplit('/').next().unwrap().to_string();
+            }
+        }
+        let held = udm_self().read().unwrap().ue_count();
+
+        let steering = serde_json::json!({
+            "sorInfo": { "steeringContainer": [{ "plmnId": { "mcc": "001", "mnc": "01" } }],
+                         "ackInd": false }
+        })
+        .to_string();
+        let _ = crate::sor::maybe_inject_sor_info(&supi(0), steering.clone()).await;
+        let after_eviction = (a_hits.load(SeqCst), b_hits.load(SeqCst));
+        let request = SbiRequest::put("/").with_json_body(&auth_event()).unwrap();
+        let revoked = handle_delete_auth(&supi(0), &event_id, &request).await;
+
+        // Nothing at all is left here: the UDR names the AUSF.
+        {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            let ue = context.ue_find_by_supi(&supi(0)).unwrap();
+            context.ue_remove(ue.id);
+            assert!(context.ue_find_by_supi(&supi(0)).is_none());
+        }
+        let _ = crate::sor::maybe_inject_sor_info(&supi(0), steering).await;
+        let from_the_udr = (a_hits.load(SeqCst), b_hits.load(SeqCst));
+
+        set_limit(limit);
+        remove_stub_ausfs().await;
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        assert_eq!(statuses, [200; 5]);
+        assert_eq!(held, 2);
+        assert_eq!(after_eviction, (0, 1));
+        assert_eq!(revoked.status, 204);
+        assert_eq!(from_the_udr, (0, 2));
+    }
+
+    fn auth_event() -> serde_json::Value {
+        serde_json::json!({
+            "nfInstanceId": "ausf-b",
+            "success": true,
+            "timeStamp": "2026-01-01T00:00:00Z",
+            "authType": "5G_AKA",
+            "servingNetworkName": TEST_SNN
+        })
     }
 
     /// A stub AUSF that counts every Nausf_SoRProtection / UPUProtection request
