@@ -912,13 +912,13 @@ pub struct PendingPwsN2Transfer {
     pub message_identifier: u16,
     /// `serialNumber` from `PwsInformation`.
     pub serial_number: u16,
-    /// `globalRanNodeList`, as the gNB IDs the consumer named. Empty means the
-    /// IE was absent, which §5.2.2.4.1.3 defines as "fall through to
-    /// `taiList`/`ratSelector`" rather than "no targets".
-    pub target_gnb_ids: Vec<u32>,
-    /// `taiList`, as (PLMN, TAC) pairs. Only consulted when
-    /// `target_gnb_ids` is empty, per the IE precedence in §5.2.2.4.1.3.
-    pub target_tais: Vec<(PlmnId, u32)>,
+    /// `globalRanNodeList`: the NG-RAN nodes the consumer named. `None` means the IE was
+    /// absent, which §5.2.2.4.1.3 defines as "fall through to `taiList`/`ratSelector`". A
+    /// list that is present names the only targets, also when none of them is attached.
+    pub target_ran_nodes: Option<Vec<crate::ngap_types::GlobalRanNodeId>>,
+    /// `taiList`, as (PLMN, TAC) pairs; `None` when the IE was absent. Only consulted
+    /// without `target_ran_nodes`, per the IE precedence in §5.2.2.4.1.3.
+    pub target_tais: Option<Vec<(PlmnId, u32)>>,
     /// `ratSelector`. `None` means the IE was absent, so no RAT filter applies.
     pub rat_selector: Option<PwsRatSelector>,
 }

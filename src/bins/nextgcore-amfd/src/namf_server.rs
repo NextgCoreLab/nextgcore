@@ -665,6 +665,16 @@ fn mandatory_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
     )
 }
 
+/// 400 with ProblemDetails cause OPTIONAL_IE_INCORRECT
+fn optional_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
+    send_error(
+        400,
+        "Bad Request",
+        &format!("Attribute '{attr}' is incorrect: {detail}"),
+        Some("OPTIONAL_IE_INCORRECT"),
+    )
+}
+
 /// 400 for an unparseable body
 fn malformed_body() -> SbiResponse {
     send_error(
@@ -9355,40 +9365,17 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     // (`29518-k00.txt:4152-4159`). Carried verbatim and resolved by the NGAP
     // task: `gnb_list` in the context has no production writer, so resolving
     // here would match nothing (#341's "production reader, test-only writer").
-    let target_gnb_ids: Vec<u32> = body
-        .get("globalRanNodeList")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|node| {
-                    // GNbId.gNBValue is hex (TS 29.571 `GNbId`, pattern
-                    // `^[A-Fa-f0-9]{6,8}$`).
-                    node.get("gNbId")
-                        .and_then(|g| g.get("gNBValue"))
-                        .and_then(Value::as_str)
-                        .and_then(|v| u32::from_str_radix(v, 16).ok())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let target_tais: Vec<(crate::context::PlmnId, u32)> = body
-        .get("taiList")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|tai| {
-                    let plmn = tai.get("plmnId")?;
-                    let mcc = plmn.get("mcc").and_then(Value::as_str)?;
-                    let mnc = plmn.get("mnc").and_then(Value::as_str)?;
-                    // Tac is a 3- or 6-hex-digit string (TS 29.571 `Tac`).
-                    let tac = tai.get("tac").and_then(Value::as_str)?;
-                    let tac = u32::from_str_radix(tac, 16).ok()?;
-                    Some((crate::context::PlmnId::new(mcc, mnc), tac))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Every entry must be readable: a dropped one would widen or narrow the area warned,
+    // and nobody would know.
+    let target_ran_nodes = match optional_list(&body, "globalRanNodeList", ng_ran_node_from_json) {
+        Ok(nodes) => nodes,
+        Err(refused) => return *refused,
+    };
+    let target_tais =
+        match optional_list(&body, "taiList", |tai| tai_from_json(tai, "taiList[]").ok()) {
+            Ok(tais) => tais,
+            Err(refused) => return *refused,
+        };
 
     let rat_selector = match body.get("ratSelector").and_then(Value::as_str) {
         Some("NR") => Some(crate::context::PwsRatSelector::Nr),
@@ -9416,7 +9403,7 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
             ngap_pdu,
             message_identifier: message_identifier as u16,
             serial_number: serial_number as u16,
-            target_gnb_ids: target_gnb_ids.clone(),
+            target_ran_nodes: target_ran_nodes.clone(),
             target_tais: target_tais.clone(),
             rat_selector,
         });
@@ -9425,9 +9412,9 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     log::info!(
         "Namf NonUeN2MessageTransfer (PWS): NGAP procedure {ngap_message_type} enqueued for \
          relay (message_identifier={message_identifier:#06x} serial_number={serial_number:#06x} \
-         gnb_targets={} tai_targets={} rat={rat_selector:?})",
-        target_gnb_ids.len(),
-        target_tais.len(),
+         ran_node_targets={:?} tai_targets={:?} rat={rat_selector:?})",
+        target_ran_nodes.as_ref().map(Vec::len),
+        target_tais.as_ref().map(Vec::len),
     );
 
     // `sendRanResponse: true` asks the AMF to report the per-RAN-node outcome
@@ -9537,6 +9524,7 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     // served node, so it is an unknown TAI under any reading, and it IS knowable
     // here.
     if ngap_message_type == nextgcore_ngap_gen::generated::ID_PWS_CANCEL {
+        let target_tais = target_tais.unwrap_or_default();
         let unknown: Vec<Value> = {
             let Ok(guard) = ctx.read() else {
                 return send_error(
@@ -9587,6 +9575,75 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
+    }
+}
+
+/// The optional array `attr` of `body`, each entry read by `read`. `Ok(None)` when it is
+/// absent. An empty array (`minItems: 1`) or an entry `read` does not take is a 400.
+fn optional_list<T>(
+    body: &Value,
+    attr: &str,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Result<Option<Vec<T>>, Box<SbiResponse>> {
+    let Some(value) = body.get(attr) else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| Box::new(optional_ie_incorrect(attr, "not an array with an entry")))?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(n, entry)| {
+            read(entry).ok_or_else(|| {
+                Box::new(optional_ie_incorrect(
+                    attr,
+                    &format!("entry {n} cannot be used"),
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// The gNB or ng-eNB a TS 29.571 `GlobalRanNodeId` names, the reverse of
+/// [`global_ran_node_id_json`] and [`ng_enb_id_json`]. `None` for any other kind of node,
+/// for a malformed one and for a value longer than its bit length.
+fn ng_ran_node_from_json(node: &Value) -> Option<crate::ngap_types::GlobalRanNodeId> {
+    use crate::ngap_types::{GlobalRanNodeId, NgEnbId};
+    let hex = |v: &str, len: std::ops::RangeInclusive<usize>, bits: u32| {
+        (len.contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(v, 16).ok())
+            .flatten()
+            .filter(|id| bits >= 32 || id >> bits == 0)
+    };
+    let plmn_identity =
+        crate::n26_build::encode_plmn_bcd(&node.get("plmnId").and_then(plmn_id_from_json)?);
+    match (node.get("gNbId"), node.get("ngeNbId")) {
+        (Some(gnb), None) => {
+            let bits = gnb.get("bitLength").and_then(Value::as_u64)?;
+            let gnb_id_len = u8::try_from(bits).ok().filter(|b| (22..=32).contains(b))?;
+            let value = gnb.get("gNBValue").and_then(Value::as_str)?;
+            Some(GlobalRanNodeId::GlobalGnbId {
+                plmn_identity,
+                gnb_id: hex(value, 6..=8, u32::from(gnb_id_len))?,
+                gnb_id_len,
+            })
+        }
+        (None, Some(ng_enb)) => {
+            let ng_enb_id = match ng_enb.as_str()?.split_once('-')? {
+                ("MacroNGeNB", v) => NgEnbId::Macro(hex(v, 5..=5, 20)?),
+                ("SMacroNGeNB", v) => NgEnbId::ShortMacro(hex(v, 5..=5, 18)?),
+                ("LMacroNGeNB", v) => NgEnbId::LongMacro(hex(v, 6..=6, 21)?),
+                _ => return None,
+            };
+            Some(GlobalRanNodeId::GlobalNgEnbId {
+                plmn_identity,
+                ng_enb_id,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -18347,18 +18404,88 @@ mod tests {
         };
         assert_eq!(pending.len(), 1);
         assert_eq!(
-            pending[0].target_gnb_ids,
-            vec![0xABCDu32],
+            pending[0].target_ran_nodes,
+            Some(vec![crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
+                plmn_identity: crate::n26_build::encode_plmn_bcd(&crate::context::PlmnId::new(
+                    "001", "01"
+                )),
+                gnb_id: 0xABCD,
+                gnb_id_len: 32,
+            }]),
             "gNBValue is HEX: a decimal parse would target gNB 0"
         );
         assert_eq!(
             pending[0].target_tais,
-            vec![(crate::context::PlmnId::new("001", "01"), 0x74u32)],
+            Some(vec![(crate::context::PlmnId::new("001", "01"), 0x74u32)]),
             "tac is HEX: 000074 is 116, not 74"
         );
         assert_eq!(
             pending[0].rat_selector,
             Some(crate::context::PwsRatSelector::Nr)
+        );
+    }
+
+    /// #2831: a target list is taken whole or refused, and a refused transfer sends
+    /// nothing. An ng-eNB is a target like a gNB.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_pws_target_is_refused_2831() {
+        let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _serial = super::pws_queue_test_lock().lock().await;
+        amf_context_init(64, 1024, 4096);
+        let drain = || {
+            amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .pws_n2_drain()
+        };
+        drain();
+        let (mid, sn) = (0x2831u16, 0x2832u16);
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        let gnb = json!({ "plmnId": plmn, "gNbId": { "bitLength": 24, "gNBValue": "00ABCD" } });
+        let tai = json!({ "plmnId": plmn, "tac": "000074" });
+        for (attr, list) in [
+            ("globalRanNodeList", json!([])),
+            (
+                "globalRanNodeList",
+                json!([gnb, { "plmnId": plmn, "n3IwfId": "0001" }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "ngeNbId": "MacroNGeNB-ABC" }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "gNbId": { "gNBValue": "00ABCD" } }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "gNbId": { "bitLength": 22, "gNBValue": "FFABCD" } }]),
+            ),
+            ("taiList", json!([])),
+            ("taiList", json!([tai, { "plmnId": plmn, "tac": "xyz" }])),
+            ("taiList", json!("000074")),
+        ] {
+            let mut body = pws_body(mid, sn);
+            body[attr] = list.clone();
+            let resp =
+                namf_request_handler(pws_transfer_request(body, pws_warning_container(mid, sn)))
+                    .await;
+            assert_eq!(resp.status, 400, "{attr}: {list}");
+            assert_eq!(problem_cause(&resp), "OPTIONAL_IE_INCORRECT", "{list}");
+            assert!(drain().is_empty(), "nothing is sent: {list}");
+        }
+
+        let mut body = pws_body(mid, sn);
+        body["globalRanNodeList"] = json!([{ "plmnId": plmn, "ngeNbId": "LMacroNGeNB-1ABCDE" }]);
+        let resp =
+            namf_request_handler(pws_transfer_request(body, pws_warning_container(mid, sn))).await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            drain()[0].target_ran_nodes,
+            Some(vec![crate::ngap_types::GlobalRanNodeId::GlobalNgEnbId {
+                plmn_identity: [0x00, 0xF1, 0x10],
+                ng_enb_id: crate::ngap_types::NgEnbId::LongMacro(0x1A_BCDE),
+            }])
         );
     }
 
