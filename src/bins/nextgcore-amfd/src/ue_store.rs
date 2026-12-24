@@ -189,6 +189,19 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         all
     }
 
+    /// The ids of the records that satisfy `pred`, sorted; no record is cloned. `pred` runs
+    /// as in [`UeStore::count_matching`].
+    pub fn ids_matching(&self, pred: impl Fn(&T) -> bool) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .read()
+            .iter()
+            .filter(|(_, ue)| pred(ue))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// How many records satisfy `pred` (#1334: the UE census `/metrics` reports).
     ///
     /// `pred` runs **while the read lock is held**, like [`UeStore::with_mut`]'s

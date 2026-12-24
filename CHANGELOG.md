@@ -13,6 +13,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
+  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
+  unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
+  HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -305,6 +309,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
+  SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
+  the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
+  other gNBs are served meanwhile.
+- **One busy gNB no longer delays the SCTP timers of the others** (#2677): retransmissions and
+  handshakes waited until no packet had arrived for 100 ms.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries

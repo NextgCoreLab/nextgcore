@@ -330,6 +330,13 @@ impl SctpServer {
         self.endpoint.num_associations()
     }
 
+    /// Number the next associations from `first`. For tests that share process-wide state
+    /// keyed on the association id.
+    #[doc(hidden)]
+    pub fn number_associations_from(&mut self, first: u64) {
+        self.next_association_id = first;
+    }
+
     /// Set event sender for receiving server events
     pub fn set_event_sender(&mut self, tx: mpsc::UnboundedSender<ServerEvent>) {
         self.event_tx = Some(tx);
