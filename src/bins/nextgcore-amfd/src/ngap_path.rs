@@ -6771,6 +6771,7 @@ impl NgapServer {
             Some(&pending.supi),
             &pending.ue_context,
         );
+        let subscriptions = subscriptions.len();
         log::info!(
             "[{}] UE authenticated: the context transfer from {}:{} is committed, \
              {subscriptions} event subscription(s) taken over (TS 23.502 §4.2.2.2.2 step 10)",

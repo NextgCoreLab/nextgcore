@@ -4894,16 +4894,16 @@ pub(crate) fn take_over_transferred_event_subscriptions(
     ue_context_id: &str,
     supi: Option<&str>,
     ue_context: &Value,
-) -> usize {
+) -> Vec<String> {
     let Some(list) = ue_context
         .get("eventSubscriptionList")
         .and_then(Value::as_array)
     else {
-        return 0;
+        return Vec::new();
     };
 
     let ctx = amf_self();
-    let mut created = 0usize;
+    let mut created = Vec::new();
     for entry in list {
         // `eventList`/`eventNotifyUri`/`notifyCorrelationId`/`nfId` are
         // `AmfEventSubscription`'s required members (yaml:589-593). An entry missing
@@ -5090,7 +5090,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
                 continue;
             }
         }
-        created += 1;
+        created.push(subscription_id.clone());
         // #1819: a transferred PERIODIC subscription keeps reporting on its period.
         spawn_periodic_reports(&sub);
 
@@ -7617,6 +7617,7 @@ fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
 fn create_transferred_ue_context(
     ue_context_id: &str,
     ue_context: &Value,
+    prepared: crate::context::PreparedByPeer,
 ) -> Result<(AmfUe, usize), Box<SbiResponse>> {
     let ctx = amf_self();
 
@@ -7659,6 +7660,7 @@ fn create_transferred_ue_context(
     // The new-AMF side of TS 29.518 §5.2.2.2.1 — the same state #352's consumer
     // records when it pulls a context in, reached here by the push direction.
     ue.amf_ue_context_transfer_state = UeContextTransferState::TransferNewAmf;
+    ue.prepared_by_peer = Some(prepared);
 
     let supi = apply_ue_context_json(&mut ue, ue_context);
 
@@ -7716,6 +7718,13 @@ fn create_transferred_ue_context(
 /// happened at this point in the procedure — so the alternative to echoing is
 /// fabricating a RAN container, which would be decoded by the source gNB.
 fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_Communication CreateUEContext",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7755,7 +7764,15 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
         );
     }
 
-    let (ue, sessions) = match create_transferred_ue_context(ue_context_id, ue_context) {
+    let (ue, sessions) = match create_transferred_ue_context(
+        ue_context_id,
+        ue_context,
+        crate::context::PreparedByPeer {
+            operation: crate::context::PreparedBy::Create,
+            owner,
+            event_subscriptions: Vec::new(),
+        },
+    ) {
         Ok(created) => created,
         Err(resp) => return *resp,
     };
@@ -7784,10 +7801,18 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
     // does not describe.
     let subscriptions =
         take_over_transferred_event_subscriptions(ue_context_id, ue.supi.as_deref(), ue_context);
+    let subscription_count = subscriptions.len();
+    if let Ok(guard) = amf_self().read() {
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            if let Some(prepared) = ue.prepared_by_peer.as_mut() {
+                prepared.event_subscriptions = subscriptions;
+            }
+        });
+    }
 
     log::info!(
         "[{ue_context_id}] CreateUEContext: context created (ue_id={}, {sessions} session(s) \
-         recorded of {} offered, {subscriptions} event subscription(s) taken over)",
+         recorded of {} offered, {subscription_count} event subscription(s) taken over)",
         ue.id,
         pdu_session_list.len()
     );
@@ -7805,48 +7830,91 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
 /// created on this (target) AMF. *"the target AMF shall return '204 No Content' with
 /// an empty content in the POST response"* (`29518-k00.txt:2912-2913`).
 ///
-/// `UEContextRelease` has no required member this AMF needs, so a well-formed body is
-/// accepted and the release performed; a malformed one is 400 per §5.2.7.
+/// `ngapCause` is required (`UEContextRelease`). Only a context CreateUEContext made and
+/// no gNB has taken up yet is released, for the AMF that made it.
 fn handle_release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    // An empty body is permitted (the schema requires nothing this AMF consumes), but
-    // a body that is PRESENT and unparseable is a defect and must not be treated as
-    // absent — otherwise a garbled release silently succeeds.
-    if request
-        .http
-        .content
-        .as_deref()
-        .is_some_and(|b| !b.is_empty())
-        && parse_json_body(request).is_none()
-    {
+    let Some(body) = parse_json_body(request) else {
         return malformed_body();
+    };
+    let Some(cause) = body.get("ngapCause") else {
+        return mandatory_ie_missing("ngapCause");
+    };
+    // TS 29.571 `NgApCause`: both members are required.
+    if ["group", "value"]
+        .iter()
+        .any(|m| cause.get(m).and_then(Value::as_u64).is_none())
+    {
+        return mandatory_ie_incorrect("ngapCause", "group and value must be unsigned integers");
     }
     let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
-
-    let ctx = amf_self();
-    {
-        let Ok(guard) = ctx.read() else {
-            return send_error(500, "Internal Server Error", "context lock poisoned", None);
-        };
-        // The RAN UE goes too, or the release would free the NAS state and leave the
-        // NGAP identifier allocated — a context that is released and still occupies
-        // an AMF-UE-NGAP-ID. `amf_ue_remove` already drops this UE's sessions, N1N2
-        // subscriptions and LCS correlation.
-        guard.ran_ue_remove(ue.ran_ue_id);
-        guard.amf_ue_remove(ue.id);
-        // And the LIVE store, which is what `find_ue_by_context_id` resolves through
-        // (#341). Removing from `amf_ue_list` alone would leave the Namf surface still
-        // answering for a context the peer has released — i.e. acting on a UE another
-        // AMF now serves.
-        guard.amf_ue_unpublish(ue.id);
+    match undo_prepared_ue_context(&ue, crate::context::PreparedBy::Create, request) {
+        Ok(()) => {
+            log::info!(
+                "[{ue_context_id}] ReleaseUEContext: context released (ue_id={}, NGAP cause \
+                 {cause})",
+                ue.id
+            );
+            SbiResponse::no_content()
+        }
+        Err(refused) => *refused,
     }
+}
 
-    log::info!(
-        "[{ue_context_id}] ReleaseUEContext: context released (ue_id={})",
-        ue.id
-    );
-    SbiResponse::no_content()
+/// Remove the context `ue` that `operation` prepared here, for the NF that prepared it,
+/// with everything the preparation reserved: the RAN UE and its AMF UE NGAP ID, the PDU
+/// session records and the event subscriptions taken over.
+///
+/// Any other UE is left as it is and the request refused. A UE in service here has
+/// sessions, policy associations and a slice admission at other NFs and a connection to
+/// its gNB, which only its deregistration ends.
+fn undo_prepared_ue_context(
+    ue: &AmfUe,
+    operation: crate::context::PreparedBy,
+    request: &SbiRequest,
+) -> Result<(), Box<SbiResponse>> {
+    let ctx = amf_self();
+    let Ok(guard) = ctx.read() else {
+        return Err(Box::new(send_error(
+            500,
+            "Internal Server Error",
+            "context lock poisoned",
+            None,
+        )));
+    };
+    // A context a gNB signals for has an NG association: the handover went through.
+    let taken_up = guard.ue_store().get(ue.id).is_some_and(|s| s.is_bound());
+    let prepared = ue
+        .prepared_by_peer
+        .as_ref()
+        .filter(|p| p.operation == operation && !taken_up);
+    let Some(prepared) = prepared else {
+        // TS 29.518 Table 6.1.3.2.4.2.2-2.
+        return Err(Box::new(send_error(
+            403,
+            "Forbidden",
+            "The UE context was not prepared by this operation, or is in use",
+            Some("UNSPECIFIED"),
+        )));
+    };
+    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
+        prepared.owner.as_deref(),
+        request,
+        "Namf_Communication release of a prepared UE context",
+    ) {
+        return Err(Box::new(refused));
+    }
+    for id in &prepared.event_subscriptions {
+        cancel_periodic_location_reports(id);
+        guard.event_subscription_remove(id);
+    }
+    guard.ran_ue_remove(ue.ran_ue_id);
+    // Drops this UE's sessions, N1N2 subscriptions and LCS correlation too.
+    guard.amf_ue_remove(ue.id);
+    // `find_ue_by_context_id` resolves through the live store (#341).
+    guard.amf_ue_unpublish(ue.id);
+    Ok(())
 }
 
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/relocate —
@@ -7873,6 +7941,13 @@ fn handle_release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRe
 /// The transferred sessions are recorded with their SM context references by
 /// [`record_transferred_sessions`].
 fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_Communication RelocateUEContext",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7917,7 +7992,15 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
         );
     }
 
-    let (ue, sessions) = match create_transferred_ue_context(ue_context_id, ue_context) {
+    let (ue, sessions) = match create_transferred_ue_context(
+        ue_context_id,
+        ue_context,
+        crate::context::PreparedByPeer {
+            operation: crate::context::PreparedBy::Relocate,
+            owner,
+            event_subscriptions: Vec::new(),
+        },
+    ) {
         Ok(created) => created,
         Err(resp) => return *resp,
     };
@@ -7984,15 +8067,10 @@ fn handle_cancel_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) 
         return context_not_found(ue_context_id);
     };
 
-    let ctx = amf_self();
+    if let Err(refused) =
+        undo_prepared_ue_context(&ue, crate::context::PreparedBy::Relocate, request)
     {
-        let Ok(guard) = ctx.read() else {
-            return send_error(500, "Internal Server Error", "context lock poisoned", None);
-        };
-        guard.ran_ue_remove(ue.ran_ue_id);
-        guard.amf_ue_remove(ue.id);
-        // The live store too — same reasoning as `handle_release_ue_context`.
-        guard.amf_ue_unpublish(ue.id);
+        return *refused;
     }
 
     log::info!(
@@ -15047,7 +15125,14 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI per the process-global note at the top of this section.
         let supi = "imsi-001010000740020";
-        let ue = setup_ue(supi, true, true);
+        let created = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
+                .with_json_body(&create_ue_context_body(supi, "imeisv-0000000000740020"))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(created.status, 201);
+        let ue = find_ue_by_context_id(supi).expect("created");
 
         assert!(
             find_ue_by_context_id(supi).is_some(),
@@ -15086,7 +15171,7 @@ mod tests {
 
         // Releasing an unknown context is 404, never a silent success.
         let req = SbiRequest::post("/namf-comm/v1/ue-contexts/imsi-001010000740029/release")
-            .with_json_body(&json!({}))
+            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 404);
@@ -15444,6 +15529,153 @@ mod tests {
         );
     }
 
+    fn relocate_request(supi: &str) -> SbiRequest {
+        let mut body = create_ue_context_body(supi, "imeisv-0000000000740040");
+        body["forwardRelocationRequest"] = json!({ "contentId": "fwdReloc" });
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/relocate"))
+            .with_json_body(&body)
+            .expect("json")
+            .with_part(SbiPart::with_content(
+                "fwdReloc",
+                "application/vnd.3gpp.gtpv2",
+                bytes::Bytes::from_static(b"\x01\x02"),
+            ))
+    }
+
+    fn release_request(supi: &str) -> SbiRequest {
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
+            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
+            .expect("json")
+    }
+
+    fn cancel_relocate_request(supi: &str) -> SbiRequest {
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/cancel-relocate"))
+            .with_json_body(&json!({ "relocationCancelRequest": { "contentId": "cancelReq" } }))
+            .expect("json")
+            .with_part(SbiPart::with_content(
+                "cancelReq",
+                "application/vnd.3gpp.ngap",
+                bytes::Bytes::from_static(b"\x04\x05"),
+            ))
+    }
+
+    /// #2825: neither operation ends a UE that registered here, and each undoes only its
+    /// own preparation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_prepared_ue_context_is_released_2825() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let registered = "imsi-001010000282501";
+        let ue = setup_ue(registered, true, true);
+        setup_sess(&ue, 5);
+        let created = "imsi-001010000282502";
+        let resp = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{created}"))
+                .with_json_body(&create_ue_context_body(created, "imeisv-0000000028250200"))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let relocated = "imsi-001010000282503";
+        let resp = namf_request_handler(relocate_request(relocated)).await;
+        assert_eq!(resp.status, 201);
+
+        for (what, request) in [
+            ("release, registered", release_request(registered)),
+            ("cancel, registered", cancel_relocate_request(registered)),
+            ("release, relocated", release_request(relocated)),
+            ("cancel, created", cancel_relocate_request(created)),
+        ] {
+            let resp = namf_request_handler(request).await;
+            assert_eq!(resp.status, 403, "{what}");
+            assert_eq!(problem_cause(&resp), "UNSPECIFIED", "{what}");
+        }
+        for supi in [registered, created, relocated] {
+            assert!(find_ue_by_context_id(supi).is_some(), "{supi} stays");
+        }
+        {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            assert!(guard.ran_ue_find_by_id(ue.ran_ue_id).is_some());
+            assert_eq!(guard.sess_list_for_ue(ue.id).len(), 1);
+        }
+
+        // The gNB took the created UE up: it is in service now.
+        let id = find_ue_by_context_id(created).expect("created").id;
+        {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            let ue = guard.amf_ue_find_by_supi(created).expect("created");
+            guard.amf_ue_publish(&ue, 77, 900_825);
+        }
+        assert_eq!(
+            namf_request_handler(release_request(created)).await.status,
+            403
+        );
+        assert_eq!(find_ue_by_context_id(created).expect("stays").id, id);
+        let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
+        assert_eq!(resp.status, 204);
+    }
+
+    /// #2825: only the NF that prepared the context releases it, with the event
+    /// subscriptions it brought, and only with an `ngapCause`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prepared_ue_context_is_released_by_its_creator_2825() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000282511";
+        let mut body = create_ue_context_body(supi, "imeisv-0000000028251100");
+        body["ueContext"]["eventSubscriptionList"] = json!([{
+            "eventList": [{ "type": "CONNECTIVITY_STATE_REPORT" }],
+            "eventNotifyUri": "http://127.0.0.1:9/notify/corr-2825",
+            "notifyCorrelationId": "corr-2825",
+            "nfId": "3fa85f64-5717-4562-b3fc-2c963f662825",
+            "supi": supi,
+        }]);
+        let resp = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
+                .with_json_body(&body)
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let subscriptions = || {
+            amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscriptions_targeting_ue(Some(supi), None, None)
+                .len()
+        };
+        assert_eq!(subscriptions(), 1, "taken over");
+
+        let mut other = release_request(supi);
+        other.oauth2_subject = Some("7d0f3c55-2825-4d2e-9f1b-000000000002".to_string());
+        assert_eq!(namf_request_handler(other).await.status, 403, "another NF");
+        for (body, cause) in [
+            (json!({}), "MANDATORY_IE_MISSING"),
+            (
+                json!({ "ngapCause": { "group": 0 } }),
+                "MANDATORY_IE_INCORRECT",
+            ),
+        ] {
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
+                    .with_json_body(&body)
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 400);
+            assert_eq!(problem_cause(&resp), cause);
+        }
+        assert!(find_ue_by_context_id(supi).is_some(), "still prepared");
+        assert_eq!(subscriptions(), 1);
+
+        assert_eq!(
+            namf_request_handler(release_request(supi)).await.status,
+            204
+        );
+        assert!(find_ue_by_context_id(supi).is_none());
+        assert_eq!(subscriptions(), 0, "released with it");
+    }
+
     /// #74 criterion 1: `POST .../{id}/cancel-relocate` (CancelRelocateUEContext)
     /// releases the relocated context.
     ///
@@ -15454,7 +15686,8 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI per the process-global note.
         let supi = "imsi-001010000740040";
-        let _ue = setup_ue(supi, true, true);
+        let relocated = namf_request_handler(relocate_request(supi)).await;
+        assert_eq!(relocated.status, 201);
         assert!(find_ue_by_context_id(supi).is_some(), "precondition");
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/cancel-relocate"))

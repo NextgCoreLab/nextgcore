@@ -4548,6 +4548,27 @@ pub struct AmfGnb {
     pub rat_type: RatType,
 }
 
+/// Which operation of another AMF prepared a UE context here (TS 29.518 §5.2.2.2). Each is
+/// undone by its own operation only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedBy {
+    /// CreateUEContext, undone by ReleaseUEContext.
+    Create,
+    /// RelocateUEContext, undone by CancelRelocateUEContext.
+    Relocate,
+}
+
+/// A UE context another AMF prepared here ([`AmfUe::prepared_by_peer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedByPeer {
+    pub operation: PreparedBy,
+    /// The verified identity of the NF that prepared it, as
+    /// `owner_binding::owner_for_new_resource` returned it.
+    pub owner: Option<String>,
+    /// The event subscriptions taken over with the context.
+    pub event_subscriptions: Vec<String>,
+}
+
 impl AmfGnb {
     /// Create a new gNB context
     pub fn new(id: u64, addr: &str) -> Self {
@@ -5054,6 +5075,9 @@ pub struct AmfUe {
     /// now serves them; NOT_TRANSFERRED keeps them and clears this list
     /// (TS 29.518 §5.2.2.2.1.1, §5.2.2.2.2).
     pub handed_over_event_subscriptions: Vec<String>,
+    /// Set on a context another AMF prepared here over Namf_Communication, and what it
+    /// takes to undo that. `None` for every UE that registered here.
+    pub prepared_by_peer: Option<PreparedByPeer>,
     /// GUAMI pointer index
     pub guami_index: Option<usize>,
     /// gNB output stream ID
@@ -5314,6 +5338,7 @@ impl std::fmt::Debug for AmfUe {
             "handed_over_event_subscriptions",
             &self.handed_over_event_subscriptions,
         );
+        d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
         d.field("nr_tai", &self.nr_tai);
@@ -5881,6 +5906,7 @@ impl AmfUe {
             mapped_eps_guti: None,
             amf_ue_context_transfer_state: UeContextTransferState::Initial,
             handed_over_event_subscriptions: Vec::new(),
+            prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,
             nr_tai: Tai5gs::default(),
