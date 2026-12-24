@@ -44,10 +44,47 @@ D445A_DEADLINE_MS=30000
 # Kubelet stamp of now, in the cluster's clock: the UPF pod's `date`.    (none)
 d445a_now_epoch() { kubectl -n "${NAMESPACE}" exec deploy/upf -c fl-af -- date +%s.%N 2>/dev/null; }
 
+# The NetworkPolicy of arm udm-fallback. The project of an OpenShift deploy
+# outlives the run, and its teardown knows only the deploy's objects, so the
+# scenario deletes the policy itself (#2639).
+D445A_POLICY=d445a-udm-not-to-amf
+# What d445a_cleanup has to undo: the keys directory, and whether the policy may
+# have been applied. Empty until the run sets them, in either order.
+D445A_KEYS=""
+D445A_POLICY_SET=""
+# d445a_no_policy: fails, and says why, if the policy is there or cannot be read.
+d445a_no_policy() {
+  local found
+  found="$(kubectl -n "${NAMESPACE}" get networkpolicy "${D445A_POLICY}" --ignore-not-found -o name)" \
+    || { echo "cannot read whether NetworkPolicy ${D445A_POLICY} is in ${NAMESPACE}"; return 1; }
+  [[ -z "${found}" ]] || {
+    echo "NetworkPolicy ${D445A_POLICY} of an earlier run is still in ${NAMESPACE}, so udm cannot reach amf; delete it first"
+    return 1
+  }
+}
+# d445a_cleanup: the one EXIT trap. Exits with the run's status, or 1 if that was
+# 0 and the policy could not be deleted. A second signal does not stop it.
+# shellcheck disable=SC2329  # reached through the trap
+d445a_cleanup() {
+  local rc=$? try
+  trap - EXIT
+  trap '' INT TERM HUP
+  [[ -z "${D445A_KEYS}" ]] || rm -rf "${D445A_KEYS}"
+  [[ -n "${D445A_POLICY_SET}" ]] || exit "${rc}"
+  for try in 1 2 3; do
+    kubectl -n "${NAMESPACE}" delete networkpolicy "${D445A_POLICY}" --ignore-not-found --timeout=60s && exit "${rc}"
+    echo "NetworkPolicy ${D445A_POLICY} was not deleted (attempt ${try} of 3)"
+    sleep 2
+  done
+  echo "[scenario] FAIL: NetworkPolicy ${D445A_POLICY} is still in ${NAMESPACE}: udm cannot reach amf in any later deploy there until it is deleted"
+  [[ "${rc}" -ne 0 ]] || rc=1
+  exit "${rc}"
+}
+
 d445a_main() {
   : "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
   local K=(kubectl -n "${NAMESPACE}")
-  local S="${OUT}/scenario" HERE ARM FAILS=0 members n keys
+  local S="${OUT}/scenario" HERE ARM FAILS=0 members n keys why
   HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   mkdir -p "${S}"
   case "${DEMO_MODE}" in
@@ -79,6 +116,10 @@ d445a_main() {
   tun_ip() { "${K[@]}" exec "deploy/$1" -c ue -- sh -c "ip -4 -o addr show uesimtun0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null; }
   ue_dep() { if [[ "$1" == 1 ]]; then echo ue; else echo "ue-$1"; fi; }
   say "arm=${ARM} mode=${DEMO_MODE} members=${members}"
+  # Every arm: udm needs the amf in all of them but udm-fallback.
+  why="$(d445a_no_policy)" || { bad "${why}"; return 1; }
+  trap d445a_cleanup EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
   local rounds=10
   [[ "${ARM}" == probe ]] && rounds=22
   printf 'arm=%s\nmode=%s\nmembers=%s\ndeadline_ms=%s\nrounds=%s\n' "${ARM}" "${DEMO_MODE}" "${members}" \
@@ -119,11 +160,13 @@ d445a_main() {
   fi
   if [[ "${ARM}" == udm-fallback ]]; then
     # udmd step 3a disabled by deployment only: udm may not reach amf.
+    # Set before the apply: one that is cut short may still have created it.
+    D445A_POLICY_SET=1
     "${K[@]}" apply -f - >/dev/null <<YAML || bad "udm-fallback NetworkPolicy"
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: d445a-udm-not-to-amf
+  name: ${D445A_POLICY}
 spec:
   podSelector:
     matchLabels:
@@ -161,8 +204,7 @@ YAML
   # Generated here, outside $OUT; only public JWKs go to the cluster's trust store
   # and the private key straight into the sidecar.
   keys="$(mktemp -d -t d445a-keys-XXXXXX)"
-  # shellcheck disable=SC2064  # expand now: the directory is this run's
-  trap "rm -rf '${keys}'" EXIT
+  D445A_KEYS="${keys}"   # d445a_cleanup removes it
   python3 "${HERE}/cca.py" keygen "${keys}" "${D445A_AF_ID}" \
     6b1d7e3c-0000-4000-8000-0000000480af 6b1d7e3c-0000-4000-8000-0000000480bb >/dev/null \
     || bad "CCA key generation"

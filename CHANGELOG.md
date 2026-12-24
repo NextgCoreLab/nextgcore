@@ -349,6 +349,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
+  `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
+  The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
+- **eesd's TARGET_INFORMATION names the selected T-EAS** (#2635). The profile was looked up by `easId`,
+  which all instances of an application share, so the notification could name the S-EAS. `determine`
+  also no longer selects the S-EAS itself when its endpoint is written with other address forms.
 
 ### Demos (feature-gated, off by default)
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
@@ -468,6 +474,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **Demos D443F and D445A no longer use calls an OpenShift node refuses** (#2588): their sidecars use a
   routed veth pair and `nsenter --net` instead of a bridge, `ip netns exec` and `ip -n`, the same on
   every platform. CI refuses those calls in any overlay.
+- **D445A's scenario deletes the NetworkPolicy of its `udm-fallback` arm** (#2639). It kept udm off
+  the amf and stayed behind in an OpenShift project, which outlives the run. The policy now goes on
+  every exit, together with the run's keys directory; a run fails if it cannot be deleted, and every
+  arm refuses to start if an earlier run left it.
 
 ## [0.2.0] — 2026-12-10
 
