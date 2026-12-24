@@ -345,6 +345,50 @@ fn an_uncovered_subscription_is_removed_at_start() {
     reset_context();
 }
 
+/// What start-up does with restored subscriptions: without a config file it keeps
+/// them; with one, what the policy does not cover goes, all of it under `production`
+/// without a list.
+#[test]
+fn start_up_keeps_restored_subscriptions_only_without_a_config() {
+    let _guard = lock_globals();
+    block_on(async {
+        for (text, removed, left) in [
+            ("", None, 2),
+            ("logger: {level: info}", Some(2), 0),
+            (LIST, Some(1), 1),
+        ] {
+            southbound_reconcile::clear_for_test();
+            reset_context();
+            for msisdn in ["491700000001", "491700000002"] {
+                let raw = json!({ "msisdn": msisdn }).to_string();
+                let af = "http://127.0.0.1:9/af";
+                let mut sub = NefMonitoringSubscription::new("af1", "LOCATION_REPORTING", af, raw)
+                    .with_owner_id(Some(AF.to_string()));
+                sub.pending = Some(PendingSouthbound {
+                    producer: SouthboundProducer::Amf,
+                    path: "/namf-evts/v1/subscriptions".to_string(),
+                    body: json!({}),
+                    since: crate::context::now_unix_secs(),
+                });
+                let ctx = nef_self();
+                ctx.read().unwrap().subscription_insert(sub).unwrap();
+            }
+            let root: Yaml = serde_yaml::from_str(text).unwrap();
+            let policies = AfPolicies::from_root(&root, true).unwrap();
+            let got = crate::apply_policy_to_restored(&root, &policies);
+            assert_eq!(got, removed, "{text}");
+            let ctx = nef_self();
+            let stored = ctx.read().unwrap().subscriptions_pending();
+            assert_eq!(stored.len(), left, "{text}");
+            assert!(stored
+                .iter()
+                .all(|s| left == 2 || s.raw.contains("491700000001")));
+        }
+    });
+    southbound_reconcile::clear_for_test();
+    reset_context();
+}
+
 /// Demo D445A's two nefd configs cover what its AF asks for, and no more.
 #[test]
 fn the_d445a_configs_cover_the_demos_af() {

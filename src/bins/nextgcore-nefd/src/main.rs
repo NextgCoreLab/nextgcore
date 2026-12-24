@@ -648,24 +648,19 @@ async fn main() -> Result<()> {
         };
     }
 
-    // A restored subscription the policy does not cover ends now. Without a config
-    // file there is no policy to judge by: a file that is missing by mistake must not
-    // cost the AFs their subscriptions.
-    if config_root.is_null() {
-        log::warn!(
+    // A restored subscription the policy does not cover ends now.
+    match apply_policy_to_restored(&config_root, &af_policies) {
+        None => log::warn!(
             "{} is missing or empty: restored subscriptions are kept without a check against \
              nef.{}",
             args.config,
             af_policy::AF_POLICY_KEY
-        );
-    } else {
-        let removed = remove_uncovered_subscriptions(&af_policies);
-        if removed > 0 {
-            log::warn!(
-                "{removed} restored subscription(s) are not covered by nef.{} and were removed",
-                af_policy::AF_POLICY_KEY
-            );
-        }
+        ),
+        Some(0) => {}
+        Some(removed) => log::warn!(
+            "{removed} restored subscription(s) are not covered by nef.{} and were removed",
+            af_policy::AF_POLICY_KEY
+        ),
     }
 
     // #2323: a restored cell-level grant the allow-list no longer permits is
@@ -2628,6 +2623,16 @@ impl RefreshReport {
 /// (UNIX seconds).
 pub async fn refresh_live_subscriptions_at(now: u64) -> RefreshReport {
     refresh_live_subscriptions_with(Arc::new(move || now)).await
+}
+
+/// At start-up: [`remove_uncovered_subscriptions`], and how many were removed.
+/// `None`: all kept, as there is no config (a null root) to judge by. A file that is
+/// missing by mistake must not cost the AFs their subscriptions.
+fn apply_policy_to_restored(
+    config_root: &serde_yaml::Value,
+    policies: &af_policy::AfPolicies,
+) -> Option<usize> {
+    (!config_root.is_null()).then(|| remove_uncovered_subscriptions(policies))
 }
 
 /// At start-up, after the state file is restored: remove every subscription that
