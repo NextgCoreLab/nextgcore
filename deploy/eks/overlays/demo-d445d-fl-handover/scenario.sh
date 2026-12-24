@@ -29,8 +29,11 @@ source "${D445D_DIR}/../demo-d445a-fl-t8/scenario.sh"
 
 D445D_ROUND=4             # held (ue-3-fl.yaml), and the one before the switch
 D445D_DEADLINE_MS=90000   # longer than the hold's 75 s: a lost release is not a straggler
-D445D_WALK_S=30           # ue-3.yaml's start_after_secs
-D445D_GIVE_UP_S=80        # after ue3's start: the handover is due by 48 s
+# Seconds after ue3's start. The hold of 75 s begins later than that start, so a
+# release at D445D_DUE_S is always inside it.
+D445D_WALK_S=45           # ue-3.yaml's start_after_secs
+D445D_DUE_S=63            # the handover: A3 is met at 55.8
+D445D_GIVE_UP_S=95        # no handover any more
 # What d445d_cleanup has to undo. Empty until the run sets them, in either order.
 D445D_KEYS=""
 D445D_RULE_UE=""
@@ -242,7 +245,7 @@ print(int(sys.argv[2]) - calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%dT%H
   fi
   if [[ "${ARM}" == no-handover ]]; then
     # As long as the handover takes to come, at most.
-    while [[ $(date +%s) -lt $((s0 + 48)) ]]; do sleep 2; done
+    while [[ $(date +%s) -lt $((s0 + D445D_DUE_S)) ]]; do sleep 2; done
   else
     if wait_until $((s0 + D445D_GIVE_UP_S)) logged amf amf 'PSI 1 handover COMPLETED at the SMF'; then
       say "the handover is complete"

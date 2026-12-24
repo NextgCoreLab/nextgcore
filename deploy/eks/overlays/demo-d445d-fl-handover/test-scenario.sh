@@ -35,8 +35,8 @@ for mode in handover no-handover rolling; do
   kubectl kustomize "${here}" >"${work}/${mode}.yaml"
   python3 "${eks}/profiles/demo/demo_toggles.py" "${work}/${mode}.yaml" demo-d445d-fl-handover d445d-fl-handover "${mode}"
 done
-python3 - "${work}" <<'PY'
-import os, subprocess, sys, yaml
+python3 - "${work}" "${here}/scenario.sh" <<'PY'
+import os, re, subprocess, sys, yaml
 work = sys.argv[1]
 
 
@@ -79,11 +79,11 @@ for mode in ('handover', 'no-handover', 'rolling'):
     assert n == 1
     for name, f in (('nef-config', 'nef.yaml'), ('d445a-af', 'af.yaml'), ('nextgsim-configs', 'ue.yaml')):
         assert yaml.safe_load(data(docs, name)[f])['demo'] == {'enabled': True, **t8}, f
-    # A3 needs 2 dB: past x = 62 with 1 dB per metre. The hold must be there before
-    # the walk starts (scenario.sh), and outlast it.
+    # A3 needs 2 dB: past x = 62 with 1 dB per metre.
     crossing = walk['start_after_secs'] + (62 - start['x']) / walk['speed_mps']
     assert start == {'x': 35, 'y': 0, 'z': 0} and walk['target'] == {'x': 85, 'y': 0, 'z': 0}, (start, walk)
-    assert walk['start_after_secs'] == 30 and 40 < crossing < 42, crossing
+    t = dict(re.findall(r'^D445D_(\w+)_S=(\d+)', open(sys.argv[2]).read(), re.M))
+    assert walk['start_after_secs'] == int(t['WALK']) >= 45, (walk, t)
     script = data(docs, 'd445d-ue-fl')['fl-config.sh']
 
     def run(env=None, config=None):
@@ -98,8 +98,15 @@ for mode in ('handover', 'no-handover', 'rolling'):
     r, out = run()
     assert r.returncode == 0, r.stderr
     assert out['fl'] == {**want, **hold} and out['federated_learning_enabled'] is True, out['fl']
-    assert out['sim_movement']['start_after_secs'] == (86400 if mode == 'no-handover' else 30), out['sim_movement']
+    assert out['sim_movement']['start_after_secs'] == (86400 if mode == 'no-handover' else walk['start_after_secs']), out['sim_movement']
     assert out['demo'] == demo and out['sim_movement']['target'] == walk['target']
+    # The handover fits between the walk's start and the end of the hold: 5 s for A3's
+    # time to trigger and the signalling; the hold ends no earlier than its length
+    # after ue3's start, less 1 s because the kubelet stamps that start in whole
+    # seconds, and 2 s for scenario.sh's look every 2 s.
+    if hold:
+        ends = out['fl']['hold_timeout_s'] - 1 - 2
+        assert crossing + 5 <= int(t['DUE']) < ends < int(t['GIVE_UP']), (crossing, t, ends)
     assert run({'FL_HOLD': 'off'})[1]['fl'] == want
     # Controls: another mode, no demo block, an fl: block already there.
     for bad in (sim['ue-3.yaml'].replace(f'mode: {mode}\n', 'mode: bogus\n'), base['ue.yaml'],

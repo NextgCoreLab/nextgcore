@@ -6,8 +6,10 @@
 #   gnb-east.yaml  the same with NCI 0x020, 120 m to the east, and gnb-west as
 #                  the neighbour.
 #   ue-3.yaml      the base ue.yaml, which knows both gNBs and walks from (35, 0, 0)
-#                  to (85, 0, 0) at 2.5 m/s, 30 s after its start. The level falls
-#                  by 1 dB per metre, so A3 is met past x = 62, 10.8 s into the walk.
+#                  to (85, 0, 0) at 2.5 m/s, 45 s after its process starts: time to
+#                  register, join and train three rounds. The level falls by 1 dB
+#                  per metre, so A3 is met past x = 62, 10.8 s into the walk.
+#                  scenario.sh has the times that follow from it.
 #                  fl-config.sh parks it in mode no-handover.
 apiVersion: v1
 kind: ConfigMap
@@ -118,4 +120,4 @@ data:
         y: 0
         z: 0
       speed_mps: 2.5
-      start_after_secs: 30
+      start_after_secs: 45

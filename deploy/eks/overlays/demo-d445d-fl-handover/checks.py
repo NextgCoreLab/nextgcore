@@ -604,7 +604,8 @@ def _stamp(s):
 
 def _fixture(arm):
     """(logs, wire, files) of a run of `arm` that went as it should. Times in
-    seconds: ue3 joins at 7, the walk starts at 30, the handover is at 45."""
+    seconds, shorter than the real run's: ue3 joins at 7, the walk starts at 30, the
+    handover is at 45."""
     P, Q = '[demo:d445a-fl-t8] ', '[demo:d445d-fl-handover] '
     loc = 'http://nef:7777/3gpp-monitoring-event/v1/d445a-fl-af/subscriptions/nsub'
     moves, holds = arm != 'no-handover', arm in ('handover', 'no-handover', 'dl-blocked')
