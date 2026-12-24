@@ -50,6 +50,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
+  the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
+  connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
+  PING that it must answer within 20 s, as TS 29.500 §5.2.6 requires. A listener holds at most 4096
+  connections and 2048 from one address, fewer where the open-file limit is low. Clients that keep a
+  connection open must open a new one after a GOAWAY; nextgcore's and nextgsim's do. An SCP or a NAT
+  that needs more than 2048 connections to one NF needs `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER`.
 - **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
   subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
   29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
@@ -349,6 +356,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
   least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
   the NRF suspended the NF.
+- **A quiet or slow peer no longer keeps an SBI connection for ever** (#2911): time-outs, a PING and
+  connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
+  configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New
+  metrics: `nextgcore_sbi_connections` and `nextgcore_sbi_connections_refused_total`.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
