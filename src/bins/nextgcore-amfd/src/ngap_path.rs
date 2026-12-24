@@ -7811,7 +7811,19 @@ impl NgapServer {
     /// Run the three mandatory registration SBI calls and, only if all
     /// succeed, send the protected Registration Accept
     /// (TS 23.502 Section 4.2.2.2.2 steps 14a/14b/14c/16)
-    async fn complete_registration(
+    ///
+    /// The future is boxed: it is large, and it runs at the end of long call chains, whose
+    /// stack frames would each hold it.
+    fn complete_registration(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.complete_registration_unboxed(association_id, amf_ue_ngap_id, ran_ue_ngap_id))
+    }
+
+    async fn complete_registration_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
@@ -8614,7 +8626,22 @@ impl NgapServer {
     /// only considered established once the gNB returns
     /// InitialContextSetupResponse; T3550 is armed for the NAS-layer
     /// Registration Complete.
-    async fn send_registration_accept(
+    ///
+    /// Its future is boxed, as the one of `complete_registration`.
+    fn send_registration_accept(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.send_registration_accept_unboxed(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+        ))
+    }
+
+    async fn send_registration_accept_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
@@ -18181,7 +18208,26 @@ impl NgapServer {
     /// [`Self::release_ue`] calls [`Self::forget_ue`] as its FIRST act, so the AMF stops
     /// holding a UE it can no longer reach either way. This is the one funnel for that
     /// decision, so no individual arm can regress to the `?` form.
-    async fn reject_and_release(
+    ///
+    /// Its future is boxed, as the one of `complete_registration`.
+    fn reject_and_release<'a>(
+        &'a mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        nas_reject: &'a [u8],
+        nas_cause: u8,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.reject_and_release_unboxed(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            nas_reject,
+            nas_cause,
+        ))
+    }
+
+    async fn reject_and_release_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,

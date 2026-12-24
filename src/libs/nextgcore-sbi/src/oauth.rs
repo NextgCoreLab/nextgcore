@@ -1901,12 +1901,14 @@ impl OAuth2Client {
         let uri = format!("{}{}", self.nrf_uri, self.token_path);
 
         // Cleartext for `http://`, TLS for `https://` (scheme-branched).
-        let mut sender = http2_connect(
+        // Boxed: this future is large, and without the box every SBI call of an NF holds
+        // it on its stack, also when the token is in the cache.
+        let mut sender = Box::pin(http2_connect(
             &self.nrf_uri,
             self.tls.as_ref(),
             Some(&self.nrf_uri),
             "OAuth2 HTTP/2 connection error",
-        )
+        ))
         .await?;
 
         let mut http_request = hyper::Request::builder()
