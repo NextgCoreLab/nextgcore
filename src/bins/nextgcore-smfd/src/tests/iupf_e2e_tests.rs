@@ -2114,10 +2114,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
     if !has_net(39, "pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315") {
         return;
     }
-    use nextgcore_pcfd::npcf_handler::{
-        build_af_removal_notification, build_af_sm_policy_notification, media_components_to_pcc,
-        AscReqData,
-    };
+    use nextgcore_pcfd::npcf_handler::{media_components_to_pcc, AscReqData};
     use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -2188,7 +2185,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
         ..Default::default()
     };
     pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
-    notify(build_af_sm_policy_notification(&pcf_sess)).await;
+    notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
     assert_eq!(
         lookup_policy_binding(&reference)
             .unwrap()
@@ -2216,8 +2213,9 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
     );
 
     // The AF drops it: pcfd's removal notification nulls the rule.
-    let removed = std::mem::take(&mut pcf_sess.af_pcc_rules);
-    notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+    let removed = pcf_sess.af_pcc_rules.remove(0);
+    pcf_sess.sm_removals.add_rule(&removed);
+    notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
     assert!(lookup_policy_binding(&reference)
         .unwrap()
         .pcc_sdf

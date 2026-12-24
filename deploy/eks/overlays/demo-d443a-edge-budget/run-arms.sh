@@ -11,6 +11,13 @@
 #   oauth2:measured-budget  restart-flip:measured-budget
 #   revert: no-kpi-patch no-qos-mon wrong-callback-token no-upf-qos bind-eth0
 #           (each :measured-budget)
+#   the cascade run (nextgsim#474), each :measured-budget: cascade, and its reverts
+#           cascade-tau0 cascade-small-sha cascade-large-sha. Its two code
+#           reverts, cascade-static-eas and cascade-no-deadline-gate, are not in
+#           the default: each needs a ue image built from SIM_SRC plus nextgsim's
+#           scripts/demo/reverts/d443a-<arm>.patch and tagged
+#           <the sim tag>-revert-d443a-<arm>, which this script does not build
+#           (cascade.sh refuses any other image).
 #
 # Prerequisites: the ECR repos nextg/<nf> for every core NF, ees included, plus
 # nextg/gnb and nextg/ue (this script creates none); the tags
@@ -33,7 +40,8 @@ ARMS=("$@")
 [[ ${#ARMS[@]} -gt 0 ]] || ARMS=(off:off main:measured-budget static:static gates:measured-budget
   oauth2:measured-budget restart-flip:measured-budget no-kpi-patch:measured-budget
   no-qos-mon:measured-budget wrong-callback-token:measured-budget no-upf-qos:measured-budget
-  bind-eth0:measured-budget)
+  bind-eth0:measured-budget cascade:measured-budget cascade-tau0:measured-budget
+  cascade-small-sha:measured-budget cascade-large-sha:measured-budget)
 CORE_NFS=(nrf amf smf upf ausf udm udr pcf nssf bsf ees)
 set -e
 if [[ -n "${CORE_IMAGE_TAG:-}" && -n "${SIM_IMAGE_TAG:-}" ]]; then

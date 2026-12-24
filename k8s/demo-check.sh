@@ -7,6 +7,11 @@
 #   k8s/demo-check.sh <key> off         a demo's own demo-off arm: its overlay
 #                                       (topology, images, scenario) with no
 #                                       demo: block anywhere
+#   k8s/demo-check.sh verify-<component>
+#                                       deploy/eks/overlays/verify-<component>:
+#                                       the checks of one component of the base
+#                                       core. Not a demo: no mode, no demo: block,
+#                                       and VERIFY_CASE chooses the check
 #
 # Steps:
 #   1. deploy the overlay with PROFILE=demo deploy/eks/deploy-eks.sh into its own
@@ -28,7 +33,7 @@
 # Assertions every run makes, on top of the e2e and the scenario:
 #   off      no process logged "DEMO MODE ACTIVE", no "[demo:" line, and no scrape
 #            has a nextg_demo_enabled series: the demo-off arm is the base core.
-#            The same for <key> off.
+#            The same for <key> off and verify-<component>.
 #   <key>    some process logged "DEMO MODE ACTIVE: ...<key>=<mode>..." and some
 #            scrape has nextg_demo_enabled{demo="<key>",mode="<mode>"} 1.
 #
@@ -50,6 +55,10 @@
 #                      (for example a fault injected by the scenario). Passed to
 #                      scenario.sh, recorded in verdict.txt, and the artefacts go
 #                      to <key>/<mode>+<variant>/ so arms never share a directory.
+#   VERIFY_CASE        verify-<component> only, [a-z0-9-]+: the check to run
+#                      (default all). Passed to scenario.sh, recorded as mode= in
+#                      verdict.txt, and the artefacts go to
+#                      verify-<component>/<case>/.
 #   SIM_SHA            the nextgsim commit the gnb/ue images were built from,
 #                      recorded as sim= in verdict.txt (default: unrecorded).
 #                      The images' own references are recorded as core_image=
@@ -128,11 +137,16 @@ set -uo pipefail
 umask 077
 
 usage() { sed -n '2,/^# Exit:/p' "$0"; exit 2; }
-[[ $# -eq 2 ]] || usage
-KEY="$1"; MODE="$2"
+if [[ "${1:-}" == verify-* ]]; then
+  [[ $# -eq 1 ]] || { echo "a verify key takes no mode: VERIFY_CASE=<case> $0 $1" >&2; exit 2; }
+  KEY="$1"; MODE="${VERIFY_CASE:-all}"
+else
+  [[ $# -eq 2 ]] || usage
+  KEY="$1"; MODE="$2"
+fi
 NAME_RE='^[a-z0-9][a-z0-9-]*$'
 [[ "${KEY}" =~ ${NAME_RE} && "${MODE}" =~ ${NAME_RE} ]] \
-  || { echo "key and mode must be [a-z0-9-]+" >&2; exit 2; }
+  || { echo "key and mode (or VERIFY_CASE) must be [a-z0-9-]+" >&2; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -149,11 +163,14 @@ if [[ "${KEY}" == off ]]; then
   [[ "${MODE}" == off ]] || { echo "the demo-off control is: $0 off off" >&2; exit 2; }
   [[ -z "${VARIANT}" ]] || { echo "the demo-off control takes no DEMO_VARIANT" >&2; exit 2; }
   OVERLAY="demo"; DEMO_KEY=""; DEMO_MODE=""
+elif [[ "${KEY}" == verify-* ]]; then
+  [[ -z "${VARIANT}" ]] || { echo "a verify key takes no DEMO_VARIANT, only VERIFY_CASE" >&2; exit 2; }
+  OVERLAY="${KEY}"; DEMO_KEY=""; DEMO_MODE=""
 else
   OVERLAY="demo-${KEY}"; DEMO_KEY="${KEY}"; DEMO_MODE="${MODE}"
-  [[ -f "${EKS_DIR}/overlays/${OVERLAY}/kustomization.yaml" ]] \
-    || { echo "no overlay deploy/eks/overlays/${OVERLAY}/" >&2; exit 2; }
 fi
+[[ -f "${EKS_DIR}/overlays/${OVERLAY}/kustomization.yaml" ]] \
+  || { echo "no overlay deploy/eks/overlays/${OVERLAY}/" >&2; exit 2; }
 
 KUBE_CONTEXT="${KUBE_CONTEXT:-devtest1}"
 OUT_ROOT="${OUT_ROOT:-/tmp/eks-val/demos}"
@@ -406,9 +423,16 @@ if [[ "${DEPLOY_OK}" == true ]]; then
   PROFILE=demo "${EKS_DIR}/e2e-internet.sh" >"${OUT}/e2e-internet.log" 2>&1; E2E_RC=$?
   SCEN="${EKS_DIR}/overlays/${OVERLAY}/scenario.sh"
   if [[ -x "${SCEN}" ]]; then
-    log "demo scenario ${OVERLAY}/scenario.sh (log: scenario.log)"
-    NAMESPACE="${NS}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" DEMO_VARIANT="${VARIANT}" OUT="${OUT}" \
-      "${SCEN}" >"${OUT}/scenario.log" 2>&1; SCEN_RC=$?
+    log "scenario ${OVERLAY}/scenario.sh (log: scenario.log)"
+    if [[ "${KEY}" == verify-* ]]; then
+      env -u DEMO_KEY -u DEMO_MODE -u DEMO_VARIANT NAMESPACE="${NS}" VERIFY_CASE="${MODE}" OUT="${OUT}" \
+        "${SCEN}" >"${OUT}/scenario.log" 2>&1; SCEN_RC=$?
+    else
+      NAMESPACE="${NS}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" DEMO_VARIANT="${VARIANT}" OUT="${OUT}" \
+        "${SCEN}" >"${OUT}/scenario.log" 2>&1; SCEN_RC=$?
+    fi
+  elif [[ "${KEY}" == verify-* ]]; then
+    SCEN_RC=missing   # a verify overlay is nothing without its checks
   fi
 fi
 

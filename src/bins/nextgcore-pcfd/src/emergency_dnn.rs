@@ -10,9 +10,6 @@
 //! create for an Emergency DN never reads the UDR, and a UDR outage cannot refuse
 //! an emergency session.
 //!
-//! The same list decides when an AF session is an emergency one for AscRespData
-//! (TS 29.514 §4.2.2.2, `asc_resp_required`).
-//!
 //! DNN labels compare case-insensitively (TS 23.003 §9.1).
 
 use std::sync::{Mutex, RwLock};

@@ -18,11 +18,12 @@
 #    analyze.py's stand-in check matches what both stand-ins log.
 # 6. test-sidecar.sh: the sidecar's watcher and D443_NETEM.
 # 7. Act 2's delay (eas_away): under the relay, half of the distance each way on
-#    both of eas-local's routes, and an answer for fewer fails; under netem, tc.
+#    all of eas-local's routes, and an answer for fewer fails; under netem, tc.
 #    Act 3's (gnb_away) the same, 10 ms each way on the gnb pod's N3 relay.
 # 8. The render: the relays, no netem sidecar; and the netem opt-in the
 #    kustomization names still builds.
 # 9. test-n3-relay.sh: the gnb pod's N3 relay container against stubs.
+# 10. test-cascade.sh: the cascade arms (nextgsim#474), driver and scorer.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 t="$(mktemp -d)"; trap 'rm -rf "${t}"' EXIT
@@ -98,10 +99,10 @@ PY
 "${here}/test-sidecar.sh"
 
 # 7. Act 2's delay
-# shellcheck disable=SC2034  # eas_away reads S, K and DELAY
+# shellcheck disable=SC2034  # eas_away reads S, K, DELAY and EAS_ROUTES
 (
   eval "$(sed -n '/^  eas_away() {/,/^  }$/p' "${here}/scenario.sh")"
-  S="${t}" K=(k)
+  S="${t}" K=(k) EAS_ROUTES=2
   k() { echo "$*" >>"${t}/k.log"; cat "${t}/answer"; }
   nok() { echo "not ok - eas_away: $*"; exit 1; }
   printf 'ok eas-local-stamp delay_ms=10\nok eas-local-job delay_ms=10\n' >"${t}/answer"
@@ -110,6 +111,10 @@ PY
   [[ "$(cat "${t}/k.log")" == "${want}10"$'\n'"${want}2" ]] || nok "$(cat "${t}/k.log")"
   echo 'ok eas-local-stamp delay_ms=10' >"${t}/answer"
   ! eas_away add || nok "one route of two was enough"
+  EAS_ROUTES=3   # the cascade arms' infer route too
+  printf 'ok eas-local-stamp delay_ms=10\nok eas-local-job delay_ms=10\n' >"${t}/answer"
+  ! eas_away add || nok "two routes of three were enough"
+  echo 'ok eas-local-infer delay_ms=10' >>"${t}/answer"; eas_away add || nok "three routes refused"
   : >"${t}/k.log"; DELAY=netem; eas_away add >/dev/null || nok "netem refused"
   [[ "$(cat "${t}/k.log")" == *'nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay 20ms' ]] || nok "$(cat "${t}/k.log")"
 )
@@ -167,3 +172,6 @@ fi
 
 # 9. The gnb pod's N3 relay
 "${here}/test-n3-relay.sh"
+
+# 10. The cascade arms
+"${here}/test-cascade.sh"

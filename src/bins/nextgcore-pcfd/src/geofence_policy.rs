@@ -338,11 +338,11 @@ pub fn on_app_modified(app_id: u64, req_root: &serde_json::Value) {
         return;
     }
     let Some((before, app)) = pcf_self().read().ok().and_then(|ctx| {
-        let before = ctx.app_find_by_id(app_id)?;
-        let mut app = before.clone();
-        app.af_app_id = af_app_id_of(req_root);
-        ctx.app_update(&app);
-        Some((before, app))
+        ctx.app_modify(app_id, |app| {
+            let before = app.clone();
+            app.af_app_id = af_app_id_of(req_root);
+            (before, app.clone())
+        })
     }) else {
         return;
     };

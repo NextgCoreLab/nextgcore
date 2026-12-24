@@ -121,6 +121,21 @@ impl TscManagementContainers {
             && self.port_man_cont_nwtts.is_empty()
     }
 
+    /// As the members of an `AppSessionContextReqData` (TS 29.514), which name the
+    /// containers as the decision does, with the TSC notification address (#2842).
+    pub fn to_service_info(&self) -> serde_json::Value {
+        let mut out = self.to_decision_fragment();
+        for (member, value) in [
+            ("tscNotifUri", &self.notif_uri),
+            ("tscNotifCorreId", &self.notif_corre_id),
+        ] {
+            if let Some(value) = value {
+                out.insert(member.to_string(), serde_json::json!(value));
+            }
+        }
+        serde_json::Value::Object(out)
+    }
+
     /// Serialise to the TS 29.512 `SmPolicyDecision` fragment carrying these
     /// containers to the SMF. Returns the members to merge, empty when there is
     /// nothing to say.
@@ -447,6 +462,11 @@ fn five_qi_for_component(mc: &MediaComponent) -> u8 {
         .unwrap_or_else(|| mc.med_type.default_5qi())
 }
 
+/// The id of the PCC rule for media component `med_comp_n` of app session `app_id`.
+pub fn af_pcc_rule_id(psi: u8, app_id: u64, med_comp_n: u32) -> String {
+    format!("PccRule-af-{psi}-{app_id}-{med_comp_n}")
+}
+
 /// #2269: the id an AF PCC rule for media component `med_comp_n` had before
 /// #2263 keyed rules by app session: `PccRule-af-<psi>-<medCompN>`. A session
 /// restored from a snapshot written before the upgrade can still hold one.
@@ -486,7 +506,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
 
     for mc in &req.med_components {
         let rule_key = format!("af-{}-{app_id}-{}", sess.psi, mc.med_comp_n);
-        let pcc_rule_id = format!("PccRule-{rule_key}");
+        let pcc_rule_id = af_pcc_rule_id(sess.psi, app_id, mc.med_comp_n);
         let qos_id = format!("QosData-{rule_key}");
 
         // flowDescriptions from every media sub-component → flowInfos.
@@ -643,8 +663,19 @@ pub fn af_pcc_rules_to_decision(rules: &[AfPccRule]) -> (serde_json::Value, serd
 /// (QoS monitoring disabled), so a withdrawn policy is withdrawn at the SMF; a
 /// session that never had one is notified exactly as before.
 pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
-    let (mut pcc_rules, qos_decs) = af_pcc_rules_to_decision(&sess.af_pcc_rules);
+    let (mut pcc_rules, mut qos_decs) = af_pcc_rules_to_decision(&sess.af_pcc_rules);
     let mut decision = serde_json::Map::new();
+    // #2842: the SMF merges an entry into the one it holds (TS 29.512 §4.2.6.1), so a
+    // rate the AF withdrew is withdrawn by name (`BitRateRm` is nullable).
+    for rule in &sess.af_pcc_rules {
+        if sess.rule_status.was_sent(&rule.pcc_rule_id) {
+            if let Some(qos) = qos_decs[&rule.qos_data.qos_id].as_object_mut() {
+                for rate in ["maxbrUl", "maxbrDl", "gbrUl", "gbrDl"] {
+                    qos.entry(rate).or_insert(serde_json::Value::Null);
+                }
+            }
+        }
+    }
     if sess.qos_mon_provisioned {
         if let Some(rules) = pcc_rules.as_object_mut() {
             for (id, rule) in rules.iter_mut() {
@@ -669,10 +700,20 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
         if !decs.is_empty() {
             decision.insert("qosMonDecs".to_string(), serde_json::Value::Object(decs));
         }
-        decision.insert("policyCtrlReqTriggers".to_string(), qos_mon_triggers(sess));
     }
-    decision.insert("pccRules".to_string(), pcc_rules);
-    decision.insert("qosDecs".to_string(), qos_decs);
+    if sess.qos_mon_provisioned || sess.af_outcomes.trigger_provisioned() {
+        decision.insert(
+            "policyCtrlReqTriggers".to_string(),
+            serde_json::json!(with_af_triggers(sess.policy_triggers.clone(), sess)),
+        );
+    }
+    // #2269: TS 29.512 gives both maps minProperties 1, so an empty one is left out
+    // rather than sent as `{}`.
+    for (map, entries) in [("pccRules", pcc_rules), ("qosDecs", qos_decs)] {
+        if entries.as_object().is_some_and(|e| !e.is_empty()) {
+            decision.insert(map.to_string(), entries);
+        }
+    }
     decision.extend(sess.tsc_containers.to_decision_fragment());
     serde_json::json!({
         "resourceUri": crate::sbi_path::pcf_resource_uri(&format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id)),
@@ -680,55 +721,17 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
     })
 }
 
-/// #2221: the session's `policyCtrlReqTriggers` restated: the create answer's,
-/// plus QOS_MONITORING while a QoS monitoring policy is held. A decision carrying
-/// the list replaces the SMF's (TS 29.512 §4.2.6.2.1), so it is always whole.
-fn qos_mon_triggers(sess: &PcfSess) -> serde_json::Value {
-    let mut triggers = sess.policy_triggers.clone();
+/// `triggers`, the SM policy's own `policyCtrlReqTriggers`, with those its AF sessions
+/// need: QOS_MONITORING while a QoS monitoring policy is held (#2221), SUCC_RES_ALLO
+/// while an AF wants to know of its resources (#2845). A decision carrying the list
+/// replaces the SMF's (TS 29.512 §4.2.6.2.1), so it is always whole.
+pub fn with_af_triggers(mut triggers: Vec<String>, sess: &PcfSess) -> Vec<String> {
     triggers.retain(|t| t != "QOS_MONITORING");
     if !sess.af_qos_mon.is_empty() {
         triggers.push("QOS_MONITORING".to_string());
     }
-    serde_json::json!(triggers)
-}
-
-/// #2221 (R47): the SmPolicyNotification that removes a deleted app session's
-/// policy from the SMF (TS 29.514 §4.2.4.2; TS 29.512 §4.2.6.1, where a `null`
-/// map entry removes the resource): its PCC rules and their QosData, and, when it
-/// had one, its QoS monitoring instance, with the trigger list restated. `sess`
-/// is the session after the removal.
-pub fn build_af_removal_notification(
-    sess: &PcfSess,
-    removed: &[AfPccRule],
-    qm_id: Option<&str>,
-) -> serde_json::Value {
-    let pcc: serde_json::Map<String, serde_json::Value> = removed
-        .iter()
-        .map(|r| (r.pcc_rule_id.clone(), serde_json::Value::Null))
-        .collect();
-    let qos: serde_json::Map<String, serde_json::Value> = removed
-        .iter()
-        .map(|r| (r.qos_data.qos_id.clone(), serde_json::Value::Null))
-        .collect();
-    let mut decision = serde_json::Map::new();
-    // #2269: TS 29.512 gives both maps minProperties 1, so an empty one is left
-    // out rather than sent as `{}`.
-    if !pcc.is_empty() {
-        decision.insert("pccRules".to_string(), serde_json::Value::Object(pcc));
-    }
-    if !qos.is_empty() {
-        decision.insert("qosDecs".to_string(), serde_json::Value::Object(qos));
-    }
-    if let Some(qm) = qm_id {
-        decision.insert("qosMonDecs".to_string(), serde_json::json!({ qm: null }));
-    }
-    if sess.qos_mon_provisioned {
-        decision.insert("policyCtrlReqTriggers".to_string(), qos_mon_triggers(sess));
-    }
-    serde_json::json!({
-        "resourceUri": format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id),
-        "smPolicyDecision": serde_json::Value::Object(decision),
-    })
+    sess.af_outcomes.add_trigger(&mut triggers);
+    triggers
 }
 
 #[cfg(test)]
@@ -763,15 +766,17 @@ mod tests {
         assert_eq!(fs, FlowStatus::Enabled);
     }
 
-    /// #2269: a removal with no PCC rule to remove (only a QoS monitoring
-    /// instance) leaves `pccRules` and `qosDecs` out: TS 29.512 gives both maps
-    /// minProperties 1, so `{}` is not a valid value.
+    /// #2269: a notification with no PCC rule to state or remove (only a QoS
+    /// monitoring instance) leaves `pccRules` and `qosDecs` out: TS 29.512 gives both
+    /// maps minProperties 1, so `{}` is not a valid value.
     ///
     /// REVERT-VERIFIED: inserting the maps unconditionally fails this.
     #[test]
     fn a_removal_with_no_rule_leaves_the_empty_maps_out_2269() {
-        let sess = PcfSess::new(1, 1, 5);
-        let body = build_af_removal_notification(&sess, &[], Some("qm-1"));
+        let mut sess = PcfSess::new(1, 1, 5);
+        sess.sm_removals.add_qos_mon("qm-1".to_string());
+        let body = build_af_sm_policy_notification(&sess);
+        let body = crate::sm_notify::finish(&mut sess, body).body;
         let d = &body["smPolicyDecision"];
         assert!(d.get("pccRules").is_none(), "{d}");
         assert!(d.get("qosDecs").is_none(), "{d}");
@@ -1027,6 +1032,14 @@ mod tests {
     #[test]
     fn test_tsc_containers_reach_the_sm_policy_decision() {
         let mut sess = PcfSess::new(7, 1, 5);
+        let req = AscReqData {
+            med_components: vec![MediaComponent {
+                med_comp_n: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        sess.af_pcc_rules = media_components_to_pcc(&req, &sess, 7);
         sess.tsc_containers = TscManagementContainers {
             bridge_man_cont: Some("dW1pYw==".to_string()), // "umic"
             port_man_cont_dstt: Some(PortManagementContainer {

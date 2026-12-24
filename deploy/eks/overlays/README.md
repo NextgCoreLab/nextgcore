@@ -16,6 +16,10 @@ deploy/eks/overlays/
     └── scenario.sh     the demo's seeded acceptance run (optional, executable)
 ```
 
+`verify-<component>/` is not a demo. It checks one component of the base core on
+running pods, with stock images and the component's normal settings: no toggles,
+no mode, no `demo:` block. See "Writing `verify-<component>/`" below.
+
 **Why not `k8s/overlays/`?** The overlays include the 6G EKS profile, which
 includes `k8s/`. kustomize rejects an overlay under `k8s/` that reaches `k8s/`:
 "cycle detected: candidate root ... contains visited root".
@@ -27,6 +31,8 @@ k8s/demo-check.sh off off           # the demo-off control (this directory's dem
 k8s/demo-check.sh <key> <mode>      # deploy/eks/overlays/demo-<key>, mode <mode>
 k8s/demo-check.sh <key> off         # demo-<key>'s topology and scenario, no demo: block
 DEMO_VARIANT=<arm> k8s/demo-check.sh <key> <mode>   # a scenario arm that is not a mode
+k8s/demo-check.sh verify-<component>                      # every check of verify-<component>
+VERIFY_CASE=<case> k8s/demo-check.sh verify-<component>   # one of them
 KIND_SKIP_INTERNET_TCP=true KUBE_CONTEXT=kind-<name> k8s/demo-check.sh <key> <mode>   # Docker Desktop kind
 ```
 
@@ -186,3 +192,20 @@ It then drops the toggles ConfigMap. So one overlay serves every mode.
 - **`scenario.sh` contract.** It gets `NAMESPACE`, `DEMO_KEY`, `DEMO_MODE`,
   `DEMO_VARIANT` (empty unless set) and `OUT` in its environment, and `KUBECONFIG` points at the run's cluster. Exit 0
   means the demo's assertions held. Write anything it captures under `$OUT`.
+
+## Writing `verify-<component>/`
+
+- `kustomization.yaml` starts from `../demo`, like a demo's, without
+  `toggles.yaml`. The post-render refuses a toggles ConfigMap and a `demo:` block.
+- An added core NF gets its image in `profiles/demo/profile.env`, with no cargo
+  feature.
+- `scenario.sh` is required. `demo-check.sh` gives it `NAMESPACE`, `OUT` and
+  `VERIFY_CASE`, and no `DEMO_*`. `VERIFY_CASE` names one case; `all`, the
+  default, runs them one after the other. Each prints PASS or FAIL with what was
+  seen, and the exit code is 0 only if all pass.
+- `test-scenario.sh` is required: it shows, without a cluster, that each check
+  fails on a wrong answer. CI runs it.
+- Keys, certificates and tokens are made when the scenario runs. None is in the
+  repository.
+- The run makes the demo-off assertions, and its artefacts go to
+  `/tmp/eks-val/demos/verify-<component>/<case>/<UTC>/`.

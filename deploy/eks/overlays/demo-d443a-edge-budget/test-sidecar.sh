@@ -33,6 +33,10 @@
 #    a fractional distance).
 # 6. D443A_AC_IDS: an EAS named there registers with those acIds, any other EAS
 #    states none, and a bad line is refused before anything is built.
+# 7. D443A_INFER_PORT (the cascade arms, nextgsim#474): each relay has a third
+#    route for it and each EAS's config names it; a relay without that route is
+#    relay-failed; a bad port is refused before anything is built. Unset, neither
+#    the relay's command line nor the config has a word of it.
 # SC2015: every `A && B || fail` here means "fail unless both hold".
 # SC2016: the single-quoted $ are the stubs' and the sidecar's, not ours.
 # shellcheck disable=SC2015,SC2016
@@ -126,6 +130,8 @@ for a in "$@"; do
   esac
 done
 [ "${STUB_RELAY_HALF:-}" != "${id}" ] || lines="$(printf '%s' "${lines}" | grep -- '-stamp ')
+"
+[ "${STUB_RELAY_NO_INFER:-}" != "${id}" ] || lines="$(printf '%s' "${lines}" | grep -v -- '-infer ')
 "
 [ "${STUB_RELAY_SILENT:-}" != "${id}" ] || { echo "stub relay ${id}: bind failed" >&2; exit 1; }
 echo $$ >"${STUB_DIR}/relay-${id}.pid"
@@ -500,3 +506,29 @@ for bad in 'eas-ar' 'eas-ar ac-ar]'; do
     || fail "ac-ids '${bad}': not refused before anything was built"
 done
 echo "ok - D443A_AC_IDS gives the named EASes their acIds, and a bad line is refused"
+
+# --- 7. D443A_INFER_PORT ---------------------------------------------------
+ROWS2='eas-local 10.60.0.11 10 50 nf-local 4 65531
+eas-regional 10.60.0.12 14 50 nf-regional 6 65532'
+run infer "${ROWS2}" "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay D443A_INFER_PORT=9474
+wait_for 15 test -e "${D}/ready" || fail "infer: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == relay ]] || fail "infer: \$D/netem is $(cat "${D}/netem")"
+for r in 'eas-local 10.60.0.11 2' 'eas-regional 10.60.0.12 3'; do
+  read -r id ip h <<<"${r}"
+  has "${R}/calls" "^nr-delay-relay .* --route name=${id}-infer,proto=udp,listen=${ip}:9474,target=127.0.0.1:9474,delay_ms=${h},jitter_ms=0 --control " \
+    || fail "infer: ${id}'s relay has no infer route at ${h} ms each way"
+done
+put "${D}/start" 'eas-local: --load 5 --infer abc
+eas-regional: --infer abc'
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-local start .* flags=--load 5 --infer abc$' || fail "infer: eas-local's flags"
+wait_for 10 has "${R}/eas.log" 'stub-eas eas-regional start .* flags=--infer abc$' || fail "infer: eas-regional's flags"
+grep -qx 'infer_port: 9474' "${D}/eas-regional.yaml" || fail "infer: no infer_port in the EAS's config"
+! grep -rq infer "${t}/run-relay-d443a/calls" "${t}/run-relay-d443a/d443a" || fail "infer: an infer route or port without D443A_INFER_PORT"
+run infer-missing "${ROWS2}" "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay D443A_INFER_PORT=9474 \
+  STUB_RELAY_NO_INFER=eas-regional D443A_RELAY_WAIT_S=1
+wait_for 15 test -e "${D}/ready" || fail "infer, no route: the sidecar never got ready"
+[[ "$(cat "${D}/netem")" == 'relay-failed eas-regional' ]] || fail "infer, no route: \$D/netem is $(cat "${D}/netem")"
+run infer-bad "${ROWS2}" "${RP}" D443A_EAS_YAML="${PORTS}" D443_NETEM=relay D443A_INFER_PORT=9474x
+ended 10 && (( RC != 0 )) && has "${R}/sidecar.log" 'FATAL: D443A_INFER_PORT="9474x"' && [[ ! -e "${D}" ]] \
+  || fail "infer: a bad port not refused before anything was built"
+echo "ok - D443A_INFER_PORT gives each EAS an infer port behind its relay; unset, there is none"
