@@ -13,6 +13,7 @@ pub mod jose;
 pub mod n32_server;
 pub mod n32c_build;
 pub mod n32c_handler;
+pub mod network_id;
 pub mod peer_policy;
 pub mod prins;
 pub mod sbi_path;

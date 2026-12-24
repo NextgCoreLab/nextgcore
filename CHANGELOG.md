@@ -19,6 +19,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   that has none. A peer whose `plmnIdList` has a PLMN ID beyond its list is refused. Two peers with
   one PLMN ID, or a peer with a `--serving-plmn`, fail startup in every profile. Under `dev` a peer
   without `--peer-plmn` is still accepted, with a warning.
+- **seppd checks the PLMN of every message on N32** (TS 33.501 §5.9.3.2, §13.4.1.2.2). A received
+  request whose access token has a `consumerPlmnId`, or whose `3gpp-Sbi-Originating-Network-Id` has a
+  PLMN ID, that is not one of the sending peer is refused 403. A request of a home NF gets the header
+  when it has none. A SEPP with several `--serving-plmn`, or with none, needs `--originating-plmn` for
+  that; under `production` it refuses a request without the header otherwise.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected

@@ -31,6 +31,7 @@ use crate::n32c_build::{
 use crate::n32c_handler::{
     self, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData, SecParamExchRspData,
 };
+use crate::network_id::{self, Originating};
 use crate::peer_policy::{plmn_from_digits, plmn_text, PeerPolicy, PeerRefusal};
 use crate::prins::{self, N32fErrorInfo, N32fErrorType, N32fReformattedMessage};
 
@@ -710,7 +711,7 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
                 // request ever traversed the SEPP-to-NF hop and nothing was ever
                 // fulfilled (TS 29.573 5.3.3.1, TS 29.500 6.1.4.3.4,
                 // TS 33.501 5.9.3: the SEPP is a proxy here, not an endpoint).
-                let rec = prins::ReconstructedRequest {
+                let mut rec = prins::ReconstructedRequest {
                     method: msg.request_line.method,
                     url: msg.request_line.url,
                     headers: msg
@@ -731,6 +732,9 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
                     rec.method,
                     rec.url
                 );
+                if let Err(refused) = check_originating_network(&peer, &mut rec) {
+                    return *refused;
+                }
                 let (status, resp_headers, resp_body) = forward_to_target_nf(&rec).await;
                 // Relay the NF's REAL response verbatim. Deliberately NOT via
                 // `forward_and_protect_response`, which the PRINS branch uses:
@@ -947,6 +951,106 @@ fn find_n32f_tls_peer(
     }
 }
 
+/// Check that a received request is of a PLMN of `peer`, the SEPP that sent it,
+/// before the target NF is contacted (TS 33.501 §5.9.3.2, §13.4.1.2.2): the
+/// consumer PLMN of the access token and `3gpp-Sbi-Originating-Network-Id`,
+/// which is added when it is missing and the peer has one PLMN ID. `Err` is the
+/// 403. The same for every N32-f security mode.
+///
+/// A peer with no known PLMN ID (only under `dev`, without `--peer-plmn`) leaves
+/// nothing to compare with.
+fn check_originating_network(
+    peer: &SeppNode,
+    rec: &mut prins::ReconstructedRequest,
+) -> Result<(), Box<HttpResponse>> {
+    if peer.plmn_ids.is_empty() {
+        log::debug!(
+            "peer SEPP [{}] has no known PLMN ID: originating network not checked",
+            peer.receiver
+        );
+        return Ok(());
+    }
+    let headers = rec.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    match network_id::check_received(headers, &peer.plmn_ids) {
+        Ok(missing) => {
+            rec.headers.extend(missing);
+            Ok(())
+        }
+        Err(foreign) => {
+            log::warn!(
+                "[DROP] N32-f request from peer SEPP [{}], not forwarded: {}",
+                peer.receiver,
+                foreign.detail()
+            );
+            Err(Box::new(send_error(
+                403,
+                "Forbidden",
+                foreign.detail(),
+                Some(foreign.cause()),
+            )))
+        }
+    }
+}
+
+/// The sending SEPP's part (TS 33.501 §5.9.3.2): `headers` state a serving PLMN
+/// of this SEPP in `3gpp-Sbi-Originating-Network-Id`, or it is added. `Err` is
+/// the answer to the NF.
+fn state_originating_network(
+    headers: &mut Vec<(String, String)>,
+    production: bool,
+) -> Result<(), Box<HttpResponse>> {
+    let ctx = sepp_self();
+    let Ok(context) = ctx.read() else {
+        return Err(Box::new(HttpResponse::internal_error()));
+    };
+    let serving = &context.serving_plmn_ids;
+    if serving.is_empty() && !production {
+        log::debug!("no --serving-plmn: originating network not checked (dev SBI profile)");
+        return Ok(());
+    }
+    let stated = network_id::check_sent(
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        serving,
+        context.originating_plmn.as_ref(),
+        context.sender.as_deref(),
+    );
+    match stated {
+        Ok(Originating::Stated) => Ok(()),
+        Ok(Originating::Add(name, value)) => {
+            headers.push((name, value));
+            Ok(())
+        }
+        Ok(Originating::Unknown) if !production => {
+            log::warn!(
+                "sent without 3gpp-Sbi-Originating-Network-Id: several serving PLMNs and no \
+                 --originating-plmn (dev SBI profile)"
+            );
+            Ok(())
+        }
+        Ok(Originating::Unknown) => {
+            log::error!(
+                "SBI request refused: it has no 3gpp-Sbi-Originating-Network-Id, and without \
+                 one --serving-plmn or an --originating-plmn its PLMN is not known"
+            );
+            Err(Box::new(send_error(
+                500,
+                "Internal Server Error",
+                "The originating PLMN of the request is not known",
+                Some("SYSTEM_FAILURE"),
+            )))
+        }
+        Err(foreign) => {
+            log::warn!("SBI request refused, not forwarded: {}", foreign.detail());
+            Err(Box::new(send_error(
+                403,
+                "Forbidden",
+                foreign.detail(),
+                Some(foreign.cause()),
+            )))
+        }
+    }
+}
+
 /// Extract the n32fContextId from the (not yet authenticated) JWE AAD so
 /// the security context can be located. Authenticity is established later
 /// by AEAD decryption.
@@ -1021,8 +1125,13 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
     };
 
     match prins::unprotect_message(&prins_ctx, msg) {
-        Ok(rec) => {
+        Ok(mut rec) => {
             log::info!("N32-f PRINS request verified: {} {}", rec.method, rec.url);
+            // The message itself is sound, so this is no N32-f error to report
+            // (TS 29.573 §5.3.2.1 NOTE 1).
+            if let Err(refused) = check_originating_network(&node, &mut rec) {
+                return *refused;
+            }
             // TS 29.573 §6.2.4.2: forward the reconstructed request to the
             // target NF, then reformat + PRINS-protect the NF's response as an
             // N32fReformattedRspMsg and return it over N32-f.
@@ -2060,12 +2169,16 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         );
     }
 
-    let headers: Vec<(String, String)> = request
+    let mut headers: Vec<(String, String)> = request
         .http
         .headers
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let production = SbiProfile::resolve().is_production();
+    if let Err(refused) = state_originating_network(&mut headers, production) {
+        return *refused;
+    }
     let body = request.http.content.clone().map(|c| c.into_bytes());
 
     match forward_via_n32f(node.id, &method, &uri, &headers, body.as_deref(), None).await {

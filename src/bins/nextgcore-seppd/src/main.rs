@@ -19,6 +19,7 @@ mod jose;
 mod n32_server;
 mod n32c_build;
 mod n32c_handler;
+mod network_id;
 mod peer_policy;
 mod prins;
 mod sbi_path;
@@ -129,6 +130,13 @@ struct Args {
     /// (repeatable, e.g. --peer-sepp sepp.visited.com=http://10.0.0.2:7778)
     #[arg(long = "peer-sepp")]
     peer_sepp: Vec<String>,
+
+    /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
+    /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
+    /// there are several serving PLMNs. With one serving PLMN it is that one.
+    /// Not read from the configuration file.
+    #[arg(long = "originating-plmn", value_parser = parse_originating_plmn)]
+    originating_plmn: Option<PlmnId>,
 
     /// A PLMN ID that a peer SEPP may represent, as "fqdn=mcc:mnc" (repeatable,
     /// e.g. --peer-plmn sepp.visited.com=001:01). The FQDN is a DNS name of the
@@ -299,6 +307,26 @@ fn parse_plmn(spec: &str) -> Result<PlmnId, String> {
     peer_policy::plmn_from_digits("--serving-plmn", mcc, mnc)
 }
 
+/// Parse "mcc:mnc" (`--originating-plmn`), as `--serving-plmn`.
+fn parse_originating_plmn(spec: &str) -> Result<PlmnId, String> {
+    let (mcc, mnc) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("--originating-plmn={spec:?}: want mcc:mnc"))?;
+    peer_policy::plmn_from_digits("--originating-plmn", mcc, mnc)
+}
+
+/// `--originating-plmn` is a `--serving-plmn` (TS 33.501 §5.9.3.2: the SEPP
+/// states a PLMN ID it represents).
+fn check_originating_plmn(serving: &[PlmnId], originating: Option<&PlmnId>) -> Result<(), String> {
+    match originating {
+        Some(plmn) if !serving.contains(plmn) => Err(format!(
+            "--originating-plmn {} is not a --serving-plmn of this SEPP",
+            peer_policy::plmn_text(plmn)
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Parse "fqdn=mcc:mnc" (`--peer-plmn`), with the digits as strict as
 /// `--serving-plmn`.
 fn parse_peer_plmn(spec: &str) -> Result<(String, PlmnId), String> {
@@ -435,8 +463,23 @@ async fn main() -> Result<()> {
                  refused"
             );
         }
+        check_originating_plmn(&args.serving_plmn, args.originating_plmn.as_ref())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let has_peers = args.n32_port.is_some() || !args.peer_sepp.is_empty();
+        if profile.is_production()
+            && has_peers
+            && args.serving_plmn.len() != 1
+            && args.originating_plmn.is_none()
+        {
+            log::warn!(
+                "{} --serving-plmn and no --originating-plmn: a message for a peer SEPP without \
+                 3gpp-Sbi-Originating-Network-Id will be refused, as its PLMN is not known",
+                args.serving_plmn.len()
+            );
+        }
         if let Ok(mut context) = sepp_self().write() {
             context.peer_policy = policy;
+            context.originating_plmn = args.originating_plmn.clone();
         };
     }
 
@@ -939,6 +982,19 @@ mod tests {
                 .to_string();
             assert!(err.contains(want), "{spec}: {err}");
         }
+    }
+
+    #[test]
+    fn originating_plmn_is_a_serving_plmn() {
+        let args = peers(&["--serving-plmn=999:70", "--originating-plmn=999:70"]);
+        let originating = args.originating_plmn.as_ref();
+        check_originating_plmn(&args.serving_plmn, originating).expect("a serving PLMN");
+        let err = check_originating_plmn(&[PlmnId::new(1, 1, 2)], originating).unwrap_err();
+        assert!(err.contains("999-70 is not a --serving-plmn"), "{err}");
+        assert!(
+            Args::try_parse_from(["nextgcore-seppd", "--originating-plmn", "999:7"]).is_err(),
+            "digits as --serving-plmn"
+        );
     }
 
     /// Production does not start with a dialled peer whose PLMN IDs are not

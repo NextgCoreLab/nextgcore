@@ -9,8 +9,11 @@
 //!   context of the SEPP its certificate names.
 //! - TS 33.501 §5.9.3.2, §13.1.2: a peer SEPP represents only the PLMN IDs that
 //!   are configured for it, and a PLMN ID belongs to one peer.
+//! - TS 33.501 §5.9.3.2, §13.4.1.2.2: a message is of a PLMN of the SEPP that
+//!   sends it, by its access token and its `3gpp-Sbi-Originating-Network-Id`.
 //! - PRINS mode: a message belongs to the context whose keys protect it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,8 +29,8 @@ use serde_json::{json, Value};
 use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{
-    initiate_n32c_handshake, set_n32f_forward_policy, start_n32_listener, N32TlsConfig,
-    N32fForwardPolicy,
+    initiate_n32c_handshake, set_n32_client_tls, set_n32f_forward_policy, start_n32_listener,
+    start_sbi_server, N32TlsConfig, N32fForwardPolicy,
 };
 use nextgcore_seppd::n32c_build::build_n32f_tls_message;
 use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
@@ -119,6 +122,7 @@ fn reset_home(profile: SbiProfile, prins: bool) {
     c.node_remove_all();
     c.set_sender(HOME);
     c.set_serving_plmn_ids(vec![plmn(999, 70)]);
+    c.originating_plmn = None;
     c.security_capability.tls = !prins;
     c.security_capability.prins = prins;
     c.peer_policy = PeerPolicy::new(
@@ -142,6 +146,8 @@ struct Home {
     port: u16,
     target: String,
     hits: Arc<AtomicUsize>,
+    /// The headers of the last request the target NF got.
+    last: Arc<Mutex<HashMap<String, String>>>,
     _n32: SbiServer,
     _target: SbiServer,
 }
@@ -153,13 +159,15 @@ impl Home {
         let pki = Pki::new();
         let (cert, key) = pki.issue(&["localhost", HOME]);
         let hits = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(HashMap::new()));
         let (target_server, addr) = {
             let (cert, key) = (cert.clone(), key.clone());
-            let seen = hits.clone();
+            let (seen, last) = (hits.clone(), last.clone());
             sbi_server_on_free_port_with(
                 |addr| SbiServerConfig::new(addr).with_tls(key, cert),
-                move |_req: SbiRequest| {
+                move |req: SbiRequest| {
                     let seen = seen.clone();
+                    *last.lock().unwrap() = req.http.headers.clone().into_iter().collect();
                     async move {
                         seen.fetch_add(1, Ordering::SeqCst);
                         SbiResponse::with_status(204)
@@ -189,6 +197,7 @@ impl Home {
             pki,
             port,
             hits,
+            last,
             _n32: n32,
             _target: target_server,
         }
@@ -196,6 +205,11 @@ impl Home {
 
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
+    }
+
+    /// The originating network the target NF last saw.
+    fn originating(&self) -> Option<String> {
+        originating(&self.last.lock().unwrap())
     }
 
     /// A client of the N32 listener whose certificate has these names.
@@ -253,10 +267,20 @@ impl Peer {
 
     /// An N32-f message in TLS mode for `target` that states `sender`.
     async fn send_tls(&self, target: &str, sender: Option<&str>) -> (u16, Value) {
+        self.send_tls_with(target, sender, &[]).await
+    }
+
+    async fn send_tls_with(
+        &self,
+        target: &str,
+        sender: Option<&str>,
+        extra: &[(String, String)],
+    ) -> (u16, Value) {
         let mut headers = vec![("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string())];
         if let Some(sender) = sender {
             headers.push(("3gpp-sbi-sender-sepp".to_string(), sender.to_string()));
         }
+        headers.extend_from_slice(extra);
         let msg = build_n32f_tls_message("GET", "/nudm-sdm/v2/x/am-data", &headers, None);
         self.post(
             "/n32f-forward/v1/n32f-process",
@@ -309,7 +333,17 @@ impl Peer {
     }
 
     async fn send_prins(&self, ctx: &PrinsContext, target: &str) -> (u16, Value) {
-        let headers = [("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string())];
+        self.send_prins_with(ctx, target, &[]).await
+    }
+
+    async fn send_prins_with(
+        &self,
+        ctx: &PrinsContext,
+        target: &str,
+        extra: &[(String, String)],
+    ) -> (u16, Value) {
+        let mut headers = vec![("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string())];
+        headers.extend_from_slice(extra);
         let msg =
             prins::protect_message(ctx, "GET", "/nudm-sdm/v2/x/am-data", &headers, None).unwrap();
         self.post(
@@ -318,6 +352,77 @@ impl Peer {
         )
         .await
     }
+}
+
+const ORIGINATING: &str = "3gpp-Sbi-Originating-Network-Id";
+
+fn originating(headers: &HashMap<String, String>) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(ORIGINATING))
+        .map(|(_, value)| value.clone())
+}
+
+fn header(name: &str, value: &str) -> Vec<(String, String)> {
+    vec![(name.to_string(), value.to_string())]
+}
+
+/// An `Authorization` header whose token has these claims. The SEPP does not
+/// verify the signature; the target NF does.
+fn token(claims: Value) -> Vec<(String, String)> {
+    let part = |v: &str| nextgcore_seppd::jose::b64url_encode(v.as_bytes());
+    let jwt = format!(
+        "{}.{}.{}",
+        part(r#"{"alg":"ES256"}"#),
+        part(&claims.to_string()),
+        part("signature")
+    );
+    header("Authorization", &format!("Bearer {jwt}"))
+}
+
+/// Messages of peer B (002-02) with the cause each is refused with.
+fn foreign_to_b() -> Vec<(Vec<(String, String)>, &'static str)> {
+    let mut two_names = header(ORIGINATING, "002-02");
+    two_names.extend(header("3GPP-SBI-ORIGINATING-NETWORK-ID", "001-01"));
+    vec![
+        (
+            token(json!({"consumerPlmnId": {"mcc": "001", "mnc": "01"}})),
+            "PLMNID_MISMATCH",
+        ),
+        (
+            token(json!({"consumerPlmnId": {"mcc": "999", "mnc": "70"}})),
+            "PLMNID_MISMATCH",
+        ),
+        (
+            token(json!({"consumerSnpnId": {"mcc": "002", "mnc": "02", "nid": "00000000001"}})),
+            "SNPNID_MISMATCH",
+        ),
+        (header("authorization", "Bearer x"), "PLMNID_MISMATCH"),
+        (
+            header(ORIGINATING, "001-01"),
+            "ORIGINATING_NETWORK_ID_MISMATCH",
+        ),
+        (
+            header(ORIGINATING, "999-70"),
+            "ORIGINATING_NETWORK_ID_MISMATCH",
+        ),
+        (
+            header(ORIGINATING, "nowhere"),
+            "ORIGINATING_NETWORK_ID_MISMATCH",
+        ),
+        (two_names, "ORIGINATING_NETWORK_ID_MISMATCH"),
+    ]
+}
+
+/// Messages that are B's own.
+fn own_to_b() -> Vec<Vec<(String, String)>> {
+    vec![
+        token(json!({"consumerPlmnId": {"mcc": "002", "mnc": "02"}})),
+        token(json!({"sub": "no consumer PLMN"})),
+        header(ORIGINATING, "002-02"),
+        header(ORIGINATING, "002-02; src: SEPP-sepp.b.example"),
+        Vec::new(),
+    ]
 }
 
 fn claim(plmns: &[(&str, &str)]) -> Value {
@@ -548,4 +653,160 @@ async fn dev_without_certificates_takes_a_peer_by_its_word() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let owner = select_peer_for_target("udm.5gc.mnc003.mcc003.3gppnetwork.org").unwrap();
     assert_eq!(owner.receiver, first);
+}
+
+/// TLS mode: a message is of a PLMN of the SEPP that sends it, or it does not
+/// reach the target NF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_message_is_of_a_plmn_of_its_sepp() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let (a, b) = (home.peer(&[A]), home.peer(&[B]));
+    assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+    assert_eq!(b.negotiate(B, Value::Null).await.0, 200);
+
+    for (extra, cause) in foreign_to_b() {
+        let (status, body) = b.send_tls_with(&home.target, None, &extra).await;
+        assert_eq!((status, &body["cause"]), (403, &json!(cause)), "{body}");
+    }
+    assert_eq!(home.hits(), 0, "nothing refused was forwarded");
+    for (sent, extra) in own_to_b().iter().enumerate() {
+        let (status, body) = b.send_tls_with(&home.target, None, extra).await;
+        assert_eq!(status, 204, "{extra:?}: {body}");
+        assert_eq!(home.hits(), sent + 1);
+        // Stated by the peer, or added: the target NF always sees it.
+        assert!(home.originating().unwrap().starts_with("002-02"));
+    }
+    // A has two PLMN IDs: either is accepted, and none is added.
+    assert_eq!(a.send_tls(&home.target, None).await.0, 204);
+    assert_eq!(home.originating(), None);
+    let second = header(ORIGINATING, "001-02");
+    assert_eq!(
+        a.send_tls_with(&home.target, None, &second).await.0,
+        204,
+        "the second PLMN of A"
+    );
+    assert_eq!(home.originating().as_deref(), Some("001-02"));
+}
+
+/// PRINS mode: the same, with a plain 403 and no N32-f error of the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prins_message_is_of_a_plmn_of_its_sepp() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let b = home.peer(&[B]);
+    let ctx = b.establish_prins(B).await;
+    for (extra, cause) in foreign_to_b() {
+        let (status, body) = b.send_prins_with(&ctx, &home.target, &extra).await;
+        assert_eq!((status, &body["cause"]), (403, &json!(cause)), "{body}");
+    }
+    assert_eq!(home.hits(), 0, "nothing refused was forwarded");
+    for (sent, extra) in own_to_b().iter().enumerate() {
+        let (status, body) = b.send_prins_with(&ctx, &home.target, extra).await;
+        assert_eq!(status, 200, "{extra:?}: {body}");
+        assert_eq!(home.hits(), sent + 1);
+        assert!(home.originating().unwrap().starts_with("002-02"));
+    }
+}
+
+/// The sending SEPP: an NF's request leaves with a serving PLMN of this SEPP as
+/// its originating network, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_leaves_with_a_serving_plmn() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    reset_home(SbiProfile::Production, false);
+    let pki = Pki::new();
+    let (cert, key) = pki.issue(&[A]);
+    let sent = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let seen = sent.clone();
+    let (_peer, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |req: SbiRequest| {
+            let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+            let answer = if req.header.uri.ends_with("/n32f-process") {
+                let fields = body["header"].as_array().unwrap().iter();
+                let text = |v: &Value| v.as_str().unwrap().to_string();
+                seen.lock().unwrap().push(
+                    fields
+                        .map(|h| (text(&h["name"]), text(&h["value"])))
+                        .collect(),
+                );
+                json!({})
+            } else {
+                json!({ "sender": A, "selectedSecCapability": "TLS" })
+            };
+            async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
+        },
+    )
+    .await;
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    let root = format!("https://localhost:{}", addr.port());
+    initiate_n32c_handshake(A, &root, None, Some(&tls))
+        .await
+        .expect("handshake with A");
+    set_n32_client_tls(Some(tls));
+
+    let mut started = None;
+    for _ in 0..5 {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        if let Ok(server) = start_sbi_server(SbiServerConfig::new(at)).await {
+            started = Some((server, at));
+            break;
+        }
+    }
+    let (_sbi, sbi) = started.expect("the consumer SBI server");
+    let nf = SbiClient::new(SbiClientConfig::new("127.0.0.1", sbi.port()));
+    let send = |stated: Option<&str>| {
+        let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
+        request.http.set_header(
+            "3gpp-Sbi-Target-apiRoot",
+            "https://udm.5gc.mnc001.mcc001.3gppnetwork.org",
+        );
+        if let Some(value) = stated {
+            request.http.set_header(ORIGINATING, value);
+        }
+        let nf = &nf;
+        async move {
+            let response = nf.send_request(request).await.expect("SBI request");
+            (response.status, response.http.content.unwrap_or_default())
+        }
+    };
+    let last = || originating(sent.lock().unwrap().last().unwrap());
+
+    // One serving PLMN: checked when stated, added when not.
+    let (status, body) = send(Some("001-01")).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("ORIGINATING_NETWORK_ID_MISMATCH"), "{body}");
+    assert!(sent.lock().unwrap().is_empty(), "not sent");
+    assert_eq!(send(Some("999-70")).await.0, 200);
+    assert_eq!(last().as_deref(), Some("999-70"));
+    assert_eq!(send(None).await.0, 200);
+    assert_eq!(last().as_deref(), Some("999-70"));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+
+    // Several: the configured one, marked as such; without it production
+    // refuses and dev sends the message as it is.
+    let set = |originating: Option<PlmnId>| {
+        let ctx = sepp_self();
+        let mut c = ctx.write().unwrap();
+        c.set_serving_plmn_ids(vec![plmn(999, 70), plmn(999, 71)]);
+        c.originating_plmn = originating;
+    };
+    set(Some(plmn(999, 71)));
+    assert_eq!(send(None).await.0, 200);
+    let configured = format!("999-71; src: SEPP-{HOME}");
+    assert_eq!(last(), Some(configured));
+    set(None);
+    assert_eq!(send(None).await.0, 500);
+    assert_eq!(sent.lock().unwrap().len(), 3);
+    set_sbi_profile_override(SbiProfile::Dev);
+    assert_eq!(send(None).await.0, 200);
+    assert_eq!(last(), None);
+    set_n32_client_tls(None);
 }

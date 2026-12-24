@@ -322,6 +322,9 @@ pub struct SeppContext {
     pub target_apiroot_supported: bool,
     /// PLMN IDs served by this SEPP (sent in N32-c handshake messages)
     pub serving_plmn_ids: Vec<PlmnId>,
+    /// The serving PLMN a message without an originating network is of, when
+    /// there are several (`--originating-plmn`)
+    pub originating_plmn: Option<PlmnId>,
     /// Which PLMN IDs each peer SEPP may represent (`--peer-plmn`)
     pub peer_policy: PeerPolicy,
     /// Peer SEPP node list (by ID)
@@ -350,6 +353,7 @@ impl SeppContext {
             },
             target_apiroot_supported: true,
             serving_plmn_ids: Vec::new(),
+            originating_plmn: None,
             peer_policy: PeerPolicy::default(),
             peer_list: RwLock::new(HashMap::new()),
             assoc_list: RwLock::new(HashMap::new()),
