@@ -29,6 +29,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   value and the variable. Before, it registered that value and sent it as its producer ID. Set a
   UUID v4, or unset both variables to let smfd generate one, before upgrading; otherwise the SMF
   crash-loops.
+- **eesd relocates EEC contexts only with the EESs listed in `ees.peer_ees`** (TS 29.558 §5.10). The
+  list is empty by default. EESs that exchange contexts must each list the other (`ees_id`,
+  `api_root`, `nf_instance_id`) before the upgrade, over https. Without an entry a registration
+  still succeeds, without the relocated context, and a pull or push from that EES is answered 403.
 - **The first EKS deploy of PROFILE=6g or demo after this change restarts every NF in the
   namespace** (#2331 → PR #2386, #2412). Each namespace's SMF now has its own instance ID, so the
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
@@ -350,6 +354,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- eesd checks both sides of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
+  configured peer EES, and the pull and push operations admit only such a peer, known by the subject
+  of its token. The token for a pull is issued for that one NF instance and sent over https only. A
+  received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
+  another EEC's; the query values are encoded.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
