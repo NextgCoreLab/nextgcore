@@ -38,6 +38,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **eesd's subscriptions and UE identifiers are for the caller's own EASes and clients** (TS 29.558
+  §5.5, §5.7, TS 24.558 §5.4). AC information needs the caller's registration of `easId` and reports
+  only the AC profiles naming that EAS; ACR events need the caller's EEC registration; UE
+  identifiers need a registered EAS with that UE as a client. An `eecId` registered by one consumer
+  is refused to another with 403.
 - **eesd's ACR operations check whose UE it is** (TS 24.558 §5.5, TS 29.558 §5.9, §5.11, §5.13).
   Determine, Initiate, Declare, EEL-managed ACR and ACR parameters are answered 403 unless the
   caller's own EEC or EAS registration covers the UE; ACR parameters are also taken from an EES in

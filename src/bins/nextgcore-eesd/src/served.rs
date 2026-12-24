@@ -22,6 +22,7 @@ use nextgcore_sbi::owner_binding::{
 };
 
 use crate::acr::{AcrDecReq, AcrState, AcrStatus};
+use crate::acrevents::ACREventsSubscription;
 use crate::context::{EesContext, Owned};
 use crate::eec::{AcProfile, EecRegistration};
 use crate::services::ACRParamsInfo;
@@ -51,6 +52,15 @@ impl<'a> Actor<'a> {
         }
     }
 
+    /// The recorded owner of a subscription.
+    pub fn owner(id: Option<String>) -> Self {
+        Self {
+            id,
+            request: None,
+            required: identity_required(),
+        }
+    }
+
     /// Whether a resource bound to `owner` is this consumer's: the rule of
     /// `owner_binding`, so an ownerless one is anyone's under `dev` and nobody's
     /// under `production`.
@@ -76,6 +86,10 @@ pub fn names_eas(profile: &AcProfile, eas_id: &str) -> bool {
         .is_some_and(|eass| eass.iter().any(|e| e.eas_id == eas_id))
 }
 
+fn of_subscribed_ue(sub: &ACREventsSubscription, reg: &EecRegistration) -> bool {
+    sub.ue_id.is_none() || sub.ue_id == reg.ue_id
+}
+
 fn at_any(at: &[EndPoint], end_pt: &EndPoint) -> bool {
     at.iter().any(|a| a.shares_address(end_pt))
 }
@@ -93,7 +107,7 @@ impl EesContext {
             .collect()
     }
 
-    fn own_endpoints(&self, actor: &Actor, eas_id: &str) -> Vec<EndPoint> {
+    pub fn own_endpoints(&self, actor: &Actor, eas_id: &str) -> Vec<EndPoint> {
         self.own_eas(actor, Some(eas_id))
             .into_iter()
             .map(|(_, at)| at)
@@ -128,6 +142,33 @@ impl EesContext {
             && ues
                 .iter()
                 .all(|ue| own.iter().any(|r| r.ue_id.as_deref() == Some(ue)))
+    }
+
+    /// Whether `actor` may subscribe to the ACR events of `sub`: it is the EEC
+    /// `eecId`, and `ueId`, if given, is the UE of that registration.
+    pub fn may_subscribe(&self, actor: &Actor, sub: &ACREventsSubscription) -> bool {
+        self.own_eec(actor, &sub.eec_id)
+            .iter()
+            .any(|r| of_subscribed_ue(sub, r))
+    }
+
+    /// Whether an ACR of `ue_id` is the subscriber's: `actor` still holds the EEC
+    /// registration, and it is of that UE. Where either names no UE, `eec_id` is
+    /// the EEC of the ACR, if that is known.
+    pub fn concerns_subscriber(
+        &self,
+        actor: &Actor,
+        sub: &ACREventsSubscription,
+        eec_id: Option<&str>,
+        ue_id: Option<&str>,
+    ) -> bool {
+        self.own_eec(actor, &sub.eec_id)
+            .iter()
+            .filter(|r| of_subscribed_ue(sub, r))
+            .any(|r| match (r.ue_id.as_deref(), ue_id) {
+                (Some(ours), Some(ue)) => ours == ue,
+                _ => eec_id == Some(sub.eec_id.as_str()),
+            })
     }
 
     /// Whether `actor` registered the EAS `eas_id`, at `s_eas` where the request

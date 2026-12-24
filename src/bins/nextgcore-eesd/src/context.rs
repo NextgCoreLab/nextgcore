@@ -16,6 +16,7 @@ use crate::acrevents::{
 use crate::eec::{
     unfulfill_reason, AcProfile, AcServiceKpis, EecRegistration, UnfulfilledAcProfile,
 };
+use crate::served::{names_eas, Actor};
 use crate::services::{
     ACInfoNotification, ACInfoSubscription, ACInformation, ACRParamsInfo, AcrMgntEventReport,
     AcrMgntEventsNotification, AcrMgntEventsSubscription, CommonEASInfo, EECContext,
@@ -188,6 +189,15 @@ pub enum UpdateError {
     Incorrect(String),
     /// Internal lock/serialization failure → 500.
     Internal,
+}
+
+/// Why an EEC registration was not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EecRegisterError {
+    /// Another consumer holds the `eecId` -> 403.
+    HeldByAnother,
+    /// No room -> 507.
+    Capacity,
 }
 
 /// #2317: a replaced EAS registration (PUT or PATCH) — the stored
@@ -995,21 +1005,53 @@ impl EesContext {
 
     // ---- eesd-06: EEC registration store -------------------------------------
 
-    /// Register an EEC; mints a `registrationId`, preserves the `eecId`.
-    pub fn eec_register(&self, mut reg: EecRegistration) -> Option<EecRegistration> {
-        let mut eecs = self.eec_registrations.write().ok()?;
+    /// Register an EEC for `owner`; mints a `registrationId`, preserves the
+    /// `eecId`. An `eecId` has one holder: while another consumer's registration of
+    /// it lives, nobody else gets it. Its holder may register again.
+    pub fn eec_register(
+        &self,
+        mut reg: EecRegistration,
+        owner: Option<String>,
+    ) -> Result<EecRegistration, EecRegisterError> {
+        let mut eecs = self
+            .eec_registrations
+            .write()
+            .map_err(|_| EecRegisterError::Capacity)?;
+        // An expired registration holds nothing, and must not come back by an update
+        // once somebody else has the `eecId`.
+        let now = crate::types::now_epoch();
+        let same_eec = |r: &EecRegistration| r.eec_id == reg.eec_id;
+        eecs.retain(|id, r| {
+            let lapsed = same_eec(r) && is_expired(r.exp_time.as_deref(), now);
+            if lapsed {
+                self.forget_owner(Owned::EecRegistration, id);
+            }
+            !lapsed
+        });
+        let is_anothers = |id: &str| match (self.owner_of(Owned::EecRegistration, id), &owner) {
+            (None, _) => false,
+            (Some(holder), Some(owner)) => {
+                !nextgcore_sbi::owner_binding::same_nf_instance_id(&holder, owner)
+            }
+            (Some(_), None) => true,
+        };
+        if eecs.iter().any(|(id, r)| same_eec(r) && is_anothers(id)) {
+            return Err(EecRegisterError::HeldByAnother);
+        }
         if eecs.len() >= self.max_eas {
             log::error!("Maximum EEC registrations [{}] reached", self.max_eas);
-            return None;
+            return Err(EecRegisterError::Capacity);
         }
         let registration_id = Uuid::new_v4().to_string();
         reg.registration_id = Some(registration_id.clone());
+        // Under the store's lock, so that a second registration sees the holder.
+        self.set_owner(Owned::EecRegistration, &registration_id, owner);
         eecs.insert(registration_id.clone(), reg.clone());
         log::info!(
             "EEC registered: registrationId={registration_id} eecId={}",
             reg.eec_id
         );
-        Some(reg)
+        Ok(reg)
     }
 
     pub fn eec_find(&self, registration_id: &str) -> Option<EecRegistration> {
@@ -2308,9 +2350,10 @@ impl EesContext {
 
     /// Collect the `ACRInfoNotification` callbacks that fire for an ACR
     /// transition. Returns `(notificationDestination, body)` pairs for every
-    /// subscription selected by [`ACREventsSubscription::matches`].
+    /// subscription selected by [`ACREventsSubscription::covers`] whose owner still
+    /// has the EEC registration it subscribed for, for the UE of the ACR.
     ///
-    /// Only `acrevents_subscriptions` is read here; the caller pre-builds the
+    /// The caller pre-builds the
     /// (registration-derived) `trgt_info`/`acr_status` and enqueues delivery
     /// AFTER this returns and its guard drops — collect-then-enqueue avoids the
     /// NF-context AB-BA deadlock class and never holds a lock across delivery.
@@ -2324,12 +2367,22 @@ impl EesContext {
         trgt_info: Option<TargetInfo>,
         acr_status: Option<ACRCompleteEventInfo>,
     ) -> Vec<(String, ACRInfoNotification)> {
-        let subs = match self.acrevents_subscriptions.read() {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+        // The registrations are looked at after the subscription lock is released.
+        let subs: Vec<(String, ACREventsSubscription)> = self
+            .acrevents_subscriptions
+            .read()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|(_, sub)| sub.covers(event_id, eas_id))
+                    .map(|(id, sub)| (id.clone(), sub.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         subs.iter()
-            .filter(|(_, sub)| sub.matches(event_id, eec_id, ue_id, eas_id))
+            .filter(|(id, sub)| {
+                let owner = self.owner_of(Owned::AcrEventsSubscription, id);
+                self.concerns_subscriber(&Actor::owner(owner), sub, eec_id, ue_id)
+            })
             .map(|(id, sub)| {
                 let notif = ACRInfoNotification {
                     sub_id: id.clone(),
@@ -2646,8 +2699,9 @@ impl EesContext {
 
         let mut pending: Vec<(String, serde_json::Value)> = Vec::new();
         {
+            // A copy: the registrations are looked at after the lock is released.
             let subs = match self.app_client_infos.read() {
-                Ok(s) => s,
+                Ok(s) => s.clone(),
                 Err(_) => return 0,
             };
             let now = crate::types::now_epoch();
@@ -2666,8 +2720,18 @@ impl EesContext {
                 let Some(dest) = sub.notification_destination.as_deref() else {
                     continue;
                 };
+                // Only for the EAS that subscribed, while it is registered, and only
+                // the profiles that name it.
+                let owner = self.owner_of(Owned::AcInfoSubscription, id);
+                if self
+                    .own_eas(&Actor::owner(owner), Some(&sub.eas_id))
+                    .is_empty()
+                {
+                    continue;
+                }
                 let matched: Vec<serde_json::Value> = profs
                     .iter()
+                    .filter(|p| names_eas(p, &sub.eas_id))
                     .filter(|p| ac_profile_matches_filters(p, sub.ac_fltrs.as_deref()))
                     .filter_map(|p| serde_json::to_value(p).ok())
                     .collect();
@@ -2977,7 +3041,9 @@ mod tests {
         let mut ctx = EesContext::new();
         ctx.init(8);
 
-        let stored = ctx.eec_register(make_eec("eec1.example.com")).unwrap();
+        let stored = ctx
+            .eec_register(make_eec("eec1.example.com"), None)
+            .unwrap();
         let reg_id = stored.registration_id.clone().unwrap();
         assert_ne!(reg_id, "eec1.example.com");
         assert!(ctx.eec_find(&reg_id).is_some());
@@ -3402,6 +3468,33 @@ mod tests {
         }
     }
 
+    /// An AC profile that names the EASes `eas_ids`.
+    fn ac_prof_of(ac_id: &str, ac_type: Option<&str>, eas_ids: &[&str]) -> AcProfile {
+        let mut p = ac_prof(ac_id, ac_type);
+        let eass: Vec<_> = eas_ids
+            .iter()
+            .map(|id| serde_json::json!({ "easId": id }))
+            .collect();
+        p.eass = Some(serde_json::from_value(eass.into()).unwrap());
+        p
+    }
+
+    const PROVIDER: &str = "eas-provider";
+
+    /// `PROVIDER` registers the EAS `eas_id`.
+    fn provide(ctx: &EesContext, eas_id: &str) {
+        let reg = ctx.eas_register(make_reg(eas_id, "V2X")).unwrap();
+        let id = reg.registration_id.unwrap();
+        ctx.set_owner(Owned::EasRegistration, &id, Some(PROVIDER.into()));
+    }
+
+    /// `PROVIDER` subscribes to AC information.
+    fn subscribe(ctx: &EesContext, sub: crate::services::ACInfoSubscription) -> String {
+        let id = ctx.acinfo_create(sub).unwrap();
+        ctx.set_owner(Owned::AcInfoSubscription, &id, Some(PROVIDER.into()));
+        id
+    }
+
     /// #106 acceptance: an AppClientInformation subscription whose filter matches
     /// a subsequent EEC registration causes **exactly one** `ACInfoNotification`
     /// to be enqueued via `notifier::enqueue`.
@@ -3423,10 +3516,13 @@ mod tests {
 
         let mut ctx = EesContext::new();
         ctx.init(8);
+        let eas = "eas1.example.com";
+        provide(&ctx, eas);
 
         // Subscriber wants AC "ac-1" only.
-        let sub_id = ctx
-            .acinfo_create(ACInfoSubscription {
+        let sub_id = subscribe(
+            &ctx,
+            ACInfoSubscription {
                 eas_id: "eas1.example.com".into(),
                 notification_destination: Some("http://eas/ac-info".into()),
                 ac_fltrs: Some(vec![ACFilters {
@@ -3434,12 +3530,15 @@ mod tests {
                     ..Default::default()
                 }]),
                 ..Default::default()
-            })
-            .expect("subscription created");
+            },
+        );
 
         // A registration carrying that AC fires exactly one notification.
         let mut reg = make_eec("eec-1");
-        reg.ac_profs = Some(vec![ac_prof("ac-1", Some("V2X")), ac_prof("ac-9", None)]);
+        reg.ac_profs = Some(vec![
+            ac_prof_of("ac-1", Some("V2X"), &[eas]),
+            ac_prof_of("ac-9", None, &[eas]),
+        ]);
         assert_eq!(ctx.notify_acinfo_subscribers(&reg), 1);
 
         let queued = n.drain();
@@ -3467,7 +3566,7 @@ mod tests {
 
         // A registration with no matching AC fires nothing.
         let mut other = make_eec("eec-2");
-        other.ac_profs = Some(vec![ac_prof("ac-9", None)]);
+        other.ac_profs = Some(vec![ac_prof_of("ac-9", None, &[eas])]);
         assert_eq!(ctx.notify_acinfo_subscribers(&other), 0);
         assert!(n.drain().is_empty());
 
@@ -3545,24 +3644,33 @@ mod tests {
 
         let mut ctx = EesContext::new();
         ctx.init(8);
+        for eas in ["eas1", "eas2"] {
+            provide(&ctx, eas);
+        }
         // No notificationDestination: nowhere to deliver.
-        ctx.acinfo_create(ACInfoSubscription {
-            eas_id: "eas1".into(),
-            notification_destination: None,
-            ..Default::default()
-        });
+        subscribe(
+            &ctx,
+            ACInfoSubscription {
+                eas_id: "eas1".into(),
+                notification_destination: None,
+                ..Default::default()
+            },
+        );
         // Expired an hour ago.
-        ctx.acinfo_create(ACInfoSubscription {
-            eas_id: "eas2".into(),
-            notification_destination: Some("http://eas/late".into()),
-            exp_time: Some(crate::types::epoch_to_rfc3339(
-                crate::types::now_epoch() - 3600,
-            )),
-            ..Default::default()
-        });
+        subscribe(
+            &ctx,
+            ACInfoSubscription {
+                eas_id: "eas2".into(),
+                notification_destination: Some("http://eas/late".into()),
+                exp_time: Some(crate::types::epoch_to_rfc3339(
+                    crate::types::now_epoch() - 3600,
+                )),
+                ..Default::default()
+            },
+        );
 
         let mut reg = make_eec("eec-1");
-        reg.ac_profs = Some(vec![ac_prof("ac-1", None)]);
+        reg.ac_profs = Some(vec![ac_prof_of("ac-1", None, &["eas1", "eas2"])]);
         assert_eq!(
             ctx.notify_acinfo_subscribers(&reg),
             0,

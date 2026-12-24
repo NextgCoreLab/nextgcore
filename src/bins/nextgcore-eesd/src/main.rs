@@ -135,7 +135,9 @@ use acr::{
     EELACRReq, EELACRResp,
 };
 use acrevents::{ACRCompleteEventInfo, ACREventsSubscription, ACRInfoNotification, TargetInfo};
-use context::{ees_context_final, ees_context_init, ees_self, EesContext, Owned, UpdateError};
+use context::{
+    ees_context_final, ees_context_init, ees_self, EecRegisterError, EesContext, Owned, UpdateError,
+};
 use eec::EecRegistration;
 use nextgcore_sbi::owner_binding;
 use served::Actor;
@@ -1531,6 +1533,23 @@ fn visible_to(request: &SbiRequest) -> impl Fn(Option<&str>) -> bool + '_ {
     move |owner| owner_binding::non_owner_refusal(owner, request).is_none()
 }
 
+/// TS 29.558 §5.5.2.2.2: the AC information of an EAS is for the consumer that
+/// registered it here; for any other, `403 REGISTRATION_REQUIRED`.
+fn refuse_unless_own_eas(request: &SbiRequest, eas_id: &str) -> Option<SbiResponse> {
+    let ctx = ees_self();
+    if ctx
+        .read()
+        .is_ok_and(|c| !c.own_eas(&Actor::of(request), Some(eas_id)).is_empty())
+    {
+        return None;
+    }
+    log::warn!("AC information refused: the requester has not registered the EAS");
+    Some(nextgcore_sbi::server::send_forbidden(
+        "The requester has not registered the EAS at this EES",
+        Some(cause::REGISTRATION_REQUIRED),
+    ))
+}
+
 /// Refuse `operation` unless `allowed` finds the caller's own registrations to
 /// cover it ([`served`]). One answer for a client or server of somebody else and
 /// for one that does not exist: which it is, is not the caller's to know.
@@ -2049,14 +2068,19 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
     let ctx = ees_self();
-    let stored = ctx.read().ok().and_then(|c| {
-        let stored = c.eec_register(reg)?;
-        let id = stored.registration_id.as_deref().unwrap_or_default();
-        c.set_owner(Owned::EecRegistration, id, owner);
-        Some(stored)
-    });
+    let stored = ctx
+        .read()
+        .map_err(|_| EecRegisterError::Capacity)
+        .and_then(|c| c.eec_register(reg, owner));
     match stored {
-        Some(stored) => {
+        Err(EecRegisterError::HeldByAnother) => {
+            log::warn!("EEC registration refused: the eecId is registered by another consumer");
+            nextgcore_sbi::server::send_forbidden(
+                "The eecId is registered by another consumer",
+                None,
+            )
+        }
+        Ok(stored) => {
             // #106: TS 29.558 §5.5.2.2 — tell every AppClientInformation
             // subscriber whose filters match this EEC's AC profiles. Before this,
             // `handle_acinfo_create` accepted a subscription, answered 201, and
@@ -2076,7 +2100,7 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
                 .with_json_body(&stored)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        None => send_error(
+        Err(EecRegisterError::Capacity) => send_error(
             507,
             "Insufficient Storage",
             "Failed to register EEC (capacity exhausted)",
@@ -2540,9 +2564,8 @@ async fn handle_eas_info_prov(request: &SbiRequest) -> SbiResponse {
 /// * a request identifying the UE only by `ipAddr` gets `501`: mapping an IP to a
 ///   subscriber needs the core network (Nnef_UEId / the T8 UE-ID API), and no
 ///   such leg exists here;
-/// * a GPSI no EEC has registered gets `404`, because this EES serves identifiers
-///   only for UEs it knows. Minting one for any input would make the API an
-///   oracle that tells the caller nothing.
+/// * a GPSI with no client of the caller's EAS gets `404`, registered here or not.
+///   The caller must have registered the EASes it asks for, else `403`.
 async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
     log::info!("UE Identifier request");
     let value = match parse_json_body(request) {
@@ -2561,7 +2584,18 @@ async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
     if let Err(detail) = req.validate() {
         return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
     }
-    match capabilities::resolve_ue_ids(&req) {
+    // A UE named by its address alone is identified for nobody (501 below).
+    let for_eas = req.for_eas();
+    if let Some(refused) = refuse_unless_served(request, "UE identifier", |c, caller| {
+        req.ue_id.is_none()
+            || !for_eas.is_empty()
+                && for_eas
+                    .iter()
+                    .all(|id| !c.own_eas(caller, Some(id)).is_empty())
+    }) {
+        return refused;
+    }
+    match capabilities::resolve_ue_ids(&req, &Actor::of(request)) {
         Ok(info) => SbiResponse::with_status(200)
             .with_json_body(&info)
             .unwrap_or_else(|_| SbiResponse::with_status(500)),
@@ -2571,7 +2605,7 @@ async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
              in this build. Identify the UE by its GPSI (`ueId`) instead.",
         ),
         Err(capabilities::UeIdError::UnknownUe) => send_not_found(
-            "No EEC is registered for that UE identifier, so this EES serves no identifier for it",
+            "The UE has no client of the requested EAS at this EES",
             Some(cause::RESOURCE_NOT_FOUND),
         ),
     }
@@ -2938,7 +2972,8 @@ fn apply_act_result(
     };
     emit_acrevents(
         acrevents::EVENT_ACR_COMPLETE,
-        state.requestor_id.as_deref(),
+        // The EEC of the transferred context, at the T-EES.
+        (state.transferred_cntx_ids.as_ref()).and(state.requestor_id.as_deref()),
         Some(info.ue_id.as_str()),
         Some(eas_id),
         None,
@@ -3039,6 +3074,9 @@ async fn handle_acinfo_create(request: &SbiRequest) -> SbiResponse {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Some(refused) = refuse_unless_own_eas(request, &sub.eas_id) {
+        return refused;
+    }
     let ctx = ees_self();
     match ctx.read().ok().and_then(|c| {
         let id = c.acinfo_create(sub.clone())?;
@@ -3104,6 +3142,9 @@ async fn handle_acinfo_update(subscription_id: &str, request: &SbiRequest) -> Sb
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Some(refused) = refuse_unless_own_eas(request, &sub.eas_id) {
+        return refused;
+    }
     let result = ees_self()
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -3138,6 +3179,13 @@ async fn handle_acinfo_modify(subscription_id: &str, request: &SbiRequest) -> Sb
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    let stored = ees_self()
+        .read()
+        .ok()
+        .and_then(|c| c.acinfo_find(subscription_id));
+    if let Some(refused) = stored.and_then(|s| refuse_unless_own_eas(request, &s.eas_id)) {
+        return refused;
+    }
     let result = ees_self()
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -3230,6 +3278,11 @@ async fn handle_acrevents_create(request: &SbiRequest) -> SbiResponse {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Some(refused) = refuse_unless_served(request, "ACR events", |c, caller| {
+        c.may_subscribe(caller, &sub)
+    }) {
+        return refused;
+    }
     let ctx = ees_self();
     let created = ctx.read().ok().and_then(|c| {
         let id = c.acrevents_create(sub.clone())?;
@@ -3289,6 +3342,11 @@ async fn handle_acrevents_update(subscription_id: &str, request: &SbiRequest) ->
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Some(refused) = refuse_unless_served(request, "ACR events", |c, caller| {
+        c.may_subscribe(caller, &sub)
+    }) {
+        return refused;
+    }
     let result = ees_self()
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -3320,6 +3378,17 @@ async fn handle_acrevents_modify(subscription_id: &str, request: &SbiRequest) ->
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    let stored = ees_self()
+        .read()
+        .ok()
+        .and_then(|c| c.acrevents_find(subscription_id));
+    if let Some(refused) = stored.and_then(|sub| {
+        refuse_unless_served(request, "ACR events", |c, caller| {
+            c.may_subscribe(caller, &sub)
+        })
+    }) {
+        return refused;
+    }
     let result = ees_self()
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -3399,7 +3468,8 @@ fn emit_acrevents_target_info(req: &AcrDetermReq, state: &AcrState) {
     });
     emit_acrevents(
         acrevents::EVENT_TARGET_INFORMATION,
-        Some(req.requestor_id.as_str()),
+        // A request without a UE is an EEC's; `requestorId` may name an EAS else.
+        (req.ue_id.is_none()).then_some(req.requestor_id.as_str()),
         req.ue_id.as_deref(),
         req.eas_id.as_deref(),
         trgt_info,
@@ -3417,7 +3487,7 @@ fn emit_acrevents_acr_complete(req: &AcrDecReq) {
     };
     emit_acrevents(
         acrevents::EVENT_ACR_COMPLETE,
-        req.requestor_id.as_deref(),
+        None,
         Some(req.ue_id.as_str()),
         Some(req.t_eas_id.as_str()),
         None,
@@ -4007,7 +4077,7 @@ mod tests {
         let reg = serde_json::from_value(serde_json::json!({"eecId": eec_id, "ueId": ue,
             "acProfs": [{"acId": "ac1", "eass": [{"easId": eas_id}]}]}))
         .unwrap();
-        ees_self().read().unwrap().eec_register(reg).unwrap();
+        ees_self().read().unwrap().eec_register(reg, None).unwrap();
     }
 
     /// The token of a configured peer EES for `eees-acr-param`.
@@ -4151,6 +4221,14 @@ mod tests {
         let acinfo = r#"{"easId":"eas1.example.com"}"#;
         let acrmgnt = r#"{"easId":"eas1.example.com","eventSubscs":[{"event":"UP_PATH_CHG","appGrpId":"grp-1"}],"notificationDestination":"http://eec/acr-mgnt/cb"}"#;
         let acrevents = r#"{"eecId":"e","easIds":["a"],"eventIds":"ACR_COMPLETE","notificationDestination":"http://cb"}"#;
+        // The EAS and the EEC the subscriptions are for.
+        register_eas_as_2634(&sk, OWNER, "eas1.example.com", r#"{"fqdn":"eas1"}"#);
+        let own_eec = serde_json::from_value(serde_json::json!({"eecId": "e"})).unwrap();
+        let own_eec = ees_self()
+            .read()
+            .unwrap()
+            .eec_register(own_eec, Some(OWNER.into()));
+        own_eec.unwrap();
         // (family, collection, scope, create body, routed methods with bodies)
         let families: [(Owned, &str, &str, &str, Vec<(&str, &str)>); 7] = [
             (
@@ -7020,6 +7098,7 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas1.example.com", "V2X");
 
         // POST the minimal spec body (sole mandatory IE easId) → 201.
         let body = r#"{"easId":"eas1.example.com"}"#;
@@ -7172,6 +7251,7 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas-strict.example.com", "V2X");
 
         // Raw strict-peer body: every ACInfoSubscription member (yaml:317-353).
         let body = r#"{
@@ -7680,7 +7760,19 @@ mod tests {
 
     /// POST an acrevents subscription; assert 201 + `Location` and return the
     /// server-minted subscriptionId.
+    /// Subscribes as the EEC of `body`, which is registered first if it is not.
     fn create_acrevents_ok(sk: &SigningKey, body: &str) -> String {
+        let sub: serde_json::Value = serde_json::from_str(body).unwrap();
+        let (eec, ue) = (sub["eecId"].as_str().unwrap(), sub["ueId"].as_str());
+        let known = ees_self().read().unwrap().eec_list();
+        if !known
+            .iter()
+            .any(|r| r.eec_id == eec && (ue.is_none() || r.ue_id.as_deref() == ue))
+        {
+            let reg = serde_json::json!({"eecId": eec, "ueId": ue});
+            let reg = serde_json::from_value(reg).unwrap();
+            ees_self().read().unwrap().eec_register(reg, None).unwrap();
+        }
         let req = SbiRequest::post("/eees-acrevents/v1/subscriptions")
             .with_header("Authorization", bearer(sk, "k1", "eees-acrevents"))
             .with_body(body, "application/json");
@@ -8248,18 +8340,10 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas1.example.com", "V2X");
 
-        // An EEC registers, carrying the UE's GPSI.
-        let reg = SbiRequest::post("/eees-eecregistration/v1/registrations")
-            .with_header(
-                "Authorization",
-                bearer(&sk, "k1", auth::SCOPE_EECREGISTRATION),
-            )
-            .with_body(
-                r#"{"eecId":"eec-1","ueId":"msisdn-491701234567"}"#,
-                "application/json",
-            );
-        assert_eq!(block_on(ees_sbi_request_handler(reg)).status, 201);
+        // An EEC registers, carrying the UE's GPSI and the EAS it uses.
+        have_eec("eec-ueid-106", "msisdn-491701234567", "eas1.example.com");
 
         let fetch = || {
             let req = SbiRequest::post("/eees-ueidentifier/v1/fetch")
@@ -8291,13 +8375,16 @@ mod tests {
         // A GPSI no EEC registered: 404, not an invented identifier.
         let req = SbiRequest::post("/eees-ueidentifier/v1/get")
             .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_UEIDENTIFIER))
-            .with_body(r#"{"ueId":"msisdn-000000000000"}"#, "application/json");
+            .with_body(
+                r#"{"ueId":"msisdn-000000000000","requestorId":"eas1.example.com"}"#,
+                "application/json",
+            );
         assert_eq!(block_on(ees_sbi_request_handler(req)).status, 404);
 
         // Neither ueId nor ipAddr: 400 (the schema's anyOf).
         let req = SbiRequest::post("/eees-ueidentifier/v1/get")
             .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_UEIDENTIFIER))
-            .with_body(r#"{"requestorId":"eas1"}"#, "application/json");
+            .with_body(r#"{"requestorId":"eas1.example.com"}"#, "application/json");
         assert_eq!(block_on(ees_sbi_request_handler(req)).status, 400);
         auth::clear_auth_jwks();
     }
@@ -8530,6 +8617,7 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas1.example.com", "V2X");
         let n = std::sync::Arc::new(notifier::QueueNotifier::default());
         notifier::set_notifier(n.clone());
         let _ = n.drain();
@@ -8555,7 +8643,8 @@ mod tests {
                 bearer(&sk, "k1", auth::SCOPE_EECREGISTRATION),
             )
             .with_body(
-                r#"{"eecId":"eec-1","ueId":"msisdn-1","acProfs":[{"acId":"ac-1"}]}"#,
+                r#"{"eecId":"eec-1","ueId":"msisdn-1",
+                    "acProfs":[{"acId":"ac-1","eass":[{"easId":"eas1.example.com"}]}]}"#,
                 "application/json",
             );
         assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
@@ -10524,6 +10613,7 @@ mod tests {
             let loc = resp.http.get_header("location").cloned().unwrap();
             loc.rsplit('/').next().unwrap().to_string()
         };
+        register_eas_as_2634(sk, who, eas, &format!(r#"{{"fqdn":"{eas}"}}"#));
         [
             create(
                 APPCLIENTINFO_RESOURCES_PATH,

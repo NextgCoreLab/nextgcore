@@ -91,41 +91,11 @@ pub struct ACREventsSubscription {
 }
 
 impl ACREventsSubscription {
-    /// True when this subscription is subscribed to `event_id`
-    /// (`eventIds` is a single value, so this is exact equality).
-    pub fn covers_event(&self, event_id: &str) -> bool {
-        self.event_ids == event_id
-    }
-
-    /// True when an ACR transition should deliver `event_id` to this
-    /// subscriber. The filter is deliberately conservative (TS 24.558 §6.4):
-    /// the subscribed event must match, the transition's EAS must be one of the
-    /// subscribed `easIds`, and — when the transition carries an identity — the
-    /// `eecId` or `ueId` must match. A transition with no identity
-    /// (`eec_id`/`ue_id` both `None`) is selected by `easId` membership alone;
-    /// the status-update path names the UE since #2319.
-    pub fn matches(
-        &self,
-        event_id: &str,
-        eec_id: Option<&str>,
-        ue_id: Option<&str>,
-        eas_id: Option<&str>,
-    ) -> bool {
-        if !self.covers_event(event_id) {
-            return false;
-        }
-        // easId membership is mandatory: nothing to report without a subscribed EAS.
-        let eas_ok = eas_id.is_some_and(|id| self.eas_ids.iter().any(|e| e == id));
-        if !eas_ok {
-            return false;
-        }
-        match (eec_id, ue_id) {
-            (None, None) => true,
-            _ => {
-                eec_id.is_some_and(|e| e == self.eec_id)
-                    || ue_id.is_some_and(|u| self.ue_id.as_deref() == Some(u))
-            }
-        }
+    /// True when this subscription is for `event_id` (`eventIds` is a single value)
+    /// and for the transition's EAS. Whose ACR it is, is decided by the
+    /// registrations (`EesContext::concerns_subscriber`).
+    pub fn covers(&self, event_id: &str, eas_id: Option<&str>) -> bool {
+        self.event_ids == event_id && eas_id.is_some_and(|id| self.eas_ids.iter().any(|e| e == id))
     }
 }
 
@@ -424,63 +394,13 @@ mod tests {
         }
     }
 
-    /// Matching: event + easId-membership + identity, all conservative.
+    /// The event and an EAS of the subscription, both.
     #[test]
-    fn test_matches_conservative_filter() {
-        let s = sub_for(
-            EVENT_TARGET_INFORMATION,
-            "eec-1",
-            &["eas-s.example.com"],
-            None,
-        );
-        // Happy path: event + easId + eecId all match.
-        assert!(s.matches(
-            EVENT_TARGET_INFORMATION,
-            Some("eec-1"),
-            None,
-            Some("eas-s.example.com")
-        ));
-        // Wrong event → no fire.
-        assert!(!s.matches(
-            EVENT_ACR_COMPLETE,
-            Some("eec-1"),
-            None,
-            Some("eas-s.example.com")
-        ));
-        // easId not in the subscribed set → no fire.
-        assert!(!s.matches(EVENT_TARGET_INFORMATION, Some("eec-1"), None, Some("eas-x")));
-        // Wrong eecId (and no ueId match) → no fire.
-        assert!(!s.matches(
-            EVENT_TARGET_INFORMATION,
-            Some("eec-2"),
-            None,
-            Some("eas-s.example.com")
-        ));
-    }
-
-    /// ueId identity match works when eecId does not (e.g. EAS-triggered Declare).
-    #[test]
-    fn test_matches_ue_id_path() {
-        let s = sub_for(
-            EVENT_ACR_COMPLETE,
-            "eec-1",
-            &["eas-t.example.com"],
-            Some("imsi-1"),
-        );
-        // requestorId is an EAS (not the eecId) but ueId matches → fire.
-        assert!(s.matches(
-            EVENT_ACR_COMPLETE,
-            Some("eas-s.example.com"),
-            Some("imsi-1"),
-            Some("eas-t.example.com")
-        ));
-    }
-
-    /// An identity-less transition: easId membership alone selects.
-    #[test]
-    fn test_matches_status_update_no_identity() {
-        let s = sub_for(EVENT_ACR_COMPLETE, "eec-1", &["eas-t.example.com"], None);
-        assert!(s.matches(EVENT_ACR_COMPLETE, None, None, Some("eas-t.example.com")));
-        assert!(!s.matches(EVENT_ACR_COMPLETE, None, None, Some("eas-x")));
+    fn a_subscription_covers_its_event_and_its_eases() {
+        let s = sub_for(EVENT_ACR_COMPLETE, "eec-1", &["eas-a", "eas-b"], None);
+        assert!(s.covers(EVENT_ACR_COMPLETE, Some("eas-b")));
+        assert!(!s.covers(EVENT_TARGET_INFORMATION, Some("eas-b")));
+        assert!(!s.covers(EVENT_ACR_COMPLETE, Some("eas-x")));
+        assert!(!s.covers(EVENT_ACR_COMPLETE, None));
     }
 }

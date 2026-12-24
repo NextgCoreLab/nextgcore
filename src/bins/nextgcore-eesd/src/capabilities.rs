@@ -37,6 +37,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::context::ees_self;
+use crate::served::Actor;
 use crate::types::{EasProfile, EndPoint};
 
 /// ACR scenarios (`ACRScenario`, `TS29558_Eecs_EESRegistration.yaml`) that this
@@ -177,6 +178,14 @@ pub struct UserInfo {
 }
 
 impl UserInfo {
+    /// The EASes the identifiers are for: `easIds`, or the requestor.
+    pub fn for_eas(&self) -> Vec<String> {
+        match self.eas_ids.as_ref().filter(|ids| !ids.is_empty()) {
+            Some(ids) => ids.clone(),
+            None => self.requestor_id.iter().cloned().collect(),
+        }
+    }
+
     /// Enforce the schema's `anyOf`: at least one of `ueId` / `ipAddr`.
     pub fn validate(&self) -> Result<(), String> {
         if self.ue_id.is_none() && self.ip_addr.is_none() {
@@ -254,50 +263,38 @@ pub fn edge_ue_id(gpsi: &str, eas_id: &str) -> String {
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Is `gpsi` a UE this EES knows about, i.e. one an EEC has registered for?
-///
-/// The EES answers `eees-ueidentifier` only for UEs it serves. Minting an
-/// identifier for an arbitrary GPSI would turn the API into an oracle that
-/// answers for any input, telling the caller nothing about whether the UE exists.
-pub fn is_known_ue(gpsi: &str) -> bool {
-    ees_self()
-        .read()
-        .map(|c| {
-            c.eec_list()
-                .iter()
-                .any(|r| r.ue_id.as_deref() == Some(gpsi))
-        })
-        .unwrap_or(false)
-}
-
 /// Resolve the EDGE UE identifiers for a `UserInfo` request.
 ///
-/// `Ok(UeIdInfo)` when the UE is identified by a GPSI this EES serves.
+/// `Ok(UeIdInfo)` for each requested EAS of `caller` that has the UE as a client
+/// (`EesContext::is_client_of`). A UE without a client of these EASes is unknown,
+/// whether or not it is registered: which of the two is not the caller's to know.
 /// `Err(reason)` names why it cannot be answered, which the handler turns into
 /// the right status: an unknown GPSI is a 404, an IP-only request is a 501.
-pub fn resolve_ue_ids(req: &UserInfo) -> Result<UeIdInfo, UeIdError> {
+pub fn resolve_ue_ids(req: &UserInfo, caller: &Actor) -> Result<UeIdInfo, UeIdError> {
     let Some(gpsi) = req.ue_id.as_deref() else {
         // Only `ipAddr` was given. Mapping a UE IP address to a subscriber needs
         // the core network (Nnef_UEId / the T8 UE-ID API): the EES has no
         // IP-to-UE binding of its own, and guessing one would be an invention.
         return Err(UeIdError::CoreNetworkRequired);
     };
-    if !is_known_ue(gpsi) {
+    let ctx = ees_self();
+    let mut eas_ids = req.for_eas();
+    match ctx.read() {
+        Ok(c) => {
+            eas_ids.retain(|id| c.is_client_of(caller, id, &c.own_endpoints(caller, id), gpsi))
+        }
+        Err(_) => return Err(UeIdError::UnknownUe),
+    }
+    if eas_ids.is_empty() {
         return Err(UeIdError::UnknownUe);
     }
-    // One identifier per requested EAS; with none named, a single EAS-agnostic
-    // identifier keyed on the requestor.
-    let eas_ids: Vec<String> = match req.eas_ids.as_ref().filter(|v| !v.is_empty()) {
-        Some(ids) => ids.clone(),
-        None => vec![req.requestor_id.clone().unwrap_or_default()],
-    };
     Ok(UeIdInfo {
         ue_ids: eas_ids
             .into_iter()
             .map(|eas_id| UeId {
                 edge_ue_id: Some(edge_ue_id(gpsi, &eas_id)),
                 af_spec_ue_id: None,
-                eas_id: (!eas_id.is_empty()).then_some(eas_id),
+                eas_id: Some(eas_id),
             })
             .collect(),
         supp_feat: None,
@@ -309,7 +306,7 @@ pub fn resolve_ue_ids(req: &UserInfo) -> Result<UeIdInfo, UeIdError> {
 pub enum UeIdError {
     /// The request identified the UE only by IP address, which needs the CN.
     CoreNetworkRequired,
-    /// The GPSI is not a UE this EES serves.
+    /// The GPSI is of no client of the caller's EASes.
     UnknownUe,
 }
 
@@ -410,7 +407,10 @@ mod tests {
             ip_addr: Some(serde_json::json!({"ipv4Addr": "10.0.0.1"})),
             ..Default::default()
         };
-        assert_eq!(resolve_ue_ids(&req), Err(UeIdError::CoreNetworkRequired));
+        assert_eq!(
+            resolve_ue_ids(&req, &Actor::owner(None)),
+            Err(UeIdError::CoreNetworkRequired)
+        );
     }
 
     /// Scenario selection is the intersection, in the EEC's order, and never

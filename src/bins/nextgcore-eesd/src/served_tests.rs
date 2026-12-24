@@ -298,3 +298,292 @@ fn an_expired_registration_covers_nothing() {
     assert_eq!(rig.acr(EAS, "declare", declare(Some(APP), "msisdn-x")), 403);
     assert!(rig.untouched());
 }
+
+// ---- subscriptions, UE identifiers and the eecId ---------------------------
+
+/// A subscription of `who`: the status, and the resource path of a created one.
+fn subscribe(who: &str, api: &str, body: &Value) -> (u16, String) {
+    let resp = send(
+        who,
+        api,
+        SbiRequest::post(format!("/{api}/v1/subscriptions")),
+        body,
+    );
+    let at = resp.http.get_header("location").cloned();
+    (resp.status, at.unwrap_or_default())
+}
+
+fn send(who: &str, api: &str, request: SbiRequest, body: &Value) -> SbiResponse {
+    block_on(ees_sbi_request_handler(
+        request
+            .with_header("Authorization", bearer_sub(&signing_key(), "k1", api, who))
+            .with_body(body.to_string(), "application/json"),
+    ))
+}
+
+fn queue() -> std::sync::Arc<notifier::QueueNotifier> {
+    let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+    notifier::set_notifier(n.clone());
+    n
+}
+
+fn callbacks(n: &notifier::QueueNotifier) -> Vec<(String, Value)> {
+    use notifier::Notifier;
+    let mut got: Vec<_> = n
+        .drain()
+        .into_iter()
+        .map(|q| (q.callback_uri, q.body))
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    got
+}
+
+/// AC information (TS 29.558 §5.5.2.2.2): for an EAS the caller registered, and
+/// about the clients whose AC profile names it, while it is registered.
+#[test]
+fn ac_information_is_for_the_registered_eas_about_its_own_clients() {
+    const API: &str = "eees-appclientinformation";
+    let rig = Rig::new();
+    let n = queue();
+    let body = |eas: &str, cb: &str| json!({"easId": eas, "notificationDestination": cb});
+    for (who, eas) in [(OTHER, APP), (EEC, APP), (EAS, "app.none.example.com")] {
+        let resp = send(
+            who,
+            API,
+            SbiRequest::post(format!("/{API}/v1/subscriptions")),
+            &body(eas, "http://x"),
+        );
+        assert_eq!(resp.status, 403, "{who} {eas}");
+        assert!(resp.http.content.unwrap().contains("REGISTRATION_REQUIRED"));
+    }
+    rig.eas("app.other.example.com", "o-eas", OTHER);
+    let (status, at) = subscribe(EAS, API, &body(APP, "http://mine"));
+    assert_eq!(status, 201);
+    let (status, others) = subscribe(OTHER, API, &body("app.other.example.com", "http://other"));
+    assert_eq!(status, 201);
+
+    // PUT to another provider's EAS.
+    assert_eq!(
+        send(
+            OTHER,
+            API,
+            SbiRequest::put(others.clone()),
+            &body(APP, "http://other")
+        )
+        .status,
+        403
+    );
+
+    // One client of `APP` with a second profile, for another application.
+    let client = json!({"eecId": "eec-2", "ueId": "msisdn-2", "acProfs": [
+        {"acId": "ours", "eass": [{"easId": APP}]},
+        {"acId": "theirs", "eass": [{"easId": "app.third.example.com"}]},
+        {"acId": "any"}]});
+    rig.created(EEC, "eees-eecregistration", "registrations", client.clone());
+    let got = callbacks(&n);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "http://mine");
+    let profiles = got[0].1["acInfs"][0]["acProfs"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["acId"], "ours");
+
+    // The EAS is gone: no more reports, and no change to the subscription.
+    let regs = ees_self().read().unwrap().eas_list();
+    for r in regs.iter().filter(|r| r.eas_prof.eas_id == APP) {
+        ees_self()
+            .read()
+            .unwrap()
+            .eas_deregister(r.registration_id.as_deref().unwrap());
+    }
+    let patch = SbiRequest::patch(at);
+    assert_eq!(
+        send(
+            EAS,
+            API,
+            patch,
+            &json!({"notificationDestination": "http://x"})
+        )
+        .status,
+        403
+    );
+    ees_self()
+        .read()
+        .unwrap()
+        .notify_acinfo_subscribers(&serde_json::from_value(client).unwrap());
+    assert!(callbacks(&n).is_empty());
+}
+
+fn events(eec: &str, ue: Option<&str>, event: &str, cb: &str) -> Value {
+    let mut body =
+        json!({"eecId": eec, "easIds": [APP], "eventIds": event, "notificationDestination": cb});
+    if let Some(ue) = ue {
+        body["ueId"] = json!(ue);
+    }
+    body
+}
+
+/// ACR events: for the EEC the caller registered and the UE of that registration,
+/// at the subscription and at every report.
+#[test]
+fn acr_events_are_for_the_ues_own_eec() {
+    const API: &str = "eees-acrevents";
+    let rig = Rig::new();
+    let n = queue();
+    rig.eec("eec-o", Some("msisdn-other"), APP, OTHER);
+    // An EEC named like the EAS: `requestorId` of a request may be either.
+    rig.eec(APP, None, APP, OTHER);
+    for (who, eec, ue) in [
+        (OTHER, "eec-1", Some(UE)),
+        (OTHER, "eec-1", None),
+        (OTHER, "eec-o", Some(UE)),
+        (OTHER, APP, Some(UE)),
+        (OTHER, "eec-none", None),
+        (EAS, "eec-1", Some(UE)),
+    ] {
+        assert_eq!(
+            subscribe(who, API, &events(eec, ue, "ACR_COMPLETE", "http://x")).0,
+            403,
+            "{who} {eec} {ue:?}"
+        );
+    }
+    let mut subs = Vec::new();
+    for event in ["TARGET_INFORMATION", "ACR_COMPLETE"] {
+        for (who, eec, ue, cb) in [
+            (EEC, "eec-1", Some(UE), "http://1-ue"),
+            (EEC, "eec-1", None, "http://1"),
+            (OTHER, "eec-o", None, "http://o"),
+            (OTHER, APP, None, "http://o-app"),
+        ] {
+            let (status, at) = subscribe(who, API, &events(eec, ue, event, cb));
+            assert_eq!(status, 201);
+            subs.push(at);
+        }
+    }
+    // PUT to the UE of another registration.
+    let put = SbiRequest::put(subs[2].clone());
+    assert_eq!(
+        send(
+            OTHER,
+            API,
+            put,
+            &events("eec-o", Some(UE), "TARGET_INFORMATION", "http://o")
+        )
+        .status,
+        403
+    );
+    let _ = callbacks(&n);
+
+    // The EAS names itself in `requestorId`; the reports go to the UE's EEC alone.
+    let to = |n: &notifier::QueueNotifier| {
+        callbacks(n)
+            .into_iter()
+            .map(|(cb, _)| cb)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rig.acr(EAS, "determine", determine(APP, Some(UE), "s-eas")),
+        204
+    );
+    assert_eq!(to(&n), ["http://1", "http://1-ue"]);
+    assert_eq!(rig.acr(EAS, "declare", declare(Some(APP), UE)), 204);
+    assert_eq!(to(&n), ["http://1", "http://1-ue"]);
+
+    // Without a UE in the request the EEC identifies the ACR.
+    assert_eq!(
+        rig.acr(EEC, "determine", determine("eec-1", None, "s-eas")),
+        204
+    );
+    assert_eq!(to(&n), ["http://1", "http://1-ue"]);
+
+    // The registration is gone: no report, and no change to the subscription.
+    let regs = ees_self().read().unwrap().eec_list();
+    let id = regs
+        .iter()
+        .find(|r| r.eec_id == "eec-1")
+        .unwrap()
+        .registration_id
+        .clone()
+        .unwrap();
+    ees_self().read().unwrap().eec_deregister(&id);
+    emit_acrevents(
+        acrevents::EVENT_ACR_COMPLETE,
+        Some("eec-1"),
+        Some(UE),
+        Some(APP),
+        None,
+        None,
+    );
+    assert!(to(&n).is_empty());
+    let patch = SbiRequest::patch(subs[0].clone());
+    assert_eq!(
+        send(
+            EEC,
+            API,
+            patch,
+            &json!({"notificationDestination": "http://x"})
+        )
+        .status,
+        403
+    );
+}
+
+/// UE identifiers: for EASes the caller registered. A UE without a client of them
+/// is unknown, registered here or not.
+#[test]
+fn ue_identifiers_are_for_the_callers_eas_and_its_clients() {
+    let rig = Rig::new();
+    rig.eas("app.other.example.com", "o-eas", OTHER);
+    let ask = |who: &str, body: Value| rig.post(who, "eees-ueidentifier", "fetch", body);
+    assert_eq!(ask(EAS, json!({"ueId": UE, "easIds": [APP]})), 200);
+    assert_eq!(ask(EAS, json!({"ueId": UE, "requestorId": APP})), 200);
+    for (who, body) in [
+        (OTHER, json!({"ueId": UE, "easIds": [APP]})),
+        (
+            OTHER,
+            json!({"ueId": UE, "easIds": ["app.other.example.com", APP]}),
+        ),
+        (OTHER, json!({"ueId": UE, "requestorId": APP})),
+        (OTHER, json!({"ueId": UE})),
+    ] {
+        assert_eq!(ask(who, body.clone()), 403, "{body}");
+    }
+    let app = "app.other.example.com";
+    assert_eq!(ask(OTHER, json!({"ueId": UE, "easIds": [app]})), 404);
+    assert_eq!(
+        ask(OTHER, json!({"ueId": "msisdn-none", "easIds": [app]})),
+        404
+    );
+}
+
+/// An `eecId` has one holder, who may register again; an expired registration
+/// frees it.
+#[test]
+fn an_eec_id_has_one_holder() {
+    let rig = Rig::new();
+    let register = |who: &str, eec: &str, exp: Option<String>| {
+        let mut body = json!({"eecId": eec, "ueId": "msisdn-3"});
+        if let Some(exp) = exp {
+            body["expTime"] = json!(exp);
+        }
+        rig.post(who, "eees-eecregistration", "registrations", body)
+    };
+    let held = || ees_self().read().unwrap().eec_list().len();
+    let before = held();
+    assert_eq!(register(OTHER, "eec-1", None), 403);
+    assert_eq!(held(), before);
+    assert_eq!(register(EEC, "eec-1", None), 201);
+    assert_eq!(register(&EEC.to_uppercase(), "eec-1", None), 201);
+
+    let gone = types::epoch_to_rfc3339(types::now_epoch() - 5);
+    assert_eq!(register(EEC, "eec-e", Some(gone)), 201);
+    let first = ees_self().read().unwrap().eec_list();
+    let first = first.iter().find(|r| r.eec_id == "eec-e").unwrap();
+    let first = first.registration_id.clone().unwrap();
+    assert_eq!(register(OTHER, "eec-e", None), 201);
+    // The expired one is not renewed beside it.
+    const API: &str = "eees-eecregistration";
+    let patch = SbiRequest::patch(format!("/{API}/v1/registrations/{first}"));
+    let later = json!({"expTime": types::epoch_to_rfc3339(types::now_epoch() + 600)});
+    assert_eq!(send(EEC, API, patch, &later).status, 404);
+    assert_eq!(register(EEC, "eec-e", None), 403);
+}
