@@ -522,7 +522,11 @@ async fn a_restart_reinstates_only_in_restrict_798() {
         peer.clear();
         let capped = mode == Some(RESTRICT);
         assert_eq!(reinstate_after_restart(), usize::from(capped), "{mode:?}");
-        crate::sbi_path::pcf_restore_demo_capped_sessions();
+        assert_eq!(
+            crate::sbi_path::pcf_restore_demo_capped_sessions(),
+            usize::from(!capped),
+            "{mode:?}: a session capped again is not counted as one to restore"
+        );
         let want = if capped { CAP } else { SUBSCRIBED };
         assert_eq!(peer.wait_for(1).await, strs(&[want]), "{mode:?}");
         d.settled().await;
