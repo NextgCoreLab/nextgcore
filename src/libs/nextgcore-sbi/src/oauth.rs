@@ -2047,19 +2047,36 @@ pub fn outbound_oauth2_client(
 /// Fetches and caches the NRF's JWKS so an SBI server can verify access
 /// tokens without a key provisioned at startup.
 ///
-/// The document is fetched lazily on first use and reused until `ttl`
-/// expires. When a token carries a `kid` that is not in the cached document
-/// (NRF key rotation or restart), [`JwksCache::authorize`] re-fetches once
-/// before rejecting. The fetch speaks cleartext HTTP/2 (h2c prior knowledge)
-/// for `http://` JWKS URIs; enable TLS for `https://` URIs with
-/// [`JwksCache::with_tls`] / [`JwksCache::with_default_tls`].
+/// The document is fetched on first use and reused until `ttl` expires. From
+/// 80 % of `ttl` on, a request starts the next fetch in the background, so a busy
+/// NF does not wait for it. There is one fetch at a time, and every caller that
+/// needs it waits for the same one.
+///
+/// While the NRF cannot be reached the last document stays in use up to
+/// `max_age` (#2914): the producer has the key, so an NRF outage is no reason to
+/// refuse a valid token. A fetch that succeeds replaces the document at once, so
+/// a key the NRF has withdrawn is accepted longer than `ttl` only while the NRF
+/// cannot be reached. A token's own expiry is checked as always. After a failed
+/// fetch the next one waits 1 s, then 2 s, 4 s and so on.
+///
+/// When a token carries a `kid` that is not in the document (NRF key rotation or
+/// restart), [`JwksCache::authorize`] fetches again before rejecting.
+///
+/// The fetch speaks cleartext HTTP/2 (h2c prior knowledge) for `http://` JWKS
+/// URIs; enable TLS for `https://` URIs with [`JwksCache::with_tls`] /
+/// [`JwksCache::with_default_tls`].
+///
+/// A clone shares the document and the fetch.
+#[derive(Clone)]
 pub struct JwksCache {
     /// Full JWKS URI, e.g. `http://nrf:7777/nnrf-oauth2/v1/jwks`.
     jwks_uri: String,
-    /// Cached document and the instant it was fetched.
-    cached: RwLock<Option<(serde_json::Value, Instant)>>,
+    /// The document and the fetch in progress, shared by clones.
+    state: Arc<std::sync::Mutex<JwksState>>,
     /// How long a fetched document is reused before re-fetching.
     ttl: Duration,
+    /// How old a document may get while the NRF cannot be reached.
+    max_age: Duration,
     /// TLS connector for `https://` JWKS URIs; `None` keeps the cleartext
     /// `http://` path unchanged.
     tls: Option<TlsConnector>,
@@ -2069,9 +2086,60 @@ pub struct JwksCache {
     nrf_uri: Option<String>,
 }
 
+/// What [`JwksCache`] knows.
+#[derive(Default)]
+struct JwksState {
+    /// The last document fetched and when.
+    cached: Option<(serde_json::Value, Instant)>,
+    /// The fetch in progress, if any.
+    running: Option<JwksFetch>,
+    /// Fetches that have failed since the last one that succeeded.
+    failures: u32,
+    /// No fetch before this instant (set by a failure).
+    retry_at: Option<Instant>,
+}
+
+/// The result of a fetch, `None` while it is running.
+type JwksFetch = tokio::sync::watch::Receiver<Option<Result<serde_json::Value, JwksFailure>>>;
+
+/// Why a fetch failed. It goes to every caller that waited, so it can be cloned,
+/// which an [`SbiError`] cannot.
+#[derive(Clone)]
+enum JwksFailure {
+    /// This NF's own TLS configuration for the NRF is unusable, or TLS failed.
+    Tls(String),
+    Other(String),
+}
+
+impl From<JwksFailure> for SbiError {
+    fn from(failure: JwksFailure) -> Self {
+        match failure {
+            JwksFailure::Tls(why) => Self::TlsError(why),
+            JwksFailure::Other(why) => Self::ServiceUnavailable(why),
+        }
+    }
+}
+
+/// How long a request waits for a fetch when an older document is still usable.
+const JWKS_WAIT_WITH_KEYS: Duration = Duration::from_secs(2);
+
+/// How long to wait after the `failures`-th failed fetch in a row. With no usable
+/// key every request is refused, so the wait stays short.
+fn jwks_retry_wait(failures: u32, usable: bool) -> Duration {
+    let max = Duration::from_secs(if usable { 30 } else { 5 });
+    Duration::from_secs(1u64 << failures.saturating_sub(1).min(5)).min(max)
+}
+
 impl JwksCache {
     /// Default reuse window for a fetched JWKS document.
     pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
+    /// Default of the oldest document used while the NRF cannot be reached
+    /// (#2914), the lifetime of a token of nextgcore's NRF: after it no token
+    /// issued before the outage is valid any more.
+    pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(3600);
+    /// Environment variable with that maximum age in seconds; less than
+    /// [`JwksCache::DEFAULT_TTL`] means the document is never used past its TTL.
+    pub const MAX_AGE_ENV: &'static str = "NEXTGCORE_SBI_KEY_MAX_AGE_SECS";
     /// Bespoke (Open5GS-style) JWKS endpoint path — the **default** used by
     /// [`JwksCache::for_nrf`], kept until the nrfd consumer is migrated
     /// (sbi-06).
@@ -2099,8 +2167,9 @@ impl JwksCache {
     pub fn new(jwks_uri: impl Into<String>) -> Self {
         Self {
             jwks_uri: jwks_uri.into(),
-            cached: RwLock::new(None),
+            state: Arc::default(),
             ttl: Self::DEFAULT_TTL,
+            max_age: crate::conn_limits::env_secs(Self::MAX_AGE_ENV, Self::DEFAULT_MAX_AGE),
             tls: None,
             nrf_uri: None,
         }
@@ -2132,6 +2201,12 @@ impl JwksCache {
         self
     }
 
+    /// Override how old the document may get while the NRF cannot be reached.
+    pub fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
+    }
+
     /// Enable TLS for an `https://` JWKS URI. Default off; the connector is
     /// consulted only when the JWKS URI scheme is `https`, so an `http://`
     /// cache is unaffected.
@@ -2152,36 +2227,162 @@ impl JwksCache {
         &self.jwks_uri
     }
 
-    /// Return the cached document, fetching it if absent or expired.
-    pub async fn get(&self) -> SbiResult<serde_json::Value> {
-        if let Some((doc, fetched_at)) = self.cached.read().await.as_ref() {
-            if fetched_at.elapsed() < self.ttl {
-                return Ok(doc.clone());
-            }
-        }
-        self.refresh().await
+    fn state(&self) -> std::sync::MutexGuard<'_, JwksState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Force a re-fetch, replacing the cached document on success.
-    pub async fn refresh(&self) -> SbiResult<serde_json::Value> {
+    /// Join the fetch in progress, or start one. The fetch is a task of its own,
+    /// so a caller that gives up does not end it. It ends by itself within the
+    /// time-outs of [`fetch_jwks_from`], and with the runtime.
+    fn join_fetch(&self, state: &mut JwksState) -> JwksFetch {
+        if let Some(running) = &state.running {
+            // `has_changed` fails when the task is gone without a result, which
+            // happens when the runtime it ran on was shut down.
+            if running.has_changed().is_ok() {
+                return running.clone();
+            }
+        }
+        let (done, running) = tokio::sync::watch::channel(None);
+        state.running = Some(running.clone());
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let fetched = cache.fetch().await;
+            let _ = done.send(Some(cache.finish(fetched)));
+        });
+        running
+    }
+
+    async fn fetch(&self) -> SbiResult<serde_json::Value> {
         let nrf_uri = match &self.nrf_uri {
             Some(uri) => Some(uri.clone()),
             None => crate::context::global_context().get_nrf_uri().await,
         };
-        let doc = fetch_jwks_from(
+        fetch_jwks_from(
             &self.jwks_uri,
             self.tls.as_ref(),
             nrf_uri.as_deref(),
             NRF_EXCHANGE_TIMEOUT,
         )
-        .await?;
-        *self.cached.write().await = Some((doc.clone(), Instant::now()));
-        Ok(doc)
+        .await
+    }
+
+    /// Record how a fetch ended. The error is a text without the URI's path and
+    /// query and without the NRF's answer.
+    fn finish(
+        &self,
+        fetched: SbiResult<serde_json::Value>,
+    ) -> Result<serde_json::Value, JwksFailure> {
+        let from = crate::log_redact::target_origin(&self.jwks_uri);
+        let now = Instant::now();
+        let mut state = self.state();
+        state.running = None;
+        match fetched {
+            Ok(doc) => {
+                if state.failures > 0 {
+                    log::info!("the token keys were fetched from {from} again");
+                }
+                state.cached = Some((doc.clone(), now));
+                state.failures = 0;
+                state.retry_at = None;
+                Ok(doc)
+            }
+            Err(e) => {
+                let tls = matches!(e, SbiError::TlsError(_));
+                let why = match e {
+                    SbiError::HttpError { status, .. } => format!("answered {status}"),
+                    SbiError::InvalidUri(_) => "is not a usable URI".to_string(),
+                    SbiError::InvalidResponse(_) => "sent no key set".to_string(),
+                    e => format!("could not be asked: {e}"),
+                };
+                let why = format!("no token keys: the NRF {from} {why}");
+                let age = state.cached.as_ref().map(|(_, at)| at.elapsed());
+                let left = age.and_then(|age| self.max_age.max(self.ttl).checked_sub(age));
+                state.failures = state.failures.saturating_add(1);
+                state.retry_at = Some(now + jwks_retry_wait(state.failures, left.is_some()));
+                match left {
+                    // Once per outage, not once per attempt.
+                    Some(left) if state.failures == 1 => {
+                        log::warn!(
+                            "{why}; the keys held stay in use for up to {} s more",
+                            left.as_secs()
+                        );
+                    }
+                    Some(_) => log::debug!("{why}"),
+                    None => log::warn!("{why}; requests with a token are refused"),
+                }
+                Err(if tls {
+                    JwksFailure::Tls(why)
+                } else {
+                    JwksFailure::Other(why)
+                })
+            }
+        }
+    }
+
+    /// The result of `fetch`.
+    async fn wait(mut fetch: JwksFetch) -> SbiResult<serde_json::Value> {
+        let done = match fetch.wait_for(Option::is_some).await {
+            Ok(done) => done.clone(),
+            Err(_) => None,
+        };
+        let cancelled = || JwksFailure::Other("no token keys: the fetch was cancelled".to_string());
+        done.unwrap_or_else(|| Err(cancelled())).map_err(Into::into)
+    }
+
+    /// Return the cached document, fetching it if absent or expired; see
+    /// [`JwksCache`] for what happens when that fails.
+    pub async fn get(&self) -> SbiResult<serde_json::Value> {
+        let (held, fetch) = {
+            let mut state = self.state();
+            let state = &mut *state;
+            let may_fetch = state.retry_at.is_none_or(|at| Instant::now() >= at);
+            let usable = state
+                .cached
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < self.max_age.max(self.ttl));
+            match usable.cloned() {
+                Some((doc, at)) => {
+                    if at.elapsed() < self.ttl.mul_f32(0.8) {
+                        return Ok(doc);
+                    }
+                    if !may_fetch {
+                        return Ok(doc);
+                    }
+                    let fetch = self.join_fetch(state);
+                    // Within the TTL, and while the NRF is known to be away, the
+                    // fetch goes on behind the request.
+                    if at.elapsed() < self.ttl || state.failures > 0 {
+                        return Ok(doc);
+                    }
+                    (Some(doc), fetch)
+                }
+                None if may_fetch => (None, self.join_fetch(state)),
+                None => {
+                    return Err(SbiError::ServiceUnavailable(
+                        "no token keys: the last fetch from the NRF failed".to_string(),
+                    ))
+                }
+            }
+        };
+        match held {
+            None => Self::wait(fetch).await,
+            Some(doc) => match tokio::time::timeout(JWKS_WAIT_WITH_KEYS, Self::wait(fetch)).await {
+                Ok(Ok(fresh)) => Ok(fresh),
+                Ok(Err(_)) | Err(_) => Ok(doc),
+            },
+        }
+    }
+
+    /// Fetch now, or join the fetch in progress, and return its result. The
+    /// document is replaced on success.
+    pub async fn refresh(&self) -> SbiResult<serde_json::Value> {
+        let fetch = self.join_fetch(&mut self.state());
+        Self::wait(fetch).await
     }
 
     /// Seed the cache without fetching (static provisioning / tests).
     pub async fn seed(&self, jwks: serde_json::Value) {
-        *self.cached.write().await = Some((jwks, Instant::now()));
+        self.state().cached = Some((jwks, Instant::now()));
     }
 
     /// Verify an `Authorization` header against the cached JWKS.
@@ -2332,6 +2533,10 @@ async fn fetch_jwks_from(
 pub async fn fetch_jwks(jwks_uri: &str) -> SbiResult<serde_json::Value> {
     fetch_jwks_with(jwks_uri, None).await
 }
+
+#[cfg(test)]
+#[path = "oauth_key_tests.rs"]
+mod key_tests;
 
 #[cfg(test)]
 mod tests {

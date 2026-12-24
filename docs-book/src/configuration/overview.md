@@ -104,6 +104,7 @@ the table does not give it a meaning, is logged and the default is used.
 | `NEXTGCORE_SBI_IDLE_TIMEOUT_SECS` | `600` | A connection without a request for this long is closed with a GOAWAY; `0`: never |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS` | `4096` | Most connections one listener holds. All listeners of the process together hold no more than half of the file descriptors that were free when the first one started (Linux) |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER` | half of the limit in force | Most connections one listener holds from one IP address, so that one peer cannot take them all. An SCP, a service mesh or a NAT brings many NFs from one address: raise it there if `nextgcore_sbi_connections_refused_total{reason="peer"}` grows |
+| `NEXTGCORE_SBI_KEY_MAX_AGE_SECS` | `3600` | How old the NRF's token keys may get **while the NRF cannot be reached**; normally they are fetched again every 5 minutes, and a fetch that succeeds replaces them at once. The cost: a key the NRF withdraws while an NF cannot reach it is accepted by that NF until this age. `0` is the strict setting: no key is ever used past those 5 minutes, so an NRF outage of 5 minutes stops every NF that checks tokens. It does not mean "no limit" |
 
 A connection over a limit is closed at once, before any byte of it is read: the peer sees a closed
 connection, not one that hangs. It is counted, and logged at most once a minute. A `tcpSocket` probe,

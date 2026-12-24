@@ -57,6 +57,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   connections and 2048 from one address, fewer where the open-file limit is low. Clients that keep a
   connection open must open a new one after a GOAWAY; nextgcore's and nextgsim's do. An SCP or a NAT
   that needs more than 2048 connections to one NF needs `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER`.
+- **While the NRF cannot be reached, an NF goes on using the token keys it holds, for up to an hour**
+  (#2914). A key that the NRF withdraws just before such an outage is therefore accepted for up to an
+  hour instead of 5 minutes. A fetch that succeeds replaces the keys at once.
+  With `NEXTGCORE_SBI_KEY_MAX_AGE_SECS=0` no key is used past the 5 minutes, as before.
 - **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
   subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
   29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
@@ -360,6 +364,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
   configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New
   metrics: `nextgcore_sbi_connections` and `nextgcore_sbi_connections_refused_total`.
+- **An NRF outage no longer makes every NF refuse valid tokens after 5 minutes** (#2914). The keys an
+  NF holds stay in use for up to an hour while the NRF cannot be reached. Requests share one fetch
+  of the keys, it starts before the keys run out, and after a failure the next one waits.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
