@@ -202,13 +202,15 @@ fn demo_config_root(path: &str) -> Result<serde_yaml::Value> {
     }
 }
 
-/// The demos this build can run: `d441a-congestion-loop` under its feature, none
-/// otherwise (a demo block then fails start-up with `UnknownKey`).
+/// The demos this build can run: `d441a-congestion-loop` and
+/// `d442f-geofence-policy`, each under its feature, none otherwise (a demo block then fails start-up with `UnknownKey`).
 fn demo_registry() -> nextgcore_demo::DemoRegistry {
-    #[cfg(feature = "demo-d441a-congestion-loop")]
-    return nextgcore_demo::DemoRegistry::new(&[crate::congestion_loop::DEMO_SPEC]);
-    #[cfg(not(feature = "demo-d441a-congestion-loop"))]
-    nextgcore_demo::DemoRegistry::default()
+    nextgcore_demo::DemoRegistry::new(&[
+        #[cfg(feature = "demo-d441a-congestion-loop")]
+        crate::congestion_loop::DEMO_SPEC,
+        #[cfg(feature = "demo-d442f-geofence-policy")]
+        crate::geofence_policy::DEMO_SPEC,
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +467,45 @@ pub async fn run() -> Result<()> {
         ),
     }
 
+    // nextgsim#458: the demo: block, checked against the demos this build was
+    // compiled with, so an unknown key or mode, or a demo whose cargo feature is
+    // not built, fails start-up. With no demo active nothing below changes. Before the
+    // durable state is restored: which demo is active decides what happens to a cap
+    // that outlived its process (nextgsim#798).
+    let config_root = demo_config_root(&args.config)?;
+    nextgcore_demo::init_from_root(&config_root, &demo_registry())
+        .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
+    #[cfg(feature = "ambr-override")]
+    {
+        let active: Vec<&str> = nextgcore_demo::installed()
+            .map(|a| a.entries().map(|(k, _)| k).collect())
+            .unwrap_or_default();
+        crate::ambr_override::check_writers(crate::ambr_override::WRITERS, &active)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // nextgsim#798: the geofence policy's settings, likewise.
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    crate::geofence_policy::init(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // nextgsim#465: the congestion loop's settings, resolved before anything is
+    // served; an active demo with no (or a bad) pcf.congestion_loop block fails.
+    #[cfg(feature = "demo-d441a-congestion-loop")]
+    let congestion_loop = {
+        match nextgcore_demo::active_mode(crate::congestion_loop::DEMO_KEY) {
+            Some(mode) => {
+                let settings = crate::congestion_loop::settings_from_root(&config_root)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "demo d441a-congestion-loop is active but pcf.congestion_loop is \
+                             absent: the controller has no area or guardrails to run with"
+                        )
+                    })?;
+                Some((settings, mode))
+            }
+            None => None,
+        }
+    };
+
     // Issue #66/#192: restore durable state AFTER the context knows its capacity
     // caps and BEFORE the SBI server can accept a request, so a restored
     // association is never shadowed by a fresh one. Precedence matches the other
@@ -493,7 +534,10 @@ pub async fn run() -> Result<()> {
         // holds. Terminate it (TS 29.512 §4.2.4) before the SBI server accepts
         // anything, so no update arrives for a policy that is already gone.
         let (notified, unnotifiable) = crate::sbi_path::pcf_notify_unrestorable_associations();
-        // nextgsim#465: a demo cap that outlived its process is undone.
+        // nextgsim#798: a geofence cap whose app session was restored too stays.
+        #[cfg(feature = "demo-d442f-geofence-policy")]
+        crate::geofence_policy::reinstate_after_restart();
+        // nextgsim#465: any other demo cap that outlived its process is undone.
         let restored_caps = crate::sbi_path::pcf_restore_demo_capped_sessions();
         if restored_caps > 0 {
             log::warn!(
@@ -518,37 +562,6 @@ pub async fn run() -> Result<()> {
     let mut pcf_sm = PcfSmContext::new();
     pcf_sm.init();
     log::info!("PCF state machine initialized");
-
-    // nextgsim#458: the demo: block, checked against the demos this build was
-    // compiled with, so an unknown key or mode, or a demo whose cargo feature is
-    // not built, fails start-up. With no demo active nothing below changes.
-    let config_root = demo_config_root(&args.config)?;
-    nextgcore_demo::init_from_root(&config_root, &demo_registry())
-        .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
-    // nextgsim#465: the congestion loop's settings, resolved before anything is
-    // served; an active demo with no (or a bad) pcf.congestion_loop block fails.
-    #[cfg(feature = "demo-d441a-congestion-loop")]
-    let congestion_loop = {
-        let active: Vec<&str> = nextgcore_demo::installed()
-            .map(|a| a.entries().map(|(k, _)| k).collect())
-            .unwrap_or_default();
-        crate::ambr_override::check_writers(crate::ambr_override::WRITERS, &active)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        match nextgcore_demo::active_mode(crate::congestion_loop::DEMO_KEY) {
-            Some(mode) => {
-                let settings = crate::congestion_loop::settings_from_root(&config_root)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "demo d441a-congestion-loop is active but pcf.congestion_loop is \
-                             absent: the controller has no area or guardrails to run with"
-                        )
-                    })?;
-                Some((settings, mode))
-            }
-            None => None,
-        }
-    };
 
     // Parse configuration (if file exists) and seed NRF URI
     let mut sbi_fqdn: Option<String> = None;
@@ -1088,8 +1101,13 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     // #1992: a restored ownerless record past its lapse is gone before this
     // request is routed, so managing it answers 404, not 403 (O(1) until one
     // can lapse).
-    if let Ok(context) = pcf_self().read() {
-        context.sweep_lapsed_ownerless(crate::context::unix_now_secs());
+    let _lapsed = pcf_self().read().map_or(0, |context| {
+        context.sweep_lapsed_ownerless(crate::context::unix_now_secs())
+    });
+    // nextgsim#798: a geofence cap goes with its last app session, this way too.
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    if _lapsed > 0 {
+        crate::geofence_policy::on_apps_lapsed();
     }
 
     log::debug!(
@@ -5361,6 +5379,10 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
                 PCF_PA_SUPPORTED_FEATURES,
             );
             app.events_subsc = req_root.get("evSubsc").filter(|v| v.is_object()).cloned();
+            #[cfg(feature = "demo-d442f-geofence-policy")]
+            {
+                app.af_app_id = crate::geofence_policy::af_app_id_of(req_root);
+            }
             context.app_update(&app);
             app
         })
@@ -5370,6 +5392,12 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
     };
     let app_session_id = app.app_session_id.clone();
     let bound_sess = Some(bound_sess);
+    // nextgsim#798: a geofence app session caps the session, and its own task tells
+    // the SMF.
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    let geofence_notifies = crate::geofence_policy::on_app_created(&app);
+    #[cfg(not(feature = "demo-d442f-geofence-policy"))]
+    let geofence_notifies = false;
 
     // #321: TSC management containers are recorded whether or not the request
     // carries media components. A TSCTSF time-synchronization authorisation has NO
@@ -5430,7 +5458,7 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
         // subscription-derived notify, as before.
         if carries_tsc {
             pcf_sbi_send_af_smpolicycontrol_update_notify(sess.id);
-        } else {
+        } else if !geofence_notifies {
             pcf_sbi_send_smpolicycontrol_update_notify(sess.id);
         }
     }
@@ -6195,6 +6223,8 @@ pub async fn handle_app_session_delete(app_session_id: &str, request: &SbiReques
             if let Ok(context) = ctx.read() {
                 context.app_remove(app.id);
             }
+            #[cfg(feature = "demo-d442f-geofence-policy")]
+            crate::geofence_policy::on_app_deleted(&app);
             log::info!("App Session {app_session_id} deleted");
             SbiResponse::with_status(204)
         }
@@ -6283,6 +6313,10 @@ pub async fn handle_app_session_modify(app_session_id: &str, request: &SbiReques
                     }
                 }
             }
+            // nextgsim#798: the cap follows a changed `afAppId`. Before the notify
+            // below, which then carries the cap now in force.
+            #[cfg(feature = "demo-d442f-geofence-policy")]
+            crate::geofence_policy::on_app_modified(app.id, req_root);
             if !asc.med_components.is_empty() {
                 // Re-derive the AF PCC rules and push them to the SMF.
                 let mut installed = 0usize;
