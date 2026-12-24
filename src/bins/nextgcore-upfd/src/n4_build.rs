@@ -1720,10 +1720,7 @@ pub fn parse_create_far(data: &[u8]) -> Result<ParsedCreateFar, &'static str> {
         }
     }
 
-    // Forwarding Parameters (IE type 4 for Create FAR, IE type 11 for Update FAR)
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::FORWARDING_PARAMETERS) {
-        far.forwarding_parameters = Some(parse_forwarding_parameters(&ie.value)?);
-    } else if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::UPDATE_FORWARDING_PARAMETERS) {
         far.forwarding_parameters = Some(parse_forwarding_parameters(&ie.value)?);
     }
 
@@ -1777,6 +1774,56 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
     }
 
     Ok(fp)
+}
+
+/// What an Update FAR changes (#2743, TS 29.244 §5.6.3 and Tables 7.5.4.3-1 and
+/// 7.5.4.3-2). In every field below, `None` means "keep".
+#[derive(Debug, Clone, Default)]
+pub struct ParsedUpdateFar {
+    pub far_id: u32,
+    pub apply_action: Option<u16>,
+    pub destination_interface: Option<u8>,
+    /// `Some(None)`: removed (null length).
+    pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
+    /// `Some(None)`: removed (null length).
+    pub bar_id: Option<Option<u8>>,
+}
+
+/// Parse an Update FAR IE: see [`ParsedUpdateFar`].
+pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
+    let ies = ParsedIe::parse_all(data);
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::FAR_ID).ok_or("FAR ID missing")?;
+    let mut far = ParsedUpdateFar {
+        far_id: be_u32(ie, "FAR ID shorter than 4 octets")?,
+        ..Default::default()
+    };
+    // A FAR always has an Apply Action, and Forwarding Parameters a Destination
+    // Interface (Tables 7.5.2.3-1 and 7.5.2.3-2, mandatory), so neither can be
+    // removed: a null one is invalid (§7.6.8), as a null Precedence is.
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::APPLY_ACTION) {
+        if ie.value.is_empty() {
+            return Err("Apply Action is empty");
+        }
+        far.apply_action = Some(nextgcore_pfcp::types::ApplyAction::decode_ie(&ie.value).encode());
+    }
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::UPDATE_FORWARDING_PARAMETERS) {
+        let fp = ParsedIe::parse_all(&ie.value);
+        if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::DESTINATION_INTERFACE) {
+            let v = ie.value.first().ok_or("Destination Interface is empty")?;
+            far.destination_interface = Some(*v);
+        }
+        if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::OUTER_HEADER_CREATION) {
+            far.outer_header_creation = Some(if ie.value.is_empty() {
+                None
+            } else {
+                Some(ParsedOuterHeaderCreation::parse(&ie.value)?)
+            });
+        }
+    }
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::BAR_ID) {
+        far.bar_id = Some(ie.value.first().copied());
+    }
+    Ok(far)
 }
 
 /// Parse Create QER IE
@@ -2610,7 +2657,7 @@ pub fn parse_recovery_time_stamp(payload: &[u8]) -> Option<u32> {
     })
 }
 
-/// Parsed Create/Update BAR (TS 29.244 7.5.2.6)
+/// Parsed Create BAR (TS 29.244 7.5.2.6)
 #[derive(Debug, Clone, Default)]
 pub struct ParsedCreateBar {
     pub bar_id: u8,
@@ -2618,7 +2665,40 @@ pub struct ParsedCreateBar {
     pub ddn_delay: Option<u8>,
 }
 
-/// Parse a Create BAR / Update BAR grouped IE
+/// What an Update BAR changes (#2743, TS 29.244 §5.6.3 and Table 7.5.4.11-1): an
+/// outer `None` means "keep", `Some(None)` removes the value (null length).
+#[derive(Debug, Clone, Default)]
+pub struct ParsedUpdateBar {
+    pub bar_id: u8,
+    pub suggested_buffering_packets_count: Option<Option<u8>>,
+    pub ddn_delay: Option<Option<u8>>,
+}
+
+/// A Create BAR in a Session Modification sets every value of the BAR.
+impl From<ParsedCreateBar> for ParsedUpdateBar {
+    fn from(b: ParsedCreateBar) -> Self {
+        Self {
+            bar_id: b.bar_id,
+            suggested_buffering_packets_count: Some(b.suggested_buffering_packets_count),
+            ddn_delay: Some(b.ddn_delay),
+        }
+    }
+}
+
+/// Parse an Update BAR grouped IE: see [`ParsedUpdateBar`].
+pub fn parse_update_bar(data: &[u8]) -> Result<ParsedUpdateBar, &'static str> {
+    let ies = ParsedIe::parse_all(data);
+    let value = |ie_type| ParsedIe::find_ie(&ies, ie_type).map(|ie| ie.value.first().copied());
+    Ok(ParsedUpdateBar {
+        bar_id: value(pfcp_ie::BAR_ID)
+            .ok_or("BAR ID missing")?
+            .ok_or("BAR ID empty")?,
+        suggested_buffering_packets_count: value(pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT),
+        ddn_delay: value(pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY),
+    })
+}
+
+/// Parse a Create BAR grouped IE
 pub fn parse_create_bar(data: &[u8]) -> Result<ParsedCreateBar, &'static str> {
     let ies = ParsedIe::parse_all(data);
     let mut bar = ParsedCreateBar::default();

@@ -606,15 +606,16 @@ pub enum PfcpSessionEvent {
         /// Updated PDR rules: each the changes to merge into the stored PDR
         /// (#1673, TS 29.244 §5.6.3).
         updated_pdrs: Vec<crate::n4_build::ParsedUpdatePdr>,
-        /// Updated FAR rules
-        updated_fars: Vec<ParsedCreateFar>,
+        /// Updated FAR rules: each the changes to merge into the stored FAR
+        /// (#2743, TS 29.244 §5.6.3).
+        updated_fars: Vec<crate::n4_build::ParsedUpdateFar>,
         /// Updated QERs
         updated_qers: Vec<crate::n4_build::ParsedUpdateQer>,
         /// Updated URRs. Re-threshold in place: the volume already measured against
         /// the rule must survive (see `DataPlaneUrr::set_reporting`).
         updated_urrs: Vec<ParsedCreateUrr>,
-        /// Created/updated BARs
-        updated_bars: Vec<ParsedCreateBar>,
+        /// Created/updated BARs, each the changes to merge (#2743)
+        updated_bars: Vec<crate::n4_build::ParsedUpdateBar>,
         /// SMF requested End Marker packets on the old DL tunnel (SNDEM)
         send_end_marker: bool,
         /// SMF requested buffered packets to be dropped (DROBU)
@@ -1499,6 +1500,13 @@ pub(crate) fn own_tunnel_fars_established(
         .collect()
 }
 
+/// Whether `far` forwards toward the Core (N6 or N9).
+fn far_toward_core(far: &ParsedCreateFar) -> bool {
+    far.forwarding_parameters
+        .as_ref()
+        .is_some_and(|fp| fp.destination_interface == crate::data_plane::SRC_INTF_CORE)
+}
+
 /// The rule ids a session holds, by kind (TS 29.244 §7.5.4, #306).
 #[derive(Debug, Clone, Default)]
 pub struct SessionRuleIds {
@@ -1512,6 +1520,10 @@ pub struct SessionRuleIds {
     /// bearer's S5/S8-U tunnel (Core PDR, TS 23.401 §5.4.1). An Update FAR on one of
     /// these moves that FAR only, never the session's tunnel.
     pub own_tunnel_far_ids: std::collections::HashSet<u32>,
+    /// The FARs whose Destination Interface is Core, an I-UPF's N9 tunnel among
+    /// them. An Update FAR that carries no Destination Interface keeps it (#2743),
+    /// so this tells whether its Outer Header Creation moves the downlink tunnel.
+    pub core_far_ids: std::collections::HashSet<u32>,
     /// #1389 part 3: the SRRs the session holds (only with QFQM enabled).
     pub srr_ids: std::collections::HashSet<u8>,
     /// #1682: the local F-TEID (TEID) each PDR of the session detects on, from
@@ -3321,6 +3333,11 @@ impl PfcpServer {
                     &parsed_fars,
                     (dl_teid, gnb_addr),
                 ),
+                core_far_ids: parsed_fars
+                    .iter()
+                    .filter(|f| far_toward_core(f))
+                    .map(|f| f.far_id)
+                    .collect(),
                 srr_ids: parsed_srrs.iter().map(|r| r.srr_id).collect(),
                 pdr_teids,
                 held_teids: chosen_teids.into_iter().collect(),
@@ -3697,7 +3714,8 @@ impl PfcpServer {
             &ies,
             pfcp_ie::UPDATE_FAR,
             RuleIdPresence::Conditional,
-            parse_create_far,
+            // #2743: only the changes it carries (TS 29.244 §5.6.3).
+            crate::n4_build::parse_update_far,
             &mut failure,
         );
         let created_qers = parse_rule_list(
@@ -3802,28 +3820,37 @@ impl PfcpServer {
         let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &updated_pdrs, &created_fars);
         // #1450: and never a FAR toward the Core: that is an I-UPF's N9 tunnel to the
         // PSA, not a downlink.
-        let tunnel_of = |far: &crate::n4_build::ParsedCreateFar| {
-            far.forwarding_parameters
-                .as_ref()
-                .filter(|fp| fp.destination_interface != crate::data_plane::SRC_INTF_CORE)
-                .and_then(|fp| fp.outer_header_creation.as_ref())
-                .map(|ohc| (far.far_id, ohc.teid, ohc.ipv4))
-        };
+        // An Update FAR may leave the interface out (#2743): `core_far_ids` has it.
         let created_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> = created_fars
             .iter()
-            .filter(|f| !own_tunnel_fars.contains(&f.far_id))
-            .filter_map(tunnel_of)
+            .filter(|f| !own_tunnel_fars.contains(&f.far_id) && !far_toward_core(f))
+            .filter_map(|f| {
+                let ohc = f
+                    .forwarding_parameters
+                    .as_ref()?
+                    .outer_header_creation
+                    .as_ref()?;
+                Some((f.far_id, ohc.teid, ohc.ipv4))
+            })
             .collect();
-        let updated_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> =
-            mod_fars.iter().filter_map(tunnel_of).collect();
+        let updated_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> = mod_fars
+            .iter()
+            .filter_map(|f| {
+                let ohc = f.outer_header_creation.as_ref()?.as_ref()?;
+                Some((f.far_id, ohc.teid, ohc.ipv4))
+            })
+            .collect();
 
         // Parse Create/Update BARs
         let mut mod_bars = Vec::new();
-        for bar_ie in ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR)
+        let created = ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR)
             .into_iter()
-            .chain(ParsedIe::find_all_ies(&ies, pfcp_ie::UPDATE_BAR))
-        {
-            match parse_create_bar(&bar_ie.value) {
+            .map(|ie| parse_create_bar(&ie.value).map(crate::n4_build::ParsedUpdateBar::from));
+        let updated = ParsedIe::find_all_ies(&ies, pfcp_ie::UPDATE_BAR)
+            .into_iter()
+            .map(|ie| crate::n4_build::parse_update_bar(&ie.value));
+        for bar in created.chain(updated) {
+            match bar {
                 Ok(bar) => mod_bars.push(bar),
                 Err(e) => log::warn!("Failed to parse BAR: {e}"),
             }
@@ -4200,10 +4227,28 @@ impl PfcpServer {
                                 session.rules.own_tunnel_far_ids.remove(&f.far_id);
                             }
                         }
+                        // Which FARs forward toward the Core, in `held_after`'s order.
+                        let core = &mut session.rules.core_far_ids;
+                        core.retain(|id| !removed_far_ids.contains(id));
+                        for (id, toward_core) in created_fars
+                            .iter()
+                            .map(|f| (f.far_id, far_toward_core(f)))
+                            .chain(mod_fars.iter().filter_map(|f| {
+                                let to = f.destination_interface?;
+                                Some((f.far_id, to == crate::data_plane::SRC_INTF_CORE))
+                            }))
+                        {
+                            if toward_core {
+                                core.insert(id);
+                            } else {
+                                core.remove(&id);
+                            }
+                        }
                         for &(far_id, teid, ipv4) in created_tunnels.iter().chain(
-                            updated_tunnels
-                                .iter()
-                                .filter(|(id, ..)| !session.rules.own_tunnel_far_ids.contains(id)),
+                            updated_tunnels.iter().filter(|(id, ..)| {
+                                !session.rules.own_tunnel_far_ids.contains(id)
+                                    && !session.rules.core_far_ids.contains(id)
+                            }),
                         ) {
                             updated_dl_teid = Some(teid);
                             updated_gnb_addr = ipv4;
@@ -9157,7 +9202,7 @@ mod tests {
                 v.extend_from_slice(&teid.to_be_bytes());
                 v.extend_from_slice(&addr);
                 fp.add_tlv(pfcp_ie::OUTER_HEADER_CREATION, &v);
-                far.add_u16(pfcp_ie::APPLY_ACTION, 0x02);
+                far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x02, 0x00]); // FORW, octet 5
                 far.add_tlv(
                     if update {
                         pfcp_ie::UPDATE_FORWARDING_PARAMETERS
@@ -9168,10 +9213,163 @@ mod tests {
                 );
             }
             None => {
-                far.add_u16(pfcp_ie::APPLY_ACTION, 0x04);
+                far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x04, 0x00]); // BUFF, octet 5
             }
         }
         far.build()
+    }
+
+    /// #2743 (TS 29.244 §5.6.3, Tables 7.5.4.3-1, 7.5.4.3-2 and 7.5.4.11-1): an Update
+    /// FAR and an Update BAR change only the IEs they carry, and a null IE removes its
+    /// value.
+    ///
+    /// REVERT-VERIFIED: with the update replacing the stored FAR, one of the BAR ID
+    /// alone loses the Apply Action and the tunnel.
+    #[tokio::test]
+    async fn an_update_far_changes_only_what_it_carries_2743() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let far = |id: u32| {
+            let f = session.fars.read().unwrap()[&id].clone();
+            let to = f.ohc_teid.zip(f.ohc_addr.map(|a| a.to_string()));
+            (f.apply_action, f.destination_interface, to, f.bar_id)
+        };
+        let tunnel = |teid: u32| Some((teid, "127.0.0.1".to_string()));
+        let ies = |list: &[(u16, &[u8])]| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            for (t, v) in list {
+                b.add_tlv(*t, v);
+            }
+            b.build()
+        };
+        // An Update FAR of only an Outer Header Creation (GTP-U/UDP/IPv4).
+        let ohc_only = |far_id: u32, teid: u32| {
+            let mut ohc = vec![0x01, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&[127, 0, 0, 1]);
+            let ufp = ies(&[(pfcp_ie::OUTER_HEADER_CREATION, &ohc)]);
+            let id = far_id.to_be_bytes();
+            let body = ies(&[
+                (pfcp_ie::FAR_ID, &id),
+                (pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp),
+            ]);
+            ies(&[(pfcp_ie::UPDATE_FAR, &body)])
+        };
+        let action_only = |action: u16| ies(&[(pfcp_ie::UPDATE_FAR, &far_body(2, action))]);
+        let mut seq = 10;
+        let mut modify = |body: Vec<u8>| {
+            seq += 1;
+            encode_pfcp(52, Some(upf_seid), seq, &body)
+        };
+
+        // FAR 2 forwards to the gNB and has BAR 1; FAR 3 forwards on N9, toward Core.
+        let mut create = downlink_rule(2, 2, Some((0x0A0A, [127, 0, 0, 1])));
+        let n9 = {
+            let mut fp = vec![0, 42, 0, 1, 1, 0, 84, 0, 10, 1, 0];
+            fp.extend_from_slice(&0x0909u32.to_be_bytes());
+            fp.extend_from_slice(&[127, 0, 0, 1]);
+            ies(&[
+                (pfcp_ie::FAR_ID, &3u32.to_be_bytes()),
+                (pfcp_ie::APPLY_ACTION, &[0x02, 0]),
+                (pfcp_ie::FORWARDING_PARAMETERS, &fp),
+            ])
+        };
+        let bar = ies(&[
+            (pfcp_ie::BAR_ID, &[1]),
+            (pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY, &[3]),
+            (pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT, &[5]),
+        ]);
+        create.extend(ies(&[
+            (pfcp_ie::CREATE_FAR, &n9),
+            (pfcp_ie::CREATE_BAR, &bar),
+        ]));
+        let bar_id = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::BAR_ID, &[1]),
+        ]);
+        for body in [create, ies(&[(pfcp_ie::UPDATE_FAR, &bar_id)])] {
+            let resp = exchange(&smf, addr, &modify(body)).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+        }
+        assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)), "BAR ID alone");
+
+        // BUFF with NOCP, then FORW, each with the Apply Action alone.
+        let resp = exchange(&smf, addr, &modify(action_only(0x0C))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x0C, 0, tunnel(0x0A0A), Some(1)));
+        assert_eq!(session.dl_buffer_capacity(Some(1)), 5);
+        session.buffer_dl_packet(vec![0x45; 20], Some(1));
+        let resp = exchange(&smf, addr, &modify(action_only(0x02))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)));
+        assert!(
+            session.dl_buffer.lock().unwrap().is_empty(),
+            "the buffered packet is flushed on the kept tunnel"
+        );
+
+        // The tunnel alone keeps the Apply Action and the interface. On the N9 FAR it
+        // does not move the session's downlink tunnel, though the update does not say
+        // that the FAR is toward the Core.
+        let before = server.sessions.read().await[&upf_seid].dl_teid;
+        for (far_id, teid, interface, bar) in [(2, 0x0B0B, 0, Some(1)), (3, 0x0C0C, 1, None)] {
+            let resp = exchange(&smf, addr, &modify(ohc_only(far_id, teid))).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            assert_eq!(far(far_id), (0x02, interface, tunnel(teid), bar));
+        }
+        assert_eq!(server.sessions.read().await[&upf_seid].dl_teid, before);
+        assert_eq!(session.dl_teid(), before);
+
+        // An Update BAR of the delay alone keeps the packet count; a null one removes it.
+        for (ie, value, capacity) in [
+            (
+                pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY,
+                &[9u8][..],
+                Some(5),
+            ),
+            (pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT, &[][..], None),
+        ] {
+            let bar = ies(&[(pfcp_ie::BAR_ID, &[1]), (ie, value)]);
+            let resp = exchange(&smf, addr, &modify(ies(&[(pfcp_ie::UPDATE_BAR, &bar)]))).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            let bars = session.bars.read().unwrap();
+            assert_eq!(bars[&1].suggested_buffering_packets_count, capacity);
+            assert_eq!(bars[&1].ddn_delay, Some(9), "kept, or set by the update");
+        }
+
+        // A null Outer Header Creation and a null BAR ID remove them; the Apply Action
+        // cannot be removed.
+        let ufp = ies(&[(pfcp_ie::OUTER_HEADER_CREATION, &[])]);
+        let removal = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp),
+            (pfcp_ie::BAR_ID, &[]),
+        ]);
+        let resp = exchange(&smf, addr, &modify(ies(&[(pfcp_ie::UPDATE_FAR, &removal)]))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x02, 0, None, None));
+        let null_action = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::APPLY_ACTION, &[]),
+        ]);
+        let resp = exchange(
+            &smf,
+            addr,
+            &modify(ies(&[(pfcp_ie::UPDATE_FAR, &null_action)])),
+        )
+        .await;
+        assert_eq!(
+            cause_and_offending_1598(&resp),
+            (
+                PfcpCause::MandatoryIeIncorrect as u8,
+                Some(pfcp_ie::UPDATE_FAR)
+            )
+        );
     }
 
     /// #619: a dedicated EPS bearer's downlink tunnel is its own.
@@ -9264,8 +9462,9 @@ mod tests {
         );
         assert_eq!(session_tunnel().await, MOVED.0);
 
-        // The dedicated FAR buffers (no endpoint), then the session's tunnel moves
-        // back: the buffering FAR is not handed the default bearer's endpoint.
+        // The dedicated FAR buffers, by an update of the Apply Action alone, then the
+        // session's tunnel moves back: the buffering FAR keeps its own endpoint
+        // (#2743) and is not handed the default bearer's.
         let resp = exchange(&smf, addr, &modify(update_far(0x81, None))).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         apply_next(&mut rx, &dp).await;
@@ -9275,8 +9474,8 @@ mod tests {
         assert_eq!(far(2), at(DEFAULT));
         assert_eq!(
             far(0x81),
-            Some((None, None)),
-            "a buffering dedicated FAR keeps no endpoint across the session's move"
+            at(DEDICATED_MOVED),
+            "a buffering dedicated FAR keeps its own endpoint across the session's move"
         );
     }
 

@@ -337,7 +337,7 @@ fn apply_transport_delay(data_plane: &DataPlane, upf_seid: u64, pdr_id: u16, tdr
     data_plane.with_transport_delay(|m| m.set_pdr(upf_seid, pdr_id, cfg));
 }
 
-/// A FAR as the data plane holds it, from a PFCP Create FAR or Update FAR (#918).
+/// A FAR as the data plane holds it, from a PFCP Create FAR (#918).
 ///
 /// The Outer Header Creation endpoint is the IPv4 address when the OHC carries one,
 /// else the IPv6 address. TS 29.244 §8.2.56 lets an OHC carry both and leaves the
@@ -357,12 +357,33 @@ fn data_plane_far_from_parsed(f: &crate::n4_build::ParsedCreateFar) -> data_plan
             .map(|fp| fp.destination_interface)
             .unwrap_or(data_plane::SRC_INTF_CORE),
         ohc_teid: ohc.map(|ohc| ohc.teid),
-        ohc_addr: ohc.and_then(|ohc| {
-            ohc.ipv4
-                .map(std::net::IpAddr::V4)
-                .or(ohc.ipv6.map(std::net::IpAddr::V6))
-        }),
+        ohc_addr: ohc.and_then(ohc_address),
         bar_id: f.bar_id,
+    }
+}
+
+/// The endpoint of an Outer Header Creation (see [`data_plane_far_from_parsed`]).
+fn ohc_address(ohc: &crate::n4_build::ParsedOuterHeaderCreation) -> Option<std::net::IpAddr> {
+    ohc.ipv4
+        .map(std::net::IpAddr::V4)
+        .or(ohc.ipv6.map(std::net::IpAddr::V6))
+}
+
+/// Merge an Update FAR into the FAR the data plane holds (#2743, TS 29.244 §5.6.3
+/// and Table 7.5.4.3-1): what the update does not carry keeps its value.
+fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::ParsedUpdateFar) {
+    if let Some(action) = u.apply_action {
+        far.apply_action = action;
+    }
+    if let Some(interface) = u.destination_interface {
+        far.destination_interface = interface;
+    }
+    if let Some(ohc) = &u.outer_header_creation {
+        far.ohc_teid = ohc.as_ref().map(|ohc| ohc.teid);
+        far.ohc_addr = ohc.as_ref().and_then(ohc_address);
+    }
+    if let Some(bar_id) = u.bar_id {
+        far.bar_id = bar_id;
     }
 }
 
@@ -883,30 +904,48 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                 }
 
-                // Create FAR and Update FAR install the same shape, so they run
-                // through one loop.
-                let far_writes: Vec<&crate::n4_build::ParsedCreateFar> =
-                    created_fars.iter().chain(updated_fars.iter()).collect();
                 // #1631: the FAR this modification set to BUFF|NOCP, for the backlog
                 // report below.
                 let mut rearmed_far: Option<u32> = None;
-                if !far_writes.is_empty() {
+                if !created_fars.is_empty() || !updated_fars.is_empty() {
                     let mut dp_fars = session.fars.write().unwrap();
-                    for f in &far_writes {
-                        if f.apply_action & FAR_ACTION_FORW != 0 {
-                            any_far_forwards = true;
+                    // Each FAR written, with the Apply Action the message gives it.
+                    let mut written = Vec::new();
+                    for f in &created_fars {
+                        dp_fars.insert(f.far_id, data_plane_far_from_parsed(f));
+                        written.push((f.far_id, Some(f.apply_action)));
+                    }
+                    // #2743: an Update FAR changes only what it carries. It used to
+                    // replace the stored FAR, so an update of the Apply Action alone
+                    // lost the tunnel, and one of the tunnel alone dropped everything.
+                    for u in &updated_fars {
+                        match dp_fars.get_mut(&u.far_id) {
+                            Some(stored) => apply_update_far(stored, u),
+                            // The PFCP layer already answered this one as a rule
+                            // failure; nothing to merge into.
+                            None => log::warn!(
+                                "Update FAR {}: the data plane holds no such FAR",
+                                u.far_id
+                            ),
                         }
+                        written.push((u.far_id, u.apply_action));
+                    }
+                    for (far_id, action) in &written {
+                        // A FAR that forwards now, whether this message made it
+                        // forward or gave a forwarding one its tunnel.
+                        any_far_forwards |= dp_fars
+                            .get(far_id)
+                            .is_some_and(|f| f.apply_action & FAR_ACTION_FORW != 0);
                         // #1629 review: BUFF with NOCP instructs the UP function to
                         // notify the first downlink packet (TS 29.244 §5.2.3.1),
                         // which starts a new buffering episode.
                         let buff_nocp = data_plane::FAR_ACTION_BUFF | data_plane::FAR_ACTION_NOCP;
-                        if f.apply_action & buff_nocp == buff_nocp {
+                        if action.is_some_and(|a| a & buff_nocp == buff_nocp) {
                             session.rearm_dl_notification();
-                            rearmed_far.get_or_insert(f.far_id);
+                            rearmed_far.get_or_insert(*far_id);
                         }
-                        dp_fars.insert(f.far_id, data_plane_far_from_parsed(f));
                     }
-                    log::info!("Installed {} FARs for SEID={upf_seid:#x}", far_writes.len());
+                    log::info!("Installed {} FARs for SEID={upf_seid:#x}", written.len());
                 }
                 // #619: which FARs have a tunnel of their own, by the PFCP layer's rule,
                 // so a later move of the session's tunnel leaves them where they point.
@@ -975,15 +1014,18 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 if !updated_bars.is_empty() {
                     let mut dp_bars = session.bars.write().unwrap();
                     for b in &updated_bars {
-                        dp_bars.insert(
-                            b.bar_id,
-                            DataPlaneBar {
-                                bar_id: b.bar_id,
-                                suggested_buffering_packets_count: b
-                                    .suggested_buffering_packets_count,
-                                ddn_delay: b.ddn_delay,
-                            },
-                        );
+                        let bar = dp_bars.entry(b.bar_id).or_insert(DataPlaneBar {
+                            bar_id: b.bar_id,
+                            suggested_buffering_packets_count: None,
+                            ddn_delay: None,
+                        });
+                        // #2743: what an Update BAR does not carry keeps its value.
+                        if let Some(count) = b.suggested_buffering_packets_count {
+                            bar.suggested_buffering_packets_count = count;
+                        }
+                        if let Some(delay) = b.ddn_delay {
+                            bar.ddn_delay = delay;
+                        }
                     }
                 }
 
@@ -1076,6 +1118,18 @@ mod tests {
                 }),
             }),
             bar_id: None,
+        }
+    }
+
+    /// The Update FAR that carries what the Create FAR `f` does.
+    fn update_of(f: crate::n4_build::ParsedCreateFar) -> crate::n4_build::ParsedUpdateFar {
+        let fp = f.forwarding_parameters;
+        crate::n4_build::ParsedUpdateFar {
+            far_id: f.far_id,
+            apply_action: Some(f.apply_action),
+            destination_interface: fp.as_ref().map(|fp| fp.destination_interface),
+            outer_header_creation: fp.and_then(|fp| fp.outer_header_creation).map(Some),
+            bar_id: f.bar_id.map(Some),
         }
     }
 
@@ -1539,8 +1593,8 @@ mod tests {
                 created_urrs: Vec::new(),
                 updated_pdrs: Vec::new(),
                 updated_fars: vec![
-                    far_with_ohc(2, None, Some(v6b)),
-                    far_with_ohc(1, Some(v4), Some(v6b)),
+                    update_of(far_with_ohc(2, None, Some(v6b))),
+                    update_of(far_with_ohc(1, Some(v4), Some(v6b))),
                 ],
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
@@ -1614,7 +1668,7 @@ mod tests {
             created_qers: Vec::new(),
             created_urrs: Vec::new(),
             updated_pdrs: Vec::new(),
-            updated_fars: vec![f],
+            updated_fars: vec![update_of(f)],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
@@ -1730,9 +1784,9 @@ mod tests {
             created_qers: Vec::new(),
             created_urrs: Vec::new(),
             updated_pdrs: Vec::new(),
-            updated_fars: vec![far(
+            updated_fars: vec![update_of(far(
                 data_plane::FAR_ACTION_BUFF | data_plane::FAR_ACTION_NOCP
-            )],
+            ))],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
