@@ -445,3 +445,19 @@ a deactivated connection, and paging a connected UE is a spurious service reques
 - Behavior above is grounded in `nextgcore/src/bins/nextgcore-smfd/src/main.rs` and the docker example config; 3GPP TS references are quoted from code comments, not a conformance claim.
 - The SMF is validated in matched-simulator and docker E2E runs against nextgsim peers; it has not been certified against third-party equipment or an external conformance suite.
 - There is no `nextgcore/configs/smf.yaml`; example configs live at `docker/rust/configs/5gc/smf.yaml` (plus `k8s/manifests/smf.yaml` and the Helm template).
+
+## Event subscriptions
+
+An `Nsmf_EventExposure` subscription follows `expiry`, `notifMethod` `ONE_TIME`, `maxReportNbr`,
+`ImmeRep` (the PDU sessions established now) and `sampRatio`. The SMF stores at most 4096
+subscriptions, 1024 of one consumer, and answers `500 INSUFFICIENT_RESOURCES` above that. The
+limits are fixed.
+
+Notifications are sent in order for each subscription, and no session waits for them. After a
+failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and
+waiting notifications are in memory only: a restart loses them. A graceful shutdown waits at most
+3 s for consumers that have not failed.
+
+| Metric | Type | Labels | Counts |
+|---|---|---|---|
+| `smf_event_notifications_total` | counter | `result` | Nsmf_EventExposure notifications: `delivered`, `refused` (another answer, not sent again), `failed` (one attempt: no answer, 429 or 5xx), `dropped` (given up after 5 attempts, or more than 256 waiting for one subscription) |

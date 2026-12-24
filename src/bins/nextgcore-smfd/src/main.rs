@@ -41,6 +41,7 @@ mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communica
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
 mod event;
+mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
 mod gn_build;
 mod gn_handler;
@@ -146,6 +147,7 @@ fn render_metrics() -> String {
     session_metrics::render(&mut out);
     reconcile::render(&mut out);
     n4_release::render(&mut out);
+    event_delivery::NOTIFICATIONS.render(&mut out);
     pcc_sdf::render_metrics(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
@@ -1633,6 +1635,7 @@ async fn main() -> Result<()> {
     // #2658: and unconfirmed session deletions, whose UPF may be gone from it too.
     n4_release::drop_unconfigured();
     drop(n4_release::spawn_retrier());
+    drop(event_exposure::spawn_sweeper());
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
     resume_interrupted_releases();
@@ -7021,8 +7024,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             sst,
             sd: snssai_sd.as_deref(),
         },
-    )
-    .await;
+    );
 
     // #2315: if the UPF rejected the establishment with SDF rules and the bare
     // establishment succeeded, or a rule is not enforced (R2 m6), report the
@@ -10382,13 +10384,13 @@ async fn drain_release_side_effects(budget: std::time::Duration) {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
         let left = RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
-        if left == 0 {
+        if left == 0 && !event_delivery::first_attempts_running() {
             return;
         }
         if tokio::time::Instant::now() >= deadline {
             log::warn!(
-                "Shutdown: {left} release(s) still telling the UDM/AMF/EASDF after {budget:?}; \
-                 their records stay there"
+                "Shutdown after {budget:?}: {left} release(s) have not told the UDM/AMF/EASDF, \
+                 whose records stay there. Event notifications not sent by now are lost."
             );
             return;
         }
@@ -10657,7 +10659,7 @@ async fn release_side_effects(
     // #79: Nsmf_EventExposure_Notify for PDU_SES_REL (TS 29.508 §4.2.3.2). Not for
     // a create rolled back before it answered: that session was never established.
     if announce {
-        event_exposure::notify(event_exposure::event::PDU_SES_REL, &binding.into()).await;
+        event_exposure::notify(event_exposure::event::PDU_SES_REL, &binding.into());
     }
     log::debug!("ref={sm_context_ref}: release side effects done");
 }
@@ -13632,14 +13634,25 @@ async fn handle_event_subscribe(request: &SbiRequest) -> SbiResponse {
         Ok(sub) => event_exposure::EventSubscription { owner, ..sub },
         Err(e) => return send_bad_request(&e.detail(), Some(e.cause())),
     };
+    let qos_mon_sub = sub.clone();
+    let Some(document) = event_exposure::insert(sub) else {
+        log::warn!("Event subscription refused: too many are stored");
+        return nextgcore_sbi::server::send_error(
+            500,
+            "Internal Server Error",
+            "No more event subscriptions can be stored",
+            // TS 29.500 Table 5.2.7.2-1.
+            Some("INSUFFICIENT_RESOURCES"),
+        );
+    };
     log::info!(
         "Event subscription {id} created: events={:?} notifUri={} ({} stored)",
-        sub.events,
-        nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri),
-        event_exposure::count() + 1
+        qos_mon_sub.events,
+        nextgcore_sbi::log_redact::redact_last_segment(&qos_mon_sub.notif_uri),
+        event_exposure::count()
     );
-    let qos_mon_sub = sub.clone();
-    let document = event_exposure::insert(sub);
+    // #2719: `ImmeRep`, the sessions that exist now.
+    event_exposure::report_current(&id);
     // #1390: a QOS_MON subscription requests monitoring on the sessions it covers,
     // after the 201 (the N4 and N2 legs are their own transactions).
     tokio::spawn(async move { qos_mon::subscribed(&qos_mon_sub).await });
@@ -13726,21 +13739,30 @@ async fn handle_event_subscription_put(subscription_id: &str, request: &SbiReque
     let sub = match event_exposure::parse_subscription(&body, subscription_id.to_string()) {
         // The replacement keeps its creator: a PUT is not a transfer.
         Ok(sub) => event_exposure::EventSubscription {
-            owner: existing.owner,
+            owner: existing.owner.clone(),
             ..sub
         },
         Err(e) => return send_bad_request(&e.detail(), Some(e.cause())),
     };
     let qos_mon_sub = sub.clone();
+    // #2719: with `ImmeRep`, what is new in the subscription is reported (TS 29.508
+    // §4.2.3.3 NOTE 3).
+    let est = event_exposure::event::PDU_SES_EST;
+    let new_for_it = !existing.events.iter().any(|e| e == est) || !existing.same_target(&sub);
     if !event_exposure::replace(subscription_id, sub) {
         return event_subscription_not_found(subscription_id);
     }
     log::info!("Event subscription {subscription_id} replaced");
+    // Read before the report, which may be the last one.
+    let answer = handle_event_subscription_get(subscription_id).await;
+    if new_for_it {
+        event_exposure::report_current(subscription_id);
+    }
     // #1390: the monitoring follows the replacement (review M2): SRRs on sessions
     // it no longer covers (or all of them, without QOS_MON) are removed, a changed
     // period is updated, and sessions newly covered are monitored.
     tokio::spawn(async move { qos_mon::replaced(&qos_mon_sub).await });
-    handle_event_subscription_get(subscription_id).await
+    answer
 }
 
 /// `DELETE /nsmf-event-exposure/v1/subscriptions/{subId}` —
@@ -15326,6 +15348,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     mod establishment_outcome;
+    mod event_options;
     mod event_targets;
     mod pcc_rules;
     mod session_release;
@@ -31817,6 +31840,7 @@ mod tests {
             }
         }
         let _ = handle_sm_context_release("events-release-ref", None).await;
+        event_delivery::settled().await;
 
         let requests = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let notif = requests
@@ -31851,6 +31875,7 @@ mod tests {
             }
         }
         let _ = handle_sm_context_release("events-release-other", None).await;
+        event_delivery::settled().await;
         assert!(
             seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "a SUPI-scoped subscription must not be notified about another subscriber"

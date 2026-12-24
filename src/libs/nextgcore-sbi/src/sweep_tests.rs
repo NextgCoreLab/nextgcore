@@ -539,6 +539,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         TIMER,
     ),
     (
+        "nextgcore-smfd/src/event_exposure.rs",
+        "spawn_sweeper",
+        1,
+        TIMER,
+    ),
+    (
         "nextgcore-smfd/src/main.rs",
         "await_release_in_flight_on",
         1,
@@ -591,12 +597,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "release_side_effect_permits",
         1,
         LOCAL,
-    ),
-    (
-        "nextgcore-smfd/src/main.rs",
-        "release_side_effects",
-        1,
-        PROCEDURE,
     ),
     (
         "nextgcore-smfd/src/main.rs",
