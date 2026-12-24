@@ -1057,3 +1057,62 @@ fn only_an_n1_mode_handover_notify_establishes_the_secure_exchange() {
     assert!(!notify_establishes_secure_exchange(false, true));
     assert!(!notify_establishes_secure_exchange(true, false));
 }
+
+/// #3201: the AUSF refuses the authentication. The 5GMM cause of the REGISTRATION REJECT is
+/// chosen from the `cause` of its ProblemDetails. The UE (home PLMN 999/70) visits 001/01.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_reject_has_the_cause_of_the_ausfs_refusal() {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    crate::context::amf_context_init(64, 1024, 4096);
+    for (n, status, cause, gmm_cause) in [
+        (60, 403, "AUTHENTICATION_REJECTED", 7),
+        (61, 403, "INVALID_HN_PUBLIC_KEY_IDENTIFIER", 90),
+        (62, 403, "INVALID_SCHEME_OUTPUT", 90),
+        (63, 501, "UNSUPPORTED_PROTECTION_SCHEME", 90),
+        (64, 403, "SERVING_NETWORK_NOT_AUTHORIZED", 73),
+        (65, 404, "USER_NOT_FOUND", 9),
+        (66, 403, "", 90),
+    ] {
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let ausf = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        ausf.start(move |_: SReq| async move {
+            let mut problem = serde_json::json!({ "status": status });
+            if !cause.is_empty() {
+                problem["cause"] = cause.into();
+            }
+            SResp::with_status(status).with_body(problem.to_string(), "application/problem+json")
+        })
+        .await
+        .expect("stand-in AUSF starts");
+        let _env = AusfEnvGuard::acquire(addr.port()).await;
+        let mut server = capturing_ngap_server().await;
+        let (id, ran) = (3_201_000 + u64::from(n), 3_201_000 + u32::from(n));
+        server.forced_amf_ue_ngap_id = Some(id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(ran, registration_request(n)))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        let reject = sent(&mut server)
+            .into_iter()
+            .find_map(|s| match s {
+                Sent::DownlinkNas { nas_pdu, .. } => Some(nas_pdu),
+                _ => None,
+            })
+            .expect("a NAS message");
+        assert_eq!(
+            reject[..4],
+            [
+                0x7E,
+                security_header::PLAIN_NAS_MESSAGE,
+                message_type::REGISTRATION_REJECT,
+                gmm_cause
+            ],
+            "{status} {cause}"
+        );
+        ausf.stop().await.ok();
+    }
+}

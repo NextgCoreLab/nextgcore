@@ -602,6 +602,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 24.501 §5.4.2.5). A UE that is authenticated again and rejects the SECURITY MODE COMMAND, does
   not answer it or loses its connection goes on with the context, the keys and the NAS COUNTs it had.
   Only what the request and the authentication wrote is taken back.
+- **amfd chooses the 5GMM cause of a REGISTRATION REJECT from the `cause` of the AUSF's, UDM's or PCF's
+  answer** (#3201). #7, after which a UE stays away until it is switched off, is sent only when the
+  subscriber is refused. A SUCI that cannot be decrypted, or a 403 without a known cause, gives #90, and
+  the UE tries again. A refused roaming gives #11, a serving network that is not authorized #73.
 - **amfd holds a 5G NAS security context in one record.** When a UE that registers on a new NG
   connection proves with a protected message that it is a UE amfd holds, its context moves there, with
   its sessions, policy associations and NAS COUNTs. Its old connection is released, and a handover in

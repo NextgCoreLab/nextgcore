@@ -7308,7 +7308,7 @@ impl NgapServer {
                          forbids one."
                     );
                 }
-                let cause = gmm_cause_from_sbi_error(&e);
+                let cause = gmm_cause_of_failed_authentication(&e, &state.amf_ue);
                 let reject = gmm_build::build_registration_reject(cause);
                 // The state is put back before the release, as in every sibling failure
                 // arm (#359), so that `forget_ue` -- reached through `reject_and_release`
@@ -27683,47 +27683,67 @@ pub(crate) fn algorithm_order_to_mask(order: &[u8], default_mask: u8) -> u8 {
     mask
 }
 
-/// Map an SBI error to a 5GMM reject cause (TS 24.501 Annex A; mirrors the
-/// Open5GS gmm_cause_from_sbi mapping — no blanket "unspecified")
+/// The 5GMM cause of the REGISTRATION REJECT after the AUSF, UDM or PCF request `err`.
 fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
     use crate::sbi_path::SbiError;
     match err {
-        SbiError::RequestFailed(msg) => {
-            if msg.contains("404") {
-                // Subscriber unknown
-                GmmCause::UeIdentityCannotBeDerivedByTheNetwork
-            } else if msg.contains("403") {
-                GmmCause::FiveGsServicesNotAllowed
-            } else if msg.contains("400") {
-                GmmCause::SemanticallyIncorrectMessage
-            } else {
-                // Peer unreachable / 5xx: the payload could not be forwarded
-                GmmCause::PayloadWasNotForwarded
-            }
-        }
-        // #1101: the SMF's status, mapped as the "returned status" text was.
-        SbiError::SmfRefused { status, .. } => match status {
-            404 => GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
-            403 => GmmCause::FiveGsServicesNotAllowed,
-            400 => GmmCause::SemanticallyIncorrectMessage,
-            _ => GmmCause::PayloadWasNotForwarded,
-        },
-        SbiError::Timeout | SbiError::GatewayTimeout => GmmCause::PayloadWasNotForwarded,
-        SbiError::NfInstanceNotFound | SbiError::ServiceNotFound(_) => {
-            GmmCause::PayloadWasNotForwarded
+        SbiError::PeerStatus { status, cause, .. } | SbiError::SmfRefused { status, cause, .. } => {
+            gmm_cause_from_refusal(*status, cause.as_deref())
         }
         SbiError::ResponseParseError(_) => GmmCause::SemanticallyIncorrectMessage,
         SbiError::InvalidState => GmmCause::MessageNotCompatibleWithTheProtocolState,
-        // #1329 review: the structured form of a "{what} returned status {status}"
-        // `RequestFailed`, mapped as that text was.
-        SbiError::PeerStatus { what, status, .. } => gmm_cause_from_sbi_error(
-            &SbiError::RequestFailed(format!("{what} returned status {status}")),
-        ),
-        // #1779 review M1: the peer refused this AMF's access token. That is the
-        // core's misconfiguration, not the UE's subscription, so it gets the cause
-        // the 401 it used to be got, never #7 (which has the UE treat its USIM as
-        // invalid for 5GS until switched off, TS 24.501 §5.5.1.2.5).
-        SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
+        // No answer, or no peer. #1779 review M1: and a refused access token, which is the
+        // core's misconfiguration, not the UE's subscription.
+        SbiError::RequestFailed(_)
+        | SbiError::Timeout
+        | SbiError::GatewayTimeout
+        | SbiError::NfInstanceNotFound
+        | SbiError::ServiceNotFound(_)
+        | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
+    }
+}
+
+/// The 5GMM cause for a peer's refusal with `status` and the ProblemDetails `cause`
+/// (TS 29.509 Table 6.1.7.3-1, TS 29.503 Tables 6.1.7.3-1 and 6.3.7.3-1), by what the UE
+/// does after it (TS 24.501 §5.5.1.2.5):
+/// - #7 only when the subscriber is refused: the USIM is invalid for 5GS until the UE is
+///   switched off;
+/// - #11 and #73 when this PLMN is refused: the UE looks for another one;
+/// - #9 when the subscriber is not found, and #90 for the rest, which is the network's
+///   fault: the SUCI cannot be decrypted, the AMF is not the registered one, or no cause
+///   is given. Neither is listed for an initial registration, so the UE tries again, 10 s
+///   apart (T3511) and after the fifth time only every 12 min (T3502, §5.5.1.2.7 d)).
+fn gmm_cause_from_refusal(status: u16, cause: Option<&str>) -> GmmCause {
+    match (status, cause) {
+        (
+            403,
+            Some(
+                "AUTHENTICATION_REJECTED"
+                | "UNKNOWN_5GS_SUBSCRIPTION"
+                | "NO_PS_SUBSCRIPTION"
+                | "ACCESS_NOT_ALLOWED"
+                | "RAT_NOT_ALLOWED",
+            ),
+        ) => GmmCause::FiveGsServicesNotAllowed,
+        (403, Some("ROAMING_NOT_ALLOWED")) => GmmCause::PlmnNotAllowed,
+        (403, Some("SERVING_NETWORK_NOT_AUTHORIZED")) => GmmCause::ServingNetworkNotAuthorized,
+        (404, _) => GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+        (400, _) => GmmCause::SemanticallyIncorrectMessage,
+        _ => GmmCause::PayloadWasNotForwarded,
+    }
+}
+
+/// [`gmm_cause_from_sbi_error`] for the AUSF's answer about `ue`. After #73 the UE does not
+/// use the PLMN any more. That is for a visited network. A home network that does not accept
+/// its own serving network name is set up wrongly, and the UE may try again.
+fn gmm_cause_of_failed_authentication(
+    err: &crate::sbi_path::SbiError,
+    ue: &crate::context::AmfUe,
+) -> GmmCause {
+    let visiting = ue.home_plmn_id != PlmnId::default() && ue.home_plmn_id != ue.nr_tai.plmn_id;
+    match gmm_cause_from_sbi_error(err) {
+        GmmCause::ServingNetworkNotAuthorized if !visiting => GmmCause::PayloadWasNotForwarded,
+        cause => cause,
     }
 }
 
@@ -29447,28 +29467,91 @@ mod tests {
         assert_eq!(recovered, raw_output);
     }
 
+    /// Each cause of TS 29.509 Table 6.1.7.3-1, and those of the UDM for a registration.
     #[test]
-    fn test_gmm_cause_from_sbi_error_mapping() {
+    fn the_5gmm_cause_follows_the_refusal() {
         use crate::sbi_path::SbiError;
-        // No "protocol error unspecified" blanket defaults
-        assert_eq!(
-            gmm_cause_from_sbi_error(&SbiError::RequestFailed("status 404".into())),
-            GmmCause::UeIdentityCannotBeDerivedByTheNetwork
-        );
-        assert_eq!(
-            gmm_cause_from_sbi_error(&SbiError::RequestFailed("status 403".into())),
-            GmmCause::FiveGsServicesNotAllowed
-        );
+        use GmmCause::*;
+        let refused = |status, cause: Option<&str>| SbiError::PeerStatus {
+            what: "AUSF".to_string(),
+            status,
+            cause: cause.map(str::to_string),
+            retry_after: None,
+        };
+        for (status, cause, expected) in [
+            (403, "AUTHENTICATION_REJECTED", FiveGsServicesNotAllowed),
+            (
+                403,
+                "INVALID_HN_PUBLIC_KEY_IDENTIFIER",
+                PayloadWasNotForwarded,
+            ),
+            (403, "INVALID_SCHEME_OUTPUT", PayloadWasNotForwarded),
+            (501, "UNSUPPORTED_PROTECTION_SCHEME", PayloadWasNotForwarded),
+            (404, "USER_NOT_FOUND", UeIdentityCannotBeDerivedByTheNetwork),
+            (
+                404,
+                "CONTEXT_NOT_FOUND",
+                UeIdentityCannotBeDerivedByTheNetwork,
+            ),
+            (500, "AV_GENERATION_PROBLEM", PayloadWasNotForwarded),
+            (504, "UPSTREAM_SERVER_ERROR", PayloadWasNotForwarded),
+            (504, "NETWORK_FAILURE", PayloadWasNotForwarded),
+            (403, "UNKNOWN_5GS_SUBSCRIPTION", FiveGsServicesNotAllowed),
+            (403, "NO_PS_SUBSCRIPTION", FiveGsServicesNotAllowed),
+            (403, "ACCESS_NOT_ALLOWED", FiveGsServicesNotAllowed),
+            (403, "RAT_NOT_ALLOWED", FiveGsServicesNotAllowed),
+            (403, "ROAMING_NOT_ALLOWED", PlmnNotAllowed),
+            (403, "INVALID_GUAMI", PayloadWasNotForwarded),
+            (403, "REAUTHENTICATION_REQUIRED", PayloadWasNotForwarded),
+            (403, "A_CAUSE_OF_A_LATER_RELEASE", PayloadWasNotForwarded),
+        ] {
+            assert_eq!(
+                gmm_cause_from_sbi_error(&refused(status, Some(cause))),
+                expected,
+                "{status} {cause}"
+            );
+        }
+        for (status, expected) in [
+            (400, SemanticallyIncorrectMessage),
+            (403, PayloadWasNotForwarded),
+            (404, UeIdentityCannotBeDerivedByTheNetwork),
+            (503, PayloadWasNotForwarded),
+        ] {
+            assert_eq!(gmm_cause_from_sbi_error(&refused(status, None)), expected);
+        }
+        // Numbers in the text of an error are not a status.
+        for text in ["connect to 192.0.2.1:4030 failed", "no answer after 404 ms"] {
+            assert_eq!(
+                gmm_cause_from_sbi_error(&SbiError::RequestFailed(text.to_string())),
+                PayloadWasNotForwarded
+            );
+        }
         assert_eq!(
             gmm_cause_from_sbi_error(&SbiError::GatewayTimeout),
-            GmmCause::PayloadWasNotForwarded
+            PayloadWasNotForwarded
         );
+
+        // #73 is for a UE known to be visiting.
+        let not_authorized = refused(403, Some("SERVING_NETWORK_NOT_AUTHORIZED"));
+        let mut ue = crate::context::AmfUe::new(1, 1);
+        ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        for (home, expected) in [
+            (PlmnId::default(), PayloadWasNotForwarded),
+            (PlmnId::new("001", "01"), PayloadWasNotForwarded),
+            (PlmnId::new("999", "70"), ServingNetworkNotAuthorized),
+        ] {
+            ue.home_plmn_id = home;
+            assert_eq!(
+                gmm_cause_of_failed_authentication(&not_authorized, &ue),
+                expected
+            );
+        }
     }
 
     /// #1779 review M1: a UDM whose OAuth2 gate refuses the AMF's token for scope
     /// (a 403 since #1766) must not turn into Registration Reject #7, which has the
     /// UE treat its USIM as invalid for 5GS until switched off (TS 24.501
-    /// §5.5.1.2.5). The UDM's own 403 still does. Drives the real SDM am-data call
+    /// §5.5.1.2.5). The UDM's own refusal of the subscriber still does. Drives the real SDM am-data call
     /// against a stub UDM, then the mapping the registration path applies to its
     /// error (ngap_path.rs, the am-data arm of the Registration Reject).
     #[tokio::test]
@@ -29491,7 +29574,7 @@ mod tests {
                         )
                 } else {
                     forbidden.with_body(
-                        r#"{"status":403,"cause":"ROAMING_NOT_ALLOWED"}"#,
+                        r#"{"status":403,"cause":"UNKNOWN_5GS_SUBSCRIPTION"}"#,
                         "application/problem+json",
                     )
                 }
@@ -29514,7 +29597,7 @@ mod tests {
                 gmm_cause_from_sbi_error(&err),
                 GmmCause::PayloadWasNotForwarded
             );
-            // Control: the UDM's own 403 is still #7.
+            // Control: the UDM's refusal of the subscriber is still #7.
             let err = crate::sbi_path::call_udm_sdm_get_am_data("127.0.0.1", port, "imsi-barred")
                 .await
                 .expect_err("refused");
@@ -50740,6 +50823,7 @@ mod tests {
             &crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
                 status: 504,
+                cause: None,
                 retry_after: None,
             }
         ));
@@ -50747,6 +50831,7 @@ mod tests {
             &crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
                 status: 404,
+                cause: None,
                 retry_after: None,
             }
         ));
