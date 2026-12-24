@@ -1948,6 +1948,29 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
     }
 
+    /// Every SenE stops reporting while an object is inside the area, 11.6 m from
+    /// its east edge at 1 m/s: senfd loses it after 5 s, and does not carry it
+    /// over the edge on its last velocity to report a LEAVING nobody sensed.
+    #[tokio::test]
+    async fn an_object_nobody_senses_any_more_never_leaves_the_area() {
+        let now = Arc::new(AtomicI64::new(0));
+        let t0 = NOW_MS as f64 / 1000.0;
+        let mover = move |t: f64| [60.0 + (t - t0), 10.0, 30.0];
+        let t = crate::tracking::tests::tracked(&now, NOW_MS, &[&mover]);
+        let (n, got) = nsenf_at(now.clone());
+        let n = n.with_sensing(t.clone(), ORIGIN);
+        create(&n, &s_e(), None);
+        for ms in (0..30_000).step_by(50) {
+            now.store(NOW_MS + ms, Ordering::SeqCst);
+            t.tick();
+            n.tick();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let got = got.lock().unwrap().clone();
+        let kinds: Vec<String> = events_in(&got).into_iter().map(|e| e.1).collect();
+        assert_eq!(kinds, ["OBJECT_ENTERING_AREA"], "{got:?}");
+    }
+
     #[tokio::test]
     async fn a_condition_reports_only_its_own_kind_469() {
         let now = Arc::new(AtomicI64::new(0));

@@ -1,12 +1,13 @@
 //! #1848: the real `nextgcore-seppd` binary refuses to start under the
-//! production SBI profile with a lab flag that weakens N32.
+//! production SBI profile with a lab flag that weakens N32, or with a peer SEPP
+//! whose PLMN IDs are not configured, or configured twice.
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Run seppd with `flag` under `profile`; `Some(stderr)` if it exited within
+/// Run seppd with `flags` under `profile`; `Some(stderr)` if it exited within
 /// the deadline, `None` if it was still running (it started).
-fn run(flag: &str, profile: &str) -> Option<(bool, String)> {
+fn run(flags: &[&str], profile: &str) -> Option<(bool, String)> {
     let port = nextgcore_sbi::test_support::free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nextgcore-seppd"))
         .args([
@@ -16,8 +17,8 @@ fn run(flag: &str, profile: &str) -> Option<(bool, String)> {
             "127.0.0.1",
             "--sbi-port",
             &port.to_string(),
-            flag,
         ])
+        .args(flags)
         .env("NEXTGCORE_SBI_PROFILE", profile)
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .stdout(Stdio::null())
@@ -45,7 +46,7 @@ fn run(flag: &str, profile: &str) -> Option<(bool, String)> {
 #[test]
 fn production_seppd_refuses_to_start_with_a_lab_flag_1848() {
     for flag in ["--n32-allow-insecure-no-mtls", "--allow-insecure-no-tls"] {
-        let (ok, stderr) = run(flag, "production")
+        let (ok, stderr) = run(&[flag], "production")
             .unwrap_or_else(|| panic!("{flag}: seppd started under production"));
         assert!(!ok, "{flag}: a non-zero exit");
         assert!(
@@ -61,12 +62,52 @@ fn production_seppd_refuses_to_start_with_a_lab_flag_1848() {
 /// seppd keeps running under production and this fails.
 #[test]
 fn production_seppd_refuses_to_start_with_a_cleartext_peer_1848() {
-    let flag = "--peer-sepp=sepp.peer.example=http://127.0.0.1:1";
+    let flags = [
+        "--peer-sepp=sepp.peer.example=http://127.0.0.1:1",
+        "--peer-plmn=sepp.peer.example=001:01",
+    ];
     let (ok, stderr) =
-        run(flag, "production").unwrap_or_else(|| panic!("seppd started with an http peer"));
+        run(&flags, "production").unwrap_or_else(|| panic!("seppd started with an http peer"));
     assert!(!ok, "a non-zero exit");
     assert!(
         stderr.contains("is not https"),
         "the refusal names it: {stderr}"
     );
+}
+
+/// TS 33.501 §5.9.3.2: every dialled peer needs its PLMN IDs, and one message
+/// names all that have none.
+#[test]
+fn production_seppd_refuses_to_start_with_peers_without_plmns() {
+    let flags = [
+        "--peer-sepp=sepp.a.example=https://127.0.0.1:1",
+        "--peer-sepp=sepp.b.example=https://127.0.0.1:1",
+        "--peer-sepp=sepp.c.example=https://127.0.0.1:1",
+        "--peer-plmn=sepp.b.example=001:01",
+    ];
+    let (ok, stderr) =
+        run(&flags, "production").unwrap_or_else(|| panic!("seppd started with peers a and c"));
+    assert!(!ok, "a non-zero exit");
+    assert!(
+        stderr.contains("sepp.a.example, sepp.c.example.") && stderr.contains("--peer-plmn"),
+        "the refusal names both: {stderr}"
+    );
+}
+
+/// TS 33.501 §13.1.2: a PLMN ID belongs to one peer SEPP, in every profile.
+#[test]
+fn seppd_refuses_to_start_with_one_plmn_for_two_peers() {
+    let flags = [
+        "--peer-plmn=sepp.a.example=001:01",
+        "--peer-plmn=sepp.b.example=001:01",
+    ];
+    for profile in ["production", "dev"] {
+        let (ok, stderr) =
+            run(&flags, profile).unwrap_or_else(|| panic!("{profile}: seppd started"));
+        assert!(!ok, "{profile}: a non-zero exit");
+        assert!(
+            stderr.contains("to both [sepp.a.example] and [sepp.b.example]"),
+            "{profile}: the refusal names both: {stderr}"
+        );
+    }
 }

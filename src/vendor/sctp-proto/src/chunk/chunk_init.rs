@@ -131,7 +131,7 @@ impl Chunk for ChunkInit {
 
         if !(header.typ == CT_INIT || header.typ == CT_INIT_ACK) {
             return Err(Error::ErrChunkTypeNotTypeInit);
-        } else if raw.len() < CHUNK_HEADER_SIZE + INIT_CHUNK_MIN_LENGTH {
+        } else if header.value_length() < INIT_CHUNK_MIN_LENGTH {
             return Err(Error::ErrChunkValueNotLongEnough);
         }
 
@@ -142,7 +142,8 @@ impl Chunk for ChunkInit {
             return Err(Error::ErrChunkTypeInitFlagZero);
         }
 
-        let reader = &mut raw.slice(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + header.value_length());
+        let value = chunk_value(raw, &header, INIT_CHUNK_MIN_LENGTH)?;
+        let reader = &mut value.clone();
 
         let initiate_tag = reader.get_u32();
         let advertised_receiver_window_credit = reader.get_u32();
@@ -151,10 +152,10 @@ impl Chunk for ChunkInit {
         let initial_tsn = reader.get_u32();
 
         let mut params = vec![];
-        let mut offset = CHUNK_HEADER_SIZE + INIT_CHUNK_MIN_LENGTH;
-        let mut remaining = raw.len() as isize - offset as isize;
+        let mut offset = INIT_CHUNK_MIN_LENGTH;
+        let mut remaining = value.len() as isize - offset as isize;
         while remaining > INIT_OPTIONAL_VAR_HEADER_LENGTH as isize {
-            let p = build_param(&raw.slice(offset..CHUNK_HEADER_SIZE + header.value_length()))?;
+            let p = build_param(&value.slice(offset..))?;
             let p_len = PARAM_HEADER_LENGTH + p.value_length();
             let len_plus_padding = p_len + get_padding_size(p_len);
             params.push(p);

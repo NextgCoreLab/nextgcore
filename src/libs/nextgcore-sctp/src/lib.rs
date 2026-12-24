@@ -55,7 +55,9 @@ pub mod ootb;
 pub mod server;
 
 #[cfg(feature = "sctp-proto")]
-pub use server::{RecvOutcome, SctpServer, SctpServerConfig, ServerError, ServerEvent};
+pub use server::{
+    FailureDetection, RecvOutcome, SctpServer, SctpServerConfig, ServerError, ServerEvent,
+};
 
 // QUIC transport option (B13.3 - 6G forward-looking)
 pub mod quic;

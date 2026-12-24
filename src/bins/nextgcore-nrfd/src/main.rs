@@ -8,7 +8,9 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nextgcore_nrfd::nnrf_handler::{canonical_nf_instance_id, same_nf_instance_id};
+use nextgcore_nrfd::nnrf_handler::{
+    canonical_nf_instance_id, same_nf_instance_id, ConsumerInstance,
+};
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
@@ -4443,6 +4445,7 @@ fn authorize_access_token(
         producers,
         requester_plmns,
         requester_snssais,
+        true,
     )
 }
 
@@ -4480,6 +4483,7 @@ fn authorize_access_token_for(
     acceptors: &[NfProfile],
     requester_plmns: &[serde_json::Value],
     requester_snssais: &[serde_json::Value],
+    instance_proven: bool,
 ) -> Result<Vec<String>, (&'static str, String)> {
     // (1) The asserted nfType must match the registered consumer profile.
     if !req_nf_type.eq_ignore_ascii_case(&consumer.nf_type) {
@@ -4506,6 +4510,13 @@ fn authorize_access_token_for(
         ));
     }
 
+    // nextgsim#485: a grant to one instance needs proof of that instance.
+    let instance = if instance_proven {
+        ConsumerInstance::Proven(&consumer.nf_instance_id)
+    } else {
+        ConsumerInstance::Claimed(&consumer.nf_instance_id)
+    };
+
     // (nrfd-04) Restrict to producers serving the requester's PLMN/slice set.
     let eligible: Vec<&NfProfile> = producers
         .iter()
@@ -4521,7 +4532,7 @@ fn authorize_access_token_for(
         // consumers the producer's allowedOperationsPerNf* name.
         let decisions: Vec<(bool, bool)> = eligible
             .iter()
-            .map(|p| p.authorizes_scope(&consumer.nf_type, &consumer.nf_instance_id, service))
+            .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
             .collect();
         let offered = decisions.iter().any(|(o, _)| *o);
         let permitted = if service.contains(':') {
@@ -4537,9 +4548,7 @@ fn authorize_access_token_for(
             decisions.iter().any(|(_, perm)| *perm)
                 && acceptors
                     .iter()
-                    .map(|p| {
-                        p.authorizes_scope(&consumer.nf_type, &consumer.nf_instance_id, service)
-                    })
+                    .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
                     .filter(|(o, _)| *o)
                     .all(|(_, perm)| perm)
         } else {
@@ -5719,6 +5728,35 @@ fn verify_transport_binding(
     Ok(())
 }
 
+/// Whether the certificate of `request`'s connection is an SCP's own, so that a
+/// `nfInstanceId` it does not name can still be shown by a CCA.
+///
+/// In indirect communication the SCP sends the token request for the consumer and
+/// relays the consumer's CCA (TS 33.501 §13.3.8.1, §13.4.1.3.2); the connection
+/// then shows the SCP. That holds only for a certificate this NRF verified itself
+/// whose NFTypes contain `SCP` (TS 33.310 §6.1.3c.3), and only when this NRF
+/// verifies CCA signatures: otherwise nothing would show the consumer.
+fn relayed_by_scp(policy: &NrfPolicy, request: &SbiRequest, cca: &str) -> bool {
+    !cca.is_empty()
+        && policy.cca_verify_signature
+        && direct_certificate(request, policy)
+        && request
+            .peer_cert_nf_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("SCP"))
+}
+
+/// Whether a CCA carries a numeric `exp` (mandatory, TS 33.501 §13.3.8.2).
+fn cca_has_expiry(cca: &str) -> bool {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    cca.split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|claims| claims["exp"].is_u64())
+}
+
 /// The result of authenticating a token requester (issue #64 gaps 1+2).
 ///
 /// `identity` is `Some` only when UNFORGEABLE evidence proved the requester is
@@ -5748,7 +5786,10 @@ impl ClientAuthentication {
 /// 1. A certificate identity is taken only from a trusted terminator (see
 ///    [`extract_transport_client_nf_instance_id`]) and, when present, MUST bind
 ///    to the request `nfInstanceId` — a mismatch is rejected regardless of the
-///    policy flags, since a forged binding is never acceptable.
+///    policy flags, since a forged binding is never acceptable. The one
+///    exception is an SCP's own certificate with a CCA this NRF verifies
+///    ([`relayed_by_scp`]): the identity is then the CCA's alone, which must have
+///    an `exp`, and it is not a transport identity.
 /// 2. A present CCA is always claim-checked ([`verify_cca_binding`]). Its
 ///    signature is then verified against the key [`resolve_cca_verifying_key`]
 ///    resolves — the key certified by its `x5c` chain when it carries one
@@ -5769,11 +5810,25 @@ fn authenticate_token_client(
     let mut auth = ClientAuthentication::default();
 
     if let Some(cert_id) = extract_transport_client_nf_instance_id(request, policy) {
-        verify_transport_binding(&cert_id, nf_instance_id)?;
-        // The registry's spelling (#1633): the token subject is then the same
-        // whatever case the certificate and the request used.
-        auth.identity = Some(canonical_nf_instance_id(&cert_id));
-        auth.via_transport = true;
+        match verify_transport_binding(&cert_id, nf_instance_id) {
+            Ok(()) => {
+                // The registry's spelling (#1633): the token subject is then the
+                // same whatever case the certificate and the request used.
+                auth.identity = Some(canonical_nf_instance_id(&cert_id));
+                auth.via_transport = true;
+            }
+            // The CCA is verified below and is all that shows the consumer.
+            Err(_) if relayed_by_scp(policy, request, cca) => {
+                if !cca_has_expiry(cca) {
+                    return Err((
+                        "invalid_client",
+                        "Client Credentials Assertion relayed by an SCP has no expiration time"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(refused) => return Err(refused),
+        }
     }
 
     if !cca.is_empty() {
@@ -6437,6 +6492,7 @@ fn grant_access_token(
         &acceptors,
         &req.requester_plmns,
         &req.requester_snssais,
+        authentication.is_authenticated(),
     )?;
     let scope = granted_scopes.join(" ");
 
@@ -7519,6 +7575,7 @@ mod tests {
             &token_acceptors(&all, "UDR", None),
             &[],
             &slice,
+            true,
         )
         .expect("the service scope is granted");
         assert_eq!(
@@ -7567,6 +7624,7 @@ mod tests {
             &acceptors,
             &[],
             &[],
+            true,
         )
         .unwrap();
         assert_eq!(granted, vec!["nudr-dr".to_string()]);
@@ -7581,6 +7639,7 @@ mod tests {
             &pinned,
             &[],
             &[],
+            true,
         )
         .unwrap();
         assert_eq!(granted, requested);
@@ -7676,6 +7735,245 @@ mod tests {
             !grant(udr(true, modify), AUTH_SUBS_READ),
             "overridden: the type map no longer grants this instance"
         );
+    }
+
+    /// nextgsim#485: who may have the token when the consumer's instance ID is only
+    /// claimed (`require_client_auth: false`), over every combination of
+    /// `allowedNfTypes`, the type map, the instance map and the override. The
+    /// instance map never grants, and an overriding entry never falls back to the
+    /// type map.
+    #[test]
+    fn a_claimed_instance_id_gets_nothing_from_the_instance_map_485() {
+        let consumer = auth_consumer("AF");
+        let id = consumer.nf_instance_id.clone();
+        // An AF-only service that withholds AFs registers a type map with no entry:
+        // that denies, and is not the same as no map.
+        let empty = serde_json::json!({
+            "serviceInstanceId": "s0", "serviceName": "svc", "allowedNfTypes": ["AF"],
+            "allowedOperationsPerNfType": {}
+        });
+        let empty = [auth_producer("NWDAF", serde_json::json!([empty]), None)];
+        for is_proven in [true, false] {
+            let answer = authorize_access_token_for(
+                &consumer,
+                "AF",
+                "NWDAF",
+                &["svc".to_string()],
+                &empty,
+                &empty,
+                &[],
+                &[],
+                is_proven,
+            );
+            let code = answer.map_err(|(code, _)| code);
+            assert_eq!(code, Err("unauthorized_client"), "proven {is_proven}");
+        }
+        // allowedNfTypes, type map lists AF, instance map lists the ID (None: no
+        // map), overrides -> granted to a proven ID, to a claimed one.
+        let (af, other) = (Some("AF"), Some("PCF"));
+        let cases = [
+            // No map: allowedNfTypes alone decides, proven or not.
+            (None, None, None, false, true, true),
+            (af, None, None, false, true, true),
+            (other, None, None, false, false, false),
+            // The type map alone: the same for both.
+            (af, Some(true), None, false, true, true),
+            (af, Some(false), None, false, false, false),
+            (other, Some(true), None, false, false, false),
+            // The instance map alone.
+            (None, None, Some(true), false, true, false),
+            (af, None, Some(true), false, true, false),
+            (af, None, Some(false), false, false, false),
+            (other, None, Some(true), false, false, false),
+            (af, None, Some(true), true, true, false),
+            // Both maps, either grants.
+            (af, Some(false), Some(true), false, true, false),
+            (af, Some(true), Some(true), false, true, true),
+            (af, Some(true), Some(false), false, true, true),
+            (other, Some(true), Some(true), false, false, false),
+            // Both maps, the instance's entry overrides.
+            (af, Some(false), Some(true), true, true, false),
+            (af, Some(true), Some(true), true, true, false),
+            (af, Some(true), Some(false), true, false, false),
+        ];
+        for (n, (types, by_type, by_instance, overrides, proven, claimed)) in
+            cases.into_iter().enumerate()
+        {
+            let ops = |listed: bool| if listed { vec!["svc"] } else { vec![] };
+            let mut service = serde_json::json!({"serviceInstanceId": "s0", "serviceName": "svc"});
+            if let Some(t) = types {
+                service["allowedNfTypes"] = serde_json::json!([t]);
+            }
+            if let Some(listed) = by_type {
+                service["allowedOperationsPerNfType"] =
+                    serde_json::json!({"PCF": ["svc"], "AF": ops(listed)});
+            }
+            if let Some(listed) = by_instance {
+                service["allowedOperationsPerNfInstance"] =
+                    serde_json::json!({id.clone(): ops(listed)});
+                service["allowedOperationsPerNfInstanceOverrides"] = serde_json::json!(overrides);
+            }
+            let producer = [auth_producer("NWDAF", serde_json::json!([service]), None)];
+            for (is_proven, expected) in [(true, proven), (false, claimed)] {
+                let answer = authorize_access_token_for(
+                    &consumer,
+                    "AF",
+                    "NWDAF",
+                    &["svc".to_string()],
+                    &producer,
+                    &producer,
+                    &[],
+                    &[],
+                    is_proven,
+                );
+                match answer {
+                    Ok(_) => assert!(expected, "case {n}, proven {is_proven}: granted"),
+                    Err((code, _)) => {
+                        assert!(!expected, "case {n}, proven {is_proven}: refused");
+                        assert_eq!(code, "unauthorized_client", "case {n}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// nextgsim#485, at the endpoint. The producer grants instance A and no type.
+    /// A gets its token by proving its ID. B cannot get it by naming A: signing
+    /// with its own key, or presenting its own certificate, is refused; and with
+    /// `require_client_auth` off, where naming A is enough to be served, the
+    /// instance grant is refused. The log line of each refusal says which it was.
+    #[test]
+    fn an_instance_grant_needs_the_instance_s_own_proof_485() {
+        let a = uuid::Uuid::new_v4().to_string();
+        let b = uuid::Uuid::new_v4().to_string();
+        let producer = uuid::Uuid::new_v4().to_string();
+        let af = |id: &str| serde_json::json!({"nfInstanceId": id, "nfType": "AF", "nfStatus": "REGISTERED"});
+        let nwdaf = serde_json::json!({
+            "nfInstanceId": producer, "nfType": "NWDAF", "nfStatus": "REGISTERED",
+            "nfServices": [{
+                "serviceInstanceId": "s0", "serviceName": "svc-485", "allowedNfTypes": ["AF"],
+                "allowedOperationsPerNfType": {"PCF": ["svc-485"]},
+                "allowedOperationsPerNfInstance": {a.clone(): ["svc-485"]},
+            }]
+        });
+        for profile in [af(&a), af(&b), nwdaf] {
+            nf_manager()
+                .register(NfProfile::from_json(&profile).unwrap())
+                .unwrap();
+        }
+        let (key_a, key_b) = (
+            nextgcore_sbi::oauth::generate_es256_key(),
+            nextgcore_sbi::oauth::generate_es256_key(),
+        );
+        let mut policy = NrfPolicy::default();
+        policy
+            .cca_trusted_keys
+            .insert(a.clone(), *key_a.verifying_key());
+        policy
+            .cca_trusted_keys
+            .insert(b.clone(), *key_b.verifying_key());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cca = |key, id: &str| nextgcore_sbi::oauth::mint_cca(key, id, "NRF", now, 60, &[]);
+        let ask = |id: &str, cca: Option<String>, cert: Option<&str>| {
+            let mut body = serde_json::json!({
+                "grant_type": "client_credentials", "nfInstanceId": id, "nfType": "AF",
+                "targetNfInstanceId": producer, "scope": "svc-485",
+            });
+            if let Some(cca) = cca {
+                body["cca"] = serde_json::json!(cca);
+            }
+            let mut r = SbiRequest::post("/nnrf-oauth2/v1/access-token");
+            r.http.set_content(body.to_string());
+            r.peer_cert_nf_instance_id = cert.map(str::to_string);
+            r
+        };
+        let opted_out = NrfPolicy {
+            require_client_auth: false,
+            ..policy.clone()
+        };
+        for (what, policy, request, expected, proof) in [
+            ("A", &policy, ask(&a, Some(cca(&key_a, &a)), None), None, ""),
+            ("A, certificate", &policy, ask(&a, None, Some(&a)), None, ""),
+            (
+                "B as itself",
+                &policy,
+                ask(&b, Some(cca(&key_b, &b)), None),
+                Some("unauthorized_client"),
+                "verified by its client credentials assertion",
+            ),
+            (
+                "B claims A, own key",
+                &policy,
+                ask(&a, Some(cca(&key_b, &a)), None),
+                Some("invalid_client"),
+                "claimed, not verified",
+            ),
+            (
+                "B claims A, own assertion",
+                &policy,
+                ask(&a, Some(cca(&key_b, &b)), None),
+                Some("invalid_client"),
+                "claimed, not verified",
+            ),
+            (
+                "B claims A, own certificate",
+                &policy,
+                ask(&a, None, Some(&b)),
+                Some("invalid_client"),
+                "claimed, not verified",
+            ),
+            (
+                "B claims A, no proof asked",
+                &opted_out,
+                ask(&a, None, None),
+                Some("unauthorized_client"),
+                "claimed, not verified",
+            ),
+            (
+                "A proves itself, no proof asked",
+                &opted_out,
+                ask(&a, Some(cca(&key_a, &a)), None),
+                None,
+                "",
+            ),
+        ] {
+            let (response, line) = answer_access_token_request(
+                &request,
+                policy,
+                &TokenRefusalLog::default(),
+                Instant::now(),
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                body["error"].as_str(),
+                expected,
+                "{what}: {}",
+                response.status
+            );
+            assert_eq!(
+                response.status,
+                if expected.is_none() { 200 } else { 400 },
+                "{what}"
+            );
+            // The refusal line calls an ID proven only when the decision did.
+            let id = if what == "B as itself" { &b } else { &a };
+            let start = expected.map(|error| {
+                format!("Access token refused ({error}): nfInstanceId \"{id}\" ({proof});")
+            });
+            match (start, line) {
+                (Some(start), Some(line)) => {
+                    assert!(line.starts_with(&start), "{what}: {line}");
+                }
+                (start, line) => assert_eq!(start, line, "{what}"),
+            }
+        }
+        for id in [&a, &b, &producer] {
+            nf_manager().deregister(id).ok();
+        }
     }
 
     #[test]
@@ -13748,7 +14046,7 @@ mod registrant_binding_tests_1611 {
     /// A CA and an NRF server leaf, plus a client leaf with the given URI SAN and
     /// RFC 9310 NFTypes, written as PEM files. Returns (ca, server cert, server
     /// key, client cert, client key) paths.
-    fn pki(
+    pub(super) fn pki(
         tag: &str,
         client_uri: Option<&str>,
         nf_types: Option<&[&str]>,
@@ -17858,5 +18156,206 @@ mod token_refusal_log_tests_2620 {
             .collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(leaks.iter().all(|w| w.records().is_empty()));
+    }
+}
+
+/// A token request that an SCP sends for a consumer, with the consumer's CCA, over
+/// the SCP's own client certificate (TS 33.501 §13.4.1.3.2).
+#[cfg(test)]
+mod relayed_token_request_tests {
+    use super::*;
+    use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
+    use nextgcore_sbi::oauth::{generate_es256_key, mint_cca};
+    use serde_json::json;
+
+    const SCP: &str = "5c000000-0000-4000-8000-000000000001";
+    const AMF: &str = "5c000000-0000-4000-8000-000000000002";
+    const SMF: &str = "5c000000-0000-4000-8000-000000000003";
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// The real token endpoint, with `policy`, behind a mutual TLS listener, and a
+    /// client that presents a certificate naming `id` and `nf_types`.
+    async fn token_endpoint(
+        tag: &str,
+        policy: NrfPolicy,
+        id: &str,
+        nf_types: &[&str],
+    ) -> (SbiServer, SbiClient) {
+        let (ca, server_cert, server_key, client_cert, client_key) =
+            super::registrant_binding_tests_1611::pki(
+                tag,
+                Some(&format!("urn:uuid:{id}")),
+                Some(nf_types),
+            );
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let mut cfg = NextgcoreSbiServerConfig::new(addr).with_tls(server_key, server_cert);
+        cfg.verify_client = true;
+        cfg.verify_client_cacert = Some(ca.clone());
+        let server = SbiServer::on_listener(cfg, listener);
+        let policy = Arc::new(policy);
+        server
+            .start(move |request: SbiRequest| {
+                let policy = policy.clone();
+                async move { handle_access_token_request_with_policy(&request, &policy).await }
+            })
+            .await
+            .expect("NRF starts");
+        let mut client = SbiClientConfig::new("localhost", addr.port()).with_https();
+        client.ca_cert = Some(ca);
+        client.client_cert = Some(client_cert);
+        client.client_key = Some(client_key);
+        (server, SbiClient::new(client))
+    }
+
+    /// Ask for a token for the consumer `id`: its subject, or the error.
+    async fn ask(client: &SbiClient, id: &str, cca: Option<&str>) -> Result<String, String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let mut body = json!({
+            "grant_type": "client_credentials", "nfInstanceId": id, "nfType": "AMF",
+            "targetNfType": "NRF", "scope": "nnrf-disc",
+        });
+        if let Some(cca) = cca {
+            body["cca"] = json!(cca);
+        }
+        let request =
+            SbiRequest::post("/oauth2/token").with_body(body.to_string(), "application/json");
+        let response = client.send_request(request).await.expect("an answer");
+        let answer: serde_json::Value = response.json_body().expect("json");
+        match response.status {
+            200 => {
+                let token = answer["access_token"].as_str().expect("token");
+                let claims = URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).expect("payload"))
+                    .expect("base64url");
+                let claims: serde_json::Value = serde_json::from_slice(&claims).expect("json");
+                Ok(claims["sub"].as_str().expect("sub").to_string())
+            }
+            400 => Err(answer["error"].as_str().unwrap_or_default().to_string()),
+            other => panic!("unexpected status {other}: {answer}"),
+        }
+    }
+
+    fn register(id: &str) {
+        let profile = json!({
+            "nfInstanceId": id, "nfType": "AMF", "nfStatus": "REGISTERED",
+            "ipv4Addresses": ["10.92.0.1"],
+        });
+        nf_manager()
+            .register(NfProfile::from_json(&profile).expect("profile"))
+            .expect("stored");
+    }
+
+    /// The consumer's CCA, verified by the NRF, gets the consumer's token over an
+    /// SCP's connection, and nothing less does.
+    #[tokio::test]
+    async fn an_scp_relays_a_token_request_with_a_verified_cca() {
+        register(AMF);
+        let key = generate_es256_key();
+        let trusted = std::collections::HashMap::from([
+            (AMF.to_string(), *key.verifying_key()),
+            (SMF.to_string(), *key.verifying_key()),
+        ]);
+        let policy = NrfPolicy {
+            cca_trusted_keys: trusted,
+            ..NrfPolicy::default()
+        };
+        let good = mint_cca(&key, AMF, "NRF", now(), 300, &[]);
+        let refused = Err("invalid_client".to_string());
+
+        let (server, scp) = token_endpoint("relay-scp", policy.clone(), SCP, &["SCP"]).await;
+        assert_eq!(ask(&scp, AMF, Some(&good)).await, Ok(AMF.to_string()));
+        let no_exp = {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine;
+            use p256::ecdsa::signature::Signer;
+            let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256"}"#);
+            let claims = json!({"sub": AMF, "iss": AMF, "aud": "NRF", "iat": now()});
+            let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+            let signature: p256::ecdsa::Signature = key.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        };
+        for (why, cca) in [
+            ("no CCA", None),
+            (
+                "another NF's CCA",
+                Some(mint_cca(&key, SMF, "NRF", now(), 300, &[])),
+            ),
+            (
+                "expired",
+                Some(mint_cca(&key, AMF, "NRF", now() - 600, 300, &[])),
+            ),
+            ("no expiry", Some(no_exp)),
+            (
+                "signed with a key the NRF does not trust",
+                Some(mint_cca(&generate_es256_key(), AMF, "NRF", now(), 300, &[])),
+            ),
+        ] {
+            assert_eq!(ask(&scp, AMF, cca.as_deref()).await, refused, "{why}");
+        }
+        server.stop().await.expect("stop");
+
+        // Not verified by the NRF, or not enough for its policy.
+        for (tag, policy) in [
+            (
+                "relay-unverified",
+                NrfPolicy {
+                    cca_verify_signature: false,
+                    require_client_auth: false,
+                    ..policy.clone()
+                },
+            ),
+            (
+                "relay-cert-binding",
+                NrfPolicy {
+                    require_client_cert_binding: true,
+                    ..policy.clone()
+                },
+            ),
+        ] {
+            let (server, scp) = token_endpoint(tag, policy, SCP, &["SCP"]).await;
+            assert_eq!(ask(&scp, AMF, Some(&good)).await, refused, "{tag}");
+            server.stop().await.expect("stop");
+        }
+
+        // Any other NF speaks only for itself, whatever CCA it holds.
+        let (server, smf) = token_endpoint("relay-smf", policy, SMF, &["SMF"]).await;
+        assert_eq!(ask(&smf, AMF, Some(&good)).await, refused, "an SMF");
+        server.stop().await.expect("stop");
+    }
+
+    /// A certificate that a trusted SCP forwards names the consumer: a CCA of
+    /// another NF does not override it, though the SCP's own type is `SCP`.
+    #[test]
+    fn a_forwarded_certificate_is_not_overridden_by_a_cca() {
+        let key = generate_es256_key();
+        let policy = NrfPolicy {
+            trust_forwarded_client_cert: true,
+            trusted_xfcc_terminators: vec![TEST_TERMINATOR.to_string()],
+            cca_trusted_keys: std::collections::HashMap::from([
+                (AMF.to_string(), *key.verifying_key()),
+                (SMF.to_string(), *key.verifying_key()),
+            ]),
+            ..NrfPolicy::default()
+        };
+        let mut request = SbiRequest::post("/oauth2/token");
+        from_test_terminator(&mut request);
+        request.peer_cert_nf_types = vec!["SCP".into()];
+        request
+            .http
+            .set_header(XFCC_HEADER, test_xfcc(SMF, &["SMF"]));
+        let auth = |id: &str| {
+            let cca = mint_cca(&key, id, "NRF", now(), 300, &[]);
+            authenticate_token_client(&policy, &request, id, &cca, now())
+        };
+        assert_eq!(auth(AMF).unwrap_err().0, "invalid_client");
+        let own = auth(SMF).expect("the forwarded certificate's own NF");
+        assert!(own.via_transport);
     }
 }

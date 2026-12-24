@@ -1,0 +1,47 @@
+# ue3 of D445A's ue-members.yaml, as the UE that moves (nextgsim#481): its own
+# config file and fl-config.sh. nextgsim_ue::rrc::task is
+# at info: "Handover successful" is its line.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue-3
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      initContainers:
+        # D445A's wait, for both gNBs. Named first: the order here is the order kept.
+        - name: wait-gnb
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              for h in gnb gnb-east; do
+                i=0
+                until nslookup "$h.nextg-system.svc.cluster.local" >/dev/null 2>&1; do
+                  i=$((i+1))
+                  [ "$i" -ge 60 ] && { echo "[wait-gnb] FATAL: $h DNS never resolved"; exit 1; }
+                  sleep 2
+                done
+              done
+              sleep 3
+        - name: d445a-fl-config
+          command: ["sh", "/d445d/fl-config.sh", "/tmp/config-template/ue.yaml"]
+          volumeMounts:
+            - name: config
+              mountPath: /tmp/config-template/ue.yaml
+              subPath: ue-3.yaml
+              readOnly: true
+            - name: d445d-ue-fl
+              mountPath: /d445d
+              readOnly: true
+      containers:
+        - name: ue
+          env:
+            - name: RUST_LOG
+              value: info,nr_ue=warn,nextgsim_ue::rrc=warn,nextgsim_ue::rrc::measurement=info,nextgsim_ue::rrc::task=info
+      volumes:
+        - name: d445d-ue-fl
+          configMap:
+            name: d445d-ue-fl

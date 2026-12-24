@@ -1301,6 +1301,12 @@ pub struct PcfApp {
     pub id: u64,
     pub app_session_id: String,
     pub notif_uri: Option<String>,
+    /// nextgsim#798: the `afAppId` the AF named (TS 29.514
+    /// `AppSessionContextReqData`), kept with the durable state so that a restarted
+    /// pcfd knows which app sessions hold the geofence cap.
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub af_app_id: Option<String>,
     /// Parent session ID
     pub sess_id: u64,
     /// The AF's `EventsSubscReqData` for this app session, as received
@@ -1343,6 +1349,8 @@ impl PcfApp {
             id,
             app_session_id: Uuid::new_v4().to_string(),
             notif_uri: None,
+            #[cfg(feature = "demo-d442f-geofence-policy")]
+            af_app_id: None,
             sess_id,
             events_subsc: None,
             pa_features: 0,
@@ -2905,7 +2913,7 @@ impl PcfContext {
             // The ONLY `None` this function may return: the session was not there.
             let sess = sess_list.remove(&id)?;
             // nextgsim#465: a released session's override cap goes with it.
-            #[cfg(feature = "demo-d441a-congestion-loop")]
+            #[cfg(feature = "ambr-override")]
             crate::ambr_override::forget(&sess.sm_policy_id);
             sm_policy_id_hash.remove(&sess.sm_policy_id);
             if sess.ipv4addr != 0 {
@@ -3240,6 +3248,16 @@ impl PcfContext {
     pub fn app_find_by_id(&self, id: u64) -> Option<PcfApp> {
         let app_list = read_through_poison(&self.app_list);
         app_list.get(&id).cloned()
+    }
+
+    /// The app sessions bound to the PDU session `sess_id` (nextgsim#798).
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    pub fn apps_of_sess(&self, sess_id: u64) -> Vec<PcfApp> {
+        read_through_poison(&self.app_list)
+            .values()
+            .filter(|a| a.sess_id == sess_id)
+            .cloned()
+            .collect()
     }
 
     pub fn app_find_by_app_session_id(&self, app_session_id: &str) -> Option<PcfApp> {

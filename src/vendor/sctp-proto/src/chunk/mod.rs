@@ -42,6 +42,28 @@ pub(crate) trait Chunk: fmt::Display + fmt::Debug {
     }
 }
 
+/// The value of the chunk at the start of `raw`, without the chunks that follow it. An
+/// error when it is shorter than `min`, the fixed part its parser reads. nextgcore patch.
+pub(crate) fn chunk_value(raw: &Bytes, header: &ChunkHeader, min: usize) -> Result<Bytes> {
+    let end = CHUNK_HEADER_SIZE + header.value_length();
+    if raw.len() < end || header.value_length() < min {
+        return Err(Error::ErrChunkTooShort);
+    }
+    Ok(raw.slice(CHUNK_HEADER_SIZE..end))
+}
+
+/// The error causes in the value of an ABORT or ERROR chunk.
+pub(crate) fn error_causes(value: &Bytes) -> Result<Vec<ErrorCause>> {
+    let mut causes = vec![];
+    let mut offset = 0;
+    while offset + ERROR_CAUSE_HEADER_LENGTH <= value.len() {
+        let cause = ErrorCause::unmarshal(&value.slice(offset..))?;
+        offset += cause.length();
+        causes.push(cause);
+    }
+    Ok(causes)
+}
+
 /// ErrorCauseCode is a cause code that appears in either a ERROR or ABORT chunk
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub struct ErrorCauseCode(pub(crate) u16);
@@ -146,6 +168,9 @@ impl ErrorCause {
             return Err(Error::ErrErrorCauseTooSmall);
         }
 
+        if buf.len() < len as usize {
+            return Err(Error::ErrErrorCauseTooSmall);
+        }
         let value_length = len as usize - ERROR_CAUSE_HEADER_LENGTH;
         let raw = buf.slice(ERROR_CAUSE_HEADER_LENGTH..ERROR_CAUSE_HEADER_LENGTH + value_length);
 

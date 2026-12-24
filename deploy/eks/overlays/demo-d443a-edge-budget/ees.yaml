@@ -40,6 +40,18 @@ data:
         server:
           - address: 0.0.0.0
             port: 7777
+      # Which consumer may register which EAS, and where (docs-book: ees.md). The EASes'
+      # nfInstanceIds and N6 addresses are fixed, so the list is set under `dev` too.
+      eas_policy:
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a1
+          eas_ids: [eas-local]
+          addresses: [10.60.0.11]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a2
+          eas_ids: [eas-regional]
+          addresses: [10.60.0.12]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a3
+          eas_ids: [eas-cloud]
+          addresses: [10.60.0.13]
       edge_budget:
         smf_uri: http://smf.nextg-system.svc.cluster.local:7777
         deadline_ms: 15

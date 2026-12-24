@@ -9,6 +9,7 @@
 //! - `scp.sbi.server[0].address` / `.port` — the SBI listen/advertised endpoint
 //! - `scp.sbi.client.nrf[0].uri` — the NRF for Model D delegated discovery
 //! - `scp.sbi.tls.enabled` / `.cert` / `.key` — SBI TLS
+//! - `scp.sbi.oauth2.cca_trust_anchors` — CAs to verify consumers' assertions with
 //! - `scp.fqdn` — the SCP identity used for `Via` / loop detection
 //! - `scp.nf_instance_id` — the SCP's `nfInstanceId` for delegated OAuth2
 //! - `scp.connect_timeout` / `scp.request_timeout` — upstream timeouts (seconds)
@@ -47,12 +48,21 @@ pub struct SbiTlsYaml {
     pub key: Option<String>,
 }
 
+/// The `scp.sbi.oauth2` block.
+#[derive(Debug, Default, Deserialize)]
+pub struct SbiOauth2Yaml {
+    /// PEM file with the CAs that issue the NFs' certificates for signing Client
+    /// Credentials Assertions, as `nrf.sbi.oauth2.cca_trust_anchors` on the NRF.
+    pub cca_trust_anchors: Option<String>,
+}
+
 /// The `scp.sbi` block.
 #[derive(Debug, Default, Deserialize)]
 pub struct SbiYaml {
     pub server: Option<Vec<SbiServerYaml>>,
     pub client: Option<SbiClientYaml>,
     pub tls: Option<SbiTlsYaml>,
+    pub oauth2: Option<SbiOauth2Yaml>,
 }
 
 /// The `scp` block. New optional keys (`fqdn`, `nf_instance_id`, the timeouts,
@@ -116,6 +126,17 @@ impl ScpYaml {
     /// The first configured SBI server port, if any.
     pub fn sbi_port(&self) -> Option<u16> {
         self.section().sbi.as_ref()?.server.as_ref()?.first()?.port
+    }
+
+    /// The configured CCA trust anchor file, if any.
+    pub fn cca_trust_anchors(&self) -> Option<&str> {
+        self.section()
+            .sbi
+            .as_ref()?
+            .oauth2
+            .as_ref()?
+            .cca_trust_anchors
+            .as_deref()
     }
 
     /// The first configured NRF URI, if any.

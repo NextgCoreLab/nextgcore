@@ -1,0 +1,17 @@
+Revert arm 798-no-cap-on-create (nextgsim#798): pcfd stores the geofence app session and
+logs it, but sets no cap, so entering the no-fly area changes nothing.
+  DEMO_VARIANT=revert-cap DEMO_MODE=restrict scenario.sh, on a pcf image built with this
+  patch; the scorer's `cap` check must fail (--expect-fail cap).
+diff --git a/src/bins/nextgcore-pcfd/src/geofence_policy.rs b/src/bins/nextgcore-pcfd/src/geofence_policy.rs
+--- a/src/bins/nextgcore-pcfd/src/geofence_policy.rs
++++ b/src/bins/nextgcore-pcfd/src/geofence_policy.rs
+@@ -278,7 +278,8 @@ pub fn on_app_created(app: &PcfApp) -> bool {
+     let Some(sess) = session(app.sess_id) else {
+         return false;
+     };
+-    let settled = settle(&a, &sess);
++    // 798-no-cap-on-create revert: the app session never becomes a cap.
++    let settled = Settled::Uncapped;
+     nextgcore_demo::demo_log!(
+         info,
+         DEMO_KEY,

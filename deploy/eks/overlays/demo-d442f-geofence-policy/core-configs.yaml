@@ -1,0 +1,44 @@
+# D442F's pcf.yaml (nextgsim#798). A ConfigMap value is one string, so it is
+# replaced whole: keep it in step with k8s/manifests/configmap.yaml.
+#
+# deploy/check_overlay_config_copies.py (CI) holds the copy to the base, but
+# for the path declared here (#2453):
+# base-diff: pcf.yaml pcf.geofence_policy
+#
+# pcf.geofence_policy: an app session with this afAppId (TS 29.514) caps its PDU
+# session's Session-AMBR. Read only with the demo block, which toggles.yaml has
+# the demo post-render add. The subscribed Session-AMBR is 1 Gbps
+# (k8s/manifests/mongodb-init.yaml) and scenario.sh sends 4 Mbps, so 1 Mbps polices.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgcore-configs
+  namespace: nextg-demo
+data:
+  pcf.yaml: |
+    db_uri: mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore
+    logger:
+      file:
+        path: /var/log/nextgcore/pcf.log
+      level: info
+    global:
+      max:
+        ue: 1024
+        peer: 64
+    pcf:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+        client:
+          nrf:
+            - uri: https://nrf.nextg-system.svc.cluster.local:7777
+      # #1639: as in the base: a policy create is refused when the NRF does not
+      # answer and no UDR is known.
+      policy:
+        udr_required: true
+      geofence_policy:
+        af_app_id: d442f-no-fly
+        ambr_cap:
+          uplink: 1 Mbps
+          downlink: 1 Mbps
