@@ -1,0 +1,33 @@
+# verify-n32: two SEPPs over N32 in TLS mode, checked on running pods: what crosses, and
+# what the receiving SEPP refuses. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-n32                      every case
+#   VERIFY_CASE=redirect k8s/demo-check.sh verify-n32    one of them (cases.txt)
+#
+#   sepp.yaml          the home SEPP (PLMN 999-70) with two home NFs beside it, the
+#                      visited SEPP (001-01), and n32-peer, a pod with curl and the
+#                      certificates that the scenario sends its requests with
+#   pki.sh             one CA per PLMN and the certificates, made for each run
+#   target.sh          the second home NF, for what a stock NRF does not do: it answers
+#                      307 or 308, and it logs the hash of the body that it got
+#   cases.txt          the requests, and what must be seen
+#   seen.py            what was seen, in the columns of cases.txt
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The three pods are at 0 replicas until scenario.sh has made their certificates, so the
+# base e2e runs on the base core. Both SEPPs run the stock image under the `production`
+# SBI profile. ClusterIP only, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - sepp.yaml
+configMapGenerator:
+  - name: verify-n32-target
+    files:
+      - target.sh
+generatorOptions:
+  disableNameSuffixHash: true
