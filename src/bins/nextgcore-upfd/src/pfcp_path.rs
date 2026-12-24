@@ -3043,6 +3043,22 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2756: a rule with an IE this UP function does not apply refuses the
+        // establishment, naming the rule (TS 29.244 §6.3.2.3).
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+            log::warn!(
+                "Session Establishment from {src_addr}: {rule:?} carries {ie}, which this UP \
+                 function does not apply; refused"
+            );
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
         // #2394: a Create PDR whose SDF filter this UP function cannot apply refuses
         // the establishment with "Rule creation/modification Failure" and its PDR
         // ID, before anything is allocated: "discard all the received rules and not
@@ -3892,6 +3908,16 @@ impl PfcpServer {
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+
+        // #2756: a rule with an IE this UP function does not apply refuses the
+        // modification, which then changes nothing (TS 29.244 §6.3.3.3).
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+            log::warn!(
+                "Session Modification for SEID {upf_seid:#x}: {rule:?} carries {ie}, which this \
+                 UP function does not apply; refused"
+            );
+            note_first_rule_failure(&mut failure, rule);
+        }
 
         // The DL tunnel this session forwards on is whatever the LAST Outer Header
         // Creation on the message names, from a Create or an Update alike. Creates
@@ -18052,6 +18078,156 @@ mod tests {
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// The rule IE body `rule` with the IE `extra` added, inside its grouped IE
+    /// `inner` if one is named (which is added when `rule` has none).
+    fn with_ie_2756(rule: &[u8], inner: Option<u16>, extra: u16) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        let mut done = false;
+        for ie in ParsedIe::parse_all(rule) {
+            let mut value = ie.value.clone();
+            if inner == Some(ie.ie_type) {
+                let mut e = crate::n4_build::PfcpMessageBuilder::new();
+                e.add_tlv(extra, &[1, 2, 3, 4]);
+                value.extend_from_slice(&e.build());
+                done = true;
+            }
+            b.add_tlv(ie.ie_type, &value);
+        }
+        if !done {
+            let mut e = crate::n4_build::PfcpMessageBuilder::new();
+            e.add_tlv(extra, &[1, 2, 3, 4]);
+            match inner {
+                Some(inner) => b.add_tlv(inner, &e.build()),
+                None => b.add_tlv(extra, &[1, 2, 3, 4]),
+            };
+        }
+        b.build()
+    }
+
+    /// **#2756.** Each IE of a Create PDR, FAR or URR that this UP function does
+    /// not apply refuses the establishment with cause 73 naming the rule (TS
+    /// 29.244 §6.3.2.3), and creates nothing. Before, it was passed over: a PDR
+    /// with an Application ID matched all traffic, and the CP function was told
+    /// the rule is applied.
+    #[tokio::test]
+    async fn an_establishment_with_an_unapplied_ie_is_refused_2756() {
+        use crate::n4_build::FailedRule;
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let rules = |bad: Option<(u16, Option<u16>, u16)>| -> Vec<(u16, Vec<u8>)> {
+            let ue = with_ue_2424(sdf_pdr_2392(0x24, 50, 1, &[], 1), ue_of_teid(0x2756));
+            [
+                (pfcp_ie::CREATE_PDR, ue),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+            .into_iter()
+            .map(|(t, body)| match bad {
+                Some((rule, inner, extra)) if rule == t => (t, with_ie_2756(&body, inner, extra)),
+                _ => (t, body),
+            })
+            .collect()
+        };
+        let mut seq = 20;
+        for (create, _, inner, extra, name) in crate::unapplied_ie::refused_for_test() {
+            seq += 1;
+            let failed = match create {
+                pfcp_ie::CREATE_PDR => FailedRule::Pdr(0x24),
+                pfcp_ie::CREATE_FAR => FailedRule::Far(1),
+                _ => FailedRule::Urr(1),
+            };
+            let resp = establish_2394(
+                &smf,
+                addr,
+                seq,
+                0x2756_0000 + u64::from(seq),
+                &rules(Some((create, inner.map(|i| i.0), extra))),
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(failed.encode_value())
+                ),
+                "{name} in IE {create}"
+            );
+            assert_eq!(server.sessions.read().await.len(), 1, "{name}: no session");
+            assert!(rx.try_recv().is_err(), "{name}: nothing for the data plane");
+        }
+        // RAT Type (275) in the PDR is not applied either, but changes no packet.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            seq + 1,
+            0x2756_1000,
+            &rules(Some((pfcp_ie::CREATE_PDR, None, 275))),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2756.** The same for a modification, creating or updating the rule: it
+    /// is refused and changes nothing (TS 29.244 §6.3.3.3).
+    #[tokio::test]
+    async fn a_modification_with_an_unapplied_ie_changes_nothing_2756() {
+        use crate::n4_build::FailedRule;
+        let (server, smf, addr, mut rx, _dp, upf_seid) = established_session().await;
+        let mut held_pdr = crate::n4_build::PfcpMessageBuilder::new();
+        held_pdr.add_pdr_id(1);
+        let held_pdr = held_pdr.build();
+        let mut seq = 20;
+        for (create, update, inner, extra, name) in crate::unapplied_ie::refused_for_test() {
+            let (new, held, new_id, held_id) = match create {
+                pfcp_ie::CREATE_PDR => (
+                    sdf_pdr_2392(0x25, 50, 1, &[], 1),
+                    held_pdr.clone(),
+                    FailedRule::Pdr(0x25),
+                    FailedRule::Pdr(1),
+                ),
+                pfcp_ie::CREATE_FAR => (
+                    far_body(0x25, 0x02),
+                    far_body(1, 0x02),
+                    FailedRule::Far(0x25),
+                    FailedRule::Far(1),
+                ),
+                _ => (
+                    urr_body(0x25, Some(1_000_000), None, None),
+                    urr_body(1, Some(1_000_000), None, None),
+                    FailedRule::Urr(0x25),
+                    FailedRule::Urr(1),
+                ),
+            };
+            for (rule, body, inner, failed) in [
+                (create, new, inner.map(|i| i.0), new_id),
+                (update, held, inner.map(|i| i.1), held_id),
+            ] {
+                seq += 1;
+                let ies = [(rule, with_ie_2756(&body, inner, extra))];
+                let resp = modify_2392(&smf, addr, upf_seid, seq, &ies).await;
+                // Deactivate Predefined Rules, Update Duplicating Parameters and the
+                // like belong to one of the two only; both are refused alike.
+                assert_eq!(
+                    (response_cause(&resp), failed_rule_id(&resp)),
+                    (
+                        PfcpCause::RuleCreationModificationFailure as u8,
+                        Some(failed.encode_value())
+                    ),
+                    "{name} in IE {rule}"
+                );
+                assert!(rx.try_recv().is_err(), "{name}: nothing for the data plane");
+            }
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x25), "{name}: PDR not created");
+            assert!(!rules.far_ids.contains(&0x25), "{name}: FAR not created");
+            assert!(!rules.urr_ids.contains(&0x25), "{name}: URR not created");
+        }
     }
 
     /// **#2394.** A modification creating, or updating with a new PDI, a PDR whose

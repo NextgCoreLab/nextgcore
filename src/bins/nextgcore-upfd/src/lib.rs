@@ -62,6 +62,7 @@ pub mod session_metrics;
 pub mod timer;
 pub mod transport_delay;
 pub mod tsn_bridge;
+mod unapplied_ie;
 pub mod upf_sm;
 
 #[cfg(test)]
