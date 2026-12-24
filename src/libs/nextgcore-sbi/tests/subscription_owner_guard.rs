@@ -80,11 +80,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the Allow-header table for sdm-subscriptions, not a route",
     ),
     (
-        "nextgcore-udmd",
-        r#"send_not_implemented("sdm-subscriptions PATCH"#,
-        "answers 501 and changes nothing",
-    ),
-    (
         "nextgcore-eesd",
         "No UE location subscription exists",
         "answers 404: no UE location subscription can be created",
