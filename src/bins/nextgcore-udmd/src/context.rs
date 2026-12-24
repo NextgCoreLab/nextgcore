@@ -907,6 +907,31 @@ pub fn parse_suci(suci: &str) -> Option<ParsedSuci> {
     })
 }
 
+/// Why a SUCI gives no SUPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuciError {
+    /// Not a SUCI, or of a SUPI type this UDM does not serve.
+    Malformed,
+    /// Its protection scheme is not supported, or not allowed here.
+    Scheme,
+    /// This UDM has no key of its identifier for its protection scheme.
+    KeyIdentifier,
+    /// Its scheme output cannot be decrypted with the key.
+    SchemeOutput,
+}
+
+impl SuciError {
+    /// #3201: the status and the cause for it (TS 29.503 Table 6.3.7.3-1).
+    pub fn problem(self) -> (u16, &'static str) {
+        match self {
+            Self::Malformed => (403, "AUTHENTICATION_REJECTED"),
+            Self::Scheme => (501, "UNSUPPORTED_PROTECTION_SCHEME"),
+            Self::KeyIdentifier => (403, "INVALID_HN_PUBLIC_KEY_IDENTIFIER"),
+            Self::SchemeOutput => (403, "INVALID_SCHEME_OUTPUT"),
+        }
+    }
+}
+
 /// Strict hex decode: rejects odd length and non-hex characters.
 fn hex_str_to_bytes(hex: &str) -> Option<Vec<u8>> {
     nextgcore_core::conv::hex_decode(hex)
@@ -1377,111 +1402,67 @@ impl UdmContext {
     /// - Profile A (1): ECIES X25519 deconcealment with the provisioned key.
     /// - Profile B (2): ECIES P-256 deconcealment with the provisioned key.
     /// - `imsi-...` strings pass through unchanged.
-    pub fn deconceal_suci(&self, suci_or_supi: &str) -> Option<String> {
+    pub fn deconceal_suci(&self, suci_or_supi: &str) -> Result<String, SuciError> {
         // imsi-prefix passthrough always allowed (not a concealed SUCI)
         if suci_or_supi.starts_with("imsi-") {
-            return Some(suci_or_supi.to_string());
+            return Ok(suci_or_supi.to_string());
         }
-        // Null scheme: gate behind allow_null_scheme (udmd-11).
-        if suci_or_supi.starts_with("suci-") {
-            if let Some(parsed) = parse_suci(suci_or_supi) {
-                if parsed.protection_scheme == PROTECTION_SCHEME_NULL {
-                    if !self.allow_null_scheme.load(Ordering::SeqCst) {
-                        log::warn!(
-                            "[{suci_or_supi}] Null-scheme SUCI rejected (allow_null_scheme=false)"
-                        );
-                        return None;
-                    }
-                    // Validate routing indicator: 1–4 decimal digits (TS 23.003 §2.2B).
-                    // Parts: suci-<type>-<mcc>-<mnc>-<routingInd>-<scheme>-<keyId>-<output>
-                    let parts: Vec<&str> = suci_or_supi.split('-').collect();
-                    if parts.len() == 8 {
-                        let ri = parts[4];
-                        if !ri.is_empty()
-                            && ri != "0000"
-                            && !(!ri.is_empty()
-                                && ri.len() <= 4
-                                && ri.bytes().all(|b| b.is_ascii_digit()))
-                        {
-                            log::warn!("[{suci_or_supi}] Invalid routing indicator '{ri}'");
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-        // Null scheme / imsi passthrough require no key material
-        if let Some(supi) = supi_from_suci(suci_or_supi) {
-            return Some(supi);
-        }
-        if !suci_or_supi.starts_with("suci-") {
-            return None;
-        }
-
-        let parsed = parse_suci(suci_or_supi)?;
+        let parsed = parse_suci(suci_or_supi).ok_or(SuciError::Malformed)?;
         if parsed.supi_type != 0 {
-            log::warn!(
-                "[{suci_or_supi}] Unsupported SUPI type {}",
-                parsed.supi_type
-            );
-            return None;
+            log::warn!("SUCI of SUPI type {}: not supported", parsed.supi_type);
+            return Err(SuciError::Malformed);
         }
+        let profile = match parsed.protection_scheme {
+            PROTECTION_SCHEME_NULL => return self.null_scheme_supi(suci_or_supi),
+            PROTECTION_SCHEME_PROFILE_A => nextgcore_crypt::ecies::suci_deconceal_profile_a,
+            PROTECTION_SCHEME_PROFILE_B => nextgcore_crypt::ecies::suci_deconceal_profile_b,
+            other => {
+                log::warn!("SUCI with protection scheme {other}: not supported");
+                return Err(SuciError::Scheme);
+            }
+        };
 
         // Copy the key out of the map; do not hold the guard across crypto calls
-        let hnet_key = {
-            let keys = self.hnet_keys.read().ok()?;
-            keys.get(&parsed.key_id).cloned()
-        };
-        let hnet_key = match hnet_key {
-            Some(k) => k,
-            None => {
-                log::error!(
-                    "[{suci_or_supi}] No home network key for key id {}",
-                    parsed.key_id
-                );
-                return None;
-            }
-        };
-        if hnet_key.scheme != parsed.protection_scheme {
-            log::error!(
-                "[{suci_or_supi}] Key id {} is scheme {} but SUCI uses scheme {}",
-                parsed.key_id,
-                hnet_key.scheme,
-                parsed.protection_scheme
-            );
-            return None;
-        }
-
-        let scheme_output = hex_str_to_bytes(&parsed.scheme_output)?;
-
-        let plaintext = match parsed.protection_scheme {
-            PROTECTION_SCHEME_PROFILE_A => {
-                let priv_key: [u8; 32] = hnet_key.key.as_slice().try_into().ok()?;
-                nextgcore_crypt::ecies::suci_deconceal_profile_a(&priv_key, &scheme_output)
-                    .map_err(|e| {
-                        log::error!("[{suci_or_supi}] Profile A deconcealment failed: {e}");
-                    })
-                    .ok()?
-            }
-            PROTECTION_SCHEME_PROFILE_B => {
-                let priv_key: [u8; 32] = hnet_key.key.as_slice().try_into().ok()?;
-                nextgcore_crypt::ecies::suci_deconceal_profile_b(&priv_key, &scheme_output)
-                    .map_err(|e| {
-                        log::error!("[{suci_or_supi}] Profile B deconcealment failed: {e}");
-                    })
-                    .ok()?
-            }
-            other => {
-                log::error!("[{suci_or_supi}] Unsupported protection scheme {other}");
-                return None;
-            }
+        let key_id = parsed.key_id;
+        let hnet_key = self
+            .hnet_keys
+            .read()
+            .ok()
+            .and_then(|keys| keys.get(&key_id).cloned())
+            .filter(|key| key.scheme == parsed.protection_scheme)
+            .and_then(|key| <[u8; 32]>::try_from(key.key).ok());
+        let Some(hnet_key) = hnet_key else {
+            let scheme = parsed.protection_scheme;
+            log::warn!("no home network key {key_id} for protection scheme {scheme}");
+            return Err(SuciError::KeyIdentifier);
         };
 
+        let scheme_output =
+            hex_str_to_bytes(&parsed.scheme_output).ok_or(SuciError::SchemeOutput)?;
+        let plaintext = profile(&hnet_key, &scheme_output).map_err(|e| {
+            log::warn!("SUCI not de-concealed with home network key {key_id}: {e}");
+            SuciError::SchemeOutput
+        })?;
         let msin = msin_bcd_to_digits(&plaintext);
         if msin.is_empty() {
-            return None;
+            return Err(SuciError::SchemeOutput);
         }
-        Some(format!("imsi-{}{}{}", parsed.mcc, parsed.mnc, msin))
+        Ok(format!("imsi-{}{}{}", parsed.mcc, parsed.mnc, msin))
+    }
+
+    /// The SUPI of a SUCI with the null scheme, if that is allowed (udmd-11).
+    fn null_scheme_supi(&self, suci: &str) -> Result<String, SuciError> {
+        if !self.allow_null_scheme.load(Ordering::SeqCst) {
+            log::warn!("Null-scheme SUCI rejected (allow_null_scheme=false)");
+            return Err(SuciError::Scheme);
+        }
+        // The routing indicator: 1 to 4 decimal digits (TS 23.003 §2.2B), or left out.
+        let routing_indicator = suci.split('-').nth(4).unwrap_or_default();
+        if routing_indicator.len() > 4 || !routing_indicator.bytes().all(|b| b.is_ascii_digit()) {
+            log::warn!("SUCI with an invalid routing indicator");
+            return Err(SuciError::Malformed);
+        }
+        supi_from_suci(suci).ok_or(SuciError::SchemeOutput)
     }
 
     /// The context for `suci` (a SUCI or a SUPI), added when there is none.
@@ -1490,6 +1471,7 @@ impl UdmContext {
         // hnet key map; never hold one map guard while locking another).
         let supi = self
             .deconceal_suci(suci)
+            .ok()
             .or_else(|| (!suci.starts_with("suci-")).then(|| suci.to_string()));
         self.ue_add_known(suci, supi)
     }
@@ -2469,7 +2451,7 @@ mod tests {
         // Default: allow_null_scheme=true → null-scheme accepted
         assert!(
             ctx.deconceal_suci("suci-0-001-01-0000-0-0-0000000001")
-                .is_some(),
+                .is_ok(),
             "null scheme must be accepted when allow_null_scheme=true (default)"
         );
 
@@ -2477,14 +2459,14 @@ mod tests {
         ctx.set_allow_null_scheme(false);
         assert!(
             ctx.deconceal_suci("suci-0-001-01-0000-0-0-0000000001")
-                .is_none(),
+                .is_err(),
             "null scheme must be rejected when allow_null_scheme=false"
         );
 
         // Profile A/B unaffected by the flag (require key material, fail with no key)
         assert!(
             ctx.deconceal_suci("suci-0-001-01-0000-1-1-deadbeef")
-                .is_none(),
+                .is_err(),
             "Profile A without key must still be rejected (no key provisioned)"
         );
 
@@ -2492,7 +2474,7 @@ mod tests {
         ctx.set_allow_null_scheme(true);
         assert!(
             ctx.deconceal_suci("suci-0-001-01-0000-0-0-0000000001")
-                .is_some(),
+                .is_ok(),
             "null scheme must be accepted after re-enabling"
         );
 
@@ -2500,7 +2482,7 @@ mod tests {
         ctx.set_allow_null_scheme(false);
         assert_eq!(
             ctx.deconceal_suci("imsi-001010000000001"),
-            Some("imsi-001010000000001".to_string()),
+            Ok("imsi-001010000000001".to_string()),
             "imsi passthrough unaffected by allow_null_scheme"
         );
     }
@@ -2523,9 +2505,7 @@ mod tests {
         );
 
         // Non-digit scheme output is rejected for the null scheme
-        assert!(ctx
-            .deconceal_suci("suci-0-001-01-0000-0-0-00abc1")
-            .is_none());
+        assert!(ctx.deconceal_suci("suci-0-001-01-0000-0-0-00abc1").is_err());
     }
 
     /// Encode digits as TBCD (swapped nibbles, 0xF filler) like the UE side.
@@ -2600,11 +2580,11 @@ mod tests {
         ctx.init(100, 200);
 
         // No key provisioned for key id 7
-        assert!(ctx.deconceal_suci("suci-0-001-01-0000-1-7-00").is_none());
+        assert!(ctx.deconceal_suci("suci-0-001-01-0000-1-7-00").is_err());
 
         // Scheme mismatch: key 1 is Profile A but SUCI claims Profile B
         ctx.hnet_key_add(1, PROTECTION_SCHEME_PROFILE_A, vec![0x42u8; 32]);
-        assert!(ctx.deconceal_suci("suci-0-001-01-0000-2-1-00").is_none());
+        assert!(ctx.deconceal_suci("suci-0-001-01-0000-2-1-00").is_err());
 
         // Tampered ciphertext: MAC verification must fail
         let hn_priv = [0x42u8; 32];
@@ -2620,6 +2600,45 @@ mod tests {
         let hex: String = scheme_output.iter().map(|b| format!("{b:02x}")).collect();
         assert!(ctx
             .deconceal_suci(&format!("suci-0-001-01-0000-1-1-{hex}"))
-            .is_none());
+            .is_err());
+    }
+
+    /// #3201, TS 29.503 Table 6.3.7.3-1: each way a SUCI gives no SUPI has its cause.
+    #[test]
+    fn a_suci_that_gives_no_supi_has_its_cause_3201() {
+        let mut ctx = UdmContext::new();
+        ctx.init(100, 200);
+        let conceal = |private_key: [u8; 32]| {
+            let public_key = nextgcore_crypt::ecies::x25519_public_key(&private_key);
+            let (key, text, tag) =
+                nextgcore_crypt::ecies::ecies_profile_a_encrypt(&public_key, &msin_to_bcd("01"))
+                    .unwrap();
+            let output = [&key[..], &text[..], &tag[..]].concat();
+            output
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        ctx.hnet_key_add(1, PROTECTION_SCHEME_PROFILE_A, vec![0x42; 32]);
+        ctx.set_allow_null_scheme(false);
+        let (good, other_key) = (conceal([0x42; 32]), conceal([0x43; 32]));
+        let rejected = (403, "AUTHENTICATION_REJECTED");
+        let scheme = (501, "UNSUPPORTED_PROTECTION_SCHEME");
+        let key_id = (403, "INVALID_HN_PUBLIC_KEY_IDENTIFIER");
+        let output = (403, "INVALID_SCHEME_OUTPUT");
+        for (suci, expected) in [
+            (format!("suci-0-001-01-0000-1-1-{good}"), None),
+            (format!("suci-0-001-01-0000-1-1-{other_key}"), Some(output)),
+            ("suci-0-001-01-0000-1-1-xyz".to_string(), Some(output)),
+            (format!("suci-0-001-01-0000-1-7-{good}"), Some(key_id)),
+            (format!("suci-0-001-01-0000-2-1-{good}"), Some(key_id)),
+            (format!("suci-0-001-01-0000-3-1-{good}"), Some(scheme)),
+            ("suci-0-001-01-0000-0-0-01".to_string(), Some(scheme)),
+            (format!("suci-1-001-01-0000-1-1-{good}"), Some(rejected)),
+            ("suci-0-001".to_string(), Some(rejected)),
+        ] {
+            let cause = ctx.deconceal_suci(&suci).err().map(SuciError::problem);
+            assert_eq!(cause, expected, "{suci}");
+        }
     }
 }

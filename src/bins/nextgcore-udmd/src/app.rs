@@ -3849,14 +3849,11 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         context.deconceal_suci(supi_or_suci)
     };
     let supi = match supi {
-        Some(s) => s,
-        None => {
-            log::error!("[{supi_or_suci}] SUCI deconcealment failed");
-            return send_problem(
-                403,
-                "AUTHENTICATION_REJECTED",
-                "SUCI deconcealment failed (unknown key id, scheme, or MAC failure)",
-            );
+        Ok(s) => s,
+        // #3201: only a UE that is refused itself is AUTHENTICATION_REJECTED.
+        Err(why) => {
+            let (status, cause) = why.problem();
+            return send_problem(status, cause, "the SUCI gives no SUPI");
         }
     };
     if supi != supi_or_suci {
