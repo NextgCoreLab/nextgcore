@@ -493,6 +493,60 @@ pub async fn reset_after_receipt() -> (SocketAddr, std::sync::Arc<std::sync::ato
     (addr, received)
 }
 
+/// A cleartext HTTP/2 peer that answers every request with status `status` and the
+/// first bytes `sent` of a JSON body, and then goes quiet without ending the body
+/// (#2910). Returns its address and the number of requests it has received.
+pub async fn stalling_peer(
+    status: u16,
+    sent: &'static [u8],
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
+    struct Stalled(Option<bytes::Bytes>);
+    impl hyper::body::Body for Stalled {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.take().filter(|b| !b.is_empty()) {
+                Some(b) => Poll::Ready(Some(Ok(hyper::body::Frame::data(b)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let (listener, addr) = bound_listener().into_parts();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+    let count = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count = count.clone();
+            let service =
+                hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        hyper::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(Stalled(Some(bytes::Bytes::from_static(sent))))
+                    }
+                });
+            tokio::spawn(async move {
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -344,6 +344,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
+  client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
+  an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
+  least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
+  the NRF suspended the NF.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

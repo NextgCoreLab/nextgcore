@@ -1817,8 +1817,12 @@ impl SbiClient {
             },
         };
 
-        // Convert to SbiResponse
-        self.convert_response(response).await
+        // Convert to SbiResponse. #2910: the body has what is left of the same
+        // deadline. Giving up drops the body, which resets the stream, and
+        // `send_once` then drops the pooled connection, as for a late answer.
+        tokio::time::timeout_at(deadline, self.convert_response(response))
+            .await
+            .map_err(|_| SbiError::Timeout)?
     }
 
     /// Convert hyper response to SbiResponse
@@ -2291,6 +2295,30 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+
+    /// #2910: `request_timeout` covers the body too. A peer that sends the
+    /// headers and then nothing, or half a body, gives `Timeout` in time, with and
+    /// without a size limit, and the pooled connection is not used again.
+    #[tokio::test]
+    async fn a_stalled_response_body_times_out() {
+        for sent in [&b""[..], &b"{\"a\":"[..]] {
+            for limit in [None, Some(1024)] {
+                let (addr, seen) = crate::test_support::stalling_peer(200, sent).await;
+                let mut config = SbiClientConfig::new("127.0.0.1", addr.port())
+                    .with_request_timeout(Duration::from_millis(300))
+                    .with_pool_size(1);
+                config.max_response_body = limit;
+                let client = SbiClient::new(config);
+                let answer =
+                    tokio::time::timeout(Duration::from_secs(20), client.get("/nx-test/v1/x"))
+                        .await
+                        .expect("the request ends by itself");
+                assert!(matches!(answer, Err(SbiError::Timeout)), "{answer:?}");
+                assert_eq!(seen.load(Ordering::SeqCst), 1, "sent once");
+                assert!(client.pool[0].lock().await.is_none(), "connection dropped");
+            }
+        }
+    }
 
     /// nextgsim#468: `max_response_body` refuses a body over the cap and
     /// accepts one at it; the default stays unlimited.

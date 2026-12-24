@@ -1466,6 +1466,8 @@ pub struct OAuth2Client {
     /// Seeded from the process-wide [`cca_cert_chain_default`]; empty means no
     /// `x5c`, which is the no-PKI path the NRF's trust store covers.
     cca_cert_chain: Arc<Vec<Vec<u8>>>,
+    /// How long the NRF has to answer a token request, body included (#2910).
+    answer_timeout: Duration,
 }
 
 impl OAuth2Client {
@@ -1521,6 +1523,7 @@ impl OAuth2Client {
             token_path: Self::default_token_path().to_string(),
             cca_signing_key,
             cca_cert_chain: cca_cert_chain_default(),
+            answer_timeout: NRF_EXCHANGE_TIMEOUT,
         }
     }
 
@@ -1544,6 +1547,7 @@ impl OAuth2Client {
             token_path: Self::default_token_path().to_string(),
             cca_signing_key: None,
             cca_cert_chain: Arc::new(Vec::new()),
+            answer_timeout: NRF_EXCHANGE_TIMEOUT,
         }
     }
 
@@ -1815,16 +1819,15 @@ impl OAuth2Client {
             .body(http_body_util::Full::new(bytes::Bytes::from(body)))
             .map_err(|e| SbiError::ClientError(e.to_string()))?;
 
-        let response =
-            tokio::time::timeout(Duration::from_secs(10), sender.send_request(http_request))
-                .await
-                .map_err(|_| SbiError::Timeout)?
-                .map_err(|e| SbiError::HyperError(e.to_string()))?;
-
-        let status = response.status().as_u16();
         // #1681: an AccessTokenRsp (TS 29.510 §6.3.5.2.2) is a few KiB.
-        let body_bytes =
-            read_bounded_body(response, TOKEN_RESPONSE_MAX_BODY, "token response").await?;
+        let (status, body_bytes) = exchange(
+            &mut sender,
+            http_request,
+            TOKEN_RESPONSE_MAX_BODY,
+            "token response",
+            self.answer_timeout,
+        )
+        .await?;
 
         if status != 200 {
             return Err(SbiError::TokenRequestRefused {
@@ -2165,7 +2168,13 @@ impl JwksCache {
             Some(uri) => Some(uri.clone()),
             None => crate::context::global_context().get_nrf_uri().await,
         };
-        let doc = fetch_jwks_from(&self.jwks_uri, self.tls.as_ref(), nrf_uri.as_deref()).await?;
+        let doc = fetch_jwks_from(
+            &self.jwks_uri,
+            self.tls.as_ref(),
+            nrf_uri.as_deref(),
+            NRF_EXCHANGE_TIMEOUT,
+        )
+        .await?;
         *self.cached.write().await = Some((doc.clone(), Instant::now()));
         Ok(doc)
     }
@@ -2213,7 +2222,7 @@ pub async fn fetch_jwks_with(
     tls: Option<&TlsConnector>,
 ) -> SbiResult<serde_json::Value> {
     let nrf_uri = crate::context::global_context().get_nrf_uri().await;
-    fetch_jwks_from(jwks_uri, tls, nrf_uri.as_deref()).await
+    fetch_jwks_from(jwks_uri, tls, nrf_uri.as_deref(), NRF_EXCHANGE_TIMEOUT).await
 }
 
 /// #1681: the largest access-token answer read from the NRF. An AccessTokenRsp
@@ -2222,6 +2231,31 @@ pub const TOKEN_RESPONSE_MAX_BODY: usize = 64 * 1024;
 
 /// #1681: the largest JWKS document read from the NRF: a handful of public keys.
 pub const JWKS_MAX_BODY: usize = 256 * 1024;
+
+/// How long the NRF has to answer a token or key request, body included (#2910).
+const NRF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Send `request` and read the whole answer: its status and at most `max` body
+/// bytes, all within `limit` (#2910). The limit used to cover the headers only,
+/// so an NRF that stalled in the body held the caller for ever.
+async fn exchange(
+    sender: &mut hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    request: hyper::Request<http_body_util::Full<bytes::Bytes>>,
+    max: usize,
+    what: &str,
+    limit: Duration,
+) -> SbiResult<(u16, bytes::Bytes)> {
+    tokio::time::timeout(limit, async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| SbiError::HyperError(e.to_string()))?;
+        let status = response.status().as_u16();
+        Ok((status, read_bounded_body(response, max, what).await?))
+    })
+    .await
+    .map_err(|_| SbiError::Timeout)?
+}
 
 /// Read `response`'s body, refusing one over `max` bytes (#1681): up front on a
 /// larger `Content-Length`, and while reading otherwise, so a peer that streams
@@ -2260,6 +2294,7 @@ async fn fetch_jwks_from(
     jwks_uri: &str,
     tls: Option<&TlsConnector>,
     nrf_uri: Option<&str>,
+    limit: Duration,
 ) -> SbiResult<serde_json::Value> {
     let mut sender = http2_connect(jwks_uri, tls, nrf_uri, "JWKS HTTP/2 connection error").await?;
 
@@ -2269,13 +2304,8 @@ async fn fetch_jwks_from(
         .body(http_body_util::Full::new(bytes::Bytes::new()))
         .map_err(|e| SbiError::ClientError(e.to_string()))?;
 
-    let response = tokio::time::timeout(Duration::from_secs(10), sender.send_request(http_request))
-        .await
-        .map_err(|_| SbiError::Timeout)?
-        .map_err(|e| SbiError::HyperError(e.to_string()))?;
-
-    let status = response.status().as_u16();
-    let body_bytes = read_bounded_body(response, JWKS_MAX_BODY, "JWKS").await?;
+    let (status, body_bytes) =
+        exchange(&mut sender, http_request, JWKS_MAX_BODY, "JWKS", limit).await?;
 
     if status != 200 {
         return Err(SbiError::HttpError {
@@ -3533,6 +3563,32 @@ mod tests {
         assert!(!matches!(err, SbiError::AuthorizationFailed(_)));
     }
 
+    /// #2910: an NRF that sends the headers of its answer and then nothing, or
+    /// half the body, does not hold a token or key request past its limit.
+    #[tokio::test]
+    async fn a_stalled_nrf_answer_ends_token_and_key_requests() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        for sent in [&b""[..], &b"{\"keys\":["[..]] {
+            let (addr, seen) = crate::test_support::stalling_peer(200, sent).await;
+            let nrf = format!("http://{addr}");
+            let mut client = OAuth2Client::isolated_for_test(&nrf, "amf-1", NfType::Amf);
+            client.answer_timeout = LIMIT;
+            let token = client.get_token(NfType::Udm, "nudm-sdm");
+            let token = tokio::time::timeout(Duration::from_secs(20), token)
+                .await
+                .expect("the token request ends by itself");
+            assert!(matches!(token, Err(SbiError::Timeout)), "{token:?}");
+
+            let uri = format!("{nrf}/jwks");
+            let keys = fetch_jwks_from(&uri, None, None, LIMIT);
+            let keys = tokio::time::timeout(Duration::from_secs(20), keys)
+                .await
+                .expect("the key request ends by itself");
+            assert!(matches!(keys, Err(SbiError::Timeout)), "{keys:?}");
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
     // --- sbi-06: configurable OAuth2 token + JWKS resource paths ---
 
     #[test]
@@ -3812,13 +3868,13 @@ mod tests {
         const JWKS: &str = r#"{"keys":[]}"#;
         let at = serve_padded_json_1681(JWKS, JWKS_MAX_BODY).await;
         let uri = format!("http://{at}/nnrf-oauth2/v1/jwks");
-        let doc = fetch_jwks_from(&uri, None, None)
+        let doc = fetch_jwks_from(&uri, None, None, NRF_EXCHANGE_TIMEOUT)
             .await
             .expect("at the bound");
         assert_eq!(doc["keys"], serde_json::json!([]));
         let over = serve_padded_json_1681(JWKS, JWKS_MAX_BODY + 1).await;
         let uri = format!("http://{over}/nnrf-oauth2/v1/jwks");
-        let err = fetch_jwks_from(&uri, None, None)
+        let err = fetch_jwks_from(&uri, None, None, NRF_EXCHANGE_TIMEOUT)
             .await
             .expect_err("one byte over the bound is refused");
         assert!(
