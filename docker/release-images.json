@@ -207,17 +207,17 @@
     },
     {
       "path": "src/bins/nextgcore-senfd",
-      "reason": "not published; demos d442a and d442s build it from source, with their cargo features (docker-compose.demo-d442a.yml, docker-compose.demo-d442s.yml, deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh, deploy/eks/overlays/demo-d442s-sense-to-connect/build-images.sh). The SenF (TS 23.137, #2438) is off by default and runs in no base compose or Helm profile"
+      "reason": "not published; demos d442a, d442s and d442f build it from source, with their cargo features (docker-compose.demo-d442a.yml, docker-compose.demo-d442s.yml, deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh, deploy/eks/overlays/demo-d442s-sense-to-connect/build-images.sh, deploy/eks/overlays/demo-d442f-geofence-policy/build-images.sh). The SenF (TS 23.137, #2438) is off by default and runs in no base compose or Helm profile"
     }
   ],
   "excluded_images": [
     {
       "image": "nextgcore-afprobe",
-      "reason": "not published; demos d442a and d442s build it from source; the nextgcore-sbi example nsenf_af_probe, the demos' AF (deploy/eks/overlays/demo-d442a-senf-tracking, and demo-d442s-sense-to-connect on top of it), built and pushed by those overlays' build-images.sh for devtest1 only"
+      "reason": "not published; demos d442a, d442s and d442f build it from source; the nextgcore-sbi example nsenf_af_probe, the demos' AF (deploy/eks/overlays/demo-d442a-senf-tracking, and demo-d442s-sense-to-connect and demo-d442f-geofence-policy on top of it), built and pushed by those overlays' build-images.sh for devtest1 only"
     },
     {
       "image": "nextgcore-senf",
-      "reason": "not published; demos d442a and d442s build it from source, with their cargo features (deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh, deploy/eks/overlays/demo-d442s-sense-to-connect/build-images.sh); whether a release publishes senfd is an open operator decision for 0.2.0"
+      "reason": "not published; demos d442a, d442s and d442f build it from source, with their cargo features (deploy/eks/overlays/demo-d442a-senf-tracking/build-images.sh, deploy/eks/overlays/demo-d442s-sense-to-connect/build-images.sh, deploy/eks/overlays/demo-d442f-geofence-policy/build-images.sh); whether a release publishes senfd is an open operator decision for 0.2.0"
     }
   ]
 }

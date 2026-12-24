@@ -1,0 +1,55 @@
+# Demo d442f-geofence-policy (nextgsim#798): senfd reports that the drone
+# entered a no-fly area, the AF asks the PCF for a policy on the drone's PDU
+# session, and pcfd lowers its Session-AMBR until the drone leaves. A patch on
+# D442A's overlay (../demo-d442a-senf-tracking), which has the tracker, the two
+# sensing gNBs, the flight and the AF; nothing of it is copied but the AF's
+# command. ClusterIP only, no Service and no port added.
+#
+#   toggles.yaml        the demo key on pcfd in the run's mode, with
+#                       d442a-senf-tracking=honest on senfd and both gNBs.
+#   core-configs.yaml   pcf.yaml with pcf.geofence_policy: the afAppId, the cap.
+#   af-env.yaml         ConfigMap d442f-af-env: whether the AF gets its geofence
+#                       flags, read by the AF Job at its unsuspend.
+#   patches/af-d442f.yaml        the AF's command with those flags.
+#   patches/pcf-d442f.yaml       pcfd's state file, so that a restarted
+#                                container finds the cap, and a fast readiness.
+#   patches/upf-iperf.yaml       iperf-dn, the uplink's receiver, in the upf pod.
+#   patches/clock-*.yaml         every pod whose times are compared on upf's node.
+#   reverts/                     the two revert arms' pcfd patches.
+#   scenario.sh / analyze.py     the acceptance run and its k8s-only checks;
+#   fixtures.py / score_fixtures.py / test-scenario.sh   their self-test (CI).
+#   build-images.sh     D442A's, plus iperf3 in the UE image.
+#
+# Arms (DEMO_MODE, DEMO_VARIANT): restrict, observe, off; and with restrict:
+# track-lost, pcf-restart, policy-off, invalid, revert-cap, revert-restore.
+# scenario.sh's header has each. The verdict is nextgsim's
+# scripts/demo/d442f_score.py, run layout d442f-run/1.
+#
+# Images: pcf with --features demo-d442f-geofence-policy and senf with
+# demo-d442a-senf-tracking (profiles/demo/profile.env), the gNB with nextgsim's
+# demo-d442a-senf-tracking, the AF nextgcore-rust/afprobe, and a UE image with
+# nr-cli and iperf3 (UE_IMAGE_TAG). build-images.sh builds and pushes them all.
+#
+# Not together with d441a-congestion-loop, which also sets the Session-AMBR:
+# pcfd refuses to start with both.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo-d442a-senf-tracking
+  - af-env.yaml
+patches:
+  - path: toggles.yaml
+  - path: core-configs.yaml
+  - path: patches/af-d442f.yaml
+  - path: patches/pcf-d442f.yaml
+  - path: patches/upf-iperf.yaml
+    target:
+      kind: Deployment
+      name: upf
+  - path: patches/clock-upf.yaml
+  - path: patches/clock-follow.yaml
+    target:
+      kind: Deployment
+      name: ^(amf|gnb|gnb-east|pcf|senf|smf|ue)$
+  - path: patches/clock-af.yaml

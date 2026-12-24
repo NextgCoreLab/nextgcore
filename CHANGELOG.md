@@ -370,6 +370,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
     5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
     subscription.
+- **D442F, a geofence breach lowers the drone's rate: the Kubernetes overlay** (part of
+  NextgCoreLab/nextgsim#798). `deploy/eks/overlays/demo-d442f-geofence-policy/` runs D442A's flight
+  with pcfd's geofence policy and the AF's geofence flags, the same on EKS, kind and OpenShift: the
+  uplink of the drone falls to 1 Mbps inside the no-fly area and recovers after it. `k8s/demo-check.sh
+  d442f-geofence-policy restrict|observe|off` runs an arm; `DEMO_VARIANT` adds `track-lost`,
+  `pcf-restart`, `policy-off`, `invalid`, and the revert arms `revert-cap` and `revert-restore`. The
+  verdict is nextgsim's `d442f_score.py`. Self-tested in CI without a cluster.
 - **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
   example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
   senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as
