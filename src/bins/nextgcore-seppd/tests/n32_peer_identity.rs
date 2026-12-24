@@ -1147,6 +1147,40 @@ async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
     }
 }
 
+/// The peer SEPP refuses this SEPP's handshake for one that is complete here and
+/// not yet there, because the answer is on its way (TS 29.573 §5.2.2): that one is
+/// the outcome. Not if the peer does not have its context any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handshake_that_the_peer_has_just_completed_is_the_outcome() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let made = home.peer(&[A]).establish_prins(A).await;
+    let (cert, key) = home.pki.issue(&[A]);
+    let (_server, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        |_| async {
+            SbiResponse::with_status(409)
+                .with_json_body(&json!({ "cause": "N32C_EXCHANGE_CAPABILITY_ONGOING" }))
+                .unwrap()
+        },
+    )
+    .await;
+    let root = format!("https://localhost:{}", addr.port());
+    let tls = home_client(&home.pki);
+    let outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await.unwrap();
+    assert_eq!(outcome.security, SecurityCapability::Prins);
+    let mine = node(A).unwrap();
+    assert_eq!((mine.handshakes, mine.own_exchange), (1, false));
+    assert_eq!(mine.n32f_security.unwrap().kid, made.kid);
+
+    let context = sepp_self();
+    context
+        .read()
+        .unwrap()
+        .node_refuse_context(mine.id, &made.kid);
+    assert!(initiate_n32c_handshake(A, &root, Some(&tls)).await.is_err());
+}
+
 /// Wait until `done` holds, at most five seconds.
 async fn until(what: &str, done: impl Fn() -> bool) {
     for _ in 0..250 {

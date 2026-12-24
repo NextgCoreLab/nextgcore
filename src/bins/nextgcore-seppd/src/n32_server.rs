@@ -2197,17 +2197,31 @@ fn refused_as_crossing(status: u16, body: &str) -> bool {
 }
 
 /// The outcome of the handshake that the peer SEPP goes on with, the first one
-/// after the `before` completed ones.
-async fn handshake_of_peer(node_id: u64, before: u64) -> Result<HandshakeOutcome, HandshakeError> {
-    wait_for_node(node_id, PEER_HANDSHAKE_WAIT, |node| {
-        node.handshakes > before
-    })
-    .await
-    .map(|node| HandshakeOutcome {
-        node_id,
-        security: node.negotiated_security_scheme,
-    })
-    .ok_or_else(|| "the peer SEPP refused this handshake for its own, which did not end".into())
+/// after this SEPP's own, which began with the node as in `before`.
+///
+/// If the peer completed one shortly before that, it may be that one: the peer goes
+/// on with it until it has read the answer. Then the wait for a later one is short.
+async fn handshake_of_peer(before: &SeppNode) -> Result<HandshakeOutcome, HandshakeError> {
+    let maybe_that_one = !before.needs_handshake()
+        && before
+            .completed_by_peer
+            .is_some_and(|at| at.elapsed() < N32_REQUEST_TIMEOUT);
+    let limit = if maybe_that_one {
+        NEW_CONTEXT_WAIT
+    } else {
+        PEER_HANDSHAKE_WAIT
+    };
+    wait_for_node(before.id, limit, |node| node.handshakes > before.handshakes)
+        .await
+        .or_else(|| {
+            let node = sepp_self().read().ok()?.node_find(before.id)?;
+            (maybe_that_one && !node.needs_handshake()).then_some(node)
+        })
+        .map(|node| HandshakeOutcome {
+            node_id: node.id,
+            security: node.negotiated_security_scheme,
+        })
+        .ok_or_else(|| "the peer SEPP refused this handshake for its own, which did not end".into())
 }
 
 /// Drive the full N32-c handshake against a peer SEPP:
@@ -2222,7 +2236,7 @@ pub async fn initiate_n32c_handshake(
     let node_id = configure_peer(peer_fqdn, peer_api_root)?.id;
     let (exchange, mut node) = OwnExchange::begin(node_id)
         .ok_or("the last N32-c exchange with this peer is not finished")?;
-    let before = node.handshakes;
+    let before = node.clone();
 
     // --- Phase 1: exchange-capability ---
     let req_data = build_security_capability_request(&mut node, false)
@@ -2235,7 +2249,7 @@ pub async fn initiate_n32c_handshake(
         post_json(&client, "/n32c-handshake/v1/exchange-capability", req_json).await?;
     if refused_as_crossing(status, &body) {
         drop(exchange);
-        return handshake_of_peer(node_id, before).await;
+        return handshake_of_peer(&before).await;
     }
     if status != 200 {
         return Err(HandshakeError::rejected(
@@ -2315,7 +2329,7 @@ pub async fn initiate_n32c_handshake(
             let (status, body) = (answer.status, answer.http.content.unwrap_or_default());
             if refused_as_crossing(status, &body) {
                 drop(exchange);
-                return handshake_of_peer(node_id, before).await;
+                return handshake_of_peer(&before).await;
             }
             if status != 200 {
                 return Err(HandshakeError::rejected("exchange-params", status, &body));

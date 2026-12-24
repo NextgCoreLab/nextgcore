@@ -250,6 +250,8 @@ pub struct SeppNode {
     pub own_exchange: bool,
     /// How many handshakes with the peer were completed, by either side.
     pub handshakes: u64,
+    /// When the peer completed the last of them, if it was the peer.
+    pub completed_by_peer: Option<Instant>,
     /// The peer answered that it does not have the context of the last handshake.
     pub context_refused: bool,
     /// This SEPP starts no handshake with the peer before this time.
@@ -288,6 +290,7 @@ impl SeppNode {
             renewal_due: false,
             own_exchange: false,
             handshakes: 0,
+            completed_by_peer: None,
             context_refused: false,
             next_handshake: None,
         }
@@ -663,6 +666,7 @@ impl SeppContext {
         node.handshake_state = match agreed.negotiated_security_scheme {
             SecurityCapability::Tls => {
                 node.handshakes += 1;
+                node.completed_by_peer = by_peer.then(Instant::now);
                 node.context_refused = false;
                 HandshakeState::Established
             }
@@ -696,6 +700,7 @@ impl SeppContext {
         node.renewal_due = false;
         node.handshake_state = HandshakeState::Established;
         node.handshakes += 1;
+        node.completed_by_peer = by_peer.then(Instant::now);
         node.context_refused = false;
         Ok(())
     }
