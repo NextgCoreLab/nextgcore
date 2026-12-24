@@ -477,7 +477,7 @@ async fn udm_answering_purges(
         .start(move |req: SbiRequest| {
             let sink = Arc::clone(&sink);
             async move {
-                if req.header.method.to_string() == "PATCH" {
+                if req.header.method == "PATCH" {
                     let body = req.http.content.as_deref().unwrap_or_default();
                     sink.lock()
                         .expect("sink")
