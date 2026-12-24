@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crate::config::{RTO_INITIAL, RTO_MAX, RTO_MIN};
 
 pub(crate) const ACK_INTERVAL: u64 = 200;
-const TIMER_COUNT: usize = 6;
+const TIMER_COUNT: usize = 7;
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub(crate) enum Timer {
@@ -13,6 +13,8 @@ pub(crate) enum Timer {
     T3RTX = 3,
     Reconfig = 4,
     Ack = 5,
+    /// nextgcore #2673: the next HEARTBEAT (RFC 9260 §8.3).
+    Heartbeat = 6,
 }
 
 impl Timer {
@@ -23,6 +25,7 @@ impl Timer {
         Timer::T3RTX,
         Timer::Reconfig,
         Timer::Ack,
+        Timer::Heartbeat,
     ];
 }
 
@@ -52,16 +55,20 @@ impl TimerTable {
     pub fn new(
         max_init_retransmits: Option<usize>,
         max_data_retransmits: Option<usize>,
+        max_association_retransmits: Option<usize>,
         rto_max: u64,
     ) -> Self {
         TimerTable {
             max_retrans: [
                 max_init_retransmits, //T1Init
                 max_init_retransmits, //T1Cookie
-                None,                 //T2Shutdown (unlimited)
-                max_data_retransmits, //T3RTX
-                None,                 //Reconfig (unlimited)
-                None,                 //Ack (unlimited)
+                // RFC 9260 §9.2: SHUTDOWN and SHUTDOWN ACK are repeated at most
+                // Association.Max.Retrans times (nextgcore #2673).
+                max_association_retransmits, //T2Shutdown
+                max_data_retransmits,        //T3RTX
+                None,                        //Reconfig (unlimited)
+                None,                        //Ack (unlimited)
+                None,                        //Heartbeat (counted by the association)
             ],
             rto_max,
             ..Default::default()
@@ -215,7 +222,7 @@ impl RtoManager {
     }
 }
 
-fn calculate_next_timeout(rto: u64, n_rtos: usize, rto_max: u64) -> u64 {
+pub(crate) fn calculate_next_timeout(rto: u64, n_rtos: usize, rto_max: u64) -> u64 {
     // RFC 4096 sec 6.3.3.  Handle T3-rtx Expiration
     //   E2)  For the destination address for which the timer expires, set RTO
     //        <- RTO * 2 ("back off the timer").  The maximum value discussed

@@ -411,7 +411,7 @@ struct AmfSection {
     sbi: Option<SbiYaml>,
     /// `amf.ngap.server[]`: the first entry is the NGAP listen address unless
     /// `--ngap-addr` names one (#1311).
-    ngap: Option<ListenIfYaml>,
+    ngap: Option<NgapYaml>,
     nas: Option<NasYaml>,
     time: Option<TimeYaml>,
     emergency: Option<EmergencyYaml>,
@@ -587,6 +587,50 @@ struct ListenIfYaml {
     server: Option<Vec<ListenServerYaml>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct NgapYaml {
+    server: Option<Vec<ListenServerYaml>>,
+    sctp: Option<NgapSctpYaml>,
+}
+
+/// `amf.ngap.sctp` (#2673): when the userspace SCTP backend gives up a gNB that stopped
+/// answering. A key left out keeps its default; an unknown one is a mistake.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NgapSctpYaml {
+    heartbeat_interval_ms: Option<u64>,
+    rto_initial_ms: Option<u64>,
+    rto_min_ms: Option<u64>,
+    rto_max_ms: Option<u64>,
+    max_retransmissions: Option<usize>,
+}
+
+impl NgapSctpYaml {
+    fn resolve(&self) -> std::result::Result<nextgcore_sctp::FailureDetection, String> {
+        let mut detection = nextgcore_sctp::FailureDetection::default();
+        for (value, field) in [
+            (
+                self.heartbeat_interval_ms,
+                &mut detection.heartbeat_interval,
+            ),
+            (self.rto_initial_ms, &mut detection.rto_initial),
+            (self.rto_min_ms, &mut detection.rto_min),
+            (self.rto_max_ms, &mut detection.rto_max),
+        ] {
+            if let Some(ms) = value {
+                *field = std::time::Duration::from_millis(ms);
+            }
+        }
+        if let Some(max) = self.max_retransmissions {
+            detection.max_retransmissions = max;
+        }
+        detection
+            .check()
+            .map_err(|why| format!("amf.ngap.sctp: {why}"))?;
+        Ok(detection)
+    }
+}
+
 /// The listen addresses the config file names (#1311): the first `server` of
 /// `amf.ngap` and of `amf.sbi`, as (address, port).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -681,6 +725,8 @@ pub struct AmfApp {
     ngap_event_rx: Option<mpsc::Receiver<event::AmfEvent>>,
     /// The listen addresses the config file names, read with the rest of it.
     config_listen: ConfigListen,
+    /// `amf.ngap.sctp` (#2673); `None` when the file does not have it.
+    ngap_sctp: Option<nextgcore_sctp::FailureDetection>,
     /// The SBI bind and advertised host (#1322), resolved in `init`.
     sbi: nextgcore_core::sockaddr::SbiEndpoint,
 }
@@ -696,6 +742,7 @@ impl AmfApp {
             ngap_event_tx: Some(tx),
             ngap_event_rx: Some(rx),
             config_listen: ConfigListen::default(),
+            ngap_sctp: None,
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
                 host: nextgcore_core::sockaddr::DEFAULT_LISTEN_HOST.to_string(),
                 port: 7777,
@@ -771,6 +818,13 @@ impl AmfApp {
         // canary, the emergency policy, the NRF URI, the AMF context). A refused load
         // leaves the AMF exactly as it was, rather than half-applied.
         let lists = Self::resolve_lists(&mut amf_section)
+            .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        self.ngap_sctp = amf_section
+            .ngap
+            .as_ref()
+            .and_then(|n| n.sctp.as_ref())
+            .map(NgapSctpYaml::resolve)
+            .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
 
         // Wave-6 H9 NAS-security canary (nas-06 Phase-6): seed the process-wide
@@ -1252,7 +1306,17 @@ impl AmfApp {
             .take()
             .ok_or_else(|| anyhow::anyhow!("NGAP event sender already taken"))?;
 
-        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, event_tx).await?;
+        if self.ngap_sctp.is_some() && sctp_backend == ngap_path::SctpBackend::Kernel {
+            log::warn!(
+                "amf.ngap.sctp applies to the userspace SCTP backend only; the kernel one \
+                 follows the host's net.sctp settings"
+            );
+        }
+        let detection = self.ngap_sctp.unwrap_or_default();
+        if sctp_backend == ngap_path::SctpBackend::Userspace {
+            log::info!("N2 failure detection: {detection:?}");
+        }
+        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, detection, event_tx).await?;
 
         log::info!("NGAP server initialized on {ngap_addr}");
         Ok(())
@@ -1998,6 +2062,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #2673: `amf.ngap.sctp` reaches the transport's settings; a value that cannot work,
+    /// and a key nobody reads, fail startup.
+    #[tokio::test]
+    async fn the_ngap_sctp_settings_are_read_and_nonsense_is_refused() {
+        let ms = std::time::Duration::from_millis;
+        let resolve = |sctp: &str| {
+            serde_yaml::from_str::<NgapSctpYaml>(sctp)
+                .map_err(|e| e.to_string())
+                .and_then(|y| y.resolve())
+        };
+        assert_eq!(
+            resolve("{}").unwrap(),
+            nextgcore_sctp::FailureDetection::default()
+        );
+        assert_eq!(
+            resolve(
+                "{heartbeat_interval_ms: 30000, rto_initial_ms: 2000, rto_min_ms: 1500, \
+                 rto_max_ms: 60000, max_retransmissions: 10}"
+            )
+            .unwrap(),
+            nextgcore_sctp::FailureDetection {
+                heartbeat_interval: ms(30_000),
+                rto_initial: ms(2_000),
+                rto_min: ms(1_500),
+                rto_max: ms(60_000),
+                max_retransmissions: 10,
+            }
+        );
+        for bad in [
+            "{heartbeat_interval_ms: 0}",
+            "{rto_min_ms: 0}",
+            "{max_retransmissions: 0}",
+            "{rto_max_ms: 900}",
+            "{heartbeat_ms: 5000}",
+            "{heartbeat_interval_ms: 5s}",
+        ] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("amfd-sctpcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("amf.yaml");
+        std::fs::write(&file, "amf:\n  ngap:\n    sctp:\n      rto_max_ms: 900\n").unwrap();
+        let err = AmfApp::new()
+            .load_config(file.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("amf.ngap.sctp") && err.contains("RTO.Max"),
+            "{err}"
+        );
     }
 
     /// #1313 review: a config file that does not parse fails startup; a missing one

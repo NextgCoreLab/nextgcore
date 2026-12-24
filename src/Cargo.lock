@@ -2431,6 +2431,7 @@ dependencies = [
  "once_cell",
  "p256",
  "proptest",
+ "sctp-proto",
  "serde",
  "serde_json",
  "serde_yaml",
