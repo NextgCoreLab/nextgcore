@@ -640,7 +640,7 @@ fn dropped() -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_oldest_unauthenticated_ue_makes_room() {
     let mut rig = rig().await;
-    rig.server.max_unauthenticated_ues = 2;
+    rig.server.unauthenticated_ues.max = 2;
     let spared = [1u64, 2, 3, 4];
     for id in spared {
         let mut s = UeNasContext::new(id, id as u32, ASSOC, false);
@@ -675,11 +675,10 @@ async fn the_oldest_unauthenticated_ue_makes_room() {
     }
     assert_eq!(dropped() - before, 3);
     // The first drop is logged, the next two wait for the interval.
-    assert_eq!(rig.server.unauthenticated_drops_unlogged, 2);
-    rig.server.unauthenticated_drop_logged =
-        Instant::now().checked_sub(UNAUTHENTICATED_DROP_WARN_EVERY);
+    assert_eq!(rig.server.unauthenticated_ues.unlogged, 2);
+    rig.server.unauthenticated_ues.logged = Instant::now().checked_sub(UE_LIMIT_WARN_EVERY);
     rig.connect(ASSOC, 236, as_itself(36)).await;
-    assert_eq!(rig.server.unauthenticated_drops_unlogged, 0, "logged again");
+    assert_eq!(rig.server.unauthenticated_ues.unlogged, 0, "logged again");
 }
 
 /// A message that adds no record of an unauthenticated UE drops nobody at the limit: the
@@ -688,7 +687,7 @@ async fn the_oldest_unauthenticated_ue_makes_room() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_new_unauthenticated_ue_drops_one() {
     let mut rig = rig().await;
-    rig.server.max_unauthenticated_ues = 1;
+    rig.server.unauthenticated_ues.max = 1;
     let (waiting, _) = rig.connect(ASSOC, 280, as_itself(80)).await;
     let service = super::handler_tests::service_request(None);
 
@@ -724,7 +723,7 @@ async fn only_a_new_unauthenticated_ue_drops_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_limit_holds_after_a_service_reject() {
     let mut rig = rig().await;
-    rig.server.max_unauthenticated_ues = 1;
+    rig.server.unauthenticated_ues.max = 1;
     let service = super::handler_tests::service_request(None);
     let (refused, ran) = rig.connect(ASSOC, 240, service).await;
     let (oldest, _) = rig.connect(ASSOC, 241, as_itself(41)).await;
@@ -733,12 +732,83 @@ async fn the_limit_holds_after_a_service_reject() {
     assert_eq!(rig.server.ue_auth_state.snapshot_ids(), vec![refused]);
 }
 
+/// Emergency registrations have a limit of their own. The oldest without an authenticated
+/// identity and without a PDU session, held or being established, makes room; its
+/// connection is released if it has one. The new UE is served even when none can go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_oldest_emergency_ue_without_a_session_makes_room() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let mut rig = rig().await;
+    rig.server
+        .emergency
+        .set_policy(crate::emergency::allow_unauthenticated_emergency());
+    let live = std::env::var("AUSF_SBI_PORT").expect("set by the rig");
+    std::env::set_var("AUSF_SBI_PORT", dead_port().to_string());
+    rig.server.unauthenticated_ues.max = 1;
+    rig.server.unauthenticated_emergency_ues.max = 4;
+    // 1: a subscriber. 2: with a session. 3: in CM-IDLE. 4, 5: connected.
+    for id in 1..=5u64 {
+        let mut s = UeNasContext::new(id, id as u32, ASSOC, false);
+        s.registered = true;
+        s.amf_ue.registration_type = crate::gmm_build::registration_type::EMERGENCY;
+        s.cm_idle = id == 3;
+        if id == 1 {
+            s.amf_ue.supi = Some(SUPI.to_string());
+        }
+        rig.server.ue_auth_state.insert(id, s);
+    }
+    rig.server
+        .sm_context_refs
+        .insert((2, 5), "emergency".to_string());
+    let get = || {
+        crate::metrics::global()
+            .get(crate::metrics::GlobalMetric::UnauthenticatedEmergencyUeDropped)
+    };
+    let before = get();
+    let mut request = as_itself(70);
+    request[3] = 0x70 | crate::gmm_build::registration_type::EMERGENCY;
+    let mut new = Vec::new();
+    for (n, left, released) in [
+        (270, vec![1, 2, 4, 5], false),
+        (271, vec![1, 2, 5], true),
+        (272, vec![1, 2], true),
+    ] {
+        let (id, _) = rig.connect(ASSOC, n, request.clone()).await;
+        new.push(id);
+        assert_eq!(
+            rig.server.ue_auth_state.snapshot_ids(),
+            left.into_iter().chain(new.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(rig.sent().contains(&Sent::Other(Some(41))), released);
+    }
+    assert_eq!(get() - before, 3);
+    assert_eq!(rig.server.unauthenticated_emergency_ues.unlogged, 2);
+    let logged = |rig: &Rig| rig.server.unauthenticated_emergency_ues.exceeded_logged;
+    assert_eq!(logged(&rig), None);
+    // Each has a session now: nobody goes, the new one is served, and that is logged.
+    for id in &new {
+        rig.server
+            .sm_context_refs
+            .insert((*id, 5), "emergency".to_string());
+    }
+    let (id, _) = rig.connect(ASSOC, 273, request).await;
+    assert!(rig.server.ue_auth_state.contains(id));
+    assert_eq!(rig.server.ue_auth_state.len(), 6);
+    assert!(logged(&rig).is_some());
+    // Another UE is not kept out by them, and drops none of them.
+    std::env::set_var("AUSF_SBI_PORT", live);
+    let (id, _) = rig.connect(ASSOC, 274, as_itself(74)).await;
+    assert!(rig.server.ue_auth_state.contains(id));
+    assert_eq!(rig.server.ue_auth_state.len(), 7);
+    assert_eq!(get() - before, 3);
+}
+
 /// A provisional copy carries a subscriber's identity, but its connection has proved
 /// nothing: it counts, and is dropped. The context it stands in for stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provisional_copy_counts_as_unauthenticated() {
     let mut rig = rig().await;
-    rig.server.max_unauthenticated_ues = 1;
+    rig.server.unauthenticated_ues.max = 1;
     let mut held = UeNasContext::new(1, 1, ASSOC, false);
     held.registered = true;
     held.cm_idle = true;
@@ -763,7 +833,7 @@ fn the_limit_is_read_from_the_environment() {
         (Some("-1"), DEFAULT_MAX_UNAUTHENTICATED_UES),
         (Some("many"), DEFAULT_MAX_UNAUTHENTICATED_UES),
     ] {
-        assert_eq!(max_unauthenticated_ues(value), limit, "{value:?}");
+        assert_eq!(max_unauthenticated_ues("LIMIT", value), limit, "{value:?}");
     }
 }
 

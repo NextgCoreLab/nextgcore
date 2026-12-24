@@ -35,10 +35,11 @@
 //! scan runs per *SBI request*, not per NGAP message, and `max_num_of_ue` bounds
 //! n.
 //!
-//! The one set kept beside the map is the ids of UEs that have not authenticated, oldest
-//! first: it is asked for on every new connection, and most often when somebody opens many.
-//! It lives under the same lock, and every method that writes a record updates it, so it
-//! cannot disagree with the map either.
+//! The two sets kept beside the map are the ids of UEs that have not authenticated and of
+//! those with an unauthenticated emergency registration, oldest first: they are asked for on
+//! every new connection, and most often when somebody opens many. They live under the same
+//! lock, and every method that writes a record updates them, so they cannot disagree with
+//! the map either.
 //!
 //! # The hazard this API is shaped to prevent
 //!
@@ -80,15 +81,29 @@ struct Records<T> {
     ues: HashMap<u64, T>,
     /// The ids of the records for which [`UeIdentity::is_unauthenticated`] holds.
     unauthenticated: BTreeSet<u64>,
+    /// And those for which [`UeIdentity::is_unauthenticated_emergency`] does.
+    unauthenticated_emergency: BTreeSet<u64>,
 }
 
 impl<T: UeIdentity> Records<T> {
-    /// Bring the set up to date with the record of `id`, just written or removed.
+    /// Bring the sets up to date with the record of `id`, just written or removed.
     fn track(&mut self, id: u64) {
-        if self.ues.get(&id).is_some_and(T::is_unauthenticated) {
-            self.unauthenticated.insert(id);
-        } else {
-            self.unauthenticated.remove(&id);
+        let ue = self.ues.get(&id);
+        for (belongs, set) in [
+            (
+                ue.is_some_and(T::is_unauthenticated),
+                &mut self.unauthenticated,
+            ),
+            (
+                ue.is_some_and(T::is_unauthenticated_emergency),
+                &mut self.unauthenticated_emergency,
+            ),
+        ] {
+            if belongs {
+                set.insert(id);
+            } else {
+                set.remove(&id);
+            }
         }
     }
 }
@@ -114,6 +129,10 @@ pub trait UeIdentity {
     fn is_unauthenticated(&self) -> bool {
         false
     }
+    /// The same for emergency services, counted apart.
+    fn is_unauthenticated_emergency(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Clone + UeIdentity> UeStore<T> {
@@ -123,6 +142,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
             records: RwLock::new(Records {
                 ues: HashMap::new(),
                 unauthenticated: BTreeSet::new(),
+                unauthenticated_emergency: BTreeSet::new(),
             }),
         }
     }
@@ -292,6 +312,17 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         oldest.copied()
     }
 
+    /// How many UEs registered, or registering, for emergency services unauthenticated.
+    pub fn unauthenticated_emergency_len(&self) -> usize {
+        self.read().unauthenticated_emergency.len()
+    }
+
+    /// Their ids, the oldest first.
+    pub fn unauthenticated_emergency_ids(&self) -> Vec<u64> {
+        let guard = self.read();
+        guard.unauthenticated_emergency.iter().copied().collect()
+    }
+
     /// How many UEs are live.
     pub fn len(&self) -> usize {
         self.read().ues.len()
@@ -307,6 +338,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         let mut guard = self.write();
         guard.ues.clear();
         guard.unauthenticated.clear();
+        guard.unauthenticated_emergency.clear();
     }
 
     /// Remove every record for which `pred` returns false, returning the ids
@@ -422,6 +454,9 @@ mod tests {
         fn is_unauthenticated(&self) -> bool {
             self.amf_ue.supi.is_none()
         }
+        fn is_unauthenticated_emergency(&self) -> bool {
+            self.amf_ue.supi.is_none()
+        }
     }
 
     fn ue(id: u64, supi: Option<&str>) -> TestUe {
@@ -440,6 +475,8 @@ mod tests {
         let held = |expected: &[u64]| {
             assert_eq!(store.unauthenticated_len(), expected.len(), "{expected:?}");
             assert_eq!(store.oldest_unauthenticated(0), expected.first().copied());
+            assert_eq!(store.unauthenticated_emergency_len(), expected.len());
+            assert_eq!(store.unauthenticated_emergency_ids(), expected);
         };
         for id in [5, 3, 9, 7] {
             store.insert(id, ue(id, None));

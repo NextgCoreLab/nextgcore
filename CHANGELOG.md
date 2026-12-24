@@ -388,6 +388,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   §5.5.1.2.8 a)), under the mobile reachable timer. A REGISTRATION REJECT that ends the procedure
   releases the connection. At most `AMF_MAX_UNAUTHENTICATED_UES` (default 4096) UEs that have not
   authenticated are held: the oldest makes room, counted by `amf_unauthenticated_ue_dropped`.
+  Unauthenticated emergency registrations have a limit of their own,
+  `AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES`; one with a PDU session is never dropped.
 - **amfd undoes a registration that does not complete.** The UDM registration, the SDM subscription,
   the policy associations, the NSACF admissions and the SMF sessions made for it are ended when the
   UE's record is dropped.

@@ -1861,6 +1861,12 @@ impl crate::ue_store::UeIdentity for UeNasContext {
         !self.is_emergency()
             && (self.is_provisional() || (!self.registered && self.amf_ue.supi.is_none()))
     }
+
+    /// The UE asks for, or has, an emergency registration and has no authenticated identity.
+    fn is_unauthenticated_emergency(&self) -> bool {
+        self.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
+            && self.amf_ue.supi.is_none()
+    }
 }
 
 impl UeNasContext {
@@ -2361,11 +2367,10 @@ pub struct NgapServer {
     /// (registered, to go CM-IDLE), keyed by (association, AMF UE NGAP ID), until
     /// their Release Complete. See [`NgapServer::process_release_guards`].
     outstanding_releases: HashMap<(u64, u64), OutstandingRelease>,
-    /// How many records of UEs that have not authenticated are held at most.
-    max_unauthenticated_ues: usize,
-    /// When the last warning about that limit was logged, and the drops since.
-    unauthenticated_drop_logged: Option<Instant>,
-    unauthenticated_drops_unlogged: u64,
+    /// The limits on records of UEs that have not authenticated, and on those of UEs
+    /// registered for emergency services unauthenticated.
+    unauthenticated_ues: UeLimit,
+    unauthenticated_emergency_ues: UeLimit,
     /// SBI work run off this task (#796 review M1): the re-selection attempts.
     sbi_offload: crate::sbi_offload::SbiOffload,
     /// #1329 review: the bound on the restore-time serving-AMF updates in flight, per
@@ -2907,21 +2912,62 @@ struct ContextlessUeId {
 /// Service Requests nobody can resolve from growing the list without limit.
 const MAX_CONTEXTLESS_UE_IDS: usize = 4096;
 
-/// Overrides [`DEFAULT_MAX_UNAUTHENTICATED_UES`].
+/// Overrides [`DEFAULT_MAX_UNAUTHENTICATED_UES`] for UEs that have not authenticated.
 const MAX_UNAUTHENTICATED_UES_ENV: &str = "AMF_MAX_UNAUTHENTICATED_UES";
 
-/// How many records of UEs that have not authenticated the AMF holds. An implementation
-/// choice: TS 24.501 has no limit. Such a record takes about 8.5 KiB (measured while it
-/// waits for the AUTHENTICATION RESPONSE), so 4096 of them take 35 MiB. A UE answers within
-/// a second or so, and is dropped before that only if as many others connect meanwhile.
+/// Overrides it for UEs registered for emergency services unauthenticated.
+const MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV: &str = "AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES";
+
+/// How many records of UEs that have not authenticated the AMF holds, and, counted apart, of
+/// UEs registered for emergency services unauthenticated. An implementation choice:
+/// TS 24.501 has no limit. Such a record takes about 8.5 KiB (measured while it waits for the
+/// AUTHENTICATION RESPONSE), so 4096 of them take 35 MiB. A UE answers within a second or
+/// so, and is dropped before that only if as many others connect meanwhile.
 const DEFAULT_MAX_UNAUTHENTICATED_UES: usize = 4096;
 
-/// At most one warning about the limit in this time.
-const UNAUTHENTICATED_DROP_WARN_EVERY: Duration = Duration::from_secs(10);
+/// At most one warning of a kind about a limit in this time.
+const UE_LIMIT_WARN_EVERY: Duration = Duration::from_secs(10);
 
-/// The limit from the value of [`MAX_UNAUTHENTICATED_UES_ENV`]. 0 is no limit anyone could
+/// A limit on UE records, and the warnings about it.
+struct UeLimit {
+    max: usize,
+    /// When the last warning was logged, and the drops since.
+    logged: Option<Instant>,
+    unlogged: u64,
+    /// When it was last logged that the limit is exceeded, no UE being one to drop.
+    exceeded_logged: Option<Instant>,
+}
+
+/// Whether a warning last logged at `logged` is due again; if so it counts as logged now.
+fn warning_due(logged: &mut Option<Instant>) -> bool {
+    let now = Instant::now();
+    let due = logged.is_none_or(|at| now.duration_since(at) >= UE_LIMIT_WARN_EVERY);
+    if due {
+        *logged = Some(now);
+    }
+    due
+}
+
+impl UeLimit {
+    fn from_env(var: &str) -> Self {
+        Self {
+            max: max_unauthenticated_ues(var, std::env::var(var).ok().as_deref()),
+            logged: None,
+            unlogged: 0,
+            exceeded_logged: None,
+        }
+    }
+
+    /// Count a drop. The drops since the last warning when one is due again.
+    fn dropped(&mut self) -> Option<u64> {
+        self.unlogged += 1;
+        warning_due(&mut self.logged).then(|| std::mem::take(&mut self.unlogged))
+    }
+}
+
+/// The limit from `value`, that of the environment variable `var`. 0 is no limit anyone could
 /// register under, so it is refused as a value that is not a number is.
-fn max_unauthenticated_ues(value: Option<&str>) -> usize {
+fn max_unauthenticated_ues(var: &str, value: Option<&str>) -> usize {
     let Some(raw) = value else {
         return DEFAULT_MAX_UNAUTHENTICATED_UES;
     };
@@ -2929,8 +2975,7 @@ fn max_unauthenticated_ues(value: Option<&str>) -> usize {
         Ok(n) if n > 0 => n,
         _ => {
             log::warn!(
-                "{MAX_UNAUTHENTICATED_UES_ENV}={raw:?} is not a count above 0; using \
-                 {DEFAULT_MAX_UNAUTHENTICATED_UES}"
+                "{var}={raw:?} is not a count above 0; using {DEFAULT_MAX_UNAUTHENTICATED_UES}"
             );
             DEFAULT_MAX_UNAUTHENTICATED_UES
         }
@@ -3065,11 +3110,8 @@ impl NgapServer {
             pending_establishments: HashMap::new(),
             ul_request_types: HashMap::new(),
             outstanding_releases: HashMap::new(),
-            max_unauthenticated_ues: max_unauthenticated_ues(
-                std::env::var(MAX_UNAUTHENTICATED_UES_ENV).ok().as_deref(),
-            ),
-            unauthenticated_drop_logged: None,
-            unauthenticated_drops_unlogged: 0,
+            unauthenticated_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_UES_ENV),
+            unauthenticated_emergency_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV),
             racs_assigns: HashMap::new(),
             supersede_barriers: HashMap::new(),
             udm_purges: HashMap::new(),
@@ -5811,6 +5853,11 @@ impl NgapServer {
         // so an emergency registration was processed as a normal one -- which is a
         // regulatory-grade gap, not a cosmetic one.
         if req.registration_type == crate::gmm_build::registration_type::EMERGENCY {
+            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                s.amf_ue.registration_type = req.registration_type;
+            });
+            self.make_room_for_unauthenticated_emergency_ue(amf_ue_ngap_id)
+                .await;
             // `authenticated: false`, unconditionally, because at THIS point in the procedure
             // nothing has been authenticated (#361). This argument used to be
             // `supi.is_some() || req.suci.is_some()`, which was the presence of an IDENTITY,
@@ -18314,40 +18361,88 @@ impl NgapServer {
             .await
     }
 
-    /// Keep the records of UEs that have not authenticated within
-    /// [`Self::max_unauthenticated_ues`], now that `new_ue` has one. Anyone who gets a radio
-    /// connection can have one made, so the oldest makes room and the new UE is served:
-    /// refusing it would let whoever fills the store keep everyone else out.
+    /// Keep the records of UEs that have not authenticated within their limit, now that
+    /// `new_ue` has one. Anyone who gets a radio connection can have one made, so the oldest
+    /// makes room and the new UE is served: refusing it would let whoever fills the store
+    /// keep everyone else out.
     async fn make_room_for_unauthenticated_ue(&mut self, new_ue: u64) {
         let held = self.ue_auth_state.unauthenticated_len();
-        if held <= self.max_unauthenticated_ues {
+        if held <= self.unauthenticated_ues.max {
             return;
         }
         let Some(id) = self.ue_auth_state.oldest_unauthenticated(new_ue) else {
             return;
         };
-        let Some((association_id, ran_ue_ngap_id)) = self
-            .ue_auth_state
-            .with_mut(id, |s| (s.association_id, s.ran_ue_ngap_id))
-        else {
-            return;
-        };
         crate::metrics::global().add(crate::metrics::GlobalMetric::UnauthenticatedUeDropped, 1);
-        self.unauthenticated_drops_unlogged += 1;
-        let now = Instant::now();
-        if self
-            .unauthenticated_drop_logged
-            .is_none_or(|at| now.duration_since(at) >= UNAUTHENTICATED_DROP_WARN_EVERY)
-        {
+        if let Some(drops) = self.unauthenticated_ues.dropped() {
             log::warn!(
                 "{held} UEs have an NG connection and have not authenticated (limit {}, \
                  {MAX_UNAUTHENTICATED_UES_ENV}): the oldest is released for each new one \
-                 ({} since the last warning, amf_unauthenticated_ue_dropped)",
-                self.max_unauthenticated_ues,
-                self.unauthenticated_drops_unlogged
+                 ({drops} since the last warning, amf_unauthenticated_ue_dropped)",
+                self.unauthenticated_ues.max
             );
-            self.unauthenticated_drop_logged = Some(now);
-            self.unauthenticated_drops_unlogged = 0;
+        }
+        self.drop_for_a_new_ue(id).await;
+    }
+
+    /// The same for `new_ue`, which asks for an emergency registration, and the UEs that
+    /// are, or are being, registered for emergency services unauthenticated. They have a
+    /// limit of their own, so no number of other UEs takes their place. The oldest without a
+    /// PDU session makes room. One with a PDU session may be in an emergency call and is
+    /// never dropped, and the new UE is served in any case.
+    async fn make_room_for_unauthenticated_emergency_ue(&mut self, new_ue: u64) {
+        let held = self.ue_auth_state.unauthenticated_emergency_len();
+        if held <= self.unauthenticated_emergency_ues.max {
+            return;
+        }
+        let ids = self.ue_auth_state.unauthenticated_emergency_ids();
+        let oldest = ids.into_iter().find(|id| {
+            // PDU session identities 1 to 15 (TS 24.007 §11.2.3.1b).
+            *id != new_ue
+                && !(1..=15).any(|psi| {
+                    self.sm_context_refs.contains_key(&(*id, psi))
+                        || self.pending_establishments.contains_key(&(*id, psi))
+                })
+        });
+        let Some(id) = oldest else {
+            if warning_due(&mut self.unauthenticated_emergency_ues.exceeded_logged) {
+                log::warn!(
+                    "{held} UEs are registered for emergency services unauthenticated, above \
+                     the limit of {} ({MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV}): each of the \
+                     others has a PDU session, so none is released and the new one is served",
+                    self.unauthenticated_emergency_ues.max
+                );
+            }
+            return;
+        };
+        crate::metrics::global().add(
+            crate::metrics::GlobalMetric::UnauthenticatedEmergencyUeDropped,
+            1,
+        );
+        if let Some(drops) = self.unauthenticated_emergency_ues.dropped() {
+            log::warn!(
+                "{} UEs are registered for emergency services unauthenticated (limit {}, \
+                 {MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV}): the oldest without a PDU session is \
+                 released for each new one ({drops} since the last warning, \
+                 amf_unauthenticated_emergency_ue_dropped)",
+                held,
+                self.unauthenticated_emergency_ues.max
+            );
+        }
+        self.drop_for_a_new_ue(id).await;
+    }
+
+    /// Drop UE `id`, and release its NG connection if it has one.
+    async fn drop_for_a_new_ue(&mut self, id: u64) {
+        let Some((association_id, ran_ue_ngap_id, idle)) = self
+            .ue_auth_state
+            .with_mut(id, |s| (s.association_id, s.ran_ue_ngap_id, s.cm_idle))
+        else {
+            return;
+        };
+        if idle {
+            self.forget_ue(id);
+            return;
         }
         // Cause NAS normal-release (TS 38.413 §9.3.1.2).
         if let Err(e) = self

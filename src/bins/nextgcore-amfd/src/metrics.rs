@@ -56,6 +56,8 @@ pub enum GlobalMetric {
     UeAssociatedRefused,
     /// Records of unauthenticated UEs dropped to make room for a new one
     UnauthenticatedUeDropped,
+    /// Records of unauthenticated emergency UEs dropped to make room for a new one
+    UnauthenticatedEmergencyUeDropped,
 }
 
 impl GlobalMetric {
@@ -82,6 +84,7 @@ impl GlobalMetric {
             Self::NgResetUeIdled => "amf_ng_reset_ue_idled",
             Self::UeAssociatedRefused => "amf_ngap_ue_associated_refused",
             Self::UnauthenticatedUeDropped => "amf_unauthenticated_ue_dropped",
+            Self::UnauthenticatedEmergencyUeDropped => "amf_unauthenticated_emergency_ue_dropped",
         }
     }
 
@@ -125,6 +128,10 @@ impl GlobalMetric {
             Self::UnauthenticatedUeDropped => {
                 "Number of UEs released before they authenticated, because the limit on such UEs \
                  was reached"
+            }
+            Self::UnauthenticatedEmergencyUeDropped => {
+                "Number of UEs registered for emergency services unauthenticated and released \
+                 without a PDU session, because the limit on such UEs was reached"
             }
         }
     }
@@ -270,6 +277,7 @@ impl AmfMetrics {
             GlobalMetric::NgResetUeIdled,
             GlobalMetric::UeAssociatedRefused,
             GlobalMetric::UnauthenticatedUeDropped,
+            GlobalMetric::UnauthenticatedEmergencyUeDropped,
         ] {
             global_counters.insert(metric, AtomicU64::new(0));
         }
@@ -936,7 +944,7 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         );
     }
 
-    // Named here, not through `GlobalMetric::name()`: these three are the only
+    // Named here, not through `GlobalMetric::name()`: these four are the only
     // `GlobalMetric` counters anything increments, and the CI series check reads
     // served families from exposition calls (#1334).
     let g = global();
@@ -960,6 +968,13 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         GlobalMetric::UnauthenticatedUeDropped.description(),
         g.get(GlobalMetric::UnauthenticatedUeDropped),
+    );
+    write_metric(
+        out,
+        "amf_unauthenticated_emergency_ue_dropped",
+        "counter",
+        GlobalMetric::UnauthenticatedEmergencyUeDropped.description(),
+        g.get(GlobalMetric::UnauthenticatedEmergencyUeDropped),
     );
     // #1876: NSAC UE admissions and the DECREASE reconciler.
     crate::nsac::render(out);
@@ -1136,7 +1151,7 @@ mod tests {
         assert_eq!(ngap_procedure_name(200), "unknown");
     }
 
-    /// The three served `GlobalMetric` counters keep the names `GlobalMetric::name()`
+    /// The four served `GlobalMetric` counters keep the names `GlobalMetric::name()`
     /// gives them.
     #[test]
     fn the_served_global_counters_keep_their_names() {
@@ -1151,11 +1166,19 @@ mod tests {
             GlobalMetric::UnauthenticatedUeDropped.name(),
             "amf_unauthenticated_ue_dropped"
         );
+        assert_eq!(
+            GlobalMetric::UnauthenticatedEmergencyUeDropped.name(),
+            "amf_unauthenticated_emergency_ue_dropped"
+        );
         let mut out = String::new();
         render_amf_families(&mut out, &AmfCensus::default());
         assert!(nextgcore_metrics::nf::has_series(
             &out,
             "amf_unauthenticated_ue_dropped"
+        ));
+        assert!(nextgcore_metrics::nf::has_series(
+            &out,
+            "amf_unauthenticated_emergency_ue_dropped"
         ));
         assert!(nextgcore_metrics::nf::has_series(
             &out,
