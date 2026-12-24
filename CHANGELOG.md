@@ -13,6 +13,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
+  33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
+  and `-requester-nf-type` must be shown by the client certificate of the connection or by the
+  consumer's `3gpp-Sbi-Client-Credentials` assertion, on every request. Otherwise the answer is 403
+  `ACCESS_TOKEN_DENIED`; without the instance ID it is 400 `MISSING_ACCESS_TOKEN_INFO`. scpd no
+  longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
+  `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
+  arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
+  certificate an assertion too. No shipped NF sends Model D requests.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an

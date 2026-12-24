@@ -883,7 +883,7 @@ impl CachedToken {
 /// delegated path (TS 33.501 §13.4.1.3.2), where the SCP requests a token *for
 /// the NF Service Consumer that sent the request* — so the token's subject and
 /// `nfType` must be the consumer's, not the SCP's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenConsumer {
     /// `nfInstanceId` asserted in the token request.
     pub nf_instance_id: String,
@@ -901,6 +901,17 @@ pub struct TokenConsumer {
     pub cca: Option<String>,
 }
 
+/// Says whether there is a CCA, never what it is.
+impl std::fmt::Debug for TokenConsumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenConsumer")
+            .field("nf_instance_id", &self.nf_instance_id)
+            .field("nf_type", &self.nf_type)
+            .field("has_cca", &self.cca.is_some())
+            .finish()
+    }
+}
+
 impl TokenConsumer {
     /// A consumer identified by instance id and type, with no assertion.
     pub fn new(nf_instance_id: impl Into<String>, nf_type: NfType) -> Self {
@@ -916,9 +927,20 @@ impl TokenConsumer {
         self.cca = Some(cca.into());
         self
     }
+
+    /// The consumer part of a token's cache key: the instance ID, a UUID without
+    /// regard to case, and the NF type the token was requested for.
+    fn cache_key(&self) -> String {
+        format!(
+            "{}\u{1f}{}",
+            self.nf_instance_id.trim().to_ascii_lowercase(),
+            self.nf_type.to_str()
+        )
+    }
 }
 
-/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str, scope).
+/// Cache key for tokens: (consumer, target_nf_type_str, scope). On the paths of
+/// [`OAuth2Client`] the consumer is [`TokenConsumer::cache_key`].
 ///
 /// The consumer component exists so a token minted for one consumer is never
 /// replayed for another (nextgcore #101 criterion 4). For an ordinary NF the
@@ -1571,8 +1593,11 @@ impl OAuth2Client {
     /// [`crate::client::SbiClient::with_oauth2`], and this keeps the
     /// non-delegated path unchanged by construction rather than by review.
     ///
-    /// The token is cached per consumer, so one consumer's token is never
-    /// replayed for another.
+    /// The token is cached per consumer (instance ID and NF type). The cache is
+    /// read before the NRF is asked, so the caller must have PROVED on this
+    /// request that it comes from `consumer`: the assertion in it is not checked
+    /// here. With no proof, use [`OAuth2Client::request_token_on_behalf_of`],
+    /// which leaves the decision to the NRF each time.
     pub async fn get_token_on_behalf_of(
         &self,
         consumer: &TokenConsumer,
@@ -1582,7 +1607,7 @@ impl OAuth2Client {
         // Check cache first
         if let Some(cached) = self
             .cache
-            .get(&consumer.nf_instance_id, target_nf_type, scope)
+            .get(&consumer.cache_key(), target_nf_type, scope)
             .await
         {
             return Ok(cached.access_token);
@@ -1596,7 +1621,7 @@ impl OAuth2Client {
 
         // Cache it
         self.cache
-            .put(&consumer.nf_instance_id, target_nf_type, scope, response)
+            .put(&consumer.cache_key(), target_nf_type, scope, response)
             .await;
 
         Ok(token)
@@ -1611,7 +1636,7 @@ impl OAuth2Client {
         scope: &str,
     ) {
         self.cache
-            .invalidate(&consumer.nf_instance_id, target_nf_type, scope)
+            .invalidate(&consumer.cache_key(), target_nf_type, scope)
             .await;
     }
 
@@ -1625,7 +1650,7 @@ impl OAuth2Client {
         rejected: &str,
     ) -> bool {
         self.cache
-            .invalidate_if(&consumer.nf_instance_id, target_nf_type, scope, rejected)
+            .invalidate_if(&consumer.cache_key(), target_nf_type, scope, rejected)
             .await
     }
 
@@ -3729,5 +3754,20 @@ mod tests {
             .await
             .expect("standard path used by default when the flag is on");
         assert_eq!(resp.access_token, "tok");
+    }
+
+    /// The cache key tells consumers apart by instance ID and by NF type, and
+    /// reads a UUID without regard to case. `Debug` shows no assertion.
+    #[test]
+    fn token_consumer_cache_key_and_debug() {
+        let key = |id: &str, t| TokenConsumer::new(id, t).cache_key();
+        assert_eq!(key("0A-b", NfType::Amf), key("0a-B", NfType::Amf));
+        assert_ne!(key("0a-b", NfType::Amf), key("0a-b", NfType::Smf));
+        assert_ne!(key("0a-b", NfType::Amf), key("0a-c", NfType::Amf));
+        let shown = format!(
+            "{:?}",
+            TokenConsumer::new("id", NfType::Amf).with_cca("the-cca")
+        );
+        assert!(shown.contains("has_cca: true") && !shown.contains("the-cca"));
     }
 }
