@@ -195,6 +195,8 @@ pub mod pfcp_ie {
     pub const CP_PFCP_ENTITY_IP_ADDRESS: u16 = 185;
     /// PFCPSMReq-Flags (TS 29.244 8.2.50): DROBU / SNDEM / QAURR
     pub const PFCPSMREQ_FLAGS: u16 = 49;
+    /// Transport Level Marking (TS 29.244 §8.2.12)
+    pub const TRANSPORT_LEVEL_MARKING: u16 = 30;
     /// Downlink Data Notification Delay (TS 29.244 8.2.28)
     pub const DOWNLINK_DATA_NOTIFICATION_DELAY: u16 = 46;
     /// Update BAR within Session Modification Request (TS 29.244 7.5.4.11)
@@ -1749,6 +1751,17 @@ pub struct ParsedForwardingParameters {
     pub destination_interface: u8,
     pub network_instance: Option<String>,
     pub outer_header_creation: Option<ParsedOuterHeaderCreation>,
+    /// The DSCP of the Transport Level Marking (#2757, §8.2.12).
+    pub dscp: Option<u8>,
+}
+
+/// The DSCP of a Transport Level Marking IE (TS 29.244 §8.2.12): the ToS or Traffic
+/// Class octet, and the mask octet.
+fn parse_transport_level_marking(value: &[u8]) -> Result<u8, &'static str> {
+    use nextgcore_pfcp::qos_monitoring::{TransportLevelMarking, TypedIe};
+    TransportLevelMarking::decode_value(value)
+        .map(|tlm| tlm.dscp())
+        .map_err(|_| "Transport Level Marking shorter than 2 octets")
 }
 
 /// Parse Forwarding Parameters IE
@@ -1773,6 +1786,10 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
         fp.outer_header_creation = Some(ParsedOuterHeaderCreation::parse(&ie.value)?);
     }
 
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TRANSPORT_LEVEL_MARKING) {
+        fp.dscp = Some(parse_transport_level_marking(&ie.value)?);
+    }
+
     Ok(fp)
 }
 
@@ -1790,6 +1807,8 @@ pub struct ParsedUpdateFar {
     /// SNDEM of the PFCPSMReq-Flags in the Update Forwarding Parameters (#2761,
     /// Table 7.5.4.3-2): send End Markers to the tunnel this update moves the FAR from.
     pub send_end_marker: bool,
+    /// The DSCP of the Transport Level Marking (#2757). `Some(None)`: removed.
+    pub dscp: Option<Option<u8>>,
 }
 
 /// Parse an Update FAR IE: see [`ParsedUpdateFar`].
@@ -1820,6 +1839,13 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
                 None
             } else {
                 Some(ParsedOuterHeaderCreation::parse(&ie.value)?)
+            });
+        }
+        if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::TRANSPORT_LEVEL_MARKING) {
+            far.dscp = Some(if ie.value.is_empty() {
+                None
+            } else {
+                Some(parse_transport_level_marking(&ie.value)?)
             });
         }
         far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
@@ -2774,6 +2800,28 @@ mod tests {
         let mut lib = bytes::BytesMut::new();
         nextgcore_pfcp::types::ApplyAction::forward().encode_ie(&mut lib);
         assert_eq!(far(&lib[4..]), FAR_ACTION_FORW);
+    }
+
+    /// #2757 (TS 29.244 §8.2.12, §5.6.3): the Transport Level Marking of a Create FAR and
+    /// an Update FAR: kept when absent, removed by a null IE, invalid with one octet.
+    #[test]
+    fn a_far_carries_its_transport_level_marking_2757() {
+        // FAR ID 2, FORW, and (Update) Forwarding Parameters with only the marking.
+        let far = |params: u8, marking: &[u8]| {
+            let head = [0, 108, 0, 4, 0, 0, 0, 2, 0, 44, 0, 2, 0x02, 0];
+            [&head[..], &[0, params, 0, marking.len() as u8], marking].concat()
+        };
+        const EF: [u8; 6] = [0, 30, 0, 2, 0xB8, 0xFC];
+        let created = parse_create_far(&far(4, &EF)).unwrap();
+        assert_eq!(created.forwarding_parameters.unwrap().dscp, Some(46));
+        let created = parse_create_far(&far(4, &[])).unwrap();
+        assert_eq!(created.forwarding_parameters.unwrap().dscp, None);
+        let updated = |marking: &[u8]| parse_update_far(&far(11, marking)).map(|u| u.dscp);
+        assert_eq!(updated(&EF), Ok(Some(Some(46))));
+        assert_eq!(updated(&[]), Ok(None), "kept");
+        assert_eq!(updated(&[0, 30, 0, 0]), Ok(Some(None)), "removed");
+        assert!(updated(&[0, 30, 0, 1, 0xB8]).is_err());
+        assert!(parse_create_far(&far(4, &[0, 30, 0, 1, 0xB8])).is_err());
     }
 
     /// TS 29.244 §8.2.21: SESR is bit 6 (0x20); 0x10 is TMIR.

@@ -115,6 +115,50 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
     );
 }
 
+/// #2757: FAR 2's marking goes to the I-UPF, for its N3 FAR and its N9 uplink FAR 1, and
+/// to the PSA for N9, with the tunnel or alone. Alone it changes neither the tunnel nor
+/// what the leg records.
+#[test]
+fn a_marking_goes_to_every_far_toward_n3_and_n9_2757() {
+    let fars = |body: &[u8]| -> Vec<(u8, Option<(u32, [u8; 4])>, Vec<u8>)> {
+        top(body)
+            .into_iter()
+            .filter(|(t, _)| *t == pfcp_ie::UPDATE_FAR)
+            .map(|(_, far)| {
+                let ies = tlvs(&far);
+                let ufp = ies.iter().find(|(t, _)| *t == 11).unwrap().1;
+                let marking = tlvs(ufp).into_iter().find(|(t, _)| *t == 30).unwrap().1;
+                let ohc = tlvs(ufp).iter().any(|(t, _)| *t == 84);
+                (
+                    ies[0].1[3],
+                    ohc.then(|| ohc_of(&far).unwrap()),
+                    marking.to_vec(),
+                )
+            })
+            .collect()
+    };
+    let ran = (0x77, [10, 0, 0, 5]);
+    let ef = vec![46 << 2, 0xFC];
+    let mut params = SessionModificationParams {
+        update_fars_activate: vec![(2, 0, Some((0x0100, ran.0, Some(ran.1), None)), true)],
+        far_dscp: vec![(2, Some(46))],
+        ..Default::default()
+    };
+    let sp = split_modification(&build_session_modification_request(&params), &LEG);
+    assert_eq!(
+        fars(sp.iupf.as_deref().unwrap()),
+        [(2, Some(ran), ef.clone()), (1, None, ef.clone())]
+    );
+    assert_eq!(fars(&sp.psa), [(2, Some(LEG.n9), ef.clone())]);
+
+    params.update_fars_activate.clear();
+    let sp = split_modification(&build_session_modification_request(&params), &LEG);
+    assert_eq!(sp.direction, Direction::Marking);
+    let iupf = fars(sp.iupf.as_deref().unwrap());
+    assert_eq!(iupf, [(2, None, ef.clone()), (1, None, ef.clone())]);
+    assert_eq!(fars(&sp.psa), [(2, None, ef)]);
+}
+
 /// R43 minor 2: DROBU and QAURR go to the PSA (its buffer and URRs), not to the I-UPF.
 #[test]
 fn pfcpsmreq_flags_go_to_the_upf_that_acts_on_them_2208() {

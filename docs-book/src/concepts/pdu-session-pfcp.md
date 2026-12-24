@@ -143,16 +143,16 @@ The TUN device is **its own inline `TunDevice`** (`data_plane.rs`), which opens 
 1. `parse_gtpu_header`; branch on message type — reply to `ECHO_REQUEST`, raise an Error-Indication Report to the SMF on `ERROR_INDICATION`, update the path table on `ECHO_RESPONSE`, send an `END_MARKER` on where the tunnel's packets go on over GTP-U; only `GPDU` continues.
 2. Locate the session by uplink TEID (`find_by_ul_teid`), and only by it. A GPDU for an unknown non-zero TEID triggers a GTP-U Error Indication back to the sender (per code comments, TS 29.281 §7.3.1), except in the first `--error-indication-holdoff-secs` after a start; TEID=0 is dropped silently.
 3. **Anti-spoofing:** the inner source IP must equal the session's allocated UE IP, else drop and count (per code comments, TS 23.501 §5.6.1).
-4. `match_pdr_with_packet(SRC_INTF_ACCESS, …)` → check the QER gate (`check_qer_gate`, a token bucket built from the MBR) and pull any DSCP → apply the FAR (`Forward`/`Drop`/`Buffer`) → record URR bytes. No PDR match ⇒ drop (per code comments, TS 23.501 §5.8.2).
-5. MTU guard, optional inner-packet DSCP marking (checksum recomputed), then `libc::write` the decapsulated IP packet to the TUN.
+4. `match_pdr_with_packet(SRC_INTF_ACCESS, …)` → check the QER gate (`check_qer_gate`, a token bucket built from the MBR) → apply the FAR (`Forward`/`Drop`/`Buffer`) → record URR bytes. No PDR match ⇒ drop (per code comments, TS 23.501 §5.8.2).
+5. MTU guard; the packet's own DSCP is changed only when the uplink FAR carries a Transport Level Marking (checksum recomputed, ECN kept); then `libc::write` the decapsulated IP packet to the TUN.
 
 **Downlink — `handle_downlink_packet` (data network → UPF → gNB):**
 1. Find the session by destination UE IP (`find_by_ue_ip`).
-2. `match_pdr_with_packet(SRC_INTF_CORE, …)` → QER gate + DSCP + QFI → apply the FAR:
+2. `match_pdr_with_packet(SRC_INTF_CORE, …)` → QER gate + QFI → apply the FAR:
    - `Forward` → resolve `(dl_teid, gnb_addr)` from the FAR's `OuterHeaderCreation` (or the session default);
    - `Buffer` → queue the packet, and on the first buffered packet with NOCP set, emit a **Downlink Data Report** to the SMF (per code comments, TS 29.244 5.2.3);
    - `Drop` → drop.
-3. DSCP is applied to the **outer** transport header via a GTP-U socket `IP_TOS` option, never the inner UE packet (per code comments, TS 23.501 §5.7.4 — the inner packet is carried byte-for-byte on N3).
+3. The **outer** header gets the DSCP of the FAR's Transport Level Marking (TS 29.244 §5.4.13), else `--default-dscp`; the inner packet is carried byte for byte. smfd chooses that DSCP from the 5QI and ARP of the default QoS flow (`smf.policy.transport_marking`, then its standard table) and sends it when it activates the FAR and when the PCF changes the 5QI. The QFI is only a label and gives no DSCP. A dedicated EPS bearer's flow that came with a handover from EPS shares FAR 2, and so the default flow's marking, unless it has an NG-U tunnel of its own.
 4. `encapsulate_dl_gpdu` prepends the GTP-U header, carrying the QFI in a PDU Session Container extension header (per code comments, TS 38.415 / TS 29.281), and `send_to` the gNB.
 
 When the SMF's modification flips the DL FAR to FORW, `main.rs`'s `handle_pfcp_session_event` calls `update_session_from_pfcp` (record gNB TEID/addr) and then `flush_buffered_dl`, draining any packets buffered during establishment. Per-session and aggregate packet/byte counters are maintained throughout (the same counters surfaced in [Observability](../observability.md)).

@@ -265,7 +265,7 @@ async fn pfcp_create_n3_uplink(
 /// their downlink PDR would otherwise keep sending the TFT's traffic to the source SGW
 /// ahead of the new QoS flow's PDR.
 async fn pfcp_switch_to_ngran(
-    smf_n4_seid: u64,
+    sm_context_ref: &str,
     upf_seid: u64,
     gnb_teid: u32,
     gnb_addr: [u8; 4],
@@ -281,6 +281,10 @@ async fn pfcp_switch_to_ngran(
             Some((0x0100, gnb_teid, Some(gnb_addr), None)), // GTP-U/UDP/IPv4
             true,
         )],
+        far_dscp: crate::transport_marking::of_session(sm_context_ref)
+            .map(|dscp| (DL_FAR_ID, Some(dscp)))
+            .into_iter()
+            .collect(),
         remove_pdr_ids: vec![S5U_UL_PDR_ID],
         create_pdrs: dedicated_dl
             .iter()
@@ -297,7 +301,7 @@ async fn pfcp_switch_to_ngran(
             params.remove_far_ids.push(u32::from(dl));
         }
     }
-    crate::pfcp_modify_with(smf_n4_seid, upf_seid, &params)
+    crate::pfcp_modify_with(crate::smf_n4_seid_for(sm_context_ref), upf_seid, &params)
         .await
         .map(|_| ())
 }
@@ -1866,7 +1870,7 @@ async fn handle_completed_inner(
         });
         dedicated_dl_ebis = dedicated_dl.iter().map(|(ebi, _)| *ebi).collect();
         pfcp_switch_to_ngran(
-            smf_n4_seid,
+            sm_context_ref,
             upf_seid,
             teid,
             addr,
@@ -1878,7 +1882,15 @@ async fn handle_completed_inner(
     } else {
         // #2761: none when the source's AN release came first (#805).
         let end_marker = crate::an_tunnel_in_use(sess.as_ref().map(|s| s.up_cnx_state));
-        crate::pfcp_session_modify(smf_n4_seid, upf_seid, teid, addr, end_marker).await
+        crate::pfcp_session_modify(
+            smf_n4_seid,
+            upf_seid,
+            teid,
+            addr,
+            end_marker,
+            Some(sm_context_ref),
+        )
+        .await
     };
     if let Err(e) = switched {
         log::warn!("SM Context Update (COMPLETED) for ref={sm_context_ref}: DL switch failed: {e}");
@@ -4053,6 +4065,7 @@ mod tests {
             TARGET.0,
             TARGET.1,
             true,
+            None,
         )
         .await;
         let after_switch = settled((Some(TARGET), None, Some(2))).await;
@@ -4267,6 +4280,7 @@ mod tests {
             TARGET.0,
             TARGET.1,
             true,
+            None,
         )
         .await
         .expect("the path switch");
@@ -4300,6 +4314,7 @@ mod tests {
             MN.0,
             MN.1,
             true,
+            None,
         )
         .await
         .expect("the second move");

@@ -339,6 +339,7 @@ async fn a_session_s_traffic_goes_through_the_i_upf_both_ways_2208() {
         0x2208,
         gnb_ip.octets(),
         false,
+        None,
     )
     .await
     .expect("the user plane activates");
@@ -432,6 +433,7 @@ async fn a_session_s_traffic_goes_through_the_i_upf_both_ways_2208() {
         0x220a,
         gnb_ip.octets(),
         true,
+        None,
     )
     .await
     .expect("the user plane is re-activated");
@@ -613,6 +615,7 @@ async fn the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208() {
         0x2208,
         gnb_ip.octets(),
         false,
+        None,
     )
     .await
     .expect("the user plane activates");
@@ -852,7 +855,7 @@ async fn a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208() {
     // Toward active, the PSA refuses: the I-UPF is put back to BUFF.
     psa.reject_modification(1);
     assert!(
-        pfcp_session_modify(seid, upf_seid, 0x2208, [127, 0, 0, 77], false)
+        pfcp_session_modify(seid, upf_seid, 0x2208, [127, 0, 0, 77], false, None)
             .await
             .is_err()
     );
@@ -864,7 +867,7 @@ async fn a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208() {
     );
 
     // Activated for real.
-    pfcp_session_modify(seid, upf_seid, 0x2208, [127, 0, 0, 77], false)
+    pfcp_session_modify(seid, upf_seid, 0x2208, [127, 0, 0, 77], false, None)
         .await
         .expect("activated");
     assert_eq!(
@@ -875,7 +878,7 @@ async fn a_split_the_psa_refuses_or_that_is_cancelled_applies_nothing_2208() {
     // Toward active, cancelled between the halves: back to the previous tunnel.
     let hold = iupf::BetweenLegs::arm();
     let task = tokio::spawn(async move {
-        let _ = pfcp_session_modify(seid, upf_seid, 0x2209, [127, 0, 0, 78], true).await;
+        let _ = pfcp_session_modify(seid, upf_seid, 0x2209, [127, 0, 0, 78], true, None).await;
     });
     hold.reached.notified().await;
     assert_eq!(
@@ -1129,7 +1132,7 @@ async fn an_i_upf_path_failure_deactivates_then_releases_its_sessions_2225() {
         session_with_refusing_psa(&iupf_upf, "imsi-001010000022251", 5).await;
     let upf_seid = lookup_upf_seid(&reference).unwrap();
     let gnb = [127, 0, 0, 81];
-    pfcp_session_modify(seid, upf_seid, 0x2251, gnb, false)
+    pfcp_session_modify(seid, upf_seid, 0x2251, gnb, false, None)
         .await
         .expect("activated");
     assert_eq!(
@@ -1216,7 +1219,7 @@ async fn an_i_upf_error_indication_report_is_its_psa_session_s_2225() {
         session_with_refusing_psa(&iupf_upf, "imsi-001010000022252", 5).await;
     let upf_seid = lookup_upf_seid(&reference).unwrap();
     let gnb = [127, 0, 0, 82];
-    pfcp_session_modify(seid, upf_seid, 0x2252, gnb, false)
+    pfcp_session_modify(seid, upf_seid, 0x2252, gnb, false, None)
         .await
         .expect("activated");
     psa.clear_seen();
@@ -1266,7 +1269,7 @@ async fn an_i_upf_error_indication_report_is_its_psa_session_s_2225() {
     // The I-UPF's N9 uplink rejected by the PSA (an Error Indication on the leg's
     // FAR 1): still the access side that is deactivated, the PSA's FAR 2, never
     // the PSA's own FAR 1, which is its N6.
-    pfcp_session_modify(seid, upf_seid, 0x2252, gnb, false)
+    pfcp_session_modify(seid, upf_seid, 0x2252, gnb, false, None)
         .await
         .expect("active again");
     psa.clear_seen();
