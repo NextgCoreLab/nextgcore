@@ -1,0 +1,2 @@
+2026-12-23T21:03:17.936794000Z [2026-12-23T21:03:17.908Z INFO  nextgcore_nwdafd::fl] nwdaf.fl ignored: demo d445e-nwdaf-hfl is not enabled
+2026-12-23T21:03:17.936836000Z [2026-12-23T21:03:17.909Z INFO  nextgcore_nwdafd::context] MLModelProvision: model v1 published sha256=335f9636618d6577c50e2538c294a6716ac20169af37929050f016407495fa23 (231 bytes)
