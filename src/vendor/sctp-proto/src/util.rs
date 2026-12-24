@@ -270,9 +270,42 @@ pub(crate) fn sna16eq(i1: u16, i2: u16) -> bool {
     i1 == i2
 }
 
+/// Sort key of the serial number `i` in a queue that starts with `first`: the numbers up to
+/// half the number space before and after `first`, in order. `sna32lt` alone gives no total
+/// order, which `sort_by` needs. nextgcore patch.
+#[inline]
+pub(crate) fn sna32key(first: u32, i: u32) -> u32 {
+    i.wrapping_sub(first).wrapping_add(1 << 31)
+}
+
+/// [`sna32key`] for 16-bit serial numbers.
+#[inline]
+pub(crate) fn sna16key(first: u16, i: u16) -> u16 {
+    i.wrapping_sub(first).wrapping_add(1 << 15)
+}
+
 #[cfg(test)]
 mod test {
     use crate::error::Result;
+
+    /// Within half the number space the keys order as the comparisons do.
+    #[test]
+    fn serial_number_keys_agree_with_the_comparisons() {
+        for first in [0u32, 5, 1 << 31, u32::MAX] {
+            for step in [1, 2, (1 << 31) - 1] {
+                let next = first.wrapping_add(step);
+                assert!(sna32lt(first, next) && sna32key(first, first) < sna32key(first, next));
+                assert!(sna32key(next, first) < sna32key(next, next));
+            }
+        }
+        for first in [0u16, 5, 1 << 15, u16::MAX] {
+            for step in [1, 2, (1 << 15) - 1] {
+                let next = first.wrapping_add(step);
+                assert!(sna16lt(first, next) && sna16key(first, first) < sna16key(first, next));
+                assert!(sna16key(next, first) < sna16key(next, next));
+            }
+        }
+    }
 
     use super::*;
 

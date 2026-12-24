@@ -11,7 +11,7 @@ use crate::chunk::{
     chunk_reconfig::ChunkReconfig, chunk_selective_ack::ChunkSelectiveAck,
     chunk_shutdown::ChunkShutdown, chunk_shutdown_ack::ChunkShutdownAck,
     chunk_shutdown_complete::ChunkShutdownComplete, chunk_type::CT_FORWARD_TSN, Chunk,
-    ErrorCauseUnrecognizedChunkType, USER_INITIATED_ABORT,
+    ErrorCauseUnrecognizedChunkType, STALE_COOKIE_ERROR, USER_INITIATED_ABORT,
 };
 use crate::config::{ServerConfig, TransportConfig, COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE};
 use crate::error::{Error, Result};
@@ -29,7 +29,7 @@ use crate::shared::{AssociationEventInner, AssociationId, EndpointEvent, Endpoin
 use crate::util::{sna16lt, sna32gt, sna32gte, sna32lt, sna32lte};
 use crate::{AssociationEvent, Payload, Side, Transmit};
 use stream::{ReliabilityType, Stream, StreamEvent, StreamId, StreamState};
-use timer::{RtoManager, Timer, TimerTable, ACK_INTERVAL};
+use timer::{calculate_next_timeout, RtoManager, Timer, TimerTable, ACK_INTERVAL};
 
 use crate::association::stream::RecvSendState;
 use bytes::Bytes;
@@ -50,6 +50,11 @@ mod timer;
 
 #[cfg(test)]
 mod association_test;
+#[cfg(test)]
+mod failure_detection_test;
+
+/// Length of the random value in a HEARTBEAT that its HEARTBEAT ACK must return.
+const HEARTBEAT_NONCE_LEN: usize = 16;
 
 /// Reasons why an association might be lost
 #[derive(Debug, Error, Eq, Clone, PartialEq)]
@@ -119,6 +124,9 @@ pub enum Event {
 pub struct Association {
     side: Side,
     state: AssociationState,
+    /// The association has ended for good. `Closed` alone does not say so: a server side
+    /// is `Closed` until its COOKIE ECHO. nextgcore patch (#2673).
+    ended: bool,
     handshake_completed: bool,
     max_message_size: u32,
     inflight_queue_length: usize,
@@ -169,6 +177,16 @@ pub struct Association {
     pub(crate) rto_mgr: RtoManager,
     timers: TimerTable,
 
+    // Failure detection (RFC 9260 §8.1, §8.3), nextgcore patch (#2673).
+    heartbeat_interval: Option<u64>,
+    max_association_retransmits: Option<usize>,
+    /// Consecutive retransmissions and HEARTBEATs the peer has not answered.
+    error_count: usize,
+    /// The HEARTBEAT that waits for its HEARTBEAT ACK: its nonce and when it was sent.
+    outstanding_heartbeat: Option<([u8; HEARTBEAT_NONCE_LEN], Instant)>,
+    /// HEARTBEATs in a row without an answer; the RTO doubles with each.
+    unanswered_heartbeats: usize,
+
     // Congestion control parameters
     max_receive_buffer_size: u32,
     // my congestion window size
@@ -206,6 +224,7 @@ impl Default for Association {
         Association {
             side: Side::default(),
             state: AssociationState::default(),
+            ended: false,
             handshake_completed: false,
             max_message_size: 0,
             inflight_queue_length: 0,
@@ -255,6 +274,12 @@ impl Default for Association {
 
             rto_mgr: RtoManager::default(),
             timers: TimerTable::default(),
+
+            heartbeat_interval: None,
+            max_association_retransmits: None,
+            error_count: 0,
+            outstanding_heartbeat: None,
+            unanswered_heartbeats: 0,
 
             // Congestion control parameters
             max_receive_buffer_size: 0,
@@ -336,8 +361,11 @@ impl Association {
             timers: TimerTable::new(
                 config.max_init_retransmits(),
                 config.max_data_retransmits(),
+                config.max_association_retransmits(),
                 config.rto_max_ms(),
             ),
+            heartbeat_interval: config.heartbeat_interval_ms(),
+            max_association_retransmits: config.max_association_retransmits(),
 
             mtu,
             cwnd,
@@ -348,8 +376,8 @@ impl Association {
             my_next_tsn: tsn,
             my_next_rsn: tsn,
             min_tsn2measure_rtt: tsn,
-            cumulative_tsn_ack_point: tsn - 1,
-            advanced_peer_tsn_ack_point: tsn - 1,
+            cumulative_tsn_ack_point: tsn.wrapping_sub(1),
+            advanced_peer_tsn_ack_point: tsn.wrapping_sub(1),
             error: None,
 
             ..Default::default()
@@ -464,6 +492,10 @@ impl Association {
 
             if timer == Timer::Ack {
                 self.on_ack_timeout();
+            } else if timer == Timer::Heartbeat {
+                self.on_heartbeat_timeout(now);
+            } else if timer == Timer::T3RTX && self.count_unanswered() {
+                // The peer is given up: nothing more is sent to it.
             } else if failure {
                 self.on_retransmission_failure(timer);
             } else {
@@ -490,6 +522,9 @@ impl Association {
                     return;
                 }*/
 
+                if self.ended {
+                    return;
+                }
                 if let Payload::PartialDecode(partial_decode) = transmit.payload {
                     // nextgcore #1142, RFC 9260 §8.5.1 B: a packet under another tag
                     // than ours is accepted only as an ABORT or SHUTDOWN COMPLETE with
@@ -522,7 +557,11 @@ impl Association {
 
                     if let Err(err) = self.handle_inbound(pkt, transmit.now) {
                         error!("handle_inbound got err: {}", err);
-                        let _ = self.close();
+                        let reason = match err {
+                            Error::ErrAbortChunk(_) => AssociationError::AssociationClosed,
+                            _ => AssociationError::TransportError,
+                        };
+                        self.lose(reason);
                     }
                 } else {
                     trace!("discarding invalid partial_decode");
@@ -566,6 +605,39 @@ impl Association {
     /// Look up whether we're the client or server of this Association
     pub fn side(&self) -> Side {
         self.side
+    }
+
+    #[cfg(test)]
+    pub(crate) fn my_tag(&self) -> u32 {
+        self.my_verification_tag
+    }
+
+    /// The last TSN received in sequence, and the last one the peer acknowledged.
+    #[cfg(test)]
+    pub(crate) fn tsns(&self) -> (u32, u32) {
+        (self.peer_last_tsn, self.cumulative_tsn_ack_point)
+    }
+
+    /// How many DATA chunks wait for one before them.
+    #[cfg(test)]
+    pub(crate) fn received(&self) -> usize {
+        self.payload_queue.len()
+    }
+
+    /// How many DATA chunks the peer did not acknowledge yet.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u32 {
+        self.inflight_queue.len() as u32
+    }
+
+    /// Starts at other TSNs. Only before any data.
+    #[cfg(test)]
+    pub(crate) fn set_tsns(&mut self, peer_last_tsn: u32, my_next_tsn: u32) {
+        self.peer_last_tsn = peer_last_tsn;
+        self.my_next_tsn = my_next_tsn;
+        self.min_tsn2measure_rtt = my_next_tsn;
+        self.cumulative_tsn_ack_point = my_next_tsn - 1;
+        self.advanced_peer_tsn_ack_point = my_next_tsn - 1;
     }
 
     /// The latest socket address for this Association's peer
@@ -617,15 +689,27 @@ impl Association {
             self.set_state(AssociationState::ShutdownSent);
         }
 
-        self.endpoint_events.push_back(EndpointEventInner::Drained);
-
         Ok(())
     }
 
-    /// Close ends the SCTP Association and cleans up any state
+    /// The association ended other than by a call of `close`: end it and tell the
+    /// application why, once. nextgcore patch (#2673).
+    fn lose(&mut self, reason: AssociationError) {
+        if !self.ended {
+            self.error = Some(reason);
+            let _ = self.close();
+        }
+    }
+
+    /// Close ends the SCTP Association and cleans up any state. The caller knows that it
+    /// is closed, so no `AssociationLost` follows; the endpoint is told to release it
+    /// (`poll_endpoint_event`). Nothing is sent to the peer.
     pub fn close(&mut self) -> Result<()> {
-        if self.state() != AssociationState::Closed {
+        if !self.ended {
+            self.ended = true;
             self.set_state(AssociationState::Closed);
+            self.control_queue.clear();
+            self.endpoint_events.push_back(EndpointEventInner::Drained);
 
             debug!("[{}] closing association..", self.side);
 
@@ -818,6 +902,9 @@ impl Association {
 
         for c in &p.chunks {
             self.handle_chunk(&p, c, now)?;
+            if self.ended {
+                return Ok(());
+            }
         }
 
         self.handle_chunk_end(now);
@@ -862,7 +949,7 @@ impl Association {
             for e in &c.error_causes {
                 if matches!(e.code, USER_INITIATED_ABORT) {
                     debug!("User initiated abort received");
-                    let _ = self.close();
+                    self.lose(AssociationError::ApplicationClosed);
                     return Ok(());
                 }
                 err_str += &format!("({})", e);
@@ -873,13 +960,25 @@ impl Association {
             for e in &c.error_causes {
                 err_str += &format!("({})", e);
             }
-            return Err(Error::ErrAbortChunk(err_str));
+            // nextgcore #2673, RFC 9260 §3.3.10: an ERROR "is not considered fatal in
+            // and of itself". The one that ends something is a "Stale Cookie" for the
+            // handshake it answers (§5.2.6).
+            if self.state() == AssociationState::CookieEchoed
+                && c.error_causes.iter().any(|e| e.code == STALE_COOKIE_ERROR)
+            {
+                return Err(Error::ErrAbortChunk(err_str));
+            }
+            warn!("[{}] the peer reports an error: {}", self.side, err_str);
+            vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
             self.handle_heartbeat(c)?
+        } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeatAck>() {
+            self.handle_heartbeat_ack(c, now);
+            vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-            self.handle_cookie_echo(c)?
+            self.handle_cookie_echo(c, now)?
         } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
-            self.handle_cookie_ack()?
+            self.handle_cookie_ack(now)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
             self.handle_data(c)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkSelectiveAck>() {
@@ -1118,7 +1217,7 @@ impl Association {
         Ok(vec![])
     }
 
-    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho) -> Result<Vec<Packet>> {
+    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho, now: Instant) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ECHO received in state '{}'", self.side, state);
 
@@ -1145,6 +1244,7 @@ impl Association {
                     self.events.push_back(Event::Connected);
                     self.set_state(AssociationState::Established);
                     self.handshake_completed = true;
+                    self.start_heartbeat_timer(now);
                 }
                 _ => return Ok(vec![]),
             };
@@ -1163,7 +1263,7 @@ impl Association {
         }])
     }
 
-    fn handle_cookie_ack(&mut self) -> Result<Vec<Packet>> {
+    fn handle_cookie_ack(&mut self, now: Instant) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ACK received in state '{}'", self.side, state);
         if state != AssociationState::CookieEchoed {
@@ -1180,6 +1280,7 @@ impl Association {
         self.events.push_back(Event::Connected);
         self.set_state(AssociationState::Established);
         self.handshake_completed = true;
+        self.start_heartbeat_timer(now);
 
         Ok(vec![])
     }
@@ -1280,6 +1381,12 @@ impl Association {
         // Process selective ack
         let (bytes_acked_per_stream, htna) = self.process_selective_ack(d, now)?;
 
+        // RFC 9260 §8.1: acknowledged data resets the error counter. So does a closed
+        // window (§6.1 A): the peer answers, it only cannot take more. nextgcore #2673.
+        if !bytes_acked_per_stream.is_empty() || d.advertised_receiver_window_credit == 0 {
+            self.error_count = 0;
+        }
+
         let mut total_bytes_acked = 0;
         for n_bytes_acked in bytes_acked_per_stream.values() {
             total_bytes_acked += *n_bytes_acked;
@@ -1335,13 +1442,13 @@ impl Association {
             }
 
             // RFC 3758 Sec 3.5 C2
-            let mut i = self.advanced_peer_tsn_ack_point + 1;
+            let mut i = self.advanced_peer_tsn_ack_point.wrapping_add(1);
             while let Some(c) = self.inflight_queue.get(i) {
                 if !c.abandoned() {
                     break;
                 }
                 self.advanced_peer_tsn_ack_point = i;
-                i += 1;
+                i = i.wrapping_add(1);
             }
 
             // RFC 3758 Sec 3.5 C3
@@ -1436,9 +1543,10 @@ impl Association {
         //   chunk,
 
         // Advance peer_last_tsn
-        while sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
-            self.payload_queue.pop(self.peer_last_tsn + 1); // may not exist
-            self.peer_last_tsn += 1;
+        // nextgcore patch: in one step.
+        if sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
+            self.payload_queue.pop_through(c.new_cumulative_tsn);
+            self.peer_last_tsn = c.new_cumulative_tsn;
         }
 
         // Report new peer_last_tsn value and abandoned largest SSN value to
@@ -1503,7 +1611,7 @@ impl Association {
         let state = self.state();
         if state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
-            self.close()?;
+            self.lose(AssociationError::ApplicationClosed);
         }
 
         Ok(vec![])
@@ -1524,8 +1632,12 @@ impl Association {
         // Meaning, if peer_last_tsn+1 points to a chunk that is received,
         // advance peer_last_tsn until peer_last_tsn+1 points to unreceived chunk.
         //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
-        while self.payload_queue.pop(self.peer_last_tsn + 1).is_some() {
-            self.peer_last_tsn += 1;
+        while self
+            .payload_queue
+            .pop(self.peer_last_tsn.wrapping_add(1))
+            .is_some()
+        {
+            self.peer_last_tsn = self.peer_last_tsn.wrapping_add(1);
             //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
 
             let rst_reqs: Vec<ParamOutgoingResetRequest> =
@@ -1595,7 +1707,7 @@ impl Association {
         // New ack point, so pop all ACKed packets from inflight_queue
         // We add 1 because the "currentAckPoint" has already been popped from the inflight queue
         // For the first SACK we take care of this by setting the ackpoint to cumAck - 1
-        let mut i = self.cumulative_tsn_ack_point + 1;
+        let mut i = self.cumulative_tsn_ack_point.wrapping_add(1);
         //log::debug!("[{}] i={} d={}", self.name, i, d.cumulative_tsn_ack);
         while sna32lte(i, d.cumulative_tsn_ack) {
             if let Some(c) = self.inflight_queue.pop(i) {
@@ -1605,7 +1717,7 @@ impl Association {
                     //        with the earliest outstanding TSN for that address, restart the
                     //        T3-rtx timer for that address with its current RTO (if there is
                     //        still outstanding data on that address).
-                    if i == self.cumulative_tsn_ack_point + 1 {
+                    if i == self.cumulative_tsn_ack_point.wrapping_add(1) {
                         // T3 timer needs to be reset. Stop it for now.
                         self.timers.stop(Timer::T3RTX);
                     }
@@ -1654,7 +1766,7 @@ impl Association {
                 return Err(Error::ErrInflightQueueTsnPop);
             }
 
-            i += 1;
+            i = i.wrapping_add(1);
         }
 
         let mut htna = d.cumulative_tsn_ack;
@@ -1662,7 +1774,7 @@ impl Association {
         // Mark selectively acknowledged chunks as "acked"
         for g in &d.gap_ack_blocks {
             for i in g.start..=g.end {
-                let tsn = d.cumulative_tsn_ack + i as u32;
+                let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
 
                 let (is_existed, is_acked) = if let Some(c) = self.inflight_queue.get(tsn) {
                     (true, c.acked)
@@ -1747,8 +1859,9 @@ impl Association {
             //      outstanding DATA chunk(s) acknowledged, and 2) the destination's
             //      path MTU.
             if !self.in_fast_recovery && !self.pending_queue.is_empty() {
-                self.cwnd += std::cmp::min(total_bytes_acked as u32, self.cwnd); // TCP way
-                                                                                 // self.cwnd += min32(uint32(total_bytes_acked), self.mtu) // SCTP way (slow)
+                // TCP way. SCTP way (slow): self.cwnd += min32(uint32(total_bytes_acked), self.mtu)
+                let grown = std::cmp::min(total_bytes_acked as u32, self.cwnd);
+                self.cwnd = self.cwnd.saturating_add(grown);
                 trace!(
                     "[{}] updated cwnd={} ssthresh={} acked={} (SS)",
                     self.side,
@@ -1774,7 +1887,9 @@ impl Association {
             //      partial_bytes_acked by the total number of bytes of all new chunks
             //      acknowledged in that SACK including chunks acknowledged by the new
             //      Cumulative TSN Ack and by Gap Ack Blocks.
-            self.partial_bytes_acked += total_bytes_acked as u32;
+            self.partial_bytes_acked = self
+                .partial_bytes_acked
+                .saturating_add(total_bytes_acked as u32);
 
             //   o  When partial_bytes_acked is equal to or greater than cwnd and
             //      before the arrival of the SACK the sender had cwnd or more bytes
@@ -1783,7 +1898,7 @@ impl Association {
             //      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
             if self.partial_bytes_acked >= self.cwnd && !self.pending_queue.is_empty() {
                 self.partial_bytes_acked -= self.cwnd;
-                self.cwnd += self.mtu;
+                self.cwnd = self.cwnd.saturating_add(self.mtu);
                 trace!(
                     "[{}] updated cwnd={} ssthresh={} acked={} (CA)",
                     self.side,
@@ -1816,10 +1931,10 @@ impl Association {
                 htna
             } else {
                 // b) increment for all TSNs reported missing
-                cum_tsn_ack_point + (self.inflight_queue.len() as u32) + 1
+                cum_tsn_ack_point.wrapping_add(self.inflight_queue.len() as u32 + 1)
             };
 
-            let mut tsn = cum_tsn_ack_point + 1;
+            let mut tsn = cum_tsn_ack_point.wrapping_add(1);
             while sna32lt(tsn, max_tsn) {
                 if let Some(c) = self.inflight_queue.get_mut(tsn) {
                     if !c.acked && !c.abandoned() && c.miss_indicator < 3 {
@@ -1848,7 +1963,7 @@ impl Association {
                     return Err(Error::ErrTsnRequestNotExist);
                 }
 
-                tsn += 1;
+                tsn = tsn.wrapping_add(1);
             }
         }
 
@@ -1925,7 +2040,7 @@ impl Association {
         // reconfig_response_sequence_number.
         if !sis_to_reset.is_empty() {
             let rsn = self.generate_next_rsn();
-            let tsn = self.my_next_tsn - 1;
+            let tsn = self.my_next_tsn.wrapping_sub(1);
 
             let c = ChunkReconfig {
                 param_a: Some(Box::new(ParamOutgoingResetRequest {
@@ -2129,12 +2244,12 @@ impl Association {
 
             if !sis_to_reset.is_empty() {
                 let rsn = self.generate_next_rsn();
-                let tsn = self.my_next_tsn - 1;
+                let tsn = self.my_next_tsn.wrapping_sub(1);
                 debug!(
                     "[{}] sending RECONFIG: rsn={} tsn={} streams={:?}",
                     self.side,
                     rsn,
-                    self.my_next_tsn - 1,
+                    self.my_next_tsn.wrapping_sub(1),
                     sis_to_reset
                 );
 
@@ -2182,7 +2297,7 @@ impl Association {
 
             let mut i = 0;
             loop {
-                let tsn = self.cumulative_tsn_ack_point + i + 1;
+                let tsn = self.cumulative_tsn_ack_point.wrapping_add(i + 1);
                 if let Some(c) = self.inflight_queue.get_mut(tsn) {
                     if c.acked || c.abandoned() || c.nsent > 1 || c.miss_indicator < 3 {
                         i += 1;
@@ -2329,6 +2444,8 @@ impl Association {
             {
                 raw_packets.push(raw);
                 ok = false;
+                // RFC 9260 §9.2: the SHUTDOWN COMPLETE ends the association here too.
+                self.lose(AssociationError::LocallyClosed);
             } else {
                 warn!(
                     "[{}] failed to serialize a ShutdownComplete packet",
@@ -2349,7 +2466,7 @@ impl Association {
         let mut done = false;
         let mut i = 0;
         while !done {
-            let tsn = self.cumulative_tsn_ack_point + i + 1;
+            let tsn = self.cumulative_tsn_ack_point.wrapping_add(i + 1);
             if let Some(c) = self.inflight_queue.get_mut(tsn) {
                 if !c.retransmit {
                     i += 1;
@@ -2508,14 +2625,14 @@ impl Association {
     /// generate_next_tsn returns the my_next_tsn and increases it. The caller should hold the lock.
     fn generate_next_tsn(&mut self) -> u32 {
         let tsn = self.my_next_tsn;
-        self.my_next_tsn += 1;
+        self.my_next_tsn = self.my_next_tsn.wrapping_add(1);
         tsn
     }
 
     /// generate_next_rsn returns the my_next_rsn and increases it. The caller should hold the lock.
     fn generate_next_rsn(&mut self) -> u32 {
         let rsn = self.my_next_rsn;
-        self.my_next_rsn += 1;
+        self.my_next_rsn = self.my_next_rsn.wrapping_add(1);
         rsn
     }
 
@@ -2591,7 +2708,7 @@ impl Association {
     fn create_forward_tsn(&self) -> ChunkForwardTsn {
         // RFC 3758 Sec 3.5 C4
         let mut stream_map: HashMap<u16, u16> = HashMap::new(); // to report only once per SI
-        let mut i = self.cumulative_tsn_ack_point + 1;
+        let mut i = self.cumulative_tsn_ack_point.wrapping_add(1);
         while sna32lte(i, self.advanced_peer_tsn_ack_point) {
             if let Some(c) = self.inflight_queue.get(i) {
                 if let Some(ssn) = stream_map.get(&c.stream_identifier) {
@@ -2606,7 +2723,7 @@ impl Association {
                 break;
             }
 
-            i += 1;
+            i = i.wrapping_add(1);
         }
 
         let mut fwd_tsn = ChunkForwardTsn {
@@ -2736,6 +2853,99 @@ impl Association {
         }
     }
 
+    /// Arm the timer of the next HEARTBEAT: HB.interval plus the RTO, the RTO jittered by
+    /// +/- 50% and doubled for each HEARTBEAT in a row without an answer (RFC 9260 §8.3).
+    fn start_heartbeat_timer(&mut self, now: Instant) {
+        let Some(interval) = self.heartbeat_interval else {
+            return;
+        };
+        let rto = calculate_next_timeout(
+            self.rto_mgr.get_rto(),
+            self.unanswered_heartbeats,
+            self.rto_mgr.rto_max,
+        );
+        let jittered = rto / 2 + random::<u64>() % (rto + 1);
+        self.timers.set(
+            Timer::Heartbeat,
+            Some(now + Duration::from_millis(interval.saturating_add(jittered))),
+        );
+    }
+
+    /// RFC 9260 §8.3: count the last HEARTBEAT if it was not answered, and send the next.
+    /// None is sent while T3-rtx runs: the DATA it repeats probes the peer already.
+    fn on_heartbeat_timeout(&mut self, now: Instant) {
+        if !matches!(
+            self.state(),
+            AssociationState::Established
+                | AssociationState::ShutdownPending
+                | AssociationState::ShutdownReceived
+        ) {
+            // §8.3: discontinued once a SHUTDOWN or SHUTDOWN ACK is sent.
+            return;
+        }
+        if self.outstanding_heartbeat.take().is_some() {
+            self.unanswered_heartbeats += 1;
+            if self.count_unanswered() {
+                return;
+            }
+        }
+        if self.timers.get(Timer::T3RTX).is_none() {
+            let nonce: [u8; HEARTBEAT_NONCE_LEN] = random();
+            let heartbeat = ChunkHeartbeat {
+                params: vec![Box::new(ParamHeartbeatInfo {
+                    heartbeat_information: Bytes::copy_from_slice(&nonce),
+                })],
+            };
+            let packet = self.create_packet(vec![Box::new(heartbeat)]);
+            self.control_queue.push_back(packet);
+            self.outstanding_heartbeat = Some((nonce, now));
+            self.awake_write_loop();
+        }
+        self.start_heartbeat_timer(now);
+    }
+
+    /// The answer to our last HEARTBEAT. Any other one is ignored: only the nonce shows
+    /// that the peer received what we sent (RFC 9260 §8.3).
+    fn handle_heartbeat_ack(&mut self, c: &ChunkHeartbeatAck, now: Instant) {
+        let info = c
+            .params
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<ParamHeartbeatInfo>())
+            .map(|p| &p.heartbeat_information);
+        let answered = match (&self.outstanding_heartbeat, info) {
+            (Some((nonce, sent)), Some(info)) if info[..] == nonce[..] => *sent,
+            _ => {
+                debug!("[{}] HEARTBEAT ACK for no outstanding HEARTBEAT", self.side);
+                return;
+            }
+        };
+        self.outstanding_heartbeat = None;
+        self.unanswered_heartbeats = 0;
+        self.error_count = 0;
+        let rtt = now.saturating_duration_since(answered).as_millis() as u64;
+        self.rto_mgr.set_new_rtt(rtt);
+    }
+
+    /// Count one retransmission or HEARTBEAT the peer did not answer. Above
+    /// Association.Max.Retrans the peer is unreachable and the association is lost
+    /// (RFC 9260 §8.1): then true.
+    fn count_unanswered(&mut self) -> bool {
+        self.error_count += 1;
+        let Some(max) = self.max_association_retransmits else {
+            return false;
+        };
+        if self.error_count <= max {
+            return false;
+        }
+        warn!(
+            "[{}] peer {} unreachable: {} retransmissions or HEARTBEATs in a row without an \
+             answer, Association.Max.Retrans is {}",
+            self.side, self.remote_addr, self.error_count, max
+        );
+        self.lose(AssociationError::TimedOut);
+        true
+    }
+
     fn on_ack_timeout(&mut self) {
         trace!(
             "[{}] ack timed out (ack_state: {})",
@@ -2815,13 +3025,13 @@ impl Association {
                 //  the procedures outlined in C2 - C5.
                 if self.use_forward_tsn {
                     // RFC 3758 Sec 3.5 C2
-                    let mut i = self.advanced_peer_tsn_ack_point + 1;
+                    let mut i = self.advanced_peer_tsn_ack_point.wrapping_add(1);
                     while let Some(c) = self.inflight_queue.get(i) {
                         if !c.abandoned() {
                             break;
                         }
                         self.advanced_peer_tsn_ack_point = i;
-                        i += 1;
+                        i = i.wrapping_add(1);
                     }
 
                     // RFC 3758 Sec 3.5 C3
@@ -2862,20 +3072,21 @@ impl Association {
         match id {
             Timer::T1Init => {
                 error!("[{}] retransmission failure: T1-init", self.side);
-                self.error = Some(AssociationError::HandshakeFailed(
+                self.lose(AssociationError::HandshakeFailed(
                     Error::ErrHandshakeInitAck,
                 ));
             }
 
             Timer::T1Cookie => {
                 error!("[{}] retransmission failure: T1-cookie", self.side);
-                self.error = Some(AssociationError::HandshakeFailed(
+                self.lose(AssociationError::HandshakeFailed(
                     Error::ErrHandshakeCookieEcho,
                 ));
             }
 
             Timer::T2Shutdown => {
                 error!("[{}] retransmission failure: T2-shutdown", self.side);
+                self.lose(AssociationError::TimedOut);
             }
 
             Timer::T3RTX => {

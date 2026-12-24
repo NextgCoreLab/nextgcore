@@ -96,6 +96,8 @@ hex.workspace = true
 mongodb = { workspace = true }
 
 [dev-dependencies]
+# #2673: the gNB side of a real userspace association.
+sctp-proto.workspace = true
 # #2005: the stand-in OAuth2 client for the DECREASE token-bound test.
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
 nextgcore-core = { workspace = true, features = ["test-log"] }

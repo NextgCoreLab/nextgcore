@@ -32,7 +32,14 @@ intent-loop = []
 ## layer every subscription-derived SM policy decision consults. Active only
 ## with the demo: block on and a pcf.congestion_loop block. Off by default; a
 ## build without it has neither, and its decisions are built exactly as before.
-demo-d441a-congestion-loop = ["intent-loop"]
+demo-d441a-congestion-loop = ["intent-loop", "ambr-override"]
+## nextgsim#798 (demo d442f-geofence-policy): an AF application session with the
+## configured afAppId caps its PDU session's Session-AMBR while it exists. Active
+## only with the demo: block on and a pcf.geofence_policy block. Off by default.
+demo-d442f-geofence-policy = ["ambr-override"]
+## Internal: the per-session Session-AMBR override layer. A demo that caps a
+## session enables it; on its own it changes nothing.
+ambr-override = []
 
 [dependencies]
 nextgcore-core = { workspace = true }

@@ -61,6 +61,14 @@ hfl = ["serde_json/float_roundtrip"]
 ## scoring and the consumer: nwdaf.hfl_data and nwdaf.hfl_consumer). Off by
 ## default.
 demo-d445e-nwdaf-hfl = ["hfl"]
+## nextgsim#485 (demo d446c-agent-oauth): no AF gets an access token for this
+## NWDAF unless its instance is granted (nwdaf.demo_d446c.granted_instances),
+## through the TS 29.510 allowedOperationsPerNf* maps in the NF profile. Needs
+## OAuth2 enforced on the listener. Demo-gated: the profile is unchanged unless the
+## demo: block enables d446c-agent-oauth. Also serves /metrics
+## (NEXTGCORE_METRICS_BIND, loopback by default; NWDAF_METRICS_PORT). Off by
+## default.
+demo-d446c-agent-oauth = []
 
 [dependencies]
 nextgcore-core = { workspace = true }

@@ -343,4 +343,25 @@ mod tests {
         assert_eq!(ootb_response(&q), None, "chunk length beyond the packet");
         assert_eq!(ootb_response(&[0u8; 5]), None, "too short");
     }
+
+    /// Every chunk type under every claimed length, and every shorter packet, is answered or
+    /// discarded.
+    #[test]
+    fn chunks_of_every_length_are_answered_or_discarded() {
+        for chunk_type in 0..=u8::MAX {
+            for claimed in 0..=20u8 {
+                for sent in 0..=16 {
+                    let mut p = vec![0; COMMON_HEADER_LEN + 16];
+                    p[12..16].copy_from_slice(&[chunk_type, 0, 0, claimed]);
+                    p.truncate(COMMON_HEADER_LEN + sent);
+                    set_checksum(&mut p);
+                    let whole = sent >= 4 && (4..=sent).contains(&usize::from(claimed));
+                    assert!(whole || ootb_response(&p).is_none());
+                }
+            }
+        }
+        for len in 0..COMMON_HEADER_LEN {
+            assert!(ootb_response(&vec![0; len]).is_none());
+        }
+    }
 }

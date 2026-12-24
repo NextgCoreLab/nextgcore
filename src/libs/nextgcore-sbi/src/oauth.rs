@@ -746,8 +746,93 @@ pub fn init_cca_signing_key_from_env() -> SbiResult<bool> {
     Ok(true)
 }
 
+/// Why an NRF refused an access token request, read from its answer. A text that is
+/// none of the known codes is [`Self::Unknown`] and is not kept (#2626).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRefusalCode {
+    /// `invalid_request` (RFC 6749 §5.2, TS 29.510 AccessTokenErr), as the next five.
+    InvalidRequest,
+    /// `invalid_client`
+    InvalidClient,
+    /// `invalid_grant`
+    InvalidGrant,
+    /// `unauthorized_client`
+    UnauthorizedClient,
+    /// `unsupported_grant_type`
+    UnsupportedGrantType,
+    /// `invalid_scope`
+    InvalidScope,
+    /// `MISSING_PARAMETER`: the request lacked information on the requester. The SCP
+    /// answers it with 400 (TS 29.500 §6.10.11.2.2).
+    MissingParameter,
+    /// `MISSING_BODY`: the ProblemDetails cause of nextgcore's NRF for an empty
+    /// request.
+    MissingBody,
+    /// Another code or cause.
+    Unknown,
+    /// The answer names neither.
+    Absent,
+}
+
+impl TokenRefusalCode {
+    const KNOWN: [Self; 8] = [
+        Self::InvalidRequest,
+        Self::InvalidClient,
+        Self::InvalidGrant,
+        Self::UnauthorizedClient,
+        Self::UnsupportedGrantType,
+        Self::InvalidScope,
+        Self::MissingParameter,
+        Self::MissingBody,
+    ];
+
+    /// The code as the NRF writes it, or a note that there is none to show.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidGrant => "invalid_grant",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedGrantType => "unsupported_grant_type",
+            Self::InvalidScope => "invalid_scope",
+            Self::MissingParameter => "MISSING_PARAMETER",
+            Self::MissingBody => "MISSING_BODY",
+            Self::Unknown => "(unknown code)",
+            Self::Absent => "(no error code)",
+        }
+    }
+
+    /// The code in a refusal's body: the `error` of an AccessTokenErr or the `cause`
+    /// of a ProblemDetails. No other member is looked at.
+    fn from_answer(body: &[u8]) -> Self {
+        let answer: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let named: Vec<&serde_json::Value> = ["error", "cause"]
+            .iter()
+            .filter_map(|member| answer.get(member))
+            .collect();
+        if named.is_empty() {
+            return Self::Absent;
+        }
+        Self::KNOWN
+            .into_iter()
+            .find(|code| named.iter().any(|v| v.as_str() == Some(code.as_str())))
+            .unwrap_or(Self::Unknown)
+    }
+}
+
+impl std::fmt::Display for TokenRefusalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `Some("<redacted>")` if there is a secret, for a `Debug` implementation.
+fn redacted(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "<redacted>")
+}
+
 /// OAuth2 access token response per RFC 6749 Section 4.4.3 and 3GPP TS 29.510.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccessTokenResponse {
     /// The access token (JWT in 5G SBA)
     pub access_token: String,
@@ -761,8 +846,17 @@ pub struct AccessTokenResponse {
     pub scope: Option<String>,
 }
 
+/// The NRF's text, the token among it, is not shown.
+impl std::fmt::Debug for AccessTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessTokenResponse")
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
 /// OAuth2 access token request per RFC 6749 Section 4.4.2 and 3GPP TS 29.510.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccessTokenRequest {
     /// Grant type: must be "client_credentials"
     pub grant_type: String,
@@ -790,6 +884,20 @@ pub struct AccessTokenRequest {
     /// its default policy rejects such a request with `invalid_client`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cca: Option<String>,
+}
+
+impl std::fmt::Debug for AccessTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessTokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("nf_instance_id", &self.nf_instance_id)
+            .field("nf_type", &self.nf_type)
+            .field("target_nf_type", &self.target_nf_type)
+            .field("scope", &self.scope)
+            .field("target_nf_instance_id", &self.target_nf_instance_id)
+            .field("cca", &redacted(&self.cca))
+            .finish()
+    }
 }
 
 impl AccessTokenRequest {
@@ -883,7 +991,7 @@ impl CachedToken {
 /// delegated path (TS 33.501 §13.4.1.3.2), where the SCP requests a token *for
 /// the NF Service Consumer that sent the request* — so the token's subject and
 /// `nfType` must be the consumer's, not the SCP's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenConsumer {
     /// `nfInstanceId` asserted in the token request.
     pub nf_instance_id: String,
@@ -899,6 +1007,16 @@ pub struct TokenConsumer {
     /// `sub` disagrees with the body, which a conformant NRF rejects — see
     /// [`OAuth2Client::request_token_on_behalf_of`].
     pub cca: Option<String>,
+}
+
+impl std::fmt::Debug for TokenConsumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenConsumer")
+            .field("nf_instance_id", &self.nf_instance_id)
+            .field("nf_type", &self.nf_type)
+            .field("cca", &redacted(&self.cca))
+            .finish()
+    }
 }
 
 impl TokenConsumer {
@@ -918,17 +1036,22 @@ impl TokenConsumer {
     }
 }
 
-/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str, scope).
+/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str,
+/// target_nf_instance_id, scope).
+///
+/// The target instance is `None` for a token issued for every NF of the target
+/// type. A token issued for one instance has that instance as its audience, so
+/// the two are never served for each other.
 ///
 /// The consumer component exists so a token minted for one consumer is never
 /// replayed for another (nextgcore #101 criterion 4). For an ordinary NF the
 /// consumer is always itself, so the key gains a constant component and caching
 /// behaves exactly as it did before — a behaviour-preserving generalisation.
-type CacheKey = (String, String, String);
+type CacheKey = (String, String, Option<String>, String);
 
 /// OAuth2 token cache with automatic expiry.
 ///
-/// Caches access tokens keyed by `(consumer, target_nf_type, scope)` so
+/// Caches access tokens keyed by consumer, target (type and instance) and scope, so
 /// repeated requests to the same service reuse the token until it expires.
 pub struct TokenCache {
     tokens: RwLock<HashMap<CacheKey, CachedToken>>,
@@ -942,11 +1065,40 @@ impl TokenCache {
     }
 
     fn key(consumer_id: &str, target_nf_type: NfType, scope: &str) -> CacheKey {
+        Self::instance_key(consumer_id, target_nf_type, None, scope)
+    }
+
+    fn instance_key(
+        consumer_id: &str,
+        target_nf_type: NfType,
+        target_nf_instance_id: Option<&str>,
+        scope: &str,
+    ) -> CacheKey {
         (
             consumer_id.to_string(),
             target_nf_type.to_str().to_string(),
+            // A UUID, compared without case (TS 29.571 `NfInstanceId`).
+            target_nf_instance_id.map(str::to_ascii_lowercase),
             scope.to_string(),
         )
+    }
+
+    /// The non-expired token held under `key`.
+    async fn lookup(&self, key: &CacheKey) -> Option<AccessTokenResponse> {
+        let tokens = self.tokens.read().await;
+        tokens
+            .get(key)
+            .filter(|cached| !cached.is_expired())
+            .map(|cached| cached.response.clone())
+    }
+
+    /// Hold `response` under `key`.
+    async fn store(&self, key: CacheKey, response: AccessTokenResponse) {
+        let cached = CachedToken {
+            response,
+            obtained_at: Instant::now(),
+        };
+        self.tokens.write().await.insert(key, cached);
     }
 
     /// Retrieve a non-expired cached token for the given key.
@@ -956,15 +1108,8 @@ impl TokenCache {
         target_nf_type: NfType,
         scope: &str,
     ) -> Option<AccessTokenResponse> {
-        let key = Self::key(consumer_id, target_nf_type, scope);
-        let tokens = self.tokens.read().await;
-        tokens.get(&key).and_then(|cached| {
-            if cached.is_expired() {
-                None
-            } else {
-                Some(cached.response.clone())
-            }
-        })
+        self.lookup(&Self::key(consumer_id, target_nf_type, scope))
+            .await
     }
 
     /// Store a token in the cache.
@@ -975,13 +1120,8 @@ impl TokenCache {
         scope: &str,
         response: AccessTokenResponse,
     ) {
-        let key = Self::key(consumer_id, target_nf_type, scope);
-        let cached = CachedToken {
-            response,
-            obtained_at: Instant::now(),
-        };
-        let mut tokens = self.tokens.write().await;
-        tokens.insert(key, cached);
+        self.store(Self::key(consumer_id, target_nf_type, scope), response)
+            .await;
     }
 
     /// Drop one consumer's token for one target/scope, leaving every other
@@ -1043,10 +1183,9 @@ pub fn validate_token_response(response: &AccessTokenResponse) -> SbiResult<()> 
         ));
     }
     if !response.token_type.eq_ignore_ascii_case("bearer") {
-        return Err(SbiError::AuthorizationFailed(format!(
-            "Unsupported token type: {}",
-            response.token_type
-        )));
+        return Err(SbiError::AuthorizationFailed(
+            "Unsupported token type (not Bearer)".into(),
+        ));
     }
     Ok(())
 }
@@ -1558,6 +1697,39 @@ impl OAuth2Client {
             .await
     }
 
+    /// Get a valid access token for **one** NF instance: the request carries
+    /// `targetNfInstanceId` (TS 29.510 §6.3.5.2.2), so the NRF issues a token
+    /// whose audience is that instance and no other NF of the type accepts it.
+    ///
+    /// Cached per instance, apart from the tokens of [`OAuth2Client::get_token`].
+    pub async fn get_token_for_instance(
+        &self,
+        target_nf_type: NfType,
+        target_nf_instance_id: &str,
+        scope: &str,
+    ) -> SbiResult<String> {
+        let key = TokenCache::instance_key(
+            &self.nf_instance_id,
+            target_nf_type,
+            Some(target_nf_instance_id),
+            scope,
+        );
+        if let Some(cached) = self.cache.lookup(&key).await {
+            return Ok(cached.access_token);
+        }
+        let response = self
+            .request_token_for(
+                &self.self_consumer(),
+                target_nf_type,
+                Some(target_nf_instance_id),
+                scope,
+            )
+            .await?;
+        let token = response.access_token.clone();
+        self.cache.store(key, response).await;
+        Ok(token)
+    }
+
     /// This client's own identity as a token consumer.
     pub fn self_consumer(&self) -> TokenConsumer {
         TokenConsumer::new(&self.nf_instance_id, self.nf_type)
@@ -1660,12 +1832,26 @@ impl OAuth2Client {
         target_nf_type: NfType,
         scope: &str,
     ) -> SbiResult<AccessTokenResponse> {
+        self.request_token_for(consumer, target_nf_type, None, scope)
+            .await
+    }
+
+    /// [`OAuth2Client::request_token_on_behalf_of`], for one target NF instance
+    /// when `target_nf_instance_id` is given.
+    async fn request_token_for(
+        &self,
+        consumer: &TokenConsumer,
+        target_nf_type: NfType,
+        target_nf_instance_id: Option<&str>,
+        scope: &str,
+    ) -> SbiResult<AccessTokenResponse> {
         let mut request = AccessTokenRequest::new(
             &consumer.nf_instance_id,
             consumer.nf_type,
             target_nf_type,
             scope,
         );
+        request.target_nf_instance_id = target_nf_instance_id.map(str::to_string);
         // Issue #64 gaps 1+2: authenticate this NF to the token endpoint. Absent
         // a CCA (and absent a client certificate the NRF can see) the NRF has
         // only the self-asserted nfInstanceId in the body to go on.
@@ -1710,14 +1896,23 @@ impl OAuth2Client {
             read_bounded_body(response, TOKEN_RESPONSE_MAX_BODY, "token response").await?;
 
         if status != 200 {
-            let error_body = String::from_utf8_lossy(&body_bytes);
-            return Err(SbiError::AuthorizationFailed(format!(
-                "NRF token request failed (HTTP {status}): {error_body}"
-            )));
+            return Err(SbiError::TokenRequestRefused {
+                status,
+                code: TokenRefusalCode::from_answer(&body_bytes),
+            });
         }
 
-        let token_response: AccessTokenResponse = serde_json::from_slice(&body_bytes)
-            .map_err(|e| SbiError::AuthorizationFailed(format!("Invalid token response: {e}")))?;
+        // The answer holds a token: say where it is wrong and quote nothing of it, as
+        // serde's own message would.
+        let token_response: AccessTokenResponse =
+            serde_json::from_slice(&body_bytes).map_err(|e| {
+                SbiError::AuthorizationFailed(format!(
+                    "Invalid token response ({:?} error at line {} column {})",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                ))
+            })?;
 
         validate_token_response(&token_response)?;
         Ok(token_response)
@@ -3562,6 +3757,119 @@ mod tests {
             )),
             "{err}"
         );
+    }
+
+    async fn token_error_2626(status: u16, body: &'static str) -> SbiError {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let svc = hyper::service::service_fn(move |_req| async move {
+                hyper::Response::builder()
+                    .status(status)
+                    .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                        body.as_bytes(),
+                    )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                .await;
+        });
+        OAuth2Client::new(format!("http://{addr}"), "amf-1", NfType::Amf)
+            .request_token(NfType::Udm, "nudm-sdm")
+            .await
+            .expect_err("the answer is not a token")
+    }
+
+    /// #2626: a refusal keeps its status and a known code, from `error` or `cause`.
+    #[tokio::test]
+    async fn a_refused_token_request_keeps_the_code_only_2626() {
+        use TokenRefusalCode as C;
+        for (body, code) in [
+            (r#"{"error":"invalid_request"}"#, C::InvalidRequest),
+            (
+                r#"{"error":"invalid_client","error_description":"peer-text"}"#,
+                C::InvalidClient,
+            ),
+            (r#"{"error":"invalid_grant"}"#, C::InvalidGrant),
+            (r#"{"error":"unauthorized_client"}"#, C::UnauthorizedClient),
+            (
+                r#"{"error":"unsupported_grant_type"}"#,
+                C::UnsupportedGrantType,
+            ),
+            (r#"{"error":"invalid_scope"}"#, C::InvalidScope),
+            (r#"{"error":"MISSING_PARAMETER"}"#, C::MissingParameter),
+            (
+                r#"{"title":"peer-text","cause":"MISSING_PARAMETER"}"#,
+                C::MissingParameter,
+            ),
+            (r#"{"status":400,"cause":"MISSING_BODY"}"#, C::MissingBody),
+            (r#"{"error":"peer-text"}"#, C::Unknown),
+            (r#"{"error":"invalid_client peer-text"}"#, C::Unknown),
+            (r#"{"cause":["MISSING_BODY","peer-text"]}"#, C::Unknown),
+            (r#"{"detail":"peer-text MISSING_PARAMETER"}"#, C::Absent),
+            ("peer-text", C::Absent),
+            ("", C::Absent),
+        ] {
+            let e = token_error_2626(400, body).await;
+            assert!(
+                matches!(e, SbiError::TokenRequestRefused { status: 400, code: c } if c == code),
+                "{body}: {e:?}"
+            );
+            assert_eq!(e.status_code(), Some(403), "as AuthorizationFailed");
+            assert_eq!(
+                e.to_string(),
+                format!("Authorization failed: NRF token request failed (HTTP 400): {code}")
+            );
+            assert!(!format!("{e} {e:?}").contains("peer-text"), "{e:?}");
+        }
+    }
+
+    /// #2626: an unusable 200 says where it is wrong and quotes nothing.
+    #[tokio::test]
+    async fn an_unusable_token_response_is_not_quoted_2626() {
+        for (body, says) in [
+            (
+                r#"{"access_token":"t","token_type":"Bearer","expires_in":"peer-text"}"#,
+                "Invalid token response (Data error at line 1 column",
+            ),
+            ("peer-text", "Invalid token response (Syntax error"),
+            (
+                r#"{"access_token":"t","token_type":"peer-text"}"#,
+                "Unsupported token type",
+            ),
+        ] {
+            let e = token_error_2626(200, body).await;
+            assert!(matches!(e, SbiError::AuthorizationFailed(_)), "{e:?}");
+            assert!(e.to_string().contains(says), "{e}");
+            assert!(!format!("{e} {e:?}").contains("peer-text"), "{e:?}");
+        }
+    }
+
+    /// #2626: `Debug` of what carries a token or an assertion shows neither.
+    #[test]
+    fn debug_shows_no_token_and_no_assertion_2626() {
+        let response = AccessTokenResponse {
+            access_token: "secret-text".into(),
+            token_type: "secret-text".into(),
+            expires_in: Some(60),
+            scope: Some("secret-text".into()),
+        };
+        let request = AccessTokenRequest::new("amf-1", NfType::Amf, NfType::Udm, "nudm-sdm")
+            .with_cca("secret-text");
+        let consumer = TokenConsumer {
+            cca: Some("secret-text".into()),
+            ..TokenConsumer::new("amf-1", NfType::Amf)
+        };
+        let shown = format!("{response:?} {request:?} {consumer:?}");
+        assert!(!shown.contains("secret-text"), "{shown}");
+        assert!(shown.contains("expires_in: Some(60)"), "{shown}");
+        assert_eq!(
+            shown.matches(r#"cca: Some("<redacted>")"#).count(),
+            2,
+            "{shown}"
+        );
+        assert!(format!("{:?}", TokenConsumer::new("amf-1", NfType::Amf)).contains("cca: None"));
     }
 
     /// #1681: the JWKS document is read with a bound too.

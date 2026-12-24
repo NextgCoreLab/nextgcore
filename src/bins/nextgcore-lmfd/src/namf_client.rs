@@ -430,10 +430,15 @@ pub(crate) fn client_for(amf: &DiscoveredAmf) -> SbiClient {
     )
 }
 
-/// Ensure an N1N2 subscription (TS 29.518 §5.2.2.6) exists on `amf` for
+/// Make an N1N2 subscription (TS 29.518 §5.2.2.3.3) on `amf` for
 /// `ue_context_id`, registering our A4 callback routes with fresh tokens (#1518).
-/// The subscription is held per (AMF, ueContextId) and reused across requests;
-/// only one create per key is in flight at a time. Best-effort: on failure the
+///
+/// #3084: one per request. It replaces the UE's earlier one, which the AMF drops
+/// with the UE context, e.g. when the UE registers again: the AMF then still
+/// accepts a transfer, but has nowhere to send the UE's answer, and does not say
+/// so. The new one is made first and the old one deleted after it, so an answer to
+/// another positioning of this UE always has a subscription to go to.
+/// Only one create per (AMF, UE) is in flight at a time. Best-effort: on failure the
 /// transfer still proceeds, and a missing uplink simply times the session out →
 /// 504, never a fabricated fix.
 pub async fn ensure_n1n2_subscription(amf: &DiscoveredAmf, ue_context_id: &str) {
@@ -554,6 +559,14 @@ impl InFlightCreate {
         if !recorded {
             log::info!("A2: subscription {id} was dropped while being created; unsubscribing");
             spawn_unsubscribe_id(&self.amf, self.ue_context_id.as_deref(), &id);
+            return;
+        }
+        let replaced = lmf_self()
+            .read()
+            .ok()
+            .and_then(|c| c.amf_subscription_retire_replaced(&self.key, &self.start));
+        if let Some((old, id)) = replaced.and_then(|s| Some((s.amf, s.subscription_id?))) {
+            spawn_unsubscribe_id(&old, self.ue_context_id.as_deref(), &id);
         }
     }
 }

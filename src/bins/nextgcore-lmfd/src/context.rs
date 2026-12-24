@@ -199,6 +199,9 @@ pub enum PositioningQos {
     Emergency,
 }
 
+/// Default of `--position-reuse-secs`.
+pub const DEFAULT_POSITION_REUSE_SECS: u64 = 5;
+
 /// UE location context
 #[derive(Debug, Clone)]
 pub struct UeLocationContext {
@@ -206,7 +209,8 @@ pub struct UeLocationContext {
     pub supi: String,
     /// AMF UE NGAP ID
     pub amf_ue_ngap_id: u64,
-    /// Current serving cell
+    /// The serving cell named by the request `last_location` answered
+    /// ([`crate::nlmf::InputData::serving_cell`]); empty when unknown
     pub serving_cell: String,
     /// Last known location
     pub last_location: Option<LocationEstimate>,
@@ -219,6 +223,8 @@ pub struct UeLocationContext {
     pub previous_location: Option<LocationEstimate>,
     /// Active measurement request ID
     pub active_measurement: Option<u64>,
+    /// When `last_location` was stored, for [`LmfContext::ue_locations_reap`].
+    pub stored_at: std::time::Instant,
 }
 
 /// Periodic-reporting parameters for a deferred LDR (A8, TS 29.572
@@ -290,6 +296,8 @@ pub struct PositioningSession {
     /// the GPSI or PEI); only notifications on that UE's subscription act on it
     /// (#1518).
     pub ue_context_id: Option<String>,
+    /// The UE's serving cell, as the request named it; empty when it did not.
+    serving_cell: String,
     /// The measurement-store request id measurements are reported against.
     pub request_id: u64,
     /// Session creation instant (timeout bookkeeping).
@@ -502,6 +510,22 @@ pub struct AmfSubscription {
     pub n2_token: CallbackToken,
     /// Start order, for evicting the oldest.
     seq: u64,
+    /// The store key of the subscription this one is created to replace (#3084).
+    replaces: Option<String>,
+    /// When it was replaced and its unsubscribe began.
+    retired_at: Option<std::time::Instant>,
+}
+
+/// How long the tokens of a replaced subscription are still admitted (#3084), for
+/// a notification the AMF sent on it just before it was unsubscribed.
+const RETIRED_SUBSCRIPTION_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl AmfSubscription {
+    /// Whether it was replaced so long ago that its tokens are refused.
+    fn is_over(&self) -> bool {
+        self.retired_at
+            .is_some_and(|t| t.elapsed() >= RETIRED_SUBSCRIPTION_GRACE)
+    }
 }
 
 /// The start order of [`AmfSubscription`]s.
@@ -534,8 +558,11 @@ pub struct LmfContext {
     reports: RwLock<HashMap<u64, NrppaMeasurementReport>>,
     /// Next measurement request ID
     next_request_id: AtomicUsize,
-    /// Maximum concurrent measurements
+    /// Maximum concurrent measurements: positionings in progress, and the debug
+    /// routes' requests
     max_measurements: usize,
+    /// How many seconds a stored position may answer a new request (#3083).
+    position_reuse_secs: std::sync::atomic::AtomicU64,
     /// Supported positioning methods
     supported_methods: Vec<PositioningMethod>,
     /// Context initialized
@@ -658,6 +685,7 @@ impl LmfContext {
             reports: RwLock::new(HashMap::new()),
             next_request_id: AtomicUsize::new(1),
             max_measurements: 0,
+            position_reuse_secs: std::sync::atomic::AtomicU64::new(DEFAULT_POSITION_REUSE_SECS),
             supported_methods: vec![
                 PositioningMethod::Ecid,
                 PositioningMethod::Otdoa,
@@ -900,7 +928,10 @@ impl LmfContext {
             .unwrap_or(false)
     }
 
-    /// Create a measurement request (NLs: AMF -> LMF)
+    /// Create a measurement request (NLs: AMF -> LMF). `None` when
+    /// `max_measurements` are in progress. A positioning session's entry goes with
+    /// the session ([`Self::positioning_session_take`]); a debug route's has no
+    /// session, so its finished entries are dropped here, once the store is full.
     pub fn measurement_request(
         &self,
         amf_ue_ngap_id: u64,
@@ -911,6 +942,13 @@ impl LmfContext {
     ) -> Option<NrppaMeasurementRequest> {
         let mut measurements = self.measurements.write().ok()?;
 
+        if measurements.len() >= self.max_measurements {
+            measurements.retain(|_, m| m.state != MeasurementState::Completed);
+            // Lock order as in `measurement_report`: measurements, then reports.
+            if let Ok(mut reports) = self.reports.write() {
+                reports.retain(|id, _| measurements.contains_key(id));
+            }
+        }
         if measurements.len() >= self.max_measurements {
             log::error!(
                 "Maximum concurrent measurements [{}] reached",
@@ -1032,8 +1070,27 @@ impl LmfContext {
         self.reports.read().ok()?.get(&request_id).cloned()
     }
 
-    /// Store/update UE location
+    /// Set how long a stored position may answer a new request; 0 is never.
+    pub fn set_position_reuse_secs(&self, secs: u64) {
+        self.position_reuse_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn position_reuse_secs(&self) -> u64 {
+        self.position_reuse_secs.load(Ordering::Relaxed)
+    }
+
+    /// Store/update UE location, its serving cell unknown
     pub fn ue_location_update(&self, supi: &str, location: LocationEstimate) -> bool {
+        self.ue_location_update_in_cell(supi, location, String::new())
+    }
+
+    /// Store/update UE location, measured while `cell` served the UE
+    pub fn ue_location_update_in_cell(
+        &self,
+        supi: &str,
+        location: LocationEstimate,
+        cell: String,
+    ) -> bool {
         if let Ok(mut locs) = self.ue_locations.write() {
             if let Some(ctx) = locs.get_mut(supi) {
                 // #104: the displaced fix becomes `previous_location`, giving the
@@ -1041,6 +1098,8 @@ impl LmfContext {
                 // displaced by a NEWER fix, so `previous` is older than `last`.
                 ctx.previous_location = ctx.last_location.take();
                 ctx.last_location = Some(location);
+                ctx.serving_cell = cell;
+                ctx.stored_at = std::time::Instant::now();
                 return true;
             }
             locs.insert(
@@ -1048,10 +1107,11 @@ impl LmfContext {
                 UeLocationContext {
                     supi: supi.to_string(),
                     amf_ue_ngap_id: 0,
-                    serving_cell: String::new(),
+                    serving_cell: cell,
                     last_location: Some(location),
                     previous_location: None,
                     active_measurement: None,
+                    stored_at: std::time::Instant::now(),
                 },
             );
             return true;
@@ -1064,6 +1124,17 @@ impl LmfContext {
         self.ue_locations.read().ok()?.get(supi).cloned()
     }
 
+    /// Remove the positions of UEs that got no new one for `max_age` (#3083).
+    /// Returns how many.
+    pub fn ue_locations_reap(&self, max_age: std::time::Duration) -> usize {
+        let Ok(mut locs) = self.ue_locations.write() else {
+            return 0;
+        };
+        let before = locs.len();
+        locs.retain(|_, l| l.stored_at.elapsed() < max_age);
+        before - locs.len()
+    }
+
     /// Return the target UE's stored **per-SUPI** location fix, or `None`.
     ///
     /// A2: this replaces the retired `latest_location` global newest-report
@@ -1071,10 +1142,12 @@ impl LmfContext {
     /// DetermineLocation MT-LR path. Only the UE's own stored fix (with a
     /// real horizontal accuracy > 0) is ever returned; the caller MUST NOT
     /// fabricate a location when this is `None`.
-    pub fn stored_fix(&self, supi: &str) -> Option<LocationEstimate> {
-        self.ue_location_get(supi)
-            .and_then(|c| c.last_location)
-            .filter(|l| l.horizontal_accuracy > 0.0)
+    ///
+    /// With it, the serving cell it was measured in (#3083); empty when unknown.
+    pub fn stored_fix(&self, supi: &str) -> Option<(LocationEstimate, String)> {
+        let ue = self.ue_location_get(supi)?;
+        let fix = ue.last_location.filter(|l| l.horizontal_accuracy > 0.0)?;
+        Some((fix, ue.serving_cell))
     }
 
     pub fn measurement_count(&self) -> usize {
@@ -1254,6 +1327,7 @@ impl LmfContext {
             lpp_transaction,
             supi,
             ue_context_id,
+            serving_cell: String::new(),
             request_id,
             created_at: std::time::Instant::now(),
             nrppa_peer: None,
@@ -1275,7 +1349,9 @@ impl LmfContext {
         (corr, rx)
     }
 
-    /// Remove a session from all three maps. Returns the removed session.
+    /// Remove a session from all three maps, and its measurement-store entry and
+    /// report (#3082). Every end of a session goes through here: completed,
+    /// expired or reaped. Returns the removed session.
     fn positioning_session_take(&self, corr: &str) -> Option<PositioningSession> {
         let session = self.positioning_sessions.write().ok()?.remove(corr)?;
         if let Ok(mut t) = self.positioning_txn_index.write() {
@@ -1284,6 +1360,14 @@ impl LmfContext {
             }
         }
         if let Ok(mut r) = self.positioning_request_index.write() {
+            r.remove(&session.request_id);
+        }
+        // The measurement first: `measurement_report` stores a report only while
+        // it holds the measurement, so none can be added after this.
+        if let Ok(mut m) = self.measurements.write() {
+            m.remove(&session.request_id);
+        }
+        if let Ok(mut r) = self.reports.write() {
             r.remove(&session.request_id);
         }
         Some(session)
@@ -1302,7 +1386,7 @@ impl LmfContext {
         if let (PositioningOutcome::Fix(fix), Some(supi)) = (&outcome, session.supi.as_ref()) {
             let mut cached = fix.clone();
             cached.timestamp = unix_now();
-            self.ue_location_update(supi, cached);
+            self.ue_location_update_in_cell(supi, cached, session.serving_cell.clone());
         }
         if let Some(tx) = session.sender.take() {
             // A dropped receiver just means the waiter timed out first.
@@ -1350,6 +1434,16 @@ impl LmfContext {
                 request_id: s.request_id,
                 nrppa_peer: s.nrppa_peer.clone(),
             })
+    }
+
+    /// Record the serving cell the request named (#3083): the position is stored
+    /// with it.
+    pub fn positioning_session_set_serving_cell(&self, corr: &str, cell: String) {
+        if let Ok(mut sessions) = self.positioning_sessions.write() {
+            if let Some(session) = sessions.get_mut(corr) {
+                session.serving_cell = cell;
+            }
+        }
     }
 
     /// Record where a session's NRPPa leg was relayed (#515).
@@ -1520,7 +1614,8 @@ impl LmfContext {
     /// The response-time budget of session `corr` ran out (#807): solve with the
     /// legs that did report and complete the session. `None`, and the session left
     /// in place, when no leg reported at all, which the caller answers as
-    /// unreachable.
+    /// unreachable. A leg that completes the session at the same moment may win;
+    /// the outcome that counts is the one sent on the session's channel.
     pub fn positioning_session_solve_now(&self, corr: &str) -> Option<PositioningOutcome> {
         let (request_id, cells, missing) = {
             let sessions = self.positioning_sessions.read().ok()?;
@@ -1592,13 +1687,7 @@ impl LmfContext {
         };
         let mut reaped = 0;
         for corr in stale {
-            if let Some(session) = self.positioning_session_take(&corr) {
-                if let Ok(mut m) = self.measurements.write() {
-                    m.remove(&session.request_id);
-                }
-                if let Ok(mut r) = self.reports.write() {
-                    r.remove(&session.request_id);
-                }
+            if self.positioning_session_take(&corr).is_some() {
                 reaped += 1;
             }
         }
@@ -1865,8 +1954,12 @@ impl LmfContext {
     /// Start a subscription for `key` (#1518): mint its callback tokens and hold
     /// them, so the AMF's notifications are admitted from the moment it has the
     /// URIs (it may notify before its 201 reaches this LMF). `None` when `key`
-    /// already has a subscription, created or in flight: one create per key at a
-    /// time, and the in-flight one serves both callers.
+    /// has one in flight: one create per key at a time, and it serves both callers.
+    ///
+    /// #3084: a UE's subscription that exists is replaced, because the AMF may have
+    /// dropped it with the UE context and nothing tells this LMF. The old one stays
+    /// admitted while the new one is created, and comes back if that fails. The
+    /// non-UE one belongs to no UE context, so it is kept (`None`).
     ///
     /// At [`MAX_AMF_SUBSCRIPTIONS`] the oldest created entry is evicted (its tokens
     /// stop being admitted) and returned, so the caller can unsubscribe it at its
@@ -1879,9 +1972,12 @@ impl LmfContext {
         ue_context_id: Option<&str>,
     ) -> Option<(SubscriptionStart, Option<AmfSubscription>)> {
         let mut subs = self.amf_subscriptions.write().ok()?;
-        if subs.contains_key(key) {
-            return None;
-        }
+        subs.retain(|_, s| !s.is_over());
+        let mut replaces = match subs.get(key) {
+            Some(s) if s.subscription_id.is_none() || ue_context_id.is_none() => return None,
+            Some(s) => Some(format!("{key}#{}", s.seq)),
+            None => None,
+        };
         let mut evicted = None;
         if subs.len() >= MAX_AMF_SUBSCRIPTIONS {
             let oldest = subs
@@ -1889,7 +1985,16 @@ impl LmfContext {
                 .filter(|(_, s)| s.subscription_id.is_some())
                 .min_by_key(|(_, s)| s.seq)
                 .map(|(k, _)| k.clone())?;
-            evicted = subs.remove(&oldest);
+            if oldest == key {
+                replaces = None;
+            }
+            // A replaced one is unsubscribed already.
+            evicted = subs.remove(&oldest).filter(|s| s.retired_at.is_none());
+        }
+        if let Some(old_key) = &replaces {
+            if let Some(old) = subs.remove(key) {
+                subs.insert(old_key.clone(), old);
+            }
         }
         let sub = AmfSubscription {
             subscription_id: None,
@@ -1898,6 +2003,8 @@ impl LmfContext {
             n1_token: ue_context_id.map(|_| CallbackToken::mint()),
             n2_token: CallbackToken::mint(),
             seq: AMF_SUBSCRIPTION_SEQ.fetch_add(1, Ordering::Relaxed),
+            replaces,
+            retired_at: None,
         };
         let start = SubscriptionStart {
             n1_token: sub.n1_token.clone(),
@@ -1930,27 +2037,55 @@ impl LmfContext {
         }
     }
 
+    /// The subscription `start` replaced for `key` (#3084), for the caller to
+    /// unsubscribe, once `start`'s own is created. Its tokens are admitted for
+    /// [`RETIRED_SUBSCRIPTION_GRACE`] more.
+    pub fn amf_subscription_retire_replaced(
+        &self,
+        key: &str,
+        start: &SubscriptionStart,
+    ) -> Option<AmfSubscription> {
+        let mut subs = self.amf_subscriptions.write().ok()?;
+        let old_key = subs
+            .get_mut(key)
+            .filter(|s| s.seq == start.seq)?
+            .replaces
+            .take()?;
+        let old = subs.get_mut(&old_key)?;
+        old.retired_at = Some(std::time::Instant::now());
+        Some(old.clone())
+    }
+
     /// The create `start` began for `key` ended without a subscription: it
     /// failed, or the task running it was cancelled (#1518, R8 M2). Forget the
     /// entry if it is still that start's and still in flight, so the key can be
-    /// subscribed again and the entry does not hold a cap slot forever.
+    /// subscribed again and the entry does not hold a cap slot forever. The
+    /// subscription it was to replace takes its place again.
     pub fn amf_subscription_abandon(&self, key: &str, start: &SubscriptionStart) {
         if let Ok(mut subs) = self.amf_subscriptions.write() {
             if subs
                 .get(key)
                 .is_some_and(|s| s.seq == start.seq && s.subscription_id.is_none())
             {
-                subs.remove(key);
+                let old = subs
+                    .remove(key)
+                    .and_then(|s| s.replaces)
+                    .and_then(|old_key| subs.remove(&old_key));
+                if let Some(old) = old {
+                    subs.insert(key.to_string(), old);
+                }
             }
         }
     }
 
     /// Forget the subscription for `key`: its create failed, or the AMF no longer
     /// knows the UE (404, so it holds no subscription for it either). Its tokens
-    /// are no longer admitted, and the next request subscribes again.
+    /// are no longer admitted, and the next request subscribes again. The ones it
+    /// replaced go with it.
     pub fn amf_subscription_forget(&self, key: &str) {
         if let Ok(mut subs) = self.amf_subscriptions.write() {
-            subs.remove(key);
+            let replaced = format!("{key}#");
+            subs.retain(|k, _| k != key && !k.starts_with(&replaced));
         }
     }
 
@@ -1962,7 +2097,7 @@ impl LmfContext {
         // Every entry is compared, in constant time, so the answer's timing does
         // not depend on which (if any) holds the token.
         let mut found = None;
-        for s in subs.values() {
+        for s in subs.values().filter(|s| !s.is_over()) {
             let held = match kind {
                 NotifyKind::N1 => s.n1_token.as_ref(),
                 NotifyKind::N2 => Some(&s.n2_token),
@@ -1996,7 +2131,8 @@ impl LmfContext {
 
     /// #2085: forget every created AMF subscription and return each one's AMF
     /// and resource path, so shutdown can unsubscribe them. Entries still in
-    /// flight are left alone (their create commits or abandons them).
+    /// flight are left alone (their create commits or abandons them), and so are
+    /// replaced ones, which are unsubscribed already.
     pub fn amf_subscriptions_take_created(
         &self,
     ) -> Vec<(crate::namf_client::DiscoveredAmf, String)> {
@@ -2005,7 +2141,7 @@ impl LmfContext {
         };
         let created: Vec<String> = subs
             .iter()
-            .filter(|(_, s)| s.subscription_id.is_some())
+            .filter(|(_, s)| s.subscription_id.is_some() && s.retired_at.is_none())
             .map(|(k, _)| k.clone())
             .collect();
         created
@@ -2982,6 +3118,7 @@ pub fn lmf_context_init(max_measurements: usize) {
             if let Ok(mut locs) = context.ue_locations.write() {
                 locs.clear();
             }
+            context.set_position_reuse_secs(DEFAULT_POSITION_REUSE_SECS);
         }
     };
 }
@@ -3734,7 +3871,7 @@ mod tests_real_solve {
         }
         assert!(ctx.positioning_session_find(&corr).is_none());
         // Cached per-SUPI with a real timestamp (honest age on later reads).
-        let cached = ctx.stored_fix("imsi-001010000000777").expect("cached");
+        let (cached, _) = ctx.stored_fix("imsi-001010000000777").expect("cached");
         assert!(cached.timestamp > 0);
     }
 
@@ -3815,7 +3952,7 @@ mod tests_real_solve {
         // Double-complete: fail-closed false (no orphan ingestion).
         assert!(!ctx.positioning_session_complete(&corr, PositioningOutcome::SolverFailed));
         // The fix was cached per-SUPI with a REAL capture timestamp.
-        let cached = ctx.stored_fix("imsi-001010000000001").expect("cached fix");
+        let (cached, _) = ctx.stored_fix("imsi-001010000000001").expect("cached fix");
         assert!(cached.timestamp > 0);
     }
 
@@ -3999,6 +4136,72 @@ mod tests_real_solve {
         }
         assert!(full.amf_subscription_begin("p-new", &amf, None).is_none());
         assert_eq!(full.amf_subscription_count(), MAX_AMF_SUBSCRIPTIONS);
+    }
+
+    /// #3084: a UE's subscription is replaced on the next start. The old token is
+    /// admitted until the new subscription exists and a grace time has passed, and a
+    /// create that fails leaves the old subscription in place.
+    #[test]
+    fn a_ue_subscription_is_replaced_1_create_at_a_time() {
+        let ctx = LmfContext::new();
+        let amf = crate::namf_client::DiscoveredAmf {
+            host: "10.0.0.1".into(),
+            port: 80,
+            scheme: "http".into(),
+            nf_instance_id: None,
+        };
+        let (key, ue) = ("10.0.0.1:80|imsi-1", Some("imsi-1"));
+        let admitted = |s: &SubscriptionStart| {
+            ctx.notify_subscriber(NotifyKind::N2, s.n2_token.as_str())
+                .is_some_and(|o| o.serves(ue))
+        };
+        let begin = || ctx.amf_subscription_begin(key, &amf, ue).map(|(s, _)| s);
+
+        let first = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &first, "s-1"));
+        assert!(ctx.amf_subscription_retire_replaced(key, &first).is_none());
+
+        // The create fails: the first one is back.
+        let failed = begin().expect("the first is replaced");
+        assert!(begin().is_none(), "one create at a time");
+        assert!(admitted(&first) && admitted(&failed));
+        ctx.amf_subscription_abandon(key, &failed);
+        assert!(!admitted(&failed));
+        assert_eq!(ctx.amf_subscription_get(key).as_deref(), Some("s-1"));
+
+        // It succeeds: the first one is handed out to be unsubscribed.
+        let second = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &second, "s-2"));
+        let old = ctx.amf_subscription_retire_replaced(key, &second).unwrap();
+        assert_eq!(old.subscription_id.as_deref(), Some("s-1"));
+        assert_eq!(ctx.amf_subscription_get(key).as_deref(), Some("s-2"));
+        assert!(admitted(&first) && admitted(&second));
+        for s in ctx.amf_subscriptions.write().unwrap().values_mut() {
+            s.retired_at = s.retired_at.map(|t| t - RETIRED_SUBSCRIPTION_GRACE);
+        }
+        assert!(!admitted(&first), "its grace time is over");
+
+        // Forgetting drops the current one and the one it replaces.
+        let third = begin().unwrap();
+        assert_eq!(ctx.amf_subscription_count(), 2, "the first is gone");
+        ctx.amf_subscription_forget(key);
+        assert!(!admitted(&second) && !admitted(&third));
+        assert_eq!(ctx.amf_subscription_count(), 0);
+
+        // Shutdown unsubscribes the current one only.
+        let fourth = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &fourth, "s-4"));
+        let fifth = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &fifth, "s-5"));
+        ctx.amf_subscription_retire_replaced(key, &fifth).unwrap();
+        let taken = ctx.amf_subscriptions_take_created();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert!(taken[0].1.ends_with("/s-5"));
+
+        // The non-UE one is kept.
+        let (non_ue, _) = ctx.amf_subscription_begin("non-ue", &amf, None).unwrap();
+        assert!(ctx.amf_subscription_created("non-ue", &non_ue, "n-1"));
+        assert!(ctx.amf_subscription_begin("non-ue", &amf, None).is_none());
     }
 
     #[test]
@@ -5453,6 +5656,107 @@ mod tests_session_bounds {
         let mut ranged = nrppa;
         ranged.ecid_rtt_ns = Some(1.0);
         assert_eq!(unranged_nr_tadv(&[cell(None), ranged]), None);
+    }
+
+    /// #3082: `max_measurements` limits the positionings in progress. A session
+    /// leaves nothing in the stores however it ends, so with a limit of 2 any
+    /// number of them can follow each other, and a third at a time is refused.
+    #[test]
+    fn a_finished_session_frees_its_measurement_slot() {
+        let mut c = LmfContext::new();
+        c.init(2);
+        c.set_cell_coord("pci-7", TrpCoord::new(40.1, -74.5, 0.0));
+        let start = || {
+            c.measurement_request(
+                0,
+                PositioningMethod::Ecid,
+                None,
+                None,
+                PositioningQos::BestEffort,
+            )
+            .map(|r| {
+                let (corr, rx) =
+                    c.positioning_session_register(Some("imsi-3082".into()), 1, r.request_id);
+                (r.request_id, corr, rx)
+            })
+        };
+        let empty = |how: &str, i: usize| {
+            assert_eq!(c.measurement_count(), 0, "{how} {i}");
+            assert_eq!(c.reports.read().unwrap().len(), 0, "{how} {i}");
+            assert_eq!(c.positioning_session_count(), 0, "{how} {i}");
+        };
+        for i in 0..10 {
+            let (id, _corr, mut rx) = start().unwrap_or_else(|| panic!("solved {i} refused"));
+            let done = c.measurement_leg_report(
+                id,
+                MeasurementLeg::Lpp,
+                vec![cell(true, Some(1000.0)), cell(true, Some(1000.0))],
+            );
+            assert!(matches!(done, LegProgress::Completed(_)), "{i}");
+            assert!(rx.try_recv().is_ok(), "{i}: the outcome was delivered");
+            empty("solved", i);
+        }
+        for i in 0..10 {
+            let (_id, corr, _rx) = start().unwrap_or_else(|| panic!("expired {i} refused"));
+            assert!(c.positioning_session_expire(&corr));
+            empty("expired", i);
+        }
+        let a = start().expect("first");
+        let _b = start().expect("second");
+        assert!(start().is_none(), "two are in progress");
+        assert!(c.positioning_session_expire(&a.1));
+        assert!(start().is_some(), "one ended");
+    }
+
+    /// #3082: a debug route's measurement has no session. Finished ones make room
+    /// when the store is full; ones still waiting for a report do not.
+    #[test]
+    fn a_full_store_drops_finished_debug_measurements_only() {
+        let mut c = LmfContext::new();
+        c.init(2);
+        let request = || {
+            c.measurement_request(
+                1,
+                PositioningMethod::Ecid,
+                None,
+                None,
+                PositioningQos::BestEffort,
+            )
+            .map(|r| r.request_id)
+        };
+        let waiting = request().unwrap();
+        for _ in 0..5 {
+            let id = request().expect("the finished one made room");
+            c.measurement_report(id, Vec::new());
+            assert!(c.report_find(id).is_some(), "readable until room is needed");
+        }
+        let last = request().unwrap();
+        assert!(c.measurement_find(waiting).is_some());
+        assert_eq!(c.reports.read().unwrap().len(), 0);
+        assert!(
+            request().is_none(),
+            "{waiting} and {last} wait for a report"
+        );
+    }
+
+    /// #3083: a stored position goes after a limited time, and a new one for the
+    /// same UE starts that time again.
+    #[test]
+    fn stored_positions_expire() {
+        let c = ctx();
+        let fix = || LocationEstimate {
+            horizontal_accuracy: 20.0,
+            ..Default::default()
+        };
+        let age = std::time::Duration::from_millis(200);
+        c.ue_location_update("imsi-old", fix());
+        c.ue_location_update("imsi-renewed", fix());
+        assert_eq!(c.ue_locations_reap(age), 0, "both are new");
+        std::thread::sleep(age);
+        c.ue_location_update("imsi-renewed", fix());
+        assert_eq!(c.ue_locations_reap(age), 1);
+        assert!(c.ue_location_get("imsi-old").is_none());
+        assert!(c.ue_location_get("imsi-renewed").is_some());
     }
 
     /// A session older than the reap age goes, with its measurement-store entry;

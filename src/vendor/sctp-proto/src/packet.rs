@@ -5,7 +5,8 @@ use crate::chunk::chunk_error::ChunkError;
 use crate::chunk::chunk_forward_tsn::ChunkForwardTsn;
 use crate::chunk::chunk_header::*;
 use crate::chunk::chunk_heartbeat::ChunkHeartbeat;
-use crate::chunk::chunk_init::ChunkInit;
+use crate::chunk::chunk_heartbeat_ack::ChunkHeartbeatAck;
+use crate::chunk::chunk_init::{ChunkInit, INIT_CHUNK_MIN_LENGTH};
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
 use crate::chunk::chunk_reconfig::ChunkReconfig;
 use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
@@ -108,6 +109,9 @@ impl PartialDecode {
         let mut cookie = None;
         match header.typ {
             CT_INIT | CT_INIT_ACK => {
+                if header.value_length() < INIT_CHUNK_MIN_LENGTH {
+                    return Err(Error::ErrChunkValueNotLongEnough);
+                }
                 initiate_tag = Some(reader.get_u32());
             }
             CT_COOKIE_ECHO => {
@@ -158,6 +162,11 @@ impl PartialDecode {
                 CT_HEARTBEAT => {
                     Box::new(ChunkHeartbeat::unmarshal(&self.remaining.slice(offset..))?)
                 }
+                // nextgcore #2673: without this arm the packet with the answer to a
+                // HEARTBEAT was dropped as unparsable.
+                CT_HEARTBEAT_ACK => Box::new(ChunkHeartbeatAck::unmarshal(
+                    &self.remaining.slice(offset..),
+                )?),
                 CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(
                     &self.remaining.slice(offset..),
                 )?),
@@ -253,6 +262,7 @@ impl Packet {
                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&raw.slice(offset..))?),
                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&raw.slice(offset..))?),
                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&raw.slice(offset..))?),
+                CT_HEARTBEAT_ACK => Box::new(ChunkHeartbeatAck::unmarshal(&raw.slice(offset..))?),
                 CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&raw.slice(offset..))?),
                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&raw.slice(offset..))?),
                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&raw.slice(offset..))?),

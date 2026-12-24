@@ -39,6 +39,17 @@ pub struct TransportConfig {
     /// Default: None (unlimited)
     max_data_retransmits: Option<usize>,
 
+    /// HB.interval in milliseconds (RFC 9260 §8.3): how long an idle association waits,
+    /// on top of its RTO, before it probes the peer with a HEARTBEAT. `None` sends none.
+    /// Default: None. nextgcore patch (#2673).
+    heartbeat_interval_ms: Option<u64>,
+
+    /// Association.Max.Retrans (RFC 9260 §8.1): the association is lost when more than
+    /// this many consecutive retransmissions and HEARTBEATs go unanswered. `None` never
+    /// gives the peer up.
+    /// Default: None. nextgcore patch (#2673).
+    max_association_retransmits: Option<usize>,
+
     /// Initial retransmission timeout in milliseconds.
     /// Default: 3000
     rto_initial_ms: u64,
@@ -61,6 +72,8 @@ impl Default for TransportConfig {
             max_num_inbound_streams: u16::MAX,
             max_init_retransmits: Some(DEFAULT_MAX_INIT_RETRANS),
             max_data_retransmits: None,
+            heartbeat_interval_ms: None,
+            max_association_retransmits: None,
             rto_initial_ms: RTO_INITIAL,
             rto_min_ms: RTO_MIN,
             rto_max_ms: RTO_MAX,
@@ -117,6 +130,18 @@ impl TransportConfig {
         self
     }
 
+    /// Set HB.interval in milliseconds (RFC 9260 §8.3). `None` sends no HEARTBEAT.
+    pub fn with_heartbeat_interval_ms(mut self, value: Option<u64>) -> Self {
+        self.heartbeat_interval_ms = value;
+        self
+    }
+
+    /// Set Association.Max.Retrans (RFC 9260 §8.1). `None` never gives the peer up.
+    pub fn with_max_association_retransmits(mut self, value: Option<usize>) -> Self {
+        self.max_association_retransmits = value;
+        self
+    }
+
     /// Set initial RTO in milliseconds.
     pub fn with_rto_initial_ms(mut self, value: u64) -> Self {
         self.rto_initial_ms = value;
@@ -141,6 +166,14 @@ impl TransportConfig {
 
     pub(crate) fn max_data_retransmits(&self) -> Option<usize> {
         self.max_data_retransmits
+    }
+
+    pub(crate) fn heartbeat_interval_ms(&self) -> Option<u64> {
+        self.heartbeat_interval_ms
+    }
+
+    pub(crate) fn max_association_retransmits(&self) -> Option<usize> {
+        self.max_association_retransmits
     }
 
     pub(crate) fn rto_initial_ms(&self) -> u64 {
