@@ -918,17 +918,22 @@ impl TokenConsumer {
     }
 }
 
-/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str, scope).
+/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str,
+/// target_nf_instance_id, scope).
+///
+/// The target instance is `None` for a token issued for every NF of the target
+/// type. A token issued for one instance has that instance as its audience, so
+/// the two are never served for each other.
 ///
 /// The consumer component exists so a token minted for one consumer is never
 /// replayed for another (nextgcore #101 criterion 4). For an ordinary NF the
 /// consumer is always itself, so the key gains a constant component and caching
 /// behaves exactly as it did before — a behaviour-preserving generalisation.
-type CacheKey = (String, String, String);
+type CacheKey = (String, String, Option<String>, String);
 
 /// OAuth2 token cache with automatic expiry.
 ///
-/// Caches access tokens keyed by `(consumer, target_nf_type, scope)` so
+/// Caches access tokens keyed by consumer, target (type and instance) and scope, so
 /// repeated requests to the same service reuse the token until it expires.
 pub struct TokenCache {
     tokens: RwLock<HashMap<CacheKey, CachedToken>>,
@@ -942,11 +947,40 @@ impl TokenCache {
     }
 
     fn key(consumer_id: &str, target_nf_type: NfType, scope: &str) -> CacheKey {
+        Self::instance_key(consumer_id, target_nf_type, None, scope)
+    }
+
+    fn instance_key(
+        consumer_id: &str,
+        target_nf_type: NfType,
+        target_nf_instance_id: Option<&str>,
+        scope: &str,
+    ) -> CacheKey {
         (
             consumer_id.to_string(),
             target_nf_type.to_str().to_string(),
+            // A UUID, compared without case (TS 29.571 `NfInstanceId`).
+            target_nf_instance_id.map(str::to_ascii_lowercase),
             scope.to_string(),
         )
+    }
+
+    /// The non-expired token held under `key`.
+    async fn lookup(&self, key: &CacheKey) -> Option<AccessTokenResponse> {
+        let tokens = self.tokens.read().await;
+        tokens
+            .get(key)
+            .filter(|cached| !cached.is_expired())
+            .map(|cached| cached.response.clone())
+    }
+
+    /// Hold `response` under `key`.
+    async fn store(&self, key: CacheKey, response: AccessTokenResponse) {
+        let cached = CachedToken {
+            response,
+            obtained_at: Instant::now(),
+        };
+        self.tokens.write().await.insert(key, cached);
     }
 
     /// Retrieve a non-expired cached token for the given key.
@@ -956,15 +990,8 @@ impl TokenCache {
         target_nf_type: NfType,
         scope: &str,
     ) -> Option<AccessTokenResponse> {
-        let key = Self::key(consumer_id, target_nf_type, scope);
-        let tokens = self.tokens.read().await;
-        tokens.get(&key).and_then(|cached| {
-            if cached.is_expired() {
-                None
-            } else {
-                Some(cached.response.clone())
-            }
-        })
+        self.lookup(&Self::key(consumer_id, target_nf_type, scope))
+            .await
     }
 
     /// Store a token in the cache.
@@ -975,13 +1002,8 @@ impl TokenCache {
         scope: &str,
         response: AccessTokenResponse,
     ) {
-        let key = Self::key(consumer_id, target_nf_type, scope);
-        let cached = CachedToken {
-            response,
-            obtained_at: Instant::now(),
-        };
-        let mut tokens = self.tokens.write().await;
-        tokens.insert(key, cached);
+        self.store(Self::key(consumer_id, target_nf_type, scope), response)
+            .await;
     }
 
     /// Drop one consumer's token for one target/scope, leaving every other
@@ -1558,6 +1580,39 @@ impl OAuth2Client {
             .await
     }
 
+    /// Get a valid access token for **one** NF instance: the request carries
+    /// `targetNfInstanceId` (TS 29.510 §6.3.5.2.2), so the NRF issues a token
+    /// whose audience is that instance and no other NF of the type accepts it.
+    ///
+    /// Cached per instance, apart from the tokens of [`OAuth2Client::get_token`].
+    pub async fn get_token_for_instance(
+        &self,
+        target_nf_type: NfType,
+        target_nf_instance_id: &str,
+        scope: &str,
+    ) -> SbiResult<String> {
+        let key = TokenCache::instance_key(
+            &self.nf_instance_id,
+            target_nf_type,
+            Some(target_nf_instance_id),
+            scope,
+        );
+        if let Some(cached) = self.cache.lookup(&key).await {
+            return Ok(cached.access_token);
+        }
+        let response = self
+            .request_token_for(
+                &self.self_consumer(),
+                target_nf_type,
+                Some(target_nf_instance_id),
+                scope,
+            )
+            .await?;
+        let token = response.access_token.clone();
+        self.cache.store(key, response).await;
+        Ok(token)
+    }
+
     /// This client's own identity as a token consumer.
     pub fn self_consumer(&self) -> TokenConsumer {
         TokenConsumer::new(&self.nf_instance_id, self.nf_type)
@@ -1660,12 +1715,26 @@ impl OAuth2Client {
         target_nf_type: NfType,
         scope: &str,
     ) -> SbiResult<AccessTokenResponse> {
+        self.request_token_for(consumer, target_nf_type, None, scope)
+            .await
+    }
+
+    /// [`OAuth2Client::request_token_on_behalf_of`], for one target NF instance
+    /// when `target_nf_instance_id` is given.
+    async fn request_token_for(
+        &self,
+        consumer: &TokenConsumer,
+        target_nf_type: NfType,
+        target_nf_instance_id: Option<&str>,
+        scope: &str,
+    ) -> SbiResult<AccessTokenResponse> {
         let mut request = AccessTokenRequest::new(
             &consumer.nf_instance_id,
             consumer.nf_type,
             target_nf_type,
             scope,
         );
+        request.target_nf_instance_id = target_nf_instance_id.map(str::to_string);
         // Issue #64 gaps 1+2: authenticate this NF to the token endpoint. Absent
         // a CCA (and absent a client certificate the NRF can see) the NRF has
         // only the self-asserted nfInstanceId in the body to go on.

@@ -17,22 +17,24 @@
 //! thing #105's acceptance criterion asks for — without standing up a second EES.
 //! Same shape as [`crate::notifier`]'s notifier slot.
 //!
-//! # Addressing the source EES
+//! # Which source EES
 //!
-//! `srcEesId` is `type: string` in `TS24558_Eees_EECRegistration.yaml:262-264`
-//! and there is **no** companion member carrying the S-EES's endpoint, even
-//! though the TS 24.558 prose says "an EEC context ID, a source EES endpoint".
-//! This EES therefore treats `srcEesId` as the S-EES `apiRoot` when it is an
-//! absolute `http(s)` URI and reports [`PullOutcome::NotAddressable`] otherwise:
-//! there is no EES-level NRF discovery in this tree to resolve a bare identifier,
-//! and guessing a host from an opaque id would issue requests to an address the
-//! operator never configured.
+//! `srcEesId` is `type: string` in `TS24558_Eees_EECRegistration.yaml:262-264`,
+//! chosen by the EEC, with no companion member for an endpoint. It is therefore
+//! only a **name**, looked up among the EESs the operator configured
+//! ([`PeerEes`], `ees.peer_ees`): it matches a peer's `ees_id` or, spelled the
+//! same, its `api_root`. The request goes to the configured address, with a token
+//! for that one NF instance. Any other value is [`PullOutcome::UnknownSource`] and
+//! no request is made. The registry of the ECS role is not a source: an
+//! `EESProfile` names no NF instance to ask a token for.
 
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
 use nextgcore_sbi::types::NfType;
+use nextgcore_sbi::uri_encode::encode_query_value;
 use nextgcore_sbi::{SbiClient, SbiClientConfig, SbiRequest, UriScheme};
 
 use crate::services::EECContext;
@@ -55,6 +57,102 @@ const EEC_CONTEXTS_PATH: &str = "/eees-eeccontextreloc/v1/eec-contexts";
 /// it indefinitely.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The config key, under `ees:`, of the EESs contexts are relocated with.
+pub const PEER_EES_KEY: &str = "peer_ees";
+
+/// One EES this EES exchanges EEC contexts with (an entry of `ees.peer_ees`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEes {
+    /// Its EES identifier, one of the two values an EEC may name it by.
+    pub ees_id: String,
+    /// Its `apiRoot`, the address contexts are pulled from.
+    pub api_root: String,
+    /// The NF instance it is registered as at the NRF (an AF, see
+    /// [`crate::nrf_af`]): the audience of the token sent to it.
+    pub nf_instance_id: String,
+}
+
+/// `ees.peer_ees` from the config root. Absent, null or empty: no peer, so no
+/// context is relocated. An entry that is not exactly the three members, a value
+/// that cannot be used, or two entries sharing one fails start-up.
+pub fn peers_from_root(root: &serde_yaml::Value) -> Result<Vec<PeerEes>, String> {
+    let Some(value) = root.get("ees").and_then(|ees| ees.get(PEER_EES_KEY)) else {
+        return Ok(Vec::new());
+    };
+    let items = match value {
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        serde_yaml::Value::Sequence(items) => items,
+        _ => return Err(format!("ees.{PEER_EES_KEY} must be a list")),
+    };
+    let mut peers: Vec<PeerEes> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("ees.{PEER_EES_KEY}[{i}]");
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| format!("{at} must have ees_id, api_root and nf_instance_id"))?;
+        const MEMBERS: [&str; 3] = ["ees_id", "api_root", "nf_instance_id"];
+        if let Some(unknown) = map
+            .keys()
+            .find(|k| !k.as_str().is_some_and(|k| MEMBERS.contains(&k)))
+        {
+            return Err(format!("{at}: unknown member {unknown:?}"));
+        }
+        let member = |name: &str| {
+            map.get(name)
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("{at}.{name} must be a non-empty string"))
+        };
+        let peer = PeerEes {
+            ees_id: member("ees_id")?,
+            api_root: member("api_root")?.trim_end_matches('/').to_string(),
+            nf_instance_id: member("nf_instance_id")?,
+        };
+        if parse_api_root(&peer.api_root).is_none() {
+            return Err(format!("{at}.api_root must be an absolute http(s) URI"));
+        }
+        if uuid::Uuid::parse_str(&peer.nf_instance_id).is_err() {
+            return Err(format!("{at}.nf_instance_id must be a UUID"));
+        }
+        if let Some(other) = peers.iter().find(|p| {
+            p.ees_id == peer.ees_id
+                || p.api_root == peer.api_root
+                || same_nf_instance_id(&p.nf_instance_id, &peer.nf_instance_id)
+        }) {
+            return Err(format!(
+                "{at} shares its ees_id, api_root or nf_instance_id with {:?}",
+                other.ees_id
+            ));
+        }
+        peers.push(peer);
+    }
+    Ok(peers)
+}
+
+static PEERS: RwLock<Vec<PeerEes>> = RwLock::new(Vec::new());
+
+/// Publish the configured peers. Called once at start-up.
+pub fn set_peers(peers: Vec<PeerEes>) {
+    *PEERS.write().unwrap_or_else(|e| e.into_inner()) = peers;
+}
+
+fn find_peer(wanted: impl Fn(&PeerEes) -> bool) -> Option<PeerEes> {
+    PEERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|p| wanted(p))
+        .cloned()
+}
+
+/// The peer an EEC's `srcEesId` names, if it names one.
+fn peer_named(src_ees_id: &str) -> Option<PeerEes> {
+    let root = src_ees_id.trim_end_matches('/');
+    find_peer(|p| p.ees_id == src_ees_id || p.api_root == root)
+}
+
 /// What this EES asks the source EES for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
@@ -62,6 +160,8 @@ pub struct PullRequest {
     pub src_ees_id: String,
     /// `eecCntxId` from the registration — the context to retrieve.
     pub eec_cntx_id: String,
+    /// `eecId` of the registration: whose context it must be.
+    pub eec_id: String,
     /// The `ees-id` query parameter: who is asking (this EES).
     pub self_ees_id: String,
 }
@@ -75,8 +175,11 @@ pub struct PullRequest {
 pub enum PullOutcome {
     /// The S-EES returned `200` with a usable [`EECContext`].
     Retrieved(Box<EECContext>),
-    /// `srcEesId` is not an absolute `http(s)` URI — see the module note.
-    NotAddressable,
+    /// `srcEesId` names no configured peer: nothing was asked of anyone.
+    UnknownSource,
+    /// The source answered with a context under another `cntxId`, or of another
+    /// EEC, than the one asked for. It is dropped.
+    Mismatch,
     /// The S-EES answered `404`: it holds no context under that `eecCntxId`.
     NotFound,
     /// Transport error, unexpected status, or an unparseable body.
@@ -156,56 +259,61 @@ pub fn self_ees_id() -> String {
 
 /// Retrieve an EEC context from the source EES (TS 29.558 §5.10).
 ///
-/// Delegates to an installed [`PullHook`] when present. Otherwise splits
-/// `src_ees_id` into an `SbiClient` target and performs the query-form `GET`,
-/// bounded by [`PULL_TIMEOUT`].
+/// `src_ees_id` must name a configured peer. The peer is asked through the
+/// installed [`PullHook`] when there is one, else over HTTP ([`fetch`]). Only the
+/// context asked for is returned: its `cntxId` is the requested one and its
+/// `eecId` the registering EEC's.
 pub async fn pull_eec_context(request: PullRequest) -> PullOutcome {
-    if let Some(hook) = hook() {
-        let outcome = hook(&request);
-        log::debug!(
-            "EEC context pull via installed hook: cntxId={} srcEesId={} -> {outcome:?}",
-            request.eec_cntx_id,
-            request.src_ees_id
-        );
-        return outcome;
-    }
-
-    let Some((scheme, host, port, root)) = parse_api_root(&request.src_ees_id) else {
-        log::warn!(
-            "EEC context pull skipped: srcEesId {:?} is not an absolute http(s) URI, and this \
-             EES has no way to resolve a bare EES identifier to an address",
-            request.src_ees_id
-        );
-        return PullOutcome::NotAddressable;
+    let Some(peer) = peer_named(&request.src_ees_id) else {
+        return PullOutcome::UnknownSource;
     };
+    let outcome = match hook() {
+        Some(hook) => hook(&request),
+        None => match parse_api_root(&peer.api_root) {
+            Some((scheme, host, port, root)) => {
+                fetch(
+                    &peer,
+                    &request,
+                    &root,
+                    pull_client_config(scheme, &host, port),
+                )
+                .await
+            }
+            None => PullOutcome::Failed("the peer's api_root is not usable".to_string()),
+        },
+    };
+    match outcome {
+        PullOutcome::Retrieved(ctx)
+            if ctx.cntx_id != request.eec_cntx_id || ctx.eec_id != request.eec_id =>
+        {
+            PullOutcome::Mismatch
+        }
+        other => other,
+    }
+}
 
+/// The query-form `GET` to `peer`, bounded by [`PULL_TIMEOUT`].
+async fn fetch(
+    peer: &PeerEes,
+    request: &PullRequest,
+    root: &str,
+    config: SbiClientConfig,
+) -> PullOutcome {
     // The S-EES's own pull handler reads `sess-cntxs` as a JSON document; this
     // pull requests the WHOLE context (no narrowing), because a registering EEC
     // has not told us which application sessions it cares about.
     let uri = format!(
         "{root}{EEC_CONTEXTS_PATH}?ees-id={}&eec-cntx-id={}",
-        request.self_ees_id, request.eec_cntx_id
-    );
-    let client = SbiClient::new(
-        pull_client_config(scheme, &host, port)
-            .with_request_timeout(PULL_TIMEOUT)
-            .with_pool_size(1),
+        encode_query_value(&request.self_ees_id),
+        encode_query_value(&request.eec_cntx_id)
     );
     let mut get = SbiRequest::get(uri);
-    // #1664 (operator decision, option 1): the S-EES gates this resource on a
-    // bearer of scope `eees-eeccontextreloc` (TS 29558_Eees_EECContextRelocation
-    // `oAuth2ClientCredentials`), so the pull presents an NRF-issued one when this
-    // EES has an NRF. The token is asked for the AF type, as which every EES,
-    // the S-EES included, registers (`nrf_af::af_profile`).
-    if let Some(oauth2) = crate::nrf_af::oauth2_client() {
-        match oauth2
-            .authorization_header(NfType::Af, crate::auth::SCOPE_EECCONTEXTRELOC)
-            .await
-        {
-            Ok(bearer) => get = get.with_header("authorization", bearer),
-            Err(e) => return PullOutcome::Failed(format!("no access token: {e}")),
-        }
+    match bearer_for(peer, config.scheme).await {
+        Ok(Some(bearer)) => get = get.with_header("authorization", bearer),
+        Ok(None) => {}
+        Err(e) => return PullOutcome::Failed(format!("no access token: {e}")),
     }
+    let client = SbiClient::new(config.with_request_timeout(PULL_TIMEOUT).with_pool_size(1));
     match client.send_request(get).await {
         Ok(resp) if resp.status == 200 => match resp.http.content.as_deref() {
             Some(body) => match serde_json::from_str::<EECContext>(body) {
@@ -220,13 +328,39 @@ pub async fn pull_eec_context(request: PullRequest) -> PullOutcome {
     }
 }
 
+/// The `Authorization` value for a pull from `peer` over `scheme`.
+///
+/// #1664, option 1: the S-EES gates this resource on a bearer
+/// of scope `eees-eeccontextreloc` (TS 29558_Eees_EECContextRelocation
+/// `oAuth2ClientCredentials`), so the pull presents an NRF-issued one when this
+/// EES has an NRF. It is a token for the AF instance `peer` is, not for every AF,
+/// so it is of no use at another EES. `None` without an NRF, and over cleartext,
+/// where a token would be readable on the path.
+async fn bearer_for(peer: &PeerEes, scheme: UriScheme) -> Result<Option<String>, String> {
+    if scheme != UriScheme::Https {
+        return Ok(None);
+    }
+    let Some(oauth2) = crate::nrf_af::oauth2_client() else {
+        return Ok(None);
+    };
+    oauth2
+        .get_token_for_instance(
+            NfType::Af,
+            &peer.nf_instance_id,
+            crate::auth::SCOPE_EECCONTEXTRELOC,
+        )
+        .await
+        .map(|token| Some(format!("Bearer {token}")))
+        .map_err(|e| e.to_string())
+}
+
 /// The client configuration for the pull to `host:port`.
 ///
 /// #1664: under the `production` SBI profile the pull is https with this EES's
 /// client certificate (`sbi_peer_client_config`, TS 33.501 §13.1.0), whatever
-/// scheme `srcEesId` names: the scheme follows the profile, as for every peer
+/// scheme the peer's `api_root` has: the scheme follows the profile, as for every peer
 /// client (configuration/overview.md, mixed deployments are not supported).
-/// Under `dev` the scheme is the one `srcEesId` names, as before.
+/// Under `dev` the scheme is the one of `api_root`.
 fn pull_client_config(scheme: UriScheme, host: &str, port: u16) -> SbiClientConfig {
     pull_client_config_for(SbiProfile::resolve(), scheme, host, port)
 }
@@ -279,6 +413,41 @@ fn parse_api_root(uri: &str) -> Option<(UriScheme, String, u16, String)> {
         return None;
     }
     Some((scheme, host, port, path.trim_end_matches('/').to_string()))
+}
+
+/// The NF instance of the first of [`test_peers`].
+#[cfg(test)]
+pub const TEST_PEER_NF_ID: &str = "6b1d7e3c-0000-4000-8000-0000000004e5";
+
+/// The peers the router tests configure.
+#[cfg(test)]
+pub fn test_peers() -> Vec<PeerEes> {
+    vec![PeerEes {
+        ees_id: "s-ees.example.com".into(),
+        api_root: "http://s-ees.example.com:8080".into(),
+        nf_instance_id: TEST_PEER_NF_ID.into(),
+    }]
+}
+
+/// [`fetch`] from `peer`, trusting `ca_cert`, for a context nobody holds.
+#[cfg(test)]
+pub async fn fetch_for_test(peer: &PeerEes, ca_cert: Option<String>) -> PullOutcome {
+    let (scheme, host, port, root) = parse_api_root(&peer.api_root).unwrap();
+    let mut config = pull_client_config_for(SbiProfile::Dev, scheme, &host, port);
+    config.ca_cert = ca_cert;
+    let request = PullRequest {
+        src_ees_id: peer.ees_id.clone(),
+        eec_cntx_id: "cntx-unknown-1664".into(),
+        eec_id: "eec-1664".into(),
+        self_ees_id: "t-ees-1664".into(),
+    };
+    fetch(peer, &request, &root, config).await
+}
+
+/// [`bearer_for`] `peer` over TLS.
+#[cfg(test)]
+pub async fn bearer_for_test(peer: &PeerEes) -> Option<String> {
+    bearer_for(peer, UriScheme::Https).await.unwrap()
 }
 
 #[cfg(test)]
@@ -335,49 +504,82 @@ mod tests {
         assert_eq!(parse_api_root("http://"), None);
     }
 
-    #[tokio::test]
-    // The guard is deliberately held ACROSS the await: the whole point is that the
-    // installed hook cannot change between `set_pull_hook` and the pull it is meant
-    // to serve. Dropping it first would reinstate the race this lock exists for.
-    #[allow(clippy::await_holding_lock)]
-    async fn a_bare_src_ees_id_is_not_addressable_and_never_reaches_a_client() {
-        let _guard = lock_pull_hook();
-        clear_pull_hook();
-        let outcome = pull_eec_context(PullRequest {
-            src_ees_id: "ees-1".into(),
-            eec_cntx_id: "cntx-1".into(),
-            self_ees_id: "t-ees".into(),
-        })
-        .await;
-        assert_eq!(outcome, PullOutcome::NotAddressable);
+    fn peers(yaml: &str) -> Result<Vec<PeerEes>, String> {
+        peers_from_root(&serde_yaml::from_str(yaml).unwrap())
     }
 
+    #[test]
+    fn peer_ees_is_empty_by_default_and_a_bad_entry_fails_start_up() {
+        for none in ["{}", "ees: {}", "ees: {peer_ees: }", "ees: {peer_ees: []}"] {
+            assert_eq!(peers(none), Ok(Vec::new()), "{none}");
+        }
+        let id = TEST_PEER_NF_ID;
+        let good = format!("{{ees_id: a, api_root: 'https://a.example/x/', nf_instance_id: {id}}}");
+        assert_eq!(
+            peers(&format!("ees: {{peer_ees: [{good}]}}")),
+            Ok(vec![PeerEes {
+                ees_id: "a".into(),
+                api_root: "https://a.example/x".into(),
+                nf_instance_id: id.into(),
+            }])
+        );
+        let other = "6b1d7e3c-0000-4000-8000-00000000beef";
+        for bad in [
+            "ees: {peer_ees: a}".to_string(),
+            "ees: {peer_ees: [a]}".to_string(),
+            format!("ees: {{peer_ees: [{{ees_id: a, nf_instance_id: {id}}}]}}"),
+            format!("ees: {{peer_ees: [{{ees_id: '', api_root: 'https://a', nf_instance_id: {id}}}]}}"),
+            format!("ees: {{peer_ees: [{{ees_id: a, api_root: a.example, nf_instance_id: {id}}}]}}"),
+            "ees: {peer_ees: [{ees_id: a, api_root: 'https://a', nf_instance_id: a}]}".to_string(),
+            format!("ees: {{peer_ees: [{{ees_id: a, api_root: 'https://a', nf_instance_id: {id}, x: 1}}]}}"),
+            format!("ees: {{peer_ees: [{good}, {{ees_id: a, api_root: 'https://b', nf_instance_id: {other}}}]}}"),
+            format!("ees: {{peer_ees: [{good}, {{ees_id: b, api_root: 'https://a.example/x', nf_instance_id: {other}}}]}}"),
+            format!("ees: {{peer_ees: [{good}, {{ees_id: b, api_root: 'https://b', nf_instance_id: {}}}]}}", id.to_uppercase()),
+        ] {
+            assert!(peers(&bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    /// The identifiers are query values, encoded: an `eecCntxId` cannot add a
+    /// parameter or change the path of the request.
     #[tokio::test]
-    // The guard is deliberately held ACROSS the await: the whole point is that the
-    // installed hook cannot change between `set_pull_hook` and the pull it is meant
-    // to serve. Dropping it first would reinstate the race this lock exists for.
-    #[allow(clippy::await_holding_lock)]
-    async fn an_installed_hook_replaces_the_client_and_sees_the_request() {
-        let _guard = lock_pull_hook();
-        let seen = Arc::new(RwLock::new(Vec::<PullRequest>::new()));
-        let recorder = seen.clone();
-        set_pull_hook(Arc::new(move |req: &PullRequest| {
-            if let Ok(mut g) = recorder.write() {
-                g.push(req.clone());
-            }
+    async fn the_pull_encodes_its_query_values() {
+        let seen = Arc::new(RwLock::new(Vec::new()));
+        let sink = seen.clone();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        server
+            .start(move |req: SbiRequest| {
+                sink.write().unwrap().push(req.http.params.clone());
+                async { nextgcore_sbi::message::SbiResponse::with_status(404) }
+            })
+            .await
+            .unwrap();
+        let cntx = "c&ees-id=x#y z/%41";
+        let request = PullRequest {
+            src_ees_id: "s".into(),
+            eec_cntx_id: cntx.into(),
+            eec_id: "eec".into(),
+            self_ees_id: "t&ees".into(),
+        };
+        let peer = PeerEes {
+            ees_id: "s".into(),
+            api_root: format!("http://127.0.0.1:{}", addr.port()),
+            nf_instance_id: TEST_PEER_NF_ID.into(),
+        };
+        let config =
+            pull_client_config_for(SbiProfile::Dev, UriScheme::Http, "127.0.0.1", addr.port());
+        assert_eq!(
+            fetch(&peer, &request, "", config).await,
             PullOutcome::NotFound
-        }));
-        let outcome = pull_eec_context(PullRequest {
-            src_ees_id: "http://s-ees.example.com".into(),
-            eec_cntx_id: "cntx-9".into(),
-            self_ees_id: "t-ees".into(),
-        })
-        .await;
-        clear_pull_hook();
-        assert_eq!(outcome, PullOutcome::NotFound);
-        let calls = seen.read().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].eec_cntx_id, "cntx-9");
-        assert_eq!(calls[0].self_ees_id, "t-ees");
+        );
+        let seen = seen.read().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].len(), 2, "{:?}", seen[0]);
+        assert_eq!(seen[0].get("eec-cntx-id").map(String::as_str), Some(cntx));
+        assert_eq!(seen[0].get("ees-id").map(String::as_str), Some("t&ees"));
     }
 }
