@@ -7643,6 +7643,28 @@ mod tests {
     fn a_claimed_instance_id_gets_nothing_from_the_instance_map_485() {
         let consumer = auth_consumer("AF");
         let id = consumer.nf_instance_id.clone();
+        // An AF-only service that withholds AFs registers a type map with no entry:
+        // that denies, and is not the same as no map.
+        let empty = serde_json::json!({
+            "serviceInstanceId": "s0", "serviceName": "svc", "allowedNfTypes": ["AF"],
+            "allowedOperationsPerNfType": {}
+        });
+        let empty = [auth_producer("NWDAF", serde_json::json!([empty]), None)];
+        for is_proven in [true, false] {
+            let answer = authorize_access_token_for(
+                &consumer,
+                "AF",
+                "NWDAF",
+                &["svc".to_string()],
+                &empty,
+                &empty,
+                &[],
+                &[],
+                is_proven,
+            );
+            let code = answer.map_err(|(code, _)| code);
+            assert_eq!(code, Err("unauthorized_client"), "proven {is_proven}");
+        }
         // allowedNfTypes, type map lists AF, instance map lists the ID (None: no
         // map), overrides -> granted to a proven ID, to a claimed one.
         let (af, other) = (Some("AF"), Some("PCF"));
