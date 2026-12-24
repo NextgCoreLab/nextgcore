@@ -5,7 +5,7 @@
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
 };
-use crate::prins::{DataTypeProfile, IeDescriptor, IeLocation};
+use crate::prins::IeLocation;
 
 /// Security capability request data (from OpenAPI SecNegotiateReqData)
 #[derive(Debug, Clone, Default)]
@@ -374,9 +374,7 @@ pub struct IpxProviderSecInfo {
 }
 
 /// This SEPP's local protection-policy capability: the API → IE mapping it
-/// understands and the IE types it is willing to encrypt. The runtime profile
-/// set is the projection of this policy under the negotiated `dataTypeEncPolicy`
-/// (see [`profiles_from_protection_policy`]).
+/// understands and the IE types it lists for encryption.
 pub fn local_protection_policy() -> ProtectionPolicy {
     let body_ie = |ptr: &str, ie_type: IeType| IeInfo {
         ie_loc: IeLocation::Body,
@@ -417,63 +415,17 @@ pub fn local_protection_policy() -> ProtectionPolicy {
     }
 }
 
-/// Project a `ProtectionPolicy` into the runtime `DataTypeProfile` set: for each
-/// mapped API, collect the BODY IEs whose `ieType` is in `enc_types` as the IEs
-/// to encrypt. Both SEPPs run this over the same negotiated policy so they
-/// derive an identical encryption profile (byte-symmetric protect/unprotect).
-pub fn profiles_from_protection_policy(
-    policy: &ProtectionPolicy,
-    enc_types: &[IeType],
-) -> Vec<DataTypeProfile> {
-    policy
-        .api_ie_mapping_list
-        .iter()
-        .map(|mapping| {
-            let encrypt_ies = mapping
-                .ie_list
-                .iter()
-                .filter(|ie| ie.ie_loc == IeLocation::Body && enc_types.contains(&ie.ie_type))
-                .filter_map(|ie| {
-                    ie.req_ie.as_ref().map(|p| IeDescriptor {
-                        location: "BODY".to_string(),
-                        path: p.clone(),
-                    })
-                })
-                .collect();
-            DataTypeProfile {
-                id: format!("{}-profile", mapping.api_signature),
-                service_name: mapping.api_signature.clone(),
-                encrypt_ies,
-            }
-        })
-        .collect()
-}
-
-/// Negotiate the peer's advertised protection policy against local capability.
-/// Returns `(selected_policy, runtime_profiles)`: the selected policy carries
-/// the local API→IE mapping and the **intersection** of the peer's and local
-/// `dataTypeEncPolicy`; the runtime profiles are that selection projected to
-/// the IEs actually encrypted. A peer that advertises no policy falls back to
-/// the full local capability (matched-sim happy path unchanged).
-pub fn negotiate_protection_policy(
-    peer: Option<&ProtectionPolicy>,
-) -> (ProtectionPolicy, Vec<DataTypeProfile>) {
-    let local = local_protection_policy();
-    let local_types = local.data_type_enc_policy.clone().unwrap_or_default();
-    let agreed_types: Vec<IeType> = match peer.and_then(|p| p.data_type_enc_policy.as_ref()) {
-        Some(peer_types) => local_types
-            .iter()
-            .copied()
-            .filter(|t| peer_types.contains(t))
-            .collect(),
-        None => local_types,
-    };
-    let selected = ProtectionPolicy {
-        api_ie_mapping_list: local.api_ie_mapping_list.clone(),
-        data_type_enc_policy: Some(agreed_types.clone()),
-    };
-    let profiles = profiles_from_protection_policy(&selected, &agreed_types);
-    (selected, profiles)
+/// The policy that this SEPP selects for the policy of the peer: the local API →
+/// IE mapping, and the types that both list. What this SEPP encrypts does not
+/// depend on it ([`crate::prins::protect_message`]).
+pub fn negotiate_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPolicy {
+    let mut selected = local_protection_policy();
+    if let Some(peer) = peer.and_then(|p| p.data_type_enc_policy.as_ref()) {
+        if let Some(types) = selected.data_type_enc_policy.as_mut() {
+            types.retain(|t| peer.contains(t));
+        }
+    }
+    selected
 }
 
 /// JWE cipher suites this SEPP supports, preference-ordered (TS 33.501
@@ -813,11 +765,7 @@ pub fn handle_exchange_params_request(
     let n32_context_id = canonical_n32f_context_id(&req.n32f_context_id, &local_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
-    // Negotiate the protection policy: intersect the requester's advertised
-    // policy with local capability, and drive the runtime encryption profile
-    // set from the NEGOTIATED dataTypeEncPolicy (TS 29.573 §6.1.5.2.4/.6).
-    let (sel_policy, enc_profiles) =
-        negotiate_protection_policy(req.protection_policy_info.as_ref());
+    let sel_policy = negotiate_protection_policy(req.protection_policy_info.as_ref());
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: local_context_id.clone(),
@@ -828,7 +776,6 @@ pub fn handle_exchange_params_request(
         seq: Default::default(),
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
-        enc_profiles,
     });
 
     log::info!(
@@ -902,17 +849,6 @@ pub fn handle_exchange_params_response(
     let n32_context_id = canonical_n32f_context_id(&sent_req.n32f_context_id, &rsp.n32f_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
-    // Adopt the protection policy the responder selected, projecting its
-    // negotiated dataTypeEncPolicy to the runtime encryption profile set. Both
-    // SEPPs project the same selected policy, so they encrypt identical IEs.
-    let enc_profiles = match rsp.sel_protection_policy_info.as_ref() {
-        Some(sel) => {
-            let types = sel.data_type_enc_policy.clone().unwrap_or_default();
-            profiles_from_protection_policy(sel, &types)
-        }
-        None => negotiate_protection_policy(None).1,
-    };
-
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: sent_req.n32f_context_id.clone(),
         peer_context_id: rsp.n32f_context_id.clone(),
@@ -922,7 +858,6 @@ pub fn handle_exchange_params_response(
         seq: Default::default(),
         jwe_cipher_suite: rsp.selected_jwe_cipher_suite.clone(),
         jws_cipher_suite: rsp.selected_jws_cipher_suite.clone(),
-        enc_profiles,
     });
 
     log::info!(
@@ -1835,46 +1770,23 @@ mod tests {
     // sepp-05: exchange-params protection-policy negotiation
     // ------------------------------------------------------------------
 
-    /// Intersecting a peer policy that only wants UEID encrypted with local
-    /// capability selects UEID and drives the runtime profile accordingly.
+    /// The selected policy has the types that both SEPPs list, or all of this one.
     #[test]
     fn test_negotiate_protection_policy_intersects_enc_types() {
         let mut peer = local_protection_policy();
         peer.data_type_enc_policy = Some(vec![IeType::Ueid]);
-        let (sel, profiles) = negotiate_protection_policy(Some(&peer));
+        let sel = negotiate_protection_policy(Some(&peer));
         assert_eq!(
             sel.data_type_enc_policy.as_deref(),
             Some(&[IeType::Ueid][..])
         );
-
-        let nausf = profiles
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        let paths: Vec<&str> = nausf.encrypt_ies.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec!["/supiOrSuci"]);
-
-        // The initiator projects the SAME selected policy and so derives an
-        // identical runtime profile set (byte-symmetric protect/unprotect).
-        let sel_types = sel.data_type_enc_policy.clone().unwrap();
-        let initiator_profiles = profiles_from_protection_policy(&sel, &sel_types);
-        assert_eq!(initiator_profiles, profiles);
-
-        // No peer policy => full local capability (matched-sim path unchanged).
-        let (_, full) = negotiate_protection_policy(None);
-        let nausf_full = full
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        assert_eq!(nausf_full.encrypt_ies.len(), 2);
+        assert_eq!(negotiate_protection_policy(None), local_protection_policy());
     }
 
-    /// The exchange-params responder stores the runtime encryption profile set
-    /// driven by the NEGOTIATED `dataTypeEncPolicy` and returns the selected
-    /// policy. Uses a unique peer FQDN + the deterministic no-TLS fallback so it
+    /// The exchange-params responder returns the selected policy. Uses a unique peer FQDN + the deterministic no-TLS fallback so it
     /// never touches the shared TLS-exporter store of the other handshake tests.
     #[test]
-    fn test_exchange_params_responder_drives_profiles_from_negotiated_policy() {
+    fn test_exchange_params_responder_returns_the_selected_policy() {
         let _g = crate::context::lock_global_test_state();
         // No TLS exporter is deposited for this peer; enable the lab fallback.
         set_allow_insecure_no_tls(true);
@@ -1911,20 +1823,6 @@ mod tests {
         assert_eq!(
             rsp.sel_sec_profiles.as_deref(),
             Some(&["profA".to_string()][..])
-        );
-
-        // The stored runtime profiles encrypt exactly the negotiated UEID, not
-        // the (un-negotiated) AUTHENTICATION_MATERIAL.
-        let enc_profiles = node_b.n32f_security.unwrap().enc_profiles;
-        let nausf = enc_profiles
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        let paths: Vec<&str> = nausf.encrypt_ies.iter().map(|d| d.path.as_str()).collect();
-        assert!(paths.contains(&"/supiOrSuci"), "UEID must be encrypted");
-        assert!(
-            !paths.contains(&"/authenticationVector"),
-            "AUTHENTICATION_MATERIAL must NOT be encrypted (not negotiated)"
         );
     }
 

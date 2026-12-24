@@ -378,7 +378,6 @@ fn use_prins() {
         kid: "0a0b".to_string(),
         jwe_cipher_suite: "A256GCM".to_string(),
         jws_cipher_suite: "ES256".to_string(),
-        enc_profiles: Vec::new(),
     });
     c.node_update(&node);
 }

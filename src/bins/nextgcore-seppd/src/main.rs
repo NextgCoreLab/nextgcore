@@ -23,6 +23,7 @@ mod network_id;
 mod peer_link;
 mod peer_policy;
 mod prins;
+mod request_uri;
 mod sbi_path;
 mod sbi_response;
 mod sepp_sm;

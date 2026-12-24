@@ -321,7 +321,6 @@ fn prins_context_of(
         let peer_plmns = node.plmn_ids.clone();
         (security, local_fqdn, local_plmns, peer_plmns)
     };
-    let enc_profiles = security.enc_profiles;
     // sepp-12: the negotiated JWE enc profile (A128GCM/A256GCM) selects the
     // session-key length used for the JWE.
     let jwe_enc = crate::jose::JweEnc::from_name(&security.jwe_cipher_suite)
@@ -340,13 +339,6 @@ fn prins_context_of(
     // received messages against the peer's PLMN-IDs bound to this N32-f context.
     prins_ctx.local_plmn_ids = local_plmns;
     prins_ctx.peer_plmn_ids = peer_plmns;
-    // Drive the encryption profile set from the NEGOTIATED data-type policy
-    // (TS 29.573 §6.1.5.2); the constructor's default profiles are only the
-    // local capability advertisement. An empty set (no policy negotiated)
-    // keeps the defaults for backward compatibility.
-    if !enc_profiles.is_empty() {
-        prins_ctx.profiles = enc_profiles;
-    }
     // Install our asymmetric signing identity (for the first modificationsBlock
     // entry) and the registered peer/IPX verifying keys (TS 33.501 §13.2.4.6).
     if let Some(key) = crate::prins::local_signing_key() {

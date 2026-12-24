@@ -2363,6 +2363,8 @@ pub enum ForwardError {
     NotSent(String),
     /// Nor did this one: its body has no form in a PRINS message.
     UnsupportedBody(&'static str),
+    /// Nor did this one: nor has its URI.
+    UnsupportedUri(&'static str),
     /// Nor did this one: its N32-f message has this many bytes, more than a peer
     /// SEPP takes.
     TooLarge(usize),
@@ -2404,7 +2406,7 @@ impl std::fmt::Display for ForwardError {
             Self::NotSent(text) | Self::NoContext(text) | Self::OutcomeUnknown(text) => {
                 f.write_str(text)
             }
-            Self::UnsupportedBody(text) => f.write_str(text),
+            Self::UnsupportedBody(text) | Self::UnsupportedUri(text) => f.write_str(text),
             Self::TooLarge(bytes) => write!(f, "the N32-f message has {bytes} bytes"),
         }
     }
@@ -2646,6 +2648,7 @@ async fn forward_in_prins_mode(
     )
     .map_err(|e| match e {
         JoseError::UnsupportedBody(reason) => ForwardError::UnsupportedBody(reason),
+        JoseError::UnsupportedUri(reason) => ForwardError::UnsupportedUri(reason),
         e => format!("PRINS protection failed: {e}").into(),
     })?;
     let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
@@ -3005,6 +3008,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         Err(ForwardError::UnsupportedBody(reason)) => {
             send_error(415, "Unsupported Media Type", reason, None)
         }
+        Err(ForwardError::UnsupportedUri(reason)) => send_error(400, "Bad Request", reason, None),
         Err(ForwardError::TooLarge(bytes)) => {
             log::warn!(
                 "SBI forward {} {} to peer [{}] refused: the N32-f message has {bytes} bytes",
@@ -3366,7 +3370,6 @@ mod tests {
                 kid: "unestab-kid".to_string(),
                 jwe_cipher_suite: "A256GCM".to_string(),
                 jws_cipher_suite: "ES256".to_string(),
-                enc_profiles: Vec::new(),
             });
             c.node_update(&node);
             node_id = node.id;
@@ -3480,7 +3483,6 @@ mod tests {
             kid: context_id.to_string(),
             jwe_cipher_suite: "A256GCM".to_string(),
             jws_cipher_suite: "ES256".to_string(),
-            enc_profiles: Vec::new(),
         });
         let id = node.id;
         c.node_update(&node);

@@ -374,7 +374,6 @@ impl Peer {
             security.kid,
             fqdn,
         );
-        ctx.profiles = security.enc_profiles;
         ctx.local_signing_key = prins::local_signing_key();
         ctx.peer_verifying_keys = prins::all_verifying_keys();
         ctx
@@ -2290,18 +2289,20 @@ async fn a_log_line_has_no_part_of_a_message() {
     }));
     let (_sbi, nf) = consumer().await;
     let peer_nf = "https://amf.5gc.mnc001.mcc001.3gppnetwork.org";
+    let reference = format!("/nudm-sdm/v2/{SUPI}/%7B%22encBlockIndex%22:0%7D?t={TOKEN}");
     for (what, target, status) in [
         ("answer", peer_nf, 201),
+        ("reference", peer_nf, 400),
         ("refused", peer_nf, 502),
         ("not protected", peer_nf, 502),
         ("no peer", marked.as_str(), 404),
         ("no target", "", 400),
     ] {
         *kind.lock().unwrap() = what;
-        let uri = if what == "answer" {
-            &registration
-        } else {
-            &url
+        let uri = match what {
+            "answer" => &registration,
+            "reference" => &reference,
+            _ => &url,
         };
         let mut request = SbiRequest::post(uri.as_str());
         request.http.set_content(body.clone());
