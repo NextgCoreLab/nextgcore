@@ -4,6 +4,7 @@ use super::*;
 use crate::federation::{aggregate_weighted, WeightedUpdate};
 use crate::fl::client::MlFile;
 use crate::fl::FlConfig;
+use crate::role::Role;
 use std::collections::BTreeMap;
 
 /// The seed the demo pins.
@@ -245,33 +246,45 @@ fn yaml(s: &str) -> serde_yaml::Value {
     serde_yaml::from_str(s).unwrap()
 }
 
-fn start(mode: Option<&str>, cap: Option<Capability>, y: &str) -> Result<Pieces, String> {
+fn start(
+    mode: Option<&str>,
+    cap: Option<Capability>,
+    role: Role,
+    y: &str,
+) -> Result<Pieces, String> {
     let plan = cap.map_or(Plan::Off, |c| Plan::Configured(FlConfig::new(c)));
-    resolve(mode, &plan, &yaml(y))
+    resolve(mode, &plan, &yaml(y), role)
 }
 
 const ON: Option<&str> = Some("federated");
 
-/// Each FL role gets its own piece and nothing else. Demo off: nothing, not even
+/// Each role gets its own piece and nothing else. Demo off: nothing, not even
 /// an error for a malformed block. No block: nothing.
 #[test]
 fn each_role_gets_its_piece() {
-    let parts = |p: Pieces| (p.trainer.is_some(), p.model.is_some());
+    let parts = |p: Pieces| (p.trainer.is_some(), p.model.is_some(), p.consumer.is_some());
     let client = "nwdaf: {hfl_data: {seed: 482, shard: 2}}";
     let server = "nwdaf: {hfl_data: {seed: 482}}";
+    let consumer = "nwdaf: {hfl_data: {seed: 482}, hfl_consumer: {analytics: NF_LOAD}}";
     let (c, s) = (Some(Capability::Client), Some(Capability::Server));
-    for (cap, y, want) in [
-        (c, client, (true, false)),
-        (s, server, (false, true)),
-        (None, server, (false, false)),
-        (c, "nwdaf: {}", (false, false)),
+    for (cap, role, y, want) in [
+        (c, Role::Mtlf, client, (true, false, false)),
+        (s, Role::Mtlf, server, (false, true, false)),
+        (None, Role::Anlf, consumer, (false, false, true)),
+        (None, Role::Anlf, server, (false, false, false)),
+        (c, Role::Mtlf, "nwdaf: {}", (false, false, false)),
     ] {
-        assert_eq!(start(ON, cap, y).map(parts), Ok(want), "{y}");
-        assert_eq!(start(None, cap, y).map(parts), Ok((false, false)));
+        let got = start(ON, cap, role, y).map(parts);
+        assert_eq!(got, Ok(want), "{y}");
+        assert_eq!(
+            start(None, cap, role, y).map(parts).unwrap(),
+            (false, false, false)
+        );
     }
-    let bad = "nwdaf: {hfl_data: 3}";
-    assert!(start(None, c, bad).is_ok());
-    assert!(start(ON, c, bad).is_err());
+    for bad in ["nwdaf: {hfl_data: 3}", "nwdaf: {hfl_consumer: 3}"] {
+        assert!(start(None, c, Role::Mtlf, bad).is_ok(), "{bad}");
+        assert!(start(ON, c, Role::Mtlf, bad).is_err(), "{bad}");
+    }
 }
 
 /// A malformed block fails start-up and names what is wrong.
@@ -306,12 +319,44 @@ fn a_malformed_block_is_refused() {
             "unknown key",
         ),
     ] {
-        let e = start(ON, cap, &data(block)).err().expect(block);
+        let e = start(ON, cap, Role::Mtlf, &data(block)).err().expect(block);
         assert!(e.contains(why), "{block}: {e}");
     }
     let mut fl = FlConfig::new(Capability::Client);
     fl.analytics_ids.push(AnalyticsId::UeMobility);
     let root = yaml(&data("seed: 1, shard: 1"));
-    let e = resolve(ON, &Plan::Configured(fl), &root).err();
+    let e = resolve(ON, &Plan::Configured(fl), &root, Role::Mtlf).err();
     assert!(e.unwrap().contains("NF_LOAD only"));
+}
+
+#[test]
+fn a_malformed_consumer_is_refused() {
+    let full = "nwdaf: {hfl_data: {seed: 1}, hfl_consumer: {analytics: NF_LOAD}}";
+    for (role, y, why) in [
+        (Role::Mtlf, full, "role anlf"),
+        (Role::Both, full, "role anlf"),
+        (
+            Role::Anlf,
+            "nwdaf: {hfl_consumer: {analytics: NF_LOAD}}",
+            "hfl_data",
+        ),
+        (
+            Role::Anlf,
+            "nwdaf: {hfl_data: {seed: 1}, hfl_consumer: {}}",
+            "analytics",
+        ),
+        (
+            Role::Anlf,
+            "nwdaf: {hfl_data: {seed: 1}, hfl_consumer: {analytics: UE_MOBILITY}}",
+            "analytics",
+        ),
+        (
+            Role::Anlf,
+            "nwdaf: {hfl_data: {seed: 1}, hfl_consumer: {analytics: NF_LOAD, threshold: 1}}",
+            "unknown key",
+        ),
+    ] {
+        let e = start(ON, None, role, y).err().expect(y);
+        assert!(e.contains(why), "{y}: {e}");
+    }
 }

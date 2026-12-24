@@ -1,0 +1,72 @@
+# D445E core configs (nextgsim#482). A ConfigMap value is one string, so nrf.yaml
+# is replaced whole: keep it in step with k8s/manifests/configmap.yaml.
+#
+# deploy/check_overlay_config_copies.py (CI) holds the copy to the base, but
+# for the path declared here (#2453):
+# base-diff: nrf.yaml nrf.sbi.oauth2.cca_trusted_keys_dir
+#
+#   nrf.yaml  trusts the CCA public keys in /etc/nextgcore/cca-trusted
+#             (nrf-cca.yaml), where scenario.sh puts the four NWDAFs' JWKs. The
+#             NRF re-reads the directory on an unknown issuer (#187) and on a
+#             changed key (#2463).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgcore-configs
+  namespace: nextg-system
+data:
+  nrf.yaml: |
+    logger:
+      file:
+        path: /var/log/nextgcore/nrf.log
+      level: info
+    global:
+      max:
+        ue: 1024
+        peer: 64
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+      sbi:
+        server:
+          - address: 0.0.0.0
+            advertise: nrf.nextg-system.svc.cluster.local
+            port: 7777
+            # TLS on the NRF's one SBI listener (#1617), as in every compose
+            # stack. The NRF asks each client for a certificate (client_auth:
+            # optional): a presented one must chain to `ca`, and its urn:uuid URI
+            # SAN and RFC 9310 NFTypes are the registrant identity NFRegister /
+            # NFUpdate / NFDeregister bind to (TS 33.310 §6.1.3c.3, TS 33.501
+            # §13.1.0); a client without one still completes the handshake. The
+            # files are Secret nf-tls-nrf, issued at deploy time from
+            # docker/rust/certs/nf-identities.txt by k8s/nf-tls-secrets.sh.
+            tls:
+              enabled: true
+              cert: /etc/nextgcore/certs/nrf.crt
+              key: /etc/nextgcore/certs/nrf.key
+              ca: /etc/nextgcore/certs/ca.crt
+              client_auth: optional
+              # Minimum TLS version per 3GPP TS 33.501 §13.2
+              min_version: "1.2"
+        # This overlay's one addition (see the header): the CCA public keys.
+        oauth2:
+          cca_trusted_keys_dir: /etc/nextgcore/cca-trusted
+      # #2052: who may claim which NF Set (#1719), and which AMF may list GUAMIs
+      # of which AMF Set (#2035, TS 23.003 §2.10.1, §28.12). Under the
+      # production profile the NRF refuses an AMF's guamiList unless an entry
+      # admits that AMF for its AMF Set; under dev, once this list is present,
+      # it is enforced too. The one entry is this stack's AMF: amf.yaml below
+      # (guami PLMN 999/70, amf_id region 2, set 1) and NEXTGCORE_AMF_INSTANCE_ID
+      # in amf.yaml's Deployment (docker/rust/certs/nf-identities.txt). These
+      # are static manifests: when you change the AMF's PLMN, region, set or
+      # instance ID, change this entry with it. The NF Set ID is
+      # set<set, 3 hex digits>.region<region, 2 hex digits>.amfset.5gc.mnc<MNC,
+      # 3 digits>.mcc<MCC>; region 2, set 1 are 02 and 001. An AMF Set's other
+      # AMFs go into its nf_instance_ids; another AMF Set needs its own entry.
+      nf_set_allowlist:
+        - nf_set_id: set001.region02.amfset.5gc.mnc070.mcc999
+          nf_types: [AMF]
+          nf_instance_ids:
+            - "6b1d7e3c-0000-4000-8000-000000000af0"

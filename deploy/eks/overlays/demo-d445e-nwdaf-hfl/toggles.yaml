@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+data:
+  key: d445e-nwdaf-hfl
+  targets: nwdaf-fl-server.yaml nwdaf-fl-c1.yaml nwdaf-fl-c2.yaml nwdaf-hfl-consumer.yaml

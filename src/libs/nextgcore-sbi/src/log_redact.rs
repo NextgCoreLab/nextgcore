@@ -12,7 +12,7 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 28] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 29] = [
     "nf-status-notify",
     "dereg-notify",
     "amf-location-notify",
@@ -25,6 +25,9 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 28] = [
     "mlmodel-monitor-notify",
     // The FL server's Nnwdaf_MLModelTraining notifUri (nextgsim#482).
     "fl-train",
+    // The federated model consumer's Nnwdaf_MLModelProvision notifUri
+    // (nextgsim#482).
+    "hfl-prov",
     // eesd's demo d443a QOS_MON notify route (#1519).
     "qos-mon",
     // amfd's ucmfNotificationUri, AM / UE policy notificationUris and
@@ -300,6 +303,10 @@ mod tests {
         assert_eq!(
             redact_callback_tokens("/nnwdaf-callback/v1/fl-train/abc1"),
             "/nnwdaf-callback/v1/fl-train/<redacted>"
+        );
+        assert_eq!(
+            redact_callback_tokens("/nnwdaf-callback/v1/hfl-prov/abc1"),
+            "/nnwdaf-callback/v1/hfl-prov/<redacted>"
         );
         // nextgsim#468: the AnLF's MLModelProvision notify callback.
         assert_eq!(

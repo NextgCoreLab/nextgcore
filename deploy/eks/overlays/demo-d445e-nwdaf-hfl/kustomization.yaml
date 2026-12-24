@@ -1,0 +1,31 @@
+# Demo d445e-nwdaf-hfl (nextgsim#482): horizontal federated learning among NWDAFs
+# (TS 23.288 §6.2C.2) between four nwdafd of one image (built with --features
+# demo-d445e-nwdaf-hfl; profiles/demo/profile.env adds it for this overlay), over
+# the demo-OFF base. The data are synthetic.
+#
+#   nwdaf-fl-server.yaml     the FL server
+#   nwdaf-fl-clients.yaml    the two FL clients, 600 and 200 samples
+#   nwdaf-hfl-consumer.yaml  the model's consumer; replicas 0 until scenario.sh
+#                            has the NRF trust the others
+#   core-configs.yaml, nrf-cca*.yaml   the NRF trusts the four NWDAFs' CCA keys:
+#                            they take bearer tokens only, so they need tokens
+#   scenario.sh              the run and its arms; see its header
+#   test-scenario.sh         the self-tests, no cluster (CI runs every overlay's)
+#
+# ClusterIP only: the additions are the four NWDAFs' SBI and metrics Services. No
+# NF of the base core talks to them; their only other peer is the NRF. Nothing
+# needs a privilege, a host path or a node change, so EKS, kind and OpenShift
+# (restricted-v2) run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - toggles.yaml
+  - nrf-cca.yaml
+  - nwdaf-fl-server.yaml
+  - nwdaf-fl-clients.yaml
+  - nwdaf-hfl-consumer.yaml
+patches:
+  - path: core-configs.yaml
+  - path: nrf-cca-mount.yaml

@@ -1,0 +1,20 @@
+Revert arm 451-verdict-always-pass (nextgsim#451): senfd's rolling verdict is PASS
+whatever the matched epochs say, so with the truth moved 15 m (truth-offset) the HINT
+still claims validation=PASS and gnb-west hands the UE over on it.
+  DEMO_VARIANT=revert-verdict DEMO_MODE=hints scenario.sh, on a senf image built with this
+  patch; the scorer's truth-offset arm must fail on
+  'truth-offset: HINT validation=PASS, expected FAIL'.
+diff --git a/src/bins/nextgcore-senfd/src/rolling.rs b/src/bins/nextgcore-senfd/src/rolling.rs
+--- a/src/bins/nextgcore-senfd/src/rolling.rs
++++ b/src/bins/nextgcore-senfd/src/rolling.rs
+@@ -99,7 +99,9 @@ impl RollingVerdicts {
+     /// The verdict of `object_id` at `now_ms`, and the epochs it rests on.
+     pub fn verdict(&self, object_id: u64, now_ms: u64) -> (Verdict, u32) {
+         let c = self.counts(object_id, now_ms);
+-        (c.verdict(&POLICY), c.n)
++        // 451-verdict-always-pass revert: the epochs are counted, never judged.
++        let _ = &POLICY;
++        (Verdict::Pass, c.n)
+     }
+ }
+ 

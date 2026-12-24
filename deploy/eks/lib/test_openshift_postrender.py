@@ -261,6 +261,19 @@ class Resources(unittest.TestCase):
                                container("b", resources={"limits": {"cpu": "500m", "memory": "1Gi"}})]}
         self.assertEqual(pod_limits(spec), (2000.0, 2 * 2**30))
 
+    def test_pod_limits_add_a_native_sidecar(self):
+        def c(name, m, **kw):
+            return dict(container(name, resources={"limits": {"cpu": f"{m}m", "memory": "1Gi"}}), **kw)
+        sidecar = c("s", 500, restartPolicy="Always")
+        # it runs beside the containers ...
+        self.assertEqual(pod_limits({"initContainers": [c("i", 100), sidecar], "containers": [c("a", 200)]}),
+                         (700.0, 2 * 2**30))
+        # ... and beside the init containers after it, not those before it
+        self.assertEqual(pod_limits({"initContainers": [sidecar, c("i", 900)], "containers": [c("a", 200)]}),
+                         (1400.0, 2 * 2**30))
+        self.assertEqual(pod_limits({"initContainers": [c("i", 900), sidecar], "containers": [c("a", 200)]}),
+                         (900.0, 2 * 2**30))
+
     def test_over_budget_refused_with_replicas_counted(self):
         out, _, rep = run()
         self.assertAlmostEqual(rep["limits"][0], 0.4)          # nrf 200m + amf 200m

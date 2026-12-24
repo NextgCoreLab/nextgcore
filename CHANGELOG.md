@@ -301,6 +301,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
   decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
   each pass.
+- **The D442A and D442S runs on Kubernetes wait for senfd to drop the parked drone's track before the
+  new UE starts** (#2617). A new UE sensed while that track lived fed it, so no new object was
+  confirmed. The wait reads senfd's `track obj=<n> lost` line. A track not dropped within 20 s fails
+  the run, which names it.
 - **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
   that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
   digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision
@@ -326,14 +330,26 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
-- **D445E, federated learning among NWDAFs: the demo's data and scoring**
-  (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). It needs
-  `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and not from 3GPP.
+- **D445E, federated learning among NWDAFs: the Kubernetes overlay** (NextgCoreLab/nextgsim#482,
+  part P6). `deploy/eks/overlays/demo-d445e-nwdaf-hfl/` runs the FL server, two FL clients and the
+  model's consumer over the demo base, the same on EKS, kind and OpenShift. `k8s/demo-check.sh
+  d445e-nwdaf-hfl federated|local-only|off` runs an arm; `DEMO_VARIANT=delay-notified`,
+  `delay-silent` or `c2-no-fl` changes client 2 in a federated run. The four NWDAFs take bearer
+  tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
+  never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
+  a cluster.
+- **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
+  (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
+  run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and
+  not from 3GPP.
   - `nwdaf.hfl_data` (`seed`, and on an FL client `shard: 1|2`) gives the clients seeded, unequal,
     non-IID NF-load data and the server a global model. Each client logs what a model of its own
     data alone scores (`hfl local_only`), the server the federated model against one fitted on all
     the data (`hfl scorecard`). `delay` makes one round of a client late, with or without a Delay
     Event.
+  - `nwdaf.hfl_consumer` on an NWDAF with `role: anlf` finds the FL server at the NRF, subscribes to
+    its model, checks the download's sha256 and scores it itself. Its Notify comes on a callback
+    token that is given up once a model is verified.
   - The pinned seed's result is committed in `docker/rust/configs/demo-d445e/golden-digest`.
   - An `hfl` build reads JSON numbers exactly, so model weights cross each hop unchanged.
 - **D445E, federated learning among NWDAFs: the FL server engine** (NextgCoreLab/nextgsim#482,
@@ -370,6 +386,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   exported as `upf_d443f_lci_metric`. `colocated-eas` needs a `--max-sessions` (or
   `UPF_MAX_SESSIONS`) ceiling. With the block off, the heartbeat is the `compute-aware-upf` one,
   byte for byte.
+- **D443A's compose stack emulates its delays in userspace** (#2571): `nr-delay-relay` for each EAS's
+  distance and for the gNB's N3, instead of tc netem, so the host needs no `sch_netem`. The gnb image
+  needs `demo-d443a-edge-budget`. `D443_NETEM=required COMPOSE_PROFILES=netem` keeps netem.
 - **D443F, compute-aware UPF selection: the SMF side** (NextgCoreLab/nextgsim#476, part P3). smfd's
   new `demo-d443f-compute-upf` feature (it implies `compute-aware-upf`) registers the
   `d443f-compute-upf` demo (modes `colocated-eas`, `sessions`). With its `demo:` block on, smfd
@@ -379,6 +398,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   default peer)` for a pool of one). It also exports `smf_d443f_upf_load{peer}` and
   `smf_d443f_select_total{chosen}`. The selection itself is unchanged. With the block off, there
   are no lines and no families.
+- **Demo D443A runs Act 3 without `tc netem`** (nextgsim#795): the gNB's N3 runs through an unprivileged
+  `nr-delay-relay` in its pod, 10 ms each way for the act, and upfd's QoS monitoring measures it. The
+  same on EKS, kind and OpenShift; needs a gnb image built with `demo-d443a-edge-budget`. The OpenShift
+  limits check now counts a native sidecar.
 - **D443F, compute-aware UPF selection: the EES side** (NextgCoreLab/nextgsim#476, part P5, #2454).
   eesd's new `demo-d443f-compute-upf` feature (it implies `demo-d443a-edge-budget`, and the demo
   requires the d443a demo on) reads an `ees.edn_policy` map of request sources (IPs or headless

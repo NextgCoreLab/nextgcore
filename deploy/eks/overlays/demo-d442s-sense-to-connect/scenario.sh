@@ -4,7 +4,9 @@
 #
 #   DEMO_MODE     hints | no-hints | off
 #   DEMO_VARIANT  with hints only: observe | truth-offset | consent-off |
-#                 senf-restart
+#                 senf-restart, or a revert arm: revert-hint-arm |
+#                 revert-lead | revert-validation-gate | revert-consent |
+#                 revert-verdict
 #   DEMO_PATH     p1 (2.5 m/s, the default) | p2 (1.5 m/s), on any arm
 #
 # The verdict is nextgsim's scripts/demo/d442s_score.py, the compose check's
@@ -20,6 +22,24 @@
 # anything runs, one that does not read layout d442s-run/1 or has no off-all
 # arm. analyze.py adds the checks only a k8s run has.
 #
+# The revert arms (d442s_revert) run on one image built with a revert patch,
+# which takes one rule of the demo out; the run is the base arm's, and it
+# passes only when the scorer FAILS (rc 1) on the check that rule serves:
+#   revert-hint-arm         gnb  main          gnb-west never gives RRC the HINT,
+#                                              so no sensing-hinted handover
+#   revert-lead             gnb  main          any crossing is near enough, so the
+#                                              HandoverRequired comes before the
+#                                              window around t_c
+#   revert-validation-gate  gnb  truth-offset  the FAIL HINT is acted on
+#   revert-consent          gnb  consent-off   the revoked UE is still linked
+#   revert-verdict          senf truth-offset  senfd's HINT says PASS on wrong truth
+# d442s_expect has the exact failures, and the check that must still pass, which
+# shows the chain worked up to the rule taken out (a dead stack does not count).
+# The gnb patches are nextgsim's scripts/demo/reverts/451-*.patch, senf's is
+# reverts/451-verdict-always-pass.patch here. The image's tag must say `revert`
+# and name the patch (gnb:<...>-revert-451-lead); no other arm runs on an image
+# whose reference says `revert` (d442s_images_ok).
+#
 # It is D442A's run (../demo-d442a-senf-tracking/scenario.sh, sourced for its
 # helpers and steps), with D442S's changes:
 #   1. the gNBs' CCA keys and both SEN2 setups, senfd registered: D442A's
@@ -29,7 +49,9 @@
 #      D442A's d442a_af_up: the AF unsuspended, both subscriptions made;
 #   3. the run's UE config: for p2, ue-p2.yaml copied over ue.yaml. Then the
 #      route unparked (86400 -> 30, D442A's d442a_unpark; 30 + SENF_HOLD_S on
-#      senf-restart, the hover held) and the UE restarted.
+#      senf-restart, the hover held) and the UE restarted (D442A's
+#      d442a_restart_ue: the new UE starts once senfd has dropped the parked
+#      drone's track).
 #      Its log is streamed from the restart (a rotation cannot cut it; one
 #      dropped stream is restarted, a second fails the run), and its truth
 #      relayed to the AF (D442A's relay);
@@ -125,15 +147,108 @@ D442S_LAYOUT="d442s-run/1"
 # shellcheck disable=SC2034  # read by test-scenario.sh
 D442S_RUN_FILES="senf.log gnb-west.log gnb-east.log ue.log af.log amf.log truth.jsonl af-notifies.jsonl af.jsonl sen2 metrics.prom run.json config gnb-west.isac-hints gnb-east.isac-hints ping.txt"
 
+# d442s_revert <variant>: a revert arm's patch name, the workload whose image
+# carries it, and the arm it runs as; fails for any other variant.
+d442s_revert() {
+  case "$1" in
+    revert-hint-arm) echo "451-hint-arm gnb none" ;;
+    revert-lead) echo "451-lead gnb none" ;;
+    revert-validation-gate) echo "451-validation-gate gnb truth-offset" ;;
+    revert-consent) echo "451-consent gnb consent-off" ;;
+    revert-verdict) echo "451-verdict-always-pass senf truth-offset" ;;
+    *) return 1 ;;
+  esac
+}
+
+# d442s_base_variant <variant>: the variant whose steps, scorer arm and k8s
+# checks the run uses: itself, or a revert arm's base (empty for main).
+d442s_base_variant() {
+  local r
+  r="$(d442s_revert "$1")" || { echo "$1"; return; }
+  r="${r##* }"
+  [[ "${r}" == none ]] || echo "${r}"
+}
+
+# d442s_revert_patch <patch name> <gnb|senf>: the patch's file.
+d442s_revert_patch() {
+  if [[ "$2" == senf ]]; then echo "${D442S_HERE}/reverts/$1.patch"; else echo "$(dirname "${D442S_SCORE}")/reverts/$1.patch"; fi
+}
+
+# d442s_expect <variant>: what the scorer must print on a revert arm, one per
+# line: `fail <text>` in a DEMO CHECK FAILED line, `ok <text>` in a passed
+# check. Nothing for any other variant.
+d442s_expect() {
+  case "$1" in
+    revert-hint-arm)
+      printf '%s\n' 'ok main: HINT validation=PASS' 'fail main: gnb-west: 0 sensing-hinted handover(s), 0 acted' ;;
+    revert-lead)
+      # t_c-: early. A late one is the A3's, which any dead HINT chain gives.
+      printf '%s\n' 'ok main: HINT validation=PASS' 'fail main: HandoverRequired at t_c-' 'fail outside [-1300, +450] ms' ;;
+    revert-validation-gate)
+      printf '%s\n' 'ok truth-offset: HINT validation=FAIL' 'fail truth-offset: expected refused validation=FAIL' \
+        'fail truth-offset: gnb-west started a sensing-hinted handover' ;;
+    revert-consent)
+      printf '%s\n' 'ok consent-off: gnb-west logged isac-consent UE' 'fail consent-off: expected unlinked' \
+        'fail consent-off: gnb-west started a sensing-hinted handover' ;;
+    revert-verdict)
+      printf '%s\n' 'ok truth-offset: the HINT sent' 'fail truth-offset: HINT validation=PASS, expected FAIL' \
+        'fail truth-offset: gnb-west started a sensing-hinted handover' ;;
+  esac
+}
+
+# d442s_expected_fail <variant> <scorer rc> <scorer output>: the revert arm's
+# verdict: the scorer judged the run (rc 1; 0 is a revert it did not catch, 3 a
+# run it could not score) and printed every line of d442s_expect.
+d442s_expected_fail() {
+  local want kind text n=0
+  [[ "$2" == 1 ]] || { echo "$1: the scorer exited $2, want 1 (a FAIL verdict naming the reverted rule)"; return 1; }
+  while read -r kind text; do
+    n=$((n + 1))
+    case "${kind}" in
+      fail) want="DEMO CHECK FAILED: " ;;
+      ok) want="[score] ok   " ;;
+      *) echo "$1: unknown expectation ${kind}"; return 1 ;;
+    esac
+    grep -F -- "${want}" "$3" | grep -qF -- "${text}" \
+      || { echo "$1: the scorer has no '${want}...${text}'"; return 1; }
+  done < <(d442s_expect "$1")
+  [[ ${n} -gt 0 ]] || { echo "$1: not a revert arm"; return 1; }
+  echo "$1: the scorer failed as the arm expects: $(d442s_expect "$1" | sed -n 's/^fail //p' | tr '\n' ';')"
+}
+
+# d442s_images_ok <variant> <gnb image> <gnb-east image> <senf image>: a revert
+# arm has its patch's image, by tag (`revert` and the patch name, never
+# latest), on its workload (both gNBs for gnb) and only there; no other arm
+# runs on an image whose reference says `revert`.
+d442s_images_ok() {
+  local variant="$1" patch="" app="" r ref tag i name
+  if r="$(d442s_revert "${variant}")"; then read -r patch app _ <<<"${r}"; fi
+  shift
+  for i in gnb gnb-east senf; do
+    ref="${1%%@*}" name="${1:-none}"; shift
+    [[ "${name}" != none ]] || { echo "${i} has no image"; return 1; }
+    tag="${ref##*/}"
+    if [[ "${tag}" == *:* ]]; then tag="${tag##*:}"; else tag=""; fi
+    if [[ -n "${app}" && "${i%-east}" == "${app}" ]]; then
+      [[ "${tag}" == *revert-"${patch}" ]] \
+        || { echo "${variant} needs a ${i} image tagged <...>-revert-${patch}, got ${name}"; return 1; }
+    elif [[ "${name}" == *revert* ]]; then
+      echo "${variant:-main} must not run on ${i} image ${name}"; return 1
+    fi
+  done
+  echo "${variant:-main}: the images are the arm's${patch:+ (${patch} on ${app})}"
+}
+
 # d442s_score_args <mode> <variant> <path>: the scorer's arm and path for this
 # run, as its arguments on stdout; fails on a run that has no arm.
 d442s_score_args() {
   local arm
-  case "$1+$2" in
+  [[ "$1" == hints ]] || ! d442s_revert "$2" >/dev/null || return 1
+  case "$1+$(d442s_base_variant "$2")" in
     hints+) arm=main ;;
     no-hints+) arm=no-hints ;;
     hints+observe) arm=runtime-switch ;;
-    hints+truth-offset | hints+consent-off | hints+senf-restart) arm="$2" ;;
+    hints+truth-offset | hints+consent-off | hints+senf-restart) arm="$(d442s_base_variant "$2")" ;;
     off+) arm=off-all ;;
     *) return 1 ;;
   esac
@@ -411,7 +526,7 @@ gnb_cli() {
 node_of() { "${K[@]}" get pod "$1" -o 'jsonpath={.spec.nodeName}' 2>/dev/null; }
 
 SCORE_ARGS="$(d442s_score_args "${DEMO_MODE}" "${VARIANT}" "${RUN_PATH}")" \
-  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} path=${RUN_PATH} (hints [observe|truth-offset|consent-off|senf-restart], no-hints or off; p1 or p2)"; exit 1; }
+  || { say "FAIL: no arm mode=${DEMO_MODE} variant=${VARIANT:-none} path=${RUN_PATH} (hints [observe|truth-offset|consent-off|senf-restart|revert-hint-arm|revert-lead|revert-validation-gate|revert-consent|revert-verdict], no-hints or off; p1 or p2)"; exit 1; }
 why="$(d442s_scorer_ok "${D442S_SCORE}")" || { say "FAIL: ${why}"; exit 1; }
 if [[ "${VARIANT}" == senf-restart ]]; then
   why="$(d442s_gates_ok "${D442S_GATES}")" || { say "FAIL: ${why}"; exit 1; }
@@ -419,6 +534,23 @@ if [[ "${VARIANT}" == senf-restart ]]; then
   . "${D442S_GATES}"
 fi
 say "arm: mode=${DEMO_MODE} variant=${VARIANT:-none} path=${RUN_PATH}, scored ${SCORE_ARGS} by ${D442S_SCORE}"
+# A revert arm runs as its base arm from here on: VARIANT is the base's, and
+# ARM_VARIANT the run's own (the images, run.json, the expected failure).
+ARM_VARIANT="${VARIANT}" REVERT_PATCH_NAME="" REVERT_SHA=""
+if revert="$(d442s_revert "${ARM_VARIANT}")"; then
+  read -r REVERT_PATCH_NAME revert_app _ <<<"${revert}"
+  patch="$(d442s_revert_patch "${REVERT_PATCH_NAME}" "${revert_app}")"
+  [[ -f "${patch}" ]] || { say "FAIL: no revert patch at ${patch}"; exit 1; }
+  REVERT_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${patch}")" || exit 1
+  say "revert arm: ${REVERT_PATCH_NAME} on ${revert_app}; the scorer must: $(d442s_expect "${ARM_VARIANT}" | tr '\n' ';')"
+fi
+VARIANT="$(d442s_base_variant "${ARM_VARIANT}")"
+image_of() {   # <app> <container>
+  "${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o "jsonpath={.items[0].spec.containers[?(@.name==\"$2\")].image}" 2>/dev/null
+}
+IMG_WEST="$(image_of gnb gnb)" IMG_EAST="$(image_of gnb-east gnb)" IMG_SENF="$(image_of senf senf)"
+why="$(d442s_images_ok "${ARM_VARIANT}" "${IMG_WEST}" "${IMG_EAST}" "${IMG_SENF}")" || { say "FAIL: ${why}"; exit 1; }
+say "${why}"
 
 # The deployed configs: each gNB's identity and JWK directory, the UE's truth log.
 for k in gnb.yaml gnb-east.yaml ue.yaml ue-p2.yaml; do cm_key nextgsim-configs "${k}" >"${S}/deployed-${k}" || die "cannot read nextgsim-configs ${k}"; done
@@ -446,16 +578,7 @@ d442s_select_path "${S}/nextgsim-configs.json" "${RUN_PATH}" >"${S}/nextgsim-con
 ROUTE_START_SECS="${ROUTE_START_RUN}" d442a_unpark "${S}/nextgsim-configs-path.json" >"${S}/nextgsim-configs-unparked.json" \
   || die_harness "cannot unpark the route"
 "${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die_harness "cannot replace nextgsim-configs"
-UE_UP_MS="$(now_ms)"
-UE_UP_RFC="$(date -u +%FT%TZ)"
-"${K[@]}" rollout restart deployment/ue >/dev/null
-"${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
-for _ in $(seq 1 30); do
-  UE_POD="$(pod_of ue)"
-  [[ -n "${UE_POD}" ]] && [[ "$("${K[@]}" get pods -l app.kubernetes.io/name=ue --no-headers 2>/dev/null | wc -l)" -eq 1 ]] && break
-  sleep 2
-done
-[[ -n "${UE_POD}" ]] || die "no restarted UE pod"
+d442a_restart_ue
 : >"${S}/ue.log"
 ue_stream_start
 wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"
@@ -540,7 +663,9 @@ if [[ -n "${RESTART_MS}" ]]; then
   facts+=("${restart_facts[@]}")
 fi
 [[ -n "${OFFSET}" ]] && facts+=("truth_offset_m=${OFFSET}")
-d442s_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${VARIANT}" "${facts[@]}" >"${S}/run.json" \
+facts+=("images=$(python3 -c 'import json, sys; print(json.dumps(dict(zip(("gnb", "gnb-east", "senf"), sys.argv[1:]))))' "${IMG_WEST}" "${IMG_EAST}" "${IMG_SENF}")")
+[[ -n "${REVERT_PATCH_NAME}" ]] && facts+=("base_variant=${VARIANT:-none}" "revert_patch=${REVERT_PATCH_NAME}" "revert_patch_sha256=\"${REVERT_SHA}\"")
+d442s_run_json "${SCORE_ARGS}" "${S}/deployed-gnb.yaml" "${S}/deployed-gnb-east.yaml" "${UE_UP_MS}" "${ARM_VARIANT}" "${facts[@]}" >"${S}/run.json" \
   || { rm -f "${S}/run.json"; say "run.json not written: the run cannot be scored"; }
 for g in west east; do
   pod="${GNB_WEST}"; [[ "${g}" == east ]] && pod="${GNB_EAST}"
@@ -557,5 +682,12 @@ cat "${S}/score.txt"
 python3 "${HERE}/analyze.py" "${S}" "${DEMO_MODE}" "${VARIANT:-none}" | tee "${S}/analyze.txt"
 analyze_rc="${PIPESTATUS[0]}"
 say "scorer rc ${score_rc} (${SCORE_ARGS}), k8s checks rc ${analyze_rc}"
+if [[ -n "${REVERT_PATCH_NAME}" ]]; then
+  # The base arm must fail, on the reverted rule: a pass, another failure or an
+  # unscorable run fails the arm.
+  d442s_expected_fail "${ARM_VARIANT}" "${score_rc}" "${S}/score.txt" | tee "${S}/expect.txt"
+  [[ "${PIPESTATUS[0]}" == 0 ]] || exit 1
+  exit "${analyze_rc}"
+fi
 [[ "${score_rc}" == 0 ]] || exit "${score_rc}"
 exit "${analyze_rc}"

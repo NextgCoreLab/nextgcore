@@ -42,6 +42,10 @@ pub mod onnx_model; // issue #26: zero-dep ONNX LinearRegressor subset backend
 /// d445e-nwdaf-hfl).
 #[cfg(feature = "hfl")]
 pub mod fl;
+/// What a consumer of Nnwdaf_MLModelProvision does with a model (nextgsim#468,
+/// #482).
+#[cfg(any(feature = "demo-d441e-model-retrain", feature = "demo-d445e-nwdaf-hfl"))]
+pub mod model_artefact;
 /// nextgsim#468: Nnwdaf_MLModelMonitor (demo d441e-model-retrain).
 #[cfg(feature = "demo-d441e-model-retrain")]
 pub mod model_monitor;
@@ -246,6 +250,8 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
 struct CallbackSources {
     #[cfg(feature = "hfl")]
     fl_server: fn() -> Option<Arc<fl::server::Server>>,
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    hfl_consumer: fn() -> Option<Arc<fl::demo::consumer::Consumer>>,
     #[cfg(feature = "demo-d441e-model-retrain")]
     monitor: fn() -> Option<&'static model_monitor::Monitor>,
     #[cfg(feature = "demo-d441e-model-retrain")]
@@ -256,6 +262,8 @@ impl CallbackSources {
     const PROCESS: Self = Self {
         #[cfg(feature = "hfl")]
         fl_server: fl::server::server,
+        #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+        hfl_consumer: fl::demo::consumer::consumer,
         #[cfg(feature = "demo-d441e-model-retrain")]
         monitor: model_monitor::monitor,
         #[cfg(feature = "demo-d441e-model-retrain")]
@@ -314,6 +322,15 @@ fn oauth2_callback_exemptions_from(
             "POST",
             route(fl::server::CALLBACK_SEGMENT),
             move |cb| fl::server::holds_callback_token(server().as_ref(), cb.token),
+        ));
+    }
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    if (sources.hfl_consumer)().is_some() {
+        let consumer = sources.hfl_consumer;
+        list.push(OAuth2CallbackExemption::new(
+            "POST",
+            route(fl::demo::consumer::CALLBACK_SEGMENT),
+            move |cb| fl::demo::consumer::holds_callback_token(consumer().as_ref(), cb.token),
         ));
     }
     list
@@ -447,13 +464,14 @@ async fn main() -> Result<()> {
         fl::announce(&plan);
         fl::install(plan);
     }
-    // The demo's data and model (`nwdaf.hfl_data`). A malformed block fails
-    // start-up.
+    // The demo's data, model and consumer (`nwdaf.hfl_data`,
+    // `nwdaf.hfl_consumer`). A malformed block fails start-up.
     #[cfg(feature = "demo-d445e-nwdaf-hfl")]
     let hfl_demo = fl::demo::resolve(
         nextgcore_demo::active_mode(fl::DEMO_KEY),
         fl::installed(),
         &config_root,
+        nwdaf_role,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     #[cfg(feature = "hfl")]
@@ -571,7 +589,11 @@ async fn main() -> Result<()> {
         log::info!("SBI base URI for model provisioning: {base}");
         base
     };
-    #[cfg(not(any(feature = "amf-mobility", feature = "demo-d441e-model-retrain")))]
+    #[cfg(not(any(
+        feature = "amf-mobility",
+        feature = "demo-d441e-model-retrain",
+        feature = "demo-d445e-nwdaf-hfl"
+    )))]
     let _ = &sbi_base;
     // nextgsim#482: the FL server. Installed before the SBI listener, which
     // registers its callback, and before the NRF registration, which advertises
@@ -591,6 +613,12 @@ async fn main() -> Result<()> {
             &nf_instance_id,
         )
     };
+    // Its consumer, on an AnLF. Installed here for its callback; it subscribes
+    // once this NWDAF is registered.
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    let hfl_consumer = hfl_demo
+        .consumer
+        .map(|c| fl::demo::consumer::install(c, &args.nrf_uri, &sbi_base, &nf_instance_id));
     // nextgsim#468: Nnwdaf_MLModelMonitor, while the demo is on: an MTLF takes
     // registrations and subscribes at AnLFs; an AnLF serves the subscriptions
     // and reports accuracy. Installed before the NRF registration, which
@@ -816,6 +844,10 @@ async fn main() -> Result<()> {
             nf_instance_id.clone(),
         );
     }
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    if let Some(consumer) = hfl_consumer {
+        tokio::spawn(consumer.run());
+    }
     // nextgsim#482: a restored subscription that still waits for an FL model.
     #[cfg(feature = "hfl")]
     if let Some(server) = &fl_server {
@@ -962,6 +994,23 @@ async fn nwdaf_sbi_request_handler_with(
             match method {
                 "POST" => fl::server::handle_notify(fl::server::server().as_ref(), token, &request),
                 _ => send_method_not_allowed(method, "fl-train/{token}"),
+            }
+        }
+
+        // nextgsim#482: the federated model's Nnwdaf_MLModelProvision_Notify, on
+        // the notifUri this NWDAF's demo consumer gave the FL server.
+        #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+        ["nnwdaf-callback", "v1", segment, token]
+            if *segment == fl::demo::consumer::CALLBACK_SEGMENT
+                && fl::demo::consumer::consumer().is_some() =>
+        {
+            match method {
+                "POST" => fl::demo::consumer::handle_notify(
+                    fl::demo::consumer::consumer().as_ref(),
+                    token,
+                    &request,
+                ),
+                _ => send_method_not_allowed(method, "hfl-prov/{token}"),
             }
         }
 
@@ -3235,6 +3284,8 @@ mod callback_oauth2_1421_tests {
         let sources = CallbackSources {
             #[cfg(feature = "hfl")]
             fl_server: || None,
+            #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+            hfl_consumer: || None,
             monitor,
             anlf,
         };
@@ -3341,6 +3392,57 @@ mod callback_oauth2_1421_tests {
         assert_eq!(status(&client, post(&run.token())).await, 204);
         run.server().shutdown().await;
         assert_eq!(status(&client, post(&run.token())).await, 401);
+        server.stop().await.expect("stop");
+    }
+
+    /// nextgsim#482: the same for the federated model's consumer: its Notify is
+    /// admitted on its token until a model is verified or it gives up, and
+    /// without a consumer the callback is not registered.
+    #[cfg(feature = "demo-d445e-nwdaf-hfl")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_hfl_consumer_notify_is_admitted_on_its_token_only() {
+        use fl::demo::consumer;
+        static C: std::sync::OnceLock<Arc<consumer::Consumer>> = std::sync::OnceLock::new();
+        fn held() -> Option<Arc<consumer::Consumer>> {
+            C.get().cloned()
+        }
+        let sources = || {
+            let mut s = CallbackSources::PROCESS;
+            s.hfl_consumer = held;
+            s
+        };
+        let route = "POST /nnwdaf-callback/v1/hfl-prov/{token}";
+        let registered = |list: &[nextgcore_sbi::server::OAuth2CallbackExemption]| {
+            list.iter().any(|e| e.route() == route)
+        };
+        assert!(!registered(&oauth2_callback_exemptions_from(sources())));
+
+        // No NRF: it gives up after one try.
+        let limits = consumer::Limits {
+            tries: 1,
+            ..consumer::Limits::default()
+        };
+        let config = consumer::Config { seed: 1 };
+        let c = consumer::Consumer::new(config, "http://127.0.0.1:1", "http://me:1", "me", limits);
+        let _ = C.set(c.clone());
+        let list = oauth2_callback_exemptions_from(sources());
+        assert!(registered(&list));
+        let (server, port) = oauth2_listener_with(list, move |req: SbiRequest| async move {
+            let token = req.header.uri.rsplit('/').next().unwrap_or("").to_string();
+            consumer::handle_notify(held().as_ref(), &token, &req)
+        })
+        .await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+        let post = |token: &str| {
+            let body = json!([{ "subscriptionId": "s", "eventNotifs": [] }]).to_string();
+            SbiRequest::post(format!("/nnwdaf-callback/v1/hfl-prov/{token}"))
+                .with_body(body, "application/json")
+        };
+        let forged = uuid::Uuid::new_v4().simple().to_string();
+        assert_eq!(status(&client, post(&forged)).await, 401);
+        assert_eq!(status(&client, post(c.token())).await, 204);
+        c.clone().run().await;
+        assert_eq!(status(&client, post(c.token())).await, 401);
         server.stop().await.expect("stop");
     }
 

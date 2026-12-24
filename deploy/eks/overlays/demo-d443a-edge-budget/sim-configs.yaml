@@ -7,6 +7,10 @@
 # the SMF asked it to monitor (NGAP QoS Monitoring Request), so with the demo off
 # nothing changes on N3. ran_{dl,ul}_delay_ms are STATED values (the simulator
 # measures no radio delay): the RAN part of rtDelays is what the gNB says.
+#
+# n3_relay (nextgsim#795) is read only with the demo's block in this file: the gNB
+# then binds bind_ip:2152 and sends its uplink to `uplink`, both the relay's
+# (patches/gnb-n3-relay.yaml), and announces its pod IP as before.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -39,3 +43,6 @@ data:
       dummy_response_after_ms: 0
       ran_dl_delay_ms: 1
       ran_ul_delay_ms: 1
+    n3_relay:
+      bind_ip: 127.0.0.1
+      uplink: 127.0.0.1:2153

@@ -1,0 +1,57 @@
+2026-12-23T21:03:17.847554000Z [2026-12-23T21:03:17.820Z WARN  nextgcore_demo] DEMO MODE ACTIVE: d445e-nwdaf-hfl=federated
+2026-12-23T21:03:17.847573000Z [2026-12-23T21:03:17.820Z INFO  nextgcore_nwdafd::fl] [demo:d445e-nwdaf-hfl] fl configured capability=FL_SERVER analytics=NF_LOAD
+2026-12-23T21:03:17.847622000Z [2026-12-23T21:03:17.821Z INFO  nextgcore_nwdafd::context] MLModelProvision: model v1 published sha256=335f9636618d6577c50e2538c294a6716ac20169af37929050f016407495fa23 (231 bytes)
+2026-12-23T21:03:27.241866000Z [2026-12-23T21:03:27.241Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl run start sub=mlsub-fed6a1f1-5413-4057-8603-2141f88034d8 event=NF_LOAD target_accuracy=73 suppFeats=9
+2026-12-23T21:03:27.261170000Z [2026-12-23T21:03:27.261Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl discovery flCapabilityType=FL_CLIENT found=2 [d445e000-0482-4000-8000-00000000c001,d445e000-0482-4000-8000-00000000c002]
+2026-12-23T21:03:27.261270000Z [2026-12-23T21:03:27.261Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training subscribe client=d445e000-0482-4000-8000-00000000c002 round=1 maxResTime=10
+2026-12-23T21:03:27.261307000Z [2026-12-23T21:03:27.261Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training subscribe client=d445e000-0482-4000-8000-00000000c001 round=1 maxResTime=10
+2026-12-23T21:03:27.285112000Z [2026-12-23T21:03:27.285Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=1 samples=600
+2026-12-23T21:03:27.291479000Z [2026-12-23T21:03:27.291Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=1 samples=200
+2026-12-23T21:03:27.291660000Z [2026-12-23T21:03:27.291Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=1 clients=2 aggregated weights=600,200 acc=61.1480 dur_ms=0
+2026-12-23T21:03:27.955218000Z [2026-12-23T21:03:27.955Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] MLModelProvision: provision held sub=mlsub-fed6a1f1-5413-4057-8603-2141f88034d8 (fl run in progress)
+2026-12-23T21:03:28.295300000Z [2026-12-23T21:03:28.295Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=2
+2026-12-23T21:03:28.295360000Z [2026-12-23T21:03:28.295Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=2
+2026-12-23T21:03:28.301241000Z [2026-12-23T21:03:28.301Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=2 samples=200
+2026-12-23T21:03:28.301663000Z [2026-12-23T21:03:28.301Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=2 samples=600
+2026-12-23T21:03:28.301825000Z [2026-12-23T21:03:28.301Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=2 clients=2 aggregated weights=600,200 acc=68.9114 dur_ms=6
+2026-12-23T21:03:29.304889000Z [2026-12-23T21:03:29.304Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=3
+2026-12-23T21:03:29.304969000Z [2026-12-23T21:03:29.304Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=3
+2026-12-23T21:03:29.310805000Z [2026-12-23T21:03:29.310Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=3 samples=200
+2026-12-23T21:03:29.311225000Z [2026-12-23T21:03:29.311Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=3 samples=600
+2026-12-23T21:03:29.311384000Z [2026-12-23T21:03:29.311Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=3 clients=2 aggregated weights=600,200 acc=70.6573 dur_ms=6
+2026-12-23T21:03:30.314375000Z [2026-12-23T21:03:30.314Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=4
+2026-12-23T21:03:30.314441000Z [2026-12-23T21:03:30.314Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=4
+2026-12-23T21:03:30.320123000Z [2026-12-23T21:03:30.320Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=4 samples=200
+2026-12-23T21:03:30.320517000Z [2026-12-23T21:03:30.320Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=4 samples=600
+2026-12-23T21:03:30.320677000Z [2026-12-23T21:03:30.320Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=4 clients=2 aggregated weights=600,200 acc=71.4459 dur_ms=6
+2026-12-23T21:03:31.324147000Z [2026-12-23T21:03:31.324Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=5
+2026-12-23T21:03:31.324301000Z [2026-12-23T21:03:31.324Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=5
+2026-12-23T21:03:31.330616000Z [2026-12-23T21:03:31.330Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=5 samples=200
+2026-12-23T21:03:31.331045000Z [2026-12-23T21:03:31.331Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=5 samples=600
+2026-12-23T21:03:31.331338000Z [2026-12-23T21:03:31.331Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=5 clients=2 aggregated weights=600,200 acc=71.9547 dur_ms=7
+2026-12-23T21:03:32.333447000Z [2026-12-23T21:03:32.333Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=6
+2026-12-23T21:03:32.333515000Z [2026-12-23T21:03:32.333Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=6
+2026-12-23T21:03:32.339405000Z [2026-12-23T21:03:32.339Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=6 samples=200
+2026-12-23T21:03:32.339643000Z [2026-12-23T21:03:32.339Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=6 samples=600
+2026-12-23T21:03:32.339805000Z [2026-12-23T21:03:32.339Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=6 clients=2 aggregated weights=600,200 acc=72.3274 dur_ms=6
+2026-12-23T21:03:33.342382000Z [2026-12-23T21:03:33.342Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=7
+2026-12-23T21:03:33.342480000Z [2026-12-23T21:03:33.342Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=7
+2026-12-23T21:03:33.348161000Z [2026-12-23T21:03:33.348Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=7 samples=200
+2026-12-23T21:03:33.348579000Z [2026-12-23T21:03:33.348Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=7 samples=600
+2026-12-23T21:03:33.348737000Z [2026-12-23T21:03:33.348Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=7 clients=2 aggregated weights=600,200 acc=72.6131 dur_ms=6
+2026-12-23T21:03:34.352375000Z [2026-12-23T21:03:34.352Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=8
+2026-12-23T21:03:34.352458000Z [2026-12-23T21:03:34.352Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=8
+2026-12-23T21:03:34.358307000Z [2026-12-23T21:03:34.358Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=8 samples=200
+2026-12-23T21:03:34.358707000Z [2026-12-23T21:03:34.358Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=8 samples=600
+2026-12-23T21:03:34.358848000Z [2026-12-23T21:03:34.358Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=8 clients=2 aggregated weights=600,200 acc=72.8360 dur_ms=6
+2026-12-23T21:03:35.360838000Z [2026-12-23T21:03:35.360Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c001 round=9
+2026-12-23T21:03:35.360915000Z [2026-12-23T21:03:35.360Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl training update client=d445e000-0482-4000-8000-00000000c002 round=9
+2026-12-23T21:03:35.366644000Z [2026-12-23T21:03:35.366Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c002 round=9 samples=200
+2026-12-23T21:03:35.367058000Z [2026-12-23T21:03:35.367Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl notify client=d445e000-0482-4000-8000-00000000c001 round=9 samples=600
+2026-12-23T21:03:35.367227000Z [2026-12-23T21:03:35.367Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl round=9 clients=2 aggregated weights=600,200 acc=73.0112 dur_ms=6
+2026-12-23T21:03:35.367286000Z [2026-12-23T21:03:35.367Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl stop reason=target-accuracy round=9 acc=73.0112>=73
+2026-12-23T21:03:35.372265000Z [2026-12-23T21:03:35.372Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl unsubscribe client=d445e000-0482-4000-8000-00000000c001 termCause=FL_FINISHED status=204
+2026-12-23T21:03:35.372295000Z [2026-12-23T21:03:35.372Z INFO  nextgcore_nwdafd::fl::server] [demo:d445e-nwdaf-hfl] hfl unsubscribe client=d445e000-0482-4000-8000-00000000c002 termCause=FL_FINISHED status=204
+2026-12-23T21:03:35.372415000Z [2026-12-23T21:03:35.372Z INFO  nextgcore_nwdafd::context] MLModelProvision: model v2 published sha256=6cc4ebd5262e368f787ff964235e9af7daa5bfb4a5f23c9ae6cefcf744c99d31 (231 bytes)
+2026-12-23T21:03:35.373310000Z [2026-12-23T21:03:35.373Z INFO  nextgcore_nwdafd::notification_dispatcher] MLModelProvision: model v2 provisioned sha256=6cc4ebd5262e368f787ff964235e9af7daa5bfb4a5f23c9ae6cefcf744c99d31 sub=mlsub-fed6a1f1-5413-4057-8603-2141f88034d8
+2026-12-23T21:03:35.373411000Z [2026-12-23T21:03:35.373Z INFO  nextgcore_nwdafd::fl::demo] [demo:d445e-nwdaf-hfl] hfl scorecard fed_mse=0.003320 fed_mse_bits=0x3f6b338ccc187d92 pooled=0.003082 digest=009cc61f734a7715

@@ -11,10 +11,13 @@
 #                        stand-in EES profile at the NRF (see the file).
 #   eas.yaml             the three EAS sidecars' configs (eas.yaml is a toggle
 #                        target) and the upf-pod sidecar that builds the dn DN
-#                        (three network namespaces behind a bridge) and runs
-#                        nr-she-eas in each as nobody.
+#                        (three network namespaces, a routed veth pair each) and
+#                        runs nr-she-eas in each as its own uid.
 #   patches/upf-eas.yaml the sidecar, plus upfd's UPF_NAT_EXCLUDE=10.60.0.0/24,
 #                        UPF_N6_DELAY_MEASUREMENT and UPF_QOS_FLOW_MONITORING.
+#   patches/gnb-n3-relay.yaml  Act 3's N3 delay: an unprivileged nr-delay-relay
+#                        in the gnb pod, which the gNB's N3 runs through while
+#                        the demo is on (nextgsim#795).
 #   patches/gnb-netem.yaml  not applied: Act 3's netem on the gNB's N3 (GTP-U)
 #                        egress. For a node that has sch_netem: add it below
 #                        (target: Deployment gnb) and set D443_NETEM=required in
@@ -24,17 +27,18 @@
 #   core-configs.yaml    nrf.yaml (CCA trust) and smf.yaml with the N6 delay
 #                        measurement block (#1502) for the three EAS endpoints,
 #                        STAMP on 8620.
-#   sim-configs.yaml     gnb.yaml with qos_monitoring (QMP, #509).
+#   sim-configs.yaml     gnb.yaml with qos_monitoring (QMP, #509) and n3_relay.
 #   nrf-cca*.yaml        the NRF's CCA trusted-key directory.
 #
 # Images (build-images.sh): every core NF at demo-d443a-edge-budget-<nextgcore
 # sha> (the 6G profile's features; eesd and smfd with demo-d443a-edge-budget),
-# gnb/ue at demo-d443a-edge-budget-<nextgsim sha>; the ue image carries nr-ue
-# with demo-d443a-edge-budget, nr-cli and nr-she-eas.
+# gnb/ue at demo-d443a-edge-budget-<nextgsim sha>, nr-gnb and nr-ue with
+# demo-d443a-edge-budget; the ue image also carries nr-cli, nr-she-eas and
+# nr-delay-relay.
 #
 # ClusterIP only: the ees Service is the one addition. The EASes publish
-# nothing: they are reachable from UEs through the UPF only (dn is a bridge
-# inside the upf pod).
+# nothing: they are reachable from UEs through the UPF only (dn is inside the
+# upf pod).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: nextg-demo
@@ -53,6 +57,10 @@ patches:
     target:
       kind: Deployment
       name: upf
+  - path: patches/gnb-n3-relay.yaml
+    target:
+      kind: Deployment
+      name: gnb
   - path: patches/ue-eec.yaml
     target:
       kind: Deployment
