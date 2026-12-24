@@ -455,6 +455,53 @@ fn effective_allows(
     })
 }
 
+/// Whether an NF of `consumer_nf_type` may see the profile when it asks for NFs that
+/// offer one of `service_names`, or, with none, for the NF itself (TS 33.501
+/// §13.3.1.3; NOTE 5, #2570). One rule for discovery and status notifications.
+pub fn visible_to(
+    profile: &serde_json::Value,
+    service_names: &[&str],
+    consumer_nf_type: &str,
+) -> bool {
+    if service_names.is_empty() {
+        return effective_allows(profile, &serde_json::Value::Null, consumer_nf_type);
+    }
+    profile
+        .get("nfServices")
+        .and_then(|v| v.as_array())
+        .is_some_and(|services| {
+            services.iter().any(|s| {
+                s.get("serviceName")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|name| service_names.iter().any(|q| q.eq_ignore_ascii_case(name)))
+                    && effective_allows(profile, s, consumer_nf_type)
+            })
+        })
+}
+
+/// The profile as a consumer may read it: without the authorization attributes, that
+/// is every `allowedXXX` attribute of the profile and of its services (TS 29.510
+/// Tables 6.2.6.2.2-1 and 6.1.6.2.17-1).
+pub fn without_authorization_attributes(profile: &serde_json::Value) -> serde_json::Value {
+    fn strip(v: &mut serde_json::Value) {
+        if let Some(attributes) = v.as_object_mut() {
+            attributes.retain(|name, _| !name.starts_with("allowed"));
+        }
+    }
+    let mut profile = profile.clone();
+    strip(&mut profile);
+    if let Some(services) = profile.get_mut("nfServices").and_then(|v| v.as_array_mut()) {
+        services.iter_mut().for_each(strip);
+    }
+    if let Some(services) = profile
+        .get_mut("nfServiceList")
+        .and_then(|v| v.as_object_mut())
+    {
+        services.values_mut().for_each(strip);
+    }
+    profile
+}
+
 /// The NF Instance ID an access token is requested for, and whether the client
 /// proved it is that instance (its certificate, or the signature of its client
 /// credentials assertion; TS 33.501 §13.3.8, §13.4.1.1).
@@ -2663,30 +2710,9 @@ fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery
     // authorized to discover). With service-names, the profile must offer at
     // least one requested service the requester may access (NOTE 5, #2570).
     // Without, the query asks about the NF instance: the profile's list decides.
-    if query.service_names.is_empty() {
-        if !effective_allows(doc, &serde_json::Value::Null, &query.requester_nf_type) {
-            return false;
-        }
-    } else {
-        let offers = doc
-            .get("nfServices")
-            .and_then(|v| v.as_array())
-            .is_some_and(|services| {
-                services.iter().any(|s| {
-                    s.get("serviceName")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|name| {
-                            query
-                                .service_names
-                                .iter()
-                                .any(|q| q.eq_ignore_ascii_case(name))
-                        })
-                        && effective_allows(doc, s, &query.requester_nf_type)
-                })
-            });
-        if !offers {
-            return false;
-        }
+    let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
+    if !visible_to(doc, &names, &query.requester_nf_type) {
+        return false;
     }
 
     // snssais: when the profile advertises slices, at least one must match.
@@ -2765,7 +2791,7 @@ pub fn discover_profiles(query: &DiscoveryQuery) -> Vec<serde_json::Value> {
             if !profile_matches(&doc, &profile.nf_status, query) {
                 return None;
             }
-            let mut doc = doc;
+            let mut doc = without_authorization_attributes(&doc);
             if !query.service_names.is_empty() {
                 if let Some(services) = doc.get_mut("nfServices").and_then(|v| v.as_array_mut()) {
                     services.retain(|s| {
