@@ -1346,7 +1346,9 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
         return;
     }
     if sess.upf_n4_seid != 0 {
-        if let Err(e) = crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid).await {
+        if let Err(e) =
+            crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.ipv4_addr).await
+        {
             log::warn!(
                 "PDN connection {} ({reason}): the PGW-U session was not deleted ({e})",
                 sess.id
@@ -1608,6 +1610,11 @@ async fn create_session(
     // The PDN Address. Allocated HERE, by the anchor, which is the whole point.
     let Some(ue_ipv4) = context.read().ok().and_then(|ctx| ctx.ipv4_pool.allocate()) else {
         log::error!("S5/S8 Create Session Request from {peer}: the IPv4 pool is exhausted");
+        let held = context
+            .read()
+            .map(|ctx| ctx.ipv4_pool.held_after_release())
+            .unwrap_or(0);
+        crate::n4_release::log_held_addresses(held);
         let response = crate::gtp_build::build_error_message(
             gtp2_message_type::CREATE_SESSION_RESPONSE,
             0,
@@ -1769,7 +1776,9 @@ async fn create_session(
                      SGW S5/S8-U endpoint {addr} TEID 0x{teid:08x} was not activated ({e}); \
                      refusing rather than accepting a session that cannot carry downlink"
                 );
-                if let Err(e) = crate::pfcp_session_delete(sess.smf_n4_seid, n4.upf_seid).await {
+                if let Err(e) =
+                    crate::pfcp_session_delete(sess.smf_n4_seid, n4.upf_seid, Some(ue_ipv4)).await
+                {
                     log::warn!("and the half-provisioned N4 session was not deleted: {e}");
                 }
                 release_and_reject(
@@ -2128,7 +2137,9 @@ async fn delete_session(
     // The user plane. Best-effort for the same reason the 5GC release path is: a UPF that
     // does not answer must not stop the SMF answering the SGW-C, or the SGW-C retransmits
     // into a session that is already half gone.
-    if let Err(e) = crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid).await {
+    if let Err(e) =
+        crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.ipv4_addr).await
+    {
         log::warn!("S5/S8 Delete Session for TEID {teid_str}: the PGW-U teardown failed ({e})");
     }
 

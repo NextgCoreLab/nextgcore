@@ -1871,6 +1871,13 @@ pub struct PolicyBinding {
     /// still running.
     #[serde(skip)]
     pub network_paging: Option<NetworkPaging>,
+    /// Whether this is an emergency PDU session (#2729): a UE has one at most, whatever
+    /// its PDU session ID (TS 29.502 §5.2.2.2.1).
+    pub emergency: bool,
+    /// The PDU SESSION RELEASE COMMAND of a release in progress (#2735): from the PCF's
+    /// termination, or T3592's start, until the context goes. A restart in between
+    /// resumes the release with it; the timer itself is not durable.
+    pub release_command: Option<Vec<u8>>,
     /// The token in the EASDF DNS context's `notificationUri` (#1518, TS 23.548
     /// §6.2.3.2.2): `{ref}/easdf-dns-report/{token}`. Minted with the binding, so a
     /// DNS context created since always has one. `None` only for a binding from
@@ -2074,6 +2081,8 @@ impl PolicyBinding {
             sm_policy_notify_token: None,
             sdm_notify_token: None,
             network_paging: None,
+            release_command: None,
+            emergency: false,
             easdf_report_token: None,
             sm_policy_pcf: crate::policy::PcfIdentity::default(),
             ue_unreachable: None,
@@ -2713,6 +2722,8 @@ impl SmfContext {
             // #1875: the release-side cleanups still owed a peer, so a restart does
             // not forget them.
             "pendingCleanups": crate::reconcile::snapshot(),
+            // #2658: the N4 sessions a UPF may still have, and the addresses held for them.
+            "pendingN4Deletions": crate::n4_release::snapshot(),
         })
     }
 
@@ -3056,6 +3067,27 @@ impl SmfContext {
                 n_addrs += 1;
             }
         }
+
+        // #2658: absent before it existed. After the addresses are back in the pool.
+        let pending_n4: Vec<crate::n4_release::Pending> = doc
+            .get("pendingN4Deletions")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| match serde_json::from_value(v.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::warn!("skipping unreadable SMF pending N4 deletion: {e}");
+                    None
+                }
+            })
+            .collect();
+        let bound: std::collections::HashSet<[u8; 4]> =
+            read_through(&self.policy_bindings, "policy_bindings")
+                .values()
+                .map(|b| b.ue_ip)
+                .collect();
+        crate::n4_release::restore(pending_n4, &self.ipv4_pool, |a| bound.contains(&a.octets()));
 
         // #193: only sessions that actually restored are worth signalling about --
         // an entry for a binding with no session under the same key describes
@@ -4748,6 +4780,7 @@ pub(crate) struct SeededState {
     session_upfs: std::collections::HashSet<u64>,
     iupf_legs: std::collections::HashSet<u64>,
     gsm_timers: std::collections::HashSet<String>,
+    n4_deletions: std::collections::HashSet<u64>,
 }
 
 #[cfg(test)]
@@ -4766,6 +4799,7 @@ impl SeededState {
             session_upfs: keys_of(&ctx.session_upfs),
             iupf_legs: keys_of(&ctx.iupf_legs),
             gsm_timers: crate::gsm_timer_refs_for_test(),
+            n4_deletions: crate::n4_release::recorded_for_test(),
         }
     }
 }
@@ -4810,6 +4844,7 @@ impl Drop for SeededState {
         retain_keys(&ctx.session_upfs, &self.session_upfs);
         retain_keys(&ctx.iupf_legs, &self.iupf_legs);
         crate::retain_gsm_timers_for_test(&self.gsm_timers);
+        crate::n4_release::retain_for_test(&self.n4_deletions, &ctx.ipv4_pool);
     }
 }
 

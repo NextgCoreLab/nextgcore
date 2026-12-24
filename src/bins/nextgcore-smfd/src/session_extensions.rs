@@ -144,6 +144,19 @@ pub struct Ipv4Pool {
     /// double free, which hands one address to two UEs if another allocation lands
     /// between the two frees. Exported as `smf_ipv4_pool_stale_releases_total`.
     stale_releases: std::sync::atomic::AtomicU64,
+    /// #2658: the addresses a UPF may still forward for, by host index: their N4
+    /// Session Deletion is not confirmed. One released meanwhile stays allocated until
+    /// its last hold ends. Taken after `bitmap` where both are needed.
+    held: Mutex<std::collections::HashMap<u32, AddrHold>>,
+}
+
+/// Why a released address is not free yet (#2658).
+#[derive(Debug, Default, Clone, Copy)]
+struct AddrHold {
+    /// Deletions not confirmed yet.
+    holds: u32,
+    /// Its session released it.
+    released: bool,
 }
 
 impl Ipv4Pool {
@@ -158,6 +171,7 @@ impl Ipv4Pool {
             bitmap: Mutex::new(vec![0u64; bitmap_words]),
             allocated_count: AtomicU32::new(0),
             stale_releases: std::sync::atomic::AtomicU64::new(0),
+            held: Mutex::new(std::collections::HashMap::new()),
         };
         // Reserve network address (.0.0) and gateway (.0.1)
         pool.mark_allocated(0);
@@ -217,20 +231,23 @@ impl Ipv4Pool {
 
     /// Release an IPv4 address back to the pool.
     /// Returns `true` if the address was successfully released.
+    ///
+    /// #2658: a held address ([`Self::hold`]) is only marked released: it stays
+    /// allocated until its last hold ends.
     pub fn release(&self, addr: Ipv4Addr) -> bool {
-        let octets = addr.octets();
-        if octets[0] != self.base[0] || octets[1] != self.base[1] {
+        let Some(host_idx) = self.host_idx(addr) else {
             return false;
-        }
-        let host_idx = ((octets[2] as u32) << 8) | (octets[3] as u32);
-        if host_idx >= self.pool_size {
-            return false;
-        }
+        };
         {
             let mut bm = self.bitmap();
             let word = (host_idx / 64) as usize;
             let bit = host_idx % 64;
-            if bm[word] & (1u64 << bit) != 0 {
+            if let Some(hold) = self.held().get_mut(&host_idx).filter(|h| !h.released) {
+                hold.released = true;
+                log::debug!("IPv4 pool: {addr} released, held until its UPF drops it");
+                return true;
+            }
+            if bm[word] & (1u64 << bit) != 0 && !self.held().contains_key(&host_idx) {
                 bm[word] &= !(1u64 << bit);
                 self.allocated_count.fetch_sub(1, Ordering::Relaxed);
                 log::debug!("IPv4 pool: released {addr}");
@@ -240,6 +257,63 @@ impl Ipv4Pool {
             log::warn!("IPv4 pool: {addr} released while already free (a double free)");
         }
         false
+    }
+
+    /// The host index of `addr`, when this pool has it.
+    fn host_idx(&self, addr: Ipv4Addr) -> Option<u32> {
+        let octets = addr.octets();
+        if octets[..2] != self.base[..2] {
+            return None;
+        }
+        let host_idx = (u32::from(octets[2]) << 8) | u32::from(octets[3]);
+        (host_idx < self.pool_size).then_some(host_idx)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, AddrHold>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep `addr` from being allocated again until [`Self::end_hold`], even once its
+    /// session releases it (#2658). Holds are counted. Only an allocated address is held.
+    pub fn hold(&self, addr: Ipv4Addr) -> bool {
+        let Some(host_idx) = self.host_idx(addr) else {
+            return false;
+        };
+        let bm = self.bitmap();
+        if bm[(host_idx / 64) as usize] & (1u64 << (host_idx % 64)) == 0 {
+            return false;
+        }
+        self.held().entry(host_idx).or_default().holds += 1;
+        true
+    }
+
+    /// End one hold of `addr`. The last one frees the address if its session has
+    /// released it; otherwise the session still has it, and frees it as usual.
+    pub fn end_hold(&self, addr: Ipv4Addr) {
+        let Some(host_idx) = self.host_idx(addr) else {
+            return;
+        };
+        let mut bm = self.bitmap();
+        let mut held = self.held();
+        let Some(hold) = held.get_mut(&host_idx) else {
+            return;
+        };
+        hold.holds = hold.holds.saturating_sub(1);
+        if hold.holds > 0 {
+            return;
+        }
+        let released = hold.released;
+        held.remove(&host_idx);
+        if released {
+            bm[(host_idx / 64) as usize] &= !(1u64 << (host_idx % 64));
+            self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+            log::debug!("IPv4 pool: {addr} free again");
+        }
+    }
+
+    /// How many addresses no session has any more and a hold still keeps (#2658).
+    pub fn held_after_release(&self) -> usize {
+        self.held().values().filter(|h| h.released).count()
     }
 
     /// How many releases found their address already free (#912 review r2).
@@ -646,6 +720,34 @@ mod tests {
 
     /// #1178: a poisoned bitmap still reports what is allocated, so the durable
     /// snapshot does not record an empty pool.
+    /// #2658: a held address is not allocated again, whichever ends first, the hold or
+    /// the session.
+    #[test]
+    fn a_held_address_is_not_allocated_again_2658() {
+        let pool = Ipv4Pool::new(10, 45);
+        let a = pool.allocate().unwrap();
+        // The session goes first.
+        assert!(pool.hold(a));
+        assert!(pool.hold(a));
+        assert!(pool.release(a));
+        assert_eq!(pool.held_after_release(), 1);
+        assert!(!pool.reserve(a), "held");
+        pool.end_hold(a);
+        assert!(!pool.reserve(a), "one hold is left");
+        pool.end_hold(a);
+        assert_eq!((pool.held_after_release(), pool.active_count()), (0, 0));
+        assert_eq!(pool.allocate(), Some(a));
+        // The hold goes first.
+        assert!(pool.hold(a));
+        pool.end_hold(a);
+        assert_eq!(pool.held_after_release(), 0);
+        assert!(!pool.reserve(a), "the session still has it");
+        assert!(pool.release(a));
+        assert_eq!(pool.active_count(), 0);
+        assert!(!pool.hold(a), "a free address cannot be held");
+        assert_eq!(pool.stale_releases(), 0);
+    }
+
     #[test]
     fn a_poisoned_pool_still_reports_its_allocations() {
         let pool = Ipv4Pool::new(10, 45);

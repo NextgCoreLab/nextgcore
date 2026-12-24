@@ -547,6 +547,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **smfd gives an address out again only when its old session is gone at the UPF** (#2658). A PFCP
+  Session Deletion that failed was forgotten, and the next session got the address while the UPF still
+  forwarded for the old one. The deletion is now kept, over a restart too with durable state, and sent
+  again until the UPF confirms it; the address waits for it. It is also freed when the UPF is taken out
+  of `UPF_PFCP_ADDR`, or once it has had no association for the new
+  `SMF_N4_DELETION_ADDRESS_HOLD_SECS` (unset: no limit). New gauges: `smf_ipv4_pool_held_addresses`, `smf_n4_deletions_unconfirmed`.
+- **smfd checks the PTI of the UE's 5GSM messages** (#2659, TS 24.501 §7.3.1). A RELEASE COMPLETE that
+  answered no release command dropped a live session. An answer whose PTI is not in use now gets 5GSM
+  STATUS #47, a request with PTI 0 gets #81, and a reserved PTI is ignored.
+- **smfd tells the UE and the gNB when the PCF ends a session** (#2735). Only the AMF was told, so the
+  UE kept a session without traffic. smfd now answers the PCF at once and runs the release of TS 23.502
+  §4.3.4.2, with a 5GSM cause that follows the PCF's. An idle UE is not paged for it.
+- **smfd keeps one SM context per PDU session** (#2729). A create for a session smfd already held made a
+  second one, with its own N4 session, address and policy association. The held one is now released
+  first, and its AMF told if it is another one. `requestType` `EXISTING_PDU_SESSION` now keeps the held
+  session and its address, and is refused with 5GSM cause #54 when there is none.
+  A create waits at most 10 s for an earlier one of the same session, an emergency create 5 s, after
+  which it stops the earlier one and goes ahead.
 - **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
   was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is

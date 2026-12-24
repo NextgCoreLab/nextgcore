@@ -1923,6 +1923,7 @@ impl PfcpClient {
         };
         if was_associated {
             log::error!("PFCP association with {} lost: {reason}", self.peer());
+            crate::n4_release::sessions_lost(self, reason);
             track_restart_fanout(self.begin_teardown(reason).await);
         }
     }
@@ -2056,6 +2057,7 @@ impl PfcpClient {
                 let _ = self.socket.send_to(&resp, from).await;
                 if ours {
                     // #721: the per-session releases run off the receive task.
+                    crate::n4_release::sessions_lost(self, "association released by peer");
                     track_restart_fanout(self.begin_teardown("association released by peer").await);
                 }
                 true
@@ -2227,6 +2229,7 @@ impl PfcpClient {
         );
         // The teardown clears the stored stamp with the association (#966 review m3):
         // the next association's first Heartbeat is its baseline.
+        crate::n4_release::sessions_lost(self, "peer restarted");
         let releases = self.begin_teardown("peer restarted").await;
         Some(releases)
     }
@@ -2404,6 +2407,11 @@ impl PfcpClient {
             );
             track_restart_fanout(self.begin_teardown("UPF did not retain the sessions").await);
         }
+        // #2658: with nothing asked for, a new association has none of the earlier
+        // sessions (TS 29.244 §6.2.6.2.2). Before it is up, so no new one is meant.
+        if !retained && !crate::iupf::is_client(self) {
+            crate::n4_release::sessions_lost(self, "a new association without its sessions");
+        }
 
         {
             let mut assoc = self.assoc.write().await;
@@ -2432,6 +2440,9 @@ impl PfcpClient {
                     .as_ref()
                     .map(|f| (f.ftup, f.empu, f.bucp))
             );
+        }
+        if retained {
+            crate::n4_release::spawn_retry(self);
         }
         Ok(())
     }
@@ -2502,7 +2513,10 @@ impl PfcpClient {
 
         match result {
             Ok((_, body)) => match parse_cause(&body) {
-                Some(pfcp_cause::REQUEST_ACCEPTED) | None => Ok(()),
+                Some(pfcp_cause::REQUEST_ACCEPTED) | None => {
+                    crate::n4_release::sessions_lost(self, "association released");
+                    Ok(())
+                }
                 Some(cause) => Err(PfcpRequestError::Rejected { cause }),
             },
             Err(e) => Err(e),

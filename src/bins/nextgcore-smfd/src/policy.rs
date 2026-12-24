@@ -56,6 +56,10 @@ pub mod gsm_cause {
     /// #68 Not supported SSC mode (TS 24.501 §9.11.4.2). Paired with the Allowed
     /// SSC mode IE so the UE knows what to request instead.
     pub const NOT_SUPPORTED_SSC_MODE: u8 = 68;
+    /// #47 PTI mismatch (TS 24.501 §9.11.4.2, §7.3.1 a)).
+    pub const PTI_MISMATCH: u8 = 47;
+    /// #54 PDU session does not exist (TS 24.501 §9.11.4.2).
+    pub const PDU_SESSION_DOES_NOT_EXIST: u8 = 54;
     /// #81 Invalid PTI value (TS 24.501 §9.11.4.2, §7.3.1 b)).
     pub const INVALID_PTI_VALUE: u8 = 81;
     /// #97 Message type non-existent or not implemented (TS 24.501 §9.11.4.2, §7.4).
