@@ -454,12 +454,32 @@ pub struct BsfSess {
     /// SBI management features
     pub management_features: u64,
 
+    /// Where the BSF asks the PCF whether this binding is still valid (#3009,
+    /// PcfBinding.cleanUpCallbackUri). Held only when the PCF supports
+    /// "StaleRegistration".
+    pub clean_up_callback: Option<CleanUpCallback>,
+    /// When it asks next (Unix epoch seconds); `None`: never.
+    pub stale_check_at: Option<i64>,
+    /// When the first question was asked that the PCF has not answered for this
+    /// binding (Unix epoch seconds).
+    pub unanswered_since: Option<i64>,
+
     /// #1937: the verified identity of the PCF that registered this binding
     /// (`nextgcore_sbi::owner_binding`); only it may update or deregister it
     /// (TS 29.521 §5.2.2.3, §5.2.2.4). `None` when the creator proved none
     /// (dev), or for a binding restored from before #1937, which is frozen
     /// under the production profile.
     pub owner: Option<String>,
+}
+
+/// A `cleanUpCallbackUri`. It may hold a token of the PCF, so `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CleanUpCallback(pub String);
+
+impl fmt::Debug for CleanUpCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CleanUpCallback(..)")
+    }
 }
 
 /// SBI feature flag for binding update
@@ -495,8 +515,19 @@ impl BsfSess {
             pcf_diam_host: None,
             pcf_diam_realm: None,
             owner: None,
+            clean_up_callback: None,
+            stale_check_at: None,
+            unanswered_since: None,
             management_features: SBI_NBSF_MANAGEMENT_BINDING_UPDATE,
         }
+    }
+
+    /// Set or clear the clean-up callback, and with it the time of the first
+    /// question (#3009).
+    pub fn set_clean_up_callback(&mut self, uri: Option<&str>) {
+        self.clean_up_callback = uri.map(|u| CleanUpCallback(u.to_string()));
+        self.stale_check_at = uri.and_then(|_| crate::stale::next_check(now_epoch()));
+        self.unanswered_since = None;
     }
 
     /// Set IPv4 address from string
@@ -1164,6 +1195,66 @@ impl BsfContext {
         removed
     }
 
+    /// The bindings whose PCF is to be asked at `now` whether they are still valid
+    /// (#3009), at most `max_batches` callback URIs with one batch each. Their next
+    /// question is moved to the retry time, so one that is not answered comes again.
+    pub fn take_stale_batches(&self, now: i64, max_batches: usize) -> Vec<crate::stale::Batch> {
+        let Ok(mut sess_list) = self.sess_list.write() else {
+            return Vec::new();
+        };
+        let mut batches: HashMap<String, Vec<String>> = HashMap::new();
+        for sess in sess_list.values_mut() {
+            if sess.is_expired(now) || sess.stale_check_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            let Some(CleanUpCallback(uri)) = &sess.clean_up_callback else {
+                continue;
+            };
+            if batches.len() >= max_batches && !batches.contains_key(uri) {
+                continue;
+            }
+            let ids = batches.entry(uri.clone()).or_default();
+            if ids.len() < crate::stale::MAX_IDS {
+                ids.push(sess.binding_id.clone());
+                sess.stale_check_at = Some(crate::stale::next_retry(now));
+                sess.unanswered_since.get_or_insert(now);
+            }
+        }
+        batches
+            .into_iter()
+            .map(|(uri, ids)| crate::stale::Batch { uri, ids })
+            .collect()
+    }
+
+    /// The PCF said at `now` that these bindings are valid: the registration
+    /// expiration time starts again (TS 29.521 §4.2.8.2).
+    pub fn confirm_bindings(&self, binding_ids: &[String], now: i64) {
+        // Lock order sess_list < binding_id_hash, as in sess_add_binding.
+        let (Ok(mut sess_list), Ok(hash)) = (self.sess_list.write(), self.binding_id_hash.read())
+        else {
+            return;
+        };
+        for id in binding_ids {
+            if let Some(sess) = hash.get(id).and_then(|id| sess_list.get_mut(id)) {
+                sess.stale_check_at = crate::stale::next_check(now);
+                sess.unanswered_since = None;
+            }
+        }
+    }
+
+    /// How many bindings the PCF has not confirmed for [`crate::stale::UNANSWERED_SECS`]
+    /// after it was first asked (#3009).
+    pub fn unanswered_count(&self, now: i64) -> usize {
+        let Ok(sess_list) = self.sess_list.read() else {
+            return 0;
+        };
+        let long = |since: i64| now - since >= crate::stale::UNANSWERED_SECS;
+        sess_list
+            .values()
+            .filter(|s| s.unanswered_since.is_some_and(long))
+            .count()
+    }
+
     /// Find session by pool index
     pub fn sess_find(&self, index: u64) -> Option<BsfSess> {
         let sess_list = self.sess_list.read().ok()?;
@@ -1512,14 +1603,10 @@ impl BsfContext {
     /// Re-populates every lookup hash (including MAC) and advances the
     /// session-id allocator past the loaded id to avoid collisions.
     pub fn install_loaded_binding(&self, mut sess: BsfSess) {
-        // #2084: a binding is installed with a deadline. One created with the default
-        // TTL had it only as an in-memory timer, which a restart does not restore, and
-        // `sweep_expired` reads `expiry_epoch` alone: such a binding lived for good and
-        // counted against `max_sess`. It gets the default TTL from now (its creation
-        // time is not stored).
-        sess.expiry_epoch.get_or_insert_with(|| {
-            now_epoch() + crate::timer::defaults::BINDING_EXPIRY.as_secs() as i64
-        });
+        // #3009: its PCF is asked about it; age alone does not remove it.
+        if sess.clean_up_callback.is_some() {
+            sess.stale_check_at = crate::stale::next_check(now_epoch());
+        }
         let id = sess.id;
         if let Ok(mut sess_list) = self.sess_list.write() {
             self.index_sess(&sess);
@@ -1618,6 +1705,9 @@ pub fn sess_to_doc(sess: &BsfSess) -> nextgcore_dbi::mongodb::bson::Document {
     if let Some(ref v) = sess.owner {
         d.insert("owner", v);
     }
+    if let Some(CleanUpCallback(ref v)) = sess.clean_up_callback {
+        d.insert("clean_up_callback", v);
+    }
     if let Some(ref v) = sess.pcf_diam_realm {
         d.insert("pcf_diam_realm", v);
     }
@@ -1705,6 +1795,9 @@ pub fn doc_to_sess(doc: &nextgcore_dbi::mongodb::bson::Document) -> BsfSess {
     }
     if let Ok(v) = doc.get_str("owner") {
         sess.owner = Some(v.to_string());
+    }
+    if let Ok(v) = doc.get_str("clean_up_callback") {
+        sess.clean_up_callback = Some(CleanUpCallback(v.to_string()));
     }
     if let Ok(v) = doc.get_str("pcf_diam_realm") {
         sess.pcf_diam_realm = Some(v.to_string());
@@ -2940,45 +3033,96 @@ mod tests {
         );
     }
 
-    /// #2084: a binding loaded with no deadline (created with the default TTL, whose
-    /// timer a restart does not restore) gets one, the default TTL from now, and is
-    /// swept at it. A loaded deadline is kept.
-    ///
-    /// REVERT-VERIFIED: with `install_loaded_binding` not filling `expiry_epoch`, this
-    /// fails: the binding has no deadline and is never swept.
+    /// #3009: a loaded binding is not removed by age. One with a callback is due
+    /// for a question to its PCF; one with an `expiry` of its PCF goes at that time.
     #[test]
-    fn a_loaded_binding_without_a_deadline_is_swept_at_the_default_ttl_2084() {
+    fn a_loaded_binding_is_not_removed_by_age_3009() {
         let mut ctx = BsfContext::new();
         ctx.init(100);
-        let ttl = crate::timer::defaults::BINDING_EXPIRY.as_secs() as i64;
-        let mut timerless = BsfSess::new(11);
-        timerless.binding_id = "11".to_string();
-        timerless.set_ipv4addr("10.45.20.84");
+        let now = now_epoch();
+        let year = 365 * 86_400;
+        let mut plain = BsfSess::new(11);
+        plain.set_ipv4addr("10.45.20.84");
         let mut dated = BsfSess::new(12);
-        dated.binding_id = "12".to_string();
-        let dated_deadline = now_epoch() + 10 * ttl;
-        dated.expiry_epoch = Some(dated_deadline);
-        let before = now_epoch();
-        ctx.install_loaded_binding(timerless);
-        ctx.install_loaded_binding(dated);
+        dated.expiry_epoch = Some(now + 100);
+        let mut asked = BsfSess::new(13);
+        asked.clean_up_callback = Some(CleanUpCallback("http://pcf:7777/x/t".to_string()));
+        let dated_id = dated.binding_id.clone();
+        for sess in [plain, dated, asked] {
+            ctx.install_loaded_binding(sess);
+        }
+        assert!(ctx.sweep_expired(now).is_empty(), "nothing is due yet");
+        assert_eq!(ctx.sweep_expired(now + year), vec![dated_id]);
+        assert!(ctx
+            .sess_find(11)
+            .is_some_and(|s| s.stale_check_at.is_none()));
+        assert!(ctx
+            .sess_find(13)
+            .is_some_and(|s| s.stale_check_at.is_some()));
+    }
 
-        let deadline = ctx.sess_find(11).and_then(|s| s.expiry_epoch);
-        assert!(
-            deadline.is_some_and(|d| d >= before + ttl && d <= now_epoch() + ttl),
-            "the default TTL from now: {deadline:?}"
-        );
-        assert_eq!(
-            ctx.sess_find(12).and_then(|s| s.expiry_epoch),
-            Some(dated_deadline),
-            "a loaded deadline is kept"
-        );
-        assert!(ctx.sweep_expired(before).is_empty(), "nothing is due yet");
-        assert_eq!(
-            ctx.sweep_expired(now_epoch() + ttl + 1),
-            vec!["11".to_string()],
-            "swept at its deadline, not kept for good"
-        );
-        assert!(ctx.sess_find(12).is_some());
+    /// #3009: a binding whose PCF does not answer is counted after an hour of
+    /// questions, and no longer once the PCF confirms it.
+    #[test]
+    fn a_binding_without_an_answer_is_counted_3009() {
+        let mut ctx = BsfContext::new();
+        ctx.init(10);
+        let now = now_epoch();
+        let mut sess = ctx
+            .sess_add_by_ip_address(Some("10.30.9.20"), None)
+            .unwrap();
+        sess.set_clean_up_callback(Some("http://pcf:7777/x/t"));
+        sess.stale_check_at = Some(now);
+        assert!(ctx.sess_update(&sess));
+        let hour = crate::stale::UNANSWERED_SECS;
+        assert_eq!(ctx.take_stale_batches(now, 1).len(), 1);
+        assert_eq!(ctx.take_stale_batches(now + 600, 1).len(), 1, "again");
+        assert_eq!(ctx.unanswered_count(now + hour - 1), 0);
+        assert_eq!(ctx.unanswered_count(now + hour), 1);
+        ctx.confirm_bindings(&[sess.binding_id], now + hour);
+        assert_eq!(ctx.unanswered_count(now + hour), 0);
+    }
+
+    /// #3009: the questions are bounded: one batch per callback URI, at most
+    /// `MAX_IDS` ids in it, at most the given number of URIs. What is left over is
+    /// still due; what was taken comes again at the retry time.
+    #[test]
+    fn stale_questions_are_bounded_3009() {
+        let mut ctx = BsfContext::new();
+        ctx.init(1000);
+        let now = now_epoch();
+        let due = |n: usize, uri: &str| {
+            let addr = format!("10.30.{}.{}", 90 + n / 250, n % 250);
+            let mut sess = ctx.sess_add_by_ip_address(Some(&addr), None).unwrap();
+            sess.set_clean_up_callback(Some(uri));
+            sess.stale_check_at = Some(now);
+            assert!(ctx.sess_update(&sess));
+        };
+        for n in 0..crate::stale::MAX_IDS + 1 {
+            due(n, "http://pcf-a:7777/x/t");
+        }
+        let first = ctx.take_stale_batches(now, 4);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].ids.len(), crate::stale::MAX_IDS);
+        let second = ctx.take_stale_batches(now, 4);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].ids.len(), 1, "the one left over");
+        assert!(ctx.take_stale_batches(now, 4).is_empty(), "all are asked");
+
+        for n in 0..3 {
+            due(300 + n, &format!("http://pcf-{n}:7777/x/t"));
+        }
+        assert_eq!(ctx.take_stale_batches(now, 2).len(), 2);
+        assert_eq!(ctx.take_stale_batches(now, 2).len(), 1);
+
+        let retried: usize = ctx
+            .take_stale_batches(now + crate::stale::RETRY_SECS, 8)
+            .iter()
+            .map(|b| b.ids.len())
+            .sum();
+        assert_eq!(retried, crate::stale::MAX_IDS + 3, "one batch per URI");
+        let shown = format!("{:?}", ctx.sess_find(1).unwrap());
+        assert!(!shown.contains("pcf-a"), "the callback is not shown");
     }
 
     fn subscription_2084(n: usize, expiry: Option<&str>) -> BsfSubscription {

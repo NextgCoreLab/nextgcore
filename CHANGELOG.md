@@ -176,6 +176,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`hSpeed`, `bearing`). amfd passes the LMF's `LocationData` through unchanged in Namf_Location
   ProvidePosInfo, so a GMLC or other consumer that scaled lmfd's `hSpeed` by 3.6, or read
   `velocityType`, must stop doing so.
+- **bsfd keeps a PDU session binding until its PCF removes it** (#3009), not for 3600 s. A PCF that
+  crashes and comes back with another NF instance ID leaves its bindings at the BSF. Set
+  `NEXTGCORE_PCF_INSTANCE_ID` to a UUID v4 of its own for each PCF, and the BSF cleans them up.
+  Watch `bsf_pcf_bindings_unanswered`.
 - **lmfd reads `velocityRequested` where TS 29.572 puts it** (#2471). It is a top-level
   DetermineLocation `InputData` member holding the `VelocityRequested` enumeration (§6.1.6.3.11):
   `"VELOCITY_IS_REQUESTED"` asks for a `velocityEstimate`, and `"VELOCITY_IS_NOT_REQUESTED"`, any
@@ -524,6 +528,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
   start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
   from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
+- **bsfd no longer drops the binding of a live PDU session after an hour** (#3009). A PDU session
+  binding without an `expiry` was removed 3600 s after its registration, and an AF then no longer found
+  the PCF. It now stays until its PCF removes it. For bindings a PCF lost, the BSF asks the PCF at its
+  `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
+  moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
+  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

@@ -77,6 +77,8 @@ pub struct BsfCensus {
     pub ue_bindings: usize,
     pub mbs_bindings: usize,
     pub subscriptions: usize,
+    /// PDU session bindings whose PCF does not answer (#3009).
+    pub unanswered: usize,
 }
 
 /// Render the BSF families for `census`.
@@ -94,6 +96,13 @@ pub fn render_bsf_families(out: &mut String, census: &BsfCensus) {
     ] {
         let _ = writeln!(out, "bsf_pcf_bindings{{binding=\"{kind}\"}} {n}");
     }
+    write_metric(
+        out,
+        "bsf_pcf_bindings_unanswered",
+        "gauge",
+        "PDU session bindings whose PCF has not said for an hour whether they are valid",
+        census.unanswered as f64,
+    );
     write_metric(
         out,
         "bsf_subscriptions",
@@ -115,6 +124,7 @@ fn census() -> BsfCensus {
         ue_bindings: ctx.ue_binding_count(),
         mbs_bindings: ctx.mbs_binding_count(),
         subscriptions: ctx.subscription_count(),
+        unanswered: ctx.unanswered_count(crate::context::now_epoch()),
     }
 }
 

@@ -1026,6 +1026,8 @@ async fn open_subscriber_store(
 ///   `notificationUri`, TS 29.519 §5.2.10) also needs a verified UDR peer: a
 ///   `GET policy-data/subs-to-notify/{subsId}` returns the subscription, URI
 ///   included (TS 29.519 §5.2.11.3.3), to any Nudr_DR consumer (the #1522 rule);
+/// - `bsf-stale-registration/{pcfInstanceId}` (the `cleanUpCallbackUri`, TS 29.521
+///   §4.2.8.2, #3009) holds no secret: what admits it is a verified BSF peer;
 /// - `notify/{polAssoId}/connectivity-state-notify/{token}` (the
 ///   CONNECTIVITY_STATE_REPORT `eventNotifyUri`) also needs a verified AMF peer: the
 ///   subscription travels in `UeContext.eventSubscriptionList` (TS 29.518
@@ -1064,6 +1066,14 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
             format!("{}/{{token}}", sbi_path::POLICY_DATA_NOTIFY_PATH),
             |cb, peer| async move {
                 peer.has_nf_type("UDR") && crate::policy_data_sub::admits_notification(&cb.token)
+            },
+        ),
+        // Nbsf_Management stale registration notification (TS 29.521 §4.2.8.2, #3009).
+        OAuth2CallbackExemption::for_verified_peer(
+            "POST",
+            format!("{}/{{token}}", crate::bsf_cleanup::CALLBACK_PATH),
+            |cb, peer| async move {
+                peer.has_nf_type("BSF") && crate::bsf_cleanup::is_this_pcf(&cb.token)
             },
         ),
         // Namf_Communication N1MessageNotify (TS 29.518 §5.2.2.3.5).
@@ -1243,6 +1253,14 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
                 "No policy-data subscription for this notification URI",
                 Some("SUBSCRIPTION_NOT_FOUND"),
             ),
+        },
+
+        // The BSF asks which of this PCF's bindings are still valid (#3009).
+        ("npcf-callback", "bsf-stale-registration", "POST") => match parts.as_slice() {
+            [_, _, _, id] if crate::bsf_cleanup::is_this_pcf(id) => {
+                crate::bsf_cleanup::handle_stale_check(&request)
+            }
+            _ => send_not_found("This PCF did not register that callback", None),
         },
 
         // Policy Control Event Exposure Service (npcf-eventexposure, TS 29.523)
@@ -18264,6 +18282,7 @@ mod callback_tokens_1518 {
             routes,
             [
                 "POST /npcf-callback/v1/policy-data-change-notify/{token}",
+                "POST /npcf-callback/v1/bsf-stale-registration/{token}",
                 "POST /npcf-ue-policy-control/v1/notify/{var}/n1-message-notify/{token}",
                 "POST /npcf-ue-policy-control/v1/notify/{var}/connectivity-state-notify/{token}",
                 "POST /npcf-ue-policy-control/v1/notify/{var}/n1n2-failure-notify/{token}",

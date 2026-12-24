@@ -12,7 +12,7 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 29] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 30] = [
     "nf-status-notify",
     "dereg-notify",
     "amf-location-notify",
@@ -48,6 +48,8 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 29] = [
     // n1NotifyCallbackUri, CONNECTIVITY_STATE_REPORT eventNotifyUri and
     // n1n2FailureTxfNotifURI (nextgcore#1518).
     "policy-data-change-notify",
+    // pcfd's cleanUpCallbackUri at the BSF (nextgcore#3009).
+    "bsf-stale-registration",
     "n1-message-notify",
     "connectivity-state-notify",
     "n1n2-failure-notify",
