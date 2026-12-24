@@ -504,23 +504,64 @@ pub struct N32fReformattedMessage {
 // n32f-error reporting (TS 29.573 sec 6.1.5.4, N32fErrorInfo)
 // ============================================================================
 
-/// N32-f error types (TS 29.573 table 6.1.5.4.x)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// N32-f error types (TS 29.573 Table 6.1.5.3.7-1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum N32fErrorType {
-    #[serde(rename = "INTEGRITY_CHECK_FAILED")]
     IntegrityCheckFailed,
-    #[serde(rename = "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED")]
     IntegrityCheckOnModificationsFailed,
-    #[serde(rename = "MODIFICATIONS_INSTRUCTIONS_FAILED")]
     ModificationsInstructionsFailed,
-    #[serde(rename = "DECIPHERING_FAILED")]
     DecipheringFailed,
-    #[serde(rename = "MESSAGE_RECONSTRUCTION_FAILED")]
     MessageReconstructionFailed,
-    #[serde(rename = "UNAVAILABLE_PRINS_CONTEXT")]
-    UnavailablePrinsContext,
-    #[serde(rename = "POLICY_MISMATCH")]
+    /// "shall not be used by N32-f error reporting procedure over the N32-c
+    /// interface": this SEPP answers it on N32-f.
+    ContextNotFound,
+    IntegrityKeyExpired,
+    EncryptionKeyExpired,
     PolicyMismatch,
+    // The ones that a roaming intermediary sends (NOTE 2 of the table).
+    NetworkMaintenance,
+    InsufficientResources,
+    NoConnectionDueToContract,
+    #[serde(rename = "IDLE_N32F_CONNECTION")]
+    IdleN32fConnection,
+    SwitchingToAnotherRi,
+    NoConnectionDueToConnectivity,
+    /// A value that the table does not have.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Why an attribute of a message is not reconstructed (TS 29.573 Table
+/// 6.1.5.3.8-1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureReason {
+    InvalidJsonPointer,
+    InvalidIndexToEncryptedBlock,
+    InvalidHttpHeader,
+    /// A value that the table does not have.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// An [`N32fErrorType`] or a [`FailureReason`] in a log line: as in the message, if
+/// it has the form of an enumeration value.
+pub(crate) fn logged_value(value: &impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(text)) if is_enumeration_value(&text) => text,
+        _ => "of another form".to_string(),
+    }
+}
+
+/// Whether `text` has the form of an enumeration value or a cause (TS 29.501
+/// §5.2.2): upper case, digits and `_`.
+pub(crate) fn is_enumeration_value(text: &str) -> bool {
+    text.len() <= 64
+        && text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// N32fErrorInfo body POSTed to {apiRoot}/n32c-handshake/v1/n32f-error
@@ -561,20 +602,18 @@ pub struct FailedModificationInfo {
     pub n32f_error_type: N32fErrorType,
 }
 
-/// One reconstruction diagnostic (TS 29.573 §6.1.5.4 `N32fErrorDetail`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// An attribute that was not reconstructed (TS 29.573 Table 6.1.5.2.13-1). Both
+/// members are mandatory and this SEPP sends both; an older one sends only the
+/// second.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct N32fErrorDetail {
-    /// The JSON attribute that could not be reconstructed.
-    ///
-    /// Optional and left unset by the current error path, which does not track
-    /// which attribute failed. Omitted rather than fabricated -- an invented
-    /// attribute name in a diagnostic report is worse than a missing one.
+    /// The name of a header, or an `iePath` of the message. It can have an
+    /// identifier in it, so it is for the peer that has the message, not for the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribute: Option<String>,
-    /// Human-readable reason the message could not be reconstructed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub msg_reconstruct_fail_reason: Option<String>,
+    pub msg_reconstruct_fail_reason: Option<FailureReason>,
 }
 
 /// Error raised while unprotecting an N32-f message; carries everything
@@ -585,6 +624,8 @@ pub struct N32fUnprotectError {
     pub message_id: Option<String>,
     pub detail: String,
     pub failed_modifications: Vec<String>,
+    /// The attribute that was not reconstructed, and why, for the report.
+    pub not_reconstructed: Box<N32fErrorDetail>,
 }
 
 impl N32fUnprotectError {
@@ -598,7 +639,18 @@ impl N32fUnprotectError {
             message_id,
             detail: detail.into(),
             failed_modifications: Vec::new(),
+            not_reconstructed: Box::default(),
         }
+    }
+
+    fn because(mut self, reason: FailureReason) -> Self {
+        self.not_reconstructed.msg_reconstruct_fail_reason = Some(reason);
+        self
+    }
+
+    fn in_attribute(mut self, attribute: &str) -> Self {
+        self.not_reconstructed.attribute = Some(attribute.to_string());
+        self
     }
 
     /// Convert into the on-the-wire `N32fErrorInfo`.
@@ -607,23 +659,28 @@ impl N32fUnprotectError {
     /// is raised deep in unprotection, which does not know the context, while the
     /// caller emitting the report always does (issue #99, criterion 4).
     pub fn to_error_info(&self, n32f_context_id: Option<&str>) -> N32fErrorInfo {
+        // Only these two are for a modification (Table 6.1.5.2.12-1).
+        let of_modification = match self.error_type {
+            N32fErrorType::IntegrityCheckOnModificationsFailed => self.error_type.clone(),
+            _ => N32fErrorType::ModificationsInstructionsFailed,
+        };
+        let detail = Some(&*self.not_reconstructed).filter(|detail| {
+            self.error_type == N32fErrorType::MessageReconstructionFailed
+                && detail.attribute.is_some()
+                && detail.msg_reconstruct_fail_reason.is_some()
+        });
         N32fErrorInfo {
             n32f_message_id: self.message_id.clone().unwrap_or_else(|| "unknown".into()),
-            n32f_error_type: self.error_type,
-            // Issue #99: the stored strings are IPX identifiers, so each becomes
-            // a FailedModificationInfo carrying this report's error type.
+            n32f_error_type: self.error_type.clone(),
             failed_modification_list: self
                 .failed_modifications
                 .iter()
                 .map(|ipx_id| FailedModificationInfo {
                     ipx_id: ipx_id.clone(),
-                    n32f_error_type: self.error_type,
+                    n32f_error_type: of_modification.clone(),
                 })
                 .collect(),
-            error_details_list: vec![N32fErrorDetail {
-                attribute: None,
-                msg_reconstruct_fail_reason: Some(self.detail.clone()),
-            }],
+            error_details_list: detail.into_iter().cloned().collect(),
             n32f_context_id: n32f_context_id.map(str::to_string),
         }
     }
@@ -1193,7 +1250,7 @@ fn unprotect_common(
     // The peer must address us by the context ID we allocated
     if integrity_block.meta_data.n32f_context_id != ctx.local_context_id {
         return Err(N32fUnprotectError::new(
-            N32fErrorType::UnavailablePrinsContext,
+            N32fErrorType::ContextNotFound,
             Some(message_id),
             "unknown n32fContextId",
         ));
@@ -1211,13 +1268,11 @@ fn unprotect_common(
         // rejected: the symmetric session key is NOT accepted for the
         // modificationsBlock (TS 33.501 §13.2.4.6).
         let (alg, kid) = jose::jws_peek_header(jws).map_err(|e| {
-            let mut err = N32fUnprotectError::new(
+            N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
                 format!("modificationsBlock[{i}] header: {e}"),
-            );
-            err.failed_modifications.push(format!("entry-{i}"));
-            err
+            )
         })?;
         if alg != "ES256" {
             let mut err = N32fUnprotectError::new(
@@ -1228,18 +1283,15 @@ fn unprotect_common(
                     jose::known_algorithm(&alg)
                 ),
             );
-            err.failed_modifications
-                .push(kid.unwrap_or_else(|| format!("entry-{i}")));
+            err.failed_modifications.extend(kid);
             return Err(err);
         }
         let signer_id = kid.ok_or_else(|| {
-            let mut err = N32fUnprotectError::new(
+            N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
                 format!("modificationsBlock[{i}] missing signer kid"),
-            );
-            err.failed_modifications.push(format!("entry-{i}"));
-            err
+            )
         })?;
         let keys = ctx
             .peer_verifying_keys
@@ -1393,6 +1445,10 @@ fn unprotect_common(
             detail,
         )
     };
+    let bad_index = |index: &str| {
+        broken(format!("encBlockIndex {index} out of range"))
+            .because(FailureReason::InvalidIndexToEncryptedBlock)
+    };
     // Several elements can refer to one encrypted value, so what they take
     // together is limited, before each copy. An answer can be larger than a
     // request may be, and each of its values has one reference.
@@ -1401,7 +1457,7 @@ fn unprotect_common(
         let value = cipher_block
             .data_to_encrypt
             .get(index)
-            .ok_or_else(|| broken(format!("encBlockIndex {index} out of range")))?;
+            .ok_or_else(|| bad_index(&index.to_string()))?;
         if !budget.take(json_len(value)) {
             return Err(broken("the encrypted values are too large".into()));
         }
@@ -1418,7 +1474,7 @@ fn unprotect_common(
     let mut resolve = |value: &serde_json::Value| match value.get("encBlockIndex") {
         Some(serde_json::Value::Number(index)) => match enc_block_index(value) {
             Some(index) => decrypted(index),
-            None => Err(broken(format!("encBlockIndex {index} out of range"))),
+            None => Err(bad_index(&index.to_string())),
         },
         _ => Ok(value.clone()),
     };
@@ -1427,22 +1483,34 @@ fn unprotect_common(
     let mut parts = BinaryParts::default();
 
     for (n, element) in integrity_block.payload.iter().enumerate() {
+        let here = |error: N32fUnprotectError| error.in_attribute(&element.ie_path);
+        let bad_pointer =
+            |detail: String| here(broken(detail).because(FailureReason::InvalidJsonPointer));
         match element.ie_value_location {
             IeLocation::Body => {
-                let resolved = resolve(&element.value)?;
+                let resolved = resolve(&element.value).map_err(here)?;
                 let root = body_json.get_or_insert(serde_json::Value::Null);
                 set_at_json_pointer(root, &element.ie_path, resolved).map_err(|detail| {
-                    broken(format!(
+                    bad_pointer(format!(
                         "INVALID_JSON_POINTER of payload element {n}: {detail}"
                     ))
                 })?;
             }
             IeLocation::MultipartBinary => {
-                let serde_json::Value::String(value) = resolve(&element.value)? else {
+                let value = resolve(&element.value).map_err(here)?;
+                let serde_json::Value::String(value) = value else {
                     return Err(broken("a MULTIPART_BINARY value is not a string".into()));
                 };
                 if element.ie_path.is_empty() {
                     body_raw = Some(b64url_decode(&value).map_err(|e| broken(e.to_string()))?);
+                } else if !["/contenttype", "/data"]
+                    .iter()
+                    .any(|name| element.ie_path.ends_with(name))
+                {
+                    return Err(bad_pointer(format!(
+                        "INVALID_JSON_POINTER of payload element {n}: a binary part has \
+                         contenttype and data"
+                    )));
                 } else {
                     parts.add(&element.ie_path, value).map_err(broken)?;
                 }
@@ -1469,11 +1537,16 @@ fn unprotect_common(
     // cleartext value is used as-is; an `{encBlockIndex}` reference resolves to
     // the corresponding encrypted leaf in the cipher block.
     let mut headers: HashMap<String, String> = HashMap::new();
-    for h in &integrity_block.headers {
+    for (n, h) in integrity_block.headers.iter().enumerate() {
+        let here = |error: N32fUnprotectError| error.in_attribute(&h.header);
+        if !is_header_name(&h.header) {
+            let error = broken(format!("header {n} has no valid name"));
+            return Err(here(error.because(FailureReason::InvalidHttpHeader)));
+        }
         let value = match &h.value {
             EncodedHttpHeaderValue::Plain(s) => s.clone(),
             EncodedHttpHeaderValue::Encrypted { enc_block_index } => {
-                match decrypted(*enc_block_index)? {
+                match decrypted(*enc_block_index).map_err(here)? {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
                 }
@@ -1506,6 +1579,12 @@ fn unprotect_common(
     };
 
     Ok((integrity_block, headers, body, message_id))
+}
+
+/// Whether `name` is the name of an HTTP header (RFC 9110 §5.6.2 `token`).
+fn is_header_name(name: &str) -> bool {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !name.is_empty() && name.bytes().all(token)
 }
 
 /// Whether what must be encrypted is (TS 33.501 §5.9.3.3): the credentials in
@@ -2833,7 +2912,7 @@ mod tests {
         )
         .unwrap();
         let err = unprotect_message(&receiver, &msg).unwrap_err();
-        assert_eq!(err.error_type, N32fErrorType::UnavailablePrinsContext);
+        assert_eq!(err.error_type, N32fErrorType::ContextNotFound);
     }
 
     /// An ID and a method of the peer are logged only in the form they must have.
@@ -3299,71 +3378,141 @@ mod tests {
         assert_eq!(rec.body.unwrap(), raw);
     }
 
-    /// **Issue #99, criterion 4.** `N32fErrorInfo` must match TS 29.573 §6.1.5.4:
-    /// `failedModificationList` is an array of `FailedModificationInfo` OBJECTS,
-    /// `errorDetailsList` an array of `N32fErrorDetail` objects, and
-    /// `n32fContextId` is carried.
-    ///
-    /// Both lists were `Vec<String>` before, so a conformant peer SEPP could not
-    /// deserialise the report at all -- and this is emitted precisely when the N32
-    /// link is already failing, so the malformed shape destroyed diagnosability at
-    /// the worst possible moment.
+    /// #2948: every value of Table 6.1.5.3.7-1 is read and written as it is there, and
+    /// one that the table does not have is kept.
     #[test]
-    fn n32f_error_info_round_trips_the_spec_shape() {
-        let err = N32fUnprotectError {
-            error_type: N32fErrorType::IntegrityCheckFailed,
-            message_id: Some("msg-7".into()),
-            detail: "aad mismatch".into(),
-            failed_modifications: vec!["ipx-a.example.com".into(), "ipx-b.example.com".into()],
-        };
-        let info = err.to_error_info(Some("ctx-42"));
-        let json = serde_json::to_value(&info).expect("serialise");
-
-        // camelCase members, per the yaml.
-        assert_eq!(json["n32fMessageId"], "msg-7");
-        assert_eq!(json["n32fContextId"], "ctx-42");
-
-        // failedModificationList: OBJECTS, not strings.
-        let mods = json["failedModificationList"].as_array().expect("array");
-        assert_eq!(mods.len(), 2);
-        assert!(
-            mods[0].is_object(),
-            "FailedModificationInfo must be an object, got {}",
-            mods[0]
-        );
-        assert_eq!(mods[0]["ipxId"], "ipx-a.example.com");
-        assert!(
-            mods[0].get("n32fErrorType").is_some(),
-            "each entry carries its own n32fErrorType"
-        );
-
-        // errorDetailsList: objects with msgReconstructFailReason.
-        let details = json["errorDetailsList"].as_array().expect("array");
-        assert_eq!(details.len(), 1);
-        assert!(details[0].is_object(), "N32fErrorDetail must be an object");
-        assert_eq!(details[0]["msgReconstructFailReason"], "aad mismatch");
-        assert!(
-            details[0].get("attribute").is_none(),
-            "attribute is omitted, not fabricated, when the failing attribute is unknown"
-        );
-
-        // Round trip: a peer's deserialise of our bytes yields the same value.
-        let back: N32fErrorInfo = serde_json::from_value(json).expect("deserialise");
-        assert_eq!(back, info);
+    fn every_error_type_round_trips() {
+        for (text, known) in [
+            ("INTEGRITY_CHECK_FAILED", true),
+            ("INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED", true),
+            ("MODIFICATIONS_INSTRUCTIONS_FAILED", true),
+            ("DECIPHERING_FAILED", true),
+            ("MESSAGE_RECONSTRUCTION_FAILED", true),
+            ("CONTEXT_NOT_FOUND", true),
+            ("INTEGRITY_KEY_EXPIRED", true),
+            ("ENCRYPTION_KEY_EXPIRED", true),
+            ("POLICY_MISMATCH", true),
+            ("NETWORK_MAINTENANCE", true),
+            ("INSUFFICIENT_RESOURCES", true),
+            ("NO_CONNECTION_DUE_TO_CONTRACT", true),
+            ("IDLE_N32F_CONNECTION", true),
+            ("SWITCHING_TO_ANOTHER_RI", true),
+            ("NO_CONNECTION_DUE_TO_CONNECTIVITY", true),
+            ("OF_A_LATER_RELEASE", false),
+            ("imsi-001010000000001", false),
+        ] {
+            let read: N32fErrorType = serde_json::from_value(text.into()).unwrap();
+            assert_eq!(!matches!(read, N32fErrorType::Other(_)), known, "{text}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), text);
+            let logged = logged_value(&read);
+            assert_eq!(logged == text, !text.contains('-'), "{logged}");
+        }
+        for text in [
+            "INVALID_JSON_POINTER",
+            "INVALID_INDEX_TO_ENCRYPTED_BLOCK",
+            "INVALID_HTTP_HEADER",
+        ] {
+            let read: FailureReason = serde_json::from_value(text.into()).unwrap();
+            assert!(!matches!(read, FailureReason::Other(_)), "{text}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), text);
+        }
     }
 
+    /// #2948: `errorDetailsList` is in the report of a failed reconstruction only, with
+    /// the attribute and the reason, both mandatory (TS 29.573 Table 6.1.5.2.13-1).
     #[test]
-    fn error_info_serialization_is_spec_shaped() {
-        let err = N32fUnprotectError {
-            error_type: N32fErrorType::DecipheringFailed,
-            message_id: Some("abc123".to_string()),
-            detail: "tag mismatch".to_string(),
-            failed_modifications: vec![],
+    fn the_report_of_a_failed_reconstruction_names_the_attribute() {
+        let (sender, receiver) = ctx_pair();
+        let element = |path: &str, location: &str, value| serde_json::json!([{ "iePath": path, "ieValueLocation": location, "value": value }]);
+        let index = |i| serde_json::json!({ "encBlockIndex": i });
+        let header = |name: &str, i| HttpHeader {
+            header: name.to_string(),
+            value: EncodedHttpHeaderValue::Encrypted { enc_block_index: i },
         };
-        let info = err.to_error_info(Some("ctx-under-test"));
-        let json = serde_json::to_value(&info).unwrap();
-        assert_eq!(json["n32fMessageId"], "abc123");
-        assert_eq!(json["n32fErrorType"], "DECIPHERING_FAILED");
+        let none = || serde_json::json!([]);
+        for (payload, headers, wanted) in [
+            (
+                element("a", "BODY", index(0)),
+                vec![],
+                ("a", "INVALID_JSON_POINTER"),
+            ),
+            (
+                element("/a/b", "MULTIPART_BINARY", index(0)),
+                vec![],
+                ("/a/b", "INVALID_JSON_POINTER"),
+            ),
+            (
+                element("/a/b", "BODY", index(9)),
+                vec![],
+                ("/a/b", "INVALID_INDEX_TO_ENCRYPTED_BLOCK"),
+            ),
+            (
+                none(),
+                vec![header("X-A", 9)],
+                ("X-A", "INVALID_INDEX_TO_ENCRYPTED_BLOCK"),
+            ),
+            (
+                none(),
+                vec![header("X A", 0)],
+                ("X A", "INVALID_HTTP_HEADER"),
+            ),
+            (
+                none(),
+                vec![header(":path", 0)],
+                (":path", "INVALID_HTTP_HEADER"),
+            ),
+        ] {
+            let encrypted = vec![serde_json::json!("v")];
+            let msg = with_encrypted(&sender, "application/json", payload, headers, encrypted);
+            let error = unprotect_message(&receiver, &msg).unwrap_err();
+            assert!(
+                !error.detail.contains(wanted.0) || wanted.0 == "a",
+                "{error}"
+            );
+            let report =
+                serde_json::to_value(error.to_error_info(Some("00ab00ab00ab00ab"))).unwrap();
+            let mut report = report.as_object().unwrap().clone();
+            assert!(report.remove("n32fMessageId").unwrap().is_string());
+            let expected = serde_json::json!({
+                "n32fErrorType": "MESSAGE_RECONSTRUCTION_FAILED",
+                "n32fContextId": "00ab00ab00ab00ab",
+                "errorDetailsList": [{ "attribute": wanted.0, "msgReconstructFailReason": wanted.1 }],
+            });
+            assert_eq!(serde_json::Value::from(report), expected);
+        }
+    }
+
+    /// The report of another failure has no `errorDetailsList`, and each entry of
+    /// `failedModificationList` has one of the two types of Table 6.1.5.2.12-1.
+    #[test]
+    fn the_report_of_a_refused_modification_names_the_intermediary() {
+        for (error_type, wanted) in [
+            (
+                N32fErrorType::IntegrityCheckOnModificationsFailed,
+                "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED",
+            ),
+            (
+                N32fErrorType::PolicyMismatch,
+                "MODIFICATIONS_INSTRUCTIONS_FAILED",
+            ),
+        ] {
+            let mut err = N32fUnprotectError::new(error_type, Some("7".into()), "a text");
+            err.failed_modifications = vec!["ri-a.example.com".into()];
+            let info = err.to_error_info(None);
+            let json = serde_json::to_value(&info).unwrap();
+            let list =
+                serde_json::json!([{ "ipxId": "ri-a.example.com", "n32fErrorType": wanted }]);
+            assert_eq!(json["failedModificationList"], list);
+            assert!(json.get("errorDetailsList").is_none(), "{json}");
+            assert_eq!(serde_json::from_value::<N32fErrorInfo>(json).unwrap(), info);
+        }
+        // An older peer SEPP leaves `attribute` out.
+        let old = serde_json::json!({
+            "n32fMessageId": "7",
+            "n32fErrorType": "UNAVAILABLE_PRINS_CONTEXT",
+            "errorDetailsList": [{ "msgReconstructFailReason": "a text" }],
+        });
+        assert!(serde_json::from_value::<N32fErrorInfo>(old).is_ok());
     }
 
     /// Cross-stack: two SEPP contexts with MIRRORED roles (initiator/parallel

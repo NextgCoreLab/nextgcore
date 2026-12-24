@@ -928,12 +928,17 @@ fn handle_n32f_error_report(body: &str, request: &HttpRequest) -> HttpResponse {
             .is_none_or(|at| at.elapsed() >= N32F_ERROR_LOG_INTERVAL)
         {
             log::error!(
-                "Peer SEPP [{}] reported N32-f failure: msg_id={} type={:?} ({} details) \
+                "Peer SEPP [{}] reported N32-f failure: msg_id={} type={} reasons={:?} \
                  ({} earlier reports not logged)",
                 node.receiver,
                 logged_id(&info.n32f_message_id),
-                info.n32f_error_type,
-                info.error_details_list.len(),
+                prins::logged_value(&info.n32f_error_type),
+                info.error_details_list
+                    .iter()
+                    .filter_map(|detail| detail.msg_reconstruct_fail_reason.as_ref())
+                    .take(8)
+                    .map(prins::logged_value)
+                    .collect::<Vec<_>>(),
                 received.unlogged
             );
             received.logged = Some(std::time::Instant::now());
@@ -1402,6 +1407,10 @@ fn peek_meta_data(msg: &N32fReformattedMessage, field: &str) -> Option<String> {
 /// Report a message of `node` that failed verification to that SEPP
 /// (TS 29.573 §5.2.5), in the background.
 fn report_n32f_error(node: &SeppNode, error: &N32fUnprotectError) {
+    // Not for this procedure (TS 29.573 Table 6.1.5.3.7-1, NOTE 1).
+    if error.error_type == N32fErrorType::ContextNotFound {
+        return;
+    }
     // Issue #99: name the context the failure relates to, so a peer holding
     // several can tell which one broke: by the id that peer gave it (TS 29.573
     // §6.1.5.2.11).
@@ -1546,7 +1555,7 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
             // n32f-error report, not in this answer, but for a policy mismatch.
             let cause = match e.error_type {
                 N32fErrorType::PolicyMismatch => "POLICY_MISMATCH",
-                N32fErrorType::UnavailablePrinsContext => "CONTEXT_NOT_FOUND",
+                N32fErrorType::ContextNotFound => "CONTEXT_NOT_FOUND",
                 _ => "UNSPECIFIED",
             };
             send_error(403, "Forbidden", &e.detail, Some(cause))
@@ -2477,17 +2486,10 @@ fn never_sent(error: &SbiError) -> bool {
 /// The `cause` in an error answer of a peer SEPP, for a log line or an error
 /// text. Only what has the form of a cause: nothing else of the body is quoted.
 fn stated_cause(body: &str) -> String {
-    let form = |cause: &str| {
-        cause.len() <= 64
-            && cause.starts_with(|c: char| c.is_ascii_uppercase())
-            && cause
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    };
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|b| b.get("cause")?.as_str().map(str::to_string))
-        .filter(|cause| form(cause))
+        .filter(|cause| prins::is_enumeration_value(cause))
         .unwrap_or_else(|| "none".to_string())
 }
 
