@@ -815,7 +815,7 @@ pub fn snapshot() -> Vec<Pending> {
 /// do would never end: it is dropped, and its address freed.
 pub fn restore(
     pending: Vec<Pending>,
-    pool: &crate::session_extensions::Ipv4Pool,
+    pool: &crate::address_pools::Ipv4Pools,
     in_use: impl Fn(Ipv4Addr) -> bool,
 ) {
     let mut set = lock();
@@ -879,7 +879,7 @@ pub(crate) fn recorded_for_test() -> std::collections::HashSet<u64> {
 #[cfg(test)]
 pub(crate) fn retain_for_test(
     keep: &std::collections::HashSet<u64>,
-    pool: &crate::session_extensions::Ipv4Pool,
+    pool: &crate::address_pools::Ipv4Pools,
 ) {
     lock().retain(|seid, e| {
         let kept = keep.contains(seid);

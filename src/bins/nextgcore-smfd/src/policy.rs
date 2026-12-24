@@ -26,6 +26,8 @@ use std::time::Duration;
 // 5GSM cause values (TS 24.501 §9.11.4.2)
 // ---------------------------------------------------------------------------
 pub mod gsm_cause {
+    /// #8 (TS 24.501 §9.11.4.2).
+    pub const OPERATOR_DETERMINED_BARRING: u8 = 8;
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     /// #70 Missing or unknown DNN in a slice (TS 24.501 §9.11.4.2): the DNN is not

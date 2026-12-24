@@ -228,6 +228,8 @@ pub enum SmDataError {
     Unavailable,
     /// The UDM has no such subscriber, or no data of it (404).
     NotFound,
+    /// The operator bars packet services for the subscriber (#2973).
+    Barred,
     /// #1878: there is data, and none of it is for the session's S-NSSAI.
     SliceNotSubscribed,
     /// Neither the DNN nor the wildcard DNN is subscribed.
@@ -236,6 +238,36 @@ pub enum SmDataError {
     PduTypeNotSubscribed { ipv6_only: bool },
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
+}
+
+/// Whether `odbPacketServices` in an `sm-data` body bars the session (#2973, TS 29.571
+/// §5.7.3.2). It is the same in every entry of a subscriber (TS 29.503 §6.1.6.2.4), so
+/// one that has it is enough. This SMF anchors the session in the serving network: of
+/// the two roamer bars the one for access points of the visited network is the one that
+/// can concern it. `serving_plmn` is (MCC, MNC).
+fn barred(json: &serde_json::Value, supi: &str, serving_plmn: Option<(&str, &str)>) -> bool {
+    let entries = match json {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let roaming = || {
+        serving_plmn.is_some_and(|(mcc, mnc)| {
+            supi.strip_prefix("imsi-")
+                .is_some_and(|imsi| !imsi.starts_with(&format!("{mcc}{mnc}")))
+        })
+    };
+    entries
+        .iter()
+        .filter_map(|e| e["odbPacketServices"].as_str())
+        .any(|bar| match bar {
+            "ALL_PACKET_SERVICES" => true,
+            "ROAMER_ACCESS_VPLMN_AP" => roaming(),
+            "ROAMER_ACCESS_HPLMN_AP" => false,
+            other => {
+                log::warn!("sm-data: unknown odbPacketServices '{other}', not applied");
+                false
+            }
+        })
 }
 
 /// Extract the enforceable subscription values for `dnn` out of an `sm-data` body.
@@ -382,6 +414,7 @@ pub async fn fetch_sm_data(
     dnn: &str,
     sst: u8,
     sd: Option<&str>,
+    serving_plmn: Option<(&str, &str)>,
 ) -> Result<Option<SubscribedSmData>, SmDataError> {
     if !enabled() {
         return Ok(None);
@@ -417,6 +450,9 @@ pub async fn fetch_sm_data(
             return Err(SmDataError::Unavailable);
         }
     };
+    if barred(&json, supi, serving_plmn) {
+        return Err(SmDataError::Barred);
+    }
     let data = match parse_sm_data(&json, dnn, sst, sd) {
         Ok(data) => data,
         Err(e) => {
@@ -1120,7 +1156,10 @@ mod tests {
     async fn a_disabled_leg_neither_fetches_nor_registers() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         set_for_test(false);
-        assert_eq!(fetch_sm_data("imsi-1", "internet", 1, None).await, Ok(None));
+        assert_eq!(
+            fetch_sm_data("imsi-1", "internet", 1, None, None).await,
+            Ok(None)
+        );
         assert!(
             !register_as_serving_smf(
                 "imsi-1",
@@ -1213,7 +1252,7 @@ mod tests {
             .await,
             "the UECM registration must succeed against a 201"
         );
-        let data = fetch_sm_data(supi, "internet", 1, Some("010203"))
+        let data = fetch_sm_data(supi, "internet", 1, Some("010203"), None)
             .await
             .expect("the session's slice is subscribed")
             .expect("sm-data must be fetched");

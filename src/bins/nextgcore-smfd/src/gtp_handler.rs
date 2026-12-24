@@ -22,6 +22,7 @@
 //! when it was written and is not now: `dispatch_s5s8_request` is called from
 //! `gtp_path::S5S8Server::handle_datagram`, which the receive loop drives.
 
+use crate::address_pools::NoAddress;
 use crate::context::{SmfBearer, SmfSess, SmfUe};
 use crate::gtp_build::{gtp2_rat_type, BearerQos, FTeid, Gtp2Cause, Paa};
 
@@ -1608,20 +1609,32 @@ async fn create_session(
     let context = crate::context::smf_self();
 
     // The PDN Address. Allocated HERE, by the anchor, which is the whole point.
-    let Some(ue_ipv4) = context.read().ok().and_then(|ctx| ctx.ipv4_pool.allocate()) else {
-        log::error!("S5/S8 Create Session Request from {peer}: the IPv4 pool is exhausted");
-        let held = context
-            .read()
-            .map(|ctx| ctx.ipv4_pool.held_after_release())
-            .unwrap_or(0);
-        crate::n4_release::log_held_addresses(held);
-        let response = crate::gtp_build::build_error_message(
-            gtp2_message_type::CREATE_SESSION_RESPONSE,
-            0,
-            Gtp2Cause::AllDynamicAddressesAreOccupied,
-        );
-        server.send_response_public(peer, &response).await;
-        return;
+    let given = context.read().map_or(Err(NoAddress::Exhausted), |ctx| {
+        ctx.ipv4_pool.allocate_for(&apn, None)
+    });
+    let ue_ipv4 = match given {
+        Ok(address) => address,
+        Err(why) => {
+            log::error!("S5/S8 Create Session Request from {peer}, APN '{apn}': {why}");
+            let cause = match why {
+                NoAddress::NoPool => Gtp2Cause::MissingOrUnknownApn,
+                NoAddress::Exhausted => {
+                    let held = context
+                        .read()
+                        .map(|ctx| ctx.ipv4_pool.held_after_release())
+                        .unwrap_or(0);
+                    crate::n4_release::log_held_addresses(held);
+                    Gtp2Cause::AllDynamicAddressesAreOccupied
+                }
+            };
+            let response = crate::gtp_build::build_error_message(
+                gtp2_message_type::CREATE_SESSION_RESPONSE,
+                0,
+                cause,
+            );
+            server.send_response_public(peer, &response).await;
+            return;
+        }
     };
 
     log::info!(

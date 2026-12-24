@@ -23,6 +23,15 @@ fn configured(dnn: &str, config: serde_json::Value) -> (u16, String) {
     (200, data.to_string())
 }
 
+/// A subscription that allows everything but for the operator's `bar` (#2973).
+fn with_bar(bar: &str) -> (u16, String) {
+    let mut data = any_dnn();
+    for entry in data.as_array_mut().unwrap() {
+        entry["odbPacketServices"] = bar.into();
+    }
+    (200, data.to_string())
+}
+
 type Answer = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
 type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
@@ -121,6 +130,12 @@ async fn a_create_follows_the_subscription_2731() {
         (up, text(200, "{}"), failure),
         (Some(closed_port()), text(200, "[]"), failure),
         (None, text(200, "[]"), failure),
+        // Barred by the operator (#2973).
+        (
+            up,
+            with_bar("ALL_PACKET_SERVICES"),
+            (403, "SUBSCRIPTION_DENIED", 8),
+        ),
         // Another type, or another SSC mode.
         (
             up,
@@ -195,6 +210,13 @@ async fn a_create_follows_the_subscription_2731() {
         // An emergency session needs no subscription, and without the leg nobody is asked.
         (text(404, "{}"), "INITIAL_EMERGENCY_REQUEST", true),
         (text(404, "{}"), "INITIAL_REQUEST", false),
+        // Neither is an emergency session barred, nor one at home by a bar for roamers.
+        (
+            with_bar("ALL_PACKET_SERVICES"),
+            "INITIAL_EMERGENCY_REQUEST",
+            true,
+        ),
+        (with_bar("ROAMER_ACCESS_VPLMN_AP"), "INITIAL_REQUEST", true),
     ];
     for (psi, (says, kind, leg)) in (6..).zip(accepted) {
         let case = format!("{says:?} {kind} {leg}");
@@ -274,6 +296,59 @@ async fn a_session_outlives_a_failed_read_of_its_subscription_2731() {
     srv.stop().await.ok();
 }
 
+/// #2973: a bar set while the UE has sessions ends them, and tells the UE why; an
+/// emergency session and a roamer's bar at home leave the session alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bar_ends_the_sessions_of_the_subscriber_2973() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let (srv, _port, answer, _calls) = udm_answering().await;
+    let supi = "imsi-001010000029730";
+    let home = ("001".to_string(), "01".to_string());
+    let visited = ("999".to_string(), "70".to_string());
+    for (psi, (bar, plmn, emergency, released)) in (5..).zip([
+        ("ALL_PACKET_SERVICES", &home, false, true),
+        ("ALL_PACKET_SERVICES", &home, true, false),
+        ("ROAMER_ACCESS_VPLMN_AP", &home, false, false),
+        ("ROAMER_ACCESS_VPLMN_AP", &visited, false, true),
+        ("ROAMER_ACCESS_HPLMN_AP", &visited, false, false),
+        ("SOME_LATER_VALUE", &home, false, false),
+    ]) {
+        let case = format!("{bar} {plmn:?} emergency={emergency}");
+        *answer.lock().unwrap() = with_bar(bar);
+        let ip = std::net::Ipv4Addr::new(10, 45, 9, 200 + psi);
+        let r = seed_established_session(supi, psi, ip);
+        {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            let mut bindings = ctx.policy_bindings.write().unwrap();
+            let binding = bindings.get_mut(&r).unwrap();
+            binding.nsac_plmn = Some(plmn.clone());
+            binding.emergency = emergency;
+            let token = serde_json::json!(format!("sdm-{r}"));
+            binding.sdm_notify_token = Some(serde_json::from_value(token).unwrap());
+        }
+        let resp = smf_sbi_request_handler(sdm_notify(&r, supi)).await;
+        assert_eq!(resp.status, 204, "{case}");
+        if released {
+            // No AMF is known for it, so the release ends without the UE.
+            let gone = || lookup_policy_binding(&r).is_none();
+            super::session_release::until("the release", gone).await;
+        }
+        side_effects_settled().await;
+        assert_eq!(lookup_policy_binding(&r).is_none(), released, "{case}");
+        if let Some(binding) = lookup_policy_binding(&r) {
+            assert_eq!(binding.release_command, None, "{case}");
+        }
+    }
+    stop_udm_leg();
+    srv.stop().await.ok();
+}
+
 #[test]
 fn the_ssc_mode_follows_the_subscription_2731() {
     let sub = |default, modes| udm::SubscribedSmData {
@@ -300,4 +375,41 @@ fn the_ssc_mode_follows_the_subscription_2731() {
             "{sub:?} {requested} {supported}"
         );
     }
+}
+
+/// #2669: a create takes its address from the pool of its DNN and slice, and is refused
+/// when none is for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_takes_its_address_from_the_pool_of_its_dnn_2669() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let set = |yaml: &str| {
+        let entries: Vec<address_pools::SessionYaml> = serde_yaml::from_str(yaml).unwrap();
+        let pools = address_pools::Ipv4Pools::new(&address_pools::parse(&entries).unwrap());
+        let ctx = smf_self();
+        let mut ctx = ctx.write().unwrap();
+        std::mem::replace(&mut ctx.ipv4_pool, pools)
+    };
+    let supi = "imsi-001010000026691";
+    let create = |psi| create(supi, psi, 1, 1, "s", "INITIAL_REQUEST");
+
+    let before = set("[{subnet: 10.60.0.0/16}, {subnet: 10.61.0.0/16, dnn: internet}]");
+    let created = handle_sm_context_create(&create(5)).await;
+    let address = lookup_policy_binding_by(supi, 5).map(|b| b.ue_ip);
+    set("[{subnet: 10.61.0.0/16, dnn: ims}]");
+    let refused = handle_sm_context_create(&create(6)).await;
+    let left = lookup_policy_binding_by(supi, 6).is_some();
+    side_effects_settled().await;
+    smf_self().write().unwrap().ipv4_pool = before;
+
+    assert_eq!((created.status, address), (201, Some([10, 61, 0, 2])));
+    assert_eq!(
+        outcome(&refused),
+        (403, "DNN_NOT_SUPPORTED".to_string(), Some(27))
+    );
+    assert!(!left);
 }

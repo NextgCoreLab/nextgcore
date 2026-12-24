@@ -29,6 +29,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
 mod context;
 #[cfg(feature = "demo-d443a-edge-budget")]
@@ -862,6 +863,8 @@ struct SmfSection {
     dns: Option<Vec<String>>,
     /// IPv4 link MTU signalled in the same IE.
     mtu: Option<u16>,
+    /// #2669: the UE address pools.
+    session: Option<Vec<address_pools::SessionYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -930,6 +933,8 @@ struct SmfConfig {
     dns_servers: Vec<std::net::Ipv4Addr>,
     /// IPv4 link MTU for the same IE.
     mtu: Option<u16>,
+    /// #2669: `smf.session`, checked. Empty: one pool for all, 10.45.0.0/16.
+    pools: Vec<address_pools::PoolConfig>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -964,6 +969,7 @@ impl Default for SmfConfig {
             nrf_uri: None,
             dns_servers: Vec::new(),
             mtu: None,
+            pools: Vec::new(),
             gtpc_addr: None,
             gtpc_port: 2123,
             pcc_rules: Vec::new(),
@@ -1050,6 +1056,9 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             }
         }
         config.mtu = smf.mtu;
+        // #2669: a subnet that cannot be used fails startup.
+        config.pools = address_pools::parse(&smf.session.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.session {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1353,6 +1362,11 @@ async fn main() -> Result<()> {
         config.max_sess,
         config.max_bearer
     );
+    // Before the state is restored: its addresses go back into these pools.
+    if let Ok(mut ctx) = smf_self().write() {
+        ctx.ipv4_pool = address_pools::Ipv4Pools::new(&config.pools);
+        log::info!("UE address pools: {}", ctx.ipv4_pool);
+    }
 
     // ---- #191: durable state, OFF by default ----
     //
@@ -5016,6 +5030,7 @@ fn subscription_refusal(
             "SUBSCRIPTION_DENIED",
             gsm::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
         ),
+        E::Barred => (403, "SUBSCRIPTION_DENIED", gsm::OPERATOR_DETERMINED_BARRING),
         E::SliceNotSubscribed => (403, "SNSSAI_DENIED", gsm::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE),
         E::DnnNotSubscribed => (403, "DNN_DENIED", gsm::MISSING_OR_UNKNOWN_DNN),
         E::PduTypeNotSubscribed { ipv6_only: true } => (
@@ -6104,9 +6119,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 );
             }
         }
-        // Allocate UE IP from bitmap pool
-        match context.ipv4_pool.allocate() {
-            Some(addr) => {
+        // The UE's address, from the pool of its DNN and S-NSSAI (#2669).
+        let slice = Some((sst, snssai_sd.as_deref()));
+        match context.ipv4_pool.allocate_for(&dnn, slice) {
+            Ok(addr) => {
                 ue_ip_octets = addr.octets();
                 // Issue #191: persist the allocation HERE, before the session or
                 // the binding exists, because the failure directions are not
@@ -6115,9 +6131,26 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // is using hands the same address to a second UE.
                 context.persist();
             }
-            None => {
-                log::error!("IPv4 address pool exhausted");
-                n4_release::log_held_addresses(context.ipv4_pool.held_after_release());
+            Err(why) => {
+                log::error!(
+                    "DNN {dnn}, SST {sst}, SD {}: {why}",
+                    snssai_sd.as_deref().unwrap_or("none")
+                );
+                let (status, cause, gsm_cause) = match why {
+                    address_pools::NoAddress::NoPool => (
+                        403,
+                        "DNN_NOT_SUPPORTED",
+                        policy::gsm_cause::MISSING_OR_UNKNOWN_DNN,
+                    ),
+                    address_pools::NoAddress::Exhausted => {
+                        n4_release::log_held_addresses(context.ipv4_pool.held_after_release());
+                        (
+                            500,
+                            "INSUFFICIENT_RESOURCES",
+                            policy::gsm_cause::INSUFFICIENT_RESOURCES,
+                        )
+                    }
+                };
                 // #78: the session was registered a few lines above, before the
                 // address was available. Un-register it: an SM context the create
                 // answered 500 for is one the AMF will never release.
@@ -6125,11 +6158,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     context.sess_remove(sess_id);
                 }
                 return sm_context_create_error(
-                    500,
-                    "INSUFFICIENT_RESOURCES",
+                    status,
+                    cause,
                     pdu_session_id,
                     pti,
-                    policy::gsm_cause::INSUFFICIENT_RESOURCES,
+                    gsm_cause,
                     reject_to,
                 );
             }
@@ -6410,7 +6443,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let emergency = is_emergency_request(&req_body);
     let checked = match emergency {
         true => Ok(None),
-        false => udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref()).await,
+        false => {
+            let serving = policy::plmn_ref(&nsac_plmn);
+            udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref(), serving).await
+        }
     };
     let checked = checked.and_then(|subscribed| {
         let Some(sub) = &subscribed else {
@@ -15093,14 +15129,26 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // #310: this re-read is now shared by BOTH arms. Before, the PCF arm returned 204
     // before reaching it, so the change reached a PCF-authorised session through no
     // path at all.
-    let Ok(Some(subscribed)) = udm::fetch_sm_data(
+    let read = udm::fetch_sm_data(
         &binding.supi,
         &binding.dnn,
         binding.sst,
         binding.sd.as_deref(),
+        policy::plmn_ref(&binding.nsac_plmn),
     )
-    .await
-    else {
+    .await;
+    // #2973: a bar ends the sessions too, but an emergency one.
+    if matches!(read, Err(udm::SmDataError::Barred)) && !binding.emergency {
+        let cause = policy::gsm_cause::OPERATOR_DETERMINED_BARRING;
+        start_network_release(
+            sm_context_ref,
+            &binding,
+            cause,
+            "the operator bars packet services",
+        );
+        return SbiResponse::with_status(204);
+    }
+    let Ok(Some(subscribed)) = read else {
         // #1878, #2731: neither a failure nor a subscription that no longer has the DNN
         // or the slice says what QoS to enforce: the session keeps what it has.
         log::warn!(
@@ -15309,8 +15357,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
 /// the PCF requests release of the policy association — the SMF tears the
 /// PDU session down (PFCP delete + resource release).
 ///
-/// Answered before the release runs, which is recorded first so a restart resumes it
-/// (#2735). A second notification finds the release in progress and starts nothing.
+/// Answered before the release runs ([`start_network_release`]).
 fn handle_sm_policy_terminate(sm_context_ref: &str, request: &SbiRequest) -> SbiResponse {
     let Some(binding) = lookup_policy_binding(sm_context_ref) else {
         return send_not_found(
@@ -15324,22 +15371,34 @@ fn handle_sm_policy_terminate(sm_context_ref: &str, request: &SbiRequest) -> Sbi
         .as_deref()
         .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
         .and_then(|b| b["cause"].as_str().map(str::to_string));
-    let command = policy::build_release_command(
-        binding.psi,
-        PTI_UNASSIGNED,
+    start_network_release(
+        sm_context_ref,
+        &binding,
         gsm_cause_of_policy_release(cause.as_deref()),
+        &format!("the PCF ends it, cause {cause:?}"),
     );
+    SbiResponse::with_status(204)
+}
+
+/// Release the session and tell its UE `gsm_cause`, in the background. The release is
+/// recorded first, so a restart resumes it (#2735); one in progress goes on alone.
+fn start_network_release(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    gsm_cause: u8,
+    why: &str,
+) {
+    let command = policy::build_release_command(binding.psi, PTI_UNASSIGNED, gsm_cause);
     if binding.release_command.is_some() || !record_release(sm_context_ref, &command) {
-        log::info!("ref={sm_context_ref}: the PCF ends a session already being released");
-        return SbiResponse::with_status(204);
+        log::info!("ref={sm_context_ref}: already being released ({why})");
+        return;
     }
     log::warn!(
-        "ref={sm_context_ref} (PSI {}): the PCF ends the session, cause {cause:?}",
+        "ref={sm_context_ref} (PSI {}): the session is released: {why}",
         binding.psi
     );
     let reference = sm_context_ref.to_string();
     spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
-    SbiResponse::with_status(204)
 }
 
 /// The 5GSM cause (TS 24.501 §9.11.4.2) told to the UE for the PCF's
@@ -20423,7 +20482,7 @@ mod tests {
     /// [`REUSE_CALLS_1648`] Nudm calls: sm-data reads, then a UECM registration.
     async fn nudm_calls_1648(supi: &str) {
         for _ in 1..REUSE_CALLS_1648 {
-            let _ = udm::fetch_sm_data(supi, "internet", 1, Some("010203")).await;
+            let _ = udm::fetch_sm_data(supi, "internet", 1, Some("010203"), None).await;
         }
         udm::register_as_serving_smf(
             supi,
@@ -20761,7 +20820,7 @@ mod tests {
                     1,
                     "Nudm_SDM_Get smf-select-data carries the token"
                 );
-                let _ = udm::fetch_sm_data(supi, "internet", 1, Some("010203")).await;
+                let _ = udm::fetch_sm_data(supi, "internet", 1, Some("010203"), None).await;
                 assert_eq!(
                     bearer_requests_1648(&seen, "GET", "/sm-data"),
                     1,
@@ -30034,6 +30093,26 @@ mod tests {
             !bare.contains(&0x7B),
             "no DNS and no MTU configured must emit no ePCO IE"
         );
+    }
+
+    /// #2669: `smf.session` as the shipped files have it, and one that cannot be used.
+    #[test]
+    fn the_configured_subnets_are_read_2669() {
+        let shipped = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../docker/rust/configs/5gc/smf.yaml"
+        );
+        let pools = load_config(shipped).unwrap().pools;
+        assert_eq!(
+            address_pools::Ipv4Pools::new(&pools).to_string(),
+            "10.45.0.0/16"
+        );
+
+        let path = std::env::temp_dir().join(format!("smf-2669-{}.yaml", std::process::id()));
+        std::fs::write(&path, "smf:\n  session:\n    - subnet: 10.45.0.0\n").unwrap();
+        let error = load_config(path.to_str().unwrap()).err().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(error.to_string().contains("smf.session '10.45.0.0'"));
     }
 
     #[test]

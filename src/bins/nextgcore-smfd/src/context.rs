@@ -136,7 +136,7 @@ impl<T: ?Sized> HealingRwLock<T> {
     }
 }
 
-use crate::session_extensions::Ipv4Pool;
+use crate::address_pools::Ipv4Pools;
 
 // ============================================================================
 // Constants
@@ -2319,7 +2319,7 @@ pub struct SmfContext {
     max_num_of_bearer: usize,
 
     /// Bitmap-based IPv4 address pool (10.45.0.0/16)
-    pub ipv4_pool: Ipv4Pool,
+    pub ipv4_pool: Ipv4Pools,
 
     /// Counter for allocating GTPv1 TEIDs on the Gn interface
     pub gn_teid_counter: AtomicU32,
@@ -2513,7 +2513,7 @@ impl SmfContext {
             max_num_of_ue: 0,
             max_num_of_sess: 0,
             max_num_of_bearer: 0,
-            ipv4_pool: Ipv4Pool::default_pool(),
+            ipv4_pool: Ipv4Pools::default(),
             gn_teid_counter: AtomicU32::new(1),
             gn_addr: std::env::var("SMF_GN_ADDR")
                 .ok()
@@ -2783,7 +2783,7 @@ impl SmfContext {
                     )
                 })
                 .collect();
-        // Ascending already (see `Ipv4Pool::allocated_addrs`), and as strings so
+        // Ascending already (see `Ipv4Pools::allocated_addrs`), and as strings so
         // the file is readable by an operator diagnosing a double assignment.
         let ipv4_allocations = self.ipv4_pool.allocated_addrs();
 
@@ -3145,14 +3145,7 @@ impl SmfContext {
         if let Ok(mut map) = self.upf_ul_endpoints.write() {
             map.extend(upf_ul_endpoints);
         }
-        let mut n_addrs = 0usize;
-        for addr in &ipv4_allocations {
-            if self.ipv4_pool.reserve(*addr) {
-                n_addrs += 1;
-            }
-        }
-
-        // #2658: absent before it existed. After the addresses are back in the pool.
+        // #2658: absent before it existed.
         let pending_n4: Vec<crate::n4_release::Pending> = doc
             .get("pendingN4Deletions")
             .and_then(|v| v.as_array())
@@ -3171,6 +3164,27 @@ impl SmfContext {
                 .values()
                 .map(|b| b.ue_ip)
                 .collect();
+        // The addresses go back into their pools before the records hold them.
+        let mut n_addrs = 0usize;
+        let mut outside = Vec::new();
+        for addr in &ipv4_allocations {
+            let used = || {
+                bound.contains(&addr.octets())
+                    || pending_n4.iter().any(|p| p.address == Some(*addr))
+            };
+            if self.ipv4_pool.reserve(*addr) {
+                n_addrs += 1;
+            } else if used() && self.ipv4_pool.keep_outside(*addr) {
+                outside.push(*addr);
+            }
+        }
+        if let (Some(first), Some(last)) = (outside.first(), outside.last()) {
+            log::warn!(
+                "{} restored session(s) have an address outside the configured subnets \
+                 ({first} to {last}); each keeps it until it ends",
+                outside.len()
+            );
+        }
         if self.is_global {
             let in_use = |a: Ipv4Addr| bound.contains(&a.octets());
             crate::n4_release::restore(pending_n4, &self.ipv4_pool, in_use);
@@ -6522,6 +6536,47 @@ mod tests {
         };
         assert!(written);
         assert!(!ctx.cp_n4_seids.is_poisoned());
+    }
+
+    /// #2669: a restart with other subnets. A session keeps its address, in a pool or not,
+    /// and the snapshot has it again; an address no session has is not kept.
+    #[test]
+    fn a_session_keeps_its_address_when_the_subnets_change_2669() {
+        let path = temp_state_path("subnets");
+        let lost: Ipv4Addr;
+        let addr = {
+            let ctx = ctx_with_state(&path);
+            let addr = ctx.ipv4_pool.allocate().unwrap();
+            lost = ctx.ipv4_pool.allocate().unwrap();
+            ctx.policy_bindings.write().unwrap().insert(
+                "ref-1".to_string(),
+                binding(
+                    "imsi-001010000026690",
+                    5,
+                    addr.octets(),
+                    crate::gsm_sm::GsmState::Operational,
+                ),
+            );
+            ctx.persist();
+            addr
+        };
+        for _ in 0..2 {
+            let entries = serde_yaml::from_str::<Vec<crate::address_pools::SessionYaml>>(
+                "[{subnet: 10.60.0.0/16}]",
+            );
+            let mut ctx = SmfContext::new();
+            ctx.init(100, 200, 400);
+            let entries = crate::address_pools::parse(&entries.unwrap()).unwrap();
+            ctx.ipv4_pool = Ipv4Pools::new(&entries);
+            ctx.set_state_file(path.clone()).unwrap();
+            assert_eq!(ctx.ipv4_pool.active_count(), 1);
+            let held = ctx.ipv4_pool.allocated_addrs();
+            assert!(held.contains(&addr) && !held.contains(&lost));
+            assert_eq!(ctx.ipv4_pool.allocate(), Some("10.60.0.2".parse().unwrap()));
+            assert!(ctx.ipv4_pool.release("10.60.0.2".parse().unwrap()));
+            ctx.persist();
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The whole point of #191: a session created before a restart, and the

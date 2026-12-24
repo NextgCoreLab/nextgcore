@@ -127,7 +127,7 @@ Every refused datagram increments `smf_pfcp_unauthorized_messages_total`. This i
 | `PCF_URI` / `NSACF_URI` | unset | PCF / NSACF endpoint, tried before NRF discovery. With no NSACF configured or discoverable, slice admission control is skipped. |
 | `SMF_METRICS_PORT` | `9090` | Prometheus endpoint port: the shared families, the PDU session establishment counters (#1368) and the SMF gauges; see the Observability chapter. |
 | `NEXTGCORE_METRICS_BIND` | `127.0.0.1` | Host the unauthenticated `/metrics` listener binds to (#837). The compose files and manifests set `0.0.0.0` inside the private container/pod network. |
-| `SMF_UDM` | off | `1`/`true` turns on the UDM interaction of TS 23.502 §4.3.2.2.1 step 4 (UECM registration, SM-data subscription, #79). Off by default because the E2E harness has no conformant UDM. With it on, the `sm-data` entry used is the one for the session's own S-NSSAI, its SD compared in either case (TS 29.571 §5.4.4.2; FFFFFF is no SD). When the UDM answers only with entries for other slices, the create is refused 403 `SNSSAI_DENIED` with 5GSM cause #70 (#1878). Before #1878 it took the first entry, so the session got another slice's AMBR and 5QI. Since #2731 a session needs a subscription: without one for the DNN or `*` the create is refused 403 `DNN_DENIED` (#27), for a subscriber the UDM does not know `SUBSCRIPTION_DENIED` (#33), without an IPv4 session type `PDUTYPE_DENIED` (#28 or #51), without the SSC mode `SSC_DENIED` (#68), and with a UDM that cannot be reached or read 500 `SYSTEM_FAILURE` (#38). Emergency sessions are not checked. |
+| `SMF_UDM` | off | `1`/`true` turns on the UDM interaction of TS 23.502 §4.3.2.2.1 step 4 (UECM registration, SM-data subscription, #79). Off by default because the E2E harness has no conformant UDM. With it on, the `sm-data` entry used is the one for the session's own S-NSSAI, its SD compared in either case (TS 29.571 §5.4.4.2; FFFFFF is no SD). When the UDM answers only with entries for other slices, the create is refused 403 `SNSSAI_DENIED` with 5GSM cause #70 (#1878). Before #1878 it took the first entry, so the session got another slice's AMBR and 5QI. Since #2731 a session needs a subscription: without one for the DNN or `*` the create is refused 403 `DNN_DENIED` (#27), for a subscriber the UDM does not know `SUBSCRIPTION_DENIED` (#33), without an IPv4 session type `PDUTYPE_DENIED` (#28 or #51), without the SSC mode `SSC_DENIED` (#68), and with a UDM that cannot be reached or read 500 `SYSTEM_FAILURE` (#38). A subscriber the operator bars (`odbPacketServices`, #2973) is refused 403 `SUBSCRIPTION_DENIED` with #8, and a bar set later releases the sessions with #8; `ROAMER_ACCESS_VPLMN_AP` does so only in a network that is not the subscriber's own, and `ROAMER_ACCESS_HPLMN_AP` has no effect, as this SMF has no home-routed sessions. Emergency sessions are not checked. |
 | `SMF_EPS_INTERWORKING` | off | `1`/`true` makes an establishing PDU session request an EPS Bearer Identity from the AMF and send Mapped EPS bearer contexts to the UE, so the session can later move to the EPC (#117). |
 | `SMF_IWK_SNSSAI` | SST `1` | S-NSSAI (`sst` or `sst:sd`, SD six hex digits) the PGW-C+SMF assigns to a PDN connection that can move to 5GS (#475). |
 | `SMF_PGW_FQDN` | unset | PGW-C+SMF FQDN registered with the UDM; blank is treated as unset. |
@@ -361,15 +361,43 @@ The SMF offers `suppFeat` `"100"` on the SM policy create: PCSCF-Restoration-Enh
 
 The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 also allows a PDU Session Modification that hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 limits that to a UE the SMF gave P-CSCF addresses at establishment, and this SMF puts none in the ePCO, so the release is the only option open to it. A retried copy of the notify starts no second release.
 
+## UE address pools (`smf.session`)
+
+Each entry of the list is one IPv4 subnet the SMF gives UE addresses from (#2669). With no IPv4 entry there is one pool, 10.45.0.0/16, for every session.
+
+| Key | Meaning |
+|-----|---------|
+| `subnet` | Address and prefix length, /8 to /29. An IPv6 subnet is checked but not used: the SMF gives out IPv4 addresses only. |
+| `gateway` | An address of the subnet that no UE gets. Default: the first one. The network and broadcast addresses are not given out either. |
+| `dnn` | The pool is for sessions of this DNN only. |
+| `s_nssai` | The pool is for sessions of this slice only: `sst`, and `sd` as six hex digits. Without `sd` it is for every SD of the SST. |
+| `dev` | The UPF's TUN device; accepted and not used. |
+
+```yaml
+smf:
+  session:
+    - subnet: 10.45.0.0/16
+    - subnet: 10.46.0.0/16
+      dnn: ims
+    - subnet: 10.47.0.0/24
+      dnn: internet
+      s_nssai: { sst: 1, sd: "00000a" }
+```
+
+- A session takes its address from the entries that name it most closely: DNN and slice, then the DNN, then the slice, then neither. Two entries that name the same are used in the order of the file. A pool that is exhausted is not replaced by a more general one: the create is refused with 5GSM cause #26.
+- When no entry is for the session, the create is refused 403 `DNN_NOT_SUPPORTED` with 5GSM cause #27. On S5/S8, where no slice is known, the cause is "Missing or unknown APN".
+- A subnet that cannot be read, a gateway outside its subnet, an unknown key and two subnets that overlap stop the start with an error that names the entry.
+- The UPF needs the same subnets: its TUN address, routes and NAT (see [UPF](./upf.md)).
+- After a change of the subnets, a session restored from the state file keeps its address until it ends, also when that is in no pool any more. The log has their number at the start.
+
 ## Parsed-but-inert YAML sections
 
-The example file follows an Open5GS-style layout, but the typed deserializer reads only `smf.sbi`, `smf.gtpc`, `smf.dns` and `smf.mtu` (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:
+The example file follows an Open5GS-style layout, but the typed deserializer reads only some of it (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:
 
 - `logger` — logging is controlled by `env_logger` (`RUST_LOG`, default `info`), not this section.
 - `global.max.peer` — not read.
 - `smf.pfcp` — PFCP addressing comes from the `SMF_PFCP_*` / `UPF_PFCP_*` environment variables.
 - `smf.gtpu`, `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).
-- `smf.session` (UE IP subnets/gateways) — not deserialized.
 - `smf.tls` — not read. The file comment says `TLS_ENABLED`/`SBI_SCHEME` enable TLS, but no code reads those variables; the SMF's SBI security follows `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)).
 
 ## Limits (#3258)
