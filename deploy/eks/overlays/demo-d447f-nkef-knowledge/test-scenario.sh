@@ -101,7 +101,7 @@ fi
 mkdir "${work}/bin"
 cat >"${work}/bin/kubectl" <<'PY'
 #!/usr/bin/env python3
-import json, os, re, sys, time
+import json, os, re, signal, sys, time
 a, fake = sys.argv[1:], os.environ["FAKE"]
 line = " ".join(a)
 with open(os.path.join(fake, "calls.log"), "a") as f:
@@ -112,7 +112,21 @@ def show(name):
 assert a[:2] == ["-n", "nextg-demo"], a
 a = a[2:]
 side = "east" if "gnb-east" in line else "west"
-if a[:2] == ["get", "configmap"]:
+if a[:3] == ["get", "networkpolicy", "bsf-no-egress"]:
+    if os.path.exists(os.path.join(fake, "no-read")):
+        sys.exit("forbidden")
+    if os.path.exists(os.path.join(fake, "policy")):
+        print("networkpolicy.networking.k8s.io/bsf-no-egress")
+elif a[:3] == ["delete", "networkpolicy", "bsf-no-egress"]:
+    once = os.path.join(fake, "slow-delete")
+    if os.path.exists(once):
+        os.remove(once)
+        sys.exit("timed out")
+    if os.path.exists(os.path.join(fake, "no-delete")):
+        sys.exit("forbidden")
+    if os.path.exists(os.path.join(fake, "policy")):
+        os.remove(os.path.join(fake, "policy"))
+elif a[:2] == ["get", "configmap"]:
     print(json.dumps({"metadata": {"name": "nextgsim-configs", "uid": "1"},
                       "data": {"ue.yaml": "sim_movement:\n  start_after_secs: 86400\n"}}))
 elif a[0] == "replace":
@@ -186,6 +200,11 @@ elif a[0] == "exec":
         show(name or "none")
 elif a[0] == "apply":
     open(os.path.join(fake, "policy"), "w").close()
+    sent = os.path.join(fake, "signal")
+    if os.path.exists(sent):
+        os.kill(os.getppid(), getattr(signal, open(sent).read().strip()))
+    if os.path.exists(os.path.join(fake, "apply-fails")):
+        sys.exit("timed out")
 elif a[0] not in ("scale", "wait", "rollout"):
     sys.exit(f"stand-in kubectl: {line}")
 PY
@@ -255,7 +274,7 @@ is "main: the UE starts after both gNBs" "$(grep -nE 'replicas=1|rollout status 
   | sed -E 's/.*(replicas=1|gnb-east).*/\1/' | tr '\n' ' ')" "gnb-east replicas=1 "
 is "main: kubectl's exit line is not a reply" "$(grep -c 'command terminated' "${work}/off/d447f/refused.txt" || true)" 0
 is "main: off asks for five refusals"   "$(grep -c 'is not active' "${work}/off/d447f/refused.txt")" 5
-! grep -qE 'port-forward|expose|delete (ns|namespace)' "${work}"/*.fake/calls.log && ok "main: opens no port, deletes no namespace" \
+! grep -qE 'port-forward|expose|delete (ns|namespace) ' "${work}"/*.fake/calls.log && ok "main: opens no port, deletes no namespace" \
   || not_ok "main: opens a port or deletes a namespace"
 if [[ -z "${D447F_TEST_RUN:-}" ]]; then
   export FAIL="budget metered"
@@ -265,6 +284,39 @@ if [[ -z "${D447F_TEST_RUN:-}" ]]; then
   export FAIL=""
   play none on revert-budget && not_ok "main: a revert nobody noticed passes" || ok "main: a revert nobody noticed fails"
 fi
+# The network policy goes on every exit. A file in the stand-in's directory, made
+# before the run, says what goes wrong.
+wrong() { mkdir -p "${work}/$1.fake"; printf '%s\n' "${3:-}" >"${work}/$1.fake/$2"; }
+gone() { [[ ! -e "${work}/$1.fake/policy" ]] && grep -q 'delete networkpolicy' "${work}/$1.fake/calls.log"; }
+gone on && ok "policy: a run that passes deletes it" || not_ok "policy: left by a run that passes"
+[[ ! -e "${work}/legacy.fake/policy" ]] && ! grep -q 'delete networkpolicy' "${work}/legacy.fake/calls.log" \
+  && ok "policy: a mode without it deletes nothing" || not_ok "policy: legacy"
+for sig in HUP:129 INT:130 TERM:143; do
+  wrong "sig${sig%:*}" signal "SIG${sig%:*}"
+  rc=0; play "sig${sig%:*}" on "" || rc=$?
+  { gone "sig${sig%:*}" && [[ "${rc}" == "${sig#*:}" ]] && ! grep -q 'nkef-retrieve' "${work}/sig${sig%:*}.fake/calls.log"; } \
+    && ok "policy: SIG${sig%:*} right after the apply deletes it" || not_ok "policy: SIG${sig%:*}: rc ${rc}"
+done
+wrong cut apply-fails
+play cut on "" && not_ok "policy: a failed apply passes" || { gone cut && ok "policy: an apply that failed half-way is cleaned up"; } \
+  || not_ok "policy: a failed apply leaves it"
+wrong slow slow-delete
+play slow on "" && gone slow && ok "policy: a delete that fails once is tried again" || not_ok "policy: a slow delete"
+wrong kept no-delete
+play kept on "" && not_ok "policy: a failed delete passes" || ok "policy: a failed delete fails a run that scores 0"
+{ grep -q '\[d447f\] PASS' "${work}/kept.out" && grep -q 'FAIL: NetworkPolicy bsf-no-egress is still in nextg-demo' "${work}/kept.out"; } \
+  && ok "policy: a failed delete names it" || not_ok "policy: a failed delete: $(tail -3 "${work}/kept.out")"
+for mode in on legacy off; do
+  wrong "left-${mode}" policy
+  play "left-${mode}" "${mode}" "" && not_ok "policy: a leftover passes in ${mode}" || true
+  { [[ -e "${work}/left-${mode}.fake/policy" ]] && grep -q 'of an earlier run is still in nextg-demo' "${work}/left-${mode}.out" \
+    && [[ "$(wc -l <"${work}/left-${mode}.fake/calls.log" | tr -d ' ')" == 1 ]]; } \
+    && ok "policy: one left behind ends mode ${mode} at once, untouched" || not_ok "policy: a leftover in ${mode}"
+done
+wrong unread no-read
+play unread on "" && not_ok "policy: an unreadable one passes" || true
+grep -q 'cannot read whether NetworkPolicy bsf-no-egress' "${work}/unread.out" \
+  && ok "policy: one that cannot be read ends the run" || not_ok "policy: unreadable"
 play badmode baseline "" && not_ok "main: an unknown mode passes" || ok "main: an unknown mode is refused"
 play badvar on revert-meter && not_ok "main: an unknown variant passes" || ok "main: an unknown variant is refused"
 play badpair legacy revert-budget && not_ok "main: a revert in legacy passes" || ok "main: a revert runs with mode on only"

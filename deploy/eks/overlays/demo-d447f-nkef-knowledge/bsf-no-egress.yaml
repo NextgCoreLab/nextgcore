@@ -1,8 +1,9 @@
 # Applied by scenario.sh mid-run (not a kustomize resource): denies all egress
 # from the BSF pod, so bsfd stops heartbeating to the NRF without the
 # NFDeregister that a graceful stop sends. Whether the cluster's network plugin
-# enforces it is probed from the BSF pod, before and after. It lives only in the
-# run's temporary namespace and opens nothing.
+# enforces it is probed from the BSF pod, before and after. scenario.sh deletes it
+# on every exit: the namespace may outlive the run (an OpenShift project does),
+# and no teardown knows this object. It opens nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -14,8 +14,8 @@
 #   2. gnb-west answers one nkef-query, which reads the AMF's location;
 #   3. two ping bursts, both before the walk starts;
 #   4. the UE walks from x 35 to x 85 and is handed over to gnb-east;
-#   5. the BSF loses its egress (bsf-no-egress.yaml), so that the NRF suspends
-#      it. Whether the policy is enforced is probed from the BSF's pod;
+#   5. the BSF loses its egress (bsf-no-egress.yaml, deleted on every exit), so
+#      that the NRF suspends it. Whether the policy is enforced is probed from the BSF's pod;
 #   6. agent-a and agent-b read the sources, each query written to queries.tsv
 #      before it is sent and never sent again;
 #   7. the state is read, and scored.
@@ -110,6 +110,37 @@ d447f_bsf_id() {
   grep -E 'nfType=BSF( |$)' "$1" 2>/dev/null | head -1 | grep -oE 'nfInstanceId=[0-9a-f-]+' | head -1 | cut -d= -f2
 }
 
+# The policy of bsf-no-egress.yaml. The project of an OpenShift deploy outlives
+# the run, and its teardown knows only the deploy's objects, so the scenario
+# deletes the policy itself.
+D447F_POLICY="bsf-no-egress"
+# d447f_no_policy: fails, and says why, if the policy is there or cannot be read.
+d447f_no_policy() {
+  local found
+  found="$(kubectl -n "${NAMESPACE}" get networkpolicy "${D447F_POLICY}" --ignore-not-found -o name)" \
+    || { echo "cannot read whether NetworkPolicy ${D447F_POLICY} is in ${NAMESPACE}"; return 1; }
+  [[ -z "${found}" ]] || {
+    echo "NetworkPolicy ${D447F_POLICY} of an earlier run is still in ${NAMESPACE}, so the BSF has no egress; delete it first"
+    return 1
+  }
+}
+# d447f_drop_policy: the EXIT trap. Exits with the run's status, or 1 if that was
+# 0 and the policy could not be deleted. A second signal does not stop it.
+# shellcheck disable=SC2329  # reached through the trap
+d447f_drop_policy() {
+  local rc=$? try
+  trap - EXIT
+  trap '' INT TERM HUP
+  for try in 1 2 3; do
+    kubectl -n "${NAMESPACE}" delete networkpolicy "${D447F_POLICY}" --ignore-not-found --timeout=60s && exit "${rc}"
+    echo "[d447f] NetworkPolicy ${D447F_POLICY} was not deleted (attempt ${try} of 3)"
+    sleep 2
+  done
+  echo "[d447f] FAIL: NetworkPolicy ${D447F_POLICY} is still in ${NAMESPACE}: the BSF of every later deploy there has no egress until it is deleted"
+  [[ "${rc}" -ne 0 ]] || rc=1
+  exit "${rc}"
+}
+
 d447f_main() {
   set -uo pipefail
   : "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
@@ -123,6 +154,7 @@ d447f_main() {
   expected="$(d447f_expected "${VARIANT}")" || die "unknown variant ${VARIANT}"
   [[ -z "${VARIANT}" || "${DEMO_MODE}" == on ]] || die "variant ${VARIANT} runs with mode on"
   why="$(d447f_scorer_ok "${D447F_SCORE}")" || die "${why}"
+  why="$(d447f_no_policy)" || die "${why}"
 
   # wait_for SECS CMD...: until CMD holds.
   wait_for() {
@@ -207,6 +239,9 @@ print(int(datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc
     hb="$(grep -oE '"heartBeatTimer" *: *[0-9]+' "${D}/nrf-bsf.json" | grep -oE '[0-9]+$')"
     [[ -n "${hb}" ]] || die "the NRF names no heartBeatTimer for the BSF ${bsf}"
     before="$(bsf_reaches_nrf)"
+    # Before the apply: one that is cut short may still have created it.
+    trap d447f_drop_policy EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     "${K[@]}" apply -f "${D447F_HERE}/bsf-no-egress.yaml" >/dev/null || die "cannot apply NetworkPolicy bsf-no-egress"
     # The NRF suspends within 2 heartbeats, NKEF polls every 5 s.
     wait_for $((2 * hb + 35)) nf_changes 2 || say "the history of the BSF has no expiry"
