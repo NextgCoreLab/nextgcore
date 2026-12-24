@@ -54,6 +54,10 @@ pub enum GlobalMetric {
     NgResetUeIdled,
     /// UE-associated NGAP messages refused for a UE the sender does not serve (#739)
     UeAssociatedRefused,
+    /// Records of unauthenticated UEs dropped to make room for a new one
+    UnauthenticatedUeDropped,
+    /// Records of unauthenticated emergency UEs dropped to make room for a new one
+    UnauthenticatedEmergencyUeDropped,
 }
 
 impl GlobalMetric {
@@ -79,6 +83,8 @@ impl GlobalMetric {
             Self::MmConfUpdateSucc => "fivegs_amffunction_mm_confupdatesucc",
             Self::NgResetUeIdled => "amf_ng_reset_ue_idled",
             Self::UeAssociatedRefused => "amf_ngap_ue_associated_refused",
+            Self::UnauthenticatedUeDropped => "amf_unauthenticated_ue_dropped",
+            Self::UnauthenticatedEmergencyUeDropped => "amf_unauthenticated_emergency_ue_dropped",
         }
     }
 
@@ -118,6 +124,14 @@ impl GlobalMetric {
             Self::UeAssociatedRefused => {
                 "Number of UE-associated NGAP messages dropped with an Error Indication because \
                  the sending association does not serve the UE they name (TS 38.413 §10.6)"
+            }
+            Self::UnauthenticatedUeDropped => {
+                "Number of UEs released before they authenticated, because the limit on such UEs \
+                 was reached"
+            }
+            Self::UnauthenticatedEmergencyUeDropped => {
+                "Number of UEs registered for emergency services unauthenticated and released \
+                 without a PDU session, because the limit on such UEs was reached"
             }
         }
     }
@@ -262,6 +276,8 @@ impl AmfMetrics {
             GlobalMetric::MmConfUpdateSucc,
             GlobalMetric::NgResetUeIdled,
             GlobalMetric::UeAssociatedRefused,
+            GlobalMetric::UnauthenticatedUeDropped,
+            GlobalMetric::UnauthenticatedEmergencyUeDropped,
         ] {
             global_counters.insert(metric, AtomicU64::new(0));
         }
@@ -743,10 +759,27 @@ static GNB_ASSOCIATIONS: AtomicUsize = AtomicUsize::new(0);
 static GNB_SETUP: AtomicUsize = AtomicUsize::new(0);
 
 static REFUSED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static DROPPED_INITS: AtomicU64 = AtomicU64::new(0);
+static OUT_OF_ROOM: AtomicU64 = AtomicU64::new(0);
 
-/// Publish how many SCTP handshakes the association limit has refused so far (#2674).
-pub fn set_refused_handshakes(n: u64) {
-    REFUSED_HANDSHAKES.store(n, Ordering::Relaxed);
+/// Publish what the limits of the SCTP server have turned away so far (#2674).
+pub fn set_sctp_refusals(n: nextgcore_sctp::Refusals) {
+    REFUSED_HANDSHAKES.store(n.handshakes, Ordering::Relaxed);
+    DROPPED_INITS.store(n.inits, Ordering::Relaxed);
+    OUT_OF_ROOM.store(n.out_of_room, Ordering::Relaxed);
+}
+
+static NG_SETUP_NONE: AtomicU64 = AtomicU64::new(0);
+static NG_SETUP_REFUSED: AtomicU64 = AtomicU64::new(0);
+static NG_SETUP_ADDITIONAL: AtomicU64 = AtomicU64::new(0);
+
+/// Count associations ended because NG Setup did not succeed in time (#3141): `none` whose
+/// peer never sent an NG SETUP REQUEST, `refused` whose requests got NG SETUP FAILURE,
+/// `additional` that a gNB opened with a RAN CONFIGURATION UPDATE instead (#2689).
+pub fn count_ng_setup_timeouts(none: u64, refused: u64, additional: u64) {
+    NG_SETUP_NONE.fetch_add(none, Ordering::Relaxed);
+    NG_SETUP_REFUSED.fetch_add(refused, Ordering::Relaxed);
+    NG_SETUP_ADDITIONAL.fetch_add(additional, Ordering::Relaxed);
 }
 
 /// Publish the gNB census: NG associations, and those whose NG Setup succeeded.
@@ -942,8 +975,40 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "SCTP handshakes refused because amf.ngap.sctp.max_associations is reached",
         REFUSED_HANDSHAKES.load(Ordering::Relaxed) as i64,
     );
+    write_metric(
+        out,
+        "amf_sctp_inits_dropped_total",
+        "counter",
+        "SCTP INITs not answered because their source address sent too many",
+        DROPPED_INITS.load(Ordering::Relaxed) as i64,
+    );
+    write_metric(
+        out,
+        "amf_sctp_associations_out_of_room_total",
+        "counter",
+        "SCTP associations ended because their unread data had no room left and could not be read",
+        OUT_OF_ROOM.load(Ordering::Relaxed) as i64,
+    );
 
-    // Named here, not through `GlobalMetric::name()`: these two are the only
+    write_header(
+        out,
+        "amf_ng_setup_timeouts_total",
+        "counter",
+        "SCTP associations ended because NG Setup did not succeed within amf.ngap.setup_timeout_ms",
+    );
+    for (setup, n) in [
+        ("none", &NG_SETUP_NONE),
+        ("refused", &NG_SETUP_REFUSED),
+        ("additional", &NG_SETUP_ADDITIONAL),
+    ] {
+        let _ = writeln!(
+            out,
+            "amf_ng_setup_timeouts_total{{setup=\"{setup}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
+    }
+
+    // Named here, not through `GlobalMetric::name()`: these four are the only
     // `GlobalMetric` counters anything increments, and the CI series check reads
     // served families from exposition calls (#1334).
     let g = global();
@@ -960,6 +1025,20 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         GlobalMetric::UeAssociatedRefused.description(),
         g.get(GlobalMetric::UeAssociatedRefused),
+    );
+    write_metric(
+        out,
+        "amf_unauthenticated_ue_dropped",
+        "counter",
+        GlobalMetric::UnauthenticatedUeDropped.description(),
+        g.get(GlobalMetric::UnauthenticatedUeDropped),
+    );
+    write_metric(
+        out,
+        "amf_unauthenticated_emergency_ue_dropped",
+        "counter",
+        GlobalMetric::UnauthenticatedEmergencyUeDropped.description(),
+        g.get(GlobalMetric::UnauthenticatedEmergencyUeDropped),
     );
     // #1876: NSAC UE admissions and the DECREASE reconciler.
     crate::nsac::render(out);
@@ -1136,7 +1215,7 @@ mod tests {
         assert_eq!(ngap_procedure_name(200), "unknown");
     }
 
-    /// The two served `GlobalMetric` counters keep the names `GlobalMetric::name()`
+    /// The four served `GlobalMetric` counters keep the names `GlobalMetric::name()`
     /// gives them.
     #[test]
     fn the_served_global_counters_keep_their_names() {
@@ -1147,8 +1226,24 @@ mod tests {
             GlobalMetric::UeAssociatedRefused.name(),
             "amf_ngap_ue_associated_refused"
         );
+        assert_eq!(
+            GlobalMetric::UnauthenticatedUeDropped.name(),
+            "amf_unauthenticated_ue_dropped"
+        );
+        assert_eq!(
+            GlobalMetric::UnauthenticatedEmergencyUeDropped.name(),
+            "amf_unauthenticated_emergency_ue_dropped"
+        );
         let mut out = String::new();
         render_amf_families(&mut out, &AmfCensus::default());
+        assert!(nextgcore_metrics::nf::has_series(
+            &out,
+            "amf_unauthenticated_ue_dropped"
+        ));
+        assert!(nextgcore_metrics::nf::has_series(
+            &out,
+            "amf_unauthenticated_emergency_ue_dropped"
+        ));
         assert!(nextgcore_metrics::nf::has_series(
             &out,
             "amf_ng_reset_ue_idled"

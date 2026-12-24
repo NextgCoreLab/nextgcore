@@ -77,6 +77,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and SBc). The next peer is refused with an ABORT, "Out of Resource". amfd reads another limit from
   `amf.ngap.sctp.max_associations` and counts the refusals in `amf_sctp_handshakes_refused_total`.
   At the limit an association that has left 2 probes in a row unanswered ends for a new peer.
+- **amfd ends an SCTP association without a successful NG Setup after 30 s** (#3141). The new
+  `amf.ngap.setup_timeout_ms` changes the time. An additional association of a gNB, which amfd did
+  not use (#2689), ends too, with its own log text and the label `setup="additional"`.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -119,6 +122,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   instance ID and the `ueId`s of its EECs. An EEC registration, PUT or PATCH with a `ueId` that the
   list does not cover is answered 403, and without a list that is every one with a `ueId`. Without
   a `ueId` nothing changes. Under `dev` without a list nothing changes but a start-up warning.
+- **nefd needs `nef.af_policy`, the list of what each AF may monitor** (TS 33.501 §12.4). Under the
+  `production` SBI profile set it before upgrading: per AF its verified identity, the `scsAsId`s, the
+  event types, and the subscribers (external identifier domains, external identifiers, MSISDNs, or
+  `allow_supi`). A monitoring request that the list does not cover is answered 403, and without a
+  list that is every request. Restored subscriptions that it does not cover are removed at start-up
+  and the AF is told. Under `dev` without a list nothing changes but a start-up warning.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
@@ -135,6 +144,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **pcfd answers app sessions with the `AppSessionContext` of TS 29.514, and reports allocated
+  resources only when the SMF does** (#2845, #2846). `appSessionId`, `notifUri` and `suppFeat` are no
+  longer at the top level of a create, PATCH or GET answer: the id is in the create's `Location`, the
+  rest in `ascReqData` and `ascRespData`. `SUCCESSFUL_RESOURCES_ALLOCATION` used to be sent, under
+  another name, as soon as pcfd had made a rule. It now needs an SMF that reports `SUCC_RES_ALLO`,
+  which smfd does not yet (#3155), so no AF gets it until then.
 - **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
   the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
   connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
@@ -442,6 +457,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
+  a SHUTDOWN after `amf.ngap.setup_timeout_ms` and counts it in `amf_ng_setup_timeouts_total`.
+  For a gNB whose NG Setup was refused the log names its address and the last cause.
 - **The default SCTP backend keeps nothing for an INIT** (#2674). An association began with the INIT
   and stayed if the peer went no further. Now its state travels in the State Cookie, signed and valid
   for 60 s, and the COOKIE ECHO sets the association up (RFC 9260 section 5.1.3). An INIT no longer
@@ -451,6 +469,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
   FORWARD TSN moves the cumulative TSN in one step.
+- **The default SCTP backend limits what it stores of received data**, in amfd (N2) and in mmed (S1
+  and SBc). An association stores twice its receive buffer (512 KiB in amfd) at most, bookkeeping
+  included, and the advertised window follows that. If the store is full and nothing in it can be
+  read, the association ends with an ABORT and is counted in
+  `amf_sctp_associations_out_of_room_total`. DATA without user data ends it too, and DATA on a
+  stream that was not negotiated is answered with an ERROR (RFC 9260 sections 6.2 and 6.5). A peer
+  has one stream reset outstanding at a time (RFC 6525 section 5.1.1). INITs from one address are
+  answered up to 64 per second; `amf_sctp_inits_dropped_total` counts the others.
+- **The default SCTP backend sends data again that its peer took back.** It threw a chunk away when
+  a gap block acknowledged it, though the peer may drop it until the cumulative TSN covers it (RFC
+  9260 section 6.2).
 - **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
@@ -504,6 +533,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **pcfd changes an AF app session as TS 29.514 says** (#2842). A PATCH is merged into the service
+  information pcfd holds; before, a PATCH of one rate made the PCC rule again from that rate alone,
+  without its flows. `null` and `fStatus: REMOVED` remove. An app session restored from an older state
+  file holds no such information: a PATCH of a part of a media component is refused 400
+  `INVALID_SERVICE_INFORMATION` and changes nothing; the whole component is applied.
+- **pcfd no longer loses a change made at the same time as another** (#2847). Two AFs on one PDU session,
+  or an AMF's Update during a re-evaluation, could each write back an old copy.
+- **A retried policy notification of pcfd no longer undoes a later one** (#2854). pcfd sends the SMF one
+  UpdateNotify of an SM policy at a time, builds each attempt from the state at that moment, and names a
+  removed rule until the SMF has taken the removal, repeating it for about 35 minutes at most. It
+  waits 15 s for the SMF's answer, not 3 s; an AF's request does not wait for it.
+- **pcfd's allocation events have the names of TS 29.514 and say what the SMF reported** (#2844, #2845):
+  `SUCCESSFUL_RESOURCES_ALLOCATION` and `FAILED_RESOURCES_ALLOCATION`, the latter with
+  `failedResourcAllocReports`. See the upgrade note.
 - **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
   client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
   an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
@@ -525,24 +568,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
   received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
   another EEC's; the query values are encoded.
-- **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
-  start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
-  from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
-- **bsfd no longer drops the binding of a live PDU session after an hour** (#3009). A PDU session
-  binding without an `expiry` was removed 3600 s after its registration, and an AF then no longer found
-  the PCF. It now stays until its PCF removes it. For bindings a PCF lost, the BSF asks the PCF at its
-  `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
-  moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
-  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
-- **bsfd takes 100,000 bindings of each kind** (#3011), no longer 1024 PDU session bindings and any
-  number of UE and MBS bindings. `bsf.limits` sets each limit, and `--max-sess` still sets the first.
-  A full table is answered 500 `INSUFFICIENT_RESOURCES`, not 400, and the new gauge
-  `bsf_pcf_bindings_limit` shows the limits.
-- **bsfd refuses a discovery with a malformed UE address** (#3161): 400
-  `MANDATORY_QUERY_PARAM_INCORRECT` for `ipv4Addr`, `ipv6Prefix` and `macAddr48`. The first two were
-  answered 204, and a malformed `macAddr48` could return the binding of another UE.
-- **A bsfd lookup no longer reads every binding** (#3011). Discovery of PDU session, UE and MBS session
-  bindings and the check for an existing one use an index.
+- **udrd opens a MongoDB that was not up when it started** (#2964). It tried once and then answered
+  every read of subscriber data 500 until it was restarted. It now tries until MongoDB answers, and
+  registers with the NRF only then. Until then it answers every request 503, and is alive but not
+  ready (`GET /ready` is 503, which the Kubernetes readiness probe asks on the metrics port). A
+  `db_uri` that is not a MongoDB URI fails startup, so correct one that is there without effect, or
+  remove it. A UDR with neither `db_uri` nor `DB_URI` serves and registers as before.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
@@ -555,6 +586,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   handed back unless its subscriber authenticates.
 - **amfd processes a DEREGISTRATION ACCEPT only as the answer to its own DEREGISTRATION REQUEST**
   (TS 24.501 §5.5.2.3). Any other one is logged and discarded.
+- **amfd keeps a UE's record after its NG connection ends only if the UE is registered.** One rule
+  now covers the UE Context Release Complete, a release without one, NG Reset and the loss of the
+  association. A UE whose REGISTRATION ACCEPT is unanswered counts as registered (TS 24.501
+  §5.5.1.2.8 a)), under the mobile reachable timer. A REGISTRATION REJECT that ends the procedure
+  releases the connection. At most `AMF_MAX_UNAUTHENTICATED_UES` (default 4096) UEs that have not
+  authenticated are held: the oldest makes room, counted by `amf_unauthenticated_ue_dropped`.
+  Unauthenticated emergency registrations have a limit of their own,
+  `AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES`; one with a PDU session is never dropped.
+- **amfd undoes a registration that does not complete.** The UDM registration, the SDM subscription,
+  the policy associations, the NSACF admissions and the SMF sessions made for it are ended when the
+  UE's record is dropped.
+- **amfd names the GUAMI it registered with when it ends a UDM registration** (`guami`, mandatory in
+  TS 29.503 §6.2.6.2.7). An answer 403 `INVALID_GUAMI` means another AMF serves the subscriber, so
+  there is nothing to end.
+- **amfd accepts an emergency REGISTRATION REQUEST on an NG connection that has no NAS context**, as
+  it does an initial one, for example after a SERVICE REJECT.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2
@@ -574,6 +621,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
   now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
   `Retry-After`, no longer 400, for ML model provision subscriptions too.
+- **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
+  start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
+  from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
+- **bsfd no longer drops the binding of a live PDU session after an hour** (#3009). A PDU session
+  binding without an `expiry` was removed 3600 s after its registration, and an AF then no longer found
+  the PCF. It now stays until its PCF removes it. For bindings a PCF lost, the BSF asks the PCF at its
+  `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
+  moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
+  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
+- **bsfd takes 100,000 bindings of each kind** (#3011), no longer 1024 PDU session bindings and any
+  number of UE and MBS bindings. `bsf.limits` sets each limit, and `--max-sess` still sets the first.
+  A full table is answered 500 `INSUFFICIENT_RESOURCES`, not 400, and the new gauge
+  `bsf_pcf_bindings_limit` shows the limits.
+- **bsfd refuses a discovery with a malformed UE address** (#3161): 400
+  `MANDATORY_QUERY_PARAM_INCORRECT` for `ipv4Addr`, `ipv6Prefix` and `macAddr48`. The first two were
+  answered 204, and a malformed `macAddr48` could return the binding of another UE.
+- **A bsfd lookup no longer reads every binding** (#3011). Discovery of PDU session, UE and MBS session
+  bindings and the check for an existing one use an index.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.

@@ -18,11 +18,14 @@
 //! about 30 s for its read, and the test client gives up on it with no answer.
 
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nextgcore_dbi::mongodb::bson::doc;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
-use nextgcore_sbi::test_support::NfSpawn;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+use nextgcore_sbi::test_support::{bound_listener, down_port, NfSpawn};
 
 const DOCKER_REQUIRED_ENV: &str = "NEXTGCORE_DOCKER_REQUIRED";
 const PID_LABEL: &str = "nextgcore-test-udrd-1462-pid";
@@ -49,6 +52,10 @@ impl Drop for Mongo {
 impl Mongo {
     /// `None` when docker is unavailable and not required.
     fn start() -> Option<Mongo> {
+        Self::docker_available().then(|| Self::start_on("127.0.0.1::27017"))
+    }
+
+    fn docker_available() -> bool {
         let docker_ok = Command::new("docker")
             .arg("info")
             .stdout(Stdio::null())
@@ -62,8 +69,12 @@ impl Mongo {
                 "{DOCKER_REQUIRED_ENV} is set but docker is not available"
             );
             eprintln!("skipped: docker is not available (set {DOCKER_REQUIRED_ENV} to require it)");
-            return None;
         }
+        docker_ok
+    }
+
+    /// `publish`: docker's `-p`.
+    fn start_on(publish: &str) -> Mongo {
         Self::sweep_orphans();
         let label = format!("{PID_LABEL}={}", std::process::id());
         let out = docker(&[
@@ -73,7 +84,7 @@ impl Mongo {
             "--label",
             &label,
             "-p",
-            "127.0.0.1::27017",
+            publish,
             "mongo:6.0",
         ]);
         assert!(
@@ -90,7 +101,7 @@ impl Mongo {
             .find_map(|l| l.trim().strip_prefix("127.0.0.1:"))
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("a loopback port mapping: {mapping:?}"));
-        Some(mongo)
+        mongo
     }
 
     fn sweep_orphans() {
@@ -244,4 +255,74 @@ async fn a_store_that_goes_down_answers_a_read_in_time() {
         took < Duration::from_secs(3),
         "answered in {took:?}: past the 3 s an SBI consumer here waits"
     );
+}
+
+/// #2964: a store that is down when udrd starts and comes up later is used without a
+/// restart, and only then does udrd register with the NRF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_comes_up_later_is_used_2964() {
+    if !Mongo::docker_available() {
+        return;
+    }
+    let registered = Arc::new(Mutex::new(Vec::new()));
+    let (listener, nrf_addr) = bound_listener().into_parts();
+    let nrf = SbiServer::on_listener(SbiServerConfig::new(nrf_addr), listener);
+    let seen = Arc::clone(&registered);
+    nrf.start(move |req: SbiRequest| {
+        let line = format!("{} {}", req.header.method, req.header.uri);
+        seen.lock().unwrap().push(line);
+        async { SbiResponse::with_status(201) }
+    })
+    .await
+    .expect("the NRF listens");
+
+    let store = down_port();
+    let store_port = store.port();
+    let udrd = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-udrd"), "udrd-2964")
+        .ready_when_logged("SBI HTTP/2 server listening on")
+        .within(Duration::from_secs(60))
+        .spawn_async(|cmd, port, dir| {
+            let config = dir.join("udr.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "db_uri: mongodb://127.0.0.1:{store_port}/nextgcore\nudr:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: {port}\n    client:\n      nrf:\n        - uri: http://{nrf_addr}\n"
+                ),
+            )
+            .unwrap();
+            cmd.arg("-c")
+                .arg(&config)
+                .env("NEXTGCORE_SBI_PROFILE", "dev")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                .env_remove("NEXTGCORE_SBI_ADVERTISE")
+                .env_remove("DB_URI")
+                .env("UDR_METRICS_PORT", "0");
+        })
+        .await;
+    let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port()));
+    let imsi = "001010000002964";
+    let supi = format!("imsi-{imsi}");
+    assert_eq!(get_auth(&sbi, &supi).await.0, 503, "the store is not open");
+    assert_eq!(*registered.lock().unwrap(), Vec::<String>::new());
+
+    drop(store);
+    let mongo = Mongo::start_on(&format!("127.0.0.1:{store_port}:27017"));
+    mongo.provision(doc! {
+        "imsi": imsi,
+        "security": { "k": K, "opc": "e8ed289deba952e4283b54e88e6183ca", "amf": "8000", "sqn": 64_i64 },
+    });
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !udrd.log().contains("UDR ready") {
+        assert!(Instant::now() < deadline, "{}", udrd.log());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (status, k) = get_auth(&sbi, &supi).await;
+    assert_eq!((status, k.as_str()), (200, K), "read without a restart");
+    let registered = registered.lock().unwrap().clone();
+    let first = registered.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        first.starts_with("PUT ") && first.contains("/nf-instances/"),
+        "{registered:?}"
+    );
+    nrf.stop().await.ok();
 }

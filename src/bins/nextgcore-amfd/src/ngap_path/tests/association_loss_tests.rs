@@ -13,16 +13,16 @@ const FAST: FailureDetection = FailureDetection {
     max_retransmissions: 3,
 };
 
-struct Gnb {
+pub(super) struct Gnb {
     socket: tokio::net::UdpSocket,
     endpoint: sp::Endpoint,
-    association: sp::Association,
+    pub(super) association: sp::Association,
     last_sent: Vec<u8>,
     server: SocketAddr,
 }
 
 impl Gnb {
-    async fn start(server: SocketAddr) -> Self {
+    pub(super) async fn start(server: SocketAddr) -> Self {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         Self::start_on(socket, server)
     }
@@ -39,7 +39,7 @@ impl Gnb {
         }
     }
 
-    async fn pump(&mut self) {
+    pub(super) async fn pump(&mut self) {
         let mut buf = vec![0u8; 65536];
         while let Ok((n, from)) = self.socket.try_recv_from(&mut buf) {
             let packet = bytes::Bytes::copy_from_slice(&buf[..n]);
@@ -71,7 +71,7 @@ impl Gnb {
 }
 
 /// One turn of the N2 loop: what [`NgapServer::poll`] does with the transport.
-async fn turn(server: &mut NgapServer) {
+pub(super) async fn turn(server: &mut NgapServer) {
     while let Ok(event) = server.server_event_rx.try_recv() {
         server.handle_server_event(event).await.expect("handled");
     }
@@ -83,7 +83,7 @@ async fn turn(server: &mut NgapServer) {
 
 /// A server whose associations are numbered from `first`: the UE store is shared by the
 /// tests of this process, and an association's end releases every UE stored under its id.
-async fn server_from(first: u64) -> NgapServer {
+pub(super) async fn server_from(first: u64) -> NgapServer {
     let (etx, erx) = mpsc::channel(64);
     std::mem::forget(erx);
     let sctp = NgapSctpConfig {
@@ -283,13 +283,13 @@ async fn a_restarted_gnb_replaces_its_session() {
     server.forget_ue(ue);
 
     assert_eq!(
-        server.transport.refused_handshakes(),
+        server.transport.refusals().handshakes,
         0,
         "a restart is within the limit"
     );
     let mut third = Gnb::start(server.local_addr()).await;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while server.transport.refused_handshakes() == 0 {
+    while server.transport.refusals().handshakes == 0 {
         assert!(Instant::now() < deadline, "refused within 5 s");
         third.pump().await;
         turn(&mut server).await;

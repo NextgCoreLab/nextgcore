@@ -29,6 +29,7 @@
 #                        STAMP on 8620.
 #   sim-configs.yaml     gnb.yaml with qos_monitoring (QMP, #509) and n3_relay.
 #   nrf-cca*.yaml        the NRF's CCA trusted-key directory.
+#   callers.yaml         the two consumers of the `callers` arm, scaled to 0 but there.
 #
 # Images (build-images.sh): every core NF at demo-d443a-edge-budget-<nextgcore
 # sha> (the 6G profile's features; eesd and smfd with demo-d443a-edge-budget),
@@ -49,6 +50,7 @@ resources:
   - eas.yaml
   - ue-eec.yaml
   - nrf-cca.yaml
+  - callers.yaml
 patches:
   - path: core-configs.yaml
   - path: sim-configs.yaml

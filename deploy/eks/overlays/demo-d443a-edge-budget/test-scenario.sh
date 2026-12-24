@@ -24,11 +24,13 @@
 #    kustomization names still builds.
 # 9. test-n3-relay.sh: the gnb pod's N3 relay container against stubs.
 # 10. test-cascade.sh: the cascade arms (nextgsim#474), driver and scorer.
+# 11. callers.py --self-test, and the `callers` arm's steps in scenario.sh.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 t="$(mktemp -d)"; trap 'rm -rf "${t}"' EXIT
 bash -n "${here}/scenario.sh"
 python3 "${here}/analyze.py" --self-test
+python3 "${here}/callers.py" --self-test
 
 # 2. gate()
 # shellcheck source=/dev/null

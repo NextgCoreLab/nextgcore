@@ -887,9 +887,9 @@ async fn smc_bad_mac_discarded_and_registration_request_recovers_through_new_smc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1308,10 +1308,10 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reauthentication_keeps_the_context_unchanged() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1685,10 +1685,10 @@ async fn authenticate_to_rinmr_smc(server: &mut NgapServer, id: u64, ran: u32, l
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1862,10 +1862,10 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2053,8 +2053,9 @@ pub(super) async fn registering_udm_and_pcf() -> (
 
 /// [`registering_udm_and_pcf`] answering 500 to one create: `"sdm"` (the SDM
 /// subscription), `"am"` (the AM policy association) or `"ue"` (the UE policy
-/// association); `""` refuses nothing.
-async fn registering_udm_and_pcf_refusing(
+/// association); `""` refuses nothing. With `"late purge"` it answers a purge after 2 s,
+/// and notes that as `"purged <uri>"`.
+pub(super) async fn registering_udm_and_pcf_refusing(
     refuse: &'static str,
 ) -> (
     nextgcore_sbi::server::SbiServer,
@@ -2100,6 +2101,11 @@ async fn registering_udm_and_pcf_refusing(
                         created("/npcf-ue-policy-control/v1/policies/ue-new".to_string())
                     }
                     ("PUT", _) => SResp::with_status(201),
+                    ("PATCH", _) if refuse == "late purge" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        sink.lock().expect("sink").push(format!("purged {uri}"));
+                        SResp::no_content()
+                    }
                     _ => SResp::no_content(),
                 }
             }
@@ -2293,9 +2299,9 @@ fn whereabouts(server: &NgapServer, id: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mac_failed_initial_message_naming_another_ues_context_leaves_it_alone() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2556,9 +2562,9 @@ async fn the_secure_exchange_ends_with_the_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2628,9 +2634,9 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
 async fn a_provisional_context_ends_with_its_connection_and_is_never_unauthenticated() {
     let _policy = crate::emergency::emergency_policy_test_guard().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     // Held with no AUSF set: "cannot obtain authentication vector".
     let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2772,9 +2778,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
     // taken before CONTEXT_GUARD, as the other sweeping tests take it.
     let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2883,9 +2889,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2958,9 +2964,9 @@ async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -3083,21 +3089,20 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
     }
 }
 
-/// **#2370 review R2 M2 (coordinator scope (a) to (c)).** A replacement that cannot be
-/// made leaves the UE what it had: the old SDM subscription, AM policy association or
-/// UE policy association is ended only once its replacement exists (TS 23.502
-/// §4.16.11.1: the old association is deleted "after the new is created"). Checked
-/// with the old holder A and a selected NF B that refuses one create:
-/// - B refuses the SDM subscription: nothing is deleted at A.
-/// - B refuses the AM policy association: the SDM subscription is replaced (sub-old
-///   ended at A), am-old is not deleted.
+/// #2370: the old SDM subscription, AM policy association or UE policy association is
+/// ended once its replacement exists (TS 23.502 §4.16.11.1: the old association is deleted
+/// "after the new is created"), or with the UE's record when the registration fails.
+/// Checked with the old holder A and a selected NF B that refuses one create:
+/// - B refuses the SDM subscription or the AM policy association: the registration fails
+///   and the UE's record is dropped. All it held is ended, old and new, each once, and the
+///   registration at the UDM is purged. (Which PCF is asked is #2835.)
 /// - B refuses the UE policy association: AM policy and SDM are replaced, and ue-old is
 ///   kept, still recorded at A.
 ///
 /// REVERT-VERIFIED: with the old UE policy association deleted before (or whatever
 /// the outcome of) the create, A sees `DELETE .../ue-old` in the third case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
+async fn a_replacement_that_fails_leaves_nothing_behind() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_old_nf, old_port, old_seen) = registering_udm_and_pcf().await;
     let old_nf = ("127.0.0.1".to_string(), old_port);
@@ -3117,11 +3122,6 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 
         let (id, ran, tmsi) = (23_702_301 + k, 2_372_301 + k as u32, 0x2370_2301 + k as u32);
         seed_secured_ue(&mut server, id, ran, tmsi, (200 + k) as u8, false, true);
-        let supi = server
-            .ue_auth_state
-            .get(id)
-            .and_then(|s| s.amf_ue.supi.clone())
-            .expect("SUPI");
         server.ue_auth_state.with_mut(id, |s| {
             s.policy_association_id = Some("am-old".to_string());
             s.amf_ue.policy_association.id = Some("am-old".to_string());
@@ -3135,33 +3135,66 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 
         let _ = server.complete_registration(ASSOC, id, ran).await;
 
-        let at_old = old_seen.lock().expect("seen").clone();
-        let expected: Vec<String> = match refuse {
-            "sdm" => vec![],
-            "am" => vec![format!(
-                "DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"
-            )],
-            _ => {
-                let mut v = vec![
-                    "DELETE /npcf-am-policy-control/v1/policies/am-old".to_string(),
-                    format!("DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"),
-                ];
-                v.sort();
-                v
-            }
+        let old = "sdm-subscriptions/sub-old";
+        let (am, ue) = (
+            "am-policy-control/v1/policies",
+            "ue-policy-control/v1/policies",
+        );
+        let mut expected: Vec<String> = match refuse {
+            "sdm" => vec![old.into(), format!("{am}/am-old"), format!("{ue}/ue-old")],
+            "am" => vec![
+                old.into(),
+                "sdm-subscriptions/sub-new".into(),
+                format!("{am}/am-old"),
+                format!("{ue}/ue-old"),
+            ],
+            _ => vec![old.into(), format!("{am}/am-old")],
         };
-        let mut at_old_sorted = at_old.clone();
-        at_old_sorted.sort();
-        assert_eq!(at_old_sorted, expected, "refuse={refuse}: {at_old:?}");
+        expected.sort();
+        // (what was deleted, at A only), and the purges at the UDM.
+        let ended = || {
+            let at = |seen: &std::sync::Mutex<Vec<String>>, method: &str| -> Vec<String> {
+                let seen = seen.lock().expect("seen");
+                let of_method = seen.iter().filter(|c| c.starts_with(method));
+                of_method
+                    .map(|c| {
+                        ["sdm-subscriptions", am, ue]
+                            .iter()
+                            .find_map(|what| c.find(what))
+                            .map_or(c.clone(), |from| c[from..].to_string())
+                    })
+                    .collect()
+            };
+            let at_old = at(&old_seen, "DELETE ");
+            let mut all = at_old.clone();
+            all.extend(at(&new_seen, "DELETE "));
+            all.sort();
+            (all, at_old, at(&new_seen, "PATCH ").len())
+        };
+        // The calls run in the background. Those not expected get time to show up too.
+        let purges = usize::from(refuse != "ue");
+        for _ in 0..100 {
+            let (all, _, purged) = ended();
+            if all.len() >= expected.len() && purged >= purges {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (all, at_old, purged) = ended();
+        assert_eq!(all, expected, "refuse={refuse}");
+        assert_eq!(purged, purges, "refuse={refuse}");
         assert!(
-            !new_seen
-                .lock()
-                .expect("seen")
-                .iter()
-                .any(|c| c.starts_with("DELETE ")),
-            "refuse={refuse}: nothing is deleted at the selected NF"
+            at_old.iter().any(|c| c == old),
+            "refuse={refuse}: {at_old:?}"
+        );
+        assert_eq!(
+            server.ue_auth_state.get(id).is_some(),
+            refuse == "ue",
+            "refuse={refuse}"
         );
         if refuse == "ue" {
+            assert_eq!(at_old.len(), 2, "both ended where they were: {at_old:?}");
             let state = server.ue_auth_state.get(id).expect("registered");
             assert!(state.registration_accept_sent, "the Accept went out");
             assert_eq!(state.ue_policy_association_id.as_deref(), Some("ue-old"));
@@ -3190,9 +3223,9 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_registration_supersedes_only_once_secured() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -3550,7 +3583,8 @@ async fn a_new_connection_without_an_smc_takes_the_k_gnb_from_its_request() {
     server.ue_auth_state.remove(old_id);
 }
 
-/// Expire the NAS timer running for `id` and return the NGAP PDUs the timer pass sent.
+/// Expire the NAS timer running for `id` and return the NGAP PDUs the timer pass sent for
+/// that UE. The pass covers every UE in the store, other tests' too.
 async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer) -> Vec<Vec<u8>> {
     let _ = take_sent_ngap(server);
     server.ue_auth_state.with_mut(id, |s| {
@@ -3562,6 +3596,12 @@ async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer)
     take_sent_ngap(server)
         .into_iter()
         .map(|(_, pdu)| pdu)
+        .filter(|pdu| match decode_sent(pdu) {
+            Sent::DownlinkNas { amf_ue_ngap_id, .. } => amf_ue_ngap_id == id,
+            // Not one amfd builds: another test's stored placeholder.
+            Sent::Other(None) => false,
+            _ => super::handler_tests::decode_ics(pdu).is_none_or(|i| i.amf_ue_ngap_id == id),
+        })
         .collect()
 }
 

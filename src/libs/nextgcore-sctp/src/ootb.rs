@@ -207,6 +207,48 @@ impl OotbLimiter {
     }
 }
 
+/// How many INITs from one source are answered at once.
+pub const INIT_ANSWER_BURST: u32 = 256;
+/// How many INITs per second from one source are answered once the burst is spent.
+pub const INIT_ANSWERS_PER_SEC: u32 = 64;
+const INIT_BUCKETS: usize = 1024;
+
+/// The bound on the INIT ACKs that one address is sent. An INIT needs no proof of where it
+/// comes from and its INIT ACK is several times longer, so an address named in forged INITs
+/// would be flooded through this endpoint.
+///
+/// Per source and not one bucket for all: a flood would otherwise keep the gNBs from
+/// connecting. The sources share a fixed number of buckets by a keyed hash, so nothing grows
+/// with their number. An INIT over the bound is dropped; a real peer repeats it (RFC 9260
+/// section 5.1, T1-init).
+#[derive(Debug)]
+pub struct InitLimiter {
+    buckets: Vec<OotbLimiter>,
+    hasher: std::collections::hash_map::RandomState,
+    /// INITs dropped.
+    pub dropped: u64,
+}
+
+impl InitLimiter {
+    pub fn new(now: std::time::Instant) -> Self {
+        let bucket = || OotbLimiter::new(INIT_ANSWER_BURST, INIT_ANSWERS_PER_SEC, now);
+        Self {
+            buckets: std::iter::repeat_with(bucket).take(INIT_BUCKETS).collect(),
+            hasher: Default::default(),
+            dropped: 0,
+        }
+    }
+
+    /// Whether an INIT from `source` may be answered at `now`.
+    pub fn allow(&mut self, source: std::net::IpAddr, now: std::time::Instant) -> bool {
+        use std::hash::BuildHasher;
+        let bucket = self.hasher.hash_one(source) as usize % INIT_BUCKETS;
+        let allowed = self.buckets[bucket].allow(now);
+        self.dropped += u64::from(!allowed);
+        allowed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +405,30 @@ mod tests {
         for len in 0..COMMON_HEADER_LEN {
             assert!(ootb_response(&vec![0; len]).is_none());
         }
+    }
+
+    /// One source gets its burst and then its rate; the others are not affected, but for the
+    /// few that share its bucket.
+    #[test]
+    fn inits_are_limited_per_source() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut limiter = InitLimiter::new(start);
+        let flooded: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+        let mut answered = 0;
+        for ms in 0..10_000 {
+            let now = start + Duration::from_millis(ms);
+            answered += u32::from(limiter.allow(flooded, now));
+        }
+        let most = INIT_ANSWER_BURST + 10 * INIT_ANSWERS_PER_SEC;
+        assert!((most - 2..=most).contains(&answered), "{answered}");
+        assert_eq!(limiter.dropped, u64::from(10_000 - answered));
+        let now = start + Duration::from_secs(10);
+        let others = (0..1000u16).filter(|i| {
+            let [a, b] = i.to_be_bytes();
+            limiter.allow(Ipv4Addr::new(10, 0, a, b).into(), now)
+        });
+        assert!(others.count() > 980);
     }
 }

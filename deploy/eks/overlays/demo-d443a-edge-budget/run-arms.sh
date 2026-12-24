@@ -8,7 +8,7 @@
 #
 # Arms (scenario.sh's header says what each does):
 #   off:off  main:measured-budget  static:static  gates:measured-budget (bogus mode)
-#   oauth2:measured-budget  restart-flip:measured-budget
+#   oauth2:measured-budget  restart-flip:measured-budget  callers:measured-budget
 #   revert: no-kpi-patch no-qos-mon wrong-callback-token no-upf-qos bind-eth0
 #           (each :measured-budget)
 #   the cascade run (nextgsim#474), each :measured-budget: cascade, and its reverts
@@ -38,7 +38,7 @@ KEY=d443a-edge-budget
 : "${CORE_SRC:?}" "${SIM_SRC:?}"
 ARMS=("$@")
 [[ ${#ARMS[@]} -gt 0 ]] || ARMS=(off:off main:measured-budget static:static gates:measured-budget
-  oauth2:measured-budget restart-flip:measured-budget no-kpi-patch:measured-budget
+  oauth2:measured-budget restart-flip:measured-budget callers:measured-budget no-kpi-patch:measured-budget
   no-qos-mon:measured-budget wrong-callback-token:measured-budget no-upf-qos:measured-budget
   bind-eth0:measured-budget cascade:measured-budget cascade-tau0:measured-budget
   cascade-small-sha:measured-budget cascade-large-sha:measured-budget)

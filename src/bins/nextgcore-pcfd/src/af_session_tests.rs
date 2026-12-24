@@ -1,0 +1,827 @@
+//! AF app sessions through pcfd's real router, against an SMF that merges the
+//! decisions it is sent into what it holds, as TS 29.512 §4.2.6.1 has it.
+
+use super::*;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// What the SMF was sent and holds.
+#[derive(Default)]
+struct SmfState {
+    /// The PCC rules in force there.
+    rules: serde_json::Map<String, serde_json::Value>,
+    qos: serde_json::Map<String, serde_json::Value>,
+    /// Every decision received, also one it did not take.
+    received: Vec<serde_json::Value>,
+    /// How long it takes to answer.
+    takes: Duration,
+    /// How many decisions it has answered.
+    answered: usize,
+    /// What to answer next; 204 when there is nothing.
+    answers: VecDeque<u16>,
+    /// Report the rules of the next decision as failed, for this SM policy, before
+    /// answering it.
+    refuse_first: Option<String>,
+    /// The body of the next answer, made of the rule reports it is to carry.
+    report: Option<fn(serde_json::Value) -> serde_json::Value>,
+    /// The `EventsNotification`s sent to the AFs, by the path they went to.
+    events: Vec<(String, serde_json::Value)>,
+}
+
+type Smf = Arc<Mutex<SmfState>>;
+
+fn merge(held: &mut serde_json::Map<String, serde_json::Value>, delta: &serde_json::Value) {
+    for (id, entry) in delta.as_object().into_iter().flatten() {
+        if entry.is_null() {
+            held.remove(id);
+        } else {
+            crate::rule_status::merge_patch(
+                held.entry(id.clone()).or_insert(serde_json::Value::Null),
+                entry,
+            );
+        }
+    }
+}
+
+async fn start_smf() -> (Smf, u16, nextgcore_sbi::server::SbiServer) {
+    let smf: Smf = Arc::default();
+    let state = smf.clone();
+    let (server, addr) =
+        nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+            let state = state.clone();
+            async move {
+                let body: serde_json::Value =
+                    serde_json::from_str(req.http.content.as_deref().unwrap_or("null")).unwrap();
+                if !req.header.uri.ends_with("/update") {
+                    let uri = req.header.uri.clone();
+                    state.lock().unwrap().events.push((uri, body));
+                    return SbiResponse::with_status(204);
+                }
+                let decision = body["smPolicyDecision"].clone();
+                let (answer, refuse, report) = {
+                    let mut smf = state.lock().unwrap();
+                    smf.received.push(decision.clone());
+                    let answer = smf.answers.pop_front().unwrap_or(204);
+                    if answer < 300 {
+                        merge(&mut smf.rules, &decision["pccRules"]);
+                        merge(&mut smf.qos, &decision["qosDecs"]);
+                    }
+                    (answer, smf.refuse_first.take(), smf.report.take())
+                };
+                if let Some(sm_policy_id) = refuse {
+                    let reports: Vec<_> = decision["pccRules"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(id, _)| sbi_path::RuleReport {
+                            pcc_rule_ids: vec![id.clone()],
+                            rule_status: "INACTIVE".to_string(),
+                            failure_code: Some("NO_QOS_FLOW_BOUND".to_string()),
+                        })
+                        .collect();
+                    sbi_path::record_rule_reports(&sm_policy_id, &reports, "test");
+                }
+                let takes = state.lock().unwrap().takes;
+                tokio::time::sleep(takes).await;
+                state.lock().unwrap().answered += 1;
+                match report {
+                    Some(report) => {
+                        let ids: Vec<_> = decision["pccRules"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(id, _)| id)
+                            .collect();
+                        SbiResponse::with_status(answer)
+                            .with_json_body(&report(serde_json::json!([{
+                                "pccRuleIds": ids,
+                                "ruleStatus": "INACTIVE",
+                                "failureCode": "NO_QOS_FLOW_BOUND",
+                            }])))
+                            .unwrap()
+                    }
+                    None => SbiResponse::with_status(answer),
+                }
+            }
+        })
+        .await;
+    (smf, addr.port(), server)
+}
+
+/// Wait until `done` holds for the SMF.
+async fn until(smf: &Smf, what: &str, done: impl Fn(&SmfState) -> bool) {
+    for _ in 0..1000 {
+        if done(&smf.lock().unwrap()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}: {:?}", smf.lock().unwrap().received);
+}
+
+/// Send `method uri` through the router: the status, the Location and the JSON.
+async fn call(
+    method: &str,
+    uri: &str,
+    body: serde_json::Value,
+) -> (u16, Option<String>, serde_json::Value) {
+    let req = match method {
+        "PATCH" => SbiRequest::patch(uri),
+        _ => SbiRequest::post(uri),
+    };
+    let resp = pcf_sbi_request_handler(req.with_json_body(&body).unwrap()).await;
+    let json = resp
+        .http
+        .content
+        .as_deref()
+        .and_then(|c| serde_json::from_str(c).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (resp.status, resp.http.get_header("location").cloned(), json)
+}
+
+/// An SM policy for `ipv4`, notified at `port`. Returns the smPolicyId.
+async fn sm_policy(port: u16, supi: &str, ipv4: &str) -> String {
+    let (status, _, body) = call(
+        "POST",
+        "/npcf-smpolicycontrol/v1/sm-policies",
+        serde_json::json!({
+            "supi": supi,
+            "pduSessionId": 5,
+            "pduSessionType": "IPV4",
+            "dnn": "internet",
+            "notificationUri": format!("http://127.0.0.1:{port}/smf/{supi}"),
+            "ipv4Address": ipv4,
+            "sliceInfo": { "sst": 1 },
+            "servingNetwork": { "mcc": "001", "mnc": "01" },
+            "suppFeat": "0",
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    body["smPolicyId"].as_str().unwrap().to_string()
+}
+
+fn component(n: u32, flow: &str) -> serde_json::Value {
+    serde_json::json!({
+        "medCompN": n,
+        "medType": "AUDIO",
+        "marBwDl": "256 Kbps",
+        "marBwUl": "128 Kbps",
+        "medSubComps": { "1": { "fNum": 1, "fDescs": [flow] } },
+    })
+}
+
+/// Create an app session on `ipv4` with `components`; its URI.
+async fn app_session(ipv4: &str, components: serde_json::Value) -> String {
+    app_session_of("http://127.0.0.1:9/af", ipv4, components, &[]).await
+}
+
+/// [`app_session`] of the AF at `notif_uri`, subscribed to `events`.
+async fn app_session_of(
+    notif_uri: &str,
+    ipv4: &str,
+    components: serde_json::Value,
+    events: &[&str],
+) -> String {
+    let events: Vec<_> = events
+        .iter()
+        .map(|e| serde_json::json!({ "event": e }))
+        .collect();
+    let mut req = serde_json::json!({
+        "notifUri": notif_uri,
+        "suppFeat": "0",
+        "ueIpv4": ipv4,
+        "medComponents": components,
+    });
+    if !events.is_empty() {
+        req["evSubsc"] = serde_json::json!({ "events": events });
+    }
+    let (status, location, body) = call(
+        "POST",
+        "/npcf-policyauthorization/v1/app-sessions",
+        serde_json::json!({ "ascReqData": req }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    location.expect("Location")
+}
+
+async fn patch(uri: &str, change: serde_json::Value) -> (u16, serde_json::Value) {
+    let (status, _, body) = call("PATCH", uri, serde_json::json!({ "ascReqData": change })).await;
+    (status, body)
+}
+
+fn stored(ipv4: &str) -> PcfSess {
+    let ctx = pcf_self();
+    let ctx = ctx.read().unwrap();
+    ctx.sess_find_by_ipv4addr(ipv4).expect("session")
+}
+
+fn setup() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    crate::test_support::init_context();
+}
+
+/// #2847: AF sessions created at the same time on one PDU session each keep their
+/// rule. Each handler used to write back the copy of the session it had read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn app_sessions_created_together_all_keep_their_rules_2847() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.47";
+    sm_policy(port, "imsi-001010000028470", ip).await;
+    const N: usize = 32;
+    let creates: Vec<_> = (0..N)
+        .map(|i| {
+            tokio::spawn(async move {
+                let flow = format!("permit out ip from 192.0.2.{i} to assigned");
+                app_session(ip, serde_json::json!({ "1": component(1, &flow) })).await
+            })
+        })
+        .collect();
+    for create in creates {
+        create.await.unwrap();
+    }
+    assert_eq!(stored(ip).af_pcc_rules.len(), N);
+    until(&smf, "every rule at the SMF", |s| s.rules.len() == N).await;
+    server.stop().await.ok();
+}
+
+/// #2847: an address changed through `sess_modify` is the one the session is found by.
+#[test]
+fn sess_modify_reindexes_a_changed_address_2847() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::test_support::init_context();
+    let ctx = pcf_self();
+    let ctx = ctx.read().unwrap();
+    let ue = ctx.ue_sm_add("imsi-001010000028471").unwrap();
+    let id = ctx.sess_add(ue.id, 5).unwrap().id;
+    let set = |ip: &str| {
+        let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+        ctx.sess_modify(id, |s| s.ipv4addr = u32::from(ip)).unwrap();
+    };
+    let found = |ip: &str| ctx.sess_find_by_ipv4addr(ip).map(|s| s.id);
+    set("10.45.28.48");
+    assert_eq!(found("10.45.28.48"), Some(id));
+    set("10.45.28.49");
+    assert_eq!(
+        (found("10.45.28.48"), found("10.45.28.49")),
+        (None, Some(id))
+    );
+}
+
+/// #2842, TS 29.514 §4.2.3.2: a PATCH changes the members it names. The component's
+/// flows, its 5QI and the other component stay; a rate set to `null` and a component
+/// set to `null` are gone, at the SMF too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_patch_of_one_rate_keeps_the_rest_of_the_app_session_2842() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.42";
+    sm_policy(port, "imsi-001010000028420", ip).await;
+    let (flow_1, flow_2) = (
+        "permit out ip from 192.0.2.1 to assigned",
+        "permit out ip from 192.0.2.2 to assigned",
+    );
+    let uri = app_session(
+        ip,
+        serde_json::json!({ "1": component(1, flow_1), "2": component(2, flow_2) }),
+    )
+    .await;
+    until(&smf, "both rules", |s| s.rules.len() == 2).await;
+    let before = smf.lock().unwrap().rules.clone();
+    let rule_1 = before
+        .iter()
+        .find(|(_, r)| r.to_string().contains("192.0.2.1"))
+        .map(|(id, _)| id.clone())
+        .expect("the rule of component 1");
+    let qos_1 = before[&rule_1]["refQosData"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let five_qi = smf.lock().unwrap().qos[&qos_1]["5qi"].clone();
+
+    let (status, body) = patch(
+        &uri,
+        serde_json::json!({ "medComponents": { "1":
+            { "medCompN": 1, "marBwDl": "64 Kbps", "marBwUl": null } } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    until(&smf, "the uplink rate gone", |s| {
+        s.qos[&qos_1].get("maxbrUl").is_none()
+    })
+    .await;
+    {
+        let smf = smf.lock().unwrap();
+        assert_eq!(smf.rules, before, "the flows of both components");
+        assert_eq!(smf.qos[&qos_1]["5qi"], five_qi);
+        assert_ne!(smf.qos[&qos_1]["maxbrDl"], serde_json::Value::Null);
+    }
+
+    let (status, body) = patch(&uri, serde_json::json!({ "medComponents": { "1": null } })).await;
+    assert_eq!(status, 200, "{body}");
+    until(&smf, "component 1 gone", |s| !s.rules.contains_key(&rule_1)).await;
+    assert_eq!(smf.lock().unwrap().rules.len(), 1);
+    assert_eq!(stored(ip).af_pcc_rules.len(), 1);
+    server.stop().await.ok();
+}
+
+/// #2842: an app session from a state file written before its service information was
+/// kept. A PATCH of a part of a media component is refused and changes nothing; the
+/// whole component, or its removal, is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_partial_patch_without_stored_information_is_refused_not_guessed_2842() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.43";
+    sm_policy(port, "imsi-001010000028421", ip).await;
+    let flow = "permit out ip from 192.0.2.1 to assigned";
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, flow) })).await;
+    until(&smf, "the rule", |s| s.rules.len() == 1).await;
+    {
+        let ctx = pcf_self();
+        let ctx = ctx.read().unwrap();
+        let app = ctx
+            .app_find_by_app_session_id(uri.rsplit('/').next().unwrap())
+            .unwrap();
+        ctx.app_modify(app.id, |app| app.service_info = None);
+    }
+    let before = stored(ip).af_pcc_rules;
+    let (status, body) = patch(
+        &uri,
+        serde_json::json!({ "medComponents": { "1": { "medCompN": 1, "marBwDl": "64 Kbps" } } }),
+    )
+    .await;
+    assert_eq!(
+        (status, body["cause"].as_str()),
+        (400, Some("INVALID_SERVICE_INFORMATION")),
+        "{body}"
+    );
+    assert_eq!(stored(ip).af_pcc_rules, before);
+
+    let other = "permit out ip from 192.0.2.9 to assigned";
+    let (status, body) = patch(
+        &uri,
+        serde_json::json!({ "medComponents": { "1": component(1, other) } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    until(&smf, "the new flow", |s| {
+        s.rules
+            .values()
+            .any(|r| r.to_string().contains("192.0.2.9"))
+    })
+    .await;
+    assert_eq!(stored(ip).af_pcc_rules.len(), 1);
+    server.stop().await.ok();
+}
+
+/// #2854: the install fails once and the app session is deleted before the retry. The
+/// SMF ends without the rule: the retry used to repeat the first body, after the
+/// removal, and nothing removed the rule again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_retried_install_does_not_undo_a_later_removal_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.54";
+    sm_policy(port, "imsi-001010000028540", ip).await;
+    smf.lock().unwrap().answers = VecDeque::from([500]);
+    let flow = "permit out ip from 192.0.2.1 to assigned";
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, flow) })).await;
+    until(&smf, "the first attempt", |s| s.received.len() == 1).await;
+    let (status, _, _) = call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    assert_eq!(status, 204);
+    until(&smf, "the removal and the retry", |s| s.received.len() == 3).await;
+    // Whatever else was still due.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    {
+        let smf = smf.lock().unwrap();
+        assert!(smf.rules.is_empty(), "{:?}", smf.received);
+    }
+    assert!(stored(ip).sm_removals.is_empty(), "confirmed by the SMF");
+    server.stop().await.ok();
+}
+
+/// #2854: a removal the SMF did not take is repeated until it does, without another
+/// change of the session, and ends when the SMF does not know the association.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_removal_the_smf_did_not_take_is_repeated_and_ends_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    // Sent: the rule, the removal three times, then the repeats.
+    for (i, (what, answers, sent, held)) in [
+        ("taken on the second repeat", vec![500; 4], 6, 0),
+        (
+            "unknown on the first repeat",
+            vec![500, 500, 500, 404],
+            5,
+            1,
+        ),
+        ("given up", vec![500; 20], 9, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (smf, port, server) = start_smf().await;
+        let ip = format!("10.45.30.{i}");
+        sm_policy(port, &format!("imsi-00101000002855{i}"), &ip).await;
+        let uri = app_session(&ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+        until(&smf, "the rule", |s| s.rules.len() == 1).await;
+        smf.lock().unwrap().answers = answers.into();
+        call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+        until(&smf, what, |s| s.received.len() == sent).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        {
+            let smf = smf.lock().unwrap();
+            assert_eq!(smf.received.len(), sent, "{what}: no more after that");
+            assert_eq!(smf.rules.len(), held, "{what}");
+        }
+        assert_eq!(stored(&ip).sm_removals.is_empty(), what != "given up");
+        server.stop().await.ok();
+    }
+}
+
+/// #2854: a session that ends while its removals wait for the next repeat leaves no
+/// task behind: it ends with the session, not when its pause is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_pausing_repeat_ends_with_its_session_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.58";
+    let pol = sm_policy(port, "imsi-001010000028544", ip).await;
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+    until(&smf, "the rule", |s| s.rules.len() == 1).await;
+    smf.lock().unwrap().answers = vec![500; 20].into();
+    call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    // The rule, the removal three times, and four repeats; then a pause of 1.6 s.
+    until(&smf, "the fourth repeat", |s| s.received.len() == 8).await;
+    let retry = stored(ip).sm_removal_retry;
+    assert!(retry.is_running());
+    let ended = std::time::Instant::now();
+    let (status, _, _) = call(
+        "POST",
+        &format!("/npcf-smpolicycontrol/v1/sm-policies/{pol}/delete"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 204);
+    while retry.is_running() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = ended.elapsed();
+    assert!(took < Duration::from_millis(1200), "ended after {took:?}");
+    assert_eq!(smf.lock().unwrap().received.len(), 8);
+    server.stop().await.ok();
+}
+
+/// #2854: while a removal is being repeated, a later change goes to the SMF at once,
+/// and takes the removal along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_later_change_takes_a_due_removal_along_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.55";
+    sm_policy(port, "imsi-001010000028541", ip).await;
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+    until(&smf, "the rule", |s| s.rules.len() == 1).await;
+    smf.lock().unwrap().answers = VecDeque::from([500, 500, 500]);
+    call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    until(&smf, "every attempt", |s| s.received.len() == 4).await;
+    let other = "permit out ip from 192.0.2.2 to assigned";
+    app_session(ip, serde_json::json!({ "1": component(1, other) })).await;
+    until(&smf, "the new rule alone", |s| {
+        s.rules.len() == 1
+            && s.rules
+                .values()
+                .all(|r| r.to_string().contains("192.0.2.2"))
+    })
+    .await;
+    server.stop().await.ok();
+}
+
+/// #2854: the AF is answered when its rules are stored, not when the SMF has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_af_does_not_wait_for_the_smf_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.57";
+    sm_policy(port, "imsi-001010000028543", ip).await;
+    smf.lock().unwrap().takes = Duration::from_secs(2);
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+    let change = serde_json::json!({ "1": { "medCompN": 1, "marBwDl": "64 Kbps" } });
+    let (status, body) = patch(&uri, serde_json::json!({ "medComponents": change })).await;
+    assert_eq!(status, 200, "{body}");
+    call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    assert_eq!(smf.lock().unwrap().answered, 0);
+    until(&smf, "all three, one after the other", |s| s.answered == 3).await;
+    server.stop().await.ok();
+}
+
+/// #2854: "sends the current state" leaves out a rule the SMF refused meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_retry_does_not_send_a_rule_the_smf_refused_2854() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.56";
+    let pol = sm_policy(port, "imsi-001010000028542", ip).await;
+    {
+        let mut smf = smf.lock().unwrap();
+        smf.answers = VecDeque::from([500]);
+        smf.refuse_first = Some(pol);
+    }
+    let flow = "permit out ip from 192.0.2.1 to assigned";
+    app_session(ip, serde_json::json!({ "1": component(1, flow) })).await;
+    until(&smf, "the retry", |s| s.received.len() == 2).await;
+    {
+        let smf = smf.lock().unwrap();
+        assert!(smf.received[0].get("pccRules").is_some());
+        assert!(
+            smf.received[1].get("pccRules").is_none(),
+            "{:?}",
+            smf.received
+        );
+    }
+    server.stop().await.ok();
+}
+
+const FLOW: &str = "permit out ip from 192.0.2.1 to assigned";
+
+/// An Update of the SMF about `rule`.
+async fn smf_reports(pol: &str, rule: &str, triggers: &[&str], status: &str, code: Option<&str>) {
+    let mut report = serde_json::json!({ "pccRuleIds": [rule], "ruleStatus": status });
+    if let Some(code) = code {
+        report["failureCode"] = serde_json::json!(code);
+    }
+    let (status, _, body) = call(
+        "POST",
+        &format!("/npcf-smpolicycontrol/v1/sm-policies/{pol}/update"),
+        serde_json::json!({ "repPolicyCtrlReqTriggers": triggers, "ruleReports": [report] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("lastReqRuleData").is_none(), "{body}");
+}
+
+/// Everything the AFs were sent, once nothing more can be under way.
+async fn settled_events(smf: &Smf) -> Vec<(String, serde_json::Value)> {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    smf.lock().unwrap().events.clone()
+}
+
+/// #2845, TS 29.512 §4.2.6.5.5 and TS 29.514 §4.2.5.8: the SMF is asked to confirm the
+/// resources of a subscribed AF's rule. That it took the rule tells the AF nothing; its
+/// report does, once, and only the AF the rule was made for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn success_is_told_when_the_smf_reports_it_and_to_the_owner_only_2845() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.45";
+    let pol = sm_policy(port, "imsi-001010000028450", ip).await;
+    let af = |n: u32| format!("http://127.0.0.1:{port}/af{n}");
+    let both = [crate::af_events::SUCCESS, crate::af_events::FAILURE];
+    let components = || serde_json::json!({ "1": component(1, FLOW) });
+    app_session_of(&af(1), ip, components(), &both).await;
+    until(&smf, "the first rule", |s| s.rules.len() == 1).await;
+    let rule = smf.lock().unwrap().rules.keys().next().unwrap().clone();
+    {
+        let smf = smf.lock().unwrap();
+        let decision = smf.received.last().unwrap();
+        assert_eq!(
+            decision["lastReqRuleData"],
+            serde_json::json!([{ "reqData": ["SUCC_RES_ALLO"], "refPccRuleIds": [rule] }])
+        );
+        let triggers = decision["policyCtrlReqTriggers"].as_array().unwrap();
+        assert!(triggers.contains(&serde_json::json!("SUCC_RES_ALLO")));
+        assert!(triggers.len() > 1, "the create's, restated: {triggers:?}");
+    }
+    app_session_of(&af(2), ip, components(), &both).await;
+    until(&smf, "the second rule", |s| s.rules.len() == 2).await;
+    assert!(
+        settled_events(&smf).await.is_empty(),
+        "nothing reported yet"
+    );
+
+    smf_reports(&pol, &rule, &["SUCC_RES_ALLO"], "ACTIVE", None).await;
+    smf_reports(&pol, &rule, &["SUCC_RES_ALLO"], "ACTIVE", None).await;
+    let events = settled_events(&smf).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].0.ends_with("/af1/notify"), "{events:?}");
+    assert_eq!(
+        events[0].1["evNotifs"],
+        serde_json::json!([{ "event": "SUCCESSFUL_RESOURCES_ALLOCATION" }])
+    );
+    server.stop().await.ok();
+}
+
+/// #2845: a rule the SMF does not enforce is told as failed: in its 200 answer, in a
+/// 400 ErrorReport, when it never took the decision, and in a later Update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_rule_the_smf_does_not_enforce_is_told_as_failed_2845() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let partial: fn(serde_json::Value) -> serde_json::Value =
+        |reports| serde_json::json!([{ "failureCause": "PCC_RULE_EVENT", "ruleReports": reports }]);
+    let error: fn(serde_json::Value) -> serde_json::Value =
+        |reports| serde_json::json!({ "ruleReports": reports });
+    let failed = serde_json::json!({
+        "evNotifs": [{ "event": "FAILED_RESOURCES_ALLOCATION" }],
+        "failedResourcAllocReports": [{ "mcResourcStatus": "INACTIVE" }],
+    });
+    for (i, (what, answers, report)) in [
+        ("200 PartialSuccessReport", vec![200], Some(partial)),
+        ("400 ErrorReport", vec![400], Some(error)),
+        ("400 without reports", vec![400], None),
+        ("never taken", vec![500, 500, 500], None),
+        ("later Update", vec![], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (smf, port, server) = start_smf().await;
+        let ip = format!("10.45.29.{i}");
+        let pol = sm_policy(port, &format!("imsi-00101000002846{i}"), &ip).await;
+        {
+            let mut smf = smf.lock().unwrap();
+            smf.answers = answers.into();
+            smf.report = report;
+        }
+        app_session_of(
+            &format!("http://127.0.0.1:{port}/af"),
+            &ip,
+            serde_json::json!({ "1": component(1, FLOW) }),
+            &[crate::af_events::SUCCESS, crate::af_events::FAILURE],
+        )
+        .await;
+        if what == "later Update" {
+            until(&smf, "the rule", |s| s.rules.len() == 1).await;
+            assert!(settled_events(&smf).await.is_empty());
+            let rule = stored(&ip).af_pcc_rules[0].pcc_rule_id.clone();
+            for _ in 0..2 {
+                let code = Some("RESOURCE_RELEASED");
+                smf_reports(&pol, &rule, &["RES_MO_RE"], "INACTIVE", code).await;
+            }
+        }
+        until(&smf, what, |s| !s.events.is_empty()).await;
+        let mut events = settled_events(&smf).await;
+        assert_eq!(events.len(), 1, "{what}: {events:?}");
+        let mut body = events.remove(0).1;
+        body.as_object_mut().unwrap().remove("evSubsUri");
+        assert_eq!(body, failed, "{what}");
+        server.stop().await.ok();
+    }
+}
+
+/// #2846, TS 29.514 §4.2.2.2, §4.2.3.2: create, PATCH and GET answer the
+/// `AppSessionContext` in force: the merged service information and the events
+/// subscription, with the UE identity and `notifUri` a PATCH cannot change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn the_answers_carry_the_app_session_context_in_force_2846() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (_smf, port, server) = start_smf().await;
+    let ip = "10.45.28.46";
+    sm_policy(port, "imsi-001010000028463", ip).await;
+    let uri = app_session(ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+    let get = || async {
+        let resp = pcf_sbi_request_handler(SbiRequest::get(&uri)).await;
+        assert_eq!(resp.status, 200);
+        serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref().unwrap()).unwrap()
+    };
+    let mut want = serde_json::json!({
+        "ascReqData": {
+            "notifUri": "http://127.0.0.1:9/af",
+            "suppFeat": "0",
+            "ueIpv4": ip,
+            "medComponents": { "1": component(1, FLOW) },
+        },
+        "ascRespData": { "suppFeat": "0" },
+    });
+    assert_eq!(get().await, want);
+
+    let events = serde_json::json!({ "events": [{ "event": "FAILED_RESOURCES_ALLOCATION" }] });
+    let (status, body) = patch(
+        &uri,
+        serde_json::json!({
+            "medComponents": { "1": { "medCompN": 1, "marBwDl": "64 Kbps" } },
+            "evSubsc": events,
+            "ueIpv4": "10.45.28.1",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    want["ascReqData"]["medComponents"]["1"]["marBwDl"] = serde_json::json!("64 Kbps");
+    want["ascReqData"]["evSubsc"] = events;
+    assert_eq!(body, want);
+    assert_eq!(get().await, want);
+
+    // An app session restored without its service information.
+    {
+        let ctx = pcf_self();
+        let ctx = ctx.read().unwrap();
+        let app = ctx
+            .app_find_by_app_session_id(uri.rsplit('/').next().unwrap())
+            .unwrap();
+        ctx.app_modify(app.id, |app| app.service_info = None);
+    }
+    want["ascReqData"]
+        .as_object_mut()
+        .unwrap()
+        .remove("medComponents");
+    assert_eq!(get().await, want);
+    server.stop().await.ok();
+}
+
+/// #2847: an AMF's Update that lands while a re-evaluation reads the UDR is kept. The
+/// re-evaluation used to write back the association it had read before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_am_policy_reevaluation_keeps_a_change_made_during_its_read_2847() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let ctx = pcf_self();
+    let id = {
+        let ctx = ctx.read().unwrap();
+        let id = ctx.ue_am_add("imsi-001010000028472").unwrap().id;
+        ctx.ue_am_modify(id, |ue_am| {
+            ue_am.am_policy = Some(serde_json::json!({ "rfsp": 7 }));
+            ue_am.notification_uri = Some("http://127.0.0.1:9/old-amf".to_string());
+        });
+        id
+    };
+    let (server, addr) =
+        nextgcore_sbi::test_support::sbi_server_on_free_port(move |_req: SbiRequest| async move {
+            pcf_self().read().unwrap().ue_am_modify(id, |ue_am| {
+                ue_am.notification_uri = Some("http://127.0.0.1:9/new-amf".to_string());
+            });
+            SbiResponse::with_status(200)
+                .with_json_body(&serde_json::json!({}))
+                .unwrap()
+        })
+        .await;
+    let udr = sbi_path::DiscoveredEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        scheme: "http".to_string(),
+    };
+    let read = |ctx: &std::sync::Arc<std::sync::RwLock<crate::context::PcfContext>>| {
+        ctx.read().unwrap().ue_am_modify(id, |ue_am| ue_am.clone())
+    };
+    reevaluate_am_policy(&udr, read(&ctx).unwrap()).await;
+    let after = read(&ctx).unwrap();
+    assert_eq!(
+        after.notification_uri.as_deref(),
+        Some("http://127.0.0.1:9/new-amf")
+    );
+    assert_eq!(after.am_policy, None, "nothing is provisioned any more");
+    server.stop().await.ok();
+}
