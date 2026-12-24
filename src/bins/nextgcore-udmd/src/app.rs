@@ -3769,14 +3769,13 @@ fn load_hnet_key(value: &str) -> Option<Vec<u8>> {
 
 /// The answer when the subscriber's algorithm could not run, for a vector or an AUTS.
 fn av_error_response(
-    supi: &str,
     algorithm: crate::av_algorithm::AvAlgorithm,
     error: crate::av_algorithm::AvError,
 ) -> SbiResponse {
     match error {
         crate::av_algorithm::AvError::MissingOperatorField { field } => {
             log::error!(
-                "[{supi}] algorithmId selects {algorithm:?} but {field} is not provisioned; \
+                "Generate Auth Data: algorithmId selects {algorithm:?} but {field} is not provisioned; \
                  refusing rather than running an algorithm the UE does not use"
             );
             send_problem(
@@ -3786,14 +3785,15 @@ fn av_error_response(
             )
         }
         crate::av_algorithm::AvError::Algorithm(msg) => {
-            log::error!("[{supi}] {msg}");
+            log::error!("Generate Auth Data: {msg}");
             nextgcore_sbi::server::send_internal_error("authentication vector computation failed")
         }
     }
 }
 
 pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Generate Auth Data: supiOrSuci={supi_or_suci}");
+    // #2656: the subscriber is in debug lines only, the SUCI and its SUPI in none.
+    log::debug!("Generate Auth Data: supiOrSuci={supi_or_suci}");
 
     let body = match &request.http.content {
         Some(content) => content,
@@ -3857,8 +3857,9 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         }
     };
     if supi != supi_or_suci {
-        log::info!("SIDF de-concealed SUCI {supi_or_suci} -> SUPI {supi}");
+        log::info!("SIDF de-concealed SUCI to its SUPI");
     }
+    log::debug!("Generate Auth Data: SUPI={supi}");
 
     // Step 1: Query UDR for authentication subscription data (by SUPI)
     let udr_response = match crate::udm_nudr_dr_send_auth_subscription_get(&supi, 0, 0).await {
@@ -3868,14 +3869,13 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         }
         Ok(resp) => {
             log::error!(
-                "[{}] UDR auth subscription query failed: status={}",
-                supi,
+                "Generate Auth Data: UDR auth subscription query failed: status={}",
                 resp.status
             );
             return nextgcore_sbi::server::send_service_unavailable("UDR query failed");
         }
         Err(e) => {
-            log::error!("[{supi}] UDR auth subscription query failed: {e}");
+            log::error!("Generate Auth Data: UDR auth subscription query failed: {e}");
             return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
         }
     };
@@ -3889,7 +3889,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     {
         Some(v) => v,
         None => {
-            log::error!("[{supi}] Failed to parse UDR auth subscription response");
+            log::error!("Generate Auth Data: Failed to parse UDR auth subscription response");
             return send_problem(500, "UNSPECIFIED", "Invalid UDR response");
         }
     };
@@ -3932,7 +3932,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     let (k_hex, opc_hex, amf_hex, sqn_hex) = match (k_hex, opc_hex, amf_hex, sqn_hex) {
         (Some(k), Some(o), Some(a), Some(s)) => (k, o, a, s),
         _ => {
-            log::error!("[{supi}] Authentication subscription missing mandatory fields");
+            log::error!("Generate Auth Data: Authentication subscription missing mandatory fields");
             return send_problem(
                 500,
                 "UNSPECIFIED",
@@ -3952,7 +3952,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         {
             Some(ue) => ue,
             None => {
-                log::error!("[{supi}] Failed to create/find UE in context");
+                log::error!("Generate Auth Data: Failed to create/find UE in context");
                 return nextgcore_sbi::server::send_service_unavailable(
                     "UE context creation failed",
                 );
@@ -3974,7 +3974,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             Ok(topc) => Some(topc),
             Err(_) => {
                 log::error!(
-                    "[{supi}] encTopcKey decoded to {} bytes, not the 32 a TUAK TOPc \
+                    "Generate Auth Data: encTopcKey decoded to {} bytes, not the 32 a TUAK TOPc \
                      needs; treating the subscriber as having none",
                     bytes.len()
                 );
@@ -4005,7 +4005,9 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     // the Authentication Management Field) shall be set to 1 for AVs usable in
     // 5G (EPS/5GS separation). Refuse to generate 5G AVs otherwise.
     if ue.amf[0] & 0x80 == 0 {
-        log::error!("[{supi}] AMF separation bit not set in subscription (amf={amf_hex})");
+        log::error!(
+            "Generate Auth Data: AMF separation bit not set in subscription (amf={amf_hex})"
+        );
         return send_problem(
             403,
             "AUTHENTICATION_REJECTED",
@@ -4059,10 +4061,10 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         let (sqn_ms, mac_s) = match crate::av_algorithm::auts_sqn(algorithm, &inputs, &conc_sqn_ms)
         {
             Ok(r) => r,
-            Err(e) => return av_error_response(&supi, algorithm, e),
+            Err(e) => return av_error_response(algorithm, e),
         };
         if mac_s != auts_bytes[6..nextgcore_crypt::milenage::NEXTGCORE_AUTS_LEN] {
-            log::error!("[{supi}] AUTS MAC-S verification failed");
+            log::error!("Generate Auth Data: AUTS MAC-S verification failed");
             return send_problem(
                 403,
                 "AUTHENTICATION_REJECTED",
@@ -4071,7 +4073,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         }
         ue.sqn = crate::av_algorithm::sqn_after_resync(ue.sqn, sqn_ms);
         // The SQN value is authentication state: never logged.
-        log::info!("[{supi}] SQN resynchronized");
+        log::info!("Generate Auth Data: SQN resynchronized");
     }
 
     // Step 4: Generate RAND and compute the AV
@@ -4092,9 +4094,9 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     };
     let (autn, ik, ck, _ak, res) = match crate::av_algorithm::generate_av(algorithm, &av_inputs) {
         Ok(result) => result,
-        Err(e) => return av_error_response(&supi, algorithm, e),
+        Err(e) => return av_error_response(algorithm, e),
     };
-    log::info!("[{supi}] authentication vector generated with {algorithm:?}");
+    log::info!("Generate Auth Data: authentication vector generated with {algorithm:?}");
 
     // Step 5: Update UE context
     {
@@ -4130,14 +4132,14 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             // the likeliest such status and the least alarming-looking, which
             // is exactly why it was the one being tolerated.
             log::error!(
-                "[{supi}] UDR SQN PATCH returned {}: refusing to issue AV (SQN not advanced)",
+                "Generate Auth Data: UDR SQN PATCH returned {}: refusing to issue AV (SQN not advanced)",
                 r.status
             );
             return nextgcore_sbi::server::send_service_unavailable("UDR SQN update failed");
         }
         Err(e) => {
             // Transport failure: refuse to issue AV to prevent SQN replay.
-            log::error!("[{supi}] UDR SQN PATCH failed: {e} — refusing to issue AV");
+            log::error!("Generate Auth Data: UDR SQN PATCH failed: {e} — refusing to issue AV");
             return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
         }
     }
@@ -5566,6 +5568,27 @@ mod tests {
     // ========================================================================
     // udmd-12: send_not_implemented helper
     // ========================================================================
+
+    /// #2656: at info level and above the authentication names no subscriber.
+    #[test]
+    fn the_auth_data_log_names_no_subscriber_2656() {
+        let source = include_str!("app.rs");
+        let from = source.find("\nfn av_error_response(").expect("its start");
+        let to = source
+            .find("\npub async fn handle_auth_event(")
+            .expect("its end");
+        let code = &source[from..to];
+        let mut lines = 0;
+        for level in ["log::info!(", "log::warn!(", "log::error!("] {
+            for (at, _) in code.match_indices(level) {
+                let end = code[at..].find(");").expect("the end of the statement");
+                let line = &code[at..at + end];
+                assert!(!line.contains("supi") && !line.contains("suci"), "{line}");
+                lines += 1;
+            }
+        }
+        assert!(lines > 10, "only {lines} log lines found");
+    }
 
     #[test]
     fn test_send_not_implemented_returns_501_with_cause() {
