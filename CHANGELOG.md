@@ -24,6 +24,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   PLMN ID, that is not one of the sending peer is refused 403. A request of a home NF gets the header
   when it has none. A SEPP with several `--serving-plmn`, or with none, needs `--originating-plmn` for
   that; under `production` it refuses a request without the header otherwise.
+- **seppd answers N32 failures with the status codes of TS 29.573**. No common security capability is
+  403 `NEGOTIATION_NOT_ALLOWED` and no common cipher suite 409 `REQUESTED_PARAM_MISMATCH`; both were
+  400. In PRINS mode an unknown context is 403 `CONTEXT_NOT_FOUND`, a policy error 403
+  `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
+  error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
+  whose context it is about.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected

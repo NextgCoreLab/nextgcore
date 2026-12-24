@@ -722,41 +722,82 @@ fn resolve_exporter_secret(
     ))
 }
 
+/// Why a parameter exchange request is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeParamsError {
+    /// No PRINS was negotiated with the SEPP that asks.
+    NotNegotiated(String),
+    /// The offered parameters and the local ones have nothing in common.
+    Mismatch(String),
+    /// A key or certificate in `ipxProviderSecInfoList` cannot be read.
+    BadSecurityInfo(String),
+    /// This SEPP cannot make the context: no FQDN or no TLS exporter secret.
+    Local(String),
+}
+
+impl ExchangeParamsError {
+    /// The status code and cause of the answer (TS 29.573 Table 6.1.6.3-1, TS
+    /// 29.500 Table 5.2.7.2-1).
+    pub fn status_and_cause(&self) -> (u16, &'static str) {
+        match self {
+            Self::NotNegotiated(_) => (403, "NEGOTIATION_NOT_ALLOWED"),
+            Self::Mismatch(_) => (409, "REQUESTED_PARAM_MISMATCH"),
+            Self::BadSecurityInfo(_) => (400, "OPTIONAL_IE_INCORRECT"),
+            Self::Local(_) => (500, "SYSTEM_FAILURE"),
+        }
+    }
+}
+
+impl std::fmt::Display for ExchangeParamsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotNegotiated(detail)
+            | Self::Mismatch(detail)
+            | Self::BadSecurityInfo(detail)
+            | Self::Local(detail) => f.write_str(detail),
+        }
+    }
+}
+
 /// Handle an exchange-params request (responder side). Selects cipher
 /// suites, allocates a local N32-f context ID, derives and installs the
 /// session key on `node`, and returns the response to send.
 pub fn handle_exchange_params_request(
     node: &mut SeppNode,
     req: &SecParamExchReqData,
-) -> Result<SecParamExchRspData, String> {
+) -> Result<SecParamExchRspData, ExchangeParamsError> {
     // `sender` is optional: absent means "the peer this association is with".
     // Present-and-different is still a mismatch, because a body naming a third party
     // on an established association is either misrouted or an impersonation attempt.
     let sender = match req.sender.as_deref().filter(|s| !s.is_empty()) {
         Some(s) if !same_sepp(s, &node.receiver) => {
-            return Err(format!(
+            return Err(ExchangeParamsError::NotNegotiated(format!(
                 "FQDN mismatch: expected [{}], got [{s}]",
                 node.receiver
-            ));
+            )));
         }
         _ => node.receiver.clone(),
     };
     if node.negotiated_security_scheme != SecurityCapability::Prins {
-        return Err("exchange-params requires negotiated PRINS".to_string());
+        return Err(ExchangeParamsError::NotNegotiated(
+            "exchange-params requires negotiated PRINS".to_string(),
+        ));
     }
 
+    let mismatch = |detail: &str| ExchangeParamsError::Mismatch(detail.to_string());
     let jwe = select_cipher_suite(&req.jwe_cipher_suite_list, SUPPORTED_JWE_SUITES)
-        .ok_or("No mutually supported JWE cipher suite")?;
+        .ok_or_else(|| mismatch("No mutually supported JWE cipher suite"))?;
     let jws = select_cipher_suite(&req.jws_cipher_suite_list, SUPPORTED_JWS_SUITES)
-        .ok_or("No mutually supported JWS cipher suite")?;
+        .ok_or_else(|| mismatch("No mutually supported JWS cipher suite"))?;
 
-    let (local_fqdn, _) = local_identity()?;
+    let (local_fqdn, _) = local_identity().map_err(ExchangeParamsError::Local)?;
 
     let local_context_id = crate::prins::generate_n32f_context_id();
 
     // Register the requester's ES256 modifications-signing public key so we
     // can verify its modificationsBlock entries (TS 33.501 §13.2.4.6).
-    register_peer_ipx_sec_info(&sender, req.ipx_provider_sec_info_list.as_deref())?;
+    register_peer_ipx_sec_info(&sender, req.ipx_provider_sec_info_list.as_deref())
+        .map_err(ExchangeParamsError::BadSecurityInfo)?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
     // 64-octet N32 master (RFC 5705 exporter). The requester is the N32-c
@@ -768,7 +809,8 @@ pub fn handle_exchange_params_request(
         &req.n32f_context_id,
         &local_context_id,
         allow_insecure_no_tls(),
-    )?;
+    )
+    .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&req.n32f_context_id, &local_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
@@ -1312,7 +1354,7 @@ mod tests {
             sender_api_root: None,
         };
         let err = handle_exchange_params_request(&mut node_b, &req).unwrap_err();
-        assert!(err.contains("JWS cipher suite"), "got: {err}");
+        assert!(err.to_string().contains("JWS cipher suite"), "got: {err}");
     }
 
     /// sepp-12: a peer offering only A128GCM negotiates A128GCM; the JWE
@@ -1530,7 +1572,10 @@ mod tests {
         let mut node_wrong = SeppNode::new(24, "sepp-nosender.example.com");
         node_wrong.negotiated_security_scheme = SecurityCapability::Prins;
         let err = handle_exchange_params_request(&mut node_wrong, &base).unwrap_err();
-        assert!(err.contains("UNAVAILABLE_PRINS_CONTEXT"), "got {err}");
+        assert!(
+            err.to_string().contains("UNAVAILABLE_PRINS_CONTEXT"),
+            "got {err}"
+        );
 
         // An explicit sender equal to the association FQDN behaves identically.
         set_allow_insecure_no_tls(true);
@@ -1552,7 +1597,7 @@ mod tests {
             ..base.clone()
         };
         let err = handle_exchange_params_request(&mut node_other, &impostor).unwrap_err();
-        assert!(err.contains("FQDN mismatch"), "got {err}");
+        assert!(err.to_string().contains("FQDN mismatch"), "got {err}");
     }
 
     #[test]

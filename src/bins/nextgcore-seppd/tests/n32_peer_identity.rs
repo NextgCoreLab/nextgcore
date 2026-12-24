@@ -11,6 +11,7 @@
 //!   are configured for it, and a PLMN ID belongs to one peer.
 //! - TS 33.501 §5.9.3.2, §13.4.1.2.2: a message is of a PLMN of the SEPP that
 //!   sends it, by its access token and its `3gpp-Sbi-Originating-Network-Id`.
+//! - TS 33.501 §5.9.3.2: an N32-f error report is about a context of its sender.
 //! - PRINS mode: a message belongs to the context whose keys protect it.
 
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{
     initiate_n32c_handshake, set_n32_client_tls, set_n32f_forward_policy, start_n32_listener,
-    start_sbi_server, N32TlsConfig, N32fForwardPolicy,
+    start_sbi_server, take_received_n32f_errors, N32TlsConfig, N32fForwardPolicy,
 };
 use nextgcore_seppd::n32c_build::build_n32f_tls_message;
 use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
@@ -214,6 +215,7 @@ impl Home {
 
     /// A client of the N32 listener whose certificate has these names.
     fn peer(&self, names: &[&str]) -> Peer {
+        nextgcore_sbi::client::register_tls_exporter_hook(keep_exporter);
         let (cert, key) = self.pki.issue(names);
         let mut config = SbiClientConfig::new("localhost", self.port)
             .with_request_timeout(Duration::from_secs(10))
@@ -291,7 +293,6 @@ impl Peer {
 
     /// The whole PRINS handshake as `fqdn`; the peer's side of the context.
     async fn establish_prins(&self, fqdn: &str) -> PrinsContext {
-        nextgcore_sbi::client::register_tls_exporter_hook(keep_exporter);
         let (status, body) = self.negotiate(fqdn, Value::Null).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["selectedSecCapability"], "PRINS");
@@ -533,8 +534,8 @@ async fn a_prins_message_belongs_to_the_context_whose_keys_protect_it() {
     as_a.peer_context_id = a_ctx.peer_context_id.clone();
     for _ in 0..3 {
         let (status, body) = b.send_prins(&as_a, &home.target).await;
-        assert_eq!(status, 400, "{body}");
-        assert_eq!(body["cause"], "INTEGRITY_CHECK_FAILED");
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["cause"], "UNSPECIFIED");
     }
     assert_eq!(home.hits(), 1, "nothing refused was forwarded");
 
@@ -809,4 +810,108 @@ async fn a_message_leaves_with_a_serving_plmn() {
     assert_eq!(send(None).await.0, 200);
     assert_eq!(last(), None);
     set_n32_client_tls(None);
+}
+
+/// An N32-f error report about another peer's context is not stored; one about
+/// the caller's own is, under the name of its certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_n32f_error_report_is_about_a_context_of_its_sender() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let (a, b) = (home.peer(&[A]), home.peer(&[B]));
+    let a_ctx = a.establish_prins(A).await;
+    b.establish_prins(B).await;
+    let _ = take_received_n32f_errors();
+    let report = |context_id: Option<&str>| {
+        let mut body = json!({
+            "n32fMessageId": "m-1",
+            "n32fErrorType": "INTEGRITY_CHECK_FAILED",
+        });
+        if let Some(id) = context_id {
+            body["n32fContextId"] = json!(id);
+        }
+        body
+    };
+    let path = "/n32c-handshake/v1/n32f-error";
+    let id_of_a = Some(a_ctx.peer_context_id.as_str());
+
+    let (status, unknown) = b.post(path, report(Some("no-such-context"))).await;
+    assert_eq!(status, 404, "{unknown}");
+    assert_eq!(unknown["cause"], "CONTEXT_NOT_FOUND");
+    let (status, body) = b.post(path, report(id_of_a)).await;
+    assert_eq!((status, body), (404, unknown), "as an unknown context");
+    let stranger = home.peer(&[STRANGER]);
+    assert_eq!(stranger.post(path, report(None)).await.0, 404);
+    assert!(take_received_n32f_errors().is_empty(), "nothing stored");
+
+    assert_eq!(a.post(path, report(id_of_a)).await.0, 204);
+    assert_eq!(b.post(path, report(None)).await.0, 204);
+    let stored: Vec<String> = take_received_n32f_errors()
+        .into_iter()
+        .map(|(peer, _)| peer)
+        .collect();
+    assert_eq!(stored, [A, B]);
+}
+
+/// The status code and cause of each N32 failure (TS 29.573 Table 6.1.6.3-1 and
+/// Table 6.2.4.2.2-2), so that a peer can tell which one to recover from.
+#[tokio::test(flavor = "multi_thread")]
+async fn n32_failures_have_the_codes_of_ts_29_573() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let a = home.peer(&[A]);
+    let capability = "/n32c-handshake/v1/exchange-capability";
+    let params = "/n32c-handshake/v1/exchange-params";
+    let offer = |list: Value| json!({ "sender": A, "supportedSecCapabilityList": list });
+    let exchange = |jws: &str| {
+        json!({
+            "sender": A, "n32fContextId": "0123456789abcdef",
+            "jweCipherSuiteList": ["A256GCM"], "jwsCipherSuiteList": [jws],
+        })
+    };
+    let mut bad_key = exchange("ES256");
+    bad_key["ipxProviderSecInfoList"] =
+        json!([{ "ipxProviderId": A, "rawPublicKeyList": ["no key"] }]);
+    for (path, body, wanted, cause) in [
+        // Before any negotiation, then with no common capability.
+        (params, exchange("ES256"), 403, "NEGOTIATION_NOT_ALLOWED"),
+        (capability, offer(json!([])), 400, "MANDATORY_IE_INCORRECT"),
+        (
+            capability,
+            offer(json!(["TLS"])),
+            403,
+            "NEGOTIATION_NOT_ALLOWED",
+        ),
+        (capability, offer(json!(["PRINS"])), 200, ""),
+        (params, exchange("HS256"), 409, "REQUESTED_PARAM_MISMATCH"),
+        (params, bad_key, 400, "OPTIONAL_IE_INCORRECT"),
+    ] {
+        let (status, answer) = a.post(path, body).await;
+        assert_eq!(status, wanted, "{cause}: {answer}");
+        if status != 200 {
+            assert_eq!(answer["cause"], cause, "{answer}");
+        }
+    }
+
+    let ctx = a.establish_prins(A).await;
+    let mut unknown = ctx.clone();
+    unknown.peer_context_id = "fedcba9876543210".to_string();
+    let (status, body) = a.send_prins(&unknown, &home.target).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+
+    // The peer states a PLMN in the metadata that is not one of its own.
+    let mut foreign = ctx.clone();
+    foreign.local_plmn_ids = vec![plmn(2, 2)];
+    let (status, body) = a.send_prins(&foreign, &home.target).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("POLICY_MISMATCH")));
+
+    // Sent twice: a failed verification.
+    let headers = [("3gpp-Sbi-Target-apiRoot".to_string(), home.target.clone())];
+    let msg = prins::protect_message(&ctx, "GET", "/nudm-sdm/v2/x", &headers, None).unwrap();
+    let msg = serde_json::to_value(msg).unwrap();
+    let path = "/n32f-forward/v1/n32f-process";
+    assert_eq!(a.post(path, msg.clone()).await.0, 200);
+    let (status, body) = a.post(path, msg).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("UNSPECIFIED")));
+    assert_eq!(home.hits(), 1);
 }
