@@ -5728,6 +5728,35 @@ fn verify_transport_binding(
     Ok(())
 }
 
+/// Whether the certificate of `request`'s connection is an SCP's own, so that a
+/// `nfInstanceId` it does not name can still be shown by a CCA.
+///
+/// In indirect communication the SCP sends the token request for the consumer and
+/// relays the consumer's CCA (TS 33.501 §13.3.8.1, §13.4.1.3.2); the connection
+/// then shows the SCP. That holds only for a certificate this NRF verified itself
+/// whose NFTypes contain `SCP` (TS 33.310 §6.1.3c.3), and only when this NRF
+/// verifies CCA signatures: otherwise nothing would show the consumer.
+fn relayed_by_scp(policy: &NrfPolicy, request: &SbiRequest, cca: &str) -> bool {
+    !cca.is_empty()
+        && policy.cca_verify_signature
+        && direct_certificate(request, policy)
+        && request
+            .peer_cert_nf_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("SCP"))
+}
+
+/// Whether a CCA carries a numeric `exp` (mandatory, TS 33.501 §13.3.8.2).
+fn cca_has_expiry(cca: &str) -> bool {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    cca.split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|claims| claims["exp"].is_u64())
+}
+
 /// The result of authenticating a token requester (issue #64 gaps 1+2).
 ///
 /// `identity` is `Some` only when UNFORGEABLE evidence proved the requester is
@@ -5757,7 +5786,10 @@ impl ClientAuthentication {
 /// 1. A certificate identity is taken only from a trusted terminator (see
 ///    [`extract_transport_client_nf_instance_id`]) and, when present, MUST bind
 ///    to the request `nfInstanceId` — a mismatch is rejected regardless of the
-///    policy flags, since a forged binding is never acceptable.
+///    policy flags, since a forged binding is never acceptable. The one
+///    exception is an SCP's own certificate with a CCA this NRF verifies
+///    ([`relayed_by_scp`]): the identity is then the CCA's alone, which must have
+///    an `exp`, and it is not a transport identity.
 /// 2. A present CCA is always claim-checked ([`verify_cca_binding`]). Its
 ///    signature is then verified against the key [`resolve_cca_verifying_key`]
 ///    resolves — the key certified by its `x5c` chain when it carries one
@@ -5778,11 +5810,25 @@ fn authenticate_token_client(
     let mut auth = ClientAuthentication::default();
 
     if let Some(cert_id) = extract_transport_client_nf_instance_id(request, policy) {
-        verify_transport_binding(&cert_id, nf_instance_id)?;
-        // The registry's spelling (#1633): the token subject is then the same
-        // whatever case the certificate and the request used.
-        auth.identity = Some(canonical_nf_instance_id(&cert_id));
-        auth.via_transport = true;
+        match verify_transport_binding(&cert_id, nf_instance_id) {
+            Ok(()) => {
+                // The registry's spelling (#1633): the token subject is then the
+                // same whatever case the certificate and the request used.
+                auth.identity = Some(canonical_nf_instance_id(&cert_id));
+                auth.via_transport = true;
+            }
+            // The CCA is verified below and is all that shows the consumer.
+            Err(_) if relayed_by_scp(policy, request, cca) => {
+                if !cca_has_expiry(cca) {
+                    return Err((
+                        "invalid_client",
+                        "Client Credentials Assertion relayed by an SCP has no expiration time"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(refused) => return Err(refused),
+        }
     }
 
     if !cca.is_empty() {
@@ -14000,7 +14046,7 @@ mod registrant_binding_tests_1611 {
     /// A CA and an NRF server leaf, plus a client leaf with the given URI SAN and
     /// RFC 9310 NFTypes, written as PEM files. Returns (ca, server cert, server
     /// key, client cert, client key) paths.
-    fn pki(
+    pub(super) fn pki(
         tag: &str,
         client_uri: Option<&str>,
         nf_types: Option<&[&str]>,
@@ -18110,5 +18156,206 @@ mod token_refusal_log_tests_2620 {
             .collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(leaks.iter().all(|w| w.records().is_empty()));
+    }
+}
+
+/// A token request that an SCP sends for a consumer, with the consumer's CCA, over
+/// the SCP's own client certificate (TS 33.501 §13.4.1.3.2).
+#[cfg(test)]
+mod relayed_token_request_tests {
+    use super::*;
+    use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
+    use nextgcore_sbi::oauth::{generate_es256_key, mint_cca};
+    use serde_json::json;
+
+    const SCP: &str = "5c000000-0000-4000-8000-000000000001";
+    const AMF: &str = "5c000000-0000-4000-8000-000000000002";
+    const SMF: &str = "5c000000-0000-4000-8000-000000000003";
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// The real token endpoint, with `policy`, behind a mutual TLS listener, and a
+    /// client that presents a certificate naming `id` and `nf_types`.
+    async fn token_endpoint(
+        tag: &str,
+        policy: NrfPolicy,
+        id: &str,
+        nf_types: &[&str],
+    ) -> (SbiServer, SbiClient) {
+        let (ca, server_cert, server_key, client_cert, client_key) =
+            super::registrant_binding_tests_1611::pki(
+                tag,
+                Some(&format!("urn:uuid:{id}")),
+                Some(nf_types),
+            );
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let mut cfg = NextgcoreSbiServerConfig::new(addr).with_tls(server_key, server_cert);
+        cfg.verify_client = true;
+        cfg.verify_client_cacert = Some(ca.clone());
+        let server = SbiServer::on_listener(cfg, listener);
+        let policy = Arc::new(policy);
+        server
+            .start(move |request: SbiRequest| {
+                let policy = policy.clone();
+                async move { handle_access_token_request_with_policy(&request, &policy).await }
+            })
+            .await
+            .expect("NRF starts");
+        let mut client = SbiClientConfig::new("localhost", addr.port()).with_https();
+        client.ca_cert = Some(ca);
+        client.client_cert = Some(client_cert);
+        client.client_key = Some(client_key);
+        (server, SbiClient::new(client))
+    }
+
+    /// Ask for a token for the consumer `id`: its subject, or the error.
+    async fn ask(client: &SbiClient, id: &str, cca: Option<&str>) -> Result<String, String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let mut body = json!({
+            "grant_type": "client_credentials", "nfInstanceId": id, "nfType": "AMF",
+            "targetNfType": "NRF", "scope": "nnrf-disc",
+        });
+        if let Some(cca) = cca {
+            body["cca"] = json!(cca);
+        }
+        let request =
+            SbiRequest::post("/oauth2/token").with_body(body.to_string(), "application/json");
+        let response = client.send_request(request).await.expect("an answer");
+        let answer: serde_json::Value = response.json_body().expect("json");
+        match response.status {
+            200 => {
+                let token = answer["access_token"].as_str().expect("token");
+                let claims = URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).expect("payload"))
+                    .expect("base64url");
+                let claims: serde_json::Value = serde_json::from_slice(&claims).expect("json");
+                Ok(claims["sub"].as_str().expect("sub").to_string())
+            }
+            400 => Err(answer["error"].as_str().unwrap_or_default().to_string()),
+            other => panic!("unexpected status {other}: {answer}"),
+        }
+    }
+
+    fn register(id: &str) {
+        let profile = json!({
+            "nfInstanceId": id, "nfType": "AMF", "nfStatus": "REGISTERED",
+            "ipv4Addresses": ["10.92.0.1"],
+        });
+        nf_manager()
+            .register(NfProfile::from_json(&profile).expect("profile"))
+            .expect("stored");
+    }
+
+    /// The consumer's CCA, verified by the NRF, gets the consumer's token over an
+    /// SCP's connection, and nothing less does.
+    #[tokio::test]
+    async fn an_scp_relays_a_token_request_with_a_verified_cca() {
+        register(AMF);
+        let key = generate_es256_key();
+        let trusted = std::collections::HashMap::from([
+            (AMF.to_string(), *key.verifying_key()),
+            (SMF.to_string(), *key.verifying_key()),
+        ]);
+        let policy = NrfPolicy {
+            cca_trusted_keys: trusted,
+            ..NrfPolicy::default()
+        };
+        let good = mint_cca(&key, AMF, "NRF", now(), 300, &[]);
+        let refused = Err("invalid_client".to_string());
+
+        let (server, scp) = token_endpoint("relay-scp", policy.clone(), SCP, &["SCP"]).await;
+        assert_eq!(ask(&scp, AMF, Some(&good)).await, Ok(AMF.to_string()));
+        let no_exp = {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine;
+            use p256::ecdsa::signature::Signer;
+            let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256"}"#);
+            let claims = json!({"sub": AMF, "iss": AMF, "aud": "NRF", "iat": now()});
+            let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+            let signature: p256::ecdsa::Signature = key.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        };
+        for (why, cca) in [
+            ("no CCA", None),
+            (
+                "another NF's CCA",
+                Some(mint_cca(&key, SMF, "NRF", now(), 300, &[])),
+            ),
+            (
+                "expired",
+                Some(mint_cca(&key, AMF, "NRF", now() - 600, 300, &[])),
+            ),
+            ("no expiry", Some(no_exp)),
+            (
+                "signed with a key the NRF does not trust",
+                Some(mint_cca(&generate_es256_key(), AMF, "NRF", now(), 300, &[])),
+            ),
+        ] {
+            assert_eq!(ask(&scp, AMF, cca.as_deref()).await, refused, "{why}");
+        }
+        server.stop().await.expect("stop");
+
+        // Not verified by the NRF, or not enough for its policy.
+        for (tag, policy) in [
+            (
+                "relay-unverified",
+                NrfPolicy {
+                    cca_verify_signature: false,
+                    require_client_auth: false,
+                    ..policy.clone()
+                },
+            ),
+            (
+                "relay-cert-binding",
+                NrfPolicy {
+                    require_client_cert_binding: true,
+                    ..policy.clone()
+                },
+            ),
+        ] {
+            let (server, scp) = token_endpoint(tag, policy, SCP, &["SCP"]).await;
+            assert_eq!(ask(&scp, AMF, Some(&good)).await, refused, "{tag}");
+            server.stop().await.expect("stop");
+        }
+
+        // Any other NF speaks only for itself, whatever CCA it holds.
+        let (server, smf) = token_endpoint("relay-smf", policy, SMF, &["SMF"]).await;
+        assert_eq!(ask(&smf, AMF, Some(&good)).await, refused, "an SMF");
+        server.stop().await.expect("stop");
+    }
+
+    /// A certificate that a trusted SCP forwards names the consumer: a CCA of
+    /// another NF does not override it, though the SCP's own type is `SCP`.
+    #[test]
+    fn a_forwarded_certificate_is_not_overridden_by_a_cca() {
+        let key = generate_es256_key();
+        let policy = NrfPolicy {
+            trust_forwarded_client_cert: true,
+            trusted_xfcc_terminators: vec![TEST_TERMINATOR.to_string()],
+            cca_trusted_keys: std::collections::HashMap::from([
+                (AMF.to_string(), *key.verifying_key()),
+                (SMF.to_string(), *key.verifying_key()),
+            ]),
+            ..NrfPolicy::default()
+        };
+        let mut request = SbiRequest::post("/oauth2/token");
+        from_test_terminator(&mut request);
+        request.peer_cert_nf_types = vec!["SCP".into()];
+        request
+            .http
+            .set_header(XFCC_HEADER, test_xfcc(SMF, &["SMF"]));
+        let auth = |id: &str| {
+            let cca = mint_cca(&key, id, "NRF", now(), 300, &[]);
+            authenticate_token_client(&policy, &request, id, &cca, now())
+        };
+        assert_eq!(auth(AMF).unwrap_err().0, "invalid_client");
+        let own = auth(SMF).expect("the forwarded certificate's own NF");
+        assert!(own.via_transport);
     }
 }

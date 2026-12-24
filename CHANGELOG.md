@@ -13,6 +13,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
+  33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
+  and `-requester-nf-type` must be shown by the client certificate of the connection or by the
+  consumer's `3gpp-Sbi-Client-Credentials` assertion, on every request. Otherwise the answer is 403
+  `ACCESS_TOKEN_DENIED`; without the instance ID it is 400 `MISSING_ACCESS_TOKEN_INFO`. scpd no
+  longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
+  `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
+  arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
+  certificate an assertion too. No shipped NF sends Model D requests. The client certificate that
+  scpd verified on the consumer's connection goes with the token request in
+  `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
+  (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
+- **nrfd accepts a token request that an SCP relays for a consumer** (TS 33.501 §13.4.1.3.2). When
+  the certificate of the connection has the NF type `SCP` and names another instance than the
+  request, the consumer's client credentials assertion decides, if nrfd verified it itself
+  (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
+  certificate of any other NF type still speaks only for its own instance, and
+  `require_client_cert_binding` still needs a certificate of the consumer.
 - **seppd gives a consumer NF only a verified answer in PRINS mode** (TS 33.501 §5.9.3.3). Any other
   answer of the peer SEPP is `502` without a cause, with the detail that the request may have been
   processed. In TLS mode too, a request that was sent and got no answer is this `502`;
@@ -76,6 +94,27 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **eesd's subscriptions and UE identifiers are for the caller's own EASes and clients** (TS 29.558
+  §5.5, §5.7, TS 24.558 §5.4). AC information needs the caller's registration of `easId` and reports
+  only the AC profiles naming that EAS; ACR events need the caller's EEC registration; UE
+  identifiers need a registered EAS with that UE as a client. An `eecId` registered by one consumer
+  is refused to another with 403.
+- **eesd's ACR operations check whose UE it is** (TS 24.558 §5.5, TS 29.558 §5.9, §5.11, §5.13).
+  Determine, Initiate, Declare, EEL-managed ACR and ACR parameters are answered 403 unless the
+  caller's own EEC or EAS registration covers the UE; ACR parameters are also taken from an EES in
+  `ees.peer_ees`. An EEC must register with `ueId`, and with an AC profile naming the EAS if that
+  EAS is to act for the UE.
+- **eesd needs `ees.eas_policy`, the list of which consumer may register which EAS** (TS 29.558
+  §5.2.2.2.2). Under the `production` SBI profile set it before upgrading: per consumer its NF
+  instance ID, its `easId`s, and the addresses its EASes may have (IP addresses, prefixes, FQDNs). A
+  registration, PUT or PATCH that the list does not cover is answered 403, and without a list that
+  is every one. Under `dev` without a list nothing changes but a start-up warning. The configs of
+  demos D443A, D443B and D443F set the list.
+- **eesd needs `ees.eec_policy`, the list of which consumer may register an EEC for which UE** (TS
+  24.558 §5.2.2.2). Under the `production` SBI profile set it before upgrading: per consumer its NF
+  instance ID and the `ueId`s of its EECs. An EEC registration, PUT or PATCH with a `ueId` that the
+  list does not cover is answered 403, and without a list that is every one with a `ueId`. Without
+  a `ueId` nothing changes. Under `dev` without a list nothing changes but a start-up warning.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
@@ -440,6 +479,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
+  was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
+  of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
+  now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
+  `Retry-After`, no longer 400, for ML model provision subscriptions too.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
@@ -577,6 +621,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   the amf and stayed behind in an OpenShift project, which outlives the run. The policy now goes on
   every exit, together with the run's keys directory; a run fails if it cannot be deleted, and every
   arm refuses to start if an earlier run left it.
+- **Demo D445D, an FL round survives an N2 handover, on Kubernetes** (NextgCoreLab/nextgsim#481): overlay
+  `demo-d445d-fl-handover` stands on D445A's. ue3 holds its FL update of round 4 while it hands over to a second
+  gNB, and sends it from there on the same TCP connection. `checks.py` reads the N3 capture and the logs, and
+  tells which gNB carried each FL frame. Needs an nr-ue built with `demo-d445d-fl-handover`.
 
 ## [0.2.0] — 2026-12-10
 

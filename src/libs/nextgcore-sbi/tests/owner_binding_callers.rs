@@ -19,6 +19,7 @@ const CALLERS: &[&str] = &[
     "nextgcore-nssfd",
     "nextgcore-nwdafd",
     "nextgcore-pcfd",
+    "nextgcore-scpd", // `same_nf_instance_id` alone, for the consumer of a Model D request
     "nextgcore-smfd",
     "nextgcore-tsctsf",
     "nextgcore-ucmfd",

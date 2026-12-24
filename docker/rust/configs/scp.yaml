@@ -26,6 +26,11 @@ scp:
       key: /etc/nextgcore/certs/scp.key
       ca: /etc/nextgcore/certs/ca.crt
       min_version: "1.2"
+    # CAs (PEM file) that issue the NFs' certificates for signing Client
+    # Credentials Assertions (TS 33.501 §13.3.8). With it the SCP verifies a
+    # consumer's assertion itself; use the file of nrf.sbi.oauth2.cca_trust_anchors.
+    # oauth2:
+    #   cca_trust_anchors: /etc/nextgcore/certs/cca-ca.crt
 
   # Optional SCP-level settings (scpd-#102). Left commented so this file keeps
   # its current behaviour; uncomment to override the built-in defaults.
