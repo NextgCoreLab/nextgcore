@@ -2651,6 +2651,11 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         }
     }
 
+    let lifetime = match sdm_lifetime(supi, nf_instance_id.as_deref(), &sub_data).await {
+        Ok(lifetime) => lifetime,
+        Err(refused) => return *refused,
+    };
+
     // udmd-07: persist the subscription in the UDM context.
     let mut sub = UdmSdmSubscription::for_supi(
         supi,
@@ -2659,30 +2664,34 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         monitored_resource_uris.clone(),
     );
     sub.owner = owner;
+    sub.implicit = lifetime.implicit;
+    sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();
     {
         // #1836: stored and written to the state file before the 201, so a
         // restart after the answer still serves it; neither, or both.
         let held = crate::sdm_udr::state_lock().await;
-        let inserted = udm_self()
+        let stored = udm_self()
             .read()
-            .map(|context| context.sdm_subscription_insert(sub))
-            .unwrap_or(false);
-        if !inserted {
+            .ok()
+            .and_then(|context| context.sdm_subscription_store(sub));
+        let Some(dropped) = stored else {
             // TS 29.500 Table 5.2.7.2-1: 500 INSUFFICIENT_RESOURCES.
             return send_problem(
                 500,
                 "INSUFFICIENT_RESOURCES",
-                "SDM subscription limit reached",
+                "the SDM subscription could not be stored",
             );
-        }
-        if let Err(e) =
-            crate::sdm_udr::persist_locked(&held, &[crate::sdm_udr::Rec::Sub(&subscription_id)])
-                .await
-        {
+        };
+        let mut recs = vec![crate::sdm_udr::Rec::Sub(&subscription_id)];
+        recs.extend(dropped.iter().map(|d| crate::sdm_udr::Rec::Sub(&d.id)));
+        if let Err(e) = crate::sdm_udr::persist_locked(&held, &recs).await {
             log::error!("[{supi}] SDM subscription not written to the state file: {e}");
             if let Ok(context) = udm_self().read() {
                 context.sdm_subscription_remove(&subscription_id);
+                for back in dropped {
+                    context.sdm_subscription_insert(back);
+                }
             }
             return send_problem(
                 500,
@@ -2690,9 +2699,26 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
                 "the SDM subscription could not be stored",
             );
         }
+        crate::sdm_udr::note_dropped(&dropped);
+        for other in dropped.iter().filter(|d| d.supi != supi) {
+            crate::sdm_udr::spawn_reconcile(&other.supi);
+        }
     }
     // #1775: an am-data subscription needs this UDM's leg at the UDR.
     crate::sdm_udr::spawn_reconcile(supi);
+
+    let mut created = serde_json::json!({
+        "subscriptionId": subscription_id,
+        "nfInstanceId": nf_instance_id,
+        "callbackReference": callback_reference,
+        "monitoredResourceUris": monitored_resource_uris,
+    });
+    if let Some(implicit) = sub_data.get("implicitUnsubscribe") {
+        created["implicitUnsubscribe"] = implicit.clone();
+    }
+    if let Some(at) = lifetime.expiry {
+        created["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
+    }
 
     SbiResponse::with_status(201)
         .with_header(
@@ -2702,13 +2728,59 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
             "Location",
             format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}"),
         )
-        .with_json_body(&serde_json::json!({
-            "subscriptionId": subscription_id,
-            "nfInstanceId": nf_instance_id,
-            "callbackReference": callback_reference,
-            "monitoredResourceUris": monitored_resource_uris,
-        }))
+        .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// How long an SDM subscription lasts.
+struct SdmLifetime {
+    implicit: bool,
+    expiry: Option<u64>,
+}
+
+/// #2770: the lifetime of the `SdmSubscription` `body` of NF `nf` (TS 29.503 Table
+/// 6.1.6.2.3-1). With `implicitUnsubscribe` it lasts as long as the NF is registered
+/// for the UE; an NF that is not registered is granted an expiry instead. So is a
+/// request with neither member, unless its NF is registered.
+async fn sdm_lifetime(
+    supi: &str,
+    nf: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<SdmLifetime, Box<SbiResponse>> {
+    use crate::uecm::{nf_registration, NfRegistration, UdrClient};
+    let incorrect = |detail: &str| {
+        Err(Box::new(send_bad_request(
+            detail,
+            Some("OPTIONAL_IE_INCORRECT"),
+        )))
+    };
+    let asked = match body.get("implicitUnsubscribe") {
+        None => None,
+        Some(serde_json::Value::Bool(asked)) => Some(*asked),
+        Some(_) => return incorrect("implicitUnsubscribe is not a boolean"),
+    };
+    let proposed = body.get("expires");
+    let granted = match crate::context::sdm_grant_expiry(proposed, crate::context::now_unix_secs())
+    {
+        Ok(granted) => granted,
+        Err(detail) => return incorrect(&detail),
+    };
+    let registration = match (asked, proposed, nf) {
+        (Some(true), _, Some(nf)) | (None, None, Some(nf)) => {
+            nf_registration(supi, nf, &UdrClient::Live).await
+        }
+        _ => NfRegistration::NotRegistered,
+    };
+    let implicit = match registration {
+        NfRegistration::Registered => true,
+        NfRegistration::NotRegistered => false,
+        // Asked for, so it holds; the sweep looks again.
+        NfRegistration::Unknown => asked == Some(true),
+    };
+    Ok(SdmLifetime {
+        implicit,
+        expiry: (!implicit || proposed.is_some()).then_some(granted),
+    })
 }
 
 pub async fn handle_sdm_unsubscribe(
@@ -2727,7 +2799,7 @@ pub async fn handle_sdm_unsubscribe(
         guard
             .as_ref()
             .and_then(|c| c.sdm_subscription_find_by_id(subscription_id))
-            .filter(|sub| sub.supi == supi)
+            .filter(|sub| sub.supi == supi && !sub.is_expired(crate::context::now_unix_secs()))
     };
     let Some(sub) = found else {
         return send_problem(404, "NOT_FOUND", "Subscription not found");
@@ -3028,7 +3100,9 @@ fn spawn_ee_expiry_sweep() {
         loop {
             tick.tick().await;
             release_idle_ue_contexts();
-            sweep_expired_ee_subscriptions(crate::context::now_unix_secs()).await;
+            let now = crate::context::now_unix_secs();
+            crate::sdm_udr::sweep(now, &crate::uecm::UdrClient::Live).await;
+            sweep_expired_ee_subscriptions(now).await;
         }
     });
 }

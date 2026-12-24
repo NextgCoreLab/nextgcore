@@ -506,9 +506,52 @@ pub struct UdmSdmSubscription {
     /// modify or remove it. Never the self-declared `nfInstanceId`. `None` when
     /// created with no verified identity (`dev`) or internally.
     pub owner: Option<String>,
+    /// #2770: it ends when the NF of `nf_instance_id` is not registered for the
+    /// SUPI any more (TS 29.503 Table 6.1.6.2.3-1, `implicitUnsubscribe`).
+    pub implicit: bool,
+    /// #2770: the granted `expires`, in UNIX seconds; `None` never lapses.
+    pub expiry: Option<u64>,
+    /// #2770: that registration was seen after the subscription was made. The
+    /// sweep looks for the ones where it was not.
+    pub(crate) registration_seen: bool,
+    /// The order of creation in this process, set by the store.
+    pub(crate) order: u64,
+}
+
+/// #2770: the longest SDM subscription lifetime this UDM grants
+/// (`NEXTGCORE_UDM_SDM_MAX_LIFETIME_SECS`, default one day, at least one minute).
+/// A later proposed `expires` is granted this far ahead (TS 29.503 §5.2.2.3).
+pub fn sdm_max_lifetime_secs() -> u64 {
+    std::env::var("NEXTGCORE_UDM_SDM_MAX_LIFETIME_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(86_400)
+        .max(60)
+}
+
+/// #2770: the expiry granted at `now` for the proposed `expires`, which has to be a
+/// DateTime ahead of it; without one, the longest lifetime.
+pub fn sdm_grant_expiry(proposed: Option<&serde_json::Value>, now: u64) -> Result<u64, String> {
+    let longest = now.saturating_add(sdm_max_lifetime_secs());
+    let Some(proposed) = proposed else {
+        return Ok(longest);
+    };
+    let at = proposed
+        .as_str()
+        .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch)
+        .ok_or("expires is not an RFC 3339 DateTime")?;
+    if at <= now {
+        return Err("expires has already passed".to_string());
+    }
+    Ok(at.min(longest))
 }
 
 impl UdmSdmSubscription {
+    /// #2770: whether its expiry has passed at `now`.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expiry.is_some_and(|at| at <= now)
+    }
+
     /// Create a new SDM subscription
     pub fn new(udm_ue_id: u64) -> Self {
         Self {
@@ -520,6 +563,10 @@ impl UdmSdmSubscription {
             callback_reference: None,
             monitored_resource_uris: Vec::new(),
             owner: None,
+            implicit: false,
+            expiry: None,
+            registration_seen: false,
+            order: 0,
         }
     }
 
@@ -539,6 +586,10 @@ impl UdmSdmSubscription {
             callback_reference,
             monitored_resource_uris,
             owner: None,
+            implicit: false,
+            expiry: None,
+            registration_seen: false,
+            order: 0,
         }
     }
 }
@@ -923,6 +974,8 @@ pub struct UdmContext {
     /// #2769: what is left of contexts that went. Taken last, after the three
     /// UE maps.
     remainders: Mutex<UeRemainders>,
+    /// #2770: the next [`UdmSdmSubscription::order`].
+    next_sdm_order: AtomicU64,
     /// #2769: contexts dropped for the limit since the last warning, and when
     /// that was.
     dropped: Mutex<(Option<Instant>, u64)>,
@@ -995,6 +1048,7 @@ impl UdmContext {
             suci_hash: RwLock::new(HashMap::new()),
             supi_hash: RwLock::new(HashMap::new()),
             remainders: Mutex::new(UeRemainders::default()),
+            next_sdm_order: AtomicU64::new(1),
             dropped: Mutex::new((None, 0)),
             hnet_keys: RwLock::new(HashMap::new()),
             next_ue_id: AtomicUsize::new(1),
@@ -1243,26 +1297,57 @@ impl UdmContext {
 
     // udmd-07: SDM subscription direct insert ----------------------------------
 
-    /// Store a pre-built SDM subscription (udmd-07).
-    /// Returns `true` on success; `false` when the subscription limit is reached.
+    /// Store a pre-built SDM subscription (udmd-07). `false` only when the store
+    /// is poisoned; see [`Self::sdm_subscription_store`] for a full one.
     pub fn sdm_subscription_insert(&self, sub: UdmSdmSubscription) -> bool {
-        let mut sdm_list = match self.sdm_subscription_list.write() {
-            Ok(l) => l,
-            Err(_) => return false,
-        };
-        if sdm_list.len() >= self.max_num_of_sdm_subscriptions
-            && self.max_num_of_sdm_subscriptions > 0
-        {
-            log::error!(
-                "Maximum number of SDM subscriptions [{}] reached",
-                self.max_num_of_sdm_subscriptions
-            );
-            return false;
+        self.sdm_subscription_store(sub).is_some()
+    }
+
+    /// Store `sub`. A full store refuses nobody (#2770): a lapsed subscription
+    /// makes room, else the oldest one of the NF that has the most for one SUPI.
+    /// Returns the ones that went, `None` when the store is poisoned.
+    pub fn sdm_subscription_store(
+        &self,
+        mut sub: UdmSdmSubscription,
+    ) -> Option<Vec<UdmSdmSubscription>> {
+        let mut sdm_list = self.sdm_subscription_list.write().ok()?;
+        let limit = self.max_num_of_sdm_subscriptions;
+        let mut dropped = Vec::new();
+        while limit > 0 && sdm_list.len() >= limit && !sdm_list.contains_key(&sub.id) {
+            let now = now_unix_secs();
+            let mut held: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+            for s in sdm_list.values() {
+                *held
+                    .entry((&s.supi, s.nf_instance_id.as_deref()))
+                    .or_default() += 1;
+            }
+            let first_to_go = sdm_list
+                .values()
+                .min_by_key(|s| {
+                    let of_the_nf = held[&(s.supi.as_str(), s.nf_instance_id.as_deref())];
+                    (
+                        !s.is_expired(now),
+                        std::cmp::Reverse(of_the_nf),
+                        s.order,
+                        s.id.clone(),
+                    )
+                })
+                .map(|s| s.id.clone())?;
+            dropped.extend(sdm_list.remove(&first_to_go));
         }
-        let id = sub.id.clone();
-        sdm_list.insert(id.clone(), sub);
-        log::debug!("SDM subscription inserted (id={id})");
-        true
+        sub.order = self.next_sdm_order.fetch_add(1, Ordering::Relaxed);
+        log::debug!("SDM subscription inserted (id={})", sub.id);
+        sdm_list.insert(sub.id.clone(), sub);
+        Some(dropped)
+    }
+
+    /// #2770: note that the registration `sub` depends on was seen, or not.
+    pub(crate) fn sdm_subscription_note_registration(&self, id: &str, seen: bool) {
+        if let Ok(mut sdm_list) = self.sdm_subscription_list.write() {
+            if let Some(sub) = sdm_list.get_mut(id) {
+                sub.registration_seen = seen;
+            }
+        }
     }
 
     /// Provision a home network private key for SUCI deconcealment.
@@ -1822,14 +1907,21 @@ impl UdmContext {
         ee_list.remove(id)
     }
 
-    /// Every SDM subscription monitoring `supi` (#83).
+    /// Every SDM subscription monitoring `supi` (#83); a lapsed one is told
+    /// nothing (#2770).
     ///
     /// Cloned out rather than handed out behind the lock, because the caller then
     /// makes outbound HTTP calls: holding a `RwLock` across an `.await` is how the
     /// notification path would deadlock the subscribe path.
     pub fn sdm_subscriptions_for_supi(&self, supi: &str) -> Vec<UdmSdmSubscription> {
         match self.sdm_subscription_list.read() {
-            Ok(list) => list.values().filter(|s| s.supi == supi).cloned().collect(),
+            Ok(list) => {
+                let now = now_unix_secs();
+                list.values()
+                    .filter(|s| s.supi == supi && !s.is_expired(now))
+                    .cloned()
+                    .collect()
+            }
             Err(_) => Vec::new(),
         }
     }

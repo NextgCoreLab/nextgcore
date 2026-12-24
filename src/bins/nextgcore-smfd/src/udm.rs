@@ -727,12 +727,19 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
 /// retries against us. The handler
 /// (`nsmf-callback/v1/{smContextRef}/sdm-notify/{token}`, #1518) is therefore part of this same
 /// change, and `callback_uri` is the caller's proof that it has one.
+///
+/// #2770: `registered` says that the UDM took this SMF's registration for the PDU
+/// session. The subscription then ends with the last one of them
+/// (`implicitUnsubscribe`, TS 29.503 Table 6.1.6.2.3-1); the release still deletes
+/// it. Without a registration there is nothing it could end with, so the UDM is not
+/// asked for that and grants an expiry.
 pub async fn subscribe_sm_data(
     supi: &str,
     callback_uri: &str,
     dnn: &str,
     sst: u8,
     sd: Option<&str>,
+    registered: bool,
 ) -> Option<String> {
     if !enabled() {
         return None;
@@ -747,11 +754,14 @@ pub async fn subscribe_sm_data(
     if let Some(sd) = sd {
         monitored.push_str(&format!("&sd={sd}"));
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "nfInstanceId": smf_instance_id(),
         "callbackReference": callback_uri,
         "monitoredResourceUris": [monitored],
     });
+    if registered {
+        body["implicitUnsubscribe"] = true.into();
+    }
 
     let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
     let request = nextgcore_sbi::message::SbiRequest::post(path).with_body(

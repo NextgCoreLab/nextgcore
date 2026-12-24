@@ -126,6 +126,15 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 - **What stays when a context goes.** The registrations, the keys and the SQN are in the UDR and are read there.
   The SDM subscriptions stay. The AUSF that authenticated the UE, the identifier of its authentication event and
   an outstanding SoR or UPU acknowledgement are kept apart, for four times as many subscribers, the latest ones.
+- **SDM subscriptions (four for each UE context).** With `implicitUnsubscribe`, a subscription ends when its AMF or
+  SMSF is not registered for the UE any more over either access, or with the last PDU session of its SMF
+  (TS 29.503 Table 6.1.6.2.3-1, #2770). An NF that is not registered, or that asks for no `implicitUnsubscribe`,
+  gets the `expires` it proposed, at most `NEXTGCORE_UDM_SDM_MAX_LIFETIME_SECS` ahead (default 86400, minimum 60),
+  in the 201. A request with neither member lasts as long as its NF is registered, if it is. A subscription
+  that ended is told nothing more, not even a change that was queued, and the UDM's own subscription at the UDR
+  goes with the UE's last one. While the UDR cannot say who is registered, nothing ends; it is asked again every
+  30 s, and after a restart. When the store is full, the oldest subscription of the NF with the most for one UE
+  makes room, counted by `udm_sdm_subscriptions_dropped_total`.
 - **The UDR decides who served the UE before.** An AMF registration that finds the UDR unable to answer gets 503
   and changes nothing, so the old AMF is always told of a change.
 

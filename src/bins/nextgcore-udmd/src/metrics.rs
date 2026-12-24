@@ -30,6 +30,13 @@ pub fn ue_context_dropped() {
     UE_CONTEXTS_DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+static SDM_SUBSCRIPTIONS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// #2770: an SDM subscription that had not lapsed dropped because the store was full.
+pub fn sdm_subscription_dropped() {
+    SDM_SUBSCRIPTIONS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Which Nudm operation `method` on `uri` is: `(service, operation)`.
 pub fn classify(method: &str, uri: &str) -> Option<(&'static str, &'static str)> {
     let path = uri.split('?').next().unwrap_or(uri);
@@ -121,6 +128,13 @@ pub fn render_udm_families(out: &mut String, census: &UdmCensus) {
         "counter",
         "UE contexts dropped, the longest idle first, because the limit global.max.ue was reached",
         UE_CONTEXTS_DROPPED.load(Ordering::Relaxed),
+    );
+    write_metric(
+        out,
+        "udm_sdm_subscriptions_dropped_total",
+        "counter",
+        "Nudm_SDM subscriptions dropped because four for each of global.max.ue were held",
+        SDM_SUBSCRIPTIONS_DROPPED.load(Ordering::Relaxed),
     );
     OPERATIONS.render(out);
 }

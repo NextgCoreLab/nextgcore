@@ -301,6 +301,16 @@ struct SavedSdmSubscription {
     /// #1865; see [`restored_owner`].
     #[serde(default)]
     owner: Option<String>,
+    /// #2770. A record written before has neither this nor `expiry`: its NF is
+    /// looked for, as if it had asked for `implicitUnsubscribe`.
+    #[serde(default = "implicit_before_2770")]
+    implicit: bool,
+    #[serde(default)]
+    expiry: Option<u64>,
+}
+
+fn implicit_before_2770() -> bool {
+    true
 }
 
 /// The owner a restored SDM subscription is bound to (#1865, R32 on #1936 M1).
@@ -359,6 +369,8 @@ fn saved(s: UdmSdmSubscription) -> SavedSdmSubscription {
         callback_reference: s.callback_reference,
         monitored_resource_uris: s.monitored_resource_uris,
         owner: s.owner,
+        implicit: s.implicit,
+        expiry: s.expiry,
     }
 }
 
@@ -573,9 +585,10 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                 );
                 sub.id = s.id;
                 sub.owner = owner;
-                if !context.sdm_subscription_insert(sub) {
-                    log::error!("state file: SDM subscription over the cap, not restored");
-                }
+                sub.implicit = s.implicit;
+                sub.expiry = s.expiry;
+                let dropped = context.sdm_subscription_store(sub);
+                note_dropped(&dropped.unwrap_or_default());
             }
         };
     }
@@ -1303,6 +1316,133 @@ pub fn modification_notification(supi: &str, subscription_id: &str, changes: &[V
     })
 }
 
+// ---------------------------------------------------------------------------
+// The end of a subscription (#2770)
+// ---------------------------------------------------------------------------
+
+/// Count and log the subscriptions a full store dropped.
+pub(crate) fn note_dropped(dropped: &[UdmSdmSubscription]) {
+    let now = crate::context::now_unix_secs();
+    for sub in dropped.iter().filter(|sub| !sub.is_expired(now)) {
+        crate::metrics::sdm_subscription_dropped();
+        log::warn!(
+            "SDM subscription {} of NF {} dropped: the store is full",
+            sub.id,
+            sub.nf_instance_id.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+/// Whether subscription `id` is still held and has not lapsed: looked at right
+/// before a notification is sent, since it may have ended while one waited.
+pub(crate) fn is_held(id: &str) -> bool {
+    udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.sdm_subscription_find_by_id(id))
+        .is_some_and(|sub| !sub.is_expired(crate::context::now_unix_secs()))
+}
+
+/// Remove `subs` here and from the state file, and release the UDR subscriptions
+/// nobody needs any more. One that cannot be written comes back with a restart,
+/// where the sweep ends it again.
+async fn end(subs: &[UdmSdmSubscription], why: &str) {
+    if subs.is_empty() {
+        return;
+    }
+    {
+        let held = STATE_LOCK.lock().await;
+        if let Ok(context) = udm_self().read() {
+            for sub in subs {
+                context.sdm_subscription_remove(&sub.id);
+            }
+        }
+        let recs: Vec<Rec<'_>> = subs.iter().map(|sub| Rec::Sub(&sub.id)).collect();
+        if let Err(e) = persist_locked(&held, &recs).await {
+            log::error!(
+                "The end of {} SDM subscriptions not written: {e}",
+                subs.len()
+            );
+        }
+    }
+    for sub in subs {
+        log::info!("SDM subscription {} ended: {why}", sub.id);
+    }
+    let supis: BTreeSet<&str> = subs.iter().map(|sub| sub.supi.as_str()).collect();
+    for supi in supis {
+        spawn_reconcile(supi);
+    }
+}
+
+/// End the subscriptions of `supi` that last as long as their NF is registered for
+/// it, where it is not any more (TS 29.503 Table 6.1.6.2.3-1, §5.3.2.4.4). Called
+/// after a registration was removed or replaced. `false`: the UDR could not answer;
+/// the subscriptions stay, and the sweep looks again.
+///
+/// Only the subscriptions held before the UDR is asked can end: an NF that comes back
+/// meanwhile registers first and subscribes then.
+pub(crate) async fn end_unregistered(supi: &str, client: &crate::uecm::UdrClient) -> bool {
+    use crate::uecm::NfRegistration;
+    let mut of_nf: HashMap<String, Vec<UdmSdmSubscription>> = HashMap::new();
+    if let Ok(context) = udm_self().read() {
+        for sub in context.sdm_subscriptions_for_supi(supi) {
+            if let Some(nf) = sub.nf_instance_id.clone().filter(|_| sub.implicit) {
+                of_nf.entry(nf).or_default().push(sub);
+            }
+        }
+    }
+    let mut answered = true;
+    for (nf, subs) in of_nf {
+        let registration = crate::uecm::nf_registration(supi, &nf, client).await;
+        if registration == NfRegistration::NotRegistered {
+            end(&subs, "its NF is not registered for the UE any more").await;
+            continue;
+        }
+        answered &= registration == NfRegistration::Registered;
+        if let Ok(context) = udm_self().read() {
+            for sub in &subs {
+                let seen = registration == NfRegistration::Registered;
+                context.sdm_subscription_note_registration(&sub.id, seen);
+            }
+        }
+    }
+    answered
+}
+
+/// At most this many UEs are looked up in the UDR in one [`sweep`].
+const SWEEP_MAX_LOOKUPS: usize = 256;
+
+/// The last UE a [`sweep`] looked up; the next one starts after it.
+///
+/// Test lock: `crate::test_support::CONTEXT_GUARD`.
+static SWEPT_TO: Mutex<Option<String>> = Mutex::new(None);
+
+/// End the subscriptions lapsed at `now`, and look for the registrations that were
+/// not seen yet: after a restart, or when the UDR could not answer. Stops at a UE the
+/// UDR cannot answer for; the next sweep starts with the one after it.
+pub(crate) async fn sweep(now: u64, client: &crate::uecm::UdrClient) {
+    let all = udm_self()
+        .read()
+        .map(|context| context.sdm_subscriptions_all())
+        .unwrap_or_default();
+    let (lapsed, held): (Vec<_>, Vec<_>) = all.into_iter().partition(|sub| sub.is_expired(now));
+    end(&lapsed, "its expiry has passed").await;
+    let unseen: BTreeSet<String> = held
+        .into_iter()
+        .filter(|sub| sub.implicit && !sub.registration_seen)
+        .map(|sub| sub.supi)
+        .collect();
+    let from = lock(&SWEPT_TO).clone().unwrap_or_default();
+    let (before, after): (Vec<String>, Vec<String>) =
+        unseen.into_iter().partition(|supi| *supi <= from);
+    for supi in after.iter().chain(&before).take(SWEEP_MAX_LOOKUPS) {
+        *lock(&SWEPT_TO) = Some(supi.clone());
+        if !end_unregistered(supi, client).await {
+            return;
+        }
+    }
+}
+
 /// What one consumer's try came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -1681,6 +1821,8 @@ mod tests {
             callback_reference: Some("http://amf/cb".into()),
             monitored_resource_uris: vec![],
             owner: owner.map(str::to_string),
+            implicit: false,
+            expiry: None,
         };
         let amf = "aaaaaaaa-1865-4000-8000-0000000000a1";
         assert_eq!(
@@ -2917,47 +3059,6 @@ mod tests {
         let _ = std::fs::remove_file(&dir);
     }
 
-    /// **#1836 (R28 MAJOR 2).** A subscribe while the context holds its most SDM
-    /// subscriptions is answered 500 INSUFFICIENT_RESOURCES (TS 29.500 Table
-    /// 5.2.7.2-1), not 201 for a subscription that was never stored, and no leg is
-    /// made for it.
-    ///
-    /// REVERT-VERIFIED: with the `!inserted` check skipped, the subscribe is
-    /// answered 201 ("a full context").
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
-    async fn a_full_sdm_context_is_answered_500_1836() {
-        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
-        let _locks = setup(&udr_base).await;
-        let (_udm, udm_base) = udm_server().await;
-        set_notify_base(Some(udm_base));
-        {
-            let ctx = udm_self();
-            let context = ctx.read().expect("ctx");
-            let mut n = 0;
-            while context.sdm_subscription_insert(UdmSdmSubscription::for_supi(
-                format!("imsi-filler-{n}"),
-                None,
-                None,
-                vec!["/nudm-sdm/v2/x/sm-data".to_string()],
-            )) {
-                n += 1;
-                assert!(n < 100_000, "the context has a cap");
-            }
-        }
-        let supi = "imsi-001010000018367";
-        assert_eq!(
-            try_sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/f").await,
-            (500, json!("INSUFFICIENT_RESOURCES")),
-            "a full context"
-        );
-        wait_idle().await;
-        assert!(held_ids(supi).is_empty());
-        assert_eq!(udr_requests(&udr, "POST"), 0, "no leg");
-        udm_self().read().expect("ctx").ue_remove_all();
-        clear_legs();
-    }
-
     /// **#1836 (R28 minor), failure-path check 1 at the SDM unsubscribe.** When the
     /// state file cannot be written, the unsubscribe is undone and answered 500
     /// INSUFFICIENT_RESOURCES, as the subscribe is: the subscription is still held
@@ -3079,6 +3180,8 @@ mod tests {
             monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
             // A #1836 snapshot predates #1865: no owner.
             owner: None,
+            implicit: false,
+            expiry: None,
         };
         let token = "0123456789abcdef0123456789a18961";
         let snapshot = Snapshot {
@@ -3200,6 +3303,8 @@ mod tests {
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
                 // A record written before #1865 has no owner.
                 owner: None,
+                implicit: false,
+                expiry: None,
             }],
             legs: HashMap::new(),
             queues: HashMap::from([(
@@ -3300,6 +3405,8 @@ mod tests {
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
                 // A record written before #1865 has no owner.
                 owner: None,
+                implicit: false,
+                expiry: None,
             }],
             legs: HashMap::from([(
                 supi.to_string(),
@@ -3396,5 +3503,489 @@ mod tests {
         PANIC_DELIVERY.store(false, Ordering::SeqCst);
         assert_eq!(kept, 1, "resent, not dropped");
         crash().await;
+    }
+
+    // ----- #2770: how long a subscription lasts ----------------------------
+
+    /// A UDR that keeps `context-data`, takes the am-data subscriptions, and answers
+    /// 503 to everything while `down`.
+    #[derive(Default)]
+    struct KeepingUdr {
+        docs: std::collections::BTreeMap<String, Value>,
+        down: bool,
+        subscribed: usize,
+        unsubscribed: usize,
+    }
+
+    async fn keeping_udr() -> (SbiServer, String, Arc<Mutex<KeepingUdr>>) {
+        let state: Arc<Mutex<KeepingUdr>> = Arc::default();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        let udr = state.clone();
+        server
+            .start(move |req: SbiRequest| {
+                let answer = answer_as_udr(&mut udr.lock().expect("udr"), &req);
+                async move { answer }
+            })
+            .await
+            .expect("udr starts");
+        wait_listening(addr).await;
+        (server, format!("http://127.0.0.1:{}", addr.port()), state)
+    }
+
+    fn answer_as_udr(udr: &mut KeepingUdr, req: &SbiRequest) -> SbiResponse {
+        let path = req.header.uri.split('?').next().unwrap_or_default();
+        let method = req.header.method.as_str();
+        if udr.down {
+            return SbiResponse::with_status(503);
+        }
+        if path.contains("subs-to-notify") {
+            return match method {
+                "POST" => {
+                    udr.subscribed += 1;
+                    SbiResponse::with_status(201).with_header(
+                        "Location",
+                        "/nudr-dr/v2/subscription-data/subs-to-notify/77",
+                    )
+                }
+                "DELETE" => {
+                    udr.unsubscribed += 1;
+                    SbiResponse::with_status(204)
+                }
+                _ => SbiResponse::with_status(204),
+            };
+        }
+        if path.ends_with("/am-data") {
+            return SbiResponse::ok().with_json_body(&gpsis(1)).unwrap();
+        }
+        match method {
+            "PUT" => {
+                let body = req.http.content.as_deref().unwrap_or("null");
+                let doc = serde_json::from_str(body).expect("JSON");
+                udr.docs.insert(path.to_string(), doc);
+                SbiResponse::with_status(204)
+            }
+            "DELETE" => {
+                udr.docs.remove(path);
+                SbiResponse::with_status(204)
+            }
+            "GET" if path.ends_with("/smf-registrations") => {
+                let all: Vec<&Value> = udr
+                    .docs
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(&format!("{path}/")))
+                    .map(|(_, doc)| doc)
+                    .collect();
+                SbiResponse::ok().with_json_body(&all).unwrap()
+            }
+            "GET" => match udr.docs.get(path) {
+                Some(doc) => SbiResponse::ok().with_json_body(doc).unwrap(),
+                None => SbiResponse::with_status(404),
+            },
+            _ => SbiResponse::with_status(405),
+        }
+    }
+
+    /// `method` on the UDM's own router: the status and the body.
+    async fn on_udm(base: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let port = base.rsplit(':').next().unwrap().parse().expect("port");
+        let client = nextgcore_sbi::client::SbiClient::with_host_port("127.0.0.1", port);
+        let mut req = SbiRequest::get(path);
+        req.header.method = method.to_string();
+        if !body.is_null() {
+            req = req.with_json_body(&body).unwrap();
+        }
+        let resp = client.send_request(req).await.expect("the UDM answers");
+        (resp.status, json_body(&resp).unwrap_or(Value::Null))
+    }
+
+    /// AMF `nf` registers for `supi` over `access` (a UECM resource name).
+    async fn register_amf(base: &str, supi: &str, access: &str, nf: &str) {
+        let mut body = json!({
+            "amfInstanceId": nf,
+            "deregCallbackUri": "http://127.0.0.1:9/dereg",
+            "guami": {"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "cafe00"},
+            "ratType": "NR",
+        });
+        if access == "amf-non-3gpp-access" {
+            body["imsVoPs"] = "HOMOGENEOUS_SUPPORT".into();
+        }
+        let path = format!("/nudm-uecm/v1/{supi}/registrations/{access}");
+        let (status, answer) = on_udm(base, "PUT", &path, body).await;
+        assert!(matches!(status, 200 | 201), "{status} {answer}");
+    }
+
+    async fn purge_amf(base: &str, supi: &str, access: &str) {
+        let path = format!("/nudm-uecm/v1/{supi}/registrations/{access}");
+        let (status, _) = on_udm(base, "PATCH", &path, json!({"purgeFlag": true})).await;
+        assert_eq!(status, 204);
+    }
+
+    /// `nf` subscribes to `supi`'s `data` with the further `members`: the answer.
+    async fn subscribe_as(
+        base: &str,
+        supi: &str,
+        nf: &str,
+        data: &str,
+        callback: &str,
+        members: Value,
+    ) -> (u16, Value) {
+        let mut body = json!({
+            "nfInstanceId": nf,
+            "callbackReference": callback,
+            "monitoredResourceUris": [format!("/nudm-sdm/v2/{supi}/{data}")],
+        });
+        for (member, value) in members.as_object().expect("members") {
+            body[member] = value.clone();
+        }
+        let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
+        on_udm(base, "POST", &path, body).await
+    }
+
+    fn id_of((status, body): (u16, Value)) -> String {
+        assert_eq!(status, 201, "{body}");
+        body["subscriptionId"].as_str().expect("id").to_string()
+    }
+
+    const NOWHERE: &str = "http://127.0.0.1:9/cb/sdm-notify/n";
+
+    fn dropped_total() -> f64 {
+        let metrics = crate::metrics::render_prometheus();
+        nextgcore_metrics::nf::sample_value(&metrics, "udm_sdm_subscriptions_dropped_total")
+            .expect("in /metrics")
+    }
+
+    fn set_max_ue(max_ue: usize) -> usize {
+        let ctx = udm_self();
+        let mut context = ctx.write().expect("ctx");
+        let before = context.max_ue();
+        context.set_max_ue(max_ue);
+        before
+    }
+
+    /// #2770: an AMF registers a UE, subscribes, and the UE leaves, in that order and
+    /// more often than there is room for subscriptions. Each time the subscription ends
+    /// with the registration, and so does this UDM's own one at the UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_amfs_subscription_ends_with_its_registration_2770() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let limit = set_max_ue(2);
+        let dropped = dropped_total();
+        let supi = "imsi-001010000027701";
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            register_amf(&udm, supi, "amf-3gpp-access", "amf-a").await;
+            let asked = json!({"implicitUnsubscribe": true});
+            let answer = subscribe_as(&udm, supi, "amf-a", "am-data", NOWHERE, asked).await;
+            assert_eq!(answer.1["implicitUnsubscribe"], true);
+            assert!(answer.1.get("expires").is_none(), "{}", answer.1);
+            let id = id_of(answer);
+            wait_idle().await;
+            let while_registered = held_ids(supi) == [id];
+            purge_amf(&udm, supi, "amf-3gpp-access").await;
+            wait_idle().await;
+            held.push((while_registered, held_ids(supi).len()));
+        }
+        set_max_ue(limit);
+        let udr = udr.lock().expect("udr");
+        assert_eq!(held, [(true, 0); 12]);
+        assert_eq!((udr.subscribed, udr.unsubscribed), (12, 12));
+        assert_eq!(dropped_total(), dropped);
+    }
+
+    /// #2770: another AMF replaces the UE's one: the old AMF's subscription ends,
+    /// unless it still serves the UE over the other access; the new one's stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_replaced_amfs_subscription_ends_2770() {
+        let (_udr, udr_base, _state) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let asked = || json!({"implicitUnsubscribe": true});
+        let mut left = Vec::new();
+        for (supi, both) in [
+            ("imsi-001010000027702", false),
+            ("imsi-001010000027703", true),
+        ] {
+            register_amf(&udm, supi, "amf-3gpp-access", "amf-a").await;
+            if both {
+                register_amf(&udm, supi, "amf-non-3gpp-access", "amf-a").await;
+            }
+            let old = id_of(subscribe_as(&udm, supi, "amf-a", "am-data", NOWHERE, asked()).await);
+            register_amf(&udm, supi, "amf-3gpp-access", "amf-b").await;
+            let new = id_of(subscribe_as(&udm, supi, "amf-b", "am-data", NOWHERE, asked()).await);
+            let mut held = |step: &str| {
+                let ids = held_ids(supi);
+                left.push((step.to_string(), ids.contains(&old), ids.contains(&new)));
+            };
+            held("replaced");
+            if both {
+                purge_amf(&udm, supi, "amf-non-3gpp-access").await;
+                held("purged");
+            }
+        }
+        wait_idle().await;
+        let expected = [
+            ("replaced", false, true),
+            ("replaced", true, true),
+            ("purged", false, true),
+        ];
+        assert_eq!(
+            left,
+            expected.map(|(s, old, new)| (s.to_string(), old, new))
+        );
+    }
+
+    /// #2770, TS 29.503 §5.3.2.4.4: an SMF's subscription ends with its last PDU session
+    /// of the UE, not before; another SMF's stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_smfs_subscription_ends_with_its_last_session_2770() {
+        let (_udr, udr_base, _state) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027704";
+        let session =
+            |psi: u8| format!("/nudm-uecm/v1/{supi}/registrations/smf-registrations/{psi}");
+        for (psi, smf) in [(1, "smf-a"), (2, "smf-a"), (3, "smf-b")] {
+            let body = json!({
+                "smfInstanceId": smf, "pduSessionId": psi, "dnn": "internet",
+                "singleNssai": {"sst": 1}, "plmnId": {"mcc": "001", "mnc": "01"},
+            });
+            assert_eq!(on_udm(&udm, "PUT", &session(psi), body).await.0, 201);
+        }
+        let asked = json!({"implicitUnsubscribe": true});
+        let a = subscribe_as(&udm, supi, "smf-a", "sm-data", NOWHERE, asked.clone()).await;
+        let b = subscribe_as(&udm, supi, "smf-b", "sm-data", NOWHERE, asked).await;
+        let (a, b) = (id_of(a), id_of(b));
+        let mut held = Vec::new();
+        for psi in [1, 2] {
+            assert_eq!(
+                on_udm(&udm, "DELETE", &session(psi), Value::Null).await.0,
+                204
+            );
+            let ids = held_ids(supi);
+            held.push((ids.contains(&a), ids.contains(&b)));
+        }
+        wait_idle().await;
+        assert_eq!(held, [(true, true), (false, true)]);
+    }
+
+    /// #2770: who is not registered, or proposes an `expires`, is granted an expiry of
+    /// at most a day. A request with neither member lasts as long as its NF is
+    /// registered, if it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_expiry_is_granted_2770() {
+        let (_udr, udr_base, _state) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027705";
+        register_amf(&udm, supi, "amf-3gpp-access", "amf-a").await;
+        let now = crate::context::now_unix_secs();
+        let at = |secs: u64| nextgcore_sbi::datetime::epoch_to_rfc3339(now + secs);
+        let day = 86_400;
+
+        let mut granted = Vec::new();
+        for (nf, members) in [
+            ("amf-a", json!({})),
+            (
+                "amf-a",
+                json!({"implicitUnsubscribe": true, "expires": at(3_600)}),
+            ),
+            ("amf-a", json!({"implicitUnsubscribe": false})),
+            ("nef", json!({})),
+            ("nef", json!({"implicitUnsubscribe": true})),
+            ("nef", json!({"expires": at(3_600)})),
+            ("nef", json!({"expires": at(10 * day)})),
+        ] {
+            let (status, body) = subscribe_as(&udm, supi, nf, "am-data", NOWHERE, members).await;
+            assert_eq!(status, 201, "{body}");
+            let ahead = body["expires"]
+                .as_str()
+                .map(|at| nextgcore_sbi::datetime::rfc3339_to_epoch(at).expect("DateTime") - now);
+            granted.push(ahead);
+        }
+        let mut refused = Vec::new();
+        for members in [
+            json!({"expires": "2020-01-01T00:00:00Z"}),
+            json!({"expires": "tomorrow"}),
+            json!({"implicitUnsubscribe": "yes"}),
+        ] {
+            let (status, body) = subscribe_as(&udm, supi, "nef", "am-data", NOWHERE, members).await;
+            refused.push((status, body["cause"].clone()));
+        }
+        wait_idle().await;
+
+        // A second may pass between the clock here and the UDM's.
+        let about = |ahead: Option<u64>, secs: u64| {
+            ahead.is_some_and(|ahead| (secs..secs + 30).contains(&ahead))
+        };
+        assert_eq!(granted[0], None);
+        assert!(
+            about(granted[1], 3_600) && about(granted[5], 3_600),
+            "{granted:?}"
+        );
+        for i in [2, 3, 4, 6] {
+            assert!(about(granted[i], day), "{i}: {granted:?}");
+        }
+        assert_eq!(refused, vec![(400, json!("OPTIONAL_IE_INCORRECT")); 3]);
+    }
+
+    fn lapse(id: &str) {
+        let ctx = udm_self();
+        let context = ctx.read().expect("ctx");
+        let mut sub = context.sdm_subscription_find_by_id(id).expect("held");
+        sub.expiry = Some(crate::context::now_unix_secs());
+        assert!(context.sdm_subscription_update(&sub));
+    }
+
+    /// #2770: a lapsed subscription is told nothing more, not even a change that was
+    /// queued before; it is not found, and the sweep takes it and the one at the UDR away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_lapsed_subscription_is_told_nothing_2770() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+        let (_nef, nef_base, seen) = scripted_consumer(vec![], status.clone()).await;
+        let supi = "imsi-001010000027706";
+        let callback = format!("{nef_base}/cb/sdm-notify/x");
+        let id = id_of(subscribe_as(&udm, supi, "nef", "am-data", &callback, json!({})).await);
+        wait_idle().await;
+        let token = leg_token(supi).expect("subscribed at the UDR");
+        let leg = format!("{udm}{}", data_change_path(supi, &token));
+
+        // Queued while the consumer does not take it, and its subscription lapses.
+        let change = udr_notify(supi, &leg, &gpsis(1), &gpsis(2));
+        assert_eq!(post(&leg, &change).await, 204);
+        wait_answers(&seen, 503, 1).await;
+        lapse(&id);
+        status.store(204, Ordering::SeqCst);
+        wait_idle().await;
+        let told = answered(&seen, Some(204)).len();
+        let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}");
+        let unsubscribed = on_udm(&udm, "DELETE", &path, Value::Null).await.0;
+
+        let client = crate::uecm::UdrClient::Live;
+        sweep(crate::context::now_unix_secs(), &client).await;
+        wait_idle().await;
+        let held = udm_self().read().expect("ctx").sdm_subscription_count();
+        assert_eq!((told, unsubscribed, held), (0, 404, 0));
+        assert_eq!(udr.lock().expect("udr").unsubscribed, 1);
+        assert!(leg_token(supi).is_none());
+    }
+
+    /// #2770: both members survive a restart. A record from before them is looked up
+    /// too. While the UDR cannot answer nothing ends; then the one whose NF is gone does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_lifetime_survives_a_restart_2770() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let path = temp_state_path("2770-restart");
+        init_state(Some(path.clone())).await.expect("state file");
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let (stays, gone) = ("imsi-001010000027707", "imsi-001010000027708");
+        for supi in [stays, gone] {
+            register_amf(&udm, supi, "amf-3gpp-access", "amf-a").await;
+            let asked = json!({"implicitUnsubscribe": true});
+            id_of(subscribe_as(&udm, supi, "amf-a", "am-data", NOWHERE, asked).await);
+        }
+        let nef = id_of(subscribe_as(&udm, stays, "nef", "am-data", NOWHERE, json!({})).await);
+        wait_idle().await;
+        let expiry = |id: &str| {
+            let sub = udm_self()
+                .read()
+                .expect("ctx")
+                .sdm_subscription_find_by_id(id);
+            sub.and_then(|sub| sub.expiry)
+        };
+        let granted = expiry(&nef);
+        crash().await;
+        assert_eq!(init_state(Some(path.clone())).await, Ok(3));
+        let restored = expiry(&nef);
+
+        // The AMF of `gone` left while this UDM was down.
+        let client = crate::uecm::UdrClient::Live;
+        let now = crate::context::now_unix_secs();
+        {
+            let mut udr = udr.lock().expect("udr");
+            udr.docs.retain(|path, _| !path.contains(gone));
+            udr.down = true;
+        }
+        for _ in 0..3 {
+            sweep(now, &client).await;
+        }
+        let while_down = (held_ids(stays).len(), held_ids(gone).len());
+        udr.lock().expect("udr").down = false;
+        for _ in 0..2 {
+            sweep(now, &client).await;
+        }
+        let after = (held_ids(stays).len(), held_ids(gone).len());
+        wait_idle().await;
+        crash().await;
+        let written = init_state(Some(path.clone())).await;
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(granted.is_some());
+        assert_eq!(restored, granted);
+        assert_eq!(while_down, (2, 1));
+        assert_eq!(after, (2, 0));
+        assert_eq!(written, Ok(2), "the end is in the state file");
+        let before_2770: SavedSdmSubscription = serde_json::from_value(json!({
+            "id": "1", "supi": gone, "nfInstanceId": "amf-a", "monitoredResourceUris": ["/x"],
+        }))
+        .expect("an older record");
+        assert!(before_2770.implicit && before_2770.expiry.is_none());
+    }
+
+    /// #2770: a full store refuses no subscription. The oldest one of the NF with the
+    /// most for one UE makes room, is counted, and leaves the state file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_full_store_makes_room_2770() {
+        let (_udr, udr_base, _state) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let path = temp_state_path("2770-full");
+        init_state(Some(path.clone())).await.expect("state file");
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let limit = set_max_ue(2);
+        let dropped = dropped_total();
+        let supi = |i: usize| format!("imsi-00101000002771{i}");
+        let mut ids = Vec::new();
+        // Eight fit. UE 3 has three subscriptions of one NF, the others one each.
+        for i in [0, 1, 2, 3, 3, 3, 4, 5, 6, 7] {
+            let answer = subscribe_as(&udm, &supi(i), "nef", "am-data", NOWHERE, json!({})).await;
+            ids.push(id_of(answer));
+        }
+        wait_idle().await;
+        let held: Vec<usize> = (0..8).map(|i| held_ids(&supi(i)).len()).collect();
+        let of_3 = held_ids(&supi(3));
+        let counted = dropped_total() - dropped;
+        crash().await;
+        let restored = init_state(Some(path.clone())).await;
+        set_max_ue(limit);
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(held, [1; 8]);
+        assert_eq!(of_3, [ids[5].clone()]);
+        assert_eq!(counted, 2.0);
+        assert_eq!(restored, Ok(8));
     }
 }
