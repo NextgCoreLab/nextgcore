@@ -17,6 +17,7 @@ pub mod network_id;
 pub mod peer_link;
 pub mod peer_policy;
 pub mod prins;
+pub mod protection_policy;
 mod request_uri;
 pub mod sbi_path;
 pub mod sbi_response;

@@ -162,6 +162,62 @@ fn seppd_refuses_to_start_with_an_unusable_peer_security() {
     }
 }
 
+/// A `--peer-encryption` that has no effect, or that is not understood, is a
+/// start-up error in every profile.
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_encryption() {
+    let peer = "--peer-plmn=sepp.a.example=001:01";
+    let entry = "--peer-encryption=sepp.a.example=UEID,OTHER";
+    for (flags, wanted) in [
+        (
+            &[peer, "--prins", "--peer-encryption=sepp.b.example=UEID"][..],
+            "[sepp.b.example]",
+        ),
+        (&[peer, entry], "needs --prins"),
+        (
+            &[peer, "--prins", "--peer-security=sepp.a.example=tls", entry],
+            "--peer-security sepp.a.example=tls",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                entry,
+                "--peer-encryption=SEPP.A.example=UEID",
+            ],
+            "twice for [sepp.a.example]",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                "--peer-encryption=sepp.a.example=UEID,SUPI",
+            ],
+            "is no type",
+        ),
+        (
+            &[peer, "--prins", "--peer-encryption=sepp.a.example="],
+            "is no type",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                "--peer-encryption=sepp.a.example=RECURSIVE_NON_LEAF",
+            ],
+            "is no type",
+        ),
+        (&[peer, "--prins", "--peer-encryption=UEID"], "want fqdn="),
+    ] {
+        for profile in ["production", "dev"] {
+            let (ok, stderr) =
+                run(flags, profile).unwrap_or_else(|| panic!("{profile} {flags:?}: started"));
+            assert!(!ok, "{profile} {flags:?}: a non-zero exit");
+            assert!(stderr.contains(wanted), "{profile} {flags:?}: {stderr}");
+        }
+    }
+}
+
 /// A CA for a peer that is not configured, or that cannot be read, is not
 /// skipped: that peer would be verified against the common CA.
 #[test]

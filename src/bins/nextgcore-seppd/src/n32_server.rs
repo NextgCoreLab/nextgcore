@@ -39,7 +39,8 @@ use crate::n32c_build::{
     SecurityCapabilityRequestJson, SecurityCapabilityResponseJson,
 };
 use crate::n32c_handler::{
-    self, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData, SecParamExchRspData,
+    self, ExchangeParamsError, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData,
+    SecParamExchRspData,
 };
 use crate::network_id::{self, Originating};
 use crate::peer_policy::{plmn_from_digits, plmn_text, PeerPolicy, PeerRefusal};
@@ -305,6 +306,7 @@ const PARAMS_COLLISION: &str = "SECURITY_PARAM_EXCHANGE_COLLISION";
 /// The causes of TS 29.573 Table 6.1.6.3-1 and Table 6.2.4.2.2-2 for a
 /// negotiation that a SEPP does not allow, and for a context that it does not have.
 const NOT_ALLOWED: &str = "NEGOTIATION_NOT_ALLOWED";
+const PARAM_MISMATCH: &str = "REQUESTED_PARAM_MISMATCH";
 const NO_CONTEXT: &str = "CONTEXT_NOT_FOUND";
 
 /// An N32-c exchange that this SEPP started with a peer; it ends on drop.
@@ -2152,8 +2154,9 @@ fn register_n32f_client_for_node(node: &SeppNode, tls_enabled: bool) {
 /// Why a handshake that this SEPP started did not end in a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandshakeError {
-    /// The peer SEPP does not allow it (`NEGOTIATION_NOT_ALLOWED`), which only a
-    /// change of its configuration or of this SEPP's can change.
+    /// One of the SEPPs does not allow it (`NEGOTIATION_NOT_ALLOWED`,
+    /// `REQUESTED_PARAM_MISMATCH`), which only a change of its configuration or an
+    /// upgrade can change.
     NotAllowed(String),
     Failed(String),
 }
@@ -2163,7 +2166,8 @@ impl HandshakeError {
     fn rejected(exchange: &str, status: u16, body: &str) -> Self {
         let cause = stated_cause(body);
         let text = format!("{exchange} rejected by peer: HTTP {status}, cause {cause}");
-        if status == 403 && cause == NOT_ALLOWED {
+        let refusal = [(403, NOT_ALLOWED), (409, PARAM_MISMATCH)];
+        if refusal.contains(&(status, cause.as_str())) {
             Self::NotAllowed(text)
         } else {
             Self::Failed(text)
@@ -2174,6 +2178,15 @@ impl HandshakeError {
 impl From<String> for HandshakeError {
     fn from(text: String) -> Self {
         Self::Failed(text)
+    }
+}
+
+impl From<ExchangeParamsError> for HandshakeError {
+    fn from(error: ExchangeParamsError) -> Self {
+        match error {
+            ExchangeParamsError::Mismatch(text) => Self::NotAllowed(text),
+            other => Self::Failed(other.to_string()),
+        }
     }
 }
 
@@ -2314,7 +2327,7 @@ pub async fn initiate_n32c_handshake(
                     .collect(),
                 // Advertise our protection policy so the responder can negotiate
                 // the dataTypeEncPolicy (TS 29.573 §6.1.5.2.4).
-                protection_policy_info: Some(n32c_handler::local_protection_policy()),
+                protection_policy_info: Some(crate::protection_policy::local_protection_policy()),
                 sec_profiles: None,
                 ipx_provider_sec_info_list: local_ipx,
             };

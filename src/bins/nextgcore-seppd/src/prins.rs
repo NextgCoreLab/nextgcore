@@ -377,7 +377,7 @@ impl PrinsContext {
 /// Location of an IE within the reformatted HTTP message (TS 29.573
 /// §6.1.5.3.6 / OpenAPI `IeLocation`). Shared by `RequestLine` (sepp-03) and
 /// `HttpPayload` (sepp-04).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IeLocation {
     UriParam,

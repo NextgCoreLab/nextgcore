@@ -1,0 +1,559 @@
+# The IEs of the services that cross between two networks, for the protection
+# policy (TS 29.573 Tables 6.1.5.2.7-1 and 6.1.5.2.8-1). From the OpenAPI files of
+# Release 19: TS 29.502, 29.503, 29.509, 29.510, 29.518, 29.525, 29.531, 29.571.
+#
+# A line without a space in front is an operation: its method, and its URI or its
+# callback type (TS 29.500 Annex B). The lines below it are its IEs: `req`, `rsp`
+# or `both`, the IeType, and the names. A name is
+#   /a/b       the JSON pointer of an attribute; an array or a map is one IE, of the
+#              most sensitive type in it, and so is a value that its data type
+#              leaves open
+#   -          the whole body, which is an array
+#   /a/b/data  after `part`: a binary part
+#   {name}     a variable of the path
+#   name       a query parameter
+#   /a@Group   every pointer of that group below /a, with the types given there
+#
+# protection_policy.rs adds the headers that every operation can have.
+#
+# Not in the list, because they stay in one network: the creation of SM contexts and
+# their MO data in nsmf-pdusession, the registrations of the IP-SM-GW and the NWDAF in
+# nudm-uecm, SCP domain routing in nnrf-disc, registration and shared data of NFs in
+# nnrf-nfm, the key retrieval of the NRF, and in namf-comm the non-UE N2 messages and
+# the AMF status subscriptions. The bodies of nnrf-disc and nnrf-nfm describe NFs and
+# have no entries.
+
+@UserLocation
+  LOCATION /eutraLocation/tai/plmnId/mcc /eutraLocation/tai/plmnId/mnc /eutraLocation/tai/tac
+  LOCATION /eutraLocation/tai/nid /eutraLocation/ecgi/plmnId/mcc /eutraLocation/ecgi/plmnId/mnc
+  LOCATION /eutraLocation/ecgi/eutraCellId /eutraLocation/ecgi/nid /eutraLocation/geographicalInformation
+  LOCATION /eutraLocation/geodeticInformation /eutraLocation/globalNgenbId/plmnId/mcc
+  LOCATION /eutraLocation/globalNgenbId/plmnId/mnc /eutraLocation/globalNgenbId/n3IwfId
+  LOCATION /eutraLocation/globalNgenbId/gNbId/bitLength /eutraLocation/globalNgenbId/gNbId/gNBValue
+  LOCATION /eutraLocation/globalNgenbId/ngeNbId /eutraLocation/globalNgenbId/wagfId
+  LOCATION /eutraLocation/globalNgenbId/tngfId /eutraLocation/globalNgenbId/nid
+  LOCATION /eutraLocation/globalNgenbId/eNbId /eutraLocation/globalENbId/plmnId/mcc
+  LOCATION /eutraLocation/globalENbId/plmnId/mnc /eutraLocation/globalENbId/n3IwfId
+  LOCATION /eutraLocation/globalENbId/gNbId/bitLength /eutraLocation/globalENbId/gNbId/gNBValue
+  LOCATION /eutraLocation/globalENbId/ngeNbId /eutraLocation/globalENbId/wagfId
+  LOCATION /eutraLocation/globalENbId/tngfId /eutraLocation/globalENbId/nid /eutraLocation/globalENbId/eNbId
+  LOCATION /nrLocation/tai/plmnId/mcc /nrLocation/tai/plmnId/mnc /nrLocation/tai/tac /nrLocation/tai/nid
+  LOCATION /nrLocation/ncgi/plmnId/mcc /nrLocation/ncgi/plmnId/mnc /nrLocation/ncgi/nrCellId
+  LOCATION /nrLocation/ncgi/nid /nrLocation/geographicalInformation /nrLocation/geodeticInformation
+  LOCATION /nrLocation/globalGnbId/plmnId/mcc /nrLocation/globalGnbId/plmnId/mnc
+  LOCATION /nrLocation/globalGnbId/n3IwfId /nrLocation/globalGnbId/gNbId/bitLength
+  LOCATION /nrLocation/globalGnbId/gNbId/gNBValue /nrLocation/globalGnbId/ngeNbId
+  LOCATION /nrLocation/globalGnbId/wagfId /nrLocation/globalGnbId/tngfId /nrLocation/globalGnbId/nid
+  LOCATION /nrLocation/globalGnbId/eNbId /nrLocation/ntnTaiInfo/plmnId/mcc /nrLocation/ntnTaiInfo/plmnId/mnc
+  LOCATION /nrLocation/ntnTaiInfo/plmnId/nid /nrLocation/ntnTaiInfo/tacList /nrLocation/ntnTaiInfo/derivedTac
+  LOCATION /n3gaLocation/n3gppTai/plmnId/mcc /n3gaLocation/n3gppTai/plmnId/mnc /n3gaLocation/n3gppTai/tac
+  LOCATION /n3gaLocation/n3gppTai/nid /n3gaLocation/n3IwfId /n3gaLocation/ueIpv4Addr /n3gaLocation/ueIpv6Addr
+  LOCATION /n3gaLocation/tnapId/ssId /n3gaLocation/tnapId/bssId /n3gaLocation/tnapId/civicAddress
+  LOCATION /n3gaLocation/twapId/ssId /n3gaLocation/twapId/bssId /n3gaLocation/twapId/civicAddress
+  LOCATION /n3gaLocation/hfcNodeId/hfcNId /n3gaLocation/gli /n3gaLocation/gci /utraLocation/cgi/plmnId/mcc
+  LOCATION /utraLocation/cgi/plmnId/mnc /utraLocation/cgi/lac /utraLocation/cgi/cellId
+  LOCATION /utraLocation/sai/plmnId/mcc /utraLocation/sai/plmnId/mnc /utraLocation/sai/lac
+  LOCATION /utraLocation/sai/sac /utraLocation/lai/plmnId/mcc /utraLocation/lai/plmnId/mnc
+  LOCATION /utraLocation/lai/lac /utraLocation/rai/plmnId/mcc /utraLocation/rai/plmnId/mnc
+  LOCATION /utraLocation/rai/lac /utraLocation/rai/rac /utraLocation/geographicalInformation
+  LOCATION /utraLocation/geodeticInformation /geraLocation/locationNumber /geraLocation/cgi/plmnId/mcc
+  LOCATION /geraLocation/cgi/plmnId/mnc /geraLocation/cgi/lac /geraLocation/cgi/cellId
+  LOCATION /geraLocation/sai/plmnId/mcc /geraLocation/sai/plmnId/mnc /geraLocation/sai/lac
+  LOCATION /geraLocation/sai/sac /geraLocation/lai/plmnId/mcc /geraLocation/lai/plmnId/mnc
+  LOCATION /geraLocation/lai/lac /geraLocation/rai/plmnId/mcc /geraLocation/rai/plmnId/mnc
+  LOCATION /geraLocation/rai/lac /geraLocation/rai/rac /geraLocation/vlrNumber /geraLocation/mscNumber
+  LOCATION /geraLocation/geographicalInformation /geraLocation/geodeticInformation
+@SubscriptionDataSets
+  KEY_MATERIAL /amData/sorInfo/steeringContainer /amData/sorInfo/sorMacIausf /amData/sorInfo/countersor
+  KEY_MATERIAL /amData/sorInfo/sorTransparentContainer /amData/sorInfo/sorCmci /amData/upuInfo/upuDataList
+  KEY_MATERIAL /amData/upuInfo/upuMacIausf /amData/upuInfo/counterUpu /amData/upuInfo/upuTransparentContainer
+  KEY_MATERIAL /amData/upuInfo/upuHeader /amData/sharedDataList
+  LOCATION /amData/forbiddenAreas /amData/serviceAreaRestriction/restrictionType
+  LOCATION /amData/serviceAreaRestriction/areas /amData/serviceAreaRestriction/maxNumOfTAs
+  LOCATION /amData/serviceAreaRestriction/maxNumOfTAsForNotAllowedAreas /amData/odbExemptedDnnData
+  LOCATION /amData/expectedUeBehaviourList/expectedUmts /amData/expectedUeBehaviourList/trajectorySegments
+  LOCATION /amData/expectedUeBehaviourData /amData/adjacentPlmnRestrictions /amData/timeSyncData/coverageArea
+  LOCATION /amData/qmcConfigInfo/areaScope/taiList /amData/mbsrOperationAllowed/mbsrLocationInfo/mbsrLocation
+  LOCATION /amData/mbsrOperationAllowed/mbsrLocationInfo/mbsrLocationAreas /amData/ladnServiceAreas /smData
+  LOCATION /smData/individualSmSubsData
+  LOCATION /lcsPrivacyData/unrelatedClass/defaultUnrelatedClass/allowedGeographicArea
+  LOCATION /lcsPrivacyData/unrelatedClass/externalUnrelatedClass/lcsClientExternals
+  LOCATION /lcsPrivacyData/unrelatedClass/externalUnrelatedClass/afExternals
+  LOCATION /lcsPrivacyData/unrelatedClass/externalUnrelatedClass/lcsClientGroupExternals
+  LOCATION /lcsPrivacyData/unrelatedClass/serviceTypeUnrelatedClasses /lcsPrivacyData/evtRptExpectedArea/shape
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/point/lon /lcsPrivacyData/evtRptExpectedArea/point/lat
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/uncertainty
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/uncertaintyEllipse/semiMajor
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/uncertaintyEllipse/semiMinor
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/uncertaintyEllipse/orientationMajor
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/confidence /lcsPrivacyData/evtRptExpectedArea/pointList
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/altitude /lcsPrivacyData/evtRptExpectedArea/uncertaintyAltitude
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/vConfidence /lcsPrivacyData/evtRptExpectedArea/innerRadius
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/uncertaintyRadius /lcsPrivacyData/evtRptExpectedArea/offsetAngle
+  LOCATION /lcsPrivacyData/evtRptExpectedArea/includedAngle
+  LOCATION /rangingSlPrivacyData/rangingSlUnrelatedClass/rangingSlDefaultUnrelatedClass/allowedGeographicArea
+  LOCATION /rangingSlPrivacyData/rangingSlUnrelatedClass/rangingSlExternalUnrelatedClass/rangingSlLcsClientExternals
+  LOCATION /rangingSlPrivacyData/rangingSlUnrelatedClass/rangingSlExternalUnrelatedClass/rangingSlAfExternals
+  LOCATION /rangingSlPrivacyData/rangingSlUnrelatedClass/rangingSlAppIDUnrelatedClasses
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/shape
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/point/lon
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/point/lat
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertainty
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertaintyEllipse/semiMajor
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertaintyEllipse/semiMinor
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertaintyEllipse/orientationMajor
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/confidence
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/pointList
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/altitude
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertaintyAltitude
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/vConfidence
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/innerRadius
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/uncertaintyRadius
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/offsetAngle
+  LOCATION /rangingSlPrivacyData/rangingSlEvtRptExpectedArea/includedAngle
+  UEID /amData/gpsis /amData/cMsisdn /amData/aerialUeSubInfo/3gppUavId /amData/qmcConfigInfo/qoeTarget/supi
+  UEID /amData/qmcConfigInfo/qoeTarget/imsi
+@UeContext
+  KEY_MATERIAL /seafData/keyAmf/keyVal /seafData/nh
+  LOCATION /forbiddenAreaList /serviceAreaRestriction/restrictionType /serviceAreaRestriction/areas
+  LOCATION /serviceAreaRestriction/maxNumOfTAs /serviceAreaRestriction/maxNumOfTAsForNotAllowedAreas
+  LOCATION /eventSubscriptionList /mmContextList /analyticsSubscriptionList
+  LOCATION /usedServiceAreaRestriction/restrictionType /usedServiceAreaRestriction/areas
+  LOCATION /usedServiceAreaRestriction/maxNumOfTAs /usedServiceAreaRestriction/maxNumOfTAsForNotAllowedAreas
+  LOCATION /praInAmPolicy /praInUePolicy
+  LOCATION /amPolicyInfoContainer/deferredAmPoliciesInfo/pcfAmPolicies/serviceAreaRestriction/restrictionType
+  LOCATION /amPolicyInfoContainer/deferredAmPoliciesInfo/pcfAmPolicies/serviceAreaRestriction/areas
+  LOCATION /amPolicyInfoContainer/deferredAmPoliciesInfo/pcfAmPolicies/serviceAreaRestriction/maxNumOfTAs
+  LOCATION /amPolicyInfoContainer/deferredAmPoliciesInfo/pcfAmPolicies/serviceAreaRestriction/maxNumOfTAsForNotAllowedAreas
+  LOCATION /mbsrOperationAllowed/mbsrLocationInfo/mbsrLocation
+  LOCATION /mbsrOperationAllowed/mbsrLocationInfo/mbsrLocationAreas
+  UEID /supi /gpsiList /pei /cMsisdn
+  OTHER /uePolicyContainer
+POST {apiRoot}/nausf-auth/v1/ue-authentications
+  req AUTHENTICATION_MATERIAL /resynchronizationInfo/rand /resynchronizationInfo/auts
+  rsp AUTHENTICATION_MATERIAL /5gAuthData/rand /5gAuthData/hxresStar /5gAuthData/autn /5gAuthData
+  req UEID /supiOrSuci /pei
+POST {apiRoot}/nausf-auth/v1/ue-authentications/deregister
+  req UEID /supi
+PUT {apiRoot}/nausf-auth/v1/ue-authentications/{authCtxId}/5g-aka-confirmation
+  req AUTHENTICATION_MATERIAL /resStar
+  rsp KEY_MATERIAL /kseaf
+  rsp UEID /supi
+DELETE {apiRoot}/nausf-auth/v1/ue-authentications/{authCtxId}/5g-aka-confirmation
+POST {apiRoot}/nausf-auth/v1/ue-authentications/{authCtxId}/eap-session
+  both AUTHENTICATION_MATERIAL /eapPayload
+  both KEY_MATERIAL /kSeaf /msk
+  both UEID /supi
+DELETE {apiRoot}/nausf-auth/v1/ue-authentications/{authCtxId}/eap-session
+POST {apiRoot}/nausf-auth/v1/rg-authentications
+  req UEID /suci
+  rsp UEID /supi
+POST {apiRoot}/nausf-auth/v1/prose-authentications
+  rsp AUTHENTICATION_MATERIAL /proSeAuthData
+  req KEY_MATERIAL /nonce1
+  rsp KEY_MATERIAL /knrProSe /nonce2
+  req UEID /supiOrSuci /5gPrukId
+POST {apiRoot}/nausf-auth/v1/prose-authentications/{authCtxId}/prose-auth
+  both AUTHENTICATION_MATERIAL /eapPayload
+  both KEY_MATERIAL /knrProSe /nonce2
+  both UEID /5gPrukId
+DELETE {apiRoot}/nausf-auth/v1/prose-authentications/{authCtxId}/prose-auth
+GET {apiRoot}/nudm-sdm/v2/{supi}
+  rsp @SubscriptionDataSets
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/nssai
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/ue-context-in-amf-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/am-data
+  rsp KEY_MATERIAL /sorInfo/steeringContainer /sorInfo/sorMacIausf /sorInfo/countersor
+  rsp KEY_MATERIAL /sorInfo/sorTransparentContainer /sorInfo/sorCmci /upuInfo/upuDataList /upuInfo/upuMacIausf
+  rsp KEY_MATERIAL /upuInfo/counterUpu /upuInfo/upuTransparentContainer /upuInfo/upuHeader /sharedDataList
+  rsp LOCATION /forbiddenAreas /serviceAreaRestriction/restrictionType /serviceAreaRestriction/areas
+  rsp LOCATION /serviceAreaRestriction/maxNumOfTAs /serviceAreaRestriction/maxNumOfTAsForNotAllowedAreas
+  rsp LOCATION /odbExemptedDnnData /expectedUeBehaviourList/expectedUmts
+  rsp LOCATION /expectedUeBehaviourList/trajectorySegments /expectedUeBehaviourData /adjacentPlmnRestrictions
+  rsp LOCATION /timeSyncData/coverageArea /qmcConfigInfo/areaScope/taiList
+  rsp LOCATION /mbsrOperationAllowed/mbsrLocationInfo/mbsrLocation
+  rsp LOCATION /mbsrOperationAllowed/mbsrLocationInfo/mbsrLocationAreas /ladnServiceAreas
+  req UEID {supi}
+  rsp UEID /gpsis /cMsisdn /aerialUeSubInfo/3gppUavId /qmcConfigInfo/qoeTarget/supi
+  rsp UEID /qmcConfigInfo/qoeTarget/imsi
+GET {apiRoot}/nudm-sdm/v2/{supi}/am-data/ecr-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/smf-select-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/ue-context-in-smf-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/ue-context-in-smsf-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/trace-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/sm-data
+  rsp LOCATION - /individualSmSubsData
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/sms-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/sms-mng-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{ueId}/lcs-privacy-data
+  rsp LOCATION /unrelatedClass/defaultUnrelatedClass/allowedGeographicArea
+  rsp LOCATION /unrelatedClass/externalUnrelatedClass/lcsClientExternals
+  rsp LOCATION /unrelatedClass/externalUnrelatedClass/afExternals
+  rsp LOCATION /unrelatedClass/externalUnrelatedClass/lcsClientGroupExternals
+  rsp LOCATION /unrelatedClass/serviceTypeUnrelatedClasses /evtRptExpectedArea/shape
+  rsp LOCATION /evtRptExpectedArea/point/lon /evtRptExpectedArea/point/lat /evtRptExpectedArea/uncertainty
+  rsp LOCATION /evtRptExpectedArea/uncertaintyEllipse/semiMajor
+  rsp LOCATION /evtRptExpectedArea/uncertaintyEllipse/semiMinor
+  rsp LOCATION /evtRptExpectedArea/uncertaintyEllipse/orientationMajor /evtRptExpectedArea/confidence
+  rsp LOCATION /evtRptExpectedArea/pointList /evtRptExpectedArea/altitude
+  rsp LOCATION /evtRptExpectedArea/uncertaintyAltitude /evtRptExpectedArea/vConfidence
+  rsp LOCATION /evtRptExpectedArea/innerRadius /evtRptExpectedArea/uncertaintyRadius
+  rsp LOCATION /evtRptExpectedArea/offsetAngle /evtRptExpectedArea/includedAngle
+  req UEID {ueId}
+GET {apiRoot}/nudm-sdm/v2/{supi}/lcs-mo-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/lcs-bca-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/lcs-subscription-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/v2x-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/prose-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/5mbs-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/uc-data
+  req UEID {supi}
+POST {apiRoot}/nudm-sdm/v2/{ueId}/sdm-subscriptions
+  both /report@SubscriptionDataSets
+  both KEY_MATERIAL /report
+  req UEID {ueId}
+DELETE {apiRoot}/nudm-sdm/v2/{ueId}/sdm-subscriptions/{subscriptionId}
+  req UEID {ueId}
+PATCH {apiRoot}/nudm-sdm/v2/{ueId}/sdm-subscriptions/{subscriptionId}
+  rsp /report@SubscriptionDataSets
+  rsp KEY_MATERIAL /report
+  req UEID {ueId}
+GET {apiRoot}/nudm-sdm/v2/{ueId}/id-translation-result
+  req UEID {ueId}
+  rsp UEID /supi /gpsi /additionalSupis /additionalGpsis
+PUT {apiRoot}/nudm-sdm/v2/{supi}/am-data/sor-ack
+  req KEY_MATERIAL /sorMacIue /upuMacIue /sorTransparentContainer /upuTransparentContainer
+  req UEID {supi}
+PUT {apiRoot}/nudm-sdm/v2/{supi}/am-data/upu-ack
+  req KEY_MATERIAL /sorMacIue /upuMacIue /sorTransparentContainer /upuTransparentContainer
+  req UEID {supi}
+PUT {apiRoot}/nudm-sdm/v2/{supi}/am-data/subscribed-snssais-ack
+  req KEY_MATERIAL /sorMacIue /upuMacIue /sorTransparentContainer /upuTransparentContainer
+  req UEID {supi}
+PUT {apiRoot}/nudm-sdm/v2/{supi}/am-data/cag-ack
+  req KEY_MATERIAL /sorMacIue /upuMacIue /sorTransparentContainer /upuTransparentContainer
+  req UEID {supi}
+POST {apiRoot}/nudm-sdm/v2/{supi}/am-data/update-sor
+  rsp KEY_MATERIAL /steeringContainer /sorMacIausf /countersor /sorTransparentContainer /sorCmci
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/shared-data
+  rsp KEY_MATERIAL -
+POST {apiRoot}/nudm-sdm/v2/shared-data-subscriptions
+  both /report@SubscriptionDataSets
+  both KEY_MATERIAL /report
+DELETE {apiRoot}/nudm-sdm/v2/shared-data-subscriptions/{subscriptionId}
+PATCH {apiRoot}/nudm-sdm/v2/shared-data-subscriptions/{subscriptionId}
+  rsp /report@SubscriptionDataSets
+  rsp KEY_MATERIAL /report
+GET {apiRoot}/nudm-sdm/v2/group-data/group-identifiers
+  rsp UEID /ueIdList
+GET {apiRoot}/nudm-sdm/v2/shared-data/{sharedDataId}
+  rsp KEY_MATERIAL /sharedAmData/sorInfo/steeringContainer /sharedAmData/sorInfo/sorMacIausf
+  rsp KEY_MATERIAL /sharedAmData/sorInfo/countersor /sharedAmData/sorInfo/sorTransparentContainer
+  rsp KEY_MATERIAL /sharedAmData/sorInfo/sorCmci /sharedAmData/upuInfo/upuDataList
+  rsp KEY_MATERIAL /sharedAmData/upuInfo/upuMacIausf /sharedAmData/upuInfo/counterUpu
+  rsp KEY_MATERIAL /sharedAmData/upuInfo/upuTransparentContainer /sharedAmData/upuInfo/upuHeader
+  rsp KEY_MATERIAL /sharedAmData/sharedDataList
+  rsp LOCATION /sharedAmData/forbiddenAreas /sharedAmData/serviceAreaRestriction/restrictionType
+  rsp LOCATION /sharedAmData/serviceAreaRestriction/areas /sharedAmData/serviceAreaRestriction/maxNumOfTAs
+  rsp LOCATION /sharedAmData/serviceAreaRestriction/maxNumOfTAsForNotAllowedAreas
+  rsp LOCATION /sharedAmData/odbExemptedDnnData /sharedAmData/expectedUeBehaviourList/expectedUmts
+  rsp LOCATION /sharedAmData/expectedUeBehaviourList/trajectorySegments /sharedAmData/expectedUeBehaviourData
+  rsp LOCATION /sharedAmData/adjacentPlmnRestrictions /sharedAmData/timeSyncData/coverageArea
+  rsp LOCATION /sharedAmData/qmcConfigInfo/areaScope/taiList
+  rsp LOCATION /sharedAmData/mbsrOperationAllowed/mbsrLocationInfo/mbsrLocation
+  rsp LOCATION /sharedAmData/mbsrOperationAllowed/mbsrLocationInfo/mbsrLocationAreas
+  rsp LOCATION /sharedAmData/ladnServiceAreas /sharedDnnConfigurations /sharedSmSubsData/dnnConfigurations
+  rsp LOCATION /sharedSmSubsData/odbExemptedDnnData /sharedSmSubsData/expectedUeBehavioursList
+  rsp LOCATION /sharedSmSubsData/expectedUeBehaviourData
+  rsp LOCATION /sharedEcsAddrConfigInfo/spatialValidityCond/trackingAreaList
+  rsp LOCATION /sharedEcsAddrConfigInfo/spatialValidityCond/geographicalServiceArea/geographicAreaList
+  rsp UEID /sharedAmData/gpsis /sharedAmData/cMsisdn /sharedAmData/aerialUeSubInfo/3gppUavId
+  rsp UEID /sharedAmData/qmcConfigInfo/qoeTarget/supi /sharedAmData/qmcConfigInfo/qoeTarget/imsi
+GET {apiRoot}/nudm-sdm/v2/multiple-identifiers
+  req UEID gpsi-list supi-list
+  rsp UEID /ueIdList /ueIdGpsiList
+GET {apiRoot}/nudm-sdm/v2/{supi}/time-sync-data
+  rsp LOCATION /afReqAuthorizations/gptpAllowedInfoList /afReqAuthorizations/astiAllowedInfo/coverageArea
+  rsp LOCATION /serviceIds
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/ranging-slpos-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{supi}/a2x-data
+  req UEID {supi}
+GET {apiRoot}/nudm-sdm/v2/{ueId}/rangingsl-privacy-data
+  rsp LOCATION /rangingSlUnrelatedClass/rangingSlDefaultUnrelatedClass/allowedGeographicArea
+  rsp LOCATION /rangingSlUnrelatedClass/rangingSlExternalUnrelatedClass/rangingSlLcsClientExternals
+  rsp LOCATION /rangingSlUnrelatedClass/rangingSlExternalUnrelatedClass/rangingSlAfExternals
+  rsp LOCATION /rangingSlUnrelatedClass/rangingSlAppIDUnrelatedClasses /rangingSlEvtRptExpectedArea/shape
+  rsp LOCATION /rangingSlEvtRptExpectedArea/point/lon /rangingSlEvtRptExpectedArea/point/lat
+  rsp LOCATION /rangingSlEvtRptExpectedArea/uncertainty
+  rsp LOCATION /rangingSlEvtRptExpectedArea/uncertaintyEllipse/semiMajor
+  rsp LOCATION /rangingSlEvtRptExpectedArea/uncertaintyEllipse/semiMinor
+  rsp LOCATION /rangingSlEvtRptExpectedArea/uncertaintyEllipse/orientationMajor
+  rsp LOCATION /rangingSlEvtRptExpectedArea/confidence /rangingSlEvtRptExpectedArea/pointList
+  rsp LOCATION /rangingSlEvtRptExpectedArea/altitude /rangingSlEvtRptExpectedArea/uncertaintyAltitude
+  rsp LOCATION /rangingSlEvtRptExpectedArea/vConfidence /rangingSlEvtRptExpectedArea/innerRadius
+  rsp LOCATION /rangingSlEvtRptExpectedArea/uncertaintyRadius /rangingSlEvtRptExpectedArea/offsetAngle
+  rsp LOCATION /rangingSlEvtRptExpectedArea/includedAngle
+  req UEID {ueId}
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations
+  req UEID {ueId}
+  rsp UEID /amf3Gpp/pei /amf3Gpp/supi /amfNon3Gpp/pei /amfNon3Gpp/supi
+POST {apiRoot}/nudm-uecm/v1/{ueId}/registrations/send-routing-info-sm
+  req UEID {ueId}
+  rsp UEID /supi
+PUT {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access
+  req UEID {ueId}
+  both UEID /pei /supi
+PATCH {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access
+  req UEID {ueId} /pei
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access
+  req UEID {ueId}
+  rsp UEID /pei /supi
+POST {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access/dereg-amf
+  req UEID {ueId}
+POST {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access/pei-update
+  req UEID {ueId} /pei
+POST {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-3gpp-access/roaming-info-update
+  req UEID {ueId}
+PUT {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-non-3gpp-access
+  req UEID {ueId}
+  both UEID /pei /supi
+PATCH {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-non-3gpp-access
+  req UEID {ueId} /pei
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/amf-non-3gpp-access
+  req UEID {ueId}
+  rsp UEID /pei /supi
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smf-registrations
+  req UEID {ueId}
+PUT {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smf-registrations/{pduSessionId}
+  req UEID {ueId}
+DELETE {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smf-registrations/{pduSessionId}
+  req UEID {ueId}
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smf-registrations/{pduSessionId}
+  req UEID {ueId}
+PATCH {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smf-registrations/{pduSessionId}
+  req UEID {ueId}
+PUT {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-3gpp-access
+  req UEID {ueId}
+DELETE {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-3gpp-access
+  req UEID {ueId}
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-3gpp-access
+  req UEID {ueId}
+PATCH {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-3gpp-access
+  req UEID {ueId}
+PUT {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-non-3gpp-access
+  req UEID {ueId}
+DELETE {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-non-3gpp-access
+  req UEID {ueId}
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-non-3gpp-access
+  req UEID {ueId}
+PATCH {apiRoot}/nudm-uecm/v1/{ueId}/registrations/smsf-non-3gpp-access
+  req UEID {ueId}
+POST {apiRoot}/nudm-uecm/v1/restore-pcscf
+  req UEID /supi
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/location
+  rsp LOCATION /registrationLocationInfoList
+  req UEID {ueId}
+  rsp UEID /supi /gpsi
+GET {apiRoot}/nudm-uecm/v1/{ueId}/registrations/trigger-auth
+  req UEID {ueId} /supi
+POST {apiRoot}/nsmf-pdusession/v1/sm-contexts/{smContextRef}/retrieve
+  rsp LOCATION /smContext/trafficInfluInfo/traffContDecs
+  rsp UEID /smContext/gpsi /smContext/chargingId /smContext/smfChargingId
+  rsp OTHER /smContext/ueIpv4Address /smContext/ueIpv6Prefix /afCoordinationInfo/sourceUeIpv4Addr
+  rsp OTHER /afCoordinationInfo/sourceUeIpv6Prefix
+POST {apiRoot}/nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify
+  req /addUeLocation@UserLocation
+  req /ueLocation@UserLocation
+  req LOCATION /presenceInLadn /targetId/ranNodeId/plmnId/mcc /targetId/ranNodeId/plmnId/mnc
+  req LOCATION /targetId/ranNodeId/n3IwfId /targetId/ranNodeId/gNbId/bitLength
+  req LOCATION /targetId/ranNodeId/gNbId/gNBValue /targetId/ranNodeId/ngeNbId /targetId/ranNodeId/wagfId
+  req LOCATION /targetId/ranNodeId/tngfId /targetId/ranNodeId/nid /targetId/ranNodeId/eNbId
+  req LOCATION /targetId/tai/plmnId/mcc /targetId/tai/plmnId/mnc /targetId/tai/tac /targetId/tai/nid
+  req UEID /pei
+  req OTHER /secondaryRatUsageDataReportContainer
+  req part OTHER /n2SmInfoExt1/data
+  both part OTHER /n1SmMsg/data /n2SmInfo/data
+POST {apiRoot}/nsmf-pdusession/v1/sm-contexts/{smContextRef}/release
+  req /addUeLocation@UserLocation
+  req /ueLocation@UserLocation
+  req part OTHER /n2SmInfo/data
+POST {apiRoot}/nsmf-pdusession/v1/pdu-sessions
+  req /addUeLocation@UserLocation
+  req /ueLocation@UserLocation
+  req KEY_MATERIAL /hrsboInfo/vEasdfSecurityInfo /hrsboInfo/localDnsSecurityInfo
+  req KEY_MATERIAL /localOffloadMgtInfo/easdfSecurityInfo
+  req LOCATION /presenceInLadn /ecsAddrConfigInfos
+  rsp LOCATION /hrsboInfo/trafficInfluInfo/traffContDecs /localOffloadMgtInfo/trafficInfluInfo/traffContDecs
+  req UEID /supi /unauthenticatedSupi /pei /chargingId /smfChargingId
+  both UEID /gpsi
+  rsp UEID /homeProvidedChargingId /homeProvidedSmfChargingId
+  req part OTHER /n1SmInfoFromUe/data /unknownN1SmInfo/data
+  rsp OTHER /ueIpv4Address /ueIpv6Prefix /ueIpv6InterfaceId
+  rsp part OTHER /n1SmInfoToUe/data
+POST {apiRoot}/nsmf-pdusession/v1/pdu-sessions/{pduSessionRef}/modify
+  req /addUeLocation@UserLocation
+  req /ueLocation@UserLocation
+  req KEY_MATERIAL /hrsboInfo/vEasdfSecurityInfo /hrsboInfo/localDnsSecurityInfo
+  req KEY_MATERIAL /localOffloadMgtInfo/easdfSecurityInfo
+  req LOCATION /presenceInLadn /ecsAddrConfigInfos
+  rsp LOCATION /hrsboInfo/trafficInfluInfo/traffContDecs /localOffloadMgtInfo/trafficInfluInfo/traffContDecs
+  req UEID /pei
+  rsp UEID /homeProvidedChargingId /homeProvidedSmfChargingId
+  req OTHER /psaInfo /secondaryRatUsageDataReportContainer
+  req part OTHER /n1SmInfoFromUe/data /unknownN1SmInfo/data
+  both part OTHER /n4Info/n4MessagePayload/data /n4InfoExt1/n4MessagePayload/data
+  both part OTHER /n4InfoExt2/n4MessagePayload/data
+  rsp part OTHER /n1SmInfoToUe/data
+POST {apiRoot}/nsmf-pdusession/v1/pdu-sessions/{pduSessionRef}/release
+  req /addUeLocation@UserLocation
+  req /ueLocation@UserLocation
+  both part OTHER /n4Info/n4MessagePayload/data /n4InfoExt1/n4MessagePayload/data
+  both part OTHER /n4InfoExt2/n4MessagePayload/data
+POST {apiRoot}/nsmf-pdusession/v1/pdu-sessions/{pduSessionRef}/retrieve
+  rsp OTHER /afCoordinationInfo/sourceUeIpv4Addr /afCoordinationInfo/sourceUeIpv6Prefix
+POST {apiRoot}/nsmf-pdusession/v1/pdu-sessions/{pduSessionRef}/transfer-mo-data
+  req /ueLocation@UserLocation
+  req part OTHER /moData/data
+POST {apiRoot}/npcf-ue-policy-control/v1/policies
+  rsp /request/userLoc@UserLocation
+  req /userLoc@UserLocation
+  req LOCATION /vpsUePolGuidance
+  rsp LOCATION /request/vpsUePolGuidance /pras
+  req UEID /supi /gpsi /pei
+  rsp UEID /request/supi /request/gpsi /request/pei
+  req OTHER /uePolReq
+  rsp OTHER /request/uePolReq /uePolicy
+  rsp part OTHER /n2Pc5Pol/ngapData/data /n2Pc5PolA2x/ngapData/data /n2Pc5ProSePol/ngapData/data
+  rsp part OTHER /n2Pc5RsppPol/ngapData/data
+GET {apiRoot}/npcf-ue-policy-control/v1/policies/{polAssoId}
+  rsp /request/userLoc@UserLocation
+  rsp LOCATION /request/vpsUePolGuidance /pras
+  rsp UEID /request/supi /request/gpsi /request/pei
+  rsp OTHER /request/uePolReq /uePolicy
+  rsp part OTHER /n2Pc5Pol/ngapData/data /n2Pc5PolA2x/ngapData/data /n2Pc5ProSePol/ngapData/data
+  rsp part OTHER /n2Pc5RsppPol/ngapData/data
+DELETE {apiRoot}/npcf-ue-policy-control/v1/policies/{polAssoId}
+POST {apiRoot}/npcf-ue-policy-control/v1/policies/{polAssoId}/update
+  req /userLoc@UserLocation
+  req LOCATION /praStatuses /vpsUePolGuidance
+  rsp LOCATION /pras /delivReport
+  req OTHER /uePolDelResult /uePolReq
+  rsp OTHER /uePolicy
+  rsp part OTHER /n2Pc5Pol/ngapData/data /n2Pc5PolA2x/ngapData/data /n2Pc5ProSePol/ngapData/data
+  rsp part OTHER /n2Pc5RsppPol/ngapData/data
+GET {apiRoot}/nnssf-nsselection/v2/network-slice-information
+  req LOCATION tai
+  rsp LOCATION /nsagInfos
+  req OTHER slice-info-request-for-registration slice-info-request-for-pdu-session
+  req OTHER slice-info-request-for-ue-cu
+GET {apiRoot}/nnrf-disc/v1/nf-instances
+  req LOCATION tai complex-query preferred-tai tai-list pru-tai 2g3g-location-area lom-tai-list
+  req UEID supi gpsi imsi ims-private-identity ims-public-identity msisdn
+  req OTHER ue-ipv4-address ip-domain ue-ipv6-prefix ipv4-addr ipv6-prefix
+GET {apiRoot}/nnrf-disc/v1/searches/{searchId}
+GET {apiRoot}/nnrf-disc/v1/searches/{searchId}/complete
+GET {apiRoot}/nnrf-nfm/v1/nf-instances
+GET {apiRoot}/nnrf-nfm/v1/nf-instances/{nfInstanceID}
+POST {apiRoot}/nnrf-nfm/v1/subscriptions
+PATCH {apiRoot}/nnrf-nfm/v1/subscriptions/{subscriptionID}
+DELETE {apiRoot}/nnrf-nfm/v1/subscriptions/{subscriptionID}
+POST {apiRoot}/oauth2/token
+  rsp AUTHORIZATION_TOKEN /access_token
+PUT {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}
+  both /ueContext@UeContext
+  req LOCATION /targetId/ranNodeId/plmnId/mcc /targetId/ranNodeId/plmnId/mnc /targetId/ranNodeId/n3IwfId
+  req LOCATION /targetId/ranNodeId/gNbId/bitLength /targetId/ranNodeId/gNbId/gNBValue
+  req LOCATION /targetId/ranNodeId/ngeNbId /targetId/ranNodeId/wagfId /targetId/ranNodeId/tngfId
+  req LOCATION /targetId/ranNodeId/nid /targetId/ranNodeId/eNbId /targetId/tai/plmnId/mcc
+  req LOCATION /targetId/tai/plmnId/mnc /targetId/tai/tac /targetId/tai/nid
+  req UEID {ueContextId}
+  req part OTHER /sourceToTargetData/ngapData/data /ueRadioCapability/ngapData/data
+  req part OTHER /ueRadioCapabilityForPaging/ngapData/data
+  both OTHER /pduSessionList
+  rsp OTHER /failedSessionList
+  rsp part OTHER /targetToSourceData/ngapData/data
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/release
+  req UEID {ueContextId} /supi /unauthenticatedSupi
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/assign-ebi
+  req UEID {ueContextId}
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/transfer
+  rsp /ueContext@UeContext
+  req UEID {ueContextId}
+  req part OTHER /regRequest/n1MessageContent/data
+  rsp part OTHER /ueRadioCapability/ngapData/data /ueRadioCapabilityForPaging/ngapData/data
+  rsp part OTHER /ueNbiotRadioCapability/ngapData/data
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/transfer-update
+  req UEID {ueContextId}
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/relocate
+  both /ueContext@UeContext
+  req LOCATION /targetId/ranNodeId/plmnId/mcc /targetId/ranNodeId/plmnId/mnc /targetId/ranNodeId/n3IwfId
+  req LOCATION /targetId/ranNodeId/gNbId/bitLength /targetId/ranNodeId/gNbId/gNBValue
+  req LOCATION /targetId/ranNodeId/ngeNbId /targetId/ranNodeId/wagfId /targetId/ranNodeId/tngfId
+  req LOCATION /targetId/ranNodeId/nid /targetId/ranNodeId/eNbId /targetId/tai/plmnId/mcc
+  req LOCATION /targetId/tai/plmnId/mnc /targetId/tai/tac /targetId/tai/nid
+  req UEID {ueContextId}
+  req OTHER /pduSessionList
+  req part OTHER /sourceToTargetData/ngapData/data /forwardRelocationRequest/data
+  req part OTHER /ueRadioCapability/ngapData/data
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/cancel-relocate
+  req UEID {ueContextId} /supi
+  req part OTHER /relocationCancelRequest/data
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages
+  req LOCATION /n2InfoContainer/pwsInfo/bcEmptyAreaList /n2InfoContainer/tssInfo/tssRspPerNgranList
+  req LOCATION /areaOfValidity/taiList /areaOfValidity/taiRangeList
+  req UEID {ueContextId}
+  req OTHER /n2InfoContainer/tssInfo/tssContainer
+  req part OTHER /n1MessageContainer/n1MessageContent/data /n2InfoContainer/smInfo/n2InfoContent/ngapData/data
+  req part OTHER /n2InfoContainer/ranInfo/n2InfoContent/ngapData/data
+  req part OTHER /n2InfoContainer/nrppaInfo/nrppaPdu/ngapData/data
+  req part OTHER /n2InfoContainer/pwsInfo/pwsContainer/ngapData/data
+  req part OTHER /n2InfoContainer/v2xInfo/n2Pc5Pol/ngapData/data
+  req part OTHER /n2InfoContainer/proseInfo/n2Pc5ProSePol/ngapData/data
+  req part OTHER /n2InfoContainer/rslpInfo/n2Pc5RslpPol/ngapData/data
+  req part OTHER /n2InfoContainer/a2xInfo/n2Pc5Pol/ngapData/data /mtData/data
+POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions
+  req UEID {ueContextId}
+DELETE {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions/{subscriptionId}
+  req UEID {ueContextId}
+POST Nsmf_PDUSession_Update
+  rsp /addUeLocation@UserLocation
+  rsp /ueLocation@UserLocation
+  req LOCATION /hrsboInfo/trafficInfluInfo/traffContDecs /localOffloadMgtInfo/trafficInfluInfo/traffContDecs
+  req part OTHER /n1SmInfoToUe/data
+  both part OTHER /n4Info/n4MessagePayload/data /n4InfoExt1/n4MessagePayload/data
+  both part OTHER /n4InfoExt2/n4MessagePayload/data /n4InfoExt3/n4MessagePayload/data
+  rsp part OTHER /n1SmInfoFromUe/data /unknownN1SmInfo/data
+POST Nsmf_PDUSession_StatusNotify
+POST Nudm_SDM_Notification
+  req KEY_MATERIAL /notifyItems
+POST Nudm_UECM_DeregistrationNotification
+POST Nudm_UECM_PCSCFRestorationNotification
+  req UEID /supi
+POST Nnrf_NFManagement_NFStatusNotify
+POST Npcf_UEPolicyControl_UpdateNotify
+  rsp /userLoc@UserLocation
+  req LOCATION /pras /delivReport
+  rsp LOCATION /praStatuses
+  req OTHER /uePolicy
+  req part OTHER /n2Pc5Pol/ngapData/data /n2Pc5PolA2x/ngapData/data /n2Pc5ProSePol/ngapData/data
+  req part OTHER /n2Pc5RsppPol/ngapData/data

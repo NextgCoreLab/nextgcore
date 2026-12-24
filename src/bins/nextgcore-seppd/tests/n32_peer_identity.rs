@@ -33,12 +33,13 @@ use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{
     configure_peer, forward_via_n32f, initiate_n32c_handshake, renew_context, set_n32_client_tls,
     set_n32f_forward_policy, start_n32_listener, start_sbi_server, take_received_n32f_errors,
-    N32TlsConfig, N32fForwardPolicy,
+    HandshakeError, N32TlsConfig, N32fForwardPolicy,
 };
-use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
+use nextgcore_seppd::n32c_handler::{self, IeType, SecParamExchReqData, SecParamExchRspData};
 use nextgcore_seppd::peer_link::keep_established;
 use nextgcore_seppd::peer_policy::PeerPolicy;
 use nextgcore_seppd::prins::{self, PrinsContext};
+use nextgcore_seppd::protection_policy;
 use nextgcore_seppd::sbi_path::{build_prins_context, select_peer_for_target};
 
 const HOME: &str = "sepp.home.example";
@@ -343,7 +344,7 @@ impl Peer {
             n32f_context_id: prins::generate_n32f_context_id(),
             jwe_cipher_suite_list: vec!["A256GCM".to_string()],
             jws_cipher_suite_list: vec!["ES256".to_string()],
-            protection_policy_info: Some(n32c_handler::local_protection_policy()),
+            protection_policy_info: Some(protection_policy::local_protection_policy()),
             sec_profiles: None,
             ipx_provider_sec_info_list: n32c_handler::local_ipx_provider_sec_info(fqdn),
         };
@@ -909,6 +910,174 @@ async fn the_initiator_offers_the_configured_mechanism_only() {
             let kept = node(A).unwrap();
             assert_ne!(kept.handshake_state, HandshakeState::Established);
             assert_eq!(kept.negotiated_security_scheme, SecurityCapability::Null);
+        }
+    }
+}
+
+/// The protection policies that a peer can send, and whether they give a context
+/// without and with `--peer-encryption <peer>=OTHER`.
+fn peer_policies() -> Vec<(&'static str, Value, bool, bool)> {
+    let own = serde_json::to_value(protection_policy::local_protection_policy()).unwrap();
+    let without = |kind: &str| {
+        let mut policy = own.clone();
+        let types = policy["dataTypeEncPolicy"].as_array_mut().unwrap();
+        types.retain(|t| t != kind);
+        policy
+    };
+    vec![
+        ("LOCATION", without("LOCATION"), false, false),
+        ("KEY_MATERIAL", without("KEY_MATERIAL"), false, false),
+        ("OTHER", without("OTHER"), true, false),
+        ("UEID", without("UEID"), true, true),
+        ("no policy", Value::Null, true, false),
+        ("all", own.clone(), true, true),
+    ]
+}
+
+/// PRINS on, and OTHER demanded of peer A if `demand`.
+fn demand_encryption(demand: bool) {
+    let ctx = sepp_self();
+    let mut c = ctx.write().unwrap();
+    c.security_capability.prins = true;
+    let own = c.security_capability.clone();
+    let entries = [(A.to_string(), vec![IeType::Other])];
+    let entries = &entries[..usize::from(demand)];
+    c.peer_policy = c
+        .peer_policy
+        .clone()
+        .with_encryption(entries, &own)
+        .unwrap();
+}
+
+/// TS 33.501 §5.9.3.3, §13.2.3.6: a parameter exchange whose policy leaves out a
+/// mandatory or a demanded type is answered 409, and so is one without a policy
+/// when types are demanded. The context in use goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_a_weaker_policy_gives_no_context() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for demand in [false, true] {
+        let home = Home::start(true).await;
+        demand_encryption(demand);
+        let a = home.peer(&[A]);
+        let ctx = a.establish_prins(A).await;
+        for (what, policy, plain, demanded) in peer_policies() {
+            let wanted = if demand { demanded } else { plain };
+            let what = format!("{what}, demand {demand}");
+            let before = node(A).unwrap().n32f_security.unwrap().kid;
+            let mut request = json!({
+                "sender": A,
+                "n32fContextId": prins::generate_n32f_context_id(),
+                "jweCipherSuiteList": ["A256GCM"],
+                "jwsCipherSuiteList": ["ES256"],
+            });
+            if !policy.is_null() {
+                request["protectionPolicyInfo"] = policy;
+            }
+            let path = "/n32c-handshake/v1/exchange-params";
+            let (status, body) = a.post(path, request).await;
+            let kept = node(A).unwrap();
+            let after = kept.n32f_security.unwrap().kid;
+            if wanted {
+                assert_eq!(status, 200, "{what}: {body}");
+                assert_ne!(after, before, "{what}");
+                continue;
+            }
+            assert_eq!(status, 409, "{what}: {body}");
+            assert_eq!(body["cause"], "REQUESTED_PARAM_MISMATCH", "{what}");
+            assert_eq!(after, before, "{what}: the context in use");
+            assert_eq!(kept.handshake_state, HandshakeState::Established, "{what}");
+            if after == ctx.kid {
+                let to = [("3gpp-Sbi-Target-apiRoot".to_string(), home.target.clone())];
+                let msg = prins::protect_message(&ctx, "GET", "/nudm-sdm/v2/x", &to, None);
+                let msg = serde_json::to_value(msg.unwrap()).unwrap();
+                let (status, body) = a.post("/n32f-forward/v1/n32f-process", msg).await;
+                assert_eq!(status, 200, "{what}: {body}");
+            }
+        }
+        assert!(home.hits() > 0, "messages with the context in use");
+    }
+}
+
+/// The same for the policy that the peer SEPP selects, when this SEPP asked: it
+/// stores nothing of the answer, and keeps the context in use.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_with_a_weaker_policy_gives_no_context() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let pki = Pki::new();
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    let selected = Arc::new(Mutex::new(None::<Value>));
+    let select = selected.clone();
+    let (cert, key) = pki.issue(&["localhost", A]);
+    let (_server, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |req: SbiRequest| {
+            let answer = if req.header.uri.ends_with("/exchange-capability") {
+                json!({ "sender": A, "selectedSecCapability": "PRINS" })
+            } else {
+                let mut answer = json!({
+                    "sender": A,
+                    "n32fContextId": prins::generate_n32f_context_id(),
+                    "selectedJweCipherSuite": "A256GCM",
+                    "selectedJwsCipherSuite": "ES256",
+                    "ipxProviderSecInfoList": [{
+                        "ipxProviderId": "ri.a.example",
+                        "rawPublicKeyList": ["not a key"],
+                    }],
+                });
+                if let Some(policy) = select.lock().unwrap().clone() {
+                    answer["selProtectionPolicyInfo"] = policy;
+                    answer["ipxProviderSecInfoList"] = json!([]);
+                }
+                answer
+            };
+            async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
+        },
+    )
+    .await;
+    let root = format!("https://localhost:{}", addr.port());
+    let own = serde_json::to_value(protection_policy::local_protection_policy()).unwrap();
+    for demand in [false, true] {
+        for (what, policy, plain, demanded) in peer_policies() {
+            // Without a policy the answer above has a bad key, too: for a peer
+            // whose policy is refused no key is read.
+            if policy.is_null() && !demand {
+                continue;
+            }
+            let wanted = if demand { demanded } else { plain };
+            let what = format!("{what}, demand {demand}");
+            for in_use in [false, true] {
+                reset_home(SbiProfile::Production, true);
+                demand_encryption(demand);
+                if in_use {
+                    *selected.lock().unwrap() = Some(own.clone());
+                    let made = initiate_n32c_handshake(A, &root, Some(&tls)).await;
+                    made.expect("the context in use");
+                }
+                let before = node(A).and_then(|n| n.n32f_security).map(|s| s.kid);
+                *selected.lock().unwrap() = (!policy.is_null()).then(|| policy.clone());
+                let outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await;
+                let kept = node(A).unwrap();
+                let after = kept.n32f_security.map(|s| s.kid);
+                if wanted {
+                    assert!(outcome.is_ok(), "{what}: {outcome:?}");
+                    assert_ne!(after, before, "{what}");
+                    continue;
+                }
+                // The next attempt comes after the longest delay.
+                assert!(
+                    matches!(outcome, Err(HandshakeError::NotAllowed(_))),
+                    "{what}: {outcome:?}"
+                );
+                assert_eq!(after, before, "{what}: the context in use");
+                let established = kept.handshake_state == HandshakeState::Established;
+                assert_eq!(established, in_use, "{what}");
+            }
         }
     }
 }

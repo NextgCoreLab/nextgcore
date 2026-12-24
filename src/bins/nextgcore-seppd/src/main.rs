@@ -23,6 +23,7 @@ mod network_id;
 mod peer_link;
 mod peer_policy;
 mod prins;
+mod protection_policy;
 mod request_uri;
 mod sbi_path;
 mod sbi_response;
@@ -148,6 +149,14 @@ struct Args {
     /// PRINS. Not read from the configuration file.
     #[arg(long = "peer-security", value_parser = parse_peer_security)]
     peer_security: Vec<(String, context::SecurityCapability)>,
+
+    /// What one peer SEPP must encrypt in PRINS mode, as "fqdn=TYPE,TYPE" with the
+    /// IE types of TS 29.573, for example UEID,OTHER (repeatable, one per peer).
+    /// AUTHENTICATION_MATERIAL, KEY_MATERIAL, LOCATION and AUTHORIZATION_TOKEN are
+    /// always demanded. A peer whose policy does not list all of them gets no PRINS
+    /// context. Needs --prins. Not read from the configuration file.
+    #[arg(long = "peer-encryption", value_parser = parse_peer_encryption)]
+    peer_encryption: Vec<(String, Vec<n32c_handler::IeType>)>,
 
     /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
     /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
@@ -408,6 +417,22 @@ fn parse_peer_security(spec: &str) -> Result<(String, context::SecurityCapabilit
     Ok((fqdn.to_string(), security))
 }
 
+/// Parse "fqdn=TYPE,TYPE" (`--peer-encryption`).
+fn parse_peer_encryption(spec: &str) -> Result<(String, Vec<n32c_handler::IeType>), String> {
+    let want = || format!("--peer-encryption={spec:?}: want fqdn=TYPE,TYPE");
+    let (fqdn, types) = spec.split_once('=').ok_or_else(want)?;
+    if fqdn.trim().is_empty() {
+        return Err(want());
+    }
+    let kind = |name: &str| {
+        protection_policy::ie_type(name)
+            .filter(|kind| protection_policy::is_offered(*kind))
+            .ok_or_else(|| format!("{}; {name:?} is no type of TS 29.573 for it", want()))
+    };
+    let types = types.split(',').map(kind).collect::<Result<_, _>>()?;
+    Ok((fqdn.to_string(), types))
+}
+
 /// The keys of PRINS come from the TLS connection of N32-c (TS 33.501
 /// §13.2.4.4.1), so a peer with `--peer-security <fqdn>=prins` needs TLS wherever
 /// N32-c with it can run: a cleartext handshake would always fail.
@@ -578,7 +603,9 @@ async fn main() -> Result<()> {
                     tls: true,
                     prins: args.prins,
                 };
-                policy.with_security(&args.peer_security, &own)
+                policy
+                    .with_security(&args.peer_security, &own)?
+                    .with_encryption(&args.peer_encryption, &own)
             })
             .and_then(|policy| check_prins_has_tls(&args).map(|()| policy))
             .map_err(|e| anyhow::anyhow!(e))?;
