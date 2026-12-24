@@ -89,7 +89,8 @@ mkdir "${T}/bin"
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
 """Answers as cases.txt says, and keeps its calls and the logs in STUB_DIR/<case that
-runs>. STUB_BREAK: secret | patch | target | handshake | leak | restart | stays, or
+runs>. STUB_BREAK: secret | patch | target | nrf | handshake | leak | restart | stays | first |
+second (no failed first or no second handshake of the visited SEPP), or
 <request>:<fault>, where a request is answered otherwise."""
 import hashlib, json, os, re, sys
 args = sys.argv[3:]  # -n NAMESPACE
@@ -110,17 +111,25 @@ if args[0] == 'create':
 elif args[0] == 'patch':
     sys.exit(BREAK == 'patch')
 elif args[0] in ('scale', 'rollout'):
+    if args[1:] == ['deployment/sepp-home', '--replicas=0']:
+        for log in ('nrf', 'sepp', 'target'):  # a new pod has new logs
+            open(path(log), 'w').close()
     sys.exit(0)
 elif args[0] == 'logs':
     if args[1] == 'deploy/sepp-visited':
         if BREAK != 'handshake':
-            mode = 'PRINS (keys established)' if '=prins' in text('calls') else 'TLS'
-            print(f'[t INFO  nextgcore_seppd::n32_server] [{HOME}] N32-c handshake complete: {mode}')
+            if CASE.startswith('recovery') and BREAK != 'first':
+                print(f'[t ERROR nextgcore_seppd::peer_link] Peer SEPP [{HOME}] handshake failed, trying again: x')
+            mode = 'PRINS (keys established)' if CASE.endswith('prins') else 'TLS'
+            pods = 1 + (BREAK != 'second' and text('calls').count('scale deployment/sepp-home --replicas=0'))
+            print(f'[t INFO  nextgcore_seppd::n32_server] [{HOME}] N32-c handshake complete: {mode}\n' * pods, end='')
         if BREAK == 'leak':
             print('GET /x?supi=imsi-001010000000001')
     else:
         if args[3] == 'target' and BREAK != 'target':
             print('[target] listening on 7444')
+        if args[3] == 'nrf' and BREAK != 'nrf':
+            print('[t INFO  nextgcore_nrfd] SBI HTTP/2 HTTPS server listening on 127.0.0.1:7443')
         sys.stdout.write(text(args[3]))
     sys.exit(0)
 elif args[0] == 'delete':
@@ -133,7 +142,7 @@ elif args[0] == 'get':
     sys.exit(0)
 assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'peer', '--'], args
 rows = [r.split(None, 10) for r in open(os.environ['STUB_CASES']) if r.strip() and r[0] != '#']
-rows = [r for r in rows if r[1] == CASE or CASE == 'tls' and r[1] != 'prins']
+rows = [r for r in rows if r[1] == CASE or CASE == 'tls' and r[1] != 'prins' and r[1][:8] != 'recovery']
 i = len(text('sent').splitlines())
 name, _, to, cert, status, cause, via, location, arrived, _, why = rows[i // 2]
 why, after = why.strip(), i % 2 == 1
@@ -184,7 +193,7 @@ elif fault != 'reason':
 if status[0] in '23' and why != '-' and fault != 'reason':
     add('sepp', f'[t INFO  nextgcore_seppd::n32_server] {why} (peer')
 if via != '-':
-    head['via'] = f'2.0 SEPP-{HOME}' + f', 2.0 SEPP-{VISITED}' * (via == 'both')
+    head['via'] = {'home': f'2.0 SEPP-{HOME}', 'visited': f'2.0 SEPP-{VISITED}', 'both': f'2.0 SEPP-{HOME}, 2.0 SEPP-{VISITED}'}[via]
 if fault in head:
     del head[fault]
 if status == 'tls':
@@ -225,12 +234,16 @@ judge() {
     else nok "fails: ${c} ${b}"; cat "${d}/log"; fi
   done
 }
-total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 != "prins"' | wc -l | tr -d ' ')"
+total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/' | wc -l | tr -d ' ')"
 run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
   && grep -qxF '[scenario] PASS: 7 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-[[ "$(grep -cE '^\[scenario\] case [a-z]+: PASS$' "${T}/good/log")" == 8 ]] && ok "eight cases" || nok "eight cases"
+[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 10 ]] && ok "ten cases" || nok "ten cases"
+grep -qxF '[scenario] PASS: tls recovery-tls prins recovery-prins' "${T}/good/log" && ok "four runs" || nok "four runs"
 stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
-[[ "${stopped}" == "scale delete get" ]] && ok "new pods for PRINS mode" || nok "between the modes: ${stopped}"
+[[ "${stopped}" == "scale delete get scale delete get scale delete get" ]] && ok "new pods for each run" || nok "between the runs: ${stopped}"
+for c in prins:2 recovery-prins:0; do
+  [[ "$(grep -c '^patch' "${T}/good/stub/${c%:*}/calls")" == "${c#*:}" ]] && ok "PRINS mode is set once: ${c}" || nok "PRINS mode is set once: ${c}"
+done
 A="${T}/good/stub/tls"
 order="$(sed -n 's/^scale deployment\/\([^ ]*\) .*/\1/p' "${A}/calls" | xargs)"
 grep -q '^patch' "${A}/calls" && nok "TLS mode has no patch" || ok "TLS mode has no patch"
@@ -248,7 +261,7 @@ ORIGIN='3gpp-Sbi-Originating-Network-Id'
 while read -r name _ to cert _; do
   [[ "${to}" == sepps ]] && at=::sepp-visited:7777 || at=::sepp-home:7778
   has "${name}" "${P}/${cert}.crt" "${P}/${cert}.key" "${at}"
-done < <(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 != "prins"')
+done < <(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/')
 for c in get post direct other-cert wrong-ca token-plmn origin-plmn; do has "${c}" "${NRF}"; done
 for c in redirect-307 redirect-308 multipart; do has "${c}" "${UDM}"; done
 for c in direct other-cert wrong-ca token-plmn origin-plmn multipart.after; do has "${c}" "${VIA}"; done
@@ -294,6 +307,17 @@ sends prins-tls-offer '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "sup
 sends prins-redirect-307 '{"nfStatusNotificationUri":"https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/prins-redirect-307"}'
 multipart prins-multipart '{"empty":{},"n1SmMsg":{"contentId":"n1"}}'
 
+# Recovery: the visited SEPP starts first and is not touched again; the home SEPP is stopped
+# and started once more, after the first request.
+run recovery recovery && grep -qxF '[scenario] PASS: recovery-tls recovery-prins' "${T}/recovery/log" && ok "recovery" || { nok "recovery"; cat "${T}/recovery/log"; }
+for c in tls:3 prins:2; do
+  A="${T}/recovery/stub/recovery-${c%:*}"
+  order="$(sed -nE 's/^scale deployment.([^ ]*) --replicas=(.)/\1=\2/p; s/^exec .*/send/p' "${A}/calls" | uniq | xargs)"
+  [[ "${order}" == "sepp-visited=1 sepp-home=1 n32-peer=1 send sepp-home=0 sepp-home=1 send" ]] && ok "the order of recovery-${c%:*}" || nok "the order of recovery-${c%:*}: ${order}"
+  [[ "$(grep -cv after "${A}/sent")" == "${c#*:}" ]] && ok "the requests of recovery-${c%:*}" || nok "the requests of recovery-${c%:*}"
+  for f in "${A}"/recovery-*[a-z].args; do grep -qxF ::sepp-visited:7777 "${f}" || [[ "${f}" == *.after.args ]] || nok "${f} goes through both SEPPs"; done
+done
+
 # One case alone, and each request answered otherwise: that one fails, and no other.
 run alone redirect && grep -qxF '[scenario] PASS: 2 requests' "${T}/alone/log" && ok "one case alone" || { nok "one case alone"; cat "${T}/alone/log"; }
 while read -r name case _ _ status _ _ _ _ _ why; do
@@ -315,13 +339,18 @@ fails "cannot create Secret" origin secret
 fails "cannot set sepp-home to PRINS mode" prins patch
 fails "did not complete in PRINS mode" prins handshake
 fails "the target NF does not listen" origin target
+fails "the home NRF does not listen" origin nrf
 fails "the N32-c handshake did not complete" origin handshake
 fails "a subscriber identifier or a token is in sepp-visited.log" origin leak
 fails "containers restarted" origin restart
 fails "no case 'nothing'" nothing
 fails "did not end" all stays
-fails "of tls and prins: tls" all post:refused
-fails "of tls and prins: prins" all prins-post:refused
+fails "recovery-prins: tls" all post:refused
+fails "recovery-prins: prins" all prins-post:refused
+fails "recovery-prins: recovery-tls" recovery recovery-tls-again:refused
+fails "did not log a failed handshake" recovery-tls first
+fails "no second handshake" recovery-tls second
+fails "the home pod did not end" recovery-prins stays
 judge
 
 # --- 4. the render -----------------------------------------------------------------------

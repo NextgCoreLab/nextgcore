@@ -22,7 +22,7 @@ import sys
 
 SEPP = '2.0 SEPP-sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
-VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', None: '-'}
+VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', VISITED: 'visited', None: '-'}
 SUBSCRIPTIONS = '/nnrf-nfm/v1/subscriptions'
 REDIRECT = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444' + SUBSCRIPTIONS
 # curl's exit codes for a connection that the server ends in the TLS handshake. With
