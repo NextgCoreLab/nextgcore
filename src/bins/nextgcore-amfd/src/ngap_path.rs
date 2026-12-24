@@ -7262,70 +7262,97 @@ impl NgapServer {
             }
             Err(e) => {
                 log::error!("AUSF authentication failed for {}: {e}", state.suci);
-                // #361: an EMERGENCY registration is not refused for want of an AUSF where
-                // the deployment's regulation requires unauthenticated emergency service.
-                //
-                // TS 33.501 §10.2.2.2 enumerates the AMF's obligations by condition, and the
-                // FIRST one it names is this one: "If the AMF cannot identify the subscriber,
-                // or cannot obtain authentication vector (when SUPI is provided), the AMF
-                // shall send NAS SMC with NULL algorithms to the UE regardless of the
-                // supported algorithms announced previously by the UE." An unreachable AUSF
-                // IS "cannot obtain authentication vector" — §10.2.2.1(b) spells out the
-                // availability case: "UEs that have valid subscription but SN cannot complete
-                // authentication because of network failure or other reasons".
-                //
-                // The registration type is read from `state.amf_ue`, which is sound here:
-                // `handle_registration_request_nas` assigns it from the live request before
-                // dispatching to this function, so it is this registration's own type and not
-                // a stale one.
-                //
-                // Gated on operator policy, because §5.1.2 makes unauthenticated emergency
-                // service MANDATORY in some jurisdictions and FORBIDDEN in others, and
-                // §10.2.2.2 requires the choice to be configurable. Default permits it; see
-                // `emergency::EmergencyPolicy`.
-                // R2 B1: not on a provisional copy, which carries another context's
-                // identity; the UE can register for emergency services afresh.
-                if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
-                    && self.emergency.policy().allow_unauthenticated
-                    && !state.is_provisional()
-                {
-                    return self
-                        .continue_unauthenticated_emergency_registration(
-                            association_id,
-                            amf_ue_ngap_id,
-                            ran_ue_ngap_id,
-                            state,
-                        )
-                        .await;
-                }
-                if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
-                {
-                    log::warn!(
-                        "EMERGENCY registration from UE {amf_ue_ngap_id} REFUSED because the \
-                         AUSF is unreachable and amf.emergency.allow_unauthenticated is false. \
-                         TS 33.501 §10.2.2.2 would permit an unauthenticated emergency session \
-                         here; §5.1.2 requires this configuration only where local regulation \
-                         forbids one."
-                    );
-                }
-                let cause = gmm_cause_of_failed_authentication(&e, &state.amf_ue);
-                let reject = gmm_build::build_registration_reject(cause);
-                // The state is put back before the release, as in every sibling failure
-                // arm (#359), so that `forget_ue` -- reached through `reject_and_release`
-                // -> `release_ue` -- sees the whole record. Before #1731 this arm left it
-                // out, which was unobservable: `reject_and_release` reads nothing from the
-                // map. It is observable now. A context transferred from the old AMF and
-                // not yet committed is on the record, and `forget_ue` is what hands it
-                // back with NOT_TRANSFERRED (TS 23.502 §4.2.2.2.2 step 10: "If the
-                // authentication/security procedure fails ... the new AMF invokes the
-                // Namf_Communication_RegistrationStatusUpdate service operation with a
-                // reject indication"). Without the record, the old AMF heard nothing.
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
+                self.authentication_not_performed(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    state,
+                    &e,
+                )
+                .await?;
             }
         }
         Ok(())
+    }
+
+    /// The AUSF did not authenticate the UE of `state`, taken out of the store, and did not
+    /// say that the UE failed either: it refused the request, or gave no usable answer. An
+    /// AUTHENTICATION REJECT is only for a wrong RES* (TS 24.501 §5.4.1.3.5). So the
+    /// procedure that needed the authentication is rejected with the cause `err` stands for,
+    /// after which the UE may come back. The context of a registered UE is kept
+    /// ([`Self::restore_reauth_rollback`]).
+    async fn authentication_not_performed(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        state: UeNasContext,
+        err: &crate::sbi_path::SbiError,
+    ) -> Result<()> {
+        // #361: an EMERGENCY registration is not refused for want of an AUSF where
+        // the deployment's regulation requires unauthenticated emergency service.
+        //
+        // TS 33.501 §10.2.2.2 enumerates the AMF's obligations by condition, and the
+        // FIRST one it names is this one: "If the AMF cannot identify the subscriber,
+        // or cannot obtain authentication vector (when SUPI is provided), the AMF
+        // shall send NAS SMC with NULL algorithms to the UE regardless of the
+        // supported algorithms announced previously by the UE." An unreachable AUSF
+        // IS "cannot obtain authentication vector" — §10.2.2.1(b) spells out the
+        // availability case: "UEs that have valid subscription but SN cannot complete
+        // authentication because of network failure or other reasons".
+        //
+        // The registration type is read from `state.amf_ue`, which is sound here:
+        // `handle_registration_request_nas` assigns it from the live request before
+        // dispatching to this function, so it is this registration's own type and not
+        // a stale one.
+        //
+        // Gated on operator policy, because §5.1.2 makes unauthenticated emergency
+        // service MANDATORY in some jurisdictions and FORBIDDEN in others, and
+        // §10.2.2.2 requires the choice to be configurable. Default permits it; see
+        // `emergency::EmergencyPolicy`.
+        // R2 B1: not on a provisional copy, which carries another context's
+        // identity; the UE can register for emergency services afresh.
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
+            && self.emergency.policy().allow_unauthenticated
+            && !state.is_provisional()
+        {
+            return self
+                .continue_unauthenticated_emergency_registration(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    state,
+                )
+                .await;
+        }
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY {
+            log::warn!(
+                "EMERGENCY registration from UE {amf_ue_ngap_id} REFUSED because the \
+                 AUSF is unreachable and amf.emergency.allow_unauthenticated is false. \
+                 TS 33.501 §10.2.2.2 would permit an unauthenticated emergency session \
+                 here; §5.1.2 requires this configuration only where local regulation \
+                 forbids one."
+            );
+        }
+        let cause = gmm_cause_of_failed_authentication(err, &state.amf_ue);
+        let reject = if state.emergency_service_request.is_some() {
+            gmm_build::build_service_reject(cause, None)
+        } else {
+            gmm_build::build_registration_reject(cause)
+        };
+        // The state is put back before the release, as in every sibling failure
+        // arm (#359), so that `forget_ue` -- reached through `reject_and_release`
+        // -> `release_ue` -- sees the whole record. Before #1731 this arm left it
+        // out, which was unobservable: `reject_and_release` reads nothing from the
+        // map. It is observable now. A context transferred from the old AMF and
+        // not yet committed is on the record, and `forget_ue` is what hands it
+        // back with NOT_TRANSFERRED (TS 23.502 §4.2.2.2.2 step 10: "If the
+        // authentication/security procedure fails ... the new AMF invokes the
+        // Namf_Communication_RegistrationStatusUpdate service operation with a
+        // reject indication"). Without the record, the old AMF heard nothing.
+        self.ue_auth_state.insert(amf_ue_ngap_id, state);
+        self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
+            .await
     }
 
     /// Continue an EMERGENCY registration whose authentication could not be obtained, as an
@@ -7609,25 +7636,20 @@ impl NgapServer {
             Ok(c) => c,
             Err(e) => {
                 log::error!("AUSF 5G-AKA confirmation failed: {e}");
-                let auth_reject = gmm_build::build_authentication_reject();
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(
-                    association_id,
-                    amf_ue_ngap_id,
-                    ran_ue_ngap_id,
-                    &auth_reject,
-                    1,
-                )
-                .await?;
-                return Ok(());
+                return self
+                    .authentication_not_performed(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        state,
+                        &e,
+                    )
+                    .await;
             }
         };
 
-        if confirm.auth_result != "AUTHENTICATION_SUCCESS" {
-            log::error!(
-                "AUSF reports {}: Authentication Reject",
-                confirm.auth_result
-            );
+        if !confirm.success {
+            log::error!("AUSF reports AUTHENTICATION_FAILURE: Authentication Reject");
             let auth_reject = gmm_build::build_authentication_reject();
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             self.reject_and_release(
@@ -27690,15 +27712,15 @@ fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
         SbiError::PeerStatus { status, cause, .. } | SbiError::SmfRefused { status, cause, .. } => {
             gmm_cause_from_refusal(*status, cause.as_deref())
         }
-        SbiError::ResponseParseError(_) => GmmCause::SemanticallyIncorrectMessage,
         SbiError::InvalidState => GmmCause::MessageNotCompatibleWithTheProtocolState,
-        // No answer, or no peer. #1779 review M1: and a refused access token, which is the
-        // core's misconfiguration, not the UE's subscription.
+        // No answer, no usable one, or no peer. #1779 review M1: and a refused access token,
+        // which is the core's misconfiguration, not the UE's subscription.
         SbiError::RequestFailed(_)
         | SbiError::Timeout
         | SbiError::GatewayTimeout
         | SbiError::NfInstanceNotFound
         | SbiError::ServiceNotFound(_)
+        | SbiError::ResponseParseError(_)
         | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
     }
 }
@@ -27710,9 +27732,11 @@ fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
 ///   switched off;
 /// - #11 and #73 when this PLMN is refused: the UE looks for another one;
 /// - #9 when the subscriber is not found, and #90 for the rest, which is the network's
-///   fault: the SUCI cannot be decrypted, the AMF is not the registered one, or no cause
-///   is given. Neither is listed for an initial registration, so the UE tries again, 10 s
-///   apart (T3511) and after the fifth time only every 12 min (T3502, §5.5.1.2.7 d)).
+///   fault: the SUCI cannot be decrypted, the AMF is not the registered one, the peer lost
+///   the context, or no cause is given. Neither is listed for an initial registration, so
+///   the UE tries again, 10 s apart (T3511) and after the fifth time only every 12 min
+///   (T3502, §5.5.1.2.7 d)). A UE whose SERVICE REQUEST gets #90 stays registered
+///   (§5.6.1.7 i)).
 fn gmm_cause_from_refusal(status: u16, cause: Option<&str>) -> GmmCause {
     match (status, cause) {
         (
@@ -27727,6 +27751,7 @@ fn gmm_cause_from_refusal(status: u16, cause: Option<&str>) -> GmmCause {
         ) => GmmCause::FiveGsServicesNotAllowed,
         (403, Some("ROAMING_NOT_ALLOWED")) => GmmCause::PlmnNotAllowed,
         (403, Some("SERVING_NETWORK_NOT_AUTHORIZED")) => GmmCause::ServingNetworkNotAuthorized,
+        (404, Some("CONTEXT_NOT_FOUND")) => GmmCause::PayloadWasNotForwarded,
         (404, _) => GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
         (400, _) => GmmCause::SemanticallyIncorrectMessage,
         _ => GmmCause::PayloadWasNotForwarded,
@@ -29488,11 +29513,7 @@ mod tests {
             (403, "INVALID_SCHEME_OUTPUT", PayloadWasNotForwarded),
             (501, "UNSUPPORTED_PROTECTION_SCHEME", PayloadWasNotForwarded),
             (404, "USER_NOT_FOUND", UeIdentityCannotBeDerivedByTheNetwork),
-            (
-                404,
-                "CONTEXT_NOT_FOUND",
-                UeIdentityCannotBeDerivedByTheNetwork,
-            ),
+            (404, "CONTEXT_NOT_FOUND", PayloadWasNotForwarded),
             (500, "AV_GENERATION_PROBLEM", PayloadWasNotForwarded),
             (504, "UPSTREAM_SERVER_ERROR", PayloadWasNotForwarded),
             (504, "NETWORK_FAILURE", PayloadWasNotForwarded),

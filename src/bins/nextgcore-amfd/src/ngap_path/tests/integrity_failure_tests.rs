@@ -4215,3 +4215,206 @@ async fn a_retransmitted_downlink_nas_transport_goes_at_the_next_downlink_count(
     );
     forget_ue(&mut server, id);
 }
+
+/// A stand-in AUSF that gives every UE a vector and answers each confirmation with `status`
+/// and `body`.
+async fn ausf_confirming_with(status: u16, body: &str) -> (nextgcore_sbi::server::SbiServer, u16) {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let vector = serde_json::json!({
+        "authType": "5G_AKA",
+        "5gAuthData": {
+            "rand": hex::encode(RAND),
+            "autn": hex::encode([0x11u8; 16]),
+            "hxresStar": hex::encode(hxres_star()),
+        },
+    })
+    .to_string();
+    let body = body.to_string();
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SReq| {
+            let (vector, body) = (vector.clone(), body.clone());
+            async move {
+                if req.header.uri.ends_with("/5g-aka-confirmation") {
+                    SResp::with_status(status).with_body(body, "application/json")
+                } else {
+                    SResp::with_status(201)
+                        .with_body(vector, "application/json")
+                        .with_header(
+                            "location",
+                            "http://127.0.0.1/nausf-auth/v1/ue-authentications/ctx-2798",
+                        )
+                }
+            }
+        })
+        .await
+        .expect("stand-in AUSF starts");
+    (server, addr.port())
+}
+
+/// #2798: the UE's RES* is right and the AUSF's confirmation fails. Only an
+/// AUTHENTICATION_FAILURE gives an AUTHENTICATION REJECT. Anything else rejects the procedure
+/// that runs, with #90, after which the UE may come back (TS 24.501 §5.4.1.3.5):
+/// - an initial registration: REGISTRATION REJECT, and nothing is kept;
+/// - a registered UE that is authenticated again: the same, and it stays registered under
+///   the context it had, with its sessions;
+/// - its SERVICE REQUEST: SERVICE REJECT, and the same is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_authentication_failure_gives_an_authentication_reject() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = AusfEnvGuard::acquire(1).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let no_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS"}"#;
+    let short_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS","kseaf":"77"}"#;
+    let lost = r#"{"status":404,"cause":"CONTEXT_NOT_FOUND"}"#;
+    let failure = r#"{"authResult":"AUTHENTICATION_FAILURE"}"#;
+    for (n, (what, status, body, ue_failed)) in [
+        ("503", 503, "{}", false),
+        ("context lost", 404, lost, false),
+        ("no JSON", 200, "{", false),
+        ("no result", 200, "{}", false),
+        ("no KSEAF", 200, no_kseaf, false),
+        ("short KSEAF", 200, short_kseaf, false),
+        ("no peer", 0, "", false),
+        ("the UE failed", 200, failure, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ausf, port) = ausf_confirming_with(status.max(200), body).await;
+        for (m, procedure) in ["initial", "update", "service request"].iter().enumerate() {
+            let what = format!("{what}, {procedure}");
+            let k = 10 * n + m;
+            let (id, ran) = (27_980_001 + k as u64, 2_798_001 + k as u32);
+            let tmsi = 0x2798_0001 + k as u32;
+            std::env::set_var("AUSF_SBI_PORT", port.to_string());
+            let held = if *procedure == "initial" {
+                server.forced_amf_ue_ngap_id = Some(id);
+                server
+                    .handle_initial_ue_message(
+                        ASSOC,
+                        &initial_ue_message(ran, initial_registration_request(k as u8)),
+                    )
+                    .await
+                    .expect("INITIAL UE MESSAGE handled");
+                server.forced_amf_ue_ngap_id = None;
+                None
+            } else {
+                seed_secured_ue(&mut server, id, ran, tmsi, k as u8, false, false);
+                hold_emergency_and_ordinary_sessions(&mut server, id, &format!("cf{k}"));
+                let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
+                let request = if *procedure == "update" {
+                    local_guti_registration_request(
+                        crate::gmm_build::registration_type::PERIODIC_UPDATING,
+                        tmsi,
+                    )
+                } else {
+                    service_request_for(tmsi, &[])
+                };
+                let mut nas =
+                    protect_uplink(&ue, &request, security_header::INTEGRITY_PROTECTED, 5);
+                nas[2] ^= 0xFF;
+                uplink(&mut server, id, ran, &nas).await;
+                Some(ue)
+            };
+            assert_eq!(
+                downlink_nas(&mut server)[0][2],
+                message_type::AUTHENTICATION_REQUEST,
+                "{what}"
+            );
+            if status == 0 {
+                // A port nothing listens on.
+                std::env::set_var("AUSF_SBI_PORT", "1");
+            }
+            uplink(&mut server, id, ran, &authentication_response()).await;
+
+            let cause = GmmCause::PayloadWasNotForwarded;
+            let reject = if ue_failed {
+                gmm_build::build_authentication_reject()
+            } else if *procedure == "service request" {
+                gmm_build::build_service_reject(cause, None)
+            } else {
+                gmm_build::build_registration_reject(cause)
+            };
+            assert_eq!(
+                sent(&mut server),
+                vec![
+                    Sent::DownlinkNas {
+                        amf_ue_ngap_id: id,
+                        nas_pdu: reject,
+                    },
+                    Sent::Other(Some(41)),
+                ],
+                "{what}: the reject and the UE CONTEXT RELEASE COMMAND"
+            );
+            let after = server.ue_auth_state.get(id);
+            let Some(held) = held else {
+                assert!(after.is_none(), "{what}: nothing is kept");
+                continue;
+            };
+            let after = after.expect("the UE context is kept");
+            assert!(
+                after.registered && after.reauth_rollback.is_none(),
+                "{what}"
+            );
+            assert_eq!(after.amf_ue.kamf, held.kamf, "{what}");
+            assert_eq!(after.amf_ue.knas_int, held.knas_int, "{what}");
+            assert_eq!(after.emergency_service_request, None, "{what}");
+            assert_eq!(held_psis(&server, id), vec![5, 6], "{what}");
+            forget_ue(&mut server, id);
+        }
+        ausf.stop().await.ok();
+    }
+}
+
+/// #2798: the confirmation of an emergency registration fails. Where the policy permits it,
+/// the registration goes on unauthenticated, with 5G-IA0 and 5G-EA0 (TS 33.501 §10.2.2.2),
+/// as after a failed first call. Where it does not, REGISTRATION REJECT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_registration_outlasts_a_failed_confirmation() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, port) = ausf_confirming_with(503, "{}").await;
+    let _env = AusfEnvGuard::acquire(port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    for (n, allow_unauthenticated) in [true, false].into_iter().enumerate() {
+        let mut server = capturing_ngap_server().await;
+        server
+            .emergency
+            .set_policy(crate::emergency::EmergencyPolicy {
+                allow_unauthenticated,
+            });
+        let (id, ran) = (27_981_001 + n as u64, 2_798_101 + n as u32);
+        let mut request = initial_registration_request(98 + n as u8);
+        request[3] = 0x70 | crate::gmm_build::registration_type::EMERGENCY;
+        server.forced_amf_ue_ngap_id = Some(id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(ran, request))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        assert_eq!(
+            downlink_nas(&mut server)[0][2],
+            message_type::AUTHENTICATION_REQUEST
+        );
+        uplink(&mut server, id, ran, &authentication_response()).await;
+        let answer = downlink_nas(&mut server);
+        if allow_unauthenticated {
+            assert_eq!(answer[0][9], message_type::SECURITY_MODE_COMMAND);
+            assert_eq!(answer[0][10], 0, "5G-EA0 and 5G-IA0");
+            assert!(server.emergency.is_unauthenticated_emergency(id));
+        } else {
+            let cause = GmmCause::PayloadWasNotForwarded;
+            assert_eq!(answer, vec![gmm_build::build_registration_reject(cause)]);
+            assert!(!server.ue_auth_state.contains(id));
+        }
+    }
+}

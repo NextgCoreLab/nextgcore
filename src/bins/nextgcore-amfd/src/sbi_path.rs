@@ -3192,9 +3192,9 @@ pub async fn call_ausf_authenticate_with_resync(
 
 /// AUSF 5G-AKA confirmation response
 pub struct AusfConfirmResponse {
-    /// Auth result
-    pub auth_result: String,
-    /// KSEAF (32 bytes)
+    /// AUTHENTICATION_SUCCESS; false is AUTHENTICATION_FAILURE.
+    pub success: bool,
+    /// KSEAF (32 bytes), of a success
     pub kseaf: [u8; 32],
     /// SUPI
     pub supi: Option<String>,
@@ -3223,7 +3223,7 @@ pub async fn call_ausf_5g_aka_confirm(
         .map_err(|e| SbiError::RequestFailed(format!("AUSF confirmation failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AUSF confirmation", &response));
+        return Err(peer_status("AUSF confirmation", &response));
     }
 
     let response_body: serde_json::Value = match &response.http.content {
@@ -3236,25 +3236,30 @@ pub async fn call_ausf_5g_aka_confirm(
         }
     };
 
-    let auth_result = response_body["authResult"]
-        .as_str()
-        .unwrap_or("UNKNOWN")
-        .to_string();
+    // Only AUTHENTICATION_FAILURE says that the UE failed (TS 29.509 §6.1.6.3.4).
+    let success = match response_body["authResult"].as_str() {
+        Some("AUTHENTICATION_SUCCESS") => true,
+        Some("AUTHENTICATION_FAILURE") => false,
+        _ => {
+            return Err(SbiError::ResponseParseError(
+                "no valid authResult".to_string(),
+            ))
+        }
+    };
 
-    let kseaf_hex = response_body["kseaf"].as_str().unwrap_or("");
-    let kseaf_bytes = hex::decode(kseaf_hex)
-        .map_err(|e| SbiError::ResponseParseError(format!("Invalid KSEAF: {e}")))?;
     let mut kseaf = [0u8; 32];
-    if kseaf_bytes.len() >= 32 {
-        kseaf.copy_from_slice(&kseaf_bytes[..32]);
+    if success {
+        // Without it there is nothing to derive the UE's keys from. Its value is not named.
+        hex::decode_to_slice(response_body["kseaf"].as_str().unwrap_or(""), &mut kseaf)
+            .map_err(|_| SbiError::ResponseParseError("no valid KSEAF".to_string()))?;
     }
 
     let supi = response_body["supi"].as_str().map(|s| s.to_string());
 
-    log::info!("AUSF 5G-AKA confirmation: result={auth_result}, supi={supi:?}");
+    log::info!("AUSF 5G-AKA confirmation: success={success}");
 
     Ok(AusfConfirmResponse {
-        auth_result,
+        success,
         kseaf,
         supi,
     })
