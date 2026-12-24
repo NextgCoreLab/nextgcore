@@ -911,7 +911,8 @@ impl NgapServer {
     }
 
     /// Apply [`Self::check_owner_before_local_dereg`]'s answer.
-    pub(super) async fn apply_dereg_owner(&mut self, answer: DeregOwnerAnswer) {
+    pub(super) async fn apply_dereg_owner(&mut self, mut answer: DeregOwnerAnswer) {
+        answer.amf_ue_ngap_id = self.ue_id_now(answer.amf_ue_ngap_id);
         if answer.moved {
             if let Some(supi) = self
                 .ue_auth_state

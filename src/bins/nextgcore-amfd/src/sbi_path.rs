@@ -131,14 +131,17 @@ pub enum SbiError {
     /// Invalid state
     InvalidState,
     /// A peer answered a serving-AMF update (#1329: the SMF, UECM and PCF updates of a
-    /// takeover or a restart restore) with a non-success `status`, and the
+    /// takeover or a restart restore) or a request of a registration (#3201: AUSF, UDM,
+    /// PCF) with a non-success `status`, and the
     /// `Retry-After` it sent, if any (delta-seconds, RFC 9110 §10.2.3). Kept
     /// structured so `retry_peer_update` can tell a definitive 4xx from a 5xx, a
-    /// 429 or a 503 (#1329 review). Displayed exactly as the `RequestFailed` text it
-    /// replaced: "Request failed: {what} returned status {status}".
+    /// 429 or a 503 (#1329 review). Displayed as the `RequestFailed` text it replaced,
+    /// "Request failed: {what} returned status {status}", with the `cause` after it.
     PeerStatus {
         what: String,
         status: u16,
+        /// The `cause` of the answer's ProblemDetails, if it has one.
+        cause: Option<String>,
         retry_after: Option<std::time::Duration>,
     },
     /// The peer's OAuth2 gate refused this AMF's access token for `what`: a 401, or
@@ -167,9 +170,15 @@ impl std::fmt::Display for SbiError {
             SbiError::Timeout => write!(f, "Timeout"),
             SbiError::GatewayTimeout => write!(f, "Gateway timeout"),
             SbiError::InvalidState => write!(f, "Invalid state"),
-            SbiError::PeerStatus { what, status, .. } => {
-                write!(f, "Request failed: {what} returned status {status}")
-            }
+            SbiError::PeerStatus {
+                what,
+                status,
+                cause,
+                ..
+            } => match cause {
+                Some(c) => write!(f, "Request failed: {what} returned status {status} ({c:?})"),
+                None => write!(f, "Request failed: {what} returned status {status}"),
+            },
             SbiError::TokenRefused { what, status } => write!(
                 f,
                 "Request failed: {what}: the peer refused this AMF's access token (HTTP {status})"
@@ -2433,7 +2442,7 @@ fn status_failure(what: &str, response: &SbiResponse) -> SbiError {
 }
 
 /// The error for a peer's non-success `response` to the request `what`, with its
-/// status and its `Retry-After` (delta-seconds; an HTTP-date is not parsed).
+/// status, its `cause` and its `Retry-After` (delta-seconds; an HTTP-date is not parsed).
 fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
     if response.is_bearer_refusal() {
         return token_refused(what, response);
@@ -2441,6 +2450,7 @@ fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
     SbiError::PeerStatus {
         what: what.to_string(),
         status: response.status,
+        cause: problem_cause(response.http.content.as_deref()),
         retry_after: response
             .http
             .get_header("Retry-After")
@@ -3138,7 +3148,7 @@ pub async fn call_ausf_authenticate_with_resync(
         .map_err(|e| SbiError::RequestFailed(format!("AUSF request failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AUSF", &response));
+        return Err(peer_status("AUSF", &response));
     }
 
     let response_body: serde_json::Value = match &response.http.content {
@@ -3182,9 +3192,9 @@ pub async fn call_ausf_authenticate_with_resync(
 
 /// AUSF 5G-AKA confirmation response
 pub struct AusfConfirmResponse {
-    /// Auth result
-    pub auth_result: String,
-    /// KSEAF (32 bytes)
+    /// AUTHENTICATION_SUCCESS; false is AUTHENTICATION_FAILURE.
+    pub success: bool,
+    /// KSEAF (32 bytes), of a success
     pub kseaf: [u8; 32],
     /// SUPI
     pub supi: Option<String>,
@@ -3213,7 +3223,7 @@ pub async fn call_ausf_5g_aka_confirm(
         .map_err(|e| SbiError::RequestFailed(format!("AUSF confirmation failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AUSF confirmation", &response));
+        return Err(peer_status("AUSF confirmation", &response));
     }
 
     let response_body: serde_json::Value = match &response.http.content {
@@ -3226,25 +3236,30 @@ pub async fn call_ausf_5g_aka_confirm(
         }
     };
 
-    let auth_result = response_body["authResult"]
-        .as_str()
-        .unwrap_or("UNKNOWN")
-        .to_string();
+    // Only AUTHENTICATION_FAILURE says that the UE failed (TS 29.509 §6.1.6.3.4).
+    let success = match response_body["authResult"].as_str() {
+        Some("AUTHENTICATION_SUCCESS") => true,
+        Some("AUTHENTICATION_FAILURE") => false,
+        _ => {
+            return Err(SbiError::ResponseParseError(
+                "no valid authResult".to_string(),
+            ))
+        }
+    };
 
-    let kseaf_hex = response_body["kseaf"].as_str().unwrap_or("");
-    let kseaf_bytes = hex::decode(kseaf_hex)
-        .map_err(|e| SbiError::ResponseParseError(format!("Invalid KSEAF: {e}")))?;
     let mut kseaf = [0u8; 32];
-    if kseaf_bytes.len() >= 32 {
-        kseaf.copy_from_slice(&kseaf_bytes[..32]);
+    if success {
+        // Without it there is nothing to derive the UE's keys from. Its value is not named.
+        hex::decode_to_slice(response_body["kseaf"].as_str().unwrap_or(""), &mut kseaf)
+            .map_err(|_| SbiError::ResponseParseError("no valid KSEAF".to_string()))?;
     }
 
     let supi = response_body["supi"].as_str().map(|s| s.to_string());
 
-    log::info!("AUSF 5G-AKA confirmation: result={auth_result}, supi={supi:?}");
+    log::info!("AUSF 5G-AKA confirmation: success={success}");
 
     Ok(AusfConfirmResponse {
-        auth_result,
+        success,
         kseaf,
         supi,
     })
@@ -3745,6 +3760,7 @@ pub async fn call_amf_registration_status_update(
         return Err(SbiError::PeerStatus {
             what: format!("RegistrationStatusUpdate of {ue_context_id}"),
             status: response.status,
+            cause: None,
             retry_after: None,
         });
     }
@@ -5044,7 +5060,7 @@ pub async fn call_udm_sdm_get_am_data(
         .map_err(|e| SbiError::RequestFailed(format!("SDM am-data failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("SDM am-data", &response));
+        return Err(peer_status("SDM am-data", &response));
     }
 
     let out = response
@@ -5149,7 +5165,7 @@ pub async fn call_udm_sdm_subscribe(
         .map_err(|e| SbiError::RequestFailed(format!("SDM subscribe failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("SDM subscribe", &response));
+        return Err(peer_status("SDM subscribe", &response));
     }
 
     let sub_id = response
@@ -5196,7 +5212,7 @@ pub async fn call_pcf_am_policy_create(
         .map_err(|e| SbiError::RequestFailed(format!("AM policy create failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AM policy create", &response));
+        return Err(peer_status("AM policy create", &response));
     }
 
     let assoc_id = response
@@ -6538,6 +6554,7 @@ mod tests {
         let status = |status: u16, after: Option<u64>| SbiError::PeerStatus {
             what: "SMF serving-AMF update".to_string(),
             status,
+            cause: None,
             retry_after: after.map(std::time::Duration::from_secs),
         };
         let first = PEER_UPDATE_FIRST_BACKOFF;
@@ -6600,6 +6617,7 @@ mod tests {
                 Err(SbiError::PeerStatus {
                     what: "UECM registration".to_string(),
                     status: if n == 1 { 503 } else { 404 },
+                    cause: None,
                     retry_after: None,
                 })
             }

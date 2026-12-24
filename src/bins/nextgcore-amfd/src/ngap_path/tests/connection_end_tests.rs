@@ -174,11 +174,13 @@ async fn a_registered_ue_keeps_the_context_of_before_an_unfinished_authenticatio
         kept.amf_ue.supi = Some(format!("imsi-99970{n:010}"));
         kept.amf_ue.kamf = [0x51; 32];
         let mut running = kept.clone();
-        running.amf_ue.kamf = [0; 32];
+        running.amf_ue.rand = [0x52; 16];
         running.retx = retransmitting(NasProcTimer::T3560);
         running.reauth_rollback = Some(Box::new(ReauthRollback {
             context: kept,
             had_emergency_context: false,
+            requested_capability_id: None,
+            authenticated: false,
         }));
         rig.server.ue_auth_state.insert(id, running);
 
@@ -186,6 +188,7 @@ async fn a_registered_ue_keeps_the_context_of_before_an_unfinished_authenticatio
         let s = rig.server.ue_auth_state.get(id).expect(how);
         assert!(s.registered && s.is_cm_idle(), "{how}");
         assert_eq!(s.amf_ue.kamf, [0x51; 32], "{how}");
+        assert_eq!(s.amf_ue.rand, [0; 16], "{how}");
         rig.server.forget_ue(id);
     }
 }

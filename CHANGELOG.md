@@ -629,6 +629,25 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   there is nothing to end.
 - **amfd accepts an emergency REGISTRATION REQUEST on an NG connection that has no NAS context**, as
   it does an initial one, for example after a SERVICE REJECT.
+- **amfd keeps a registered UE's 5G NAS security context until the security mode control completes**
+  (TS 24.501 §5.4.2.5). A UE that is authenticated again and rejects the SECURITY MODE COMMAND, does
+  not answer it or loses its connection goes on with the context, the keys and the NAS COUNTs it had.
+  Only what the request and the authentication wrote is taken back.
+- **amfd chooses the 5GMM cause of a REGISTRATION REJECT from the `cause` of the AUSF's, UDM's or PCF's
+  answer** (#3201). #7, after which a UE stays away until it is switched off, is sent only when the
+  subscriber is refused. A SUCI that cannot be decrypted, or a 403 without a known cause, gives #90, and
+  the UE tries again. A refused roaming gives #11, a serving network that is not authorized #73.
+- **amfd sends AUTHENTICATION REJECT only when the UE failed the authentication** (#2798): its RES* is
+  wrong, or the AUSF answers AUTHENTICATION_FAILURE. When the confirmation itself fails, for example
+  because the AUSF is not reachable or its answer has no KSEAF, the registration or service request is
+  rejected with a cause after which the UE tries again. A registered UE keeps its context, and an
+  emergency registration goes on unauthenticated where the policy permits it.
+- **amfd holds a 5G NAS security context in one record.** When a UE that registers on a new NG
+  connection proves with a protected message that it is a UE amfd holds, its context moves there, with
+  its sessions, policy associations and NAS COUNTs. Its old connection is released, and a handover in
+  preparation is cancelled first.
+- **amfd processes a SECURITY MODE REJECT only as the answer to a SECURITY MODE COMMAND** on the same
+  connection. Any other one is logged and discarded.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2

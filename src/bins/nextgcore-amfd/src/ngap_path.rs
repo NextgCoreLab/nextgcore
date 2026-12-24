@@ -1655,7 +1655,7 @@ pub struct UeNasContext {
 /// unchanged". The claim is used to authenticate the UE and for nothing else. It becomes
 /// the UE's identity in two places: the AUSF confirms the authentication
 /// ([`UeNasContext::authenticated_as`]), or a message passes the integrity check under the
-/// held 5G NAS security context ([`UeNasContext::confirm_claim_by_integrity`]). A context
+/// held 5G NAS security context ([`NgapServer::move_held_context`]). A context
 /// that ends before that ends without an identity.
 #[derive(Clone)]
 struct ClaimedIdentity {
@@ -1693,6 +1693,127 @@ struct ReauthRollback {
     /// Whether the UE had an emergency context (`NgapServer::emergency`) before: one an
     /// EMERGENCY registration request created on the way is released with the rollback.
     had_emergency_context: bool,
+    /// The UE radio capability ID the request wrote, if it changed the one of the context.
+    /// The UCMF can assign another one meanwhile, which stays.
+    requested_capability_id: Option<Vec<u8>>,
+    /// The authentication succeeded and the security mode control runs. The running context
+    /// has the new keys now, and `context` the old ones with the last COUNTs used under them.
+    authenticated: bool,
+}
+
+impl ReauthRollback {
+    /// The authentication succeeded, and the 5G NAS security context of `running` is about to
+    /// be replaced. Until the SECURITY MODE COMPLETE the UE may still be on the old one
+    /// (TS 24.501 §5.4.2.5), so it is kept as it was last used. For a further authentication
+    /// before that, the old one is kept already.
+    fn authenticated(&mut self, running: &AmfUe) {
+        if !std::mem::replace(&mut self.authenticated, true) {
+            take_nas_security_context(&mut self.context.amf_ue, running);
+        }
+    }
+}
+
+/// Copy the 5G NAS security context, the NAS COUNTs with it, except for the ngKSI and ABBA,
+/// which an authentication replaces before it succeeds.
+fn take_nas_security_context(to: &mut AmfUe, from: &AmfUe) {
+    to.security_context_available = from.security_context_available;
+    to.kamf = from.kamf;
+    to.knas_int = from.knas_int;
+    to.knas_enc = from.knas_enc;
+    to.selected_int_algorithm = from.selected_int_algorithm;
+    to.selected_enc_algorithm = from.selected_enc_algorithm;
+    to.dl_count = from.dl_count;
+    to.ul_count = from.ul_count;
+    to.ul_count_established = from.ul_count_established;
+    to.unauthenticated_emergency = from.unauthenticated_emergency;
+}
+
+/// Put back in `live` what a §4.4.4.3 re-authentication wrote to it, when the authentication
+/// or the security mode control after it did not succeed, from `kept`, the context of before:
+/// what the request presented, unverified, and the procedure's own state. A context transfer
+/// from an old AMF the request started is returned; it is not to be committed.
+///
+/// Everything else stays as it is in `live`, because it changed for another reason:
+/// - the 5G NAS security context until the authentication succeeds. It is in use all the
+///   time, so its NAS COUNTs go on. A COUNT taken back would be used twice with one key
+///   (TS 33.501 §6.4.3.1), and an uplink message accepted twice (TS 24.501 §4.4.3.2).
+///   `authenticated`: the keys are new since, and the old ones are put back over them, with
+///   the last COUNTs used under them ([`ReauthRollback::authenticated`]);
+/// - what other NFs wrote: policy associations, SDM subscription, EPS bearer identities;
+/// - the connection: a handover moves it, and K_gNB, NH and NCC with it.
+fn put_back_reauthentication(
+    live: &mut UeNasContext,
+    kept: UeNasContext,
+    requested_capability_id: Option<Vec<u8>>,
+    authenticated: bool,
+) -> Option<PendingContextTransfer> {
+    if authenticated {
+        take_nas_security_context(&mut live.amf_ue, &kept.amf_ue);
+    }
+    // The procedure.
+    live.auth_ctx_id = kept.auth_ctx_id;
+    live.autn = kept.autn;
+    live.auth_failure_count = kept.auth_failure_count;
+    live.retx = kept.retx;
+    live.gmm_fsm = kept.gmm_fsm;
+    live.pei_requested = kept.pei_requested;
+    live.identity_requested = kept.identity_requested;
+    live.emergency_service_request = kept.emergency_service_request;
+    live.claimed_identity = kept.claimed_identity;
+    // The request.
+    live.suci = kept.suci;
+    live.ue_policy_container = kept.ue_policy_container;
+    live.registration_session_ies = kept.registration_session_ies;
+    live.registration_follow_on = kept.registration_follow_on;
+    live.left_cm_idle = kept.left_cm_idle;
+    let started = std::mem::replace(
+        &mut live.pending_context_transfer,
+        kept.pending_context_transfer,
+    );
+
+    // Swapped, not moved: `AmfUe` wipes its keys when it is dropped, with what was replaced.
+    let (u, mut k) = (&mut live.amf_ue, kept.amf_ue);
+    // The authentication vector and the ngKSI offered with it.
+    std::mem::swap(&mut u.rand, &mut k.rand);
+    std::mem::swap(&mut u.autn, &mut k.autn);
+    std::mem::swap(&mut u.xres_star, &mut k.xres_star);
+    std::mem::swap(&mut u.hxres_star, &mut k.hxres_star);
+    std::mem::swap(&mut u.abba, &mut k.abba);
+    std::mem::swap(&mut u.abba_len, &mut k.abba_len);
+    std::mem::swap(&mut u.nas_tsc, &mut k.nas_tsc);
+    std::mem::swap(&mut u.nas_ksi, &mut k.nas_ksi);
+    // The request, and the identity it named.
+    std::mem::swap(&mut u.nas_ue_tsc, &mut k.nas_ue_tsc);
+    std::mem::swap(&mut u.nas_ue_ksi, &mut k.nas_ue_ksi);
+    std::mem::swap(&mut u.registration_type, &mut k.registration_type);
+    std::mem::swap(&mut u.ue_security_capability, &mut k.ue_security_capability);
+    std::mem::swap(&mut u.gmm_capability, &mut k.gmm_capability);
+    std::mem::swap(&mut u.racs_supported, &mut k.racs_supported);
+    if requested_capability_id.is_some() && u.ue_radio_capability_id == requested_capability_id {
+        std::mem::swap(&mut u.ue_radio_capability_id, &mut k.ue_radio_capability_id);
+        std::mem::swap(
+            &mut u.ue_radio_capability_id_known_to_ue,
+            &mut k.ue_radio_capability_id_known_to_ue,
+        );
+    }
+    std::mem::swap(&mut u.suci, &mut k.suci);
+    std::mem::swap(&mut u.supi, &mut k.supi);
+    std::mem::swap(&mut u.pei, &mut k.pei);
+    std::mem::swap(&mut u.home_plmn_id, &mut k.home_plmn_id);
+    std::mem::swap(&mut u.current_guti, &mut k.current_guti);
+    std::mem::swap(&mut u.next_guti, &mut k.next_guti);
+    std::mem::swap(&mut u.current_m_tmsi, &mut k.current_m_tmsi);
+    std::mem::swap(&mut u.old_guti, &mut k.old_guti);
+    std::mem::swap(&mut u.mapped_eps_guti, &mut k.mapped_eps_guti);
+    std::mem::swap(
+        &mut u.amf_ue_context_transfer_state,
+        &mut k.amf_ue_context_transfer_state,
+    );
+    std::mem::swap(&mut u.snpn_nid, &mut k.snpn_nid);
+    std::mem::swap(&mut u.uav_auth, &mut k.uav_auth);
+    std::mem::swap(&mut u.redcap_indication, &mut k.redcap_indication);
+    std::mem::swap(&mut u.ue_ambr, &mut k.ue_ambr);
+    started
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -1982,6 +2103,18 @@ impl UeNasContext {
         self.pending_idle_move.is_some()
     }
 
+    /// A SECURITY MODE COMMAND is unanswered.
+    fn awaits_security_mode_complete(&self) -> bool {
+        matches!(
+            &self.retx,
+            Some(NasRetx {
+                timer: NasProcTimer::T3560,
+                nas: RetxNas::Protected { plain, .. },
+                ..
+            }) if plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
+        )
+    }
+
     /// Whether the UE asks for, or has, emergency services.
     fn is_emergency(&self) -> bool {
         self.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
@@ -2141,14 +2274,42 @@ impl UeNasContext {
         self.amf_ue.supi = Some(supi.to_string());
     }
 
-    /// A message on this connection passed the integrity check. Under the claimed
-    /// subscriber's 5G NAS security context that proves the claim; the id of the UE that
-    /// context was taken from is returned.
-    fn confirm_claim_by_integrity(&mut self) -> Option<u64> {
-        let keys_of = self.claimed_identity.as_ref()?.keys_of?;
-        let claim = self.claimed_identity.take()?;
-        self.take_identity(*claim);
-        Some(keys_of)
+    /// The id of the UE whose 5G NAS security context this connection has a copy of, taken
+    /// with its claim. A message that passes the integrity check under it proves the claim.
+    fn claimed_keys_of(&self) -> Option<u64> {
+        self.claimed_identity.as_ref()?.keys_of
+    }
+
+    /// This held context on the connection of `new`, which proved to be the same UE's: as
+    /// [`take_connection_and_security`] does it, with the identity the UE presented there.
+    /// The registration that runs on that connection has not succeeded, so this context is
+    /// kept for the case that it does not (TS 24.501 §4.4.4.3).
+    fn on_connection_of(&self, mut new: UeNasContext, had_emergency_context: bool) -> UeNasContext {
+        let mut kept = self.clone();
+        kept.reauth_rollback = None;
+        let mut live = self.clone();
+        live.seed_location_baseline();
+        let baseline = live.location_evaluated.clone();
+        let claim = new.claimed_identity.take();
+        // One 5G NAS security context: each NAS COUNT goes on from the higher value.
+        let ul_count = self.amf_ue.ul_count.max(new.amf_ue.ul_count);
+        let dl_count = self.amf_ue.dl_count.max(new.amf_ue.dl_count);
+        take_connection_and_security(&mut live, new);
+        live.amf_ue.ul_count = ul_count;
+        live.amf_ue.ul_count_established = true;
+        live.amf_ue.dl_count = dl_count;
+        live.location_evaluated = baseline;
+        live.left_cm_idle = true;
+        if let Some(claim) = claim {
+            live.take_identity(*claim);
+        }
+        live.reauth_rollback = Some(Box::new(ReauthRollback {
+            context: kept,
+            had_emergency_context,
+            requested_capability_id: None,
+            authenticated: false,
+        }));
+        live
     }
 
     /// Forget the claim, and the 5G NAS security context taken with it.
@@ -2504,6 +2665,9 @@ pub struct NgapServer {
     /// #922 part 2: NGAP steps waiting for several sessions' SMF answers, by join
     /// id. See [`SmfJoin`].
     smf_joins: HashMap<u64, SmfJoin>,
+    /// UEs whose context moved to another connection while work for them could be under way:
+    /// the old id, the new one and when ([`NgapServer::ue_id_now`]).
+    moved_ues: HashMap<u64, (u64, Instant)>,
     /// The id the next [`SmfJoin`] gets.
     next_smf_join: u64,
     /// Tests: the EPS bearers the last EPS→5GS preparation reported as set up.
@@ -2739,6 +2903,9 @@ struct SmfJoin {
     deadline: Instant,
     then: JoinThen,
 }
+
+/// How long a UE's former id is remembered: longer than an exchange with another NF lasts.
+const MOVED_UE_REMEMBERED: Duration = Duration::from_secs(120);
 
 /// What an [`SmfJoin`] does once its answers are in.
 enum JoinThen {
@@ -3228,6 +3395,7 @@ impl NgapServer {
             held_positioning: Vec::new(),
             supersede_barrier_max: SUPERSEDE_RELEASE_BARRIER,
             smf_joins: HashMap::new(),
+            moved_ues: HashMap::new(),
             next_smf_join: 1,
             #[cfg(test)]
             last_eps_prepared_ebis: None,
@@ -5522,14 +5690,6 @@ impl NgapServer {
             // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
             if decoded.is_ok() {
                 state.secure_exchange = true;
-                if let Some(held_id) = state.confirm_claim_by_integrity() {
-                    // One COUNT is accepted once (§4.4.3.2), here or on the held context.
-                    let ul_count = state.amf_ue.ul_count;
-                    self.ue_auth_state.with_mut(held_id, |held| {
-                        held.amf_ue.ul_count = ul_count;
-                        held.amf_ue.ul_count_established = true;
-                    });
-                }
             }
             let secure_exchange = state.secure_exchange;
             // #2370: both decoders return Err(MacVerificationFailed) on MAC mismatch or
@@ -5550,7 +5710,18 @@ impl NgapServer {
             } else {
                 None
             };
-            self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
+            match state.claimed_keys_of().filter(|_| decoded.is_ok()) {
+                Some(held_id) => {
+                    if !Box::pin(self.move_held_context(held_id, ul_nas.amf_ue_ngap_id, state))
+                        .await
+                    {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
+                }
+            }
             match decoded {
                 Ok(plain) => (plain, true),
                 Err(nas_security::NasSecurityError::MacVerificationFailed) => {
@@ -5689,6 +5860,20 @@ impl NgapServer {
             }
             message_type::SECURITY_MODE_REJECT => {
                 let cause = inner.get(3).copied().unwrap_or(0);
+                // It is processed without an integrity check (TS 24.501 §4.4.4.3), so only
+                // as the answer to a SECURITY MODE COMMAND sent on this connection.
+                let commanded = self
+                    .ue_auth_state
+                    .with_mut(ul_nas.amf_ue_ngap_id, |s| s.awaits_security_mode_complete())
+                    .unwrap_or(false);
+                if !commanded {
+                    log::warn!(
+                        "Security Mode Reject from UE {} (5GMM cause #{cause}) answers no \
+                         Security Mode Command: discarded",
+                        ul_nas.amf_ue_ngap_id
+                    );
+                    return Ok(());
+                }
                 log::error!(
                     "Security Mode Reject from UE {} (5GMM cause #{cause}); aborting procedure",
                     ul_nas.amf_ue_ngap_id
@@ -6053,6 +6238,10 @@ impl NgapServer {
         // Only from an integrity-verified request: an unprotected one, including a
         // request whose MAC failed (re-authenticated afterwards, with no replay of
         // the full request), must not release or re-activate anyone's sessions.
+        //
+        // A registered UE can be authenticated again after a verified request too. Its
+        // context is then kept as after an unverified one, whose snapshot exists already.
+        let mut kept = self.context_to_keep(amf_ue_ngap_id);
         let session_ies = integrity_protected
             .then(|| registration_update_session_ies(nas))
             .flatten();
@@ -6188,6 +6377,11 @@ impl NgapServer {
         // an ID the UE presents is one it already holds.
         state.amf_ue.racs_supported = req.racs_supported;
         if let Some(id) = req.ue_radio_capability_id.clone() {
+            if state.amf_ue.ue_radio_capability_id.as_ref() != Some(&id) {
+                if let Some(rollback) = state.reauth_rollback.as_mut().or(kept.as_mut()) {
+                    rollback.requested_capability_id = Some(id.clone());
+                }
+            }
             state.amf_ue.ue_radio_capability_id = Some(id);
             state.amf_ue.ue_radio_capability_id_known_to_ue = true;
         }
@@ -6342,6 +6536,7 @@ impl NgapServer {
                 // Found by probing for it rather than by reading: the #361 branch appeared
                 // correct and simply never fired. Verified at `89cb764` before this change, so
                 // it is pre-existing and not introduced here.
+                state.reauth_rollback = state.reauth_rollback.or(kept);
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 self.start_authentication(association_id, amf_ue_ngap_id, ran_ue_ngap_id, None)
                     .await?;
@@ -6425,6 +6620,11 @@ impl NgapServer {
                     && state.registered
                     && state.amf_ue.security_context_available
                     && req.guti.as_ref() == Some(&state.amf_ue.current_guti);
+                state.reauth_rollback = if accept_under_current_context {
+                    None
+                } else {
+                    state.reauth_rollback.or(kept)
+                };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
                     log::info!(
@@ -7062,70 +7262,97 @@ impl NgapServer {
             }
             Err(e) => {
                 log::error!("AUSF authentication failed for {}: {e}", state.suci);
-                // #361: an EMERGENCY registration is not refused for want of an AUSF where
-                // the deployment's regulation requires unauthenticated emergency service.
-                //
-                // TS 33.501 §10.2.2.2 enumerates the AMF's obligations by condition, and the
-                // FIRST one it names is this one: "If the AMF cannot identify the subscriber,
-                // or cannot obtain authentication vector (when SUPI is provided), the AMF
-                // shall send NAS SMC with NULL algorithms to the UE regardless of the
-                // supported algorithms announced previously by the UE." An unreachable AUSF
-                // IS "cannot obtain authentication vector" — §10.2.2.1(b) spells out the
-                // availability case: "UEs that have valid subscription but SN cannot complete
-                // authentication because of network failure or other reasons".
-                //
-                // The registration type is read from `state.amf_ue`, which is sound here:
-                // `handle_registration_request_nas` assigns it from the live request before
-                // dispatching to this function, so it is this registration's own type and not
-                // a stale one.
-                //
-                // Gated on operator policy, because §5.1.2 makes unauthenticated emergency
-                // service MANDATORY in some jurisdictions and FORBIDDEN in others, and
-                // §10.2.2.2 requires the choice to be configurable. Default permits it; see
-                // `emergency::EmergencyPolicy`.
-                // R2 B1: not on a provisional copy, which carries another context's
-                // identity; the UE can register for emergency services afresh.
-                if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
-                    && self.emergency.policy().allow_unauthenticated
-                    && !state.is_provisional()
-                {
-                    return self
-                        .continue_unauthenticated_emergency_registration(
-                            association_id,
-                            amf_ue_ngap_id,
-                            ran_ue_ngap_id,
-                            state,
-                        )
-                        .await;
-                }
-                if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
-                {
-                    log::warn!(
-                        "EMERGENCY registration from UE {amf_ue_ngap_id} REFUSED because the \
-                         AUSF is unreachable and amf.emergency.allow_unauthenticated is false. \
-                         TS 33.501 §10.2.2.2 would permit an unauthenticated emergency session \
-                         here; §5.1.2 requires this configuration only where local regulation \
-                         forbids one."
-                    );
-                }
-                let cause = gmm_cause_from_sbi_error(&e);
-                let reject = gmm_build::build_registration_reject(cause);
-                // The state is put back before the release, as in every sibling failure
-                // arm (#359), so that `forget_ue` -- reached through `reject_and_release`
-                // -> `release_ue` -- sees the whole record. Before #1731 this arm left it
-                // out, which was unobservable: `reject_and_release` reads nothing from the
-                // map. It is observable now. A context transferred from the old AMF and
-                // not yet committed is on the record, and `forget_ue` is what hands it
-                // back with NOT_TRANSFERRED (TS 23.502 §4.2.2.2.2 step 10: "If the
-                // authentication/security procedure fails ... the new AMF invokes the
-                // Namf_Communication_RegistrationStatusUpdate service operation with a
-                // reject indication"). Without the record, the old AMF heard nothing.
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                    .await?;
+                self.authentication_not_performed(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    state,
+                    &e,
+                )
+                .await?;
             }
         }
         Ok(())
+    }
+
+    /// The AUSF did not authenticate the UE of `state`, taken out of the store, and did not
+    /// say that the UE failed either: it refused the request, or gave no usable answer. An
+    /// AUTHENTICATION REJECT is only for a wrong RES* (TS 24.501 §5.4.1.3.5). So the
+    /// procedure that needed the authentication is rejected with the cause `err` stands for,
+    /// after which the UE may come back. The context of a registered UE is kept
+    /// ([`Self::restore_reauth_rollback`]).
+    async fn authentication_not_performed(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        state: UeNasContext,
+        err: &crate::sbi_path::SbiError,
+    ) -> Result<()> {
+        // #361: an EMERGENCY registration is not refused for want of an AUSF where
+        // the deployment's regulation requires unauthenticated emergency service.
+        //
+        // TS 33.501 §10.2.2.2 enumerates the AMF's obligations by condition, and the
+        // FIRST one it names is this one: "If the AMF cannot identify the subscriber,
+        // or cannot obtain authentication vector (when SUPI is provided), the AMF
+        // shall send NAS SMC with NULL algorithms to the UE regardless of the
+        // supported algorithms announced previously by the UE." An unreachable AUSF
+        // IS "cannot obtain authentication vector" — §10.2.2.1(b) spells out the
+        // availability case: "UEs that have valid subscription but SN cannot complete
+        // authentication because of network failure or other reasons".
+        //
+        // The registration type is read from `state.amf_ue`, which is sound here:
+        // `handle_registration_request_nas` assigns it from the live request before
+        // dispatching to this function, so it is this registration's own type and not
+        // a stale one.
+        //
+        // Gated on operator policy, because §5.1.2 makes unauthenticated emergency
+        // service MANDATORY in some jurisdictions and FORBIDDEN in others, and
+        // §10.2.2.2 requires the choice to be configurable. Default permits it; see
+        // `emergency::EmergencyPolicy`.
+        // R2 B1: not on a provisional copy, which carries another context's
+        // identity; the UE can register for emergency services afresh.
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
+            && self.emergency.policy().allow_unauthenticated
+            && !state.is_provisional()
+        {
+            return self
+                .continue_unauthenticated_emergency_registration(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    state,
+                )
+                .await;
+        }
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY {
+            log::warn!(
+                "EMERGENCY registration from UE {amf_ue_ngap_id} REFUSED because the \
+                 AUSF is unreachable and amf.emergency.allow_unauthenticated is false. \
+                 TS 33.501 §10.2.2.2 would permit an unauthenticated emergency session \
+                 here; §5.1.2 requires this configuration only where local regulation \
+                 forbids one."
+            );
+        }
+        let cause = gmm_cause_of_failed_authentication(err, &state.amf_ue);
+        let reject = if state.emergency_service_request.is_some() {
+            gmm_build::build_service_reject(cause, None)
+        } else {
+            gmm_build::build_registration_reject(cause)
+        };
+        // The state is put back before the release, as in every sibling failure
+        // arm (#359), so that `forget_ue` -- reached through `reject_and_release`
+        // -> `release_ue` -- sees the whole record. Before #1731 this arm left it
+        // out, which was unobservable: `reject_and_release` reads nothing from the
+        // map. It is observable now. A context transferred from the old AMF and
+        // not yet committed is on the record, and `forget_ue` is what hands it
+        // back with NOT_TRANSFERRED (TS 23.502 §4.2.2.2.2 step 10: "If the
+        // authentication/security procedure fails ... the new AMF invokes the
+        // Namf_Communication_RegistrationStatusUpdate service operation with a
+        // reject indication"). Without the record, the old AMF heard nothing.
+        self.ue_auth_state.insert(amf_ue_ngap_id, state);
+        self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
+            .await
     }
 
     /// Continue an EMERGENCY registration whose authentication could not be obtained, as an
@@ -7409,25 +7636,20 @@ impl NgapServer {
             Ok(c) => c,
             Err(e) => {
                 log::error!("AUSF 5G-AKA confirmation failed: {e}");
-                let auth_reject = gmm_build::build_authentication_reject();
-                self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                self.reject_and_release(
-                    association_id,
-                    amf_ue_ngap_id,
-                    ran_ue_ngap_id,
-                    &auth_reject,
-                    1,
-                )
-                .await?;
-                return Ok(());
+                return self
+                    .authentication_not_performed(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        state,
+                        &e,
+                    )
+                    .await;
             }
         };
 
-        if confirm.auth_result != "AUTHENTICATION_SUCCESS" {
-            log::error!(
-                "AUSF reports {}: Authentication Reject",
-                confirm.auth_result
-            );
+        if !confirm.success {
+            log::error!("AUSF reports AUTHENTICATION_FAILURE: Authentication Reject");
             let auth_reject = gmm_build::build_authentication_reject();
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             self.reject_and_release(
@@ -7441,9 +7663,14 @@ impl NgapServer {
             return Ok(());
         }
         crate::metrics::observe_authentication_success();
-        // §4.4.4.3: the re-authentication succeeded, so the context it kept to restore
-        // on failure is no longer the one to keep.
-        state.reauth_rollback = None;
+        // The UE is genuine. Its initial registration ends the 5GMM context it had here
+        // (TS 24.501 §5.5.1.2.8 f)), so there is none to put back. After any other request
+        // the old context stays valid until the SECURITY MODE COMPLETE (§5.4.2.5).
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL {
+            state.reauth_rollback = None;
+        } else if let Some(rollback) = state.reauth_rollback.as_mut() {
+            rollback.authenticated(&state.amf_ue);
+        }
 
         // #361: 5G-AKA has succeeded, so an emergency registration held for this UE is an
         // AUTHENTICATED one -- promoted here rather than guessed at the Registration Request,
@@ -7930,6 +8157,8 @@ impl NgapServer {
         // (TS 24.501 §4.4.4.3).
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
+            // The UE took the new 5G NAS security context into use, so the old one is gone.
+            s.reauth_rollback = None;
         });
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
@@ -10190,25 +10419,7 @@ impl NgapServer {
             return false;
         };
         if answers_page {
-            let g = &old.amf_ue.current_guti;
-            let answered = {
-                let ctx = crate::context::amf_self();
-                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-                guard.paging_mark_answered_by_s_tmsi(
-                    g.amf_set_id,
-                    g.amf_pointer,
-                    g.tmsi,
-                    amf_ue_ngap_id,
-                )
-            };
-            if let Some(p) = &answered {
-                clear_session_paging(p);
-                log::info!(
-                    "UE {old_id}: the Registration Request answers its page (PSI {:?}), PAGING \
-                     stopped",
-                    p.pdu_session_id
-                );
-            }
+            answer_page(old_id, amf_ue_ngap_id, &old.amf_ue.current_guti);
         }
         let Some(copy) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return false;
@@ -10226,37 +10437,156 @@ impl NgapServer {
             "[{supi}] authenticated and secured: the context of UE {old_id} moves to UE \
              {amf_ue_ngap_id} (TS 24.501 §4.4.4.3)"
         );
-        let new_leg = self
-            .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
-        // The gNB reuses a RAN UE NGAP ID once it has dropped the connection that held
-        // it; then the old connection is already gone there (as in #774's supersede).
-        if !old.cm_idle && new_leg != Some((old.association_id, old.ran_ue_ngap_id)) {
-            match crate::ngap_asn1::build_ue_context_release_command_asn1(
+        if !old.cm_idle {
+            self.release_old_connection(
                 old_id,
-                old.ran_ue_ngap_id,
-                ngap_handler::cause_group::RADIO_NETWORK,
-                ngap_handler::radio_network_cause::RELEASE_DUE_TO_5GC_GENERATED_REASON,
-            ) {
-                Some(cmd) => {
-                    self.note_release_command(old.association_id, old_id, old.ran_ue_ngap_id);
-                    match self.send_to_association(old.association_id, &cmd).await {
-                        Ok(()) => log::info!(
-                            "[{supi}] the old N2 connection of UE {old_id} is released \
-                             (TS 38.413 §8.3.3.1)"
-                        ),
-                        Err(e) => log::warn!(
-                            "[{supi}] UE Context Release Command for the old connection of \
-                             UE {old_id} not sent: {e}"
-                        ),
-                    }
-                }
-                None => log::warn!(
-                    "[{supi}] UE Context Release Command for UE {old_id} could not be built"
-                ),
-            }
+                (old.association_id, old.ran_ue_ngap_id),
+                amf_ue_ngap_id,
+            )
+            .await;
         }
         true
+    }
+
+    /// Release the NG connection `old` (association, RAN UE NGAP ID) of a UE that was
+    /// `old_id` and is `amf_ue_ngap_id` on a new one (TS 38.413 §8.3.3.1). Not when the gNB
+    /// uses the RAN UE NGAP ID for the new connection already: the old one is gone there.
+    async fn release_old_connection(&mut self, old_id: u64, old: (u64, u32), amf_ue_ngap_id: u64) {
+        let new = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
+        if new == Some(old) {
+            return;
+        }
+        let (association_id, ran_ue_ngap_id) = old;
+        let Some(command) = crate::ngap_asn1::build_ue_context_release_command_asn1(
+            old_id,
+            ran_ue_ngap_id,
+            ngap_handler::cause_group::RADIO_NETWORK,
+            ngap_handler::radio_network_cause::RELEASE_DUE_TO_5GC_GENERATED_REASON,
+        ) else {
+            log::warn!("UE Context Release Command for UE {old_id} could not be built");
+            return;
+        };
+        self.note_release_command(association_id, old_id, ran_ue_ngap_id);
+        match self.send_to_association(association_id, &command).await {
+            Ok(()) => log::info!(
+                "UE {amf_ue_ngap_id}: its old N2 connection, as UE {old_id}, is released \
+                 (TS 38.413 §8.3.3.1)"
+            ),
+            Err(e) => log::warn!(
+                "UE Context Release Command for the old connection of UE {old_id} not sent: {e}"
+            ),
+        }
+    }
+
+    /// A message on the connection of UE `amf_ue_ngap_id`, whose record is `new`, passed the
+    /// integrity check under the 5G NAS security context of UE `held_id`, which `new` has a
+    /// copy of. So both are one UE, and its context moves to the new connection. A 5G NAS
+    /// security context belongs to one record: two would each protect a downlink message
+    /// with the same NAS COUNT (TS 33.501 §6.4.3.1, §6.4.5).
+    ///
+    /// The old NG connection, if there is one, ends first, as if released: a handover in
+    /// preparation is cancelled at the target and the SMFs, the user planes are deactivated,
+    /// a procedure on it is aborted. False when the UE has no context to move after that. It
+    /// was de-registered, or taken over, or its registration had not completed. The new
+    /// connection then has to authenticate, and the message proves nothing.
+    async fn move_held_context(
+        &mut self,
+        held_id: u64,
+        amf_ue_ngap_id: u64,
+        mut new: UeNasContext,
+    ) -> bool {
+        let old_connection = self
+            .ue_auth_state
+            .with_mut(held_id, |s| {
+                (!s.cm_idle).then_some((s.association_id, s.ran_ue_ngap_id))
+            })
+            .flatten();
+        if let Some((association_id, ran_ue_ngap_id)) = old_connection {
+            self.release_cancelled_handover_target(held_id, "HO_CANCEL")
+                .await;
+            self.cancel_fivegs_to_eps_relocation(held_id).await;
+            self.forget_handover_preparation(held_id);
+            if let Err(e) = self
+                .apply_release_complete(association_id, Some(held_id), Some(ran_ue_ngap_id), None)
+                .await
+            {
+                log::warn!("UE {held_id}: the end of its old connection failed: {e}");
+            }
+        }
+        let had_emergency_context = self.emergency.emergency_context(held_id).is_some();
+        let mut guti = None;
+        let moved = self.ue_auth_state.move_to(held_id, amf_ue_ngap_id, |held| {
+            let same = held.registered
+                && held.cm_idle
+                && held.amf_ue.security_context_available
+                && held.amf_ue.kamf == new.amf_ue.kamf;
+            same.then(|| {
+                guti = Some(held.amf_ue.current_guti.clone());
+                held.on_connection_of(new.clone(), had_emergency_context)
+            })
+        });
+        if !moved {
+            log::info!(
+                "UE {amf_ue_ngap_id}: UE {held_id}, whose security context its message was \
+                 verified with, has no registration to move any more; the message is discarded \
+                 and the UE is to be authenticated"
+            );
+            new.drop_claimed_keys();
+            new.secure_exchange = false;
+            self.ue_auth_state.insert(amf_ue_ngap_id, new);
+        }
+        if moved {
+            if let Some(guti) = guti {
+                answer_page(held_id, amf_ue_ngap_id, &guti);
+            }
+            self.rekey_ue_sessions(held_id, amf_ue_ngap_id);
+            // What still waits for an SMF belonged to the old connection. An answer finds the
+            // UE under its new id, and its handler sees that the connection is another one.
+            for join in self.smf_joins.values_mut() {
+                if join.amf_ue_ngap_id == held_id {
+                    join.amf_ue_ngap_id = amf_ue_ngap_id;
+                }
+            }
+            // An establishment cannot be answered there any more: its SM context is released
+            // when it comes.
+            self.pending_establishments
+                .retain(|(ue, _), _| *ue != held_id);
+            self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
+            self.note_moved_ue(held_id, amf_ue_ngap_id);
+            log::info!(
+                "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
+                 passed the integrity check (TS 24.501 §4.4.4.3)"
+            );
+            self.complete_takeover(
+                amf_ue_ngap_id,
+                ue_context_takeover::TakeoverVia::Registration,
+            );
+        }
+        if let Some(old) = old_connection {
+            self.release_old_connection(held_id, old, amf_ue_ngap_id)
+                .await;
+        }
+        moved
+    }
+
+    /// UE `old` is `new` now. Remembered as long as work started for `old` can come back.
+    fn note_moved_ue(&mut self, old: u64, new: u64) {
+        let now = Instant::now();
+        self.moved_ues
+            .retain(|_, (_, since)| now.duration_since(*since) < MOVED_UE_REMEMBERED);
+        self.moved_ues.insert(old, (new, now));
+    }
+
+    /// The id of the UE that was `amf_ue_ngap_id` when some work was started for it.
+    fn ue_id_now(&self, amf_ue_ngap_id: u64) -> u64 {
+        let mut id = amf_ue_ngap_id;
+        // Each move is to a new id, so this ends.
+        while let Some((new, _)) = self.moved_ues.get(&id) {
+            id = *new;
+        }
+        id
     }
 
     /// #2370 review R2 B1: a SECURITY MODE COMPLETE on `amf_ue_ngap_id` that passed the
@@ -12342,15 +12672,24 @@ impl NgapServer {
     /// re-authentication: nothing clears it. A second failing request while the first
     /// re-authentication runs keeps the snapshot from before the first.
     fn keep_context_for_reauthentication(&mut self, amf_ue_ngap_id: u64) {
-        let had_emergency_context = self.emergency.emergency_context(amf_ue_ngap_id).is_some();
-        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-            if s.registered && s.reauth_rollback.is_none() {
-                s.reauth_rollback = Some(Box::new(ReauthRollback {
-                    context: s.clone(),
-                    had_emergency_context,
-                }));
-            }
-        });
+        if let Some(kept) = self.context_to_keep(amf_ue_ngap_id) {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.reauth_rollback = Some(kept));
+        }
+    }
+
+    /// The snapshot of a registered context that has none yet.
+    fn context_to_keep(&self, amf_ue_ngap_id: u64) -> Option<Box<ReauthRollback>> {
+        let context = self
+            .ue_auth_state
+            .get(amf_ue_ngap_id)
+            .filter(|s| s.registered && s.reauth_rollback.is_none())?;
+        Some(Box::new(ReauthRollback {
+            context,
+            had_emergency_context: self.emergency.emergency_context(amf_ue_ngap_id).is_some(),
+            requested_capability_id: None,
+            authenticated: false,
+        }))
     }
 
     /// Put the snapshot back when nothing is left running that would take it
@@ -12520,13 +12859,33 @@ impl NgapServer {
         let ReauthRollback {
             context,
             had_emergency_context,
+            requested_capability_id,
+            authenticated,
         } = *rollback;
         if !had_emergency_context {
             self.emergency.release_emergency(amf_ue_ngap_id);
         }
-        self.ue_auth_state.insert(amf_ue_ngap_id, context);
+        let started = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                put_back_reauthentication(s, context, requested_capability_id, authenticated)
+            })
+            .flatten();
+        if let Some(pending) = started {
+            spawn_registration_status_update(pending, false);
+        }
+        // A page the request answered will not be delivered, so its requester is told now.
+        loop {
+            let page = {
+                let ctx = crate::context::amf_self();
+                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+                guard.paging_take_answered(amf_ue_ngap_id)
+            };
+            let Some(page) = page else { break };
+            self.paging_ended(&page, "FAILURE_CAUSE_UNSPECIFIED");
+        }
         log::info!(
-            "UE {amf_ue_ngap_id}: the re-authentication after an integrity check failure did \
+            "UE {amf_ue_ngap_id}: its re-authentication did \
              not succeed; its 5GMM context and 5G NAS security context are kept unchanged \
              (TS 24.501 §4.4.4.3)"
         );
@@ -14519,7 +14878,8 @@ impl NgapServer {
             };
             guard.connected_downlink_drain()
         };
-        for item in pending {
+        for mut item in pending {
+            item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
             self.deliver_connected_downlink(item).await;
         }
     }
@@ -14538,6 +14898,7 @@ impl NgapServer {
             guard.ue_ambr_modification_drain()
         };
         for amf_ue_ngap_id in pending {
+            let amf_ue_ngap_id = self.ue_id_now(amf_ue_ngap_id);
             if let Err(e) = self.send_ue_ambr_modification(amf_ue_ngap_id).await {
                 log::warn!("UE {amf_ue_ngap_id}: UE Context Modification (UE-AMBR) not sent: {e}");
             }
@@ -15686,7 +16047,21 @@ impl NgapServer {
     }
 
     /// Apply an SMF answer an NGAP step was waiting for (#922 part 2).
-    async fn apply_smf_answer(&mut self, answer: SmfAnswer) -> Result<()> {
+    async fn apply_smf_answer(&mut self, mut answer: SmfAnswer) -> Result<()> {
+        match &mut answer {
+            SmfAnswer::Modification { amf_ue_ngap_id, .. }
+            | SmfAnswer::ReleaseRequested { amf_ue_ngap_id, .. }
+            | SmfAnswer::NotifyReleased { amf_ue_ngap_id, .. }
+            | SmfAnswer::N1Relayed { amf_ue_ngap_id, .. }
+            | SmfAnswer::SmContextLost { amf_ue_ngap_id, .. } => {
+                *amf_ue_ngap_id = self.ue_id_now(*amf_ue_ngap_id);
+            }
+            SmfAnswer::DownlinkActivation(a) => {
+                a.amf_ue_ngap_id = self.ue_id_now(a.amf_ue_ngap_id);
+            }
+            // The join has the id.
+            SmfAnswer::JoinPart { .. } => {}
+        }
         match answer {
             SmfAnswer::Modification {
                 amf_ue_ngap_id,
@@ -16212,7 +16587,8 @@ impl NgapServer {
             };
             guard.network_dereg_drain()
         };
-        for item in pending {
+        for mut item in pending {
+            item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
             if item.local {
                 // #1185 review M1: with the UE context store, the UE may have been
                 // taken over by another AMF of the set: its context, sessions and
@@ -25376,6 +25752,29 @@ fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
     }
 }
 
+/// The REGISTRATION REQUEST of UE `old_id` on its new connection `amf_ue_ngap_id` answers a
+/// page that runs for it (#1102, TS 24.501 §5.6.2.2.1), so PAGING stops. `guti` is the one
+/// the UE is paged by. Called before its sessions move.
+fn answer_page(old_id: u64, amf_ue_ngap_id: u64, guti: &Guti5gs) {
+    let answered = {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        guard.paging_mark_answered_by_s_tmsi(
+            guti.amf_set_id,
+            guti.amf_pointer,
+            guti.tmsi,
+            amf_ue_ngap_id,
+        )
+    };
+    if let Some(p) = &answered {
+        clear_session_paging(p);
+        log::info!(
+            "UE {old_id}: the Registration Request answers its page (PSI {:?}), PAGING stopped",
+            p.pdu_session_id
+        );
+    }
+}
+
 /// A GUAMI as the UDM is given it.
 fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::UecmGuami {
     let (mcc, mnc) = plmn_mcc_mnc_strings(plmn);
@@ -27306,47 +27705,70 @@ pub(crate) fn algorithm_order_to_mask(order: &[u8], default_mask: u8) -> u8 {
     mask
 }
 
-/// Map an SBI error to a 5GMM reject cause (TS 24.501 Annex A; mirrors the
-/// Open5GS gmm_cause_from_sbi mapping — no blanket "unspecified")
+/// The 5GMM cause of the REGISTRATION REJECT after the AUSF, UDM or PCF request `err`.
 fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
     use crate::sbi_path::SbiError;
     match err {
-        SbiError::RequestFailed(msg) => {
-            if msg.contains("404") {
-                // Subscriber unknown
-                GmmCause::UeIdentityCannotBeDerivedByTheNetwork
-            } else if msg.contains("403") {
-                GmmCause::FiveGsServicesNotAllowed
-            } else if msg.contains("400") {
-                GmmCause::SemanticallyIncorrectMessage
-            } else {
-                // Peer unreachable / 5xx: the payload could not be forwarded
-                GmmCause::PayloadWasNotForwarded
-            }
+        SbiError::PeerStatus { status, cause, .. } | SbiError::SmfRefused { status, cause, .. } => {
+            gmm_cause_from_refusal(*status, cause.as_deref())
         }
-        // #1101: the SMF's status, mapped as the "returned status" text was.
-        SbiError::SmfRefused { status, .. } => match status {
-            404 => GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
-            403 => GmmCause::FiveGsServicesNotAllowed,
-            400 => GmmCause::SemanticallyIncorrectMessage,
-            _ => GmmCause::PayloadWasNotForwarded,
-        },
-        SbiError::Timeout | SbiError::GatewayTimeout => GmmCause::PayloadWasNotForwarded,
-        SbiError::NfInstanceNotFound | SbiError::ServiceNotFound(_) => {
-            GmmCause::PayloadWasNotForwarded
-        }
-        SbiError::ResponseParseError(_) => GmmCause::SemanticallyIncorrectMessage,
         SbiError::InvalidState => GmmCause::MessageNotCompatibleWithTheProtocolState,
-        // #1329 review: the structured form of a "{what} returned status {status}"
-        // `RequestFailed`, mapped as that text was.
-        SbiError::PeerStatus { what, status, .. } => gmm_cause_from_sbi_error(
-            &SbiError::RequestFailed(format!("{what} returned status {status}")),
-        ),
-        // #1779 review M1: the peer refused this AMF's access token. That is the
-        // core's misconfiguration, not the UE's subscription, so it gets the cause
-        // the 401 it used to be got, never #7 (which has the UE treat its USIM as
-        // invalid for 5GS until switched off, TS 24.501 §5.5.1.2.5).
-        SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
+        // No answer, no usable one, or no peer. #1779 review M1: and a refused access token,
+        // which is the core's misconfiguration, not the UE's subscription.
+        SbiError::RequestFailed(_)
+        | SbiError::Timeout
+        | SbiError::GatewayTimeout
+        | SbiError::NfInstanceNotFound
+        | SbiError::ServiceNotFound(_)
+        | SbiError::ResponseParseError(_)
+        | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
+    }
+}
+
+/// The 5GMM cause for a peer's refusal with `status` and the ProblemDetails `cause`
+/// (TS 29.509 Table 6.1.7.3-1, TS 29.503 Tables 6.1.7.3-1 and 6.3.7.3-1), by what the UE
+/// does after it (TS 24.501 §5.5.1.2.5):
+/// - #7 only when the subscriber is refused: the USIM is invalid for 5GS until the UE is
+///   switched off;
+/// - #11 and #73 when this PLMN is refused: the UE looks for another one;
+/// - #9 when the subscriber is not found, and #90 for the rest, which is the network's
+///   fault: the SUCI cannot be decrypted, the AMF is not the registered one, the peer lost
+///   the context, or no cause is given. Neither is listed for an initial registration, so
+///   the UE tries again, 10 s apart (T3511) and after the fifth time only every 12 min
+///   (T3502, §5.5.1.2.7 d)). A UE whose SERVICE REQUEST gets #90 stays registered
+///   (§5.6.1.7 i)).
+fn gmm_cause_from_refusal(status: u16, cause: Option<&str>) -> GmmCause {
+    match (status, cause) {
+        (
+            403,
+            Some(
+                "AUTHENTICATION_REJECTED"
+                | "UNKNOWN_5GS_SUBSCRIPTION"
+                | "NO_PS_SUBSCRIPTION"
+                | "ACCESS_NOT_ALLOWED"
+                | "RAT_NOT_ALLOWED",
+            ),
+        ) => GmmCause::FiveGsServicesNotAllowed,
+        (403, Some("ROAMING_NOT_ALLOWED")) => GmmCause::PlmnNotAllowed,
+        (403, Some("SERVING_NETWORK_NOT_AUTHORIZED")) => GmmCause::ServingNetworkNotAuthorized,
+        (404, Some("CONTEXT_NOT_FOUND")) => GmmCause::PayloadWasNotForwarded,
+        (404, _) => GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
+        (400, _) => GmmCause::SemanticallyIncorrectMessage,
+        _ => GmmCause::PayloadWasNotForwarded,
+    }
+}
+
+/// [`gmm_cause_from_sbi_error`] for the AUSF's answer about `ue`. After #73 the UE does not
+/// use the PLMN any more. That is for a visited network. A home network that does not accept
+/// its own serving network name is set up wrongly, and the UE may try again.
+fn gmm_cause_of_failed_authentication(
+    err: &crate::sbi_path::SbiError,
+    ue: &crate::context::AmfUe,
+) -> GmmCause {
+    let visiting = ue.home_plmn_id != PlmnId::default() && ue.home_plmn_id != ue.nr_tai.plmn_id;
+    match gmm_cause_from_sbi_error(err) {
+        GmmCause::ServingNetworkNotAuthorized if !visiting => GmmCause::PayloadWasNotForwarded,
+        cause => cause,
     }
 }
 
@@ -29070,28 +29492,87 @@ mod tests {
         assert_eq!(recovered, raw_output);
     }
 
+    /// Each cause of TS 29.509 Table 6.1.7.3-1, and those of the UDM for a registration.
     #[test]
-    fn test_gmm_cause_from_sbi_error_mapping() {
+    fn the_5gmm_cause_follows_the_refusal() {
         use crate::sbi_path::SbiError;
-        // No "protocol error unspecified" blanket defaults
-        assert_eq!(
-            gmm_cause_from_sbi_error(&SbiError::RequestFailed("status 404".into())),
-            GmmCause::UeIdentityCannotBeDerivedByTheNetwork
-        );
-        assert_eq!(
-            gmm_cause_from_sbi_error(&SbiError::RequestFailed("status 403".into())),
-            GmmCause::FiveGsServicesNotAllowed
-        );
+        use GmmCause::*;
+        let refused = |status, cause: Option<&str>| SbiError::PeerStatus {
+            what: "AUSF".to_string(),
+            status,
+            cause: cause.map(str::to_string),
+            retry_after: None,
+        };
+        for (status, cause, expected) in [
+            (403, "AUTHENTICATION_REJECTED", FiveGsServicesNotAllowed),
+            (
+                403,
+                "INVALID_HN_PUBLIC_KEY_IDENTIFIER",
+                PayloadWasNotForwarded,
+            ),
+            (403, "INVALID_SCHEME_OUTPUT", PayloadWasNotForwarded),
+            (501, "UNSUPPORTED_PROTECTION_SCHEME", PayloadWasNotForwarded),
+            (404, "USER_NOT_FOUND", UeIdentityCannotBeDerivedByTheNetwork),
+            (404, "CONTEXT_NOT_FOUND", PayloadWasNotForwarded),
+            (500, "AV_GENERATION_PROBLEM", PayloadWasNotForwarded),
+            (504, "UPSTREAM_SERVER_ERROR", PayloadWasNotForwarded),
+            (504, "NETWORK_FAILURE", PayloadWasNotForwarded),
+            (403, "UNKNOWN_5GS_SUBSCRIPTION", FiveGsServicesNotAllowed),
+            (403, "NO_PS_SUBSCRIPTION", FiveGsServicesNotAllowed),
+            (403, "ACCESS_NOT_ALLOWED", FiveGsServicesNotAllowed),
+            (403, "RAT_NOT_ALLOWED", FiveGsServicesNotAllowed),
+            (403, "ROAMING_NOT_ALLOWED", PlmnNotAllowed),
+            (403, "INVALID_GUAMI", PayloadWasNotForwarded),
+            (403, "REAUTHENTICATION_REQUIRED", PayloadWasNotForwarded),
+            (403, "A_CAUSE_OF_A_LATER_RELEASE", PayloadWasNotForwarded),
+        ] {
+            assert_eq!(
+                gmm_cause_from_sbi_error(&refused(status, Some(cause))),
+                expected,
+                "{status} {cause}"
+            );
+        }
+        for (status, expected) in [
+            (400, SemanticallyIncorrectMessage),
+            (403, PayloadWasNotForwarded),
+            (404, UeIdentityCannotBeDerivedByTheNetwork),
+            (503, PayloadWasNotForwarded),
+        ] {
+            assert_eq!(gmm_cause_from_sbi_error(&refused(status, None)), expected);
+        }
+        // Numbers in the text of an error are not a status.
+        for text in ["connect to 192.0.2.1:4030 failed", "no answer after 404 ms"] {
+            assert_eq!(
+                gmm_cause_from_sbi_error(&SbiError::RequestFailed(text.to_string())),
+                PayloadWasNotForwarded
+            );
+        }
         assert_eq!(
             gmm_cause_from_sbi_error(&SbiError::GatewayTimeout),
-            GmmCause::PayloadWasNotForwarded
+            PayloadWasNotForwarded
         );
+
+        // #73 is for a UE known to be visiting.
+        let not_authorized = refused(403, Some("SERVING_NETWORK_NOT_AUTHORIZED"));
+        let mut ue = crate::context::AmfUe::new(1, 1);
+        ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        for (home, expected) in [
+            (PlmnId::default(), PayloadWasNotForwarded),
+            (PlmnId::new("001", "01"), PayloadWasNotForwarded),
+            (PlmnId::new("999", "70"), ServingNetworkNotAuthorized),
+        ] {
+            ue.home_plmn_id = home;
+            assert_eq!(
+                gmm_cause_of_failed_authentication(&not_authorized, &ue),
+                expected
+            );
+        }
     }
 
     /// #1779 review M1: a UDM whose OAuth2 gate refuses the AMF's token for scope
     /// (a 403 since #1766) must not turn into Registration Reject #7, which has the
     /// UE treat its USIM as invalid for 5GS until switched off (TS 24.501
-    /// §5.5.1.2.5). The UDM's own 403 still does. Drives the real SDM am-data call
+    /// §5.5.1.2.5). The UDM's own refusal of the subscriber still does. Drives the real SDM am-data call
     /// against a stub UDM, then the mapping the registration path applies to its
     /// error (ngap_path.rs, the am-data arm of the Registration Reject).
     #[tokio::test]
@@ -29114,7 +29595,7 @@ mod tests {
                         )
                 } else {
                     forbidden.with_body(
-                        r#"{"status":403,"cause":"ROAMING_NOT_ALLOWED"}"#,
+                        r#"{"status":403,"cause":"UNKNOWN_5GS_SUBSCRIPTION"}"#,
                         "application/problem+json",
                     )
                 }
@@ -29137,7 +29618,7 @@ mod tests {
                 gmm_cause_from_sbi_error(&err),
                 GmmCause::PayloadWasNotForwarded
             );
-            // Control: the UDM's own 403 is still #7.
+            // Control: the UDM's refusal of the subscriber is still #7.
             let err = crate::sbi_path::call_udm_sdm_get_am_data("127.0.0.1", port, "imsi-barred")
                 .await
                 .expect_err("refused");
@@ -50363,6 +50844,7 @@ mod tests {
             &crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
                 status: 504,
+                cause: None,
                 retry_after: None,
             }
         ));
@@ -50370,6 +50852,7 @@ mod tests {
             &crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
                 status: 404,
+                cause: None,
                 retry_after: None,
             }
         ));
