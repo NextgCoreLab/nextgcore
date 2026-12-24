@@ -508,7 +508,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   such form: the message is refused, 415 for a request and 502 for an answer. The encrypted values of
   one message, each counted once per reference to it, may have 1 MiB together, the limit of a request
   body on the SBI. Beyond it seppd does not send the message, and refuses a received one with
-  `MESSAGE_RECONSTRUCTION_FAILED`. Upgrade both SEPPs before multipart bodies go through PRINS.
+  `MESSAGE_RECONSTRUCTION_FAILED`. A request whose whole N32-f message in PRINS mode is over 1 MiB is
+  answered with 413 and not sent. Upgrade both SEPPs before multipart bodies go through PRINS.
 - **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
   the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
   mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500

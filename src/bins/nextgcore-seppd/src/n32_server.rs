@@ -24,7 +24,9 @@ use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpResponse};
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
-use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
+use nextgcore_sbi::server::{
+    send_error, SbiServer, SbiServerConfig, DEFAULT_MAX_REQUEST_BODY_SIZE,
+};
 
 use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
 use crate::jose::{json_error, JoseError};
@@ -2086,6 +2088,9 @@ pub enum ForwardError {
     NotSent(String),
     /// Nor did this one: its body has no form in a PRINS message.
     UnsupportedBody(&'static str),
+    /// Nor did this one: its N32-f message has this many bytes, more than a peer
+    /// SEPP takes.
+    TooLarge(usize),
     /// The request was sent, and there is no answer that can be trusted: the
     /// target NF may have processed it.
     OutcomeUnknown(String),
@@ -2117,10 +2122,11 @@ impl From<&str> for ForwardError {
 
 impl std::fmt::Display for ForwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NotSent(text) | Self::OutcomeUnknown(text) => text,
-            Self::UnsupportedBody(text) => text,
-        })
+        match self {
+            Self::NotSent(text) | Self::OutcomeUnknown(text) => f.write_str(text),
+            Self::UnsupportedBody(text) => f.write_str(text),
+            Self::TooLarge(bytes) => write!(f, "the N32-f message has {bytes} bytes"),
+        }
     }
 }
 
@@ -2305,6 +2311,10 @@ pub async fn forward_via_n32f(
             )?;
             let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
             let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+            // The peer would refuse it as well, but nothing protects that answer.
+            if message.len() > DEFAULT_MAX_REQUEST_BODY_SIZE {
+                return Err(ForwardError::TooLarge(message.len()));
+            }
             (prins_ctx, id, message)
         }
         SecurityCapability::Tls => {
@@ -2583,6 +2593,20 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         }
         Err(ForwardError::UnsupportedBody(reason)) => {
             send_error(415, "Unsupported Media Type", reason, None)
+        }
+        Err(ForwardError::TooLarge(bytes)) => {
+            log::warn!(
+                "SBI forward {} {} to peer [{}] refused: the N32-f message has {bytes} bytes",
+                logged_method(&method),
+                logged_service(&url),
+                node.receiver
+            );
+            send_error(
+                413,
+                "Content Too Large",
+                "The request is too large for one N32-f message in PRINS mode; it was not sent",
+                None,
+            )
         }
         Err(ForwardError::NotSent(e)) => {
             log::error!(

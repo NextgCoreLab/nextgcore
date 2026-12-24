@@ -361,6 +361,63 @@ async fn a_body_crosses_byte_for_byte() {
     }
 }
 
+/// A context in PRINS mode with the peer SEPP.
+fn use_prins() {
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    nextgcore_seppd::prins::set_local_signing_key(key);
+    let ctx = sepp_self();
+    let c = ctx.read().unwrap();
+    let mut node = c.node_find_by_receiver(PEER).unwrap();
+    node.negotiated_security_scheme = SecurityCapability::Prins;
+    node.n32f_security = Some(N32fSecurityInfo {
+        local_context_id: "0a".to_string(),
+        peer_context_id: "0b".to_string(),
+        key_material: derive_n32f_key_material(&[1; 64], "0a0b"),
+        role: N32fRole::Initiator,
+        kid: "0a0b".to_string(),
+        jwe_cipher_suite: "A256GCM".to_string(),
+        jws_cipher_suite: "ES256".to_string(),
+        enc_profiles: Vec::new(),
+    });
+    c.node_update(&node);
+}
+
+/// A request whose message in PRINS mode is more than the peer SEPP takes is not
+/// sent, and the consumer NF is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_too_large_for_a_prins_message_is_not_sent() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(413)).await;
+    reset_home(&root);
+    use_prins();
+    let (_sbi, nf) = consumer().await;
+    let post = |kib: usize| {
+        let mut request = SbiRequest::post("/nsmf-pdusession/v1/pdu-sessions");
+        let mut body = b"--b 1\r\nContent-Type: application/json\r\n\r\n\
+            {\"n2\":{\"contentId\":\"n2\"}}\r\n--b 1\r\nContent-Id: n2\r\n\
+            Content-Type: application/vnd.3gpp.ngap\r\n\r\n"
+            .to_vec();
+        body.resize(body.len() + kib * 1024, 0xff);
+        body.extend(b"\r\n--b 1--\r\n");
+        request.http.binary_content = Some(body.into());
+        request.http.set_header("Content-Type", MULTIPART);
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        nf.send_request(request)
+    };
+    let answer = post(700).await.unwrap();
+    assert_eq!(answer.status, 413, "{:?}", answer.http.content);
+    let problem = String::from_utf8(answer.http.binary_content.unwrap().to_vec()).unwrap();
+    assert!(problem.contains("it was not sent"), "{problem}");
+    assert!(seen.lock().unwrap().is_empty(), "not sent");
+
+    // A smaller one is sent. The 413 of the peer has no protection, so it is not
+    // an answer.
+    assert_eq!(post(500).await.unwrap().status, 502);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 /// In PRINS mode a multipart body is refused when a part cannot be named, and not
 /// sent without it.
 #[tokio::test(flavor = "multi_thread")]
@@ -368,23 +425,7 @@ async fn a_multipart_body_without_a_reference_is_refused_in_prins_mode() {
     let _one = ONE_AT_A_TIME.lock().await;
     let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(204)).await;
     reset_home(&root);
-    {
-        let ctx = sepp_self();
-        let c = ctx.read().unwrap();
-        let mut node = c.node_find_by_receiver(PEER).unwrap();
-        node.negotiated_security_scheme = SecurityCapability::Prins;
-        node.n32f_security = Some(N32fSecurityInfo {
-            local_context_id: "0a".to_string(),
-            peer_context_id: "0b".to_string(),
-            key_material: derive_n32f_key_material(&[1; 64], "0a0b"),
-            role: N32fRole::Initiator,
-            kid: "0a0b".to_string(),
-            jwe_cipher_suite: "A256GCM".to_string(),
-            jws_cipher_suite: "ES256".to_string(),
-            enc_profiles: Vec::new(),
-        });
-        c.node_update(&node);
-    }
+    use_prins();
     let (_sbi, nf) = consumer().await;
     let text = String::from_utf8_lossy(PARTS);
     let unnamed = text.replace("\"contentId\":\"n2\"", "\"other\":\"n2\"");
