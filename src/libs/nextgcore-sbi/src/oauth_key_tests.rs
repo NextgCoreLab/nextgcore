@@ -157,8 +157,12 @@ async fn requests_share_one_fetch() {
     let token = bearer(7, "k1");
     {
         // Polled once, then dropped.
-        let gone = tokio::time::timeout(Duration::ZERO, cache.authorize(Some(&token))).await;
-        assert!(gone.is_err(), "premise: it waits for the fetch");
+        let mut gone = std::pin::pin!(cache.authorize(Some(&token)));
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(gone.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "premise: it waits for the fetch");
     }
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..20 {
