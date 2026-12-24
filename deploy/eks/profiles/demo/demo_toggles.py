@@ -57,7 +57,8 @@ as for the demo-off base overlay. No demo can register a mode named
 Fail-closed rules:
   * The demo-off base overlay ("demo") must have no toggles ConfigMap, and the
     render must then contain no `demo:` key in any config. That is the demo-off
-    arm's guarantee that it is the 6G profile unchanged.
+    arm's guarantee that it is the 6G profile unchanged. The same holds for a
+    verify-<component> overlay, which checks the base core and is no demo.
   * A demo-<key> overlay must have exactly one toggles ConfigMap whose key equals
     DEMO_KEY, a DEMO_MODE, and targets that each exist in exactly one
     ConfigMap. A config that already has a `demo:` block is refused, because a
@@ -105,12 +106,14 @@ def apply(docs, overlay, key, mode):
     configmaps = [d for d in docs if d.get('kind') == 'ConfigMap'
                   and d.get('metadata', {}).get('name') != TOGGLES]
 
-    if overlay == 'demo':
+    if overlay == 'demo' or overlay.startswith('verify-'):
+        what = 'demo-off' if overlay == 'demo' else overlay
         if toggles:
-            fail(f'the demo-off overlay must not carry a {TOGGLES} ConfigMap')
+            fail(f'the {what} overlay must not carry a {TOGGLES} ConfigMap')
         if key or mode:
-            fail('DEMO_KEY/DEMO_MODE are set but DEMO_OVERLAY is the demo-off base')
-        assert_no_demo_block(configmaps, 'demo-off')
+            fail('DEMO_KEY/DEMO_MODE are set but DEMO_OVERLAY is '
+                 + ('the demo-off base' if overlay == 'demo' else f'{overlay}, not a demo'))
+        assert_no_demo_block(configmaps, what)
         return docs
 
     if len(toggles) != 1:
@@ -236,6 +239,12 @@ def self_test():
     refused(planted, 'demo', '', '', 'demo-off render has a demo: block')
     refused(fresh(tog), 'demo', '', '', 'must not carry')
     refused(fresh(), 'demo', 'd1-x', 'a', 'demo-off base')
+    # verify-<component>: the same rules as the demo-off base.
+    assert apply(fresh(), 'verify-n1', '', '') == fresh()
+    refused(planted, 'verify-n1', '', '', 'verify-n1 render has a demo: block')
+    refused(fresh(tog), 'verify-n1', '', '', 'the verify-n1 overlay must not carry')
+    refused(fresh(), 'verify-n1', 'd1-x', '', 'not a demo')
+    refused(fresh(), 'verify-n1', '', 'off', 'not a demo')
     refused(fresh(), 'demo-d1-x', 'd1-x', 'a', 'exactly one')
     refused(fresh(tog), 'demo-d1-x', 'd1-y', 'a', 'does not match')
     refused(fresh(tog), 'demo-d1-x', 'd1-x', '', 'DEMO_MODE')

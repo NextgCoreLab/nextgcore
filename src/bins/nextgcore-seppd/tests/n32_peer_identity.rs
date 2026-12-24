@@ -12,7 +12,8 @@
 //! - TS 33.501 §5.9.3.2, §13.4.1.2.2: a message is of a PLMN of the SEPP that
 //!   sends it, by its access token and its `3gpp-Sbi-Originating-Network-Id`.
 //! - TS 33.501 §5.9.3.2: an N32-f error report is about a context of its sender.
-//! - PRINS mode: a message belongs to the context whose keys protect it.
+//! - PRINS mode: a message belongs to the context whose keys protect it, and only
+//!   a protected message is an answer of the target NF (TS 33.501 §5.9.3.3).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,15 +66,18 @@ struct Pki {
 impl Pki {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "seppd-peer-identity-{}-{}",
+            "seppd-peer-identity-{}-{number}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("test CA {number}"));
         let ca = params.self_signed(&ca_key).unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         Self { dir, ca, ca_key }
@@ -239,9 +243,43 @@ async fn listen(tls: Option<&N32TlsConfig>) -> (u16, SbiServer) {
     panic!("the N32 listener did not start");
 }
 
+/// The home SEPP's consumer SBI server, and an NF of this PLMN as its client.
+async fn consumer() -> (SbiServer, SbiClient) {
+    for _ in 0..5 {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        if let Ok(server) = start_sbi_server(SbiServerConfig::new(at)).await {
+            let nf = SbiClient::new(SbiClientConfig::new("127.0.0.1", at.port()));
+            return (server, nf);
+        }
+    }
+    panic!("the consumer SBI server did not start");
+}
+
 struct Peer(SbiClient);
 
 impl Peer {
+    /// A client of the N32 listener on `port` with a certificate of `issuer`;
+    /// the listener's own certificate is of `server_pki`.
+    fn of(issuer: &Pki, names: &[&str], port: u16, server_pki: &Pki) -> Self {
+        let (cert, key) = issuer.issue(names);
+        let mut config = SbiClientConfig::new("localhost", port)
+            .with_request_timeout(Duration::from_secs(10))
+            .with_https();
+        config.ca_cert = Some(server_pki.path("ca.crt"));
+        config.client_cert = Some(cert);
+        config.client_key = Some(key);
+        Self(SbiClient::new(config))
+    }
+
+    /// The status of an exchange-capability, or `None` when TLS refuses it.
+    async fn try_negotiate(&self, sender: &str) -> Option<u16> {
+        let mut request = SbiRequest::post("/n32c-handshake/v1/exchange-capability");
+        let body = json!({ "sender": sender, "supportedSecCapabilityList": ["TLS"] });
+        request.http.set_content(body.to_string());
+        request.http.set_header("Content-Type", "application/json");
+        self.0.send_request(request).await.ok().map(|r| r.status)
+    }
+
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let mut request = SbiRequest::post(path);
         request.http.set_content(body.to_string());
@@ -330,6 +368,7 @@ impl Peer {
         );
         ctx.profiles = security.enc_profiles;
         ctx.local_signing_key = prins::local_signing_key();
+        ctx.peer_verifying_keys = prins::all_verifying_keys();
         ctx
     }
 
@@ -530,6 +569,20 @@ async fn a_prins_message_belongs_to_the_context_whose_keys_protect_it() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(home.hits(), 1);
 
+    // The answer has the message ID of its request (TS 33.501 §13.2.4.3.1.2).
+    let target = header("3gpp-Sbi-Target-apiRoot", &home.target);
+    let msg = prins::protect_message(&a_ctx, "GET", "/nudm-sdm/v2/x", &target, None).unwrap();
+    let msg = serde_json::to_value(msg).unwrap();
+    let message_id = |msg: &Value| {
+        let aad = msg["reformattedData"]["aad"].as_str().unwrap();
+        let aad = nextgcore_seppd::jose::b64url_decode(aad).unwrap();
+        let aad: Value = serde_json::from_slice(&aad).unwrap();
+        aad["metaData"]["messageId"].as_str().unwrap().to_string()
+    };
+    let (status, answer) = a.post("/n32f-forward/v1/n32f-process", msg.clone()).await;
+    assert_eq!((status, message_id(&answer)), (200, message_id(&msg)));
+    assert_eq!(home.hits(), 2);
+
     let mut as_a = b_ctx.clone();
     as_a.peer_context_id = a_ctx.peer_context_id.clone();
     for _ in 0..3 {
@@ -537,13 +590,13 @@ async fn a_prins_message_belongs_to_the_context_whose_keys_protect_it() {
         assert_eq!(status, 403, "{body}");
         assert_eq!(body["cause"], "UNSPECIFIED");
     }
-    assert_eq!(home.hits(), 1, "nothing refused was forwarded");
+    assert_eq!(home.hits(), 2, "nothing refused was forwarded");
 
     for (peer, ctx) in [(&a, &a_ctx), (&b, &b_ctx)] {
         let (status, body) = peer.send_prins(ctx, &home.target).await;
         assert_eq!(status, 200, "{body}");
     }
-    assert_eq!(home.hits(), 3);
+    assert_eq!(home.hits(), 4);
 }
 
 /// Dialling a peer: its certificate must name the configured SEPP, and its
@@ -753,16 +806,7 @@ async fn a_message_leaves_with_a_serving_plmn() {
         .expect("handshake with A");
     set_n32_client_tls(Some(tls));
 
-    let mut started = None;
-    for _ in 0..5 {
-        let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-        if let Ok(server) = start_sbi_server(SbiServerConfig::new(at)).await {
-            started = Some((server, at));
-            break;
-        }
-    }
-    let (_sbi, sbi) = started.expect("the consumer SBI server");
-    let nf = SbiClient::new(SbiClientConfig::new("127.0.0.1", sbi.port()));
+    let (_sbi, nf) = consumer().await;
     let send = |stated: Option<&str>| {
         let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
         request.http.set_header(
@@ -914,4 +958,569 @@ async fn n32_failures_have_the_codes_of_ts_29_573() {
     let (status, body) = a.post(path, msg).await;
     assert_eq!((status, &body["cause"]), (403, &json!("UNSPECIFIED")));
     assert_eq!(home.hits(), 1);
+}
+
+/// Give peers a CA bundle of their own (`--peer-ca`).
+fn set_peer_cas(entries: &[(&str, &Pki)]) {
+    let entries: Vec<(String, String)> = entries
+        .iter()
+        .map(|(fqdn, pki)| (fqdn.to_string(), pki.path("ca.crt")))
+        .collect();
+    let ctx = sepp_self();
+    let mut c = ctx.write().unwrap();
+    c.peer_policy = c.peer_policy.clone().with_cas(&[], &entries).unwrap();
+}
+
+/// TS 33.501 §13.1.2 on the listener: a certificate that names a peer is of the
+/// CA of that peer. Another partner's CA, and the common one, do not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_certificate_is_of_the_ca_of_the_peer_it_names() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (common, ca_a, ca_b) = (Pki::new(), Pki::new(), Pki::new());
+    let (cert, key) = common.issue(&["localhost", HOME]);
+    let listener = |common_ca: bool| N32TlsConfig {
+        cert: Some(cert.clone()),
+        key: Some(key.clone()),
+        verify_client_cacert: common_ca.then(|| common.path("ca.crt")),
+        ..Default::default()
+    };
+    let (a, b) = (&[A][..], &[B][..]);
+
+    // A and B with a CA each, and a common one for the others.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a), (B, &ca_b)]);
+    let (port, _n32) = listen(Some(&listener(true))).await;
+    for (issuer, names, sender, wanted) in [
+        (&ca_a, b, B, None),
+        (&ca_b, a, A, None),
+        (&common, a, A, None),
+        (&common, b, B, None),
+        // Names of two CAs in one certificate.
+        (&ca_a, &[A, B], A, None),
+        (&ca_a, &[B, A], A, None),
+        // A partner's CA is not a common one.
+        (&ca_a, &[STRANGER], STRANGER, None),
+        (&common, &[STRANGER], STRANGER, Some(403)),
+    ] {
+        let got = Peer::of(issuer, names, port, &common)
+            .try_negotiate(sender)
+            .await;
+        assert_eq!(got, wanted, "{names:?}");
+        assert!(node(sender).is_none(), "{names:?}: nothing stored");
+    }
+    for (issuer, names, sender) in [(&ca_a, a, A), (&ca_b, b, B)] {
+        let peer = Peer::of(issuer, names, port, &common);
+        assert_eq!(peer.try_negotiate(sender).await, Some(200), "{sender}");
+    }
+
+    // B without its own CA stays with the common one, and A's does not count
+    // for it, alone or beside A's name.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a)]);
+    let (port, _n32) = listen(Some(&listener(true))).await;
+    for (issuer, names, sender, wanted) in [
+        (&ca_a, b, B, None),
+        (&ca_a, &[A, B][..], B, None),
+        (&common, b, B, Some(200)),
+        (&ca_a, a, A, Some(200)),
+    ] {
+        let got = Peer::of(issuer, names, port, &common)
+            .try_negotiate(sender)
+            .await;
+        assert_eq!(got, wanted, "{names:?}");
+    }
+
+    // No common CA: only the peers with their own.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a)]);
+    let (port, _n32) = listen(Some(&listener(false))).await;
+    let peer = Peer::of(&common, b, port, &common);
+    assert_eq!(peer.try_negotiate(B).await, None);
+    let peer = Peer::of(&ca_a, a, port, &common);
+    assert_eq!(peer.try_negotiate(A).await, Some(200));
+}
+
+/// The same when dialling: the server certificate is of the CA of the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialled_peer_has_a_certificate_of_its_own_ca() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (common, ca_a, ca_b) = (Pki::new(), Pki::new(), Pki::new());
+    let (client_cert, client_key) = common.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(common.path("ca.crt")),
+        ..Default::default()
+    };
+    for (own_ca_of_b, issuer, accepted) in [
+        (true, &ca_a, false),
+        (true, &common, false),
+        (true, &ca_b, true),
+        (false, &ca_a, false),
+        (false, &common, true),
+    ] {
+        reset_home(SbiProfile::Production, false);
+        set_peer_cas(&[(A, &ca_a)]);
+        if own_ca_of_b {
+            set_peer_cas(&[(B, &ca_b)]);
+        }
+        let (cert, key) = issuer.issue(&["localhost", B]);
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |_req: SbiRequest| async move {
+                let answer = json!({ "sender": B, "selectedSecCapability": "TLS" });
+                SbiResponse::ok().with_json_body(&answer).unwrap()
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let outcome = initiate_n32c_handshake(B, &root, None, Some(&tls)).await;
+        assert_eq!(
+            outcome.is_ok(),
+            accepted,
+            "own CA {own_ca_of_b}: {outcome:?}"
+        );
+        if let Err(e) = outcome {
+            assert!(e.contains("UnknownIssuer"), "{e}");
+        }
+    }
+}
+
+/// TS 33.501 §5.9.3.3: in PRINS mode only a valid protected message is an
+/// answer of the target NF. Anything else is 502, says that the request may have
+/// been processed, and does not carry the peer's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prins_answer_that_is_not_protected_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let a_ctx = Arc::new(home.peer(&[A]).establish_prins(A).await);
+
+    // Peer A's N32 server, which answers as `answer` says.
+    let answer = Arc::new(Mutex::new("genuine"));
+    let reports = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let earlier = Arc::new(Mutex::new(Value::Null));
+    let (cert, key) = home.pki.issue(&["localhost", A]);
+    let (_peer, addr) = {
+        let (ctx, answer, reports) = (a_ctx.clone(), answer.clone(), reports.clone());
+        let (requests, earlier) = (requests.clone(), earlier.clone());
+        sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+                let json = |status: u16, body: &Value| {
+                    SbiResponse::with_status(status)
+                        .with_json_body(body)
+                        .unwrap()
+                };
+                let response = if req.header.uri.ends_with("/n32f-error") {
+                    reports.lock().unwrap().push(body);
+                    SbiResponse::with_status(204)
+                } else {
+                    let msg = serde_json::from_value(body).unwrap();
+                    let request = prins::unprotect_message(&ctx, &msg).unwrap();
+                    let answer = *answer.lock().unwrap();
+                    let id = match answer {
+                        "another request's" => prins::generate_n32f_context_id(),
+                        _ => request.message_id.clone(),
+                    };
+                    requests.lock().unwrap().push(request.message_id);
+                    let nf = br#"{"nf":"target"}"#;
+                    let msg =
+                        prins::protect_response_message(&ctx, &id, 201, &[], Some(nf)).unwrap();
+                    let mut protected = serde_json::to_value(msg).unwrap();
+                    let plain = json!({ "nf": "someone" });
+                    match answer {
+                        "another request's" => json(200, &protected),
+                        "context gone" => {
+                            let mut peer = node(A).unwrap();
+                            peer.n32f_security = None;
+                            sepp_self().read().unwrap().node_update(&peer);
+                            json(200, &protected)
+                        }
+                        "genuine" => {
+                            *earlier.lock().unwrap() = protected.clone();
+                            json(200, &protected)
+                        }
+                        "repeated" => json(200, &earlier.lock().unwrap()),
+                        "plain" => json(200, &plain),
+                        "empty" => SbiResponse::with_status(204),
+                        "altered" => {
+                            let tag = &mut protected["reformattedData"]["tag"];
+                            let first = if tag.as_str().unwrap().starts_with('A') {
+                                "B"
+                            } else {
+                                "A"
+                            };
+                            *tag = json!(format!("{first}{}", &tag.as_str().unwrap()[1..]));
+                            json(200, &protected)
+                        }
+                        "refused" => json(403, &json!({ "cause": "POLICY_MISMATCH" })),
+                        "created" => json(201, &plain),
+                        other => panic!("{other}"),
+                    }
+                };
+                async move { response }
+            },
+        )
+        .await
+    };
+    let set_api_root = |root: String| {
+        let mut peer = node(A).unwrap();
+        peer.peer_api_root = Some(root);
+        sepp_self().read().unwrap().node_update(&peer);
+    };
+    set_api_root(format!("https://localhost:{}", addr.port()));
+    let (client_cert, client_key) = home.pki.issue(&[HOME]);
+    set_n32_client_tls(Some(N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(home.pki.path("ca.crt")),
+        ..Default::default()
+    }));
+    let (_sbi, nf) = consumer().await;
+    let send = || {
+        let mut request = SbiRequest::post("/nudm-uecm/v1/x/registrations");
+        request.http.set_content("{}");
+        request.http.set_header(
+            "3gpp-Sbi-Target-apiRoot",
+            "https://udm.5gc.mnc001.mcc001.3gppnetwork.org",
+        );
+        let nf = &nf;
+        async move {
+            let response = nf.send_request(request).await.expect("SBI request");
+            let body = response.http.content.unwrap_or_default();
+            (
+                response.status,
+                serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    assert_eq!(send().await, (201, json!({ "nf": "target" })));
+    for (kind, reported) in [
+        ("plain", true),
+        ("altered", true),
+        ("repeated", true),
+        ("another request's", true),
+        ("empty", false),
+        ("refused", false),
+        ("created", false),
+    ] {
+        *answer.lock().unwrap() = kind;
+        reports.lock().unwrap().clear();
+        let before = requests.lock().unwrap().len();
+        let (status, body) = send().await;
+        assert_eq!(status, 502, "{kind}: {body}");
+        assert!(body.get("cause").is_none(), "{kind}: {body}");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("may have been processed"), "{kind}: {body}");
+        assert!(!body.to_string().contains("someone"), "{kind}: {body}");
+        assert_eq!(requests.lock().unwrap().len(), before + 1, "{kind}: once");
+
+        for _ in 0..100 {
+            if !reported || !reports.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let got = reports.lock().unwrap().clone();
+        assert_eq!(got.len(), usize::from(reported), "{kind}: {got:?}");
+        if let Some(report) = got.first() {
+            // The signature of the peer covers the tag, and is checked first.
+            let error = match kind {
+                "altered" => "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED",
+                _ => "INTEGRITY_CHECK_FAILED",
+            };
+            assert_eq!(report["n32fErrorType"], error, "{kind}");
+            assert_eq!(report["n32fContextId"], a_ctx.local_context_id, "{kind}");
+            if kind == "plain" {
+                let request = requests.lock().unwrap().last().cloned().unwrap();
+                assert_eq!(report["n32fMessageId"], request, "the request it answers");
+            }
+        }
+    }
+    // The handshake is renewed while the request is under way: the answer is
+    // verified with the context of the request.
+    let security = node(A).unwrap().n32f_security;
+    *answer.lock().unwrap() = "context gone";
+    assert_eq!(send().await.0, 201);
+    let mut peer = node(A).unwrap();
+    assert!(peer.n32f_security.is_none());
+    peer.n32f_security = security;
+    sepp_self().read().unwrap().node_update(&peer);
+
+    // Nothing listens there, so the request was not sent.
+    set_api_root(format!("https://localhost:{}", free_port()));
+    let (status, body) = send().await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["cause"], "TARGET_NF_NOT_REACHABLE");
+    set_n32_client_tls(None);
+}
+
+/// In TLS mode too, `TARGET_NF_NOT_REACHABLE` means that the request was not
+/// sent: the connection was refused or the TLS handshake failed. A request that
+/// was sent and got no answer may have been processed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_was_not_sent_is_told_from_one_without_an_answer() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    reset_home(SbiProfile::Production, false);
+    let pki = Pki::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    // A SEPP that never answers an N32-f request.
+    let silent = |names: &'static [&'static str]| {
+        let (cert, key) = pki.issue(names);
+        let hits = hits.clone();
+        sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let hits = hits.clone();
+                async move {
+                    if req.header.uri.ends_with("/n32f-process") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    }
+                    let answer = json!({ "sender": A, "selectedSecCapability": "TLS" });
+                    SbiResponse::ok().with_json_body(&answer).unwrap()
+                }
+            },
+        )
+    };
+    let (_a, a_addr) = silent(&["localhost", A]).await;
+    let (_b, b_addr) = silent(&["localhost", B]).await;
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    let root = |port: u16| format!("https://localhost:{port}");
+    initiate_n32c_handshake(A, &root(a_addr.port()), None, Some(&tls))
+        .await
+        .expect("handshake with A");
+    set_n32_client_tls(Some(tls));
+    let (_sbi, nf) = consumer().await;
+
+    for (what, port, sent) in [
+        ("connection refused", free_port(), false),
+        ("certificate of another SEPP", b_addr.port(), false),
+        ("no answer", a_addr.port(), true),
+    ] {
+        let mut peer = node(A).unwrap();
+        peer.peer_api_root = Some(root(port));
+        sepp_self().read().unwrap().node_update(&peer);
+        let mut request = SbiRequest::post("/nudm-uecm/v1/x/registrations");
+        request.http.set_header(
+            "3gpp-Sbi-Target-apiRoot",
+            "https://udm.5gc.mnc001.mcc001.3gppnetwork.org",
+        );
+        let response = nf.send_request(request).await.expect("SBI request");
+        let body: Value = serde_json::from_str(&response.http.content.unwrap()).unwrap();
+        assert_eq!(response.status, 502, "{what}: {body}");
+        let cause = (!sent).then(|| json!("TARGET_NF_NOT_REACHABLE"));
+        assert_eq!(body.get("cause"), cause.as_ref(), "{what}: {body}");
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(sent), "{what}");
+    }
+    set_n32_client_tls(None);
+}
+
+/// No log line of this SEPP, at any level, and no error answer has a part of a
+/// message: not its path, query, header values, body, or the `Location` of its
+/// answer. Checked with a subscriber identifier and a callback token in each of
+/// them, in both directions, for messages that pass and for those that fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_line_has_no_part_of_a_message() {
+    const SUPI: &str = "imsi-001017766554433";
+    const TOKEN: &str = "cb7f3a91d2e4";
+    assert!(nextgcore_core::test_log::init(), "the capturing logger");
+    let watches = [SUPI, TOKEN].map(nextgcore_core::test_log::watch);
+    let all = nextgcore_core::test_log::watch("nextgcore_seppd");
+
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let a = home.peer(&[A]);
+    let ctx = Arc::new(a.establish_prins(A).await);
+    let url = format!("/namf-callback/v1/{SUPI}/sm-context-status/{TOKEN}?supi={SUPI}&t={TOKEN}");
+    let marked = format!("https://nf/{SUPI}/{TOKEN}?supi={SUPI}");
+    let body = json!({ SUPI: { "uri": marked } }).to_string();
+
+    // From the peer: a request that passes, one whose target is refused, and
+    // broken ones.
+    let headers = |target: &str| {
+        vec![
+            ("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string()),
+            ("3gpp-Sbi-Callback".to_string(), marked.clone()),
+        ]
+    };
+    let message = |target: &str| {
+        let body = Some(body.as_bytes());
+        prins::protect_message(&ctx, "POST", &url, &headers(target), body).unwrap()
+    };
+    let process = "/n32f-forward/v1/n32f-process";
+    let as_json = |msg| serde_json::to_value(msg).unwrap();
+    assert_eq!(a.post(process, as_json(message(&home.target))).await.0, 200);
+    assert_eq!(home.hits(), 1);
+    let mut altered = as_json(message(&home.target));
+    altered["reformattedData"]["ciphertext"] = json!(SUPI);
+    let mut unknown = json!({ "reformattedData": SUPI });
+    unknown["modificationsBlock"] = json!(TOKEN);
+    let plain = json!({ "requestLine": url, "headers": marked });
+    // Headers and IDs that are read before the message is verified.
+    let part = |v: Value| {
+        json!(nextgcore_seppd::jose::b64url_encode(
+            v.to_string().as_bytes()
+        ))
+    };
+    let mut encryption = as_json(message(&home.target));
+    encryption["reformattedData"]["protected"] = part(json!({ "alg": SUPI, "enc": SUPI }));
+    let mut signature = as_json(message(&home.target));
+    signature["modificationsBlock"][0]["protected"] = part(json!({ "alg": SUPI }));
+    let mut signer = as_json(message(&home.target));
+    signer["modificationsBlock"][0]["protected"] = part(json!({ "alg": "ES256", "kid": SUPI }));
+    let mut context = as_json(message(&home.target));
+    let meta = json!({ "n32fContextId": SUPI, "messageId": SUPI, "authorizedIpxId": SUPI });
+    context["reformattedData"]["aad"] = part(json!({ "metaData": meta }));
+    let to = headers(&home.target);
+    let method = prins::protect_message(&ctx, SUPI, &url, &to, None).unwrap();
+    for (what, sent) in [
+        ("an encryption algorithm", encryption),
+        ("a signature algorithm", signature),
+        ("a signer", signer),
+        ("a context", context),
+        ("a method", as_json(method)),
+        ("a refused target", as_json(message(&marked))),
+        ("altered", altered),
+        ("not a message", unknown),
+        ("not protected", plain),
+    ] {
+        let (_, answer) = a.post(process, sent).await;
+        let answer = answer.to_string();
+        assert!(!answer.contains(SUPI), "{what}: {answer}");
+        assert!(!answer.contains(TOKEN), "{what}: {answer}");
+    }
+    for path in [
+        url.as_str(),
+        "/n32c-handshake/v1/n32f-error",
+        "/n32c-handshake/v1/n32f-terminate",
+        "/n32c-handshake/v1/exchange-capability",
+        "/n32c-handshake/v1/exchange-params",
+    ] {
+        let (status, answer) = a.post(path, json!(SUPI)).await;
+        assert!((400..500).contains(&status), "{path}: {status}");
+        assert!(!answer.to_string().contains(SUPI), "{path}: {answer}");
+    }
+    let unknown = json!({ "n32fContextId": SUPI });
+    let (status, answer) = a.post("/n32c-handshake/v1/n32f-terminate", unknown).await;
+    assert_eq!(status, 404, "{answer}");
+    assert!(!answer.to_string().contains(SUPI), "{answer}");
+    let report = json!({
+        "n32fMessageId": SUPI,
+        "n32fErrorType": "MESSAGE_RECONSTRUCTION_FAILED",
+        "n32fContextId": ctx.peer_context_id,
+        "errorDetailsList": [{ "attribute": url, "msgReconstructFailReason": SUPI }],
+    });
+    let (status, answer) = a.post("/n32c-handshake/v1/n32f-error", report).await;
+    assert_eq!(status, 204, "{answer}");
+
+    // To the peer: an answer with a Location, and errors with a text.
+    let kind = Arc::new(Mutex::new("answer"));
+    let (cert, key) = home.pki.issue(&["localhost", A]);
+    let (_peer, addr) = {
+        let (ctx, kind, marked) = (ctx.clone(), kind.clone(), marked.clone());
+        sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let content = req.http.content.unwrap_or_default();
+                let response = match *kind.lock().unwrap() {
+                    "answer" => {
+                        let msg = serde_json::from_str(&content).unwrap();
+                        let id = prins::unprotect_message(&ctx, &msg).unwrap().message_id;
+                        let headers = header("Location", &marked);
+                        let body = Some(marked.as_bytes());
+                        let msg = prins::protect_response_message(&ctx, &id, 201, &headers, body);
+                        SbiResponse::with_status(200)
+                            .with_json_body(&msg.unwrap())
+                            .unwrap()
+                    }
+                    "refused" => SbiResponse::with_status(403)
+                        .with_json_body(&json!({ "cause": SUPI, "detail": marked }))
+                        .unwrap(),
+                    _ => SbiResponse::with_status(200)
+                        .with_json_body(&json!({ "reformattedData": marked }))
+                        .unwrap(),
+                };
+                async move { response }
+            },
+        )
+        .await
+    };
+    let mut peer = node(A).unwrap();
+    peer.peer_api_root = Some(format!("https://localhost:{}", addr.port()));
+    sepp_self().read().unwrap().node_update(&peer);
+    let (client_cert, client_key) = home.pki.issue(&[HOME]);
+    set_n32_client_tls(Some(N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(home.pki.path("ca.crt")),
+        ..Default::default()
+    }));
+    let (_sbi, nf) = consumer().await;
+    let peer_nf = "https://amf.5gc.mnc001.mcc001.3gppnetwork.org";
+    for (what, target, status) in [
+        ("answer", peer_nf, 201),
+        ("refused", peer_nf, 502),
+        ("not protected", peer_nf, 502),
+        ("no peer", marked.as_str(), 404),
+        ("no target", "", 400),
+    ] {
+        *kind.lock().unwrap() = what;
+        let mut request = SbiRequest::post(url.as_str());
+        request.http.set_content(body.clone());
+        request
+            .http
+            .set_header("3gpp-Sbi-Callback", marked.as_str());
+        if !target.is_empty() {
+            request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
+        }
+        let answer = nf.send_request(request).await.expect("SBI request");
+        let text = answer.http.content.unwrap_or_default();
+        assert_eq!(answer.status, status, "{what}: {text}");
+        if status >= 400 {
+            assert!(!text.contains(SUPI), "{what}: {text}");
+            assert!(!text.contains(TOKEN), "{what}: {text}");
+        }
+    }
+    set_n32_client_tls(None);
+
+    // The lines are there, so that the check is not empty.
+    let seen = all.records();
+    for line in [
+        "PRINS protect: POST",
+        "PRINS unprotect OK: POST",
+        "N32 request: ",
+        "N32-f: refusing target NF",
+        "msg_id=malformed type=",
+        "alg=unknown enc=unknown",
+        "alg [unknown]",
+        "signer has no registered key",
+        "for unknown context [malformed]",
+        "PRINS unprotect OK: unknown",
+        "n32f-terminate of malformed",
+        "SBI forward POST -> peer",
+        "outcome unknown",
+    ] {
+        assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
+    }
+    // The other crates write their own lines, some of them below `info` with
+    // the frames of a connection.
+    for watch in &watches {
+        let own = |r: &String| {
+            r.split(' ')
+                .nth(1)
+                .is_some_and(|t| t.starts_with("nextgcore_seppd"))
+        };
+        let found: Vec<String> = watch.records().into_iter().filter(own).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
 }

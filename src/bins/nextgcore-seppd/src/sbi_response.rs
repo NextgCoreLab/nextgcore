@@ -23,7 +23,7 @@ pub fn send_error_response(stream_id: u64, status: u16, detail: &str) {
         _ => send_bad_request(detail, None),
     };
 
-    log::debug!("Sending error response (stream_id={stream_id}, status={status}): {detail}");
+    log::debug!("Sending error response (stream_id={stream_id}, status={status})");
 
     queue_sbi_response(stream_id, response);
 }
@@ -33,7 +33,10 @@ pub fn send_error_response(stream_id: u64, status: u16, detail: &str) {
 pub fn send_method_not_allowed_response(stream_id: u64, method: &str, resource: &str) {
     let response = send_method_not_allowed(method, resource);
 
-    log::debug!("Sending 405 Method Not Allowed (stream_id={stream_id}): {method} {resource}");
+    log::debug!(
+        "Sending 405 Method Not Allowed (stream_id={stream_id}): {}",
+        crate::prins::logged_method(method)
+    );
 
     queue_sbi_response(stream_id, response);
 }

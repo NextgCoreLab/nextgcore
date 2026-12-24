@@ -5,7 +5,7 @@
 #![allow(unexpected_cfgs)]
 
 use crate::client::SbiClient;
-use crate::error::SbiResult;
+use crate::error::{SbiError, SbiResult};
 use crate::message::SbiRequest;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1106,6 +1106,10 @@ pub async fn patch_nf_status(
     }
 }
 
+/// The least time the NRF is given to answer a heartbeat, connecting included
+/// (#2910); otherwise it is two heartbeat intervals.
+const MIN_HEARTBEAT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Spawn a background tokio task that periodically sends a heartbeat
 /// `PATCH /nnrf-nfm/v1/nf-instances/{nf_instance_id}` to the NRF.
 ///
@@ -1203,6 +1207,9 @@ where
 
         let interval = tokio::time::Duration::from_secs(interval_secs);
         let mut ticker = tokio::time::interval(interval);
+        // #2910: a beat that was not answered takes longer than an interval. The
+        // beats missed meanwhile are not made up for in a burst.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // #434: a daemon that never recorded its profile cannot re-register. Say
         // so once, rather than on every 404 tick.
         let mut warned_no_profile = false;
@@ -1259,7 +1266,16 @@ where
                 }
             };
 
-            match client.send_request(request).await {
+            // #2910: the worker is one loop, so an NRF that is slow to answer must
+            // not cost more than two beats: the NRF suspends an NF it has not
+            // heard from for twice the heart-beat time.
+            let answer = tokio::time::timeout(
+                (interval * 2).max(MIN_HEARTBEAT_ANSWER_TIMEOUT),
+                client.send_request(request),
+            )
+            .await
+            .unwrap_or(Err(SbiError::Timeout));
+            match answer {
                 Ok(resp) if resp.status == 200 || resp.status == 204 => {
                     nextgcore_metrics::nf::nrf_heartbeat(
                         nextgcore_metrics::nf::HeartbeatOutcome::Ok,

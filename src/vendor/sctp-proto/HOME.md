@@ -92,3 +92,34 @@ only the gap blocks of a SACK change, when the TSN wraps around between them.
 
 `src/endpoint/handshake_test.rs` has the tests. Upstream's `test_assoc_handle_init` is replaced
 by `an_accepted_association_has_what_the_cookie_says`.
+
+## Sixth patch: a limit for received data
+
+- An association stores at most twice `max_receive_buffer_size`, counted as the user data plus
+  256 bytes for each chunk (`Held`, `CHUNK_COST`).
+- The window closes at three quarters of that, or when the user data reaches
+  `max_receive_buffer_size`. It is given in user data for chunks of the size received so far. When
+  the application reads, a SACK tells the peer that a closed window is open again.
+- The last quarter is for chunks missing before the highest TSN received. When it is used up, the
+  chunk is dropped if a message can be read. If none can, the highest TSNs are taken back for the
+  lower one (RFC 9260 section 6.2), never the next one in sequence. If there is none to take back
+  for that one, the association ends with an ABORT, "Out of Resource", and
+  `AssociationError::OutOfRoom`.
+- The sender keeps a chunk until the cumulative TSN covers it, and sends it again if a SACK does not
+  report it any more (section 6.2.1 D iv). Upstream dropped the data at the first gap block, and
+  the association stalled. Such a chunk is in flight again and waits for T3 or fast retransmit. What
+  is kept has the same limit as received data. A TSN counts once for the congestion window, the
+  round trip time and the error counter, however often a gap block reports it.
+- T3 that is due stays due until `handle_timeout` runs. A packet handled first does not start it
+  anew.
+- TSNs more than 65,535 after the cumulative one are dropped: a gap block cannot report them. A
+  SACK has as many gap blocks as fit in one packet. `ReceivedTsns` holds a bit for each TSN.
+- DATA without user data ends the association with an ABORT, "No User Data" (section 6.2). DATA on a
+  stream at or above the negotiated number is acknowledged, answered with an ERROR, "Invalid Stream
+  Identifier", once for a packet, and discarded (section 6.5).
+- Stream reset (RFC 6525): one request is outstanding in each direction, and requests are numbered
+  one after the other. "In progress" is no final answer.
+- A FORWARD TSN drops the fragments of ordered and of unordered messages in every stream. Upstream
+  chose by how this side sends on it. A message that can be read because of it is announced.
+
+`src/receive_limit_test.rs` has the tests; one measures what a stored chunk takes.

@@ -48,6 +48,11 @@ fn seed_registered_ue(
         sd: Some(SLICE_SD),
     }];
     ue.amf_ue.uecm_dereg_token = Some(format!("tok-{id}"));
+    ue.amf_ue.uecm_guami = Some(crate::context::UecmGuami {
+        mcc: "001".to_string(),
+        mnc: "01".to_string(),
+        amf_id: "020041".to_string(),
+    });
     // #1518: the callback tokens are part of the stored context.
     ue.amf_ue.sm_context_status_key = Some(format!("smst-{supi}"));
     ue.amf_ue.policy_association.notify_token = Some(format!("amp-{supi}"));
@@ -238,6 +243,7 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.allowed_nssai, b.allowed_nssai);
     assert_eq!(a.ue_ambr, b.ue_ambr);
     assert_eq!(a.uecm_dereg_token, b.uecm_dereg_token);
+    assert_eq!(a.uecm_guami, b.uecm_guami);
     assert_eq!(a.sm_context_status_key, b.sm_context_status_key);
     // #1748: the SDM subscription's token and the kept am-data are stored too.
     assert!(
@@ -1729,6 +1735,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         ue_radio_capability_id_known_to_ue: false,
         assigned_ebis: Vec::new(),
         uecm_dereg_token: Some("tok".to_string()),
+        uecm_guami: None,
         sm_context_status_key: None,
         callback_tokens: false,
         sdm_subscription_id: None,
@@ -2073,6 +2080,10 @@ async fn a_ue_of_a_failed_amf_is_taken_over_by_its_service_request() {
             && ue.amf_ue.uecm_dereg_token.is_some(),
         "the accepted registration's token is the UE's"
     );
+    let guami = ue.amf_ue.uecm_guami.as_ref().expect("kept with the token");
+    assert_eq!(body["guami"]["amfId"], guami.amf_id.as_str());
+    assert_eq!(body["guami"]["plmnId"]["mcc"], guami.mcc.as_str());
+    assert_eq!(body["guami"]["plmnId"]["mnc"], guami.mnc.as_str());
 
     let calls = seen.lock().unwrap().clone();
     let serving = calls

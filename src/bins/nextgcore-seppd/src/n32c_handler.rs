@@ -843,7 +843,7 @@ pub fn handle_exchange_params_request(
     log::info!(
         "[{}] N32-f params exchanged: jwe={jwe} jws={jws} local_ctx={local_context_id} peer_ctx={}",
         node.receiver,
-        req.n32f_context_id
+        crate::prins::logged_id(&req.n32f_context_id)
     );
 
     let local_ipx = local_ipx_provider_sec_info(&local_fqdn);
@@ -938,7 +938,7 @@ pub fn handle_exchange_params_response(
         rsp.selected_jwe_cipher_suite,
         rsp.selected_jws_cipher_suite,
         sent_req.n32f_context_id,
-        rsp.n32f_context_id
+        crate::prins::logged_id(&rsp.n32f_context_id)
     );
 
     Ok(())

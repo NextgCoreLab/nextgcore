@@ -18,7 +18,10 @@
 #   gates         t8-exclusion. UE ID retrieval auth (401/403, no identity), the
 #                 nefd kill switch and bogus mode, the AF's and the UE's bogus mode
 #                 at startup, the UE's runtime `demo set mode=bogus`, and that a UE
-#                 cannot reach the T8 port (while it does reach the FL port).
+#                 cannot reach the T8 port (while it does reach the FL port). Last,
+#                 nefd's checks of a monitoring request (d445a_location): the token
+#                 it presents, whose the subscription is, and what a location
+#                 report says at each accuracy.
 # Revert arms (each holds only when the check it targets FAILS and its
 # preconditions hold; checks.py names both):
 #   no-t8         the AF with --no-t8 (revert-hooks build): chain fails, straggler.
@@ -527,6 +530,111 @@ d445a_gates() {
   "${K[@]}" logs deploy/nef -c nef >"${S}/nef-back.log" 2>&1
   if grep -q 'DEMO MODE ACTIVE.*d445a-fl-t8=t8-exclusion' "${S}/nef-back.log"; then gate PASS "nefd back on: banner again"
   else gate FAIL "nefd did not come back with the demo on"; fi
+  d445a_location "${S}"
+}
+
+# d445a_location S: the monitoring API (TS 29.122 §5.3) for an AF without an entry
+# in nef.af_policy, then with one for the location of fl.nextg's UEs at cell level
+# (nef.cell_location_afs), nextgcore#2636 and #2637. Both for this step only.
+# d445a_gates calls it, whose gate, token, status, nef_with and AF2 it uses. The
+# reports go to the nrf pod's `sink` (nrf-probe.yaml): it prints what nefd sends,
+# and as it never answers, nefd logs the notification as failed.
+d445a_location() {
+  local S="$1" own scoped r at nef_ip sink_ip why
+  # AF2's entry goes into the nef: block the demo's own AF already has.
+  python3 - "${S}/nef-on.yaml" "${AF2}" >"${S}/nef-cell.yaml" <<'PY' || { gate FAIL "no nef.yaml with the AF's entry"; return; }
+import sys, yaml
+config = yaml.safe_load(open(sys.argv[1]))
+nef = config.setdefault('nef', {})
+nef.setdefault('cell_location_afs', []).append(sys.argv[2])
+nef.setdefault('af_policy', []).append({
+    'af': sys.argv[2], 'scs_as_ids': ['d445a-gates'],
+    'events': ['LOCATION_REPORTING'], 'external_id_domains': ['fl.nextg']})
+yaml.safe_dump(config, sys.stdout, sort_keys=False)
+PY
+  nef_address() { "${K[@]}" get pod -l app.kubernetes.io/name=nef --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}'; }
+  nef_ip="$(nef_address)"
+  sink_ip="$("${K[@]}" get pod -l app.kubernetes.io/name=nrf --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}')"
+  own="$(token "${AF2}" AF NEF nnef-eventexposure | access)"
+  scoped="$(token "${AF2}" AF NEF nnef-ueid | access)"
+  [[ -n "${own}" && -n "${scoped}" ]] || { gate FAIL "no NRF tokens for the monitoring API"; return; }
+  monitoring() {   # TOKEN|- METHOD PATH [BODY]: curl -i; the token and the body on stdin
+    { [[ "$1" == - ]] || printf 'header = "Authorization: Bearer %s"\n' "$1"
+      [[ -z "${4:-}" ]] || printf 'header = "Content-Type: application/json"\ndata = "%s"\n' "${4//\"/\\\"}"
+    } | "${K[@]}" exec -i deploy/nrf -c nrf -- curl -s -i --http2-prior-knowledge --max-time 15 -K - -X "$2" "http://${nef_ip}:7777$3" 2>&1
+  }
+  wanted() {   # ACCURACY PATH [MORE]: a subscription to ue001's location
+    printf '{"externalId":"ue001@fl.nextg","monitoringType":"LOCATION_REPORTING","accuracy":"%s","notificationDestination":"http://%s:7482/%s"%s}' \
+      "$1" "${sink_ip}" "$2" "${3:-}"
+  }
+  local subs=/3gpp-monitoring-event/v1/d445a-gates/subscriptions
+  r="$(monitoring garbage.not.ajwt POST "${subs}" "$(wanted CGI_ECGI none)")"
+  if [[ "$(status "${r}")" == 401 ]]; then gate PASS "monitoring request, token that does not verify: 401"
+  else gate FAIL "monitoring request, token that does not verify: $(status "${r}"), want 401"; fi
+  r="$(monitoring "${scoped}" POST "${subs}" "$(wanted CGI_ECGI none)")"
+  if [[ "$(status "${r}")" == 403 ]]; then gate PASS "monitoring request, token for another service: 403"
+  else gate FAIL "monitoring request, token for another service: $(status "${r}"), want 403"; fi
+  # What nef.af_policy does not cover: 403, and the log names the part.
+  uncovered() {   # PART SCSASID BODY WHAT
+    local before after
+    before="$("${K[@]}" logs deploy/nef -c nef 2>/dev/null | grep -c "create refused: $1 not covered by nef.af_policy")"
+    r="$(status "$(monitoring "${own}" POST "/3gpp-monitoring-event/v1/$2/subscriptions" "$3")")"
+    sleep 2
+    after="$("${K[@]}" logs deploy/nef -c nef 2>/dev/null | grep -c "create refused: $1 not covered by nef.af_policy")"
+    if [[ "${r}" == 403 && "${after}" == $((before + 1)) ]]; then gate PASS "monitoring request, $4: 403"
+    else gate FAIL "monitoring request, $4: ${r}, $((after - before)) log lines for $1, want 403 and 1"; fi
+  }
+  local body; body="$(wanted CGI_ECGI none)"
+  uncovered AF d445a-gates "${body}" "an AF without an entry"
+  # The overlay's nefd needs no AMF of its own; a location report comes from there.
+  "${K[@]}" patch deploy/nef --type=json -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--amf-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://amf:7777\"}]" >/dev/null \
+    || gate FAIL "nefd --amf-uri"
+  nef_with "${S}/nef-cell.yaml"
+  "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd with the AF's entry never became ready"
+  sleep 8
+  nef_ip="$(nef_address)"
+  # None of the refused requests may bring a report: the sink listens meanwhile.
+  "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 30 | timeout 30 nc -l -p 7482' >"${S}/report-none.txt" 2>/dev/null &
+  local pid=$!
+  sleep 3
+  uncovered scsAsId d445a-fl-af "${body}" "another AF's scsAsId"
+  uncovered event d445a-gates "${body/LOCATION_REPORTING/LOSS_OF_CONNECTIVITY}" "an event that is not listed"
+  uncovered subscriber d445a-gates "${body/@fl.nextg/@other.nextg}" "a UE outside the listed domain"
+  uncovered subscriber d445a-gates "${body/\"externalId\":\"/\"supi\":\"imsi-999700000000001\",\"externalId\":\"}" "a SUPI next to a listed UE"
+  wait "${pid}"
+  if [[ ! -s "${S}/report-none.txt" ]]; then gate PASS "no report for a refused request"
+  else gate FAIL "a refused request brought a report (report-none.txt)"; fi
+  # One report each: the AMF sends the present location of a new subscription.
+  report() {   # NAME ACCURACY MORE GRANTED HAS LACKS: patterns the report must (not) match
+    local name="$1" granted="$4" pid
+    "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 40 | timeout 40 nc -l -p 7482' >"${S}/report-${name}.txt" 2>/dev/null &
+    pid=$!
+    sleep 3
+    r="$(monitoring "${own}" POST "${subs}" "$(wanted "$2" "${name}" "$3")")"
+    at="$(sed -nE 's/^[Ll]ocation: *([^ ]*)$/\1/p' <<<"${r//$'\r'/}" | sed -E 's#^https?://[^/]*##')"
+    wait "${pid}"
+    why=""
+    [[ "$(status "${r}")" == 201 && -n "${at}" ]] || why+=" status $(status "${r}");"
+    grep -qE "${granted}" <<<"${r}" || why+=" the 201 lacks ${granted};"
+    grep -aq '"monitoringEventReports"' "${S}/report-${name}.txt" || why+=" no report;"
+    for has in $5; do grep -aq "\"${has}\"" "${S}/report-${name}.txt" || why+=" the report has no ${has};"; done
+    for has in $6; do ! grep -aq "\"${has}\"" "${S}/report-${name}.txt" || why+=" the report has ${has};"; done
+    if [[ -z "${why}" ]]; then gate PASS "location report, ${name}: has $5, not $6"
+    else gate FAIL "location report, ${name}:${why}"; fi
+  }
+  local has
+  report cell CGI_ECGI '' '"accuracy": ?"CGI_ECGI"' 'cellId trackingAreaId' 'nrLocation userLocation'
+  local first="${at}"
+  report cell-ennb1 CGI_ECGI ',"supportedFeatures":"40000000"' '"supportedFeatures": ?"40000000"' 'userLocation nrLocation' 'cellId'
+  [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
+  report ta TA_RA '' '"accuracy": ?"TA_RA"' 'trackingAreaId' 'cellId nrCellId nrLocation'
+  [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
+  # The subscription is the token's: nobody else's to delete.
+  r="$(status "$(monitoring - DELETE "${first:-/none}")") $(status "$(monitoring "${own}" DELETE "${first:-/none}")")"
+  if [[ "${r}" == "404 204" ]]; then gate PASS "DELETE of the subscription: 404 without its AF's token, 204 with it"
+  else gate FAIL "DELETE of the subscription without and with its AF's token: ${r}, want 404 204"; fi
+  nef_with "${S}/nef-on.yaml"
+  "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd did not come back on"
 }
 
 # nef_t8_probe: 10 cycles on ue3. Each: ue3 is a member with a T8 subscription

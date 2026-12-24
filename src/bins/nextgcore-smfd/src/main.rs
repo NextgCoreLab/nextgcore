@@ -36286,15 +36286,23 @@ mod tests {
         }
     }
 
+    /// The body of the next UpdateNotify pcfd sends for the AF rules of `sess`, which
+    /// this SMF then answers 2xx.
+    fn pcfd_af_notify_2854(sess: &mut nextgcore_pcfd::context::PcfSess) -> serde_json::Value {
+        let prepared = nextgcore_pcfd::sm_notify::prepare_af_rules(sess);
+        nextgcore_pcfd::sm_notify::confirm(sess, &prepared);
+        prepared.body
+    }
+
     /// #2313 through the real SBI router and a stub UPF, every decision built by
     /// pcfd's own builders (a dev-dependency), so the producer's shapes are the ones
     /// merged: the create's default rule (`build_sm_policy_decision`), two AF rules
-    /// (`media_components_to_pcc`, `build_af_sm_policy_notification`), pcfd's
+    /// (`media_components_to_pcc`, `sm_notify::prepare_af_rules`), pcfd's
     /// re-evaluation notify restating only the subscription rules, a modified AF
-    /// rule, and the removal of one (`build_af_removal_notification`). After each,
-    /// the binding holds the rule set TS 29.512 §4.2.6.1 gives, and the N4 message
-    /// the notify sends is decoded: the Session-AMBR QER update, and no PDR (PCC
-    /// rules are enforced on N4 by #2315, behind its knob).
+    /// rule, and the removal of one, in one decision with the AF rule that stays.
+    /// After each, the binding holds the rule set TS 29.512 §4.2.6.1 gives, and the N4
+    /// message the notify sends is decoded: the Session-AMBR QER update, and no PDR
+    /// (PCC rules are enforced on N4 by #2315, behind its knob).
     ///
     /// REVERT-VERIFIED: with `enforced_policy_decision` holding no PCC rule again,
     /// step 1 forgets the create's default rule, which the AF notify omits; with
@@ -36303,10 +36311,7 @@ mod tests {
     /// holds no rule at all.
     #[tokio::test]
     async fn the_pcc_rules_of_a_session_follow_pcfd_s_decisions_2313() {
-        use nextgcore_pcfd::npcf_handler::{
-            build_af_removal_notification, build_af_sm_policy_notification,
-            media_components_to_pcc, AscReqData,
-        };
+        use nextgcore_pcfd::npcf_handler::{media_components_to_pcc, AscReqData};
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
@@ -36384,7 +36389,7 @@ mod tests {
             pcf_sess.af_pcc_rules[0].pcc_rule_id.clone(),
             pcf_sess.af_pcc_rules[1].pcc_rule_id.clone(),
         );
-        notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         // pcfd's default rule references its default QosData, whose MBR is the
         // Session-AMBR (`build_sm_policy_decision`).
         assert_eq!(
@@ -36421,7 +36426,7 @@ mod tests {
         // 3. The AF lowers component 1 to 5 Mbps; pcfd restates both AF rules.
         asc.med_components[0] = af_component_2313(1, "10.45.0.1", "5 Mbps");
         pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
-        notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(
             held_pcc_rules_2313(&sm_context_ref),
             vec![
@@ -36433,8 +36438,9 @@ mod tests {
         );
 
         // 4. The AF drops component 2: pcfd's removal notification nulls its rule.
-        let removed = vec![pcf_sess.af_pcc_rules.remove(1)];
-        notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+        let removed = pcf_sess.af_pcc_rules.remove(1);
+        pcf_sess.sm_removals.add_rule(&removed);
+        notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(
             held_pcc_rules_2313(&sm_context_ref),
             vec![
@@ -37023,18 +37029,18 @@ mod tests {
     }
 
     /// #2315, the second slice, through the real SBI router and N4 listener against
-    /// a stub UPF, every decision pcfd's own (`build_af_sm_policy_notification`,
-    /// `build_af_removal_notification`, `build_sm_policy_decision`): with the knob
-    /// on, each UpdateNotify that changes the rules the UPF enforces sends, after the
-    /// Session-AMBR's, one Session Modification with the change, and the binding
-    /// holds what the UPF accepted.
+    /// a stub UPF, every decision pcfd's own (`sm_notify::prepare_af_rules`,
+    /// `build_sm_policy_decision`): with the knob on, each UpdateNotify that
+    /// changes the rules the UPF enforces sends, after the Session-AMBR's, one Session
+    /// Modification with the change, and the binding holds what the UPF accepted.
     /// 1. An AF installs two media components: a QER (its MBR) and a DL PDR (its
     ///    flow, at its precedence) each.
     /// 2. pcfd's re-evaluation restates its default rule with a new AMBR: the AF
     ///    rules do not change, and no second modification is sent.
     /// 3. Component 1 lowers its MBR: an Update QER, its PDR kept.
     /// 4. Component 2 changes its flow: its PDR replaced under a new ID, its QER kept.
-    /// 5. pcfd removes component 1: its PDR and QER removed.
+    /// 5. pcfd removes component 1 and restates component 2 in the same decision: the
+    ///    PDR and QER of the first removed, nothing sent for the second.
     /// 6. A new component 3 takes the IDs the removal freed.
     ///
     /// The authorized default ARP is the binding's: pcfd's AF notifications carry no
@@ -37044,10 +37050,7 @@ mod tests {
     #[tokio::test]
     async fn pcfd_s_af_notifies_change_the_rules_the_upf_enforces_2315() {
         use n4_build::pfcp_ie;
-        use nextgcore_pcfd::npcf_handler::{
-            build_af_removal_notification, build_af_sm_policy_notification,
-            media_components_to_pcc, AscReqData,
-        };
+        use nextgcore_pcfd::npcf_handler::{media_components_to_pcc, AscReqData};
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
@@ -37093,7 +37096,7 @@ mod tests {
             pcf_sess.af_pcc_rules[0].pcc_rule_id.clone(),
             pcf_sess.af_pcc_rules[1].pcc_rule_id.clone(),
         );
-        let bodies = notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        let bodies = notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(bodies.len(), 2, "the Session-AMBR's, then the rules'");
         assert_eq!(
             created_qers_2315(&bodies[1]),
@@ -37160,7 +37163,7 @@ mod tests {
         // 3. Component 1 at 5 Mbps: an Update QER, nothing else.
         asc.med_components[0] = af_component_2313(1, "10.45.0.1", "5 Mbps");
         pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
-        let bodies = notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        let bodies = notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(
             qers_2315(&bodies[1], pfcp_ie::UPDATE_QER),
@@ -37173,7 +37176,7 @@ mod tests {
         // 4. Component 2 from 10.45.0.3: a new PDR for the old, the same QER.
         asc.med_components[1] = af_component_2313(2, "10.45.0.3", "20 Mbps");
         pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
-        let bodies = notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        let bodies = notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(
             removed_ids_2315(&bodies[1], pfcp_ie::REMOVE_PDR),
@@ -37188,9 +37191,13 @@ mod tests {
         assert!(removed_ids_2315(&bodies[1], pfcp_ie::REMOVE_QER).is_empty());
 
         // 5. pcfd removes component 1: its PDR and QER go.
-        let removed = vec![pcf_sess.af_pcc_rules.remove(0)];
+        let removed = pcf_sess.af_pcc_rules.remove(0);
+        pcf_sess.sm_removals.add_rule(&removed);
         asc.med_components.remove(0);
-        let bodies = notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+        let removal = pcfd_af_notify_2854(&mut pcf_sess);
+        let rules = removal["smPolicyDecision"]["pccRules"].as_object().unwrap();
+        assert!(rules[&a].is_null() && rules[&b].is_object(), "{removal}");
+        let bodies = notify(removal).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(
             removed_ids_2315(&bodies[1], pfcp_ie::REMOVE_PDR),
@@ -37201,6 +37208,7 @@ mod tests {
             vec![0x200]
         );
         assert!(n4_build::create_pdr_precedences(&bodies[1]).is_empty());
+        assert!(qers_2315(&bodies[1], pfcp_ie::UPDATE_QER).is_empty());
         assert_eq!(
             held(&reference),
             vec![rule(&b, 102, "10.45.0.3", 0x202, 0x201, 20_000_000)]
@@ -37211,7 +37219,7 @@ mod tests {
             .push(af_component_2313(3, "10.45.0.4", "30 Mbps"));
         pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
         let c = pcf_sess.af_pcc_rules[1].pcc_rule_id.clone();
-        let bodies = notify(build_af_sm_policy_notification(&pcf_sess)).await;
+        let bodies = notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(
             created_qers_2315(&bodies[1]),
@@ -37972,10 +37980,7 @@ mod tests {
     /// them, the removal is not in the next modification.
     #[tokio::test]
     async fn a_timed_out_rules_modification_s_creations_are_removed_with_the_next_2315() {
-        use nextgcore_pcfd::npcf_handler::{
-            build_af_removal_notification, build_af_sm_policy_notification,
-            media_components_to_pcc, AscReqData,
-        };
+        use nextgcore_pcfd::npcf_handler::{media_components_to_pcc, AscReqData};
         use pfcp_path::pfcp_message_type as t;
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
@@ -38048,10 +38053,7 @@ mod tests {
         let binding = || lookup_policy_binding(&reference).expect("binding");
 
         // 1. The AF rule's modification times out: reported, and its IDs unconfirmed.
-        assert_eq!(
-            notify(build_af_sm_policy_notification(&pcf_sess)).await,
-            200
-        );
+        assert_eq!(notify(pcfd_af_notify_2854(&mut pcf_sess)).await, 200);
         assert!(binding().pcc_sdf.is_empty(), "not known to be installed");
         assert_eq!(
             binding().pcc_sdf_unconfirmed,
@@ -38066,8 +38068,9 @@ mod tests {
         //    removes them.
         client.set_assoc_state_for_test(true, None, None).await;
         seen.lock().unwrap().clear();
-        let removal = build_af_removal_notification(&pcf_sess, &pcf_sess.af_pcc_rules, None);
-        assert_eq!(notify(removal).await, 204);
+        let removed = pcf_sess.af_pcc_rules.remove(0);
+        pcf_sess.sm_removals.add_rule(&removed);
+        assert_eq!(notify(pcfd_af_notify_2854(&mut pcf_sess)).await, 204);
         let bodies = seen.lock().unwrap().clone();
         assert!(
             bodies.iter().any(|b| {

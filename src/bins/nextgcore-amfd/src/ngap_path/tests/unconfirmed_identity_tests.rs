@@ -39,14 +39,14 @@ impl Drop for UdmEnv {
 
 /// The AMF under test and its peers. Fields drop in this order: the endpoints before the
 /// locks that cover them.
-struct Rig {
-    server: NgapServer,
+pub(super) struct Rig {
+    pub(super) server: NgapServer,
     nf_port: u16,
     /// `METHOD URI` of each request to the UDM, SMF and PCF.
-    seen: Arc<std::sync::Mutex<Vec<String>>>,
-    nsacf_port: u16,
+    pub(super) seen: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(super) nsacf_port: u16,
     /// (updateFlag, SST) of each request to the NSACF.
-    counted: Arc<std::sync::Mutex<Vec<(String, u8)>>>,
+    pub(super) counted: Arc<std::sync::Mutex<Vec<(String, u8)>>>,
     _peers: [nextgcore_sbi::server::SbiServer; 3],
     _udm: UdmEnv,
     _pcf: PcfEnv,
@@ -85,7 +85,7 @@ fn sm_ref(id: u64) -> String {
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
         let ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         let nsac = crate::nsac::NSAC_TEST_LOCK.lock().await;
@@ -94,10 +94,10 @@ impl Rig {
         let guamis = super::serve_only_local_guami();
         let (nf, nf_port, seen) = super::recording_nf().await;
         let smf = super::SmfEnvGuard::acquire(nf_port).await;
-        let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
-        let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (ausf, ausf_port) = authenticating_ausf().await;
         let ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+        let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+        let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (nsacf, nsacf_port, counted) =
             crate::nsac::tests::nsacf(&[], Arc::new(AtomicU16::new(204))).await;
         Self {
@@ -227,7 +227,7 @@ impl Rig {
         )
     }
 
-    fn sent(&mut self) -> Vec<Sent> {
+    pub(super) fn sent(&mut self) -> Vec<Sent> {
         take_sent_ngap(&mut self.server)
             .iter()
             .map(|(_, pdu)| decode_sent(pdu))
@@ -249,7 +249,7 @@ impl Rig {
     }
 
     /// A new connection sends `nas` in an INITIAL UE MESSAGE on `assoc`; its UE id.
-    async fn connect(&mut self, assoc: u64, n: u32, nas: Vec<u8>) -> (u64, u32) {
+    pub(super) async fn connect(&mut self, assoc: u64, n: u32, nas: Vec<u8>) -> (u64, u32) {
         let (id, ran) = (27_500_000 + u64::from(n), 2_750_000 + n);
         self.sent();
         self.server.forced_amf_ue_ngap_id = Some(id);
@@ -296,7 +296,7 @@ impl Rig {
         (id, ran)
     }
 
-    async fn uplink(&mut self, id: u64, ran: u32, nas: &[u8]) {
+    pub(super) async fn uplink(&mut self, id: u64, ran: u32, nas: &[u8]) {
         self.server
             .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, nas))
             .await
@@ -388,7 +388,7 @@ impl Rig {
 }
 
 /// A plain initial REGISTRATION REQUEST naming the 5G-GUTI with `tmsi`.
-fn naming(tmsi: u32) -> Vec<u8> {
+pub(super) fn naming(tmsi: u32) -> Vec<u8> {
     let mut nas = registration_request_with_guti(
         &super::guti_from(&super::local_guami(), tmsi),
         crate::gmm_build::registration_type::INITIAL,
@@ -399,7 +399,7 @@ fn naming(tmsi: u32) -> Vec<u8> {
 }
 
 /// A plain initial REGISTRATION REQUEST with the SUCI of subscriber `n` (< 100).
-fn as_itself(n: u8) -> Vec<u8> {
+pub(super) fn as_itself(n: u8) -> Vec<u8> {
     super::plain_5gmm_gate_tests::registration_request(n)
 }
 
@@ -417,7 +417,7 @@ fn deregistration_request() -> Vec<u8> {
 }
 
 /// A port nothing listens on: bound and dropped.
-fn dead_port() -> u16 {
+pub(super) fn dead_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .expect("port")
@@ -695,7 +695,7 @@ async fn a_lost_association_ends_only_the_claimant() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ue_context_release_leaves_a_record_that_names_nobody() {
+async fn a_ue_context_release_ends_only_the_claimant() {
     let mut rig = Rig::new().await;
     let mut owner = rig.owner(12).await;
     let (id, ran) = rig.claim(&owner).await;
@@ -721,16 +721,9 @@ async fn a_ue_context_release_leaves_a_record_that_names_nobody() {
         .handle_ue_context_release_complete(ASSOC, &complete)
         .await
         .expect("handled");
-    assert!(
-        rig.sent().contains(&Sent::Other(Some(41))),
-        "UE CONTEXT RELEASE COMMAND"
-    );
-    // The AMF keeps the record of a registration that had not completed; it names nobody.
-    let s = rig.server.ue_auth_state.get(id).expect("kept");
-    assert!(s.claimed_identity.is_none() && s.amf_ue.supi.is_none());
-    assert!(!s.amf_ue.security_context_available);
+    rig.assert_claimant_gone(id, true);
     rig.assert_untouched(&mut owner).await;
-    rig.finish(&owner, &[id]);
+    rig.finish(&owner, &[]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

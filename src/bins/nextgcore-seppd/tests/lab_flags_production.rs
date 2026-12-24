@@ -111,3 +111,27 @@ fn seppd_refuses_to_start_with_one_plmn_for_two_peers() {
         );
     }
 }
+
+/// A CA for a peer that is not configured, or that cannot be read, is not
+/// skipped: that peer would be verified against the common CA.
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_ca() {
+    for (ca, wanted) in [
+        (
+            "--peer-ca=sepp.b.example=/nonexistent/b.crt",
+            "[sepp.b.example]",
+        ),
+        (
+            "--peer-ca=sepp.a.example=/nonexistent/a.crt",
+            "/nonexistent/a.crt",
+        ),
+    ] {
+        for profile in ["production", "dev"] {
+            let flags = ["--peer-plmn=sepp.a.example=001:01", ca];
+            let (ok, stderr) =
+                run(&flags, profile).unwrap_or_else(|| panic!("{profile} {ca}: seppd started"));
+            assert!(!ok, "{profile} {ca}: a non-zero exit");
+            assert!(stderr.contains(wanted), "{profile} {ca}: {stderr}");
+        }
+    }
+}

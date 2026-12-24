@@ -90,6 +90,29 @@ Common sub-blocks seen in the Docker configs:
 
 Precedence, where both exist: **environment variable > YAML > compiled-in default.**
 
+### SBI time-outs and connection limits
+
+Read by the SBI library, so they work in every NF. A value that is not a whole number, or 0 where
+the table does not give it a meaning, is logged and the default is used.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NEXTGCORE_SBI_HANDSHAKE_TIMEOUT_SECS` | `10` | Time a peer has for the TLS handshake, and after it for the HTTP/2 preface; then the connection is dropped |
+| `NEXTGCORE_SBI_REQUEST_BODY_TIMEOUT_SECS` | `30` | Time a peer has to send a whole request body (at most 1 MiB); then the request is answered 408. The time the NF then takes to handle the request does not count |
+| `NEXTGCORE_SBI_PING_INTERVAL_SECS` | `60` | A peer that has been silent this long is sent a PING. Less than 60 becomes 60: TS 29.500 §5.2.6 allows no more than one every 60 s |
+| `NEXTGCORE_SBI_PING_TIMEOUT_SECS` | `20` | Time the peer has to answer that PING; then the connection is dropped |
+| `NEXTGCORE_SBI_IDLE_TIMEOUT_SECS` | `600` | A connection without a request for this long is closed with a GOAWAY; `0`: never |
+| `NEXTGCORE_SBI_MAX_CONNECTIONS` | `4096` | Most connections one listener holds. All listeners of the process together hold no more than half of the file descriptors that were free when the first one started (Linux) |
+| `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER` | half of the limit in force | Most connections one listener holds from one IP address, so that one peer cannot take them all. An SCP, a service mesh or a NAT brings many NFs from one address: raise it there if `nextgcore_sbi_connections_refused_total{reason="peer"}` grows. `0` means the default |
+| `NEXTGCORE_SBI_KEY_MAX_AGE_SECS` | `3600` | How old the NRF's token keys may get **while the NRF cannot be reached**; normally they are fetched again every 5 minutes, and a fetch that succeeds replaces them at once. The cost: a key the NRF withdraws while an NF cannot reach it is accepted by that NF until this age. `0` is the strict setting: no key is ever used past those 5 minutes, so an NRF outage of 5 minutes stops every NF that checks tokens. It does not mean "no limit" |
+
+A connection over a limit is closed at once, before any byte of it is read: the peer sees a closed
+connection, not one that hangs. It is counted, and logged at most once a minute. A `tcpSocket` probe,
+which the shipped manifests use, still succeeds then, because the system completes the TCP connection
+before the NF closes it.
+That also means that such a probe does not show whether the NF still serves: set an alarm on
+`nextgcore_sbi_connections_refused_total`.
+
 ### Durable state snapshots
 
 Ten NFs can persist their long-lived runtime state as a full-store JSON snapshot,

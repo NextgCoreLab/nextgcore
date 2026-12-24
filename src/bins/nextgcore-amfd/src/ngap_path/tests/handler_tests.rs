@@ -3882,7 +3882,11 @@ fn error_indication_causes(sent: Vec<(u64, Vec<u8>)>) -> Vec<Option<u8>> {
 }
 
 fn plain_initial_registration(amf_ue_ngap_id: u64, ran: u32) -> Vec<u8> {
-    uplink_nas_transport(amf_ue_ngap_id, ran, &super::sample_registration_request())
+    uplink_nas_transport(
+        amf_ue_ngap_id,
+        ran,
+        &super::registration_awaiting_identity(),
+    )
 }
 
 /// #758: a gNB names an AMF UE NGAP ID this AMF never allocated, with a plain
@@ -6713,13 +6717,7 @@ async fn the_establishment_cause_marks_a_high_priority_access_ue() {
         let ran_ue_ngap_id = 1_222_100 + n as u32;
         let pdu = crate::gnb_pdus::initial_ue_message(&crate::ngap_types::InitialUeMessage {
             ran_ue_ngap_id,
-            nas_pdu: vec![
-                0x7E,
-                security_header::PLAIN_NAS_MESSAGE,
-                message_type::REGISTRATION_REQUEST,
-                0x09,
-                0x00,
-            ],
+            nas_pdu: super::registration_awaiting_identity(),
             user_location_info: super::test_user_location(1, 0x10),
             rrc_establishment_cause: cause,
             ue_context_request: Some(true),

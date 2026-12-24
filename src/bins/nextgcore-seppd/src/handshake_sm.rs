@@ -196,11 +196,7 @@ impl HandshakeSmContext {
         };
 
         if service_name != "n32c-handshake" {
-            log::error!(
-                "[node_id={}] Invalid API name [{}]",
-                self.node_id,
-                service_name
-            );
+            log::error!("[node_id={}] Invalid API name", self.node_id);
             return;
         }
 
@@ -258,11 +254,7 @@ impl HandshakeSmContext {
                 }
             },
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
@@ -286,11 +278,7 @@ impl HandshakeSmContext {
         };
 
         if service_name != "n32c-handshake" {
-            log::error!(
-                "[node_id={}] Invalid API name [{}]",
-                self.node_id,
-                service_name
-            );
+            log::error!("[node_id={}] Invalid API name", self.node_id);
             return;
         }
 
@@ -349,11 +337,7 @@ impl HandshakeSmContext {
                 }
             },
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
@@ -468,11 +452,7 @@ impl HandshakeSmContext {
                 }
             },
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
@@ -514,11 +494,7 @@ impl HandshakeSmContext {
                 }
             }
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
@@ -623,11 +599,7 @@ impl HandshakeSmContext {
                 }
             },
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
@@ -666,11 +638,7 @@ impl HandshakeSmContext {
                 }
             }
             _ => {
-                log::error!(
-                    "[node_id={}] Invalid resource name [{:?}]",
-                    self.node_id,
-                    resource
-                );
+                log::error!("[node_id={}] Invalid resource name", self.node_id);
             }
         }
     }
