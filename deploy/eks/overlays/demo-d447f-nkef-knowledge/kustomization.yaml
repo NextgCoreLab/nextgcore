@@ -1,0 +1,42 @@
+# Demo d447f-nkef-knowledge (nextgsim#491): NKEF tells what changed, what was,
+# and where a UE is handed over, from sources a consumer picks within a token
+# budget.
+#
+# D447A's NKEF (../demo-d447a-nkef-live) on two gNBs, with D441C's topology
+# (../demo-d441c-amf-mobility): the UE walks from gnb-west (x 0) to gnb-east
+# (x 120) and is handed over over N2. ClusterIP only; NKEF opens no listener.
+#
+#   sim-configs.yaml   gnb-west's and the UE's config; the walk is PARKED, so
+#                      the base e2e runs beside gnb-west; scenario.sh unparks it
+#   gnb-east.yaml      the second gNB
+#   gnb-nrf-ca.yaml    the CA certificate, for both gNBs
+#   toggles.yaml       the demo key on both gNBs, with d447a-nkef-live=on
+#   bsf-no-egress.yaml applied by scenario.sh, mid-run
+#   scenario.sh        the acceptance run; the verdict is nextgsim's
+#                      scripts/demo/d447f_score.py, run layout d447f-run/1
+#   test-scenario.sh   its self-test (CI)
+#
+# Modes (DEMO_MODE): on, legacy (D447A alone, as before this demo), and off (no
+# demo anywhere). DEMO_VARIANT=revert-budget, revert-history or
+# revert-release-gate, with mode on: the gNB image carries nextgsim's
+# scripts/demo/reverts/447f-<name>.patch, and the run passes only if the scorer
+# fails the check made for it.
+#
+# Images: the gNB built from nextgsim with `--features 6g,nkef-sba` and nr-cli
+# (SIM_IMAGE_TAG); it fails start-up on the demo block otherwise. The UE image
+# needs ping and iproute2. No core NF has a feature for this demo.
+#
+# There is no compose stack and no nightly job for this demo.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - toggles.yaml
+  - gnb-east.yaml
+patches:
+  - path: sim-configs.yaml
+  - path: gnb-nrf-ca.yaml
+    target:
+      kind: Deployment
+      name: ^(gnb|gnb-east)$

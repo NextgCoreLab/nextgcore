@@ -773,6 +773,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
   never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
   a cluster.
+- **An overlay for nextgsim's NKEF knowledge demo** (NextgCoreLab/nextgsim#491).
+  `deploy/eks/overlays/demo-d447f-nkef-knowledge/` runs two gNBs with NKEF and a UE that walks from
+  one to the other, and leaves a run which nextgsim's `scripts/demo/d447f_score.py` judges. Not yet
+  run on a cluster.
 - **D447A's scenario deletes the NetworkPolicy it applies** (#2632). It cut the BSF's egress and
   left the policy behind, so in an OpenShift project, which outlives the run, every later deploy had
   a BSF without egress. The policy now goes on every exit; a run fails if it cannot be deleted, or if
