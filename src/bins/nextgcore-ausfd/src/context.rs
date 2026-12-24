@@ -271,9 +271,8 @@ impl AusfUe {
     pub fn request_dcs_credentials(&self) -> bool {
         if let Some(ref nid) = self.snpn_nid {
             log::info!(
-                "[AUSF SNPN] Requesting DCS credentials for onboarding: nid={} suci={}",
-                nid,
-                self.suci
+                "[{}] [AUSF SNPN] Requesting DCS credentials for onboarding: nid={nid}",
+                self.ctx_id
             );
             // In production, this would send Nudm_SDM_Get to DCS
             return true;
@@ -1113,7 +1112,7 @@ impl AusfContext {
     /// does this for an authentication; this seeds one without.
     pub fn anchor_refresh(&self, supi: &str, kausf: &[u8; 32]) {
         let Ok(mut store) = self.anchors.write() else {
-            log::error!("[{supi}] anchor_refresh: anchor store lock poisoned");
+            log::error!("anchor_refresh: anchor store lock poisoned");
             return;
         };
         store.store(supi, kausf, None, self.limits.max_kausf);
@@ -1191,7 +1190,7 @@ impl AusfContext {
     /// read path. 0x0000 is rejected (§6.14.2.3/§6.15.2.2).
     pub fn anchor_force_counters(&self, supi: &str, counter_sor: u16, counter_upu: u16) -> bool {
         if counter_sor == 0 || counter_upu == 0 {
-            log::error!("[{supi}] anchor_force_counters: 0x0000 is forbidden");
+            log::error!("anchor_force_counters: 0x0000 is forbidden");
             return false;
         }
         match self.anchors.write() {

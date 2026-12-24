@@ -208,7 +208,8 @@ pub fn encode_upu_data_list(upu_data_list: &[serde_json::Value]) -> Result<Vec<u
 /// `POST /nausf-upuprotection/v1/{supi}/ue-upu` — Nausf_UPUProtection Protect
 /// (TS 29.509, TS 33.501 §14.1.4).
 pub fn handle_upu_protect(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Nausf_UPUProtection Protect: supi={supi}");
+    log::info!("Nausf_UPUProtection Protect");
+    log::debug!("Nausf_UPUProtection Protect: supi={supi}");
 
     let Some(body) = request.http.content.as_deref() else {
         return problem(400, "MANDATORY_IE_MISSING", "Missing UpuInfo request body");

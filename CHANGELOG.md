@@ -479,6 +479,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **ausfd's Debug output of the EAP-AKA' keys holds none of them** (#2655), MSK and EMSK included.
 - **ausfd and nextgcore-crypt compare received MACs and RES in constant time** (#2654): AT_MAC, RES,
   RES*, the MAC tags of ECIES Profile A and B, and AES-CMAC, all with `nextgcore_crypt::ct::ct_eq`.
+- **ausfd logs no SUPI or SUCI at info level and above** (#2656). Lines name an authentication by its
+  `authCtxId`; the identity is in debug lines.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

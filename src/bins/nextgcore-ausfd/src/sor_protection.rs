@@ -301,7 +301,8 @@ fn resolve_sor_mac_inputs(
 /// `POST /nausf-sorprotection/v1/{supi}/ue-sor` — Nausf_SoRProtection Protect
 /// (TS 29.509, TS 33.501 §14.1.3).
 pub fn handle_sor_protect(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Nausf_SoRProtection Protect: supi={supi}");
+    log::info!("Nausf_SoRProtection Protect");
+    log::debug!("Nausf_SoRProtection Protect: supi={supi}");
 
     let Some(body) = request.http.content.as_deref() else {
         return problem(400, "MANDATORY_IE_MISSING", "Missing SorInfo request body");

@@ -664,7 +664,8 @@ pub async fn handle_ue_authentication_deregister(request: &SbiRequest) -> SbiRes
         }
     };
 
-    log::info!("[{supi}] UE Authentication Deregister");
+    log::info!("UE Authentication Deregister");
+    log::debug!("Deregister: supi={supi}");
 
     let ctx = ausf_self();
 
@@ -688,7 +689,7 @@ pub async fn handle_ue_authentication_deregister(request: &SbiRequest) -> SbiRes
         .unwrap_or((0, false));
 
     if contexts_removed == 0 && !anchor_removed {
-        log::info!("[{supi}] Deregister: no security context or anchor held → 404");
+        log::info!("Deregister: no security context or anchor held → 404");
         return send_not_found(
             "No security context for the requested SUPI",
             Some("CONTEXT_NOT_FOUND"),
@@ -696,7 +697,7 @@ pub async fn handle_ue_authentication_deregister(request: &SbiRequest) -> SbiRes
     }
 
     log::info!(
-        "[{supi}] Security context cleared and zeroized (auth contexts: {contexts_removed}, \
+        "Deregister: security context cleared and zeroized (auth contexts: {contexts_removed}, \
          SoR/UPU anchor: {anchor_removed})"
     );
     SbiResponse::with_status(204)
@@ -783,8 +784,6 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         return refused;
     }
 
-    log::info!("UE Authentication: SUPI/SUCI={supi_or_suci}, SNN={serving_network_name}");
-
     let resync_info = auth_info.get("resynchronizationInfo").and_then(|ri| {
         let rand = ri.get("rand")?.as_str()?.to_string();
         let auts = ri.get("auts")?.as_str()?.to_string();
@@ -807,6 +806,13 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     let mut ausf_ue = crate::AusfUe::new(supi_or_suci);
     ausf_ue.serving_network_name = Some(serving_network_name.to_string());
     ausf_ue.owner = owner;
+    // #2656: log lines name an authentication by its authCtxId. The subscriber
+    // is in debug lines only.
+    log::info!(
+        "[{}] UE Authentication: SNN={serving_network_name}",
+        ausf_ue.ctx_id
+    );
+    log::debug!("[{}] SUPI/SUCI={supi_or_suci}", ausf_ue.ctx_id);
 
     // Try to get auth vector from UDM via SBI client
     let udm_response =
@@ -917,7 +923,10 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
         Err(e) => {
-            log::error!("Failed to get auth vector from UDM: {e}");
+            log::error!(
+                "[{}] Failed to get auth vector from UDM: {e}",
+                ausf_ue.ctx_id
+            );
             SbiResponse::with_status(503)
                 .with_json_body(&serde_json::json!({
                     "status": 503,
@@ -1414,7 +1423,7 @@ pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest)
 
     let matches = if let Some(res_star_hex) = res_star_hex_opt {
         // RES* is authentication material: never logged.
-        log::info!("[{}] 5G-AKA Confirmation received", ausf_ue.suci);
+        log::info!("[{}] 5G-AKA Confirmation received", ausf_ue.ctx_id);
 
         if ausf_ue.supi.is_none() {
             return send_bad_request("No SUPI available for UE", Some("MISSING_SUPI"));
@@ -1438,7 +1447,7 @@ pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest)
         // ausfd-03: null/absent resStar → 200 AUTHENTICATION_FAILURE
         log::warn!(
             "[{}] 5G-AKA: resStar null/absent → AUTHENTICATION_FAILURE",
-            ausf_ue.suci
+            ausf_ue.ctx_id
         );
         false
     };
@@ -1462,9 +1471,9 @@ pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest)
     let auth_success = ausf_ue.auth_result == crate::AuthResult::AuthenticationSuccess;
     if finished.first {
         if auth_success {
-            log::info!("[{}] 5G-AKA authentication succeeded", ausf_ue.suci);
+            log::info!("[{}] 5G-AKA authentication succeeded", ausf_ue.ctx_id);
         } else {
-            log::warn!("[{}] 5G-AKA authentication failed", ausf_ue.suci);
+            log::warn!("[{}] 5G-AKA authentication failed", ausf_ue.ctx_id);
         }
         report_auth_result(&ausf_ue, "5G_AKA");
     }
@@ -1603,14 +1612,17 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                     KdfNegotiation::BiddingDown | KdfNegotiation::Unsupported(_) => {
                         log::warn!(
                             "[{}] EAP-AKA' rejected: KDF/bidding negotiation failure",
-                            ausf_ue.suci
+                            ausf_ue.ctx_id
                         );
                         ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
                         ausf_ue.eap_session = Some(session);
                         return end_eap_session(&ausf_ue, eap_id);
                     }
                     KdfNegotiation::Renegotiate(kdf) => {
-                        log::info!("[{}] EAP-AKA' renegotiating AT_KDF -> {kdf}", ausf_ue.suci);
+                        log::info!(
+                            "[{}] EAP-AKA' renegotiating AT_KDF -> {kdf}",
+                            ausf_ue.ctx_id
+                        );
                         session.offered_kdf = kdf;
                         session.kdf_renegotiated = true;
                         session.identifier = session.identifier.wrapping_add(1);
@@ -1647,12 +1659,12 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationSuccess;
                 ausf_ue.kausf = session.kausf;
                 ausf_ue.calculate_kseaf();
-                log::info!("[{}] EAP-AKA' authentication succeeded", ausf_ue.suci);
+                log::info!("[{}] EAP-AKA' authentication succeeded", ausf_ue.ctx_id);
             } else {
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
                 log::warn!(
                     "[{}] EAP-AKA' authentication failed (AT_MAC or RES mismatch)",
-                    ausf_ue.suci
+                    ausf_ue.ctx_id
                 );
             }
             ausf_ue.eap_session = Some(session);
@@ -1669,7 +1681,7 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
         4 => {
             log::info!(
                 "[{}] EAP-AKA' synchronization failure, resyncing with UDM",
-                ausf_ue.suci
+                ausf_ue.ctx_id
             );
             // #2648: a packet that is not well formed fails the authentication,
             // as one with a wrong AT_MAC does.
@@ -1737,11 +1749,11 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                         .unwrap_or_else(|_| SbiResponse::with_status(200))
                 }
                 Ok(_) => {
-                    log::error!("[{}] UDM returned non-EAP AV on resync", ausf_ue.suci);
+                    log::error!("[{}] UDM returned non-EAP AV on resync", ausf_ue.ctx_id);
                     send_problem(500, "UNSPECIFIED", "UDM returned non-EAP AV on resync")
                 }
                 Err(e) => {
-                    log::error!("[{}] Resync with UDM failed: {e}", ausf_ue.suci);
+                    log::error!("[{}] Resync with UDM failed: {e}", ausf_ue.ctx_id);
                     send_problem(403, "AUTHENTICATION_REJECTED", "Resynchronization failed")
                 }
             }
