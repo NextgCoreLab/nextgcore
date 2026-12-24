@@ -96,6 +96,11 @@
 #      end -> host_sleep_s=unknown (...), PASS. Then demo-check.sh's own
 #      reading, with the host's python3 if it has one: a number, the same a
 #      second later
+#  13. verify-<component>: its own overlay under the demo-off assertions, with
+#      VERIFY_CASE (default all) and no DEMO_* in scenario.sh's environment, and
+#      the deploy given no key and no mode; a failing scenario, or none, -> FAIL;
+#      a demo banner -> FAIL; a mode, a DEMO_VARIANT, a malformed VERIFY_CASE or
+#      an unknown component -> exit 2 before any deploy
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
 # Exit 0 when all hold.
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
@@ -110,6 +115,7 @@ cp "${SRC}" "${T}/k8s/demo-check.sh"
 cat > "${T}/deploy/eks/deploy-eks.sh" <<'EOF'
 #!/bin/bash
 echo "deploying; Authorization: Bearer abcdefghijklmnop123456"
+echo "deploy overlay=${DEMO_OVERLAY} key=${DEMO_KEY} mode=${DEMO_MODE}"
 # 128-bit hex values the scrub must catch, two of them adjacent, and a 40-hex
 # SHA and 33 hex digits it must leave alone (#2327). deploy.log is scrubbed
 # once (pod logs twice: at capture, then with every artefact).
@@ -368,6 +374,46 @@ YES=true DEMO_VARIANT=x run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc
 check "off off refuses a DEMO_VARIANT: exit 2" '[[ ${rc} == 2 ]]'
 YES=true DEMO_VARIANT='Bad/x' run "${T}/k8s/demo-check.sh" k1 off >/dev/null 2>&1; rc=$?
 check "a malformed DEMO_VARIANT: exit 2" '[[ ${rc} == 2 ]]'
+
+# verify-<component>: no demo key, no mode; VERIFY_CASE chooses the check.
+mkdir -p "${T}/deploy/eks/overlays/verify-v1" "${T}/deploy/eks/overlays/verify-bare"
+: > "${T}/deploy/eks/overlays/verify-v1/kustomization.yaml"
+: > "${T}/deploy/eks/overlays/verify-bare/kustomization.yaml"
+cat > "${T}/deploy/eks/overlays/verify-v1/scenario.sh" <<'EOF'
+#!/bin/bash
+echo "case=${VERIFY_CASE} ns=${NAMESPACE} key=${DEMO_KEY-unset} mode=${DEMO_MODE-unset} variant=${DEMO_VARIANT-unset}" > "${OUT}/scenario-env.txt"
+exit "${FAKE_SCEN_RC:-0}"
+EOF
+chmod +x "${T}/deploy/eks/overlays/verify-v1/scenario.sh"
+YES=true run "${T}/k8s/demo-check.sh" verify-v1 >/dev/null 2>&1; rc=$?
+L="${T}/out/verify-v1/all/latest"
+check "verify-<component>: PASS under the demo-off assertions, every check by default" \
+  '[[ ${rc} == 0 ]] && one_verdict "VERDICT: PASS" && grep -qx "case=all ns=nextg-demo key=unset mode=unset variant=unset" "${L}/scenario-env.txt"'
+check "verify-<component>: its own overlay, deployed without a key or a mode" \
+  'grep -q "^key=verify-v1 mode=all variant=none overlay=verify-v1 " "${L}/verdict.txt" && grep -qx "deploy overlay=verify-v1 key= mode=" "${L}/deploy.log"'
+YES=true VERIFY_CASE=one-case run "${T}/k8s/demo-check.sh" verify-v1 >/dev/null 2>&1; rc=$?
+L="${T}/out/verify-v1/one-case/latest"
+check "VERIFY_CASE reaches the scenario" '[[ ${rc} == 0 ]] && grep -q "^case=one-case " "${L}/scenario-env.txt"'
+YES=true FAKE_SCEN_RC=1 VERIFY_CASE=fails run "${T}/k8s/demo-check.sh" verify-v1 >/dev/null 2>&1; rc=$?
+L="${T}/out/verify-v1/fails/latest"
+check "verify-<component>, the scenario fails: FAIL naming it" '[[ ${rc} == 1 ]] && grep -qx "FAIL: scenario (rc 1)" "${L}/verdict.txt"'
+YES=true FAKE_DEMO=k1=on VERIFY_CASE=demo-on run "${T}/k8s/demo-check.sh" verify-v1 >/dev/null 2>&1; rc=$?
+L="${T}/out/verify-v1/demo-on/latest"
+check "verify-<component> with a demo active: FAIL" '[[ ${rc} == 1 ]] && grep -q "^FAIL: demo-off: 1 DEMO MODE ACTIVE" "${L}/verdict.txt"'
+YES=true run "${T}/k8s/demo-check.sh" verify-bare >/dev/null 2>&1; rc=$?
+L="${T}/out/verify-bare/all/latest"
+check "verify-<component> without a scenario: FAIL" '[[ ${rc} == 1 ]] && grep -qx "FAIL: scenario (rc missing)" "${L}/verdict.txt"'
+deploys() { find "${T}/out" -name deploy.log | wc -l | tr -d ' '; }
+verify_refused() { # WHAT ARGS...
+  local what="$1" before; shift
+  before="$(deploys)"
+  YES=true run "${T}/k8s/demo-check.sh" "$@" >/dev/null 2>&1; rc=$?
+  check "verify: ${what}: exit 2, nothing deployed" '[[ ${rc} == 2 && "$(deploys)" == "${before}" ]]'
+}
+verify_refused "a mode" verify-v1 off
+DEMO_VARIANT=x verify_refused "a DEMO_VARIANT" verify-v1
+VERIFY_CASE=Bad/x verify_refused "a malformed VERIFY_CASE" verify-v1
+verify_refused "an unknown component" verify-none
 
 YES=true FAKE_UE_TAG=ue-tag run "${T}/k8s/demo-check.sh" off off >/dev/null 2>&1; rc=$?
 L="${T}/out/off/off/latest"
