@@ -7945,7 +7945,19 @@ impl NgapServer {
     /// Run the three mandatory registration SBI calls and, only if all
     /// succeed, send the protected Registration Accept
     /// (TS 23.502 Section 4.2.2.2.2 steps 14a/14b/14c/16)
-    async fn complete_registration(
+    ///
+    /// The future is boxed: it is large, and it runs at the end of long call chains, whose
+    /// stack frames would each hold it.
+    fn complete_registration(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.complete_registration_unboxed(association_id, amf_ue_ngap_id, ran_ue_ngap_id))
+    }
+
+    async fn complete_registration_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
@@ -7997,23 +8009,11 @@ impl NgapServer {
             // Withholding it would leave the UE unable to identify itself on the service
             // request that follows its emergency call.
             state.amf_ue.generate_new_guti();
-            let (guami_plmn, amf_region, amf_set, amf_pointer) = {
-                let ctx_arc = crate::context::amf_self();
-                let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-                match ctx.served_guami.first() {
-                    Some(g) => (
-                        g.plmn_id.clone(),
-                        g.amf_id.region,
-                        g.amf_id.set,
-                        g.amf_id.pointer,
-                    ),
-                    None => (state.amf_ue.nr_tai.plmn_id.clone(), 2, 1, 0),
-                }
-            };
+            let (guami_plmn, own_amf_id) = own_guami(&state.amf_ue);
             state.amf_ue.next_guti.plmn_id = guami_plmn;
-            state.amf_ue.next_guti.amf_region_id = amf_region;
-            state.amf_ue.next_guti.amf_set_id = amf_set;
-            state.amf_ue.next_guti.amf_pointer = amf_pointer;
+            state.amf_ue.next_guti.amf_region_id = own_amf_id.region;
+            state.amf_ue.next_guti.amf_set_id = own_amf_id.set;
+            state.amf_ue.next_guti.amf_pointer = own_amf_id.pointer;
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return self
                 .send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
@@ -8736,7 +8736,22 @@ impl NgapServer {
     /// only considered established once the gNB returns
     /// InitialContextSetupResponse; T3550 is armed for the NAS-layer
     /// Registration Complete.
-    async fn send_registration_accept(
+    ///
+    /// Its future is boxed, as the one of `complete_registration`.
+    fn send_registration_accept(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.send_registration_accept_unboxed(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+        ))
+    }
+
+    async fn send_registration_accept_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
@@ -18289,7 +18304,26 @@ impl NgapServer {
     /// [`Self::release_ue`] calls [`Self::forget_ue`] as its FIRST act, so the AMF stops
     /// holding a UE it can no longer reach either way. This is the one funnel for that
     /// decision, so no individual arm can regress to the `?` form.
-    async fn reject_and_release(
+    ///
+    /// Its future is boxed, as the one of `complete_registration`.
+    fn reject_and_release<'a>(
+        &'a mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        nas_reject: &'a [u8],
+        nas_cause: u8,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.reject_and_release_unboxed(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            nas_reject,
+            nas_cause,
+        ))
+    }
+
+    async fn reject_and_release_unboxed(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
@@ -18619,8 +18653,9 @@ impl NgapServer {
                 let Some((association_id, ran_ue_ngap_id)) = connection else {
                     continue;
                 };
-                if let Err(e) =
-                    Box::pin(self.complete_registration(association_id, id, ran_ue_ngap_id)).await
+                if let Err(e) = self
+                    .complete_registration(association_id, id, ran_ue_ngap_id)
+                    .await
                 {
                     log::warn!("UE {id}: its registration, held for a UDM purge, failed: {e}");
                 }
