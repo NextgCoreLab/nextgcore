@@ -2,6 +2,9 @@
 //!
 //! Port of src/nrf/nnrf-handler.c - Handlers for NF management and discovery
 
+use crate::json_limits::{
+    json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
+};
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
 use crate::timer::deadline_after;
 use std::collections::HashMap;
@@ -1827,13 +1830,16 @@ pub struct Snssai {
 
 /// Patch application failure, mapped to HTTP statuses by the caller:
 /// `Malformed` -> 400 Bad Request, `TestFailed` -> 409 Conflict
-/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops).
+/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops),
+/// `TooLarge` -> 413 Content Too Large.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
     /// Structurally invalid patch document or inapplicable operation.
     Malformed(String),
     /// An RFC 6902 `test` operation did not match.
     TestFailed(String),
+    /// The operations add more than [`MAX_PROFILE_BYTES`].
+    TooLarge(String),
 }
 
 impl std::fmt::Display for PatchError {
@@ -1841,6 +1847,7 @@ impl std::fmt::Display for PatchError {
         match self {
             PatchError::Malformed(m) => write!(f, "malformed patch: {m}"),
             PatchError::TestFailed(m) => write!(f, "test operation failed: {m}"),
+            PatchError::TooLarge(m) => write!(f, "patch too large: {m}"),
         }
     }
 }
@@ -2010,10 +2017,35 @@ fn pointer_remove(
     }
 }
 
+/// What the operations of one JSON Patch may still add to the document (#2704). It is
+/// charged before a value is copied and never given back, so neither the document nor
+/// the work grows with each operation.
+struct PatchBudget {
+    bytes: usize,
+}
+
+impl PatchBudget {
+    /// Allow `value` at `path`, or refuse the patch.
+    fn charge(&mut self, path: &str, value: &serde_json::Value) -> Result<(), PatchError> {
+        if pointer_tokens(path)?.len() + json_depth(value) > MAX_PROFILE_DEPTH {
+            return Err(PatchError::Malformed(format!(
+                "the result would be over {MAX_PROFILE_DEPTH} levels deep"
+            )));
+        }
+        self.bytes = self.bytes.checked_sub(json_bytes(value)).ok_or_else(|| {
+            PatchError::TooLarge(format!(
+                "the operations add more than {MAX_PROFILE_BYTES} bytes"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
 /// Applies an RFC 6902 JSON Patch (TS 29.510 PatchItem array, minItems 1) to
 /// `doc` in place. Supports all six operations (add/remove/replace/move/copy/
 /// test). On error the document is left in a partially patched state — callers
-/// must apply to a copy and only commit on success.
+/// must apply to a copy and only commit on success. It is held to
+/// [`MAX_PATCH_OPERATIONS`], [`MAX_PROFILE_DEPTH`] and [`MAX_PROFILE_BYTES`].
 pub fn apply_json_patch(
     doc: &mut serde_json::Value,
     patch: &serde_json::Value,
@@ -2026,6 +2058,15 @@ pub fn apply_json_patch(
             "PatchItem array must contain at least one item (TS 29.510)".into(),
         ));
     }
+    if items.len() > MAX_PATCH_OPERATIONS {
+        return Err(PatchError::Malformed(format!(
+            "the patch has {} operations, more than {MAX_PATCH_OPERATIONS}",
+            items.len()
+        )));
+    }
+    let mut budget = PatchBudget {
+        bytes: MAX_PROFILE_BYTES,
+    };
     for (i, item) in items.iter().enumerate() {
         let op = item
             .get("op")
@@ -2037,7 +2078,6 @@ pub fn apply_json_patch(
             .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing path")))?;
         let value = || {
             item.get("value")
-                .cloned()
                 .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing value")))
         };
         let from = || {
@@ -2046,28 +2086,38 @@ pub fn apply_json_patch(
                 .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing from")))
         };
         match op {
-            "add" => pointer_add(doc, path, value()?)?,
+            "add" => {
+                let value = value()?;
+                budget.charge(path, value)?;
+                pointer_add(doc, path, value.clone())?;
+            }
             "remove" => {
                 pointer_remove(doc, path)?;
             }
             "replace" => {
+                let value = value()?;
+                budget.charge(path, value)?;
                 // Target location must exist (RFC 6902 §4.3).
                 pointer_get(doc, path)?;
                 pointer_remove(doc, path)?;
-                pointer_add(doc, path, value()?)?;
+                pointer_add(doc, path, value.clone())?;
             }
             "move" => {
-                let moved = pointer_remove(doc, from()?)?;
+                let from = from()?;
+                budget.charge(path, pointer_get(doc, from)?)?;
+                let moved = pointer_remove(doc, from)?;
                 pointer_add(doc, path, moved)?;
             }
             "copy" => {
-                let copied = pointer_get(doc, from()?)?.clone();
+                let copied = pointer_get(doc, from()?)?;
+                budget.charge(path, copied)?;
+                let copied = copied.clone();
                 pointer_add(doc, path, copied)?;
             }
             "test" => {
                 let actual = pointer_get(doc, path)?;
                 let expected = value()?;
-                if *actual != expected {
+                if actual != expected {
                     return Err(PatchError::TestFailed(format!(
                         "PatchItem[{i}]: value at {path:?} does not match"
                     )));

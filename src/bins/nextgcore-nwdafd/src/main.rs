@@ -2374,6 +2374,26 @@ mod tests {
         assert_eq!(ml["supportedFeatures"], "8");
     }
 
+    /// The NRF refuses an NF profile over its limits. The NWDAF's, one of the largest of
+    /// our NFs with its long consumer lists and `nwdafInfo`, is far below them.
+    #[tokio::test]
+    async fn the_nrf_limits_leave_room_for_the_nwdaf_profile() {
+        use nextgcore_nrfd::json_limits::{
+            json_bytes, json_depth, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
+        };
+        nwdaf_context_init("nwdaf-test".to_string(), 1024);
+        let profile = build_nf_profile(
+            "nwdaf-test",
+            "10.0.0.5",
+            7777,
+            nextgcore_sbi::types::UriScheme::Https,
+            &spec_allowed_nf_types(),
+        );
+        let (bytes, depth) = (json_bytes(&profile), json_depth(&profile));
+        assert!(bytes * 100 < MAX_PROFILE_BYTES, "{bytes} bytes");
+        assert!(depth * 8 <= MAX_PROFILE_DEPTH, "{depth} levels");
+    }
+
     #[tokio::test]
     async fn test_routing_mlmodelprovision_subscriptions_post_routed() {
         nwdaf_context_init("nwdaf-test".to_string(), 1024);

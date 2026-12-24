@@ -78,6 +78,19 @@ The three files must exist at startup, or nrfd exits naming the missing one. `--
 
 **The NRF's own token client** (`nrf.sbi.oauth2.require: true`) dials the NRF's own listener. Under TLS it uses the NRF client TLS (`NEXTGCORE_NRF_TLS_*`, see the overview), and fills what those settings leave unset from the listener: the CA above as the trust anchor, the first DNS-ID of the NRF's own certificate as the server name (the self URI's address need not be in the certificate), and the NRF's own certificate as its client certificate, but only when that certificate's `urn:uuid:` names the NRF's nfInstanceId (else a WARN, and no client certificate).
 
+## NF profile limits
+
+NFRegister and NFUpdate are held to these limits. TS 29.510 has none: the values are ours, they are not configurable, and a profile of our own NFs stays far below them.
+
+| Limit | Value | Over it |
+|---|---|---|
+| Size of an NF profile as JSON | 1 MiB | 413 `MAX_JSON_SIZE_EXCEEDED` |
+| Levels of objects and arrays in an NF profile | 64 | 400 `INVALID_MSG_FORMAT` |
+| Operations of one JSON Patch | 256 | 400 `INVALID_MSG_FORMAT` |
+| What the operations of one JSON Patch add, copy or move, in total | 1 MiB | 413 `MAX_JSON_SIZE_EXCEEDED` |
+
+A refused request leaves the stored profile as it was. A profile from a state file that is already over a limit keeps its heartbeats and can be made smaller, but not larger.
+
 ## Parsed-but-inert / non-YAML settings
 
 - `logger`, `global.max.{ue,peer}` and `nrf.serving[].plmn_id` are present in the example YAML but ignored by nrfd's config structs. Equivalent runtime behavior comes from CLI flags: `--max-ue` (default `1024`), `--log-level` (default `info`) and `--log-file`. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.
@@ -85,7 +98,7 @@ The three files must exist at startup, or nrfd exits naming the missing one. `--
 - `--signing-key-file <path>` holds the ES256 access-token signing key: generated on first start if absent, then reused. Mount the same file into every NRF replica, or restarts and scale-out invalidate outstanding tokens (#64). `--token-expires-in` sets the access-token lifetime in seconds (default `3600`).
 - `-k/--kill` is not supported and exits with an error; stop the NRF through its supervisor. `-m/--no-color` disables colored logs.
 - `--nf-instance-id` sets the NRF's NF Instance ID (OAuth2 `iss` per TS 29.510 §6.3.5.2.4, per code comments); auto-generated UUID otherwise.
-- `--state-file` (or `NEXTGCORE_NRF_STATE_FILE`) enables JSON-snapshot persistence of the NF registry; without it the registry is in-memory and lost on restart.
+- `--state-file` (or `NEXTGCORE_NRF_STATE_FILE`) enables JSON-snapshot persistence of the NF registry; without it the registry is in-memory and lost on restart. The file holds the end of each subscription, so a restart does not prolong one, and one that ended while the NRF was down is not restored. A subscription from a file without the end is granted its stored duration again.
 - Env overrides `NRF_SBI_OAUTH2_REQUIRE_CLIENT_AUTH`, `NRF_SBI_OAUTH2_REQUIRE_CLIENT_CERT_BINDING` and `NRF_SBI_OAUTH2_TRUST_FORWARDED_CLIENT_CERT` (`1`/`true`) force those knobs **on** only; they never turn a YAML-enabled knob off.
 - `NRF_SBI_OAUTH2_ALLOW_UNAUTHENTICATED` (`1`/`true`) is the one **loosening** override: it turns client authentication off for non-TLS dev and the matched simulator. It is applied last, so it wins over `NRF_SBI_OAUTH2_REQUIRE_CLIENT_AUTH`.
 - Consumer side: an NF signs its CCA with the ES256 key at `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE` (resolved process-wide in `nextgcore-sbi`, generated `0600` on first use if absent, and an error — never a silent replacement — if malformed). Its public half must be registered here under `cca_trusted_keys`, keyed by that NF's `nfInstanceId`.

@@ -2652,6 +2652,30 @@ fn refuse_range_patterns(profile: &serde_json::Value) -> Option<SbiResponse> {
     Some(SbiResponse::with_status(400).with_body(body.to_string(), "application/problem+json"))
 }
 
+/// 400 or 413 for an NF profile over a limit of this NRF, before anything is stored.
+/// `held` is the stored profile it replaces.
+fn refuse_over_limit(
+    profile: &serde_json::Value,
+    held: Option<&serde_json::Value>,
+) -> Option<SbiResponse> {
+    use nextgcore_nrfd::json_limits::{profile_over_limit, LimitExceeded};
+    let exceeded = profile_over_limit(profile, held)?;
+    Some(match exceeded {
+        LimitExceeded::Depth => send_bad_request(&exceeded.to_string(), Some("INVALID_MSG_FORMAT")),
+        LimitExceeded::Bytes => refuse_too_large(&exceeded.to_string()),
+    })
+}
+
+/// 413 as TS 29.500 Table 5.2.7.2-1 has it for a JSON body that is too large.
+fn refuse_too_large(detail: &str) -> SbiResponse {
+    send_error(
+        413,
+        "Content Too Large",
+        detail,
+        Some(nextgcore_sbi::server::MAX_JSON_SIZE_EXCEEDED),
+    )
+}
+
 async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiResponse {
     // #1633: the registry key (TS 29.510 §5.2.2.2.2: upper-case UUIDs are handled as
     // lower-case).
@@ -2684,6 +2708,9 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
+    if let Some(refused) = refuse_over_limit(&profile, None) {
+        return refused;
+    }
     if let Some(refused) = refuse_range_patterns(&profile) {
         return refused;
     }
@@ -3095,6 +3122,10 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         Err(PatchError::Malformed(msg)) => {
             return send_bad_request(&msg, Some("INVALID_MSG_FORMAT"))
         }
+        Err(PatchError::TooLarge(msg)) => return refuse_too_large(&msg),
+    }
+    if let Some(refused) = refuse_over_limit(&doc, Some(&pre_patch_doc)) {
+        return refused;
     }
 
     // A patch that adds or changes range patterns is held to the caps. One that
@@ -6797,6 +6828,9 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
         nextgcore_sbi::uri_encode::encode_query_value(&cert.pem())
     )
 }
+
+#[cfg(test)]
+mod profile_limit_tests;
 
 #[cfg(test)]
 mod subscription_validity_tests;
