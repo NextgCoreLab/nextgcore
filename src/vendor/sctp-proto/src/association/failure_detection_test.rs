@@ -135,6 +135,24 @@ fn a_silent_peer_of_an_idle_association_is_given_up_in_bounded_time() {
     assert!(a.poll_timeout().is_none(), "no timer is left");
 }
 
+/// Single losses do not add up: the limit is on HEARTBEATs in a row without an answer.
+#[test]
+fn an_answered_heartbeat_clears_the_ones_lost_before_it() {
+    let (mut a, mut b) = pair(Instant::now());
+    for round in 0..4 * MAX_RETRANS {
+        let at = next_timer(&mut a);
+        let packets = sent(&mut a, at);
+        assert_eq!(count(&packets, 4), 1, "one HEARTBEAT");
+        if round % 2 == 1 {
+            packets.iter().for_each(|p| deliver(&mut b, p, at));
+            let answers = sent(&mut b, at);
+            answers.iter().for_each(|p| deliver(&mut a, p, at));
+            assert_eq!(a.error_count, 0);
+        }
+    }
+    assert!(lost(&mut a).is_empty());
+}
+
 #[test]
 fn only_the_answer_to_the_outstanding_heartbeat_counts() {
     let start = Instant::now();
@@ -198,9 +216,12 @@ fn acknowledged_data_and_a_closed_window_reset_the_counter() {
     for _ in 0..MAX_RETRANS {
         write(&mut a, b"downlink");
         let _ = sent(&mut a, at);
-        while a.error_count < 2 {
-            at = next_timer(&mut a);
+        for _ in 0..10 {
+            if a.error_count < 2 {
+                at = next_timer(&mut a);
+            }
         }
+        assert_eq!(a.error_count, 2, "each expiry counts");
         exchange(&mut a, &mut b, at);
         let ack = at + Duration::from_millis(ACK_INTERVAL + 1);
         b.handle_timeout(ack);
