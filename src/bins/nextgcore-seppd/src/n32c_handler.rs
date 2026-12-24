@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
 };
-use crate::prins::IeLocation;
+use crate::prins::{add_key, IeLocation, VerifyingKeys, MAX_KEYS};
 use crate::protection_policy::{check_peer_policy, select_protection_policy};
 use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 
@@ -734,9 +734,9 @@ pub fn handle_exchange_params_request(
     }
     let local_context_id = answer.n32f_context_id.clone();
 
-    // Register the requester's ES256 modifications-signing public key so we
-    // can verify its modificationsBlock entries (TS 33.501 §13.2.4.6).
-    register_peer_ipx_sec_info(&sender, req.ipx_provider_sec_info_list.as_deref())
+    // The keys that verify the modificationsBlock of this context's messages
+    // (TS 33.501 §13.2.4.7).
+    let verifying_keys = verifying_keys_of(&sender, req.ipx_provider_sec_info_list.as_deref())
         .map_err(ExchangeParamsError::BadSecurityInfo)?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
@@ -765,6 +765,7 @@ pub fn handle_exchange_params_request(
         seq: Default::default(),
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
+        verifying_keys,
     });
 
     log::info!(
@@ -815,9 +816,9 @@ pub fn handle_exchange_params_response(
         ExchangeParamsError::Mismatch(format!("the policy that the peer SEPP selected: {e}"))
     })?;
 
-    // Register the responder's ES256 modifications-signing public key so we
-    // can verify its modificationsBlock entries (TS 33.501 §13.2.4.6).
-    register_peer_ipx_sec_info(&sender, rsp.ipx_provider_sec_info_list.as_deref())
+    // The keys that verify the modificationsBlock of this context's messages
+    // (TS 33.501 §13.2.4.7).
+    let verifying_keys = verifying_keys_of(&sender, rsp.ipx_provider_sec_info_list.as_deref())
         .map_err(ExchangeParamsError::BadSecurityInfo)?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
@@ -846,6 +847,7 @@ pub fn handle_exchange_params_response(
         seq: Default::default(),
         jwe_cipher_suite: rsp.selected_jwe_cipher_suite.clone(),
         jws_cipher_suite: rsp.selected_jws_cipher_suite.clone(),
+        verifying_keys,
     });
 
     log::info!(
@@ -912,51 +914,43 @@ pub fn local_ipx_provider_sec_info(fqdn: &str) -> Option<Vec<IpxProviderSecInfo>
     })
 }
 
-/// Register the ES256 modifications-signing public keys a peer advertises in its
-/// `ipxProviderSecInfoList` (TS 29.573 §6.1.5.2.15/§6.1.5.2.18). An RI may carry
-/// its signing key either as a raw `rawPublicKeyList` (RFC 7468 SubjectPublicKeyInfo
-/// PEM) or inside an X.509 `certificateList`; both are OPTIONAL and both are
-/// honoured here, stored under the RI's `ipxProviderId` so the modificationsBlock
-/// JWS entries that RI signs can be verified (TS 33.501 §13.2.4.6). The list
-/// itself is OPTIONAL (only `n32fContextId` is mandatory in SecParamExchReqData),
-/// so a missing/empty list is accepted; any later modificationsBlock from an
-/// unregistered signer is still rejected at unprotect time. Fail-closed: a
-/// malformed raw key OR a malformed/non-ES256 certificate fails the handshake.
-fn register_peer_ipx_sec_info(
+/// The ES256 keys in the `ipxProviderSecInfoList` of `peer`, by `ipxProviderId`:
+/// raw public keys (RFC 7468 SubjectPublicKeyInfo PEM) and those of X.509
+/// certificates (TS 29.573 §6.1.5.2.18). The list is optional, and so are both
+/// members; one that cannot be read is an error, and so are more than 8
+/// keys of one intermediary.
+fn verifying_keys_of(
     peer: &str,
     list: Option<&[IpxProviderSecInfo]>,
-) -> Result<(), String> {
-    let Some(list) = list else {
-        return Ok(());
-    };
-    for info in list {
-        if let Some(keys) = info.raw_public_key_list.as_ref() {
-            for pem in keys {
-                let vk = crate::jose::parse_es256_public_key_pem(pem).map_err(|e| {
-                    format!(
-                        "peer [{peer}] RI [{}] sent bad ES256 raw public key: {e}",
-                        crate::prins::logged_fqdn(&info.ipx_provider_id)
-                    )
-                })?;
-                crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);
-            }
+) -> Result<VerifyingKeys, String> {
+    let mut found = VerifyingKeys::new();
+    let mut add = |id: &str, key| match add_key(&mut found, id, key) {
+        true => Ok(()),
+        false => {
+            let id = crate::prins::logged_fqdn(id);
+            Err(format!(
+                "peer [{peer}] RI [{id}] has more than {MAX_KEYS} keys"
+            ))
         }
-        if let Some(certs) = info.certificate_list.as_ref() {
-            // certificateList (X.509) signing-key profile: recover each cert's
-            // ES256 SubjectPublicKeyInfo and register it, so a cert-profile RI's
-            // modificationsBlock can be verified (TS 29.573 §6.1.5.2.18).
-            for cert in certs {
-                let vk = crate::jose::parse_es256_public_key_from_cert(cert).map_err(|e| {
-                    format!(
-                        "peer [{peer}] RI [{}] sent bad X.509 signing certificate: {e}",
-                        crate::prins::logged_fqdn(&info.ipx_provider_id)
-                    )
-                })?;
-                crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);
-            }
+    };
+    for info in list.unwrap_or_default() {
+        let id = &info.ipx_provider_id;
+        for pem in info.raw_public_key_list.iter().flatten() {
+            let key = crate::jose::parse_es256_public_key_pem(pem).map_err(|e| {
+                let id = crate::prins::logged_fqdn(id);
+                format!("peer [{peer}] RI [{id}] sent bad ES256 raw public key: {e}")
+            })?;
+            add(id, key)?;
+        }
+        for cert in info.certificate_list.iter().flatten() {
+            let key = crate::jose::parse_es256_public_key_from_cert(cert).map_err(|e| {
+                let id = crate::prins::logged_fqdn(id);
+                format!("peer [{peer}] RI [{id}] sent bad X.509 signing certificate: {e}")
+            })?;
+            add(id, key)?;
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -1676,23 +1670,95 @@ mod tests {
     }
 
     #[test]
-    fn test_register_peer_ipx_sec_info_registers_raw_keys() {
+    fn raw_public_keys_are_read() {
         let list = vec![IpxProviderSecInfo {
             ipx_provider_id: "ri-unit.example.com".to_string(),
             raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
             certificate_list: None,
         }];
-        register_peer_ipx_sec_info("sepp-peer.example.com", Some(&list)).unwrap();
-        assert!(crate::prins::all_verifying_keys().contains_key("ri-unit.example.com"));
+        let keys = verifying_keys_of("sepp-peer.example.com", Some(&list)).unwrap();
+        assert!(keys.contains_key("ri-unit.example.com"));
         // Missing list accepted (optional IE).
-        register_peer_ipx_sec_info("sepp-peer.example.com", None).unwrap();
+        assert!(verifying_keys_of("sepp-peer.example.com", None)
+            .unwrap()
+            .is_empty());
         // Malformed raw public key fails the handshake.
         let bad = vec![IpxProviderSecInfo {
             ipx_provider_id: "ri-bad.example.com".to_string(),
             raw_public_key_list: Some(vec!["not-a-pem".to_string()]),
             certificate_list: None,
         }];
-        assert!(register_peer_ipx_sec_info("p", Some(&bad)).is_err());
+        assert!(verifying_keys_of("p", Some(&bad)).is_err());
+    }
+
+    /// #2945: all keys that the peer lists for an intermediary are kept, up to a limit.
+    #[test]
+    fn an_intermediary_can_list_eight_keys() {
+        use p256::pkcs8::EncodePublicKey;
+        let listed = |count: u8| {
+            let pem = |seed: u8| {
+                let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+                let key = *key.verifying_key();
+                key.to_public_key_pem(Default::default()).unwrap()
+            };
+            let mut keys: Vec<String> = (1..=count).map(pem).collect();
+            keys.push(pem(1));
+            let list = [IpxProviderSecInfo {
+                ipx_provider_id: "RI.example.com".to_string(),
+                raw_public_key_list: Some(keys),
+                certificate_list: None,
+            }];
+            verifying_keys_of("peer", Some(&list)).map(|keys| keys["ri.example.com"].len())
+        };
+        assert_eq!(listed(8), Ok(8));
+        assert!(listed(9).is_err());
+    }
+
+    /// #2945: two peers that list an intermediary with the same name have a key each,
+    /// for the messages of their own context, and it goes away with that context.
+    #[test]
+    fn the_keys_of_a_peer_belong_to_its_context() {
+        let _g = crate::context::lock_global_test_state();
+        crate::sepp_context_init(16, 16);
+        let ctx = sepp_self();
+        ctx.write().unwrap().set_sender("sepp.local.example.com");
+        let context = || ctx.read().unwrap();
+        let ids = [(0x41u8, "sepp-2945-a"), (0x42, "sepp-2945-b")].map(|(seed, peer)| {
+            use p256::pkcs8::EncodePublicKey;
+            let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+            let key = *key.verifying_key();
+            let pem = key.to_public_key_pem(Default::default()).unwrap();
+            let peer = format!("{peer}.example.com");
+            let mut node = context().node_find_or_add(&peer, None).unwrap();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let req = SecParamExchReqData {
+                sender: Some(peer),
+                n32f_context_id: format!("{seed:016x}"),
+                jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+                jws_cipher_suite_list: vec!["ES256".to_string()],
+                protection_policy_info: Some(local_protection_policy()),
+                sec_profiles: None,
+                ipx_provider_sec_info_list: Some(vec![IpxProviderSecInfo {
+                    ipx_provider_id: "ri.example.com".to_string(),
+                    raw_public_key_list: Some(vec![pem]),
+                    certificate_list: None,
+                }]),
+            };
+            let secret = [seed; N32F_EXPORTER_SECRET_LEN];
+            handle_exchange_params_request(&mut node, &req, Some(&secret)).unwrap();
+            context().node_store_context(&node, true).unwrap();
+            (node.id, node.n32f_security.unwrap().local_context_id, key)
+        });
+        for (id, _, key) in &ids {
+            let used = crate::sbi_path::build_prins_context(*id).unwrap();
+            let expected = VerifyingKeys::from([("ri.example.com".to_string(), vec![*key])]);
+            assert_eq!(used.peer_verifying_keys, expected);
+        }
+        let (id, context_id, _) = &ids[0];
+        context().node_delete_context(*id, context_id);
+        let gone = context().node_find(*id).unwrap();
+        assert!(gone.n32f_security.is_none() && gone.n32f_previous.is_none());
+        assert!(crate::sbi_path::build_prins_context(ids[1].0).is_some());
     }
 
     /// Strict-peer (I3): a peer/RI that advertises its ES256 signing key via an
@@ -1701,7 +1767,7 @@ mod tests {
     /// verifies against the registered key — i.e. our SEPP (verifier) accepts a
     /// cert-profile SEPP's (signer's) signature. Fail-closed on a bad cert.
     #[test]
-    fn test_register_peer_ipx_sec_info_registers_certificate_key() {
+    fn the_key_of_a_certificate_is_read() {
         use p256::ecdsa::SigningKey;
         // Signer's real ES256 identity, advertised as an X.509 certificate.
         let sk = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
@@ -1712,14 +1778,12 @@ mod tests {
             raw_public_key_list: None,
             certificate_list: Some(vec![cert_pem]),
         }];
-        register_peer_ipx_sec_info("sepp-peer.example.com", Some(&list)).unwrap();
-
-        // The extracted key is registered and IS the signer's real key.
-        let registered = crate::prins::all_verifying_keys();
+        // The extracted key IS the signer's real key.
+        let registered = verifying_keys_of("sepp-peer.example.com", Some(&list)).unwrap();
         let got = registered
             .get("ri-cert.example.com")
             .expect("certificate signing key registered");
-        assert_eq!(got, &vk);
+        assert_eq!(got[..], [vk]);
 
         // Strict-peer proof: signer signs, our SEPP verifies with the cert key.
         let jws = crate::jose::jws_sign_es256(
@@ -1729,7 +1793,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::jose::jws_verify_es256(got, &jws).unwrap(),
+            crate::jose::jws_verify_es256(&got[0], &jws).unwrap(),
             b"modificationsBlock-entry"
         );
 
@@ -1741,7 +1805,7 @@ mod tests {
                 "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n".to_string(),
             ]),
         }];
-        assert!(register_peer_ipx_sec_info("p", Some(&bad)).is_err());
+        assert!(verifying_keys_of("p", Some(&bad)).is_err());
     }
 
     #[test]

@@ -3383,6 +3383,7 @@ mod tests {
                 kid: "unestab-kid".to_string(),
                 jwe_cipher_suite: "A256GCM".to_string(),
                 jws_cipher_suite: "ES256".to_string(),
+                verifying_keys: Default::default(),
             });
             c.node_update(&node);
             node_id = node.id;
@@ -3496,6 +3497,7 @@ mod tests {
             kid: context_id.to_string(),
             jwe_cipher_suite: "A256GCM".to_string(),
             jws_cipher_suite: "ES256".to_string(),
+            verifying_keys: Default::default(),
         });
         let id = node.id;
         c.node_update(&node);

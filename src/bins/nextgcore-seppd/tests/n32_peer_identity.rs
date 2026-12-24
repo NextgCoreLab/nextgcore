@@ -376,7 +376,7 @@ impl Peer {
             fqdn,
         );
         ctx.local_signing_key = prins::local_signing_key();
-        ctx.peer_verifying_keys = prins::all_verifying_keys();
+        ctx.peer_verifying_keys = security.verifying_keys;
         ctx
     }
 

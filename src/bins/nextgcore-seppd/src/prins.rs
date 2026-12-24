@@ -28,7 +28,7 @@ use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 use nextgcore_sbi::types::SbiServiceType;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
-use crate::context::PlmnId;
+use crate::context::{normalized_sepp_fqdn, PlmnId};
 use crate::jose::{self, b64url_decode, b64url_encode, FlatJwe, FlatJws, JoseError, JweEnc};
 use crate::n32c_handler::{N32fDirection, N32fKeyMaterial, N32fRole};
 use crate::request_uri;
@@ -37,16 +37,34 @@ use crate::request_uri;
 // Asymmetric (ES256) identity key store (TS 33.501 §13.2.4.6)
 //
 // The SEPP has a single asymmetric identity used to sign the first
-// modificationsBlock entry of every message it originates. Peer-SEPP and
-// IPX public keys are registered by identity FQDN so received
-// modificationsBlock entries can be verified against the correct key.
+// modificationsBlock entry of every message it originates. The public keys that
+// verify received entries belong to the N32-f context they came with
+// (`N32fSecurityInfo::verifying_keys`).
 // ============================================================================
+
+/// ES256 public keys by the identity that signs with them, which is the JWS `kid`.
+/// An intermediary can have several, for example while it changes its key.
+pub type VerifyingKeys = HashMap<String, Vec<VerifyingKey>>;
+
+/// How many keys an intermediary can have.
+pub(crate) const MAX_KEYS: usize = 8;
+
+/// Add a key of `identity`, an FQDN. `false` if it has [`MAX_KEYS`] others.
+pub(crate) fn add_key(keys: &mut VerifyingKeys, identity: &str, key: VerifyingKey) -> bool {
+    let of_node = keys.entry(normalized_sepp_fqdn(identity)).or_default();
+    if of_node.contains(&key) {
+        return true;
+    }
+    let room = of_node.len() < MAX_KEYS;
+    if room {
+        of_node.push(key);
+    }
+    room
+}
 
 struct Es256KeyStore {
     /// This SEPP's own ES256 signing key (its asymmetric identity)
     local_signing_key: Option<Arc<SigningKey>>,
-    /// Registered ES256 public keys of peers/IPX, keyed by identity FQDN
-    verifying_keys: HashMap<String, VerifyingKey>,
 }
 
 fn es256_store() -> &'static RwLock<Es256KeyStore> {
@@ -54,7 +72,6 @@ fn es256_store() -> &'static RwLock<Es256KeyStore> {
     STORE.get_or_init(|| {
         RwLock::new(Es256KeyStore {
             local_signing_key: None,
-            verifying_keys: HashMap::new(),
         })
     })
 }
@@ -73,21 +90,6 @@ pub fn local_signing_key() -> Option<Arc<SigningKey>> {
         .read()
         .ok()
         .and_then(|s| s.local_signing_key.clone())
-}
-
-/// Register a peer/IPX ES256 public key under its identity FQDN.
-pub fn register_verifying_key(identity: impl Into<String>, key: VerifyingKey) {
-    if let Ok(mut store) = es256_store().write() {
-        store.verifying_keys.insert(identity.into(), key);
-    }
-}
-
-/// Snapshot of all registered verifying keys (for building a PrinsContext).
-pub fn all_verifying_keys() -> HashMap<String, VerifyingKey> {
-    es256_store()
-        .read()
-        .map(|s| s.verifying_keys.clone())
-        .unwrap_or_default()
 }
 
 /// Generate a fresh ES256 identity keypair, install the private half as this
@@ -263,11 +265,11 @@ pub struct PrinsContext {
     /// modificationsBlock entry. `None` => this SEPP cannot originate
     /// PRINS-protected messages with a signed modifications chain.
     pub local_signing_key: Option<Arc<SigningKey>>,
-    /// Registered ES256 public keys of peers/IPX intermediaries, keyed by
-    /// their identity FQDN (== the JWS `kid` / modificationsBlock identity).
+    /// The ES256 public keys that the peer listed for this context, keyed by
+    /// identity FQDN (== the JWS `kid` / modificationsBlock identity).
     /// A modificationsBlock entry is rejected unless the signer's public
     /// key is registered here.
-    pub peer_verifying_keys: HashMap<String, VerifyingKey>,
+    pub peer_verifying_keys: VerifyingKeys,
     /// Modification policy agreed during the N32-c handshake
     pub modification_policy: ModificationPolicy,
     /// Negotiated JWE content-encryption profile (sepp-12): A128GCM or A256GCM.
@@ -366,7 +368,7 @@ impl PrinsContext {
     /// Register a peer/IPX ES256 public key under its identity FQDN. The
     /// modificationsBlock JWS for that identity is verified against it.
     pub fn register_verifying_key(&mut self, identity: impl Into<String>, key: VerifyingKey) {
-        self.peer_verifying_keys.insert(identity.into(), key);
+        add_key(&mut self.peer_verifying_keys, &identity.into(), key);
     }
 }
 
@@ -1325,7 +1327,10 @@ fn unprotect_common(
             err.failed_modifications.push(format!("entry-{i}"));
             err
         })?;
-        let verifying_key = ctx.peer_verifying_keys.get(&signer_id).ok_or_else(|| {
+        let keys = ctx
+            .peer_verifying_keys
+            .get(&normalized_sepp_fqdn(&signer_id));
+        let keys = keys.ok_or_else(|| {
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
@@ -1334,7 +1339,11 @@ fn unprotect_common(
             err.failed_modifications.push(signer_id.clone());
             err
         })?;
-        let payload_bytes = jose::jws_verify_es256(verifying_key, jws).map_err(|e| {
+        let mut verified = Err(JoseError::Tampered);
+        for key in keys {
+            verified = verified.or_else(|_| jose::jws_verify_es256(key, jws));
+        }
+        let payload_bytes = verified.map_err(|e| {
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
@@ -2858,6 +2867,22 @@ mod tests {
         assert_eq!(body["nssai"]["sst"], 7);
         // Encrypted IEs still restored
         assert_eq!(body["supi"], "imsi-001010000000001");
+    }
+
+    /// #2945: a signature is of any of the keys that the intermediary has.
+    #[test]
+    fn an_intermediary_can_have_two_keys() {
+        let (sender, mut receiver) = ctx_pair();
+        let keys = [es256_keypair(), es256_keypair(), es256_keypair()];
+        for (_, public) in &keys[..2] {
+            receiver.register_verifying_key("RI.example.com.", *public);
+        }
+        for (n, (key, _)) in keys.iter().enumerate() {
+            let mut msg = protect_message(&sender, "GET", "/x", &[], None).unwrap();
+            modify(&mut msg, key, ["ri.example.com"; 2], vec![]);
+            let got = unprotect_message(&receiver, &msg);
+            assert_eq!(got.is_ok(), n < 2, "key {n}");
+        }
     }
 
     #[test]

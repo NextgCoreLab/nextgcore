@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::handshake_sm::HandshakeState;
 use crate::n32_server::{OLD_CONTEXT_TIME, SEND_ON_OLD_CONTEXT};
 use crate::peer_policy::{same_route, PeerPolicy};
+use crate::prins::VerifyingKeys;
 
 /// Maximum number of PLMN IDs per SEPP node
 pub const MAX_NUM_OF_PLMN: usize = 16;
@@ -194,6 +195,10 @@ pub struct N32fSecurityInfo {
     pub jwe_cipher_suite: String,
     /// Selected JWS cipher suite (e.g. "ES256")
     pub jws_cipher_suite: String,
+    /// The ES256 keys that the peer SEPP listed in this exchange, by
+    /// `ipxProviderId` (TS 33.501 §13.2.4.7). They serve the messages of this
+    /// context only, and go away with it.
+    pub verifying_keys: VerifyingKeys,
 }
 
 /// The N32-f context that a newer one has replaced.
