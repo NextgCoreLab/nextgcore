@@ -1423,6 +1423,10 @@ pub const NO_VOLUME_THRESHOLD: u64 = u64::MAX;
 /// duration has no reading that differs from "not provisioned".
 pub const NO_TIME_THRESHOLD: u32 = 0;
 
+/// Sentinel for "no time quota provisioned" (#2758). Not `0`: a quota of zero stops the
+/// traffic (TS 29.244 §5.2.2.3.1). As a quota, `u32::MAX` seconds are 136 years.
+pub const NO_TIME_QUOTA: u32 = u32::MAX;
+
 /// What recording traffic against a URR means for the packet that was just
 /// measured (TS 29.244 §5.2.2, §5.2.2.2.2) — #80.
 ///
@@ -1629,7 +1633,7 @@ pub struct DataPlaneUrr {
     /// means unprovisioned.
     time_threshold_secs_raw: std::sync::atomic::AtomicU32,
     measurement_period_secs_raw: std::sync::atomic::AtomicU32,
-    /// Time QUOTA in seconds (§8.2.41), [`NO_TIME_THRESHOLD`] when unprovisioned.
+    /// Time QUOTA in seconds (§8.2.41), [`NO_TIME_QUOTA`] when unprovisioned.
     time_quota_secs_raw: std::sync::atomic::AtomicU32,
     /// Latched once a quota has been found exhausted (#80).
     ///
@@ -1742,7 +1746,10 @@ impl DataPlaneUrr {
 
     /// The provisioned time quota in seconds, or `None`.
     pub fn time_quota_secs(&self) -> Option<u32> {
-        Self::secs(&self.time_quota_secs_raw)
+        match self.time_quota_secs_raw.load(Ordering::Relaxed) {
+            NO_TIME_QUOTA => None,
+            v => Some(v),
+        }
     }
 
     /// Whether a provisioned quota has been exhausted, i.e. whether matching traffic
@@ -1838,10 +1845,8 @@ impl DataPlaneUrr {
             .store(vol(volume_ul), Ordering::Relaxed);
         self.volume_quota_dl_raw
             .store(vol(volume_dl), Ordering::Relaxed);
-        self.time_quota_secs_raw.store(
-            time_quota_secs.unwrap_or(NO_TIME_THRESHOLD),
-            Ordering::Relaxed,
-        );
+        self.time_quota_secs_raw
+            .store(time_quota_secs.unwrap_or(NO_TIME_QUOTA), Ordering::Relaxed);
         self.rebase_quota_to_ongoing();
         self.quota_exhausted.store(false, Ordering::Relaxed);
     }
@@ -1887,6 +1892,17 @@ impl DataPlaneUrr {
         // reports the exhaustion.
         if self.quota_reached().is_none() {
             self.quota_exhausted.store(false, Ordering::Relaxed);
+            return;
+        }
+        // #2758: a quota of zero also asks for the usage since the last report, which
+        // may not wait for a packet: the traffic may have ended.
+        let zero =
+            [volume_total, volume_ul, volume_dl].contains(&Some(0)) || time_quota_secs == Some(0);
+        if zero
+            && self.acc_total_pkts.load(Ordering::Relaxed) > 0
+            && !self.quota_exhausted.swap(true, Ordering::Relaxed)
+        {
+            self.threshold_exceeded.store(true, Ordering::Relaxed);
         }
     }
 
@@ -2083,7 +2099,7 @@ impl DataPlaneUrr {
             volume_quota_total_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
             volume_quota_ul_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
             volume_quota_dl_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
-            time_quota_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
+            time_quota_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_QUOTA),
             quota_exhausted: AtomicBool::new(false),
             time_threshold_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
             measurement_period_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
@@ -9606,11 +9622,6 @@ mod tests {
     #[test]
     fn an_exhausted_time_quota_gates_and_reports_as_timqu() {
         let urr = DataPlaneUrr::new(1);
-        // Zero seconds: the first packet sets `first_pkt_time` and the elapsed duration
-        // is already >= 0, so the quota is exhausted at once. `NO_TIME_THRESHOLD` is
-        // itself 0, so a zero here means "unprovisioned" -- which is why the SMF refuses
-        // to send one and this test provisions 0 through the setter directly, to reach
-        // the arm without waiting a wall-clock second.
         urr.set_quotas(None, None, None, Some(1));
         // Not yet: no time has passed.
         assert_eq!(urr.record(10, true), UrrOutcome::Continue);
@@ -9622,6 +9633,62 @@ mod tests {
             UrrReportReason::TimeQuota,
             "a time-quota exhaustion is reported as TIMQU, not as a volume trigger"
         );
+    }
+
+    /// #2758 (TS 29.244 §5.2.2.3.1): a time quota of zero stops the traffic, whether it
+    /// comes at establishment, in an update, or after the quota was used up; the usage
+    /// since the last report is reported without another packet; a quota above zero
+    /// resumes the traffic. An absent one is no quota.
+    #[test]
+    fn a_zero_quota_stops_the_traffic_2758() {
+        let urr = DataPlaneUrr::new(1);
+        assert_eq!(urr.time_quota_secs(), None);
+        urr.set_quotas(None, None, None, Some(0));
+        assert_eq!(urr.time_quota_secs(), Some(0));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaJustExhausted);
+        assert_eq!(urr.report_reason(), UrrReportReason::TimeQuota);
+
+        type Quotas = (Option<u64>, Option<u64>, Option<u64>, Option<u32>);
+        let zeros: [(Quotas, Quotas, UrrReportReason); 2] = [
+            (
+                (None, None, None, Some(0)),
+                (None, None, None, Some(60)),
+                UrrReportReason::TimeQuota,
+            ),
+            (
+                (None, None, Some(0), None),
+                (Some(1000), None, None, None),
+                UrrReportReason::VolumeQuota,
+            ),
+        ];
+        for (zero, more, reason) in zeros {
+            let update = |q: Quotas| {
+                let urr = DataPlaneUrr::new(1);
+                urr.set_quotas(None, None, None, None);
+                assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+                urr.update_quotas(q.0, q.1, q.2, q.3);
+                urr
+            };
+            let urr = update(zero);
+            assert_eq!(urr.claim_report(), Some(reason), "without a packet");
+            assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
+            // Zero again: still stopped, and nothing more to report.
+            urr.reset_counters();
+            urr.update_quotas(zero.0, zero.1, zero.2, zero.3);
+            assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
+            assert_eq!(urr.claim_report(), None);
+            urr.update_quotas(more.0, more.1, more.2, more.3);
+            assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+        }
+
+        // To zero after exhaustion: before, that lifted the stop.
+        let urr = DataPlaneUrr::new(1);
+        urr.set_quotas(None, None, None, Some(1));
+        assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+        urr.advance_measured(std::time::Duration::from_secs(5));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaJustExhausted);
+        urr.update_quotas(None, None, None, Some(0));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
     }
 
     /// #771: a harvest racing live traffic neither loses nor double-counts usage, and
