@@ -277,26 +277,19 @@ pub fn handle_upu_protect(supi: &str, request: &SbiRequest) -> SbiResponse {
     };
 
     // TS 33.501 §6.14.1 anchor: absent → 404, never a MAC with a zero key.
-    let Some(kausf) = context.anchor_lookup_kausf(supi) else {
-        return problem(
-            404,
-            "CONTEXT_NOT_FOUND",
-            &format!(
-                "No SoR/UPU anchor for {supi}: no completed primary authentication \
-                 in this AUSF (TS 33.501 §6.14.1)"
-            ),
-        );
-    };
-
+    //
     // §6.15.2.2 Counter_UPU lifecycle (allocator = only read path; wrap
     // suspends without consuming).
-    let counter_upu = match context.anchor_next_upu_counter(supi) {
-        Ok(counter) => counter,
+    let (kausf, counter_upu) = match context.anchor_next_upu(supi) {
+        Ok(key_and_counter) => key_and_counter,
         Err(AnchorCounterError::NoAnchor) => {
             return problem(
                 404,
                 "CONTEXT_NOT_FOUND",
-                &format!("No SoR/UPU anchor for {supi} (TS 33.501 §6.14.1)"),
+                &format!(
+                    "No SoR/UPU anchor for {supi}: no completed primary authentication \
+                     in this AUSF (TS 33.501 §6.14.1)"
+                ),
             );
         }
         Err(AnchorCounterError::CounterWrap) => {
@@ -443,6 +436,7 @@ mod tests {
 
     #[test]
     fn upu_happy_path_with_ack_returns_all_three_fields_and_mac_is_reproducible() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000201";
         let kausf = test_kausf(0xB1);
@@ -477,6 +471,7 @@ mod tests {
 
     #[test]
     fn upu_without_ack_omits_xmac() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000202";
         ausf_self()
@@ -502,6 +497,7 @@ mod tests {
 
     #[test]
     fn upu_transparent_info_is_maced_verbatim() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000203";
         let kausf = test_kausf(0xB3);
@@ -530,6 +526,7 @@ mod tests {
 
     #[test]
     fn upu_missing_mandatory_ies_are_400() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000204";
         ausf_self()
@@ -575,6 +572,7 @@ mod tests {
 
     #[test]
     fn upu_unknown_supi_is_404_never_a_mac() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let response = post_upu(
             "imsi-999700000000299",
@@ -594,6 +592,7 @@ mod tests {
 
     #[test]
     fn upu_counter_freshness_and_independence_from_sor_counter() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000205";
         let kausf = test_kausf(0xB5);
@@ -623,6 +622,7 @@ mod tests {
 
     #[test]
     fn upu_counter_wrap_is_503_and_not_consumed() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000206";
         let ctx = ausf_self();

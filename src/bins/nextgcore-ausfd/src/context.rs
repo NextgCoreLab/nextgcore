@@ -3,9 +3,11 @@
 //! Port of src/ausf/context.c - AUSF context with UE list and hash tables
 
 use nextgcore_crypt::kdf::{nextgcore_kdf_hxres_star, nextgcore_kdf_kseaf};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 /// Authentication type (from OpenAPI)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,20 +62,17 @@ impl AuthEvent {
 /// AUSF UE context
 #[derive(Clone)]
 pub struct AusfUe {
-    /// Unique pool ID
-    pub id: u64,
-    /// The `authCtxId` of the current authentication (TS 29.509 §5.2.2.2.2):
-    /// a random UUID, so it cannot be guessed and does not repeat across an
-    /// AUSF restart (#1872). Replaced by [`new_auth_ctx_id`] on every new
-    /// authentication of the UE, which retires the previous one.
+    /// The `authCtxId` of this authentication (TS 29.509 §5.2.2.2.2): a random
+    /// UUID, so it cannot be guessed and does not repeat across an AUSF restart
+    /// (#1872). Every authentication has a context of its own (#2642).
     pub ctx_id: String,
-    /// #1872: the verified identity of the NF (the AMF/SEAF) that started the
-    /// current authentication: its access-token `sub`, else its client
+    /// #1872: the verified identity of the NF (the AMF/SEAF) that started this
+    /// authentication: its access-token `sub`, else its client
     /// certificate's NF Instance ID. Only that NF may confirm it, continue its
     /// EAP session or delete it. `None` when the creator proved no identity (a
     /// dev stack without tokens or mTLS), which binds nothing.
     pub owner: Option<String>,
-    /// SUCI (Subscription Concealed Identifier)
+    /// The identity the AMF sent: a SUCI, or the SUPI
     pub suci: String,
     /// SUPI (Subscription Permanent Identifier)
     pub supi: Option<String>,
@@ -113,7 +112,6 @@ pub struct AusfUe {
 impl std::fmt::Debug for AusfUe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("AusfUe");
-        d.field("id", &self.id);
         d.field("ctx_id", &self.ctx_id);
         d.field("owner", &self.owner);
         d.field("suci", &self.suci);
@@ -146,9 +144,8 @@ pub fn new_auth_ctx_id() -> String {
 
 impl AusfUe {
     /// Create a new AUSF UE
-    pub fn new(id: u64, suci: &str) -> Self {
+    pub fn new(suci: &str) -> Self {
         Self {
-            id,
             ctx_id: new_auth_ctx_id(),
             owner: None,
             suci: suci.to_string(),
@@ -208,19 +205,14 @@ impl AusfUe {
     /// zeroize — the §6.1.4.1a teardown is scoped to the authentication
     /// context, not to the SoR/UPU anchor.
     pub fn zeroize(&mut self) {
-        self.kausf = [0u8; 32];
-        self.kseaf = [0u8; 32];
-        self.xres_star = [0u8; 16];
-        self.hxres_star = [0u8; 16];
-        self.rand = [0u8; 16];
-        self.autn = [0u8; 16];
-        self.res_star_hex = None;
-        if let Some(session) = self.eap_session.as_mut() {
-            session.kausf = [0u8; 32];
-            session.k_aut = [0u8; 32];
-            session.ck_prime = [0u8; 16];
-            session.ik_prime = [0u8; 16];
-        }
+        self.kausf.zeroize();
+        self.kseaf.zeroize();
+        self.xres_star.zeroize();
+        self.hxres_star.zeroize();
+        self.rand.zeroize();
+        self.autn.zeroize();
+        self.res_star_hex.zeroize();
+        // Its own drop wipes it.
         self.eap_session = None;
     }
 
@@ -290,6 +282,14 @@ impl AusfUe {
     }
 }
 
+/// #2642: every copy of a context is wiped when it goes, the stored one and the
+/// ones a request handler worked on.
+impl Drop for AusfUe {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Error returned by the SoR/UPU anchor-store counter allocators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorCounterError {
@@ -321,9 +321,9 @@ impl std::error::Error for AnchorCounterError {}
 ///
 /// Holds the latest KAUSF after the completion of the latest primary
 /// authentication, plus the 16-bit Counter_SoR / Counter_UPU associated with
-/// that key. Lifetime: in-memory for the process lifetime, which is
-/// spec-consistent — the counters live for the lifetime of the KAUSF and an
-/// AUSF restart forces re-authentication (a fresh KAUSF resets them anyway).
+/// that key. Lifetime: in memory until a Deregister, a restart, or eviction from
+/// a full store (#2642); each means no SoR/UPU protection for the UE until its
+/// next primary authentication brings a fresh KAUSF and fresh counters.
 ///
 /// Counter invariants enforced here:
 /// - initialised to 0x0001 when a newly derived KAUSF is stored;
@@ -341,8 +341,20 @@ pub struct SorUpuAnchor {
     counter_sor: u16,
     /// Counter_UPU (TS 33.501 §6.15.2.2).
     counter_upu: u16,
-    /// When the anchor was last stored/refreshed.
-    updated_at: std::time::SystemTime,
+    /// #2642: the store's running number of the authentication this KAUSF is
+    /// from. The lowest is the oldest. A number and not a time of day, which a
+    /// clock change would reorder.
+    seq: u64,
+    /// The authentication this KAUSF is from, until the AMF deletes it: what a
+    /// DELETE arriving after the authentication context ended needs (TS 29.509
+    /// §5.2.2.2.5; the AMF may send it at purge, hours later). No key.
+    auth: Option<AnchorAuth>,
+}
+
+/// Which authentication a [`SorUpuAnchor`] is from, and the NF that started it.
+struct AnchorAuth {
+    ctx_id: Arc<str>,
+    owner: Option<String>,
 }
 
 impl SorUpuAnchor {
@@ -353,7 +365,8 @@ impl SorUpuAnchor {
             kausf,
             counter_sor: 0x0001,
             counter_upu: 0x0001,
-            updated_at: std::time::SystemTime::now(),
+            seq: 0,
+            auth: None,
         }
     }
 
@@ -367,17 +380,11 @@ impl SorUpuAnchor {
             self.counter_sor = 0x0001;
             self.counter_upu = 0x0001;
         }
-        self.updated_at = std::time::SystemTime::now();
     }
 
     /// The stored latest KAUSF.
     pub fn kausf(&self) -> &[u8; 32] {
         &self.kausf
-    }
-
-    /// When the anchor was last stored/refreshed.
-    pub fn updated_at(&self) -> std::time::SystemTime {
-        self.updated_at
     }
 
     /// Allocate the Counter_SoR value to use for ONE SoR-MAC-I_AUSF
@@ -412,7 +419,7 @@ impl SorUpuAnchor {
 
     /// Zeroize the stored KAUSF.
     fn zeroize(&mut self) {
-        self.kausf = [0u8; 32];
+        self.kausf.zeroize();
     }
 }
 
@@ -422,30 +429,357 @@ impl Drop for SorUpuAnchor {
     }
 }
 
+/// What the AUSF keeps, and for how long (#2642). The numbers are this
+/// implementation's choice; no 3GPP clause sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AusfLimits {
+    /// Authentications held at once (`--max-ue`).
+    pub max_ue: usize,
+    /// Subscribers whose latest KAUSF is kept (`--max-kausf`), at least 1.
+    pub max_kausf: usize,
+    /// How long an authentication waits for its next step (`--auth-timeout`).
+    pub auth_timeout: Duration,
+    /// How long a finished one answers a repeated confirmation
+    /// (`--auth-retention`).
+    pub auth_retention: Duration,
+}
+
+impl AusfLimits {
+    pub const DEFAULT_MAX_UE: usize = 4096;
+    pub const DEFAULT_MAX_KAUSF: usize = 65536;
+    pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60;
+    pub const DEFAULT_AUTH_RETENTION_SECS: u64 = 30;
+}
+
+impl Default for AusfLimits {
+    fn default() -> Self {
+        Self {
+            max_ue: Self::DEFAULT_MAX_UE,
+            max_kausf: Self::DEFAULT_MAX_KAUSF,
+            auth_timeout: Duration::from_secs(Self::DEFAULT_AUTH_TIMEOUT_SECS),
+            auth_retention: Duration::from_secs(Self::DEFAULT_AUTH_RETENTION_SECS),
+        }
+    }
+}
+
+/// A warning about a full store, at most one a minute, with how often it
+/// happened since the last one. The metrics count every time.
+#[derive(Default)]
+struct FullWarning {
+    last: Option<Instant>,
+    count: u64,
+}
+
+impl FullWarning {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// Note one more; `Some(count)` when a warning is due.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        self.count += 1;
+        let quiet = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::EVERY);
+        if quiet {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.count))
+    }
+}
+
+/// One authentication in the [`AuthTable`].
+struct StoredAuth {
+    ue: AusfUe,
+    /// Its last step while it runs, its result once it is finished.
+    since: Instant,
+    /// Whether its result was delivered.
+    finished: bool,
+}
+
+/// The authentications, with their indexes. One lock covers all of it.
+#[derive(Default)]
+struct AuthTable {
+    auths: HashMap<u64, StoredAuth>,
+    /// #1872: authCtxId -> entry
+    by_ctx: HashMap<String, u64>,
+    /// SUPI -> entries, the newest last
+    by_supi: HashMap<String, BTreeSet<u64>>,
+    /// RAND of each challenge -> entry, for a resynchronisation
+    by_rand: BTreeSet<([u8; 16], u64)>,
+    /// The running ones, by last step: the first is the first to end.
+    running: BTreeSet<(Instant, u64)>,
+    /// The finished ones, by result: the first is the first to end.
+    finished: BTreeSet<(Instant, u64)>,
+    /// Subscriber -> its running ones, the oldest first
+    running_of: HashMap<Arc<str>, BTreeSet<u64>>,
+    /// How many each subscriber runs: the last has the most.
+    by_running: BTreeSet<(usize, Arc<str>)>,
+    next_id: u64,
+    dropped: FullWarning,
+}
+
+/// The result of an authentication ([`AusfContext::ue_finish`]).
+pub struct Finished {
+    /// What to answer from: a success only for a correct proof
+    pub ue: AusfUe,
+    /// Whether this call stored the result. `false`: it had one already, and
+    /// that one stands.
+    pub first: bool,
+}
+
+impl AuthTable {
+    /// Who an authentication counts for: the SUPI, or the identity sent when
+    /// the UDM named none.
+    fn subscriber(ue: &AusfUe) -> &str {
+        ue.supi.as_deref().unwrap_or(&ue.suci)
+    }
+
+    /// Change the running ones of `ue`'s subscriber, and its count with them.
+    fn change_running(&mut self, ue: &AusfUe, change: impl FnOnce(&mut BTreeSet<u64>)) {
+        let subscriber: Arc<str> = Self::subscriber(ue).into();
+        let ids = self.running_of.entry(subscriber.clone()).or_default();
+        let before = ids.len();
+        change(ids);
+        let after = ids.len();
+        if after == 0 {
+            self.running_of.remove(&subscriber);
+        }
+        self.by_running.remove(&(before, subscriber.clone()));
+        if after > 0 {
+            self.by_running.insert((after, subscriber));
+        }
+    }
+
+    /// The running one that makes room in a full table: the oldest of the
+    /// subscriber that runs the most, or the oldest of all if each runs one.
+    fn oldest_running(&self) -> Option<u64> {
+        let (count, subscriber) = self.by_running.last()?;
+        if *count > 1 {
+            return self.running_of.get(subscriber)?.first().copied();
+        }
+        self.running.first().map(|&(_, id)| id)
+    }
+
+    fn put(&mut self, id: u64, ue: AusfUe, since: Instant, finished: bool) {
+        self.by_ctx.insert(ue.ctx_id.clone(), id);
+        self.by_rand.insert((ue.rand, id));
+        if let Some(supi) = &ue.supi {
+            self.by_supi.entry(supi.clone()).or_default().insert(id);
+        }
+        if finished {
+            self.finished.insert((since, id));
+        } else {
+            self.running.insert((since, id));
+            self.change_running(&ue, |ids| {
+                ids.insert(id);
+            });
+        }
+        self.auths.insert(
+            id,
+            StoredAuth {
+                ue,
+                since,
+                finished,
+            },
+        );
+    }
+
+    /// Take entry `id` out of the table and every index; other entries of the
+    /// same SUPI keep theirs.
+    fn take(&mut self, id: u64) -> Option<AusfUe> {
+        let StoredAuth {
+            ue,
+            since,
+            finished,
+        } = self.auths.remove(&id)?;
+        self.by_ctx.remove(&ue.ctx_id);
+        self.by_rand.remove(&(ue.rand, id));
+        if let Some(supi) = &ue.supi {
+            if let Some(ids) = self.by_supi.get_mut(supi) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.by_supi.remove(supi);
+                }
+            }
+        }
+        if finished {
+            self.finished.remove(&(since, id));
+        } else {
+            self.running.remove(&(since, id));
+            self.change_running(&ue, |ids| {
+                ids.remove(&id);
+            });
+        }
+        Some(ue)
+    }
+
+    fn has_ended(auth: &StoredAuth, limits: &AusfLimits, now: Instant) -> bool {
+        let keep = if auth.finished {
+            limits.auth_retention
+        } else {
+            limits.auth_timeout
+        };
+        now.saturating_duration_since(auth.since) >= keep
+    }
+
+    /// The entry of `ctx_id`, unless it has ended.
+    fn live(&self, ctx_id: &str, limits: &AusfLimits, now: Instant) -> Option<(u64, &StoredAuth)> {
+        let id = *self.by_ctx.get(ctx_id)?;
+        let auth = self.auths.get(&id)?;
+        (!Self::has_ended(auth, limits, now)).then_some((id, auth))
+    }
+
+    /// Remove what has ended. Only the front of each order is looked at.
+    fn remove_ended(&mut self, limits: &AusfLimits, now: Instant) -> usize {
+        let mut removed = 0;
+        for finished in [false, true] {
+            loop {
+                let order = if finished {
+                    &self.finished
+                } else {
+                    &self.running
+                };
+                let Some(&(_, id)) = order.first() else { break };
+                match self.auths.get(&id) {
+                    Some(auth) if !Self::has_ended(auth, limits, now) => break,
+                    _ => {
+                        self.take(id);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+}
+
+/// The latest KAUSF of each SUPI (TS 33.501 §6.14.1), at most `max_kausf`.
+#[derive(Default)]
+struct AnchorStore {
+    anchors: HashMap<Arc<str>, SorUpuAnchor>,
+    /// [`SorUpuAnchor::seq`] -> SUPI: the first is the oldest authentication,
+    /// found without a scan.
+    by_age: BTreeMap<u64, Arc<str>>,
+    /// authCtxId of [`SorUpuAnchor::auth`] -> SUPI
+    by_ctx: HashMap<Arc<str>, Arc<str>>,
+    last_seq: u64,
+    evicted: FullWarning,
+}
+
+impl AnchorStore {
+    /// Store `kausf` as the latest of `supi`. For a SUPI not held yet, a full
+    /// store first gives up its oldest entry, wiped.
+    fn store(&mut self, supi: &str, kausf: &[u8; 32], auth: Option<AnchorAuth>, max: usize) {
+        if !self.anchors.contains_key(supi) {
+            while self.anchors.len() >= max.max(1) {
+                if self.evict_oldest().is_none() {
+                    break;
+                }
+                crate::metrics::kausf_evicted();
+                if let Some(count) = self.evicted.note(Instant::now()) {
+                    log::warn!(
+                        "KAUSF store full (--max-kausf {max}): {count} KAUSF of the oldest \
+                         authentications removed since the last warning. Those UEs get no \
+                         SoR/UPU protection until they authenticate again; set --max-kausf to \
+                         at least the number of subscribers this AUSF serves"
+                    );
+                }
+            }
+        }
+        let supi: Arc<str> = supi.into();
+        // From 1: an anchor not numbered yet has 0.
+        self.last_seq += 1;
+        let seq = self.last_seq;
+        let anchor = self
+            .anchors
+            .entry(supi.clone())
+            .or_insert_with(|| SorUpuAnchor::new(*kausf));
+        anchor.refresh(*kausf);
+        self.by_age.remove(&anchor.seq);
+        if let Some(old) = anchor.auth.take() {
+            self.by_ctx.remove(&old.ctx_id);
+        }
+        anchor.seq = seq;
+        if let Some(auth) = &auth {
+            self.by_ctx.insert(auth.ctx_id.clone(), supi.clone());
+        }
+        anchor.auth = auth;
+        self.by_age.insert(seq, supi);
+    }
+
+    fn evict_oldest(&mut self) -> Option<SorUpuAnchor> {
+        let (_, supi) = self.by_age.first_key_value()?;
+        let supi = supi.clone();
+        self.remove(&supi)
+    }
+
+    /// Take the entry of `supi` out, its KAUSF wiped.
+    fn remove(&mut self, supi: &str) -> Option<SorUpuAnchor> {
+        let mut anchor = self.anchors.remove(supi)?;
+        self.by_age.remove(&anchor.seq);
+        if let Some(auth) = &anchor.auth {
+            self.by_ctx.remove(&auth.ctx_id);
+        }
+        anchor.zeroize();
+        Some(anchor)
+    }
+
+    fn auth_of(&self, ctx_id: &str) -> Option<&AnchorAuth> {
+        self.anchors.get(self.by_ctx.get(ctx_id)?)?.auth.as_ref()
+    }
+
+    /// Forget which authentication the KAUSF is from; the KAUSF stays.
+    fn forget_auth(&mut self, ctx_id: &str) -> bool {
+        let Some(supi) = self.by_ctx.remove(ctx_id) else {
+            return false;
+        };
+        if let Some(anchor) = self.anchors.get_mut(&supi) {
+            anchor.auth = None;
+        }
+        true
+    }
+}
+
+/// What the AUSF held for a SUPI when a Deregister was checked: the
+/// authentications and the KAUSF, each with the NF that started it.
+#[derive(Debug, Clone, Default)]
+pub struct SupiAuths {
+    /// authCtxId and owner of each authentication
+    auths: Vec<(String, Option<String>)>,
+    /// Running number and owner of the KAUSF
+    kausf: Option<(u64, Option<String>)>,
+}
+
+impl SupiAuths {
+    /// Whether `nf` started any of it.
+    pub fn any_started_by(&self, nf: &str) -> bool {
+        self.auths
+            .iter()
+            .map(|(_, owner)| owner)
+            .chain(self.kausf.iter().map(|(_, owner)| owner))
+            .any(|owner| is_nf(owner.as_deref(), nf))
+    }
+}
+
+/// NF Instance IDs are UUIDs, so they compare case-insensitively.
+fn is_nf(owner: Option<&str>, nf: &str) -> bool {
+    owner.is_some_and(|o| o.eq_ignore_ascii_case(nf))
+}
+
 /// AUSF Context - main context structure for AUSF
+///
+/// LOCK ORDER: `auths` before `anchors`. Nothing takes `auths` while it holds
+/// `anchors`.
 pub struct AusfContext {
-    /// UE list (by pool ID)
-    ue_list: RwLock<HashMap<u64, AusfUe>>,
-    /// SUCI hash (SUCI -> pool ID)
-    suci_hash: RwLock<HashMap<String, u64>>,
-    /// SUPI hash (SUPI -> pool ID)
-    supi_hash: RwLock<HashMap<String, u64>>,
-    /// #1872: authCtxId -> pool ID. LOCK ORDER: after `supi_hash`.
-    ctx_hash: RwLock<HashMap<String, u64>>,
+    /// The authentications: running ones, and finished ones for a short time
+    auths: RwLock<AuthTable>,
     /// Per-SUPI SoR/UPU anchor store (TS 33.501 §6.14.1): latest KAUSF +
-    /// Counter_SoR/Counter_UPU. Separate from `ue_list` on purpose — it
+    /// Counter_SoR/Counter_UPU. Separate from `auths` on purpose — it
     /// SURVIVES `DELETE .../ue-authentications/{authCtxId}` (§6.1.4.1a tears
     /// down the auth context only, while §6.14.1 requires the latest KAUSF to
-    /// be retained for SoR/UPU protection).
-    ///
-    /// LOCK ORDER: leaf-level. This lock is only ever taken alone — never
-    /// while holding `ue_list`/`suci_hash`/`supi_hash` guards and never
-    /// calling back into methods that take them (nf-context-lock-deadlocks).
-    anchor_store: RwLock<HashMap<String, SorUpuAnchor>>,
-    /// Next UE ID
-    next_ue_id: AtomicUsize,
-    /// Maximum number of UEs
-    max_num_of_ue: usize,
+    /// be retained for SoR/UPU protection), and the end of the context.
+    anchors: RwLock<AnchorStore>,
+    limits: AusfLimits,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -454,30 +788,26 @@ impl AusfContext {
     /// Create a new AUSF context
     pub fn new() -> Self {
         Self {
-            ue_list: RwLock::new(HashMap::new()),
-            suci_hash: RwLock::new(HashMap::new()),
-            supi_hash: RwLock::new(HashMap::new()),
-            ctx_hash: RwLock::new(HashMap::new()),
-            anchor_store: RwLock::new(HashMap::new()),
-            next_ue_id: AtomicUsize::new(1),
-            max_num_of_ue: 0,
+            auths: RwLock::default(),
+            anchors: RwLock::default(),
+            limits: AusfLimits {
+                max_ue: 0,
+                ..AusfLimits::default()
+            },
             initialized: AtomicBool::new(false),
         }
     }
 
     /// Initialize the AUSF context
-    pub fn init(&mut self, max_ue: usize) {
+    pub fn init_with(&mut self, limits: AusfLimits) {
         if self.initialized.load(Ordering::SeqCst) {
             return;
         }
 
-        self.max_num_of_ue = max_ue;
+        self.limits = limits;
         self.initialized.store(true, Ordering::SeqCst);
 
-        log::info!(
-            "AUSF context initialized with max {} UEs",
-            self.max_num_of_ue
-        );
+        log::info!("AUSF context initialized with {limits:?}");
     }
 
     /// Finalize the AUSF context
@@ -501,279 +831,340 @@ impl AusfContext {
         self.initialized.load(Ordering::SeqCst)
     }
 
-    /// Add a new UE by SUCI
-    pub fn ue_add(&self, suci: &str) -> Option<AusfUe> {
-        let mut ue_list = self.ue_list.write().ok()?;
-        let mut suci_hash = self.suci_hash.write().ok()?;
+    // ========================================================================
+    // Authentications (#2642)
+    //
+    // Each POST has an entry of its own, stored once the UDM answered. It ends
+    // `auth_timeout` after its last step, or `auth_retention` after its result.
+    // Nothing removes one that is still running, except its own AMF or the UDM.
+    // ========================================================================
 
-        if ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
-        }
-
-        let mut ctx_hash = self.ctx_hash.write().ok()?;
-        let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let ue = AusfUe::new(id, suci);
-
-        suci_hash.insert(suci.to_string(), id);
-        ctx_hash.insert(ue.ctx_id.clone(), id);
-        ue_list.insert(id, ue.clone());
-
-        log::debug!("[{suci}] AUSF UE added (id={id})");
-        Some(ue)
+    /// Store `ue` as a running authentication. The finished ones of its SUPI
+    /// go; running ones stay, since a replayed SUCI starts one too. A full
+    /// table never refuses: the oldest finished one makes room, else the oldest
+    /// running one ([`AuthTable::oldest_running`]). `false`: the lock is
+    /// poisoned.
+    pub fn auth_start(&self, ue: &AusfUe) -> bool {
+        self.auth_start_at(ue, Instant::now())
     }
 
-    /// Remove a UE by ID
-    pub fn ue_remove(&self, id: u64) -> Option<AusfUe> {
-        let mut ue_list = self.ue_list.write().ok()?;
-        let mut suci_hash = self.suci_hash.write().ok()?;
-        let mut supi_hash = self.supi_hash.write().ok()?;
-        let mut ctx_hash = self.ctx_hash.write().ok()?;
-
-        if let Some(ue) = ue_list.remove(&id) {
-            suci_hash.remove(&ue.suci);
-            ctx_hash.remove(&ue.ctx_id);
-            if let Some(ref supi) = ue.supi {
-                supi_hash.remove(supi);
+    pub(crate) fn auth_start_at(&self, ue: &AusfUe, now: Instant) -> bool {
+        let Ok(mut table) = self.auths.write() else {
+            return false;
+        };
+        table.remove_ended(&self.limits, now);
+        if let Some(ids) = ue.supi.as_ref().and_then(|supi| table.by_supi.get(supi)) {
+            let finished: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|id| table.auths.get(id).is_some_and(|auth| auth.finished))
+                .collect();
+            for id in finished {
+                table.take(id);
             }
-            log::debug!("[{}] AUSF UE removed (id={})", ue.suci, id);
-            return Some(ue);
         }
-        None
+        while table.auths.len() >= self.limits.max_ue.max(1) {
+            if let Some(&(_, oldest)) = table.finished.first() {
+                table.take(oldest);
+            } else if let Some(oldest) = table.oldest_running() {
+                table.take(oldest);
+                self.note_dropped(&mut table, now);
+            } else {
+                break;
+            }
+        }
+        let id = table.next_id;
+        table.next_id += 1;
+        table.put(id, ue.clone(), now, false);
+        true
     }
 
-    /// #1928: remove UE `id` only while its current authentication is still
-    /// `ctx_id`. A DELETE or Deregister checked its caller against that
-    /// authentication; if a re-authentication replaced it meanwhile, the new
-    /// one (and its new owner) is left alone and `None` is returned.
-    pub fn ue_remove_if_ctx(&self, id: u64, ctx_id: &str) -> Option<AusfUe> {
-        let mut ue_list = self.ue_list.write().ok()?;
-        let mut suci_hash = self.suci_hash.write().ok()?;
-        let mut supi_hash = self.supi_hash.write().ok()?;
-        let mut ctx_hash = self.ctx_hash.write().ok()?;
-        if ue_list.get(&id).map(|ue| ue.ctx_id.as_str()) != Some(ctx_id) {
-            return None;
+    /// The UE refused the challenge with `rand` (TS 33.501 §6.1.3.3.2): the
+    /// authentication of NF `owner` it belongs to is over, if it is running.
+    /// No other one is touched. Whether there was one.
+    pub fn auth_end_for_resync(&self, rand: &[u8; 16], owner: Option<&str>) -> bool {
+        let Ok(mut table) = self.auths.write() else {
+            return false;
+        };
+        let same_nf = |ue: &AusfUe| match (ue.owner.as_deref(), owner) {
+            (Some(of), Some(nf)) => of.eq_ignore_ascii_case(nf),
+            (None, None) => true,
+            _ => false,
+        };
+        let named: Vec<u64> = table
+            .by_rand
+            .range((*rand, 0)..=(*rand, u64::MAX))
+            .map(|&(_, id)| id)
+            .filter(|id| {
+                table
+                    .auths
+                    .get(id)
+                    .is_some_and(|auth| !auth.finished && same_nf(&auth.ue))
+            })
+            .collect();
+        for id in &named {
+            table.take(*id);
         }
-        let ue = ue_list.remove(&id)?;
-        suci_hash.remove(&ue.suci);
-        ctx_hash.remove(&ue.ctx_id);
-        if let Some(ref supi) = ue.supi {
-            supi_hash.remove(supi);
-        }
-        log::debug!(
-            "[{}] AUSF UE removed (id={id}, authCtxId {ctx_id})",
-            ue.suci
-        );
-        Some(ue)
+        !named.is_empty()
     }
 
-    /// Remove all UEs
-    pub fn ue_remove_all(&self) {
-        if let (Ok(mut ue_list), Ok(mut suci_hash), Ok(mut supi_hash), Ok(mut ctx_hash)) = (
-            self.ue_list.write(),
-            self.suci_hash.write(),
-            self.supi_hash.write(),
-            self.ctx_hash.write(),
-        ) {
-            ue_list.clear();
-            suci_hash.clear();
-            supi_hash.clear();
-            ctx_hash.clear();
-        }
-    }
-
-    /// Find UE by SUCI
-    pub fn ue_find_by_suci(&self, suci: &str) -> Option<AusfUe> {
-        // Lock order ue_list < suci_hash (matches ue_add/ue_remove). Acquiring
-        // suci_hash before ue_list would be an AB-BA deadlock vs ue_add (which
-        // holds ue_list while taking suci_hash).
-        let ue_list = self.ue_list.read().ok()?;
-        let suci_hash = self.suci_hash.read().ok()?;
-
-        if let Some(&id) = suci_hash.get(suci) {
-            return ue_list.get(&id).cloned();
-        }
-        None
-    }
-
-    /// Find UE by SUPI
-    pub fn ue_find_by_supi(&self, supi: &str) -> Option<AusfUe> {
-        // Lock order ue_list < supi_hash (matches ue_remove / the SUPI setters).
-        let ue_list = self.ue_list.read().ok()?;
-        let supi_hash = self.supi_hash.read().ok()?;
-
-        if let Some(&id) = supi_hash.get(supi) {
-            return ue_list.get(&id).cloned();
-        }
-        None
-    }
-
-    /// Find UE by SUCI or SUPI
-    pub fn ue_find_by_suci_or_supi(&self, suci_or_supi: &str) -> Option<AusfUe> {
-        if suci_or_supi.starts_with("suci-") {
-            self.ue_find_by_suci(suci_or_supi)
-        } else {
-            self.ue_find_by_supi(suci_or_supi)
+    fn note_dropped(&self, table: &mut AuthTable, now: Instant) {
+        crate::metrics::authentication_dropped();
+        if let Some(count) = table.dropped.note(now) {
+            log::warn!(
+                "All {} authentications (--max-ue) are running: {count} dropped since the last \
+                 warning, the oldest first",
+                self.limits.max_ue
+            );
         }
     }
 
-    /// Find UE by context ID
-    pub fn ue_find_by_ctx_id(&self, ctx_id: &str) -> Option<AusfUe> {
-        // Lock order ue_list < ctx_hash (matches ue_add/ue_remove/ue_update).
-        let ue_list = self.ue_list.read().ok()?;
-        let ctx_hash = self.ctx_hash.read().ok()?;
-        let id = ctx_hash.get(ctx_id)?;
-        ue_list.get(id).cloned()
-    }
-
-    /// Find UE by pool ID
-    pub fn ue_find_by_id(&self, id: u64) -> Option<AusfUe> {
-        let ue_list = self.ue_list.read().ok()?;
-        ue_list.get(&id).cloned()
-    }
-
-    /// Update UE in the context: write back a context read from it.
-    ///
-    /// #1907: refused (`false`, nothing written) when `ue` carries an authCtxId
-    /// other than the stored one. That is a stale copy: a re-authentication
-    /// retired its authCtxId after it was read, and writing it back would revive
-    /// the retired id together with its old owner. Only
-    /// [`Self::ue_begin_authentication`] installs a new authCtxId.
+    /// Write back a running authentication after a step (a new EAP challenge).
+    /// `false`, nothing written: it ended, was removed, or has its result.
     pub fn ue_update(&self, ue: &AusfUe) -> bool {
-        self.ue_write(ue, false)
+        self.ue_update_at(ue, Instant::now())
     }
 
-    /// #1872/#1907: store `ue` as the start of a new authentication, whose
-    /// fresh authCtxId (and owner) replaces and retires the previous one.
-    pub fn ue_begin_authentication(&self, ue: &AusfUe) -> bool {
-        self.ue_write(ue, true)
+    fn ue_update_at(&self, ue: &AusfUe, now: Instant) -> bool {
+        let Ok(mut table) = self.auths.write() else {
+            return false;
+        };
+        let id = match table.live(&ue.ctx_id, &self.limits, now) {
+            Some((id, auth)) if !auth.finished => id,
+            _ => return false,
+        };
+        table.take(id);
+        table.put(id, ue.clone(), now, false);
+        true
     }
 
-    fn ue_write(&self, ue: &AusfUe, new_authentication: bool) -> bool {
-        let mut ue_list = self.ue_list.write().unwrap();
-        let mut supi_hash = self.supi_hash.write().unwrap();
-        let mut ctx_hash = self.ctx_hash.write().unwrap();
+    /// Store the result of an authentication and, on success, its KAUSF as the
+    /// SUPI's latest (TS 33.501 §6.14.1, §6.15). `None`, nothing stored: it
+    /// ended, was removed, or got another challenge meanwhile.
+    ///
+    /// The first result is final: an authentication stores its KAUSF once, and
+    /// a repeated confirmation changes nothing. A right one gets the stored
+    /// result, a wrong one a failure. Of two authentications of a SUPI, the
+    /// KAUSF of the one confirmed last is kept.
+    pub fn ue_finish(&self, ue: &AusfUe) -> Option<Finished> {
+        self.ue_finish_at(ue, Instant::now())
+    }
 
-        if let Some(existing) = ue_list.get_mut(&ue.id) {
-            if existing.ctx_id != ue.ctx_id {
-                if !new_authentication {
-                    log::debug!(
-                        "[{}] stale write for retired authCtxId {} refused (current {})",
-                        ue.suci,
-                        ue.ctx_id,
-                        existing.ctx_id
-                    );
-                    return false;
-                }
-                // #1872: a new authentication's authCtxId retires the previous
-                // one, so a confirmation or DELETE for the old one finds nothing.
-                ctx_hash.remove(&existing.ctx_id);
-                ctx_hash.insert(ue.ctx_id.clone(), ue.id);
-            }
-            // Update SUPI hash if SUPI changed
-            if existing.supi != ue.supi {
-                if let Some(ref old_supi) = existing.supi {
-                    supi_hash.remove(old_supi);
-                }
-                if let Some(ref new_supi) = ue.supi {
-                    supi_hash.insert(new_supi.clone(), ue.id);
-                }
-            }
-            *existing = ue.clone();
-            return true;
+    fn ue_finish_at(&self, ue: &AusfUe, now: Instant) -> Option<Finished> {
+        let mut table = self.auths.write().ok()?;
+        let (id, auth) = table.live(&ue.ctx_id, &self.limits, now)?;
+        if auth.ue.rand != ue.rand {
+            return None;
         }
-        false
+        if auth.finished {
+            let proven = ue.auth_result == AuthResult::AuthenticationSuccess;
+            return Some(Finished {
+                ue: if proven { &auth.ue } else { ue }.clone(),
+                first: false,
+            });
+        }
+        table.take(id);
+        table.put(id, ue.clone(), now, true);
+        if ue.auth_result == AuthResult::AuthenticationSuccess {
+            if let (Some(supi), Ok(mut anchors)) = (&ue.supi, self.anchors.write()) {
+                let auth = AnchorAuth {
+                    ctx_id: ue.ctx_id.as_str().into(),
+                    owner: ue.owner.clone(),
+                };
+                anchors.store(supi, &ue.kausf, Some(auth), self.limits.max_kausf);
+            }
+        }
+        Some(Finished {
+            ue: ue.clone(),
+            first: true,
+        })
     }
 
-    /// Set SUPI for a UE
-    pub fn ue_set_supi(&self, id: u64, supi: &str) -> bool {
-        let mut ue_list = self.ue_list.write().unwrap();
-        let mut supi_hash = self.supi_hash.write().unwrap();
+    /// Remove the authentications that have ended; how many.
+    pub fn remove_ended(&self) -> usize {
+        self.auths
+            .write()
+            .map(|mut table| table.remove_ended(&self.limits, Instant::now()))
+            .unwrap_or(0)
+    }
 
-        if let Some(ue) = ue_list.get_mut(&id) {
-            // Remove old SUPI from hash
-            if let Some(ref old_supi) = ue.supi {
-                supi_hash.remove(old_supi);
-            }
-            // Set new SUPI
-            ue.supi = Some(supi.to_string());
-            supi_hash.insert(supi.to_string(), id);
-            return true;
+    /// The NF that started authentication `ctx_id`, for a DELETE: also once its
+    /// context has ended, as long as its KAUSF is the SUPI's latest. `None`:
+    /// unknown.
+    pub fn auth_owner(&self, ctx_id: &str) -> Option<Option<String>> {
+        if let Some(ue) = self.ue_find_by_ctx_id(ctx_id) {
+            return Some(ue.owner.clone());
         }
-        false
+        let anchors = self.anchors.read().ok()?;
+        anchors.auth_of(ctx_id).map(|auth| auth.owner.clone())
+    }
+
+    /// Delete authentication `ctx_id`, its keys wiped. The KAUSF stays the
+    /// SUPI's latest (TS 33.501 §6.14.1). Whether there was one.
+    pub fn auth_delete(&self, ctx_id: &str) -> bool {
+        let Ok(mut table) = self.auths.write() else {
+            return false;
+        };
+        let live = table.live(ctx_id, &self.limits, Instant::now()).is_some();
+        if let Some(id) = table.by_ctx.get(ctx_id).copied() {
+            table.take(id);
+        }
+        let recorded = self
+            .anchors
+            .write()
+            .map(|mut anchors| anchors.forget_auth(ctx_id))
+            .unwrap_or(false);
+        live || recorded
+    }
+
+    /// What is held for `supi` now.
+    pub fn supi_auths(&self, supi: &str) -> SupiAuths {
+        let mut held = SupiAuths::default();
+        let Ok(table) = self.auths.read() else {
+            return held;
+        };
+        for id in table.by_supi.get(supi).into_iter().flatten() {
+            if let Some(auth) = table.auths.get(id) {
+                held.auths
+                    .push((auth.ue.ctx_id.clone(), auth.ue.owner.clone()));
+            }
+        }
+        if let Ok(anchors) = self.anchors.read() {
+            held.kausf = anchors.anchors.get(supi).map(|anchor| {
+                let owner = anchor.auth.as_ref().and_then(|auth| auth.owner.clone());
+                (anchor.seq, owner)
+            });
+        }
+        held
+    }
+
+    /// Deregister `supi` (TS 29.509 §5.2.2.3): remove what was `checked`, all
+    /// of it or only what NF `only` started, keys wiped. #1928: what started
+    /// after the check stays. How many authentications went, and whether the
+    /// KAUSF did.
+    pub fn supi_remove(
+        &self,
+        supi: &str,
+        checked: &SupiAuths,
+        only: Option<&str>,
+    ) -> (usize, bool) {
+        let may = |owner: &Option<String>| only.is_none_or(|nf| is_nf(owner.as_deref(), nf));
+        let Ok(mut table) = self.auths.write() else {
+            return (0, false);
+        };
+        let mut removed = 0;
+        for (ctx_id, owner) in &checked.auths {
+            if let Some(id) = table.by_ctx.get(ctx_id).copied().filter(|_| may(owner)) {
+                table.take(id);
+                removed += 1;
+            }
+        }
+        let Ok(mut anchors) = self.anchors.write() else {
+            return (removed, false);
+        };
+        let kausf = anchors.anchors.get(supi).is_some_and(|anchor| {
+            // The one checked, or of an authentication checked while it ran.
+            matches!(&checked.kausf, Some((seq, owner)) if *seq == anchor.seq && may(owner))
+                || anchor.auth.as_ref().is_some_and(|auth| {
+                    checked
+                        .auths
+                        .iter()
+                        .any(|(ctx_id, owner)| **ctx_id == *auth.ctx_id && may(owner))
+                })
+        });
+        if kausf {
+            anchors.remove(supi);
+        }
+        (removed, kausf)
+    }
+
+    /// Remove all authentications
+    pub fn ue_remove_all(&self) {
+        if let Ok(mut table) = self.auths.write() {
+            *table = AuthTable::default();
+        }
+    }
+
+    /// Find an authentication by its authCtxId; one that has ended is not found
+    pub fn ue_find_by_ctx_id(&self, ctx_id: &str) -> Option<AusfUe> {
+        self.ue_find_by_ctx_id_at(ctx_id, Instant::now())
+    }
+
+    fn ue_find_by_ctx_id_at(&self, ctx_id: &str, now: Instant) -> Option<AusfUe> {
+        let table = self.auths.read().ok()?;
+        table
+            .live(ctx_id, &self.limits, now)
+            .map(|(_, auth)| auth.ue.clone())
     }
 
     // ========================================================================
     // SoR/UPU anchor store (TS 33.501 §6.14.1, §6.14.2.3, §6.15.2.2)
     //
-    // All methods below take ONLY the leaf-level `anchor_store` lock; they
-    // never touch `ue_list`/`suci_hash`/`supi_hash` (nf-context-lock-deadlocks
-    // discipline). `anchor_next_*_counter` is the ONLY way to obtain a counter
-    // value for a MAC computation — there is no raw counter read.
+    // `anchor_next_sor`/`anchor_next_upu` are the ONLY way to a KAUSF and a
+    // counter for a MAC computation. The key and its counter are taken together,
+    // in one lock step, so a pair is handed out once (#2642).
     // ========================================================================
 
     /// Store/refresh the SoR/UPU anchor for `supi` with the KAUSF from the
     /// latest completed primary authentication (TS 33.501 §6.14.1 "the AUSF
     /// shall store the latest K_AUSF after the completion of the latest
     /// primary authentication"). Counters reset to 0x0001 only when the KAUSF
-    /// is genuinely new (see [`SorUpuAnchor::refresh`]).
+    /// is genuinely new (see [`SorUpuAnchor::refresh`]). [`Self::ue_finish`]
+    /// does this for an authentication; this seeds one without.
     pub fn anchor_refresh(&self, supi: &str, kausf: &[u8; 32]) {
-        let Ok(mut store) = self.anchor_store.write() else {
+        let Ok(mut store) = self.anchors.write() else {
             log::error!("[{supi}] anchor_refresh: anchor store lock poisoned");
             return;
         };
-        match store.get_mut(supi) {
-            Some(anchor) => anchor.refresh(*kausf),
-            None => {
-                store.insert(supi.to_string(), SorUpuAnchor::new(*kausf));
-            }
-        }
+        store.store(supi, kausf, None, self.limits.max_kausf);
         log::debug!("[{supi}] SoR/UPU anchor stored/refreshed (latest KAUSF)");
     }
 
     /// Latest KAUSF for `supi`, if a primary authentication has completed.
     pub fn anchor_lookup_kausf(&self, supi: &str) -> Option<[u8; 32]> {
-        let store = self.anchor_store.read().ok()?;
-        store.get(supi).map(|anchor| *anchor.kausf())
+        let store = self.anchors.read().ok()?;
+        store.anchors.get(supi).map(|anchor| *anchor.kausf())
     }
 
-    /// Allocate the Counter_SoR value for ONE SoR-MAC-I_AUSF computation
-    /// (returns the current value, then increments — TS 33.501 §6.14.2.3).
+    /// The latest KAUSF of `supi` and the Counter_SoR value for ONE
+    /// SoR-MAC-I_AUSF computation with it (the current value, which is then
+    /// incremented — TS 33.501 §6.14.2.3).
     ///
     /// Errors: [`AnchorCounterError::NoAnchor`] when no primary authentication
     /// has completed for `supi`; [`AnchorCounterError::CounterWrap`] when the
     /// counter is about to wrap (service suspended, counter NOT consumed).
-    pub fn anchor_next_sor_counter(&self, supi: &str) -> Result<u16, AnchorCounterError> {
-        let mut store = self
-            .anchor_store
-            .write()
-            .map_err(|_| AnchorCounterError::NoAnchor)?;
-        store
-            .get_mut(supi)
-            .ok_or(AnchorCounterError::NoAnchor)?
-            .next_sor_counter()
+    pub fn anchor_next_sor(&self, supi: &str) -> Result<([u8; 32], u16), AnchorCounterError> {
+        self.anchor_next(supi, SorUpuAnchor::next_sor_counter)
     }
 
-    /// Allocate the Counter_UPU value for ONE UPU-MAC-I_AUSF computation
-    /// (TS 33.501 §6.15.2.2); same rules as [`Self::anchor_next_sor_counter`].
-    pub fn anchor_next_upu_counter(&self, supi: &str) -> Result<u16, AnchorCounterError> {
-        let mut store = self
-            .anchor_store
-            .write()
-            .map_err(|_| AnchorCounterError::NoAnchor)?;
-        store
-            .get_mut(supi)
-            .ok_or(AnchorCounterError::NoAnchor)?
-            .next_upu_counter()
+    /// The latest KAUSF of `supi` and the Counter_UPU value for ONE
+    /// UPU-MAC-I_AUSF computation (TS 33.501 §6.15.2.2); same rules as
+    /// [`Self::anchor_next_sor`].
+    pub fn anchor_next_upu(&self, supi: &str) -> Result<([u8; 32], u16), AnchorCounterError> {
+        self.anchor_next(supi, SorUpuAnchor::next_upu_counter)
     }
 
-    /// Remove the anchor for `supi` (future purge policy hook; NOT called on
-    /// auth-context deletion). The KAUSF is zeroized on drop. Returns whether
-    /// an anchor existed. Config-driven retention is out of scope: in-memory
-    /// lifetime = process lifetime, which is spec-consistent (§6.14.2.3 —
-    /// counters live for the KAUSF lifetime; a restart forces re-auth).
+    fn anchor_next(
+        &self,
+        supi: &str,
+        next: fn(&mut SorUpuAnchor) -> Result<u16, AnchorCounterError>,
+    ) -> Result<([u8; 32], u16), AnchorCounterError> {
+        let mut store = self
+            .anchors
+            .write()
+            .map_err(|_| AnchorCounterError::NoAnchor)?;
+        let anchor = store
+            .anchors
+            .get_mut(supi)
+            .ok_or(AnchorCounterError::NoAnchor)?;
+        let counter = next(anchor)?;
+        Ok((*anchor.kausf(), counter))
+    }
+
+    /// Remove the anchor for `supi`, its KAUSF wiped (NOT called on
+    /// auth-context deletion). Returns whether an anchor existed.
     pub fn anchor_remove(&self, supi: &str) -> bool {
-        match self.anchor_store.write() {
+        match self.anchors.write() {
             Ok(mut store) => store.remove(supi).is_some(),
             Err(_) => false,
         }
@@ -781,14 +1172,14 @@ impl AusfContext {
 
     /// Drop all anchors (process shutdown; KAUSFs zeroized on drop).
     pub fn anchor_remove_all(&self) {
-        if let Ok(mut store) = self.anchor_store.write() {
-            store.clear();
+        if let Ok(mut store) = self.anchors.write() {
+            *store = AnchorStore::default();
         }
     }
 
     /// Number of stored anchors.
     pub fn anchor_count(&self) -> usize {
-        self.anchor_store.read().map(|s| s.len()).unwrap_or(0)
+        self.anchors.read().map(|s| s.anchors.len()).unwrap_or(0)
     }
 
     /// Overwrite the stored counters for `supi` (returns false if no anchor).
@@ -796,15 +1187,15 @@ impl AusfContext {
     /// Validation/ops support ONLY — used by tests (and the F-07 strict-peer
     /// suite) to force the wrap-suspension state (e.g. counter = 0xFFFF). It
     /// writes counters; it can never be used to READ a counter for a MAC —
-    /// [`Self::anchor_next_sor_counter`]/[`Self::anchor_next_upu_counter`]
-    /// remain the only read path. 0x0000 is rejected (§6.14.2.3/§6.15.2.2).
+    /// [`Self::anchor_next_sor`]/[`Self::anchor_next_upu`] remain the only
+    /// read path. 0x0000 is rejected (§6.14.2.3/§6.15.2.2).
     pub fn anchor_force_counters(&self, supi: &str, counter_sor: u16, counter_upu: u16) -> bool {
         if counter_sor == 0 || counter_upu == 0 {
             log::error!("[{supi}] anchor_force_counters: 0x0000 is forbidden");
             return false;
         }
-        match self.anchor_store.write() {
-            Ok(mut store) => match store.get_mut(supi) {
+        match self.anchors.write() {
+            Ok(mut store) => match store.anchors.get_mut(supi) {
                 Some(anchor) => {
                     anchor.counter_sor = counter_sor;
                     anchor.counter_upu = counter_upu;
@@ -816,20 +1207,63 @@ impl AusfContext {
         }
     }
 
-    /// Get UE load percentage
+    /// The load reported to the NRF: running authentications against the
+    /// limit, in percent. Finished ones give way, so they are no load.
     pub fn get_ue_load(&self) -> i32 {
-        let ue_list = self.ue_list.read().unwrap();
-        let used = ue_list.len();
-        let total = self.max_num_of_ue;
-        if total == 0 {
-            return 0;
-        }
-        ((used * 100) / total) as i32
+        let running = self.auths.read().map(|t| t.running.len()).unwrap_or(0);
+        (running * 100).checked_div(self.limits.max_ue).unwrap_or(0) as i32
     }
 
-    /// Get number of UEs
+    /// Number of authentications held, running and finished
     pub fn ue_count(&self) -> usize {
-        self.ue_list.read().map(|l| l.len()).unwrap_or(0)
+        self.auths.read().map(|t| t.auths.len()).unwrap_or(0)
+    }
+}
+
+/// Shorthands of the tests.
+#[cfg(test)]
+impl AusfContext {
+    /// The newest authentication of a SUPI that has not ended
+    pub fn ue_find_by_supi(&self, supi: &str) -> Option<AusfUe> {
+        let table = self.auths.read().ok()?;
+        let now = Instant::now();
+        let ids = table.by_supi.get(supi)?;
+        ids.iter()
+            .rev()
+            .filter_map(|id| table.auths.get(id))
+            .find(|auth| !AuthTable::has_ended(auth, &self.limits, now))
+            .map(|auth| auth.ue.clone())
+    }
+
+    pub fn init(&mut self, max_ue: usize) {
+        self.init_with(AusfLimits {
+            max_ue,
+            ..AusfLimits::default()
+        });
+    }
+
+    pub fn set_retention(&mut self, auth_retention: Duration) {
+        self.limits.auth_retention = auth_retention;
+    }
+
+    /// Start an authentication of `suci`, the UDM's answer left out.
+    pub fn ue_add(&self, suci: &str) -> Option<AusfUe> {
+        let ue = AusfUe::new(suci);
+        self.auth_start(&ue).then_some(ue)
+    }
+
+    pub fn ue_find_by_suci(&self, suci: &str) -> Option<AusfUe> {
+        let table = self.auths.read().ok()?;
+        let auth = table.auths.values().find(|auth| auth.ue.suci == suci)?;
+        Some(auth.ue.clone())
+    }
+
+    pub fn anchor_next_sor_counter(&self, supi: &str) -> Result<u16, AnchorCounterError> {
+        self.anchor_next_sor(supi).map(|(_, counter)| counter)
+    }
+
+    pub fn anchor_next_upu_counter(&self, supi: &str) -> Result<u16, AnchorCounterError> {
+        self.anchor_next_upu(supi).map(|(_, counter)| counter)
     }
 }
 
@@ -850,11 +1284,20 @@ pub fn ausf_self() -> Arc<RwLock<AusfContext>> {
         .clone()
 }
 
-/// Initialize the global AUSF context
+/// Initialize the global AUSF context for `max_ue` authentications, the other
+/// limits at their defaults
 pub fn ausf_context_init(max_ue: usize) {
+    ausf_context_init_with(AusfLimits {
+        max_ue,
+        ..AusfLimits::default()
+    });
+}
+
+/// Initialize the global AUSF context
+pub fn ausf_context_init_with(limits: AusfLimits) {
     let ctx = ausf_self();
     if let Ok(mut context) = ctx.write() {
-        context.init(max_ue);
+        context.init_with(limits);
     };
 }
 
@@ -902,7 +1345,7 @@ mod tests {
         let mut ctx = AusfContext::new();
         ctx.init(100);
         assert!(ctx.is_initialized());
-        assert_eq!(ctx.max_num_of_ue, 100);
+        assert_eq!(ctx.limits.max_ue, 100);
 
         ctx.fini();
         assert!(!ctx.is_initialized());
@@ -920,25 +1363,8 @@ mod tests {
         let found = ctx.ue_find_by_suci("suci-0-001-01-0000-0-0-0000000001");
         assert!(found.is_some());
 
-        ctx.ue_remove(ue.id);
+        assert!(ctx.auth_delete(&ue.ctx_id));
         assert_eq!(ctx.ue_count(), 0);
-    }
-
-    #[test]
-    fn test_ue_find_by_suci_or_supi() {
-        let mut ctx = AusfContext::new();
-        ctx.init(100);
-
-        let ue = ctx.ue_add("suci-0-001-01-0000-0-0-0000000001").unwrap();
-        ctx.ue_set_supi(ue.id, "imsi-001010000000001");
-
-        // Find by SUCI
-        let found = ctx.ue_find_by_suci_or_supi("suci-0-001-01-0000-0-0-0000000001");
-        assert!(found.is_some());
-
-        // Find by SUPI
-        let found = ctx.ue_find_by_suci_or_supi("imsi-001010000000001");
-        assert!(found.is_some());
     }
 
     #[test]
@@ -971,7 +1397,7 @@ mod tests {
     #[test]
     fn test_ausf_ue_zeroize() {
         // ausfd-08: zeroize() must clear all sensitive key material.
-        let mut ue = AusfUe::new(1, "suci-test");
+        let mut ue = AusfUe::new("suci-test");
         ue.kausf = [0x11u8; 32];
         ue.kseaf = [0x22u8; 32];
         ue.xres_star = [0x33u8; 16];
@@ -1009,12 +1435,10 @@ mod tests {
         let supi = "imsi-001010000000042";
         let kausf = [0x5au8; 32];
 
-        let ue = ctx.ue_add("suci-0-001-01-0000-0-0-0000000042").unwrap();
-        ctx.ue_set_supi(ue.id, supi);
-        ctx.anchor_refresh(supi, &kausf);
+        let ue = succeed(&ctx, supi, 0x5a, Instant::now());
 
         // Auth-context teardown (§6.1.4.1a) — the UE context goes away...
-        ctx.ue_remove(ue.id);
+        assert!(ctx.auth_delete(&ue.ctx_id));
         assert!(ctx.ue_find_by_supi(supi).is_none(), "UE ctx must be gone");
 
         // ...but the SoR/UPU anchor is retained (§6.14.1).
@@ -1189,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_auth_event() {
-        let mut ue = AusfUe::new(1, "suci-test");
+        let mut ue = AusfUe::new("suci-test");
         assert!(ue.auth_event.resource_uri.is_none());
 
         ue.auth_event_store("http://example.com/auth-events/1");
@@ -1200,5 +1624,523 @@ mod tests {
 
         ue.auth_event_clear();
         assert!(ue.auth_event.resource_uri.is_none());
+    }
+
+    // ========================================================================
+    // #2642: limits and ends
+    // ========================================================================
+
+    fn limited(max_ue: usize, max_kausf: usize) -> AusfContext {
+        let mut ctx = AusfContext::new();
+        ctx.init_with(AusfLimits {
+            max_ue,
+            max_kausf,
+            ..AusfLimits::default()
+        });
+        ctx
+    }
+
+    /// An authentication of `supi` with a vector made of `key`, not started.
+    fn auth_of(supi: &str, key: u8) -> AusfUe {
+        let mut ue = AusfUe::new(&format!("suci-{}", new_auth_ctx_id()));
+        ue.supi = Some(supi.to_string());
+        ue.owner = Some("amf-a".to_string());
+        ue.rand = [key; 16];
+        ue.kausf = [key; 32];
+        ue
+    }
+
+    /// Run an authentication of `supi` to its success at `now`.
+    fn succeed(ctx: &AusfContext, supi: &str, key: u8, now: Instant) -> AusfUe {
+        let mut ue = auth_of(supi, key);
+        assert!(ctx.auth_start_at(&ue, now), "started");
+        ue.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&ue, now).is_some(), "finished");
+        ue
+    }
+
+    /// Every index names exactly the entries that exist.
+    fn assert_consistent(ctx: &AusfContext) {
+        let t = ctx.auths.read().unwrap();
+        assert_eq!(t.by_ctx.len(), t.auths.len());
+        assert_eq!(t.by_rand.len(), t.auths.len());
+        assert_eq!(t.running.len() + t.finished.len(), t.auths.len());
+        assert_eq!(
+            t.running_of.values().map(BTreeSet::len).sum::<usize>(),
+            t.running.len()
+        );
+        assert!(t
+            .running
+            .iter()
+            .all(|(_, id)| { t.running_of[AuthTable::subscriber(&t.auths[id].ue)].contains(id) }));
+        let counts: BTreeSet<(usize, Arc<str>)> = t
+            .running_of
+            .iter()
+            .map(|(subscriber, ids)| (ids.len(), subscriber.clone()))
+            .collect();
+        assert_eq!(t.by_running, counts);
+        let with_supi = t.auths.values().filter(|a| a.ue.supi.is_some()).count();
+        assert_eq!(
+            t.by_supi.values().map(BTreeSet::len).sum::<usize>(),
+            with_supi
+        );
+        let k = ctx.anchors.read().unwrap();
+        assert_eq!(k.by_age.len(), k.anchors.len());
+        let with_auth = k.anchors.values().filter(|a| a.auth.is_some()).count();
+        assert_eq!(k.by_ctx.len(), with_auth);
+    }
+
+    /// One subscriber registering again and again, a new SUCI each time, never
+    /// fills the table.
+    #[test]
+    fn one_supi_does_not_fill_the_table_2642() {
+        let ctx = limited(4, 8);
+        let now = Instant::now();
+        for i in 0..20 {
+            succeed(&ctx, "imsi-1", i, now);
+            assert_eq!(ctx.ue_count(), 1, "the finished one before it went");
+        }
+        assert_consistent(&ctx);
+    }
+
+    /// Replays of one subscriber's SUCI fill the table. Another subscriber
+    /// still authenticates: the one with the most running gives up its oldest.
+    #[test]
+    fn replays_do_not_keep_other_subscribers_out_2642() {
+        let ctx = limited(1024, 8);
+        let now = Instant::now();
+        let first = auth_of("imsi-1", 1);
+        let single = auth_of("imsi-2", 2);
+        assert!(ctx.auth_start_at(&single, now) && ctx.auth_start_at(&first, now));
+        let mut newest = None;
+        for _ in 0..1024 {
+            let replay = auth_of("imsi-1", 1);
+            assert!(ctx.auth_start_at(&replay, now));
+            newest = Some(replay);
+        }
+        assert_eq!(ctx.ue_count(), 1024);
+        assert_consistent(&ctx);
+
+        let held = |ue: &AusfUe| ctx.ue_find_by_ctx_id_at(&ue.ctx_id, now).is_some();
+        assert!(!held(&first), "the oldest of imsi-1 went");
+        for i in 0..100 {
+            succeed(&ctx, &format!("imsi-3{i:03}"), 3, now);
+        }
+        assert!(held(&single), "the only one of imsi-2 stays");
+        assert!(held(&newest.expect("replays")), "and the newest of imsi-1");
+        assert_consistent(&ctx);
+    }
+
+    /// Every subscriber in the table has one running. The next one still
+    /// authenticates: the oldest makes room, and only that one.
+    #[test]
+    fn the_oldest_makes_room_among_single_authentications_2642() {
+        let ctx = limited(1024, 8);
+        let now = Instant::now();
+        let all: Vec<AusfUe> = (0..1024)
+            .map(|i| auth_of(&format!("imsi-{i:04}"), 1))
+            .collect();
+        for ue in &all {
+            assert!(ctx.auth_start_at(ue, now));
+        }
+        succeed(&ctx, "imsi-9999", 2, now);
+        let held = |ue: &AusfUe| ctx.ue_find_by_ctx_id_at(&ue.ctx_id, now).is_some();
+        assert!(!held(&all[0]) && all[1..].iter().all(held));
+        assert_eq!(ctx.ue_count(), 1024);
+        assert_consistent(&ctx);
+    }
+
+    /// The memory of one entry that the documentation of `--max-ue` gives: an
+    /// EAP-AKA' authentication with a long SUCI, and twice the size of every
+    /// index entry for the room maps keep free.
+    #[test]
+    fn an_authentication_takes_at_most_three_kilobytes_2642() {
+        use std::mem::size_of;
+        let (suci, supi, snn, uuid, xres) = (160, 20, 40, 36, 16);
+        let strings = suci + 2 * supi + 2 * snn + 2 * uuid + xres;
+        let indexes = size_of::<(String, u64)>()
+            + uuid
+            + size_of::<(String, BTreeSet<u64>)>()
+            + supi
+            + size_of::<([u8; 16], u64)>()
+            + size_of::<(Instant, u64)>()
+            + size_of::<(Arc<str>, BTreeSet<u64>)>()
+            + size_of::<(usize, Arc<str>)>()
+            + supi
+            + 2 * 12 * size_of::<u64>();
+        let entry = 2 * size_of::<(u64, StoredAuth)>() + strings + 2 * indexes;
+        assert!((1024..=3072).contains(&entry), "{entry} bytes");
+    }
+
+    /// No limit keeps a subscriber from authenticating, a limit of 0 neither.
+    #[test]
+    fn a_limit_of_zero_still_holds_one_2642() {
+        let ctx = limited(0, 8);
+        let now = Instant::now();
+        succeed(&ctx, "imsi-1", 1, now);
+        succeed(&ctx, "imsi-2", 2, now);
+        assert_eq!(ctx.ue_count(), 1);
+    }
+
+    /// The first result stands. After a success a wrong confirmation is
+    /// answered as a failure, and a right one still gets the success. After a
+    /// failure a right one gets the failure.
+    #[test]
+    fn the_first_result_is_final_2642() {
+        use AuthResult::{AuthenticationFailure as Failure, AuthenticationSuccess as Success};
+        for stored in [Success, Failure] {
+            let ctx = limited(8, 8);
+            let now = Instant::now();
+            let mut ue = auth_of("imsi-1", 1);
+            assert!(ctx.auth_start_at(&ue, now));
+            ue.auth_result = stored;
+            assert!(ctx.ue_finish_at(&ue, now).expect("stored").first);
+            for (repeated, answer) in [(Failure, Failure), (Success, stored)] {
+                ue.auth_result = repeated;
+                let again = ctx.ue_finish_at(&ue, now).expect("answered");
+                assert!(!again.first);
+                assert_eq!(again.ue.auth_result, answer);
+                let held = ctx.ue_find_by_ctx_id_at(&ue.ctx_id, now).expect("held");
+                assert_eq!(held.auth_result, stored);
+            }
+            assert_eq!(ctx.anchor_count(), usize::from(stored == Success));
+        }
+    }
+
+    /// In a full table finished authentications make room first, then the
+    /// oldest running one.
+    #[test]
+    fn a_full_table_gives_up_finished_authentications_first_2642() {
+        let ctx = limited(3, 8);
+        let t0 = Instant::now();
+        let running = auth_of("imsi-1", 1);
+        assert!(ctx.auth_start_at(&running, t0));
+        let older = succeed(&ctx, "imsi-2", 2, t0);
+        let newer = succeed(&ctx, "imsi-3", 3, t0 + Duration::from_secs(1));
+
+        let t = t0 + Duration::from_secs(2);
+        let fourth = auth_of("imsi-4", 4);
+        assert!(ctx.auth_start_at(&fourth, t));
+        assert!(ctx.ue_find_by_ctx_id_at(&older.ctx_id, t).is_none());
+        assert!(ctx.ue_find_by_ctx_id_at(&newer.ctx_id, t).is_some());
+        let fifth = auth_of("imsi-5", 5);
+        assert!(ctx.auth_start_at(&fifth, t));
+
+        // Three running, each of another subscriber: the oldest makes room.
+        let sixth = auth_of("imsi-6", 6);
+        assert!(ctx.auth_start_at(&sixth, t));
+        assert!(ctx.ue_find_by_ctx_id_at(&running.ctx_id, t).is_none());
+        for ue in [&fourth, &fifth, &sixth] {
+            assert!(ctx.ue_find_by_ctx_id_at(&ue.ctx_id, t).is_some());
+        }
+        assert_eq!(ctx.get_ue_load(), 100);
+        assert_consistent(&ctx);
+    }
+
+    /// A second authentication of a SUPI (a replayed SUCI, say) does not cancel
+    /// the one that is running.
+    #[test]
+    fn a_running_authentication_survives_a_second_one_2642() {
+        let ctx = limited(4, 8);
+        let now = Instant::now();
+        let mut first = auth_of("imsi-1", 1);
+        assert!(ctx.auth_start_at(&first, now));
+        assert!(ctx.auth_start_at(&auth_of("imsi-1", 2), now));
+        first.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(
+            ctx.ue_finish_at(&first, now).is_some(),
+            "the first still completes"
+        );
+        assert_eq!(ctx.anchor_lookup_kausf("imsi-1"), Some([1; 32]));
+        assert_consistent(&ctx);
+    }
+
+    /// Unconfirmed: gone 60 s after the last step. Finished: 30 s after the
+    /// result. Each is refused from that moment, swept or not.
+    #[test]
+    fn authentications_end_2642() {
+        let ctx = limited(4, 8);
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut ue = auth_of("imsi-1", 1);
+        assert!(ctx.auth_start_at(&ue, t0));
+        assert!(ctx.ue_find_by_ctx_id_at(&ue.ctx_id, at(59)).is_some());
+        assert!(ctx.ue_update_at(&ue, at(59)), "a step");
+        assert!(ctx.ue_find_by_ctx_id_at(&ue.ctx_id, at(118)).is_some());
+        assert!(ctx.ue_find_by_ctx_id_at(&ue.ctx_id, at(119)).is_none());
+        ue.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&ue, at(119)).is_none(), "too late");
+        assert!(!ctx.ue_update_at(&ue, at(119)), "too late");
+        assert_eq!(ctx.anchor_count(), 0, "no KAUSF from a late confirmation");
+
+        let done = succeed(&ctx, "imsi-2", 2, at(119));
+        assert_eq!(ctx.ue_count(), 1, "the ended one was removed");
+        let repeat = ctx.ue_finish_at(&done, at(140)).expect("answered");
+        assert!(!repeat.first);
+        assert!(ctx.ue_find_by_ctx_id_at(&done.ctx_id, at(148)).is_some());
+        assert!(
+            ctx.ue_find_by_ctx_id_at(&done.ctx_id, at(149)).is_none(),
+            "a repeat does not prolong it"
+        );
+        let mut table = ctx.auths.write().unwrap();
+        assert_eq!(table.remove_ended(&ctx.limits, at(148)), 0);
+        assert_eq!(table.remove_ended(&ctx.limits, at(149)), 1);
+        drop(table);
+        assert_consistent(&ctx);
+    }
+
+    /// The store keeps the KAUSF of the latest authentications. A new one of a
+    /// SUPI makes it the newest again.
+    #[test]
+    fn a_full_kausf_store_evicts_the_oldest_authentication_2642() {
+        let ctx = limited(16, 3);
+        let now = Instant::now();
+        for (supi, key) in [("imsi-1", 1), ("imsi-2", 2), ("imsi-3", 3), ("imsi-1", 4)] {
+            succeed(&ctx, supi, key, now);
+        }
+        assert_eq!(ctx.anchor_count(), 3, "nothing evicted yet");
+        succeed(&ctx, "imsi-4", 5, now);
+        assert_eq!(ctx.anchor_count(), 3);
+        assert_eq!(ctx.anchor_lookup_kausf("imsi-2"), None, "the oldest");
+        assert_eq!(ctx.anchor_lookup_kausf("imsi-1"), Some([4; 32]));
+        for i in 0..50 {
+            succeed(&ctx, &format!("imsi-1{i:02}"), i, now);
+            assert_eq!(ctx.anchor_count(), 3);
+        }
+        assert_consistent(&ctx);
+        let evicted = ctx.anchors.write().unwrap().evict_oldest().expect("one");
+        assert_eq!(evicted.kausf(), &[0; 32], "wiped");
+        assert_consistent(&ctx);
+    }
+
+    /// TS 33.501 §6.14.2.3, §6.15.2.2: a counter value is used once with a
+    /// KAUSF. A repeated confirmation of the evicted authentication does not
+    /// bring its KAUSF back with counters at 0x0001; the next authentication
+    /// starts both counters with its new KAUSF.
+    #[test]
+    fn an_evicted_kausf_never_comes_back_2642() {
+        let ctx = limited(8, 1);
+        let now = Instant::now();
+        let old = succeed(&ctx, "imsi-1", 1, now);
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok(([1; 32], 1)));
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok(([1; 32], 2)));
+        assert_eq!(ctx.anchor_next_upu("imsi-1"), Ok(([1; 32], 1)));
+        succeed(&ctx, "imsi-2", 2, now);
+
+        assert!(ctx.ue_finish_at(&old, now).is_some(), "still answered");
+        let gone = Err(AnchorCounterError::NoAnchor);
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), gone);
+        assert_eq!(ctx.anchor_next_upu("imsi-1"), gone);
+
+        succeed(&ctx, "imsi-1", 3, now);
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok(([3; 32], 1)));
+        assert_eq!(ctx.anchor_next_upu("imsi-1"), Ok(([3; 32], 1)));
+    }
+
+    /// The same for a KAUSF that a newer authentication replaced: two of one
+    /// SUPI ran side by side, and the first one's confirmation is repeated.
+    #[test]
+    fn a_repeated_confirmation_does_not_replace_a_newer_kausf_2642() {
+        let ctx = limited(8, 8);
+        let now = Instant::now();
+        let mut second = auth_of("imsi-1", 2);
+        let mut first = auth_of("imsi-1", 1);
+        assert!(ctx.auth_start_at(&first, now) && ctx.auth_start_at(&second, now));
+        first.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&first, now).is_some());
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok(([1; 32], 1)));
+        second.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&second, now).is_some());
+
+        assert!(ctx.ue_finish_at(&first, now).is_some(), "answered");
+        assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok(([2; 32], 1)));
+        // Nor does a success turn into a running authentication again.
+        assert!(!ctx.ue_update_at(&second, now));
+    }
+
+    /// Two authentications of a SUPI run side by side and both succeed: the
+    /// KAUSF of the one confirmed last is kept, whichever started first, and
+    /// both counters start with it.
+    #[test]
+    fn the_kausf_confirmed_last_is_kept_2642() {
+        for started_first_is_last in [false, true] {
+            let ctx = limited(8, 8);
+            let now = Instant::now();
+            let mut order = [auth_of("imsi-1", 1), auth_of("imsi-1", 2)];
+            for ue in &order {
+                assert!(ctx.auth_start_at(ue, now));
+            }
+            if started_first_is_last {
+                order.reverse();
+            }
+            for ue in &mut order {
+                ue.auth_result = AuthResult::AuthenticationSuccess;
+                assert!(ctx.ue_finish_at(ue, now).is_some());
+                assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok((ue.kausf, 1)));
+                assert_eq!(ctx.anchor_next_sor("imsi-1"), Ok((ue.kausf, 2)));
+                assert_eq!(ctx.anchor_next_upu("imsi-1"), Ok((ue.kausf, 1)));
+            }
+            assert_consistent(&ctx);
+        }
+    }
+
+    /// While authentications of the SUPI complete one after the other, no
+    /// KAUSF is handed out twice with the same counter value.
+    #[test]
+    fn a_kausf_and_its_counter_are_taken_together_2642() {
+        const ROUNDS: u32 = 3000;
+        let ctx = limited(8, 8);
+        let done = AtomicBool::new(false);
+        let taken: Vec<([u8; 32], u16)> = std::thread::scope(|scope| {
+            let takers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut taken = Vec::new();
+                        while !done.load(Ordering::SeqCst) {
+                            taken.extend(ctx.anchor_next_sor("imsi-1"));
+                        }
+                        taken
+                    })
+                })
+                .collect();
+            for i in 0..ROUNDS {
+                let mut ue = auth_of("imsi-1", 1);
+                ue.kausf[..4].copy_from_slice(&i.to_be_bytes());
+                assert!(ctx.auth_start(&ue));
+                ue.auth_result = AuthResult::AuthenticationSuccess;
+                assert!(ctx.ue_finish(&ue).is_some());
+            }
+            done.store(true, Ordering::SeqCst);
+            takers
+                .into_iter()
+                .flat_map(|t| t.join().expect("taker"))
+                .collect()
+        });
+        let unique: std::collections::HashSet<_> = taken.iter().collect();
+        assert_eq!(unique.len(), taken.len());
+    }
+
+    /// A resynchronisation ends the authentication whose RAND it names, if the
+    /// same NF started it, and no other: not the SUPI's others, not another
+    /// NF's with that RAND, not a finished one.
+    #[test]
+    fn a_resynchronisation_ends_only_its_own_authentication_2642() {
+        let ctx = limited(8, 8);
+        let now = Instant::now();
+        let named = auth_of("imsi-1", 1);
+        let sibling = auth_of("imsi-1", 2);
+        let mut foreign = auth_of("imsi-1", 1);
+        foreign.owner = Some("amf-b".to_string());
+        for ue in [&named, &sibling, &foreign] {
+            assert!(ctx.auth_start_at(ue, now));
+        }
+        let held = |ue: &AusfUe| ctx.ue_find_by_ctx_id_at(&ue.ctx_id, now).is_some();
+        assert!(!ctx.auth_end_for_resync(&[1; 16], Some("amf-c")));
+        assert!(!ctx.auth_end_for_resync(&[1; 16], None));
+        assert!(!ctx.auth_end_for_resync(&[9; 16], Some("amf-a")));
+        assert!(held(&named));
+        assert!(ctx.auth_end_for_resync(&[1; 16], Some("AMF-A")));
+        assert!(!held(&named) && held(&sibling) && held(&foreign));
+        assert!(ctx.ue_finish_at(&named, now).is_none(), "and it stays gone");
+
+        let finished = succeed(&ctx, "imsi-2", 3, now);
+        assert!(!ctx.auth_end_for_resync(&[3; 16], Some("amf-a")));
+        assert!(held(&finished));
+        assert_consistent(&ctx);
+    }
+
+    /// A result for a challenge that a resynchronisation replaced meanwhile is
+    /// not stored.
+    #[test]
+    fn a_result_for_a_replaced_challenge_is_dropped_2642() {
+        let ctx = limited(8, 8);
+        let now = Instant::now();
+        let mut ue = auth_of("imsi-1", 1);
+        assert!(ctx.auth_start_at(&ue, now));
+        let mut resynced = ue.clone();
+        resynced.rand = [2; 16];
+        resynced.kausf = [2; 32];
+        assert!(ctx.ue_update_at(&resynced, now));
+        ue.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&ue, now).is_none());
+        assert_eq!(ctx.anchor_count(), 0);
+    }
+
+    /// A DELETE long after the context ended finds the owner in the KAUSF
+    /// store, once; the KAUSF stays (§6.14.1). After an eviction, or once a
+    /// newer authentication replaced it, the authCtxId is unknown.
+    #[test]
+    fn a_late_delete_still_finds_the_owner_2642() {
+        let ctx = limited(8, 1);
+        let now = Instant::now();
+        let ended = now
+            .checked_sub(Duration::from_secs(31))
+            .expect("the host is up for 31 s");
+        let ue = succeed(&ctx, "imsi-1", 1, ended);
+        assert!(ctx.ue_find_by_ctx_id(&ue.ctx_id).is_none(), "ended");
+        assert_eq!(ctx.auth_owner(&ue.ctx_id), Some(Some("amf-a".to_string())));
+        assert!(ctx.auth_delete(&ue.ctx_id));
+        assert_eq!(ctx.auth_owner(&ue.ctx_id), None);
+        assert!(!ctx.auth_delete(&ue.ctx_id));
+        assert_eq!(ctx.anchor_lookup_kausf("imsi-1"), Some([1; 32]));
+
+        let replaced = succeed(&ctx, "imsi-1", 2, ended);
+        let evicted = succeed(&ctx, "imsi-1", 3, ended);
+        assert_eq!(ctx.auth_owner(&replaced.ctx_id), None);
+        succeed(&ctx, "imsi-2", 4, ended);
+        assert_eq!(ctx.auth_owner(&evicted.ctx_id), None);
+        assert_consistent(&ctx);
+    }
+
+    /// Deregister removes every authentication of the SUPI and its KAUSF, or
+    /// for an AMF what that AMF started. #1928: one started after the check
+    /// stays, and stays findable.
+    #[test]
+    fn a_deregister_removes_all_it_was_checked_for_2642() {
+        let ctx = limited(8, 8);
+        let now = Instant::now();
+        succeed(&ctx, "imsi-1", 1, now);
+        let mut completes = auth_of("imsi-1", 2);
+        let mut foreign = auth_of("imsi-1", 3);
+        foreign.owner = Some("amf-b".to_string());
+        assert!(ctx.auth_start_at(&completes, now) && ctx.auth_start_at(&foreign, now));
+        let checked = ctx.supi_auths("imsi-1");
+        assert!(checked.any_started_by("AMF-A") && checked.any_started_by("amf-b"));
+        assert!(!checked.any_started_by("amf-c"));
+
+        // AMF B removes its own; the KAUSF is of A's.
+        assert_eq!(
+            ctx.supi_remove("imsi-1", &checked, Some("amf-b")),
+            (1, false)
+        );
+        // Between the check and the removal one completes, and another starts,
+        // which removes the finished context but not its KAUSF.
+        completes.auth_result = AuthResult::AuthenticationSuccess;
+        assert!(ctx.ue_finish_at(&completes, now).is_some());
+        let later = auth_of("imsi-1", 4);
+        assert!(ctx.auth_start_at(&later, now));
+        assert_eq!(ctx.supi_remove("imsi-1", &checked, None), (0, true));
+        assert_eq!(ctx.anchor_lookup_kausf("imsi-1"), None);
+        assert_eq!(
+            ctx.ue_find_by_supi("imsi-1").map(|ue| ue.ctx_id.clone()),
+            Some(later.ctx_id.clone())
+        );
+        assert!(
+            ctx.ue_finish_at(&completes, now).is_none(),
+            "nor does it come back"
+        );
+        assert_eq!(ctx.anchor_count(), 0);
+        assert_consistent(&ctx);
+    }
+
+    /// One warning a minute, carrying the number since the last one.
+    #[test]
+    fn the_full_warning_is_rate_limited_2642() {
+        let mut w = FullWarning::default();
+        let t0 = Instant::now();
+        assert_eq!(w.note(t0), Some(1));
+        assert_eq!(w.note(t0 + Duration::from_secs(1)), None);
+        assert_eq!(w.note(t0 + Duration::from_secs(59)), None);
+        assert_eq!(w.note(t0 + Duration::from_secs(60)), Some(3));
     }
 }

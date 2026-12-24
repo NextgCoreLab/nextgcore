@@ -463,6 +463,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
   received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
   another EEC's; the query values are encoded.
+- **ausfd removes authentications that have ended** (#2642). Contexts were never removed, so after
+  `--max-ue` (1024) different SUCIs every new one was refused with 400. An unconfirmed one now ends
+  after 60 s (`--auth-timeout`), a finished one after 30 s (`--auth-retention`), and an identity the
+  UDM refuses is not stored. A second authentication of a subscriber no longer cancels the first. In
+  a full table the oldest makes room, counted by `ausf_authentications_dropped_total`. The default
+  of `--max-ue` is 4096 instead of 1024, at most 3 KB each. The first result is final; a wrong
+  confirmation after a success gets no key. The latest KAUSF is kept for at most `--max-kausf`
+  (65536) subscribers: set it to at least the number this AUSF serves. An authentication stores its
+  KAUSF once, and SoR and UPU protection take the key and its counter together.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

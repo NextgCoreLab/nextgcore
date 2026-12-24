@@ -628,6 +628,20 @@ impl std::fmt::Debug for EapAkaSession {
     }
 }
 
+/// #2642: every copy of the session is wiped when it goes.
+impl Drop for EapAkaSession {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.rand.zeroize();
+        self.autn.zeroize();
+        self.xres.zeroize();
+        self.ck_prime.zeroize();
+        self.ik_prime.zeroize();
+        self.kausf.zeroize();
+        self.k_aut.zeroize();
+    }
+}
+
 impl EapAkaSession {
     /// Create a new EAP-AKA' session.
     pub fn new(serving_network_name: &str) -> Self {
