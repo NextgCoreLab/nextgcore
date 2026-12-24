@@ -9,6 +9,8 @@ use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 
 // #92: the serving-AMF GUAMI (`AmfGuami`) and the association store the three Namf
 // UE-policy legs read to target it.
+use crate::context::pcf_self;
+use crate::sm_notify::{self, SmNotify};
 use crate::ue_policy;
 
 /// SBI server configuration
@@ -422,7 +424,7 @@ pub async fn send_notification_post(
     suffix: &str,
     body: &serde_json::Value,
 ) -> Result<u16, String> {
-    send_notification_post_answer(notification_uri, suffix, body)
+    send_notification_post_answer(notification_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT)
         .await
         .map(|(status, _)| status)
 }
@@ -510,7 +512,14 @@ pub(crate) fn record_rule_reports(sm_policy_id: &str, reports: &[RuleReport], wh
         log::warn!("[sm_policy_id={sm_policy_id}] {what}: rule reports for no session");
         return;
     };
-    ctx.sess_modify(id, |sess| sess.rule_status.record(reports));
+    let failed = ctx.sess_modify(id, |sess| {
+        let failed = crate::af_events::newly_failed(&sess.rule_status, reports);
+        sess.rule_status.record(reports);
+        failed
+    });
+    drop(ctx);
+    // #2845: the AFs they were made for learn of it.
+    crate::af_events::allocation_failed(id, &failed.unwrap_or_default());
 }
 
 /// #2315: take the PCC rules the SMF failed, and that are unchanged since, out of
@@ -541,13 +550,6 @@ pub(crate) fn hold_reported_rules(
     }
 }
 
-/// [`hold_reported_rules`] for the session `sess_id` in the context.
-fn hold_reported_rules_of(sess_id: u64, body: &mut serde_json::Value) {
-    if let Ok(ctx) = crate::context::pcf_self().read() {
-        ctx.sess_modify(sess_id, |sess| hold_reported_rules(sess, body));
-    }
-}
-
 /// #2315: the `ruleReports` of the `PartialSuccessReport`s in `answer`, a 200 OK
 /// answer to an UpdateNotify (TS 29.512 §4.2.3.2: an array of them, minItems 1).
 /// None for any other answer.
@@ -562,11 +564,32 @@ pub fn partial_success_rule_reports(answer: &str) -> Vec<RuleReport> {
         .collect()
 }
 
-/// [`send_notification_post`], with the answer's body.
-async fn send_notification_post_answer(
+/// The `ruleReports` of the `ErrorReport` in `answer`, a 4xx to an UpdateNotify (TS
+/// 29.512 §4.2.3.2). A plain ProblemDetails has none.
+pub(crate) fn error_report_rule_reports(answer: Option<&str>) -> Vec<RuleReport> {
+    answer
+        .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
+        .and_then(|a| a.get("ruleReports").map(parse_rule_reports))
+        .unwrap_or_default()
+}
+
+/// Record the rule reports in the 2xx `answer` to an UpdateNotify of `sm_policy_id`:
+/// a 200 OK with PartialSuccessReports (TS 29.512 §4.2.3.2) carries the rules the SMF
+/// does not enforce (#2315 review R2).
+pub(crate) fn record_notify_answer(sm_policy_id: &str, answer: Option<&str>, what: &str) {
+    let reports = answer.map(partial_success_rule_reports).unwrap_or_default();
+    record_rule_reports(sm_policy_id, &reports, what);
+}
+
+/// How long the receiver of a notification has to answer.
+const NOTIFY_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`send_notification_post`], with the answer's body, waiting `timeout` for it.
+pub(crate) async fn send_notification_post_answer(
     notification_uri: &str,
     suffix: &str,
     body: &serde_json::Value,
+    timeout: std::time::Duration,
 ) -> Result<(u16, Option<String>), String> {
     use nextgcore_sbi::client::SbiClient;
     use std::time::Duration;
@@ -576,7 +599,7 @@ async fn send_notification_post_answer(
     let client = SbiClient::new(
         nextgcore_sbi::security::sbi_peer_client_config(&host, port)
             .with_connect_timeout(Duration::from_secs(2))
-            .with_request_timeout(Duration::from_secs(3)),
+            .with_request_timeout(timeout),
     );
     let resp = client.post_json(&path, body).await.map_err(|e| {
         // #2575: `path` is the consumer's callback path, token included
@@ -596,11 +619,11 @@ async fn send_notification_post_answer(
 /// How many times one notification endpoint is attempted before the delivery
 /// moves on to an alternate (TS 29.500 §6.10 requires retransmission; it does not
 /// fix a count, and an unbounded retry would pin a task on a dead consumer).
-const NOTIFY_ATTEMPTS_PER_ENDPOINT: u32 = 3;
+pub(crate) const NOTIFY_ATTEMPTS_PER_ENDPOINT: u32 = 3;
 
 /// Backoff before attempt N (0-indexed): 0ms, 100ms, 400ms. Short because a
 /// policy notification is only useful while the association still exists.
-fn notify_backoff(attempt: u32) -> std::time::Duration {
+pub(crate) fn notify_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(match attempt {
         0 => 0,
         1 => 100,
@@ -630,27 +653,12 @@ async fn deliver_notification(
             if !backoff.is_zero() {
                 tokio::time::sleep(backoff).await;
             }
-            match send_notification_post_answer(notify_uri, suffix, body).await {
-                Ok((status, answer)) if (200..300).contains(&status) => {
+            match send_notification_post_answer(notify_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT).await {
+                Ok((status, _)) if (200..300).contains(&status) => {
                     log::info!(
                         "{what} notification delivered ({status}) to {notify_uri}{suffix} \
                          (notify_uri {endpoint_idx}, attempt {attempt})", notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
                     );
-                    // #2315 review R2: an SM policy UpdateNotify answered 200 OK with
-                    // PartialSuccessReports (TS 29.512 §4.2.3.2) carries the rules the
-                    // SMF does not enforce.
-                    let reports = answer
-                        .as_deref()
-                        .map(partial_success_rule_reports)
-                        .unwrap_or_default();
-                    if !reports.is_empty() {
-                        let resource = body
-                            .get("resourceUri")
-                            .and_then(|u| u.as_str())
-                            .and_then(|u| u.rsplit('/').next())
-                            .unwrap_or("?");
-                        record_rule_reports(resource, &reports, what);
-                    }
                     return true;
                 }
                 Ok((status, _)) if (400..500).contains(&status) => {
@@ -939,7 +947,7 @@ pub(crate) fn session_data_for_reevaluation(
 /// default (5QI 9, 100 Mbps) went out, which the SMF installed over the live
 /// session's Session-AMBR and 5QI. Sending nothing leaves the SMF enforcing what it
 /// has, which is the only answer that is not wrong.
-fn build_sm_policy_notification(
+pub(crate) fn build_sm_policy_notification(
     sess: &crate::context::PcfSess,
 ) -> Option<(
     serde_json::Value,
@@ -1098,41 +1106,10 @@ pub(crate) fn apply_policy_dnn_charging(
 /// Send SM policy control update notify to the SMF over HTTP
 /// (TS 29.512 §4.2.3.2: POST {notificationUri}/update with
 /// SmPolicyNotification).
+///
+/// Delivered in its turn, built when it is sent ([`crate::sm_notify`], #2854).
 pub fn pcf_sbi_send_smpolicycontrol_update_notify(sess_id: u64) -> bool {
-    // Copy out the session, then drop the guard (lock-order rule).
-    let sess = crate::context::pcf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_id(sess_id));
-    let Some(sess) = sess else {
-        log::warn!("[sess_id={sess_id}] SM policy update notify: session not found");
-        return false;
-    };
-    let Some(uri) = sess.notification_uri.clone() else {
-        log::warn!("[sess_id={sess_id}] SM policy update notify: no notification URI stored");
-        return false;
-    };
-    let Some((mut body, sd, arp)) = build_sm_policy_notification(&sess) else {
-        return false;
-    };
-    // What the SMF is about to hold is what a later re-evaluation falls back to.
-    // Stored at send, not on the SMF's 2xx: delivery is at-least-once and retried
-    // (TS 29.500 §6.10), so a notify whose answer was lost may well have been
-    // applied, and a re-send of the same decision is harmless where a stale
-    // fallback would not be.
-    // In place (`sess_modify`), so a rule report recorded meanwhile is not
-    // overwritten by a stale copy of the session.
-    if let Ok(ctx) = crate::context::pcf_self().read() {
-        ctx.sess_modify(sess_id, |stored| {
-            stored.authorised_session_data = Some(sd);
-            // #2384 review m8: and the AF rules with the ARP the notify sends them.
-            stored.af_pcc_rules =
-                crate::npcf_handler::af_rules_with_default_arp(&stored.af_pcc_rules, arp).0;
-            // #2315: less the rules the SMF failed, unchanged.
-            hold_reported_rules(stored, &mut body);
-        });
-    }
-    spawn_notification(uri, "/update", body, "SM policy update")
+    sm_notify::spawn(sess_id, SmNotify::Decision, "SM policy update")
 }
 
 /// The `SmPolicyNotification` for a P-CSCF restoration (#1398, TS 29.512
@@ -1151,20 +1128,7 @@ pub(crate) fn build_pcscf_restoration_notification(
 /// Ask the SMF to restore the P-CSCF for a session: POST `{notificationUri}/update`
 /// with `build_pcscf_restoration_notification` (#1398, TS 29.512 §4.2.3.18).
 pub fn pcf_sbi_send_pcscf_restoration_notify(sess_id: u64) -> bool {
-    let sess = crate::context::pcf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_id(sess_id));
-    let Some(sess) = sess else {
-        log::warn!("[sess_id={sess_id}] P-CSCF restoration notify: session not found");
-        return false;
-    };
-    let Some(uri) = sess.notification_uri.clone() else {
-        log::warn!("[sess_id={sess_id}] P-CSCF restoration notify: no notification URI stored");
-        return false;
-    };
-    let body = build_pcscf_restoration_notification(&sess);
-    spawn_notification(uri, "/update", body, "P-CSCF restoration")
+    sm_notify::spawn(sess_id, SmNotify::PcscfRestoration, "P-CSCF restoration")
 }
 
 /// Send an SM policy control update notify to the SMF carrying the AF-derived
@@ -1172,70 +1136,14 @@ pub fn pcf_sbi_send_pcscf_restoration_notify(sess_id: u64) -> bool {
 /// §4.2.3.2). Unlike `pcf_sbi_send_smpolicycontrol_update_notify` (which
 /// re-derives the subscription decision), this pushes the
 /// media-component-installed PccRule/QosData decisions.
-pub fn pcf_sbi_send_af_smpolicycontrol_update_notify(sess_id: u64) -> bool {
-    pcf_sbi_send_af_smpolicycontrol_update_notify_removing(sess_id, &[])
-}
-
-/// [`pcf_sbi_send_af_smpolicycontrol_update_notify`], also removing `removed`
-/// from the SMF (#2269): a `null` for each rule and its QosData (TS 29.512
-/// §4.2.6.1), in the same decision as the rules that replace them.
-pub fn pcf_sbi_send_af_smpolicycontrol_update_notify_removing(
-    sess_id: u64,
-    removed: &[crate::npcf_handler::AfPccRule],
-) -> bool {
-    let sess = crate::context::pcf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_id(sess_id));
-    let Some(sess) = sess else {
-        log::warn!("[sess_id={sess_id}] AF SM policy update notify: session not found");
-        return false;
-    };
-    let Some(uri) = sess.notification_uri.clone() else {
-        log::warn!("[sess_id={sess_id}] AF SM policy update notify: no notification URI stored");
-        return false;
-    };
-    let mut body = crate::npcf_handler::build_af_sm_policy_notification(&sess);
-    for r in removed {
-        let d = &mut body["smPolicyDecision"];
-        d["pccRules"][&r.pcc_rule_id] = serde_json::Value::Null;
-        d["qosDecs"][&r.qos_data.qos_id] = serde_json::Value::Null;
-    }
-    hold_reported_rules_of(sess_id, &mut body);
-    spawn_notification(uri, "/update", body, "AF SM policy update")
-}
-
-/// Send SM policy control delete notify to the SMF over HTTP: an update
-/// notification removing what a deleted app session installed (TS 29.514
-/// §4.2.4.2; TS 29.512 §4.2.6.1, a null map entry means removal), built by
-/// [`crate::npcf_handler::build_af_removal_notification`].
 ///
-/// #2221 (R47): before, this sent a null for `PccRule-app-<id>`, a rule id no
-/// path installs, so the SMF kept the deleted app session's rules.
-pub fn pcf_sbi_send_smpolicycontrol_delete_notify(
-    sess_id: u64,
-    removed: &[crate::npcf_handler::AfPccRule],
-    qm_id: Option<&str>,
-) -> bool {
-    let sess = crate::context::pcf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_id(sess_id));
-    let Some(sess) = sess else {
-        log::warn!("[sess_id={sess_id}] SM policy delete notify: session not found");
-        return false;
-    };
-    let Some(uri) = sess.notification_uri.clone() else {
-        log::warn!("[sess_id={sess_id}] SM policy delete notify: no notification URI stored");
-        return false;
-    };
-    let mut body = crate::npcf_handler::build_af_removal_notification(&sess, removed, qm_id);
-    body["resourceUri"] = serde_json::json!(pcf_resource_uri(&format!(
-        "/npcf-smpolicycontrol/v1/sm-policies/{}",
-        sess.sm_policy_id
-    )));
-    hold_reported_rules_of(sess_id, &mut body);
-    spawn_notification(uri, "/update", body, "SM policy delete")
+/// It also removes at the SMF what app sessions no longer have (TS 29.514 §4.2.4.2;
+/// TS 29.512 §4.2.6.1, a `null` entry): what is on [`PcfSess::sm_removals`]
+/// (#2854), in the same decision as the rules that replace it.
+///
+/// [`PcfSess::sm_removals`]: crate::context::PcfSess::sm_removals
+pub fn pcf_sbi_send_af_smpolicycontrol_update_notify(sess_id: u64) -> bool {
+    sm_notify::spawn(sess_id, SmNotify::AfRules, "AF SM policy update")
 }
 
 /// Tell the SMF that SM policy associations this boot could not restore are
@@ -1316,23 +1224,48 @@ pub(crate) async fn post_current_decision(
     sess: &crate::context::PcfSess,
     what: &str,
 ) -> Result<PostedDecision, String> {
+    // #2854: in its turn, and of the session as it is then.
+    let _turn = sess.sm_notify_order.lock().await;
+    let find = || pcf_self().read().ok()?.sess_find_by_id(sess.id);
+    let Some(sess) = find() else {
+        return Ok(PostedDecision::Gone);
+    };
     let Some(uri) = sess.notification_uri.as_deref() else {
         return Err("no notification URI".to_string());
     };
-    let Some((mut body, sd, arp)) = build_sm_policy_notification(sess) else {
+    let Some((body, sd, arp)) = build_sm_policy_notification(&sess) else {
         return Err("no decision could be built".to_string());
     };
     let ambr = sent_session_ambr(&body);
-    hold_reported_rules_of(sess.id, &mut body);
-    match send_notification_post_answer(uri, "/update", &body).await? {
-        (s, answer) if (200..300).contains(&s) => {
-            let reports = answer
-                .as_deref()
-                .map(partial_success_rule_reports)
-                .unwrap_or_default();
-            record_rule_reports(&sess.sm_policy_id, &reports, what);
-            Ok(PostedDecision::Delivered { sd, arp, ambr })
+    let change = |f: &mut dyn FnMut(&mut crate::context::PcfSess)| {
+        if let Ok(ctx) = pcf_self().read() {
+            ctx.sess_modify(sess.id, |stored| f(stored));
         }
+    };
+    let mut prepared = None;
+    change(&mut |stored| prepared = Some(sm_notify::finish(stored, body.clone())));
+    let Some(prepared) = prepared else {
+        return Ok(PostedDecision::Gone);
+    };
+    let answer =
+        send_notification_post_answer(uri, "/update", &prepared.body, sm_notify::ANSWER_TIMEOUT)
+            .await;
+    if let Ok((200..=299, answer)) = &answer {
+        change(&mut |stored| sm_notify::confirm(stored, &prepared));
+        record_notify_answer(&sess.sm_policy_id, answer.as_deref(), what);
+        return Ok(PostedDecision::Delivered { sd, arp, ambr });
+    }
+    let unknown = matches!(answer, Ok((404, _)));
+    let mut prepared = Some(prepared);
+    change(&mut |stored| {
+        if let Some(prepared) = prepared.take() {
+            if unknown {
+                sm_notify::forget_removals(stored);
+            }
+            sm_notify::not_taken(stored, prepared);
+        }
+    });
+    match answer? {
         (404, _) => Ok(PostedDecision::Gone),
         (s, _) => Err(format!("the SMF answered {s}")),
     }
@@ -1654,50 +1587,10 @@ fn record_terminate_for_test(app: &crate::context::PcfApp) {
 }
 
 /// #2221: send an AF `EventsNotification` already built (`body`, TS 29.514
-/// §4.2.5) to `uri` + `/notify`, as [`pcf_sbi_send_policyauthorization_events_notify`]
+/// §4.2.5) to `uri` + `/notify`, as [`crate::af_events`]
 /// sends the ones that carry only events.
 pub fn pcf_sbi_send_af_events_notification(uri: String, body: serde_json::Value) -> bool {
     spawn_notification(uri, "/notify", body, "AF QoS monitoring")
-}
-
-/// POST an `EventsNotification` to the AF for `app_id` (TS 29.514 §4.2.6:
-/// `POST {notifUri}/notify`).
-///
-/// `events` are the `AfEvent` values that fired. The notification is delivered to
-/// the events subscription's own `notifUri` when it carried one, else the app
-/// session's — the AF may point events at a different endpoint from the session.
-/// Returns false when the AF subscribed to none of `events`, which is not a
-/// failure: an unsubscribed event must not be pushed.
-pub fn pcf_sbi_send_policyauthorization_events_notify(app_id: u64, events: &[&str]) -> bool {
-    let info = crate::context::pcf_self().read().ok().and_then(|ctx| {
-        ctx.app_find_by_id(app_id).and_then(|app| {
-            let matched: Vec<String> = events
-                .iter()
-                .filter(|e| app.subscribed_to(e))
-                .map(|e| e.to_string())
-                .collect();
-            if matched.is_empty() {
-                return None;
-            }
-            app.events_notif_uri()
-                .map(|uri| (uri, app.app_session_id.clone(), matched))
-        })
-    });
-    let Some((uri, app_session_id, matched)) = info else {
-        log::debug!("[app_id={app_id}] AF events notify: no matching subscription");
-        return false;
-    };
-    // TS 29.514 EventsNotification requires evSubsUri + evNotifs.
-    let body = serde_json::json!({
-        "evSubsUri": format!(
-            "/npcf-policyauthorization/v1/app-sessions/{app_session_id}/events-subscription"
-        ),
-        "evNotifs": matched
-            .iter()
-            .map(|e| serde_json::json!({ "event": e }))
-            .collect::<Vec<_>>(),
-    });
-    spawn_notification(uri, "/notify", body, "AF events")
 }
 
 // ---------------------------------------------------------------------------
@@ -4193,8 +4086,7 @@ mod tests {
     /// PartialSuccessReport (a rule it does not enforce) is delivered, and the report
     /// is logged at WARN with the rule, its status and why.
     ///
-    /// REVERT-VERIFIED: with `deliver_notification` reading the status alone again
-    /// (no `partial_success_rule_reports`), the WARN is not logged.
+    /// REVERT-VERIFIED: with `record_notify_answer` a no-op, the WARN is not logged.
     #[tokio::test]
     async fn an_update_notify_s_partial_success_report_is_logged_2315() {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
@@ -4231,7 +4123,12 @@ mod tests {
             "resourceUri": "http://pcf/npcf-smpolicycontrol/v1/sm-policies/pol-2315-r",
             "smPolicyDecision": {},
         });
-        assert!(deliver_notification(&uri, &[], "/update", &body, "SM policy update").await);
+        let (status, answer) =
+            send_notification_post_answer(&uri, "/update", &body, NOTIFY_ANSWER_TIMEOUT)
+                .await
+                .expect("answered");
+        assert_eq!(status, 200);
+        record_notify_answer("pol-2315-r", answer.as_deref(), "SM policy update");
         server.stop().await.ok();
         assert_eq!(watch.records().len(), 1, "{:?}", watch.records());
     }

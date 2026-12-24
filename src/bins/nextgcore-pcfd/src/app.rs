@@ -1882,6 +1882,59 @@ async fn owner_or_amf_relocation(
     Ok(Some(caller))
 }
 
+/// Apply the members of a PolicyAssociationUpdateRequest that replace stored ones
+/// (TS 29.507 §4.2.3.1), adding the names of the changed ones to `changed`. Returns
+/// the new serving PLMN (MCC, MNC) when it moved.
+fn apply_am_policy_update(
+    updated: &mut PcfUeAm,
+    update_data: &serde_json::Value,
+    changed: &mut Vec<&'static str>,
+) -> Option<(String, String)> {
+    if let Some(uri) = update_data.get("notificationUri").and_then(|v| v.as_str()) {
+        if updated.notification_uri.as_deref() != Some(uri) {
+            updated.notification_uri = Some(uri.to_string());
+            changed.push("notificationUri");
+        }
+        updated.alt_notif_uris = alternate_notification_uris(update_data, uri);
+    }
+    // Set when the serving PLMN genuinely moves, which is what TS 29.523
+    // `PLMN_CH` reports. Tracked separately from `changed` because that list
+    // records "the consumer sent this member", and a consumer re-sending its
+    // CURRENT GUAMI on an unrelated update must not be reported as a PLMN change.
+    let mut plmn_changed: Option<(String, String)> = None;
+    if let Some(guami) = update_data.get("guami") {
+        let mcc = guami.pointer("/plmnId/mcc").and_then(|v| v.as_str());
+        let mnc = guami.pointer("/plmnId/mnc").and_then(|v| v.as_str());
+        let amf_id = guami.get("amfId").and_then(|v| v.as_str());
+        if let (Some(mcc), Some(mnc)) = (mcc, mnc) {
+            if updated.guami.plmn_id.mcc != mcc || updated.guami.plmn_id.mnc != mnc {
+                plmn_changed = Some((mcc.to_string(), mnc.to_string()));
+            }
+            updated.guami.plmn_id.mcc = mcc.to_string();
+            updated.guami.plmn_id.mnc = mnc.to_string();
+            // amfId is 6 hex digits = region(2) || set(3) || pointer(1)
+            // (TS 23.003 §2.10.1). Parsed rather than stored as a string because
+            // that is the shape the context holds; a malformed one leaves the
+            // stored GUAMI's AMF id alone rather than zeroing it.
+            if let Some(parsed) = amf_id.and_then(parse_amf_id_hex) {
+                updated.guami.amf_id = parsed;
+            }
+            changed.push("guami");
+        }
+    }
+    if let Some(requested) = update_data.get("triggers").and_then(|v| v.as_array()) {
+        let requested: Vec<String> = requested
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
+        if requested != updated.triggers {
+            updated.triggers = requested;
+            changed.push("triggers");
+        }
+    }
+    plmn_changed
+}
+
 pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("AM Policy Update: {pol_asso_id}");
 
@@ -1927,103 +1980,77 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     // never read, so a consumer could move its notification endpoint, change its
     // GUAMI or ask for different triggers and the PCF would keep using the old
     // ones while answering 200.
-    let mut updated = ue_am.clone();
-    if let Some(new) = relocated_to {
-        updated.owner = Some(new);
-    }
+    //
+    // #2847: applied to the stored association, and before the UDR read below: a
+    // copy written back after it would undo what another task changed meanwhile.
     let mut changed = Vec::new();
-
-    if let Some(uri) = update_data.get("notificationUri").and_then(|v| v.as_str()) {
-        if updated.notification_uri.as_deref() != Some(uri) {
-            updated.notification_uri = Some(uri.to_string());
-            changed.push("notificationUri");
-        }
-        updated.alt_notif_uris = alternate_notification_uris(&update_data, uri);
-    }
-    // Set when the serving PLMN genuinely moves, which is what TS 29.523
-    // `PLMN_CH` reports. Tracked separately from `changed` because that list
-    // records "the consumer sent this member", and a consumer re-sending its
-    // CURRENT GUAMI on an unrelated update must not be reported as a PLMN change.
-    let mut plmn_changed: Option<(String, String)> = None;
-    if let Some(guami) = update_data.get("guami") {
-        let mcc = guami.pointer("/plmnId/mcc").and_then(|v| v.as_str());
-        let mnc = guami.pointer("/plmnId/mnc").and_then(|v| v.as_str());
-        let amf_id = guami.get("amfId").and_then(|v| v.as_str());
-        if let (Some(mcc), Some(mnc)) = (mcc, mnc) {
-            if updated.guami.plmn_id.mcc != mcc || updated.guami.plmn_id.mnc != mnc {
-                plmn_changed = Some((mcc.to_string(), mnc.to_string()));
-            }
-            updated.guami.plmn_id.mcc = mcc.to_string();
-            updated.guami.plmn_id.mnc = mnc.to_string();
-            // amfId is 6 hex digits = region(2) || set(3) || pointer(1)
-            // (TS 23.003 §2.10.1). Parsed rather than stored as a string because
-            // that is the shape the context holds; a malformed one leaves the
-            // stored GUAMI's AMF id alone rather than zeroing it.
-            if let Some(parsed) = amf_id.and_then(parse_amf_id_hex) {
-                updated.guami.amf_id = parsed;
-            }
-            changed.push("guami");
-        }
-    }
-    if let Some(requested) = update_data.get("triggers").and_then(|v| v.as_array()) {
-        let requested: Vec<String> = requested
-            .iter()
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect();
-        if requested != updated.triggers {
-            updated.triggers = requested;
-            changed.push("triggers");
-        }
-    }
-
-    // #1524: an AMF that reports a subscribed UE-AMBR change sends `ueAmbr`
-    // (TS 29.507 §4.2.3.2 item 14), which asks this association for an
-    // authorised one from then on.
     let update_has_ue_ambr = update_data.get("ueAmbr").is_some();
-    updated.ue_ambr_requested |= update_has_ue_ambr;
-    // #1580: as `servAreaRes` / `rfsp` the AMF reports changed (items 3 and 4).
     let update_has_serv_area_res = update_data.get("servAreaRes").is_some();
     let update_has_rfsp = update_data.get("rfsp").is_some();
-    updated.serv_area_res_requested |= update_has_serv_area_res;
-    updated.rfsp_requested |= update_has_rfsp;
+    let gone = || {
+        send_not_found(
+            &format!("AM Policy {pol_asso_id} not found"),
+            Some("POLICY_NOT_FOUND"),
+        )
+    };
+    let applied = ctx.read().ok().and_then(|context| {
+        context.ue_am_modify(ue_am.id, |updated| {
+            if let Some(new) = relocated_to {
+                updated.owner = Some(new);
+            }
+            // #1524: an AMF that reports a subscribed UE-AMBR change sends `ueAmbr`
+            // (TS 29.507 §4.2.3.2 item 14), which asks this association for an
+            // authorised one from then on.
+            updated.ue_ambr_requested |= update_has_ue_ambr;
+            // #1580: as `servAreaRes` / `rfsp` the AMF reports changed (items 3, 4).
+            updated.serv_area_res_requested |= update_has_serv_area_res;
+            updated.rfsp_requested |= update_has_rfsp;
+            apply_am_policy_update(updated, &update_data, &mut changed)
+        })
+    });
+    let Some(plmn_changed) = applied else {
+        return gone();
+    };
 
     // Re-evaluate the provisioned policy: an update is the point at which the
     // subscription is consulted again, which is what makes servAreaRes / rfsp /
     // ueAmbr able to change after the association is created.
     // #1597: a failed UDR read keeps the policy the association holds rather than
     // re-deciding from an outage, which would drop provisioned restrictions.
-    let authorised = am_ue_ambr_authorised(&updated);
-    match provision_am_policy(&updated.supi).await {
-        Ok(mut policy) => {
-            gate_am_ue_ambr(authorised, &mut policy, &mut updated.triggers);
-            let am_policy = if policy.is_empty() {
-                None
-            } else {
-                Some(serde_json::Value::Object(policy))
-            };
-            if am_policy != updated.am_policy {
-                updated.am_policy = am_policy.clone();
-                changed.push("policy");
+    let provisioned = provision_am_policy(&ue_am.supi).await;
+    let decided = ctx.read().ok().and_then(|context| {
+        context.ue_am_modify(ue_am.id, |updated| {
+            let authorised = am_ue_ambr_authorised(updated);
+            match provisioned {
+                Ok(mut policy) => {
+                    gate_am_ue_ambr(authorised, &mut policy, &mut updated.triggers);
+                    let am_policy =
+                        (!policy.is_empty()).then_some(serde_json::Value::Object(policy));
+                    if am_policy != updated.am_policy {
+                        updated.am_policy = am_policy;
+                        changed.push("policy");
+                    }
+                }
+                Err(e) => {
+                    gate_am_ue_ambr(
+                        authorised,
+                        &mut serde_json::Map::new(),
+                        &mut updated.triggers,
+                    );
+                    log::warn!(
+                        "[{}] AM policy update: the UDR read failed ({e}); association {} keeps \
+                         its policy",
+                        updated.supi,
+                        pol_asso_id
+                    );
+                }
             }
-        }
-        Err(e) => {
-            gate_am_ue_ambr(
-                authorised,
-                &mut serde_json::Map::new(),
-                &mut updated.triggers,
-            );
-            log::warn!(
-                "[{}] AM policy update: the UDR read failed ({e}); association {} keeps \
-                 its policy",
-                updated.supi,
-                pol_asso_id
-            );
-        }
-    }
-
-    if let Ok(context) = ctx.read() {
-        context.ue_am_update(&updated);
-    }
+            updated.clone()
+        })
+    });
+    let Some(updated) = decided else {
+        return gone();
+    };
     log::info!(
         "AM Policy {pol_asso_id} updated (changed: {changed:?}, triggers={:?})",
         updated.triggers
@@ -3694,7 +3721,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             let mut decision = decision;
             sbi_path::apply_policy_dnn_charging(&mut decision.chg_decs, udr_dnn_data.as_ref());
             if let Ok(ctx) = pcf_self().read() {
-                if let Some(mut stored) = ctx.sess_find_by_id(sess.id) {
+                ctx.sess_modify(sess.id, |stored| {
                     stored.policy_dnn_data = udr_dnn_data.clone();
                     // #1383: what a re-evaluation falls back to when its DB read fails.
                     stored.authorised_session_data = session_data.clone();
@@ -3707,8 +3734,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                         "chgDecs": decision.chg_decs,
                         "traffContDecs": decision.traff_cont_decs,
                     }));
-                    ctx.sess_update(&stored);
-                }
+                });
             }
 
             SbiResponse::with_status(201)
@@ -3844,15 +3870,10 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
                         "qosDecs": decision.qos_decs,
                         "chgDecs": decision.chg_decs,
                         "traffContDecs": decision.traff_cont_decs,
-                        // #2221: and QOS_MONITORING while a QoS monitoring
-                        // policy is in force (`build_af_sm_policy_notification`).
-                        "policyCtrlReqTriggers": if sess.af_qos_mon.is_empty() {
-                            decision.triggers
-                        } else {
-                            let mut t = decision.triggers;
-                            t.push("QOS_MONITORING".to_string());
-                            t
-                        },
+                        // And what its AF sessions need
+                        // (`build_af_sm_policy_notification`).
+                        "policyCtrlReqTriggers":
+                            npcf_handler::with_af_triggers(decision.triggers, &sess),
                     },
                 }))
                 .unwrap_or_else(|_| SbiResponse::with_status(200))
@@ -4172,10 +4193,7 @@ async fn reauthorise_sm_sessions(
             continue;
         }
         if let Ok(ctx) = pcf_self().read() {
-            if let Some(mut stored) = ctx.sess_find_by_id(sess.id) {
-                stored.policy_dnn_data = fresh;
-                ctx.sess_update(&stored);
-            }
+            ctx.sess_modify(sess.id, |stored| stored.policy_dnn_data = fresh);
         }
         // The existing leg (TS 29.512 §4.2.3.2). The SMF's `handle_sm_policy_notify`
         // consumes it, so nothing is needed on that side.
@@ -4267,14 +4285,30 @@ async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm
         }
     };
     let mut policy = am_policy_from(&supi, am_data.as_ref());
-    let authorised = am_ue_ambr_authorised(&ue_am);
-    gate_am_ue_ambr(authorised, &mut policy, &mut Vec::new());
-    let mut stored = ue_am.am_policy.clone();
-    if let Some(stored) = stored.as_mut().and_then(|p| p.as_object_mut()) {
-        // A policy stored before #1524 can hold an unauthorised `ueAmbr`.
-        gate_am_ue_ambr(authorised, stored, &mut Vec::new());
-    }
-    let (changes, removed) = am_policy_changes(stored.as_ref(), &policy);
+    // Compared with, and written to, the association as it is now: an Update of the
+    // AMF may have landed during the read above (#2847).
+    let decided = pcf_self().read().ok().and_then(|ctx| {
+        ctx.ue_am_modify(ue_am.id, |ue_am| {
+            let authorised = am_ue_ambr_authorised(ue_am);
+            gate_am_ue_ambr(authorised, &mut policy, &mut Vec::new());
+            let mut stored = ue_am.am_policy.clone();
+            if let Some(stored) = stored.as_mut().and_then(|p| p.as_object_mut()) {
+                // A policy stored before #1524 can hold an unauthorised `ueAmbr`.
+                gate_am_ue_ambr(authorised, stored, &mut Vec::new());
+            }
+            let (changes, removed) = am_policy_changes(stored.as_ref(), &policy);
+            let fresh = (!policy.is_empty()).then_some(serde_json::Value::Object(policy));
+            let changed = fresh != ue_am.am_policy;
+            // Stored whatever changed, so the AMF's next Update is answered with the
+            // decision this re-evaluation made (TS 29.507 §4.2.3).
+            ue_am.am_policy = fresh;
+            (changes, removed, changed)
+        })
+    });
+    let Some((changes, removed, changed)) = decided else {
+        log::debug!("[{supi}] AM policy re-evaluation: the association is gone");
+        return false;
+    };
     if !removed.is_empty() {
         log::warn!(
             "[{supi}] AM policy re-evaluation: {removed:?} no longer provisioned. PolicyUpdate \
@@ -4282,17 +4316,9 @@ async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm
              the values it has"
         );
     }
-    let fresh = (!policy.is_empty()).then_some(serde_json::Value::Object(policy));
-    if fresh == ue_am.am_policy {
+    if !changed {
         log::debug!("[{supi}] AM policy re-evaluation: unchanged");
         return false;
-    }
-    // Stored whatever changed, so the AMF's next Update is answered with the
-    // decision this re-evaluation made (TS 29.507 §4.2.3).
-    let mut updated = ue_am.clone();
-    updated.am_policy = fresh;
-    if let Ok(ctx) = pcf_self().read() {
-        ctx.ue_am_update(&updated);
     }
     if changes.is_empty() {
         log::info!(
@@ -4507,26 +4533,21 @@ pub async fn handle_sm_policy_update_notify(
                 }
             }
             if ipv4_changed || ipv6_changed {
-                let mut latest = match ctx.read() {
-                    Ok(context) => context
-                        .sess_find_by_id(sess.id)
-                        .unwrap_or_else(|| sess.clone()),
-                    Err(_) => sess.clone(),
-                };
-                if let Some(ip) = new_ipv4.filter(|_| ipv4_changed) {
-                    latest.set_ipv4addr(ip);
-                }
-                if let Some(prefix) = new_ipv6.filter(|_| ipv6_changed) {
-                    latest.set_ipv6prefix(prefix);
-                }
                 if let Ok(context) = ctx.read() {
-                    context.sess_update(&latest);
+                    context.sess_modify(sess.id, |latest| {
+                        if let Some(ip) = new_ipv4.filter(|_| ipv4_changed) {
+                            latest.set_ipv4addr(ip);
+                        }
+                        if let Some(prefix) = new_ipv6.filter(|_| ipv6_changed) {
+                            latest.set_ipv6prefix(prefix);
+                        }
+                    });
                 }
                 log::info!(
                     "SM Policy Update: UE address changed (ipv4={new_ipv4:?}, ipv6={new_ipv6:?}); \
                      updating the BSF binding"
                 );
-                sbi_path::pcf_sess_update_bsf_binding(latest.id);
+                sbi_path::pcf_sess_update_bsf_binding(sess.id);
             }
 
             // TS 29.523 `AC_TY_CH`: SmPolicyUpdateContextData carries `accessType`,
@@ -4552,16 +4573,16 @@ pub async fn handle_sm_policy_update_notify(
             if let Some(new_access) = reported_access {
                 if sess.access_type != Some(new_access) {
                     let previously_known = sess.access_type.is_some();
-                    let mut latest = match ctx.read() {
-                        Ok(context) => context
-                            .sess_find_by_sm_policy_id(sm_policy_id)
-                            .unwrap_or_else(|| sess.clone()),
-                        Err(_) => sess.clone(),
-                    };
-                    latest.access_type = Some(new_access);
-                    if let Ok(context) = ctx.read() {
-                        context.sess_update(&latest);
-                    }
+                    let latest = ctx
+                        .read()
+                        .ok()
+                        .and_then(|context| {
+                            context.sess_modify(sess.id, |latest| {
+                                latest.access_type = Some(new_access);
+                                latest.clone()
+                            })
+                        })
+                        .unwrap_or_else(|| sess.clone());
                     if previously_known {
                         let rat_type = update_data
                             .get("ratType")
@@ -4610,11 +4631,29 @@ pub async fn handle_sm_policy_update_notify(
             // report was dropped unread. Recorded, so a rule the SMF failed is not sent
             // to it again unchanged ([`crate::rule_status`]).
             if let Some(reports) = update_data.get("ruleReports") {
+                let reports = sbi_path::parse_rule_reports(reports);
                 sbi_path::record_rule_reports(
                     &sess.sm_policy_id,
-                    &sbi_path::parse_rule_reports(reports),
+                    &reports,
                     "Npcf_SMPolicyControl_Update",
                 );
+                // #2845: the resources the AFs asked for are allocated.
+                crate::af_events::allocation_reported(sess.id, &triggers, &reports);
+                // An Update that only reports is answered with an empty decision, as
+                // for QOS_MONITORING above.
+                const REPORTS: [&str; 2] = ["SUCC_RES_ALLO", "QOS_MONITORING"];
+                const MEMBERS: [&str; 3] =
+                    ["repPolicyCtrlReqTriggers", "ruleReports", "qosMonReports"];
+                if triggers.iter().any(|t| t == REPORTS[0])
+                    && triggers.iter().all(|t| REPORTS.contains(&t.as_str()))
+                    && update_data
+                        .as_object()
+                        .is_some_and(|o| o.keys().all(|k| MEMBERS.contains(&k.as_str())))
+                {
+                    return SbiResponse::with_status(200)
+                        .with_json_body(&serde_json::json!({}))
+                        .unwrap_or_else(|_| SbiResponse::with_status(200));
+                }
             }
 
             // Build updated policy decision based on triggers
@@ -4766,15 +4805,10 @@ pub async fn handle_sm_policy_update_notify(
                     // Persisted so a LATER update that omits it still bounds by the
                     // most recently reported value rather than reverting to the one the
                     // create carried.
-                    let mut latest = match ctx.read() {
-                        Ok(context) => context
-                            .sess_find_by_sm_policy_id(sm_policy_id)
-                            .unwrap_or_else(|| sess.clone()),
-                        Err(_) => sess.clone(),
-                    };
-                    latest.subscribed_sess_ambr = reported.clone();
                     if let Ok(context) = ctx.read() {
-                        context.sess_update(&latest);
+                        context.sess_modify(sess.id, |latest| {
+                            latest.subscribed_sess_ambr = reported.clone()
+                        });
                     }
                 }
                 let bound = reported.or_else(|| sess.subscribed_sess_ambr.clone());
@@ -4820,7 +4854,7 @@ pub async fn handle_sm_policy_update_notify(
                     // What the SMF will hold, so a later re-evaluation whose read fails
                     // falls back to it rather than to the pre-bound value.
                     if let Ok(context) = ctx.read() {
-                        if let Some(mut stored) = context.sess_find_by_sm_policy_id(sm_policy_id) {
+                        context.sess_modify(sess.id, |stored| {
                             // #1541: without the VPLMN bound, which every build
                             // re-applies from `vplmn_qos`, so lifting it later
                             // (vplmnQosNotApp) is not undone by this fallback.
@@ -4829,8 +4863,7 @@ pub async fn handle_sm_policy_update_notify(
                                 ambr_downlink: subs_only.ambr_downlink,
                                 ..sd.clone()
                             });
-                            context.sess_update(&stored);
-                        }
+                        });
                     }
                     // nextgsim#465: an active override cap lowers what is
                     // authorised (never what is stored above, which stays the
@@ -5024,7 +5057,7 @@ fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent>
 
 /// Parse a TS 29.514 MediaComponent (medCompN, medType, marBw*, qosReference,
 /// fStatus, medSubComps) from JSON.
-fn parse_media_component(v: &serde_json::Value) -> Option<MediaComponent> {
+fn parse_media_component(key: &str, v: &serde_json::Value) -> Option<MediaComponent> {
     let obj = v.as_object()?;
     let get_str = |k: &str| obj.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let med_sub_comps = obj
@@ -5033,7 +5066,7 @@ fn parse_media_component(v: &serde_json::Value) -> Option<MediaComponent> {
         .map(|m| m.values().filter_map(parse_media_sub_component).collect())
         .unwrap_or_default();
     Some(MediaComponent {
-        med_comp_n: obj.get("medCompN").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        med_comp_n: crate::af_service_info::med_comp_n(key, v).unwrap_or(0),
         med_type: obj
             .get("medType")
             .and_then(|x| x.as_str())
@@ -5061,7 +5094,11 @@ fn parse_asc_req_data(root: &serde_json::Value) -> AscReqData {
     let med_components = root
         .get("medComponents")
         .and_then(|v| v.as_object())
-        .map(|map| map.values().filter_map(parse_media_component).collect())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, v)| parse_media_component(key, v))
+                .collect()
+        })
         .unwrap_or_default();
     let opt_str = |key: &str| {
         root.get(key)
@@ -5094,6 +5131,15 @@ fn parse_port_management_container(v: &serde_json::Value) -> Option<PortManageme
         port_num: num as u32,
     })
 }
+
+/// The members of an `AppSessionContextReqData` that hold TSC containers.
+const TSC_MEMBERS: [&str; 5] = [
+    "tsnBridgeManCont",
+    "tsnPortManContDstt",
+    "tsnPortManContNwtts",
+    "tscNotifUri",
+    "tscNotifCorreId",
+];
 
 /// Parse the TSC management containers from an `AppSessionContextReqData` (#321,
 /// TS 29.514 Table 5.7.3-1).
@@ -5255,64 +5301,46 @@ fn pdu_session_not_available(detail: &str) -> SbiResponse {
     )
 }
 
-/// Whether AscRespData is conditionally required in the response (TS 29.514
-/// §4.2.2.2): emergency sessions or AF requests carrying UE identity / service
-/// URN. Otherwise the negotiated `suppFeat` alone is returned.
-fn asc_resp_required(root: &serde_json::Value) -> bool {
-    root.get("ueIds").is_some()
-        || root.get("servUrn").is_some()
-        || root
-            .get("dnn")
-            .and_then(|v| v.as_str())
-            // #1621 review B1: the configurable Emergency DN list.
-            .is_some_and(crate::emergency_dnn::is_emergency)
-}
-
-/// Merge newly-built AF PCC rules into a session, replacing any rule with the
-/// same id (stable per (psi, medCompN)) and appending the rest.
-fn merge_af_pcc_rules(sess: &mut PcfSess, new_rules: Vec<npcf_handler::AfPccRule>) {
-    let new_ids: std::collections::HashSet<String> =
-        new_rules.iter().map(|r| r.pcc_rule_id.clone()).collect();
-    sess.af_pcc_rules
-        .retain(|r| !new_ids.contains(&r.pcc_rule_id));
-    sess.af_pcc_rules.extend(new_rules);
-}
-
-/// Build the AppSessionContext body returned in the create/modify response.
-/// Backward-compat: a request WITHOUT medComponents yields exactly
-/// `{appSessionId, notifUri, suppFeat}` (the bind + suppFeat-echo behaviour).
-/// When medComponents are present the echoed `ascReqData` is added, plus
-/// `ascRespData` when it is conditionally required (else the `suppFeat` echo).
-fn build_app_session_context(
-    app_session_id: &str,
-    req_root: &serde_json::Value,
-    asc: &AscReqData,
-) -> serde_json::Value {
-    // TS 29.514 §4.2.2.2 / pcfd-05: the AppSessionContext carries the negotiated
-    // (consumer ∩ producer) suppFeat, not an echo. A missing consumer value
-    // negotiates to "0".
-    let negotiated = negotiate_features(
-        req_root.get("suppFeat").and_then(|v| v.as_str()),
-        PCF_PA_SUPPORTED_FEATURES,
-    );
-    let mut body = serde_json::json!({
-        "appSessionId": app_session_id,
-        "notifUri": req_root.get("notifUri"),
-        "suppFeat": negotiated.clone(),
-    });
-    if !asc.med_components.is_empty() {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("ascReqData".to_string(), req_root.clone());
-            if asc_resp_required(req_root) {
-                let rd = serde_json::json!({
-                    "servAuthInfo": "NOT_KNOWN",
-                    "suppFeat": negotiated,
-                });
-                obj.insert("ascRespData".to_string(), rd);
-            }
+/// The `AppSessionContext` of `app` (TS 29.514 §5.6.2.2, #2846): `ascReqData`, the
+/// service information in force with its events subscription, and `ascRespData` with
+/// the negotiated features. The app session's id is in the `Location` of its create,
+/// not in the body.
+///
+/// An app session restored from a state file written before the information was kept
+/// is described by what is held of it.
+fn app_session_context(app: &crate::context::PcfApp, sess: Option<&PcfSess>) -> serde_json::Value {
+    let supp_feat = format!("{:x}", app.pa_features);
+    let mut req = app
+        .service_info
+        .clone()
+        .filter(|info| info.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if req.get("notifUri").is_none() {
+        if let Some(uri) = &app.notif_uri {
+            req["notifUri"] = serde_json::json!(uri);
         }
     }
-    body
+    if req.get("suppFeat").is_none() {
+        req["suppFeat"] = serde_json::json!(supp_feat);
+    }
+    let addressed = ["ueIpv4", "ueIpv6", "ueMac"]
+        .iter()
+        .any(|a| req.get(a).is_some());
+    if let Some(sess) = sess.filter(|_| !addressed) {
+        if let Some(ip) = &sess.ipv4addr_string {
+            req["ueIpv4"] = serde_json::json!(ip);
+        } else if let Some(prefix) = &sess.ipv6prefix_string {
+            // `ueIpv6` is an address: the prefix's own.
+            req["ueIpv6"] = serde_json::json!(prefix.split('/').next());
+        }
+    }
+    if let Some(subsc) = &app.events_subsc {
+        req["evSubsc"] = subsc.clone();
+    }
+    serde_json::json!({
+        "ascReqData": req,
+        "ascRespData": { "suppFeat": supp_feat },
+    })
 }
 
 pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
@@ -5368,9 +5396,17 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
     };
 
     let ctx = pcf_self();
-    let Some(app) = ctx.read().ok().and_then(|context| {
-        context.app_add(bound_sess.id).map(|app0| {
-            let mut app = app0;
+    let info = crate::af_service_info::of_create(req_root);
+    // #321: TSC management containers are recorded whether or not the request
+    // carries media components. A TSCTSF time-synchronization authorisation has NO
+    // medComponents at all (its AppSessionContext carries the containers and a UE
+    // address and nothing else), so gating the store on media components would drop
+    // exactly the case this exists for.
+    let carries_tsc = !asc.tsc.is_empty();
+    // #2847: the app session and what it installs on the PDU session, in one step.
+    let created = ctx.read().ok().and_then(|context| {
+        let id = context.app_add(bound_sess.id)?.id;
+        let made = context.app_sess_modify(id, |app, sess| {
             app.notif_uri = notif_uri.clone();
             app.owner = owner.clone();
             // #2221: what the AF may be sent, and what it subscribed to.
@@ -5383,12 +5419,25 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
             {
                 app.af_app_id = crate::geofence_policy::af_app_id_of(req_root);
             }
-            context.app_update(&app);
-            app
-        })
-    }) else {
-        log::error!("App session create: context could not allocate an app session");
-        return nextgcore_sbi::server::send_internal_error("App session allocation failed");
+            if carries_tsc {
+                // REPLACES rather than merges: the containers of a create are a
+                // complete statement of the port and bridge configuration, so keeping
+                // stale ports alongside new ones would tell the SMF to apply a
+                // configuration the AF has withdrawn.
+                sess.tsc_containers = asc.tsc.clone();
+            }
+            let change = change_af_rules(app, sess, &info, &crate::af_service_info::Touched::All);
+            app.service_info = Some(info);
+            (app.clone(), change.installed)
+        });
+        if made.is_none() {
+            // The PDU session was released since the binding.
+            context.app_remove(id);
+        }
+        made
+    });
+    let Some((app, installed)) = created else {
+        return pdu_session_not_available("the PDU session was released");
     };
     let app_session_id = app.app_session_id.clone();
     let bound_sess = Some(bound_sess);
@@ -5399,58 +5448,27 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
     #[cfg(not(feature = "demo-d442f-geofence-policy"))]
     let geofence_notifies = false;
 
-    // #321: TSC management containers are recorded whether or not the request
-    // carries media components. A TSCTSF time-synchronization authorisation has NO
-    // medComponents at all (its AppSessionContext carries the containers and a UE
-    // address and nothing else), so gating the store on media components would drop
-    // exactly the case this exists for.
-    let carries_tsc = !asc.tsc.is_empty();
     if carries_tsc {
-        if let Some(ref sess) = bound_sess {
-            if let Ok(context) = ctx.read() {
-                if let Some(mut latest) = context.sess_find_by_id(sess.id) {
-                    // REPLACES rather than merges: the containers are a complete
-                    // statement of the port and bridge configuration, so keeping
-                    // stale ports alongside new ones would tell the SMF to apply a
-                    // configuration the AF has withdrawn.
-                    latest.tsc_containers = asc.tsc.clone();
-                    context.sess_update(&latest);
-                }
-            }
-            log::info!(
-                "App session create recorded TSC containers on sess_id={} (DS-TT: {}, \
-                 NW-TT ports: {}, UMIC: {})",
-                sess.id,
-                asc.tsc.port_man_cont_dstt.is_some(),
-                asc.tsc.port_man_cont_nwtts.len(),
-                asc.tsc.bridge_man_cont.is_some()
-            );
-        }
+        log::info!(
+            "App session create recorded TSC containers on sess_id={} (DS-TT: {}, \
+             NW-TT ports: {}, UMIC: {})",
+            app.sess_id,
+            asc.tsc.port_man_cont_dstt.is_some(),
+            asc.tsc.port_man_cont_nwtts.len(),
+            asc.tsc.bridge_man_cont.is_some()
+        );
     }
 
     if !asc.med_components.is_empty() {
         // AF media components → PCC rules persisted on the bound session and
         // pushed to the SMF in an SM policy update notify (TS 29.514 §4.2.2.2).
         if let Some(ref sess) = bound_sess {
-            let new_rules = media_components_to_pcc(&asc, sess, app.id);
-            let installed = new_rules.len();
-            let rule_ids: Vec<String> = new_rules.iter().map(|r| r.pcc_rule_id.clone()).collect();
-            if let Ok(context) = ctx.read() {
-                if let Some(mut latest) = context.sess_find_by_id(sess.id) {
-                    merge_af_pcc_rules(&mut latest, new_rules);
-                    context.sess_update(&latest);
-                }
-            }
-            record_app_pcc_rules(app.id, rule_ids);
-            refresh_af_qos_mon(app.id);
             pcf_sbi_send_af_smpolicycontrol_update_notify(sess.id);
             log::info!(
                 "App session create installed {installed} AF PCC rule(s) on sess_id={}",
                 sess.id
             );
-            // TS 29.514 §4.2.6: the AF learns the outcome of its resource
-            // request through an EventsNotification, if it subscribed.
-            notify_af_resource_allocation(app.id, installed > 0);
+            // The AF learns the outcome when the SMF reports it ([`crate::af_events`]).
         }
     } else if let Some(ref sess) = bound_sess {
         // No medComponents. The AF-shaped notify is used when TSC containers are
@@ -5473,7 +5491,7 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
             "Location",
             format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
         )
-        .with_json_body(&build_app_session_context(&app_session_id, req_root, &asc))
+        .with_json_body(&app_session_context(&app, bound_sess.as_ref()))
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
@@ -5517,13 +5535,6 @@ async fn route_policy_authorization(
     }
 }
 
-/// TS 29.514 §4.2.6: tell the AF how its resource request turned out.
-///
-/// `SUCCESSFUL_RESOURCE_ALLOCATION` when the media components produced PCC rules,
-/// `RES_ALLO_FAILURE` when they produced none — those are the two outcomes this
-/// PCF can actually observe, and reporting the second as the first would tell an
-/// IMS AF a bearer exists that does not. Delivery is skipped when the AF did not
-/// subscribe to the event.
 /// A `400` for an `EventsSubscReqData` the PCF cannot hold (TS 29.514 §5.6.2.6):
 /// `events` is required with at least one entry, and each `AfEventSubscription`
 /// requires `event`. A subscription naming no event would be stored and then
@@ -5546,18 +5557,126 @@ fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
     })
 }
 
-/// #2221: add `rule_ids` to the PCC rules app session `app_id` installed.
-fn record_app_pcc_rules(app_id: u64, rule_ids: Vec<String>) {
-    if let Ok(context) = pcf_self().read() {
-        if let Some(mut app) = context.app_find_by_id(app_id) {
-            for id in rule_ids {
-                if !app.pcc_rule_ids.contains(&id) {
-                    app.pcc_rule_ids.push(id);
-                }
-            }
-            context.app_update(&app);
-        }
+/// What [`change_af_rules`] did.
+#[derive(Default)]
+struct AfRuleChange {
+    /// How many rules it installed or changed.
+    installed: usize,
+    /// How many it removed. The next notify names them to the SMF (#2854).
+    removed: usize,
+}
+
+/// Bring the PCC rules of app session `app` on its PDU session in line with `info`,
+/// its service information, for the media components in `touched`, and its QoS
+/// monitoring policy with them. The rules of the other components stay as they are.
+/// One step on both records (#2847): two app sessions, or two requests of one, each
+/// keep what the other installs.
+fn change_af_rules(
+    app: &mut crate::context::PcfApp,
+    sess: &mut PcfSess,
+    info: &serde_json::Value,
+    touched: &crate::af_service_info::Touched,
+) -> AfRuleChange {
+    use crate::af_service_info::Touched;
+    let derive = crate::af_service_info::components_to_derive(info, touched);
+    let new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
+    // #2269: a component's rule may be under the pre-#2263 key, from a snapshot written
+    // before the upgrade: it is replaced by the per-app-session one, here and at the
+    // SMF, or the SMF would hold both.
+    let (psi, app_id) = (sess.psi, app.id);
+    let named = |n: u32| {
+        [
+            npcf_handler::af_pcc_rule_id(psi, app_id, n),
+            npcf_handler::legacy_af_pcc_rule_id(psi, n),
+        ]
+    };
+    let mut before: Vec<String> = match touched {
+        Touched::All => app.pcc_rule_ids.clone(),
+        Touched::These(these) => these.iter().flat_map(|n| named(*n)).collect(),
+    };
+    before.extend(new_rules.iter().map(|r| r.pcc_rule_id.clone()));
+    let (mut removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut sess.af_pcc_rules)
+        .into_iter()
+        .partition(|r| before.contains(&r.pcc_rule_id));
+    removed.retain(|r| !new_rules.iter().any(|n| n.pcc_rule_id == r.pcc_rule_id));
+    let installed = new_rules.len();
+    for rule in &removed {
+        sess.sm_removals.add_rule(rule);
+        sess.af_outcomes.forget(&rule.pcc_rule_id);
     }
+    for rule in &new_rules {
+        sess.sm_removals.forget_rule(&rule.pcc_rule_id);
+        sess.af_outcomes.changed(&rule.pcc_rule_id);
+    }
+    app.pcc_rule_ids.retain(|id| !before.contains(id));
+    app.pcc_rule_ids
+        .extend(new_rules.iter().map(|r| r.pcc_rule_id.clone()));
+    sess.af_pcc_rules = kept;
+    sess.af_pcc_rules.extend(new_rules);
+    refresh_af_subscription(app, sess);
+    AfRuleChange {
+        installed,
+        removed: removed.len(),
+    }
+}
+
+/// What a PATCH did to an app session ([`patch_app_session`]).
+struct AppPatch {
+    /// The app session after it, for the answer.
+    context: serde_json::Value,
+    rules: AfRuleChange,
+    /// It named media components.
+    media: bool,
+    tsc: bool,
+    /// Its events subscription asks something else of the SMF.
+    events: bool,
+}
+
+/// Apply `req_root`, the `ascReqData` of a PATCH (JSON Merge Patch, TS 29.514
+/// §4.2.3.2, #2842), to app session `app` and its PDU session. `Err` says why it
+/// cannot be applied, and nothing is changed then.
+fn patch_app_session(
+    app: &mut crate::context::PcfApp,
+    sess: &mut PcfSess,
+    req_root: &serde_json::Value,
+) -> Result<AppPatch, String> {
+    use crate::af_service_info::{patch, patch_events, Touched};
+    // Without stored service information (an older state file) the containers the
+    // session holds are what a TSC change is merged into.
+    let before = app
+        .service_info
+        .clone()
+        .unwrap_or_else(|| sess.tsc_containers.to_service_info());
+    let (psi, app_id) = (sess.psi, app.id);
+    let patched = patch(&before, req_root, |n| {
+        let ids = [
+            npcf_handler::af_pcc_rule_id(psi, app_id, n),
+            npcf_handler::legacy_af_pcc_rule_id(psi, n),
+        ];
+        sess.af_pcc_rules
+            .iter()
+            .any(|r| ids.contains(&r.pcc_rule_id))
+    })?;
+    // #321: a PATCH carrying TSC containers reaches the SMF.
+    let tsc = TSC_MEMBERS.iter().any(|m| req_root.get(m).is_some());
+    if tsc {
+        sess.tsc_containers = parse_tsc_containers(&patched.info);
+    }
+    let mut events = false;
+    if let Some(change) = req_root.get("evSubsc") {
+        app.events_subsc = patch_events(app.events_subsc.as_ref(), change);
+        events = refresh_af_subscription(app, sess);
+    }
+    let media = patched.touched != Touched::These(Default::default());
+    let rules = change_af_rules(app, sess, &patched.info, &patched.touched);
+    app.service_info = Some(patched.info);
+    Ok(AppPatch {
+        context: app_session_context(app, Some(sess)),
+        rules,
+        media,
+        tsc,
+        events,
+    })
 }
 
 /// #2221: the QoS monitoring policy app session `app` asks for on `sess`
@@ -5597,47 +5716,33 @@ fn af_qos_mon_for(
     })
 }
 
-/// #2221: bring app session `app_id`'s QoS monitoring policy on its PDU session
-/// in line with its subscription. Returns whether it changed, which is when the
-/// SMF has to be told.
-fn refresh_af_qos_mon(app_id: u64) -> bool {
-    let ctx = pcf_self();
-    let Ok(context) = ctx.read() else {
-        return false;
-    };
-    let Some(app) = context.app_find_by_id(app_id) else {
-        return false;
-    };
-    let Some(mut sess) = context.sess_find_by_id(app.sess_id) else {
-        return false;
-    };
+/// Bring what app session `app`'s events subscription asks of the SMF in line with it:
+/// its QoS monitoring policy, and the report of its resources (#2845). Returns
+/// whether the SMF has to be told.
+fn refresh_af_subscription(app: &crate::context::PcfApp, sess: &mut PcfSess) -> bool {
+    let wanted = app.subscribed_to(crate::af_events::SUCCESS);
+    let ask = sess.af_outcomes.want(&app.pcc_rule_ids, wanted);
+    refresh_af_qos_mon(app, sess) || ask
+}
+
+/// #2221: bring app session `app`'s QoS monitoring policy on its PDU session in line
+/// with its subscription. Returns whether it changed, which is when the SMF has to
+/// be told.
+fn refresh_af_qos_mon(app: &crate::context::PcfApp, sess: &mut PcfSess) -> bool {
     let before = sess.af_qos_mon.clone();
     sess.af_qos_mon
         .retain(|q| q.app_session_id != app.app_session_id);
-    if let Some(q) = af_qos_mon_for(&app, &sess) {
+    if let Some(q) = af_qos_mon_for(app, sess) {
         sess.af_qos_mon.push(q);
         sess.qos_mon_provisioned = true;
     }
-    let changed = sess.af_qos_mon != before;
-    if changed {
-        context.sess_update(&sess);
-    }
-    changed
+    sess.af_qos_mon != before
 }
 
 /// #2221 (R47): remove what app session `app` installed on its PDU session: its
-/// PCC rules (TS 29.514 §4.2.4.2) and its QoS monitoring policy. Returns the
-/// removed rules and the removed instance's `qmId`, for the SMF to be told.
-fn remove_app_policy(
-    app: &crate::context::PcfApp,
-) -> (Vec<npcf_handler::AfPccRule>, Option<String>) {
-    let ctx = pcf_self();
-    let Ok(context) = ctx.read() else {
-        return (Vec::new(), None);
-    };
-    let Some(mut sess) = context.sess_find_by_id(app.sess_id) else {
-        return (Vec::new(), None);
-    };
+/// PCC rules (TS 29.514 §4.2.4.2) and its QoS monitoring policy. Returns whether
+/// there was any, which the next notify names to the SMF (#2854).
+fn remove_app_policy(app: &crate::context::PcfApp, sess: &mut PcfSess) -> bool {
     // #2269: a pre-#2263 rule (from a snapshot written before the upgrade) names
     // no app session, so it cannot be told whose it was; once the LAST app
     // session on the PDU session goes it can only have been one of theirs, and
@@ -5657,10 +5762,27 @@ fn remove_app_policy(
         .map(|q| q.qm_id.clone());
     sess.af_qos_mon
         .retain(|q| q.app_session_id != app.app_session_id);
-    if !removed.is_empty() || qm_id.is_some() {
-        context.sess_update(&sess);
+    for rule in &removed {
+        sess.sm_removals.add_rule(rule);
+        sess.af_outcomes.forget(&rule.pcc_rule_id);
     }
-    (removed, qm_id)
+    let had = !removed.is_empty() || qm_id.is_some();
+    if let Some(qm_id) = qm_id {
+        sess.sm_removals.add_qos_mon(qm_id);
+    }
+    had
+}
+
+/// Replace app session `app_id`'s events subscription by `subsc`. Returns whether it
+/// had one before and whether the SMF has to be told ([`refresh_af_subscription`]);
+/// `None` when the app session is gone.
+fn set_events_subsc(app_id: u64, subsc: Option<serde_json::Value>) -> Option<(bool, bool)> {
+    let ctx = pcf_self();
+    let context = ctx.read().ok()?;
+    context.app_sess_modify(app_id, |app, sess| {
+        let had = std::mem::replace(&mut app.events_subsc, subsc).is_some();
+        (had, refresh_af_subscription(app, sess))
+    })
 }
 
 /// #2221: the SMF's QoS monitoring reports (TS 29.512 §4.2.4.24, `qosMonReports`
@@ -5697,15 +5819,6 @@ fn forward_qos_mon_reports(sess: &PcfSess, reports: &[serde_json::Value]) -> usi
     sent
 }
 
-fn notify_af_resource_allocation(app_id: u64, installed: bool) {
-    let event = if installed {
-        "SUCCESSFUL_RESOURCE_ALLOCATION"
-    } else {
-        "RES_ALLO_FAILURE"
-    };
-    pcf_sbi_send_policyauthorization_events_notify(app_id, &[event]);
-}
-
 /// `PUT /app-sessions/{appSessionId}/events-subscription` — TS 29.514 §4.2.6
 /// `updateEventsSubsc`.
 ///
@@ -5737,11 +5850,14 @@ pub async fn handle_events_subscription_put(
         .read()
         .ok()
         .and_then(|context| context.app_find_by_app_session_id(app_session_id));
-    let Some(mut app) = app else {
-        return send_not_found(
+    let gone = || {
+        send_not_found(
             &format!("App Session {app_session_id} not found"),
             Some("SESSION_NOT_FOUND"),
-        );
+        )
+    };
+    let Some(app) = app else {
+        return gone();
     };
     // #1937: only the NF that created it, before anything is read or changed.
     if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
@@ -5751,13 +5867,12 @@ pub async fn handle_events_subscription_put(
     ) {
         return refused;
     }
-    let created = app.events_subsc.is_none();
-    app.events_subsc = Some(body.clone());
-    if let Ok(context) = ctx.read() {
-        context.app_update(&app);
-    }
     // #2221: a QOS_MONITORING subscription is the PCF's QoS monitoring policy.
-    if refresh_af_qos_mon(app.id) {
+    let Some((had, qos_mon_changed)) = set_events_subsc(app.id, Some(body.clone())) else {
+        return gone();
+    };
+    let created = !had;
+    if qos_mon_changed {
         pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
     }
     let location =
@@ -5785,7 +5900,7 @@ pub async fn handle_events_subscription_delete(
         .ok()
         .and_then(|context| context.app_find_by_app_session_id(app_session_id));
     match app {
-        Some(mut app) => {
+        Some(app) => {
             // #1937: only the NF that created it, before anything is read or changed.
             if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
                 app.owner.as_deref(),
@@ -5794,12 +5909,8 @@ pub async fn handle_events_subscription_delete(
             ) {
                 return refused;
             }
-            app.events_subsc = None;
-            if let Ok(context) = ctx.read() {
-                context.app_update(&app);
-            }
             // #2221: and its QoS monitoring policy is withdrawn.
-            if refresh_af_qos_mon(app.id) {
+            if set_events_subsc(app.id, None).is_some_and(|(_, changed)| changed) {
                 pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
             }
             SbiResponse::with_status(204)
@@ -6177,10 +6288,14 @@ pub async fn handle_app_session_get(app_session_id: &str, request: &SbiRequest) 
     }
     match app {
         Some(app) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
-                "appSessionId": app.app_session_id,
-                "notifUri": app.notif_uri,
-            }))
+            .with_json_body(&app_session_context(
+                &app,
+                pcf_self()
+                    .read()
+                    .ok()
+                    .and_then(|ctx| ctx.sess_find_by_id(app.sess_id))
+                    .as_ref(),
+            ))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
         None => send_not_found(
             &format!("App Session {app_session_id} not found"),
@@ -6216,12 +6331,16 @@ pub async fn handle_app_session_delete(app_session_id: &str, request: &SbiReques
             // SMF: push the SM policy delete/update notification.
             // #2221 (R47): its PCC rules and QoS monitoring policy are removed
             // from the session and, in one decision, from the SMF.
-            let (removed, qm_id) = remove_app_policy(&app);
-            if !removed.is_empty() || qm_id.is_some() {
-                pcf_sbi_send_smpolicycontrol_delete_notify(app.sess_id, &removed, qm_id.as_deref());
-            }
-            if let Ok(context) = ctx.read() {
-                context.app_remove(app.id);
+            // #2847: with the app session, so that no PATCH installs a rule in
+            // between that nothing would remove.
+            let had_policy = ctx
+                .read()
+                .ok()
+                .and_then(|context| context.app_remove_with(app.id, remove_app_policy))
+                .and_then(|(_, had)| had)
+                .unwrap_or_default();
+            if had_policy {
+                pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
             }
             #[cfg(feature = "demo-d442f-geofence-policy")]
             crate::geofence_policy::on_app_deleted(&app);
@@ -6257,7 +6376,6 @@ pub async fn handle_app_session_modify(app_session_id: &str, request: &SbiReques
     // TS 29.514 §4.2.3.3: a PATCH carries AppSessionContextUpdateData; accept
     // either the nested `ascReqData` or the flat form.
     let req_root = modify_data.get("ascReqData").unwrap_or(&modify_data);
-    let asc = parse_asc_req_data(req_root);
     // #2221: `evSubsc` (EventsSubscReqDataRm) replaces the events subscription,
     // and `null` removes it (TS 29.514 §4.2.3.2).
     if let Some(refused) = req_root
@@ -6285,97 +6403,48 @@ pub async fn handle_app_session_modify(app_session_id: &str, request: &SbiReques
         }
     }
 
+    let gone = || {
+        send_not_found(
+            &format!("App Session {app_session_id} not found"),
+            Some("SESSION_NOT_FOUND"),
+        )
+    };
     match app {
         Some(app) => {
-            // #321: a PATCH carrying TSC containers replaces the stored set, so a
-            // reconfiguration reaches the SMF. Handled before the media-component
-            // branch so a PATCH that carries BOTH pushes one notification holding
-            // both, rather than two notifications each missing half.
-            let carries_tsc = !asc.tsc.is_empty();
-            if carries_tsc {
-                if let Ok(context) = ctx.read() {
-                    if let Some(mut sess) = context.sess_find_by_id(app.sess_id) {
-                        sess.tsc_containers = asc.tsc.clone();
-                        context.sess_update(&sess);
-                    }
+            let patched = ctx.read().ok().and_then(|context| {
+                context.app_sess_modify(app.id, |app, sess| patch_app_session(app, sess, req_root))
+            });
+            let patched = match patched {
+                Some(Ok(patched)) => patched,
+                Some(Err(why)) => {
+                    log::warn!("App session modify refused: {why}");
+                    return send_bad_request(&why, Some("INVALID_SERVICE_INFORMATION"));
                 }
-                log::info!(
-                    "App session modify replaced TSC containers on sess_id={}",
-                    app.sess_id
-                );
-            }
-
-            if let Some(ev) = req_root.get("evSubsc") {
-                if let Ok(context) = ctx.read() {
-                    if let Some(mut latest) = context.app_find_by_id(app.id) {
-                        latest.events_subsc = ev.is_object().then(|| ev.clone());
-                        context.app_update(&latest);
-                    }
-                }
-            }
+                None => return gone(),
+            };
             // nextgsim#798: the cap follows a changed `afAppId`. Before the notify
             // below, which then carries the cap now in force.
             #[cfg(feature = "demo-d442f-geofence-policy")]
             crate::geofence_policy::on_app_modified(app.id, req_root);
-            if !asc.med_components.is_empty() {
-                // Re-derive the AF PCC rules and push them to the SMF.
-                let mut installed = 0usize;
-                let mut rule_ids = Vec::new();
-                let mut legacy = Vec::new();
-                if let Ok(context) = ctx.read() {
-                    if let Some(mut sess) = context.sess_find_by_id(app.sess_id) {
-                        let new_rules = media_components_to_pcc(&asc, &sess, app.id);
-                        installed = new_rules.len();
-                        rule_ids = new_rules.iter().map(|r| r.pcc_rule_id.clone()).collect();
-                        // #2269: the rule a re-derived media component had under
-                        // the pre-#2263 key, from a snapshot written before the
-                        // upgrade, is replaced by the per-app-session one: removed
-                        // here and at the SMF, or the SMF would hold both.
-                        let old: Vec<String> = asc
-                            .med_components
-                            .iter()
-                            .map(|mc| npcf_handler::legacy_af_pcc_rule_id(sess.psi, mc.med_comp_n))
-                            .collect();
-                        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut sess.af_pcc_rules)
-                            .into_iter()
-                            .partition(|r| old.contains(&r.pcc_rule_id));
-                        sess.af_pcc_rules = kept;
-                        legacy = gone;
-                        merge_af_pcc_rules(&mut sess, new_rules);
-                        context.sess_update(&sess);
-                    }
-                }
-                record_app_pcc_rules(app.id, rule_ids);
-                refresh_af_qos_mon(app.id);
-                sbi_path::pcf_sbi_send_af_smpolicycontrol_update_notify_removing(
-                    app.sess_id,
-                    &legacy,
-                );
+            if patched.media {
+                // One notification with everything the PATCH changed.
+                pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
                 log::info!(
-                    "App session modify updated {installed} AF PCC rule(s) on sess_id={}",
-                    app.sess_id
+                    "App session modify on sess_id={}: {} AF PCC rule(s) installed or changed, \
+                     {} removed",
+                    app.sess_id,
+                    patched.rules.installed,
+                    patched.rules.removed
                 );
-                notify_af_resource_allocation(app.id, installed > 0);
-            } else if refresh_af_qos_mon(app.id) || carries_tsc {
-                // #2221: an `evSubsc` alone changes the QoS monitoring policy.
+            } else if patched.events || patched.tsc {
                 pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
             }
 
-            let mut resp_body = build_app_session_context(&app.app_session_id, req_root, &asc);
-            // Always reflect the stored notifUri on the resource representation.
-            if let Some(obj) = resp_body.as_object_mut() {
-                if obj.get("notifUri").map(|v| v.is_null()).unwrap_or(true) {
-                    obj.insert("notifUri".to_string(), serde_json::json!(app.notif_uri));
-                }
-            }
             SbiResponse::with_status(200)
-                .with_json_body(&resp_body)
+                .with_json_body(&patched.context)
                 .unwrap_or_else(|_| SbiResponse::with_status(200))
         }
-        None => send_not_found(
-            &format!("App Session {app_session_id} not found"),
-            Some("SESSION_NOT_FOUND"),
-        ),
+        None => gone(),
     }
 }
 
@@ -7576,9 +7645,8 @@ mod tests {
         assert_eq!(resp.status, 201);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert!(body["appSessionId"].as_str().is_some());
-        assert_eq!(body["suppFeat"], "0");
-        assert!(body.get("ascReqData").is_some());
+        assert_eq!(body["ascRespData"]["suppFeat"], "0");
+        assert_eq!(body["ascReqData"]["ueIpv4"], "10.45.0.88");
 
         // The bound session now carries the AF-derived PCC rule.
         let ctx = pcf_self();
@@ -7634,8 +7702,7 @@ mod tests {
     }
 
     /// pcfd-02 backward-compat: an app-session create WITHOUT medComponents
-    /// yields exactly the legacy body shape — bind + suppFeat echo, no
-    /// ascReqData/Resp.
+    /// yields the `AppSessionContext` of what it stated (#2846).
     ///
     /// #88 changed the SETUP, not the claim: this test used to send an unbindable
     /// `ueIpv4` and assert `201`, which pinned the fabricated-success defect
@@ -7665,14 +7732,18 @@ mod tests {
         assert_eq!(resp.status, 201);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let obj = body.as_object().unwrap();
-        // Exactly the legacy shape: appSessionId, notifUri, suppFeat.
-        assert_eq!(obj.len(), 3);
-        assert!(obj.contains_key("appSessionId"));
-        assert_eq!(obj["notifUri"], "http://127.0.0.1:9/af-notif/2");
-        assert_eq!(obj["suppFeat"], "0");
-        assert!(!obj.contains_key("ascReqData"));
-        assert!(!obj.contains_key("ascRespData"));
+        // #2846: an AppSessionContext, and nothing beside its members.
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ascReqData": {
+                    "notifUri": "http://127.0.0.1:9/af-notif/2",
+                    "suppFeat": "0",
+                    "ueIpv4": "10.45.0.250",
+                },
+                "ascRespData": { "suppFeat": "0" },
+            })
+        );
     }
 
     /// pcfd-02: an emergency AF request (dnn=sos) yields ascRespData in the 201.
@@ -7730,7 +7801,9 @@ mod tests {
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert!(body.get("ascRespData").is_some());
         assert_eq!(body["ascRespData"]["suppFeat"], "0");
-        assert_eq!(body["ascRespData"]["servAuthInfo"], "NOT_KNOWN");
+        // #2846: `ServAuthInfo` is about a transfer policy the PCF does not have, or
+        // that is not valid now (TS 29.514 §5.6.3.5); this request names none.
+        assert!(body["ascRespData"].get("servAuthInfo").is_none());
     }
 
     /// pcfd-05: feature negotiation is `intersection(consumer, producer)` as a
@@ -11366,6 +11439,12 @@ mod tests {
 
     /// An AF create body with one audio media component, which is what produces
     /// a PCC rule on the bound session.
+    /// The id of the app session a create answered: the last segment of its Location.
+    fn created_app_session_id(resp: &SbiResponse) -> String {
+        let location = resp.http.get_header("location").expect("Location");
+        location.rsplit('/').next().unwrap().to_string()
+    }
+
     fn af_create_body(notif_uri: &str, address: (&str, &str)) -> serde_json::Value {
         let (key, value) = address;
         let mut body = serde_json::json!({
@@ -11415,9 +11494,7 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201, "create: {:?}", resp.http.content);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let app_session_id = body["appSessionId"].as_str().unwrap().to_string();
+        let app_session_id = created_app_session_id(&resp);
 
         let apps_before = {
             let ctx = pcf_self();
@@ -11651,9 +11728,7 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let app_session_id = body["appSessionId"].as_str().unwrap().to_string();
+        let app_session_id = created_app_session_id(&resp);
 
         let resp = pcf_sbi_request_handler(create("Fri, 23 Oct 2026 10:00:00.200 GMT")).await;
         assert_eq!(resp.status, 201, "the more recent create replaces");
@@ -11939,9 +12014,7 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        body["appSessionId"].as_str().unwrap().to_string()
+        created_app_session_id(&resp)
     }
 
     fn sm_policy_id_of(ipv4: &str) -> String {
@@ -12152,9 +12225,7 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let app_session_id = body["appSessionId"].as_str().unwrap().to_string();
+        let app_session_id = created_app_session_id(&resp);
 
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
@@ -12282,9 +12353,7 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let app_session_id = body["appSessionId"].as_str().unwrap().to_string();
+        let app_session_id = created_app_session_id(&resp);
         let ev_path = format!(
             "/npcf-policyauthorization/v1/app-sessions/{app_session_id}/events-subscription"
         );
@@ -12302,7 +12371,7 @@ mod tests {
             "PUT",
             &ev_path,
             Some(serde_json::json!({
-                "events": [{"event": "SUCCESSFUL_RESOURCE_ALLOCATION"}]
+                "events": [{"event": "SUCCESSFUL_RESOURCES_ALLOCATION"}]
             })),
         ))
         .await;
@@ -12316,7 +12385,7 @@ mod tests {
             "PUT",
             &ev_path,
             Some(serde_json::json!({
-                "events": [{"event": "SUCCESSFUL_RESOURCE_ALLOCATION"}]
+                "events": [{"event": "SUCCESSFUL_RESOURCES_ALLOCATION"}]
             })),
         ))
         .await;
@@ -12331,10 +12400,30 @@ mod tests {
         .await;
         assert_eq!(resp.status, 200);
 
-        // The EventsNotification must arrive at {notifUri}/notify.
+        // #2845: once the SMF reports the resources allocated, the EventsNotification
+        // arrives at {notifUri}/notify.
+        let (sm_policy_id, rule_id) = {
+            let ctx = pcf_self();
+            let sess = ctx
+                .read()
+                .unwrap()
+                .sess_find_by_ipv4addr("10.45.0.183")
+                .expect("session");
+            (sess.sm_policy_id, sess.af_pcc_rules[0].pcc_rule_id.clone())
+        };
         let events = {
             let mut out = Vec::new();
             for _ in 0..200 {
+                let resp = pcf_sbi_request_handler(make_request(
+                    "POST",
+                    &format!("/npcf-smpolicycontrol/v1/sm-policies/{sm_policy_id}/update"),
+                    Some(serde_json::json!({
+                        "repPolicyCtrlReqTriggers": ["SUCC_RES_ALLO"],
+                        "ruleReports": [{ "pccRuleIds": [rule_id], "ruleStatus": "ACTIVE" }],
+                    })),
+                ))
+                .await;
+                assert_eq!(resp.status, 200);
                 out = seen.lock().expect("sink").clone();
                 if out.iter().any(|(uri, _)| uri.ends_with("/notify")) {
                     break;
@@ -12350,7 +12439,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no EventsNotification delivered: {events:?}"));
         assert!(uri.ends_with("/af-notif/notify"), "delivered to {uri}");
         assert_eq!(
-            body["evNotifs"][0]["event"], "SUCCESSFUL_RESOURCE_ALLOCATION",
+            body["evNotifs"][0]["event"], "SUCCESSFUL_RESOURCES_ALLOCATION",
             "the notification names the event that fired: {body}"
         );
         assert!(
@@ -15735,10 +15824,12 @@ mod tests {
         );
 
         peers.notified.lock().unwrap().clear();
-        let removed = sess().af_pcc_rules.clone();
-        assert!(sbi_path::pcf_sbi_send_smpolicycontrol_delete_notify(
-            id, &removed, None
-        ));
+        pcf_self().read().unwrap().sess_modify(id, |sess| {
+            for rule in std::mem::take(&mut sess.af_pcc_rules) {
+                sess.sm_removals.add_rule(&rule);
+            }
+        });
+        assert!(sbi_path::pcf_sbi_send_af_smpolicycontrol_update_notify(id));
         let gone = await_notifications(&peers, 1).await;
         peers.udr.stop().await.ok();
         peers.smf.stop().await.ok();
@@ -18655,3 +18746,7 @@ mod sbi_profile_tests_1795 {
 #[cfg(test)]
 #[path = "qos_mon_app_tests.rs"]
 mod qos_mon_app_tests;
+
+#[cfg(test)]
+#[path = "af_session_tests.rs"]
+mod af_session_tests;

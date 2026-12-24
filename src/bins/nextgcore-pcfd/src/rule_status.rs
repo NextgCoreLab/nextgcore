@@ -92,6 +92,32 @@ impl RuleStatus {
         }
     }
 
+    /// The records of refused rules `self` has and `after`, the state after a
+    /// [`hold`](Self::hold), dropped to send the rule again (not to remove it).
+    pub fn taken_back(&self, after: &RuleStatus) -> BTreeMap<String, FailedRule> {
+        self.failed
+            .iter()
+            .filter(|(id, _)| after.was_sent(id) && !after.failed.contains_key(*id))
+            .map(|(id, f)| (id.clone(), f.clone()))
+            .collect()
+    }
+
+    /// The SMF did not get the decision that sent `records`' rules again: the records
+    /// stand, unless there is a newer one or the rule is gone, so that the next
+    /// decision sends the rules again.
+    pub fn put_back(&mut self, records: BTreeMap<String, FailedRule>) {
+        for (id, record) in records {
+            if self.sent.contains_key(&id) {
+                self.failed.entry(id).or_insert(record);
+            }
+        }
+    }
+
+    /// Whether the SMF was sent `pcc_rule_id`, and not its removal since.
+    pub fn was_sent(&self, pcc_rule_id: &str) -> bool {
+        self.sent.contains_key(pcc_rule_id)
+    }
+
     /// The SMF's report of `pcc_rule_id`, if it does not enforce it.
     pub fn failed(&self, pcc_rule_id: &str) -> Option<&FailedRule> {
         self.failed.get(pcc_rule_id)
@@ -285,7 +311,7 @@ const REFS: [(&str, &str); 3] = [
 ];
 
 /// RFC 7396 JSON merge patch, as TS 29.512 §4.2.6.1 applies a decision's maps.
-fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+pub(crate) fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
     let Some(patch) = patch.as_object() else {
         *target = patch.clone();
         return;

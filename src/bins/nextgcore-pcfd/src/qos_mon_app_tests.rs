@@ -13,14 +13,26 @@ fn with_body(req: SbiRequest, body: serde_json::Value) -> SbiRequest {
 
 /// POST `body` to `uri` through pcfd's router: the status and the JSON answered.
 async fn route(uri: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let (status, _, json) = route_located(uri, body).await;
+    (status, json)
+}
+
+/// [`route`], with the last segment of the answer's Location: the created resource.
+async fn route_located(uri: &str, body: serde_json::Value) -> (u16, String, serde_json::Value) {
     let resp = pcf_sbi_request_handler(with_body(SbiRequest::post(uri), body)).await;
+    let id = resp
+        .http
+        .get_header("location")
+        .and_then(|l| l.rsplit('/').next())
+        .unwrap_or_default()
+        .to_string();
     let json = resp
         .http
         .content
         .as_deref()
         .and_then(|c| serde_json::from_str(c).ok())
         .unwrap_or(serde_json::Value::Null);
-    (resp.status, json)
+    (resp.status, id, json)
 }
 
 /// The SMF and the AF in one: every POST it is sent, by path.
@@ -155,14 +167,16 @@ async fn an_af_qos_monitoring_subscription_is_the_smf_s_policy_and_its_reports_r
     let (pol, sm_feat) = sm_policy(port, "imsi-001010000022210", "10.45.22.10", &sm_24_73()).await;
     assert_eq!(sm_feat, sm_24_73(), "24 and 73 negotiated");
 
-    let (status, asc) = route(
+    let (status, app_session_id, asc) = route_located(
         "/npcf-policyauthorization/v1/app-sessions",
         af_body(port, "10.45.22.10", PA_16_44, qos_mon_subsc()),
     )
     .await;
     assert_eq!(status, 201, "{asc}");
-    assert_eq!(asc["suppFeat"], PA_16_44, "16 and 44 negotiated");
-    let app_session_id = asc["appSessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        asc["ascRespData"]["suppFeat"], PA_16_44,
+        "16 and 44 negotiated"
+    );
     let qm = format!("QosMon-{app_session_id}");
 
     let n = next_post(&seen, "/update", |b| {
@@ -343,13 +357,13 @@ fn rules_of(app_session_id: &str) -> Vec<String> {
 }
 
 async fn af_session(port: u16, af: &str, ipv4: &str) -> String {
-    let (status, asc) = route(
+    let (status, app_session_id, asc) = route_located(
         "/npcf-policyauthorization/v1/app-sessions",
         af_body_at(port, af, ipv4, PA_16_44, qos_mon_subsc()),
     )
     .await;
     assert_eq!(status, 201, "{asc}");
-    asc["appSessionId"].as_str().unwrap().to_string()
+    app_session_id
 }
 
 /// #2221 (R47 M1): two AFs on one PDU session, each numbering its media from 1,
@@ -467,12 +481,14 @@ async fn an_app_session_delete_removes_its_rules_at_the_smf_2221() {
     assert!((200..300).contains(&status), "{status}");
     let n = next_post(&seen, "/update", |_| true).await;
     let d = &n["smPolicyDecision"];
-    assert_eq!(
-        d["pccRules"],
-        serde_json::json!({ rule_a.clone(): null }),
-        "{d}"
-    );
-    assert_eq!(d["qosDecs"], serde_json::json!({ qos_a: null }), "{d}");
+    // #2854: a notify states what is in force, so B's rule too, and names what is gone.
+    let nulls = |map: &str| -> Vec<String> {
+        let entries = d[map].as_object().unwrap();
+        let gone = entries.iter().filter(|(_, v)| v.is_null());
+        gone.map(|(id, _)| id.clone()).collect()
+    };
+    assert_eq!(nulls("pccRules"), [rule_a.clone()], "{d}");
+    assert_eq!(nulls("qosDecs"), [qos_a], "{d}");
     assert_eq!(
         d["qosMonDecs"],
         serde_json::json!({ format!("QosMon-{a}"): null }),
