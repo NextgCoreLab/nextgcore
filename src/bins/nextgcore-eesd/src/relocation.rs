@@ -159,18 +159,24 @@ fn peer_named(src_ees_id: &str) -> Option<PeerEes> {
     find_peer(|p| p.ees_id == src_ees_id || p.api_root == root)
 }
 
+/// Whether the verified token of `request` was issued to a configured peer EES.
+pub fn is_peer(request: &SbiRequest) -> bool {
+    request
+        .oauth2_subject
+        .as_deref()
+        .is_some_and(|sub| find_peer(|p| same_nf_instance_id(&p.nf_instance_id, sub)).is_some())
+}
+
 /// `None` when the caller of an `eees-eeccontextreloc` operation is a configured
 /// peer EES, else the 403. The caller is the subject of the token the gate
 /// verified; what the request says about itself (`ees-id`, `eesId`) is not used.
 /// The scope alone does not show an EES: the NRF issues it to every AF, as which
 /// EESs register too.
 pub fn refuse_non_peer(request: &SbiRequest) -> Option<SbiResponse> {
-    let caller = request.oauth2_subject.as_deref();
-    if caller
-        .is_some_and(|sub| find_peer(|p| same_nf_instance_id(&p.nf_instance_id, sub)).is_some())
-    {
+    if is_peer(request) {
         return None;
     }
+    let caller = request.oauth2_subject.as_deref();
     log::warn!(
         "{} EEC context relocation refused: the consumer {caller:?} is not one of ees.{PEER_EES_KEY}",
         request.header.method
