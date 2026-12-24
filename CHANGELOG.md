@@ -476,6 +476,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   KDF, a detected bidding down and an AKA'-Authentication-Reject (TS 33.501 §5.8a).
 - **ausfd checks the attribute lengths of an EAP-AKA' packet** (#2648). A response that is not well
   formed is a failed authentication, answered and reported to the UDM as such.
+- **ausfd's Debug output of the EAP-AKA' keys holds none of them** (#2655), MSK and EMSK included.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

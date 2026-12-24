@@ -421,17 +421,17 @@ pub struct EapAkaPrimeKeys {
     pub emsk: [u8; 64],
 }
 
-/// Manual `Debug` (no-auth-material-in-logs): the authentication material in
-/// this type (k_encr, k_aut, k_re) prints as `<redacted>`, so a future
-/// `{:?}` in a log line cannot leak it.
+/// Manual `Debug` (no-auth-material-in-logs): every key in this type prints as
+/// `<redacted>`, so a future `{:?}` in a log line cannot leak it. The EMSK
+/// holds the KAUSF (#2655).
 impl std::fmt::Debug for EapAkaPrimeKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("EapAkaPrimeKeys");
         d.field("k_encr", &"<redacted>");
         d.field("k_aut", &"<redacted>");
         d.field("k_re", &"<redacted>");
-        d.field("msk", &self.msk);
-        d.field("emsk", &self.emsk);
+        d.field("msk", &"<redacted>");
+        d.field("emsk", &"<redacted>");
         d.finish()
     }
 }
@@ -1393,6 +1393,21 @@ mod tests {
         let result = session.process_challenge_response(&response);
         assert!(!result);
         assert_eq!(session.state, EapAkaState::Failure);
+    }
+
+    #[test]
+    fn the_debug_output_holds_no_key_2655() {
+        let keys = EapAkaPrimeKeys {
+            k_encr: [201; 16],
+            k_aut: [202; 32],
+            k_re: [203; 32],
+            msk: [204; 64],
+            emsk: [205; 64],
+        };
+        for text in [format!("{keys:?}"), format!("{keys:#?}")] {
+            assert_eq!(text.matches("<redacted>").count(), 5);
+            assert!(!text.contains("20"), "{text}");
+        }
     }
 
     /// #2648: a packet with these attribute bytes.
