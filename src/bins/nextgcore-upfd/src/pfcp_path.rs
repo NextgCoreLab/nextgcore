@@ -9551,8 +9551,13 @@ mod tests {
         apply_next(&mut rx, &dp).await;
         assert_eq!(far(2), (0x0C, 0, tunnel(0x0A0A), Some(1)));
         assert_eq!(session.dl_buffer_capacity(Some(1)), 5);
-        dp.dl_buffers
-            .push(session.upf_seid, (2, None), &[0x45; 20], 5);
+        dp.dl_buffers.push(
+            session.upf_seid,
+            (2, None),
+            &[0x45; 20],
+            5,
+            std::time::Instant::now(),
+        );
         let resp = exchange(&smf, addr, &modify(action_only(0x02))).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         apply_next(&mut rx, &dp).await;
@@ -16244,7 +16249,8 @@ mod tests {
         )));
         server.set_data_plane(Arc::clone(&dp));
         let flow = (2, Some(9));
-        dp.dl_buffers.push(upf_seid, flow, &[1], 8);
+        dp.dl_buffers
+            .push(upf_seid, flow, &[1], 8, std::time::Instant::now());
         assert!(dp.dl_buffers.claim_report(upf_seid, flow, 2));
         let due = || {
             let later = std::time::Instant::now() + std::time::Duration::from_secs(60);

@@ -170,6 +170,17 @@ struct Args {
     #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=63))]
     default_dscp: u8,
 
+    /// The most memory for downlink packets waiting under BUFF, over all sessions, in
+    /// bytes (#2751); each packet counts 256 more than its length. Beyond it the oldest
+    /// packets are dropped.
+    #[arg(long, default_value = "268435456", value_parser = clap::value_parser!(u64).range(1..))]
+    dl_buffer_max_bytes: u64,
+
+    /// The longest a downlink packet waits under BUFF, in seconds (#2751). A later
+    /// packet for the UE is then reported to the SMF anew.
+    #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
+    dl_buffer_max_age_secs: u64,
+
     /// Interval between GTP-U path QoS probes, in milliseconds (with
     /// `--gtpu-path-qos-monitoring`).
     #[arg(long, default_value = "1000")]
@@ -373,6 +384,9 @@ fn render_metrics() -> String {
         Some(src) => src.data_plane.stats.render_prometheus(),
         None => data_plane::DataPlaneStats::default().render_prometheus(),
     };
+    let buffered = METRICS_SOURCES
+        .get()
+        .map_or(0, |src| src.data_plane.dl_buffers.bytes());
     // #1455: the per-session families, only when `--session-metrics` asks for them.
     let per_session = match (session_metrics::mode(), METRICS_SOURCES.get()) {
         (session_metrics::Mode::Off, _) | (_, None) => String::new(),
@@ -411,6 +425,9 @@ fn render_metrics() -> String {
          # HELP upf_pfcp_unknown_sessions_deleted_total Sessions deleted because the CP function does not know them (cause 65)\n\
          # TYPE upf_pfcp_unknown_sessions_deleted_total counter\n\
          upf_pfcp_unknown_sessions_deleted_total {unknown}\n\
+         # HELP upf_dataplane_dl_buffered_bytes Memory held by downlink packets waiting under BUFF, over all sessions\n\
+         # TYPE upf_dataplane_dl_buffered_bytes gauge\n\
+         upf_dataplane_dl_buffered_bytes {buffered}\n\
          # HELP upf_up 1 when the UPF runtime is serving\n\
          # TYPE upf_up gauge\n\
          upf_up 1\n"
@@ -570,6 +587,10 @@ async fn main() -> Result<()> {
     data_plane.error_indication_holdoff =
         std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     data_plane.default_dscp = args.default_dscp;
+    data_plane.dl_buffers.set_limits(dl_buffer::Limits {
+        max_bytes: usize::try_from(args.dl_buffer_max_bytes).unwrap_or(usize::MAX),
+        max_age: std::time::Duration::from_secs(args.dl_buffer_max_age_secs),
+    });
     // #1455: both refuse to start on a bad value rather than run with less than asked.
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())
@@ -1286,6 +1307,9 @@ mod tests {
         dp.stats.ul_packets.store(20, Ordering::Relaxed);
         dp.stats.ul_bytes.store(1680, Ordering::Relaxed);
         dp.stats.dl_packets.store(19, Ordering::Relaxed);
+        // #2751: 4 bytes and what is kept about the packet.
+        dp.dl_buffers
+            .push(1, (2, None), &[1; 4], 8, std::time::Instant::now());
         let apply_wait = Arc::new(pfcp_path::ApplyWaitStats::default());
         let _ = METRICS_SOURCES.set(MetricsSources {
             associated: associated.clone(),
@@ -1294,6 +1318,10 @@ mod tests {
             apply_wait: apply_wait.clone(),
         });
         let body = render_metrics();
+        assert!(
+            body.contains("\nupf_dataplane_dl_buffered_bytes 260\n"),
+            "{body}"
+        );
         assert!(
             body.contains("upf_pfcp_associations 1"),
             "an installed association must be reported, in:\n{body}"

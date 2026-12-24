@@ -337,14 +337,17 @@ pub fn start(
         Ok::<(), std::io::Error>(())
     });
 
-    // #2749: raise the Downlink Data Reports again that did not reach the CP function.
+    // The buffered downlink packets: drop the old ones (#2751), and raise the Downlink
+    // Data Reports again that did not reach the CP function (#2749).
     let dp_for_buffers = data_plane.clone();
     let shutdown_buffers = shutdown.clone();
     runtime.spawn_watched("downlink buffer", async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
         while !shutdown_buffers.load(Ordering::SeqCst) {
             interval.tick().await;
-            dp_for_buffers.repeat_lost_downlink_reports(std::time::Instant::now());
+            let now = std::time::Instant::now();
+            dp_for_buffers.expire_buffered_dl(now);
+            dp_for_buffers.repeat_lost_downlink_reports(now);
         }
         Ok::<(), std::io::Error>(())
     });

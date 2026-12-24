@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
-use crate::dl_buffer::{DlBuffers, Flow};
+use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
 
 // ============================================================================
@@ -4274,11 +4274,16 @@ pub enum DropReason {
     /// Error Indication for no tunnel this UPF sends to, or not from the peer it names
     /// (#2744, TS 29.281 §7.3.1).
     UnmatchedErrorIndication,
+    /// The oldest buffered DL packet, for a newer one: the buffers of all sessions are
+    /// at `--dl-buffer-max-bytes` (#2751).
+    BufferLimit,
+    /// A DL packet buffered for longer than `--dl-buffer-max-age-secs` (#2751).
+    BufferExpired,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 20;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4300,6 +4305,8 @@ impl DropReason {
         DropReason::SendError,
         DropReason::TunWriteError,
         DropReason::UnmatchedErrorIndication,
+        DropReason::BufferLimit,
+        DropReason::BufferExpired,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4323,6 +4330,8 @@ impl DropReason {
             DropReason::SendError => "send_error",
             DropReason::TunWriteError => "tun_write_error",
             DropReason::UnmatchedErrorIndication => "unmatched_error_indication",
+            DropReason::BufferLimit => "buffer_limit",
+            DropReason::BufferExpired => "buffer_expired",
         }
     }
 }
@@ -5752,8 +5761,18 @@ impl DataPlane {
         let seid = session.upf_seid;
         let far_id = Some(flow.0);
         let capacity = session.dl_buffer_capacity(bar_id);
-        if !self.dl_buffers.push(seid, flow, pkt, capacity) {
-            return self.drop_downlink(session, DropReason::BufferOverflow, far_id, pkt);
+        let now = std::time::Instant::now();
+        match self.dl_buffers.push(seid, flow, pkt, capacity, now) {
+            Pushed::Full => {
+                return self.drop_downlink(session, DropReason::BufferOverflow, far_id, pkt)
+            }
+            Pushed::Buffered { evicted } => {
+                for _ in 0..evicted {
+                    self.stats.record_drop(DropReason::BufferLimit, || {
+                        "the oldest DL packet, for a newer one (--dl-buffer-max-bytes)".into()
+                    });
+                }
+            }
         }
         // The session was deleted meanwhile, and its buffer with it: nobody would
         // empty the one this packet started.
@@ -5797,6 +5816,15 @@ impl DataPlane {
         if !queued {
             let now = std::time::Instant::now();
             self.dl_buffers.report_lost(session.upf_seid, flow, now);
+        }
+    }
+
+    /// Drop the downlink packets buffered for longer than the limit (#2751).
+    pub fn expire_buffered_dl(&self, now: std::time::Instant) {
+        for _ in 0..self.dl_buffers.expire(now) {
+            self.stats.record_drop(DropReason::BufferExpired, || {
+                "a DL packet buffered too long (--dl-buffer-max-age-secs)".into()
+            });
         }
     }
 
@@ -13463,6 +13491,31 @@ mod tests {
         rig.dl(&rig.voice()).await;
         assert!(reports().is_empty());
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 5);
+    }
+
+    /// **#2751**. What the limits over all sessions discard is counted by its reason.
+    #[tokio::test]
+    async fn packets_beyond_the_buffer_limits_are_counted_2751() {
+        let rig = drop_rig().await;
+        rig.set_action(2, FAR_ACTION_BUFF);
+        let pkt = rig.dl_to(rig.ue_ip);
+        let max_age = std::time::Duration::from_secs(5);
+        rig.dp.dl_buffers.set_limits(crate::dl_buffer::Limits {
+            max_bytes: 2 * (pkt.len() + crate::dl_buffer::PACKET_OVERHEAD),
+            max_age,
+        });
+        for _ in 0..3 {
+            rig.dl(&pkt).await;
+        }
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+        rig.assert_only(DropReason::BufferLimit, 1);
+
+        let now = std::time::Instant::now();
+        rig.dp.expire_buffered_dl(now);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+        rig.dp.expire_buffered_dl(now + 2 * max_age);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        assert_eq!(rig.dp.stats.drops(DropReason::BufferExpired), 2);
     }
 
     /// **#2749**. A Downlink Data Report that finds the queue half full waits for its

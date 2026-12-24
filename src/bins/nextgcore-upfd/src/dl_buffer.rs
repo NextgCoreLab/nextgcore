@@ -17,6 +17,42 @@ struct Packet {
     flow: Flow,
 }
 
+/// Counted for each buffered packet beside its own bytes, for what is kept about it: a
+/// flood of small packets must not take much more memory than the limit says.
+pub const PACKET_OVERHEAD: usize = 256;
+
+fn cost(pkt: &[u8]) -> usize {
+    pkt.len() + PACKET_OVERHEAD
+}
+
+/// The limits over all sessions (#2751).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most bytes buffered, with [`PACKET_OVERHEAD`] for each packet.
+    pub max_bytes: usize,
+    /// The longest a packet is buffered.
+    pub max_age: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 256 << 20,
+            max_age: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What became of a packet given to [`DlBuffers::push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pushed {
+    /// Its session holds as many as it may (TS 23.501 §5.8.3): not taken.
+    Full,
+    /// Buffered, after `evicted` older packets of any session were discarded to stay
+    /// within [`Limits::max_bytes`].
+    Buffered { evicted: usize },
+}
+
 /// Where the Downlink Data Report of a buffering episode is.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Report {
@@ -66,10 +102,33 @@ impl SessionBuffer {
 
 #[derive(Default)]
 struct Inner {
+    limits: Limits,
     /// Given to the next packet.
     next: u64,
+    /// The session of each packet and when it came, oldest first.
+    order: BTreeMap<u64, (u64, Instant)>,
+    /// What all packets cost ([`cost`]).
+    bytes: usize,
     /// By UP SEID.
     sessions: HashMap<u64, SessionBuffer>,
+}
+
+impl Inner {
+    fn remove(&mut self, seid: u64, seq: u64) -> bool {
+        let Some(session) = self.sessions.get_mut(&seid) else {
+            return false;
+        };
+        let Some(packet) = session.packets.remove(&seq) else {
+            return false;
+        };
+        session.leave(packet.flow);
+        if session.packets.is_empty() {
+            self.sessions.remove(&seid);
+        }
+        self.order.remove(&seq);
+        self.bytes -= cost(&packet.data);
+        true
+    }
 }
 
 /// The buffered downlink packets of all sessions.
@@ -83,21 +142,55 @@ impl DlBuffers {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Buffer `pkt` of `flow` in session `seid`. `false`: the session already holds
-    /// `capacity` packets, and it is not taken (TS 23.501 §5.8.3).
-    pub fn push(&self, seid: u64, flow: Flow, pkt: &[u8], capacity: usize) -> bool {
+    /// Set the limits, before the first packet.
+    pub fn set_limits(&self, limits: Limits) {
+        self.lock().limits = limits;
+    }
+
+    /// Buffer `pkt` of `flow` in session `seid`, which may hold `capacity` packets.
+    pub fn push(&self, seid: u64, flow: Flow, pkt: &[u8], capacity: usize, now: Instant) -> Pushed {
         let mut inner = self.lock();
-        let seq = inner.next;
         let held = inner.sessions.get(&seid).map_or(0, |s| s.packets.len());
-        if held >= capacity {
-            return false;
+        let bytes = cost(pkt);
+        if held >= capacity || bytes > inner.limits.max_bytes {
+            return Pushed::Full;
         }
+        let mut evicted = 0;
+        while inner.bytes + bytes > inner.limits.max_bytes {
+            let Some((&seq, &(owner, _))) = inner.order.first_key_value() else {
+                break;
+            };
+            inner.remove(owner, seq);
+            evicted += 1;
+        }
+        let seq = inner.next;
         inner.next += 1;
+        inner.bytes += bytes;
+        inner.order.insert(seq, (seid, now));
         let session = inner.sessions.entry(seid).or_default();
         let data = pkt.into();
         session.packets.insert(seq, Packet { data, flow });
         session.flows.entry(flow).or_default().packets += 1;
-        true
+        Pushed::Buffered { evicted }
+    }
+
+    /// Discard the packets older than [`Limits::max_age`] at `now`: how many.
+    pub fn expire(&self, now: Instant) -> usize {
+        let mut inner = self.lock();
+        let mut expired = 0;
+        while let Some((&seq, &(seid, since))) = inner.order.first_key_value() {
+            if now.saturating_duration_since(since) <= inner.limits.max_age {
+                break;
+            }
+            inner.remove(seid, seq);
+            expired += 1;
+        }
+        expired
+    }
+
+    /// The bytes buffered over all sessions, with [`PACKET_OVERHEAD`] for each packet.
+    pub fn bytes(&self) -> usize {
+        self.lock().bytes
     }
 
     /// Whether the caller is to raise the Downlink Data Report of `flow`: it has
@@ -204,24 +297,20 @@ impl DlBuffers {
 
     /// Take packet `seq` of `seid` out, for the one caller that gets `true`.
     pub fn take(&self, seid: u64, seq: u64) -> bool {
-        let mut inner = self.lock();
-        let Some(session) = inner.sessions.get_mut(&seid) else {
-            return false;
-        };
-        let Some(packet) = session.packets.remove(&seq) else {
-            return false;
-        };
-        session.leave(packet.flow);
-        if session.packets.is_empty() {
-            inner.sessions.remove(&seid);
-        }
-        true
+        self.lock().remove(seid, seq)
     }
 
     /// Discard the packets of `seid`: how many there were.
     pub fn clear(&self, seid: u64) -> usize {
-        let session = self.lock().sessions.remove(&seid);
-        session.map_or(0, |s| s.packets.len())
+        let mut inner = self.lock();
+        let Some(session) = inner.sessions.remove(&seid) else {
+            return 0;
+        };
+        for (seq, packet) in &session.packets {
+            inner.order.remove(seq);
+            inner.bytes -= cost(&packet.data);
+        }
+        session.packets.len()
     }
 
     /// How many packets `seid` has buffered.
@@ -242,10 +331,11 @@ mod tests {
     #[test]
     fn packets_are_kept_in_order_and_taken_once() {
         let b = DlBuffers::default();
-        assert!(b.push(1, A, &[1, 2, 3], 2));
-        assert!(b.push(1, A, &[4, 5, 6], 2));
-        assert!(!b.push(1, A, &[7], 2), "full");
-        assert!(b.push(2, A, &[9], 2), "another session's");
+        let now = Instant::now();
+        b.push(1, A, &[1, 2, 3], 2, now);
+        b.push(1, A, &[4, 5, 6], 2, now);
+        assert_eq!(b.push(1, A, &[7], 2, now), Pushed::Full);
+        b.push(2, A, &[9], 2, now);
         let pkts = b.peek(1);
         assert_eq!(pkts.len(), 2);
         assert_eq!(&pkts[0].1[..], [1, 2, 3], "oldest first");
@@ -255,6 +345,7 @@ mod tests {
         }
         assert_eq!((b.len(1), b.len(2)), (0, 1));
         assert_eq!(b.clear(2), 1);
+        assert_eq!(b.bytes(), 0);
     }
 
     /// **#2750** (TS 29.244 §5.2.3.1): one report for each QoS flow of a FAR in an
@@ -262,11 +353,12 @@ mod tests {
     #[test]
     fn each_flow_of_a_far_has_its_own_episode_2750() {
         let b = DlBuffers::default();
+        let now = Instant::now();
         assert!(!b.claim_report(1, A, 7), "nothing buffered");
         for flow in [A, B, OTHER_FAR] {
-            b.push(1, flow, &[1], 8);
+            b.push(1, flow, &[1], 8, now);
             assert!(b.claim_report(1, flow, 7), "{flow:?}: its first packet");
-            b.push(1, flow, &[2], 8);
+            b.push(1, flow, &[2], 8, now);
             assert!(!b.claim_report(1, flow, 7), "{flow:?}: a repeat");
         }
         b.rearm(1, 2);
@@ -276,7 +368,7 @@ mod tests {
         for (seq, _) in &b.peek(1)[..2] {
             b.take(1, *seq); // the packets of A
         }
-        b.push(1, A, &[3], 8);
+        b.push(1, A, &[3], 8, now);
         assert!(b.claim_report(1, A, 7), "its buffer was empty");
         assert!(!b.claim_report(1, B, 7));
 
@@ -295,7 +387,7 @@ mod tests {
     fn a_lost_report_is_due_again_2749() {
         let b = DlBuffers::default();
         let now = Instant::now();
-        b.push(1, A, &[1], 8);
+        b.push(1, A, &[1], 8, now);
         assert!(b.claim_report(1, A, 7));
         for wait in [2, 4, 8, 16, 32, 60, 60] {
             let wait = Duration::from_secs(wait);
@@ -313,5 +405,44 @@ mod tests {
         b.report_lost(1, A, now);
         b.take(1, b.peek(1)[0].0);
         assert!(b.claim_lost_reports(now + MAX_REPORT_BACKOFF).is_empty());
+    }
+
+    /// **#2751**: over the limit for all sessions the oldest packets go first, whosever
+    /// they are, and a packet is not kept longer than the age limit.
+    #[test]
+    fn the_buffer_is_limited_in_bytes_and_age_2751() {
+        let b = DlBuffers::default();
+        let one = cost(&[0; 100]);
+        let max_age = Duration::from_secs(60);
+        b.set_limits(Limits {
+            max_bytes: 3 * one,
+            max_age,
+        });
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        for (n, seid) in [1, 2, 2].into_iter().enumerate() {
+            let got = b.push(seid, A, &[0; 100], 8, at(n as u64));
+            assert_eq!(got, Pushed::Buffered { evicted: 0 });
+        }
+        assert_eq!(b.bytes(), 3 * one);
+        assert!(b.claim_report(1, A, 7));
+
+        let got = b.push(3, A, &[0; 100], 8, at(3));
+        assert_eq!(got, Pushed::Buffered { evicted: 1 });
+        assert_eq!((b.len(1), b.len(2), b.len(3)), (0, 2, 1), "the oldest went");
+        let got = b.push(3, A, &[0; 101], 8, at(4));
+        assert_eq!(got, Pushed::Buffered { evicted: 2 });
+        assert_eq!(b.bytes(), 2 * one + 1);
+        let huge = vec![0; 3 * one];
+        assert_eq!(b.push(3, A, &huge, 8, at(4)), Pushed::Full);
+        assert_eq!(b.len(3), 2, "nothing was evicted for it");
+
+        assert_eq!(b.expire(at(63)), 0);
+        assert_eq!(b.expire(at(64)), 1);
+        assert_eq!(b.expire(at(65)), 1);
+        assert_eq!(b.bytes(), 0);
+        // The episode of a session whose packets are all gone has ended.
+        b.push(1, A, &[1], 8, at(66));
+        assert!(b.claim_report(1, A, 7));
     }
 }

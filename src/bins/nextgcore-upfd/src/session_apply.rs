@@ -1088,7 +1088,9 @@ mod tests {
     /// Buffer a packet of session `seid` under FAR 2: whether it is an episode's first.
     fn push_first(dp: &DataPlane, seid: u64, n: u8) -> bool {
         let flow = (2, None);
-        dp.dl_buffers.push(seid, flow, &[n], 512) && dp.dl_buffers.claim_report(seid, flow, 9)
+        dp.dl_buffers
+            .push(seid, flow, &[n], 512, std::time::Instant::now());
+        dp.dl_buffers.claim_report(seid, flow, 9)
     }
 
     fn far_with_ohc(
@@ -1796,7 +1798,8 @@ mod tests {
 
         // Buffered under the create's BUFF (no NOCP): nothing was reported.
         for n in [1, 2] {
-            dp.dl_buffers.push(seid, (2, None), &[n], 512);
+            dp.dl_buffers
+                .push(seid, (2, None), &[n], 512, std::time::Instant::now());
         }
         handle_pfcp_session_event(&dp, modify(false)).await;
         let got = drain();

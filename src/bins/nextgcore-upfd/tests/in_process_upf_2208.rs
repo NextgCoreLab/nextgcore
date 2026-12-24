@@ -572,9 +572,13 @@ async fn a_report_its_change_triggers_follows_the_response_2287() {
     let resp = exchange(&upf.smf, upf.pfcp_addr, &pfcp(50, Some(0), 2, &est), 51).await;
     let upf_seid = up_seid(&resp);
     // Buffered under BUFF without NOCP: no report yet (TS 29.244 §5.2.3.1).
-    upf.dp
-        .dl_buffers
-        .push(upf_seid, (2, None), &[0x45, 0, 0, 20], 8);
+    upf.dp.dl_buffers.push(
+        upf_seid,
+        (2, None),
+        &[0x45, 0, 0, 20],
+        8,
+        std::time::Instant::now(),
+    );
 
     // Update FAR 2 -> BUFF|NOCP, reported applied 300 ms after its apply.
     upf.dp
