@@ -3628,10 +3628,7 @@ pub async fn call_amf_ue_context_transfer(
     if let Some(nas) = registration_request {
         const REG_REQUEST_CONTENT_ID: &str = "regRequest";
         body["regRequest"] = serde_json::json!({
-            "n1MessageContainer": {
-                "n1MessageClass": "5GMM",
-                "n1MessageContent": { "contentId": REG_REQUEST_CONTENT_ID },
-            },
+            "n1MessageClass": "5GMM",
             "n1MessageContent": { "contentId": REG_REQUEST_CONTENT_ID },
         });
         request = request.with_part(nextgcore_sbi::message::SbiPart::with_content(

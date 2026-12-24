@@ -665,6 +665,16 @@ fn mandatory_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
     )
 }
 
+/// 400 with ProblemDetails cause OPTIONAL_IE_INCORRECT
+fn optional_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
+    send_error(
+        400,
+        "Bad Request",
+        &format!("Attribute '{attr}' is incorrect: {detail}"),
+        Some("OPTIONAL_IE_INCORRECT"),
+    )
+}
+
 /// 400 for an unparseable body
 fn malformed_body() -> SbiResponse {
     send_error(
@@ -2491,48 +2501,26 @@ fn periodic_location_report(ue: &AmfUe, cm_idle: bool) -> Value {
     report
 }
 
-/// POST /namf-evts/v1/subscriptions — Namf_EventExposure_Subscribe
-/// (TS 29.518 §5.3.2.2.2). Persists the subscription in the AMF context and
-/// returns 201 with Location + AmfCreatedEventSubscription.
-fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
-    // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
-    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
-        request,
-        "Namf_EventExposure Subscribe",
-    ) {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
-    let Some(body) = parse_json_body(request) else {
-        return malformed_body();
-    };
-    let Some(subscription) = body.get("subscription") else {
-        return mandatory_ie_missing("subscription");
-    };
+/// What the `eventList` of a subscription says, over all its events.
+struct EventListFields {
+    event_types: Vec<String>,
+    /// The types whose event has `immediateFlag` set.
+    immediate_types: Vec<String>,
+    areas: Vec<EventArea>,
+    reporting_threshold: Option<i64>,
+    location_filters: Vec<String>,
+    reachability_filter: Option<crate::context::ReachabilityFilter>,
+}
 
-    // Mandatory attributes per TS 29.518 Table 6.2.6.2.3-1
-    let Some(notify_uri) = subscription.get("eventNotifyUri").and_then(Value::as_str) else {
-        return mandatory_ie_missing("subscription.eventNotifyUri");
-    };
-    let Some(correlation_id) = subscription
-        .get("notifyCorrelationId")
-        .and_then(Value::as_str)
-    else {
-        return mandatory_ie_missing("subscription.notifyCorrelationId");
-    };
-    let Some(nf_id) = subscription.get("nfId").and_then(Value::as_str) else {
-        return mandatory_ie_missing("subscription.nfId");
-    };
-    let Some(event_list) = subscription.get("eventList").and_then(Value::as_array) else {
-        return mandatory_ie_missing("subscription.eventList");
-    };
+/// Read an `eventList` (TS 29.518 Table 6.2.6.2.3-1), of a new subscription or as a
+/// modification leaves it.
+fn parse_event_list(event_list: &[Value]) -> Result<EventListFields, Box<SbiResponse>> {
     if event_list.is_empty() {
-        return mandatory_ie_incorrect("subscription.eventList", "must contain at least one event");
+        return Err(Box::new(mandatory_ie_incorrect(
+            "subscription.eventList",
+            "must contain at least one event",
+        )));
     }
-    if parse_http_uri(notify_uri).is_none() {
-        return mandatory_ie_incorrect("subscription.eventNotifyUri", "not a valid HTTP URI");
-    }
-
     let mut event_types = Vec::new();
     let mut immediate_types = Vec::new();
     // #400: the subscribed Areas of Interest, and the OBGAD threshold. Collected across
@@ -2548,13 +2536,15 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let mut reachability_filter = None;
     for event in event_list {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
-            return mandatory_ie_missing("subscription.eventList[].type");
+            return Err(Box::new(mandatory_ie_missing(
+                "subscription.eventList[].type",
+            )));
         };
         if !AMF_EVENT_TYPES.contains(&event_type) {
-            return mandatory_ie_incorrect(
+            return Err(Box::new(mandatory_ie_incorrect(
                 "subscription.eventList[].type",
                 &format!("unknown event type '{event_type}'"),
-            );
+            )));
         }
         if event
             .get("immediateFlag")
@@ -2573,7 +2563,7 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         if event_type == "REACHABILITY_REPORT" {
             match parse_reachability_filter(event) {
                 Ok(f) => reachability_filter = f,
-                Err(resp) => return resp,
+                Err(resp) => return Err(Box::new(resp)),
             }
         }
         // #400: the AOIEF filter IEs (`29518-k00.txt:21630-21707`, feature AOIEF) are
@@ -2635,6 +2625,165 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         }
         event_types.push(event_type.to_string());
     }
+    Ok(EventListFields {
+        event_types,
+        immediate_types,
+        areas,
+        reporting_threshold,
+        location_filters,
+        reachability_filter,
+    })
+}
+
+/// The `eventList` of `subscription` as [`EventSubscription::events`] keeps it. An event's
+/// `maxReports` is left out where `options.maxReports` has precedence over it (NOTE 2).
+fn stored_events(subscription: &Value) -> Vec<Value> {
+    let mut events = subscription
+        .get("eventList")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if subscription
+        .pointer("/options/maxReports")
+        .is_some_and(|m| !m.is_null())
+    {
+        for event in events.iter_mut().filter_map(Value::as_object_mut) {
+            event.remove("maxReports");
+        }
+    }
+    events
+}
+
+/// The first reports of newly subscribed events ([`first_reports`]).
+struct FirstReports {
+    /// The immediate reports, for the response's `reportList`.
+    in_answer: Vec<Value>,
+    reachability: Option<FirstReachability>,
+    location: FirstLocation,
+}
+
+/// Make the first reports of the events of `sub`, and record in `sub` what they tell. The
+/// record must be stored before they are delivered, so that no fire point sees the
+/// subscription without it (#1641 review m1).
+fn first_reports(sub: &mut EventSubscription, immediate_types: &[String]) -> FirstReports {
+    let supi = sub.supi.clone();
+    let supi = supi.as_deref();
+    let immediate = |event_type: &str| immediate_types.iter().any(|t| t == event_type);
+    // Immediate reports for events with immediateFlag (current state)
+    let in_answer = build_immediate_reports(immediate_types, supi, sub);
+    // #1645 review: an immediate CONNECTIVITY_STATE_REPORT is a report, recorded as the
+    // state this subscription last heard, so the change gate knows it.
+    if let Some(state) = in_answer
+        .iter()
+        .find(|r| r["type"] == "CONNECTIVITY_STATE_REPORT")
+        .and_then(|r| r.pointer("/cmInfoList/0/cmState"))
+        .and_then(Value::as_str)
+    {
+        if let Some(key) = supi
+            .and_then(find_ue_by_context_id)
+            .as_ref()
+            .and_then(|ue| reachability_key(ue).map(str::to_string))
+        {
+            sub.reported_connectivity.insert(key, state.to_string());
+        }
+    }
+    // #1641: the first REACHABILITY_REPORT.
+    let reachability =
+        first_reachability_report(sub, immediate("REACHABILITY_REPORT"), supi, &in_answer);
+    // #1737: the first LOCATION_REPORT, its location the subscription's baseline.
+    let location = first_location_report(sub, immediate("LOCATION_REPORT"), supi);
+    FirstReports {
+        in_answer,
+        reachability,
+        location,
+    }
+}
+
+/// Deliver the first reports of the stored subscription `sub`, those of the answer
+/// counted in, and end the subscription when they were all it asked for. Returns whether
+/// it ended by its `maxReports`.
+fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> bool {
+    let subscription_id = &sub.subscription_id;
+    // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
+    let mut reported = !first.in_answer.is_empty();
+    if let Some(first) = first.reachability.take() {
+        if sub.one_time {
+            if let Some(report) = first.notify {
+                reported = true;
+                deliver_reachability_report(sub.clone(), report);
+            }
+        } else {
+            first.deliver_and_recheck(sub);
+        }
+    }
+    match std::mem::replace(&mut first.location, FirstLocation::None) {
+        FirstLocation::Notify(report) if !(sub.one_time && reported) => {
+            reported = true;
+            deliver_location_report(sub.clone(), report);
+        }
+        FirstLocation::Page(ue) if !(sub.one_time && reported) => {
+            page_for_first_location(&ue, subscription_id);
+        }
+        _ => {}
+    }
+    if sub.one_time && reported {
+        if let Ok(guard) = amf_self().read() {
+            guard.event_subscription_remove(subscription_id);
+        }
+        log::info!("Event subscription {subscription_id} is ONE_TIME and was reported: removed");
+    }
+    // #1832: the reports in the response count against maxReports; the last one
+    // ends the subscription.
+    let mut ended = false;
+    for report in &first.in_answer {
+        ended |= claim_report(sub, report) == crate::context::ReportClaim::Granted { ended: true };
+    }
+    ended
+}
+
+/// POST /namf-evts/v1/subscriptions — Namf_EventExposure_Subscribe
+/// (TS 29.518 §5.3.2.2.2). Persists the subscription in the AMF context and
+/// returns 201 with Location + AmfCreatedEventSubscription.
+fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
+    // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_EventExposure Subscribe",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
+    let Some(body) = parse_json_body(request) else {
+        return malformed_body();
+    };
+    let Some(subscription) = body.get("subscription") else {
+        return mandatory_ie_missing("subscription");
+    };
+
+    // Mandatory attributes per TS 29.518 Table 6.2.6.2.3-1
+    let Some(notify_uri) = subscription.get("eventNotifyUri").and_then(Value::as_str) else {
+        return mandatory_ie_missing("subscription.eventNotifyUri");
+    };
+    let Some(correlation_id) = subscription
+        .get("notifyCorrelationId")
+        .and_then(Value::as_str)
+    else {
+        return mandatory_ie_missing("subscription.notifyCorrelationId");
+    };
+    let Some(nf_id) = subscription.get("nfId").and_then(Value::as_str) else {
+        return mandatory_ie_missing("subscription.nfId");
+    };
+    let Some(event_list) = subscription.get("eventList").and_then(Value::as_array) else {
+        return mandatory_ie_missing("subscription.eventList");
+    };
+    if parse_http_uri(notify_uri).is_none() {
+        return mandatory_ie_incorrect("subscription.eventNotifyUri", "not a valid HTTP URI");
+    }
+
+    let events = match parse_event_list(event_list) {
+        Ok(events) => events,
+        Err(refused) => return *refused,
+    };
 
     // Targeting (#74 criterion 4, TS 29.518 §5.3.2.2.2).
     //
@@ -2761,11 +2910,12 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let subscription_id = format!("sub-{}", uuid::Uuid::new_v4());
     let sub = EventSubscription {
         owner,
+        events: stored_events(subscription),
         subscription_id: subscription_id.clone(),
         notify_uri: notify_uri.to_string(),
         notify_correlation_id: correlation_id.to_string(),
         nf_id: nf_id.to_string(),
-        event_types,
+        event_types: events.event_types,
         supi: supi.clone(),
         gpsi,
         pei,
@@ -2774,9 +2924,9 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         expiry,
         subs_change_notify_uri,
         subs_change_notify_correlation_id,
-        areas,
+        areas: events.areas,
         reported_presence: std::collections::HashMap::new(),
-        reachability_filter,
+        reachability_filter: events.reachability_filter,
         reported_reachability: std::collections::HashMap::new(),
         reported_connectivity: std::collections::HashMap::new(),
         reported_location: None,
@@ -2786,45 +2936,12 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         reports_made: std::collections::HashMap::new(),
         one_time,
         first_location_pending: false,
-        reporting_threshold,
-        location_filters,
+        reporting_threshold: events.reporting_threshold,
+        location_filters: events.location_filters,
     };
 
-    // Immediate reports for events with immediateFlag (current state)
-    let report_list = build_immediate_reports(&immediate_types, supi.as_deref(), &sub);
-    // #1641: the first REACHABILITY_REPORT, recorded in the subscription before it is
-    // stored, so no fire point can see it without its first state (review m1).
     let mut sub = sub;
-    // #1645 review: an immediate CONNECTIVITY_STATE_REPORT is a report, recorded as the
-    // state this subscription last heard, so the change gate knows it.
-    if let Some(state) = report_list
-        .iter()
-        .find(|r| r["type"] == "CONNECTIVITY_STATE_REPORT")
-        .and_then(|r| r.pointer("/cmInfoList/0/cmState"))
-        .and_then(Value::as_str)
-    {
-        if let Some(key) = supi
-            .as_deref()
-            .and_then(find_ue_by_context_id)
-            .as_ref()
-            .and_then(|ue| reachability_key(ue).map(str::to_string))
-        {
-            sub.reported_connectivity.insert(key, state.to_string());
-        }
-    }
-    let first_reach = first_reachability_report(
-        &mut sub,
-        immediate_types.iter().any(|t| t == "REACHABILITY_REPORT"),
-        supi.as_deref(),
-        &report_list,
-    );
-    // #1737: the first LOCATION_REPORT, its location recorded as the subscription's
-    // baseline before the subscription is stored.
-    let first_location = first_location_report(
-        &mut sub,
-        immediate_types.iter().any(|t| t == "LOCATION_REPORT"),
-        supi.as_deref(),
-    );
+    let mut first = first_reports(&mut sub, &events.immediate_types);
 
     {
         let Ok(guard) = ctx.read() else {
@@ -2841,40 +2958,7 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
             );
         }
     }
-    // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
-    let mut reported = !report_list.is_empty();
-    if let Some(first) = first_reach {
-        if sub.one_time {
-            if let Some(report) = first.notify {
-                reported = true;
-                deliver_reachability_report(sub.clone(), report);
-            }
-        } else {
-            first.deliver_and_recheck(&sub);
-        }
-    }
-    match first_location {
-        FirstLocation::Notify(report) if !(sub.one_time && reported) => {
-            reported = true;
-            deliver_location_report(sub.clone(), report);
-        }
-        FirstLocation::Page(ue) if !(sub.one_time && reported) => {
-            page_for_first_location(&ue, &subscription_id);
-        }
-        _ => {}
-    }
-    if sub.one_time && reported {
-        if let Ok(guard) = ctx.read() {
-            guard.event_subscription_remove(&subscription_id);
-        }
-        log::info!("Event subscription {subscription_id} is ONE_TIME and was reported: removed");
-    }
-    // #1832: the reports in the response count against maxReports; the last one
-    // ends the subscription.
-    let mut ended = false;
-    for report in &report_list {
-        ended |= claim_report(&sub, report) == crate::context::ReportClaim::Granted { ended: true };
-    }
+    let ended = deliver_first_reports(&sub, &mut first);
     // #1819, #1832: a PERIODIC subscription is then reported every repPeriod.
     if !ended {
         spawn_periodic_reports(&sub);
@@ -2890,8 +2974,8 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         "subscription": subscription_echo_json(&sub),
         "subscriptionId": subscription_id,
     });
-    if !report_list.is_empty() {
-        response_body["reportList"] = json!(report_list);
+    if !first.in_answer.is_empty() {
+        response_body["reportList"] = json!(first.in_answer);
     }
 
     let location = format!("/namf-evts/v1/subscriptions/{subscription_id}");
@@ -3022,9 +3106,20 @@ fn build_immediate_reports(
 
 /// PATCH /namf-evts/v1/subscriptions/{subscriptionId} —
 /// Namf_EventExposure_Subscribe (modify). Accepts the
-/// AmfUpdateEventSubscriptionItem array form (op/path/value); only
-/// `replace` of eventNotifyUri, eventList and options/expiry is supported.
+/// AmfUpdateEventSubscriptionItem array form (op/path/value): `add`, `remove` and
+/// `replace` of one event of `/eventList`, and `replace` of `/options/expiry`. The whole
+/// eventList and the eventNotifyUri can be replaced under `/subscription/`, which is not
+/// in the API.
+///
+/// Refused, since they depend on features this AMF does not support (TS 29.518 §6.2.8):
+/// the group member lists (DGEM), `notifFlag` (EneNA), `presenceInfoList` (MPRA) and the
+/// `notifyFor...` lists (AOIEF).
+///
+/// All items apply or none does.
 fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest) -> SbiResponse {
+    // One modification at a time: each is made on a copy, from what it read here.
+    static MODIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _modifying = MODIFYING.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = amf_self();
     let existing = {
         let Ok(guard) = ctx.read() else {
@@ -3071,6 +3166,11 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
         return malformed_body();
     };
 
+    if sub.events.is_empty() {
+        // Stored without its request: what the AMF tells the consumer it has.
+        sub.events = stored_events(&subscription_echo_json(&sub));
+    }
+    let before = sub.events.clone();
     for item in items {
         let op = item.get("op").and_then(Value::as_str).unwrap_or("");
         let path = item.get("path").and_then(Value::as_str).unwrap_or("");
@@ -3089,36 +3189,13 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
                 let Some(list) = value.and_then(Value::as_array) else {
                     return mandatory_ie_incorrect("value", "eventList must be an array");
                 };
-                let mut event_types = Vec::new();
-                for event in list {
-                    let Some(t) = event.get("type").and_then(Value::as_str) else {
-                        return mandatory_ie_missing("value[].type");
-                    };
-                    if !AMF_EVENT_TYPES.contains(&t) {
-                        return mandatory_ie_incorrect("value[].type", "unknown event type");
-                    }
-                    event_types.push(t.to_string());
+                sub.events.clone_from(list);
+            }
+            (_, path) if path.starts_with("/eventList/") => {
+                let index = &path["/eventList/".len()..];
+                if let Err(refused) = patch_event_list(&mut sub.events, op, index, value) {
+                    return *refused;
                 }
-                if event_types.is_empty() {
-                    return mandatory_ie_incorrect("value", "eventList must not be empty");
-                }
-                // nextgsim#466: the replacement list carries its own filter.
-                sub.location_filters = list
-                    .iter()
-                    .find(|e| e.get("type").and_then(Value::as_str) == Some("LOCATION_REPORT"))
-                    .map(parse_location_filters)
-                    .unwrap_or_default();
-                // #1641: and its own reachabilityFilter.
-                sub.reachability_filter = match list
-                    .iter()
-                    .find(|e| e.get("type").and_then(Value::as_str) == Some("REACHABILITY_REPORT"))
-                    .map(parse_reachability_filter)
-                {
-                    Some(Ok(f)) => f,
-                    Some(Err(resp)) => return resp,
-                    None => None,
-                };
-                sub.event_types = event_types;
             }
             // #2102: `/options/expiry` is TS 29.518's AmfUpdateEventOptionItem
             // (§6.2.6.2.7), the form a consumer refreshing its subscription
@@ -3142,11 +3219,19 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
         }
     }
 
+    let mut first = None;
+    if sub.events != before {
+        match change_events(&mut sub, &before) {
+            Ok(reports) => first = Some(reports),
+            Err(refused) => return *refused,
+        }
+    }
+
     let updated = {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
         };
-        guard.event_subscription_update(sub.clone())
+        guard.event_subscription_update(sub.clone(), &before)
     };
     if !updated {
         return send_error(
@@ -3156,16 +3241,112 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
             Some("SUBSCRIPTION_NOT_FOUND"),
         );
     }
+    let mut ended = false;
+    if let Some(first) = &mut first {
+        ended = deliver_first_reports(&sub, first);
+    }
     // R27: the PERIODIC timer follows the modified subscription (its eventList and
     // its expiry).
     cancel_periodic_location_reports(subscription_id);
-    spawn_periodic_reports(&sub);
+    if !ended {
+        spawn_periodic_reports(&sub);
+    }
 
-    let response_body = json!({ "subscription": subscription_echo_json(&sub) });
+    let mut response_body = json!({ "subscription": subscription_echo_json(&sub) });
+    if let Some(first) = first.filter(|f| !f.in_answer.is_empty()) {
+        response_body["reportList"] = json!(first.in_answer);
+    }
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
+}
+
+/// Apply one JSON Patch operation to an eventList: `index` is what follows `/eventList/`,
+/// an array index, or `-` for the end with `add` (RFC 6902 §4, RFC 6901 §4).
+fn patch_event_list(
+    events: &mut Vec<Value>,
+    op: &str,
+    index: &str,
+    value: Option<&Value>,
+) -> Result<(), Box<SbiResponse>> {
+    let refuse = |detail: String| Err(Box::new(mandatory_ie_incorrect("op/path", &detail)));
+    let len = events.len();
+    let at = match index {
+        "-" if op == "add" => len,
+        _ => {
+            let canonical = index == "0" || !index.starts_with('0');
+            let digits = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+            match index.parse::<usize>() {
+                Ok(at) if canonical && digits => at,
+                _ => return refuse(format!("unsupported path '/eventList/{index}'")),
+            }
+        }
+    };
+    let end = if op == "add" { len + 1 } else { len };
+    if at >= end {
+        return refuse(format!("no event {at} in an eventList of {len}"));
+    }
+    if op == "remove" {
+        events.remove(at);
+        return Ok(());
+    }
+    let Some(event) = value.filter(|v| !v.is_null()) else {
+        return Err(Box::new(mandatory_ie_missing("value")));
+    };
+    match op {
+        "add" => events.insert(at, event.clone()),
+        "replace" => events[at] = event.clone(),
+        _ => return refuse(format!("unsupported op '{op}'")),
+    }
+    Ok(())
+}
+
+/// Bring `sub` in line with its changed `events`, `before` being the list until now: the
+/// new list brings its own areas, filters and limits. An event that is not in `before` is
+/// newly subscribed: what `sub` had told and counted for its type is forgotten, and its
+/// first reports are returned.
+fn change_events(
+    sub: &mut EventSubscription,
+    before: &[Value],
+) -> Result<FirstReports, Box<SbiResponse>> {
+    let fields = parse_event_list(&sub.events)?;
+    let added: Vec<Value> = sub
+        .events
+        .iter()
+        .filter(|e| !before.contains(e))
+        .cloned()
+        .collect();
+    // `options.maxReports` stays; a limit that came with the events changes with them.
+    let max_from_events = before.iter().any(|e| e.get("maxReports").is_some());
+    if !sub.one_time && (max_from_events || sub.max_reports.is_none()) {
+        sub.max_reports = parse_max_reports(&json!({ "eventList": sub.events }))?;
+    }
+    sub.event_types = fields.event_types;
+    sub.areas = fields.areas;
+    sub.reporting_threshold = fields.reporting_threshold;
+    sub.location_filters = fields.location_filters;
+    sub.reachability_filter = fields.reachability_filter;
+    sub.forget_reports_of_changed_events(before);
+    if added.is_empty() {
+        return Ok(FirstReports {
+            in_answer: Vec::new(),
+            reachability: None,
+            location: FirstLocation::None,
+        });
+    }
+    let new = parse_event_list(&added)?;
+    let mut only_new = EventSubscription {
+        event_types: new.event_types,
+        areas: new.areas,
+        ..sub.clone()
+    };
+    let first = first_reports(&mut only_new, &new.immediate_types);
+    sub.reported_reachability = only_new.reported_reachability;
+    sub.reported_connectivity = only_new.reported_connectivity;
+    sub.reported_location = only_new.reported_location;
+    sub.first_location_pending = only_new.first_location_pending;
+    Ok(first)
 }
 
 /// DELETE /namf-evts/v1/subscriptions/{subscriptionId} —
@@ -4894,16 +5075,16 @@ pub(crate) fn take_over_transferred_event_subscriptions(
     ue_context_id: &str,
     supi: Option<&str>,
     ue_context: &Value,
-) -> usize {
+) -> Vec<String> {
     let Some(list) = ue_context
         .get("eventSubscriptionList")
         .and_then(Value::as_array)
     else {
-        return 0;
+        return Vec::new();
     };
 
     let ctx = amf_self();
-    let mut created = 0usize;
+    let mut created = Vec::new();
     for entry in list {
         // `eventList`/`eventNotifyUri`/`notifyCorrelationId`/`nfId` are
         // `AmfEventSubscription`'s required members (yaml:589-593). An entry missing
@@ -4966,6 +5147,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
                 .unwrap_or("")
                 .to_string(),
             event_types,
+            events: stored_events(entry),
             // The transferred subscription is for THIS UE. The `supi` the source sent
             // is preferred, but this AMF's own resolution wins when the source omitted
             // it, because the context it just created is what the reports will be about.
@@ -5090,7 +5272,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
                 continue;
             }
         }
-        created += 1;
+        created.push(subscription_id.clone());
         // #1819: a transferred PERIODIC subscription keeps reporting on its period.
         spawn_periodic_reports(&sub);
 
@@ -6257,6 +6439,28 @@ pub fn handle_n1_n2_message_transfer_request(
         return resp;
     }
 
+    // What is left is session management. No other N1 class has a way to the UE here, and
+    // "initiated" would tell its sender that the message is on its way (TS 29.518
+    // §6.1.6.3.6). Paging would not help, so this holds for an idle UE too.
+    if let Some(container) = n1_container {
+        match container.get("n1MessageClass").and_then(Value::as_str) {
+            Some("SM") => {}
+            None => return mandatory_ie_missing("n1MessageContainer.n1MessageClass"),
+            Some(class) => {
+                log::warn!(
+                    "[{ue_context_id}] N1N2MessageTransfer refused: no relay for \
+                     n1MessageClass '{class}'"
+                );
+                return send_error(
+                    403,
+                    "Forbidden",
+                    &format!("N1 messages of class '{class}' are not relayed to the UE"),
+                    Some("UNSPECIFIED"),
+                );
+            }
+        }
+    }
+
     // N1 message: RefToBinaryData into the multipart binary parts
     let n1_message = match n1_container {
         Some(c) => {
@@ -6334,30 +6538,8 @@ pub fn handle_n1_n2_message_transfer_request(
 
     let ran_ue = ue_ran_context(&ue);
 
-    // Pure N1 transfer without an SM context: LPP and UPDP are relayed by the
-    // classful handlers above; any class remaining here has NO downlink
-    // forwarding path yet. Wave-6 E5: name the dropped class in a WARN
-    // instead of silently faking success (the 200 is kept this wave for
-    // backward compatibility — the full fail-closed fix is WS-A scope).
     let Some(psi) = pdu_session_id else {
-        return if ue_ng_connected(&ue) {
-            let class = body
-                .pointer("/n1MessageContainer/n1MessageClass")
-                .and_then(Value::as_str)
-                .unwrap_or("<none>");
-            log::warn!(
-                "[{ue_context_id}] N1N2MessageTransfer with unhandled pure-N1 \
-                 class '{class}' acknowledged (200) but NOT forwarded to the \
-                 UE — no relay for this n1MessageClass"
-            );
-            let rsp = json!({ "cause": "N1_N2_TRANSFER_INITIATED" });
-            match SbiResponse::ok().with_json_body(&rsp) {
-                Ok(resp) => resp,
-                Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
-            }
-        } else {
-            ue_not_reachable_error()
-        };
+        return mandatory_ie_missing("pduSessionId");
     };
 
     // Look up the session for this PSI
@@ -6875,16 +7057,20 @@ fn next_free_ebi(assigned: &[AssignedEbi]) -> Option<u8> {
 /// exists only to map one of those sessions into EPS. A UE with no sessions holding
 /// EBIs is the state this restores.
 pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
-    let Some(mut ue) = find_ue_by_context_id(supi) else {
+    let Some(ue) = find_ue_by_context_id(supi) else {
         return 0;
     };
-    if ue.assigned_ebis.is_empty() {
+    let freed: Vec<u8> = amf_self()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                ue.assigned_ebis.drain(..).map(|a| a.ebi).collect()
+            })
+        })
+        .unwrap_or_default();
+    if freed.is_empty() {
         return 0;
-    }
-    let freed: Vec<u8> = ue.assigned_ebis.iter().map(|a| a.ebi).collect();
-    ue.assigned_ebis.clear();
-    if let Ok(guard) = amf_self().read() {
-        guard.amf_ue_update(&ue);
     }
     log::info!(
         "[{supi}] deregistration freed EPS bearer identities {freed:?}: the UE holds no \
@@ -6907,7 +7093,7 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
 /// out. Doing it the other way round would fail an assignment that the release in
 /// the same request had just made possible.
 fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -6926,7 +7112,7 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         None => return mandatory_ie_missing("pduSessionId"),
     };
 
-    // ---- releasedEbiList: free these before allocating anything ----
+    // The whole request is read before the UE's EBIs are touched.
     let mut released: Vec<u8> = Vec::new();
     if let Some(list) = body.get("releasedEbiList").and_then(Value::as_array) {
         for entry in list {
@@ -6936,18 +7122,13 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
                     "entries must be an EpsBearerId in 0..=15",
                 );
             };
-            // Release is idempotent: an EBI this AMF does not hold is reported as
-            // released anyway, because the SMF's intent (it is not in use) is
-            // already satisfied and a 4xx would strand the SMF's retry.
-            ue.assigned_ebis.retain(|a| a.ebi != ebi);
             if !released.contains(&ebi) {
                 released.push(ebi);
             }
         }
     }
 
-    // ---- modifiedEbiList: re-ARP an EBI already held ----
-    let mut modified: Vec<u8> = Vec::new();
+    let mut to_modify: Vec<(u8, EbiArp)> = Vec::new();
     if let Some(list) = body.get("modifiedEbiList").and_then(Value::as_array) {
         for entry in list {
             let Some(ebi) = entry
@@ -6965,59 +7146,67 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
                 },
                 None => return mandatory_ie_missing("modifiedEbiList.arp"),
             };
-            match ue.assigned_ebis.iter_mut().find(|a| a.ebi == ebi) {
-                Some(existing) => {
-                    existing.arp = arp;
-                    existing.pdu_session_id = pdu_session_id;
-                    if !modified.contains(&ebi) {
-                        modified.push(ebi);
-                    }
-                }
-                None => {
-                    // Modifying an EBI this AMF never assigned is a state
-                    // disagreement, not a malformed request. 409 is what the
-                    // operation defines for exactly that, and answering 200 while
-                    // silently ignoring the entry would leave the SMF believing an
-                    // ARP change took effect.
-                    return assign_ebi_error(
-                        409,
-                        "Conflict",
-                        &format!("EBI {ebi} is not assigned to UE '{ue_context_id}'"),
-                        "EBI_NOT_ASSIGNED",
-                        pdu_session_id,
-                        &[],
-                    );
-                }
+            to_modify.push((ebi, arp));
+        }
+    }
+
+    let mut wanted: Vec<EbiArp> = Vec::new();
+    if let Some(list) = body.get("arpList").and_then(Value::as_array) {
+        for entry in list {
+            match parse_arp(entry, "arpList") {
+                Ok(arp) => wanted.push(arp),
+                Err(response) => return *response,
             }
         }
     }
 
-    // ---- arpList: one EBI per ARP, in the order given ----
-    let mut assigned_now: Vec<AssignedEbi> = Vec::new();
-    let mut failed: Vec<EbiArp> = Vec::new();
-    if let Some(list) = body.get("arpList").and_then(Value::as_array) {
-        for entry in list {
-            let arp = match parse_arp(entry, "arpList") {
-                Ok(arp) => arp,
-                Err(response) => return *response,
-            };
-            match next_free_ebi(&ue.assigned_ebis) {
-                Some(ebi) => {
-                    let assignment = AssignedEbi {
-                        ebi,
-                        pdu_session_id,
-                        arp,
-                    };
-                    ue.assigned_ebis.push(assignment.clone());
-                    assigned_now.push(assignment);
+    // Free, change and allocate in one step on the live record: two requests for the UE
+    // must not both find the same EBI free, and nothing else in the record is written.
+    // The new list is stored only when the request succeeds.
+    let outcome = {
+        let ctx = amf_self();
+        let Ok(guard) = ctx.read() else {
+            return send_error(500, "Internal Server Error", "context lock poisoned", None);
+        };
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            let outcome = allocate_ebis(
+                &ue.assigned_ebis,
+                pdu_session_id,
+                &released,
+                &to_modify,
+                &wanted,
+            );
+            if let Ok(done) = &outcome {
+                if done.failed.is_empty() || !done.assigned_now.is_empty() {
+                    ue.assigned_ebis.clone_from(&done.held);
                 }
-                // Exhaustion is a modelled outcome, not an error: eleven EBIs is
-                // also the most EPS bearers a UE can have, so a twelfth request is
-                // the SMF asking for something that cannot exist.
-                None => failed.push(arp),
             }
+            outcome
+        })
+    };
+    let EbiAllocation {
+        held,
+        modified,
+        assigned_now,
+        failed,
+    } = match outcome {
+        None => return context_not_found(ue_context_id),
+        // Modifying an EBI this AMF never assigned is a state disagreement, not a
+        // malformed request. 409 is what the operation defines for exactly that, and
+        // answering 200 while silently ignoring the entry would leave the SMF believing
+        // an ARP change took effect.
+        Some(Err(ebi)) => {
+            return assign_ebi_error(
+                409,
+                "Conflict",
+                &format!("EBI {ebi} is not assigned to UE '{ue_context_id}'"),
+                "EBI_NOT_ASSIGNED",
+                pdu_session_id,
+                &[],
+            )
         }
-    }
+        Some(Ok(done)) => done,
+    };
 
     // Every ARP failed AND at least one was asked for: nothing was achieved, so
     // the operation failed. TS 29.518 defines 403 + AssignEbiError for this, which
@@ -7035,13 +7224,6 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
             pdu_session_id,
             &failed,
         );
-    }
-
-    // Persist before answering: an EBI reported as assigned and not recorded would
-    // be handed out again on the next request, and two PDU sessions of one UE
-    // would map to one EPS bearer.
-    if let Ok(guard) = amf_self().read() {
-        guard.amf_ue_update(&ue);
     }
 
     let mut response = json!({
@@ -7072,13 +7254,76 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         failed.len(),
         released,
         modified,
-        ue.assigned_ebis.len(),
+        held.len(),
         EBI_ASSIGNABLE.clone().count()
     );
 
     SbiResponse::with_status(200)
         .with_json_body(&response)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// What an EBIAssignment request leaves a UE with ([`allocate_ebis`]).
+struct EbiAllocation {
+    /// Every EBI the UE holds afterwards.
+    held: Vec<AssignedEbi>,
+    modified: Vec<u8>,
+    assigned_now: Vec<AssignedEbi>,
+    /// The ARPs no EBI was left for.
+    failed: Vec<EbiArp>,
+}
+
+/// Release, then modify, then assign, on a copy of the EBIs `current` that a UE holds.
+/// `Err` names an EBI to modify that the UE does not hold.
+fn allocate_ebis(
+    current: &[AssignedEbi],
+    pdu_session_id: u8,
+    released: &[u8],
+    to_modify: &[(u8, EbiArp)],
+    wanted: &[EbiArp],
+) -> Result<EbiAllocation, u8> {
+    // Release is idempotent: an EBI this AMF does not hold is reported as released
+    // anyway, because the SMF's intent (it is not in use) is already satisfied and a
+    // 4xx would strand the SMF's retry.
+    let mut held: Vec<AssignedEbi> = current
+        .iter()
+        .filter(|a| !released.contains(&a.ebi))
+        .cloned()
+        .collect();
+    let mut modified = Vec::new();
+    for (ebi, arp) in to_modify {
+        let existing = held.iter_mut().find(|a| a.ebi == *ebi).ok_or(*ebi)?;
+        existing.arp = arp.clone();
+        existing.pdu_session_id = pdu_session_id;
+        if !modified.contains(ebi) {
+            modified.push(*ebi);
+        }
+    }
+    let mut assigned_now = Vec::new();
+    let mut failed = Vec::new();
+    for arp in wanted {
+        match next_free_ebi(&held) {
+            Some(ebi) => {
+                let assignment = AssignedEbi {
+                    ebi,
+                    pdu_session_id,
+                    arp: arp.clone(),
+                };
+                held.push(assignment.clone());
+                assigned_now.push(assignment);
+            }
+            // Exhaustion is a modelled outcome, not an error: eleven EBIs is also the
+            // most EPS bearers a UE can have, so a twelfth request is the SMF asking for
+            // something that cannot exist.
+            None => failed.push(arp.clone()),
+        }
+    }
+    Ok(EbiAllocation {
+        held,
+        modified,
+        assigned_now,
+        failed,
+    })
 }
 
 /// An `AssignEbiError` response: `error` + `failureDetails`, both `required`.
@@ -7113,10 +7358,50 @@ fn assign_ebi_error(
         .unwrap_or_else(|_| SbiResponse::with_status(status))
 }
 
+/// Whether `message` is a REGISTRATION REQUEST that UE `ue` protected with the 5G NAS
+/// security context held here (TS 29.518 §5.2.2.2.1.1, TS 33.501 §6.9.3). On success its
+/// uplink NAS COUNT is taken as used; otherwise nothing of `ue` changes.
+///
+/// 5G-IA0 proves nothing, so a context with it verifies no message. The same request may
+/// arrive twice for one transfer, when the new AMF did not get the first answer: it is
+/// accepted again while that transfer is open.
+fn verify_registration_request(ue: &mut AmfUe, message: &[u8]) -> bool {
+    use crate::gmm_build::security_header::{
+        INTEGRITY_PROTECTED, INTEGRITY_PROTECTED_AND_CIPHERED, PLAIN_NAS_MESSAGE,
+    };
+    let (Some(0x7e), Some(&sht), Some(&sqn)) = (message.first(), message.get(1), message.get(6))
+    else {
+        return false;
+    };
+    if !ue.security_context_available
+        || ue.selected_int_algorithm == 0
+        || !matches!(sht, INTEGRITY_PROTECTED | INTEGRITY_PROTECTED_AND_CIPHERED)
+    {
+        return false;
+    }
+    let mut check = ue.clone();
+    if ue.amf_ue_context_transfer_state == UeContextTransferState::TransferOldAmf
+        && u32::from(sqn) == ue.ul_count & 0xff
+    {
+        check.ul_count_established = false;
+    }
+    let Ok(plain) = crate::nas_security::nas_5gs_security_decode(&mut check, sht, message) else {
+        return false;
+    };
+    let is_registration_request = plain.first() == Some(&0x7e)
+        && plain.get(1) == Some(&PLAIN_NAS_MESSAGE)
+        && plain.get(2) == Some(&crate::gmm_build::message_type::REGISTRATION_REQUEST);
+    if is_registration_request {
+        ue.ul_count = check.ul_count;
+        ue.ul_count_established = check.ul_count_established;
+    }
+    is_registration_request
+}
+
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer —
 /// Namf_Communication_UEContextTransfer (TS 29.518 §5.2.2.2.1).
 fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -7140,25 +7425,44 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
         }
     }
 
-    if reason == "MOBI_REG" {
-        // The integrity-protected Registration Request must be supplied so
-        // the old AMF can verify it (TS 29.518 §5.2.2.2.1.1)
+    if reason == "MOBI_REG_UE_VALIDATED" {
+        // TS 29.518 §5.2.2.2.1.1: the new AMF validated the UE itself and names it by its
+        // SUPI. A 5G-GUTI is sent in clear, so naming one shows nothing.
+        if !(ue_context_id.starts_with("imsi-") || ue_context_id.starts_with("nai-")) {
+            return mandatory_ie_incorrect(
+                "reason",
+                "MOBI_REG_UE_VALIDATED needs the SUPI as ueContextId",
+            );
+        }
+    } else {
+        // INIT_REG and MOBI_REG both carry the integrity protected Registration Request
+        // that triggered the transfer (§5.2.2.2.1.1).
         let Some(reg_content_id) = body
             .pointer("/regRequest/n1MessageContent/contentId")
             .and_then(Value::as_str)
         else {
-            return mandatory_ie_missing("regRequest (required for MOBI_REG)");
+            return mandatory_ie_missing("regRequest (required for INIT_REG and MOBI_REG)");
         };
-        if find_binary_part(request, reg_content_id).is_none() {
+        let Some(registration_request) = find_binary_part(request, reg_content_id) else {
             return mandatory_ie_incorrect(
                 "regRequest.n1MessageContent.contentId",
                 &format!("no binary part with contentId '{reg_content_id}'"),
             );
-        }
-        // Integrity check of the Registration Request against the stored
-        // security context. Without a valid security context the transfer
-        // is rejected with 403 INTEGRITY_CHECK_FAIL.
-        if !ue.security_context_available || ue.mac_failed {
+        };
+        let verified = {
+            let ctx = amf_self();
+            let Ok(guard) = ctx.read() else {
+                return send_error(500, "Internal Server Error", "context lock poisoned", None);
+            };
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                verify_registration_request(ue, &registration_request)
+            })
+        };
+        if verified != Some(true) {
+            log::warn!(
+                "UEContextTransfer refused, reason={reason}: the Registration Request does \
+                 not pass the integrity check under the UE's NAS security context"
+            );
             return send_error(
                 403,
                 "Forbidden",
@@ -7181,17 +7485,24 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     // TRANSFERRED releases exactly these and NOT_TRANSFERRED keeps them. A retried
     // transfer (#1726 M1) records the same set again.
     let handed_over = event_subscriptions_handed_over(&ue);
-    ue.handed_over_event_subscriptions = handed_over
+    let handed_over_ids: Vec<String> = handed_over
         .iter()
         .map(|s| s.subscription_id.clone())
         .collect();
-    ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
-    {
+    let ue = {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
         };
-        guard.amf_ue_update(&ue);
-    }
+        let marked = guard.amf_ue_with_mut(ue.id, |ue| {
+            ue.handed_over_event_subscriptions = handed_over_ids;
+            ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
+            ue.clone()
+        });
+        let Some(ue) = marked else {
+            return context_not_found(ue_context_id);
+        };
+        ue
+    };
 
     let mut ue_context = build_ue_context_json(&ue, &sessions);
     // #1727: the event subscriptions targeting the UE go with its context (TS 29.518
@@ -7231,7 +7542,7 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer-update —
 /// Namf_Communication_RegistrationStatusUpdate (TS 29.518 §5.2.2.2.2).
 fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -7254,7 +7565,6 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
 
     let ctx = amf_self();
     if transfer_status == "TRANSFERRED" {
-        ue.amf_ue_context_transfer_state = UeContextTransferState::RegistrationStatusUpdateOldAmf;
         // #1727 review M2: the new AMF has created the UE-specific event
         // subscriptions this AMF handed over (TS 29.518 §5.2.2.2.1.1) and serves
         // them now, so they are released here; left in place, they would report
@@ -7262,12 +7572,17 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
         // what was handed over: a group subscription is not (it was never
         // carried, `event_subscriptions_targeting_ue`), and §5.2.2.2.1.1 keeps it
         // until its expiry (`29518-k00.txt:2446-2449`).
-        let released = std::mem::take(&mut ue.handed_over_event_subscriptions);
         {
             let Ok(guard) = ctx.read() else {
                 return send_error(500, "Internal Server Error", "context lock poisoned", None);
             };
-            guard.amf_ue_update(&ue);
+            let released = guard
+                .amf_ue_with_mut(ue.id, |ue| {
+                    ue.amf_ue_context_transfer_state =
+                        UeContextTransferState::RegistrationStatusUpdateOldAmf;
+                    std::mem::take(&mut ue.handed_over_event_subscriptions)
+                })
+                .unwrap_or_default();
             for id in &released {
                 // R27: and its PERIODIC timer with it.
                 cancel_periodic_location_reports(id);
@@ -7307,10 +7622,11 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
         // NOT_TRANSFERRED: registration at the new AMF failed; keep the
         // context and clear any transfer state. The event subscriptions handed
         // over stay here (#1727 review M2): this AMF goes on serving the UE.
-        ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
-        ue.handed_over_event_subscriptions.clear();
         if let Ok(guard) = ctx.read() {
-            guard.amf_ue_update(&ue);
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
+                ue.handed_over_event_subscriptions.clear();
+            });
         }
     }
 
@@ -7483,6 +7799,7 @@ fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
 fn create_transferred_ue_context(
     ue_context_id: &str,
     ue_context: &Value,
+    prepared: crate::context::PreparedByPeer,
 ) -> Result<(AmfUe, usize), Box<SbiResponse>> {
     let ctx = amf_self();
 
@@ -7525,6 +7842,7 @@ fn create_transferred_ue_context(
     // The new-AMF side of TS 29.518 §5.2.2.2.1 — the same state #352's consumer
     // records when it pulls a context in, reached here by the push direction.
     ue.amf_ue_context_transfer_state = UeContextTransferState::TransferNewAmf;
+    ue.prepared_by_peer = Some(prepared);
 
     let supi = apply_ue_context_json(&mut ue, ue_context);
 
@@ -7582,6 +7900,13 @@ fn create_transferred_ue_context(
 /// happened at this point in the procedure — so the alternative to echoing is
 /// fabricating a RAN container, which would be decoded by the source gNB.
 fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_Communication CreateUEContext",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7621,7 +7946,15 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
         );
     }
 
-    let (ue, sessions) = match create_transferred_ue_context(ue_context_id, ue_context) {
+    let (ue, sessions) = match create_transferred_ue_context(
+        ue_context_id,
+        ue_context,
+        crate::context::PreparedByPeer {
+            operation: crate::context::PreparedBy::Create,
+            owner,
+            event_subscriptions: Vec::new(),
+        },
+    ) {
         Ok(created) => created,
         Err(resp) => return *resp,
     };
@@ -7650,10 +7983,18 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
     // does not describe.
     let subscriptions =
         take_over_transferred_event_subscriptions(ue_context_id, ue.supi.as_deref(), ue_context);
+    let subscription_count = subscriptions.len();
+    if let Ok(guard) = amf_self().read() {
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            if let Some(prepared) = ue.prepared_by_peer.as_mut() {
+                prepared.event_subscriptions = subscriptions;
+            }
+        });
+    }
 
     log::info!(
         "[{ue_context_id}] CreateUEContext: context created (ue_id={}, {sessions} session(s) \
-         recorded of {} offered, {subscriptions} event subscription(s) taken over)",
+         recorded of {} offered, {subscription_count} event subscription(s) taken over)",
         ue.id,
         pdu_session_list.len()
     );
@@ -7671,48 +8012,91 @@ fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRes
 /// created on this (target) AMF. *"the target AMF shall return '204 No Content' with
 /// an empty content in the POST response"* (`29518-k00.txt:2912-2913`).
 ///
-/// `UEContextRelease` has no required member this AMF needs, so a well-formed body is
-/// accepted and the release performed; a malformed one is 400 per §5.2.7.
+/// `ngapCause` is required (`UEContextRelease`). Only a context CreateUEContext made and
+/// no gNB has taken up yet is released, for the AMF that made it.
 fn handle_release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    // An empty body is permitted (the schema requires nothing this AMF consumes), but
-    // a body that is PRESENT and unparseable is a defect and must not be treated as
-    // absent — otherwise a garbled release silently succeeds.
-    if request
-        .http
-        .content
-        .as_deref()
-        .is_some_and(|b| !b.is_empty())
-        && parse_json_body(request).is_none()
-    {
+    let Some(body) = parse_json_body(request) else {
         return malformed_body();
+    };
+    let Some(cause) = body.get("ngapCause") else {
+        return mandatory_ie_missing("ngapCause");
+    };
+    // TS 29.571 `NgApCause`: both members are required.
+    if ["group", "value"]
+        .iter()
+        .any(|m| cause.get(m).and_then(Value::as_u64).is_none())
+    {
+        return mandatory_ie_incorrect("ngapCause", "group and value must be unsigned integers");
     }
     let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
-
-    let ctx = amf_self();
-    {
-        let Ok(guard) = ctx.read() else {
-            return send_error(500, "Internal Server Error", "context lock poisoned", None);
-        };
-        // The RAN UE goes too, or the release would free the NAS state and leave the
-        // NGAP identifier allocated — a context that is released and still occupies
-        // an AMF-UE-NGAP-ID. `amf_ue_remove` already drops this UE's sessions, N1N2
-        // subscriptions and LCS correlation.
-        guard.ran_ue_remove(ue.ran_ue_id);
-        guard.amf_ue_remove(ue.id);
-        // And the LIVE store, which is what `find_ue_by_context_id` resolves through
-        // (#341). Removing from `amf_ue_list` alone would leave the Namf surface still
-        // answering for a context the peer has released — i.e. acting on a UE another
-        // AMF now serves.
-        guard.amf_ue_unpublish(ue.id);
+    match undo_prepared_ue_context(&ue, crate::context::PreparedBy::Create, request) {
+        Ok(()) => {
+            log::info!(
+                "[{ue_context_id}] ReleaseUEContext: context released (ue_id={}, NGAP cause \
+                 {cause})",
+                ue.id
+            );
+            SbiResponse::no_content()
+        }
+        Err(refused) => *refused,
     }
+}
 
-    log::info!(
-        "[{ue_context_id}] ReleaseUEContext: context released (ue_id={})",
-        ue.id
-    );
-    SbiResponse::no_content()
+/// Remove the context `ue` that `operation` prepared here, for the NF that prepared it,
+/// with everything the preparation reserved: the RAN UE and its AMF UE NGAP ID, the PDU
+/// session records and the event subscriptions taken over.
+///
+/// Any other UE is left as it is and the request refused. A UE in service here has
+/// sessions, policy associations and a slice admission at other NFs and a connection to
+/// its gNB, which only its deregistration ends.
+fn undo_prepared_ue_context(
+    ue: &AmfUe,
+    operation: crate::context::PreparedBy,
+    request: &SbiRequest,
+) -> Result<(), Box<SbiResponse>> {
+    let ctx = amf_self();
+    let Ok(guard) = ctx.read() else {
+        return Err(Box::new(send_error(
+            500,
+            "Internal Server Error",
+            "context lock poisoned",
+            None,
+        )));
+    };
+    // A context a gNB signals for has an NG association: the handover went through.
+    let taken_up = guard.ue_store().get(ue.id).is_some_and(|s| s.is_bound());
+    let prepared = ue
+        .prepared_by_peer
+        .as_ref()
+        .filter(|p| p.operation == operation && !taken_up);
+    let Some(prepared) = prepared else {
+        // TS 29.518 Table 6.1.3.2.4.2.2-2.
+        return Err(Box::new(send_error(
+            403,
+            "Forbidden",
+            "The UE context was not prepared by this operation, or is in use",
+            Some("UNSPECIFIED"),
+        )));
+    };
+    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
+        prepared.owner.as_deref(),
+        request,
+        "Namf_Communication release of a prepared UE context",
+    ) {
+        return Err(Box::new(refused));
+    }
+    for id in &prepared.event_subscriptions {
+        cancel_periodic_location_reports(id);
+        guard.event_subscription_remove(id);
+    }
+    guard.ran_ue_remove(ue.ran_ue_id);
+    // Drops this UE's sessions, N1N2 subscriptions and LCS correlation too.
+    guard.amf_ue_remove(ue.id);
+    // `find_ue_by_context_id` resolves through the live store (#341).
+    guard.amf_ue_unpublish(ue.id);
+    Ok(())
 }
 
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/relocate —
@@ -7739,6 +8123,13 @@ fn handle_release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiRe
 /// The transferred sessions are recorded with their SM context references by
 /// [`record_transferred_sessions`].
 fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+        request,
+        "Namf_Communication RelocateUEContext",
+    ) {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7783,7 +8174,15 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
         );
     }
 
-    let (ue, sessions) = match create_transferred_ue_context(ue_context_id, ue_context) {
+    let (ue, sessions) = match create_transferred_ue_context(
+        ue_context_id,
+        ue_context,
+        crate::context::PreparedByPeer {
+            operation: crate::context::PreparedBy::Relocate,
+            owner,
+            event_subscriptions: Vec::new(),
+        },
+    ) {
         Ok(created) => created,
         Err(resp) => return *resp,
     };
@@ -7850,15 +8249,10 @@ fn handle_cancel_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) 
         return context_not_found(ue_context_id);
     };
 
-    let ctx = amf_self();
+    if let Err(refused) =
+        undo_prepared_ue_context(&ue, crate::context::PreparedBy::Relocate, request)
     {
-        let Ok(guard) = ctx.read() else {
-            return send_error(500, "Internal Server Error", "context lock poisoned", None);
-        };
-        guard.ran_ue_remove(ue.ran_ue_id);
-        guard.amf_ue_remove(ue.id);
-        // The live store too — same reasoning as `handle_release_ue_context`.
-        guard.amf_ue_unpublish(ue.id);
+        return *refused;
     }
 
     log::info!(
@@ -8197,17 +8591,18 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
 // Namf_Location (TS 29.518 §6.4)
 // ============================================================================
 
-/// The age, in seconds, of the AMF's stored NGAP location estimate for `ue`.
+/// The age, in whole minutes, of the AMF's stored NGAP location estimate for `ue`.
 ///
-/// Clamped to the `AgeOfLocationEstimate` range (TS 29.572: 0..32767).
-fn ngap_location_age_secs(ue: &AmfUe) -> Option<u64> {
+/// Clamped to the `AgeOfLocationEstimate` range (TS 29.572 §6.1.6.3.6: minutes,
+/// 0..32767).
+fn ngap_location_age_minutes(ue: &AmfUe) -> Option<u64> {
     // An unknown or implausible stamp has no age (nextgsim#488 review).
     location_acquired_at(ue)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Some(now.saturating_sub(ue.ue_location_timestamp).min(32_767))
+    Some((now.saturating_sub(ue.ue_location_timestamp) / 60).min(32_767))
 }
 
 /// The `ProvidePosInfo` the AMF can answer from NGAP alone: the serving cell and how
@@ -8218,7 +8613,7 @@ fn ngap_location_age_secs(ue: &AmfUe) -> Option<u64> {
 /// bring-up degrades to the previous behaviour rather than failing the operation.
 fn ngap_provide_pos_info(ue: &AmfUe) -> Value {
     let mut body = json!({ "ncgi": ncgi_json(&ue.nr_cgi) });
-    if let Some(age) = ngap_location_age_secs(ue) {
+    if let Some(age) = ngap_location_age_minutes(ue) {
         body["ageOfLocationEstimate"] = json!(age);
     }
     body
@@ -8355,7 +8750,7 @@ fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> Sb
         "currentLoc": false,
         "location": nr_location_json(&ue),
     });
-    if let Some(age) = ngap_location_age_secs(&ue) {
+    if let Some(age) = ngap_location_age_minutes(&ue) {
         response_body["locationAge"] = json!(age);
     }
     // `ratType` only when the UE is genuinely attached over NR. `reqRatType` is a
@@ -9142,40 +9537,17 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     // (`29518-k00.txt:4152-4159`). Carried verbatim and resolved by the NGAP
     // task: `gnb_list` in the context has no production writer, so resolving
     // here would match nothing (#341's "production reader, test-only writer").
-    let target_gnb_ids: Vec<u32> = body
-        .get("globalRanNodeList")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|node| {
-                    // GNbId.gNBValue is hex (TS 29.571 `GNbId`, pattern
-                    // `^[A-Fa-f0-9]{6,8}$`).
-                    node.get("gNbId")
-                        .and_then(|g| g.get("gNBValue"))
-                        .and_then(Value::as_str)
-                        .and_then(|v| u32::from_str_radix(v, 16).ok())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let target_tais: Vec<(crate::context::PlmnId, u32)> = body
-        .get("taiList")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|tai| {
-                    let plmn = tai.get("plmnId")?;
-                    let mcc = plmn.get("mcc").and_then(Value::as_str)?;
-                    let mnc = plmn.get("mnc").and_then(Value::as_str)?;
-                    // Tac is a 3- or 6-hex-digit string (TS 29.571 `Tac`).
-                    let tac = tai.get("tac").and_then(Value::as_str)?;
-                    let tac = u32::from_str_radix(tac, 16).ok()?;
-                    Some((crate::context::PlmnId::new(mcc, mnc), tac))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Every entry must be readable: a dropped one would widen or narrow the area warned,
+    // and nobody would know.
+    let target_ran_nodes = match optional_list(&body, "globalRanNodeList", ng_ran_node_from_json) {
+        Ok(nodes) => nodes,
+        Err(refused) => return *refused,
+    };
+    let target_tais =
+        match optional_list(&body, "taiList", |tai| tai_from_json(tai, "taiList[]").ok()) {
+            Ok(tais) => tais,
+            Err(refused) => return *refused,
+        };
 
     let rat_selector = match body.get("ratSelector").and_then(Value::as_str) {
         Some("NR") => Some(crate::context::PwsRatSelector::Nr),
@@ -9203,7 +9575,7 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
             ngap_pdu,
             message_identifier: message_identifier as u16,
             serial_number: serial_number as u16,
-            target_gnb_ids: target_gnb_ids.clone(),
+            target_ran_nodes: target_ran_nodes.clone(),
             target_tais: target_tais.clone(),
             rat_selector,
         });
@@ -9212,9 +9584,9 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     log::info!(
         "Namf NonUeN2MessageTransfer (PWS): NGAP procedure {ngap_message_type} enqueued for \
          relay (message_identifier={message_identifier:#06x} serial_number={serial_number:#06x} \
-         gnb_targets={} tai_targets={} rat={rat_selector:?})",
-        target_gnb_ids.len(),
-        target_tais.len(),
+         ran_node_targets={:?} tai_targets={:?} rat={rat_selector:?})",
+        target_ran_nodes.as_ref().map(Vec::len),
+        target_tais.as_ref().map(Vec::len),
     );
 
     // `sendRanResponse: true` asks the AMF to report the per-RAN-node outcome
@@ -9324,6 +9696,7 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     // served node, so it is an unknown TAI under any reading, and it IS knowable
     // here.
     if ngap_message_type == nextgcore_ngap_gen::generated::ID_PWS_CANCEL {
+        let target_tais = target_tais.unwrap_or_default();
         let unknown: Vec<Value> = {
             let Ok(guard) = ctx.read() else {
                 return send_error(
@@ -9374,6 +9747,75 @@ fn handle_non_ue_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
+    }
+}
+
+/// The optional array `attr` of `body`, each entry read by `read`. `Ok(None)` when it is
+/// absent. An empty array (`minItems: 1`) or an entry `read` does not take is a 400.
+fn optional_list<T>(
+    body: &Value,
+    attr: &str,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Result<Option<Vec<T>>, Box<SbiResponse>> {
+    let Some(value) = body.get(attr) else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| Box::new(optional_ie_incorrect(attr, "not an array with an entry")))?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(n, entry)| {
+            read(entry).ok_or_else(|| {
+                Box::new(optional_ie_incorrect(
+                    attr,
+                    &format!("entry {n} cannot be used"),
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// The gNB or ng-eNB a TS 29.571 `GlobalRanNodeId` names, the reverse of
+/// [`global_ran_node_id_json`] and [`ng_enb_id_json`]. `None` for any other kind of node,
+/// for a malformed one and for a value longer than its bit length.
+fn ng_ran_node_from_json(node: &Value) -> Option<crate::ngap_types::GlobalRanNodeId> {
+    use crate::ngap_types::{GlobalRanNodeId, NgEnbId};
+    let hex = |v: &str, len: std::ops::RangeInclusive<usize>, bits: u32| {
+        (len.contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(v, 16).ok())
+            .flatten()
+            .filter(|id| bits >= 32 || id >> bits == 0)
+    };
+    let plmn_identity =
+        crate::n26_build::encode_plmn_bcd(&node.get("plmnId").and_then(plmn_id_from_json)?);
+    match (node.get("gNbId"), node.get("ngeNbId")) {
+        (Some(gnb), None) => {
+            let bits = gnb.get("bitLength").and_then(Value::as_u64)?;
+            let gnb_id_len = u8::try_from(bits).ok().filter(|b| (22..=32).contains(b))?;
+            let value = gnb.get("gNBValue").and_then(Value::as_str)?;
+            Some(GlobalRanNodeId::GlobalGnbId {
+                plmn_identity,
+                gnb_id: hex(value, 6..=8, u32::from(gnb_id_len))?,
+                gnb_id_len,
+            })
+        }
+        (None, Some(ng_enb)) => {
+            let ng_enb_id = match ng_enb.as_str()?.split_once('-')? {
+                ("MacroNGeNB", v) => NgEnbId::Macro(hex(v, 5..=5, 20)?),
+                ("SMacroNGeNB", v) => NgEnbId::ShortMacro(hex(v, 5..=5, 18)?),
+                ("LMacroNGeNB", v) => NgEnbId::LongMacro(hex(v, 6..=6, 21)?),
+                _ => return None,
+            };
+            Some(GlobalRanNodeId::GlobalNgEnbId {
+                plmn_identity,
+                ng_enb_id,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -10032,6 +10474,180 @@ mod tests {
         assert_eq!(parse_http_uri(""), None);
     }
 
+    async fn patch_subscription(id: &str, items: Value) -> SbiResponse {
+        namf_request_handler(
+            SbiRequest::patch(format!("/namf-evts/v1/subscriptions/{id}"))
+                .with_json_body(&items)
+                .expect("json"),
+        )
+        .await
+    }
+
+    fn event_types_of(resp: &SbiResponse) -> Vec<String> {
+        body_json(resp)["subscription"]["eventList"]
+            .as_array()
+            .expect("eventList")
+            .iter()
+            .map(|e| e["type"].as_str().expect("type").to_string())
+            .collect()
+    }
+
+    /// #2834: single events of a subscription are added, replaced and removed by the paths
+    /// of the API, and the changed list brings its own filters and limits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_of_a_subscription_are_patched_by_index_2834() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000283401";
+        let _ue = setup_ue(supi, true, true);
+        let area = |tac: &str| {
+            json!([{ "presenceInfo": { "trackingAreaList": [
+                { "plmnId": { "mcc": "001", "mnc": "01" }, "tac": tac }
+            ]}}])
+        };
+        let resp = namf_request_handler(
+            SbiRequest::post("/namf-evts/v1/subscriptions")
+                .with_json_body(&json!({ "subscription": {
+                    "eventList": [
+                        { "type": "REGISTRATION_STATE_REPORT", "maxReports": 4 },
+                        { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000074") },
+                    ],
+                    "eventNotifyUri": "http://127.0.0.1:9/notify/corr-2834",
+                    "notifyCorrelationId": "corr-2834",
+                    "nfId": "3fa85f64-5717-4562-b3fc-2c963f662834",
+                    "supi": supi,
+                }}))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let guard = EventSubscriptionGuard::of(&resp);
+        let stored = || {
+            amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscription_find(&guard.0)
+                .expect("stored")
+        };
+        assert_eq!((stored().areas.len(), stored().max_reports), (1, Some(4)));
+
+        // Added at the end, and reported in the answer as its immediateFlag asks.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "add", "path": "/eventList/-",
+                     "value": { "type": "CONNECTIVITY_STATE_REPORT", "immediateFlag": true } }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            event_types_of(&resp),
+            [
+                "REGISTRATION_STATE_REPORT",
+                "PRESENCE_IN_AOI_REPORT",
+                "CONNECTIVITY_STATE_REPORT"
+            ]
+        );
+        let reports = body_json(&resp)["reportList"].clone();
+        assert_eq!(reports.as_array().map(Vec::len), Some(1), "{reports}");
+        assert_eq!(reports[0]["type"], "CONNECTIVITY_STATE_REPORT");
+        assert_eq!(stored().reported_connectivity.len(), 1, "told");
+        assert_eq!(stored().reports_made.len(), 1, "and counted");
+
+        // Replaced: the new event's area only. The others are not reported again.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "replace", "path": "/eventList/1",
+                     "value": { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000075") } }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert!(body_json(&resp).get("reportList").is_none());
+        assert_eq!(stored().areas.len(), 1);
+        assert_eq!(stored().areas[0].tracking_area_list[0].tac, 0x75);
+        assert_eq!(
+            stored().reports_made.len(),
+            1,
+            "an unchanged event keeps its count"
+        );
+
+        // Two removals, applied in order. The limit goes with the event that had it.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "remove", "path": "/eventList/0" },
+                   { "op": "remove", "path": "/eventList/0" }]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(event_types_of(&resp), ["CONNECTIVITY_STATE_REPORT"]);
+        assert_eq!((stored().areas.len(), stored().max_reports), (0, None));
+
+        // The private path brings its own fields too.
+        let resp = patch_subscription(
+            &guard.0,
+            json!([{ "op": "replace", "path": "/subscription/eventList", "value": [
+                { "type": "PRESENCE_IN_AOI_REPORT", "areaList": area("000076"), "maxReports": 2 },
+            ]}]),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!((stored().areas.len(), stored().max_reports), (1, Some(2)));
+        assert!(
+            stored().reported_connectivity.is_empty(),
+            "no longer subscribed"
+        );
+        assert!(stored().reports_made.is_empty());
+    }
+
+    /// #2834: a modification that cannot be made in full changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_patch_leaves_the_subscription_2834() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000283402";
+        let _ue = setup_ue(supi, true, true);
+        let resp = namf_request_handler(
+            SbiRequest::post("/namf-evts/v1/subscriptions")
+                .with_json_body(&subscription_body(
+                    supi,
+                    "http://127.0.0.1:9/notify/corr-2834-2",
+                    "REGISTRATION_STATE_REPORT",
+                ))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let guard = EventSubscriptionGuard::of(&resp);
+        let event = json!({ "type": "CONNECTIVITY_STATE_REPORT", "immediateFlag": true });
+        for bad in [
+            json!({ "op": "add", "path": "/eventList/2", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/1", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/-", "value": event }),
+            json!({ "op": "remove", "path": "/eventList/1" }),
+            json!({ "op": "remove", "path": "/eventList/0" }),
+            json!({ "op": "add", "path": "/eventList/00", "value": event }),
+            json!({ "op": "add", "path": "/eventList/+0", "value": event }),
+            json!({ "op": "add", "path": "/eventList/-" }),
+            json!({ "op": "add", "path": "/eventList/-", "value": { "type": "NOT_AN_EVENT" } }),
+            json!({ "op": "move", "path": "/eventList/0", "value": event }),
+            json!({ "op": "replace", "path": "/eventList/0/presenceInfoList/1", "value": {} }),
+            json!({ "op": "add", "path": "/excludeSupiList", "value": [supi] }),
+            json!({ "op": "replace", "path": "/options/notifFlag", "value": "DEACTIVATE" }),
+        ] {
+            // Behind an item that would apply, which must not stay either.
+            let items = json!([
+                { "op": "replace", "path": "/options/expiry", "value": "2099-01-01T00:00:00Z" },
+                bad,
+            ]);
+            let resp = patch_subscription(&guard.0, items).await;
+            assert_eq!(resp.status, 400, "{bad}");
+            let stored = amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscription_find(&guard.0)
+                .expect("stored");
+            assert_eq!(stored.event_types, ["REGISTRATION_STATE_REPORT"], "{bad}");
+            assert!(stored.expiry.is_none(), "{bad}");
+        }
+    }
+
     // ------------------------------------------------------------------
     // Namf_EventExposure — handler round-trips + strict mandatory attrs
     // ------------------------------------------------------------------
@@ -10314,6 +10930,7 @@ mod tests {
             // non-area-scoped event type, so there is nothing to be present IN.
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -11065,6 +11682,10 @@ mod tests {
         assert_eq!(resp.status, 504, "CM-IDLE UPDP must be 504, never 200");
         let err = body_json(&resp);
         assert_eq!(err["error"]["cause"].as_str(), Some("UE_NOT_REACHABLE"));
+        // #1704: the cause is in the N1N2MessageTransferError's ProblemDetails only
+        // (TS 29.518 Table 6.1.3.5.3.1-3, Table 6.1.7.3-1).
+        assert_eq!(err["error"]["status"].as_u64(), Some(504));
+        assert!(err.get("cause").is_none(), "no transfer cause: {err}");
         // #1704: the 504 is the failure; no N1N2MsgTxfrFailureNotification for a
         // transfer that was never accepted (TS 29.518 §5.2.2.3.2).
         assert_eq!(
@@ -11745,50 +12366,6 @@ mod tests {
         );
     }
 
-    /// #1704: a pure N1 transfer to a UE with no NG connection is answered 504 with
-    /// the application error UE_NOT_REACHABLE in the N1N2MessageTransferError's
-    /// ProblemDetails (TS 29.518 Table 6.1.3.5.3.1-3, Table 6.1.7.3-1), and no
-    /// N1N2MsgTxfrFailureNotification: §5.2.2.3.2 sends one for an accepted
-    /// transfer the AMF then failed to deliver, and this one was refused.
-    ///
-    /// REVERT-VERIFIED: with the notification sent from the 504 again, the
-    /// counter moves by one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_504_carries_ue_not_reachable_in_problem_details_only_1704() {
-        let supi = "imsi-001010000060024";
-        let _ue = setup_ue(supi, false, false);
-        let body = json!({
-            "n1n2FailureTxfNotifURI": "http://127.0.0.1:9/smf-n1n2-failure",
-            "n1MessageContainer": {
-                "n1MessageClass": "SM",
-                "n1MessageContent": { "contentId": "5gnas-sm" },
-            },
-        });
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages"))
-            .with_json_body(&body)
-            .expect("json")
-            .with_part(SbiPart::with_content(
-                "5gnas-sm",
-                "application/vnd.3gpp.5gnas",
-                bytes::Bytes::from_static(&[0x2e, 0x01, 0x01, 0xc1]),
-            ));
-        let notified_before = failure_notifications_on_this_thread();
-        let resp = namf_request_handler(req).await;
-        assert_eq!(resp.status, 504, "{:?}", resp.http.content);
-        let err = body_json(&resp);
-        assert_eq!(err["error"]["status"].as_u64(), Some(504));
-        assert_eq!(err["error"]["cause"].as_str(), Some("UE_NOT_REACHABLE"));
-        assert!(
-            err.get("cause").is_none(),
-            "not an N1N2MessageTransferRspData cause: {err}"
-        );
-        assert_eq!(
-            failure_notifications_on_this_thread(),
-            notified_before,
-            "no failure notification for a refused transfer"
-        );
-    }
-
     // ------------------------------------------------------------------
     // Namf_Communication — UEContextTransfer + RegistrationStatusUpdate
     // ------------------------------------------------------------------
@@ -11800,7 +12377,9 @@ mod tests {
         setup_sess(&ue, 9);
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -11827,6 +12406,207 @@ mod tests {
             stored.amf_ue_context_transfer_state,
             UeContextTransferState::TransferOldAmf
         );
+    }
+
+    /// #2829: `locationAge` and `ageOfLocationEstimate` are whole minutes, up to 32767.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_location_age_is_in_minutes_2829() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000282901";
+        let ue = setup_ue(supi, true, true);
+        for (seconds, minutes) in [(0u64, 0u64), (59, 0), (630, 10), (40_000 * 60, 32_767)] {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let ue = amf_self()
+                .read()
+                .expect("ctx lock")
+                .amf_ue_with_mut(ue.id, |ue| {
+                    ue.ue_location_timestamp = now - seconds;
+                    ue.clone()
+                })
+                .expect("UE");
+            let resp = namf_request_handler(SbiRequest::post(format!(
+                "/namf-loc/v1/{supi}/provide-loc-info"
+            )))
+            .await;
+            assert_eq!(resp.status, 200);
+            assert_eq!(body_json(&resp)["locationAge"], minutes, "{seconds} s");
+            assert_eq!(
+                ngap_provide_pos_info(&ue)["ageOfLocationEstimate"],
+                minutes,
+                "{seconds} s"
+            );
+        }
+    }
+
+    const PLAIN_REGISTRATION_REQUEST: [u8; 3] = [0x7e, 0x00, 0x41];
+
+    /// Give UE `id` a NAS security context with 128-5G-IA2 and protect `plain` with it.
+    fn protected_nas(id: u64, sht: u8, count: u32, plain: &[u8]) -> Vec<u8> {
+        let ue = amf_self()
+            .read()
+            .expect("ctx lock")
+            .amf_ue_with_mut(id, |ue| {
+                ue.security_context_available = true;
+                ue.selected_int_algorithm = 2;
+                ue.selected_enc_algorithm = 0;
+                ue.knas_int = [0x28; 16];
+                ue.clone()
+            })
+            .expect("UE");
+        let mut covered = vec![count as u8];
+        covered.extend_from_slice(plain);
+        let mac = crate::nas_security::nas_mac_calculate(
+            ue.selected_int_algorithm,
+            &ue.knas_int,
+            count,
+            ue.access_type,
+            crate::nas_security::direction::UPLINK,
+            &covered,
+        );
+        let mut frame = vec![0x7e, sht];
+        frame.extend_from_slice(&mac);
+        frame.extend_from_slice(&covered);
+        frame
+    }
+
+    fn protected_registration_request(id: u64, count: u32) -> Vec<u8> {
+        protected_nas(id, 1, count, &PLAIN_REGISTRATION_REQUEST)
+    }
+
+    fn transfer_with_registration_request(
+        ue_context_id: &str,
+        reason: &str,
+        nas: &[u8],
+    ) -> SbiRequest {
+        SbiRequest::post(format!(
+            "/namf-comm/v1/ue-contexts/{ue_context_id}/transfer"
+        ))
+        .with_json_body(&json!({
+            "reason": reason,
+            "accessType": "3GPP_ACCESS",
+            "regRequest": {
+                "n1MessageClass": "5GMM",
+                "n1MessageContent": { "contentId": "reg-req" },
+            },
+        }))
+        .expect("json")
+        .with_part(SbiPart::with_content(
+            "reg-req",
+            "application/vnd.3gpp.5gnas",
+            bytes::Bytes::copy_from_slice(nas),
+        ))
+    }
+
+    /// #2818: a UE context goes out only for a Registration Request that passes the
+    /// integrity check, for both reasons that carry one. A refusal changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ue_context_transfer_needs_a_verified_registration_request_2818() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        for (n, reason) in ["INIT_REG", "MOBI_REG"].into_iter().enumerate() {
+            let supi = format!("imsi-00101000028180{n}");
+            let ue = setup_ue(&supi, true, true);
+            let good = protected_registration_request(ue.id, 7);
+            let mut forged = good.clone();
+            forged[3] ^= 1;
+            let mut changed = good.clone();
+            changed.push(0);
+            let deregistration = protected_nas(ue.id, 1, 7, &[0x7e, 0x00, 0x45]);
+            let new_context = protected_nas(ue.id, 3, 7, &PLAIN_REGISTRATION_REQUEST);
+            for (what, nas) in [
+                ("a plain request", PLAIN_REGISTRATION_REQUEST.to_vec()),
+                ("a wrong MAC", forged),
+                ("a changed message", changed),
+                ("another message", deregistration),
+                ("a new-context header", new_context),
+                ("a header alone", good[..7].to_vec()),
+                ("nothing", Vec::new()),
+            ] {
+                let resp =
+                    namf_request_handler(transfer_with_registration_request(&supi, reason, &nas))
+                        .await;
+                assert_eq!(resp.status, 403, "{reason}, {what}");
+                assert_eq!(problem_cause(&resp), "INTEGRITY_CHECK_FAIL");
+                let held = find_ue_by_context_id(&supi).expect("UE");
+                assert_eq!(held.ul_count, ue.ul_count, "{reason}, {what}");
+                assert_eq!(
+                    held.amf_ue_context_transfer_state,
+                    UeContextTransferState::Initial,
+                    "{reason}, {what}"
+                );
+            }
+
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
+                    .with_json_body(&json!({ "reason": reason, "accessType": "3GPP_ACCESS" }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 400, "{reason} without a regRequest");
+            assert_eq!(problem_cause(&resp), "MANDATORY_IE_MISSING");
+
+            // The genuine one, and the same again as after a lost answer.
+            for attempt in ["first", "repeated"] {
+                let resp =
+                    namf_request_handler(transfer_with_registration_request(&supi, reason, &good))
+                        .await;
+                assert_eq!(resp.status, 200, "{reason}, {attempt}");
+                assert_eq!(body_json(&resp)["ueContext"]["supi"], supi.as_str());
+                assert_eq!(find_ue_by_context_id(&supi).expect("UE").ul_count, 7);
+            }
+            // Once the transfer is over, the same message is a replay.
+            let over = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
+                    .with_json_body(&json!({ "transferStatus": "NOT_TRANSFERRED" }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(over.status, 200);
+            let resp =
+                namf_request_handler(transfer_with_registration_request(&supi, reason, &good))
+                    .await;
+            assert_eq!(resp.status, 403, "{reason}, a replay");
+        }
+    }
+
+    /// #2818: 5G-IA0 verifies nothing, and MOBI_REG_UE_VALIDATED names the UE by SUPI.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ue_context_transfer_takes_no_unproven_ue_2818() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000281810";
+        let ue = setup_ue(supi, true, true);
+        let frame = protected_registration_request(ue.id, 7);
+        let guti = crate::context::Guti5gs {
+            plmn_id: crate::context::PlmnId::new("001", "01"),
+            amf_region_id: 0x02,
+            amf_set_id: 0x001,
+            amf_pointer: 0x00,
+            tmsi: 0x2818_0001,
+        };
+        amf_self()
+            .read()
+            .expect("ctx lock")
+            .amf_ue_with_mut(ue.id, |ue| {
+                ue.selected_int_algorithm = 0;
+                ue.current_guti = guti.clone();
+            });
+        let resp =
+            namf_request_handler(transfer_with_registration_request(supi, "MOBI_REG", &frame))
+                .await;
+        assert_eq!(resp.status, 403, "5G-IA0");
+        assert_eq!(problem_cause(&resp), "INTEGRITY_CHECK_FAIL");
+
+        let by_guti = SbiRequest::post(format!(
+            "/namf-comm/v1/ue-contexts/{}/transfer",
+            guti.to_context_id()
+        ))
+        .with_json_body(&json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }))
+        .expect("json");
+        let resp = namf_request_handler(by_guti).await;
+        assert_eq!(resp.status, 400, "validated, but named by a 5G-GUTI");
+        assert_eq!(problem_cause(&resp), "MANDATORY_IE_INCORRECT");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11979,7 +12759,9 @@ mod tests {
             supi,
         );
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -12049,7 +12831,9 @@ mod tests {
         let _expired = EventSubscriptionGuard::id("sub-1727-expired");
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -12111,7 +12895,9 @@ mod tests {
 
         let transfer = namf_request_handler(
             SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-                .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+                .with_json_body(
+                    &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+                )
                 .expect("json"),
         )
         .await;
@@ -12285,11 +13071,8 @@ mod tests {
             "precondition: the path component is the 5G-GUTI form, got {ue_context_id}"
         );
 
-        let req = SbiRequest::post(format!(
-            "/namf-comm/v1/ue-contexts/{ue_context_id}/transfer"
-        ))
-        .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
-        .expect("json");
+        let frame = protected_registration_request(ue.id, 1);
+        let req = transfer_with_registration_request(&ue_context_id, "INIT_REG", &frame);
         let resp = namf_request_handler(req).await;
 
         assert_eq!(
@@ -13884,6 +14667,81 @@ mod tests {
         })
     }
 
+    /// #2826: requests of several sessions of one UE at the same time never get the same
+    /// EBI, and all of them are recorded.
+    #[test]
+    fn parallel_ebi_assignments_get_distinct_ebis_2826() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let supi = "imsi-001010000282601";
+        for round in 0..200 {
+            let ue = setup_ue(supi, true, true);
+            let start = std::sync::Barrier::new(4);
+            let mut got: Vec<u64> = std::thread::scope(|scope| {
+                let requests: Vec<_> = (1..=4u8)
+                    .map(|psi| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            let body = json!({ "pduSessionId": psi, "arpList": [arp(8), arp(9)] });
+                            let req = SbiRequest::post("/unused")
+                                .with_body(body.to_string(), "application/json");
+                            start.wait();
+                            let resp = handle_assign_ebi(supi, &req);
+                            assert_eq!(resp.status, 200);
+                            body_json(&resp)["assignedEbiList"]
+                                .as_array()
+                                .expect("assignedEbiList")
+                                .iter()
+                                .map(|m| m["epsBearerId"].as_u64().expect("epsBearerId"))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                requests
+                    .into_iter()
+                    .flat_map(|r| r.join().expect("request"))
+                    .collect()
+            });
+            got.sort_unstable();
+            assert_eq!(got, (5..=12).collect::<Vec<u64>>(), "round {round}");
+            let held = find_ue_by_context_id(supi).expect("UE").assigned_ebis.len();
+            assert_eq!(held, 8, "round {round}: every one is recorded");
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            guard.amf_ue_remove(ue.id);
+            guard.amf_ue_unpublish(ue.id);
+        }
+    }
+
+    /// #2826: an EBI assignment changes the UE's EBIs and nothing else. The NGAP task
+    /// advances the NAS COUNTs in the meantime; none of its steps is undone.
+    #[test]
+    fn an_ebi_assignment_keeps_a_nas_count_advanced_meanwhile_2826() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let supi = "imsi-001010000282602";
+        let ue = setup_ue(supi, true, true);
+        const STEPS: u32 = 20_000;
+        std::thread::scope(|scope| {
+            let ngap = scope.spawn(|| {
+                let store = amf_self().read().expect("ctx lock").ue_store();
+                for _ in 0..STEPS {
+                    store.with_mut(ue.id, |s| s.amf_ue.ul_count += 1);
+                }
+            });
+            while !ngap.is_finished() {
+                for body in [
+                    json!({ "pduSessionId": 5, "arpList": [arp(8)] }),
+                    json!({ "pduSessionId": 5, "releasedEbiList": [5] }),
+                ] {
+                    let req =
+                        SbiRequest::post("/unused").with_body(body.to_string(), "application/json");
+                    assert_eq!(handle_assign_ebi(supi, &req).status, 200);
+                }
+            }
+        });
+        let after = find_ue_by_context_id(supi).expect("UE");
+        assert_eq!(after.ul_count, ue.ul_count + STEPS);
+    }
+
     /// #117 criterion 1: the operation is routed, allocates from a per-UE pool,
     /// and answers an `AssignedEbiData` of the shape TS 29.518 declares.
     ///
@@ -14665,7 +15523,14 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI per the process-global note at the top of this section.
         let supi = "imsi-001010000740020";
-        let ue = setup_ue(supi, true, true);
+        let created = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
+                .with_json_body(&create_ue_context_body(supi, "imeisv-0000000000740020"))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(created.status, 201);
+        let ue = find_ue_by_context_id(supi).expect("created");
 
         assert!(
             find_ue_by_context_id(supi).is_some(),
@@ -14704,7 +15569,7 @@ mod tests {
 
         // Releasing an unknown context is 404, never a silent success.
         let req = SbiRequest::post("/namf-comm/v1/ue-contexts/imsi-001010000740029/release")
-            .with_json_body(&json!({}))
+            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 404);
@@ -15062,6 +15927,153 @@ mod tests {
         );
     }
 
+    fn relocate_request(supi: &str) -> SbiRequest {
+        let mut body = create_ue_context_body(supi, "imeisv-0000000000740040");
+        body["forwardRelocationRequest"] = json!({ "contentId": "fwdReloc" });
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/relocate"))
+            .with_json_body(&body)
+            .expect("json")
+            .with_part(SbiPart::with_content(
+                "fwdReloc",
+                "application/vnd.3gpp.gtpv2",
+                bytes::Bytes::from_static(b"\x01\x02"),
+            ))
+    }
+
+    fn release_request(supi: &str) -> SbiRequest {
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
+            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
+            .expect("json")
+    }
+
+    fn cancel_relocate_request(supi: &str) -> SbiRequest {
+        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/cancel-relocate"))
+            .with_json_body(&json!({ "relocationCancelRequest": { "contentId": "cancelReq" } }))
+            .expect("json")
+            .with_part(SbiPart::with_content(
+                "cancelReq",
+                "application/vnd.3gpp.ngap",
+                bytes::Bytes::from_static(b"\x04\x05"),
+            ))
+    }
+
+    /// #2825: neither operation ends a UE that registered here, and each undoes only its
+    /// own preparation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_prepared_ue_context_is_released_2825() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let registered = "imsi-001010000282501";
+        let ue = setup_ue(registered, true, true);
+        setup_sess(&ue, 5);
+        let created = "imsi-001010000282502";
+        let resp = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{created}"))
+                .with_json_body(&create_ue_context_body(created, "imeisv-0000000028250200"))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let relocated = "imsi-001010000282503";
+        let resp = namf_request_handler(relocate_request(relocated)).await;
+        assert_eq!(resp.status, 201);
+
+        for (what, request) in [
+            ("release, registered", release_request(registered)),
+            ("cancel, registered", cancel_relocate_request(registered)),
+            ("release, relocated", release_request(relocated)),
+            ("cancel, created", cancel_relocate_request(created)),
+        ] {
+            let resp = namf_request_handler(request).await;
+            assert_eq!(resp.status, 403, "{what}");
+            assert_eq!(problem_cause(&resp), "UNSPECIFIED", "{what}");
+        }
+        for supi in [registered, created, relocated] {
+            assert!(find_ue_by_context_id(supi).is_some(), "{supi} stays");
+        }
+        {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            assert!(guard.ran_ue_find_by_id(ue.ran_ue_id).is_some());
+            assert_eq!(guard.sess_list_for_ue(ue.id).len(), 1);
+        }
+
+        // The gNB took the created UE up: it is in service now.
+        let id = find_ue_by_context_id(created).expect("created").id;
+        {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            let ue = guard.amf_ue_find_by_supi(created).expect("created");
+            guard.amf_ue_publish(&ue, 77, 900_825);
+        }
+        assert_eq!(
+            namf_request_handler(release_request(created)).await.status,
+            403
+        );
+        assert_eq!(find_ue_by_context_id(created).expect("stays").id, id);
+        let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
+        assert_eq!(resp.status, 204);
+    }
+
+    /// #2825: only the NF that prepared the context releases it, with the event
+    /// subscriptions it brought, and only with an `ngapCause`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prepared_ue_context_is_released_by_its_creator_2825() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000282511";
+        let mut body = create_ue_context_body(supi, "imeisv-0000000028251100");
+        body["ueContext"]["eventSubscriptionList"] = json!([{
+            "eventList": [{ "type": "CONNECTIVITY_STATE_REPORT" }],
+            "eventNotifyUri": "http://127.0.0.1:9/notify/corr-2825",
+            "notifyCorrelationId": "corr-2825",
+            "nfId": "3fa85f64-5717-4562-b3fc-2c963f662825",
+            "supi": supi,
+        }]);
+        let resp = namf_request_handler(
+            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
+                .with_json_body(&body)
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, 201);
+        let subscriptions = || {
+            amf_self()
+                .read()
+                .expect("ctx lock")
+                .event_subscriptions_targeting_ue(Some(supi), None, None)
+                .len()
+        };
+        assert_eq!(subscriptions(), 1, "taken over");
+
+        let mut other = release_request(supi);
+        other.oauth2_subject = Some("7d0f3c55-2825-4d2e-9f1b-000000000002".to_string());
+        assert_eq!(namf_request_handler(other).await.status, 403, "another NF");
+        for (body, cause) in [
+            (json!({}), "MANDATORY_IE_MISSING"),
+            (
+                json!({ "ngapCause": { "group": 0 } }),
+                "MANDATORY_IE_INCORRECT",
+            ),
+        ] {
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
+                    .with_json_body(&body)
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 400);
+            assert_eq!(problem_cause(&resp), cause);
+        }
+        assert!(find_ue_by_context_id(supi).is_some(), "still prepared");
+        assert_eq!(subscriptions(), 1);
+
+        assert_eq!(
+            namf_request_handler(release_request(supi)).await.status,
+            204
+        );
+        assert!(find_ue_by_context_id(supi).is_none());
+        assert_eq!(subscriptions(), 0, "released with it");
+    }
+
     /// #74 criterion 1: `POST .../{id}/cancel-relocate` (CancelRelocateUEContext)
     /// releases the relocated context.
     ///
@@ -15072,7 +16084,8 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI per the process-global note.
         let supi = "imsi-001010000740040";
-        let _ue = setup_ue(supi, true, true);
+        let relocated = namf_request_handler(relocate_request(supi)).await;
+        assert_eq!(relocated.status, 201);
         assert!(find_ue_by_context_id(supi).is_some(), "precondition");
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/cancel-relocate"))
@@ -17738,18 +18751,88 @@ mod tests {
         };
         assert_eq!(pending.len(), 1);
         assert_eq!(
-            pending[0].target_gnb_ids,
-            vec![0xABCDu32],
+            pending[0].target_ran_nodes,
+            Some(vec![crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
+                plmn_identity: crate::n26_build::encode_plmn_bcd(&crate::context::PlmnId::new(
+                    "001", "01"
+                )),
+                gnb_id: 0xABCD,
+                gnb_id_len: 32,
+            }]),
             "gNBValue is HEX: a decimal parse would target gNB 0"
         );
         assert_eq!(
             pending[0].target_tais,
-            vec![(crate::context::PlmnId::new("001", "01"), 0x74u32)],
+            Some(vec![(crate::context::PlmnId::new("001", "01"), 0x74u32)]),
             "tac is HEX: 000074 is 116, not 74"
         );
         assert_eq!(
             pending[0].rat_selector,
             Some(crate::context::PwsRatSelector::Nr)
+        );
+    }
+
+    /// #2831: a target list is taken whole or refused, and a refused transfer sends
+    /// nothing. An ng-eNB is a target like a gNB.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_pws_target_is_refused_2831() {
+        let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _serial = super::pws_queue_test_lock().lock().await;
+        amf_context_init(64, 1024, 4096);
+        let drain = || {
+            amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .pws_n2_drain()
+        };
+        drain();
+        let (mid, sn) = (0x2831u16, 0x2832u16);
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        let gnb = json!({ "plmnId": plmn, "gNbId": { "bitLength": 24, "gNBValue": "00ABCD" } });
+        let tai = json!({ "plmnId": plmn, "tac": "000074" });
+        for (attr, list) in [
+            ("globalRanNodeList", json!([])),
+            (
+                "globalRanNodeList",
+                json!([gnb, { "plmnId": plmn, "n3IwfId": "0001" }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "ngeNbId": "MacroNGeNB-ABC" }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "gNbId": { "gNBValue": "00ABCD" } }]),
+            ),
+            (
+                "globalRanNodeList",
+                json!([{ "plmnId": plmn, "gNbId": { "bitLength": 22, "gNBValue": "FFABCD" } }]),
+            ),
+            ("taiList", json!([])),
+            ("taiList", json!([tai, { "plmnId": plmn, "tac": "xyz" }])),
+            ("taiList", json!("000074")),
+        ] {
+            let mut body = pws_body(mid, sn);
+            body[attr] = list.clone();
+            let resp =
+                namf_request_handler(pws_transfer_request(body, pws_warning_container(mid, sn)))
+                    .await;
+            assert_eq!(resp.status, 400, "{attr}: {list}");
+            assert_eq!(problem_cause(&resp), "OPTIONAL_IE_INCORRECT", "{list}");
+            assert!(drain().is_empty(), "nothing is sent: {list}");
+        }
+
+        let mut body = pws_body(mid, sn);
+        body["globalRanNodeList"] = json!([{ "plmnId": plmn, "ngeNbId": "LMacroNGeNB-1ABCDE" }]);
+        let resp =
+            namf_request_handler(pws_transfer_request(body, pws_warning_container(mid, sn))).await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            drain()[0].target_ran_nodes,
+            Some(vec![crate::ngap_types::GlobalRanNodeId::GlobalNgEnbId {
+                plmn_identity: [0x00, 0xF1, 0x10],
+                ng_enb_id: crate::ngap_types::NgEnbId::LongMacro(0x1A_BCDE),
+            }])
         );
     }
 
@@ -18735,6 +19818,7 @@ mod tests {
             subs_change_notify_correlation_id: Some("ee-1".to_string()),
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),

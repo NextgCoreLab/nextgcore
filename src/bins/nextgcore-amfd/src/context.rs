@@ -912,13 +912,13 @@ pub struct PendingPwsN2Transfer {
     pub message_identifier: u16,
     /// `serialNumber` from `PwsInformation`.
     pub serial_number: u16,
-    /// `globalRanNodeList`, as the gNB IDs the consumer named. Empty means the
-    /// IE was absent, which §5.2.2.4.1.3 defines as "fall through to
-    /// `taiList`/`ratSelector`" rather than "no targets".
-    pub target_gnb_ids: Vec<u32>,
-    /// `taiList`, as (PLMN, TAC) pairs. Only consulted when
-    /// `target_gnb_ids` is empty, per the IE precedence in §5.2.2.4.1.3.
-    pub target_tais: Vec<(PlmnId, u32)>,
+    /// `globalRanNodeList`: the NG-RAN nodes the consumer named. `None` means the IE was
+    /// absent, which §5.2.2.4.1.3 defines as "fall through to `taiList`/`ratSelector`". A
+    /// list that is present names the only targets, also when none of them is attached.
+    pub target_ran_nodes: Option<Vec<crate::ngap_types::GlobalRanNodeId>>,
+    /// `taiList`, as (PLMN, TAC) pairs; `None` when the IE was absent. Only consulted
+    /// without `target_ran_nodes`, per the IE precedence in §5.2.2.4.1.3.
+    pub target_tais: Option<Vec<(PlmnId, u32)>>,
     /// `ratSelector`. `None` means the IE was absent, so no RAT filter applies.
     pub rat_selector: Option<PwsRatSelector>,
 }
@@ -1397,6 +1397,10 @@ pub struct EventSubscription {
     /// de-duplication: a consumer's own subscription to this AMF is a different
     /// resource, even when it is the one the transferred copy came from.
     pub taken_over: bool,
+    /// The `eventList` as the consumer gave it, one `AmfEvent` each, so that one event
+    /// can be added, replaced or removed. The fields above say the same over all events.
+    /// Empty on a subscription stored without its request.
+    pub events: Vec<serde_json::Value>,
     /// #1819: `options.repPeriod` of a PERIODIC subscription (TS 29.518 Table
     /// 6.2.6.2.6-1 AmfEventMode, `29518-k00.txt:22306-22307`: "shall be present if
     /// the trigger is set to PERIODIC"). Set, its LOCATION_REPORT is made every
@@ -1513,6 +1517,33 @@ impl LocationChange {
 }
 
 impl EventSubscription {
+    /// The types of the events that are in only one of `before` and this event list.
+    fn changed_event_types(&self, before: &[serde_json::Value]) -> Vec<String> {
+        let gone = before.iter().filter(|e| !self.events.contains(e));
+        let new = self.events.iter().filter(|e| !before.contains(e));
+        gone.chain(new)
+            .filter_map(|e| e.get("type").and_then(serde_json::Value::as_str))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Forget what was reported for the events changed since `before`: an event that is
+    /// subscribed anew has told nothing yet.
+    pub fn forget_reports_of_changed_events(&mut self, before: &[serde_json::Value]) {
+        for event_type in self.changed_event_types(before) {
+            match event_type.as_str() {
+                "REACHABILITY_REPORT" => self.reported_reachability.clear(),
+                "CONNECTIVITY_STATE_REPORT" => self.reported_connectivity.clear(),
+                "LOCATION_REPORT" => {
+                    self.reported_location = None;
+                    self.first_location_pending = false;
+                }
+                "PRESENCE_IN_AOI_REPORT" => self.reported_presence.clear(),
+                _ => {}
+            }
+        }
+    }
+
     /// Whether this subscription's REACHABILITY_REPORT is for "UE Reachable for DL
     /// Traffic" (#1641). Otherwise, the IE absent included, it is for "UE
     /// Reachability Status Change" (Table 6.2.6.2.3-1, `29518-k00.txt:21480-21482`).
@@ -2315,6 +2346,34 @@ impl AmfContext {
             .with_mut(amf_ue.id, |ue| ue.amf_ue = amf_ue.clone())
             .is_some();
         in_list || in_store
+    }
+
+    /// Change the fields `f` writes on UE `amf_ue_id`, in place, and return what `f`
+    /// returned; `None` when there is no such UE.
+    ///
+    /// For a UE of the live store `f` runs on the live record under the store's lock, so
+    /// it decides on the current state and nothing written meanwhile is lost: not another
+    /// request's EBIs, and not a NAS COUNT the NGAP task advanced. [`Self::amf_ue_update`]
+    /// writes a whole copy back and is only for a UE nobody else can write yet.
+    ///
+    /// `f` must not use the store or the UE list again and must not block.
+    pub fn amf_ue_with_mut<R>(&self, amf_ue_id: u64, f: impl FnOnce(&mut AmfUe) -> R) -> Option<R> {
+        // The list is held across the store access, so its copy is never older than an
+        // earlier call's. The order is always list, then store.
+        let mut list = self.amf_ue_list.write().unwrap_or_else(|e| e.into_inner());
+        let mut f = Some(f);
+        let live = self.ue_store.with_mut(amf_ue_id, |ue| {
+            let result = f.take().map(|f| f(&mut ue.amf_ue));
+            (result, ue.amf_ue.clone())
+        });
+        if let Some((result, now)) = live {
+            if let Some(listed) = list.get_mut(&amf_ue_id) {
+                *listed = now;
+            }
+            return result;
+        }
+        let listed = list.get_mut(&amf_ue_id)?;
+        f.take().map(|f| f(listed))
     }
 
     /// Associate AMF UE with RAN UE
@@ -3495,30 +3554,44 @@ impl AmfContext {
             .and_then(|subs| subs.get(subscription_id).cloned())
     }
 
-    /// Replace an existing subscription (modify). Returns false when the
-    /// subscription does not exist.
-    pub fn event_subscription_update(&self, sub: EventSubscription) -> bool {
-        if let Ok(mut subs) = self.event_subscriptions.write() {
-            if let std::collections::hash_map::Entry::Occupied(mut e) =
-                subs.entry(sub.subscription_id.clone())
-            {
-                // #1641 review (m2): the reachability last reported is the store's, not
-                // the caller's clone. A PATCH never sets it, and a fire point may have
-                // recorded a report between the caller's read and this write.
-                let mut sub = sub;
-                sub.reported_reachability = std::mem::take(&mut e.get_mut().reported_reachability);
-                sub.reported_connectivity = std::mem::take(&mut e.get_mut().reported_connectivity);
-                // #1737: and so is the location its first report told.
-                sub.reported_location = e.get_mut().reported_location.take();
-                // #1760: and whether its first report still waits on a page.
-                sub.first_location_pending = e.get().first_location_pending;
-                // #1832: and the reports it has generated.
-                sub.reports_made = std::mem::take(&mut e.get_mut().reports_made);
-                e.insert(sub);
-                return true;
-            }
+    /// Store the modified subscription `sub`, whose event list was `before`. Returns false
+    /// when the subscription does not exist.
+    ///
+    /// What was reported and counted for an event that is not modified is the store's, not
+    /// the caller's: a fire point may have recorded a report since the caller read it
+    /// (#1641 review m2).
+    pub fn event_subscription_update(
+        &self,
+        mut sub: EventSubscription,
+        before: &[serde_json::Value],
+    ) -> bool {
+        let Ok(mut subs) = self.event_subscriptions.write() else {
+            return false;
+        };
+        let Some(stored) = subs.get_mut(&sub.subscription_id) else {
+            return false;
+        };
+        let changed = sub.changed_event_types(before);
+        let kept = |t: &str| !changed.iter().any(|c| c == t);
+        if kept("REACHABILITY_REPORT") {
+            sub.reported_reachability = std::mem::take(&mut stored.reported_reachability);
         }
-        false
+        if kept("CONNECTIVITY_STATE_REPORT") {
+            sub.reported_connectivity = std::mem::take(&mut stored.reported_connectivity);
+        }
+        if kept("LOCATION_REPORT") {
+            // #1737, #1760
+            sub.reported_location = stored.reported_location.take();
+            sub.first_location_pending = stored.first_location_pending;
+        }
+        if kept("PRESENCE_IN_AOI_REPORT") {
+            sub.reported_presence = std::mem::take(&mut stored.reported_presence);
+        }
+        // #1832
+        sub.reports_made = std::mem::take(&mut stored.reports_made);
+        sub.reports_made.retain(|(t, _), _| kept(t));
+        *stored = sub;
+        true
     }
 
     /// Collect subscriptions matching an event type and (optionally) a SUPI.
@@ -4520,6 +4593,27 @@ pub struct AmfGnb {
     pub rat_type: RatType,
 }
 
+/// Which operation of another AMF prepared a UE context here (TS 29.518 §5.2.2.2). Each is
+/// undone by its own operation only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedBy {
+    /// CreateUEContext, undone by ReleaseUEContext.
+    Create,
+    /// RelocateUEContext, undone by CancelRelocateUEContext.
+    Relocate,
+}
+
+/// A UE context another AMF prepared here ([`AmfUe::prepared_by_peer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedByPeer {
+    pub operation: PreparedBy,
+    /// The verified identity of the NF that prepared it, as
+    /// `owner_binding::owner_for_new_resource` returned it.
+    pub owner: Option<String>,
+    /// The event subscriptions taken over with the context.
+    pub event_subscriptions: Vec<String>,
+}
+
 impl AmfGnb {
     /// Create a new gNB context
     pub fn new(id: u64, addr: &str) -> Self {
@@ -5026,6 +5120,9 @@ pub struct AmfUe {
     /// now serves them; NOT_TRANSFERRED keeps them and clears this list
     /// (TS 29.518 §5.2.2.2.1.1, §5.2.2.2.2).
     pub handed_over_event_subscriptions: Vec<String>,
+    /// Set on a context another AMF prepared here over Namf_Communication, and what it
+    /// takes to undo that. `None` for every UE that registered here.
+    pub prepared_by_peer: Option<PreparedByPeer>,
     /// GUAMI pointer index
     pub guami_index: Option<usize>,
     /// gNB output stream ID
@@ -5286,6 +5383,7 @@ impl std::fmt::Debug for AmfUe {
             "handed_over_event_subscriptions",
             &self.handed_over_event_subscriptions,
         );
+        d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
         d.field("nr_tai", &self.nr_tai);
@@ -5853,6 +5951,7 @@ impl AmfUe {
             mapped_eps_guti: None,
             amf_ue_context_transfer_state: UeContextTransferState::Initial,
             handed_over_event_subscriptions: Vec::new(),
+            prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,
             nr_tai: Tai5gs::default(),

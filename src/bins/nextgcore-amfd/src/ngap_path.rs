@@ -1551,6 +1551,10 @@ pub struct UeNasContext {
     /// #686 PR 2: taken over from another AMF of the set; the peer updates are owed until
     /// its first message verifies ([`ue_context_takeover`]).
     taken_over: bool,
+    /// The integrity protected REGISTRATION REQUEST that opened this connection, when no
+    /// NAS security context here could verify it. An old AMF that holds the context
+    /// checks it as the UE sent it (TS 29.518 §5.2.2.2.1.1); taken when it is asked.
+    protected_registration_request: Option<Vec<u8>>,
     /// #1329: restored by this AMF instance after its own restart. Its UDM and PCF still
     /// hold the callback addresses of the process that stored it, whose pod IP is gone,
     /// so those of the takeover's peer updates are owed until its first message
@@ -2208,6 +2212,7 @@ impl UeNasContext {
             pending_context_transfer: None,
             arrived_from_eps: false,
             restored: false,
+            protected_registration_request: None,
             taken_over: false,
             peers_stale: false,
             guti_reallocation_owed: false,
@@ -5265,6 +5270,7 @@ impl NgapServer {
 
         match msg_type {
             message_type::REGISTRATION_REQUEST => {
+                let as_sent = idle_registration.is_some().then(|| nas.to_vec());
                 let (registration_request, check) = idle_registration
                     .unwrap_or_else(|| (nas.clone(), IdleRegistrationCheck::Unverified));
                 if check == IdleRegistrationCheck::IntegrityFailed {
@@ -5333,6 +5339,7 @@ impl NgapServer {
                     // nextgsim#488: the InitialUEMessage's ULI was acquired now.
                     state.amf_ue.stamp_location_now();
                     state.amf_ue.access_type = 1; // 3GPP access
+                    state.protected_registration_request = as_sent;
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
                     // An emergency registration takes nobody's place.
                     if !asks_for_emergency_registration(&registration_request) {
@@ -6636,6 +6643,13 @@ impl NgapServer {
                         .await;
                 }
 
+                // An old AMF verifies the request as the UE sent it.
+                let as_sent = self
+                    .ue_auth_state
+                    .with_mut(amf_ue_ngap_id, |s| s.protected_registration_request.take())
+                    .flatten();
+                let nas = as_sent.as_deref().unwrap_or(nas);
+
                 // #352: decide what this 5G-GUTI actually is before asking for a SUCI.
                 //
                 // Until now this arm asked UNCONDITIONALLY -- "Registration with unknown
@@ -6957,6 +6971,7 @@ impl NgapServer {
             Some(&pending.supi),
             &pending.ue_context,
         );
+        let subscriptions = subscriptions.len();
         log::info!(
             "[{}] UE authenticated: the context transfer from {}:{} is committed, \
              {subscriptions} event subscription(s) taken over (TS 23.502 §4.2.2.2.2 step 10)",
@@ -16655,12 +16670,13 @@ impl NgapServer {
                 // 2a), so this is the only place the fact can surface.
                 log::warn!(
                     "PWS relay: warning message_identifier={:#06x} serial_number={:#06x} \
-                     matched NO connected NG-RAN node (targets: {} gNB IDs, {} TAIs, rat={:?}); \
+                     matched NO connected NG-RAN node (targets: {:?} RAN nodes, {:?} TAIs, \
+                     rat={:?}); \
                      nothing was broadcast",
                     item.message_identifier,
                     item.serial_number,
-                    item.target_gnb_ids.len(),
-                    item.target_tais.len(),
+                    item.target_ran_nodes.as_ref().map(Vec::len),
+                    item.target_tais.as_ref().map(Vec::len),
                     item.rat_selector,
                 );
                 continue;
@@ -16770,8 +16786,8 @@ impl NgapServer {
                 // globalRanNodeList-absent sentences), and the NOTE at
                 // `29518-k00.txt:4160` says the list "only contains RAN nodes of
                 // the same type" anyway.
-                if !item.target_gnb_ids.is_empty() {
-                    return item.target_gnb_ids.contains(&session.gnb.gnb_id);
+                if let Some(nodes) = &item.target_ran_nodes {
+                    return nodes.iter().any(|n| session_is_ran_node(session, n));
                 }
 
                 if let Some(rat) = item.rat_selector {
@@ -16786,15 +16802,15 @@ impl NgapServer {
                     }
                 }
 
-                if item.target_tais.is_empty() {
+                let Some(tais) = &item.target_tais else {
                     // Case 3: all attached nodes of the selected RAT.
                     return true;
-                }
+                };
 
                 // Case 2: the node serves at least one listed TAI. A gNB's
                 // SupportedTAList carries a TAC plus the broadcast PLMNs for it
                 // (TS 38.413 §9.3.3.8), so a TAI matches when both halves do.
-                item.target_tais.iter().any(|(plmn, tac)| {
+                tais.iter().any(|(plmn, tac)| {
                     session.gnb.supported_ta_list.iter().any(|ta| {
                         ta.tac == *tac && ta.bplmn_list.iter().any(|bplmn| bplmn.plmn_id == *plmn)
                     })
@@ -28220,6 +28236,7 @@ mod tests {
     mod racs_handler_tests;
     mod racs_mapping_tests;
     mod reject_path_tests;
+    mod transfer_verification_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
@@ -33512,6 +33529,80 @@ mod tests {
         ngap.sessions.write().await.insert(association_id, session);
     }
 
+    fn gnb_node(
+        mcc: &str,
+        mnc: &str,
+        gnb_id: u32,
+        gnb_id_len: u8,
+    ) -> crate::ngap_types::GlobalRanNodeId {
+        crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
+            plmn_identity: crate::n26_build::encode_plmn_bcd(&PlmnId::new(mcc, mnc)),
+            gnb_id,
+            gnb_id_len,
+        }
+    }
+
+    /// #2831: a warning goes to the nodes it names and to no other. A gNB is its PLMN, bit
+    /// length and value; an ng-eNB is its own kind of ID; and a list that names no attached
+    /// node reaches none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pws_targets_are_only_the_named_ran_nodes_2831() {
+        use crate::context::RatType;
+        use crate::ngap_types::{GlobalRanNodeId, NgEnbId};
+        crate::context::amf_context_init(64, 1024, 4096);
+        let ngap = test_ngap_server().await;
+        for (assoc, id, rat, mnc) in [
+            (3_971, 0xABC, RatType::Nr, "01"),
+            (3_972, 0xABC, RatType::Nr, "02"),
+            (3_973, 0xABC, RatType::Nr, "01"),
+            (3_974, 0xABC, RatType::Eutra, "01"),
+        ] {
+            insert_pws_test_gnb(&ngap, assoc, id, rat, &[("001", mnc, 0x74)]).await;
+        }
+        {
+            let mut sessions = ngap.sessions.write().await;
+            sessions.get_mut(&3_973).expect("gNB").gnb.gnb_id_len = 24;
+            sessions.get_mut(&3_974).expect("ng-eNB").gnb.ng_enb_id = Some(NgEnbId::Macro(0xABC));
+        }
+        let ng_enb = |ng_enb_id| GlobalRanNodeId::GlobalNgEnbId {
+            plmn_identity: crate::n26_build::encode_plmn_bcd(&PlmnId::new("001", "01")),
+            ng_enb_id,
+        };
+        let pdu = pws_warning_pdu(0x2831, 0x1831);
+        for (what, nodes, want) in [
+            ("a gNB", vec![gnb_node("001", "01", 0xABC, 32)], vec![3_971]),
+            (
+                "its PLMN",
+                vec![gnb_node("001", "02", 0xABC, 32)],
+                vec![3_972],
+            ),
+            (
+                "its length",
+                vec![gnb_node("001", "01", 0xABC, 24)],
+                vec![3_973],
+            ),
+            (
+                "an ng-eNB",
+                vec![ng_enb(NgEnbId::Macro(0xABC))],
+                vec![3_974],
+            ),
+            (
+                "another kind",
+                vec![ng_enb(NgEnbId::ShortMacro(0xABC))],
+                vec![],
+            ),
+            (
+                "none attached",
+                vec![gnb_node("001", "01", 0xDEF, 32)],
+                vec![],
+            ),
+        ] {
+            let mut item = pws_queue_item(pdu.clone(), 0x2831, 0x1831);
+            item.target_ran_nodes = Some(nodes);
+            assert_eq!(ngap.pws_target_associations(&item).await, want, "{what}");
+        }
+    }
+
     fn pws_queue_item(
         ngap_pdu: Vec<u8>,
         message_identifier: u16,
@@ -33521,8 +33612,8 @@ mod tests {
             ngap_pdu,
             message_identifier,
             serial_number,
-            target_gnb_ids: Vec::new(),
-            target_tais: Vec::new(),
+            target_ran_nodes: None,
+            target_tais: None,
             rat_selector: None,
         }
     }
@@ -33622,7 +33713,7 @@ mod tests {
         // Case 2: taiList + ratSelector. TAC 0x74 is served by the NR node 3961
         // and the E-UTRA node 3963; the NR filter keeps only 3961.
         let mut by_tai = pws_queue_item(pdu.clone(), 0x0396, 0x1396);
-        by_tai.target_tais = vec![(PlmnId::new("001", "01"), 0x74)];
+        by_tai.target_tais = Some(vec![(PlmnId::new("001", "01"), 0x74)]);
         by_tai.rat_selector = Some(crate::context::PwsRatSelector::Nr);
         assert_eq!(
             ngap.pws_target_associations(&by_tai).await,
@@ -33633,7 +33724,7 @@ mod tests {
         // A TAI whose TAC matches but whose PLMN does not must NOT match: node
         // 3964 serves TAC 0x76 under PLMN 002/02 only.
         let mut wrong_plmn = pws_queue_item(pdu.clone(), 0x0396, 0x1396);
-        wrong_plmn.target_tais = vec![(PlmnId::new("001", "01"), 0x76)];
+        wrong_plmn.target_tais = Some(vec![(PlmnId::new("001", "01"), 0x76)]);
         assert!(
             ngap.pws_target_associations(&wrong_plmn).await.is_empty(),
             "a TAC match under the wrong PLMN is not a TAI match"
@@ -33643,7 +33734,7 @@ mod tests {
         // narrow it further -- the NOTE at `29518-k00.txt:4160` says the list
         // holds nodes of one type already.
         let mut by_node = pws_queue_item(pdu.clone(), 0x0396, 0x1396);
-        by_node.target_gnb_ids = vec![0xCCC];
+        by_node.target_ran_nodes = Some(vec![gnb_node("001", "01", 0xCCC, 32)]);
         by_node.rat_selector = Some(crate::context::PwsRatSelector::Nr);
         assert_eq!(
             ngap.pws_target_associations(&by_node).await,
@@ -33654,7 +33745,7 @@ mod tests {
         // A named node that is not connected yields no target, rather than
         // falling back to broadcasting to everyone.
         let mut unknown_node = pws_queue_item(pdu, 0x0396, 0x1396);
-        unknown_node.target_gnb_ids = vec![0xFFF];
+        unknown_node.target_ran_nodes = Some(vec![gnb_node("001", "01", 0xFFF, 32)]);
         assert!(
             ngap.pws_target_associations(&unknown_node).await.is_empty(),
             "an unknown gNB ID must not silently broadcast to all nodes"
@@ -42914,6 +43005,7 @@ mod tests {
             subs_change_notify_correlation_id: None,
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -44203,7 +44295,7 @@ mod tests {
             let guard = ctx.read().expect("ctx lock");
             let mut sub = guard.event_subscription_find(&sub_id).expect("stored");
             sub.expiry = Some(std::time::SystemTime::now() + Duration::from_secs(60));
-            assert!(guard.event_subscription_update(sub));
+            assert!(guard.event_subscription_update(sub.clone(), &sub.events));
         }
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(
@@ -44952,6 +45044,7 @@ mod tests {
                     subs_change_notify_correlation_id: None,
                     areas: Vec::new(),
                     reported_presence: std::collections::HashMap::new(),
+                    events: Vec::new(),
                     reachability_filter: None,
                     reported_reachability: std::collections::HashMap::new(),
                     reported_connectivity: std::collections::HashMap::new(),
@@ -46129,6 +46222,7 @@ mod tests {
             subs_change_notify_correlation_id: None,
             areas: Vec::new(),
             reported_presence: std::collections::HashMap::new(),
+            events: Vec::new(),
             reachability_filter: None,
             reported_reachability: std::collections::HashMap::new(),
             reported_connectivity: std::collections::HashMap::new(),
@@ -46203,7 +46297,10 @@ mod tests {
             .read()
             .expect("ctx")
             .event_subscription_record_connectivity(&id, "imsi-x", "CONNECTED"));
-        assert!(ctx.read().expect("ctx").event_subscription_update(stale));
+        assert!(ctx
+            .read()
+            .expect("ctx")
+            .event_subscription_update(stale.clone(), &stale.events));
         let kept = ctx
             .read()
             .expect("ctx")
@@ -50140,7 +50237,7 @@ mod tests {
         let (event_sink, event_port, mut event_rx) = notify_sink().await;
 
         // AMF-1: the UE, under the 5G-GUTI it presents, with its NAS security context.
-        {
+        let known_at_amf1 = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().expect("ctx");
             let ran_ue = guard.ran_ue_add(901_727, 1727).expect("ran_ue");
@@ -50150,8 +50247,11 @@ mod tests {
             ue.current_guti = foreign.clone();
             ue.current_m_tmsi = Some(foreign.tmsi);
             ue.security_context_available = true;
+            ue.selected_int_algorithm = 2;
+            ue.knas_int = [0x17; 16];
             guard.amf_ue_publish(&ue, 1727, 9_727);
-        }
+            ue
+        };
         let created = crate::namf_server::test_namf_request_handler(
             SbiRequest::post("/namf-evts/v1/subscriptions")
                 .with_json_body(&serde_json::json!({ "subscription": {
@@ -50194,6 +50294,7 @@ mod tests {
             &foreign,
             crate::gmm_build::registration_type::MOBILITY_UPDATING,
         );
+        let nas = integrity_failure_tests::protect_uplink(&known_at_amf1, &nas, 1, 1);
         let identified = ngap
             .resolve_registration_by_guti(
                 id,
@@ -51404,6 +51505,7 @@ mod tests {
                 // non-area-scoped event type, so there is nothing to be present IN.
                 areas: Vec::new(),
                 reported_presence: std::collections::HashMap::new(),
+                events: Vec::new(),
                 reachability_filter: None,
                 reported_reachability: std::collections::HashMap::new(),
                 reported_connectivity: std::collections::HashMap::new(),
@@ -51542,6 +51644,7 @@ mod tests {
                 // non-area-scoped event type, so there is nothing to be present IN.
                 areas: Vec::new(),
                 reported_presence: std::collections::HashMap::new(),
+                events: Vec::new(),
                 reachability_filter: None,
                 reported_reachability: std::collections::HashMap::new(),
                 reported_connectivity: std::collections::HashMap::new(),

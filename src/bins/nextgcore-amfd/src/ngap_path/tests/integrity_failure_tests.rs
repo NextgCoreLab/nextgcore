@@ -156,7 +156,7 @@ fn initial_registration_request(n: u8) -> Vec<u8> {
     nas
 }
 
-fn initial_ue_message(ran_ue_ngap_id: u32, nas: Vec<u8>) -> Vec<u8> {
+pub(super) fn initial_ue_message(ran_ue_ngap_id: u32, nas: Vec<u8>) -> Vec<u8> {
     crate::gnb_pdus::initial_ue_message(&crate::ngap_types::InitialUeMessage {
         ran_ue_ngap_id,
         nas_pdu: nas,
