@@ -31,6 +31,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
   certificate of any other NF type still speaks only for its own instance, and
   `require_client_cert_binding` still needs a certificate of the consumer.
+- **seppd gives a consumer NF only a verified answer in PRINS mode** (TS 33.501 §5.9.3.3). Any other
+  answer of the peer SEPP is `502` without a cause, with the detail that the request may have been
+  processed. In TLS mode too, a request that was sent and got no answer is this `502`;
+  `TARGET_NF_NOT_REACHABLE` now means that the request was not sent. An answer needs the message ID of
+  its request (TS 33.501 §13.2.4.3.1.2), so in PRINS mode upgrade both SEPPs: one without this
+  change answers with an ID of its own and is refused.
+- **seppd verifies a peer SEPP against its own CA** (TS 33.501 §13.1.2) when `--peer-ca <fqdn>=<path>`
+  gives one. A peer without it is verified against the common bundle, as before. Under `production`
+  with several peers a start-up warning lists those peers; give each its own CA.
 - **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
   profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
   seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
@@ -48,6 +57,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
   error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
   whose context it is about.
+- **seppd's log lines name a message by its method, service, `n32fContextId` and message ID**
+  (#2961). They have no URL, path, query, header value, `Location` or body, at any log level (lines
+  of the shared SBI library are not covered). An error text has none of these either, but may name
+  the scheme, host and port of a target NF. The details of a received `n32f-error` report are
+  counted in the log, not quoted.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
@@ -55,10 +69,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
   §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
   N32-f too, as it already must on N32-c.
+- **Upgrade both SEPPs of a pair together when N32-f uses TLS mode** (#2938). seppd now sends the
+  HTTP request itself, as TS 29.573 §5.3.3.1 says; it used a JSON object of its own on
+  `/n32f-forward/v1/n32f-process`. There is no fallback. A request in the old form is refused 400
+  `INVALID_MSG_FORMAT`, with a WARN that names the peer SEPP to upgrade. An older seppd answers the
+  request of a new one with 404 `RESOURCE_NOT_FOUND`, and the consumer NF gets that error. It can read
+  it as "not found" from the target NF, for example an unknown subscriber, so upgrade both SEPPs in
+  one maintenance window.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
-  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
-  unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
-  HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB at the sixth in a
+  row that stays unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A
+  gNB must answer a HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+- **The default SCTP backend holds at most 1024 associations** (#2674), in amfd (N2) and in mmed (S1
+  and SBc). The next peer is refused with an ABORT, "Out of Resource". amfd reads another limit from
+  `amf.ngap.sctp.max_associations` and counts the refusals in `amf_sctp_handshakes_refused_total`.
+  At the limit an association that has left 2 probes in a row unanswered ends for a new peer.
+- **amfd ends an SCTP association without a successful NG Setup after 30 s** (#3141). The new
+  `amf.ngap.setup_timeout_ms` changes the time. An additional association of a gNB, which amfd did
+  not use (#2689), ends too, with its own log text and the label `setup="additional"`.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -101,6 +129,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   instance ID and the `ueId`s of its EECs. An EEC registration, PUT or PATCH with a `ueId` that the
   list does not cover is answered 403, and without a list that is every one with a `ueId`. Without
   a `ueId` nothing changes. Under `dev` without a list nothing changes but a start-up warning.
+- **nefd needs `nef.af_policy`, the list of what each AF may monitor** (TS 33.501 §12.4). Under the
+  `production` SBI profile set it before upgrading: per AF its verified identity, the `scsAsId`s, the
+  event types, and the subscribers (external identifier domains, external identifiers, MSISDNs, or
+  `allow_supi`). A monitoring request that the list does not cover is answered 403, and without a
+  list that is every request. Restored subscriptions that it does not cover are removed at start-up
+  and the AF is told. Under `dev` without a list nothing changes but a start-up warning.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
@@ -117,6 +151,23 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **pcfd answers app sessions with the `AppSessionContext` of TS 29.514, and reports allocated
+  resources only when the SMF does** (#2845, #2846). `appSessionId`, `notifUri` and `suppFeat` are no
+  longer at the top level of a create, PATCH or GET answer: the id is in the create's `Location`, the
+  rest in `ascReqData` and `ascRespData`. `SUCCESSFUL_RESOURCES_ALLOCATION` used to be sent, under
+  another name, as soon as pcfd had made a rule. It now needs an SMF that reports `SUCC_RES_ALLO`,
+  which smfd does not yet (#3155), so no AF gets it until then.
+- **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
+  the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
+  connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
+  PING that it must answer within 20 s, as TS 29.500 §5.2.6 requires. A listener holds at most 4096
+  connections and 2048 from one address, fewer where the open-file limit is low. Clients that keep a
+  connection open must open a new one after a GOAWAY; nextgcore's and nextgsim's do. An SCP or a NAT
+  that needs more than 2048 connections to one NF needs `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER`.
+- **While the NRF cannot be reached, an NF goes on using the token keys it holds, for up to an hour**
+  (#2914). A key that the NRF withdraws just before such an outage is therefore accepted for up to an
+  hour instead of 5 minutes. A fetch that succeeds replaces the keys at once.
+  With `NEXTGCORE_SBI_KEY_MAX_AGE_SECS=0` no key is used past the 5 minutes, as before.
 - **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
   is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
   consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
@@ -130,6 +181,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `GEO_AREA` and `CIVIC_ADDR` are still subscribed, and the 201 now says the accuracy applied
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
+- **nefd's T8 location reports have the TS 29.122 form** (#2636). `locationInfo` was the AMF's
+  `UserLocation` (`{"nrLocation": ...}`). It is now a `LocationInfo`: `cellId`, `trackingAreaId`,
+  `plmnId` and `ageOfLocationInfo`, or `{"userLocation": ...}` for an AF that offers the feature
+  `enNB1` in `supportedFeatures`. A subscription at TA level no longer gets the cell; before, every
+  report named it, whatever accuracy the 201 said. An AF that read `locationInfo.nrLocation` must
+  offer `enNB1` and read `locationInfo.userLocation.nrLocation`, or read the attributes. The 201 now
+  carries the common `supportedFeatures` instead of echoing the offer.
+- **nefd refuses a monitoring request whose access token does not verify, also when no token is
+  required** (#2637). Before, a listener without OAuth2 enforcement ignored the token. An AF that
+  sends none is served as before.
 - **lmfd reports `velocityEstimate` speeds in km/h** (#2467). The `hSpeed` of the velocity lmfd
   derives from two fixes (DetermineLocation with `velocityRequested`) is now in kilometres per hour,
   as TS 29.572 §6.1.6.2.18 defines it; before, it was metres per second, so 3.6 times too low. The
@@ -137,6 +198,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`hSpeed`, `bearing`). amfd passes the LMF's `LocationData` through unchanged in Namf_Location
   ProvidePosInfo, so a GMLC or other consumer that scaled lmfd's `hSpeed` by 3.6, or read
   `velocityType`, must stop doing so.
+- **bsfd keeps a PDU session binding until its PCF removes it** (#3009), not for 3600 s. A PCF that
+  crashes and comes back with another NF instance ID leaves its bindings at the BSF. Set
+  `NEXTGCORE_PCF_INSTANCE_ID` to a UUID v4 of its own for each PCF, and the BSF cleans them up.
+  Watch `bsf_pcf_bindings_unanswered`.
 - **lmfd reads `velocityRequested` where TS 29.572 puts it** (#2471). It is a top-level
   DetermineLocation `InputData` member holding the `VelocityRequested` enumeration (§6.1.6.3.11):
   `"VELOCITY_IS_REQUESTED"` asks for a `velocityEstimate`, and `"VELOCITY_IS_NOT_REQUESTED"`, any
@@ -168,6 +233,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   the request claims. Values are escaped and bounded, a value that looks like a token is withheld,
   and a client that retries is logged once a minute. The answer to the client is unchanged, and
   `nrf_access_tokens_total{result="denied"}` still counts every refusal.
+- The cascade arms of demo D443A's Kubernetes overlay (NextgCoreLab/nextgsim#474): `DEMO_VARIANT=cascade`
+  runs 200 held-out samples at the UE, sends the unsure ones to the EAS eesd selects, and shows them
+  staying at the UE once the measured delay is above its deadline. Three config reverts
+  (`cascade-tau0`, `cascade-small-sha`, `cascade-large-sha`) and two code reverts
+  (`cascade-static-eas`, `cascade-no-deadline-gate`, on a ue image built with nextgsim's patches) must
+  each fail one named check. The settings are put on the deployed objects for the run only; the
+  rendered overlay does not change its behaviour. Not run on a cluster yet. Part of
+  NextgCoreLab/nextgsim#474
 - **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438 → PR #2478, part C3a
   of NextgCoreLab/nextgsim#469). A new NF, `nextgcore-senfd`, off by default: no compose or Helm
   profile runs it and no image is published yet. It registers with the NRF as nfType `SENF`
@@ -391,14 +464,42 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
+  a SHUTDOWN after `amf.ngap.setup_timeout_ms` and counts it in `amf_ng_setup_timeouts_total`.
+  For a gNB whose NG Setup was refused the log names its address and the last cause.
+- **The default SCTP backend keeps nothing for an INIT** (#2674). An association began with the INIT
+  and stayed if the peer went no further. Now its state travels in the State Cookie, signed and valid
+  for 60 s, and the COOKIE ECHO sets the association up (RFC 9260 section 5.1.3). An INIT no longer
+  reaches a live association. When a gNB restarts and connects again from its address, amfd first
+  ends the old association, with its UEs, and then takes up the new one (section 5.2.4).
 - **sctp-proto checks lengths before it reads.** A chunk or parameter shorter than its fields (RFC
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
   FORWARD TSN moves the cumulative TSN in one step.
+- **The default SCTP backend limits what it stores of received data**, in amfd (N2) and in mmed (S1
+  and SBc). An association stores twice its receive buffer (512 KiB in amfd) at most, bookkeeping
+  included, and the advertised window follows that. If the store is full and nothing in it can be
+  read, the association ends with an ABORT and is counted in
+  `amf_sctp_associations_out_of_room_total`. DATA without user data ends it too, and DATA on a
+  stream that was not negotiated is answered with an ERROR (RFC 9260 sections 6.2 and 6.5). A peer
+  has one stream reset outstanding at a time (RFC 6525 section 5.1.1). INITs from one address are
+  answered up to 64 per second; `amf_sctp_inits_dropped_total` counts the others.
+- **The default SCTP backend sends data again that its peer took back.** It threw a chunk away when
+  a gap block acknowledged it, though the peer may drop it until the cumulative TSN covers it (RFC
+  9260 section 6.2).
 - **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
   other gNBs are served meanwhile.
+- **udmd resynchronises TUAK subscribers** (#2652). It checked every AUTS with MILENAGE, so a USIM with
+  TUAK that was out of step was refused with 403 and could not register again.
+- **udmd resynchronises after a restart, and with several instances** (#2781). It accepted an AUTS only
+  for the last RAND it had issued itself. Now the RAND of the request counts, checked by MAC-S. An old
+  AUTS no longer takes the stored SQN back to values that were used.
+- **udmd finds the UDR and the AUSF at the NRF** (#2773). It never asked, so without `UDR_SBI_ADDR` every
+  request failed, and without `AUSF_SBI_ADDR` SoR and UPU data were withheld. SoR and UPU protection
+  now go only to the AUSF that authenticated the UE; before, any cached AUSF could be asked, and the UE
+  refuses its MAC. A discovered UDR comes before `UDR_SBI_ADDR`.
 - **One busy gNB no longer delays the SCTP timers of the others** (#2677): retransmissions and
   handshakes waited until no packet had arrived for 100 ms.
 - **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
@@ -408,6 +509,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `MISSING_BODY`), else `(unknown code)`; the NRF's own log has the reason. The SCP chooses 400
   `MISSING_ACCESS_TOKEN_INFO` or 403 `ACCESS_TOKEN_DENIED` by that code, not by searching the text.
   The `Debug` output of the token request, response and consumer shows no token and no assertion.
+- **nefd identifies an AF by the access token it presents, without requiring one** (#2637). Under the
+  `dev` SBI profile no caller had an identity, so no AF could have the cell-level location
+  `nef.cell_location_afs` lists it for, and its subscriptions were anyone's to delete. A token
+  presented to the monitoring APIs is now verified (the NRF's signature, expiry, audience `NEF`, scope
+  `nnef-eventexposure`) and its subject owns what it creates.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
@@ -434,11 +540,71 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **Bodies cross N32-f byte for byte in TLS mode** (#2941). A `multipart/related` body keeps its N1 and
+  N2 parts, and a body that is not UTF-8 is no longer dropped.
+- **An object without attributes crosses N32-f in PRINS mode.** A member such as `"a": {}` of a JSON
+  body was missing in the body that the other side got. It is now a payload element of its own.
+- **N1 and N2 parts cross N32-f in PRINS mode** (#2941), each as the two payload elements of TS 29.573
+  §6.2.5.2.8, with the data encrypted. A part that no `contentId` of the JSON body refers to has no
+  such form: the message is refused, 415 for a request and 502 for an answer. The encrypted values of
+  one message, each counted once per reference to it, may have 1 MiB together, the limit of a request
+  body on the SBI. Beyond it seppd does not send the message, and refuses a received one with
+  `MESSAGE_RECONSTRUCTION_FAILED`. A request whose whole N32-f message in PRINS mode is over 1 MiB is
+  answered with 413 and not sent. Upgrade both SEPPs before multipart bodies go through PRINS.
+- **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
+  the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
+  mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500
+  §6.10.8.3). A 307 or 308 goes to the consumer NF; seppd does not follow it any more. seppd does not
+  relay `x-forwarded-client-cert`, which is about one connection, in a request or an answer.
+- **seppd uses the standard form of N32-f in TLS mode** (#2938). It sends and accepts ordinary SBI
+  requests on N32-f: method, path, query, headers and body, with the target NF in
+  `3gpp-Sbi-Target-apiRoot`, or in the request URI when a SEPP does not support that header (TS 29.500
+  §6.1.4.3.4). Request bodies now reach the target NF. The checks of a received request are the same
+  as before.
+- **seppd forwards the query of a request** (#2939). A request to another PLMN lost everything after
+  `?`, in TLS and in PRINS mode. It now leaves as the NF encoded it, and
+  `GET /nsepp-telescopic/v1/mapping` reads its two parameters from a real request.
+- **pcfd changes an AF app session as TS 29.514 says** (#2842). A PATCH is merged into the service
+  information pcfd holds; before, a PATCH of one rate made the PCC rule again from that rate alone,
+  without its flows. `null` and `fStatus: REMOVED` remove. An app session restored from an older state
+  file holds no such information: a PATCH of a part of a media component is refused 400
+  `INVALID_SERVICE_INFORMATION` and changes nothing; the whole component is applied.
+- **pcfd no longer loses a change made at the same time as another** (#2847). Two AFs on one PDU session,
+  or an AMF's Update during a re-evaluation, could each write back an old copy.
+- **A retried policy notification of pcfd no longer undoes a later one** (#2854). pcfd sends the SMF one
+  UpdateNotify of an SM policy at a time, builds each attempt from the state at that moment, and names a
+  removed rule until the SMF has taken the removal, repeating it for about 35 minutes at most. It
+  waits 15 s for the SMF's answer, not 3 s; an AF's request does not wait for it.
+- **pcfd's allocation events have the names of TS 29.514 and say what the SMF reported** (#2844, #2845):
+  `SUCCESSFUL_RESOURCES_ALLOCATION` and `FAILED_RESOURCES_ALLOCATION`, the latter with
+  `failedResourcAllocReports`. See the upgrade note.
+- **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
+  client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
+  an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
+  least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
+  the NRF suspended the NF. A connection on which a request got no answer is not used again,
+  also when the caller gave up before the time-out.
+- **A quiet or slow peer no longer keeps an SBI connection for ever** (#2911): time-outs, a PING and
+  connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
+  configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New
+  metrics: `nextgcore_sbi_connections` and `nextgcore_sbi_connections_refused_total`.
+- **An NRF outage no longer makes every NF refuse valid tokens after 5 minutes** (#2914). The keys an
+  NF holds stay in use for up to an hour while the NRF cannot be reached. Requests share one fetch
+  of the keys, it starts before the keys run out, and after a failure the next one waits.
+- **Tokens with unknown key names no longer cost one NRF request each** (#2915). An NF asks the NRF
+  for its keys again at most every 10 s because of such a token. Until then it is refused with 401,
+  or with 503 while the NRF cannot be reached.
 - eesd checks both sides of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
   configured peer EES, and the pull and push operations admit only such a peer, known by the subject
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
   received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
   another EEC's; the query values are encoded.
+- **udrd opens a MongoDB that was not up when it started** (#2964). It tried once and then answered
+  every read of subscriber data 500 until it was restarted. It now tries until MongoDB answers, and
+  registers with the NRF only then. Until then it answers every request 503, and is alive but not
+  ready (`GET /ready` is 503, which the Kubernetes readiness probe asks on the metrics port). A
+  `db_uri` that is not a MongoDB URI fails startup, so correct one that is there without effect, or
+  remove it. A UDR with neither `db_uri` nor `DB_URI` serves and registers as before.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
@@ -451,12 +617,65 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   handed back unless its subscriber authenticates.
 - **amfd processes a DEREGISTRATION ACCEPT only as the answer to its own DEREGISTRATION REQUEST**
   (TS 24.501 §5.5.2.3). Any other one is logged and discarded.
+- **amfd keeps a UE's record after its NG connection ends only if the UE is registered.** One rule
+  now covers the UE Context Release Complete, a release without one, NG Reset and the loss of the
+  association. A UE whose REGISTRATION ACCEPT is unanswered counts as registered (TS 24.501
+  §5.5.1.2.8 a)), under the mobile reachable timer. A REGISTRATION REJECT that ends the procedure
+  releases the connection. At most `AMF_MAX_UNAUTHENTICATED_UES` (default 4096) UEs that have not
+  authenticated are held: the oldest makes room, counted by `amf_unauthenticated_ue_dropped`.
+  Unauthenticated emergency registrations have a limit of their own,
+  `AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES`; one with a PDU session is never dropped.
+- **amfd undoes a registration that does not complete.** The UDM registration, the SDM subscription,
+  the policy associations, the NSACF admissions and the SMF sessions made for it are ended when the
+  UE's record is dropped.
+- **amfd names the GUAMI it registered with when it ends a UDM registration** (`guami`, mandatory in
+  TS 29.503 §6.2.6.2.7). An answer 403 `INVALID_GUAMI` means another AMF serves the subscriber, so
+  there is nothing to end.
+- **amfd accepts an emergency REGISTRATION REQUEST on an NG connection that has no NAS context**, as
+  it does an initial one, for example after a SERVICE REJECT.
+- **amfd keeps a registered UE's 5G NAS security context until the security mode control completes**
+  (TS 24.501 §5.4.2.5). A UE that is authenticated again and rejects the SECURITY MODE COMMAND, does
+  not answer it or loses its connection goes on with the context, the keys and the NAS COUNTs it had.
+  Only what the request and the authentication wrote is taken back.
+- **amfd chooses the 5GMM cause of a REGISTRATION REJECT from the `cause` of the AUSF's, UDM's or PCF's
+  answer** (#3201). #7, after which a UE stays away until it is switched off, is sent only when the
+  subscriber is refused. A SUCI that cannot be decrypted, or a 403 without a known cause, gives #90, and
+  the UE tries again. A refused roaming gives #11, a serving network that is not authorized #73.
+- **amfd sends AUTHENTICATION REJECT only when the UE failed the authentication** (#2798): its RES* is
+  wrong, or the AUSF answers AUTHENTICATION_FAILURE. When the confirmation itself fails, for example
+  because the AUSF is not reachable or its answer has no KSEAF, the registration or service request is
+  rejected with a cause after which the UE tries again. A registered UE keeps its context, and an
+  emergency registration goes on unauthenticated where the policy permits it.
+- **amfd holds a 5G NAS security context in one record.** When a UE that registers on a new NG
+  connection proves with a protected message that it is a UE amfd holds, its context moves there, with
+  its sessions, policy associations and NAS COUNTs. Its old connection is released, and a handover in
+  preparation is cancelled first.
+- **amfd processes a SECURITY MODE REJECT only as the answer to a SECURITY MODE COMMAND** on the same
+  connection. Any other one is logged and discarded.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2
   server (cause `MAX_JSON_SIZE_EXCEEDED`), built by the same function, logs the same WARN, and
   enforces `Http3ServerConfig::max_request_body_size`. That field is new: build the config with
   `Http3ServerConfig::new`, which sets the default, and `with_max_request_body_size`.
+- **ausfd removes authentications that have ended** (#2642). Contexts were never removed, so after
+  `--max-ue` (1024) different SUCIs every new one was refused with 400. An unconfirmed one now ends
+  after 60 s (`--auth-timeout`), a finished one after 30 s (`--auth-retention`), and an identity the
+  UDM refuses is not stored. A second authentication of a subscriber no longer cancels the first. In
+  a full table the oldest makes room, counted by `ausf_authentications_dropped_total`. The default
+  of `--max-ue` is 4096 instead of 1024, at most 3 KB each. The first result is final; a wrong
+  confirmation after a success gets no key. The latest KAUSF is kept for at most `--max-kausf`
+  (65536) subscribers: set it to at least the number this AUSF serves. An authentication stores its
+  KAUSF once, and SoR and UPU protection take the key and its counter together.
+- **ausfd reports every failed EAP-AKA' authentication to the UDM** (#2646), also for an unsupported
+  KDF, a detected bidding down and an AKA'-Authentication-Reject (TS 33.501 §5.8a).
+- **ausfd checks the attribute lengths of an EAP-AKA' packet** (#2648). A response that is not well
+  formed is a failed authentication, answered and reported to the UDM as such.
+- **ausfd's Debug output of the EAP-AKA' keys holds none of them** (#2655), MSK and EMSK included.
+- **ausfd and nextgcore-crypt compare received MACs and RES in constant time** (#2654): AT_MAC, RES,
+  RES*, the MAC tags of ECIES Profile A and B, and AES-CMAC, all with `nextgcore_crypt::ct::ct_eq`.
+- **ausfd logs no SUPI or SUCI at info level and above** (#2656). Lines name an authentication by its
+  `authCtxId`; the identity is in debug lines.
 - **lmfd: a finished positioning leaves the measurement store** (#3082). Its entry and its report are
   removed when it completes, fails, times out or is reaped, so `--max-measurements` limits the
   positionings in progress and not all of them since the start. A result that arrives in the moment
@@ -465,11 +684,53 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **smfd gives an address out again only when its old session is gone at the UPF** (#2658). A PFCP
+  Session Deletion that failed was forgotten, and the next session got the address while the UPF still
+  forwarded for the old one. The deletion is now kept, over a restart too with durable state, and sent
+  again until the UPF confirms it; the address waits for it. It is also freed when the UPF is taken out
+  of `UPF_PFCP_ADDR`, or once it has had no association for the new
+  `SMF_N4_DELETION_ADDRESS_HOLD_SECS` (unset: no limit). New gauges:
+  `smf_ipv4_pool_held_addresses`, `smf_n4_deletions_unconfirmed`.
+- **smfd checks the PTI of the UE's 5GSM messages** (#2659, TS 24.501 §7.3.1). A RELEASE COMPLETE that
+  answered no release command dropped a live session. An answer whose PTI is not in use now gets 5GSM
+  STATUS #47, a request with PTI 0 gets #81, and a reserved PTI is ignored.
+- **smfd tells the UE and the gNB when the PCF ends a session** (#2735). Only the AMF was told, so the
+  UE kept a session without traffic. smfd now answers the PCF at once and runs the release of TS 23.502
+  §4.3.4.2, with a 5GSM cause that follows the PCF's. An idle UE is not paged for it.
+- **smfd keeps one SM context per PDU session** (#2729). A create for a session smfd already held made a
+  second one, with its own N4 session, address and policy association. The held one is now released
+  first, and its AMF told if it is another one. `requestType` `EXISTING_PDU_SESSION` now keeps the held
+  session and its address, and is refused with 5GSM cause #54 when there is none.
+  A create waits at most 10 s for an earlier one of the same session, an emergency create 5 s, after
+  which it stops the earlier one and goes ahead.
+- **smfd reports events only for the sessions a subscription is about** (#2718, TS 29.508 Table
+  5.6.2.2-1). `gpsi`, `dnn` and `snssai` are compared with the session, for `QOS_MON` too. A
+  subscription that names no UE and has no `anyUeInd: true`, or whose target is malformed, is refused
+  with 400. So is one with `groupId`: smfd does not know the groups of a UE. A consumer that named its
+  UE by GPSI gets the GPSI in the notification and not the SUPI.
 - **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
   was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
   now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
   `Retry-After`, no longer 400, for ML model provision subscriptions too.
+- **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
+  start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
+  from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
+- **bsfd no longer drops the binding of a live PDU session after an hour** (#3009). A PDU session
+  binding without an `expiry` was removed 3600 s after its registration, and an AF then no longer found
+  the PCF. It now stays until its PCF removes it. For bindings a PCF lost, the BSF asks the PCF at its
+  `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
+  moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
+  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
+- **bsfd takes 100,000 bindings of each kind** (#3011), no longer 1024 PDU session bindings and any
+  number of UE and MBS bindings. `bsf.limits` sets each limit, and `--max-sess` still sets the first.
+  A full table is answered 500 `INSUFFICIENT_RESOURCES`, not 400, and the new gauge
+  `bsf_pcf_bindings_limit` shows the limits.
+- **bsfd refuses a discovery with a malformed UE address** (#3161): 400
+  `MANDATORY_QUERY_PARAM_INCORRECT` for `ipv4Addr`, `ipv6Prefix` and `macAddr48`. The first two were
+  answered 204, and a malformed `macAddr48` could return the binding of another UE.
+- **A bsfd lookup no longer reads every binding** (#3011). Discovery of PDU session, UE and MBS session
+  bindings and the check for an existing one use an index.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
@@ -486,6 +747,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   and three variants run an nwdaf image built with a patch of `reverts/`, which must break its check.
   `docker/rust/certs/nf-identities.txt` has two new rows, `agent-a` and `agent-b`. Not yet run on a
   cluster.
+- **`k8s/demo-check.sh verify-<component>`** runs `deploy/eks/overlays/verify-<component>/`: checks of one
+  component of the base core, with no demo mode and no `demo:` block. CI renders these overlays and runs
+  their self-tests.
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
   of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
   on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU

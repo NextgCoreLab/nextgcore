@@ -22,6 +22,10 @@
 #   gates         measured-budget: `mode: bogus` fails nr-she-eas, eesd, smfd and
 #                 nr-ue at startup (UnknownMode), and `nr-cli ... demo
 #                 d443a-edge-budget set mode=bogus` is refused and audited.
+#   callers       measured-budget: eesd's checks of its consumers (callers.py). Two
+#                 consumers of the arm's own register an EAS and an EEC, listed in
+#                 ees.eas_policy and ees.eec_policy for the run, and each asks for
+#                 what is its own and for what is not. Before the UE is up.
 #   off           off (default): no demo: block anywhere. eesd answers in eass
 #                 order, smfd still provisions N6 delay measurement (#1502, config
 #                 only) and adds no n6Delays; no EAS sidecar can start (they are
@@ -42,6 +46,9 @@
 #   bind-eth0             the UE's EEC bound to eth0, not the PDU session: the
 #                         EES still selects eas-local, but the job never reaches
 #                         dn, so Act 1 fails.
+# The cascade run (measured-budget, nextgsim#474; cascade.sh, verdict from
+# cascade.py): cascade, and its revert arms cascade-tau0, cascade-small-sha,
+# cascade-large-sha, cascade-static-eas and cascade-no-deadline-gate.
 #
 # The delay (meta.txt's delay=, from the sidecar's $D/netem): `relay`, the
 # overlay's default, or `netem` (D443_NETEM=required and patches/gnb-netem.yaml,
@@ -81,11 +88,19 @@ d443a_main() {
     oauth2:measured-budget|restart-flip:measured-budget) ;;
     no-qos-mon:measured-budget|wrong-callback-token:measured-budget) ;;
     no-upf-qos:measured-budget|bind-eth0:measured-budget) ;;
+    cascade:measured-budget|cascade-tau0:measured-budget|cascade-small-sha:measured-budget) ;;
+    cascade-large-sha:measured-budget|cascade-static-eas:measured-budget) ;;
+    cascade-no-deadline-gate:measured-budget) ;;
+    callers:measured-budget) ;;
     static:static|off:off) ;;
     *) echo "[scenario] FAIL: arm ${ARM} does not run in mode ${DEMO_MODE}"; return 1 ;;
   esac
   # Which acts the arm runs, and whether eesd gets QOS_MON reports at all.
   local REPORTS=true ACT2=true ACT3=true LOAD=true
+  # The routes of each EAS's relay, and flags every EAS gets (cascade.sh's).
+  local EAS_ROUTES=2 EAS_ARGS=""
+  # shellcheck source=/dev/null
+  [[ "${ARM}" != cascade* ]] || source "${HERE}/cascade.sh"
   case "${ARM}" in
     no-qos-mon|wrong-callback-token|no-upf-qos) REPORTS=false; LOAD=false ;;
     no-kpi-patch) ACT2=false; ACT3=false ;;
@@ -159,11 +174,11 @@ d443a_main() {
   eas_away() {  # add|del: eas-local 16 ms further away (its emulated distance 4 -> 20 ms)
     local d=4 out
     [[ "$1" == add ]] && d=20
-    if [[ "${DELAY}" == relay ]]; then   # half of it each way, on both its routes
+    if [[ "${DELAY}" == relay ]]; then   # half of it each way, on all its routes
       out="$("${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local \
         nr-delay-relay ctl --control 127.0.0.1:9479 set 'eas-local-*' "delay_ms=$((d / 2))" 2>&1)" || return 1
       printf '%s\n' "${out}" >>"${S}/relay-ctl.txt"
-      [[ "$(grep -c '^ok ' <<<"${out}")" == 2 ]]
+      [[ "$(grep -c '^ok ' <<<"${out}")" == "${EAS_ROUTES}" ]]
       return
     fi
     "${K[@]}" exec deploy/upf -c she-eas -- nsenter --net=/var/run/netns/eas-local tc qdisc change dev eth0 root netem delay "${d}ms"
@@ -184,6 +199,58 @@ d443a_main() {
     else
       "${K[@]}" exec deploy/gnb -c netem -- tc qdisc del dev eth0 root
     fi
+  }
+  act2_delay() {  # on|off: Act 2's delay on eas-local, and until it is measured (or not)
+    if [[ "$1" == on ]]; then
+      eas_away add || bad "Act 2's delay on eas-local"
+      if [[ "${n6_rx}" == true ]]; then
+        wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -ge 8 ]" \
+          || bad "smf_n6_delay_ms for eas-local did not reach 8 ms within 60 s"
+      else
+        sleep 8   # nothing measures N6 here: the act runs on what eesd has
+      fi
+      if [[ "${REPORTS}" == true ]]; then more_reports 2; else sleep 4; fi
+      return
+    fi
+    eas_away del || bad "Act 2's delay off eas-local"
+    if [[ "${n6_rx}" == true ]]; then
+      wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -lt 8 ]" \
+        || bad "eas-local's N6 delay did not come back under 8 ms"
+    fi
+  }
+  act3_delay() {  # on|off: Act 3's delay on N3, and until eesd's reports show it
+    if [[ "$1" == on ]]; then
+      if [[ "${DELAY}" == relay ]]; then
+        echo "n3_delay=relay" >>"${S}/meta.txt"
+        wait_for 30 has_in gnb n3-relay 'relay route name=n3-ul ' || bad "the gnb pod's N3 relay is not up"
+      fi
+      gnb_away add || bad "Act 3's delay on N3"
+      if [[ "${REPORTS}" == true ]]; then
+        wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -ge $(( ${rt0:-0} + 15 )) ]" \
+          || bad "QOS_MON rtDelays did not rise by 15 ms within 60 s"
+      else
+        sleep 8
+      fi
+      if [[ "${REPORTS}" == true ]]; then more_reports 1; fi
+      return
+    fi
+    gnb_away del || bad "Act 3's delay off N3"
+    if [[ "${REPORTS}" == true ]]; then
+      wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -lt $(( ${rt0:-0} + 10 )) ]" \
+        || bad "rtDelays did not come back"
+      more_reports 1
+    fi
+    record_n3_relay
+  }
+  upf_rolled() {  # after a change to the upf pod: the new one alone and ready, smfd associated afresh
+    "${K[@]}" rollout status deploy/upf --timeout=300s >/dev/null || bad "upf rollout"
+    # Until the old pod is gone, `exec deploy/upf` may pick it.
+    wait_for 180 sh -c "[ \"\$(kubectl -n ${NAMESPACE} --request-timeout=60s get pods -l app.kubernetes.io/name=upf --no-headers 2>/dev/null | wc -l)\" -eq 1 ]" \
+      || bad "the old upf pod did not go within 180 s"
+    wait_for 240 "${K[@]}" exec deploy/upf -c she-eas -- test -e /tmp/d443a/ready \
+      || bad "the new she-eas sidecar never got ready"
+    "${K[@]}" rollout restart deploy/smf >/dev/null && "${K[@]}" rollout status deploy/smf --timeout=300s >/dev/null \
+      || bad "smf restart"
   }
   ees_config_edit() {  # python expression over `y` (ees.yaml's text) -> ees-config
     "${K[@]}" get configmap ees-config -o json >"${S}/ees-config.before.json" || return 1
@@ -227,6 +294,10 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   # shellcheck disable=SC2064  # expand now: the directory is this run's
   trap "rm -rf '${keys}'" EXIT
   python3 "${HERE}/cca.py" keygen "${keys}" "${D443A_EEC_ID}" >/dev/null || bad "CCA key generation"
+  if [[ "${ARM}" == callers ]]; then
+    # shellcheck disable=SC2046  # two IDs
+    python3 "${HERE}/cca.py" keygen "${keys}" $(python3 "${HERE}/callers.py" ids) >/dev/null || bad "the consumers' CCA keys"
+  fi
 
   # --- 1b. per-arm records: the delay, and the node modules, before anything else -
   # Under netem, which of sch_netem, sch_prio and cls_u32 each node had loaded BEFORE the
@@ -260,19 +331,19 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
       # UE re-attached (step 4).
       "${K[@]}" set env deploy/upf -c upf UPF_N6_DELAY_MEASUREMENT- UPF_QOS_FLOW_MONITORING- >/dev/null \
         || bad "upf env"
-      "${K[@]}" rollout status deploy/upf --timeout=300s >/dev/null || bad "upf rollout"
-      # Until the old pod is gone, `exec deploy/upf` may pick it.
-      wait_for 180 sh -c "[ \"\$(kubectl -n ${NAMESPACE} --request-timeout=60s get pods -l app.kubernetes.io/name=upf --no-headers 2>/dev/null | wc -l)\" -eq 1 ]" \
-        || bad "the old upf pod did not go within 180 s"
-      wait_for 240 "${K[@]}" exec deploy/upf -c she-eas -- test -e /tmp/d443a/ready \
-        || bad "the new she-eas sidecar never got ready"
-      "${K[@]}" rollout restart deploy/smf >/dev/null && "${K[@]}" rollout status deploy/smf --timeout=300s >/dev/null \
-        || bad "smf restart"
+      upf_rolled
       ue_cycle
       ;;
     bind-eth0)
       # The EEC bound to the pod network, not the PDU session (the UE restarts).
       "${K[@]}" set env deploy/ue -c d443a-eec-config EEC_DEVICE=eth0 >/dev/null || bad "ue EEC_DEVICE"
+      ;;
+    cascade*) d443a_cascade_setup || return 1 ;;
+    callers)
+      # Before eesd starts (step 2): both lists are read at start-up only.
+      "${K[@]}" get configmap ees-config -o json | python3 "${HERE}/callers.py" config | "${K[@]}" apply -f - >/dev/null \
+        || bad "ees-config for the consumers"
+      "${K[@]}" scale deploy/ees-callers --replicas=1 >/dev/null || bad "scale ees-callers"
       ;;
     no-qos-mon|wrong-callback-token)
       ees_config_edit 're.sub(r"(?m)^[ \t]*smf_uri:.*\n", "", y)' no-smf-uri || bad "ees-config without smf_uri"
@@ -349,10 +420,10 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   # --- 3. the EAS sidecars ----------------------------------------------------------
   local local_args="--load 5"
   [[ "${ARM}" == no-kpi-patch ]] && local_args="--load 5 --no-kpi-patch"
-  printf 'eas-local: %s\neas-regional:\neas-cloud:\n' "${local_args}" \
+  printf 'eas-local: %s\neas-regional:%s\neas-cloud:%s\n' "${local_args}${EAS_ARGS}" "${EAS_ARGS}" "${EAS_ARGS}" \
     | "${K[@]}" exec -i deploy/upf -c she-eas -- sh -c 'cat >/tmp/d443a/start.tmp && mv /tmp/d443a/start.tmp /tmp/d443a/start' \
     || bad "EAS start"
-  say "EASes started (eas-local: ${local_args})"
+  say "EASes started (eas-local: ${local_args}${EAS_ARGS})"
   # Each EAS's own public JWK, from its own directory, then all trusted at the NRF
   # (the EASes retry their token requests until it trusts them).
   local id i=0 e
@@ -408,6 +479,10 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   fi
   wait_for 240 has_in upf she-eas '\[demo:d443a-edge-budget\] EAS-REG eas=[a-z-]+ registrationId=' 3 \
     || bad "the three EASes did not register at eesd within 240 s"
+  if [[ "${ARM}" == callers ]]; then
+    d443a_callers
+    return $(( FAILS > 0 ))
+  fi
   case "${ARM}" in
     no-qos-mon|wrong-callback-token)
       wait_for 60 has_in ees ees 'no ees.edge_budget.smf_uri: no QOS_MON subscription' \
@@ -496,22 +571,20 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
   echo "rt_baseline=${rt0:-none}" >>"${S}/meta.txt"
   snapshot warm
 
+  local n6_rx
+  if [[ "${ARM}" == no-upf-qos ]]; then n6_rx=false; else n6_rx=true; fi
+  if [[ "${ARM}" == cascade* ]]; then
+    d443a_cascade_acts
+    return $(( FAILS > 0 ))
+  fi
+
   # --- 6. Act 1: the baseline selection ------------------------------------------------
   jobs_act 20
   snapshot act1
 
-  local n6_rx
-  if [[ "${ARM}" == no-upf-qos ]]; then n6_rx=false; else n6_rx=true; fi
   if [[ "${ACT2}" == true ]]; then
     # --- 7. Act 2: eas-local moves away (+16 ms on its N6 round trip) ----------------
-    eas_away add || bad "Act 2's delay on eas-local"
-    if [[ "${n6_rx}" == true ]]; then
-      wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -ge 8 ]" \
-        || bad "smf_n6_delay_ms for eas-local did not reach 8 ms within 60 s"
-    else
-      sleep 8   # nothing measures N6 here: the act runs on what eesd has
-    fi
-    if [[ "${REPORTS}" == true ]]; then more_reports 2; else sleep 4; fi
+    act2_delay on
     jobs_act 3
     snapshot act2
     if [[ "${ARM}" == restart-flip ]]; then
@@ -529,35 +602,14 @@ print(json.dumps(d))' "${S}/ees-config.before.json" "$1" | "${K[@]}" apply -f - 
       jobs_act 3
       snapshot flip
     fi
-    eas_away del || bad "Act 2's delay off eas-local"
-    if [[ "${n6_rx}" == true ]]; then
-      wait_for 60 bash -c "$(declare -f n6_avg scrape); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(n6_avg 10.60.0.11); [ -n \"\$v\" ] && [ \"\$v\" -lt 8 ]" \
-        || bad "eas-local's N6 delay did not come back under 8 ms"
-    fi
+    act2_delay off
   fi
   if [[ "${ACT3}" == true ]]; then
     # --- 8. Act 3: the UE's own path is slow (+20 ms on the N3 round trip) ----------
-    if [[ "${DELAY}" == relay ]]; then
-      echo "n3_delay=relay" >>"${S}/meta.txt"
-      wait_for 30 has_in gnb n3-relay 'relay route name=n3-ul ' || bad "the gnb pod's N3 relay is not up"
-    fi
-    gnb_away add || bad "Act 3's delay on N3"
-    if [[ "${REPORTS}" == true ]]; then
-      wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -ge $(( ${rt0:-0} + 15 )) ]" \
-        || bad "QOS_MON rtDelays did not rise by 15 ms within 60 s"
-    else
-      sleep 8
-    fi
-    if [[ "${REPORTS}" == true ]]; then more_reports 1; fi
+    act3_delay on
     jobs_act 2
     snapshot act3
-    gnb_away del || bad "Act 3's delay off N3"
-    if [[ "${REPORTS}" == true ]]; then
-      wait_for 60 bash -c "$(declare -f last_rt logs_of); K=(kubectl -n ${NAMESPACE} --request-timeout=60s); v=\$(last_rt); [ -n \"\$v\" ] && [ \"\$v\" -lt $(( ${rt0:-0} + 10 )) ]" \
-        || bad "rtDelays did not come back"
-      more_reports 1
-    fi
-    record_n3_relay
+    act3_delay off
   fi
 
   if [[ "${LOAD}" == true ]]; then
@@ -591,6 +643,18 @@ d443a_gate() {   # S g name case output
   printf '%s\n' "$5" >"$1/gates-out/$3-$4.txt"
   printf '%s %s: %s\n' "$3" "$4" \
     "$(grep -E 'unknown mode|rc=|demo=|mode=|Error' <<<"$5" | tr '\n' ' ' | head -c 1200)" >>"$2"
+}
+
+d443a_callers() {
+  local K=(kubectl -n "${NAMESPACE}" --request-timeout=120s) S="${OUT}/scenario" id
+  "${K[@]}" rollout status deploy/ees-callers --timeout=180s >/dev/null || bad "ees-callers rollout"
+  for id in $(python3 "${HERE}/callers.py" ids); do
+    wait_for 180 "${K[@]}" exec deploy/nrf -c nrf -- test -s "/etc/nextgcore/cca-trusted/${id}.jwk" \
+      || bad "the NRF does not see the JWK of ${id} within 180 s"
+  done
+  python3 "${HERE}/callers.py" run "${NAMESPACE}" "${keys}" "${S}" || bad "callers.py"
+  snapshot callers
+  "${K[@]}" scale deploy/ees-callers --replicas=0 >/dev/null || bad "scale ees-callers back"
 }
 
 d443a_off() {

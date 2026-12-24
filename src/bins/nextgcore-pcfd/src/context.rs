@@ -613,6 +613,22 @@ pub struct PcfSess {
     /// ([`crate::rule_status`]). `#[serde(default)]` for older snapshots.
     #[serde(default)]
     pub rule_status: crate::rule_status::RuleStatus,
+    /// #2854: what the SMF has yet to confirm removing. `#[serde(default)]` for older
+    /// snapshots.
+    #[serde(default)]
+    pub sm_removals: crate::sm_notify::SmRemovals,
+    /// #2845: what the AFs have yet to be told of their rules. `#[serde(default)]` for
+    /// older snapshots.
+    #[serde(default)]
+    pub af_outcomes: crate::af_events::AfOutcomes,
+    /// #2854: held by the UpdateNotify in flight ([`crate::sm_notify`]). Every copy of
+    /// the session shares it.
+    #[serde(skip)]
+    pub sm_notify_order: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// #2854: a task is repeating the notify until the SMF takes the removals. Every
+    /// copy of the session shares it.
+    #[serde(skip)]
+    pub sm_removal_retry: std::sync::Arc<crate::sm_notify::RemovalRetry>,
     /// #2221: the `policyCtrlReqTriggers` of the create answer. A decision that
     /// carries the list replaces the SMF's (TS 29.512 §4.2.6.2.1), so adding
     /// QOS_MONITORING has to restate these.
@@ -776,6 +792,10 @@ impl PcfSess {
             af_qos_mon: Vec::new(),
             qos_mon_provisioned: false,
             rule_status: Default::default(),
+            sm_removals: Default::default(),
+            af_outcomes: Default::default(),
+            sm_notify_order: Default::default(),
+            sm_removal_retry: Default::default(),
             policy_triggers: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,
@@ -1339,6 +1359,11 @@ pub struct PcfApp {
     /// its QoS monitoring policy is referenced from.
     #[serde(default)]
     pub pcc_rule_ids: Vec<String>,
+    /// #2842: the service information in force (TS 29.514 `AppSessionContextReqData`
+    /// less `evSubsc`), which a PATCH is merged into ([`crate::af_service_info`]).
+    /// `None` when restored from a snapshot written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_info: Option<serde_json::Value>,
 }
 
 impl PcfApp {
@@ -1355,6 +1380,7 @@ impl PcfApp {
             events_subsc: None,
             pa_features: 0,
             pcc_rule_ids: Vec::new(),
+            service_info: None,
         }
     }
 
@@ -1530,6 +1556,25 @@ impl PcEventSubscription {
 
 /// PCF Context - main context structure for PCF
 /// Port of pcf_context_t from context.h
+///
+/// # Lock order
+///
+/// Whoever holds more than one of the locks below took them in this order:
+///
+/// 1. `ue_am_list`, `supi_am_hash`, `association_id_hash`
+/// 2. `sess_list`, `sm_policy_id_hash`, `ipv4addr_hash`, `ipv6prefix_hash`,
+///    `ue_sm_list`, `supi_sm_hash`
+/// 3. `app_list`, `app_session_id_hash`
+/// 4. `event_sub_list`, `event_sub_id_hash`
+///
+/// So `sess_list` before `app_list` ([`Self::app_sess_modify`], `app_add`,
+/// `app_remove_with`); a removed SM policy's app sessions go after its own locks are
+/// released. `persist` is called with none held: it takes the state file's lock, then
+/// reads one list at a time.
+///
+/// They are held for in-memory work only, never across an `.await`: their guards are
+/// not `Send`, so a spawned task that did would not compile. `PcfSess::sm_notify_order`
+/// is held across one, and is taken with none of these held.
 pub struct PcfContext {
     /// UE AM list (by pool ID)
     ue_am_list: RwLock<HashMap<u64, PcfUeAm>>,
@@ -2428,22 +2473,23 @@ impl PcfContext {
         ue_am_list.get(&id).cloned()
     }
 
+    /// Replace the whole stored association: only for one no other task can reach
+    /// yet, a change made since `ue_am` was read is undone. Else
+    /// [`ue_am_modify`](Self::ue_am_modify) (#2847).
     pub fn ue_am_update(&self, ue_am: &PcfUeAm) -> bool {
-        let updated = {
-            let mut ue_am_list = write_through_poison(&self.ue_am_list);
-            match ue_am_list.get_mut(&ue_am.id) {
-                Some(existing) => {
-                    *existing = ue_am.clone();
-                    true
-                }
-                None => false,
-            }
-        };
-        // Guard dropped by the match arm ending -- see ue_am_add.
-        if updated {
+        self.ue_am_modify(ue_am.id, |stored| *stored = ue_am.clone())
+            .is_some()
+    }
+
+    /// Change one stored AM policy association in place, and persist (#2847; as
+    /// [`sess_modify`](Self::sess_modify)). `None` when there is none.
+    pub fn ue_am_modify<T>(&self, id: u64, f: impl FnOnce(&mut PcfUeAm) -> T) -> Option<T> {
+        let out = write_through_poison(&self.ue_am_list).get_mut(&id).map(f);
+        // Guard dropped with the statement above -- see ue_am_add.
+        if out.is_some() {
             self.persist();
         }
-        updated
+        out
     }
 
     // UE SM management
@@ -2912,6 +2958,8 @@ impl PcfContext {
 
             // The ONLY `None` this function may return: the session was not there.
             let sess = sess_list.remove(&id)?;
+            // #2854: a repeat of its removals ends now, not at the end of its pause.
+            sess.sm_removal_retry.session_ended();
             // nextgsim#465: a released session's override cap goes with it.
             #[cfg(feature = "ambr-override")]
             crate::ambr_override::forget(&sess.sm_policy_id);
@@ -2995,6 +3043,21 @@ impl PcfContext {
         found
     }
 
+    /// Of the BSF binding ids in `asked`, those no session holds (#3009).
+    pub fn bsf_bindings_not_held(&self, asked: &[String]) -> Vec<String> {
+        let mut left: std::collections::HashSet<&str> = asked.iter().map(String::as_str).collect();
+        for sess in read_through_poison(&self.sess_list).values() {
+            if let Some(id) = &sess.binding.id {
+                left.remove(id.as_str());
+            }
+        }
+        asked
+            .iter()
+            .filter(|id| left.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+
     pub fn sess_find_by_id(&self, id: u64) -> Option<PcfSess> {
         let sess_list = read_through_poison(&self.sess_list);
         sess_list.get(&id).cloned()
@@ -3071,17 +3134,47 @@ impl PcfContext {
     ///
     /// #1453: for a read-modify-write that must not interleave with another writer
     /// of the same field, which a `sess_find_by_id` + [`sess_update`](Self::sess_update)
-    /// pair can (each copies the whole session). `f` must not change the indexed
-    /// members (`ipv4addr`, `ipv6prefix`, `sm_policy_id`): it bypasses their hashes.
+    /// pair can (each copies the whole session). A changed UE address is indexed
+    /// anew (#2847); `f` must not change `sm_policy_id`, whose hash it bypasses.
+    /// `f` runs under the session-list lock, so it must not use the context.
     pub fn sess_modify<T>(&self, id: u64, f: impl FnOnce(&mut PcfSess) -> T) -> Option<T> {
         let out = {
             let mut sess_list = write_through_poison(&self.sess_list);
-            sess_list.get_mut(&id).map(f)
+            sess_list.get_mut(&id).map(|sess| {
+                let (v4, v6) = (sess.ipv4addr, sess.ipv6prefix_string.clone());
+                let out = f(sess);
+                self.reindex_address(v4, v6.as_deref(), sess);
+                out
+            })
         };
         if out.is_some() {
             self.persist();
         }
         out
+    }
+
+    /// The address hashes brought in line with `sess`, which had `v4` and `v6`
+    /// before. The caller holds the session-list write lock (canonical order:
+    /// `sess_list`, `ipv4addr_hash`, `ipv6prefix_hash`).
+    fn reindex_address(&self, v4: u32, v6: Option<&str>, sess: &PcfSess) {
+        if v4 != sess.ipv4addr {
+            let mut hash = write_through_poison(&self.ipv4addr_hash);
+            if v4 != 0 {
+                hash.remove(&v4);
+            }
+            if sess.ipv4addr != 0 {
+                hash.insert(sess.ipv4addr, sess.id);
+            }
+        }
+        if v6 != sess.ipv6prefix_string.as_deref() {
+            let mut hash = write_through_poison(&self.ipv6prefix_hash);
+            if let Some(old) = v6 {
+                hash.remove(old);
+            }
+            if let Some(new) = &sess.ipv6prefix_string {
+                hash.insert(new.clone(), sess.id);
+            }
+        }
     }
 
     /// #1877 (R27 on #1976): store a BSF binding on session `id`, only if it still
@@ -3112,6 +3205,9 @@ impl PcfContext {
         stored
     }
 
+    /// Replace the whole stored session: only for one no other task can reach yet,
+    /// a change made since `sess` was read is undone. Else
+    /// [`sess_modify`](Self::sess_modify) (#2847).
     pub fn sess_update(&self, sess: &PcfSess) -> bool {
         let updated = self.sess_update_locked(sess);
         // Guards dropped inside the helper -- see sess_remove.
@@ -3127,27 +3223,12 @@ impl PcfContext {
     fn sess_update_locked(&self, sess: &PcfSess) -> bool {
         {
             let mut sess_list = write_through_poison(&self.sess_list);
-            let mut ipv4addr_hash = write_through_poison(&self.ipv4addr_hash);
-            let mut ipv6prefix_hash = write_through_poison(&self.ipv6prefix_hash);
             if let Some(existing) = sess_list.get_mut(&sess.id) {
-                // Update IPv4 hash if changed
-                if existing.ipv4addr != sess.ipv4addr {
-                    if existing.ipv4addr != 0 {
-                        ipv4addr_hash.remove(&existing.ipv4addr);
-                    }
-                    if sess.ipv4addr != 0 {
-                        ipv4addr_hash.insert(sess.ipv4addr, sess.id);
-                    }
-                }
-                // Update IPv6 hash if changed
-                if existing.ipv6prefix_string != sess.ipv6prefix_string {
-                    if let Some(ref old_prefix) = existing.ipv6prefix_string {
-                        ipv6prefix_hash.remove(old_prefix);
-                    }
-                    if let Some(ref new_prefix) = sess.ipv6prefix_string {
-                        ipv6prefix_hash.insert(new_prefix.clone(), sess.id);
-                    }
-                }
+                self.reindex_address(
+                    existing.ipv4addr,
+                    existing.ipv6prefix_string.as_deref(),
+                    sess,
+                );
                 *existing = sess.clone();
                 return true;
             }
@@ -3203,24 +3284,56 @@ impl PcfContext {
     }
 
     pub fn app_remove(&self, id: u64) -> Option<PcfApp> {
+        self.app_remove_with(id, |_, _| ()).map(|(app, _)| app)
+    }
+
+    /// Remove an app session, with `f` applied to it and to its PDU session under
+    /// the same locks (#2847): what it installed goes with it, so that no other
+    /// request of the AF can install more in between. The second value is what `f`
+    /// returned; `None` when the PDU session is gone.
+    pub fn app_remove_with<T>(
+        &self,
+        id: u64,
+        f: impl FnOnce(&PcfApp, &mut PcfSess) -> T,
+    ) -> Option<(PcfApp, Option<T>)> {
         // Canonical lock order: sess_list before app_list (see app_add).
         // Poison-tolerant (#338): see `write_through_poison`.
         let mut sess_list = write_through_poison(&self.sess_list);
         let mut app_list = write_through_poison(&self.app_list);
         let mut app_session_id_hash = write_through_poison(&self.app_session_id_hash);
 
-        if let Some(app) = app_list.remove(&id) {
-            app_session_id_hash.remove(&app.app_session_id);
-            // Remove app ID from session
-            if let Some(sess) = sess_list.get_mut(&app.sess_id) {
-                sess.app_ids.retain(|&aid| aid != id);
-            }
-            log::debug!("PCF app removed (id={id})");
-            drop((sess_list, app_list, app_session_id_hash));
-            self.persist();
-            return Some(app);
-        }
-        None
+        let app = app_list.remove(&id)?;
+        app_session_id_hash.remove(&app.app_session_id);
+        let out = sess_list.get_mut(&app.sess_id).map(|sess| {
+            let out = f(&app, sess);
+            sess.app_ids.retain(|&aid| aid != id);
+            out
+        });
+        log::debug!("PCF app removed (id={id})");
+        drop((sess_list, app_list, app_session_id_hash));
+        self.persist();
+        Some((app, out))
+    }
+
+    /// Change an app session and the PDU session it is bound to in one step
+    /// (#2847), and persist. `None` when either is gone. `f` runs under both list
+    /// locks, so it must not use the context, nor change what
+    /// [`sess_modify`](Self::sess_modify) says it must not, nor an address.
+    pub fn app_sess_modify<T>(
+        &self,
+        app_id: u64,
+        f: impl FnOnce(&mut PcfApp, &mut PcfSess) -> T,
+    ) -> Option<T> {
+        let out = {
+            // Canonical lock order: sess_list before app_list (see app_add).
+            let mut sess_list = write_through_poison(&self.sess_list);
+            let mut app_list = write_through_poison(&self.app_list);
+            let app = app_list.get_mut(&app_id)?;
+            let sess = sess_list.get_mut(&app.sess_id)?;
+            f(app, sess)
+        };
+        self.persist();
+        Some(out)
     }
 
     /// Remove a session's apps and return them. The `app_session_id_hash`
@@ -3270,21 +3383,21 @@ impl PcfContext {
             .and_then(|&id| app_list.get(&id).cloned())
     }
 
+    /// Replace the whole stored app session; as [`sess_update`](Self::sess_update),
+    /// else [`app_modify`](Self::app_modify) (#2847).
     pub fn app_update(&self, app: &PcfApp) -> bool {
-        let updated = {
-            let mut app_list = write_through_poison(&self.app_list);
-            match app_list.get_mut(&app.id) {
-                Some(existing) => {
-                    *existing = app.clone();
-                    true
-                }
-                None => false,
-            }
-        };
-        if updated {
+        self.app_modify(app.id, |stored| *stored = app.clone())
+            .is_some()
+    }
+
+    /// Change one stored app session in place, and persist (#2847; as
+    /// [`sess_modify`](Self::sess_modify)). `None` when there is no such app session.
+    pub fn app_modify<T>(&self, id: u64, f: impl FnOnce(&mut PcfApp) -> T) -> Option<T> {
+        let out = write_through_poison(&self.app_list).get_mut(&id).map(f);
+        if out.is_some() {
             self.persist();
         }
-        updated
+        out
     }
 
     /// NFProfile `load` gauge reported to the NRF (TS 29.510 §5.2.2.3.2).

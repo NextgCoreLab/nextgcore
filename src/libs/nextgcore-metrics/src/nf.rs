@@ -57,6 +57,20 @@ pub const DEFAULT_NF_METRICS_PORT: u16 = 9090;
 /// into `service="other",operation="other"`.
 pub const MAX_SBI_SERIES: usize = 1024;
 
+static READY: AtomicBool = AtomicBool::new(true);
+
+/// Whether `GET /ready` answers 200 or 503, at the metrics endpoint and at the SBI
+/// listener. An NF that waits for something it cannot serve without is alive but not
+/// ready (#2964). An NF that never calls this is ready.
+pub fn set_ready(ready: bool) {
+    READY.store(ready, Ordering::SeqCst);
+}
+
+/// See [`set_ready`].
+pub fn is_ready() -> bool {
+    READY.load(Ordering::SeqCst)
+}
+
 /// Upper bounds of `nextgcore_sbi_request_duration_seconds` (seconds).
 pub const SBI_DURATION_BUCKETS: [f64; 12] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
@@ -758,8 +772,79 @@ pub fn sbi_refusals(service: &str, reason: SbiRefusal) -> u64 {
         .map_or(0, |(_, n)| *n)
 }
 
-/// Render the SBI request families.
+/// Why an SBI listener refused a connection (#2911).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SbiConnectionRefusal {
+    /// The listener holds as many connections as it may.
+    Total,
+    /// The peer's address holds as many as one address may.
+    Peer,
+    /// The listeners of the process hold as many as its file descriptors allow.
+    Descriptors,
+}
+
+impl SbiConnectionRefusal {
+    const ALL: [Self; 3] = [Self::Total, Self::Peer, Self::Descriptors];
+
+    /// The `reason` label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Peer => "peer",
+            Self::Descriptors => "descriptors",
+        }
+    }
+}
+
+static SBI_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static SBI_CONNECTIONS_REFUSED: [AtomicU64; 3] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// An SBI listener took a connection.
+pub fn sbi_connection_opened() {
+    SBI_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A connection counted by [`sbi_connection_opened`] ended.
+pub fn sbi_connection_closed() {
+    SBI_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// The connections the SBI listeners of this process hold.
+pub fn sbi_connections() -> u64 {
+    SBI_CONNECTIONS.load(Ordering::Relaxed)
+}
+
+/// Count one connection an SBI listener refused.
+pub fn record_sbi_connection_refusal(reason: SbiConnectionRefusal) {
+    SBI_CONNECTIONS_REFUSED[reason as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `nextgcore_sbi_connections_refused_total` count for `reason`.
+pub fn sbi_connection_refusals(reason: SbiConnectionRefusal) -> u64 {
+    SBI_CONNECTIONS_REFUSED[reason as usize].load(Ordering::Relaxed)
+}
+
+/// Render the SBI connection and request families.
 pub fn render_sbi(out: &mut String) {
+    write_header(
+        out,
+        "nextgcore_sbi_connections",
+        "gauge",
+        "Connections this NF's SBI listeners hold",
+    );
+    let _ = writeln!(out, "nextgcore_sbi_connections {}", sbi_connections());
+    write_header(
+        out,
+        "nextgcore_sbi_connections_refused_total",
+        "counter",
+        "Connections this NF's SBI listeners refused, by reason: total, peer or descriptors",
+    );
+    for reason in SbiConnectionRefusal::ALL {
+        let l = labels(&[("reason", reason.label())]);
+        let v = sbi_connection_refusals(reason);
+        let _ = writeln!(out, "nextgcore_sbi_connections_refused_total{l} {v}");
+    }
     let reg = sbi_registry();
     let mut rows: Vec<(SeriesKey, u64)> = reg
         .requests

@@ -391,11 +391,6 @@ async fn a_client_is_served_after_chunks_of_every_length() {
         let init = [1, 0, 0, 20, 0, 0, 0, 9, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1];
         peer.send_to(&sealed(0, &init), addr).await.expect("send");
         assert!(server.recv(wait).await.expect("serving"));
-        // The answer to an INIT leaves with the server's next timeout.
-        server
-            .recv(Duration::from_millis(1))
-            .await
-            .expect("serving");
         let (n, _) = timeout(wait, peer.recv_from(&mut buf))
             .await
             .expect("an answer")

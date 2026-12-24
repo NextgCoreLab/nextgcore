@@ -74,6 +74,12 @@ fn check_token(authorization: &str, plmns: &[PlmnId]) -> Result<(), ForeignNetwo
     let value = authorization.trim();
     let (scheme, token) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
     if !scheme.eq_ignore_ascii_case("bearer") {
+        // Field lines of one name arrive joined by a comma: a bearer token after
+        // the first value is not read here, so it does not pass.
+        let bearer = |v: &str| v.trim().to_ascii_lowercase().starts_with("bearer");
+        if value.split(',').skip(1).any(bearer) {
+            return Err(ForeignNetwork::TokenUnreadable);
+        }
         return Ok(());
     }
     let mut parts = token.trim().split('.');
@@ -103,8 +109,11 @@ fn check_token(authorization: &str, plmns: &[PlmnId]) -> Result<(), ForeignNetwo
 
 /// Whether a `3gpp-Sbi-Originating-Network-Id` value names one of `plmns`:
 /// `3DIGIT "-" 2*3DIGIT [ "-" 11HEXDIG ] [ ";" OWS srcinfo ]`. One with a NID
-/// names an SNPN, which is none of them.
+/// names an SNPN, which is none of them, and so does a list of values.
 fn names_one_of(value: &str, plmns: &[PlmnId]) -> bool {
+    if value.contains(',') {
+        return false;
+    }
     let network = value.split_once(';').map_or(value, |(id, _)| id).trim();
     network
         .split_once('-')
@@ -207,6 +216,7 @@ mod tests {
             ),
             (bearer(r#"{"sub":"x"}"#), Ok(())),
             ("Basic abc".to_string(), Ok(())),
+            ("Basic abc, Bearer a.b.c".to_string(), Err(TokenUnreadable)),
             (
                 bearer(r#"{"consumerPlmnId":{"mcc":"002","mnc":"02"}}"#),
                 Err(TokenPlmn),
@@ -259,6 +269,7 @@ mod tests {
             "001-001",
             "001-01-00007ed9d5a",
             "001-01, 002-02",
+            "001-01; src: SEPP-sepp.a.example, 002-02",
             "00101",
             "",
             "; src: SEPP-sepp.a.example",

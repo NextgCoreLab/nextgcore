@@ -274,84 +274,6 @@ impl From<&SecNegotiateRspData> for SecurityCapabilityResponseJson {
     }
 }
 
-// ============================================================================
-// N32f TLS-mode envelope (TS 29.573 section 5.3.2: with TLS security the
-// message is forwarded as-is over the TLS-protected N32-f connection; this
-// envelope only frames it for the /n32f-process endpoint).
-// PRINS-mode protection lives in prins.rs (JWE/JWS per section 6.3).
-// ============================================================================
-
-/// N32f pass-through message envelope (TLS security mode)
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct N32fMessage {
-    /// Original request line
-    pub request_line: N32fRequestLine,
-    /// Original headers
-    pub header: Vec<N32fHeader>,
-    /// Original payload, base64url-encoded
-    pub payload: Option<String>,
-}
-
-/// Request line in N32f message
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct N32fRequestLine {
-    pub method: String,
-    pub url: String,
-    pub protocol: String,
-}
-
-/// Header in N32f message
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct N32fHeader {
-    pub name: String,
-    pub value: String,
-}
-
-/// Build N32f message using TLS mode (pass-through, whole-message protection
-/// is provided by the TLS connection itself)
-pub fn build_n32f_tls_message(
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-) -> N32fMessage {
-    let request_line = N32fRequestLine {
-        method: method.to_string(),
-        url: url.to_string(),
-        protocol: "HTTP/2".to_string(),
-    };
-
-    let n32f_headers: Vec<N32fHeader> = headers
-        .iter()
-        .map(|(name, value)| N32fHeader {
-            name: name.clone(),
-            value: value.clone(),
-        })
-        .collect();
-
-    let payload = body.map(crate::jose::b64url_encode);
-
-    log::debug!(
-        "Built N32f TLS message: {} {} ({} headers, payload={})",
-        method,
-        url,
-        n32f_headers.len(),
-        payload.is_some()
-    );
-
-    N32fMessage {
-        request_line,
-        header: n32f_headers,
-        payload,
-    }
-}
-
-/// Parse an N32f TLS-mode message received from peer SEPP
-pub fn parse_n32f_message(json_bytes: &[u8]) -> Result<N32fMessage, String> {
-    serde_json::from_slice(json_bytes).map_err(|e| format!("Failed to parse N32f message: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,30 +445,6 @@ mod tests {
         assert_eq!(rsp_data.sender, "sepp.local.example.com");
         assert_eq!(rsp_data.selected_sec_capability, SecurityCapability::Tls);
         assert!(rsp_data.target_apiroot_supported);
-    }
-
-    #[test]
-    fn test_build_n32f_tls_message() {
-        let headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-            (":authority".to_string(), "sepp.peer.com".to_string()),
-        ];
-        let body = b"{\"key\":\"value\"}";
-        let msg = build_n32f_tls_message("POST", "/nudm-sdm/v1/supi", &headers, Some(body));
-
-        assert_eq!(msg.request_line.method, "POST");
-        assert_eq!(msg.request_line.url, "/nudm-sdm/v1/supi");
-        assert_eq!(msg.header.len(), 2);
-        assert!(msg.payload.is_some());
-    }
-
-    #[test]
-    fn test_parse_n32f_message() {
-        let json = r#"{"requestLine":{"method":"POST","url":"/test","protocol":"HTTP/2"},"header":[],"payload":null}"#;
-        let result = parse_n32f_message(json.as_bytes());
-        assert!(result.is_ok());
-        let msg = result.unwrap();
-        assert_eq!(msg.request_line.method, "POST");
     }
 
     #[test]

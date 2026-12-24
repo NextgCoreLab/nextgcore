@@ -58,9 +58,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_policy; // nef.af_policy: what each AF may monitor
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
+mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
 mod nnef_ueid;
+mod northbound_token; // #2637: an AF's presented token, verified when the listener requires none
 mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried until delivered
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
 #[cfg(feature = "demo-d445a-fl-t8")]
@@ -385,6 +388,38 @@ fn authenticated_client_id_with(
     Ok(identity)
 }
 
+/// The caller of a monitoring route: [`authenticated_client_id`], with a
+/// presented access token verified here when the listener does not require one
+/// (#2637, [`northbound_token`]). `Ok(None)` is a caller that presented nothing;
+/// `Err` is the answer for one whose credentials are refused.
+#[allow(clippy::result_large_err)] // answered at once, never propagated far
+async fn monitoring_caller(
+    operation: &str,
+    request: &SbiRequest,
+) -> Result<Option<String>, SbiResponse> {
+    let mut auth = northbound_auth();
+    if auth.oauth2 {
+        return authenticated_client_id(request, auth)
+            .map_err(|why| refuse_unidentified(operation, &why));
+    }
+    // Only what this process verified is carried over: `oauth2_subject` is the
+    // token's, checked just now, and the certificate's identity is kept so that a
+    // token naming another instance is refused as it is on an enforcing listener.
+    let mut verified = SbiRequest::get("/");
+    verified.peer_cert_nf_instance_id = request.peer_cert_nf_instance_id.clone();
+    verified.peer_cert_nf_types = request.peer_cert_nf_types.clone();
+    verified.oauth2_subject = northbound_token::presented_subject(operation, request).await?;
+    auth.oauth2 = verified.oauth2_subject.is_some();
+    authenticated_client_id(&verified, auth).map_err(|why| {
+        // The shared refusal names both subjects; nothing of the token is repeated.
+        let why = match verified.oauth2_subject {
+            Some(_) => "the client certificate and the access token name different NF instances",
+            None => why.as_str(),
+        };
+        refuse_unidentified(operation, why)
+    })
+}
+
 /// #2132: the 403 for a request whose credentials are no identity (see
 /// [`authenticated_client_id`]). Every route checks identity first, before
 /// any validation, southbound call or subscription lookup, so the refusal says
@@ -503,6 +538,10 @@ async fn main() -> Result<()> {
     // start-up rather than grant or withhold cell level by accident.
     let cell_location_afs = location_accuracy::cell_location_afs_from_root(&config_root)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // What each AF may monitor (TS 33.501 §12.4); a malformed list fails start-up.
+    let production = nextgcore_sbi::security::SbiProfile::resolve().is_production();
+    let af_policies = af_policy::AfPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -594,6 +633,10 @@ async fn main() -> Result<()> {
                 );
             }
             context.set_cell_location_afs(cell_location_afs.clone());
+            for warning in af_policies.startup_warnings(&cell_location_afs) {
+                log::warn!("{warning}");
+            }
+            context.set_af_policies(af_policies.clone());
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -603,6 +646,21 @@ async fn main() -> Result<()> {
                 );
             }
         };
+    }
+
+    // A restored subscription the policy does not cover ends now.
+    match apply_policy_to_restored(&config_root, &af_policies) {
+        None => log::warn!(
+            "{} is missing or empty: restored subscriptions are kept without a check against \
+             nef.{}",
+            args.config,
+            af_policy::AF_POLICY_KEY
+        ),
+        Some(0) => {}
+        Some(removed) => log::warn!(
+            "{removed} restored subscription(s) are not covered by nef.{} and were removed",
+            af_policy::AF_POLICY_KEY
+        ),
     }
 
     // #2323: a restored cell-level grant the allow-list no longer permits is
@@ -684,6 +742,7 @@ async fn main() -> Result<()> {
     let mtls = sbi_server_config.verify_client;
     let auth = NorthboundAuth { oauth2, mtls };
     let _ = NORTHBOUND_AUTH.set(auth);
+    northbound_token::install(&args.nrf_uri);
     if auth.is_enforced() {
         log::info!(
             "NEF northbound authentication: oauth2={oauth2}, mtls={mtls}; subscription ownership \
@@ -692,10 +751,10 @@ async fn main() -> Result<()> {
     } else {
         log::warn!(
             "NEF northbound authentication DISABLED (no nef.sbi.oauth2.require / \
-             NEXTGCORE_SBI_OAUTH2_REQUIRE, no --verify-client): any caller can create and delete \
-             monitoring subscriptions, and ownership falls back to the caller-supplied scsAsId \
-             path segment. Do not expose this listener to an untrusted or partner-facing network \
-             (TS 33.501 §12.1)."
+             NEXTGCORE_SBI_OAUTH2_REQUIRE, no --verify-client): any caller can create monitoring \
+             subscriptions. One made with an access token belongs to the token's subject (#2637); \
+             one made without falls back to the caller-supplied scsAsId path segment. Do not \
+             expose this listener to an untrusted or partner-facing network (TS 33.501 §12.1)."
         );
     }
 
@@ -1057,8 +1116,8 @@ async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse 
 async fn handle_nnef_event_exposure_delete(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     // #2132: identity first, so a caller whose credentials are no identity
     // cannot tell a 404 from a 403.
-    if let Err(why) = authenticated_client_id(request, northbound_auth()) {
-        return refuse_unidentified("Nnef_EventExposure unsubscribe", &why);
+    if let Err(refused) = monitoring_caller("Nnef_EventExposure unsubscribe", request).await {
+        return refused;
     }
     // Ownership is checked against the subscription's stored `scs_as_id`, which for
     // this API is the consumer's `notifId` -- so the delete resolves it from the
@@ -1200,9 +1259,9 @@ async fn handle_monitoring_subscription_create(
     // nothing (no 404 UE_NOT_FOUND) and causes no southbound call. Issue #110:
     // ownership is keyed to an identity this process verified, not to the
     // caller-supplied {scsAsId} path segment.
-    let owner_id = match authenticated_client_id(request, northbound_auth()) {
+    let owner_id = match monitoring_caller("monitoring subscription create", request).await {
         Ok(id) => id,
-        Err(why) => return refuse_unidentified("monitoring subscription create", &why),
+        Err(refused) => return refused,
     };
     let handoff = Arc::new(Mutex::new(CreateHandoff::Pending));
     let mut guard = CreateAbandonGuard {
@@ -1234,10 +1293,25 @@ async fn handle_monitoring_subscription_create_inner(
         Some(c) => c,
         None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
+    let mut data: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
+
+    // #2636, TS 29.122 §5.2.7: the features common to the AF and this NEF are
+    // what the 201 says, what is stored and what the notifications follow.
+    let features = match location_info::negotiated(&data) {
+        Ok(features) => features,
+        Err(why) => {
+            return send_bad_request(
+                &format!("supportedFeatures {why}"),
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+    };
+    if let Some(features) = features {
+        data["supportedFeatures"] = serde_json::json!(format!("{features:x}"));
+    }
 
     // Mandatory IEs per TS 29.122 Table 5.3.2.1.2-1.
     let notification_destination =
@@ -1318,6 +1392,30 @@ async fn handle_monitoring_subscription_create_inner(
         .map(|e| AfTarget::ExternalId(e.to_string()))
         .or_else(|| msisdn.map(|m| AfTarget::Msisdn(m.to_string())));
 
+    // TS 33.501 §12.4: what this AF may ask for, before the UDM or the AMF is asked
+    // anything. One answer for every reason; the log has which.
+    let policies = match nef_self().read() {
+        Ok(c) => c.af_policies(),
+        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    };
+    let asked = af_policy::Asked {
+        api,
+        scs_as_id,
+        monitoring_type: &monitoring_type,
+        body: &data,
+    };
+    if let Err(what) = policies.check(owner_id.as_deref(), &asked) {
+        log::info!(
+            "monitoring subscription create refused: {what} not covered by nef.{} for caller \
+             {owner_id:?}",
+            af_policy::AF_POLICY_KEY
+        );
+        return nextgcore_sbi::server::send_forbidden(
+            "The AF is not authorized for this monitoring request",
+            None,
+        );
+    }
+
     // Snapshot endpoint config out of the context so no lock is held across
     // the southbound await.
     let ctx = nef_self();
@@ -1350,7 +1448,10 @@ async fn handle_monitoring_subscription_create_inner(
     };
     // The subscription as granted: the accuracy applied is what the AF is told
     // (the 201 body) and what is stored, never the one it asked for.
-    let mut raw = body.clone();
+    let mut raw = match features {
+        Some(_) => data.to_string(),
+        None => body.clone(),
+    };
     if let Some(mapped) = grant.mapped_to {
         log::info!(
             "monitoring subscription for scsAsId={scs_as_id}: accuracy {} mapped to {mapped} for \
@@ -1536,9 +1637,9 @@ async fn handle_monitoring_subscription_delete(
     sub_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let caller_id = match authenticated_client_id(request, northbound_auth()) {
+    let caller_id = match monitoring_caller("monitoring subscription delete", request).await {
         Ok(id) => id,
-        Err(why) => return refuse_unidentified("monitoring subscription delete", &why),
+        Err(refused) => return refused,
     };
     let ctx = nef_self();
     let (sub, amf_uri, udm_uri) = match ctx.read() {
@@ -2522,6 +2623,49 @@ impl RefreshReport {
 /// (UNIX seconds).
 pub async fn refresh_live_subscriptions_at(now: u64) -> RefreshReport {
     refresh_live_subscriptions_with(Arc::new(move || now)).await
+}
+
+/// At start-up: [`remove_uncovered_subscriptions`], and how many were removed.
+/// `None`: all kept, as there is no config (a null root) to judge by. A file that is
+/// missing by mistake must not cost the AFs their subscriptions.
+fn apply_policy_to_restored(
+    config_root: &serde_yaml::Value,
+    policies: &af_policy::AfPolicies,
+) -> Option<usize> {
+    (!config_root.is_null()).then(|| remove_uncovered_subscriptions(policies))
+}
+
+/// At start-up, after the state file is restored: remove every subscription that
+/// `policies` would refuse now, as [`revoke_withdrawn_cell_grants`] does for a
+/// withdrawn cell-level grant. Returns how many were removed.
+fn remove_uncovered_subscriptions(policies: &af_policy::AfPolicies) -> usize {
+    let stored = match nef_self().read() {
+        Ok(c) => {
+            let mut subs = c.subscriptions_live();
+            subs.extend(c.subscriptions_pending());
+            subs
+        }
+        Err(_) => return 0,
+    };
+    let mut removed = 0;
+    for sub in stored {
+        let Err(what) = policies.still_covers(&sub) else {
+            continue;
+        };
+        log::warn!(
+            "monitoring subscription {} (owner {:?}): {what} not covered by nef.{}; removed, the \
+             AF is told",
+            sub.id,
+            sub.owner_id,
+            af_policy::AF_POLICY_KEY,
+        );
+        match &sub.southbound {
+            Some(southbound) => remove_lapsed_leg(&sub.id, southbound),
+            None => remove_and_tell_af(&sub.id),
+        }
+        removed += 1;
+    }
+    removed
 }
 
 /// #2323: at startup, after the state file is restored and the allow-list is
@@ -3549,8 +3693,15 @@ fn build_monitoring_notification(
             continue;
         }
         let mut out = serde_json::json!({ "monitoringType": monitoring_type });
-        if let Some(location) = report.get("location") {
-            out["locationInfo"] = location.clone();
+        // #2636: a TS 29.122 LocationInfo, at the level this subscription has.
+        if let Some(info) = report.get("location").and_then(|location| {
+            location_info::from_user_location(
+                location,
+                sub.cell_location,
+                location_info::en_nb1(&sub.raw),
+            )
+        }) {
+            out["locationInfo"] = info;
         }
         if let Some(reachability_type) = reachability_type {
             out["reachabilityType"] = serde_json::json!(reachability_type);
@@ -3968,13 +4119,13 @@ mod tests {
     /// Serializes the tests that touch the process-global NEF context so
     /// they cannot race. The lock itself lives beside the global
     /// (`context::NEF_CONTEXT_TEST_LOCK`) so every test module shares it.
-    fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
         crate::context::lock_nef_context_for_test()
     }
 
     /// Reset the process-global context to a fresh, initialized state.
     /// Callers must hold [`lock_globals`].
-    fn reset_context() {
+    pub(super) fn reset_context() {
         reset_context_with_capacity(1024, 1024);
     }
 
@@ -3999,6 +4150,7 @@ mod tests {
             c.set_udm_sdm_uri(None);
             c.set_udr_uri(None);
             c.set_cell_location_afs(Vec::new());
+            c.set_af_policies(af_policy::AfPolicies::open());
         }
     }
 
@@ -4010,7 +4162,7 @@ mod tests {
     /// client's `tokio::time::timeout` PANICKED with "timers are disabled" instead
     /// of returning a connection error. Enabling them costs nothing and removes the
     /// whole class, rather than leaving the next author to discover it.
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    pub(super) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4019,13 +4171,13 @@ mod tests {
     }
 
     /// `request` as one whose bearer token the server verified for `sub` (#2276).
-    fn verified(mut request: SbiRequest, sub: &str) -> SbiRequest {
+    pub(super) fn verified(mut request: SbiRequest, sub: &str) -> SbiRequest {
         request.oauth2_subject = Some(sub.to_string());
         request
     }
 
     /// Run `fut` under OAuth2 enforcement, so a verified `sub` is an identity.
-    fn as_scs_as<F: std::future::Future>(fut: F) -> F::Output {
+    pub(super) fn as_scs_as<F: std::future::Future>(fut: F) -> F::Output {
         block_on(TEST_NORTHBOUND_AUTH.scope(
             NorthboundAuth {
                 oauth2: true,
@@ -4412,13 +4564,13 @@ mod tests {
         assert_eq!(call("GET", None).status, 404, "recalled");
     }
 
-    fn monitoring_request(body: serde_json::Value) -> SbiRequest {
+    pub(super) fn monitoring_request(body: serde_json::Value) -> SbiRequest {
         SbiRequest::post("/3gpp-monitoring-event/v1/af1/subscriptions")
             .with_json_body(&body)
             .expect("serialize test body")
     }
 
-    fn valid_monitoring_body() -> serde_json::Value {
+    pub(super) fn valid_monitoring_body() -> serde_json::Value {
         serde_json::json!({
             "monitoringType": "LOCATION_REPORTING",
             "notificationDestination": "http://af.example.com:8080/notifications",
@@ -5032,7 +5184,7 @@ mod tests {
 
     /// Point the context's southbound producer URIs somewhere. `None` leaves the
     /// leg DEFERRED; a URI makes it attempt and (against nothing listening) FAIL.
-    fn set_producers(amf: Option<&str>, udm: Option<&str>) {
+    pub(super) fn set_producers(amf: Option<&str>, udm: Option<&str>) {
         if let Ok(mut c) = nef_self().write() {
             c.set_endpoints(
                 amf.map(str::to_string),
@@ -5099,13 +5251,13 @@ mod tests {
     }
 
     /// #2102: what a stand-in producer saw: (method, uri, JSON body).
-    type Seen2102 = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+    pub(super) type Seen2102 = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
 
     /// #2102: a stand-in AMF or UDM. A subscribe is answered 201 after
     /// `post_delay`, with a Location and the body it took (the expiry it asked
     /// for, confirmed); a PATCH with `patch` as it stands, echoing the expiry the
     /// patch set.
-    async fn producer_2102(
+    pub(super) async fn producer_2102(
         producer: SouthboundProducer,
         post_delay: Duration,
         patch: Arc<std::sync::atomic::AtomicU16>,
@@ -5171,7 +5323,7 @@ mod tests {
         (srv, format!("http://127.0.0.1:{}", addr.port()), seen)
     }
 
-    fn requests_2102(seen: &Seen2102, method: &str) -> Vec<(String, serde_json::Value)> {
+    pub(super) fn requests_2102(seen: &Seen2102, method: &str) -> Vec<(String, serde_json::Value)> {
         seen.lock()
             .unwrap()
             .iter()
@@ -5245,6 +5397,349 @@ mod tests {
         southbound_reconcile::clear_for_test();
         reset_context();
         out
+    }
+
+    /// #2637: a compact ES256 token of `claims`, signed by `sk` under the
+    /// stand-in NRF's `kid`.
+    fn token_2637(sk: &p256::ecdsa::SigningKey, claims: serde_json::Value) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use nextgcore_sbi::test_support::oauth2::TEST_NRF_KID;
+        use p256::ecdsa::{signature::Signer, Signature};
+        let header = serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": TEST_NRF_KID });
+        let h = URL_SAFE_NO_PAD.encode(header.to_string());
+        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let sig: Signature = sk.sign(format!("{h}.{p}").as_bytes());
+        format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    }
+
+    /// The claims of a token the NRF mints for AF `sub` to call this NEF.
+    fn claims_2637(sub: &str) -> serde_json::Value {
+        serde_json::json!({
+            "iss": "NRF", "sub": sub, "aud": "NEF",
+            "scope": "nnef-eventexposure", "exp": now_unix_secs() + 3600,
+        })
+    }
+
+    fn with_bearer_2637(request: SbiRequest, token: &str) -> SbiRequest {
+        request.with_header("Authorization", format!("Bearer {token}"))
+    }
+
+    /// Run `fut` on a listener that requires nothing (`dev`), with the NRF's keys
+    /// being those of `sk`, `nef.cell_location_afs` = `af-cell` and a stand-in AMF,
+    /// whose requests `fut` is given.
+    fn on_dev_listener_2637<T, F: std::future::Future<Output = T>>(
+        sk: &p256::ecdsa::SigningKey,
+        fut: impl FnOnce(Seen2102) -> F,
+    ) -> T {
+        use nextgcore_sbi::test_support::oauth2::{jwks_for, TEST_NRF_KID};
+        let _guard = lock_globals();
+        southbound_reconcile::clear_for_test();
+        reset_context();
+        if let Ok(mut c) = nef_self().write() {
+            c.set_cell_location_afs(vec!["af-cell".to_string()]);
+        }
+        let out = block_on(async {
+            let keys = nextgcore_sbi::oauth::JwksCache::new("http://127.0.0.1:1/unused");
+            keys.seed(jwks_for(sk, TEST_NRF_KID)).await;
+            let (amf, uri, seen) = producer_2102(
+                SouthboundProducer::Amf,
+                Duration::ZERO,
+                Arc::new(std::sync::atomic::AtomicU16::new(200)),
+            )
+            .await;
+            set_producers(Some(&uri), None);
+            let out = northbound_token::TEST_KEYS
+                .scope(
+                    Some(Arc::new(keys)),
+                    TEST_NORTHBOUND_AUTH.scope(NorthboundAuth::default(), fut(seen)),
+                )
+                .await;
+            amf.stop().await.ok();
+            out
+        });
+        southbound_reconcile::clear_for_test();
+        reset_context();
+        out
+    }
+
+    fn cell_request_2637() -> SbiRequest {
+        let mut body = valid_monitoring_body();
+        body["accuracy"] = serde_json::json!("CGI_ECGI");
+        monitoring_request(body)
+    }
+
+    fn json_of_2637(response: &SbiResponse) -> serde_json::Value {
+        serde_json::from_str(response.http.content.as_deref().unwrap_or("null")).unwrap()
+    }
+
+    /// #2637: on a listener that requires no token, a presented one that verifies
+    /// identifies the AF: a listed AF gets cell level, and the subscription is
+    /// its own. Neither an anonymous caller nor another AF can read, change or
+    /// delete it, over either API; its owner can delete it.
+    ///
+    /// REVERT-VERIFIED: with the token ignored (the state before #2637) the
+    /// create is mapped to TA_RA and any caller deletes the subscription.
+    #[test]
+    fn a_presented_token_identifies_the_af_2637() {
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        on_dev_listener_2637(&sk, |seen| {
+            let sk = sk.clone();
+            async move {
+                let own = token_2637(&sk, claims_2637("af-cell"));
+                let other = token_2637(&sk, claims_2637("af-other"));
+                let created =
+                    nef_sbi_request_handler(with_bearer_2637(cell_request_2637(), &own)).await;
+                assert_eq!(created.status, 201);
+                let echoed = json_of_2637(&created);
+                assert_eq!(echoed["accuracy"], "CGI_ECGI");
+                let posts = requests_2102(&seen, "POST");
+                assert_eq!(
+                    posts[0].1["subscription"]["eventList"][0]["locationFilterList"],
+                    serde_json::json!(["TAI", "CELL_ID"])
+                );
+                let path = echoed["self"].as_str().unwrap().to_string();
+                let id = path.rsplit('/').next().unwrap().to_string();
+                let stored = || nef_self().read().unwrap().subscription_find(&id);
+                assert_eq!(stored().unwrap().owner_id.as_deref(), Some("af-cell"));
+
+                let send = |method: &str, path: &str, token: Option<&str>| {
+                    let mut request = SbiRequest::get(path);
+                    request.header.method = method.to_string();
+                    nef_sbi_request_handler(match token {
+                        Some(token) => with_bearer_2637(request, token),
+                        None => request,
+                    })
+                };
+                let nnef = format!("/nnef-eventexposure/v1/subscriptions/{id}");
+                for token in [None, Some(other.as_str())] {
+                    for path in [&path, &nnef] {
+                        assert_eq!(send("DELETE", path, token).await.status, 404, "{path}");
+                        // Not served by this NEF, for the owner either.
+                        for method in ["GET", "PUT", "PATCH"] {
+                            assert_eq!(send(method, path, token).await.status, 405);
+                        }
+                    }
+                }
+                assert!(stored().is_some(), "still the owner's");
+                assert_eq!(send("DELETE", &path, Some(&own)).await.status, 204);
+                assert!(stored().is_none());
+            }
+        });
+    }
+
+    /// #2637: a presented token that fails any check is refused, on both APIs and
+    /// for create and delete: it is no identity, and it is not "no token" either.
+    /// Nothing is subscribed, and neither the answer nor the log carries anything
+    /// of the token.
+    ///
+    /// REVERT-VERIFIED: with a failed token read as none, every create is 201;
+    /// with the shared refusals sent as they are, the audience and scope cases
+    /// quote the token's claims.
+    #[test]
+    fn a_token_that_does_not_verify_is_refused_and_not_quoted_2637() {
+        nextgcore_core::test_log::init();
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        // The same `kid` and claims from another issuer: only the key differs.
+        let forger = nextgcore_sbi::oauth::generate_es256_key();
+        let with = |member: &str, value: serde_json::Value| {
+            let mut claims = claims_2637("secret-sub-2637");
+            claims[member] = value;
+            token_2637(&sk, claims)
+        };
+        let good = token_2637(&sk, claims_2637("secret-sub-2637"));
+        let tampered = {
+            let other = token_2637(&sk, claims_2637("af-cell"));
+            let parts: Vec<&str> = good.split('.').collect();
+            let payload = other.split('.').nth(1).unwrap();
+            format!("{}.{payload}.{}", parts[0], parts[2])
+        };
+        let cases = [
+            ("garbage", "secret-garbage-2637".to_string(), 401),
+            (
+                "another issuer",
+                token_2637(&forger, claims_2637("secret-sub-2637")),
+                401,
+            ),
+            ("tampered", tampered, 401),
+            (
+                "expired",
+                with("exp", serde_json::json!(now_unix_secs() - 1)),
+                401,
+            ),
+            ("no subject", with("sub", serde_json::json!(" ")), 401),
+            (
+                "another producer's",
+                with("aud", serde_json::json!("secret-aud-2637")),
+                403,
+            ),
+            (
+                "another scope",
+                with("scope", serde_json::json!("secret-scope-2637")),
+                403,
+            ),
+        ];
+        let logged = nextgcore_core::test_log::watch("secret-");
+        on_dev_listener_2637(&sk, |seen| async move {
+            for (what, token, status) in &cases {
+                let nnef = SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
+                    .with_json_body(&serde_json::json!({
+                        "notifUri": "http://af.example.com/cb", "notifId": "n",
+                        "nefEventSubs": [{ "eventId": "LOCATION_REPORT",
+                            "eventFilter": { "supi": "imsi-001010000000001" } }],
+                    }))
+                    .unwrap();
+                for request in [
+                    cell_request_2637(),
+                    nnef,
+                    SbiRequest::delete("/3gpp-monitoring-event/v1/af1/subscriptions/x"),
+                    SbiRequest::delete("/nnef-eventexposure/v1/subscriptions/x"),
+                ] {
+                    let route = format!("{} {}", request.header.method, request.header.uri);
+                    let answer = nef_sbi_request_handler(with_bearer_2637(request, token)).await;
+                    assert_eq!(answer.status, *status, "{what}: {route}");
+                    let said = format!("{answer:?}");
+                    for part in token.split('.').chain(["secret-"]) {
+                        assert!(!said.contains(part), "{what}: {route}: {said}");
+                    }
+                }
+            }
+            assert_eq!(nef_self().read().unwrap().subscription_count(), 0);
+            assert!(requests_2102(&seen, "POST").is_empty());
+        });
+        assert_eq!(logged.records(), Vec::<String>::new());
+    }
+
+    /// #2637: with the keys out of reach (the NRF is down) or no NRF at all, a
+    /// presented token is a 503, not an anonymous caller. A caller that presents
+    /// none, or another scheme, is anonymous as before.
+    ///
+    /// REVERT-VERIFIED: with missing keys read as "no identity", both are 201.
+    #[test]
+    fn without_keys_a_presented_token_is_an_error_not_anonymous_2637() {
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let token = token_2637(&sk, claims_2637("af-cell"));
+        on_dev_listener_2637(&sk, |_| async move {
+            let down = nextgcore_sbi::oauth::JwksCache::new("http://127.0.0.1:1/down");
+            for keys in [Some(Arc::new(down)), None] {
+                let what = if keys.is_some() { "NRF down" } else { "no NRF" };
+                northbound_token::TEST_KEYS
+                    .scope(keys, async {
+                        let refused =
+                            nef_sbi_request_handler(with_bearer_2637(cell_request_2637(), &token))
+                                .await;
+                        assert_eq!(refused.status, 503, "{what}");
+                        assert_eq!(nef_self().read().unwrap().subscription_count(), 0);
+                        for anonymous in [
+                            cell_request_2637(),
+                            cell_request_2637().with_header("Authorization", "Basic YWY6eA=="),
+                        ] {
+                            let created = nef_sbi_request_handler(anonymous).await;
+                            assert_eq!(created.status, 201, "{what}");
+                            let echoed = json_of_2637(&created);
+                            assert_eq!(echoed["accuracy"], "TA_RA");
+                            let id = created_subscription_id(&created).unwrap();
+                            let sub = nef_self().read().unwrap().subscription_find(&id).unwrap();
+                            assert_eq!(sub.owner_id, None);
+                            nef_self().read().unwrap().subscription_remove(&id);
+                        }
+                    })
+                    .await;
+            }
+        });
+    }
+
+    /// #2637: with `--verify-client` and no OAuth2 enforcement, a token behind a
+    /// relay's certificate names the AF, and one that names another instance than
+    /// the client's own certificate is refused, without repeating its subject.
+    #[test]
+    fn a_presented_token_is_weighed_with_the_certificate_2637() {
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let token = token_2637(&sk, claims_2637("af-cell"));
+        on_dev_listener_2637(&sk, |_| async move {
+            let mtls = NorthboundAuth {
+                oauth2: false,
+                mtls: true,
+            };
+            let caller = |id: &str, nf_type: &str, token: Option<&str>| {
+                let mut request = SbiRequest::get("/");
+                request.peer_cert_nf_instance_id = Some(id.to_string());
+                request.peer_cert_nf_types = vec![nf_type.to_string()];
+                if let Some(token) = token {
+                    request = with_bearer_2637(request, token);
+                }
+                TEST_NORTHBOUND_AUTH.scope(mtls, async move {
+                    monitoring_caller("test", &request)
+                        .await
+                        .map_err(|r| (r.status, r.http.content.unwrap_or_default()))
+                })
+            };
+            let named = Ok(Some("af-cell".to_string()));
+            assert_eq!(caller("scp-1", "SCP", Some(&token)).await, named);
+            assert_eq!(caller("af-cell", "AF", Some(&token)).await, named);
+            assert_eq!(caller("af-cell", "AF", None).await, named);
+            assert_eq!(caller("scp-1", "SCP", None).await.unwrap_err().0, 403);
+            let (status, body) = caller("af-9", "AF", Some(&token)).await.unwrap_err();
+            assert_eq!(status, 403);
+            assert!(!body.contains("af-cell"), "{body}");
+        });
+    }
+
+    /// #2637: a producer's notification is authenticated by the token in its path
+    /// alone. A bearer it carries, any bearer, is not looked at, so the answer is
+    /// the one without.
+    #[test]
+    fn the_notify_route_does_not_look_at_a_bearer_2637() {
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let good = token_2637(&sk, claims_2637("af-cell"));
+        on_dev_listener_2637(&sk, |_| async move {
+            let token = insert_sub_1518("sub-2637-n", Some(SouthboundProducer::Amf), true).unwrap();
+            let notify = |token: &str| {
+                SbiRequest::post(format!(
+                    "/nnef-eventexposure/v1/notify/sub-2637-n/nef-ee-notify/{token}"
+                ))
+                .with_json_body(&serde_json::json!({ "reportList": [] }))
+                .unwrap()
+            };
+            let plain = nef_sbi_request_handler(notify(&token)).await.status;
+            assert_eq!(plain, 204);
+            let bearer = nef_sbi_request_handler(with_bearer_2637(notify(&token), "junk")).await;
+            assert_eq!(bearer.status, 204);
+            let forged = "0123456789abcdef0123456789abcdef";
+            let answer = nef_sbi_request_handler(with_bearer_2637(notify(forged), &good)).await;
+            assert_eq!(answer.status, 404, "a bearer opens no notify route");
+        });
+    }
+
+    /// #2636: the 201 says the features common to the AF and this NEF, and the
+    /// stored body carries the same, which the notifications follow. A value that
+    /// is no SupportedFeatures is refused before anything is subscribed.
+    #[test]
+    fn the_create_answers_the_common_features_2636() {
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        on_dev_listener_2637(&sk, |seen| async move {
+            let create = |features: serde_json::Value| {
+                let mut body = valid_monitoring_body();
+                body["supportedFeatures"] = features;
+                nef_sbi_request_handler(monitoring_request(body))
+            };
+            for (offered, common) in [("C0000004", "40000004"), ("80000000", "0")] {
+                let created = create(serde_json::json!(offered)).await;
+                assert_eq!(created.status, 201);
+                assert_eq!(json_of_2637(&created)["supportedFeatures"], common);
+                let id = created_subscription_id(&created).unwrap();
+                let raw = nef_self()
+                    .read()
+                    .unwrap()
+                    .subscription_find(&id)
+                    .unwrap()
+                    .raw;
+                assert_eq!(location_info::en_nb1(&raw), common != "0", "{raw}");
+            }
+            let before = requests_2102(&seen, "POST").len();
+            assert_eq!(create(serde_json::json!("xyz")).await.status, 400);
+            assert_eq!(requests_2102(&seen, "POST").len(), before);
+        });
     }
 
     /// #2323, TS 29.122 Table 5.3.2.1.2-1 `accuracy` = CGI_ECGI from an AF on
@@ -8064,27 +8559,47 @@ mod tests {
         assert!(body["eventNotifs"][0]["timeStamp"].is_string(), "{body}");
     }
 
+    /// #2636: the report's location is a TS 29.122 LocationInfo at the level and
+    /// in the form the subscription has. amfd's report always names the cell, so
+    /// a TA-level subscription is where it must be left out.
+    ///
+    /// REVERT-VERIFIED: with the AMF's `UserLocation` copied into `locationInfo`
+    /// all three cases fail.
     #[test]
     fn build_monitoring_notification_location_report() {
-        let sub = NefMonitoringSubscription::new(
-            "af2",
-            "LOCATION_REPORTING",
-            "http://af.example.com/cb",
-            "{}",
-        );
-        let producer_body = serde_json::json!({
-            "reportList": [
-                { "type": "LOCATION_REPORT", "location": {"nrLocation": {"tai": {}}} }
-            ]
+        let plmn = serde_json::json!({ "mcc": "001", "mnc": "01" });
+        let location = serde_json::json!({ "nrLocation": {
+            "tai": { "plmnId": plmn, "tac": "0001" },
+            "ncgi": { "plmnId": plmn, "nrCellId": "000000020" },
+        }});
+        let ta = serde_json::json!({ "trackingAreaId": "001010001", "plmnId": "00101" });
+        let cell = serde_json::json!({
+            "cellId": "00101000000020", "trackingAreaId": "001010001", "plmnId": "00101",
         });
-        let notification = build_monitoring_notification(&sub, &producer_body)
-            .expect("a LOCATION_REPORT on a LOCATION_REPORTING subscription is forwarded");
-        let report = &notification["monitoringEventReports"][0];
-        assert_eq!(report["monitoringType"], "LOCATION_REPORTING");
-        assert_eq!(
-            report["locationInfo"],
-            serde_json::json!({"nrLocation": {"tai": {}}})
-        );
+        let whole = serde_json::json!({ "userLocation": location });
+        let en_nb1 = r#"{"supportedFeatures":"40000000"}"#;
+        for (raw, cell_level, expected) in [
+            ("{}", false, &ta),
+            (en_nb1, false, &ta),
+            ("{}", true, &cell),
+            (en_nb1, true, &whole),
+        ] {
+            let sub = NefMonitoringSubscription::new(
+                "af2",
+                "LOCATION_REPORTING",
+                "http://af.example.com/cb",
+                raw,
+            )
+            .with_cell_location(cell_level);
+            let producer_body = serde_json::json!({
+                "reportList": [{ "type": "LOCATION_REPORT", "location": location }]
+            });
+            let notification = build_monitoring_notification(&sub, &producer_body)
+                .expect("a LOCATION_REPORT on a LOCATION_REPORTING subscription is forwarded");
+            let report = &notification["monitoringEventReports"][0];
+            assert_eq!(report["monitoringType"], "LOCATION_REPORTING");
+            assert_eq!(&report["locationInfo"], expected, "{raw} cell={cell_level}");
+        }
     }
 
     /// **Issue #1439.** A report is labelled with ITS OWN event type, and a report

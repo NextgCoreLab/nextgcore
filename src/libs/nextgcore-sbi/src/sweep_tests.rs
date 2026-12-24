@@ -426,6 +426,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-amfd/src/ngap_path.rs",
+        "process_udm_purges",
+        1,
+        PROCEDURE,
+    ),
+    (
+        "nextgcore-amfd/src/ngap_path.rs",
         "reconcile_update_sessions",
         1,
         PROCEDURE,
@@ -558,12 +564,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-smfd/src/main.rs",
-        "handle_sm_context_release",
-        1,
-        PROCEDURE,
-    ),
-    (
-        "nextgcore-smfd/src/main.rs",
         "nsac_count_out_unreleased",
         1,
         SHUTDOWN,
@@ -573,6 +573,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "nsac_release_permits",
         1,
         LOCAL,
+    ),
+    (
+        "nextgcore-smfd/src/main.rs",
+        "release_context",
+        1,
+        PROCEDURE,
+    ),
+    (
+        "nextgcore-smfd/src/main.rs",
+        "release_replaced",
+        1,
+        PROCEDURE,
     ),
     (
         "nextgcore-smfd/src/main.rs",
@@ -594,7 +606,19 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-smfd/src/main.rs",
+        "resume_interrupted_releases",
+        1,
+        LOCAL,
+    ),
+    (
+        "nextgcore-smfd/src/main.rs",
         "retry_n1n2_after_paging_conflict",
+        1,
+        PROCEDURE,
+    ),
+    (
+        "nextgcore-smfd/src/main.rs",
+        "send_release_command",
         1,
         PROCEDURE,
     ),
@@ -610,6 +634,8 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         LOCAL,
     ),
+    // #2658: one UPF's unconfirmed deletions, under its present association.
+    ("nextgcore-smfd/src/n4_release.rs", "retry", 1, ONE_PEER),
     (
         "nextgcore-smfd/src/pfcp_path.rs",
         "drain_restart_fanouts",

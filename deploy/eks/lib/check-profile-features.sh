@@ -92,7 +92,8 @@ BUILDS=()
 for dir in "${EKS_DIR}"/profiles/*/; do
   name="$(basename "${dir}")"
   if [[ "${name}" == demo ]]; then
-    for overlay in "${EKS_DIR}"/overlays/demo*/; do
+    for overlay in "${EKS_DIR}"/overlays/demo*/ "${EKS_DIR}"/overlays/verify-*/; do
+      [[ -d "${overlay}" ]] || continue
       o="$(basename "${overlay}")"
       line="$(profile_build "demo (DEMO_OVERLAY=${o})" demo "${o}")" \
         || die "PROFILE=demo DEMO_OVERLAY=${o} failed to load"

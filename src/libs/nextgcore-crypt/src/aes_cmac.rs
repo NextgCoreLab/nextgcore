@@ -47,13 +47,7 @@ pub fn aes_cmac_calculate(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
 pub fn aes_cmac_verify(cmac: &[u8; 16], key: &[u8; 16], msg: &[u8]) -> Result<(), CmacError> {
     let calculated = aes_cmac_calculate(key, msg);
 
-    // Constant-time comparison to prevent timing attacks
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= calculated[i] ^ cmac[i];
-    }
-
-    if diff == 0 {
+    if crate::ct::ct_eq(&calculated, cmac) {
         Ok(())
     } else {
         Err(CmacError::InvalidCmac)

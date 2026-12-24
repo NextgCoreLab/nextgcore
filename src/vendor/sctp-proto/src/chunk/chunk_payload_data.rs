@@ -123,6 +123,9 @@ pub struct ChunkPayloadData {
 
     /// Whether this data chunk was acknowledged (received by peer)
     pub(crate) acked: bool,
+    /// Whether a gap block has ever acknowledged it. The peer can take that back, and does not
+    /// count for it a second time. nextgcore patch.
+    pub(crate) was_acked: bool,
     pub(crate) miss_indicator: u32,
 
     /// Partial-reliability parameters used only by sender
@@ -153,6 +156,7 @@ impl Default for ChunkPayloadData {
             payload_type: PayloadProtocolIdentifier::default(),
             user_data: Bytes::new(),
             acked: false,
+            was_acked: false,
             miss_indicator: 0,
             since: None,
             nsent: 0,
@@ -231,6 +235,7 @@ impl Chunk for ChunkPayloadData {
             user_data,
 
             acked: false,
+            was_acked: false,
             miss_indicator: 0,
             since: None,
             nsent: 0,

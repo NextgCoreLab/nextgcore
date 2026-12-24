@@ -63,6 +63,8 @@ pub(crate) struct TakeoverUecmAnswer {
     pub(crate) supi: String,
     /// The `deregCallbackUri` token registered, kept only if the UDM accepted it (#753).
     pub(crate) token: String,
+    /// The GUAMI registered, kept with the token.
+    pub(crate) guami: crate::context::UecmGuami,
     pub(crate) accepted: bool,
     /// #1210: the SDM subscription this AMF made after the registration, if the UDM
     /// accepted it. #1748: with the token its `callbackReference` ends in, the UE's
@@ -392,7 +394,11 @@ impl NgapServer {
             amf_id_hex.clone(),
         );
         let old_sdm_subscription = state.sdm_subscription_id.clone();
+        let purge = self.await_udm_purge(&supi);
         self.sbi_offload.spawn(async move {
+            if let Some(purge) = purge {
+                super::udm_purge_ended(purge).await;
+            }
             let (host, port) = match udm {
                 Some(udm) => udm,
                 None => crate::sbi_path::resolve_nf_endpoint_async(
@@ -435,6 +441,11 @@ impl NgapServer {
                 TakeoverUecmAnswer {
                     supi: uecm_supi,
                     token,
+                    guami: crate::context::UecmGuami {
+                        mcc: uecm_mcc,
+                        mnc: uecm_mnc,
+                        amf_id: uecm_amf_id,
+                    },
                     accepted: result.is_ok(),
                     sdm_subscription,
                 },
@@ -793,6 +804,7 @@ impl NgapServer {
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
+                s.amf_ue.uecm_guami = Some(answer.guami.clone());
                 // #1210: this AMF's own SDM subscription replaces the old AMF's.
                 // #1748: and its token replaces the old one, so a notification on the
                 // old subscription's URI is refused from now on.
@@ -899,7 +911,8 @@ impl NgapServer {
     }
 
     /// Apply [`Self::check_owner_before_local_dereg`]'s answer.
-    pub(super) async fn apply_dereg_owner(&mut self, answer: DeregOwnerAnswer) {
+    pub(super) async fn apply_dereg_owner(&mut self, mut answer: DeregOwnerAnswer) {
+        answer.amf_ue_ngap_id = self.ue_id_now(answer.amf_ue_ngap_id);
         if answer.moved {
             if let Some(supi) = self
                 .ue_auth_state

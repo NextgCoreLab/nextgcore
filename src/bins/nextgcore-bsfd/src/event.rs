@@ -53,7 +53,6 @@ pub enum BsfTimerId {
     SubscriptionValidity,
     SubscriptionPatch,
     SbiClientWait,
-    BindingExpiry,
 }
 
 impl BsfTimerId {
@@ -70,7 +69,6 @@ impl BsfTimerId {
             BsfTimerId::SubscriptionValidity => "NEXTGCORE_TIMER_SUBSCRIPTION_VALIDITY",
             BsfTimerId::SubscriptionPatch => "NEXTGCORE_TIMER_SUBSCRIPTION_PATCH",
             BsfTimerId::SbiClientWait => "NEXTGCORE_TIMER_SBI_CLIENT_WAIT",
-            BsfTimerId::BindingExpiry => "BSF_TIMER_BINDING_EXPIRY",
         }
     }
 }

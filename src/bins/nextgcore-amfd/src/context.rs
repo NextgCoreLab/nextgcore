@@ -4908,6 +4908,15 @@ pub struct AssignedEbi {
 /// reported rather than a 5xx.
 pub const EBI_ASSIGNABLE: std::ops::RangeInclusive<u8> = 5..=15;
 
+/// A GUAMI as the AMF gave it to the UDM in a Nudm_UECM_Registration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UecmGuami {
+    pub mcc: String,
+    pub mnc: String,
+    /// AMF Region ID, AMF Set ID and AMF Pointer as 6 hexadecimal digits.
+    pub amf_id: String,
+}
+
 /// AMF UE context
 #[derive(Clone)]
 pub struct AmfUe {
@@ -4920,6 +4929,8 @@ pub struct AmfUe {
     /// longer holds (one made before a restart, under a different
     /// `amfInstanceId`). Acting on it would tear down the UE's new registration.
     pub uecm_dereg_token: Option<String>,
+    /// The GUAMI of that registration, which ends it (TS 29.503 §6.2.6.2.7).
+    pub uecm_guami: Option<UecmGuami>,
     /// #1748: the token in the `callbackReference` of this UE's CURRENT Nudm_SDM
     /// subscription (`.../sdmsubscription-notify/{token}`), minted per subscription
     /// and the UE's only once the UDM accepted it (TS 29.503 §5.2.2.3.2). A data
@@ -5240,6 +5251,7 @@ impl std::fmt::Debug for AmfUe {
         let mut d = f.debug_struct("AmfUe");
         d.field("id", &self.id);
         d.field("uecm_dereg_token", &redacted(&self.uecm_dereg_token));
+        d.field("uecm_guami", &self.uecm_guami);
         d.field("sdm_notify_token", &redacted(&self.sdm_notify_token));
         // The kept am-data carries the GPSIs: only whether it is held.
         d.field("am_data", &self.am_data.is_some());
@@ -5816,6 +5828,7 @@ impl AmfUe {
         Self {
             id,
             uecm_dereg_token: None,
+            uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),

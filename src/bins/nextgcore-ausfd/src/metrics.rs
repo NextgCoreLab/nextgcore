@@ -10,10 +10,13 @@
 //!   (ConfirmationDataResponse) or a final EAP session answer (EapSession) — a
 //!   verdict of AUTHENTICATION_FAILURE is still a 200, so the HTTP status alone
 //!   cannot tell it;
-//! - the UE authentication contexts and stored KAUSF anchors at scrape time.
+//! - the UE authentication contexts and stored KAUSF anchors at scrape time;
+//! - `ausf_authentications_dropped_total` and `ausf_kausf_evicted_total`: what the
+//!   two limits cost (#2642).
 
 use nextgcore_metrics::nf::{result_of, write_metric, CounterFamily};
 use nextgcore_sbi::message::SbiResponse;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static OPERATIONS: CounterFamily = CounterFamily::new(
     "ausf_operations_total",
@@ -26,6 +29,19 @@ static RESULTS: CounterFamily = CounterFamily::new(
     "Authentication verdicts returned (authResult, TS 29.509 §6.1.6.3.3), by method",
     &["method", "result"],
 );
+
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static KAUSF_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// #2642: a running authentication dropped because the table held `--max-ue`.
+pub fn authentication_dropped() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// #2642: a KAUSF removed because the store held `--max-kausf` of them.
+pub fn kausf_evicted() {
+    KAUSF_EVICTED.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Which Nausf operation `method` on `uri` is (TS 29.509 §6.1.3, §6.2, §6.3).
 pub fn classify(method: &str, uri: &str) -> Option<&'static str> {
@@ -107,6 +123,20 @@ pub fn render_ausf_families(out: &mut String, census: &AusfCensus) {
         "gauge",
         "KAUSF anchors stored for SoR/UPU protection (TS 33.501 §6.1.3)",
         census.anchors,
+    );
+    write_metric(
+        out,
+        "ausf_authentications_dropped_total",
+        "counter",
+        "Running authentications dropped, the oldest first, because the limit --max-ue was reached",
+        DROPPED.load(Ordering::Relaxed),
+    );
+    write_metric(
+        out,
+        "ausf_kausf_evicted_total",
+        "counter",
+        "KAUSF anchors of the oldest authentications removed because --max-kausf were stored",
+        KAUSF_EVICTED.load(Ordering::Relaxed),
     );
     OPERATIONS.render(out);
     RESULTS.render(out);

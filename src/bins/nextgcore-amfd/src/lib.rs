@@ -591,10 +591,30 @@ struct ListenIfYaml {
 struct NgapYaml {
     server: Option<Vec<ListenServerYaml>>,
     sctp: Option<NgapSctpYaml>,
+    /// How long an association may exist without a successful NG Setup (#3141).
+    setup_timeout_ms: Option<u64>,
 }
 
-/// `amf.ngap.sctp` (#2673): when the userspace SCTP backend gives up a gNB that stopped
-/// answering. A key left out keeps its default; an unknown one is a mistake.
+impl NgapYaml {
+    fn setup_timeout(&self) -> std::result::Result<std::time::Duration, String> {
+        let Some(ms) = self.setup_timeout_ms else {
+            return Ok(ngap_path::DEFAULT_NG_SETUP_TIMEOUT);
+        };
+        let timeout = std::time::Duration::from_millis(ms);
+        if timeout <= ngap_path::NG_SETUP_TIME_TO_WAIT {
+            return Err(format!(
+                "amf.ngap.setup_timeout_ms: {ms} leaves no time for another try after the \
+                 {:?} that a refused gNB is told to wait",
+                ngap_path::NG_SETUP_TIME_TO_WAIT
+            ));
+        }
+        Ok(timeout)
+    }
+}
+
+/// `amf.ngap.sctp`: when the userspace SCTP backend gives up a gNB that stopped answering
+/// (#2673), and how many associations it holds (#2674). A key left out keeps its default; an
+/// unknown one is a mistake.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NgapSctpYaml {
@@ -603,11 +623,13 @@ struct NgapSctpYaml {
     rto_min_ms: Option<u64>,
     rto_max_ms: Option<u64>,
     max_retransmissions: Option<usize>,
+    max_associations: Option<u32>,
 }
 
 impl NgapSctpYaml {
-    fn resolve(&self) -> std::result::Result<nextgcore_sctp::FailureDetection, String> {
-        let mut detection = nextgcore_sctp::FailureDetection::default();
+    fn resolve(&self) -> std::result::Result<ngap_path::NgapSctpConfig, String> {
+        let mut config = ngap_path::NgapSctpConfig::default();
+        let detection = &mut config.failure_detection;
         for (value, field) in [
             (
                 self.heartbeat_interval_ms,
@@ -627,7 +649,13 @@ impl NgapSctpYaml {
         detection
             .check()
             .map_err(|why| format!("amf.ngap.sctp: {why}"))?;
-        Ok(detection)
+        if let Some(max) = self.max_associations {
+            if max == 0 {
+                return Err("amf.ngap.sctp: max_associations must be at least 1".to_string());
+            }
+            config.max_associations = max;
+        }
+        Ok(config)
     }
 }
 
@@ -725,8 +753,10 @@ pub struct AmfApp {
     ngap_event_rx: Option<mpsc::Receiver<event::AmfEvent>>,
     /// The listen addresses the config file names, read with the rest of it.
     config_listen: ConfigListen,
-    /// `amf.ngap.sctp` (#2673); `None` when the file does not have it.
-    ngap_sctp: Option<nextgcore_sctp::FailureDetection>,
+    /// `amf.ngap.sctp`; `None` when the file does not have it.
+    ngap_sctp: Option<ngap_path::NgapSctpConfig>,
+    /// `amf.ngap.setup_timeout_ms` (#3141).
+    ng_setup_timeout: std::time::Duration,
     /// The SBI bind and advertised host (#1322), resolved in `init`.
     sbi: nextgcore_core::sockaddr::SbiEndpoint,
 }
@@ -743,6 +773,7 @@ impl AmfApp {
             ngap_event_rx: Some(rx),
             config_listen: ConfigListen::default(),
             ngap_sctp: None,
+            ng_setup_timeout: ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
                 host: nextgcore_core::sockaddr::DEFAULT_LISTEN_HOST.to_string(),
                 port: 7777,
@@ -819,6 +850,12 @@ impl AmfApp {
         // leaves the AMF exactly as it was, rather than half-applied.
         let lists = Self::resolve_lists(&mut amf_section)
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        let ng_setup_timeout = match &amf_section.ngap {
+            Some(ngap) => ngap
+                .setup_timeout()
+                .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?,
+            None => ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
+        };
         self.ngap_sctp = amf_section
             .ngap
             .as_ref()
@@ -826,6 +863,7 @@ impl AmfApp {
             .map(NgapSctpYaml::resolve)
             .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        self.ng_setup_timeout = ng_setup_timeout;
 
         // Wave-6 H9 NAS-security canary (nas-06 Phase-6): seed the process-wide
         // runtime knob from `AMF_NAS_SECURITY` env (override) or the yaml
@@ -1309,14 +1347,21 @@ impl AmfApp {
         if self.ngap_sctp.is_some() && sctp_backend == ngap_path::SctpBackend::Kernel {
             log::warn!(
                 "amf.ngap.sctp applies to the userspace SCTP backend only; the kernel one \
-                 follows the host's net.sctp settings"
+                 follows the host's net.sctp settings and has no association limit"
             );
         }
-        let detection = self.ngap_sctp.unwrap_or_default();
+        let sctp = self.ngap_sctp.unwrap_or_default();
         if sctp_backend == ngap_path::SctpBackend::Userspace {
-            log::info!("N2 failure detection: {detection:?}");
+            log::info!("N2 SCTP: {sctp:?}");
         }
-        ngap_path::amf_ngap_open(Some(ngap_addr), sctp_backend, detection, event_tx).await?;
+        ngap_path::amf_ngap_open(
+            Some(ngap_addr),
+            sctp_backend,
+            sctp,
+            self.ng_setup_timeout,
+            event_tx,
+        )
+        .await?;
 
         log::info!("NGAP server initialized on {ngap_addr}");
         Ok(())
@@ -2064,6 +2109,22 @@ mod tests {
         }
     }
 
+    /// #3141: the time for NG Setup has a default, and one within the Time to Wait of an NG
+    /// SETUP FAILURE is refused.
+    #[test]
+    fn the_ng_setup_time_leaves_room_for_another_try() {
+        let resolve = |yaml: &str| {
+            let ngap: NgapYaml = serde_yaml::from_str(yaml).unwrap();
+            ngap.setup_timeout()
+        };
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(resolve("{}").unwrap(), ms(30_000));
+        assert_eq!(resolve("{setup_timeout_ms: 1001}").unwrap(), ms(1001));
+        for bad in ["{setup_timeout_ms: 1000}", "{setup_timeout_ms: 0}"] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
+    }
+
     /// #2673: `amf.ngap.sctp` reaches the transport's settings; a value that cannot work,
     /// and a key nobody reads, fail startup.
     #[tokio::test]
@@ -2074,28 +2135,29 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .and_then(|y| y.resolve())
         };
-        assert_eq!(
-            resolve("{}").unwrap(),
-            nextgcore_sctp::FailureDetection::default()
-        );
+        assert_eq!(resolve("{}").unwrap(), ngap_path::NgapSctpConfig::default());
         assert_eq!(
             resolve(
                 "{heartbeat_interval_ms: 30000, rto_initial_ms: 2000, rto_min_ms: 1500, \
-                 rto_max_ms: 60000, max_retransmissions: 10}"
+                 rto_max_ms: 60000, max_retransmissions: 10, max_associations: 64}"
             )
             .unwrap(),
-            nextgcore_sctp::FailureDetection {
-                heartbeat_interval: ms(30_000),
-                rto_initial: ms(2_000),
-                rto_min: ms(1_500),
-                rto_max: ms(60_000),
-                max_retransmissions: 10,
+            ngap_path::NgapSctpConfig {
+                failure_detection: nextgcore_sctp::FailureDetection {
+                    heartbeat_interval: ms(30_000),
+                    rto_initial: ms(2_000),
+                    rto_min: ms(1_500),
+                    rto_max: ms(60_000),
+                    max_retransmissions: 10,
+                },
+                max_associations: 64,
             }
         );
         for bad in [
             "{heartbeat_interval_ms: 0}",
             "{rto_min_ms: 0}",
             "{max_retransmissions: 0}",
+            "{max_associations: 0}",
             "{rto_max_ms: 900}",
             "{heartbeat_ms: 5000}",
             "{heartbeat_interval_ms: 5s}",

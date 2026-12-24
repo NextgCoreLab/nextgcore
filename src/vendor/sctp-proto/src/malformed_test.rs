@@ -2,10 +2,12 @@
 //! fields, or hold unexpected values. Each is an error or is handled.
 use crate::association::Association;
 use crate::packet::{Packet, PartialDecode};
+use crate::queue::received_tsns::FARTHEST;
 use crate::shared::{AssociationEvent, AssociationEventInner};
 use crate::util::generate_packet_checksum;
 use crate::{
     ClientConfig, DatagramEvent, Endpoint, EndpointConfig, Payload, ServerConfig, Transmit,
+    TransportConfig,
 };
 use bytes::Bytes;
 use std::net::SocketAddr;
@@ -114,7 +116,7 @@ fn altered(chunk: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn packet(tag: u32, chunk: &[u8]) -> Bytes {
+pub(crate) fn packet(tag: u32, chunk: &[u8]) -> Bytes {
     let mut p = vec![0x13, 0x88, 0x13, 0x88];
     p.extend_from_slice(&tag.to_be_bytes());
     p.extend_from_slice(&[0; 4]);
@@ -124,7 +126,7 @@ fn packet(tag: u32, chunk: &[u8]) -> Bytes {
     Bytes::from(p)
 }
 
-fn drain(a: &mut Association, now: Instant) -> Vec<Bytes> {
+pub(crate) fn drain(a: &mut Association, now: Instant) -> Vec<Bytes> {
     let mut out = vec![];
     while let Some(t) = a.poll_transmit(now) {
         if let Payload::RawEncode(packets) = t.payload {
@@ -135,14 +137,22 @@ fn drain(a: &mut Association, now: Instant) -> Vec<Bytes> {
 }
 
 /// The client's and the server's association after the handshake.
-fn connected(now: Instant) -> [Association; 2] {
+pub(crate) fn connected(now: Instant) -> [Association; 2] {
+    connected_with(now, TransportConfig::default())
+}
+
+pub(crate) fn connected_with(now: Instant, config: TransportConfig) -> [Association; 2] {
+    let transport = Arc::new(config);
     let addr: SocketAddr = "192.0.2.1:5000".parse().unwrap();
     let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::new()), None);
     let mut server_ep = Endpoint::new(
         Arc::new(EndpointConfig::new()),
-        Some(Arc::new(ServerConfig::new())),
+        Some(Arc::new(ServerConfig {
+            transport: transport.clone(),
+            ..Default::default()
+        })),
     );
-    let (_, mut client) = client_ep.connect(ClientConfig::new(), addr).unwrap();
+    let (_, mut client) = client_ep.connect(ClientConfig { transport }, addr).unwrap();
     let mut server: Option<Association> = None;
     for _ in 0..4 {
         for p in drain(&mut client, now) {
@@ -154,7 +164,14 @@ fn connected(now: Instant) -> [Association; 2] {
                 None => {}
             }
         }
-        for p in server.iter_mut().flat_map(|s| drain(s, now)) {
+        let mut to_client: Vec<Bytes> = vec![];
+        while let Some(t) = server_ep.poll_transmit() {
+            if let Payload::RawEncode(packets) = t.payload {
+                to_client.extend(packets);
+            }
+        }
+        to_client.extend(server.iter_mut().flat_map(|s| drain(s, now)));
+        for p in to_client {
             if let Some((_, DatagramEvent::AssociationEvent(e))) =
                 client_ep.handle(now, addr, None, None, p)
             {
@@ -192,8 +209,15 @@ fn altered_chunks_at_the_parsers_and_an_endpoint() {
 }
 
 /// `chunks` as one packet to the association `a`, with what its owner does after it.
-fn deliver(a: &mut Association, now: Instant, chunks: &[u8]) {
-    let Ok(decoded) = PartialDecode::unmarshal(&packet(a.my_tag(), chunks)) else {
+pub(crate) fn deliver(a: &mut Association, now: Instant, chunks: &[u8]) -> Vec<Bytes> {
+    let sent = packet(a.my_tag(), chunks);
+    receive(a, now, &sent);
+    while a.poll().is_some() {}
+    drain(a, now)
+}
+
+pub(crate) fn receive(a: &mut Association, now: Instant, packet: &Bytes) {
+    let Ok(decoded) = PartialDecode::unmarshal(packet) else {
         return;
     };
     a.handle_event(AssociationEvent(AssociationEventInner::Datagram(
@@ -205,12 +229,10 @@ fn deliver(a: &mut Association, now: Instant, chunks: &[u8]) {
             payload: Payload::PartialDecode(decoded),
         },
     )));
-    while a.poll().is_some() {}
-    let _ = drain(a, now);
 }
 
 /// Reads what is complete on the streams the peer opened.
-fn read(a: &mut Association) {
+pub(crate) fn read(a: &mut Association) {
     let mut ids = vec![0, 1, 2];
     while let Some(s) = a.accept_stream() {
         ids.push(s.stream_identifier());
@@ -241,17 +263,17 @@ fn altered_chunks_at_an_association() {
 }
 
 /// xorshift64*: the same sequence in every run.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
     }
 
-    fn below(&mut self, n: u32) -> u32 {
+    pub(crate) fn below(&mut self, n: u32) -> u32 {
         self.next() % n
     }
 
@@ -266,7 +288,7 @@ impl Rng {
     }
 }
 
-fn data(tsn: u32, stream: u16, ssn: u16, flags: u8, user_data: &[u8]) -> Vec<u8> {
+pub(crate) fn data(tsn: u32, stream: u16, ssn: u16, flags: u8, user_data: &[u8]) -> Vec<u8> {
     let mut c = vec![0, flags];
     c.extend_from_slice(&(16 + user_data.len() as u16).to_be_bytes());
     c.extend_from_slice(&tsn.to_be_bytes());
@@ -278,7 +300,7 @@ fn data(tsn: u32, stream: u16, ssn: u16, flags: u8, user_data: &[u8]) -> Vec<u8>
     c
 }
 
-fn forward_tsn(new_cumulative_tsn: u32, streams: &[(u16, u16)]) -> Vec<u8> {
+pub(crate) fn forward_tsn(new_cumulative_tsn: u32, streams: &[(u16, u16)]) -> Vec<u8> {
     let mut c = vec![192, 0];
     c.extend_from_slice(&(8 + 4 * streams.len() as u16).to_be_bytes());
     c.extend_from_slice(&new_cumulative_tsn.to_be_bytes());
@@ -297,7 +319,13 @@ fn random_chunk(rng: &mut Rng, a: &Association) -> Vec<u8> {
             let tsn = rng.serial(received);
             let ssn = rng.serial(0) as u16;
             let (stream, flags) = (rng.below(3) as u16, rng.below(16) as u8);
-            data(tsn, stream, ssn, flags, &[7; 9][..rng.below(10) as usize])
+            // One without user data ends the association.
+            let len = if rng.below(200) == 0 {
+                0
+            } else {
+                1 + rng.below(9) as usize
+            };
+            data(tsn, stream, ssn, flags, &[7; 9][..len])
         }
         42..=66 => {
             // Most name chunks in flight only: any other one ends the association.
@@ -337,7 +365,7 @@ fn random_chunk(rng: &mut Rng, a: &Association) -> Vec<u8> {
         }
         80..=91 => {
             let mut c = vec![130, 0, 0, 24, 0, 13, 0, 20];
-            c.extend_from_slice(&rng.below(5).to_be_bytes());
+            c.extend_from_slice(&rng.serial(a.next_reset_request()).to_be_bytes());
             c.extend_from_slice(&rng.below(5).to_be_bytes());
             c.extend_from_slice(&rng.serial(received).to_be_bytes());
             c.extend_from_slice(&(rng.below(3) as u16).to_be_bytes());
@@ -389,6 +417,7 @@ fn random_sequences_at_an_association() {
                 if rng.below(4) == 0 {
                     read(&mut a);
                 }
+                assert_eq!(a.held(), a.counted());
                 if rng.below(8) == 0 {
                     if let Some(at) = a.poll_timeout() {
                         now = now.max(at);
@@ -421,6 +450,8 @@ fn numbers_half_the_space_apart_are_queued() {
                 let far = match rng.below(4) {
                     0 => 1 << 31,
                     1 => rng.below(64) + 1,
+                    // The farthest that a gap block can report.
+                    _ if by_tsn => rng.below(FARTHEST) + 1,
                     _ => rng.below(1 << 31) + 1,
                 };
                 let c = if by_tsn {
@@ -445,7 +476,7 @@ fn a_forward_tsn_over_half_the_space_is_handled_at_once() {
     let last = a.tsns().0;
     deliver(&mut a, now, &data(last.wrapping_add(5), 0, 0, 3, &[1]));
     let far = last.wrapping_add((1 << 31) - 1);
-    // Received beyond the new cumulative TSN as well: taken up by it.
+    // Too far to be reported in a gap block, so not kept.
     deliver(
         &mut a,
         now,
@@ -454,7 +485,7 @@ fn a_forward_tsn_over_half_the_space_is_handled_at_once() {
     let started = Instant::now();
     deliver(&mut a, now, &forward_tsn(far, &[]));
     let took = started.elapsed();
-    assert_eq!(a.tsns().0, far.wrapping_add(1));
+    assert_eq!((a.tsns().0, a.received()), (far, 0));
     assert!(took.as_millis() < 500, "{took:?}");
 }
 

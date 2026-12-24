@@ -3882,7 +3882,11 @@ fn error_indication_causes(sent: Vec<(u64, Vec<u8>)>) -> Vec<Option<u8>> {
 }
 
 fn plain_initial_registration(amf_ue_ngap_id: u64, ran: u32) -> Vec<u8> {
-    uplink_nas_transport(amf_ue_ngap_id, ran, &super::sample_registration_request())
+    uplink_nas_transport(
+        amf_ue_ngap_id,
+        ran,
+        &super::registration_awaiting_identity(),
+    )
 }
 
 /// #758: a gNB names an AMF UE NGAP ID this AMF never allocated, with a plain
@@ -6314,6 +6318,18 @@ async fn abort_with_sessions(
             server.process_nas_timers().await.expect("timers");
         }
         Abort::SecurityModeReject => {
+            server.ue_auth_state.with_mut(ue, |s| {
+                s.retx = Some(NasRetx {
+                    timer: NasProcTimer::T3560,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    retries: 0,
+                    ngap_pdu: vec![0x00],
+                    nas: RetxNas::Protected {
+                        plain: vec![0x7E, 0x00, message_type::SECURITY_MODE_COMMAND],
+                        sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                    },
+                });
+            });
             let reject = ue_protect(&[0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 0x18], 0);
             server
                 .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &reject))
@@ -6713,13 +6729,7 @@ async fn the_establishment_cause_marks_a_high_priority_access_ue() {
         let ran_ue_ngap_id = 1_222_100 + n as u32;
         let pdu = crate::gnb_pdus::initial_ue_message(&crate::ngap_types::InitialUeMessage {
             ran_ue_ngap_id,
-            nas_pdu: vec![
-                0x7E,
-                security_header::PLAIN_NAS_MESSAGE,
-                message_type::REGISTRATION_REQUEST,
-                0x09,
-                0x00,
-            ],
+            nas_pdu: super::registration_awaiting_identity(),
             user_location_info: super::test_user_location(1, 0x10),
             rrc_establishment_cause: cause,
             ue_context_request: Some(true),

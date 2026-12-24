@@ -6,6 +6,7 @@ use bytes::{Bytes, BytesMut};
 //payload_queue_test
 ///////////////////////////////////////////////////////////////////
 use super::payload_queue::*;
+use super::received_tsns::ReceivedTsns;
 use crate::chunk::chunk_payload_data::{ChunkPayloadData, PayloadProtocolIdentifier};
 use crate::chunk::chunk_selective_ack::GapAckBlock;
 
@@ -69,32 +70,32 @@ fn test_payload_queue_push_no_check() -> Result<()> {
 }
 
 #[test]
-fn test_payload_queue_get_gap_ack_block() -> Result<()> {
-    let mut pq = PayloadQueue::new();
+fn test_received_tsns_get_gap_ack_block() -> Result<()> {
+    let mut pq = ReceivedTsns::default();
 
-    pq.push(make_payload(1, 0), 0);
-    pq.push(make_payload(2, 0), 0);
-    pq.push(make_payload(3, 0), 0);
-    pq.push(make_payload(4, 0), 0);
-    pq.push(make_payload(5, 0), 0);
-    pq.push(make_payload(6, 0), 0);
+    pq.insert(1, 0);
+    pq.insert(2, 0);
+    pq.insert(3, 0);
+    pq.insert(4, 0);
+    pq.insert(5, 0);
+    pq.insert(6, 0);
 
     let gab1 = [GapAckBlock { start: 1, end: 6 }];
-    let gab2 = pq.get_gap_ack_blocks(0);
+    let gab2 = pq.gap_ack_blocks(0, 9);
     assert!(!gab2.is_empty());
     assert_eq!(gab2.len(), 1);
 
     assert_eq!(gab1[0].start, gab2[0].start);
     assert_eq!(gab1[0].end, gab2[0].end);
 
-    pq.push(make_payload(8, 0), 0);
-    pq.push(make_payload(9, 0), 0);
+    pq.insert(8, 0);
+    pq.insert(9, 0);
 
     let gab1 = [
         GapAckBlock { start: 1, end: 6 },
         GapAckBlock { start: 8, end: 9 },
     ];
-    let gab2 = pq.get_gap_ack_blocks(0);
+    let gab2 = pq.gap_ack_blocks(0, 9);
     assert!(!gab2.is_empty());
     assert_eq!(gab2.len(), 2);
 
@@ -107,32 +108,32 @@ fn test_payload_queue_get_gap_ack_block() -> Result<()> {
 }
 
 #[test]
-fn test_payload_queue_get_last_tsn_received() -> Result<()> {
-    let mut pq = PayloadQueue::new();
+fn test_received_tsns_highest() -> Result<()> {
+    let mut pq = ReceivedTsns::default();
 
     // empty queie should return false
-    let ok = pq.get_last_tsn_received();
+    let ok = pq.highest();
     assert!(ok.is_none(), "should be none");
 
-    let ok = pq.push(make_payload(20, 0), 0);
+    let ok = pq.insert(20, 0);
     assert!(ok, "should be true");
-    let tsn = pq.get_last_tsn_received();
+    let tsn = pq.highest();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&20), tsn, "should match");
+    assert_eq!(Some(20), tsn, "should match");
 
     // append should work
-    let ok = pq.push(make_payload(21, 0), 0);
+    let ok = pq.insert(21, 0);
     assert!(ok, "should be true");
-    let tsn = pq.get_last_tsn_received();
+    let tsn = pq.highest();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&21), tsn, "should match");
+    assert_eq!(Some(21), tsn, "should match");
 
     // check if sorting applied
-    let ok = pq.push(make_payload(19, 0), 0);
+    let ok = pq.insert(19, 0);
     assert!(ok, "should be true");
-    let tsn = pq.get_last_tsn_received();
+    let tsn = pq.highest();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&21), tsn, "should match");
+    assert_eq!(Some(21), tsn, "should match");
 
     Ok(())
 }
@@ -142,7 +143,7 @@ fn test_payload_queue_mark_all_to_retrasmit() -> Result<()> {
     let mut pq = PayloadQueue::new();
 
     for i in 0..3 {
-        pq.push(make_payload(i + 1, 10), 0);
+        pq.push_no_check(make_payload(i + 1, 10));
     }
     pq.mark_as_acked(2);
     pq.mark_all_to_retrasmit();
@@ -165,7 +166,7 @@ fn test_payload_queue_reset_retransmit_flag_on_ack() -> Result<()> {
     let mut pq = PayloadQueue::new();
 
     for i in 0..4 {
-        pq.push(make_payload(i + 1, 10), 0);
+        pq.push_no_check(make_payload(i + 1, 10));
     }
 
     pq.mark_all_to_retrasmit();

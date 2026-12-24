@@ -67,6 +67,8 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `nextgcore_sbi_request_total` | counter | `service`, `operation`, `status` | SBI requests this NF served |
 | `nextgcore_sbi_error_total` | counter | `service`, `operation`, `status` | those answered 4xx/5xx |
 | `nextgcore_sbi_request_duration_seconds` | histogram | `service` | time to answer |
+| `nextgcore_sbi_connections` | gauge | | connections this NF's SBI listeners hold |
+| `nextgcore_sbi_connections_refused_total` | counter | `reason` (`total`, `peer`, `descriptors`) | connections refused because of a [connection limit](configuration/overview.md#sbi-time-outs-and-connection-limits) |
 | `nextgcore_nrf_registered` | gauge | | 1 while the NF holds an NRF registration (NFRegister answered, no 404 heartbeat since) |
 | `nextgcore_nrf_registrations_total` | counter | | successful NFRegisters, re-registrations included |
 | `nextgcore_nrf_heartbeats_total` | counter | `result` (`ok`, `not_found`, `rejected`, `transport_error`) | NFUpdate heartbeats |
@@ -95,8 +97,14 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_auth_failure_total` | counter | `source` (`network`: Authentication Reject sent; `ue`: Authentication Failure received) | failed authentications |
 | `amf_ngap_messages_total` | counter | `direction` (`rx`, `tx`), `procedure` (TS 38.413 §9.4.7 name), `outcome` (`initiating`, `successful`, `unsuccessful`) | NGAP PDUs |
 | `amf_ngap_failures_total` | counter | `direction`, `procedure` | NGAP unsuccessful outcomes |
+| `amf_sctp_handshakes_refused_total` | counter | | SCTP handshakes refused because `amf.ngap.sctp.max_associations` is reached (`userspace` backend only, #2674) |
+| `amf_sctp_inits_dropped_total` | counter | | SCTP INITs not answered because their source address sent more than 64 per second (`userspace` backend only) |
+| `amf_sctp_associations_out_of_room_total` | counter | | SCTP associations ended because the received data filled its store and none of it could be read (`userspace` backend only) |
+| `amf_ng_setup_timeouts_total` | counter | `setup` (`none`: no NG SETUP REQUEST came, `refused`: each got NG SETUP FAILURE, `additional`: an additional association of a gNB, not supported) | SCTP associations ended because NG Setup did not succeed within `amf.ngap.setup_timeout_ms` (#3141) |
 | `amf_ng_reset_ue_idled` | counter | | registered UEs an NG Reset moved to CM-IDLE (#754) |
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |
+| `amf_unauthenticated_ue_dropped` | counter | | UEs released before they authenticated, because the limit on such UEs (`AMF_MAX_UNAUTHENTICATED_UES`) was reached |
+| `amf_unauthenticated_emergency_ue_dropped` | counter | | UEs registered for emergency services unauthenticated and released without a PDU session, because the limit on such UEs (`AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES`) was reached |
 | `amf_nsac_ue_admissions` | gauge | | UE admissions (SUPI, access type, S-NSSAI) the NSACF granted and the AMF holds, each to be counted out on deregistration (#1876) |
 | `amf_nsac_ue_decreases_pending` | gauge | | Nnsacf_NSAC_NumOfUEsUpdate DECREASEs that failed, parked for the reconciler (#1876) |
 | `amf_nsac_ue_decreases_total` | counter | `result` (`accepted`, `refused`, `failed`: parked, `superseded`: not sent, the UE is admitted again or being admitted) | DECREASEs sent on deregistration, S-NSSAI removal or a denied registration's rollback |
@@ -127,6 +135,15 @@ Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SD
 | `smf_release_cleanups_pending` | gauge | `kind` | cleanups parked now |
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result` (`delivered`, `superseded`, `refused`, `abandoned`) | parked cleanups the reconciler ended |
+
+### SMF unconfirmed session deletions (`src/bins/nextgcore-smfd/src/n4_release.rs`, #2658)
+
+See [SMF configuration](configuration/smf.md#unconfirmed-session-deletions-2658).
+
+| Metric | Type | Labels | Counts |
+|---|---|---|---|
+| `smf_n4_deletions_unconfirmed` | gauge | | PFCP Session Deletions a UPF has not confirmed |
+| `smf_ipv4_pool_held_addresses` | gauge | | UE addresses of released sessions held for them |
 
 ### NRF families (`src/bins/nextgcore-nrfd/src/metrics.rs`, #1334)
 
@@ -160,6 +177,8 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `ausf_operations_total` | counter | `operation` (`authenticate`, `5g_aka_confirmation`, `eap_session`, `deregister`, `delete`, `sor_protection`, `upu_protection`), `result` | Nausf operations answered (TS 29.509) |
 | `ausf_authentication_results_total` | counter | `method` (`5g_aka`, `eap_aka_prime`), `result` | verdicts returned, read from `authResult` (a failed authentication is still a 200) |
 | `ausf_ue_authentication_contexts`, `ausf_kausf_anchors` | gauge | | contexts held, KAUSF anchors stored |
+| `ausf_authentications_dropped_total` | counter | | running authentications dropped, the oldest first, because the limit `--max-ue` was reached (#2642) |
+| `ausf_kausf_evicted_total` | counter | | KAUSF anchors of the oldest authentications removed because `--max-kausf` were stored (#2642) |
 | `udm_operations_total` | counter | `service` (a TS 29.503 Nudm service), `operation` (`generate_auth_data`, `auth_event`, `auth_event_cancel`, `amf_registration`, `amf_registration_update`, `amf_deregistration`, `smf_registration`, `smf_deregistration`, `get_registrations`, `get`, `subscribe`, `unsubscribe`, `modify_subscription`, `other`), `result` | Nudm operations answered |
 | `udm_ue_contexts`, `udm_amf_registered_ues`, `udm_pdu_sessions`, `udm_sdm_subscriptions` | gauge | | UE contexts, UEs with an AMF registered for 3GPP access, SMF-registered PDU sessions, SDM subscriptions |
 | `udm_ee_amf_unsubscribes_pending` | gauge | | Namf_EventExposure unsubscribes (for EE subscriptions forwarded to the AMF, #1440) that failed and are parked; retried every 30 s until the AMF answers 2xx or 404, at most 4096 kept (#1877) |
@@ -169,6 +188,8 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `bsf_binding_operations_total` | counter | `binding` (`pdu`, `ue`, `mbs`), `operation` (`register`, `discovery`, `retrieve`, `update`, `deregister`), `result` | Nbsf_Management binding operations answered (TS 29.521); a discovery that matches nothing is a 204, a success |
 | `bsf_subscription_operations_total` | counter | `operation` (`subscribe`, `modify`, `unsubscribe`), `result` | event subscription operations |
 | `bsf_pcf_bindings` | gauge | `binding` | bindings held |
+| `bsf_pcf_bindings_limit` | gauge | `binding` | the most bindings held; a create past it is a 500 `INSUFFICIENT_RESOURCES` |
+| `bsf_pcf_bindings_unanswered` | gauge | | PDU-session bindings whose PCF was asked whether they are valid and has not confirmed them for an hour (#3009): a PCF that is gone, or that came back with another NF instance ID |
 | `bsf_subscriptions` | gauge | | event subscriptions held |
 | `nssf_selections_total` | counter | `result` | Nnssf_NSSelection_Get answered (TS 29.531 §5.2) |
 | `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `unavailable_in_ta`, `no_nsi_for_snssai`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |

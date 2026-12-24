@@ -1,16 +1,19 @@
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
-use crate::chunk::chunk_selective_ack::GapAckBlock;
+use crate::queue::reassembly_queue::Held;
 use crate::util::*;
 
 use std::collections::HashMap;
 
+/// The chunks in flight.
 #[derive(Default, Debug)]
 pub(crate) struct PayloadQueue {
     // length: usize,
     chunk_map: HashMap<u32, ChunkPayloadData>,
     pub(crate) sorted: Vec<u32>,
-    dup_tsn: Vec<u32>,
+    /// User data that is not acknowledged.
     n_bytes: usize,
+    /// All that is kept, also what a gap block has acknowledged.
+    kept: Held,
 }
 
 impl PayloadQueue {
@@ -24,36 +27,14 @@ impl PayloadQueue {
         }
     }
 
-    pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
-        !(self.chunk_map.contains_key(&p.tsn) || sna32lte(p.tsn, cumulative_tsn))
-    }
-
     pub(crate) fn push_no_check(&mut self, p: ChunkPayloadData) {
         self.n_bytes += p.user_data.len();
+        self.kept.bytes += p.user_data.len();
+        self.kept.chunks += 1;
         self.sorted.push(p.tsn);
         self.chunk_map.insert(p.tsn, p);
         //self.length += 1;
         self.update_sorted_keys();
-    }
-
-    /// push pushes a payload data. If the payload data is already in our queue or
-    /// older than our cumulative_tsn marker, it will be recored as duplications,
-    /// which can later be retrieved using popDuplicates.
-    pub(crate) fn push(&mut self, p: ChunkPayloadData, cumulative_tsn: u32) -> bool {
-        let ok = self.chunk_map.contains_key(&p.tsn);
-        if ok || sna32lte(p.tsn, cumulative_tsn) {
-            // Found the packet, log in dups
-            self.dup_tsn.push(p.tsn);
-            return false;
-        }
-
-        self.n_bytes += p.user_data.len();
-        self.sorted.push(p.tsn);
-        self.chunk_map.insert(p.tsn, p);
-        //self.length += 1;
-        self.update_sorted_keys();
-
-        true
     }
 
     /// pop pops only if the oldest chunk's TSN matches the given TSN.
@@ -62,26 +43,16 @@ impl PayloadQueue {
             self.sorted.remove(0);
             if let Some(c) = self.chunk_map.remove(&tsn) {
                 //self.length -= 1;
-                self.n_bytes -= c.user_data.len();
+                self.kept.bytes -= c.user_data.len();
+                self.kept.chunks -= 1;
+                if !c.acked {
+                    self.n_bytes -= c.user_data.len();
+                }
                 return Some(c);
             }
         }
 
         None
-    }
-
-    /// Drops every chunk up to and including `tsn`. nextgcore patch.
-    pub(crate) fn pop_through(&mut self, tsn: u32) {
-        let n = self
-            .sorted
-            .iter()
-            .take_while(|t| sna32lte(**t, tsn))
-            .count();
-        for t in self.sorted.drain(..n) {
-            if let Some(c) = self.chunk_map.remove(&t) {
-                self.n_bytes -= c.user_data.len();
-            }
-        }
     }
 
     /// get returns reference to chunkPayloadData with the given TSN value.
@@ -92,64 +63,34 @@ impl PayloadQueue {
         self.chunk_map.get_mut(&tsn)
     }
 
-    /// popDuplicates returns an array of TSN values that were found duplicate.
-    pub(crate) fn pop_duplicates(&mut self) -> Vec<u32> {
-        self.dup_tsn.drain(..).collect()
-    }
-
-    pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32) -> Vec<GapAckBlock> {
-        if self.chunk_map.is_empty() {
-            return vec![];
-        }
-
-        let mut b = GapAckBlock::default();
-        let mut gap_ack_blocks = vec![];
-        for (i, tsn) in self.sorted.iter().enumerate() {
-            // The chunks in the queue are all after `cumulative_tsn`, also when the TSN
-            // wraps around between them. nextgcore patch.
-            let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
-
-            if i == 0 {
-                b.start = diff;
-                b.end = b.start;
-            } else if b.end.checked_add(1) == Some(diff) {
-                b.end = diff;
-            } else {
-                gap_ack_blocks.push(b);
-
-                b.start = diff;
-                b.end = diff;
-            }
-        }
-
-        gap_ack_blocks.push(b);
-
-        gap_ack_blocks
-    }
-
-    pub(crate) fn get_gap_ack_blocks_string(&self, cumulative_tsn: u32) -> String {
-        let mut s = format!("cumTSN={}", cumulative_tsn);
-        for b in self.get_gap_ack_blocks(cumulative_tsn) {
-            s += format!(",{}-{}", b.start, b.end).as_str();
-        }
-        s
-    }
-
+    /// nextgcore patch: the data stays until the cumulative TSN covers it. The peer may take a
+    /// chunk back that it reported in a gap block (RFC 9260 section 6.2).
     pub(crate) fn mark_as_acked(&mut self, tsn: u32) -> usize {
         if let Some(c) = self.chunk_map.get_mut(&tsn) {
             c.acked = true;
+            c.was_acked = true;
             c.retransmit = false;
             let n = c.user_data.len();
             self.n_bytes -= n;
-            c.user_data.clear();
             n
         } else {
             0
         }
     }
 
-    pub(crate) fn get_last_tsn_received(&self) -> Option<&u32> {
-        self.sorted.last()
+    /// The chunks the peer reported once and does not any more are in flight again (RFC 9260
+    /// section 6.2.1 D iv), and are repeated like any other. nextgcore patch.
+    pub(crate) fn take_back(&mut self, still_reported: impl Fn(u32) -> bool) {
+        for c in self.chunk_map.values_mut() {
+            if c.acked && !still_reported(c.tsn) {
+                c.acked = false;
+                self.n_bytes += c.user_data.len();
+            }
+        }
+    }
+
+    pub(crate) fn kept(&self) -> Held {
+        self.kept
     }
 
     pub(crate) fn mark_all_to_retrasmit(&mut self) {

@@ -434,8 +434,7 @@ pub fn ecies_profile_b_decrypt(
     let mut expected_tag = [0u8; ECIES_MAC_TAG_SIZE];
     expected_tag.copy_from_slice(&mac_result[..ECIES_MAC_TAG_SIZE]);
 
-    // Constant-time comparison
-    if expected_tag != *mac_tag {
+    if !crate::ct::ct_eq(&expected_tag, mac_tag) {
         return Err(EccError::EciesMacVerificationFailed);
     }
 
@@ -813,15 +812,16 @@ mod tests {
 
         let plaintext = b"MAC tamper test";
 
-        let (eph_pub, ciphertext, mut mac_tag) =
-            ecies_profile_b_encrypt(&pub_key, plaintext).unwrap();
+        let (eph_pub, ciphertext, mac_tag) = ecies_profile_b_encrypt(&pub_key, plaintext).unwrap();
 
-        // Tamper with MAC tag
-        mac_tag[0] ^= 0xFF;
-
-        let result = ecies_profile_b_decrypt(&priv_key, &eph_pub, &ciphertext, &mac_tag);
-
-        assert!(result.is_err());
+        for at in [0, ECIES_MAC_TAG_SIZE - 1] {
+            let mut wrong = mac_tag;
+            wrong[at] ^= 1;
+            assert!(matches!(
+                ecies_profile_b_decrypt(&priv_key, &eph_pub, &ciphertext, &wrong),
+                Err(EccError::EciesMacVerificationFailed)
+            ));
+        }
     }
 
     /// TS 33.501 Annex C.4.4 ECIES Profile B test data.

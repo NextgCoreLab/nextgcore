@@ -11,8 +11,9 @@
 
 use bytes::Bytes;
 use sctp_proto::{
-    Association, AssociationHandle, DatagramEvent, Endpoint, EndpointConfig, Event, Payload,
-    PayloadProtocolIdentifier, ServerConfig, StreamEvent, Transmit, TransportConfig,
+    Association, AssociationError, AssociationHandle, DatagramEvent, Endpoint, EndpointConfig,
+    Event, Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent, Transmit,
+    TransportConfig,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -84,7 +85,17 @@ pub struct SctpServerConfig {
     /// When a peer that stopped answering is given up. The userspace backend applies it;
     /// the kernel backend uses the host's `net.sctp` settings.
     pub failure_detection: FailureDetection,
+    /// How many associations the userspace backend holds at once (#2674). The handshake of
+    /// one more is answered with an ABORT, "Out of Resource".
+    pub max_associations: u32,
 }
+
+/// The default of [`SctpServerConfig::max_associations`].
+pub const DEFAULT_MAX_ASSOCIATIONS: u32 = 1024;
+
+/// Unanswered probes in a row after which an association ends for a new one at the limit.
+/// One can be a lost packet.
+const YIELDS_AFTER: usize = 2;
 
 /// How the userspace backend finds out that a peer is gone (RFC 9260 §8.1, §8.3): it
 /// repeats DATA, and on an idle association sends a HEARTBEAT, and gives the peer up after
@@ -171,6 +182,7 @@ impl Default for SctpServerConfig {
             receive_buffer_size: 262144,
             ppid: crate::NGAP_PPID,
             failure_detection: FailureDetection::default(),
+            max_associations: DEFAULT_MAX_ASSOCIATIONS,
         }
     }
 }
@@ -217,6 +229,21 @@ struct ManagedAssociation {
     remote_addr: SocketAddr,
 }
 
+/// What the server has turned away so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// Handshakes over [`SctpServerConfig::max_associations`] (#2674).
+    pub handshakes: u64,
+    /// INITs dropped because their source sent too many ([`crate::ootb::InitLimiter`]).
+    pub inits: u64,
+    /// Associations ended because the data received filled its store and none of it could be
+    /// read before more arrived.
+    pub out_of_room: u64,
+}
+
+/// The longest UDP datagram.
+const LONGEST_DATAGRAM: usize = 65_535;
+
 /// SCTP Server using sctp-proto
 ///
 /// This server accepts SCTP connections and manages multiple associations.
@@ -252,6 +279,10 @@ pub struct SctpServer {
     running: bool,
     /// #1142 review: the bound on out-of-the-blue answers (RFC 9260 §8.4).
     ootb_limiter: crate::ootb::OotbLimiter,
+    init_limiter: crate::ootb::InitLimiter,
+    out_of_room: u64,
+    /// Datagrams are read into this and handled from a copy of their own length.
+    recv_buf: Vec<u8>,
 }
 
 impl SctpServer {
@@ -259,6 +290,11 @@ impl SctpServer {
     pub async fn bind(addr: SocketAddr, config: SctpServerConfig) -> Result<Self> {
         let detection = config.failure_detection;
         detection.check().map_err(ServerError::Config)?;
+        if config.max_associations == 0 {
+            return Err(ServerError::Config(
+                "the SCTP association limit must be at least 1".to_string(),
+            ));
+        }
         let socket = UdpSocket::bind(addr).await?;
         let local_addr = socket.local_addr()?;
 
@@ -282,7 +318,8 @@ impl SctpServer {
             .with_rto_min_ms(millis(detection.rto_min))
             .with_rto_max_ms(millis(detection.rto_max));
 
-        let mut server_config = ServerConfig::new();
+        let mut server_config =
+            ServerConfig::new().with_concurrent_associations(config.max_associations);
         server_config.transport = Arc::new(transport_config);
 
         let endpoint = Endpoint::new(Arc::new(endpoint_config), Some(Arc::new(server_config)));
@@ -306,6 +343,9 @@ impl SctpServer {
                 crate::ootb::OOTB_ANSWERS_PER_SEC,
                 std::time::Instant::now(),
             ),
+            init_limiter: crate::ootb::InitLimiter::new(Instant::now()),
+            out_of_room: 0,
+            recv_buf: vec![0; LONGEST_DATAGRAM],
         })
     }
 
@@ -330,6 +370,15 @@ impl SctpServer {
         self.endpoint.num_associations()
     }
 
+    /// What was turned away so far.
+    pub fn refusals(&self) -> Refusals {
+        Refusals {
+            handshakes: self.endpoint.num_refused(),
+            inits: self.init_limiter.dropped,
+            out_of_room: self.out_of_room,
+        }
+    }
+
     /// Number the next associations from `first`. For tests that share process-wide state
     /// keyed on the association id.
     #[doc(hidden)]
@@ -349,14 +398,12 @@ impl SctpServer {
         }
 
         // Try to receive incoming packets
-        let mut buf = vec![0u8; self.config.receive_buffer_size as usize];
-
-        match self.socket.try_recv_from(&mut buf) {
+        match self.socket.try_recv_from(&mut self.recv_buf) {
             Ok((len, from)) => {
-                buf.truncate(len);
+                let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await;
+                self.handle_datagram(from, data).await;
                 Ok(true)
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -390,18 +437,16 @@ impl SctpServer {
             return Err(ServerError::NotRunning);
         }
 
-        let mut buf = vec![0u8; self.config.receive_buffer_size as usize];
-
         let read = tokio::select! {
-            r = timeout(recv_timeout, self.socket.recv_from(&mut buf)) => Some(r),
+            r = timeout(recv_timeout, self.socket.recv_from(&mut self.recv_buf)) => Some(r),
             () = wake => None,
         };
         match read {
             Some(Ok(Ok((len, from)))) => {
-                buf.truncate(len);
+                let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await;
+                self.handle_datagram(from, data).await;
                 Ok(RecvOutcome::Data)
             }
             Some(Ok(Err(e))) => Err(ServerError::Io(e)),
@@ -423,10 +468,39 @@ impl SctpServer {
     async fn handle_datagram(&mut self, from: SocketAddr, data: Bytes) {
         let now = Instant::now();
 
+        // Chunk type 1 is INIT.
+        if data.get(12) == Some(&1) && !self.init_limiter.allow(from.ip(), now) {
+            // Logged at 1, 2, 4, 8, ... drops.
+            let dropped = self.init_limiter.dropped;
+            if dropped.is_power_of_two() {
+                warn!(
+                    "SCTP INITs over the limit ({} per s from one address, burst {}): {dropped} \
+                     dropped so far, the latest from {from}",
+                    crate::ootb::INIT_ANSWERS_PER_SEC,
+                    crate::ootb::INIT_ANSWER_BURST,
+                );
+            }
+            self.process_timeouts().await;
+            return;
+        }
+
         let raw = data.clone();
+        let refused = self.endpoint.num_refused();
+        // Chunk type 10 is COOKIE ECHO; the endpoint checks the packet.
+        if self.associations.len() >= self.config.max_associations as usize
+            && raw.get(12) == Some(&10)
+        {
+            let silent = self.most_silent();
+            self.endpoint.set_yielding(silent);
+        }
         match self.endpoint.handle(now, from, None, None, data) {
             None => self.answer_out_of_the_blue(from, &raw).await,
             Some((handle, DatagramEvent::NewAssociation(association))) => {
+                // The association it replaces ends before the new one is reported, so that
+                // the owner never sees two of a peer that restarted (#2674).
+                if let Some(old) = association.replaces() {
+                    self.end_replaced(old, from);
+                }
                 self.handle_new_association(handle, association, from);
                 self.service(handle, now);
             }
@@ -438,7 +512,55 @@ impl SctpServer {
             }
         }
 
+        let refused_now = self.endpoint.num_refused();
+        // Logged at 1, 2, 4, 8, ... refusals.
+        if refused_now > refused && refused_now.is_power_of_two() {
+            warn!(
+                "SCTP association limit ({}) reached: {refused_now} handshake(s) refused so \
+                 far, the latest from {from}",
+                self.config.max_associations
+            );
+        }
+
         self.process_timeouts().await;
+    }
+
+    /// The association whose peer has left the most probes in a row unanswered, at least
+    /// [`YIELDS_AFTER`]. At the limit it ends for a peer that is there: a gNB that comes back
+    /// from another address after a crash must not wait until its old association is given up.
+    fn most_silent(&self) -> Option<AssociationHandle> {
+        self.associations
+            .iter()
+            .map(|(handle, m)| (m.association.num_unanswered(), *handle))
+            .filter(|(unanswered, _)| *unanswered >= YIELDS_AFTER)
+            .max_by_key(|(unanswered, _)| *unanswered)
+            .map(|(_, handle)| handle)
+    }
+
+    /// End the association that the one from `from` takes the place of: the peer restarted
+    /// (RFC 9260 §5.2.4 A), or the limit is reached. Nothing is sent: the peer does not know
+    /// it any more, or does not answer.
+    fn end_replaced(&mut self, old: AssociationHandle, from: SocketAddr) {
+        let Some(managed) = self.associations.get_mut(&old) else {
+            return;
+        };
+        if let Err(e) = managed.association.close() {
+            debug!("Closing the replaced association {old:?}: {e}");
+        }
+        let restarted = managed.remote_addr == from;
+        if let Some(association_id) = self.release_if_ended(old) {
+            let reason = if restarted {
+                "restarted by the peer"
+            } else {
+                "not answering, and the association limit is reached"
+            }
+            .to_string();
+            warn!("SCTP association {association_id} lost: {reason}");
+            self.emit(ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            });
+        }
     }
 
     /// #1142, RFC 9260 §8.4: a packet no association claims. A peer still talking on an
@@ -536,6 +658,7 @@ impl SctpServer {
             }
         }
         if let Some(association_id) = self.release_if_ended(handle) {
+            self.out_of_room += u64::from(lost == Some(AssociationError::OutOfRoom));
             let reason = lost.map_or_else(|| "closed".to_string(), |r| r.to_string());
             warn!("SCTP association {association_id} lost: {reason}");
             self.emit(ServerEvent::AssociationClosed {
@@ -770,6 +893,21 @@ impl SctpServer {
         } else {
             Err(ServerError::AssociationNotFound(0))
         }
+    }
+
+    /// End one association with a SHUTDOWN (RFC 9260 §9.2). Its end is reported with
+    /// [`ServerEvent::AssociationClosed`]; an unknown or ending one is left as it is.
+    pub async fn shutdown_association(&mut self, association_id: u64) {
+        let Some(&handle) = self.id_to_handle.get(&association_id) else {
+            return;
+        };
+        if let Some(managed) = self.associations.get_mut(&handle) {
+            if let Err(e) = managed.association.shutdown() {
+                debug!("Association {association_id} not shut down: {e}");
+            }
+        }
+        self.service(handle, Instant::now());
+        self.flush().await;
     }
 
     /// Close a specific association. The caller ends it, so no

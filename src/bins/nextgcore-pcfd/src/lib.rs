@@ -7,6 +7,8 @@
 //!   real builders (e.g. [`sbi_path::build_pcf_binding_body`]) in-process
 //!   for strict-peer tests instead of hand-rolled lenient mocks.
 
+pub mod af_events; // #2845: the outcome of an AF's resources, as the SMF reports it
+pub mod af_service_info; // #2842: an app session's service information and its merge patch
 /// Daemon entrypoint + SBI request handlers, moved verbatim from the former
 /// `main.rs` for Wave-6 H1 lib-targetization; the binary is now a thin wrapper
 /// around [`app::run`]. Peer NF crates drive `pcf_sbi_request_handler` (and the
@@ -15,6 +17,7 @@
 #[cfg(feature = "ambr-override")]
 pub mod ambr_override;
 pub mod app;
+pub mod bsf_cleanup; // #3009: tells the BSF which bindings are still valid
 pub mod bsf_reconcile; // #1877: failed BSF binding deregistrations, retried until delivered
 /// nextgsim#465: the User Data Congestion Session-AMBR controller (demo-only).
 #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -51,6 +54,7 @@ pub mod rule_status; // #2315: the SMF's PCC rule reports, and the rules held ba
 pub mod sbi_path;
 /// #1402: the operator setting `pcf.policy.session_ambr_cap`.
 pub mod session_ambr_cap;
+pub mod sm_notify; // #2854: one SM policy UpdateNotify at a time, built when it is sent
 pub mod sm_policy_build;
 pub mod timer;
 /// #1639: the operator setting `pcf.policy.udr_required`.

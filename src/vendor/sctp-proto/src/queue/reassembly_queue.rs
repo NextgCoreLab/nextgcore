@@ -17,6 +17,40 @@ fn sort_chunks_by_ssn(c: &mut [Chunks]) {
     }
 }
 
+/// What a stored chunk takes besides its user data, at most. Measured by
+/// `a_stored_chunk_costs_no_more_than_counted`. nextgcore patch.
+pub(crate) const CHUNK_COST: usize = 256;
+
+/// What is stored of the received data. nextgcore patch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) bytes: usize,
+    pub(crate) chunks: usize,
+}
+
+impl Held {
+    /// The memory it takes.
+    pub(crate) fn cost(self) -> usize {
+        self.bytes + self.chunks * CHUNK_COST
+    }
+}
+
+/// Gives back what a vector needed when it was longer. nextgcore patch.
+fn trim<T>(v: &mut Vec<T>) {
+    if v.capacity() > 2 * v.len() + 4 || v.is_empty() {
+        v.shrink_to_fit();
+    }
+}
+
+/// Appends with room for twice the elements at most, from the first one on: `Vec::push`
+/// starts with room for four. nextgcore patch.
+fn append<T>(v: &mut Vec<T>, element: T) {
+    if v.len() == v.capacity() {
+        v.reserve_exact(v.len().max(1));
+    }
+    v.push(element);
+}
+
 /// A chunk of data from the stream
 #[derive(Debug, PartialEq)]
 pub struct Chunk {
@@ -114,7 +148,7 @@ impl Chunks {
         }
 
         // append and sort
-        self.chunks.push(chunk);
+        append(&mut self.chunks, chunk);
         sort_chunks_by_tsn(&mut self.chunks);
 
         // Check if we now have a complete set
@@ -175,7 +209,7 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) ordered: Vec<Chunks>,
     pub(crate) unordered: Vec<Chunks>,
     pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
-    pub(crate) n_bytes: usize,
+    held: Held,
 }
 
 impl ReassemblyQueue {
@@ -191,7 +225,7 @@ impl ReassemblyQueue {
             ordered: vec![],
             unordered: vec![],
             unordered_chunks: vec![],
-            n_bytes: 0,
+            held: Held::default(),
         }
     }
 
@@ -202,15 +236,14 @@ impl ReassemblyQueue {
 
         if chunk.unordered {
             // First, insert into unordered_chunks array
-            //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
-            self.n_bytes += chunk.user_data.len();
-            self.unordered_chunks.push(chunk);
+            self.add(&chunk);
+            append(&mut self.unordered_chunks, chunk);
             sort_chunks_by_tsn(&mut self.unordered_chunks);
 
             // Scan unordered_chunks that are contiguous (in TSN)
             // If found, append the complete set to the unordered array
             if let Some(cset) = self.find_complete_unordered_chunk_set() {
-                self.unordered.push(cset);
+                append(&mut self.unordered, cset);
                 return true;
             }
 
@@ -221,20 +254,24 @@ impl ReassemblyQueue {
                 return false;
             }
 
-            self.n_bytes += chunk.user_data.len();
-
             // Check if a chunkSet with the SSN already exists
-            for s in &mut self.ordered {
-                if s.ssn == chunk.stream_sequence_number {
-                    return s.push(chunk);
+            let ssn = chunk.stream_sequence_number;
+            if let Some(i) = self.ordered.iter().position(|s| s.ssn == ssn) {
+                // nextgcore patch: one that is there already is not counted twice.
+                if self.ordered[i].chunks.iter().any(|c| c.tsn == chunk.tsn) {
+                    return false;
                 }
+                self.add(&chunk);
+                return self.ordered[i].push(chunk);
             }
+
+            self.add(&chunk);
 
             // If not found, create a new chunkSet
             let mut cset = Chunks::new(chunk.stream_sequence_number, chunk.payload_type, vec![]);
             let unordered = chunk.unordered;
             let ok = cset.push(chunk);
-            self.ordered.push(cset);
+            append(&mut self.ordered, cset);
             if !unordered {
                 sort_chunks_by_ssn(&mut self.ordered);
             }
@@ -291,6 +328,7 @@ impl ReassemblyQueue {
             .unordered_chunks
             .drain(start_idx as usize..(start_idx as usize) + n_chunks)
             .collect();
+        trim(&mut self.unordered_chunks);
         Some(Chunks::new(0, chunks[0].payload_type, chunks))
     }
 
@@ -332,7 +370,9 @@ impl ReassemblyQueue {
             return None;
         };
 
-        self.subtract_num_bytes(chunks.len());
+        trim(&mut self.unordered);
+        trim(&mut self.ordered);
+        self.subtract(chunks.len(), chunks.chunks.len());
 
         Some(chunks)
     }
@@ -340,17 +380,18 @@ impl ReassemblyQueue {
     /// Use last_ssn to locate a chunkSet then remove it if the set has
     /// not been complete
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
-        let num_bytes = self
+        let (bytes, chunks) = self
             .ordered
             .iter()
             .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
-            .fold(0, |n, s| {
-                n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
+            .fold((0, 0), |(bytes, chunks), s| {
+                (bytes + s.len(), chunks + s.chunks.len())
             });
-        self.subtract_num_bytes(num_bytes);
+        self.subtract(bytes, chunks);
 
         self.ordered
             .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
+        trim(&mut self.ordered);
 
         // Finally, forward next_ssn
         if sna16lte(self.next_ssn, last_ssn) {
@@ -373,21 +414,90 @@ impl ReassemblyQueue {
         }
         if last_idx >= 0 {
             for i in 0..(last_idx + 1) as usize {
-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
+                self.subtract(self.unordered_chunks[i].user_data.len(), 1);
             }
             self.unordered_chunks.drain(..(last_idx + 1) as usize);
+            trim(&mut self.unordered_chunks);
         }
     }
 
-    pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
-        if self.n_bytes >= n_bytes {
-            self.n_bytes -= n_bytes;
+    /// The chunks that are stored, in no order. nextgcore patch.
+    fn stored(&self) -> impl Iterator<Item = &ChunkPayloadData> {
+        self.ordered
+            .iter()
+            .chain(&self.unordered)
+            .flat_map(|s| &s.chunks)
+            .chain(&self.unordered_chunks)
+    }
+
+    /// The highest TSN stored after `tsn`. nextgcore patch.
+    pub(crate) fn highest_after(&self, tsn: u32) -> Option<u32> {
+        self.stored()
+            .map(|c| c.tsn)
+            .filter(|t| sna32gt(*t, tsn))
+            .max_by_key(|t| t.wrapping_sub(tsn))
+    }
+
+    /// Drops the chunk with this TSN. nextgcore patch.
+    pub(crate) fn remove(&mut self, tsn: u32) -> bool {
+        let at = |chunks: &[ChunkPayloadData]| chunks.iter().position(|c| c.tsn == tsn);
+        let removed = if let Some(i) = at(&self.unordered_chunks) {
+            self.unordered_chunks.remove(i)
+        } else if let Some((s, i)) =
+            (self.ordered.iter().enumerate()).find_map(|(s, set)| Some((s, at(&set.chunks)?)))
+        {
+            let removed = self.ordered[s].chunks.remove(i);
+            trim(&mut self.ordered[s].chunks);
+            if self.ordered[s].chunks.is_empty() {
+                self.ordered.remove(s);
+            }
+            removed
+        } else if let Some((s, i)) =
+            (self.unordered.iter().enumerate()).find_map(|(s, set)| Some((s, at(&set.chunks)?)))
+        {
+            // The rest of the message waits for this fragment again.
+            let mut rest = self.unordered.remove(s).chunks;
+            let removed = rest.remove(i);
+            for c in rest {
+                append(&mut self.unordered_chunks, c);
+            }
+            sort_chunks_by_tsn(&mut self.unordered_chunks);
+            removed
         } else {
-            self.n_bytes = 0;
+            return false;
+        };
+        trim(&mut self.ordered);
+        trim(&mut self.unordered);
+        trim(&mut self.unordered_chunks);
+        self.subtract(removed.user_data.len(), 1);
+        true
+    }
+
+    fn add(&mut self, chunk: &ChunkPayloadData) {
+        self.held.bytes += chunk.user_data.len();
+        self.held.chunks += 1;
+    }
+
+    fn subtract(&mut self, bytes: usize, chunks: usize) {
+        self.held.bytes -= bytes;
+        self.held.chunks -= chunks;
+    }
+
+    pub(crate) fn held(&self) -> Held {
+        self.held
+    }
+
+    /// [`Self::held`], counted again.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> Held {
+        Held {
+            bytes: self.stored().map(|c| c.user_data.len()).sum(),
+            chunks: self.stored().count(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get_num_bytes(&self) -> usize {
-        self.n_bytes
+        self.held.bytes
     }
 }

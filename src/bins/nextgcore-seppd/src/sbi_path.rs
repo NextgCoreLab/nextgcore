@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+use nextgcore_sbi::log_redact::target_origin;
+
 use crate::context::{sepp_self, SecurityCapability};
 
 /// SBI server configuration
@@ -272,21 +274,14 @@ pub fn forward_n32f_request(
             serde_json::to_vec(&msg).ok()
         }
         _ => {
-            // TLS or None: build pass-through N32f message
-            let msg = crate::n32c_build::build_n32f_tls_message(
-                &request.method,
-                &request.uri,
-                &header_pairs,
-                request.body.as_deref(),
-            );
-            serde_json::to_vec(&msg).ok()
+            // TLS: the request itself (TS 29.573 §5.3.3.1)
+            request.body.clone()
         }
     };
 
     log::info!(
-        "N32f forwarding: {} {} -> {} [security={:?}, body={}B]",
-        request.method,
-        request.uri,
+        "N32f forwarding: {} -> {} [security={:?}, body={}B]",
+        crate::prins::logged_method(&request.method),
         forward_uri,
         client.security_scheme,
         n32f_body.as_ref().map(|b| b.len()).unwrap_or(0)
@@ -424,9 +419,8 @@ pub fn handle_request(
     server_interface: Option<&str>,
 ) -> RequestHandlerResult {
     log::debug!(
-        "SEPP handling request: {} {} (stream_id={})",
-        request.method,
-        request.uri,
+        "SEPP handling request: {} (stream_id={})",
+        crate::prins::logged_method(&request.method),
         stream_id
     );
 
@@ -517,7 +511,7 @@ fn handle_forwarding_request(
                 }
             }
             None => {
-                log::error!("Cannot find SEPP Peer Node for [{target_apiroot}:{mcc}:{mnc}]");
+                log::error!("Cannot find SEPP Peer Node for PLMN {mcc}:{mnc}");
                 remove_assoc(assoc.id);
                 RequestHandlerResult::Error("Peer SEPP not found".to_string())
             }
@@ -532,7 +526,7 @@ fn handle_forwarding_request(
 
         // Note: Forward to local NF via SCP (if configured) or directly
         // Forwarding handled by HTTP client with target_apiroot as destination URL
-        log::debug!("Forwarding to local NF: {target_apiroot}");
+        log::debug!("Forwarding to local NF: {}", target_origin(target_apiroot));
         RequestHandlerResult::ForwardedToLocalNf
     }
 }
@@ -607,7 +601,8 @@ fn remove_assoc(assoc_id: u64) {
 pub fn select_peer_for_target(target_apiroot: &str) -> Result<crate::context::SeppNode, String> {
     if !is_fqdn_in_vplmn(target_apiroot) {
         return Err(format!(
-            "target-apiRoot [{target_apiroot}] is not in a visited PLMN"
+            "target-apiRoot [{}] is not in a visited PLMN",
+            target_origin(target_apiroot)
         ));
     }
     let (mcc, mnc) = extract_plmn_from_fqdn(target_apiroot);
@@ -616,7 +611,7 @@ pub fn select_peer_for_target(target_apiroot: &str) -> Result<crate::context::Se
         .read()
         .ok()
         .and_then(|context| context.node_find_by_plmn_id(mcc, mnc));
-    node.ok_or_else(|| format!("No peer SEPP for VPLMN {mcc}:{mnc} ([{target_apiroot}])"))
+    node.ok_or_else(|| format!("No peer SEPP for VPLMN {mcc}:{mnc}"))
 }
 
 /// Check if FQDN is in VPLMN (visited PLMN)

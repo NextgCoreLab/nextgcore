@@ -181,7 +181,7 @@ impl TestEndpoint {
     }
 
     pub fn finish_delay(&mut self) {
-        self.outbound.extend(self.delayed.drain(..));
+        self.outbound.append(&mut self.delayed);
     }
 
     pub fn assert_accept(&mut self) -> AssociationHandle {

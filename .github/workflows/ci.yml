@@ -33,9 +33,24 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request ends the run of the one before. On main one push
+# run goes at a time and at most one waits: a newer push takes the place of the
+# waiting one, and its run covers both. A nightly or dispatched run is alone in its
+# group, so nothing ends or replaces it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.number || github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # A runner that cannot reach crates.io for a moment must not fail a job.
+  CARGO_NET_RETRY: 10
+  # File and line in a backtrace, without the rest of the debug information: less to
+  # compile, link and cache. GitHub keeps 10 GB of caches for the repository and
+  # drops the oldest beyond that, so only main saves them (save-if below); a pull
+  # request reads main's.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -48,6 +63,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo check
         run: cd src && cargo check --workspace
@@ -124,6 +140,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo test
         # No retry, and nothing left for one to hide. There was one, for two named
@@ -211,6 +228,11 @@ jobs:
           cd src && cargo test -p nextgcore-easdfd --features dns-udp
           cargo test -p nextgcore-sbi --features http3 --lib http3
 
+      - name: cargo test (vendored sctp-proto)
+        # Outside the workspace (`[patch.crates-io]`), with patches of ours (HOME.md
+        # there).
+        run: cargo test --manifest-path src/vendor/sctp-proto/Cargo.toml
+
       - name: cargo test (kernel SCTP)
         # Deployments that face an independent RAN run amfd with `kernel-sctp`
         # (native Linux SCTP), which the default build never compiles. Built and
@@ -271,6 +293,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build the smfd test binary
         run: cd src && cargo test -p nextgcore-smfd --no-run
@@ -294,6 +317,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo clippy
         # #643: the workspace is warning-clean across all targets (tests
@@ -308,6 +332,9 @@ jobs:
         # invisible to a default-feature lint. One line per gated feature
         # (research features: see the research-features job).
         run: cd src && cargo clippy -p nextgcore-easdfd --features dns-udp --all-targets -- -D warnings
+
+      - name: cargo clippy (vendored sctp-proto)
+        run: cargo clippy --manifest-path src/vendor/sctp-proto/Cargo.toml --all-targets -- -D warnings
 
       - name: cargo clippy (kernel SCTP)
         # The kernel-sctp backend (see the test job): linted like the default one.
@@ -386,6 +413,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo clippy (per crate and feature)
         run: |
@@ -471,6 +499,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo doc (warnings are errors)
         env:
@@ -980,6 +1009,14 @@ jobs:
             kubectl kustomize "$d" > "$r/overlay-$o.yaml"
             overlays+=(--render "$r/overlay-$o.yaml")
           done
+          # A verify-<component> overlay checks the base core and is no demo: it
+          # goes through both passes, like a shipped profile.
+          for d in deploy/eks/overlays/verify-*/; do
+            [ -d "$d" ] || continue
+            o="$(basename "$d")"
+            kubectl kustomize "$d" > "$r/overlay-$o.yaml"
+            args+=(--render "$r/overlay-$o.yaml")
+          done
           helm template ci deploy/helm/nextgcore --set global.siteId=ci > "$r/helm.yaml"
           args+=(--render "$r/helm.yaml")
           python3 deploy/check_no_exposure.py "${args[@]}" "${overlays[@]}"
@@ -1110,9 +1147,15 @@ jobs:
           # surviving token fails the run.
           k8s/demo-check-selftest.sh
           # nextgsim#463: each demo overlay's scenario self-test, which proves
-          # every scenario assertion fails on input missing its line.
+          # every scenario assertion fails on input missing its line. The same
+          # for a verify-<component> overlay, which must have one.
+          for d in deploy/eks/overlays/verify-*/; do
+            [ ! -d "$d" ] || [ -x "${d}test-scenario.sh" ] \
+              || { echo "::error::${d}test-scenario.sh is missing or not executable"; exit 1; }
+          done
           n=0
-          for t in deploy/eks/overlays/demo-*/test-scenario.sh; do
+          for t in deploy/eks/overlays/demo-*/test-scenario.sh \
+                   deploy/eks/overlays/verify-*/test-scenario.sh; do
             [ -e "$t" ] || continue
             echo "::group::$t"; "$t"; echo "::endgroup::"
             n=$((n + 1))
@@ -1310,6 +1353,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/fuzz
       - name: cargo fmt (fuzz)
         run: cd src/fuzz && cargo fmt -- --check
@@ -1341,6 +1385,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build upfd
         run: cd src && cargo build -p nextgcore-upfd
@@ -3257,6 +3302,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build upfd
         run: cd src && cargo build -p nextgcore-upfd

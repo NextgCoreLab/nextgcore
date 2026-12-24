@@ -461,7 +461,7 @@ async fn a_session_s_traffic_goes_through_the_i_upf_both_ways_2208() {
     );
 
     // Release: both N4 sessions go.
-    pfcp_session_delete(smf_seid, lookup_upf_seid(&reference).unwrap())
+    pfcp_session_delete(smf_seid, lookup_upf_seid(&reference).unwrap(), None)
         .await
         .expect("the PSA session is deleted");
     assert!(
@@ -679,7 +679,7 @@ async fn the_per_flow_delay_through_an_i_upf_reaches_the_pcf_2208() {
 
     // Release: both N4 sessions go.
     std::env::remove_var("PCF_URI");
-    pfcp_session_delete(smf_seid, lookup_upf_seid(&reference).unwrap())
+    pfcp_session_delete(smf_seid, lookup_upf_seid(&reference).unwrap(), None)
         .await
         .expect("the PSA session is deleted");
     assert!(
@@ -1503,7 +1503,7 @@ async fn an_unanswered_leg_deletion_is_queued_and_resent_once_retained_2225() {
     // The I-UPF's answers are no longer read: its deletion goes unanswered.
     listener.abort();
     let _ = listener.await;
-    let _ = pfcp_session_delete(seid, upf_seid).await;
+    let _ = pfcp_session_delete(seid, upf_seid, None).await;
     assert_eq!(
         iupf::pending_deletion_list(),
         vec![(leg.smf_seid, leg.upf_seid)],
@@ -1906,7 +1906,7 @@ async fn a_pcc_rule_s_pdr_takes_its_packets_ahead_of_the_match_all_at_upfd_2314(
         "any other packet is the match-all PDR 2's"
     );
 
-    pfcp_session_delete(smf_seid, upf_seid)
+    pfcp_session_delete(smf_seid, upf_seid, None)
         .await
         .expect("the PSA session is deleted");
     listener.abort();
@@ -2012,7 +2012,7 @@ async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
         "any other packet is PDR 2's"
     );
 
-    pfcp_session_delete(smf_seid, upf_seid)
+    pfcp_session_delete(smf_seid, upf_seid, None)
         .await
         .expect("the PSA session is deleted");
     listener.abort();
@@ -2092,7 +2092,7 @@ async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {
         "IPv4 traffic keeps PDR 2's QER rather than being captured by an IPv6 rule"
     );
 
-    pfcp_session_delete(smf_seid, upf_seid)
+    pfcp_session_delete(smf_seid, upf_seid, None)
         .await
         .expect("the PSA session is deleted");
     listener.abort();
@@ -2114,10 +2114,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
     if !has_net(39, "pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315") {
         return;
     }
-    use nextgcore_pcfd::npcf_handler::{
-        build_af_removal_notification, build_af_sm_policy_notification, media_components_to_pcc,
-        AscReqData,
-    };
+    use nextgcore_pcfd::npcf_handler::{media_components_to_pcc, AscReqData};
     use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
@@ -2188,7 +2185,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
         ..Default::default()
     };
     pcf_sess.af_pcc_rules = media_components_to_pcc(&asc, &pcf_sess, 7);
-    notify(build_af_sm_policy_notification(&pcf_sess)).await;
+    notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
     assert_eq!(
         lookup_policy_binding(&reference)
             .unwrap()
@@ -2216,8 +2213,9 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
     );
 
     // The AF drops it: pcfd's removal notification nulls the rule.
-    let removed = std::mem::take(&mut pcf_sess.af_pcc_rules);
-    notify(build_af_removal_notification(&pcf_sess, &removed, None)).await;
+    let removed = pcf_sess.af_pcc_rules.remove(0);
+    pcf_sess.sm_removals.add_rule(&removed);
+    notify(pcfd_af_notify_2854(&mut pcf_sess)).await;
     assert!(lookup_policy_binding(&reference)
         .unwrap()
         .pcc_sdf
@@ -2228,7 +2226,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
         "the rule's QER is removed"
     );
 
-    pfcp_session_delete(smf_n4_seid_for(&reference), upf_seid)
+    pfcp_session_delete(smf_n4_seid_for(&reference), upf_seid, None)
         .await
         .expect("the PSA session is deleted");
     listener.abort();

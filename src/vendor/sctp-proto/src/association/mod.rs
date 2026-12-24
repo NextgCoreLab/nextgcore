@@ -10,10 +10,12 @@ use crate::chunk::{
     chunk_payload_data::ChunkPayloadData, chunk_payload_data::PayloadProtocolIdentifier,
     chunk_reconfig::ChunkReconfig, chunk_selective_ack::ChunkSelectiveAck,
     chunk_shutdown::ChunkShutdown, chunk_shutdown_ack::ChunkShutdownAck,
-    chunk_shutdown_complete::ChunkShutdownComplete, chunk_type::CT_FORWARD_TSN, Chunk,
-    ErrorCauseUnrecognizedChunkType, STALE_COOKIE_ERROR, USER_INITIATED_ABORT,
+    chunk_shutdown_complete::ChunkShutdownComplete, chunk_type::CT_FORWARD_TSN, Chunk, ErrorCause,
+    ErrorCauseCode, ErrorCauseUnrecognizedChunkType, INVALID_STREAM_IDENTIFIER, NO_USER_DATA,
+    OUT_OF_RESOURCE, STALE_COOKIE_ERROR, USER_INITIATED_ABORT,
 };
 use crate::config::{ServerConfig, TransportConfig, COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE};
+use crate::endpoint::{cookie::Cookie, AssociationHandle};
 use crate::error::{Error, Result};
 use crate::packet::{CommonHeader, Packet};
 use crate::param::{
@@ -24,7 +26,12 @@ use crate::param::{
     param_supported_extensions::ParamSupportedExtensions,
     Param,
 };
-use crate::queue::{payload_queue::PayloadQueue, pending_queue::PendingQueue};
+use crate::queue::{
+    payload_queue::PayloadQueue,
+    pending_queue::PendingQueue,
+    reassembly_queue::{Held, CHUNK_COST},
+    received_tsns::ReceivedTsns,
+};
 use crate::shared::{AssociationEventInner, AssociationId, EndpointEvent, EndpointEventInner};
 use crate::util::{sna16lt, sna32gt, sna32gte, sna32lt, sna32lte};
 use crate::{AssociationEvent, Payload, Side, Transmit};
@@ -83,6 +90,10 @@ pub enum AssociationError {
     /// The local application closed the association
     #[error("closed")]
     LocallyClosed,
+    /// What the peer sent fills the store for received data, and none of it can be read
+    /// before more arrives. nextgcore patch.
+    #[error("no room for the received data")]
+    OutOfRoom,
 }
 
 /// Events of interest to the application
@@ -102,6 +113,26 @@ pub enum Event {
     /// One or more application datagrams have been received
     DatagramReceived,
 }
+
+/// Whether a received chunk can be stored. nextgcore patch.
+enum Room {
+    Made,
+    /// Not before the application has read, or a chunk before it has arrived.
+    Later,
+    /// What is stored waits for this chunk.
+    Never,
+}
+
+fn cost_of(d: &ChunkPayloadData) -> usize {
+    let held = Held {
+        bytes: d.user_data.len(),
+        chunks: 1,
+    };
+    held.cost()
+}
+
+/// A SACK chunk without gap blocks (RFC 9260 section 3.3.4).
+const SACK_SIZE: u32 = 16;
 
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
@@ -150,7 +181,13 @@ pub struct Association {
     // Reconfig
     my_next_rsn: u32,
     reconfigs: FxHashMap<u32, ChunkReconfig>,
-    reconfig_requests: FxHashMap<u32, ParamOutgoingResetRequest>,
+    /// The streams to reset with the next request: one is outstanding at a time (RFC 6525
+    /// section 5.1.1).
+    streams_to_reset: Vec<StreamId>,
+    /// The number of the peer's next request.
+    peer_next_rsn: u32,
+    /// The peer's request that waits for data sent before it.
+    reset_request: Option<ParamOutgoingResetRequest>,
 
     // Non-RFC internal data
     remote_addr: SocketAddr,
@@ -159,9 +196,23 @@ pub struct Association {
     destination_port: u16,
     my_max_num_inbound_streams: u16,
     my_max_num_outbound_streams: u16,
-    my_cookie: Option<ParamStateCookie>,
+    /// The State Cookie that set this association up.
+    my_cookie: Option<Bytes>,
+    /// The association of the same peer that this one takes the place of.
+    replaces: Option<AssociationHandle>,
 
-    payload_queue: PayloadQueue,
+    // Received data, nextgcore patch.
+    received_tsns: ReceivedTsns,
+    /// What the reassembly queues of all streams hold.
+    held: Held,
+    /// The room that the last DATA chunk dropped for lack of it needs. The window stays closed
+    /// until there is as much.
+    room_wanted: usize,
+    /// How much user data a chunk of the peer has, on average over the last ones.
+    chunk_size: usize,
+    /// The window in the last SACK.
+    advertised_window: u32,
+
     inflight_queue: PayloadQueue,
     pending_queue: PendingQueue,
     control_queue: VecDeque<Packet>,
@@ -211,6 +262,7 @@ pub struct Association {
     // per inbound packet context
     delayed_ack_triggered: bool,
     immediate_ack_triggered: bool,
+    invalid_stream_reported: bool,
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
@@ -248,7 +300,9 @@ impl Default for Association {
             // Reconfig
             my_next_rsn: 0,
             reconfigs: FxHashMap::default(),
-            reconfig_requests: FxHashMap::default(),
+            streams_to_reset: vec![],
+            peer_next_rsn: 0,
+            reset_request: None,
 
             // Non-RFC internal data
             remote_addr: SocketAddr::from_str("0.0.0.0:0").unwrap(),
@@ -258,8 +312,14 @@ impl Default for Association {
             my_max_num_inbound_streams: 0,
             my_max_num_outbound_streams: 0,
             my_cookie: None,
+            replaces: None,
 
-            payload_queue: PayloadQueue::default(),
+            received_tsns: ReceivedTsns::default(),
+            held: Held::default(),
+            room_wanted: 0,
+            chunk_size: 0,
+            advertised_window: u32::MAX,
+
             inflight_queue: PayloadQueue::default(),
             pending_queue: PendingQueue::default(),
             control_queue: VecDeque::default(),
@@ -305,6 +365,7 @@ impl Default for Association {
             // per inbound packet context
             delayed_ack_triggered: false,
             immediate_ack_triggered: false,
+            invalid_stream_reported: false,
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
@@ -402,6 +463,69 @@ impl Association {
         }
 
         this
+    }
+
+    /// The association that `cookie`, back in a COOKIE ECHO, sets up (RFC 9260 section
+    /// 5.1.5). nextgcore patch (#2674).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept(
+        server_config: Arc<ServerConfig>,
+        max_payload_size: u32,
+        remote_addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        now: Instant,
+        cookie: &Cookie,
+        sealed: Bytes,
+        replaces: Option<AssociationHandle>,
+    ) -> Self {
+        let transport = server_config.transport.clone();
+        let mut this = Association::new(
+            Some(server_config),
+            transport,
+            max_payload_size,
+            cookie.local_tag,
+            remote_addr,
+            local_ip,
+            now,
+        );
+        this.my_next_tsn = cookie.local_tsn;
+        this.my_next_rsn = cookie.local_tsn;
+        this.min_tsn2measure_rtt = cookie.local_tsn;
+        this.cumulative_tsn_ack_point = cookie.local_tsn.wrapping_sub(1);
+        this.advanced_peer_tsn_ack_point = cookie.local_tsn.wrapping_sub(1);
+        this.peer_verification_tag = cookie.peer_tag;
+        this.peer_last_tsn = cookie.peer_tsn.wrapping_sub(1);
+        this.peer_next_rsn = cookie.peer_tsn;
+        this.my_max_num_outbound_streams = cookie.outbound_streams;
+        this.my_max_num_inbound_streams = cookie.inbound_streams;
+        this.source_port = cookie.local_port;
+        this.destination_port = cookie.peer_port;
+        this.use_forward_tsn = cookie.forward_tsn;
+        // Section 7.2.1: the first ssthresh may be the peer's window.
+        this.rwnd = cookie.peer_window;
+        this.ssthresh = cookie.peer_window;
+        this.my_cookie = Some(sealed);
+        this.replaces = replaces;
+
+        this.events.push_back(Event::Connected);
+        this.set_state(AssociationState::Established);
+        this.handshake_completed = true;
+        this.start_heartbeat_timer(now);
+        this
+    }
+
+    /// How many retransmissions and HEARTBEATs in a row the peer has not answered (RFC 9260
+    /// section 8.1). nextgcore patch (#2674).
+    pub fn num_unanswered(&self) -> usize {
+        self.error_count
+    }
+
+    /// The association this one takes the place of: the peer restarted (RFC 9260 section
+    /// 5.2.4 A), or the limit was reached (`Endpoint::set_yielding`). The endpoint routes
+    /// nothing new to it; its owner closes it, before it takes this one up. nextgcore patch
+    /// (#2674).
+    pub fn replaces(&self) -> Option<AssociationHandle> {
+        self.replaces
     }
 
     /// Returns application-facing event
@@ -621,7 +745,7 @@ impl Association {
     /// How many DATA chunks wait for one before them.
     #[cfg(test)]
     pub(crate) fn received(&self) -> usize {
-        self.payload_queue.len()
+        self.received_tsns.len()
     }
 
     /// How many DATA chunks the peer did not acknowledge yet.
@@ -823,7 +947,38 @@ impl Association {
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
             s.state = RecvSendState::Closed;
+            self.recount(s.reassembly_queue.held(), Held::default());
         }
+    }
+
+    /// The queue of a stream went from `before` to `after`. nextgcore patch.
+    fn recount(&mut self, before: Held, after: Held) {
+        self.held.bytes = self.held.bytes + after.bytes - before.bytes;
+        self.held.chunks = self.held.chunks + after.chunks - before.chunks;
+    }
+
+    /// Changes a stream and keeps count of what its queue holds. nextgcore patch.
+    fn with_stream<R>(
+        &mut self,
+        id: StreamId,
+        change: impl FnOnce(&mut StreamState) -> R,
+    ) -> Option<R> {
+        let s = self.streams.get_mut(&id)?;
+        let before = s.reassembly_queue.held();
+        let result = change(s);
+        let after = s.reassembly_queue.held();
+        self.recount(before, after);
+        Some(result)
+    }
+
+    /// Ends the association and tells the peer why. nextgcore patch.
+    fn abort(&mut self, code: ErrorCauseCode, info: Bytes, reason: AssociationError) {
+        let abort = self.create_packet(vec![Box::new(ChunkAbort {
+            error_causes: vec![ErrorCause { code, raw: info }],
+        })]);
+        self.lose(reason);
+        self.control_queue.push_back(abort);
+        self.awake_write_loop();
     }
 
     /// set_state atomically sets the state of the Association.
@@ -915,6 +1070,7 @@ impl Association {
     fn handle_chunk_start(&mut self) {
         self.delayed_ack_triggered = false;
         self.immediate_ack_triggered = false;
+        self.invalid_stream_reported = false;
     }
 
     fn handle_chunk_end(&mut self, now: Instant) {
@@ -942,7 +1098,10 @@ impl Association {
             if c.is_ack {
                 self.handle_init_ack(p, c, now)?
             } else {
-                self.handle_init(p, c)?
+                // The endpoint answers INITs (#2674). One under this association's tag breaks
+                // RFC 9260 section 8.5.1 A.
+                debug!("[{}] INIT discarded", self.side);
+                vec![]
             }
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkAbort>() {
             let mut err_str = String::new();
@@ -976,7 +1135,7 @@ impl Association {
             self.handle_heartbeat_ack(c, now);
             vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-            self.handle_cookie_echo(c, now)?
+            self.handle_cookie_echo(c)?
         } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
             self.handle_cookie_ack(now)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
@@ -1004,97 +1163,6 @@ impl Association {
         }
 
         Ok(())
-    }
-
-    fn handle_init(&mut self, p: &Packet, i: &ChunkInit) -> Result<Vec<Packet>> {
-        let state = self.state();
-        debug!("[{}] chunkInit received in state '{}'", self.side, state);
-
-        // https://tools.ietf.org/html/rfc4960#section-5.2.1
-        // Upon receipt of an INIT in the COOKIE-WAIT state, an endpoint MUST
-        // respond with an INIT ACK using the same parameters it sent in its
-        // original INIT chunk (including its Initiate Tag, unchanged).  When
-        // responding, the endpoint MUST send the INIT ACK back to the same
-        // address that the original INIT (sent by this endpoint) was sent.
-
-        if state != AssociationState::Closed
-            && state != AssociationState::CookieWait
-            && state != AssociationState::CookieEchoed
-        {
-            // 5.2.2.  Unexpected INIT in States Other than CLOSED, COOKIE-ECHOED,
-            //        COOKIE-WAIT, and SHUTDOWN-ACK-SENT
-            return Err(Error::ErrHandleInitState);
-        }
-
-        // Should we be setting any of these permanently until we've ACKed further?
-        // RFC 9260 §5.1.1: this endpoint's outbound streams are bounded by the peer's
-        // MIS ("Number of Inbound Streams"), its inbound streams by the peer's OS.
-        // Upstream compared like with like (inbound with inbound), which reported the
-        // peer's OS as this endpoint's usable outbound count. nextgcore patch (#813).
-        self.my_max_num_inbound_streams =
-            std::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
-        self.my_max_num_outbound_streams =
-            std::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
-        self.peer_verification_tag = i.initiate_tag;
-        self.source_port = p.common_header.destination_port;
-        self.destination_port = p.common_header.source_port;
-
-        // 13.2 This is the last TSN received in sequence.  This value
-        // is set initially by taking the peer's initial TSN,
-        // received in the INIT or INIT ACK chunk, and
-        // subtracting one from it.
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
-
-        for param in &i.params {
-            if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
-                for t in &v.chunk_types {
-                    if *t == CT_FORWARD_TSN {
-                        debug!("[{}] use ForwardTSN (on init)", self.side);
-                        self.use_forward_tsn = true;
-                    }
-                }
-            }
-        }
-        if !self.use_forward_tsn {
-            warn!("[{}] not using ForwardTSN (on init)", self.side);
-        }
-
-        let mut outbound = Packet {
-            common_header: CommonHeader {
-                verification_tag: self.peer_verification_tag,
-                source_port: self.source_port,
-                destination_port: self.destination_port,
-            },
-            chunks: vec![],
-        };
-
-        let mut init_ack = ChunkInit {
-            is_ack: true,
-            initial_tsn: self.my_next_tsn,
-            num_outbound_streams: self.my_max_num_outbound_streams,
-            num_inbound_streams: self.my_max_num_inbound_streams,
-            initiate_tag: self.my_verification_tag,
-            advertised_receiver_window_credit: self.max_receive_buffer_size,
-            ..Default::default()
-        };
-
-        if self.my_cookie.is_none() {
-            self.my_cookie = Some(ParamStateCookie::new());
-        }
-
-        if let Some(my_cookie) = &self.my_cookie {
-            init_ack.params = vec![Box::new(my_cookie.clone())];
-        }
-
-        init_ack.set_supported_extensions();
-
-        outbound.chunks = vec![Box::new(init_ack)];
-
-        Ok(vec![outbound])
     }
 
     fn handle_init_ack(
@@ -1129,6 +1197,7 @@ impl Association {
         } else {
             i.initial_tsn - 1
         };
+        self.peer_next_rsn = i.initial_tsn;
         if self.source_port != p.common_header.destination_port
             || self.destination_port != p.common_header.source_port
         {
@@ -1217,39 +1286,13 @@ impl Association {
         Ok(vec![])
     }
 
-    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho, now: Instant) -> Result<Vec<Packet>> {
+    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ECHO received in state '{}'", self.side, state);
 
-        if let Some(my_cookie) = &self.my_cookie {
-            match state {
-                AssociationState::Established => {
-                    if my_cookie.cookie != c.cookie {
-                        return Ok(vec![]);
-                    }
-                }
-                AssociationState::Closed
-                | AssociationState::CookieWait
-                | AssociationState::CookieEchoed => {
-                    if my_cookie.cookie != c.cookie {
-                        return Ok(vec![]);
-                    }
-
-                    self.timers.stop(Timer::T1Init);
-                    self.stored_init = None;
-
-                    self.timers.stop(Timer::T1Cookie);
-                    self.stored_cookie_echo = None;
-
-                    self.events.push_back(Event::Connected);
-                    self.set_state(AssociationState::Established);
-                    self.handshake_completed = true;
-                    self.start_heartbeat_timer(now);
-                }
-                _ => return Ok(vec![]),
-            };
-        } else {
-            debug!("[{}] COOKIE-ECHO received before initialization", self.side);
+        // Only the cookie that set this association up is answered, again if its COOKIE ACK
+        // was lost (RFC 9260 section 5.2.4 D).
+        if state != AssociationState::Established || self.my_cookie.as_ref() != Some(&c.cookie) {
             return Ok(vec![]);
         }
 
@@ -1295,52 +1338,209 @@ impl Association {
         );
         self.stats.inc_datas();
 
-        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
-        let mut stream_handle_data = false;
-        if can_push {
-            if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.get_my_receiver_window_credit() > 0 {
-                    // Pass the new chunk to stream level as soon as it arrives
-                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
-                    stream_handle_data = true;
-                } else {
-                    // Receive buffer is full
-                    if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
-                        if sna32lt(d.tsn, *last_tsn) {
-                            debug!("[{}] receive buffer full, but accepted as this is a missing chunk with tsn={} ssn={}", self.side, d.tsn, d.stream_sequence_number);
-                            self.payload_queue.push(d.clone(), self.peer_last_tsn);
-                            stream_handle_data = true; //s.handle_data(d.clone());
-                        }
-                    } else {
-                        debug!(
-                            "[{}] receive buffer full. dropping DATA with tsn={} ssn={}",
-                            self.side, d.tsn, d.stream_sequence_number
-                        );
-                    }
+        // nextgcore patch, from here on: what is stored is limited.
+        if d.user_data.is_empty() {
+            // RFC 9260 section 6.2.
+            debug!("[{}] DATA tsn={} without user data", self.side, d.tsn);
+            let tsn = Bytes::copy_from_slice(&d.tsn.to_be_bytes());
+            self.abort(NO_USER_DATA, tsn, AssociationError::TransportError);
+            return Ok(vec![]);
+        }
+
+        let mut reply = vec![];
+        let mut sack_immediately = d.immediate_sack;
+        if self.received_tsns.is_new(d.tsn, self.peer_last_tsn) {
+            if d.stream_identifier >= self.my_max_num_inbound_streams {
+                // RFC 9260 section 6.5: acknowledged, reported and discarded.
+                self.received_tsns.insert(d.tsn, self.peer_last_tsn);
+                if !self.invalid_stream_reported {
+                    self.invalid_stream_reported = true;
+                    let mut raw = d.stream_identifier.to_be_bytes().to_vec();
+                    raw.extend_from_slice(&[0, 0]);
+                    reply.push(self.create_packet(vec![Box::new(ChunkError {
+                        error_causes: vec![ErrorCause {
+                            code: INVALID_STREAM_IDENTIFIER,
+                            raw: raw.into(),
+                        }],
+                    })]));
                 }
             } else {
-                // silently discard the data. (sender will retry on T3-rtx timeout)
-                // see pion/sctp#30
-                debug!("[{}] discard {}", self.side, d.stream_sequence_number);
-                return Ok(vec![]);
-            }
-        }
-
-        let immediate_sack = d.immediate_sack;
-
-        if stream_handle_data {
-            if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
-                self.events.push_back(Event::DatagramReceived);
-                s.handle_data(d);
-                if s.reassembly_queue.is_readable() {
-                    self.events.push_back(Event::Stream(StreamEvent::Readable {
-                        id: d.stream_identifier,
-                    }))
+                match self.make_room(d) {
+                    Room::Made => self.store(d),
+                    Room::Later => {
+                        debug!("[{}] no room for DATA tsn={}", self.side, d.tsn);
+                        self.room_wanted = cost_of(d).min(self.receive_limit());
+                        sack_immediately = true;
+                    }
+                    Room::Never => {
+                        self.abort(OUT_OF_RESOURCE, Bytes::new(), AssociationError::OutOfRoom);
+                        return Ok(vec![]);
+                    }
                 }
             }
         }
 
-        self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+        reply.extend(self.handle_peer_last_tsn_and_acknowledgement(sack_immediately)?);
+        Ok(reply)
+    }
+
+    /// Hands a new chunk to its stream. The copy does not keep the rest of the packet.
+    fn store(&mut self, d: &ChunkPayloadData) {
+        let id = d.stream_identifier;
+        if !self.streams.contains_key(&id) {
+            self.create_stream(id, true, PayloadProtocolIdentifier::default());
+        }
+        self.received_tsns.insert(d.tsn, self.peer_last_tsn);
+        let size = d.user_data.len();
+        self.chunk_size = match self.chunk_size {
+            0 => size,
+            average => (7 * average + size).div_ceil(8),
+        };
+        let mut chunk = d.clone();
+        chunk.user_data = Bytes::copy_from_slice(&d.user_data);
+        self.events.push_back(Event::DatagramReceived);
+        let readable = self.with_stream(id, |s| {
+            s.handle_data(chunk);
+            s.reassembly_queue.is_readable()
+        });
+        if readable == Some(true) {
+            self.events
+                .push_back(Event::Stream(StreamEvent::Readable { id }));
+        }
+    }
+
+    /// The limit of [`Held::cost`].
+    fn receive_limit(&self) -> usize {
+        2 * self.max_receive_buffer_size as usize
+    }
+
+    /// The same limit for the data that was sent and is kept to be sent again.
+    pub(crate) fn send_limit(&self) -> usize {
+        self.receive_limit()
+    }
+
+    /// Room for a chunk that is not stored yet.
+    ///
+    /// Data after the highest TSN received is taken while the window is open. The window closes
+    /// at three quarters of the limit; the rest is for the chunks missing before that TSN. At
+    /// the limit, and if no message is complete, the highest TSNs make room for lower ones
+    /// (section 6.2 allows it). That is the last resort: a peer may not be able to send them
+    /// again.
+    fn make_room(&mut self, d: &ChunkPayloadData) -> Room {
+        let cost = cost_of(d);
+        let limit = self.receive_limit();
+        let next = d.tsn == self.peer_last_tsn.wrapping_add(1);
+        let last = !(self.received_tsns.highest()).is_some_and(|h| sna32lt(d.tsn, h));
+        if last {
+            let open = self.get_my_receiver_window_credit() > 0
+                && self.held.cost() + cost <= self.open_limit();
+            if open {
+                return Room::Made;
+            }
+            // The next one is stored if the message it belongs to is what fills the window.
+            if !next || self.is_readable() {
+                return Room::Later;
+            }
+        }
+        if self.held.cost() + cost <= limit {
+            return Room::Made;
+        }
+        if self.is_readable() {
+            return Room::Later;
+        }
+        while self.held.cost() + cost > limit {
+            let highest = (self.streams.iter())
+                .filter_map(|(id, s)| Some((s.reassembly_queue.highest_after(d.tsn)?, *id)))
+                .max_by_key(|(tsn, _)| tsn.wrapping_sub(d.tsn));
+            let Some((tsn, id)) = highest else {
+                return if next { Room::Never } else { Room::Later };
+            };
+            debug!("[{}] tsn={tsn} makes room for tsn={}", self.side, d.tsn);
+            self.with_stream(id, |s| s.reassembly_queue.remove(tsn));
+            self.received_tsns.take_back(tsn, self.peer_last_tsn);
+        }
+        Room::Made
+    }
+
+    /// Up to where the window is open.
+    fn open_limit(&self) -> usize {
+        self.receive_limit() / 4 * 3
+    }
+
+    /// Whether a message waits for the application.
+    fn is_readable(&self) -> bool {
+        self.streams
+            .values()
+            .any(|s| s.can_read() && s.reassembly_queue.is_readable())
+    }
+
+    /// After the application has read: tells the peer that a closed window is open again.
+    pub(crate) fn update_window(&mut self) {
+        // Section 6.2.1 has no rule for how far; RFC 9293 section 3.8.6.2.2 has this one.
+        let all = (self.max_receive_buffer_size as usize).min(self.data_for(self.open_limit()));
+        let open = self.mtu.min(all as u32 / 2);
+        if self.my_window() > 0 {
+            self.room_wanted = 0;
+        }
+        if self.advertised_window < open && self.my_window() >= open {
+            self.ack_state = AckState::Immediate;
+            self.timers.stop(Timer::Ack);
+            self.awake_write_loop();
+        }
+    }
+
+    /// The window to advertise.
+    fn my_window(&self) -> u32 {
+        let held = self.held.cost();
+        if held > 0 && self.room_wanted > 0 && held + self.room_wanted > self.open_limit() {
+            0
+        } else {
+            self.get_my_receiver_window_credit()
+        }
+    }
+
+    /// What the peer's SACKs change besides the data in flight.
+    #[cfg(test)]
+    pub(crate) fn congestion(&self) -> (u32, u32, u32, u64, usize) {
+        (
+            self.cwnd,
+            self.ssthresh,
+            self.partial_bytes_acked,
+            self.rto_mgr.srtt,
+            self.error_count,
+        )
+    }
+
+    /// The user data in flight, and all that is kept to be sent again.
+    #[cfg(test)]
+    pub(crate) fn sent(&self) -> (usize, Held) {
+        (
+            self.inflight_queue.get_num_bytes(),
+            self.inflight_queue.kept(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_reset_request(&self) -> u32 {
+        self.peer_next_rsn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Held {
+        self.held
+    }
+
+    /// [`Self::held`], counted again.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> Held {
+        let mut held = Held::default();
+        for s in self.streams.values() {
+            let queue = s.reassembly_queue.counted();
+            assert_eq!(queue, s.reassembly_queue.held());
+            held.bytes += queue.bytes;
+            held.chunks += queue.chunks;
+        }
+        held
     }
 
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
@@ -1383,7 +1583,12 @@ impl Association {
 
         // RFC 9260 §8.1: acknowledged data resets the error counter. So does a closed
         // window (§6.1 A): the peer answers, it only cannot take more. nextgcore #2673.
-        if !bytes_acked_per_stream.is_empty() || d.advertised_receiver_window_credit == 0 {
+        // Data that a gap block acknowledged before counts when the cumulative TSN covers it:
+        // that cannot be taken back.
+        if !bytes_acked_per_stream.is_empty()
+            || sna32lt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack)
+            || d.advertised_receiver_window_credit == 0
+        {
             self.error_count = 0;
         }
 
@@ -1545,7 +1750,8 @@ impl Association {
         // Advance peer_last_tsn
         // nextgcore patch: in one step.
         if sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
-            self.payload_queue.pop_through(c.new_cumulative_tsn);
+            self.received_tsns
+                .forget_through(c.new_cumulative_tsn, self.peer_last_tsn);
             self.peer_last_tsn = c.new_cumulative_tsn;
         }
 
@@ -1553,8 +1759,15 @@ impl Association {
         // corresponding streams so that the abandoned chunks can be removed
         // from the reassemblyQueue.
         for forwarded in &c.streams {
-            if let Some(s) = self.streams.get_mut(&forwarded.identifier) {
+            let id = forwarded.identifier;
+            let readable = self.with_stream(id, |s| {
                 s.handle_forward_tsn_for_ordered(forwarded.sequence);
+                s.reassembly_queue.is_readable()
+            });
+            // nextgcore patch: a message that waited for the abandoned ones can be read now.
+            if readable == Some(true) {
+                self.events
+                    .push_back(Event::Stream(StreamEvent::Readable { id }));
             }
         }
 
@@ -1563,8 +1776,10 @@ impl Association {
         // Therefore, we need to broadcast this event to all existing streams for
         // unordered chunks.
         // See https://github.com/pion/sctp/issues/106
-        for s in self.streams.values_mut() {
-            s.handle_forward_tsn_for_unordered(c.new_cumulative_tsn);
+        for id in self.streams.keys().copied().collect::<Vec<_>>() {
+            self.with_stream(id, |s| {
+                s.handle_forward_tsn_for_unordered(c.new_cumulative_tsn);
+            });
         }
 
         self.handle_peer_last_tsn_and_acknowledgement(false)
@@ -1632,30 +1847,19 @@ impl Association {
         // Meaning, if peer_last_tsn+1 points to a chunk that is received,
         // advance peer_last_tsn until peer_last_tsn+1 points to unreceived chunk.
         //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
-        while self
-            .payload_queue
-            .pop(self.peer_last_tsn.wrapping_add(1))
-            .is_some()
-        {
+        while self.received_tsns.take_next(self.peer_last_tsn) {
             self.peer_last_tsn = self.peer_last_tsn.wrapping_add(1);
             //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
-
-            let rst_reqs: Vec<ParamOutgoingResetRequest> =
-                self.reconfig_requests.values().cloned().collect();
-            for rst_req in rst_reqs {
-                self.reset_streams_if_any(&rst_req, false, &mut reply)?;
+        }
+        if let Some(request) = self.reset_request.take() {
+            if sna32lte(request.sender_last_tsn, self.peer_last_tsn) {
+                self.reset_streams(&request, false, &mut reply);
+            } else {
+                self.reset_request = Some(request);
             }
         }
 
-        let has_packet_loss = !self.payload_queue.is_empty();
-        if has_packet_loss {
-            trace!(
-                "[{}] packetloss: {}",
-                self.side,
-                self.payload_queue
-                    .get_gap_ack_blocks_string(self.peer_last_tsn)
-            );
-        }
+        let has_packet_loss = !self.received_tsns.is_empty();
 
         if (self.ack_state != AckState::Immediate
             && !sack_immediately
@@ -1682,12 +1886,13 @@ impl Association {
         reply: &mut Vec<Packet>,
     ) -> Result<()> {
         if let Some(p) = raw.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
-            self.reconfig_requests
-                .insert(p.reconfig_request_sequence_number, p.clone());
-            self.reset_streams_if_any(p, true, reply)?;
+            self.handle_reset_request(p, reply);
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
-            self.reconfigs.remove(&p.reconfig_response_sequence_number);
+            // nextgcore patch: "In progress" is no answer yet (RFC 6525 section 5.2.7).
+            if p.result != ReconfigResult::InProgress {
+                self.reconfigs.remove(&p.reconfig_response_sequence_number);
+            }
             if self.reconfigs.is_empty() {
                 self.timers.stop(Timer::Reconfig);
             }
@@ -1721,7 +1926,10 @@ impl Association {
                         // T3 timer needs to be reset. Stop it for now.
                         self.timers.stop(Timer::T3RTX);
                     }
+                }
 
+                // nextgcore patch: what a gap block acknowledged before was counted then.
+                if !c.acked && !c.was_acked {
                     let n_bytes_acked = c.user_data.len() as i64;
 
                     // Sum the number of bytes acknowledged per stream
@@ -1771,16 +1979,24 @@ impl Association {
 
         let mut htna = d.cumulative_tsn_ack;
 
+        // nextgcore patch, RFC 9260 section 6.2.1 D iv: what the peer took back is sent again.
+        let cumulative = d.cumulative_tsn_ack;
+        self.inflight_queue.take_back(|tsn| {
+            let at = tsn.wrapping_sub(cumulative);
+            (d.gap_ack_blocks.iter()).any(|g| (u32::from(g.start)..=u32::from(g.end)).contains(&at))
+        });
+
         // Mark selectively acknowledged chunks as "acked"
         for g in &d.gap_ack_blocks {
             for i in g.start..=g.end {
                 let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
 
-                let (is_existed, is_acked) = if let Some(c) = self.inflight_queue.get(tsn) {
-                    (true, c.acked)
-                } else {
-                    (false, false)
-                };
+                let (is_existed, is_acked, was_acked) =
+                    if let Some(c) = self.inflight_queue.get(tsn) {
+                        (true, c.acked, c.was_acked)
+                    } else {
+                        (false, false, false)
+                    };
                 let n_bytes_acked = if is_existed && !is_acked {
                     self.inflight_queue.mark_as_acked(tsn) as i64
                 } else {
@@ -1788,7 +2004,8 @@ impl Association {
                 };
 
                 if let Some(c) = self.inflight_queue.get(tsn) {
-                    if !is_acked {
+                    // nextgcore patch: one that comes back does not count again.
+                    if !is_acked && !was_acked {
                         // Sum the number of bytes acknowledged per stream
                         if let Some(amount) = bytes_acked_per_stream.get_mut(&c.stream_identifier) {
                             *amount += n_bytes_acked;
@@ -1842,7 +2059,7 @@ impl Association {
         } else {
             trace!("[{}] T3-rtx timer start (pt2)", self.side);
             self.timers
-                .restart_if_stale(Timer::T3RTX, now, self.rto_mgr.get_rto());
+                .start_if_stopped(Timer::T3RTX, now, self.rto_mgr.get_rto());
         }
 
         // Update congestion control parameters
@@ -1986,7 +2203,7 @@ impl Association {
             // Start timer. (noop if already started)
             trace!("[{}] T3-rtx timer start (pt3)", self.side);
             self.timers
-                .restart_if_stale(Timer::T3RTX, now, self.rto_mgr.get_rto());
+                .start_if_stopped(Timer::T3RTX, now, self.rto_mgr.get_rto());
         } else if state == AssociationState::ShutdownPending {
             // No more outstanding, send shutdown.
             should_awake_write_loop = true;
@@ -2004,73 +2221,64 @@ impl Association {
         }
     }
 
-    fn reset_streams_if_any(
+    /// A request of the peer to reset its streams (RFC 6525 section 5.2). It may have one
+    /// outstanding, and numbers them one after the other. nextgcore patch.
+    fn handle_reset_request(&mut self, p: &ParamOutgoingResetRequest, reply: &mut Vec<Packet>) {
+        let number = p.reconfig_request_sequence_number;
+        let waits = self.reset_request.is_some();
+        let result = if number == self.peer_next_rsn.wrapping_sub(1) {
+            // The last one again: the same answer.
+            if waits {
+                ReconfigResult::InProgress
+            } else {
+                ReconfigResult::SuccessPerformed
+            }
+        } else if number != self.peer_next_rsn {
+            ReconfigResult::ErrorBadSequenceNumber
+        } else if waits {
+            ReconfigResult::ErrorRequestAlreadyInProgress
+        } else {
+            self.peer_next_rsn = self.peer_next_rsn.wrapping_add(1);
+            if sna32lte(p.sender_last_tsn, self.peer_last_tsn) {
+                self.reset_streams(p, true, reply);
+                return;
+            }
+            self.reset_request = Some(p.clone());
+            ReconfigResult::InProgress
+        };
+        reply.push(self.reset_response(number, result));
+    }
+
+    /// Resets the streams of the peer's request `p`, and this side of them if `both`.
+    fn reset_streams(
         &mut self,
         p: &ParamOutgoingResetRequest,
-        respond: bool,
+        both: bool,
         reply: &mut Vec<Packet>,
-    ) -> Result<()> {
-        let mut result = ReconfigResult::SuccessPerformed;
-        let mut sis_to_reset = vec![];
-
-        if sna32lte(p.sender_last_tsn, self.peer_last_tsn) {
-            debug!(
-                "[{}] resetStream(): senderLastTSN={} <= peer_last_tsn={}",
-                self.side, p.sender_last_tsn, self.peer_last_tsn
-            );
-            for id in &p.stream_identifiers {
-                if self.streams.contains_key(id) {
-                    if respond {
-                        sis_to_reset.push(*id);
-                    }
-                    self.unregister_stream(*id);
+    ) {
+        for id in &p.stream_identifiers {
+            if self.streams.contains_key(id) {
+                if both {
+                    self.streams_to_reset.push(*id);
                 }
+                self.unregister_stream(*id);
             }
-            self.reconfig_requests
-                .remove(&p.reconfig_request_sequence_number);
-        } else {
-            debug!(
-                "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
-                self.side, p.sender_last_tsn, self.peer_last_tsn
-            );
-            result = ReconfigResult::InProgress;
         }
+        reply.push(self.reset_response(
+            p.reconfig_request_sequence_number,
+            ReconfigResult::SuccessPerformed,
+        ));
+    }
 
-        // Answer incoming reset requests with the same reset request, but with
-        // reconfig_response_sequence_number.
-        if !sis_to_reset.is_empty() {
-            let rsn = self.generate_next_rsn();
-            let tsn = self.my_next_tsn.wrapping_sub(1);
-
-            let c = ChunkReconfig {
-                param_a: Some(Box::new(ParamOutgoingResetRequest {
-                    reconfig_request_sequence_number: rsn,
-                    reconfig_response_sequence_number: p.reconfig_request_sequence_number,
-                    sender_last_tsn: tsn,
-                    stream_identifiers: sis_to_reset,
-                })),
-                ..Default::default()
-            };
-
-            self.reconfigs.insert(rsn, c.clone()); // store in the map for retransmission
-
-            let p = self.create_packet(vec![Box::new(c)]);
-            reply.push(p);
-        }
-
-        let packet = self.create_packet(vec![Box::new(ChunkReconfig {
+    fn reset_response(&self, number: u32, result: ReconfigResult) -> Packet {
+        debug!("[{}] reset request {number}: {result}", self.side);
+        self.create_packet(vec![Box::new(ChunkReconfig {
             param_a: Some(Box::new(ParamReconfigResponse {
-                reconfig_response_sequence_number: p.reconfig_request_sequence_number,
+                reconfig_response_sequence_number: number,
                 result,
             })),
             param_b: None,
-        })]);
-
-        debug!("[{}] RESET RESPONSE: {}", self.side, packet);
-
-        reply.push(packet);
-
-        Ok(())
+        })])
     }
 
     /// create_packet wraps chunks in a packet.
@@ -2113,29 +2321,20 @@ impl Association {
         })
     }
 
-    /// get_or_create_stream gets or creates a stream. The caller should hold the lock.
-    fn get_or_create_stream(&mut self, stream_identifier: StreamId) -> Option<Stream<'_>> {
-        if self.streams.contains_key(&stream_identifier) {
-            Some(Stream {
-                stream_identifier,
-                association: self,
-            })
-        } else {
-            self.create_stream(
-                stream_identifier,
-                true,
-                PayloadProtocolIdentifier::default(),
-            )
-        }
+    pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
+        // nextgcore patch: also what the chunks take besides their user data counts.
+        let by_data = (self.max_receive_buffer_size as usize).saturating_sub(self.held.bytes);
+        let by_cost = self.data_for(self.open_limit().saturating_sub(self.held.cost()));
+        by_data.min(by_cost) as u32
     }
 
-    pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
-        let mut bytes_queued = 0;
-        for s in self.streams.values() {
-            bytes_queued += s.get_num_bytes_in_reassembly_queue() as u32;
+    /// The user data that takes `cost` in chunks like the ones before. A window in terms of the
+    /// cost would let a peer with small messages send several times what there is room for.
+    fn data_for(&self, cost: usize) -> usize {
+        match self.chunk_size {
+            0 => cost,
+            size => cost / (size + CHUNK_COST) * size,
         }
-
-        self.max_receive_buffer_size.saturating_sub(bytes_queued)
     }
 
     /// gather_outbound gathers outgoing packets. The returned bool value set to
@@ -2210,7 +2409,7 @@ impl Association {
             // Start timer. (noop if already started)
             trace!("[{}] T3-rtx timer start (pt1)", self.side);
             self.timers
-                .restart_if_stale(Timer::T3RTX, now, self.rto_mgr.get_rto());
+                .start_if_stopped(Timer::T3RTX, now, self.rto_mgr.get_rto());
 
             for p in &self.bundle_data_chunks_into_packets(chunks) {
                 if let Ok(raw) = p.marshal() {
@@ -2221,7 +2420,11 @@ impl Association {
             }
         }
 
-        if !sis_to_reset.is_empty() || self.will_retransmit_reconfig {
+        // nextgcore patch: one request at a time. The next one names all the streams that
+        // came together meanwhile.
+        self.streams_to_reset.extend(sis_to_reset);
+        let send_request = !self.streams_to_reset.is_empty() && self.reconfigs.is_empty();
+        if send_request || self.will_retransmit_reconfig {
             if self.will_retransmit_reconfig {
                 self.will_retransmit_reconfig = false;
                 debug!(
@@ -2242,7 +2445,8 @@ impl Association {
                 }
             }
 
-            if !sis_to_reset.is_empty() {
+            if send_request {
+                let sis_to_reset = std::mem::take(&mut self.streams_to_reset);
                 let rsn = self.generate_next_rsn();
                 let tsn = self.my_next_tsn.wrapping_sub(1);
                 debug!(
@@ -2256,9 +2460,10 @@ impl Association {
                 let c = ChunkReconfig {
                     param_a: Some(Box::new(ParamOutgoingResetRequest {
                         reconfig_request_sequence_number: rsn,
+                        // Section 4.1: the last request of the peer seen here.
+                        reconfig_response_sequence_number: self.peer_next_rsn.wrapping_sub(1),
                         sender_last_tsn: tsn,
                         stream_identifiers: sis_to_reset,
-                        ..Default::default()
                     })),
                     ..Default::default()
                 };
@@ -2556,6 +2761,14 @@ impl Association {
                     break; // would exceeds cwnd
                 }
 
+                // nextgcore patch: what gap blocks acknowledge leaves the flight, but is kept.
+                let mut kept = self.inflight_queue.kept();
+                kept.bytes += data_len;
+                kept.chunks += 1;
+                if kept.cost() > self.send_limit() {
+                    break;
+                }
+
                 if data_len > self.rwnd as usize {
                     break; // no more rwnd
                 }
@@ -2695,11 +2908,15 @@ impl Association {
     }
 
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
+        // nextgcore patch: as many gap blocks as one packet takes (RFC 9260 section 6.2).
+        let blocks = (self.mtu.saturating_sub(COMMON_HEADER_SIZE + SACK_SIZE) / 4).max(1);
+        self.advertised_window = self.my_window();
         ChunkSelectiveAck {
             cumulative_tsn_ack: self.peer_last_tsn,
-            advertised_receiver_window_credit: self.get_my_receiver_window_credit(),
-            gap_ack_blocks: self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn),
-            duplicate_tsn: self.payload_queue.pop_duplicates(),
+            advertised_receiver_window_credit: self.advertised_window,
+            gap_ack_blocks: (self.received_tsns)
+                .gap_ack_blocks(self.peer_last_tsn, blocks as usize),
+            duplicate_tsn: vec![],
         }
     }
 

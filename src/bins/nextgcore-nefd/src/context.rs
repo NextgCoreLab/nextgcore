@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+use crate::af_policy::AfPolicies;
+
 /// Southbound 5GC event producer a northbound monitoring subscription was
 /// translated to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -429,6 +431,8 @@ pub struct NefContext {
     /// cell-level location reports (TS 29.122 §4.4.2.2.1 operator policy).
     /// Empty: none.
     cell_location_afs: Vec<String>,
+    /// `nef.af_policy`: what each AF may monitor. Nothing until it is set.
+    af_policies: Arc<AfPolicies>,
     /// Maximum stored monitoring subscriptions.
     max_subscriptions: usize,
     /// Maximum stored device triggering transactions.
@@ -460,6 +464,7 @@ impl NefContext {
             notify_base: None,
             nf_instance_id: None,
             cell_location_afs: Vec::new(),
+            af_policies: Default::default(),
             max_subscriptions: 0,
             max_transactions: 0,
             initialized: AtomicBool::new(false),
@@ -527,6 +532,16 @@ impl NefContext {
     /// #2323: the AFs allowed cell-level location reports.
     pub fn cell_location_afs(&self) -> Vec<String> {
         self.cell_location_afs.clone()
+    }
+
+    /// Set `nef.af_policy` (startup, and tests).
+    pub(crate) fn set_af_policies(&mut self, policies: AfPolicies) {
+        self.af_policies = Arc::new(policies);
+    }
+
+    /// What each AF may monitor.
+    pub(crate) fn af_policies(&self) -> Arc<AfPolicies> {
+        self.af_policies.clone()
     }
 
     /// #2260: point UE ID mapping provisioning at a UDR (`--udr-uri`).

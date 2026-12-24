@@ -887,9 +887,9 @@ async fn smc_bad_mac_discarded_and_registration_request_recovers_through_new_smc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_periodic_registration_is_authenticated_not_rejected() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1057,8 +1057,8 @@ fn desynchronised_ue_side(server: &NgapServer, id: u64) -> AmfUe {
 /// protected with the same context (security header type 1, not ciphered before the
 /// secure exchange, TS 24.501 §4.4.5), fails the integrity check too. §4.4.4.3 second
 /// list c): the AMF processes it, so the re-authentication completes with a SECURITY
-/// MODE COMMAND under the new context, and the context kept to restore on failure is
-/// dropped. Before, the response was discarded and T3560 ran out.
+/// MODE COMMAND under the new context. The old one is kept until the UE answers that.
+/// Before, the response was discarded and T3560 ran out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desynchronised_ue_completes_reauthentication_through_to_smc() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
@@ -1112,8 +1112,8 @@ async fn desynchronised_ue_completes_reauthentication_through_to_smc() {
         assert_eq!(smc[0][9], message_type::SECURITY_MODE_COMMAND);
         let after = server.ue_auth_state.get(id).expect("UE");
         assert!(
-            after.reauth_rollback.is_none(),
-            "canary={canary}: authenticated, so nothing is left to restore"
+            after.reauth_rollback.is_some_and(|r| r.authenticated),
+            "canary={canary}: the old context is kept for the security mode control"
         );
         assert_ne!(
             after.amf_ue.knas_int, [0x11; 16],
@@ -1226,7 +1226,8 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
         server.ue_auth_state.remove(id);
 
         // e) SECURITY MODE REJECT, protected with the context the UE still has: the
-        // security mode control procedure is aborted and the connection released.
+        // security mode control procedure is aborted and the connection released. The
+        // registration stays, on the old context (§5.4.2.5).
         let (id, ran, tmsi) = (base + 2, base as u32 + 2, tmsi_base + 2);
         seed_secured_ue(&mut server, id, ran, tmsi, n_base + 2, canary, false);
         let ue_side = desynchronised_ue_side(&server, id);
@@ -1265,7 +1266,8 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
             vec![Sent::Other(Some(41))],
             "canary={canary} SECURITY MODE REJECT: UE Context Release Command"
         );
-        assert!(server.ue_auth_state.get(id).is_none());
+        let kept = server.ue_auth_state.remove(id).expect("kept");
+        assert!(kept.registered && kept.amf_ue.knas_int == [0x11; 16]);
 
         // g) DEREGISTRATION ACCEPT: the network-initiated deregistration completes.
         let (id, ran, tmsi) = (base + 3, base as u32 + 3, tmsi_base + 3);
@@ -1297,6 +1299,312 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
     }
 }
 
+/// A registered UE whose REGISTRATION REQUEST failed the integrity check is authenticated
+/// again, and meanwhile its context stays in use: the AMF sends two protected messages and
+/// accepts one, the PCF ends a policy association, the SMF has an EPS bearer identity
+/// assigned, the UCMF a UE radio capability ID, and a handover moves the connection's keys.
+/// The authentication does not succeed. What the request wrote is gone. All the rest stays,
+/// and no NAS COUNT is used again (TS 33.501 §6.4.3.1, TS 24.501 §4.4.3.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reauthentication_takes_back_only_its_own_changes() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+    const TARGET: u64 = 26_002;
+    let plain = [0x7E, 0x00, message_type::GMM_STATUS, 0x6F];
+    let sqn = |server: &mut NgapServer, id: u64| {
+        let pdu = server.protect_nas(id, &plain).expect("protected");
+        pdu[6]
+    };
+
+    for (n, (how, canary)) in [
+        ("wrong RES*", false),
+        ("wrong RES*", true),
+        ("connection released", false),
+        ("connection released", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{how}, canary={canary}");
+        let (id, ran) = (26_000_001 + n as u64, 2_600_001 + n as u32);
+        let (tmsi, target_ran) = (0x2600_0001 + n as u32, 2_600_101 + n as u32);
+        seed_secured_ue(&mut server, id, ran, tmsi, (60 + n) as u8, canary, false);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.policy_association_id = Some("am-26".to_string());
+            s.amf_ue.ue_radio_capability_id = Some(vec![0x01]);
+        });
+        let before = server.ue_auth_state.get(id).expect("UE");
+        let mut used = vec![sqn(&mut server, id)];
+
+        // With a UE radio capability ID of its own (IEI 0x67).
+        let mut rr = local_guti_registration_request(
+            crate::gmm_build::registration_type::PERIODIC_UPDATING,
+            tmsi,
+        );
+        rr.extend_from_slice(&[0x67, 0x01, 0x02]);
+        let mut nas = protect_uplink(&before.amf_ue, &rr, security_header::INTEGRITY_PROTECTED, 5);
+        nas[2] ^= 0xFF;
+        uplink(&mut server, id, ran, &nas).await;
+        assert_eq!(
+            downlink_nas(&mut server)[0][2],
+            message_type::AUTHENTICATION_REQUEST,
+            "{what}"
+        );
+        let running = server.ue_auth_state.get(id).expect("UE");
+        assert_ne!(running.amf_ue.rand, before.amf_ue.rand, "{what}");
+        assert_eq!(
+            running.amf_ue.ue_radio_capability_id,
+            Some(vec![0x02]),
+            "{what}: precondition"
+        );
+
+        used.push(sqn(&mut server, id));
+        used.push(sqn(&mut server, id));
+        let sht = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        let accepted = protect_uplink(&before.amf_ue, &plain, sht, 5);
+        uplink(&mut server, id, ran, &accepted).await;
+        let assigned = n % 2 == 1;
+        server.ue_auth_state.with_mut(id, |s| {
+            assert_eq!(s.amf_ue.ul_count, 5, "{what}: accepted");
+            s.policy_association_id = None;
+            s.amf_ue.assigned_ebis.push(crate::context::AssignedEbi {
+                ebi: 6,
+                pdu_session_id: 5,
+                arp: crate::context::EbiArp {
+                    priority_level: 8,
+                    preempt_cap: "NOT_PREEMPT".to_string(),
+                    preempt_vuln: "PREEMPTABLE".to_string(),
+                },
+            });
+            // The handover: another gNB, its RAN UE NGAP ID and the next NH.
+            s.association_id = TARGET;
+            s.ran_ue_ngap_id = target_ran;
+            s.amf_ue.nhcc = 3;
+            s.amf_ue.nh = [0x26; 32];
+            if assigned {
+                s.amf_ue.ue_radio_capability_id = Some(vec![0x03]);
+            }
+        });
+
+        if how == "wrong RES*" {
+            // Protected: the message accepted above established the secure exchange.
+            let answer = authentication_response_with([0xA5; 16]);
+            let nas = protect_uplink(&before.amf_ue, &answer, sht, 6);
+            server
+                .handle_uplink_nas_transport(TARGET, &uplink_nas_transport(id, target_ran, &nas))
+                .await
+                .expect("handled");
+        } else {
+            server
+                .apply_release_complete(TARGET, Some(id), Some(target_ran), None)
+                .await
+                .expect("release complete handled");
+        }
+        sent(&mut server);
+        let after = server.ue_auth_state.get(id).expect("kept");
+        assert!(
+            after.registered && after.reauth_rollback.is_none(),
+            "{what}"
+        );
+        assert_eq!(after.amf_ue.rand, before.amf_ue.rand, "{what}");
+        assert_eq!(after.amf_ue.nas_ksi, before.amf_ue.nas_ksi, "{what}");
+        assert_eq!(after.policy_association_id, None, "{what}");
+        assert_eq!(after.amf_ue.assigned_ebis.len(), 1, "{what}");
+        assert_eq!(
+            (after.association_id, after.ran_ue_ngap_id),
+            (TARGET, target_ran),
+            "{what}: the handover stays completed"
+        );
+        assert_eq!((after.amf_ue.nhcc, after.amf_ue.nh), (3, [0x26; 32]));
+        let id_held = if assigned { 0x03 } else { 0x01 };
+        assert_eq!(
+            after.amf_ue.ue_radio_capability_id,
+            Some(vec![id_held]),
+            "{what}"
+        );
+        let last = if how == "wrong RES*" { 6 } else { 5 };
+        assert_eq!(after.amf_ue.ul_count, last, "{what}: uplink COUNT");
+        assert!(after.amf_ue.ul_count_established, "{what}");
+        used.push(sqn(&mut server, id));
+        assert!(
+            used.windows(2).all(|w| w[0] < w[1]),
+            "{what}: downlink COUNT {used:?}"
+        );
+        server.ue_auth_state.remove(id);
+    }
+}
+
+/// A registered UE's mobility registration update fails the integrity check, and the UE
+/// authenticates. The security mode control then does not succeed: the UE rejects the
+/// command, plain or protected with the old context, or does not answer, or its connection
+/// is released. TS 24.501 §5.4.2.5: "Both the UE and the AMF shall apply the 5G NAS security
+/// context in use before the initiation of the security mode control procedure". So the
+/// registration, the session and the old keys stay, and the COUNTs go on after the last
+/// ones used with the old keys. After the loss of the connection a SERVICE REQUEST under the
+/// old keys is accepted. After an initial registration there is no old 5GMM context
+/// (§5.5.1.2.8 f)), so nothing is kept once the UE is authenticated.
+///
+/// The same when the request passes the integrity check and is authenticated nevertheless:
+/// a mobility update with the 5G-GUTI of an unfinished reallocation, and an initial
+/// registration, whose authentication fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_security_mode_control_keeps_the_old_context() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+    let status = [0x7E, 0x00, message_type::GMM_STATUS, 0x6F];
+    let reject = [0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 0x18];
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let initial = crate::gmm_build::registration_type::INITIAL;
+
+    let cases = ["plain reject", "protected reject", "T3560", "released"]
+        .into_iter()
+        .flat_map(|how| [(how, false, mobility, false), (how, true, mobility, false)])
+        .chain([
+            ("plain reject", false, initial, false),
+            ("T3560", false, mobility, true),
+            ("released", false, mobility, true),
+            ("wrong RES*", false, initial, true),
+        ]);
+    for (n, (how, canary, kind, verified)) in cases.enumerate() {
+        let what = format!("{how}, canary={canary}, type {kind}, verified={verified}");
+        let (id, ran) = (26_100_001 + n as u64, 2_610_001 + n as u32);
+        let tmsi = 0x2610_0001 + n as u32;
+        seed_secured_ue(&mut server, id, ran, tmsi, (40 + n) as u8, canary, false);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.kamf = [0x33; 32];
+            s.amf_ue.nas_ksi = 3;
+            // The Initial Context Setup after the SERVICE REQUEST carries it.
+            s.amf_ue.allowed_nssai = vec![crate::context::SNssai { sst: 1, sd: None }];
+            if verified {
+                // The request names the new 5G-GUTI; the AMF still has the old one too.
+                s.amf_ue.current_guti.tmsi = tmsi + 0x1000;
+            }
+        });
+        super::handler_tests::hold_session(&mut server, id, 5, "sm-26", 1);
+        let old = server.ue_auth_state.get(id).expect("UE").amf_ue;
+
+        let rr = local_guti_registration_request(kind, tmsi);
+        let mut nas = protect_uplink(&old, &rr, security_header::INTEGRITY_PROTECTED, 5);
+        if !verified {
+            nas[2] ^= 0xFF;
+        }
+        uplink(&mut server, id, ran, &nas).await;
+        // Under the old keys, after the snapshot was taken.
+        for count in 0..2 {
+            let pdu = server.protect_nas(id, &status).expect("protected");
+            assert_eq!(pdu[6], count, "{what}");
+        }
+        sent(&mut server);
+        // It answers no command yet.
+        uplink(&mut server, id, ran, &reject).await;
+        assert_eq!(sent(&mut server), vec![], "{what}");
+        assert_eq!(
+            running_timer(&server, id),
+            Some(NasProcTimer::T3560),
+            "{what}"
+        );
+        // The last uplink COUNT accepted under the old keys. A verified request establishes
+        // the secure exchange, so the response is protected.
+        let mut ul_count = 4;
+        let mut response = if how == "wrong RES*" {
+            authentication_response_with([0xA5; 16])
+        } else {
+            authentication_response()
+        };
+        if verified {
+            ul_count = 6;
+            response = protect_uplink(&old, &response, security_header::INTEGRITY_PROTECTED, 6);
+        }
+        uplink(&mut server, id, ran, &response).await;
+        if how != "wrong RES*" {
+            assert_eq!(
+                downlink_nas(&mut server)[0][9],
+                message_type::SECURITY_MODE_COMMAND,
+                "{what}"
+            );
+            let new = server.ue_auth_state.get(id).expect("UE").amf_ue;
+            assert!(new.kamf != old.kamf && new.knas_int != old.knas_int);
+        }
+
+        match how {
+            "plain reject" => uplink(&mut server, id, ran, &reject).await,
+            "protected reject" => {
+                let nas = protect_uplink(&old, &reject, security_header::INTEGRITY_PROTECTED, 6);
+                uplink(&mut server, id, ran, &nas).await;
+            }
+            "T3560" => exhaust_t3560(&mut server, id).await,
+            "wrong RES*" => {}
+            _ => server
+                .apply_release_complete(ASSOC, Some(id), Some(ran), None)
+                .await
+                .expect("release complete handled"),
+        }
+        assert_eq!(
+            sent(&mut server).contains(&Sent::Other(Some(41))),
+            how != "released",
+            "{what}: the connection is released"
+        );
+        if kind == initial && !verified {
+            assert!(!server.ue_auth_state.contains(id), "{what}");
+            continue;
+        }
+        let after = server.ue_auth_state.get(id).expect("kept");
+        assert!(after.registered && after.retx.is_none(), "{what}");
+        assert!(after.reauth_rollback.is_none(), "{what}");
+        let u = &after.amf_ue;
+        assert_eq!(
+            (u.kamf, u.knas_int, u.knas_enc, u.nas_ksi),
+            (old.kamf, old.knas_int, old.knas_enc, 3),
+            "{what}"
+        );
+        assert_eq!(
+            (u.ul_count, u.ul_count_established, u.current_guti.tmsi),
+            (ul_count, true, old.current_guti.tmsi),
+            "{what}"
+        );
+        assert!(server.sm_context_refs.contains_key(&(id, 5)), "{what}");
+        let next = server.protect_nas(id, &status).expect("protected");
+        assert_eq!(next[6], 2, "{what}: the next COUNT of the old keys");
+        assert!(downlink_mac_verifies(&old, &next, 2), "{what}");
+        if how != "released" {
+            server.forget_ue(id);
+            continue;
+        }
+        // The UE comes back on the old context.
+        let service = service_request_for(old.current_guti.tmsi, &STATUS_PSI_5_6);
+        let sht = security_header::INTEGRITY_PROTECTED;
+        let nas = protect_uplink(&old, &service, sht, ul_count + 1);
+        let new_id = id + 500;
+        server.forced_amf_ue_ngap_id = Some(new_id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(ran + 500, nas))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        server.forced_amf_ue_ngap_id = None;
+        drive_sbi(&mut server).await;
+        assert!(
+            take_sent_ngap(&mut server).iter().any(|(_, pdu)| {
+                super::handler_tests::decode_ics(pdu).is_some_and(|i| i.amf_ue_ngap_id == new_id)
+            }),
+            "{what}: the SERVICE REQUEST under the old keys is accepted"
+        );
+        let back = server.ue_auth_state.get(new_id).expect("moved");
+        assert_eq!(back.amf_ue.knas_int, old.knas_int, "{what}");
+        server.forget_ue(new_id);
+    }
+}
+
 /// #2370 review M1 / m3: TS 24.501 §4.4.4.3, "If authentication procedure is not
 /// successful the AMF shall maintain, if any, the 5GMM-context and 5G NAS security
 /// context unchanged". A registered UE's MAC-failed periodic update starts a
@@ -1308,10 +1616,10 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reauthentication_keeps_the_context_unchanged() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1389,6 +1697,12 @@ async fn failed_reauthentication_keeps_the_context_unchanged() {
         assert!(!after.registration_follow_on);
         assert!(after.reauth_rollback.is_none());
         assert!(after.retx.is_none());
+        // Nothing else differs, but for the location the messages came from.
+        let mut expected = before.clone();
+        expected.amf_ue.nr_tai = after.amf_ue.nr_tai.clone();
+        expected.amf_ue.nr_cgi = after.amf_ue.nr_cgi.clone();
+        expected.amf_ue.ue_location_timestamp = after.amf_ue.ue_location_timestamp;
+        assert_eq!(format!("{after:#?}"), format!("{expected:#?}"));
         assert_eq!(
             server.sm_context_refs.get(&(id, 5)).map(String::as_str),
             Some("rb2370-5"),
@@ -1685,10 +1999,10 @@ async fn authenticate_to_rinmr_smc(server: &mut NgapServer, id: u64, ran: u32, l
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    // The UE Context Release Complete reads the paging strategy (#1588).
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // The UE Context Release Complete reads the paging strategy (#1588).
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -1862,10 +2176,10 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2053,8 +2367,9 @@ pub(super) async fn registering_udm_and_pcf() -> (
 
 /// [`registering_udm_and_pcf`] answering 500 to one create: `"sdm"` (the SDM
 /// subscription), `"am"` (the AM policy association) or `"ue"` (the UE policy
-/// association); `""` refuses nothing.
-async fn registering_udm_and_pcf_refusing(
+/// association); `""` refuses nothing. With `"late purge"` it answers a purge after 2 s,
+/// and notes that as `"purged <uri>"`.
+pub(super) async fn registering_udm_and_pcf_refusing(
     refuse: &'static str,
 ) -> (
     nextgcore_sbi::server::SbiServer,
@@ -2100,6 +2415,11 @@ async fn registering_udm_and_pcf_refusing(
                         created("/npcf-ue-policy-control/v1/policies/ue-new".to_string())
                     }
                     ("PUT", _) => SResp::with_status(201),
+                    ("PATCH", _) if refuse == "late purge" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        sink.lock().expect("sink").push(format!("purged {uri}"));
+                        SResp::no_content()
+                    }
                     _ => SResp::no_content(),
                 }
             }
@@ -2293,9 +2613,9 @@ fn whereabouts(server: &NgapServer, id: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mac_failed_initial_message_naming_another_ues_context_leaves_it_alone() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2556,9 +2876,9 @@ async fn the_secure_exchange_ends_with_the_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2628,9 +2948,9 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
 async fn a_provisional_context_ends_with_its_connection_and_is_never_unauthenticated() {
     let _policy = crate::emergency::emergency_policy_test_guard().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     // Held with no AUSF set: "cannot obtain authentication vector".
     let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2772,9 +3092,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
     // taken before CONTEXT_GUARD, as the other sweeping tests take it.
     let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2883,9 +3203,9 @@ async fn the_context_moves_only_when_the_security_mode_control_completes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -2958,9 +3278,9 @@ async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -3083,21 +3403,20 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
     }
 }
 
-/// **#2370 review R2 M2 (coordinator scope (a) to (c)).** A replacement that cannot be
-/// made leaves the UE what it had: the old SDM subscription, AM policy association or
-/// UE policy association is ended only once its replacement exists (TS 23.502
-/// §4.16.11.1: the old association is deleted "after the new is created"). Checked
-/// with the old holder A and a selected NF B that refuses one create:
-/// - B refuses the SDM subscription: nothing is deleted at A.
-/// - B refuses the AM policy association: the SDM subscription is replaced (sub-old
-///   ended at A), am-old is not deleted.
+/// #2370: the old SDM subscription, AM policy association or UE policy association is
+/// ended once its replacement exists (TS 23.502 §4.16.11.1: the old association is deleted
+/// "after the new is created"), or with the UE's record when the registration fails.
+/// Checked with the old holder A and a selected NF B that refuses one create:
+/// - B refuses the SDM subscription or the AM policy association: the registration fails
+///   and the UE's record is dropped. All it held is ended, old and new, each once, and the
+///   registration at the UDM is purged. (Which PCF is asked is #2835.)
 /// - B refuses the UE policy association: AM policy and SDM are replaced, and ue-old is
 ///   kept, still recorded at A.
 ///
 /// REVERT-VERIFIED: with the old UE policy association deleted before (or whatever
 /// the outcome of) the create, A sees `DELETE .../ue-old` in the third case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
+async fn a_replacement_that_fails_leaves_nothing_behind() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_old_nf, old_port, old_seen) = registering_udm_and_pcf().await;
     let old_nf = ("127.0.0.1".to_string(), old_port);
@@ -3117,11 +3436,6 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 
         let (id, ran, tmsi) = (23_702_301 + k, 2_372_301 + k as u32, 0x2370_2301 + k as u32);
         seed_secured_ue(&mut server, id, ran, tmsi, (200 + k) as u8, false, true);
-        let supi = server
-            .ue_auth_state
-            .get(id)
-            .and_then(|s| s.amf_ue.supi.clone())
-            .expect("SUPI");
         server.ue_auth_state.with_mut(id, |s| {
             s.policy_association_id = Some("am-old".to_string());
             s.amf_ue.policy_association.id = Some("am-old".to_string());
@@ -3135,33 +3449,66 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 
         let _ = server.complete_registration(ASSOC, id, ran).await;
 
-        let at_old = old_seen.lock().expect("seen").clone();
-        let expected: Vec<String> = match refuse {
-            "sdm" => vec![],
-            "am" => vec![format!(
-                "DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"
-            )],
-            _ => {
-                let mut v = vec![
-                    "DELETE /npcf-am-policy-control/v1/policies/am-old".to_string(),
-                    format!("DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"),
-                ];
-                v.sort();
-                v
-            }
+        let old = "sdm-subscriptions/sub-old";
+        let (am, ue) = (
+            "am-policy-control/v1/policies",
+            "ue-policy-control/v1/policies",
+        );
+        let mut expected: Vec<String> = match refuse {
+            "sdm" => vec![old.into(), format!("{am}/am-old"), format!("{ue}/ue-old")],
+            "am" => vec![
+                old.into(),
+                "sdm-subscriptions/sub-new".into(),
+                format!("{am}/am-old"),
+                format!("{ue}/ue-old"),
+            ],
+            _ => vec![old.into(), format!("{am}/am-old")],
         };
-        let mut at_old_sorted = at_old.clone();
-        at_old_sorted.sort();
-        assert_eq!(at_old_sorted, expected, "refuse={refuse}: {at_old:?}");
+        expected.sort();
+        // (what was deleted, at A only), and the purges at the UDM.
+        let ended = || {
+            let at = |seen: &std::sync::Mutex<Vec<String>>, method: &str| -> Vec<String> {
+                let seen = seen.lock().expect("seen");
+                let of_method = seen.iter().filter(|c| c.starts_with(method));
+                of_method
+                    .map(|c| {
+                        ["sdm-subscriptions", am, ue]
+                            .iter()
+                            .find_map(|what| c.find(what))
+                            .map_or(c.clone(), |from| c[from..].to_string())
+                    })
+                    .collect()
+            };
+            let at_old = at(&old_seen, "DELETE ");
+            let mut all = at_old.clone();
+            all.extend(at(&new_seen, "DELETE "));
+            all.sort();
+            (all, at_old, at(&new_seen, "PATCH ").len())
+        };
+        // The calls run in the background. Those not expected get time to show up too.
+        let purges = usize::from(refuse != "ue");
+        for _ in 0..100 {
+            let (all, _, purged) = ended();
+            if all.len() >= expected.len() && purged >= purges {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (all, at_old, purged) = ended();
+        assert_eq!(all, expected, "refuse={refuse}");
+        assert_eq!(purged, purges, "refuse={refuse}");
         assert!(
-            !new_seen
-                .lock()
-                .expect("seen")
-                .iter()
-                .any(|c| c.starts_with("DELETE ")),
-            "refuse={refuse}: nothing is deleted at the selected NF"
+            at_old.iter().any(|c| c == old),
+            "refuse={refuse}: {at_old:?}"
+        );
+        assert_eq!(
+            server.ue_auth_state.get(id).is_some(),
+            refuse == "ue",
+            "refuse={refuse}"
         );
         if refuse == "ue" {
+            assert_eq!(at_old.len(), 2, "both ended where they were: {at_old:?}");
             let state = server.ue_auth_state.get(id).expect("registered");
             assert!(state.registration_accept_sent, "the Accept went out");
             assert_eq!(state.ue_policy_association_id.as_deref(), Some("ue-old"));
@@ -3190,9 +3537,9 @@ async fn a_replacement_that_fails_keeps_what_it_would_have_replaced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_registration_supersedes_only_once_secured() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_ausf, ausf_port) = authenticating_ausf().await;
     let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
     let mut server = capturing_ngap_server().await;
@@ -3550,7 +3897,8 @@ async fn a_new_connection_without_an_smc_takes_the_k_gnb_from_its_request() {
     server.ue_auth_state.remove(old_id);
 }
 
-/// Expire the NAS timer running for `id` and return the NGAP PDUs the timer pass sent.
+/// Expire the NAS timer running for `id` and return the NGAP PDUs the timer pass sent for
+/// that UE. The pass covers every UE in the store, other tests' too.
 async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer) -> Vec<Vec<u8>> {
     let _ = take_sent_ngap(server);
     server.ue_auth_state.with_mut(id, |s| {
@@ -3562,6 +3910,12 @@ async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer)
     take_sent_ngap(server)
         .into_iter()
         .map(|(_, pdu)| pdu)
+        .filter(|pdu| match decode_sent(pdu) {
+            Sent::DownlinkNas { amf_ue_ngap_id, .. } => amf_ue_ngap_id == id,
+            // Not one amfd builds: another test's stored placeholder.
+            Sent::Other(None) => false,
+            _ => super::handler_tests::decode_ics(pdu).is_none_or(|i| i.amf_ue_ngap_id == id),
+        })
         .collect()
 }
 
@@ -3860,4 +4214,207 @@ async fn a_retransmitted_downlink_nas_transport_goes_at_the_next_downlink_count(
         "a plain message goes again as it was"
     );
     forget_ue(&mut server, id);
+}
+
+/// A stand-in AUSF that gives every UE a vector and answers each confirmation with `status`
+/// and `body`.
+async fn ausf_confirming_with(status: u16, body: &str) -> (nextgcore_sbi::server::SbiServer, u16) {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let vector = serde_json::json!({
+        "authType": "5G_AKA",
+        "5gAuthData": {
+            "rand": hex::encode(RAND),
+            "autn": hex::encode([0x11u8; 16]),
+            "hxresStar": hex::encode(hxres_star()),
+        },
+    })
+    .to_string();
+    let body = body.to_string();
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SReq| {
+            let (vector, body) = (vector.clone(), body.clone());
+            async move {
+                if req.header.uri.ends_with("/5g-aka-confirmation") {
+                    SResp::with_status(status).with_body(body, "application/json")
+                } else {
+                    SResp::with_status(201)
+                        .with_body(vector, "application/json")
+                        .with_header(
+                            "location",
+                            "http://127.0.0.1/nausf-auth/v1/ue-authentications/ctx-2798",
+                        )
+                }
+            }
+        })
+        .await
+        .expect("stand-in AUSF starts");
+    (server, addr.port())
+}
+
+/// #2798: the UE's RES* is right and the AUSF's confirmation fails. Only an
+/// AUTHENTICATION_FAILURE gives an AUTHENTICATION REJECT. Anything else rejects the procedure
+/// that runs, with #90, after which the UE may come back (TS 24.501 §5.4.1.3.5):
+/// - an initial registration: REGISTRATION REJECT, and nothing is kept;
+/// - a registered UE that is authenticated again: the same, and it stays registered under
+///   the context it had, with its sessions;
+/// - its SERVICE REQUEST: SERVICE REJECT, and the same is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_authentication_failure_gives_an_authentication_reject() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = AusfEnvGuard::acquire(1).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+
+    let no_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS"}"#;
+    let short_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS","kseaf":"77"}"#;
+    let lost = r#"{"status":404,"cause":"CONTEXT_NOT_FOUND"}"#;
+    let failure = r#"{"authResult":"AUTHENTICATION_FAILURE"}"#;
+    for (n, (what, status, body, ue_failed)) in [
+        ("503", 503, "{}", false),
+        ("context lost", 404, lost, false),
+        ("no JSON", 200, "{", false),
+        ("no result", 200, "{}", false),
+        ("no KSEAF", 200, no_kseaf, false),
+        ("short KSEAF", 200, short_kseaf, false),
+        ("no peer", 0, "", false),
+        ("the UE failed", 200, failure, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ausf, port) = ausf_confirming_with(status.max(200), body).await;
+        for (m, procedure) in ["initial", "update", "service request"].iter().enumerate() {
+            let what = format!("{what}, {procedure}");
+            let k = 10 * n + m;
+            let (id, ran) = (27_980_001 + k as u64, 2_798_001 + k as u32);
+            let tmsi = 0x2798_0001 + k as u32;
+            std::env::set_var("AUSF_SBI_PORT", port.to_string());
+            let held = if *procedure == "initial" {
+                server.forced_amf_ue_ngap_id = Some(id);
+                server
+                    .handle_initial_ue_message(
+                        ASSOC,
+                        &initial_ue_message(ran, initial_registration_request(k as u8)),
+                    )
+                    .await
+                    .expect("INITIAL UE MESSAGE handled");
+                server.forced_amf_ue_ngap_id = None;
+                None
+            } else {
+                seed_secured_ue(&mut server, id, ran, tmsi, k as u8, false, false);
+                hold_emergency_and_ordinary_sessions(&mut server, id, &format!("cf{k}"));
+                let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
+                let request = if *procedure == "update" {
+                    local_guti_registration_request(
+                        crate::gmm_build::registration_type::PERIODIC_UPDATING,
+                        tmsi,
+                    )
+                } else {
+                    service_request_for(tmsi, &[])
+                };
+                let mut nas =
+                    protect_uplink(&ue, &request, security_header::INTEGRITY_PROTECTED, 5);
+                nas[2] ^= 0xFF;
+                uplink(&mut server, id, ran, &nas).await;
+                Some(ue)
+            };
+            assert_eq!(
+                downlink_nas(&mut server)[0][2],
+                message_type::AUTHENTICATION_REQUEST,
+                "{what}"
+            );
+            if status == 0 {
+                // A port nothing listens on.
+                std::env::set_var("AUSF_SBI_PORT", "1");
+            }
+            uplink(&mut server, id, ran, &authentication_response()).await;
+
+            let cause = GmmCause::PayloadWasNotForwarded;
+            let reject = if ue_failed {
+                gmm_build::build_authentication_reject()
+            } else if *procedure == "service request" {
+                gmm_build::build_service_reject(cause, None)
+            } else {
+                gmm_build::build_registration_reject(cause)
+            };
+            assert_eq!(
+                sent(&mut server),
+                vec![
+                    Sent::DownlinkNas {
+                        amf_ue_ngap_id: id,
+                        nas_pdu: reject,
+                    },
+                    Sent::Other(Some(41)),
+                ],
+                "{what}: the reject and the UE CONTEXT RELEASE COMMAND"
+            );
+            let after = server.ue_auth_state.get(id);
+            let Some(held) = held else {
+                assert!(after.is_none(), "{what}: nothing is kept");
+                continue;
+            };
+            let after = after.expect("the UE context is kept");
+            assert!(
+                after.registered && after.reauth_rollback.is_none(),
+                "{what}"
+            );
+            assert_eq!(after.amf_ue.kamf, held.kamf, "{what}");
+            assert_eq!(after.amf_ue.knas_int, held.knas_int, "{what}");
+            assert_eq!(after.emergency_service_request, None, "{what}");
+            assert_eq!(held_psis(&server, id), vec![5, 6], "{what}");
+            forget_ue(&mut server, id);
+        }
+        ausf.stop().await.ok();
+    }
+}
+
+/// #2798: the confirmation of an emergency registration fails. Where the policy permits it,
+/// the registration goes on unauthenticated, with 5G-IA0 and 5G-EA0 (TS 33.501 §10.2.2.2),
+/// as after a failed first call. Where it does not, REGISTRATION REJECT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_registration_outlasts_a_failed_confirmation() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, port) = ausf_confirming_with(503, "{}").await;
+    let _env = AusfEnvGuard::acquire(port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    for (n, allow_unauthenticated) in [true, false].into_iter().enumerate() {
+        let mut server = capturing_ngap_server().await;
+        server
+            .emergency
+            .set_policy(crate::emergency::EmergencyPolicy {
+                allow_unauthenticated,
+            });
+        let (id, ran) = (27_981_001 + n as u64, 2_798_101 + n as u32);
+        let mut request = initial_registration_request(98 + n as u8);
+        request[3] = 0x70 | crate::gmm_build::registration_type::EMERGENCY;
+        server.forced_amf_ue_ngap_id = Some(id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(ran, request))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        assert_eq!(
+            downlink_nas(&mut server)[0][2],
+            message_type::AUTHENTICATION_REQUEST
+        );
+        uplink(&mut server, id, ran, &authentication_response()).await;
+        let answer = downlink_nas(&mut server);
+        if allow_unauthenticated {
+            assert_eq!(answer[0][9], message_type::SECURITY_MODE_COMMAND);
+            assert_eq!(answer[0][10], 0, "5G-EA0 and 5G-IA0");
+            assert!(server.emergency.is_unauthenticated_emergency(id));
+        } else {
+            let cause = GmmCause::PayloadWasNotForwarded;
+            assert_eq!(answer, vec![gmm_build::build_registration_reject(cause)]);
+            assert!(!server.ue_auth_state.contains(id));
+        }
+    }
 }

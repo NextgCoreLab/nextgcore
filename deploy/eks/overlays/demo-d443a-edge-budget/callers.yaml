@@ -1,0 +1,89 @@
+# The two consumers of scenario.sh's `callers` arm (callers.py): `provider`, which
+# registers an EAS of its own, and `client`, which registers the EEC of a UE.
+# Each container holds one certificate, its row of docker/rust/certs/nf-identities.txt
+# (probe-af, probe-eec), and runs nothing; callers.py execs curl in it. No other arm
+# scales this up. ClusterIP traffic inside the namespace only.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ees-callers
+  labels:
+    app.kubernetes.io/name: ees-callers
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ees-callers
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ees-callers
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # As in ees.yaml: the keys are group fsGroup, mode 0440.
+      securityContext:
+        fsGroup: 999
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: provider
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          env:
+            - name: NEXTGCORE_NF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000480af"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/probe-af.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/probe-af.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: nf-tls-provider
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+        - name: client
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          env:
+            - name: NEXTGCORE_NF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000471ed"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/probe-eec.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/probe-eec.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+          securityContext: *locked
+          resources: *small
+          volumeMounts:
+            - name: nf-tls-client
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: nf-tls-provider
+          secret:
+            secretName: nf-tls-probe-af
+            defaultMode: 0440
+        - name: nf-tls-client
+          secret:
+            secretName: nf-tls-probe-eec
+            defaultMode: 0440

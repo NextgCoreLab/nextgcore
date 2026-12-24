@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Self-tests of verify-n2, no cluster (CI runs every overlay's):
+#   1. peer.pl against a small SCTP server that checks its packets;
+#   2. scenario.sh against a stub kubectl. What peer.pl and the AMF say about it is recorded
+#      from an amfd on loopback; the lines about the gNB are written after amfd's source. It
+#      passes, one case can be run alone, and each case fails, alone, on every answer that is
+#      not the one it needs;
+#   3. the render: no privilege, no published port, no toggles, and the script in the pod.
+# Needs kubectl (kustomize only), perl and python3 with PyYAML.
+# shellcheck disable=SC2015,SC2016  # ok and nok never fail; the stubs expand later
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_KUBECTL="$(command -v kubectl)" || { echo "kubectl is needed" >&2; exit 1; }
+T="$(mktemp -d)" || exit 1
+trap 'rm -rf "${T}"' EXIT
+n=0 bad=0
+ok() { n=$((n + 1)); echo "ok ${n} - $*"; }
+nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
+
+# --- 1. peer.pl ------------------------------------------------------------------------------
+cat >"${T}/server.py" <<'PY'
+# One association: INIT ACK, COOKIE ACK, a heartbeat, then SHUTDOWN. Any packet that is not as
+# it must be ends the server, and the peer sees no answer.
+import socket, struct, sys
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+assert crc32c(b'123456789') == 0xE3069283
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', 0))
+s.settimeout(20)
+print(s.getsockname()[1], flush=True)
+COOKIE = bytes(range(61))  # a length that needs padding
+
+def take(tag, kind):
+    p, peer = s.recvfrom(65535)
+    assert struct.unpack('<I', p[8:12])[0] == crc32c(p[:8] + bytes(4) + p[12:]), 'checksum'
+    assert struct.unpack('!I', p[4:8])[0] == tag and p[12] == kind and len(p) % 4 == 0, p
+    return p[16:12 + struct.unpack('!H', p[14:16])[0]], peer
+
+def give(peer, tag, kind, value=b''):
+    p = struct.pack('!HHII', 5000, 5000, tag, 0) + struct.pack('!BBH', kind, 0, 4 + len(value))
+    p += value + bytes(-len(value) % 4)
+    s.sendto(p[:8] + struct.pack('<I', crc32c(p)) + p[12:], peer)
+
+init, peer = take(0, 1)
+tag, window = struct.unpack('!II', init[:8])
+assert tag and window >= 1500 and len(init) == 16
+param = struct.pack('!HH', 7, 4 + len(COOKIE)) + COOKIE + bytes(-len(COOKIE) % 4)
+give(peer, tag, 2, struct.pack('!IIHHI', 77, 65536, 2, 2, 9) + struct.pack('!HH', 0xC000, 4) + param)
+assert take(77, 10)[0] == COOKIE
+give(peer, tag, 11)
+give(peer, tag, 4, b'\0\1\0\7abc')
+assert take(77, 5)[0] == b'\0\1\0\7abc'
+give(peer, tag, 7, struct.pack('!I', 0))
+take(77, 8)
+give(peer, tag, 14)
+PY
+python3 "${T}/server.py" >"${T}/port" 2>"${T}/server.err" &
+server=$!
+for _ in $(seq 50); do [[ -s "${T}/port" ]] && break; sleep 0.1; done
+perl "${here}/peer.pl" 127.0.0.1 "$(cat "${T}/port")" wait 15 >"${T}/peer" 2>&1
+wait "${server}" && ok "the server took every packet of peer.pl" || { nok "a packet of peer.pl"; cat "${T}/server.err"; }
+grep -qE '^connect=COOKIE-ACK port=[0-9]+$' "${T}/peer" && grep -qE '^end=SHUTDOWN after=[0-9] complete=yes heartbeats=1$' "${T}/peer" \
+  && ok "peer.pl tells how the association ended" || { nok "peer.pl"; cat "${T}/peer"; }
+
+# --- 2. scenario.sh --------------------------------------------------------------------------
+mkdir "${T}/bin"
+# Each call is 10 s later than the one before, so that a wait that fails ends at once.
+cat >"${T}/bin/date" <<'STUB'
+#!/usr/bin/env bash
+t=$(($(cat "${STUB}/clock") + 10)); echo "${t}" | tee "${STUB}/clock"
+STUB
+# The AMF is a log and two counters; ${FAULT} is what goes otherwise.
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1 $2" == "-n nextg-demo" ]] || { echo "namespace: $*" >&2; exit 1; }
+shift 2
+log() { echo "[2026-12-24T16:21:08.366Z INFO  nextgcore_amfd::ngap_path] $*" >>"${STUB}/amf.log"; }
+fault() { [[ " ${FAULT} " == *" $1 "* ]]; }
+count() { echo $(($(cat "${STUB}/$1") + 1)) >"${STUB}/$1"; }
+new() { log "New gNB connection from 10.0.0.$1 (gNB ID: $2, association: $2)"; }
+end() { log "gNB $1 disconnected (association $1): $2"; }
+set_up() { new 9:38412 "$1"; log "NG Setup successful for gNB 16 (association $1)"; echo 1 >"${STUB}/gnbs"; }
+refuse() {
+  new 9:38412 "$1"
+  log "NG Setup failed for association $1: cause group=4, cause=4"
+  log "gNB 10.0.0.9:38412 (association $1) disconnected: every NG Setup within 30s was refused, the last one with Unknown PLMN or SNPN: the AMF serves none of the gNB's TAIs. Check its configuration and the AMF's"
+  end "$1" closed
+}
+start_amf() {
+  : >"${STUB}/amf.log"; echo 0 >"${STUB}/none"; echo 0 >"${STUB}/refused"; echo 0 >"${STUB}/gnbs"
+  if grep -q '"amf.yaml": ".*tac: 2' "${STUB}/patch" 2>/dev/null; then
+    if fault tac2-served; then set_up 1; return; fi
+    refuse 1; echo 1 >"${STUB}/refused"
+    fault gnb-stays-out || { refuse 2; echo 2 >"${STUB}/refused"; }
+  elif [[ -e "${STUB}/patch" ]] && fault not-corrected; then
+    refuse 1
+  else
+    set_up 1
+  fi
+}
+[[ -e "${STUB}/amf.log" ]] || start_amf
+case "$*" in
+  "rollout status deployment/"*) ;;
+  "rollout restart deployment/amf") start_amf ;;
+  "logs deploy/amf -c amf") cat "${STUB}/amf.log" ;;
+  "exec deploy/amf -c amf -- curl "*/metrics)
+    echo '# TYPE amf_gnb_count gauge'
+    echo "amf_gnb_count $(cat "${STUB}/gnbs")"
+    fault no-metric || for s in none refused; do echo "amf_ng_setup_timeouts_total{setup=\"${s}\"} $(cat "${STUB}/${s}")"; done
+    ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 wait 60")
+    new 7:62657 2
+    echo 'connect=COOKIE-ACK port=62657'
+    if fault kept; then echo 'end=none after=60 complete=no heartbeats=11'; exit; fi
+    if fault aborted; then echo 'end=ABORT after=31 complete=no heartbeats=4'; else
+      if fault early; then echo 'end=SHUTDOWN after=2 complete=yes heartbeats=0'; else echo 'end=SHUTDOWN after=31 complete=yes heartbeats=4'; fi
+    fi
+    fault not-counted || count none
+    end 2 closed ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 restart")
+    new 7:49245 3
+    fault restart-kept || fault restart-late || end 3 "$(fault restart-reason && echo closed || echo 'restarted by the peer')"
+    new 7:49245 4
+    fault restart-late && end 3 'restarted by the peer'
+    end 4 'aborted by peer'
+    echo 'connect=COOKIE-ACK port=49245'
+    fault restart-refused && { echo 'connect=none port=49245'; exit 1; }
+    echo 'connect=COOKIE-ACK port=49245' ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 handshake 200 62")
+    fault inits && echo 'inits=200 answered=120' || echo 'inits=200 answered=200'
+    fault altered && { echo 'cookie=altered answer=COOKIE-ACK port=62974'; new 7:62974 5; } || echo 'cookie=altered answer=none port=62974'
+    fault old && { echo 'cookie=old answer=COOKIE-ACK port=54947'; new 7:54947 6; } || echo 'cookie=old answer=ERROR-3 port=54947'
+    fault fresh && { echo 'cookie=fresh answer=none port=63561'; exit; }
+    echo 'cookie=fresh answer=COOKIE-ACK port=63561'
+    fault init-kept && new 7:50001 7
+    new 7:63561 8
+    end 8 'aborted by peer' ;;
+  "get pods -l app.kubernetes.io/name=gnb -o name") echo pod/gnb-1 ;;
+  "exec deploy/gnb -c gnb -- sh -c "*"kill -STOP "*)
+    fault no-process && exit
+    fault runs-on && { printf 'State:\tS (sleeping)\n'; exit; }
+    printf 'State:\tT (stopped)\n'
+    fault gnb-kept && exit
+    end 1 "$(fault gnb-closed && echo closed || echo 'timed out')"; echo 0 >"${STUB}/gnbs" ;;
+  "delete pod/gnb-1 --grace-period=0 --force") fault gnb-gone || set_up 9 ;;
+  "get configmap nextgcore-configs -o jsonpath={.data.amf\\.yaml}")
+    printf 'amf:\n  tai:\n    - plmn_id:\n        mcc: "999"\n        mnc: "70"\n      tac: 1\n'
+    fault two-tacs && printf '    - tac: 1\n      tac: 1\n' || true ;;
+  "patch configmap nextgcore-configs --type merge -p "*) echo "${*: -1}" >"${STUB}/patch"; echo "${*: -1}" >>"${STUB}/patches" ;;
+  "get pods -l app.kubernetes.io/name in (amf,gnb,n2-peer) -o jsonpath="*)
+    # The AMF's old pod is still ending.
+    fault restarted && printf 'amf=0 amf=1 gnb=0 peer=0 ' || printf 'amf=0 amf=0 gnb=0 peer=0 ' ;;
+  *) echo "unexpected: kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "${T}/bin/date" "${T}/bin/kubectl"
+
+run() { # NAME CASE [FAULT]
+  mkdir -p "${T}/$1/stub"
+  echo 1000 >"${T}/$1/stub/clock"
+  PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
+    OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
+}
+fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
+  local d="fault-$1"
+  if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 4 ]] \
+    && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
+}
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 5 ]] && grep -qxF '[scenario] PASS: 5 case(s)' "${T}/good/log" \
+  && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+sed 's/^/# /' "${T}/good/log"
+[[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
+  && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
+for c in no-setup handshake restart lost-gnb refused-gnb; do
+  run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
+    && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
+done
+while IFS='|' read -r f c text; do fails "${f}" "${c}" "${text}"; done <<'FAULTS'
+kept|no-setup|end=none after=60s complete=no timeouts=0->0
+aborted|no-setup|end=ABORT after=31s
+early|no-setup|end=SHUTDOWN after=2s
+not-counted|no-setup|end=SHUTDOWN after=31s complete=yes timeouts=0->0
+inits|handshake|answered=120
+altered|handshake|altered=COOKIE-ACK
+old|handshake|old=COOKIE-ACK
+fresh|handshake|fresh=none
+init-kept|handshake|associations-from=50001 63561
+restart-kept|restart|amf=new1,new2
+restart-late|restart|amf=new1,new2,end1
+restart-reason|restart|end1(closed)
+restart-refused|restart|connects=1
+gnb-kept|lost-gnb|association 1 ended: no, back: yes
+gnb-closed|lost-gnb|association 1 ended: closed, back: yes
+no-process|lost-gnb|the gNB was not stopped: no process nr-gnb, back: yes
+runs-on|lost-gnb|the gNB was not stopped: State:
+gnb-gone|lost-gnb|back: no
+gnb-stays-out|refused-gnb|refused=1 associations ended=1
+tac2-served|refused-gnb|set up=1
+not-corrected|refused-gnb|TAC 1: not set up
+two-tacs|refused-gnb|has not the one TAC 1
+FAULTS
+run no-metric all no-metric && nok "no metric: the run passed" || {
+  [[ "$(grep '^FAIL ' "${T}/no-metric/log" | cut -d: -f1 | xargs)" == "FAIL no-setup FAIL refused-gnb" ]] \
+    && ok "without the metric no-setup and refused-gnb fail" || { nok "no metric"; cat "${T}/no-metric/log"; }
+}
+run restarted restart restarted && nok "a restarted container: the run passed" || {
+  grep -qF 'containers restarted, or are not there: amf=0 amf=1' "${T}/restarted/log" && ok "a restarted container fails the run" || nok "a restarted container"
+}
+run nothing nothing && nok "an unknown case passed" || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
+
+# --- 3. the render -----------------------------------------------------------------------------
+"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+python3 - "${T}/render.yaml" "${here}/peer.pl" <<'PY' && ok "the render" || nok "the render"
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
+assert get('ConfigMap', 'verify-n2-peer')['data']['peer.pl'] == open(sys.argv[2]).read()
+d = get('Deployment', 'n2-peer')
+pod = d['spec']['template']['spec']
+assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
+(c,) = pod['containers']
+assert 'securityContext' not in c and 'ports' not in c and 'securityContext' not in pod
+assert c['image'] == get('Deployment', 'amf')['spec']['template']['spec']['containers'][0]['image']
+assert not any(d['kind'] == 'Service' and d['metadata']['name'] == 'n2-peer' for d in docs)
+assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+gnb = get('Deployment', 'gnb')['spec']['template']['spec']
+# lost-gnb: the gNB is not PID 1, and no probe notices that it is stopped.
+assert gnb['shareProcessNamespace'] is True and [c['name'] for c in gnb['containers']] == ['gnb']
+for probe in ('livenessProbe', 'readinessProbe'):
+    assert gnb['containers'][0][probe]['exec']['command'][2] == "grep -qi ':1385' /proc/net/udp", probe
+# What refused-gnb changes, and what the gNB then has.
+amf = yaml.safe_load(get('ConfigMap', 'nextgcore-configs')['data']['amf.yaml'])['amf']
+assert [t['tac'] for t in amf['tai']] == [1] and 'setup_timeout_ms' not in amf['ngap']
+assert yaml.safe_load(get('ConfigMap', 'nextgsim-configs')['data']['gnb.yaml'])['tac'] == 1
+PY
+
+echo "1..${n}"
+[[ "${bad}" == 0 ]] || { echo "${bad} self-test(s) failed"; exit 1; }

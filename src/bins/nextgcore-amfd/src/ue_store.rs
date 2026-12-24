@@ -35,6 +35,12 @@
 //! scan runs per *SBI request*, not per NGAP message, and `max_num_of_ue` bounds
 //! n.
 //!
+//! The two sets kept beside the map are the ids of UEs that have not authenticated and of
+//! those with an unauthenticated emergency registration, oldest first: they are asked for on
+//! every new connection, and most often when somebody opens many. They live under the same
+//! lock, and every method that writes a record updates them, so they cannot disagree with
+//! the map either.
+//!
 //! # The hazard this API is shaped to prevent
 //!
 //! The store lives behind a `std::sync::RwLock` whose guard is **not `Send`**, so
@@ -52,7 +58,7 @@
 //! lock across the per-UE work they do — the loop shape that would otherwise
 //! deadlock.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
 
 use crate::context::{AmfUe, Guti5gs};
@@ -67,7 +73,39 @@ use crate::context::{AmfUe, Guti5gs};
 /// resolvers.
 #[derive(Debug, Default)]
 pub struct UeStore<T> {
-    ues: RwLock<HashMap<u64, T>>,
+    records: RwLock<Records<T>>,
+}
+
+#[derive(Debug, Default)]
+struct Records<T> {
+    ues: HashMap<u64, T>,
+    /// The ids of the records for which [`UeIdentity::is_unauthenticated`] holds.
+    unauthenticated: BTreeSet<u64>,
+    /// And those for which [`UeIdentity::is_unauthenticated_emergency`] does.
+    unauthenticated_emergency: BTreeSet<u64>,
+}
+
+impl<T: UeIdentity> Records<T> {
+    /// Bring the sets up to date with the record of `id`, just written or removed.
+    fn track(&mut self, id: u64) {
+        let ue = self.ues.get(&id);
+        for (belongs, set) in [
+            (
+                ue.is_some_and(T::is_unauthenticated),
+                &mut self.unauthenticated,
+            ),
+            (
+                ue.is_some_and(T::is_unauthenticated_emergency),
+                &mut self.unauthenticated_emergency,
+            ),
+        ] {
+            if belongs {
+                set.insert(id);
+            } else {
+                set.remove(&id);
+            }
+        }
+    }
 }
 
 /// What the derived resolvers need to read off a record.
@@ -77,6 +115,8 @@ pub struct UeStore<T> {
 pub trait UeIdentity {
     /// The UE's full AMF context, which carries SUPI and GUTI.
     fn amf_ue(&self) -> &AmfUe;
+    /// The same, to write.
+    fn amf_ue_mut(&mut self) -> &mut AmfUe;
     /// The RAN UE NGAP ID currently serving this UE.
     fn ran_ue_ngap_id(&self) -> u32;
     /// #2370 review R2 B1: a record that carries a UE's identity without being that UE
@@ -85,13 +125,25 @@ pub trait UeIdentity {
     fn is_provisional(&self) -> bool {
         false
     }
+    /// A record of a UE that has proved nothing yet, of which only so many are held.
+    fn is_unauthenticated(&self) -> bool {
+        false
+    }
+    /// The same for emergency services, counted apart.
+    fn is_unauthenticated_emergency(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Clone + UeIdentity> UeStore<T> {
     /// An empty store.
     pub fn new() -> Self {
         Self {
-            ues: RwLock::new(HashMap::new()),
+            records: RwLock::new(Records {
+                ues: HashMap::new(),
+                unauthenticated: BTreeSet::new(),
+                unauthenticated_emergency: BTreeSet::new(),
+            }),
         }
     }
 
@@ -102,12 +154,33 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// UE's handling must not make the AMF unable to serve any other UE, and the
     /// map's invariant is per-key. Same posture as #363 took for the context.
     pub fn insert(&self, amf_ue_ngap_id: u64, ue: T) -> Option<T> {
-        self.write().insert(amf_ue_ngap_id, ue)
+        let mut guard = self.write();
+        let previous = guard.ues.insert(amf_ue_ngap_id, ue);
+        guard.track(amf_ue_ngap_id);
+        previous
+    }
+
+    /// Replace the record of `old` by the one `f` makes of it, under the id `new`. One lock,
+    /// so that nobody sees both records or neither, and no write to the old one is lost.
+    /// Nothing changes when there is no record of `old` or `f` makes none.
+    pub fn move_to(&self, old: u64, new: u64, f: impl FnOnce(&T) -> Option<T>) -> bool {
+        let mut guard = self.write();
+        let Some(ue) = guard.ues.get(&old).and_then(f) else {
+            return false;
+        };
+        guard.ues.remove(&old);
+        guard.ues.insert(new, ue);
+        guard.track(old);
+        guard.track(new);
+        true
     }
 
     /// Remove and return the record for `amf_ue_ngap_id`.
     pub fn remove(&self, amf_ue_ngap_id: u64) -> Option<T> {
-        self.write().remove(&amf_ue_ngap_id)
+        let mut guard = self.write();
+        let removed = guard.ues.remove(&amf_ue_ngap_id);
+        guard.track(amf_ue_ngap_id);
+        removed
     }
 
     /// A clone of the record for `amf_ue_ngap_id`.
@@ -116,12 +189,12 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// is a guard whose lifetime the caller controls, and the callers here are
     /// `async fn`s that would then hold it across an `.await`.
     pub fn get(&self, amf_ue_ngap_id: u64) -> Option<T> {
-        self.read().get(&amf_ue_ngap_id).cloned()
+        self.read().ues.get(&amf_ue_ngap_id).cloned()
     }
 
     /// Whether a record exists for `amf_ue_ngap_id`.
     pub fn contains(&self, amf_ue_ngap_id: u64) -> bool {
-        self.read().contains_key(&amf_ue_ngap_id)
+        self.read().ues.contains_key(&amf_ue_ngap_id)
     }
 
     /// Apply `f` to the record for `amf_ue_ngap_id` in place, returning its
@@ -133,7 +206,10 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// [`UeStore::get`] plus [`UeStore::update`] when the work between reading
     /// and writing needs to `.await`.
     pub fn with_mut<R>(&self, amf_ue_ngap_id: u64, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        self.write().get_mut(&amf_ue_ngap_id).map(f)
+        let mut guard = self.write();
+        let result = guard.ues.get_mut(&amf_ue_ngap_id).map(f);
+        guard.track(amf_ue_ngap_id);
+        result
     }
 
     /// Replace an existing record, returning whether one was there to replace.
@@ -149,12 +225,39 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// it again after.
     pub fn update(&self, amf_ue_ngap_id: u64, ue: T) -> bool {
         let mut guard = self.write();
-        if let std::collections::hash_map::Entry::Occupied(mut e) = guard.entry(amf_ue_ngap_id) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = guard.ues.entry(amf_ue_ngap_id)
+        {
             e.insert(ue);
+            guard.track(amf_ue_ngap_id);
             true
         } else {
             false
         }
+    }
+
+    /// End the UDM registration this AMF made for `amf_ue_ngap_id`: its deregistration
+    /// callback token goes. The record as it was, and whether no other record of the
+    /// subscriber holds such a registration, so that the one at the UDM is to be ended.
+    /// `None` when the record holds none.
+    ///
+    /// Both under one lock: of two records of a subscriber that end at the same time,
+    /// exactly one is the last.
+    pub fn end_udm_registration(&self, amf_ue_ngap_id: u64) -> Option<(T, bool)> {
+        let mut guard = self.write();
+        let ue = guard
+            .ues
+            .get_mut(&amf_ue_ngap_id)
+            .filter(|ue| !ue.is_provisional() && ue.amf_ue().uecm_dereg_token.is_some())?;
+        let before = ue.clone();
+        ue.amf_ue_mut().uecm_dereg_token = None;
+        ue.amf_ue_mut().uecm_guami = None;
+        let supi = &before.amf_ue().supi;
+        let last = !guard.ues.values().any(|ue| {
+            !ue.is_provisional()
+                && ue.amf_ue().uecm_dereg_token.is_some()
+                && ue.amf_ue().supi == *supi
+        });
+        Some((before, last))
     }
 
     /// Every AMF-UE-NGAP-ID currently in the store.
@@ -170,7 +273,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// would otherwise make the order in which UEs are serviced observable to a
     /// test and different run to run.
     pub fn snapshot_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.read().keys().copied().collect();
+        let mut ids: Vec<u64> = self.read().ues.keys().copied().collect();
         ids.sort_unstable();
         ids
     }
@@ -182,6 +285,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn snapshot(&self) -> Vec<(u64, T)> {
         let mut all: Vec<(u64, T)> = self
             .read()
+            .ues
             .iter()
             .map(|(id, ue)| (*id, ue.clone()))
             .collect();
@@ -194,6 +298,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn ids_matching(&self, pred: impl Fn(&T) -> bool) -> Vec<u64> {
         let mut ids: Vec<u64> = self
             .read()
+            .ues
             .iter()
             .filter(|(_, ue)| pred(ue))
             .map(|(id, _)| *id)
@@ -207,22 +312,49 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// `pred` runs **while the read lock is held**, like [`UeStore::with_mut`]'s
     /// closure: it must only read the record, never touch the store.
     pub fn count_matching(&self, pred: impl Fn(&T) -> bool) -> usize {
-        self.read().values().filter(|ue| pred(ue)).count()
+        self.read().ues.values().filter(|ue| pred(ue)).count()
+    }
+
+    /// How many UEs that have not authenticated are held.
+    pub fn unauthenticated_len(&self) -> usize {
+        self.read().unauthenticated.len()
+    }
+
+    /// The oldest UE that has not authenticated, `except` apart. AMF UE NGAP IDs are given
+    /// out in order and never again, so the lowest is the oldest.
+    pub fn oldest_unauthenticated(&self, except: u64) -> Option<u64> {
+        let guard = self.read();
+        let oldest = guard.unauthenticated.iter().find(|id| **id != except);
+        oldest.copied()
+    }
+
+    /// How many UEs registered, or registering, for emergency services unauthenticated.
+    pub fn unauthenticated_emergency_len(&self) -> usize {
+        self.read().unauthenticated_emergency.len()
+    }
+
+    /// Their ids, the oldest first.
+    pub fn unauthenticated_emergency_ids(&self) -> Vec<u64> {
+        let guard = self.read();
+        guard.unauthenticated_emergency.iter().copied().collect()
     }
 
     /// How many UEs are live.
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().ues.len()
     }
 
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
-        self.read().is_empty()
+        self.read().ues.is_empty()
     }
 
     /// Drop every record. Used by `amf_context_final` and by test setup.
     pub fn clear(&self) {
-        self.write().clear();
+        let mut guard = self.write();
+        guard.ues.clear();
+        guard.unauthenticated.clear();
+        guard.unauthenticated_emergency.clear();
     }
 
     /// Remove every record for which `pred` returns false, returning the ids
@@ -234,12 +366,14 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn retain_ids(&self, pred: impl Fn(&T) -> bool) -> Vec<u64> {
         let mut guard = self.write();
         let dropped: Vec<u64> = guard
+            .ues
             .iter()
             .filter(|(_, ue)| !pred(ue))
             .map(|(id, _)| *id)
             .collect();
         for id in &dropped {
-            guard.remove(id);
+            guard.ues.remove(id);
+            guard.track(*id);
         }
         dropped
     }
@@ -256,6 +390,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// subscriber, which is a bug this cannot paper over.
     pub fn find_by_supi(&self, supi: &str) -> Option<(u64, T)> {
         self.read()
+            .ues
             .iter()
             .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
             .map(|(id, ue)| (*id, ue.clone()))
@@ -269,6 +404,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     pub fn find_all_by_supi(&self, supi: &str) -> Vec<(u64, T)> {
         let mut all: Vec<(u64, T)> = self
             .read()
+            .ues
             .iter()
             .filter(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
             .map(|(id, ue)| (*id, ue.clone()))
@@ -280,6 +416,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// The AMF-UE-NGAP-ID and record of the UE holding this 5G-GUTI.
     pub fn find_by_guti(&self, guti: &Guti5gs) -> Option<(u64, T)> {
         self.read()
+            .ues
             .iter()
             .find(|(_, ue)| !ue.is_provisional() && &ue.amf_ue().current_guti == guti)
             .map(|(id, ue)| (*id, ue.clone()))
@@ -294,17 +431,18 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// UE whose association it already knows.
     pub fn find_by_ran_ue_ngap_id(&self, ran_ue_ngap_id: u32) -> Option<(u64, T)> {
         self.read()
+            .ues
             .iter()
             .find(|(_, ue)| ue.ran_ue_ngap_id() == ran_ue_ngap_id)
             .map(|(id, ue)| (*id, ue.clone()))
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<u64, T>> {
-        self.ues.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Records<T>> {
+        self.records.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<u64, T>> {
-        self.ues.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Records<T>> {
+        self.records.write().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -323,8 +461,17 @@ mod tests {
         fn amf_ue(&self) -> &AmfUe {
             &self.amf_ue
         }
+        fn amf_ue_mut(&mut self) -> &mut AmfUe {
+            &mut self.amf_ue
+        }
         fn ran_ue_ngap_id(&self) -> u32 {
             self.ran_ue_ngap_id
+        }
+        fn is_unauthenticated(&self) -> bool {
+            self.amf_ue.supi.is_none()
+        }
+        fn is_unauthenticated_emergency(&self) -> bool {
+            self.amf_ue.supi.is_none()
         }
     }
 
@@ -335,6 +482,39 @@ mod tests {
             amf_ue,
             ran_ue_ngap_id: id as u32,
         }
+    }
+
+    /// Every method that writes a record keeps the set of unauthenticated UEs right.
+    #[test]
+    fn the_unauthenticated_ues_follow_every_write() {
+        let store = UeStore::new();
+        let held = |expected: &[u64]| {
+            assert_eq!(store.unauthenticated_len(), expected.len(), "{expected:?}");
+            assert_eq!(store.oldest_unauthenticated(0), expected.first().copied());
+            assert_eq!(store.unauthenticated_emergency_len(), expected.len());
+            assert_eq!(store.unauthenticated_emergency_ids(), expected);
+        };
+        for id in [5, 3, 9, 7] {
+            store.insert(id, ue(id, None));
+        }
+        store.insert(1, ue(1, Some("imsi-001010000000001")));
+        held(&[3, 5, 7, 9]);
+        assert_eq!(store.oldest_unauthenticated(3), Some(5), "3 is excepted");
+        store.with_mut(3, |u| u.amf_ue.supi = Some("imsi-001010000000003".into()));
+        held(&[5, 7, 9]);
+        store.with_mut(1, |u| u.amf_ue.supi = None);
+        held(&[1, 5, 7, 9]);
+        assert!(store.update(1, ue(1, Some("imsi-001010000000001"))));
+        held(&[5, 7, 9]);
+        store.insert(5, ue(5, Some("imsi-001010000000005")));
+        held(&[7, 9]);
+        store.remove(7);
+        held(&[9]);
+        store.insert(11, ue(11, None));
+        store.retain_ids(|u| u.ran_ue_ngap_id != 9);
+        held(&[11]);
+        store.clear();
+        held(&[]);
     }
 
     /// The defect #341 is about, as a store-level property: what the NGAP path
@@ -425,6 +605,41 @@ mod tests {
         assert!(store.find_by_guti(&guti).is_none());
         assert!(store.get(4).is_none());
         assert!(store.is_empty());
+    }
+
+    /// Of a subscriber's records that end their UDM registration at the same time, exactly
+    /// one is the last, and each ends it once.
+    #[test]
+    fn one_record_is_the_last_to_end_a_udm_registration() {
+        let supi = "imsi-001010000000001";
+        for round in 0..500 {
+            let store = UeStore::new();
+            for id in 1..=2 {
+                let mut ue = ue(id, Some(supi));
+                ue.amf_ue.uecm_dereg_token = Some(format!("token-{id}"));
+                store.insert(id, ue);
+            }
+            store.insert(3, ue(3, Some(supi)));
+            let start = std::sync::Barrier::new(2);
+            let last: Vec<bool> = std::thread::scope(|scope| {
+                let ends = [1, 2].map(|id| {
+                    let (store, start) = (&store, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        store.end_udm_registration(id).expect("registered").1
+                    })
+                });
+                ends.into_iter().map(|t| t.join().expect("ends")).collect()
+            });
+            assert_eq!(
+                last.iter().filter(|l| **l).count(),
+                1,
+                "round {round}: {last:?}"
+            );
+            for id in 1..=3 {
+                assert!(store.end_udm_registration(id).is_none(), "{id}");
+            }
+        }
     }
 
     /// `update` must not resurrect a UE that has been released. Insert-on-absent

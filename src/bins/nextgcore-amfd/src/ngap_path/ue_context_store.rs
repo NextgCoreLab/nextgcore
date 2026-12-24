@@ -202,6 +202,9 @@ pub struct StoredUeContext {
     pub assigned_ebis: Vec<AssignedEbi>,
     /// The token of the UE's current UECM registration's `deregCallbackUri` (#753).
     pub uecm_dereg_token: Option<String>,
+    /// The GUAMI of that registration. Absent in a record written before it was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uecm_guami: Option<crate::context::UecmGuami>,
     /// The key the UE's `smContextStatusUri` tokens derive from (#1518). Absent in
     /// a record written before #1518.
     #[serde(default)]
@@ -778,6 +781,7 @@ impl NgapServer {
             ue_radio_capability_id_known_to_ue: ue.ue_radio_capability_id_known_to_ue,
             assigned_ebis: ue.assigned_ebis.clone(),
             uecm_dereg_token: ue.uecm_dereg_token.clone(),
+            uecm_guami: ue.uecm_guami.clone(),
             sm_context_status_key: ue.sm_context_status_key.clone(),
             // #1518: a context restored from before #1518 keeps its marker through
             // every rewrite until it is moved to tokened URIs (#1625 review m-1).
@@ -1171,6 +1175,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.ue_radio_capability_id_known_to_ue = rec.ue_radio_capability_id_known_to_ue;
     ue.assigned_ebis = rec.assigned_ebis.clone();
     ue.uecm_dereg_token = rec.uecm_dereg_token.clone();
+    ue.uecm_guami = rec.uecm_guami.clone();
     ue.sdm_notify_token = rec.sdm_notify_token.clone();
     ue.am_data = rec.am_data.clone();
     // #1518: a record from before #1518 restores marked, with no key: its peers

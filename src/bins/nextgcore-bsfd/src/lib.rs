@@ -32,6 +32,8 @@ pub mod metrics;
 pub mod nnrf_handler;
 pub mod sbi_path;
 pub mod sbi_response;
+pub mod stale;
+mod table;
 pub mod timer;
 
 pub use bsf_sm::{BsfSmContext, BsfState};
@@ -103,9 +105,9 @@ struct Args {
     #[arg(long)]
     nrf_uri: Option<String>,
 
-    /// Maximum number of sessions
-    #[arg(long, default_value = "1024")]
-    max_sess: usize,
+    /// Most PDU session bindings held; beats bsf.limits.pdu_session_bindings
+    #[arg(long)]
+    max_sess: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +149,42 @@ struct SbiYaml {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct StaleRegistrationYaml {
+    /// Seconds a binding goes unasked about (default 3600; 0 turns it off).
+    check_interval: Option<u32>,
+}
+
+/// `bsf.limits` (#3011): the most bindings held of each kind.
+#[derive(Debug, Default, Deserialize)]
+struct LimitsYaml {
+    pdu_session_bindings: Option<usize>,
+    ue_bindings: Option<usize>,
+    mbs_bindings: Option<usize>,
+}
+
+/// The limits: the `--max-sess` flag, then the YAML, then the default. A limit of 0
+/// would refuse every binding, so it is an error.
+fn binding_limits(max_sess: Option<usize>, yaml: &LimitsYaml) -> Result<context::BindingLimits> {
+    let default = context::BindingLimits::default();
+    let limits = context::BindingLimits {
+        pdu_session: max_sess
+            .or(yaml.pdu_session_bindings)
+            .unwrap_or(default.pdu_session),
+        ue: yaml.ue_bindings.unwrap_or(default.ue),
+        mbs: yaml.mbs_bindings.unwrap_or(default.mbs),
+    };
+    if limits.pdu_session == 0 || limits.ue == 0 || limits.mbs == 0 {
+        anyhow::bail!("a binding limit is 0 (--max-sess, bsf.limits): {limits:?}");
+    }
+    Ok(limits)
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct BsfSection {
     sbi: Option<SbiYaml>,
+    limits: Option<LimitsYaml>,
+    /// #3009: the questions to a PCF whether its bindings are still valid.
+    stale_registration: Option<StaleRegistrationYaml>,
 }
 
 /// Process-wide OAuth2 client for automatic Bearer-token acquisition on
@@ -240,14 +276,6 @@ pub async fn run() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone())?;
 
-    // Initialize BSF context
-    bsf_context_init(args.max_sess);
-    log::info!("BSF context initialized (max_sess={})", args.max_sess);
-
-    // Load persisted bindings from database (if available) without blocking
-    // the async runtime (sync -> async Mongo).
-    context::load_persisted_bindings_async().await;
-
     // Initialize BSF state machine
     let mut bsf_sm = BsfSmContext::new();
     bsf_sm.init();
@@ -256,6 +284,7 @@ pub async fn run() -> Result<()> {
     // Parse configuration (if file exists) and seed NRF URI
     let mut nrf_uri_cfg: Option<String> = args.nrf_uri.clone();
     let mut require_oauth2 = false;
+    let mut limits_yaml = LimitsYaml::default();
     // #1312: the YAML `server[0]`, used once the command line has had its say.
     let mut yaml_sbi = nextgcore_core::sockaddr::YamlServer::default();
     if std::path::Path::new(&args.config).exists() {
@@ -271,6 +300,10 @@ pub async fn run() -> Result<()> {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
                     if let Some(bsf) = yaml.bsf {
+                        limits_yaml = bsf.limits.unwrap_or_default();
+                        if let Some(secs) = bsf.stale_registration.and_then(|s| s.check_interval) {
+                            stale::set_interval(secs).map_err(|e| anyhow::anyhow!(e))?;
+                        }
                         if let Some(sbi) = bsf.sbi {
                             // Override the advertised/bind SBI address with the
                             // routable address from config so the NRF NFProfile
@@ -306,6 +339,13 @@ pub async fn run() -> Result<()> {
     } else {
         log::debug!("Configuration file not found: {}", args.config);
     }
+
+    // Initialize BSF context
+    context::bsf_context_init_with(binding_limits(args.max_sess, &limits_yaml)?);
+
+    // Load persisted bindings from database (if available) without blocking
+    // the async runtime (sync -> async Mongo).
+    context::load_persisted_bindings_async().await;
 
     // Build SBI server configuration (legacy, for context)
     // #1312: bind CLI, then YAML, then loopback; advertise --sbi-advertise, then
@@ -634,6 +674,11 @@ const BSF_SUPPORTED_FEATURES: u64 = 0x6;
 /// SamePcf feature bit (TS 29.521 Table 5.8-1, feature 3 = bit 2).
 const SAME_PCF_BIT: u64 = 0x4;
 
+/// StaleRegistration feature bit (TS 29.521 Table 5.8-1, feature 9 = bit 8): the BSF
+/// asks at `cleanUpCallbackUri` whether a binding is still valid (#3009). Offered on
+/// PDU session bindings only: UE and MBS bindings are not asked about.
+const STALE_REGISTRATION_BIT: u64 = 0x100;
+
 /// 400 ProblemDetails for a missing mandatory PcfBinding attribute.
 fn missing_mandatory(attr: &str) -> SbiResponse {
     nextgcore_sbi::server::send_error(
@@ -698,8 +743,11 @@ fn binding_json(sess: &BsfSess) -> serde_json::Value {
     // #98: NO `expiry` on PcfBinding. TS 29.521's PcfBinding schema does not
     // define one — `expiry` belongs to the SUBSCRIPTION resource — so emitting it
     // here made every binding response fail strict schema validation. The value is
-    // still held on the session and still arms the TTL timer; it is simply not a
-    // wire member of this resource.
+    // still held on the session, which goes at that time; it is simply not a wire
+    // member of this resource.
+    //
+    // `cleanUpCallbackUri` is left out as well: this body also answers discovery by
+    // other NFs, and the URI may hold a token of the PCF.
     if !sess.pcf_ip.is_empty() {
         let endpoints: Vec<serde_json::Value> = sess
             .pcf_ip
@@ -914,7 +962,15 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
         .and_then(|v| v.as_str())
         .and_then(|s| u64::from_str_radix(s, 16).ok())
         .unwrap_or(0);
-    let negotiated_features = consumer_feat & BSF_SUPPORTED_FEATURES;
+    let negotiated_features = consumer_feat & (BSF_SUPPORTED_FEATURES | STALE_REGISTRATION_BIT);
+
+    // #3009: where the PCF answers whether this binding is still valid.
+    let clean_up_callback = binding_data
+        .get("cleanUpCallbackUri")
+        .and_then(|v| v.as_str());
+    if let Some(refused) = clean_up_callback.and_then(refuse_clean_up_callback) {
+        return refused;
+    }
 
     // bsfd-07: SamePcf duplicate detection.
     // Only fires when the SamePcf feature was negotiated AND paraCom is present.
@@ -1013,14 +1069,13 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
 
     // Add session to context
     let ctx = bsf_self();
-    let sess = if let Ok(context) = ctx.read() {
-        context.sess_add_binding(ipv4addr, ipv6prefix, mac_addr48)
-    } else {
-        None
-    };
+    let sess = ctx
+        .read()
+        .map_err(|_| context::BindingRefused::Full)
+        .and_then(|context| context.sess_add_binding(ipv4addr, ipv6prefix, mac_addr48));
 
     match sess {
-        Some(mut sess) => {
+        Ok(mut sess) => {
             sess.owner = owner;
             sess.dnn = Some(dnn.to_string());
             let sd = binding_data
@@ -1103,40 +1158,23 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
                 sess.pcf_diam_realm = Some(v.to_string());
             }
 
-            // #2084: the binding's deadline is part of the record, from the RFC 3339
-            // expiry when given, else the default TTL. It used to live only in the
-            // in-memory timer, so a restart (which reloads the record but not the
-            // timer) left the binding with none, never swept. Persisted with the
-            // record, and swept by `sweep_expired` whatever happens to the timer.
-            if sess.expiry_epoch.is_none() {
-                sess.expiry_epoch =
-                    Some(context::now_epoch() + timer::defaults::BINDING_EXPIRY.as_secs() as i64);
+            // #3009: a binding lives until its PCF removes it, or until the `expiry`
+            // the PCF gave. Age alone does not end it: the BSF asks the PCF.
+            if negotiated_features & STALE_REGISTRATION_BIT != 0 {
+                sess.set_clean_up_callback(clean_up_callback);
             }
-            let ttl_secs = sess
-                .expiry_epoch
-                .map(|e| (e - context::now_epoch()).max(0) as u64)
-                .unwrap_or(timer::defaults::BINDING_EXPIRY.as_secs());
-            // Update session in context and arm its expiry timer, both BEFORE the
-            // awaited persist (#2084): a future dropped at that await used to leave a
-            // binding with no timer, and no deadline, whose id the PCF never received.
+            // Stored before the awaited persist (#2084): a future dropped at that
+            // await must not leave a half-filled record.
             if let Ok(context) = ctx.read() {
                 context.sess_update(&sess);
             }
-            let timer_mgr = timer_manager();
-            timer_mgr.start(
-                BsfTimerId::BindingExpiry,
-                Duration::from_secs(ttl_secs),
-                Some(sess.binding_id.clone()),
-            );
             context::persist_binding_async(sess.clone()).await;
 
             log::info!(
-                "PCF Binding created (id={}, ipv4={:?}, ipv6={:?}, mac={:?}, TTL={}s)",
+                "PCF Binding created (id={}, expiry={:?}, stale checks={})",
                 sess.binding_id,
-                ipv4addr,
-                ipv6prefix,
-                mac_addr48,
-                ttl_secs
+                sess.expiry,
+                sess.stale_check_at.is_some()
             );
 
             // #98 / TS 29.521 §4.2.6.3: tell every matching subscriber the binding
@@ -1159,8 +1197,37 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
                 .with_json_body(&binding_json(&sess))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        None => send_bad_request("Failed to create PCF binding", Some("SYSTEM_FAILURE")),
+        Err(context::BindingRefused::Address) => send_bad_request(
+            "ipv4Addr, ipv6Prefix or macAddr48 does not parse",
+            Some("MANDATORY_IE_INCORRECT"),
+        ),
+        Err(context::BindingRefused::Full) => table_full("PDU session"),
     }
+}
+
+/// #3011: 500 INSUFFICIENT_RESOURCES (TS 29.500 Table 5.2.7.2-1), as for a full
+/// subscription table. The request was good, so it is not a 400.
+fn table_full(kind: &str) -> SbiResponse {
+    nextgcore_sbi::server::send_error(
+        500,
+        "Internal Server Error",
+        &format!("the BSF holds the maximum number of {kind} bindings"),
+        Some("INSUFFICIENT_RESOURCES"),
+    )
+}
+
+/// 400 when a `cleanUpCallbackUri` is not one the BSF can POST to. The value is not
+/// repeated: it may hold a token.
+fn refuse_clean_up_callback(uri: &str) -> Option<SbiResponse> {
+    if split_notify_uri(uri).is_some() {
+        return None;
+    }
+    Some(nextgcore_sbi::server::send_error(
+        400,
+        "Bad Request",
+        "cleanUpCallbackUri is not an absolute http or https URI",
+        Some("OPTIONAL_IE_INCORRECT"),
+    ))
 }
 
 /// The `PcfForPduSessionInfo`-shaped members describing the binding an event is
@@ -1672,6 +1739,13 @@ async fn handle_pcf_binding_discovery(request: &SbiRequest) -> SbiResponse {
             Some("MANDATORY_QUERY_PARAM_MISSING"),
         );
     }
+    // #3161: "no binding" would be the wrong answer to a query that names no address.
+    if let Some(name) = filter.malformed_ue_address() {
+        return send_bad_request(
+            &format!("{name} is not a valid address"),
+            Some("MANDATORY_QUERY_PARAM_INCORRECT"),
+        );
+    }
 
     let ctx = bsf_self();
     let matches = if let Ok(context) = ctx.read() {
@@ -1727,57 +1801,48 @@ async fn handle_pcf_binding_delete(binding_id: &str, request: &SbiRequest) -> Sb
 
     let ctx = bsf_self();
 
-    // Parse binding ID to session ID
-    let sess_id: Option<u64> = binding_id.parse().ok();
-
-    match sess_id {
-        Some(id) => {
-            // #1937: only the PCF that registered it, checked against the
-            // binding stored under `id` at removal time, under the same lock
-            // (a pool id reused by another PCF's binding in between is not
-            // removed), before anything is unpersisted or notified. Unknown
-            // stays 404 below.
-            let removed = ctx.read().ok().map(|context| {
-                context.sess_remove_checked(id, |sess| {
-                    match nextgcore_sbi::owner_binding::refuse_non_owner(
-                        sess.owner.as_deref(),
-                        request,
-                        "Nbsf_Management_Deregister",
-                    ) {
-                        Some(refused) => Err(Box::new(refused)),
-                        None => Ok(()),
-                    }
-                })
-            });
-            // The session is taken out by the removal itself: the notification
-            // identifies the binding that went away.
-            let removed_sess = match removed {
-                Some(Ok(sess)) => sess,
-                Some(Err(refused)) => return *refused,
-                None => None,
-            };
-            if let Some(ref sess) = removed_sess {
-                // Guard dropped above; unpersist off-thread.
-                context::unpersist_binding_async(binding_id.to_string()).await;
-                log::info!("PCF Binding {binding_id} deleted");
-                // #98 / TS 29.521 §4.2.6.3: the deregistration half. Emitted after
-                // the removal has actually happened, so a subscriber is never told
-                // a binding is gone while it is still discoverable.
-                spawn_bsf_notifications(
-                    "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-                    sess.supi.as_deref(),
-                    binding_id,
-                    pdu_session_event_info(sess),
-                );
-                return SbiResponse::with_status(204);
+    // #1937: only the PCF that registered it, checked against the binding stored
+    // at removal time, under the same lock, before anything is unpersisted or
+    // notified. An id that names no binding, one from before a restart included
+    // (#3010), is 404.
+    let removed = ctx.read().ok().and_then(|context| {
+        let id = context.sess_find_by_binding_id(binding_id)?.id;
+        Some(context.sess_remove_checked(id, |sess| {
+            match nextgcore_sbi::owner_binding::refuse_non_owner(
+                sess.owner.as_deref(),
+                request,
+                "Nbsf_Management_Deregister",
+            ) {
+                Some(refused) => Err(Box::new(refused)),
+                None => Ok(()),
             }
-            send_not_found(
+        }))
+    });
+    // The session is taken out by the removal itself: the notification identifies
+    // the binding that went away.
+    let sess = match removed {
+        Some(Ok(Some(sess))) => sess,
+        Some(Err(refused)) => return *refused,
+        Some(Ok(None)) | None => {
+            return send_not_found(
                 &format!("PCF Binding {binding_id} not found"),
                 Some("BINDING_NOT_FOUND"),
             )
         }
-        None => send_bad_request("Invalid binding ID format", Some("INVALID_BINDING_ID")),
-    }
+    };
+    // Guard dropped above; unpersist off-thread.
+    context::unpersist_binding_async(binding_id.to_string()).await;
+    log::info!("PCF Binding {binding_id} deleted");
+    // #98 / TS 29.521 §4.2.6.3: the deregistration half. Emitted after the removal
+    // has actually happened, so a subscriber is never told a binding is gone while
+    // it is still discoverable.
+    spawn_bsf_notifications(
+        "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
+        sess.supi.as_deref(),
+        binding_id,
+        pdu_session_event_info(&sess),
+    );
+    SbiResponse::with_status(204)
 }
 
 /// RFC 7396 merge-patch interpretation of a single attribute in a PATCH body.
@@ -1879,15 +1944,15 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
             Patch::Keep => {}
         }
 
-        // UE addresses are routed through the context so the lookup hashes stay
-        // consistent on both set and clear (bsfd-10). ipv4 null also clears
-        // ipDomain inside the helper (TS 29.521 §4.2.5.2).
+        // The lookups follow in `sess_update` below, once the whole patch is good: a
+        // refused one changes nothing. ipv4 null also clears ipDomain (TS 29.521
+        // §4.2.5.2).
         match patch_str(&update_data, "ipv4Addr") {
             Patch::Clear => {
-                context.set_ue_ipv4(&mut sess, None);
+                sess.set_ue_ipv4(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_ipv4(&mut sess, Some(s)) {
+                if !sess.set_ue_ipv4(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -1900,10 +1965,10 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
         }
         match patch_str(&update_data, "ipv6Prefix") {
             Patch::Clear => {
-                context.set_ue_ipv6(&mut sess, None);
+                sess.set_ue_ipv6(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_ipv6(&mut sess, Some(s)) {
+                if !sess.set_ue_ipv6(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -1916,10 +1981,10 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
         }
         match patch_str(&update_data, "macAddr48") {
             Patch::Clear => {
-                context.set_ue_mac(&mut sess, None);
+                sess.set_ue_mac(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_mac(&mut sess, Some(s)) {
+                if !sess.set_ue_mac(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -1940,14 +2005,11 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
 
         // expiry
         match patch_str(&update_data, "expiry") {
-            // #2106 (R31 on #2105): clearing the expiry falls back to the default
-            // TTL from now, as a binding created without one gets. It used to clear
-            // the deadline too, and `sweep_expired` reads only `expiry_epoch`, so
-            // the binding was never swept.
+            // #3009: without an expiry the binding stays until its PCF removes it,
+            // as one created without an expiry does.
             Patch::Clear => {
                 sess.expiry = None;
-                sess.expiry_epoch =
-                    Some(context::now_epoch() + timer::defaults::BINDING_EXPIRY.as_secs() as i64);
+                sess.expiry_epoch = None;
             }
             Patch::Set(s) => {
                 if !sess.set_expiry(s) {
@@ -1960,6 +2022,20 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
                 }
             }
             Patch::Keep => {}
+        }
+
+        // #3009: PcfBindingPatch.cleanUpCallbackUri, for a PCF that supports it.
+        if sess.management_features & STALE_REGISTRATION_BIT != 0 {
+            match patch_str(&update_data, "cleanUpCallbackUri") {
+                Patch::Clear => sess.set_clean_up_callback(None),
+                Patch::Set(uri) => {
+                    if let Some(refused) = refuse_clean_up_callback(uri) {
+                        return refused;
+                    }
+                    sess.set_clean_up_callback(Some(uri));
+                }
+                Patch::Keep => {}
+            }
         }
 
         // supi / gpsi
@@ -2244,16 +2320,12 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
     };
 
     let ctx = bsf_self();
-    if let Ok(context) = ctx.read() {
-        context.ue_binding_add(binding.clone());
+    let stored = ctx.read().map(|c| c.ue_binding_add(binding.clone()));
+    if !matches!(stored, Ok(Ok(()))) {
+        return table_full("UE");
     }
 
-    log::info!(
-        "PCF UE Binding created (id={}, supi={:?}, gpsi={:?})",
-        binding_id,
-        supi,
-        gpsi
-    );
+    log::info!("PCF UE Binding created (id={binding_id})");
 
     // #98: the UE-binding half of the event surface. `pcfForUeInfo` rather than
     // `pcfForPduSessInfos`, because BsfEventNotification models the two binding
@@ -2703,8 +2775,9 @@ async fn handle_pcf_mbs_binding_create(request: &SbiRequest) -> SbiResponse {
         management_features: consumer_feat & BSF_SUPPORTED_FEATURES,
     };
 
-    if let Ok(g) = ctx.read() {
-        g.mbs_binding_add(binding.clone());
+    let stored = ctx.read().map(|g| g.mbs_binding_add(binding.clone()));
+    if !matches!(stored, Ok(Ok(()))) {
+        return table_full("MBS session");
     }
 
     log::info!(
@@ -2935,6 +3008,9 @@ async fn run_event_loop_async(bsf_sm: &mut BsfSmContext, shutdown: Arc<AtomicBoo
     log::debug!("Entering async main event loop");
 
     let timer_mgr = timer_manager();
+    // Each sweep reads every binding, so it runs once a second and not on every
+    // turn of this loop. Discovery leaves out an expired binding by itself.
+    let mut swept_at = None;
 
     while !shutdown.load(Ordering::SeqCst) && !SHUTDOWN.load(Ordering::SeqCst) {
         // Compute optimal sleep duration based on pending timers
@@ -2954,26 +3030,6 @@ async fn run_event_loop_async(bsf_sm: &mut BsfSmContext, shutdown: Arc<AtomicBoo
                 entry.data
             );
 
-            // Handle binding expiry timer directly (TTL cleanup)
-            if entry.timer_type == BsfTimerId::BindingExpiry {
-                if let Some(ref binding_id) = entry.data {
-                    log::info!("PCF Binding {binding_id} expired (TTL), removing");
-                    let ctx = bsf_self();
-                    if let Ok(sess_id) = binding_id.parse::<u64>() {
-                        let removed = ctx
-                            .read()
-                            .map(|context| context.sess_remove(sess_id).is_some())
-                            .unwrap_or(false);
-                        if removed {
-                            // Guard dropped above; unpersist off-thread.
-                            context::unpersist_binding_async(binding_id.clone()).await;
-                            log::info!("PCF Binding {binding_id} auto-removed on TTL expiry");
-                        }
-                    }
-                }
-                continue;
-            }
-
             // Create timer event and dispatch to state machine
             let mut event = BsfEvent::sbi_timer(entry.timer_type);
             if let Some(ref nf_id) = entry.data {
@@ -2983,17 +3039,25 @@ async fn run_event_loop_async(bsf_sm: &mut BsfSmContext, shutdown: Arc<AtomicBoo
             bsf_sm.dispatch(&mut event);
         }
 
+        let now = context::now_epoch();
+        if swept_at.is_some_and(|at| at == now) {
+            continue;
+        }
+        swept_at = Some(now);
+
         // Sweep bindings whose RFC 3339 expiry has passed (expired
         // bindings excluded from discovery and removed from storage).
         let swept = {
             let ctx = bsf_self();
             ctx.read()
-                .map(|context| context.sweep_expired(context::now_epoch()))
+                .map(|context| context.sweep_expired(now))
                 .unwrap_or_default()
         };
         for binding_id in swept {
             context::unpersist_binding_async(binding_id).await;
         }
+        // #3009: ask PCFs whether their older bindings are still valid.
+        stale::ask_about_due(now);
         // #2084: and subscriptions whose `expiry` has passed.
         let swept_subs = bsf_self()
             .read()
@@ -3156,6 +3220,12 @@ pub mod test_support {
     pub fn init_context(max_sess: usize) {
         crate::context::bsf_context_init(max_sess);
     }
+
+    /// Run the BSF's event loop on that context until `shutdown` is set.
+    pub async fn run_event_loop(shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut sm = crate::BsfSmContext::new();
+        let _ = crate::run_event_loop_async(&mut sm, shutdown).await;
+    }
 }
 
 #[cfg(test)]
@@ -3277,7 +3347,7 @@ mod tests {
         assert_eq!(args.sbi_addr, None);
         assert_eq!(args.sbi_port, None);
         assert!(!args.tls);
-        assert_eq!(args.max_sess, 1024);
+        assert_eq!(args.max_sess, None);
     }
 
     #[test]
@@ -3299,7 +3369,7 @@ mod tests {
         assert_eq!(args.log_level.as_deref(), Some("debug"));
         assert_eq!(args.sbi_addr.as_deref(), Some("0.0.0.0"));
         assert_eq!(args.sbi_port, Some(8080));
-        assert_eq!(args.max_sess, 2048);
+        assert_eq!(args.max_sess, Some(2048));
     }
 
     #[test]
@@ -5360,6 +5430,82 @@ mod tests {
         let _ = guard.sess_remove(b.id);
     }
 
+    /// #3011: the limit comes from the flag, then the YAML, then the default, and 0 is
+    /// refused. The answer of a full table is a 500 and not the 400 of a bad request.
+    #[test]
+    fn the_binding_limits_come_from_the_flag_then_the_file_3011() {
+        let yaml: BsfYaml = serde_yaml::from_str(
+            "bsf:\n  limits:\n    pdu_session_bindings: 500\n    mbs_bindings: 7\n",
+        )
+        .expect("parses");
+        let file = yaml.bsf.and_then(|b| b.limits).expect("limits");
+        let default = context::DEFAULT_MAX_BINDINGS;
+        let of = |flag, yaml: &LimitsYaml| {
+            let l = binding_limits(flag, yaml).expect("valid");
+            (l.pdu_session, l.ue, l.mbs)
+        };
+        assert_eq!(
+            of(None, &LimitsYaml::default()),
+            (default, default, default)
+        );
+        assert_eq!(of(None, &file), (500, default, 7));
+        assert_eq!(of(Some(9), &file), (9, default, 7));
+        assert!(binding_limits(Some(0), &file).is_err());
+
+        let full = table_full("UE");
+        assert_eq!(full.status, 500);
+        let body = full.http.content.unwrap_or_default();
+        assert!(body.contains("INSUFFICIENT_RESOURCES"), "{body}");
+    }
+
+    /// #3010: DELETE and PATCH with a binding id this BSF did not give answer 404
+    /// and leave every binding as it is: the numbers earlier versions gave, and an
+    /// id from before a restart.
+    #[tokio::test]
+    async fn an_id_from_before_a_restart_reaches_no_binding_3010() {
+        let (server, client) = start_bsf().await;
+        let created = client
+            .post_json(
+                "/nbsf-management/v1/pcfBindings",
+                &json!({"supi": "imsi-001010000003010", "dnn": "internet",
+                        "snssai": {"sst": 1}, "ipv4Addr": "10.30.10.10",
+                        "pcfFqdn": "pcf.example.com"}),
+            )
+            .await
+            .expect("POST");
+        assert_eq!(created.status, 201);
+        let held = bsf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_ipv4addr("10.30.10.10")
+            .expect("stored");
+        let location = created.http.get_header("location").expect("Location");
+        assert!(location.ends_with(&format!("/pcfBindings/{}", held.binding_id)));
+
+        let old_uuid = nextgcore_sbi::owner_binding::unguessable_id();
+        for stale in [held.id.to_string(), old_uuid] {
+            let path = format!("/nbsf-management/v1/pcfBindings/{stale}");
+            let mut patch = SbiRequest::patch(&path);
+            patch
+                .http
+                .set_content(json!({"pcfFqdn": "other.example.com"}).to_string());
+            let patched = client.send_request(patch).await.expect("PATCH");
+            assert_eq!(patched.status, 404, "PATCH {stale}");
+            let deleted = client.delete(&path).await.expect("DELETE");
+            assert_eq!(deleted.status, 404, "DELETE {stale}");
+        }
+        let now = bsf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_binding_id(&held.binding_id)
+            .expect("still there");
+        assert_eq!(now.pcf_fqdn.as_deref(), Some("pcf.example.com"));
+
+        let path = format!("/nbsf-management/v1/pcfBindings/{}", held.binding_id);
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        let _ = server.stop().await;
+    }
+
     /// #1937: a PCF binding is updated (TS 29.521 §5.2.2.4) or deregistered
     /// (§5.2.2.3) only by the PCF that registered it. Another PCF's
     /// certificate or token, a certificate/token pair that disagree and an
@@ -5606,58 +5752,254 @@ mod tests {
         );
     }
 
-    /// #2106 (R31 on #2105): a PATCH with `expiry: null` clears the binding's
-    /// expiry but not its deadline: the default TTL from now applies, as at
-    /// create, so the binding is still swept. It used to clear the deadline and
-    /// leave the binding in memory for good.
-    ///
-    /// REVERT-VERIFIED: with the clear setting no deadline, the deadline
-    /// assertion fails.
+    /// The binding id in the Location of a 201.
+    fn created_id(resp: &SbiResponse) -> String {
+        assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        let location = resp.http.get_header("Location").expect("Location");
+        location.rsplit('/').next().unwrap().to_string()
+    }
+
+    fn held(id: &str) -> Option<BsfSess> {
+        bsf_self().read().unwrap().sess_find_by_binding_id(id)
+    }
+
+    fn binding_body(ipv4: &str, more: serde_json::Value) -> serde_json::Value {
+        let mut body = json!({
+            "dnn": "internet", "snssai": {"sst": 1}, "ipv4Addr": ipv4,
+            "pcfFqdn": "pcf.example.com"
+        });
+        for (k, v) in more.as_object().expect("object") {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    /// #3161 (TS 29.500 Table 5.2.7.2-1): a UE address that is not one is 400, for each
+    /// kind of address alike; an unknown one is 204, in every accepted form.
     #[tokio::test]
-    async fn a_patch_clearing_the_expiry_keeps_a_deadline_2106() {
+    async fn a_malformed_ue_address_is_refused_3161() {
+        bsf_context_init(1024);
+        let ask = |name: &'static str, value: &'static str| async move {
+            let mut req = SbiRequest::get("/nbsf-management/v1/pcfBindings");
+            req.http.set_param(name, value);
+            bsf_sbi_request_handler(req).await
+        };
+        for (name, value) in [
+            ("ipv4Addr", "10.0.0"),
+            ("ipv6Prefix", "2001:db8::x/128"),
+            ("macAddr48", "02-00-00"),
+        ] {
+            let resp = ask(name, value).await;
+            assert_eq!(resp.status, 400, "{name}={value}");
+            let body = resp.http.content.unwrap_or_default();
+            assert!(body.contains("MANDATORY_QUERY_PARAM_INCORRECT"), "{body}");
+            assert!(body.contains(name) && !body.contains(value), "{body}");
+        }
+        for (name, value) in [
+            ("ipv4Addr", "192.0.2.161"),
+            ("ipv6Prefix", "2001:db8:3161::1/128"),
+            ("ipv6Prefix", "2001:db8:3161::1%2F128"),
+            ("ipv6Prefix", "2001:db8:3161::1"),
+            ("macAddr48", "02-00-00-31-61-01"),
+            ("macAddr48", "02:00:00:31:61:01"),
+        ] {
+            assert_eq!(ask(name, value).await.status, 204, "{name}={value}");
+        }
+    }
+
+    /// #3011: a PATCH that is refused for one member changes no lookup either.
+    #[tokio::test]
+    async fn a_refused_patch_changes_no_lookup_3011() {
         let (server, client) = start_bsf().await;
-        let resp = client
+        let path = "/nbsf-management/v1/pcfBindings";
+        let made = client
+            .post_json(path, &binding_body("10.30.11.41", json!({})))
+            .await
+            .expect("POST");
+        let id = created_id(&made);
+        let mut req = SbiRequest::patch(format!("{path}/{id}"));
+        req.http
+            .set_content(json!({"ipv4Addr": "10.30.11.42", "macAddr48": "x"}).to_string());
+        assert_eq!(client.send_request(req).await.expect("PATCH").status, 400);
+        let at = |ip: &str| {
+            let ctx = bsf_self();
+            let ctx = ctx.read().unwrap();
+            ctx.sess_find_by_ipv4addr(ip).map(|s| s.binding_id)
+        };
+        assert_eq!(at("10.30.11.41"), Some(id.clone()));
+        assert_eq!(at("10.30.11.42"), None);
+        client
+            .delete(&format!("{path}/{id}"))
+            .await
+            .expect("DELETE");
+        server.stop().await.ok();
+    }
+
+    /// #3009: a binding registered without an `expiry` has none, and a PATCH with
+    /// `expiry: null` takes away the one it had. Neither goes by age: at any later
+    /// time it is not expired.
+    #[tokio::test]
+    async fn a_binding_without_an_expiry_does_not_go_by_age_3009() {
+        let (server, client) = start_bsf().await;
+        let path = "/nbsf-management/v1/pcfBindings";
+        let plain = client
+            .post_json(path, &binding_body("10.45.208.4", json!({})))
+            .await
+            .expect("POST");
+        let dated = client
             .post_json(
-                "/nbsf-management/v1/pcfBindings",
-                &json!({
-                    "dnn": "internet", "snssai": {"sst": 1},
-                    "ipv4Addr": "10.45.210.6", "supi": "imsi-001010000021061",
-                    "pcfFqdn": "pcf.example.com", "expiry": "2099-01-01T00:00:00Z"
-                }),
+                path,
+                &binding_body("10.45.210.6", json!({"expiry": "2099-01-01T00:00:00Z"})),
             )
             .await
             .expect("POST");
-        assert_eq!(resp.status, 201);
-        let id = resp
-            .http
-            .get_header("Location")
-            .expect("Location")
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_string();
-        let mut req = SbiRequest::patch(format!("/nbsf-management/v1/pcfBindings/{id}"));
+        let (plain, dated) = (created_id(&plain), created_id(&dated));
+        assert!(held(&dated).is_some_and(|s| s.expiry_epoch.is_some()));
+
+        let mut req = SbiRequest::patch(format!("{path}/{dated}"));
         req.http.set_content(json!({ "expiry": null }).to_string());
-        req.http
-            .set_header("Content-Type", "application/merge-patch+json");
-        let before = context::now_epoch();
         let patched = client.send_request(req).await.expect("PATCH");
         assert_eq!(patched.status, 200, "{:?}", patched.http.content);
-        let deadline = bsf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.sess_find_by_binding_id(&id))
-            .and_then(|s| s.expiry_epoch);
-        let ttl = timer::defaults::BINDING_EXPIRY.as_secs() as i64;
-        assert!(
-            deadline.is_some_and(|d| d >= before + ttl && d <= context::now_epoch() + ttl),
-            "the default TTL from now: {deadline:?}"
-        );
-        // `sweep_expired` reads this deadline (shown by #2084's tests); it is not
-        // run here, where it would sweep every concurrent test's bindings too.
-        let _ = client
-            .delete(&format!("/nbsf-management/v1/pcfBindings/{id}"))
-            .await;
+
+        for id in [plain, dated] {
+            let sess = held(&id).expect("stored");
+            assert_eq!(sess.expiry_epoch, None, "{id}");
+            assert!(!sess.is_expired(i64::MAX), "{id}");
+            assert_eq!(sess.stale_check_at, None, "no callback, no question");
+            client
+                .delete(&format!("{path}/{id}"))
+                .await
+                .expect("DELETE");
+        }
+        server.stop().await.ok();
+    }
+
+    /// #3009, TS 29.521 §4.2.8.2: the PCF is asked at `cleanUpCallbackUri` about the
+    /// bindings that are due. Those it calls invalid go, the others are kept and
+    /// asked about later. An error answer removes nothing. The callback is taken only
+    /// from a PCF that supports StaleRegistration, and is not in any answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pcf_is_asked_before_a_binding_is_removed_3009() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (server, client) = start_bsf().await;
+        let path = "/nbsf-management/v1/pcfBindings";
+
+        // The PCF: it answers 500 first, then that the id in `ended` is invalid.
+        let ended = Arc::new(std::sync::Mutex::new(String::new()));
+        let asked: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let pcf = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        let (pcf_ended, pcf_asked) = (Arc::clone(&ended), Arc::clone(&asked));
+        pcf.start(move |req: SbiRequest| {
+            let (ended, asked) = (Arc::clone(&pcf_ended), Arc::clone(&pcf_asked));
+            async move {
+                let body: serde_json::Value =
+                    serde_json::from_str(req.http.content.as_deref().unwrap_or("{}")).unwrap();
+                let mut ids: Vec<String> = serde_json::from_value(body["bindingIds"].clone())
+                    .expect("bindingIds is an array of strings");
+                ids.sort();
+                let mut asked = asked.lock().unwrap();
+                asked.push(ids);
+                if asked.len() == 1 {
+                    return SbiResponse::with_status(500);
+                }
+                let ended = ended.lock().unwrap().clone();
+                SbiResponse::with_status(200)
+                    .with_json_body(&json!({ "invalidBindingIds": [ended] }))
+                    .unwrap()
+            }
+        })
+        .await
+        .expect("PCF starts");
+        let callback = format!("http://127.0.0.1:{}/stale/secret-token", addr.port());
+
+        let with_callback = json!({"suppFeat": "100", "cleanUpCallbackUri": callback});
+        let mut ids = Vec::new();
+        for ip in ["10.30.9.1", "10.30.9.2"] {
+            let resp = client
+                .post_json(path, &binding_body(ip, with_callback.clone()))
+                .await
+                .expect("POST");
+            let body = resp.http.content.clone().unwrap_or_default();
+            assert!(body.contains(r#""suppFeat":"100""#), "{body}");
+            assert!(!body.contains("secret-token"), "{body}");
+            ids.push(created_id(&resp));
+        }
+        let old_pcf = client
+            .post_json(
+                path,
+                &binding_body("10.30.9.3", json!({ "cleanUpCallbackUri": callback })),
+            )
+            .await
+            .expect("POST");
+        let old_pcf = created_id(&old_pcf);
+        assert!(held(&old_pcf).is_some_and(|s| s.clean_up_callback.is_none()));
+        let refused = client
+            .post_json(
+                path,
+                &binding_body("10.30.9.4", json!({"cleanUpCallbackUri": "not a uri"})),
+            )
+            .await
+            .expect("POST");
+        assert_eq!(refused.status, 400);
+
+        let (live, gone) = (ids[0].clone(), ids[1].clone());
+        *ended.lock().unwrap() = gone.clone();
+        ids.sort();
+        let ask = |round: usize| {
+            for id in [&live, &gone] {
+                let mut sess = held(id).expect("still stored");
+                assert!(
+                    sess.stale_check_at
+                        .is_some_and(|t| t > context::now_epoch()),
+                    "a question is planned for later"
+                );
+                sess.stale_check_at = Some(0);
+                assert!(bsf_self().read().unwrap().sess_update(&sess));
+            }
+            stale::ask_about_due(context::now_epoch());
+            let asked = Arc::clone(&asked);
+            async move {
+                for _ in 0..300 {
+                    if asked.lock().unwrap().len() >= round {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the PCF was not asked in round {round}");
+            }
+        };
+
+        ask(1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(held(&live).is_some() && held(&gone).is_some(), "500: kept");
+
+        ask(2).await;
+        for _ in 0..300 {
+            if held(&gone).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(held(&gone).is_none(), "the PCF called it invalid");
+        assert!(held(&live).is_some_and(|s| s.stale_check_at.is_some_and(|t| t > 0)));
+        assert!(held(&old_pcf).is_some());
+        assert_eq!(*asked.lock().unwrap(), vec![ids.clone(), ids]);
+
+        // The PCF takes the callback back: no more questions.
+        let mut req = SbiRequest::patch(format!("{path}/{live}"));
+        req.http
+            .set_content(json!({ "cleanUpCallbackUri": null }).to_string());
+        assert_eq!(client.send_request(req).await.expect("PATCH").status, 200);
+        assert!(held(&live).is_some_and(|s| s.stale_check_at.is_none()));
+
+        for id in [live, old_pcf] {
+            client
+                .delete(&format!("{path}/{id}"))
+                .await
+                .expect("DELETE");
+        }
+        pcf.stop().await.ok();
         server.stop().await.ok();
     }
 
@@ -5683,59 +6025,6 @@ mod tests {
         server.stop().await.ok();
         assert_eq!(resp.status, 400, "{:?}", resp.http.content);
         assert!(resp.http.get_header("Location").is_none());
-    }
-
-    /// #2084: a binding created without an `expiry` has its deadline in the record,
-    /// the default TTL from now, so a restart (which reloads the record but not the
-    /// timer) still sweeps it. PcfBinding still has no `expiry` on the wire.
-    ///
-    /// REVERT-VERIFIED: with the create not filling `expiry_epoch`, this fails: the
-    /// stored binding has no deadline.
-    #[tokio::test]
-    async fn a_binding_without_an_expiry_has_a_deadline_in_its_record_2084() {
-        let (server, client) = start_bsf().await;
-        let before = context::now_epoch();
-        let resp = client
-            .post_json(
-                "/nbsf-management/v1/pcfBindings",
-                &json!({
-                    "dnn": "internet", "snssai": {"sst": 1},
-                    "ipv4Addr": "10.45.208.4", "supi": "imsi-001010000020841",
-                    "pcfFqdn": "pcf.example.com"
-                }),
-            )
-            .await
-            .expect("POST");
-        assert_eq!(resp.status, 201);
-        let created: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let id = resp
-            .http
-            .get_header("Location")
-            .expect("Location")
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_string();
-        let deadline = bsf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.sess_find_by_binding_id(&id))
-            .and_then(|s| s.expiry_epoch);
-        let _ = client
-            .delete(&format!("/nbsf-management/v1/pcfBindings/{id}"))
-            .await;
-        server.stop().await.ok();
-
-        let ttl = timer::defaults::BINDING_EXPIRY.as_secs() as i64;
-        assert!(
-            deadline.is_some_and(|d| d >= before + ttl && d <= context::now_epoch() + ttl),
-            "the default TTL from now: {deadline:?}"
-        );
-        assert!(
-            created.get("expiry").is_none(),
-            "PcfBinding has no expiry: {created}"
-        );
     }
 
     /// #2084, TS 29.521 Table 5.6.2.4-1: a suggested subscription `expiry` is

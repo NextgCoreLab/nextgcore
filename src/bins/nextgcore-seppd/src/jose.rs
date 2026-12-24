@@ -15,6 +15,61 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+/// What was wrong with JSON of a peer or an NF, for a log line or an answer. The
+/// text of serde can quote a value of the document, which can be a subscriber
+/// identifier; its name of a missing field is one of this SEPP's own types.
+pub(crate) fn json_error(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let text = error.to_string();
+    if text.starts_with("missing field `") {
+        return text;
+    }
+    let kind = match error.classify() {
+        Category::Io => "read error",
+        Category::Syntax => "syntax error",
+        Category::Data => "a value of the wrong type or form",
+        Category::Eof => "unexpected end",
+    };
+    match error.line() {
+        0 => kind.to_string(),
+        line => format!("{kind} at line {line} column {}", error.column()),
+    }
+}
+
+/// `name`, if it is an algorithm of RFC 7518, for an error text. A header is read
+/// before its message is verified, so nothing else is quoted from it.
+pub(crate) fn known_algorithm(name: &str) -> &'static str {
+    const KNOWN: [&str; 25] = [
+        "HS256",
+        "HS384",
+        "HS512",
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "none",
+        "dir",
+        "RSA1_5",
+        "RSA-OAEP",
+        "RSA-OAEP-256",
+        "A128KW",
+        "A256KW",
+        "ECDH-ES",
+        "A128GCM",
+        "A192GCM",
+        "A256GCM",
+        "A128CBC-HS256",
+        "A256CBC-HS512",
+    ];
+    let known = KNOWN.into_iter().find(|known| *known == name);
+    known.unwrap_or("unknown")
+}
+
 /// JWE/JWS processing errors. Tamper conditions are distinguished so that
 /// the caller can map them onto the proper `N32fErrorType`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +82,8 @@ pub enum JoseError {
     Tampered,
     /// Key has the wrong size or the cipher failed internally
     Crypto(String),
+    /// The body has no form in a PRINS message
+    UnsupportedBody(&'static str),
 }
 
 impl std::fmt::Display for JoseError {
@@ -36,6 +93,7 @@ impl std::fmt::Display for JoseError {
             JoseError::UnsupportedAlgorithm(s) => write!(f, "unsupported JOSE algorithm: {s}"),
             JoseError::Tampered => write!(f, "JOSE integrity verification failed"),
             JoseError::Crypto(s) => write!(f, "JOSE crypto error: {s}"),
+            JoseError::UnsupportedBody(s) => write!(f, "{s}"),
         }
     }
 }
@@ -344,15 +402,20 @@ pub fn jwe_iv_salt_and_seq(jwe: &FlatJwe) -> Option<([u8; 8], u32)> {
 pub fn jwe_decrypt(key: &[u8], jwe: &FlatJwe) -> Result<Vec<u8>, JoseError> {
     let header_bytes = b64url_decode(&jwe.protected)?;
     let header: JweHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| JoseError::Format(format!("JWE header: {e}")))?;
+        .map_err(|e| JoseError::Format(format!("JWE header: {}", json_error(&e))))?;
     if header.alg != "dir" {
         return Err(JoseError::UnsupportedAlgorithm(format!(
             "alg={} enc={}",
-            header.alg, header.enc
+            known_algorithm(&header.alg),
+            known_algorithm(&header.enc)
         )));
     }
     let enc = JweEnc::from_name(&header.enc).ok_or_else(|| {
-        JoseError::UnsupportedAlgorithm(format!("alg={} enc={}", header.alg, header.enc))
+        JoseError::UnsupportedAlgorithm(format!(
+            "alg={} enc={}",
+            known_algorithm(&header.alg),
+            known_algorithm(&header.enc)
+        ))
     })?;
     let klen = enc.key_len();
     if key.len() < klen {
@@ -430,9 +493,11 @@ pub fn jws_sign(key: &[u8], payload: &[u8], kid: Option<&str>) -> Result<FlatJws
 pub fn jws_verify(key: &[u8], jws: &FlatJws) -> Result<Vec<u8>, JoseError> {
     let header_bytes = b64url_decode(&jws.protected)?;
     let header: JwsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| JoseError::Format(format!("JWS header: {e}")))?;
+        .map_err(|e| JoseError::Format(format!("JWS header: {}", json_error(&e))))?;
     if header.alg != "HS256" {
-        return Err(JoseError::UnsupportedAlgorithm(header.alg));
+        return Err(JoseError::UnsupportedAlgorithm(
+            known_algorithm(&header.alg).to_string(),
+        ));
     }
     let signature = b64url_decode(&jws.signature)?;
     let signing_input = format!("{}.{}", jws.protected, jws.payload);
@@ -494,9 +559,11 @@ pub fn jws_sign_es256(
 pub fn jws_verify_es256(verifying_key: &VerifyingKey, jws: &FlatJws) -> Result<Vec<u8>, JoseError> {
     let header_bytes = b64url_decode(&jws.protected)?;
     let header: JwsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| JoseError::Format(format!("JWS header: {e}")))?;
+        .map_err(|e| JoseError::Format(format!("JWS header: {}", json_error(&e))))?;
     if header.alg != "ES256" {
-        return Err(JoseError::UnsupportedAlgorithm(header.alg));
+        return Err(JoseError::UnsupportedAlgorithm(
+            known_algorithm(&header.alg).to_string(),
+        ));
     }
     let sig_bytes = b64url_decode(&jws.signature)?;
     let signature =
@@ -684,7 +751,7 @@ pub fn parse_es256_public_key_from_cert(cert: &str) -> Result<VerifyingKey, Jose
 pub fn jws_peek_header(jws: &FlatJws) -> Result<(String, Option<String>), JoseError> {
     let header_bytes = b64url_decode(&jws.protected)?;
     let header: JwsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| JoseError::Format(format!("JWS header: {e}")))?;
+        .map_err(|e| JoseError::Format(format!("JWS header: {}", json_error(&e))))?;
     Ok((header.alg, header.kid))
 }
 
@@ -761,6 +828,58 @@ mod tests {
     use super::*;
 
     const KEY: [u8; 32] = [7u8; 32];
+
+    /// A parse error says what and where, and quotes no value of the document.
+    #[test]
+    fn a_json_error_quotes_no_value() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Typed {
+            #[allow(dead_code)]
+            number: u32,
+        }
+        for (json, text) in [
+            (
+                r#"{"number":"imsi-1"}"#,
+                "a value of the wrong type or form at line 1",
+            ),
+            (r#"{"number":1,imsi-1}"#, "syntax error at line 1"),
+            (r#"{"number":1"#, "unexpected end at line 1"),
+            (r#"{"imsi-1":1}"#, "missing field `number`"),
+        ] {
+            let error = json_error(&serde_json::from_str::<Typed>(json).unwrap_err());
+            assert!(error.starts_with(text), "{json}: {error}");
+            assert!(!error.contains("imsi"), "{json}: {error}");
+        }
+        let value = serde_json::json!({ "number": "imsi-1" });
+        let error = json_error(&serde_json::from_value::<Typed>(value).unwrap_err());
+        assert_eq!(error, "a value of the wrong type or form");
+    }
+
+    /// The header is read before the message is verified, so only a known name is
+    /// quoted from it.
+    #[test]
+    fn an_unknown_algorithm_is_not_quoted() {
+        let mut jwe = jwe_encrypt(&KEY, b"x", None, None).unwrap();
+        let mut jws = jws_sign(&KEY, b"x", None).unwrap();
+        for (alg, enc, name) in [
+            ("imsi-1", "A256GCM", "alg=unknown enc=A256GCM"),
+            ("dir", "imsi-1", "alg=dir enc=unknown"),
+            ("RSA-OAEP", "A256GCM", "alg=RSA-OAEP enc=A256GCM"),
+        ] {
+            let header = serde_json::json!({ "alg": alg, "enc": enc }).to_string();
+            jwe.protected = b64url_encode(header.as_bytes());
+            let error = jwe_decrypt(&KEY, &jwe).unwrap_err();
+            assert_eq!(error, JoseError::UnsupportedAlgorithm(name.to_string()));
+        }
+        for (alg, name) in [("imsi-1", "unknown"), ("none", "none")] {
+            let header = serde_json::json!({ "alg": alg }).to_string();
+            jws.protected = b64url_encode(header.as_bytes());
+            let error = JoseError::UnsupportedAlgorithm(name.to_string());
+            assert_eq!(jws_verify(&KEY, &jws), Err(error.clone()));
+            let (_, key) = es256_keypair();
+            assert_eq!(jws_verify_es256(&key, &jws), Err(error));
+        }
+    }
 
     // ------------------------------------------------------------------
     // RFC 7515 Appendix A.1 - HS256 known-answer vector

@@ -604,6 +604,8 @@ pub async fn run() -> Result<()> {
     udm_sbi_open(Some(sbi_config))
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
+    // #664: an unreachable cached UDR or AUSF is looked up again at the NRF.
+    crate::sbi_path::register_rediscovery_hook();
 
     // Start actual HTTP/2 SBI server using nextgcore-sbi
     let sbi_addr: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&sbi.host, sbi.port)
@@ -3551,6 +3553,31 @@ fn load_hnet_key(value: &str) -> Option<Vec<u8>> {
     parse_hex(&content)
 }
 
+/// The answer when the subscriber's algorithm could not run, for a vector or an AUTS.
+fn av_error_response(
+    supi: &str,
+    algorithm: crate::av_algorithm::AvAlgorithm,
+    error: crate::av_algorithm::AvError,
+) -> SbiResponse {
+    match error {
+        crate::av_algorithm::AvError::MissingOperatorField { field } => {
+            log::error!(
+                "[{supi}] algorithmId selects {algorithm:?} but {field} is not provisioned; \
+                 refusing rather than running an algorithm the UE does not use"
+            );
+            send_problem(
+                500,
+                "UNSPECIFIED",
+                &format!("subscriber has no {field} provisioned for {algorithm:?}"),
+            )
+        }
+        crate::av_algorithm::AvError::Algorithm(msg) => {
+            log::error!("[{supi}] {msg}");
+            nextgcore_sbi::server::send_internal_error("authentication vector computation failed")
+        }
+    }
+}
+
 pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Generate Auth Data: supiOrSuci={supi_or_suci}");
 
@@ -3775,6 +3802,11 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         );
     }
 
+    // #115: the subscriber's own algorithm (TS 33.501 §6.1.3), chosen from the
+    // TS 29.505 `algorithmId` the UDR served. MILENAGE when nothing says otherwise, so
+    // every subscriber provisioned before #115 is unaffected.
+    let algorithm = crate::av_algorithm::AvAlgorithm::from_algorithm_id(ue.algorithm_id.as_deref());
+
     // Resynchronization (TS 33.102 §6.3.5): verify AUTS with f1*/f5* and
     // resume from SQN_MS.
     if let Some(resync) = auth_info.get("resynchronizationInfo") {
@@ -3797,25 +3829,26 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         {
             return send_problem(400, "INVALID_FORMAT", "Invalid RAND/AUTS length");
         }
-        // The RAND echoed by the UE must be the one we sent
-        if rand_bytes != ue.rand {
-            log::error!("[{supi}] Resync RAND does not match stored RAND");
-            return send_problem(400, "INVALID_FORMAT", "RAND mismatch in resynchronization");
-        }
+        // #2781: the RAND is the one the AUSF names (TS 33.501 §6.1.3.3.2), not one
+        // remembered here: the challenge may have come from another UDM instance, or
+        // from this one before a restart. MAC-S is computed over it, so an AUTS that
+        // does not belong to it fails below.
         let rand_arr: [u8; 16] = rand_bytes.as_slice().try_into().expect("len checked");
         let mut conc_sqn_ms = [0u8; 6];
         conc_sqn_ms.copy_from_slice(&auts_bytes[..6]);
-        let (sqn_ms, mac_s) = match nextgcore_crypt::kdf::nextgcore_auc_sqn(
-            &ue.opc,
-            &ue.k,
-            &rand_arr,
-            &conc_sqn_ms,
-        ) {
+        let inputs = crate::av_algorithm::AvInputs {
+            k: &ue.k,
+            opc: &ue.opc,
+            topc: ue.topc.as_ref(),
+            amf: &ue.amf,
+            sqn: &ue.sqn,
+            rand: &rand_arr,
+        };
+        // #2652: f1* and f5* of the subscriber's own algorithm.
+        let (sqn_ms, mac_s) = match crate::av_algorithm::auts_sqn(algorithm, &inputs, &conc_sqn_ms)
+        {
             Ok(r) => r,
-            Err(e) => {
-                log::error!("[{supi}] SQN extraction failed: {e:?}");
-                return send_problem(500, "UNSPECIFIED", "SQN extraction failed");
-            }
+            Err(e) => return av_error_response(&supi, algorithm, e),
         };
         if mac_s != auts_bytes[6..nextgcore_crypt::milenage::NEXTGCORE_AUTS_LEN] {
             log::error!("[{supi}] AUTS MAC-S verification failed");
@@ -3825,32 +3858,19 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
                 "AUTS MAC-S verification failed",
             );
         }
-        // Resume from SQN_MS + 1 (prevents replay)
-        let mut sqn_val: u64 = 0;
-        for &b in sqn_ms.iter() {
-            sqn_val = (sqn_val << 8) | (b as u64);
-        }
-        let new_sqn = (sqn_val + 1) & 0xFFFF_FFFF_FFFF;
-        for (i, b) in ue.sqn.iter_mut().enumerate() {
-            *b = ((new_sqn >> ((5 - i) * 8)) & 0xFF) as u8;
-        }
+        ue.sqn = crate::av_algorithm::sqn_after_resync(ue.sqn, sqn_ms);
         // The SQN value is authentication state: never logged.
         log::info!("[{supi}] SQN resynchronized");
     }
 
-    // Step 4: Generate RAND and compute the AV with Milenage
+    // Step 4: Generate RAND and compute the AV
     let mut rand = [0u8; 16];
     nextgcore_core::rand::nextgcore_random(&mut rand);
     ue.rand = rand;
 
-    // #115: run the subscriber's own algorithm (TS 33.501 §6.1.3), chosen from the
-    // TS 29.505 `algorithmId` the UDR served. MILENAGE when nothing says otherwise, so
-    // every subscriber provisioned before #115 is unaffected.
-    //
     // The choice and the computation both live in `av_algorithm`, which is the single
     // decision point — inlining the `match` here would put the rule somewhere no test can
     // reach without an SBI server and a UDR.
-    let algorithm = crate::av_algorithm::AvAlgorithm::from_algorithm_id(ue.algorithm_id.as_deref());
     let av_inputs = crate::av_algorithm::AvInputs {
         k: &ue.k,
         opc: &ue.opc,
@@ -3861,24 +3881,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     };
     let (autn, ik, ck, _ak, res) = match crate::av_algorithm::generate_av(algorithm, &av_inputs) {
         Ok(result) => result,
-        Err(crate::av_algorithm::AvError::MissingOperatorField { field }) => {
-            log::error!(
-                "[{supi}] algorithmId selects {algorithm:?} but {field} is not provisioned; \
-                 refusing to generate a vector rather than producing one the UE cannot \
-                 verify"
-            );
-            return send_problem(
-                500,
-                "UNSPECIFIED",
-                &format!("subscriber has no {field} provisioned for {algorithm:?}"),
-            );
-        }
-        Err(crate::av_algorithm::AvError::Algorithm(msg)) => {
-            log::error!("[{supi}] {msg}");
-            return nextgcore_sbi::server::send_internal_error(
-                "authentication vector computation failed",
-            );
-        }
+        Err(e) => return av_error_response(&supi, algorithm, e),
     };
     log::info!("[{supi}] authentication vector generated with {algorithm:?}");
 
@@ -4775,6 +4778,147 @@ mod tests {
 
     fn unhex(s: &str) -> Vec<u8> {
         crate::nudm_handler::hex_to_bytes(s)
+    }
+
+    /// The SQN each PATCH stored at [`resync_udr`].
+    static RESYNC_STORED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    const TUAK_TOPC_HEX: &str = "bd04d9530e87513c5d837ac2ad954623a8e2330c115305a73eb45d1f40cccbff";
+    const SUPI_TUAK: &str = "imsi-001010000002652";
+    const SUPI_TUAK_NO_TOPC: &str = "imsi-001010000002653";
+    const SUPI_AHEAD: &str = "imsi-001010000002781";
+    const SUPI_TOO_FAR: &str = "imsi-001010000002782";
+
+    /// A UDR for the resynchronisation test: two TUAK subscribers and two whose stored
+    /// SQN is ahead of the USIM's. It records the SQN each PATCH stores.
+    async fn resync_udr(request: SbiRequest) -> SbiResponse {
+        if request.header.method == "PATCH" {
+            let body: serde_json::Value =
+                serde_json::from_str(request.http.content.as_deref().unwrap_or("[]")).unwrap();
+            RESYNC_STORED
+                .lock()
+                .unwrap()
+                .push(body[0]["value"].as_str().unwrap_or("").to_string());
+            return SbiResponse::with_status(204);
+        }
+        let supi = request
+            .header
+            .uri
+            .split('/')
+            .nth(4)
+            .unwrap_or("")
+            .to_string();
+        let sqn = match supi.as_str() {
+            SUPI_AHEAD => "000000001000",
+            SUPI_TOO_FAR => "7fffffffffe0",
+            _ => "000000000021",
+        };
+        let mut body = serde_json::json!({
+            "authenticationMethod": "5G_AKA",
+            "encPermanentKey": TEST_K_HEX,
+            "encOpcKey": TEST_OPC_HEX,
+            "authenticationManagementField": "8000",
+            "sequenceNumber": { "sqn": sqn, "sqnScheme": "NON_TIME_BASED" }
+        });
+        if supi == SUPI_TUAK || supi == SUPI_TUAK_NO_TOPC {
+            body["algorithmId"] = "tuak".into();
+        }
+        if supi == SUPI_TUAK {
+            body["encTopcKey"] = TUAK_TOPC_HEX.into();
+        }
+        SbiResponse::with_status(200).with_json_body(&body).unwrap()
+    }
+
+    /// The AUTS a USIM of `algorithm` with `sqn_ms` answers a challenge `rand` with.
+    fn usim_auts(tuak: bool, rand: &[u8; 16], sqn_ms: [u8; 6]) -> Vec<u8> {
+        let k: [u8; 16] = unhex(TEST_K_HEX).try_into().unwrap();
+        let (ak, mac) = if tuak {
+            let topc: [u8; 32] = unhex(TUAK_TOPC_HEX).try_into().unwrap();
+            (
+                nextgcore_crypt::tuak::tuak_f5star(&topc, &k, rand, 1).unwrap(),
+                nextgcore_crypt::tuak::tuak_f1star(&topc, &k, rand, &sqn_ms, &[0, 0], 8, 1)
+                    .unwrap(),
+            )
+        } else {
+            let opc: [u8; 16] = unhex(TEST_OPC_HEX).try_into().unwrap();
+            let (_, _, _, _, ak) =
+                nextgcore_crypt::milenage::milenage_f2345(&opc, &k, rand).unwrap();
+            let (_, mac) =
+                nextgcore_crypt::milenage::milenage_f1(&opc, &k, rand, &sqn_ms, &[0, 0]).unwrap();
+            (ak, mac.to_vec())
+        };
+        let mut auts: Vec<u8> = sqn_ms.iter().zip(ak).map(|(s, a)| s ^ a).collect();
+        auts.extend_from_slice(&mac);
+        auts
+    }
+
+    /// #2652, #2781: an AUTS is checked with the subscriber's own algorithm over the
+    /// RAND the request names, so this UDM need not have issued the challenge; and an AUTS
+    /// from before the stored SQN does not take that back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_resynchronisation_needs_no_earlier_challenge_here_2652_2781() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let udr = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        udr.start(resync_udr).await.expect("udr start");
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+
+        // The UDM has no context of any of these subscribers, as after a restart.
+        let resync = |supi: &'static str, tuak: bool, sqn_ms: [u8; 6], flip: bool| async move {
+            let rand = [0x5au8; 16];
+            let mut auts = usim_auts(tuak, &rand, sqn_ms);
+            if flip {
+                auts[13] ^= 0xff;
+            }
+            RESYNC_STORED.lock().unwrap().clear();
+            let request = SbiRequest::post("/")
+                .with_json_body(&serde_json::json!({
+                    "servingNetworkName": TEST_SNN,
+                    "ausfInstanceId": "ausf-2781",
+                    "resynchronizationInfo": {
+                        "rand": crate::nudm_handler::bytes_to_hex(&rand),
+                        "auts": crate::nudm_handler::bytes_to_hex(&auts),
+                    }
+                }))
+                .unwrap();
+            let status = handle_generate_auth_data(supi, &request).await.status;
+            (status, RESYNC_STORED.lock().unwrap().pop())
+        };
+        let stored = |sqn: &str| (200, Some(sqn.to_string()));
+        let usim = [0, 0, 0, 0, 0x02, 0x00];
+
+        // The vector uses the SEQ after the USIM's (0x220), and the stored value is one
+        // SEQ on from that.
+        let milenage = resync(SUPI_AKA, false, usim, false).await;
+        let tuak = resync(SUPI_TUAK, true, usim, false).await;
+        let tuak_forged = resync(SUPI_TUAK, true, usim, true).await;
+        let tuak_with_milenage = resync(SUPI_TUAK, false, usim, false).await;
+        let no_topc = resync(SUPI_TUAK_NO_TOPC, true, usim, false).await;
+        let forged = resync(SUPI_AKA, false, usim, true).await;
+        let ahead = resync(SUPI_AHEAD, false, usim, false).await;
+        let too_far = resync(SUPI_TOO_FAR, false, usim, false).await;
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+
+        assert_eq!(milenage, stored("000000000240"));
+        assert_eq!(tuak, stored("000000000240"));
+        assert_eq!(tuak_forged, (403, None));
+        assert_eq!(tuak_with_milenage, (403, None));
+        assert_eq!(no_topc, (500, None));
+        assert_eq!(forged, (403, None));
+        assert_eq!(
+            ahead,
+            stored("000000001020"),
+            "the stored SQN is not taken back"
+        );
+        assert_eq!(too_far, stored("000000000240"), "the USIM would refuse it");
     }
 
     /// Full HTTP-level UDM auth flow: strict rejections, null-scheme + Profile
