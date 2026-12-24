@@ -4,8 +4,8 @@
 #     them (the pcf-restart arm); a re-created pod does not. A pod re-created under
 #     the cap leaves the drone capped until its PDU session is released.
 #   - Readiness each second. The base's first look is after 5 s and then every
-#     10 s, which would keep a restarted pcfd out of its Service for most of the
-#     20 s the drone is inside the area.
+#     10 s, which would keep a restarted pcfd out of its Service for much of
+#     the drone's stay in the area.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

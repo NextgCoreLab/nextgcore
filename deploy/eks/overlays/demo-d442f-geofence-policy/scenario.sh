@@ -41,10 +41,13 @@
 #      OFFERED_BPS of UDP uplink from the UE to iperf-dn in the upf pod, for
 #      TRAFFIC_S;
 #   5. track-lost and pcf-restart act as soon as pcfd logs that the SMF confirmed
-#      the cap. The drone is inside for 20 s from about 30 s after the UE's start:
-#        track-lost   `isac-config disable` on both gNBs at once. The AF lifts the
-#                     restriction HOLD_S after the last report that lists the
-#                     drone, before the drone would have left;
+#      the cap. The drone enters about 30 s after the UE's start. It is inside for
+#      20 s, too short for these two arms, so they get a longer no-fly area
+#      (areas/no-fly-area-long.json, 50 s) on the same flight:
+#        track-lost   `isac-config disable` on both gNBs at once. senfd keeps
+#                     listing the drone for 5 s, and the AF lifts the restriction
+#                     HOLD_S after the last report that lists it, before the drone
+#                     would have left;
 #        pcf-restart  SIGTERM to pcfd (PID 1). The container restarts in the same
 #                     pod with its state file (patches/pcf-d442f.yaml), and must
 #                     answer again before LEAVING;
@@ -77,11 +80,30 @@ TRAFFIC_S=110
 # The UE's PDU session, from its pod's start: past it there is no time left for
 # 5 s of traffic before the drone enters.
 SESSION_WAIT_S=20
-# The cap confirmed by the SMF, from the UE's motion: the drone enters 10 s after.
-CAP_WAIT_S=40
-# pcf-restart: the container's restart and readiness. The drone leaves 20 s after
-# it entered.
+# track-lost and pcf-restart: every step from the UE's motion to the end of the arm
+# must fit in the stay with 5 s left. test-scenario.sh adds the steps up.
+# The cap confirmed by the SMF, from the UE's motion: the drone enters 10 s after,
+# and recorded D442A runs reported ENTERING at 11.5 to 11.8 s.
+CAP_WAIT_S=20
+# One look of `within`: its 1 s step and the kubectl call.
+# shellcheck disable=SC2034  # read by test-scenario.sh
+POLL_S=2
+# Both gNBs stopped, from the ask.
+WITHDRAW_S=4
+# pcf-restart: pcfd's shutdown, the container's restart and readiness. pcfd notices
+# SIGTERM within 0.1 s. It then waits for its peers, each wait bounded: 8 s for a
+# UDR subscription in flight, 5 s for its DELETE, 5 s for the NRF's (10 s with a
+# registration in flight), 5 s for open streams. Peers that answer make that well
+# under a second; with peers that do not, it can take 28 s and the arm fails here.
+# The kubelet restarts a container at once, but waits 10 s when it had already
+# restarted it in the last 10 minutes.
 PCF_RESTART_WAIT_S=15
+# An allowance, not a limit the run holds: from pcfd's decision (a cap reinstated, or
+# lifted) to the SMF's confirmation.
+# shellcheck disable=SC2034  # read by test-scenario.sh
+SMF_S=3
+# How long after its start the iperf3 client must still run.
+IPERF_CHECK_S=2
 
 D442F_SCORE="${D442F_SCORE:-${NEXTGSIM_DIR:-${HERE}/../../../../../nextgsim}/scripts/demo/d442f_score.py}"
 D442F_LAYOUT="d442f-run/1"
@@ -167,6 +189,31 @@ d442f_score() {
   python3 -I "${D442F_SCORE}" ${args} --dir "$3"
 }
 
+# d442f_area <variant>: the no-fly area's file. D442A's, or the longer one for the
+# arms that do not fit in its 20 s.
+d442f_area() {
+  case "$1" in
+    track-lost | pcf-restart) echo "${D442F_HERE}/areas/no-fly-area-long.json" ;;
+    *) echo "${D442A_HERE}/areas/no-fly-area.json" ;;
+  esac
+}
+
+# d442f_set_area <variant>: the area into the AF's ConfigMap, before the AF starts.
+# Every arm writes it: the run before may have left the other one.
+d442f_set_area() {
+  local file patch
+  file="$(d442f_area "$1")"
+  patch="$(python3 -c '
+import json, sys
+text = open(sys.argv[1]).read()
+json.loads(text)
+print(json.dumps({"data": {"no-fly-area.json": text}}))' "${file}")" || die "cannot read the no-fly area ${file}"
+  "${K[@]}" patch configmap d442a-af-areas --type=merge -p "${patch}" >/dev/null || die "cannot write d442a-af-areas"
+  cm_key d442a-af-areas no-fly-area.json >"${S}/no-fly-area.json" || die "cannot read d442a-af-areas"
+  [[ "$(<"${S}/no-fly-area.json")" == "$(<"${file}")" ]] || die "d442a-af-areas does not hold ${file##*/}"
+  say "no-fly area: ${file##*/}"
+}
+
 # d442f_geofence <mode> <variant>: what d442f-af-env's `geofence` is set to.
 d442f_geofence() {
   [[ "$1" == off || "$2" == policy-off ]] || echo on
@@ -241,7 +288,7 @@ done'
 
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 # within <seconds> <command...>: D442A's wait_for with a 1 s step, for the steps
-# that must fit in the 20 s the drone is inside the area.
+# that must fit in the drone's stay in the area.
 within() {
   local t="$1" end; shift
   end=$(( $(date +%s) + t ))
@@ -285,6 +332,11 @@ d442f_traffic_up() {
   "${K[@]}" exec "${UE_POD}" -c ue -- timeout "$((TRAFFIC_S + 30))" iperf3 -c 10.45.0.1 -B "${UE_IP}" -u \
     -b "${OFFERED_BPS}" -l 1200 -t "${TRAFFIC_S}" >"${S}/iperf-ue.txt" 2>&1 &
   IPERF_PID=$!
+  # iperf-dn serves one client at a time, and one that an aborted run cut off may
+  # still hold it: "the server is busy". Known now, not after the flight.
+  sleep "${IPERF_CHECK_S}"
+  kill -0 "${IPERF_PID}" 2>/dev/null \
+    || die "the UE's iperf3 ended within ${IPERF_CHECK_S} s of its start: $(grep -v '^[[:space:]]*$' "${S}/iperf-ue.txt" | tail -1)"
   say "UE ${UE_IP}: ${OFFERED_BPS} bps of uplink for ${TRAFFIC_S} s, $(( $(date +%s) - T_UE )) s after its start"
 }
 d442f_traffic_stop() {
@@ -305,19 +357,23 @@ d442f_wait_cap() {
 }
 # d442f_stop_sensing: step 5's track-lost. Sets SENSING_OFF_MS.
 d442f_stop_sensing() {
-  local w e
+  local w e took
   d442f_wait_cap "lose the track under"
   SENSING_OFF_MS="$(now_ms)"
   gnb_cli "${GNB_WEST}" "${S}/withdraw-west.txt" isac-config disable & w=$!
   gnb_cli "${GNB_EAST}" "${S}/withdraw-east.txt" isac-config disable & e=$!
   wait "${w}" || die "gnb-west did not take isac-config disable ($(tr '\n' ' ' <"${S}/withdraw-west.txt"))"
   wait "${e}" || die "gnb-east did not take isac-config disable ($(tr '\n' ' ' <"${S}/withdraw-east.txt"))"
-  say "both gNBs stopped sensing under the cap"
+  took=$(( $(now_ms) - SENSING_OFF_MS ))
+  [[ ${took} -le $((WITHDRAW_S * 1000)) ]] || die "the gNBs took ${took} ms to stop sensing (max ${WITHDRAW_S} s): the arm no longer fits the drone's stay"
+  say "both gNBs stopped sensing under the cap, in ${took} ms"
 }
 # d442f_restart_pcf: step 5's pcf-restart. Sets PCF_RESTART_MS and PCF_BACK_MS. The
 # exec may end with the container, so its status is not the outcome.
 d442f_restart_pcf() {
-  local before
+  local before pid1
+  pid1="$("${K[@]}" exec "${PCF_POD}" -c pcf -- cat /proc/1/comm 2>/dev/null | tr -d '\r')"
+  [[ "${pid1}" == nf-binary ]] || die "PID 1 of the pcf container is '${pid1}', not pcfd (nf-binary): SIGTERM would not reach it"
   before="$(restarts_of "${PCF_POD}" pcf)"
   [[ "${before}" =~ ^[0-9]+$ ]] || die "cannot read pcf's restartCount in pod ${PCF_POD}"
   d442f_wait_cap "restart pcfd under"
@@ -424,6 +480,7 @@ PCF_POD="$(pod_of pcf)"
 GEOFENCE="$(d442f_geofence "${DEMO_MODE}" "${VARIANT}")"
 "${K[@]}" patch configmap d442f-af-env --type=merge -p "{\"data\":{\"geofence\":\"${GEOFENCE}\"}}" >/dev/null \
   || die "cannot write d442f-af-env geofence='${GEOFENCE}'"
+d442f_set_area "${VARIANT}"
 d442a_af_up
 if [[ -n "${GEOFENCE}" ]]; then
   wait_for 20 grep_log "${AF_POD}" af 'AF: GEOFENCE on afAppId=' || die "the AF does not say its geofence is on"
@@ -446,7 +503,7 @@ relay_start 1
 d442f_traffic_up
 
 # --- 5. the variant, under the cap ----------------------------------------------------------------
-wait_for 60 grep_log "${UE_POD}" ue 'Simulated motion started' || say "no 'Simulated motion started' yet (the scorer decides)"
+within 60 grep_log "${UE_POD}" ue 'Simulated motion started' || say "no 'Simulated motion started' yet (the scorer decides)"
 case "${VARIANT}" in
   track-lost) d442f_stop_sensing ;;
   pcf-restart) d442f_restart_pcf ;;
@@ -469,7 +526,8 @@ cp "${S}/deployed-gnb-east.yaml" "${S}/config/gnb-east.yaml"
 pcf_restarts="$(restarts_of "${PCF_POD}" pcf)" senf_restarts="$(senf_restarts_of "$(pod_of senf)")"
 facts=("platform=\"k8s\"" "mode=\"${DEMO_MODE}\"" "variant=\"${VARIANT:-none}\"" "nodes=${nodes_json}"
   "cap_bps=${CAP_BPS}" "offered_bps=${OFFERED_BPS}" "hold_s=${HOLD_S:-null}" "ue_ipv4=\"${UE_IP}\""
-  "pcf_restart_count=${pcf_restarts:-null}" "senf_restart_count=${senf_restarts:-null}" "pcf_image=\"${PCF_IMAGE}\"")
+  "pcf_restart_count=${pcf_restarts:-null}" "senf_restart_count=${senf_restarts:-null}" "pcf_image=\"${PCF_IMAGE}\""
+  "no_fly_area=\"$(basename "$(d442f_area "${VARIANT}")")\"")
 [[ -n "${SENSING_OFF_MS}" ]] && facts+=("sensing_off_ms=${SENSING_OFF_MS}")
 [[ -n "${PCF_RESTART_MS}" ]] && facts+=("pcf_restart_ms=${PCF_RESTART_MS}" "pcf_back_ms=${PCF_BACK_MS}")
 [[ -n "${REVERT}" ]] && facts+=("revert_patch=\"${REVERT}\"" "revert_patch_sha256=\"${REVERT_SHA}\"")

@@ -12,7 +12,8 @@
 #      agree with senf.yaml, pcf.yaml and the AF's bounds.
 #   3. The configs scenario.sh reads or writes: the cap, pcf.yaml without its demo
 #      block, and the offered rate against the cap.
-#   4. Timing: the steps fit the flight (the traffic, the cap, the restart, the hold).
+#   4. Timing: each arm's steps, from their sources, fit in the drone's stay with 5 s
+#      left; a control for each term. The longer area is D442A's but for its east edge.
 #   5. analyze.py: fixtures.py --self-test, and a sweep that makes each D442F check
 #      always-pass in turn: the self-test must then fail.
 #   6. The scorer, nextgsim's scripts/demo/d442f_score.py: taken by d442f_scorer_ok,
@@ -22,7 +23,7 @@
 #   7. The revert arms: the patches apply; each run fails its check and shows the
 #      chain worked up to it; a dead stack does not; the images.
 #   8. The steps under the cap, on a stub kubectl: track-lost, pcf-restart, the UE's
-#      address; the drop loop on a stub curl; the order of the run's body.
+#      address, its traffic, the area; the drop loop on a stub curl; the order of the run's body.
 #   9. build-images.sh: the UE's iperf3 image, on stubs.
 #  10. The UE's restart, D442A's d442a_restart_ue, on this scenario.
 # Most have controls: an edited copy that must fail. Exit 0 when every case holds.
@@ -271,35 +272,140 @@ expect pass "geofence flag: off" is "" d442f_geofence off ""
 
 # --- 4. timing --------------------------------------------------------------------------------------
 # shellcheck disable=SC2329  # called through expect
-timing() {   # <scenario.sh>
-  python3 - "$1" "${C8}/scenario.sh" "${C8}/af.yaml" "${C8}/sim-configs.yaml" "${HERE}/patches/af-d442f.yaml" "${HERE}/analyze.py" <<'PY'
-import re, sys, yaml
-ours, c8, af, sim, patch, an = (open(p).read() for p in sys.argv[1:])
-def const(name, s=ours):
-    m = re.search(rf"(?m)^{name}=([\d_]+)", s) or re.search(rf"(?m)^{name}=([\d_]+)", c8)
-    return int(m.group(1))
-hover, end = const("ROUTE_START_SECS"), const("CAPTURE_END_S")
-# the drone is inside from 10 s to 30 s after its motion starts (D442A's flight)
-enter, leave = hover + 10, hover + 30
-hold = int(re.search(r"--geofence-hold-s (\d+)}", patch).group(1))
-session, traffic = const("SESSION_WAIT_S"), const("TRAFFIC_S")
-assert enter - session >= 5 + 2, f"the traffic may start {enter - session} s before the drone enters: 5 s are scored"
-assert session + traffic >= leave + 2 + 5 and session + traffic >= end, "the traffic ends before the capture"
-assert const("CAP_WAIT_S") >= 10 + 5 and const("CAP_WAIT_S") <= 60, "the wait for the cap does not fit the entry"
-assert hold + 5 < leave - enter, f"the AF's hold of {hold} s does not end inside the stay"
+timing() {   # <scenario.sh> <variant or none> [<term>=<value>]...: a term's value instead of its source's
+  python3 - "${C8}" "${HERE}" "${ROOT}/src/bins/nextgcore-senfd/src/tracker" "${SIM}/scripts/demo" \
+    "$(d442f_area "$2")" "$@" <<'PY'
+import importlib.util, json, re, sys, yaml
+c8, here, senfd, demo, area, scenario, variant = sys.argv[1:8]
+fixed = dict(a.split("=") for a in sys.argv[8:])
+used = set()
+def term(name, value):
+    used.add(name)
+    return float(fixed.get(name, value))
+def text(p):
+    return open(p).read()
+def number(rx, s, what):
+    m = re.search(rx, s, re.M)
+    assert m, f"no {what}"
+    return float(m.group(1).replace("_", ""))
+ours, base = text(scenario), text(f"{c8}/scenario.sh")
+def const(name):
+    rx = rf"^{name}=(\d+)$"
+    return term(name, number(rx, ours if re.search(rx, ours, re.M) else base, name))
+spec = importlib.util.spec_from_file_location("d442a_score", f"{demo}/d442a_score.py")
+score = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(score)
+scorer = text(f"{demo}/d442f_score.py")
+af = text(f"{c8}/af.yaml")
+
+# The flight, and when it is inside the area: seconds from the start of the motion.
+ue = next(yaml.safe_load(d["data"]["ue.yaml"]) for d in yaml.safe_load_all(text(f"{c8}/sim-configs.yaml"))
+          if d and "ue.yaml" in d.get("data", {}))
+start, speed = ue["sim_position"], ue["sim_route"]["speed_mps"]
+(end,) = ue["sim_route"]["waypoints"]
+def enu(path):
+    return [score.geodetic_to_enu(p["lat"], p["lon"], 0.0)[:2] for p in json.load(open(path))["pointList"]]
+pts, usual = enu(area), enu(f"{c8}/areas/no-fly-area.json")
+west, east = min(e for e, _ in pts), max(e for e, _ in pts)
+assert abs(west - min(e for e, _ in usual)) < 0.005 and sorted(round(n, 2) for _, n in pts) == sorted(
+    round(n, 2) for _, n in usual), "the area differs from D442A's in more than its east edge"
+assert start["x"] < west and east + 10 <= end["x"] and start["y"] == end["y"], "the flight does not cross the area"
+enter, leave = (west - start["x"]) / speed, (east - start["x"]) / speed
+stay = leave - enter
+
+hover, capture = const("ROUTE_START_SECS"), const("CAPTURE_END_S")
+session, traffic, poll, smf = (const(n) for n in ("SESSION_WAIT_S", "TRAFFIC_S", "POLL_S", "SMF_S"))
+settle = term("settle", number(r"^SETTLE_MS = ([\d_]+)", scorer, "SETTLE_MS") / 1000)
+samples = term("samples", number(r"^MIN_SAMPLES = (\d+)", scorer, "MIN_SAMPLES"))
 back = const("PCF_RESTART_WAIT_S")
-assert back + 2 < leave - enter, f"pcfd may be back only {back} s after the cap: the drone has left"
-assert int(re.search(r"(?m)^PCF_BACK_MAX_MS = ([\d_]+)", an).group(1)) == 1000 * (back + 2), "analyze.py's PCF_BACK_MAX_MS"
-window = int(re.search(r"--window-s (\d+)", af).group(1))
-assert const("RESTART_BUDGET_S", c8) + end + const("WINDOW_MARGIN_S", c8) <= window, "the AF's window ends in the flight"
-print(f"timing: traffic from at most {session} s to {session + traffic} s, inside {enter}-{leave} s, hold {hold} s, pcfd back in {back} s")
+
+# The two arms that act under the cap: from the drone's entry to the arm's last step.
+cap = [("the cap confirmed, at the latest", const("CAP_WAIT_S") - enter), ("the motion seen late", poll), ("the cap seen late", poll)]
+assert const("CAP_WAIT_S") >= enter + 5, "the wait for the cap does not fit the entry"
+if variant == "pcf-restart":
+    steps = cap + [("pcfd restarted and Ready, at the latest", back), ("Ready seen late", poll),
+                   ("the reinstated cap confirmed", smf), ("the scorer's settling", settle), ("its capped seconds", samples)]
+elif variant == "track-lost":
+    coast = term("coast", number(r"max_coast_ms: ([\d_]+)", text(f"{senfd}/mod.rs"), "max_coast_ms") / 1000)
+    window_s = term("reorder", number(r"REORDER_WINDOW_MS: u64 = ([\d_]+)", text(f"{senfd}/reorder.rs"), "REORDER_WINDOW_MS") / 1000)
+    period = term("period", number(r"--period-ms (\d+)", af, "period") / 1000)
+    hold = term("hold", number(r"--geofence-hold-s (\d+)}", text(f"{here}/patches/af-d442f.yaml"), "hold"))
+    slack = term("slack", number(r"^HOLD_SLACK_MS = ([\d_]+)", scorer, "HOLD_SLACK_MS") / 1000)
+    steps = cap + [("both gNBs stopped, at the latest", const("WITHDRAW_S")), ("senfd coasts", coast + window_s),
+                   ("a report period", period), ("the AF's hold", hold), ("its slack", slack), ("the restore confirmed", smf)]
+else:
+    steps = []
+total = sum(t for _, t in steps)
+for name, t in steps:
+    print(f"  {t:5.1f} s  {name}")
+assert total + 5 <= stay, f"{variant} takes up to {total:.1f} s of the {stay:.0f} s inside: less than 5 s left"
+
+pcf_max = number(r"^PCF_BACK_MAX_MS = ([\d_]+)", text(f"{here}/analyze.py"), "PCF_BACK_MAX_MS")
+assert pcf_max == 1000 * (back + poll), "analyze.py's PCF_BACK_MAX_MS is not PCF_RESTART_WAIT_S and a poll"
+# Every arm: the traffic covers 5 s before the area and the scorer's seconds after it.
+assert hover + enter - session >= 1 + samples + 1, "the traffic may start too late before the drone enters"
+done = hover + leave + poll + smf + settle + samples
+assert done <= min(traffic, capture), f"the restore is scored until {done:.0f} s, the traffic may end at {traffic:.0f} s"
+window = number(r"--window-s (\d+)", af, "window")
+assert const("RESTART_BUDGET_S") + capture + const("WINDOW_MARGIN_S") <= window, "the AF's window ends in the flight"
+
+assert set(fixed) <= used, f"no such term: {sorted(set(fixed) - used)}"
+print(f"timing: inside {stay:.0f} s, from {hover + enter:.0f} to {hover + leave:.0f} s after the UE's start"
+      + (f"; {variant} takes up to {total:.1f} s, {stay - total:.1f} s left" if steps else ""))
 PY
 }
-expect pass "timing" timing "${HERE}/scenario.sh"
-for x in "SESSION_WAIT_S=26" "TRAFFIC_S=60" "PCF_RESTART_WAIT_S=20" "CAP_WAIT_S=12"; do
-  sed "s/^${x%=*}=.*/${x}/" "${HERE}/scenario.sh" >"${T}/timing.sh"
-  expect fail "timing control: ${x}" timing "${T}/timing.sh"
+# shellcheck disable=SC2329  # called through expect
+timing_breaks() {   # <text> <timing's arguments>: it fails, on this text
+  local text="$1" out; shift
+  out="$(timing "$@" 2>&1)" && { echo "it passed: ${out##*$'\n'}"; return 1; }
+  grep -q "AssertionError: .*${text}" <<<"${out}" || { echo "failed, but not on '${text}': ${out##*$'\n'}"; return 1; }
+  echo "${out##*$'\n'}"
+}
+for v in none track-lost pcf-restart; do expect pass "timing ${v}" timing "${HERE}/scenario.sh" "${v}"; done
+short="less than 5 s left"
+while IFS='|' read -r v term text; do
+  expect pass "timing control: ${v} ${term}" timing_breaks "${text}" "${HERE}/scenario.sh" "${v}" "${term}"
+done <<TERMS
+none|SESSION_WAIT_S=26|the traffic may start too late
+none|TRAFFIC_S=60|the traffic may end at
+none|CAPTURE_END_S=60|the traffic may end at
+none|settle=60|the traffic may end at
+none|samples=9|the traffic may start too late
+none|RESTART_BUDGET_S=200|the AF's window ends
+none|PCF_RESTART_WAIT_S=20|PCF_BACK_MAX_MS is not
+none|CAP_WAIT_S=12|the wait for the cap
+pcf-restart|CAP_WAIT_S=30|${short}
+pcf-restart|POLL_S=4|${short}
+pcf-restart|PCF_RESTART_WAIT_S=20|${short}
+pcf-restart|samples=10|${short}
+pcf-restart|SMF_S=9|${short}
+pcf-restart|settle=8|${short}
+track-lost|CAP_WAIT_S=30|${short}
+track-lost|POLL_S=6|${short}
+none|POLL_S=3|PCF_BACK_MAX_MS is not
+track-lost|WITHDRAW_S=14|${short}
+track-lost|coast=14|${short}
+track-lost|reorder=9|${short}
+track-lost|period=10|${short}
+track-lost|hold=20|${short}
+track-lost|slack=10|${short}
+track-lost|SMF_S=12|${short}
+TERMS
+expect pass "timing control: an unknown term" timing_breaks "no such term" "${HERE}/scenario.sh" track-lost bogus=1
+# Every constant is read from scenario.sh, not only replaceable.
+sed "s/^WITHDRAW_S=.*/WITHDRAW_S=14/" "${HERE}/scenario.sh" >"${T}/timing.sh"
+expect pass "timing control: scenario.sh's WITHDRAW_S" timing_breaks "${short}" "${T}/timing.sh" track-lost
+# After both gNBs stop no report comes, and before nextgcore#2630 a track went only
+# when one did: the AF would see LEAVING at the predicted edge, not a lost track.
+expect pass "track-lost: senfd ends a track without a report" grep -F 'trackers.expire(horizon_ms)' "${ROOT}/src/bins/nextgcore-senfd/src/tracking.rs"
+# In D442A's own area neither arm fits.
+for v in track-lost pcf-restart; do
+  expect pass "timing control: ${v} in D442A's area" bash -c "$(declare -f timing timing_breaks); d442f_area() { echo '${C8}/areas/no-fly-area.json'; }
+    C8='${C8}' HERE='${HERE}' ROOT='${ROOT}' SIM='${SIM}'; timing_breaks '${short}' '${HERE}/scenario.sh' ${v}"
 done
+# The arms' areas: only those two have the longer one.
+for v in "" policy-off revert-cap revert-restore; do expect pass "area ${v:-the story}" is "${D442A_HERE}/areas/no-fly-area.json" d442f_area "${v}"; done
+for v in track-lost pcf-restart; do expect pass "area ${v}" is "${HERE}/areas/no-fly-area-long.json" d442f_area "${v}"; done
 
 # --- 5. analyze.py -----------------------------------------------------------------------------------
 if out="$(python3 "${HERE}/fixtures.py" --self-test 2>&1)"; then ok "${out##*$'\n'}"
@@ -419,24 +525,38 @@ case "$*" in
   *" logs pcf-1 -c pcf --timestamps"*)
     [[ "${CASE}" == no-cap ]] || echo '2026-12-23T01:00:00Z INFO [demo:d442f-geofence-policy] geofence: confirmed by the SMF sm_policy_id=3 cap=in-force ambr=1000000/1000000 bps' ;;
   *" --dump") echo node-1 ;;
-  *"isac-config disable"*) [[ "${CASE}" != refused || "$*" != *gnb-east-1* ]] || { echo "Error: no"; exit 1; } ;;
+  *"isac-config disable"*) [[ "${CASE}" != slow ]] || sleep 2
+    [[ "${CASE}" != refused || "$*" != *gnb-east-1* ]] || { echo "Error: no"; exit 1; } ;;
+  *"cat /proc/1/comm") if [[ "${CASE}" == shell-pid1 ]]; then echo sh; else echo nf-binary; fi ;;
   *"kill -TERM 1") [[ "${CASE}" == no-restart ]] || echo 1 >"${STUB}/restarts"; exit 137 ;;
   *"range .status.containerStatuses"*) echo -n "$(cat "${STUB}/restarts") $([[ "${CASE}" == not-ready ]] && echo false || echo true)" ;;
   *"get pod pcf-1 "*restartCount*) cat "${STUB}/restarts" ;;
   *"ip -o -4 addr show dev uesimtun0") [[ "${CASE}" == no-session ]] || echo '3: uesimtun0    inet 10.45.0.3/32 scope global uesimtun0' ;;
+  *" iperf3 -c "*)
+    case "${CASE}" in
+      busy) printf 'iperf3: error - the server is busy running a test. try again later\n\n'; exit 1 ;;
+      ended) echo 'Connecting to host 10.45.0.1, port 5201'; exit 0 ;;
+    esac
+    exec sleep 30 ;;
+  *"get pods -l app.kubernetes.io/name=upf"*) echo 'upf-1 ' ;;
+  *" patch configmap d442a-af-areas "*)
+    [[ "${CASE}" == no-write ]] || printf '%s' "${@: -1}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["no-fly-area.json"], end="")' >"${STUB}/area" ;;
+  *"get configmap d442a-af-areas "*) cat "${STUB}/area" ;;
 esac
 SH
 chmod +x "${T}/bin/kubectl"
 # shellcheck disable=SC2329,SC2034,SC2030  # called through expect; read by scenario.sh's steps; PATH is the subshell's
 step() {   # <case> <function> <variables to print>
   local case="$1" fn="$2" vars="$3"
-  rm -rf "${T}/stub"; mkdir -p "${T}/stub"; echo 0 >"${T}/stub/restarts"
+  rm -rf "${T}/stub"; mkdir -p "${T}/stub"; echo 0 >"${T}/stub/restarts"; echo '{"shape": "earlier"}' >"${T}/stub/area"
   ( export PATH="${T}/bin:${PATH}" STUB="${T}/stub" CASE="${case}"
-    K=(kubectl -n ns) S="${T}/stub" NR_CLI=nr-cli PCF_POD=pcf-1 GNB_WEST=gnb-1 GNB_EAST=gnb-east-1 UE_POD=ue-1
-    CAP_WAIT_S=2 PCF_RESTART_WAIT_S=2
+    K=(kubectl -n ns) S="${T}/stub" NR_CLI=nr-cli PCF_POD=pcf-1 GNB_WEST=gnb-1 GNB_EAST=gnb-east-1 UE_POD=ue-1 AF_POD=af-1
+    CAP_WAIT_S=2 PCF_RESTART_WAIT_S=2 WITHDRAW_S=1 SESSION_WAIT_S=1 T_UE="$(date +%s)" DROPS_PID="" IPERF_PID=""
     capture() { :; }; relay_watch() { :; }
-    "${fn}" || exit 1
-    for v in ${vars}; do [[ -n "${!v}" ]] || { echo "${v} not set"; exit 1; }; done )
+    # shellcheck disable=SC2086  # a function and its arguments
+    ${fn} || exit 1
+    for v in ${vars}; do [[ -n "${!v}" ]] || { echo "${v} not set"; exit 1; }; done
+    d442f_traffic_stop )
 }
 # shellcheck disable=SC2329  # called through expect
 step_names() {   # <text> <step's arguments>: the step fails, naming the text
@@ -457,6 +577,7 @@ expect pass "track-lost control: no cap" step_names "no cap confirmed by the SMF
 # shellcheck disable=SC2016  # expanded by the inner bash
 expect pass "track-lost control: no cap, nothing stopped" bash -c '! grep -q "isac-config" "$1"' _ "${T}/stub/calls"
 expect pass "track-lost control: gnb-east refuses" step_names "gnb-east did not take" refused d442f_stop_sensing ""
+expect pass "track-lost control: the gNBs take too long" step_names "ms to stop sensing" slow d442f_stop_sensing ""
 expect pass "pcf-restart" step fine d442f_restart_pcf "PCF_RESTART_MS PCF_BACK_MS"
 expect pass "pcf-restart: one SIGTERM" is 1 grep -c 'kill -TERM 1' "${T}/stub/calls"
 expect pass "pcf-restart control: no cap" step_names "no cap confirmed by the SMF" no-cap d442f_restart_pcf ""
@@ -464,6 +585,28 @@ expect pass "pcf-restart control: no cap" step_names "no cap confirmed by the SM
 expect pass "pcf-restart control: no cap, no SIGTERM" bash -c '! grep -q "kill" "$1"' _ "${T}/stub/calls"
 expect pass "pcf-restart control: it did not restart" step_names "was not back and Ready" no-restart d442f_restart_pcf ""
 expect pass "pcf-restart control: never Ready" step_names "was not back and Ready" not-ready d442f_restart_pcf ""
+expect pass "pcf-restart control: PID 1 is a shell" step_names "PID 1 of the pcf container is 'sh'" shell-pid1 d442f_restart_pcf ""
+# shellcheck disable=SC2016  # expanded by the inner bash
+expect pass "pcf-restart control: a shell gets no SIGTERM" bash -c '! grep -q "kill" "$1"' _ "${T}/stub/calls"
+expect pass "pcf: pcfd is the container's own process" python3 -c '
+import sys, yaml
+docker, manifest, render = sys.argv[1:]
+assert "ENTRYPOINT [\"/usr/local/bin/nf-binary\"]" in open(docker).read().splitlines(), "Dockerfile.nf runs something else"
+for f in (manifest, render):
+    d = next(d for d in yaml.safe_load_all(open(f)) if d and d["kind"] == "Deployment" and d["metadata"]["name"] == "pcf")
+    spec = d["spec"]["template"]["spec"]
+    c = next(c for c in spec["containers"] if c["name"] == "pcf")
+    assert "command" not in c and not spec.get("shareProcessNamespace"), f
+print("the image runs nf-binary, and neither the manifest nor the overlay changes that")' \
+  "${ROOT}/docker/rust/Dockerfile.nf" "${ROOT}/k8s/manifests/pcf.yaml" "${T}/r-restrict.yaml"
+expect pass "the traffic" step fine d442f_traffic_up "UE_IP UPF_POD DROPS_PID IPERF_PID"
+expect pass "the traffic control: iperf-dn is busy" step_names "of its start: iperf3: error - the server is busy" busy d442f_traffic_up ""
+expect pass "the traffic control: the client ended" step_names "of its start: Connecting to host" ended d442f_traffic_up ""
+for v in track-lost restrict; do
+  expect pass "the area for ${v}" step fine "d442f_set_area ${v}" ""
+  expect pass "the area for ${v}: written whole" cmp "$(d442f_area "${v}")" "${T}/stub/area"
+done
+expect pass "the area control: not written" step_names "does not hold no-fly-area-long.json" no-write "d442f_set_area track-lost" ""
 expect pass "the UE's address" step fine ue_address UE_IP
 expect fail "the UE's address control: no session" step no-session ue_address UE_IP
 # the drop loop, in sh, on a stub curl: one failed scrape gives no row
@@ -495,7 +638,7 @@ body = s[s.index('SCORE_ARGS="$(d442f_score_args'):]
 order = ['d442f_scorer_ok "${D442F_SCORE}")" || { say "FAIL: ${why}"; exit 1; }',
          'd442f_image_ok "${VARIANT}" "${PCF_IMAGE}")" || { say "FAIL: ${why}"; exit 1; }',
          '\n  d442a_refuse pcf\n', '\n  d442a_restore pcf refuse-pcf\n',
-         'pcf.yaml policy-off d442f_no_demo ||', '\nd442a_sen2_up\n', 'patch configmap d442f-af-env', '\nd442a_af_up\n',
+         'pcf.yaml policy-off d442f_no_demo ||', '\nd442a_sen2_up\n', 'patch configmap d442f-af-env', '\nd442f_set_area "${VARIANT}"\n', '\nd442a_af_up\n',
          '\nd442a_restart_ue\n', '\nrelay_start 1\n', '\nd442f_traffic_up\n', 'track-lost) d442f_stop_sensing ;;',
          'pcf-restart) d442f_restart_pcf ;;', 'END_AT=$((', '\nd442a_collect\n', '>"${S}/run.json"', '\ncapture\n',
          '>"${S}/traffic.jsonl"', '>"${S}/upf-drops.jsonl"', '== policy-off ]] && d442a_restore pcf policy-off',
@@ -518,6 +661,8 @@ wiring_control() {   # <label> <python edit>
 }
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 wiring_control "a wrong image only reported" 's = s.replace("PCF_IMAGE}\")\" || { say \"FAIL: ${why}\"; exit 1; }", "PCF_IMAGE}\")\" || say \"${why}\"", 1)'
+# shellcheck disable=SC2016  # the edit's text, not an expansion
+wiring_control "the area after the AF" 's = s.replace("\nd442f_set_area \"${VARIANT}\"\nd442a_af_up\n", "\nd442a_af_up\nd442f_set_area \"${VARIANT}\"\n", 1)'
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 wiring_control "the chain's verdict unread" 's = s.replace("  [[ \"${PIPESTATUS[0]}\" == 0 ]] || exit 1\nfi", "fi", 1)'
 wiring_control "pcfd restored before its log is read" 's = s.replace("\ncapture\n", "\nd442a_restore pcf policy-off\n", 1) + "\ncapture\n"'
