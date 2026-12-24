@@ -180,6 +180,7 @@ async fn a_registered_ue_keeps_the_context_of_before_an_unfinished_authenticatio
             context: kept,
             had_emergency_context: false,
             requested_capability_id: None,
+            authenticated: false,
         }));
         rig.server.ue_auth_state.insert(id, running);
 

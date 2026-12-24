@@ -1057,8 +1057,8 @@ fn desynchronised_ue_side(server: &NgapServer, id: u64) -> AmfUe {
 /// protected with the same context (security header type 1, not ciphered before the
 /// secure exchange, TS 24.501 §4.4.5), fails the integrity check too. §4.4.4.3 second
 /// list c): the AMF processes it, so the re-authentication completes with a SECURITY
-/// MODE COMMAND under the new context, and the context kept to restore on failure is
-/// dropped. Before, the response was discarded and T3560 ran out.
+/// MODE COMMAND under the new context. The old one is kept until the UE answers that.
+/// Before, the response was discarded and T3560 ran out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desynchronised_ue_completes_reauthentication_through_to_smc() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
@@ -1112,8 +1112,8 @@ async fn desynchronised_ue_completes_reauthentication_through_to_smc() {
         assert_eq!(smc[0][9], message_type::SECURITY_MODE_COMMAND);
         let after = server.ue_auth_state.get(id).expect("UE");
         assert!(
-            after.reauth_rollback.is_none(),
-            "canary={canary}: authenticated, so nothing is left to restore"
+            after.reauth_rollback.is_some_and(|r| r.authenticated),
+            "canary={canary}: the old context is kept for the security mode control"
         );
         assert_ne!(
             after.amf_ue.knas_int, [0x11; 16],
@@ -1226,7 +1226,8 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
         server.ue_auth_state.remove(id);
 
         // e) SECURITY MODE REJECT, protected with the context the UE still has: the
-        // security mode control procedure is aborted and the connection released.
+        // security mode control procedure is aborted and the connection released. The
+        // registration stays, on the old context (§5.4.2.5).
         let (id, ran, tmsi) = (base + 2, base as u32 + 2, tmsi_base + 2);
         seed_secured_ue(&mut server, id, ran, tmsi, n_base + 2, canary, false);
         let ue_side = desynchronised_ue_side(&server, id);
@@ -1265,7 +1266,8 @@ async fn second_list_answers_that_fail_the_integrity_check_are_processed() {
             vec![Sent::Other(Some(41))],
             "canary={canary} SECURITY MODE REJECT: UE Context Release Command"
         );
-        assert!(server.ue_auth_state.get(id).is_none());
+        let kept = server.ue_auth_state.remove(id).expect("kept");
+        assert!(kept.registered && kept.amf_ue.knas_int == [0x11; 16]);
 
         // g) DEREGISTRATION ACCEPT: the network-initiated deregistration completes.
         let (id, ran, tmsi) = (base + 3, base as u32 + 3, tmsi_base + 3);
@@ -1434,6 +1436,172 @@ async fn a_failed_reauthentication_takes_back_only_its_own_changes() {
             "{what}: downlink COUNT {used:?}"
         );
         server.ue_auth_state.remove(id);
+    }
+}
+
+/// A registered UE's mobility registration update fails the integrity check, and the UE
+/// authenticates. The security mode control then does not succeed: the UE rejects the
+/// command, plain or protected with the old context, or does not answer, or its connection
+/// is released. TS 24.501 §5.4.2.5: "Both the UE and the AMF shall apply the 5G NAS security
+/// context in use before the initiation of the security mode control procedure". So the
+/// registration, the session and the old keys stay, and the COUNTs go on after the last
+/// ones used with the old keys. After the loss of the connection a SERVICE REQUEST under the
+/// old keys is accepted. After an initial registration there is no old 5GMM context
+/// (§5.5.1.2.8 f)), so nothing is kept once the UE is authenticated.
+///
+/// The same when the request passes the integrity check and is authenticated nevertheless:
+/// a mobility update with the 5G-GUTI of an unfinished reallocation, and an initial
+/// registration, whose authentication fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_security_mode_control_keeps_the_old_context() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let mut server = capturing_ngap_server().await;
+    let status = [0x7E, 0x00, message_type::GMM_STATUS, 0x6F];
+    let reject = [0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 0x18];
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let initial = crate::gmm_build::registration_type::INITIAL;
+
+    let cases = ["plain reject", "protected reject", "T3560", "released"]
+        .into_iter()
+        .flat_map(|how| [(how, false, mobility, false), (how, true, mobility, false)])
+        .chain([
+            ("plain reject", false, initial, false),
+            ("T3560", false, mobility, true),
+            ("released", false, mobility, true),
+            ("wrong RES*", false, initial, true),
+        ]);
+    for (n, (how, canary, kind, verified)) in cases.enumerate() {
+        let what = format!("{how}, canary={canary}, type {kind}, verified={verified}");
+        let (id, ran) = (26_100_001 + n as u64, 2_610_001 + n as u32);
+        let tmsi = 0x2610_0001 + n as u32;
+        seed_secured_ue(&mut server, id, ran, tmsi, (40 + n) as u8, canary, false);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.kamf = [0x33; 32];
+            s.amf_ue.nas_ksi = 3;
+            // The Initial Context Setup after the SERVICE REQUEST carries it.
+            s.amf_ue.allowed_nssai = vec![crate::context::SNssai { sst: 1, sd: None }];
+            if verified {
+                // The request names the new 5G-GUTI; the AMF still has the old one too.
+                s.amf_ue.current_guti.tmsi = tmsi + 0x1000;
+            }
+        });
+        super::handler_tests::hold_session(&mut server, id, 5, "sm-26", 1);
+        let old = server.ue_auth_state.get(id).expect("UE").amf_ue;
+
+        let rr = local_guti_registration_request(kind, tmsi);
+        let mut nas = protect_uplink(&old, &rr, security_header::INTEGRITY_PROTECTED, 5);
+        if !verified {
+            nas[2] ^= 0xFF;
+        }
+        uplink(&mut server, id, ran, &nas).await;
+        // Under the old keys, after the snapshot was taken.
+        for count in 0..2 {
+            let pdu = server.protect_nas(id, &status).expect("protected");
+            assert_eq!(pdu[6], count, "{what}");
+        }
+        sent(&mut server);
+        // It answers no command yet.
+        uplink(&mut server, id, ran, &reject).await;
+        assert_eq!(sent(&mut server), vec![], "{what}");
+        assert_eq!(
+            running_timer(&server, id),
+            Some(NasProcTimer::T3560),
+            "{what}"
+        );
+        // The last uplink COUNT accepted under the old keys. A verified request establishes
+        // the secure exchange, so the response is protected.
+        let mut ul_count = 4;
+        let mut response = if how == "wrong RES*" {
+            authentication_response_with([0xA5; 16])
+        } else {
+            authentication_response()
+        };
+        if verified {
+            ul_count = 6;
+            response = protect_uplink(&old, &response, security_header::INTEGRITY_PROTECTED, 6);
+        }
+        uplink(&mut server, id, ran, &response).await;
+        if how != "wrong RES*" {
+            assert_eq!(
+                downlink_nas(&mut server)[0][9],
+                message_type::SECURITY_MODE_COMMAND,
+                "{what}"
+            );
+            let new = server.ue_auth_state.get(id).expect("UE").amf_ue;
+            assert!(new.kamf != old.kamf && new.knas_int != old.knas_int);
+        }
+
+        match how {
+            "plain reject" => uplink(&mut server, id, ran, &reject).await,
+            "protected reject" => {
+                let nas = protect_uplink(&old, &reject, security_header::INTEGRITY_PROTECTED, 6);
+                uplink(&mut server, id, ran, &nas).await;
+            }
+            "T3560" => exhaust_t3560(&mut server, id).await,
+            "wrong RES*" => {}
+            _ => server
+                .apply_release_complete(ASSOC, Some(id), Some(ran), None)
+                .await
+                .expect("release complete handled"),
+        }
+        assert_eq!(
+            sent(&mut server).contains(&Sent::Other(Some(41))),
+            how != "released",
+            "{what}: the connection is released"
+        );
+        if kind == initial && !verified {
+            assert!(!server.ue_auth_state.contains(id), "{what}");
+            continue;
+        }
+        let after = server.ue_auth_state.get(id).expect("kept");
+        assert!(after.registered && after.retx.is_none(), "{what}");
+        assert!(after.reauth_rollback.is_none(), "{what}");
+        let u = &after.amf_ue;
+        assert_eq!(
+            (u.kamf, u.knas_int, u.knas_enc, u.nas_ksi),
+            (old.kamf, old.knas_int, old.knas_enc, 3),
+            "{what}"
+        );
+        assert_eq!(
+            (u.ul_count, u.ul_count_established, u.current_guti.tmsi),
+            (ul_count, true, old.current_guti.tmsi),
+            "{what}"
+        );
+        assert!(server.sm_context_refs.contains_key(&(id, 5)), "{what}");
+        let next = server.protect_nas(id, &status).expect("protected");
+        assert_eq!(next[6], 2, "{what}: the next COUNT of the old keys");
+        assert!(downlink_mac_verifies(&old, &next, 2), "{what}");
+        if how != "released" {
+            server.forget_ue(id);
+            continue;
+        }
+        // The UE comes back on the old context.
+        let service = service_request_for(old.current_guti.tmsi, &STATUS_PSI_5_6);
+        let sht = security_header::INTEGRITY_PROTECTED;
+        let nas = protect_uplink(&old, &service, sht, ul_count + 1);
+        let new_id = id + 500;
+        server.forced_amf_ue_ngap_id = Some(new_id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(ran + 500, nas))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        server.forced_amf_ue_ngap_id = None;
+        drive_sbi(&mut server).await;
+        assert!(
+            take_sent_ngap(&mut server).iter().any(|(_, pdu)| {
+                super::handler_tests::decode_ics(pdu).is_some_and(|i| i.amf_ue_ngap_id == new_id)
+            }),
+            "{what}: the SERVICE REQUEST under the old keys is accepted"
+        );
+        let back = server.ue_auth_state.get(new_id).expect("moved");
+        assert_eq!(back.amf_ue.knas_int, old.knas_int, "{what}");
+        server.forget_ue(new_id);
     }
 }
 

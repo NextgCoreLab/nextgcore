@@ -1696,26 +1696,60 @@ struct ReauthRollback {
     /// The UE radio capability ID the request wrote, if it changed the one of the context.
     /// The UCMF can assign another one meanwhile, which stays.
     requested_capability_id: Option<Vec<u8>>,
+    /// The authentication succeeded and the security mode control runs. The running context
+    /// has the new keys now, and `context` the old ones with the last COUNTs used under them.
+    authenticated: bool,
 }
 
-/// Put back in `live` what a §4.4.4.3 re-authentication that did not succeed wrote to it,
-/// from `kept`, the context of before: what the request presented, unverified, and the
-/// authentication's own state. A context transfer from an old AMF the request started is
-/// returned; it is not to be committed.
+impl ReauthRollback {
+    /// The authentication succeeded, and the 5G NAS security context of `running` is about to
+    /// be replaced. Until the SECURITY MODE COMPLETE the UE may still be on the old one
+    /// (TS 24.501 §5.4.2.5), so it is kept as it was last used. For a further authentication
+    /// before that, the old one is kept already.
+    fn authenticated(&mut self, running: &AmfUe) {
+        if !std::mem::replace(&mut self.authenticated, true) {
+            take_nas_security_context(&mut self.context.amf_ue, running);
+        }
+    }
+}
+
+/// Copy the 5G NAS security context, the NAS COUNTs with it, except for the ngKSI and ABBA,
+/// which an authentication replaces before it succeeds.
+fn take_nas_security_context(to: &mut AmfUe, from: &AmfUe) {
+    to.security_context_available = from.security_context_available;
+    to.kamf = from.kamf;
+    to.knas_int = from.knas_int;
+    to.knas_enc = from.knas_enc;
+    to.selected_int_algorithm = from.selected_int_algorithm;
+    to.selected_enc_algorithm = from.selected_enc_algorithm;
+    to.dl_count = from.dl_count;
+    to.ul_count = from.ul_count;
+    to.ul_count_established = from.ul_count_established;
+    to.unauthenticated_emergency = from.unauthenticated_emergency;
+}
+
+/// Put back in `live` what a §4.4.4.3 re-authentication wrote to it, when the authentication
+/// or the security mode control after it did not succeed, from `kept`, the context of before:
+/// what the request presented, unverified, and the procedure's own state. A context transfer
+/// from an old AMF the request started is returned; it is not to be committed.
 ///
 /// Everything else stays as it is in `live`, because it changed for another reason:
-/// - the 5G NAS security context. It is in use all the time: the AUSF's confirmation drops
-///   the snapshot, before there is a new K_AMF. So its NAS COUNTs go on. A COUNT taken back
-///   would be used twice with one key (TS 33.501 §6.4.3.1), and an uplink message accepted
-///   twice (TS 24.501 §4.4.3.2). A snapshot kept longer would have to put the keys back,
-///   with the last COUNTs used under them;
+/// - the 5G NAS security context until the authentication succeeds. It is in use all the
+///   time, so its NAS COUNTs go on. A COUNT taken back would be used twice with one key
+///   (TS 33.501 §6.4.3.1), and an uplink message accepted twice (TS 24.501 §4.4.3.2).
+///   `authenticated`: the keys are new since, and the old ones are put back over them, with
+///   the last COUNTs used under them ([`ReauthRollback::authenticated`]);
 /// - what other NFs wrote: policy associations, SDM subscription, EPS bearer identities;
 /// - the connection: a handover moves it, and K_gNB, NH and NCC with it.
 fn put_back_reauthentication(
     live: &mut UeNasContext,
     kept: UeNasContext,
     requested_capability_id: Option<Vec<u8>>,
+    authenticated: bool,
 ) -> Option<PendingContextTransfer> {
+    if authenticated {
+        take_nas_security_context(&mut live.amf_ue, &kept.amf_ue);
+    }
     // The procedure.
     live.auth_ctx_id = kept.auth_ctx_id;
     live.autn = kept.autn;
@@ -2067,6 +2101,19 @@ impl UeNasContext {
     /// the context store skip it.
     pub(crate) fn is_provisional(&self) -> bool {
         self.pending_idle_move.is_some()
+    }
+
+    /// A SECURITY MODE COMMAND is unanswered: of the messages T3560 supervises, the only one
+    /// that is protected.
+    fn awaits_security_mode_complete(&self) -> bool {
+        matches!(
+            self.retx,
+            Some(NasRetx {
+                timer: NasProcTimer::T3560,
+                nas: RetxNas::Protected { .. },
+                ..
+            })
+        )
     }
 
     /// Whether the UE asks for, or has, emergency services.
@@ -5776,6 +5823,20 @@ impl NgapServer {
             }
             message_type::SECURITY_MODE_REJECT => {
                 let cause = inner.get(3).copied().unwrap_or(0);
+                // It is processed without an integrity check (TS 24.501 §4.4.4.3), so only
+                // as the answer to a SECURITY MODE COMMAND sent on this connection.
+                let commanded = self
+                    .ue_auth_state
+                    .with_mut(ul_nas.amf_ue_ngap_id, |s| s.awaits_security_mode_complete())
+                    .unwrap_or(false);
+                if !commanded {
+                    log::warn!(
+                        "Security Mode Reject from UE {} (5GMM cause #{cause}) answers no \
+                         Security Mode Command: discarded",
+                        ul_nas.amf_ue_ngap_id
+                    );
+                    return Ok(());
+                }
                 log::error!(
                     "Security Mode Reject from UE {} (5GMM cause #{cause}); aborting procedure",
                     ul_nas.amf_ue_ngap_id
@@ -6140,6 +6201,10 @@ impl NgapServer {
         // Only from an integrity-verified request: an unprotected one, including a
         // request whose MAC failed (re-authenticated afterwards, with no replay of
         // the full request), must not release or re-activate anyone's sessions.
+        //
+        // A registered UE can be authenticated again after a verified request too. Its
+        // context is then kept as after an unverified one, whose snapshot exists already.
+        let mut kept = self.context_to_keep(amf_ue_ngap_id);
         let session_ies = integrity_protected
             .then(|| registration_update_session_ies(nas))
             .flatten();
@@ -6276,7 +6341,7 @@ impl NgapServer {
         state.amf_ue.racs_supported = req.racs_supported;
         if let Some(id) = req.ue_radio_capability_id.clone() {
             if state.amf_ue.ue_radio_capability_id.as_ref() != Some(&id) {
-                if let Some(rollback) = state.reauth_rollback.as_mut() {
+                if let Some(rollback) = state.reauth_rollback.as_mut().or(kept.as_mut()) {
                     rollback.requested_capability_id = Some(id.clone());
                 }
             }
@@ -6434,6 +6499,7 @@ impl NgapServer {
                 // Found by probing for it rather than by reading: the #361 branch appeared
                 // correct and simply never fired. Verified at `89cb764` before this change, so
                 // it is pre-existing and not introduced here.
+                state.reauth_rollback = state.reauth_rollback.or(kept);
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 self.start_authentication(association_id, amf_ue_ngap_id, ran_ue_ngap_id, None)
                     .await?;
@@ -6517,6 +6583,11 @@ impl NgapServer {
                     && state.registered
                     && state.amf_ue.security_context_available
                     && req.guti.as_ref() == Some(&state.amf_ue.current_guti);
+                state.reauth_rollback = if accept_under_current_context {
+                    None
+                } else {
+                    state.reauth_rollback.or(kept)
+                };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
                     log::info!(
@@ -7533,9 +7604,14 @@ impl NgapServer {
             return Ok(());
         }
         crate::metrics::observe_authentication_success();
-        // §4.4.4.3: the re-authentication succeeded, so the context it kept to restore
-        // on failure is no longer the one to keep.
-        state.reauth_rollback = None;
+        // The UE is genuine. Its initial registration ends the 5GMM context it had here
+        // (TS 24.501 §5.5.1.2.8 f)), so there is none to put back. After any other request
+        // the old context stays valid until the SECURITY MODE COMPLETE (§5.4.2.5).
+        if state.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL {
+            state.reauth_rollback = None;
+        } else if let Some(rollback) = state.reauth_rollback.as_mut() {
+            rollback.authenticated(&state.amf_ue);
+        }
 
         // #361: 5G-AKA has succeeded, so an emergency registration held for this UE is an
         // AUTHENTICATED one -- promoted here rather than guessed at the Registration Request,
@@ -8022,6 +8098,8 @@ impl NgapServer {
         // (TS 24.501 §4.4.4.3).
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
+            // The UE took the new 5G NAS security context into use, so the old one is gone.
+            s.reauth_rollback = None;
         });
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
@@ -12434,16 +12512,24 @@ impl NgapServer {
     /// re-authentication: nothing clears it. A second failing request while the first
     /// re-authentication runs keeps the snapshot from before the first.
     fn keep_context_for_reauthentication(&mut self, amf_ue_ngap_id: u64) {
-        let had_emergency_context = self.emergency.emergency_context(amf_ue_ngap_id).is_some();
-        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-            if s.registered && s.reauth_rollback.is_none() {
-                s.reauth_rollback = Some(Box::new(ReauthRollback {
-                    context: s.clone(),
-                    had_emergency_context,
-                    requested_capability_id: None,
-                }));
-            }
-        });
+        if let Some(kept) = self.context_to_keep(amf_ue_ngap_id) {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.reauth_rollback = Some(kept));
+        }
+    }
+
+    /// The snapshot of a registered context that has none yet.
+    fn context_to_keep(&self, amf_ue_ngap_id: u64) -> Option<Box<ReauthRollback>> {
+        let context = self
+            .ue_auth_state
+            .get(amf_ue_ngap_id)
+            .filter(|s| s.registered && s.reauth_rollback.is_none())?;
+        Some(Box::new(ReauthRollback {
+            context,
+            had_emergency_context: self.emergency.emergency_context(amf_ue_ngap_id).is_some(),
+            requested_capability_id: None,
+            authenticated: false,
+        }))
     }
 
     /// Put the snapshot back when nothing is left running that would take it
@@ -12614,6 +12700,7 @@ impl NgapServer {
             context,
             had_emergency_context,
             requested_capability_id,
+            authenticated,
         } = *rollback;
         if !had_emergency_context {
             self.emergency.release_emergency(amf_ue_ngap_id);
@@ -12621,14 +12708,24 @@ impl NgapServer {
         let started = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
-                put_back_reauthentication(s, context, requested_capability_id)
+                put_back_reauthentication(s, context, requested_capability_id, authenticated)
             })
             .flatten();
         if let Some(pending) = started {
             spawn_registration_status_update(pending, false);
         }
+        // A page the request answered will not be delivered, so its requester is told now.
+        loop {
+            let page = {
+                let ctx = crate::context::amf_self();
+                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+                guard.paging_take_answered(amf_ue_ngap_id)
+            };
+            let Some(page) = page else { break };
+            self.paging_ended(&page, "FAILURE_CAUSE_UNSPECIFIED");
+        }
         log::info!(
-            "UE {amf_ue_ngap_id}: the re-authentication after an integrity check failure did \
+            "UE {amf_ue_ngap_id}: its re-authentication did \
              not succeed; its 5GMM context and 5G NAS security context are kept unchanged \
              (TS 24.501 §4.4.4.3)"
         );

@@ -675,8 +675,20 @@ async fn a_security_mode_reject_ends_only_the_claimant() {
     let mut rig = Rig::new().await;
     let mut owner = rig.owner(10).await;
     let (id, ran) = rig.claim(&owner).await;
-    rig.uplink(id, ran, &plain(message_type::SECURITY_MODE_REJECT, &[24]))
-        .await;
+    let reject = plain(message_type::SECURITY_MODE_REJECT, &[24]);
+    // It answers nothing during the authentication.
+    rig.uplink(id, ran, &reject).await;
+    assert_eq!(rig.sent(), vec![]);
+    assert!(rig.server.ue_auth_state.contains(id));
+    rig.assert_untouched(&mut owner).await;
+
+    rig.server.ue_auth_state.with_mut(id, |s| {
+        s.retx.as_mut().expect("T3560 runs").nas = RetxNas::Protected {
+            plain: vec![0x7E, 0x00, message_type::SECURITY_MODE_COMMAND],
+            sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+        };
+    });
+    rig.uplink(id, ran, &reject).await;
     rig.assert_claimant_gone(id, true);
     rig.assert_untouched(&mut owner).await;
     rig.finish(&owner, &[]);

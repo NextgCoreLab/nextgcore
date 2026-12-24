@@ -6318,6 +6318,18 @@ async fn abort_with_sessions(
             server.process_nas_timers().await.expect("timers");
         }
         Abort::SecurityModeReject => {
+            server.ue_auth_state.with_mut(ue, |s| {
+                s.retx = Some(NasRetx {
+                    timer: NasProcTimer::T3560,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    retries: 0,
+                    ngap_pdu: vec![0x00],
+                    nas: RetxNas::Protected {
+                        plain: vec![0x7E, 0x00, message_type::SECURITY_MODE_COMMAND],
+                        sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+                    },
+                });
+            });
             let reject = ue_protect(&[0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 0x18], 0);
             server
                 .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &reject))
