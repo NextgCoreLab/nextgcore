@@ -82,6 +82,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   reached the LMF. Those names were never in a tagged release (amfd started calling the LMF with
   #74, after 0.1.0). They are no longer read: amfd logs a WARN naming them, and the LMF uses its
   defaults. A GMLC that sent them must use the TS 29.518 names.
+- **tsctsf reports a QoS/TSC session only to the consumer that created it.** A subscription on
+  `/ntsctsf-qos-tsctsf/v1/subscriptions` without a `transactionRefId` covers the sessions of the
+  consumer that subscribed. One that names a transaction is checked as a read of it is: 404 when it
+  does not exist, 403 when another consumer created it. The owner is compared again when a
+  notification is sent. Create the session before subscribing to it by `transactionRefId`. Under the
+  `dev` profile, sessions created with no verified identity are notified as before.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
