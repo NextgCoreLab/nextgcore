@@ -219,7 +219,8 @@ pub fn auts_sqn(
 /// A stored SEQ that is ahead of the USIM's is kept: the USIM accepts it, and an old
 /// AUTS sent again must not take the stored SQN back to values already used. Otherwise,
 /// or when the stored SEQ is so far ahead that the USIM would refuse it, generation
-/// goes on right after SQN_MS.
+/// goes on with the SEQ after SEQ_MS and the same IND: a USIM may compare SEQ alone,
+/// so a larger IND is not enough.
 pub fn sqn_after_resync(stored: [u8; 6], sqn_ms: [u8; 6]) -> [u8; 6] {
     let value = |sqn: [u8; 6]| sqn.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
     // SQN = SEQ || IND, IND the 5 low bits (`app::advance_sqn_ind`).
@@ -227,10 +228,7 @@ pub fn sqn_after_resync(stored: [u8; 6], sqn_ms: [u8; 6]) -> [u8; 6] {
     if seq > seq_ms && seq - seq_ms <= MAX_SEQ_LEAD {
         return stored;
     }
-    let next = (value(sqn_ms) + 1) & 0xFFFF_FFFF_FFFF;
-    let mut out = [0u8; 6];
-    out.copy_from_slice(&next.to_be_bytes()[2..]);
-    out
+    crate::app::advance_sqn_ind(sqn_ms)
 }
 
 #[cfg(test)]
@@ -290,37 +288,53 @@ mod tests {
         );
     }
 
-    /// #2781: the stored SQN is never taken back by an AUTS it is already ahead of.
+    /// #2781: the next vector has a SEQ the USIM accepts, and the stored SQN is never
+    /// taken back by an AUTS it is already ahead of.
     #[test]
     fn an_auts_does_not_take_the_stored_sqn_back_2781() {
-        // The USIM is ahead: go on after its value.
-        assert_eq!(
-            sqn_after_resync(arr("000000000021"), arr("000000001000")),
-            arr("000000001001")
-        );
-        // The stored value is ahead (an AUTS sent again): keep it.
-        assert_eq!(
-            sqn_after_resync(arr("000000001021"), arr("000000000040")),
-            arr("000000001021")
-        );
-        // The same SEQ was already used by the USIM: go on after it.
-        assert_eq!(
-            sqn_after_resync(arr("000000001001"), arr("000000001000")),
-            arr("000000001001")
-        );
-        assert_eq!(
-            sqn_after_resync(arr("000000001000"), arr("000000001000")),
-            arr("000000001001")
-        );
-        // A lead of 2^28 is accepted by the USIM, one more is not.
-        assert_eq!(
-            sqn_after_resync(arr("000200000000"), arr("000000000000")),
-            arr("000200000000")
-        );
-        assert_eq!(
-            sqn_after_resync(arr("000200000020"), arr("000000000000")),
-            arr("000000000001")
-        );
+        let seq = |sqn: [u8; 6]| sqn.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)) >> 5;
+        for (stored, sqn_ms, next, why) in [
+            (
+                "000000000021",
+                "000000001003",
+                "000000001023",
+                "the USIM is ahead",
+            ),
+            (
+                "000000001021",
+                "000000000040",
+                "000000001021",
+                "an AUTS sent again",
+            ),
+            (
+                "000000001001",
+                "000000001000",
+                "000000001020",
+                "the same SEQ, larger IND",
+            ),
+            (
+                "000000001000",
+                "000000001000",
+                "000000001020",
+                "the same SQN",
+            ),
+            (
+                "000200000000",
+                "000000000000",
+                "000200000000",
+                "a lead of 2^28",
+            ),
+            (
+                "000200000020",
+                "000000000000",
+                "000000000020",
+                "a lead the USIM refuses",
+            ),
+        ] {
+            let got = sqn_after_resync(arr(stored), arr(sqn_ms));
+            assert_eq!(got, arr(next), "{why}");
+            assert!(seq(got) > seq(arr(sqn_ms)), "{why}");
+        }
     }
 
     /// The one behaviour that must not change: no `algorithmId` means MILENAGE, which is

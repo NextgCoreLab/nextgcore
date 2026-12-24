@@ -4894,7 +4894,8 @@ mod tests {
         let stored = |sqn: &str| (200, Some(sqn.to_string()));
         let usim = [0, 0, 0, 0, 0x02, 0x00];
 
-        // The stored value after a vector is one SEQ on (+0x20) from the one it used.
+        // The vector uses the SEQ after the USIM's (0x220), and the stored value is one
+        // SEQ on from that.
         let milenage = resync(SUPI_AKA, false, usim, false).await;
         let tuak = resync(SUPI_TUAK, true, usim, false).await;
         let tuak_forged = resync(SUPI_TUAK, true, usim, true).await;
@@ -4906,8 +4907,8 @@ mod tests {
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
 
-        assert_eq!(milenage, stored("000000000221"));
-        assert_eq!(tuak, stored("000000000221"));
+        assert_eq!(milenage, stored("000000000240"));
+        assert_eq!(tuak, stored("000000000240"));
         assert_eq!(tuak_forged, (403, None));
         assert_eq!(tuak_with_milenage, (403, None));
         assert_eq!(no_topc, (500, None));
@@ -4917,7 +4918,7 @@ mod tests {
             stored("000000001020"),
             "the stored SQN is not taken back"
         );
-        assert_eq!(too_far, stored("000000000221"), "the USIM would refuse it");
+        assert_eq!(too_far, stored("000000000240"), "the USIM would refuse it");
     }
 
     /// Full HTTP-level UDM auth flow: strict rejections, null-scheme + Profile

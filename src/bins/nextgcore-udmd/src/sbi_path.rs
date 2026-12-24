@@ -256,6 +256,26 @@ fn instance_from_profile(profile: &serde_json::Value, nf_type: NfType) -> Option
     Some(instance)
 }
 
+/// Why an NRF search has no result.
+#[derive(Debug)]
+enum SearchError {
+    /// The NRF answered this request with a 4xx: it works, so it is not backed off.
+    Refused(u16),
+    /// No usable answer: transport failure, timeout, another status or a bad body.
+    Failed(String),
+    /// Nothing was sent: no NRF is configured, or it is backed off.
+    NotAsked(String),
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(status) => write!(f, "the NRF answered {status}"),
+            Self::Failed(why) | Self::NotAsked(why) => f.write_str(why),
+        }
+    }
+}
+
 /// One NFDiscover request (TS 29.510 §5.3.2.2): the instances of `target_nf_type`,
 /// only `nf_instance_id` when given, and how long the answer may be cached (#235).
 async fn nrf_search(
@@ -263,7 +283,7 @@ async fn nrf_search(
     nrf_port: u16,
     target_nf_type: NfType,
     nf_instance_id: Option<&str>,
-) -> Result<(Vec<NfInstance>, Duration), String> {
+) -> Result<(Vec<NfInstance>, Duration), SearchError> {
     let client = global_context().get_client(nrf_host, nrf_port).await;
     let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances")
         .with_param("target-nf-type", target_nf_type.to_str())
@@ -274,16 +294,22 @@ async fn nrf_search(
     let response = client
         .send_request(request)
         .await
-        .map_err(|e| format!("NRF discovery request failed: {e}"))?;
+        .map_err(|e| SearchError::Failed(format!("NRF discovery request failed: {e}")))?;
+    if (400..500).contains(&response.status) {
+        return Err(SearchError::Refused(response.status));
+    }
     if !response.is_success() {
-        return Err(format!("NRF discovery returned {}", response.status));
+        return Err(SearchError::Failed(format!(
+            "NRF discovery returned {}",
+            response.status
+        )));
     }
     let result: serde_json::Value = response
         .http
         .content
         .as_deref()
         .and_then(|b| serde_json::from_str(b).ok())
-        .ok_or("NRF discovery response is not JSON")?;
+        .ok_or_else(|| SearchError::Failed("NRF discovery response is not JSON".to_string()))?;
     let validity = nextgcore_sbi::context::search_result_validity(&result);
     let instances = result["nfInstances"]
         .as_array()
@@ -313,6 +339,17 @@ pub async fn udm_nrf_discover(
     nrf_port: u16,
     target_nf_type: NfType,
 ) -> Result<Vec<NfInstance>, String> {
+    discover_type(nrf_host, nrf_port, target_nf_type)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`udm_nrf_discover`], with the kind of failure.
+async fn discover_type(
+    nrf_host: &str,
+    nrf_port: u16,
+    target_nf_type: NfType,
+) -> Result<Vec<NfInstance>, SearchError> {
     let (instances, validity) = nrf_search(nrf_host, nrf_port, target_nf_type, None).await?;
     global_context()
         .replace_nf_instances(target_nf_type, instances.clone(), validity)
@@ -326,14 +363,22 @@ pub async fn udm_nrf_discover(
 }
 
 /// The instance `nf_instance_id` as the NRF has it, cached for later requests.
-/// `Ok(None)` when the NRF answered and has no such instance.
+/// `Ok(None)` when the NRF answered and has no such instance, or refused the request, as it
+/// does for an ID that is not a UUID.
 async fn find_instance_at_nrf(
     target_nf_type: NfType,
     nf_instance_id: &str,
-) -> Result<Option<NfInstance>, String> {
-    let (host, port) = nrf_endpoint().await?;
-    let (instances, validity) =
-        nrf_search(&host, port, target_nf_type, Some(nf_instance_id)).await?;
+) -> Result<Option<NfInstance>, SearchError> {
+    let (host, port) = nrf_endpoint().await.map_err(SearchError::NotAsked)?;
+    let found = nrf_search(&host, port, target_nf_type, Some(nf_instance_id)).await;
+    if let Err(SearchError::Refused(status)) = &found {
+        log::warn!(
+            "the NRF answered {status} to the lookup of one {} by its instance ID",
+            target_nf_type.to_str()
+        );
+        return Ok(None);
+    }
+    let (instances, validity) = found?;
     let Some(instance) = instances.into_iter().find(|i| i.id == nf_instance_id) else {
         return Ok(None);
     };
@@ -351,7 +396,8 @@ pub async fn udm_nrf_discover_instance(
     nf_instance_id: &str,
 ) -> Result<(), String> {
     find_instance_at_nrf(target_nf_type, nf_instance_id)
-        .await?
+        .await
+        .map_err(|e| e.to_string())?
         .map(|_| ())
         .ok_or_else(|| format!("NRF knows no instance {nf_instance_id}"))
 }
@@ -359,7 +405,7 @@ pub async fn udm_nrf_discover_instance(
 /// The longest a request to a UDR or an AUSF waits for the NRF to name its target.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long the NRF is not asked again after it failed, or had no instance of a type.
+/// How long the NRF is not asked again after it failed, or for a type it has no instance of.
 /// Without it every UDR request would wait for an NRF that is down before it uses
 /// `UDR_SBI_ADDR`.
 const DISCOVERY_BACK_OFF: Duration = Duration::from_secs(10);
@@ -388,19 +434,26 @@ fn back_off_discovery(key: String) {
 }
 
 /// Run `search` against the NRF within [`DISCOVERY_TIMEOUT`], and not at all while the
-/// NRF is backed off after a failure.
+/// NRF is backed off. A failure backs it off, and is logged here, once per back-off; an
+/// answer, a 4xx too, does not.
 async fn bounded_search<T>(
-    search: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    let (host, port) = nrf_endpoint().await?;
+    search: impl std::future::Future<Output = Result<T, SearchError>>,
+) -> Result<T, SearchError> {
+    let (host, port) = nrf_endpoint().await.map_err(SearchError::NotAsked)?;
     let nrf = format!("{host}:{port}");
     if discovery_backed_off(&nrf) {
-        return Err("the NRF failed a moment ago and is not asked again yet".to_string());
+        return Err(SearchError::NotAsked(
+            "the NRF failed a moment ago and is not asked again yet".to_string(),
+        ));
     }
     let found = tokio::time::timeout(DISCOVERY_TIMEOUT, search)
         .await
-        .unwrap_or_else(|_| Err("NRF discovery timed out".to_string()));
-    if found.is_err() {
+        .unwrap_or_else(|_| Err(SearchError::Failed("NRF discovery timed out".to_string())));
+    if let Err(SearchError::Failed(why)) = &found {
+        log::warn!(
+            "{why}; the NRF is not asked again for {} s",
+            DISCOVERY_BACK_OFF.as_secs()
+        );
         back_off_discovery(nrf);
     }
     found
@@ -434,7 +487,7 @@ async fn known_or_discovered(
     if discovery_backed_off(&key) {
         return Vec::new();
     }
-    match bounded_search(udm_nrf_discover(&host, port, nf_type)).await {
+    match bounded_search(discover_type(&host, port, nf_type)).await {
         Ok(mut found) => {
             found.retain(|i| usable(i));
             if found.is_empty() {
@@ -442,10 +495,16 @@ async fn known_or_discovered(
             }
             found
         }
-        Err(e) => {
-            log::warn!("{} discovery failed: {e}", nf_type.to_str());
+        Err(SearchError::Refused(status)) => {
+            log::warn!(
+                "the NRF answered {status} to {} discovery",
+                nf_type.to_str()
+            );
+            back_off_discovery(key);
             Vec::new()
         }
+        // `bounded_search` logged a failure.
+        Err(_) => Vec::new(),
     }
 }
 
@@ -463,8 +522,8 @@ pub(crate) fn register_rediscovery_hook() {
             let Ok((host, port)) = nrf_endpoint().await else {
                 return;
             };
-            if let Err(e) = bounded_search(udm_nrf_discover(&host, port, nf_type)).await {
-                log::warn!("Re-discovery of the {} failed: {e}", nf_type.to_str());
+            if let Err(e) = bounded_search(discover_type(&host, port, nf_type)).await {
+                log::debug!("Re-discovery of the {} failed: {e}", nf_type.to_str());
             }
         })
     }));
@@ -605,7 +664,8 @@ async fn resolve_udr() -> Result<(Option<String>, String, u16), String> {
         .ok_or_else(|| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())
 }
 
-/// Send a Nudr_DataRepository request to the UDR that [`resolve_udr`] selects.
+/// Send a Nudr_DataRepository request to the UDR: a discovered one, else `UDR_SBI_ADDR`
+/// (#2773).
 pub async fn udm_sbi_discover_and_send_nudr_dr(
     udm_ue_id: u64,
     stream_id: u64,
@@ -1527,6 +1587,11 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 let param = |n: &str| req.http.params.get(n).cloned();
                 let (nf_type, id) = (param("target-nf-type"), param("target-nf-instance-id"));
+                let refused = match id.as_deref() {
+                    Some("not-a-uuid") => Some(400),
+                    Some("nrf-fails") => Some(500),
+                    _ => None,
+                };
                 let found: Vec<_> = peers
                     .iter()
                     .filter(|p| nf_type.as_deref() == Some(p.1))
@@ -1546,6 +1611,9 @@ mod tests {
                     })
                     .collect();
                 async move {
+                    if let Some(status) = refused {
+                        return SbiResponse::with_status(status);
+                    }
                     SbiResponse::ok()
                         .with_json_body(
                             &serde_json::json!({"validityPeriod": 3600, "nfInstances": found}),
@@ -1635,6 +1703,53 @@ mod tests {
         assert_eq!(sor, [Some(202), Some(201), None, None]);
         assert_eq!(upu.map(|r| r.status), Ok(202));
         assert!(unrecorded.is_err());
+    }
+
+    /// #2773: a 4xx to the lookup of one AUSF is an answer: `AUSF_SBI_ADDR` is not used, and
+    /// the NRF is still asked for a UDR. A 5xx is a failure: the variable is used, and the
+    /// NRF is left alone for a while.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_refused_ausf_lookup_does_not_back_the_nrf_off_2773() {
+        let _udr_env = UDR_ENV_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        forget_udrs_and_ausfs().await;
+        let (_udr, udr_port) = answering_peer(201).await;
+        let (_ausf, ausf_port) = answering_peer(202).await;
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::set_var("AUSF_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("AUSF_SBI_PORT", ausf_port.to_string());
+        let (_nrf, asked) = discovery_nrf(vec![("udr-2773-r", "UDR", "nudr-dr", udr_port)]).await;
+        let sor = |id: &'static str| async move {
+            udm_ausf_send_sor_protect("imsi-001010000002773", Some(id), &serde_json::json!({}))
+                .await
+                .ok()
+                .map(|r| r.status)
+        };
+        let udr = || async {
+            udm_sbi_discover_and_send_nudr_dr(1, 1, SbiRequest::get("/nudr-dr/v2/ping"))
+                .await
+                .ok()
+                .map(|r| r.status)
+        };
+
+        let refused = (sor("not-a-uuid").await, udr().await);
+        let asked_then = asked.load(Ordering::SeqCst);
+        forget_udrs_and_ausfs().await;
+        let failed = (sor("nrf-fails").await, udr().await);
+        let asked_after = asked.load(Ordering::SeqCst) - asked_then;
+        std::env::remove_var("AUSF_SBI_ADDR");
+        std::env::remove_var("AUSF_SBI_PORT");
+        leave_no_nrf().await;
+        forget_udrs_and_ausfs().await;
+
+        assert_eq!(refused, (None, Some(201)));
+        assert_eq!(asked_then, 2, "the AUSF lookup and the UDR discovery");
+        assert_eq!(failed, (Some(202), None));
+        assert_eq!(asked_after, 1, "nothing is asked during the back-off");
     }
 
     /// #2773: the UDR is found at the NRF, before `UDR_SBI_ADDR`, and asked for once. A
