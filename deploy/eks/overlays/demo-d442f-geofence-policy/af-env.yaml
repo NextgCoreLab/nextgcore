@@ -1,0 +1,12 @@
+# The AF's D442F setting (nextgsim#798), read into the AF Job's environment when
+# scenario.sh unsuspends it (patches/af-d442f.yaml). A ConfigMap because a Job's
+# pod template cannot change, even while suspended.
+#   geofence  empty (as deployed): the AF is D442A's and asks for no policy.
+#             "on": it gets its --geofence-* flags. scenario.sh writes "on" for
+#             every arm but off and policy-off.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d442f-af-env
+data:
+  geofence: ""

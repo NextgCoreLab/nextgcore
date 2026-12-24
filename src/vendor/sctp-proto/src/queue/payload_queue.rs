@@ -19,13 +19,9 @@ impl PayloadQueue {
     }
 
     pub(crate) fn update_sorted_keys(&mut self) {
-        self.sorted.sort_by(|a, b| {
-            if sna32lt(*a, *b) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        });
+        if let Some(&first) = self.sorted.first() {
+            self.sorted.sort_by_key(|tsn| sna32key(first, *tsn));
+        }
     }
 
     pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
@@ -74,6 +70,20 @@ impl PayloadQueue {
         None
     }
 
+    /// Drops every chunk up to and including `tsn`. nextgcore patch.
+    pub(crate) fn pop_through(&mut self, tsn: u32) {
+        let n = self
+            .sorted
+            .iter()
+            .take_while(|t| sna32lte(**t, tsn))
+            .count();
+        for t in self.sorted.drain(..n) {
+            if let Some(c) = self.chunk_map.remove(&t) {
+                self.n_bytes -= c.user_data.len();
+            }
+        }
+    }
+
     /// get returns reference to chunkPayloadData with the given TSN value.
     pub(crate) fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
         self.chunk_map.get(&tsn)
@@ -95,17 +105,15 @@ impl PayloadQueue {
         let mut b = GapAckBlock::default();
         let mut gap_ack_blocks = vec![];
         for (i, tsn) in self.sorted.iter().enumerate() {
-            let diff = if *tsn >= cumulative_tsn {
-                (*tsn - cumulative_tsn) as u16
-            } else {
-                0
-            };
+            // The chunks in the queue are all after `cumulative_tsn`, also when the TSN
+            // wraps around between them. nextgcore patch.
+            let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
 
             if i == 0 {
                 b.start = diff;
                 b.end = b.start;
-            } else if b.end + 1 == diff {
-                b.end += 1;
+            } else if b.end.checked_add(1) == Some(diff) {
+                b.end = diff;
             } else {
                 gap_ack_blocks.push(b);
 

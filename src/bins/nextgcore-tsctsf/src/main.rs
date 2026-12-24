@@ -1343,8 +1343,8 @@ async fn handle_qos_tsc_update(transaction_id: &str, request: &SbiRequest) -> Sb
             Some("TRANSACTION_NOT_FOUND"),
         );
     };
-    // Notify (§5.2.27.3): the authorised QoS changed, so tell every subscriber
-    // scoped to this transaction.
+    // Notify (§5.2.27.3): the authorised QoS changed, so tell the subscribers
+    // this session is reported to.
     notify_qos_tsc_subscribers(transaction_id, &updated).await;
     log::info!("QoS/TSC assistance session updated: transaction={transaction_id}");
     SbiResponse::with_status(200)
@@ -1450,7 +1450,9 @@ async fn report_capability_change() {
     }
 }
 
-/// POST /ntsctsf-qos-tsctsf/v1/subscriptions — Subscribe (§5.2.27.3).
+/// POST /ntsctsf-qos-tsctsf/v1/subscriptions — Subscribe (§5.2.27.3). One that
+/// names a transaction is answered as a read of it is when the caller may not
+/// read it (404, 403), and nothing is stored.
 async fn handle_qos_tsc_subscribe(request: &SbiRequest) -> SbiResponse {
     // #1865: bound to the verified identity of its creator, checked before the
     // body is read or anything is stored.
@@ -1465,6 +1467,11 @@ async fn handle_qos_tsc_subscribe(request: &SbiRequest) -> SbiResponse {
     sub.owner = owner;
     if let Err(err) = sub.validate() {
         return send_bad_request(&err.detail(), Some(err.cause()));
+    }
+    if let Some(transaction_id) = sub.transaction_ref_id.as_deref() {
+        if let Err(refused) = owned_qos_tsc(transaction_id, request, "Subscribe") {
+            return *refused;
+        }
     }
 
     let ctx = tsctsf_self();
@@ -1654,20 +1661,42 @@ async fn notify_asti_update(cfg: &context::AstiConfig) {
     post_notification(target, "ASTI UpdateNotify", &notification).await;
 }
 
-/// QoSandTSCAssistance Notify (§5.2.27.3): tell every subscriber scoped to this
-/// transaction, plus every unscoped subscriber.
+/// Whether a consumer that subscribed as `subscriber` may be sent a QoS/TSC
+/// session of `owner`: exactly when it could read the session
+/// (`owner_binding::non_owner_refusal_with`, for a caller whose identity was
+/// verified when it subscribed). `required` is `owner_binding::identity_required`:
 ///
-/// An unscoped subscription (no `transactionRefId`) is treated as "all
-/// transactions", because a subscriber that named none asked for everything —
-/// refusing to notify them would make an unfiltered subscription the one shape that
-/// never fires.
+/// - an owned session goes to its owner's subscriptions only, so never to one
+///   made with no verified identity;
+/// - an ownerless session (created with no verified identity) goes to every
+///   subscriber under `dev`, and to none under `production`.
+fn subscriber_may_read(subscriber: Option<&str>, owner: Option<&str>, required: bool) -> bool {
+    match (subscriber, owner) {
+        (Some(subscriber), Some(owner)) => owner_binding::same_nf_instance_id(subscriber, owner),
+        (None, Some(_)) => false,
+        (_, None) => !required,
+    }
+}
+
+/// QoSandTSCAssistance Notify (§5.2.27.3): tell the subscribers scoped to this
+/// transaction, and the unscoped ones (no `transactionRefId`), that may read the
+/// session ([`subscriber_may_read`]).
+///
+/// An unscoped subscription covers the sessions of the consumer that made it, not
+/// those of other consumers: TS 23.502 §5.2.27.3.6 subscribes to events "about the
+/// AF session with requested QoS", and the notification carries the session. The
+/// owner is compared for a scoped subscription too, here as well as at Subscribe.
 async fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::QosTscSession) {
     let ctx = tsctsf_self();
     let subs = match ctx.read() {
         Ok(c) => c.qos_tsc_sub_list(),
         Err(_) => return,
     };
+    let required = owner_binding::identity_required();
     for sub in subs {
+        if !subscriber_may_read(sub.owner.as_deref(), session.owner.as_deref(), required) {
+            continue;
+        }
         let scoped = sub
             .transaction_ref_id
             .as_deref()
@@ -2210,6 +2239,229 @@ mod tests {
             assert_eq!(ctx.caps_sub_count(), 0, "no caps subscription stored");
             assert_eq!(ctx.qos_tsc_sub_count(), 0, "no QoS subscription stored");
         });
+    }
+
+    /// Create a QoS/TSC session as `who` (`None`: no verified identity) and
+    /// return its transaction reference ID.
+    async fn qos_session_of(who: Option<&str>) -> String {
+        let mut request = post(
+            "/ntsctsf-qos-tsctsf/v1/tsc-qos-requests",
+            serde_json::json!({
+                "afId": "af-1",
+                "ueIpv4": "10.45.0.7",
+                "flowDescriptions": ["permit out ip from any to assigned"],
+                "qosReference": "qos-ref-1",
+            }),
+        );
+        request.oauth2_subject = who.map(str::to_string);
+        let created = super::tsctsf_sbi_request_handler(request).await;
+        assert_eq!(created.status, 201, "{:?}", created.http.content);
+        let body: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        body["transactionRefId"].as_str().unwrap().to_string()
+    }
+
+    /// Subscribe as `who`; the correlation ID tells the notifications apart.
+    async fn qos_subscribe(
+        who: Option<&str>,
+        target: &str,
+        correlation: &str,
+        transaction: Option<&str>,
+    ) -> SbiResponse {
+        let mut body = serde_json::json!({
+            "notificationTargetAddr": target,
+            "notificationCorrelationId": correlation,
+            "events": ["QOS_NOT_GUARANTEED"],
+        });
+        if let Some(id) = transaction {
+            body["transactionRefId"] = serde_json::json!(id);
+        }
+        let mut request = post("/ntsctsf-qos-tsctsf/v1/subscriptions", body);
+        request.oauth2_subject = who.map(str::to_string);
+        super::tsctsf_sbi_request_handler(request).await
+    }
+
+    /// Update `transaction` as `who`; the correlation IDs notified, sorted.
+    async fn notified_on_update(
+        who: Option<&str>,
+        transaction: &str,
+        seen: &std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    ) -> Vec<String> {
+        seen.lock().unwrap().clear();
+        let mut request = patch(
+            &format!("/ntsctsf-qos-tsctsf/v1/tsc-qos-requests/{transaction}"),
+            serde_json::json!({ "periodicity": 1000 }),
+        );
+        request.oauth2_subject = who.map(str::to_string);
+        let updated = super::tsctsf_sbi_request_handler(request).await;
+        assert_eq!(updated.status, 200, "{:?}", updated.http.content);
+        let mut got: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, n)| {
+                assert_eq!(n["transactionRefId"], serde_json::json!(transaction));
+                n["notifyCorrelationId"].as_str().unwrap().to_string()
+            })
+            .collect();
+        got.sort();
+        got
+    }
+
+    /// A subscription without a `transactionRefId` covers the sessions of the
+    /// consumer that made it: an update of one consumer's session is notified to
+    /// that consumer only, whichever of the two updates. Through the real router.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn an_unscoped_subscription_covers_its_own_sessions_only() {
+        let _g = lock_globals();
+        reset_context();
+        let (sink, target, seen) = spawn_notification_sink().await;
+        let (a, b) = (Some(OWNER_1865), Some(OTHER_1865));
+        let of_a = qos_session_of(a).await;
+        let of_b = qos_session_of(b).await;
+        // The identity is a UUID: another spelling of it is the same consumer.
+        let upper_a = OWNER_1865.to_uppercase();
+        for (who, name) in [
+            (a, "a"),
+            (Some(upper_a.as_str()), "a-upper"),
+            (b, "b"),
+            (None, "anonymous"),
+        ] {
+            assert_eq!(qos_subscribe(who, &target, name, None).await.status, 201);
+        }
+        assert_eq!(
+            notified_on_update(a, &of_a, &seen).await,
+            ["a", "a-upper"],
+            "A's session"
+        );
+        assert_eq!(notified_on_update(b, &of_b, &seen).await, ["b"], "B's");
+        sink.stop().await.expect("stop");
+    }
+
+    /// A subscription that names a transaction the caller may not read gets the
+    /// answer a read of it gets, and is not stored: 403 for another consumer's,
+    /// 404 for one that does not exist. The owner's is served.
+    #[test]
+    fn a_subscription_to_a_transaction_is_refused_like_a_read_of_it() {
+        let _g = lock_globals();
+        reset_context();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        block_on(async {
+            let target = "http://127.0.0.1:9/notify";
+            let of_a = qos_session_of(Some(OWNER_1865)).await;
+            let get =
+                |id: &str| SbiRequest::get(format!("/ntsctsf-qos-tsctsf/v1/tsc-qos-requests/{id}"));
+            let subscribe = |id: &str| {
+                post(
+                    "/ntsctsf-qos-tsctsf/v1/subscriptions",
+                    serde_json::json!({
+                        "notificationTargetAddr": target,
+                        "transactionRefId": id,
+                        "events": ["QOS_NOT_GUARANTEED"],
+                    }),
+                )
+            };
+            let problem = |r: &SbiResponse| {
+                let body: serde_json::Value =
+                    serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap();
+                (r.status, body["title"].clone(), body["cause"].clone())
+            };
+            for (id, status) in [(of_a.as_str(), 403), ("no-such-transaction", 404)] {
+                let reads = strangers_1865(|| get(id));
+                let subscribes = strangers_1865(|| subscribe(id));
+                for ((who, read), (_, sub)) in reads.into_iter().zip(subscribes) {
+                    // Identity is checked first on a create, so a caller whose
+                    // certificate and token disagree is 403 whatever it names.
+                    if who == "certificate/token mismatch" && status == 404 {
+                        continue;
+                    }
+                    let read = super::tsctsf_sbi_request_handler(read).await;
+                    let sub = super::tsctsf_sbi_request_handler(sub).await;
+                    assert_eq!(read.status, status, "{who} reads {id}");
+                    assert_eq!(problem(&sub), problem(&read), "{who} subscribes to {id}");
+                }
+            }
+            assert_eq!(tsctsf_self().read().unwrap().qos_tsc_sub_count(), 0);
+            let own = qos_subscribe(Some(OWNER_1865), target, "a", Some(&of_a)).await;
+            assert_eq!(own.status, 201, "{:?}", own.http.content);
+        });
+    }
+
+    /// The owner is compared when a notification is sent, not only at Subscribe:
+    /// a stored subscription of B to A's transaction is not notified.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_stored_subscription_to_another_consumers_transaction_is_not_notified() {
+        let _g = lock_globals();
+        reset_context();
+        let (sink, target, seen) = spawn_notification_sink().await;
+        let a = Some(OWNER_1865);
+        let of_a = qos_session_of(a).await;
+        assert_eq!(
+            qos_subscribe(a, &target, "a", Some(&of_a)).await.status,
+            201
+        );
+        // Subscribe would refuse it, so it is put in the store directly.
+        tsctsf_self()
+            .read()
+            .unwrap()
+            .qos_tsc_sub_create(context::QosTscSubscription {
+                notification_target_addr: target.clone(),
+                notification_correlation_id: Some("b".to_string()),
+                transaction_ref_id: Some(of_a.clone()),
+                owner: Some(OTHER_1865.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(notified_on_update(a, &of_a, &seen).await, ["a"]);
+        sink.stop().await.expect("stop");
+    }
+
+    /// An ownerless session under `dev` is readable by anyone, so every
+    /// subscriber is notified of it, as an unauthenticated stack expects.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn an_ownerless_session_is_notified_to_every_subscriber_under_dev() {
+        let _g = lock_globals();
+        reset_context();
+        let (sink, target, seen) = spawn_notification_sink().await;
+        let ownerless = qos_session_of(None).await;
+        for (who, name) in [(None, "anonymous"), (Some(OWNER_1865), "a")] {
+            for transaction in [None, Some(ownerless.as_str())] {
+                let r = qos_subscribe(who, &target, name, transaction).await;
+                assert_eq!(r.status, 201, "{name} {transaction:?}");
+            }
+        }
+        assert_eq!(
+            notified_on_update(None, &ownerless, &seen).await,
+            ["a", "a", "anonymous", "anonymous"]
+        );
+        sink.stop().await.expect("stop");
+    }
+
+    /// The notification rule is the read rule: for every pair of identities and
+    /// both profiles, `subscriber_may_read` says what `owner_binding` says to a
+    /// read by that subscriber.
+    #[test]
+    fn a_session_is_notified_exactly_to_those_who_may_read_it() {
+        let ids = [None, Some(OWNER_1865), Some(OTHER_1865)];
+        for required in [false, true] {
+            for owner in ids {
+                for subscriber in ids {
+                    let mut read = SbiRequest::get("/");
+                    read.oauth2_subject = subscriber.map(str::to_string);
+                    let may_read =
+                        owner_binding::non_owner_refusal_with(owner, &read, required).is_none();
+                    assert_eq!(
+                        subscriber_may_read(subscriber, owner, required),
+                        may_read,
+                        "required={required} owner={owner:?} subscriber={subscriber:?}"
+                    );
+                }
+            }
+        }
+        assert!(!subscriber_may_read(None, None, true), "production: nobody");
     }
 
     /// Reset the process-global context. Callers must hold [`lock_globals`].

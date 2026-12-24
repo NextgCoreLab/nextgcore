@@ -1,0 +1,17 @@
+Revert arm 798-no-restore-on-delete (nextgsim#798): pcfd forgets the geofence app session
+but keeps its cap, so the drone stays slow after it left the no-fly area.
+  DEMO_VARIANT=revert-restore DEMO_MODE=restrict scenario.sh, on a pcf image built with
+  this patch; the scorer's `restore` check must fail (--expect-fail restore).
+diff --git a/src/bins/nextgcore-pcfd/src/geofence_policy.rs b/src/bins/nextgcore-pcfd/src/geofence_policy.rs
+--- a/src/bins/nextgcore-pcfd/src/geofence_policy.rs
++++ b/src/bins/nextgcore-pcfd/src/geofence_policy.rs
+@@ -309,7 +309,8 @@ pub fn on_app_deleted(app: &PcfApp) {
+     let Some(sess) = session(app.sess_id) else {
+         return;
+     };
+-    let settled = settle(&a, &sess);
++    // 798-no-restore-on-delete revert: the cap outlives its last app session.
++    let settled = Settled::StillCapped;
+     let action = match settled {
+         _ if !a.restrict => OBSERVE,
+         Settled::Lifted => "restore",

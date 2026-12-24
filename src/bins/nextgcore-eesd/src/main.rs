@@ -419,6 +419,15 @@ async fn main() -> Result<()> {
     // compiled with, so an unknown key or mode, or a demo whose cargo feature is
     // not built, fails start-up. With no demo active nothing below changes.
     let config_root = config_root(&args.config)?;
+    // The EESs contexts are relocated with (TS 29.558 §5.10); a bad entry fails
+    // start-up rather than silently leaving a peer out.
+    let peers = relocation::peers_from_root(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
+    log::info!(
+        "EEC context relocation: {} peer EES(s) in ees.{}",
+        peers.len(),
+        relocation::PEER_EES_KEY
+    );
+    relocation::set_peers(peers);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -923,6 +932,10 @@ async fn ees_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
                 auth::authorize_aud(&mut request, auth::SCOPE_EECCONTEXTRELOC, &audiences)
             {
                 return resp;
+            }
+            // TS 29.558 §5.10.2.2.2/§5.10.2.3.2 step 1: only a peer EES.
+            if let Some(refused) = relocation::refuse_non_peer(&request) {
+                return refused;
             }
             match method {
                 "POST" => handle_eec_context_push(&request).await,
@@ -1915,6 +1928,7 @@ async fn retrieve_relocated_eec_context(reg: &EecRegistration) {
     let outcome = relocation::pull_eec_context(relocation::PullRequest {
         src_ees_id: src_ees_id.to_string(),
         eec_cntx_id: eec_cntx_id.to_string(),
+        eec_id: reg.eec_id.clone(),
         self_ees_id: relocation::self_ees_id(),
     })
     .await;
@@ -1925,34 +1939,40 @@ async fn retrieve_relocated_eec_context(reg: &EecRegistration) {
             // mandatory), NOT under a freshly minted one: the S-EES and the EEC
             // both know the context by that id, and re-keying it here would make
             // this EES's copy unreachable by the only id anyone can ask for.
-            let stored = ees_self()
-                .read()
-                .ok()
-                .and_then(|c| c.eec_context_push(*ctx));
-            if stored.is_some() {
-                log::info!(
-                    "EEC context relocated from srcEesId={src_ees_id}: cntxId={cntx_id} \
-                     eecId={}",
+            let stored = match ees_self().read() {
+                Ok(c) => c.eec_contexts_push(vec![*ctx]),
+                Err(_) => Err(context::ContextStoreError::Internal),
+            };
+            match stored {
+                Ok(()) => log::info!(
+                    "EEC context relocated from srcEesId={src_ees_id:?}: cntxId={cntx_id:?} \
+                     eecId={:?}",
                     reg.eec_id
-                );
-            } else {
-                log::error!(
-                    "EEC context pulled from srcEesId={src_ees_id} but could not be stored \
-                     (capacity exhausted): cntxId={cntx_id}"
-                );
+                ),
+                Err(e) => log::warn!(
+                    "EEC context {cntx_id:?} pulled from srcEesId={src_ees_id:?} is not stored \
+                     ({e}); registering WITHOUT the relocated context"
+                ),
             }
         }
-        relocation::PullOutcome::NotAddressable => log::warn!(
-            "EEC registration for {} presents eecCntxId={eec_cntx_id} but srcEesId={src_ees_id} \
-             is not addressable; registering WITHOUT the relocated context",
+        // Not an error of the EEC's, and nothing it could repair: `info`.
+        relocation::PullOutcome::UnknownSource => log::info!(
+            "EEC registration for {:?} names srcEesId={src_ees_id:?}, which is not one of \
+             ees.{}; registering WITHOUT the relocated context",
+            reg.eec_id,
+            relocation::PEER_EES_KEY
+        ),
+        relocation::PullOutcome::Mismatch => log::warn!(
+            "source EES {src_ees_id:?} answered with another context than {eec_cntx_id:?} of \
+             {:?}; dropped, registering WITHOUT the relocated context",
             reg.eec_id
         ),
         relocation::PullOutcome::NotFound => log::warn!(
-            "source EES {src_ees_id} holds no EEC context {eec_cntx_id}; registering WITHOUT \
+            "source EES {src_ees_id:?} holds no EEC context {eec_cntx_id:?}; registering WITHOUT \
              the relocated context"
         ),
         relocation::PullOutcome::Failed(detail) => log::warn!(
-            "EEC context pull from {src_ees_id} for {eec_cntx_id} failed ({detail}); \
+            "EEC context pull from {src_ees_id:?} for {eec_cntx_id:?} failed ({detail}); \
              registering WITHOUT the relocated context"
         ),
     }
@@ -3670,22 +3690,43 @@ async fn handle_eec_context_push(request: &SbiRequest) -> SbiResponse {
         None
     };
 
-    let stored = ees_self().read().ok().and_then(|c| {
-        let mut all = vec![push.eec_cntx.clone()];
-        all.extend(extras.iter().cloned());
-        for mut cntx in all {
-            cntx.pushed_tgt_eas = push.tgt_eas.clone();
-            c.eec_context_push(cntx)?;
+    let mut all = vec![push.eec_cntx.clone()];
+    all.extend(extras.iter().cloned());
+    for cntx in &mut all {
+        cntx.pushed_tgt_eas = push.tgt_eas.clone();
+    }
+    let stored = match ees_self().read() {
+        Ok(c) => c.eec_contexts_push(all),
+        Err(_) => Err(context::ContextStoreError::Internal),
+    };
+    match stored {
+        Ok(()) => {}
+        Err(context::ContextStoreError::OtherEec) => {
+            log::warn!(
+                "EEC context push refused: a cntxId in it is held for another EEC (consumer {:?})",
+                request.oauth2_subject
+            );
+            return nextgcore_sbi::server::send_forbidden(
+                "An EEC context with this cntxId belongs to another EEC",
+                Some(cause::MODIFICATION_NOT_ALLOWED),
+            );
         }
-        Some(())
-    });
-    if stored.is_none() {
-        return send_error(
-            507,
-            "Insufficient Storage",
-            "Failed to store EEC context (capacity exhausted)",
-            Some(cause::INSUFFICIENT_RESOURCES),
-        );
+        Err(context::ContextStoreError::Capacity) => {
+            return send_error(
+                507,
+                "Insufficient Storage",
+                "Failed to store EEC context (capacity exhausted)",
+                Some(cause::INSUFFICIENT_RESOURCES),
+            );
+        }
+        Err(context::ContextStoreError::Internal) => {
+            return send_error(
+                500,
+                "Internal Server Error",
+                "Context lock failure",
+                Some("UNSPECIFIED_NF_FAILURE"),
+            );
+        }
     }
 
     match sel_acr_scenarios {
@@ -3860,11 +3901,26 @@ mod tests {
 
     /// #1664 review M1: the `eees-eeccontextreloc` route checks the audience,
     /// which must name this EES as an AF.
+    ///
+    /// The route also admits only a configured peer EES, so this configures the
+    /// test's peers and names the first as the subject. Its callers hold
+    /// `auth::GLOBAL_STATE_TEST_LOCK`, under which the peer list is written.
     fn reloc_bearer(sk: &SigningKey, kid: &str) -> String {
-        bearer_aud(sk, kid, "eees-eeccontextreloc", "AF")
+        relocation::set_peers(relocation::test_peers());
+        bearer_aud_sub(
+            sk,
+            kid,
+            "eees-eeccontextreloc",
+            "AF",
+            relocation::TEST_PEER_NF_ID,
+        )
     }
 
     fn bearer_aud(sk: &SigningKey, kid: &str, scope: &str, aud: &str) -> String {
+        bearer_aud_sub(sk, kid, scope, aud, "eec-1")
+    }
+
+    fn bearer_aud_sub(sk: &SigningKey, kid: &str, scope: &str, aud: &str, sub: &str) -> String {
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3872,7 +3928,7 @@ mod tests {
             + 3600;
         let header = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{kid}"}}"#);
         let claims = serde_json::json!({
-            "iss":"CAPIF","sub":"eec-1","aud":aud,"scope":scope,"exp":exp,"iat":0
+            "iss":"CAPIF","sub":sub,"aud":aud,"scope":scope,"exp":exp,"iat":0
         })
         .to_string();
         let h = URL_SAFE_NO_PAD.encode(header.as_bytes());
@@ -5691,6 +5747,7 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        relocation::set_peers(relocation::test_peers());
 
         let seen = Arc::new(std::sync::RwLock::new(Vec::<relocation::PullRequest>::new()));
         let recorder = seen.clone();
@@ -5748,6 +5805,262 @@ mod tests {
         );
 
         relocation::clear_pull_hook();
+        auth::clear_auth_jwks();
+    }
+
+    /// Take the two locks and set up a pull that answers `ctx`, counting pulls.
+    fn pulls_answering(ctx: services::EECContext) -> Arc<std::sync::atomic::AtomicUsize> {
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = pulls.clone();
+        relocation::set_pull_hook(Arc::new(move |_req: &relocation::PullRequest| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            relocation::PullOutcome::Retrieved(Box::new(ctx.clone()))
+        }));
+        pulls
+    }
+
+    fn eec_context(eec_id: &str, cntx_id: &str, ue_id: &str) -> services::EECContext {
+        services::EECContext {
+            eec_id: eec_id.into(),
+            cntx_id: cntx_id.into(),
+            ue_id: Some(ue_id.into()),
+            ..Default::default()
+        }
+    }
+
+    fn held_context(cntx_id: &str) -> Option<services::EECContext> {
+        ees_self().read().unwrap().eec_context_pull(cntx_id)
+    }
+
+    /// A registration naming a source EES that is not configured asks nobody,
+    /// stores nothing and succeeds; one naming a peer by `ees_id` is served.
+    #[test]
+    fn a_registration_pulls_only_from_a_configured_source_ees() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _hook_guard = relocation::lock_pull_hook();
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let pulls = pulls_answering(eec_context("eec-src", "cntx-src", "msisdn-1"));
+        let count = || pulls.load(std::sync::atomic::Ordering::SeqCst);
+        let register = |src: &str| {
+            post_eec_registration(
+                &sk,
+                &serde_json::json!({
+                    "eecId": "eec-src", "eecCntxId": "cntx-src", "srcEesId": src
+                })
+                .to_string(),
+            )
+            .status
+        };
+
+        // No peer configured, the default.
+        relocation::set_peers(Vec::new());
+        assert_eq!(register("http://s-ees.example.com:8080"), 201);
+        assert_eq!(count(), 0, "no peer is configured");
+
+        relocation::set_peers(relocation::test_peers());
+        for unknown in [
+            "http://elsewhere.example.com:8080",
+            "http://s-ees.example.com:8081",
+            "http://s-ees.example.com:8080@elsewhere.example.com",
+            "https://s-ees.example.com:8080",
+            "ees-unknown",
+        ] {
+            assert_eq!(register(unknown), 201, "{unknown}");
+            assert_eq!(count(), 0, "{unknown} is no peer and must not be asked");
+        }
+        assert!(held_context("cntx-src").is_none());
+
+        assert_eq!(register("s-ees.example.com"), 201);
+        assert_eq!(count(), 1, "a peer named by its ees_id is asked");
+        assert!(held_context("cntx-src").is_some());
+
+        relocation::clear_pull_hook();
+        relocation::set_peers(Vec::new());
+        auth::clear_auth_jwks();
+    }
+
+    /// The source's answer is stored only when it is the context asked for, of the
+    /// registering EEC, and it never replaces another EEC's.
+    #[test]
+    fn a_pulled_context_of_another_id_or_eec_is_dropped() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _hook_guard = relocation::lock_pull_hook();
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        relocation::set_peers(relocation::test_peers());
+        let register = |eec: &str, cntx: &str| {
+            post_eec_registration(
+                &sk,
+                &serde_json::json!({
+                    "eecId": eec, "eecCntxId": cntx, "srcEesId": "s-ees.example.com"
+                })
+                .to_string(),
+            )
+            .status
+        };
+
+        // Another cntxId, then another eecId, than asked for.
+        let pulls = pulls_answering(eec_context("eec-a", "cntx-other", "msisdn-1"));
+        assert_eq!(register("eec-a", "cntx-a"), 201);
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(held_context("cntx-a").is_none() && held_context("cntx-other").is_none());
+        pulls_answering(eec_context("eec-b", "cntx-a", "msisdn-1"));
+        assert_eq!(register("eec-a", "cntx-a"), 201);
+        assert!(held_context("cntx-a").is_none());
+
+        // The id is held for eec-b here: eec-a's context does not replace it.
+        ees_self()
+            .read()
+            .unwrap()
+            .eec_contexts_push(vec![eec_context("eec-b", "cntx-a", "msisdn-b")])
+            .unwrap();
+        pulls_answering(eec_context("eec-a", "cntx-a", "msisdn-a"));
+        assert_eq!(register("eec-a", "cntx-a"), 201);
+        let held = held_context("cntx-a").unwrap();
+        assert_eq!(
+            (held.eec_id.as_str(), held.ue_id.as_deref()),
+            ("eec-b", Some("msisdn-b"))
+        );
+
+        relocation::clear_pull_hook();
+        relocation::set_peers(Vec::new());
+        auth::clear_auth_jwks();
+    }
+
+    /// A push replaces the same EEC's context, not another's, and stores nothing of
+    /// a request it refuses.
+    #[test]
+    fn a_push_never_replaces_another_eecs_context() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let push = |contexts: &[(&str, &str)]| {
+            let of = |(eec, cntx): &(&str, &str)| serde_json::json!({"eecId": eec, "cntxId": cntx});
+            let mut body =
+                serde_json::json!({"eesId": "s-ees.example.com", "eecCntx": of(&contexts[0])});
+            if contexts.len() > 1 {
+                body["eecCntxs"] = contexts[1..].iter().map(of).collect();
+            }
+            block_on(ees_sbi_request_handler(
+                SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
+                    .with_header("Authorization", reloc_bearer(&sk, "k1"))
+                    .with_body(body.to_string(), "application/json"),
+            ))
+            .status
+        };
+        ees_self()
+            .read()
+            .unwrap()
+            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")])
+            .unwrap();
+
+        assert_eq!(push(&[("eec-p", "cntx-p")]), 204);
+        assert!(held_context("cntx-p").unwrap().ue_id.is_none(), "replaced");
+        assert_eq!(push(&[("eec-n", "cntx-n"), ("eec-q", "cntx-p")]), 403);
+        assert_eq!(held_context("cntx-p").unwrap().eec_id, "eec-p");
+        assert!(held_context("cntx-n").is_none(), "all or nothing");
+        assert_eq!(
+            push(&[("eec-n", "cntx-n"), ("eec-q", "cntx-n")]),
+            403,
+            "one id for two EECs in one push"
+        );
+        assert!(held_context("cntx-n").is_none());
+
+        auth::clear_auth_jwks();
+    }
+
+    /// The capacity counts the contexts a push adds, and replacing needs none.
+    #[test]
+    fn a_push_beyond_the_capacity_stores_nothing() {
+        let mut ees = context::EesContext::new();
+        ees.init(2);
+        let of = |cntx: &str| eec_context("eec", cntx, "msisdn-1");
+        assert_eq!(ees.eec_contexts_push(vec![of("c1")]), Ok(()));
+        assert_eq!(
+            ees.eec_contexts_push(vec![of("c2"), of("c3")]),
+            Err(context::ContextStoreError::Capacity)
+        );
+        assert!(ees.eec_context_pull("c2").is_none());
+        assert_eq!(ees.eec_contexts_push(vec![of("c1"), of("c2")]), Ok(()));
+        assert_eq!(ees.eec_contexts_push(vec![of("c2")]), Ok(()));
+    }
+
+    /// TS 29.558 §5.10.2.2.2 and §5.10.2.3.2 step 1: the pull and the push are for
+    /// a configured peer EES, known by its token's subject. A valid token with the
+    /// scope, another subject, is 403, and what the request says of itself does
+    /// not help.
+    #[test]
+    fn the_context_routes_admit_only_a_configured_peer_ees() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        ees_self()
+            .read()
+            .unwrap()
+            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")])
+            .unwrap();
+        let token = |sub: &str| bearer_aud_sub(&sk, "k1", "eees-eeccontextreloc", "AF", sub);
+        let pull = |bearer: String, cntx: &str| {
+            block_on(ees_sbi_request_handler(
+                SbiRequest::get(format!(
+                    "/eees-eeccontextreloc/v1/eec-contexts?ees-id=s-ees.example.com&eec-cntx-id={cntx}"
+                ))
+                .with_header("Authorization", bearer),
+            ))
+        };
+        let push = |bearer: String| {
+            block_on(ees_sbi_request_handler(
+                SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
+                    .with_header("Authorization", bearer)
+                    .with_body(
+                        r#"{"eesId":"s-ees.example.com","eecCntx":{"eecId":"eec-n","cntxId":"cntx-n"}}"#,
+                        "application/json",
+                    ),
+            ))
+            .status
+        };
+        let peer = relocation::TEST_PEER_NF_ID;
+        let stranger = "6b1d7e3c-0000-4000-8000-00000000dead";
+
+        // No peer configured: nobody, the default.
+        relocation::set_peers(Vec::new());
+        assert_eq!(pull(token(peer), "cntx-p").status, 403);
+        assert_eq!(push(token(peer)), 403);
+
+        relocation::set_peers(relocation::test_peers());
+        let refused = pull(token(stranger), "cntx-p");
+        assert_eq!(refused.status, 403);
+        let body = refused.http.content.unwrap_or_default();
+        assert!(
+            !body.contains("msisdn-p") && !body.contains("eec-p"),
+            "{body}"
+        );
+        assert_eq!(
+            pull(token(stranger), "cntx-none").status,
+            403,
+            "the refusal does not show which contexts exist"
+        );
+        assert_eq!(push(token(stranger)), 403);
+        assert!(held_context("cntx-n").is_none());
+        assert_eq!(pull(token(peer), "cntx-p").status, 200);
+        assert_eq!(pull(token(&peer.to_uppercase()), "cntx-p").status, 200);
+        assert_eq!(push(token(peer)), 204);
+        assert!(held_context("cntx-n").is_some());
+
+        relocation::set_peers(Vec::new());
         auth::clear_auth_jwks();
     }
 
@@ -5973,6 +6286,7 @@ mod tests {
         ees_context_init(512);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        relocation::set_peers(relocation::test_peers());
 
         // A pull hook that must never fire: step 1 refuses before step 2 runs.
         let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5986,7 +6300,7 @@ mod tests {
         let resp = post_eec_registration(
             &sk,
             r#"{"eecId":"eec-105-none.example.com","eecCntxId":"cntx-x",
-                "srcEesId":"http://s-ees.example.com",
+                "srcEesId":"http://s-ees.example.com:8080",
                 "acProfs":[{"acId":"ac-ghost","eass":[{"easId":"nowhere.example.com"}]}]}"#,
         );
         assert_eq!(resp.status, 404);
@@ -10710,10 +11024,10 @@ mod relocation_pull_token_1664_tests {
     use nextgcore_sbi::test_support::oauth2 as stand_in;
 
     /// The S-EES here is eesd's real router on loopback, trusting the stand-in
-    /// NRF's JWKS. An unknown context answers 404 only past the gate, so
-    /// `NotFound` is a pull that passed it; without the token the same pull is
-    /// refused 401. The stand-in NRF signs whatever scope is asked for, so the
-    /// gate's scope check (403 otherwise) is what proves the scope.
+    /// NRF's JWKS, with the T-EES as its peer. An unknown context answers 404 only
+    /// past the gate, so `NotFound` is a pull that passed it.
+    ///
+    /// The same pull over cleartext carries no token and is refused 401.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guards held across .await to serialize process-global state
     async fn the_relocation_pull_passes_the_s_ees_gate_with_an_nrf_token() {
@@ -10728,31 +11042,66 @@ mod relocation_pull_token_1664_tests {
         let sk = nextgcore_sbi::oauth::generate_es256_key();
         let (_nrf, nrf_port) = stand_in::token_nrf(sk.clone()).await;
         auth::set_auth_jwks(stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID));
+        let client = stand_in::oauth2_client_for(nrf_port, nextgcore_sbi::types::NfType::Af);
+
+        let dir = std::env::temp_dir().join(format!("eesd-reloc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let file = |name: &str, pem: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, pem).unwrap();
+            path.display().to_string()
+        };
+        let crt = file("ees.crt", cert.cert.pem());
+        let key = file("ees.key", cert.key_pair.serialize_pem());
+
+        let (listener, tls_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let tls_ees = SbiServer::on_listener(
+            NextgcoreSbiServerConfig::new(tls_addr).with_tls(&key, &crt),
+            listener,
+        );
+        tls_ees
+            .start(ees_sbi_request_handler)
+            .await
+            .expect("S-EES starts");
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
-        let s_ees = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
-        s_ees
+        let clear_ees = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        clear_ees
             .start(ees_sbi_request_handler)
             .await
             .expect("S-EES starts");
 
-        let pull = || {
-            relocation::pull_eec_context(relocation::PullRequest {
-                src_ees_id: format!("http://127.0.0.1:{}", addr.port()),
-                eec_cntx_id: "cntx-unknown-1664".into(),
-                self_ees_id: "t-ees-1664".into(),
-            })
+        // Each EES is the other's peer: the caller, and the EES asked, which is
+        // this process and so has its own AF instance id.
+        let own = auth::eec_context_reloc_audiences()[1].clone();
+        let peer = |ees_id: &str, api_root: String, nf_instance_id: &str| relocation::PeerEes {
+            ees_id: ees_id.into(),
+            api_root,
+            nf_instance_id: nf_instance_id.into(),
         };
+        let s_ees = peer(
+            "s-ees",
+            format!("https://127.0.0.1:{}", tls_addr.port()),
+            &own,
+        );
+        let clear = peer("s-ees", format!("http://127.0.0.1:{}", addr.port()), &own);
+        let t_ees = peer(
+            "t-ees",
+            "https://t-ees.example.com".into(),
+            client.nf_instance_id(),
+        );
+        relocation::set_peers(vec![t_ees]);
         *nrf_af::OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(stand_in::oauth2_client_for(
-            nrf_port,
-            nextgcore_sbi::types::NfType::Af,
-        ));
-        let with_token = pull().await;
+            .unwrap_or_else(|e| e.into_inner()) = Some(client);
+
+        let over_tls = relocation::fetch_for_test(&s_ees, Some(crt)).await;
+        let over_cleartext = relocation::fetch_for_test(&clear, None).await;
+        // The token names the EES asked and no other.
+        let bearer = relocation::bearer_for_test(&s_ees).await;
         *nrf_af::OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        let without_token = pull().await;
         // #1664 review M1: an NRF-signed token with the scope but another NF's
         // audience is refused by the real router.
         let smf_token = stand_in::es256_access_token(
@@ -10769,18 +11118,22 @@ mod relocation_pull_token_1664_tests {
         )
         .await
         .status;
+        let jwks = stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID);
+        let claims = nextgcore_sbi::oauth::authorize_bearer(bearer.as_deref(), &jwks);
+        relocation::set_peers(Vec::new());
         auth::clear_auth_jwks();
+        let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            with_token,
-            relocation::PullOutcome::NotFound,
-            "past the gate"
-        );
+        assert_eq!(over_tls, relocation::PullOutcome::NotFound, "past the gate");
         assert_eq!(wrong_aud, 401, "a token for another NF's audience");
         assert_eq!(
-            without_token,
-            relocation::PullOutcome::Failed("S-EES answered 401".to_string())
+            over_cleartext,
+            relocation::PullOutcome::Failed("S-EES answered 401".to_string()),
+            "no token over cleartext"
         );
+        let claims = claims.expect("the stand-in NRF's token verifies");
+        assert!(nextgcore_sbi::oauth::check_audience(&claims.aud, &own).is_ok());
+        assert!(nextgcore_sbi::oauth::check_audience(&claims.aud, "AF").is_err());
     }
 }
 
