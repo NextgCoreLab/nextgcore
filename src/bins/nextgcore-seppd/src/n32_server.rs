@@ -2009,7 +2009,11 @@ pub async fn initiate_n32c_handshake(
     };
     rsp_data.plmn_id_list =
         authorize_peer_plmns(peer_fqdn, &rsp_data.plmn_id_list).map_err(refused)?;
-    n32c_handler::handle_security_capability_response(&mut node, &rsp_data)?;
+    n32c_handler::handle_security_capability_response(
+        &mut node,
+        &req_data.supported_sec_capability_list,
+        &rsp_data,
+    )?;
 
     match node.negotiated_security_scheme {
         SecurityCapability::Tls => {

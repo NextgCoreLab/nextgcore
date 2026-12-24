@@ -112,6 +112,55 @@ fn seppd_refuses_to_start_with_one_plmn_for_two_peers() {
     }
 }
 
+/// A `--peer-security` that cannot take effect is a start-up error, in every
+/// profile: the peer would be reached with another mechanism, or not at all.
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_security() {
+    let peer = "--peer-plmn=sepp.a.example=001:01";
+    let prins = "--peer-security=sepp.a.example=prins";
+    for (flags, wanted) in [
+        (
+            &[peer, "--prins", "--peer-security=sepp.b.example=prins"][..],
+            "[sepp.b.example]",
+        ),
+        (&[peer, prins], "needs --prins"),
+        (
+            &[peer, "--prins", prins, "--peer-security=SEPP.A.example=tls"],
+            "twice for [sepp.a.example]",
+        ),
+        (
+            &[peer, "--peer-security=sepp.a.example=PRINS"],
+            "want fqdn=tls or fqdn=prins",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                prins,
+                "--peer-sepp=sepp.a.example=http://127.0.0.1:1",
+            ],
+            "needs TLS on N32",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                prins,
+                "--n32-addr=127.0.0.1",
+                "--n32-port=1",
+            ],
+            "needs TLS on N32",
+        ),
+    ] {
+        for profile in ["production", "dev"] {
+            let (ok, stderr) =
+                run(flags, profile).unwrap_or_else(|| panic!("{profile} {flags:?}: started"));
+            assert!(!ok, "{profile} {flags:?}: a non-zero exit");
+            assert!(stderr.contains(wanted), "{profile} {flags:?}: {stderr}");
+        }
+    }
+}
+
 /// A CA for a peer that is not configured, or that cannot be read, is not
 /// skipped: that peer would be verified against the common CA.
 #[test]

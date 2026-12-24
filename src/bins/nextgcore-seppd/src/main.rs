@@ -139,6 +139,14 @@ struct Args {
     #[arg(long = "peer-ca", value_parser = parse_peer_ca)]
     peer_ca: Vec<(String, String)>,
 
+    /// The security mechanism with one peer SEPP, as "fqdn=tls" or "fqdn=prins"
+    /// (repeatable, one per peer). seppd announces only this one to the peer and
+    /// refuses a handshake without it. `prins` needs --prins, and TLS on N32 for
+    /// its keys. Without an entry both SEPPs' announcements decide, TLS before
+    /// PRINS. Not read from the configuration file.
+    #[arg(long = "peer-security", value_parser = parse_peer_security)]
+    peer_security: Vec<(String, context::SecurityCapability)>,
+
     /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
     /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
     /// there are several serving PLMNs. With one serving PLMN it is that one.
@@ -383,6 +391,52 @@ fn parse_peer_ca(spec: &str) -> Result<(String, String), String> {
     }
 }
 
+/// Parse "fqdn=tls" or "fqdn=prins" (`--peer-security`).
+fn parse_peer_security(spec: &str) -> Result<(String, context::SecurityCapability), String> {
+    let want = || format!("--peer-security={spec:?}: want fqdn=tls or fqdn=prins");
+    let (fqdn, security) = spec.split_once('=').ok_or_else(want)?;
+    let security = match security {
+        "tls" => context::SecurityCapability::Tls,
+        "prins" => context::SecurityCapability::Prins,
+        _ => return Err(want()),
+    };
+    if fqdn.trim().is_empty() {
+        return Err(want());
+    }
+    Ok((fqdn.to_string(), security))
+}
+
+/// The keys of PRINS come from the TLS connection of N32-c (TS 33.501
+/// §13.2.4.4.1), so a peer with `--peer-security <fqdn>=prins` needs TLS wherever
+/// N32-c with it can run: a cleartext handshake would always fail.
+fn check_prins_has_tls(args: &Args) -> Result<(), String> {
+    use context::{normalized_sepp_fqdn, SecurityCapability};
+    if args.allow_insecure_no_tls {
+        return Ok(());
+    }
+    for (fqdn, _) in args
+        .peer_security
+        .iter()
+        .filter(|(_, security)| *security == SecurityCapability::Prins)
+    {
+        let cleartext =
+            args.peer_sepp
+                .iter()
+                .filter_map(|p| p.split_once('='))
+                .any(|(name, root)| {
+                    normalized_sepp_fqdn(name) == normalized_sepp_fqdn(fqdn)
+                        && !root.starts_with("https://")
+                });
+        if cleartext || (args.n32_port.is_some() && !args.tls) {
+            return Err(format!(
+                "--peer-security {fqdn}=prins needs TLS on N32, which gives PRINS its keys (TS \
+                 33.501 §13.2.4.4.1): an https --peer-sepp, and --tls for the N32 listener"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The dialled peers (`--peer-sepp`) that have no `--peer-plmn`: a start-up error
 /// under `production`, naming all of them, since each handshake would be refused
 /// (TS 33.501 §5.9.3.2). Under `dev` their own PLMN lists are taken, with a WARN.
@@ -501,6 +555,14 @@ async fn main() -> Result<()> {
             .collect();
         let policy = peer_policy::PeerPolicy::new(&args.peer_plmn, &args.serving_plmn)
             .and_then(|policy| policy.with_cas(&dialled, &args.peer_ca))
+            .and_then(|policy| {
+                let own = context::SecurityCapabilityConfig {
+                    tls: true,
+                    prins: args.prins,
+                };
+                policy.with_security(&args.peer_security, &own)
+            })
+            .and_then(|policy| check_prins_has_tls(&args).map(|()| policy))
             .map_err(|e| anyhow::anyhow!(e))?;
         for (fqdn, path) in &args.peer_ca {
             nextgcore_sbi::tls::load_certs(path)

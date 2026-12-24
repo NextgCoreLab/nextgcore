@@ -803,6 +803,112 @@ async fn a_dialled_peer_is_the_configured_sepp_with_the_configured_plmns() {
     }
 }
 
+/// Both mechanisms on, and `security` as `--peer-security`.
+fn set_peer_security(entries: &[(&str, SecurityCapability)]) {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(fqdn, security)| (fqdn.to_string(), *security))
+        .collect();
+    let ctx = sepp_self();
+    let mut c = ctx.write().unwrap();
+    c.security_capability.tls = true;
+    c.security_capability.prins = true;
+    let own = c.security_capability.clone();
+    c.peer_policy = c.peer_policy.clone().with_security(&entries, &own).unwrap();
+}
+
+/// TS 33.501 §13.5: the responding SEPP selects by its local policy. A peer that
+/// does not offer the configured mechanism is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_responder_selects_the_configured_mechanism() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    use SecurityCapability::{Prins, Tls};
+    for (configured, offer, wanted) in [
+        (Some(Prins), json!(["TLS", "PRINS"]), Some("PRINS")),
+        (Some(Prins), json!(["TLS"]), None),
+        (Some(Prins), json!(["TLS", "NONE"]), None),
+        (Some(Tls), json!(["TLS", "PRINS"]), Some("TLS")),
+        (Some(Tls), json!(["PRINS"]), None),
+        (None, json!(["TLS", "PRINS"]), Some("TLS")),
+        (None, json!(["PRINS"]), Some("PRINS")),
+    ] {
+        let home = Home::start(true).await;
+        let entries: Vec<_> = configured.iter().map(|c| (A, *c)).collect();
+        set_peer_security(&entries);
+        let what = format!("{configured:?} {offer}");
+        let request = json!({ "sender": A, "supportedSecCapabilityList": offer });
+        let path = "/n32c-handshake/v1/exchange-capability";
+        let (status, body) = home.peer(&[A]).post(path, request).await;
+        match wanted {
+            Some(selected) => {
+                assert_eq!(status, 200, "{what}: {body}");
+                assert_eq!(body["selectedSecCapability"], selected, "{what}");
+            }
+            None => {
+                assert_eq!(status, 403, "{what}: {body}");
+                assert_eq!(body["cause"], "NEGOTIATION_NOT_ALLOWED", "{what}");
+                let kept = node(A).map(|n| n.negotiated_security_scheme);
+                assert!(!matches!(kept, Some(Tls | Prins)), "{what}: {kept:?}");
+            }
+        }
+    }
+}
+
+/// The dialling SEPP offers the configured mechanism only, and an answer that
+/// selects another one fails the handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_initiator_offers_the_configured_mechanism_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    use SecurityCapability::{Prins, Tls};
+    let pki = Pki::new();
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    for (configured, offer, answer, established) in [
+        (Some(Prins), json!(["PRINS"]), "TLS", false),
+        (Some(Tls), json!(["TLS"]), "PRINS", false),
+        (Some(Tls), json!(["TLS"]), "TLS", true),
+        (None, json!(["TLS", "PRINS"]), "TLS", true),
+        (None, json!(["TLS", "PRINS"]), "NONE", false),
+        (Some(Prins), json!(["PRINS"]), "NONE", false),
+        (Some(Tls), json!(["TLS"]), "NONE", false),
+    ] {
+        reset_home(SbiProfile::Production, false);
+        let entries: Vec<_> = configured.iter().map(|c| (A, *c)).collect();
+        set_peer_security(&entries);
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let keep = seen.clone();
+        let (cert, key) = pki.issue(&["localhost", A]);
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+                keep.lock().unwrap().push(body);
+                let answer = json!({ "sender": A, "selectedSecCapability": answer });
+                async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+        let what = format!("{configured:?} {answer}: {outcome:?}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{what}: only the capability exchange");
+        assert_eq!(seen[0]["supportedSecCapabilityList"], offer, "{what}");
+        assert_eq!(outcome.is_ok(), established, "{what}");
+        if let Err(error) = outcome {
+            assert!(error.contains("did not offer"), "{error}");
+            let kept = node(A).unwrap();
+            assert_ne!(kept.handshake_state, HandshakeState::Established);
+            assert_eq!(kept.negotiated_security_scheme, SecurityCapability::Null);
+        }
+    }
+}
+
 /// The dev profile without certificates, as the lab stacks run it: a peer with
 /// no `--peer-plmn` is taken by its word, but not for a PLMN ID that another
 /// peer has, whether by configuration or by an earlier handshake.

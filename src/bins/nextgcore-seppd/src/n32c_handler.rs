@@ -2,7 +2,9 @@
 //!
 //! Port of src/sepp/n32c-handler.c - Security capability request/response handlers
 
-use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
+use crate::context::{
+    normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
+};
 use crate::prins::{DataTypeProfile, IeDescriptor, IeLocation};
 
 /// Security capability request data (from OpenAPI SecNegotiateReqData)
@@ -41,6 +43,13 @@ pub struct SecNegotiateRspData {
 /// certificate is compared.
 fn same_sepp(a: &str, b: &str) -> bool {
     normalized_sepp_fqdn(a) == normalized_sepp_fqdn(b)
+}
+
+/// The security mechanisms this SEPP has for peer SEPP `fqdn`.
+fn own_capabilities(fqdn: &str) -> Result<SecurityCapabilityConfig, String> {
+    let ctx = sepp_self();
+    let context = ctx.read().map_err(|_| "context poisoned")?;
+    Ok(context.security_with(fqdn))
 }
 
 /// Handle security capability request from peer SEPP
@@ -86,27 +95,18 @@ pub fn handle_security_capability_request(
     }
 
     // Get our security capability configuration
-    let ctx = sepp_self();
-    let (our_tls, our_prins) = {
-        if let Ok(context) = ctx.read() {
-            (
-                context.security_capability.tls,
-                context.security_capability.prins,
-            )
-        } else {
-            (true, false) // Default
-        }
-    };
+    let ours = own_capabilities(&node.receiver)?;
 
     // Negotiate security scheme per TS 29.573 sec 6.1.5.2: select the
-    // highest-priority mutually supported capability, TLS > PRINS > NONE.
+    // highest-priority mutually supported capability, TLS > PRINS > NONE. The
+    // local policy can leave one mechanism for the peer (TS 33.501 §13.5).
     // NONE is only selected when the peer offers nothing better (a
     // peer offering only NONE is requesting termination).
-    if tls && our_tls {
+    if tls && ours.tls {
         node.negotiated_security_scheme = SecurityCapability::Tls;
-    } else if prins && our_prins {
+    } else if prins && ours.prins {
         node.negotiated_security_scheme = SecurityCapability::Prins;
-    } else if none {
+    } else if none && !tls && !prins {
         node.negotiated_security_scheme = SecurityCapability::None;
     } else {
         return Err("No mutually supported security capability".to_string());
@@ -147,10 +147,12 @@ pub fn handle_security_capability_request(
 /// Handle security capability response from peer SEPP
 /// Port of sepp_n32c_handshake_handle_security_capability_response
 ///
+/// `offered` is the `supportedSecCapabilityList` of the request it answers.
 /// As [`handle_security_capability_request`]: `rsp_data.plmn_id_list` is already
 /// the authorized list.
 pub fn handle_security_capability_response(
     node: &mut SeppNode,
+    offered: &[SecurityCapability],
     rsp_data: &SecNegotiateRspData,
 ) -> Result<(), String> {
     // Validate sender
@@ -170,6 +172,15 @@ pub fn handle_security_capability_response(
     // Validate selected security capability
     if rsp_data.selected_sec_capability == SecurityCapability::Null {
         return Err("No selected_sec_capability".to_string());
+    }
+
+    // The peer selects one of the mechanisms that it was offered. NONE is one
+    // only when this SEPP ends the security, not an answer to TLS or PRINS.
+    if !offered.contains(&rsp_data.selected_sec_capability) {
+        return Err(format!(
+            "the peer SEPP selected {:?}, which this SEPP did not offer",
+            rsp_data.selected_sec_capability
+        ));
     }
 
     // Set negotiated security scheme
@@ -1105,9 +1116,39 @@ mod tests {
             supported_features: Some("1".to_string()),
         };
 
-        let result = handle_security_capability_response(&mut node, &rsp_data);
+        let offered = [SecurityCapability::Tls];
+        let result = handle_security_capability_response(&mut node, &offered, &rsp_data);
         assert!(result.is_ok());
         assert_eq!(node.negotiated_security_scheme, SecurityCapability::Tls);
+    }
+
+    /// NONE answers a request that offered NONE, the end of the security, and no
+    /// other one.
+    #[test]
+    fn none_is_selected_only_when_it_was_offered() {
+        let _g = crate::context::lock_global_test_state();
+        sepp_self()
+            .write()
+            .unwrap()
+            .set_sender("sepp.local.example.com");
+        let answer = SecNegotiateRspData {
+            sender: "sepp.peer.example.com".to_string(),
+            selected_sec_capability: SecurityCapability::None,
+            ..Default::default()
+        };
+        for ending in [true, false] {
+            let mut node = SeppNode::new(1, "sepp.peer.example.com");
+            node.negotiated_security_scheme = SecurityCapability::Tls;
+            let request = crate::n32c_build::build_security_capability_request(&mut node, ending);
+            let offered = request.unwrap().supported_sec_capability_list;
+            let result = handle_security_capability_response(&mut node, &offered, &answer);
+            assert_eq!(result.is_ok(), ending, "{result:?}");
+            let wanted = match ending {
+                true => SecurityCapability::None,
+                false => SecurityCapability::Tls,
+            };
+            assert_eq!(node.negotiated_security_scheme, wanted);
+        }
     }
 
     #[test]
