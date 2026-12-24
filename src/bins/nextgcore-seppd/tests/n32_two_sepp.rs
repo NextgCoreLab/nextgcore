@@ -25,7 +25,7 @@ use nextgcore_sbi::test_support::{
     sbi_server_on_free_port, sbi_server_on_free_port_with, NfProcess, NfSpawn,
 };
 
-use nextgcore_seppd::context::{sepp_self, SecurityCapability};
+use nextgcore_seppd::context::{sepp_self, SecurityCapability, SeppNode};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
 use nextgcore_seppd::n32_server::{
     forward_via_n32f, initiate_n32c_handshake, start_n32_listener, take_received_n32f_errors,
@@ -161,6 +161,22 @@ async fn raw_post(api_root: &str, path: &str, body: String) -> (u16, String) {
     (response.status, response.http.content.unwrap_or_default())
 }
 
+/// The node of `peer` once the PRINS handshake that it starts has a context.
+async fn established_by(peer: &str) -> SeppNode {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let node = sepp_self().read().unwrap().node_find_by_receiver(peer);
+        if let Some(node) = node.filter(|node| node.n32f_security.is_some()) {
+            return node;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer-initiated handshake never established"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The SEPP context is process-wide.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -195,12 +211,15 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Phase 1: PRINS handshake against B1 (capability + exchange-params)
         // ------------------------------------------------------------------
-        let b1 = ChildSepp::spawn("sepp-b1.example.com", true, "999:70").await;
+        // B1 sends its error reports to the address of its --peer-sepp, and so
+        // dials A at its start; A's own handshake comes after that one.
+        let peer = format!("sepp-a.example.com={a_root}");
+        let b1 = ChildSepp::spawn_with_peer("sepp-b1.example.com", true, "999:70", &peer).await;
+        established_by("sepp-b1.example.com").await;
 
-        let outcome =
-            initiate_n32c_handshake("sepp-b1.example.com", &b1.api_root(), Some(&a_root), None)
-                .await
-                .expect("PRINS handshake should succeed");
+        let outcome = initiate_n32c_handshake("sepp-b1.example.com", &b1.api_root(), None)
+            .await
+            .expect("PRINS handshake should succeed");
         assert_eq!(outcome.security, SecurityCapability::Prins);
 
         // Session key + context IDs must be installed
@@ -330,10 +349,9 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         configure_local_sepp(true, true); // we offer TLS + PRINS
         let b2 = ChildSepp::spawn("sepp-b2.example.com", false, "999:71").await; // TLS only
 
-        let outcome2 =
-            initiate_n32c_handshake("sepp-b2.example.com", &b2.api_root(), Some(&a_root), None)
-                .await
-                .expect("TLS handshake should succeed");
+        let outcome2 = initiate_n32c_handshake("sepp-b2.example.com", &b2.api_root(), None)
+            .await
+            .expect("TLS handshake should succeed");
         assert_eq!(
             outcome2.security,
             SecurityCapability::Tls,
@@ -359,14 +377,9 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // Phase 5: capability mismatch -> negotiation failure
         // ------------------------------------------------------------------
         configure_local_sepp(false, true); // we offer PRINS only; B2 has no PRINS
-        let err = initiate_n32c_handshake(
-            "sepp-b2-fail.example.com",
-            &b2.api_root(),
-            Some(&a_root),
-            None,
-        )
-        .await
-        .expect_err("mismatched capabilities must fail the handshake");
+        let err = initiate_n32c_handshake("sepp-b2-fail.example.com", &b2.api_root(), None)
+            .await
+            .expect_err("mismatched capabilities must fail the handshake");
         assert!(
             err.contains("403"),
             "expected HTTP 403 negotiation failure, got: {err}"
@@ -378,32 +391,9 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Local caps are PRINS-only (from phase 5); B3 offers TLS+PRINS,
         // so our responder must select PRINS and complete exchange-params.
-        let b3 = ChildSepp::spawn_with_peer(
-            "sepp-b3.example.com",
-            true,
-            "999:72",
-            &format!("sepp-a.example.com={a_root}"),
-        )
-        .await;
+        let b3 = ChildSepp::spawn_with_peer("sepp-b3.example.com", true, "999:72", &peer).await;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let node_b3 = loop {
-            let node = {
-                let ctx = sepp_self();
-                let context = ctx.read().unwrap();
-                context.node_find_by_receiver("sepp-b3.example.com")
-            };
-            if let Some(node) = node {
-                if node.n32f_security.is_some() {
-                    break node;
-                }
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "peer-initiated handshake never established"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
+        let node_b3 = established_by("sepp-b3.example.com").await;
         assert_eq!(
             node_b3.negotiated_security_scheme,
             SecurityCapability::Prins
@@ -473,7 +463,7 @@ async fn the_answer_of_the_target_nf_keeps_its_headers() {
     ] {
         configure_local_sepp(!prins, prins);
         let peer = ChildSepp::spawn(name, prins, plmn).await;
-        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
+        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None)
             .await
             .expect("handshake");
         for (path, status, wanted) in [
@@ -596,7 +586,7 @@ async fn a_multipart_body_crosses_two_sepps() {
     ] {
         configure_local_sepp(!prins, prins);
         let peer = ChildSepp::spawn(name, prins, plmn).await;
-        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
+        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None)
             .await
             .expect("handshake");
         let send =

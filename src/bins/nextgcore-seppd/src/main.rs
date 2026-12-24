@@ -467,6 +467,28 @@ fn check_dialled_peers(
     Ok(())
 }
 
+/// Store every `--peer-sepp` with its apiRoot. Returns the FQDNs and apiRoots.
+fn configure_peers(peers: &[String]) -> Result<Vec<(&str, &str)>, String> {
+    let mut configured: Vec<(&str, &str)> = Vec::new();
+    for peer in peers {
+        let (fqdn, api_root) = peer
+            .split_once('=')
+            .filter(|(fqdn, _)| !fqdn.trim().is_empty())
+            .ok_or_else(|| format!("--peer-sepp {peer}: expected fqdn=apiroot"))?;
+        let name = context::normalized_sepp_fqdn(fqdn);
+        if configured
+            .iter()
+            .any(|(other, _)| context::normalized_sepp_fqdn(other) == name)
+        {
+            return Err(format!("two --peer-sepp for {fqdn}: one per peer SEPP"));
+        }
+        n32_server::configure_peer(fqdn, api_root)
+            .map_err(|e| format!("--peer-sepp of {fqdn}: {e}"))?;
+        configured.push((fqdn, api_root));
+    }
+    Ok(configured)
+}
+
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -709,6 +731,10 @@ async fn main() -> Result<()> {
     }
     n32_server::set_n32f_forward_policy(forward_policy);
 
+    // Before anything listens or dials: a peer SEPP may start the handshake
+    // itself, and its requests go to the configured address then too.
+    let peers = configure_peers(&args.peer_sepp).map_err(|e| anyhow::anyhow!(e))?;
+
     // Start the consumer-facing SBI server (C8): home-PLMN NFs send outbound
     // roaming requests here; the handler runs the forwarding pipeline through
     // the selected peer SEPP over N32-f.
@@ -750,27 +776,8 @@ async fn main() -> Result<()> {
     }
 
     // Initiate the N32-c handshake towards configured peer SEPPs
-    for peer in &args.peer_sepp {
-        let Some((fqdn, api_root)) = peer.split_once('=') else {
-            log::warn!("Ignoring malformed --peer-sepp [{peer}] (want fqdn=apiroot)");
-            continue;
-        };
-        let local_api_root = match (&args.n32_addr, args.n32_port) {
-            (Some(addr), Some(port)) => Some(format!(
-                "{}://{}",
-                if args.tls { "https" } else { "http" },
-                nextgcore_sbi::uri_encode::uri_authority(addr, port)
-            )),
-            _ => None,
-        };
-        match n32_server::initiate_n32c_handshake(
-            fqdn,
-            api_root,
-            local_api_root.as_deref(),
-            peer_tls_opt,
-        )
-        .await
-        {
+    for (fqdn, api_root) in &peers {
+        match n32_server::initiate_n32c_handshake(fqdn, api_root, peer_tls_opt).await {
             Ok(outcome) => log::info!(
                 "Peer SEPP [{fqdn}] established (node={}, security={:?})",
                 outcome.node_id,

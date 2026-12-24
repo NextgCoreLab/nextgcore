@@ -244,15 +244,24 @@ fn rsp_data_from_json(j: &SecurityCapabilityResponseJson) -> Result<SecNegotiate
 // Server-side handlers
 // ============================================================================
 
-/// Find an existing node by sender FQDN or create one.
+/// The node of the SEPP `sender`, added if there is none.
 /// Copies the node out; no context guard is held by the caller afterwards.
 fn find_or_add_node(sender: &str) -> Option<SeppNode> {
     let ctx = sepp_self();
     let context = ctx.read().ok()?;
-    if let Some(node) = context.node_find_by_receiver(sender) {
-        return Some(node);
-    }
-    context.node_add(sender)
+    context.node_find_or_add(sender, None)
+}
+
+/// Store the peer SEPP `fqdn` with its configured apiRoot. Done for every
+/// `--peer-sepp` before the first contact, so whoever starts the handshake, and
+/// whatever becomes of it, this SEPP can reach that peer.
+pub fn configure_peer(fqdn: &str, api_root: &str) -> Result<SeppNode, String> {
+    parse_api_root(api_root)?;
+    let ctx = sepp_self();
+    let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
+    context
+        .node_find_or_add(fqdn, Some(api_root))
+        .ok_or_else(|| format!("no room for the peer SEPP [{fqdn}]"))
 }
 
 fn update_node(node: &SeppNode) {
@@ -457,11 +466,8 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
             if let Err(refusal) = store_negotiated_node(&node) {
                 return refuse_peer_plmns(cid, &node.receiver, &refusal);
             }
-            // Peer-initiated TLS handshake completes here; register its
-            // forwarding client if we learned its apiRoot.
-            if node.negotiated_security_scheme == SecurityCapability::Tls
-                && node.peer_api_root.is_some()
-            {
+            // Peer-initiated TLS handshake completes here.
+            if node.negotiated_security_scheme == SecurityCapability::Tls {
                 register_n32f_client_for_node(&node, false);
             }
 
@@ -496,10 +502,7 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
 ///
 /// 1. `sender` when present — the normal case, and the only one that needs no
 ///    inference.
-/// 2. The host of `senderApiRoot` when present. That member is this tree's own
-///    extension carrying the requester's N32-c apiRoot, and its host IS the peer's
-///    FQDN.
-/// 3. The single SEPP node whose N32-c is negotiated but not yet established. This
+/// 2. The single SEPP node whose N32-c is negotiated but not yet established. This
 ///    is what the spec relies on implicitly: `exchange-params` arrives on the same
 ///    N32-c TLS connection as the capability negotiation, so the peer is known from
 ///    the connection — an identity this server does not currently plumb through to
@@ -508,22 +511,11 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
 ///    secret and produce a silently unusable N32-f context.
 ///
 /// `None` means the request is genuinely unattributable. That is not the
-/// over-rejection this fix is about — a spec-valid body from a peer that sent
-/// `senderApiRoot`, or in any deployment with one handshake in flight, is accepted.
+/// over-rejection this fix is about — a spec-valid body in any deployment with one
+/// handshake in flight is accepted.
 fn resolve_exchange_params_peer(req: &SecParamExchReqData) -> Option<String> {
     if let Some(sender) = req.sender.as_deref().filter(|s| !s.trim().is_empty()) {
         return Some(sender.to_string());
-    }
-    if let Some(root) = req.sender_api_root.as_deref() {
-        if let Ok((_tls, host, _port)) = parse_api_root(root) {
-            if !host.is_empty() {
-                log::debug!(
-                    "exchange-params omitted sender; using senderApiRoot host [{}]",
-                    logged_fqdn(&host)
-                );
-                return Some(host);
-            }
-        }
     }
     let nodes = sepp_self().read().ok()?.node_list();
     single_pending_peer(&nodes)
@@ -540,7 +532,7 @@ fn resolve_exchange_params_peer(req: &SecParamExchReqData) -> Option<String> {
 fn single_pending_peer(nodes: &[crate::context::SeppNode]) -> Option<String> {
     let mut pending = nodes
         .iter()
-        .filter(|n| n.handshake_state != crate::handshake_sm::HandshakeState::Established)
+        .filter(|n| n.handshake_state == crate::handshake_sm::HandshakeState::WillEstablish)
         .filter(|n| !n.receiver.is_empty());
     let first = pending.next()?;
     if pending.next().is_some() {
@@ -550,7 +542,7 @@ fn single_pending_peer(nodes: &[crate::context::SeppNode]) -> Option<String> {
         return None;
     }
     log::debug!(
-        "exchange-params omitted sender and senderApiRoot; attributing to the single \
+        "exchange-params omitted sender; attributing to the single \
          in-flight N32-c association [{}]",
         first.receiver
     );
@@ -582,12 +574,12 @@ fn handle_exchange_params(
     };
 
     let Some(peer) = resolve_exchange_params_peer(&req) else {
-        log::warn!("cid={cid} reason=UNATTRIBUTABLE_EXCHANGE_PARAMS: no sender, no senderApiRoot");
+        log::warn!("cid={cid} reason=UNATTRIBUTABLE_EXCHANGE_PARAMS: no sender");
         return send_error(
             400,
             "Bad Request",
             "sender omitted and the requesting peer could not be determined from the \
-             association (no senderApiRoot, and not exactly one N32-c handshake in flight)",
+             association (not exactly one N32-c handshake in flight)",
             Some("MANDATORY_IE_INCORRECT"),
         );
     };
@@ -617,8 +609,7 @@ fn handle_exchange_params(
         Ok(rsp) => {
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
             update_node(&node);
-            // Peer-initiated PRINS handshake completes here; register the
-            // forwarding client (apiRoot learned from exchange-params).
+            // Peer-initiated PRINS handshake completes here.
             register_n32f_client_for_node(&node, false);
             HttpResponse::ok()
                 .with_json_body(&rsp)
@@ -1939,8 +1930,9 @@ pub struct HandshakeOutcome {
 /// VPLMN requests to this peer SEPP. Idempotent.
 fn register_n32f_client_for_node(node: &SeppNode, tls_enabled: bool) {
     let Some(api_root) = node.peer_api_root.as_deref() else {
-        log::warn!(
-            "[{}] handshake complete but no peer apiRoot; N32-f client not registered",
+        log::error!(
+            "[{}] handshake complete, but no --peer-sepp gives the address of this peer SEPP: it \
+             can send requests, this SEPP can send it none",
             node.receiver
         );
         return;
@@ -1970,12 +1962,9 @@ fn register_n32f_client_for_node(node: &SeppNode, tls_enabled: bool) {
 pub async fn initiate_n32c_handshake(
     peer_fqdn: &str,
     peer_api_root: &str,
-    local_api_root: Option<&str>,
     tls: Option<&N32TlsConfig>,
 ) -> Result<HandshakeOutcome, String> {
-    let mut node =
-        find_or_add_node(peer_fqdn).ok_or_else(|| "Cannot allocate SEPP node".to_string())?;
-    node.peer_api_root = Some(peer_api_root.to_string());
+    let mut node = configure_peer(peer_fqdn, peer_api_root)?;
 
     // --- Phase 1: exchange-capability ---
     let req_data = build_security_capability_request(&mut node, false)
@@ -2049,7 +2038,6 @@ pub async fn initiate_n32c_handshake(
                 protection_policy_info: Some(n32c_handler::local_protection_policy()),
                 sec_profiles: None,
                 ipx_provider_sec_info_list: local_ipx,
-                sender_api_root: local_api_root.map(|s| s.to_string()),
             };
             let params_body = serde_json::to_string(&params_req).map_err(|e| e.to_string())?;
             // The keys come from the TLS connection that carries this exchange
@@ -2306,7 +2294,7 @@ pub async fn forward_via_n32f(
     let api_root = node
         .peer_api_root
         .clone()
-        .ok_or("Peer apiRoot not configured")?;
+        .ok_or("no --peer-sepp gives the address of this peer SEPP")?;
     let headers = end_to_end(&headers.iter().cloned().collect(), is_connection_header);
     let headers = with_own_via(&headers);
 
@@ -2781,28 +2769,23 @@ mod tests {
                 .expect("an omitted sender must deserialise");
         assert!(req.sender.is_none());
 
-        // Resolution 2: senderApiRoot's host stands in for the absent sender.
-        let with_root = SecParamExchReqData {
-            sender_api_root: Some("https://sepp.peer.example.com:9090".to_string()),
+        // Resolution 1: an explicit sender.
+        let with_sender = SecParamExchReqData {
+            sender: Some("sepp.explicit.example.com".to_string()),
             ..req.clone()
         };
         assert_eq!(
-            resolve_exchange_params_peer(&with_root).as_deref(),
-            Some("sepp.peer.example.com")
-        );
-
-        // Resolution 1: an explicit sender still wins over senderApiRoot.
-        let with_both = SecParamExchReqData {
-            sender: Some("sepp.explicit.example.com".to_string()),
-            ..with_root.clone()
-        };
-        assert_eq!(
-            resolve_exchange_params_peer(&with_both).as_deref(),
+            resolve_exchange_params_peer(&with_sender).as_deref(),
             Some("sepp.explicit.example.com")
         );
 
-        // Resolution 3: with one N32-c handshake in flight, attribute to it.
-        let inflight = crate::context::SeppNode::new(1, "sepp.inflight.example.com");
+        // Resolution 2: with one N32-c handshake in flight, attribute to it.
+        let pending = |id, fqdn| {
+            let mut node = crate::context::SeppNode::new(id, fqdn);
+            node.handshake_state = crate::handshake_sm::HandshakeState::WillEstablish;
+            node
+        };
+        let inflight = pending(1, "sepp.inflight.example.com");
         assert_eq!(
             single_pending_peer(std::slice::from_ref(&inflight)).as_deref(),
             Some("sepp.inflight.example.com"),
@@ -2820,11 +2803,18 @@ mod tests {
 
         // ...but NOT with two in flight, because guessing would derive keys against
         // the wrong exporter secret and yield a silently unusable N32-f context.
-        let second = crate::context::SeppNode::new(3, "sepp.second.example.com");
+        let second = pending(3, "sepp.second.example.com");
         assert_eq!(
-            single_pending_peer(&[inflight, second]),
+            single_pending_peer(&[inflight.clone(), second]),
             None,
             "two candidates must be unattributable, not a coin flip"
+        );
+
+        // A configured peer with which no handshake began is not a candidate.
+        let configured = crate::context::SeppNode::new(4, "sepp.configured.example.com");
+        assert_eq!(
+            single_pending_peer(&[configured, inflight.clone()]).as_deref(),
+            Some("sepp.inflight.example.com")
         );
 
         // And none at all is unattributable too.

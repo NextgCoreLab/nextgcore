@@ -263,10 +263,6 @@ pub struct SecParamExchReqData {
     /// signing raw public key (TS 29.573 §6.1.5.2.15; TS 33.501 §13.2.4.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipx_provider_sec_info_list: Option<Vec<IpxProviderSecInfo>>,
-    /// Requester's N32-c API root so the responder can deliver n32f-error
-    /// reports (practical extension; the spec resolves the sender FQDN)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_api_root: Option<String>,
 }
 
 /// Security parameter exchange response (SecParamExchRspData)
@@ -814,11 +810,6 @@ pub fn handle_exchange_params_request(
         enc_profiles,
     });
 
-    // Learn where to deliver n32f-error reports for this peer
-    if let Some(ref api_root) = req.sender_api_root {
-        node.peer_api_root = Some(api_root.clone());
-    }
-
     log::info!(
         "[{}] N32-f params exchanged: jwe={jwe} jws={jws} local_ctx={local_context_id} peer_ctx={}",
         node.receiver,
@@ -1365,7 +1356,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let err = handle_exchange_params_request(&mut node_b, &req, None).unwrap_err();
         assert!(err.to_string().contains("JWS cipher suite"), "got: {err}");
@@ -1393,7 +1383,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
         assert_eq!(rsp.selected_jwe_cipher_suite, "A128GCM");
@@ -1433,7 +1422,6 @@ mod tests {
                 raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
 
         // B (responder) handles it
@@ -1495,7 +1483,6 @@ mod tests {
                 raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
         let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
         let mut node_b = SeppNode::new(20, "sepp-a.example.com");
@@ -1555,7 +1542,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
 
         set_allow_insecure_no_tls(false);
@@ -1619,7 +1605,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
@@ -1713,7 +1698,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         assert!(handle_exchange_params_request(&mut node_b, &req, None).is_err());
     }
@@ -1782,7 +1766,6 @@ mod tests {
             protection_policy_info: Some(peer_policy),
             sec_profiles: Some(vec!["profA".to_string()]),
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
 
         let mut node_b = SeppNode::new(20, "sepp-neg-peer.example.com");
@@ -1833,7 +1816,6 @@ mod tests {
                 raw_public_key_list: Some(vec!["rawkey".to_string()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         let s = serde_json::to_string(&req).unwrap();

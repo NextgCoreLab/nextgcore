@@ -31,8 +31,9 @@ use serde_json::{json, Value};
 use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{
-    initiate_n32c_handshake, set_n32_client_tls, set_n32f_forward_policy, start_n32_listener,
-    start_sbi_server, take_received_n32f_errors, N32TlsConfig, N32fForwardPolicy,
+    configure_peer, forward_via_n32f, initiate_n32c_handshake, set_n32_client_tls,
+    set_n32f_forward_policy, start_n32_listener, start_sbi_server, take_received_n32f_errors,
+    N32TlsConfig, N32fForwardPolicy,
 };
 use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
 use nextgcore_seppd::peer_policy::PeerPolicy;
@@ -344,7 +345,6 @@ impl Peer {
             protection_policy_info: Some(n32c_handler::local_protection_policy()),
             sec_profiles: None,
             ipx_provider_sec_info_list: n32c_handler::local_ipx_provider_sec_info(fqdn),
-            sender_api_root: None,
         };
         let mut http = SbiRequest::post("/n32c-handshake/v1/exchange-params");
         http.http
@@ -784,7 +784,7 @@ async fn a_dialled_peer_is_the_configured_sepp_with_the_configured_plmns() {
         )
         .await;
         let root = format!("https://localhost:{}", addr.port());
-        let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+        let outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await;
         match wanted {
             None => {
                 let outcome = outcome.expect("the configured peer");
@@ -895,7 +895,7 @@ async fn the_initiator_offers_the_configured_mechanism_only() {
         )
         .await;
         let root = format!("https://localhost:{}", addr.port());
-        let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+        let outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await;
         let what = format!("{configured:?} {answer}: {outcome:?}");
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{what}: only the capability exchange");
@@ -950,12 +950,81 @@ async fn a_prins_handshake_with_an_ip_address_as_api_root() {
     )
     .await;
     let root = format!("https://127.0.0.1:{}", addr.port());
-    let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+    let outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await;
     assert_eq!(outcome.unwrap().security, SecurityCapability::Prins);
     let ours = node(A).unwrap().n32f_security.unwrap();
     let theirs = peer.lock().unwrap().n32f_security.clone().unwrap();
     assert_eq!(ours.kid, theirs.kid);
     assert!(ours.key_material == theirs.key_material, "the same keys");
+}
+
+/// TS 33.501 §13.2.2.4.2: N32-f works in both directions, whoever made the
+/// context. The address of a peer SEPP is the configured one: neither a failed
+/// handshake nor the peer changes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_was_down_gets_requests_after_its_own_handshake() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    sepp_self().write().unwrap().security_capability.prins = true;
+    let (cert, key) = home.pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(cert),
+        client_key: Some(key),
+        ca_cert: Some(home.pki.path("ca.crt")),
+        ..Default::default()
+    };
+    set_n32_client_tls(Some(tls.clone()));
+    // Peer A is configured, and down.
+    let (server, root) = loop {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let root = format!("https://localhost:{}", at.port());
+        configure_peer(A, &root).unwrap();
+        assert!(initiate_n32c_handshake(A, &root, Some(&tls)).await.is_err());
+        let (cert, key) = home.pki.issue(&[A]);
+        let server = SbiServer::new(SbiServerConfig::new(at).with_tls(key, cert));
+        let answer = |_| async { SbiResponse::with_status(204) };
+        if server.start(answer).await.is_ok() {
+            break (server, root);
+        }
+    };
+    // It starts, and does the handshake.
+    let peer = home.peer(&[A]);
+    let plmns = claim(&[("001", "01")]);
+    let (status, body) = peer.negotiate(A, plmns.clone()).await;
+    assert_eq!(
+        (status, &body["selectedSecCapability"]),
+        (200, &json!("TLS"))
+    );
+    let request = [(
+        "3gpp-Sbi-Target-apiRoot".to_string(),
+        "https://udm.a.example".to_string(),
+    )];
+    let id = node(A).unwrap().id;
+    let answer = forward_via_n32f(id, "GET", "/nudm-sdm/v2/x", &request, None, Some(&tls)).await;
+    assert_eq!(answer.unwrap().status, 204);
+
+    // An address in the parameter exchange is not taken.
+    let (status, _) = peer
+        .post(
+            "/n32c-handshake/v1/exchange-capability",
+            json!({ "sender": A, "supportedSecCapabilityList": ["PRINS"], "plmnIdList": plmns }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let params = json!({
+        "sender": A,
+        "n32fContextId": "0123456789ABCDEF",
+        "jweCipherSuiteList": ["A256GCM"],
+        "jwsCipherSuiteList": ["ES256"],
+        "senderApiRoot": "https://sepp.elsewhere.example",
+    });
+    let (status, body) = peer
+        .post("/n32c-handshake/v1/exchange-params", params)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(node(A).unwrap().peer_api_root, Some(root));
+    set_n32_client_tls(None);
+    let _ = server.stop().await;
 }
 
 /// A response has the exporter secret of its own connection, and only for a
@@ -1134,7 +1203,7 @@ async fn a_message_leaves_with_a_serving_plmn() {
         ..Default::default()
     };
     let root = format!("https://localhost:{}", addr.port());
-    initiate_n32c_handshake(A, &root, None, Some(&tls))
+    initiate_n32c_handshake(A, &root, Some(&tls))
         .await
         .expect("handshake with A");
     set_n32_client_tls(Some(tls));
@@ -1407,7 +1476,7 @@ async fn a_dialled_peer_has_a_certificate_of_its_own_ca() {
         )
         .await;
         let root = format!("https://localhost:{}", addr.port());
-        let outcome = initiate_n32c_handshake(B, &root, None, Some(&tls)).await;
+        let outcome = initiate_n32c_handshake(B, &root, Some(&tls)).await;
         assert_eq!(
             outcome.is_ok(),
             accepted,
@@ -1629,7 +1698,7 @@ async fn a_request_that_was_not_sent_is_told_from_one_without_an_answer() {
         ..Default::default()
     };
     let root = |port: u16| format!("https://localhost:{port}");
-    initiate_n32c_handshake(A, &root(a_addr.port()), None, Some(&tls))
+    initiate_n32c_handshake(A, &root(a_addr.port()), Some(&tls))
         .await
         .expect("handshake with A");
     set_n32_client_tls(Some(tls));

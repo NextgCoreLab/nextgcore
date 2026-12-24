@@ -184,3 +184,33 @@ fn seppd_refuses_to_start_with_an_unusable_peer_ca() {
         }
     }
 }
+
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_sepp() {
+    for (flags, wanted) in [
+        (&["--peer-sepp=sepp.a.example"][..], "expected fqdn=apiroot"),
+        (
+            &["--peer-sepp=sepp.a.example=ftp://127.0.0.1"],
+            "--peer-sepp of sepp.a.example",
+        ),
+        (
+            &[
+                "--peer-sepp=sepp.a.example=http://127.0.0.1:1",
+                "--peer-sepp=SEPP.A.example=http://127.0.0.1:2",
+            ],
+            "two --peer-sepp",
+        ),
+        (
+            &[
+                "--max-node=1",
+                "--peer-sepp=sepp.a.example=http://127.0.0.1:1",
+                "--peer-sepp=sepp.b.example=http://127.0.0.1:1",
+            ],
+            "no room for the peer SEPP [sepp.b.example]",
+        ),
+    ] {
+        let (ok, stderr) = run(flags, "dev").unwrap_or_else(|| panic!("{flags:?}: started"));
+        assert!(!ok, "{flags:?}: a non-zero exit");
+        assert!(stderr.contains(wanted), "{flags:?}: {stderr}");
+    }
+}

@@ -221,7 +221,8 @@ pub struct SeppNode {
     pub client_id: Option<u64>,
     /// Client ID for N32f interface
     pub n32f_client_id: Option<u64>,
-    /// Peer N32-c API root (e.g. "http://host:port") for n32f-error reports
+    /// The apiRoot of the peer SEPP (e.g. "https://host:port"), from the
+    /// configuration only. Without it nothing can be sent to that SEPP.
     pub peer_api_root: Option<String>,
     /// N32-f security material (PRINS), established via exchange-params
     pub n32f_security: Option<N32fSecurityInfo>,
@@ -431,6 +432,35 @@ impl SeppContext {
         log::debug!("SEPP node added (id={id}, receiver={receiver})");
 
         Some(node)
+    }
+
+    /// The node of `receiver`, added if there is none: in one step, so a SEPP has
+    /// one node. With `api_root`, the node gets that apiRoot.
+    pub fn node_find_or_add(&self, receiver: &str, api_root: Option<&str>) -> Option<SeppNode> {
+        let mut peer_list = self.peer_list.write().ok()?;
+        let fqdn = normalized_sepp_fqdn(receiver);
+        let known = peer_list
+            .values()
+            .find(|node| normalized_sepp_fqdn(&node.receiver) == fqdn)
+            .map(|node| node.id);
+        let id = match known {
+            Some(id) => id,
+            None if peer_list.len() >= self.max_num_of_node => {
+                log::error!("Maximum number of nodes [{}] reached", self.max_num_of_node);
+                return None;
+            }
+            None => {
+                let id = self.next_node_id.fetch_add(1, Ordering::SeqCst) as u64;
+                peer_list.insert(id, SeppNode::new(id, receiver));
+                log::debug!("SEPP node added (id={id}, receiver={receiver})");
+                id
+            }
+        };
+        let node = peer_list.get_mut(&id)?;
+        if let Some(api_root) = api_root {
+            node.peer_api_root = Some(api_root.to_string());
+        }
+        Some(node.clone())
     }
 
     /// Remove a SEPP peer node
