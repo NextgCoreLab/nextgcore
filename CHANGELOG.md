@@ -502,6 +502,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **Bodies cross N32-f byte for byte in TLS mode** (#2941). A `multipart/related` body keeps its N1 and
   N2 parts, and a body that is not UTF-8 is no longer dropped. In PRINS mode seppd refuses a multipart
   body with an error instead of sending it without its parts: 415 for a request, 502 for an answer.
+- **An object without attributes crosses N32-f in PRINS mode.** A member such as `"a": {}` of a JSON
+  body was missing in the body that the other side got. It is now a payload element of its own.
 - **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
   the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
   mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500

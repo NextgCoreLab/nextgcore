@@ -922,15 +922,6 @@ fn body_payload(
         cipher_block,
         &mut payload,
     );
-    if payload.is_empty() {
-        // A body without a leaf (`{}`) is carried whole, so that the receiver
-        // reproduces it.
-        payload.push(N32fPayloadElement {
-            ie_path: String::new(),
-            ie_value_location: IeLocation::Body,
-            value: json,
-        });
-    }
     payload
 }
 
@@ -1473,7 +1464,7 @@ fn rfc6901_unescape(token: &str) -> String {
 /// keyed by its RFC 6901 JSON Pointer. Objects are descended into; any value
 /// whose pointer is in `encrypt_paths` is moved into `cipher_block` and emitted
 /// as an `{encBlockIndex}` reference (without recursing into it); every other
-/// non-object value is emitted as a cleartext leaf. Emission follows document
+/// value, an empty object included, is emitted as a cleartext leaf. Emission follows document
 /// order so the receiver reproduces the body byte-for-byte.
 fn flatten_body_leaves(
     value: &serde_json::Value,
@@ -1493,7 +1484,7 @@ fn flatten_body_leaves(
         return;
     }
     match value {
-        serde_json::Value::Object(map) => {
+        serde_json::Value::Object(map) if !map.is_empty() => {
             for (k, v) in map {
                 let child = format!("{pointer}/{}", rfc6901_escape(k));
                 flatten_body_leaves(v, child, encrypt_paths, cipher_block, out);
@@ -1779,6 +1770,32 @@ mod tests {
         assert_eq!(body["pei"], "imeisv-1234567890123456");
         assert_eq!(body["nssai"]["sst"], 1);
         assert_eq!(rec.headers.get("content-type").unwrap(), "application/json");
+    }
+
+    /// An object without attributes has no leaf below it, and is one itself. Other
+    /// empty values cross too, in a request and in an answer.
+    #[test]
+    fn an_empty_object_crosses() {
+        let (mut sender, receiver) = ctx_pair();
+        let (receiver_sk, receiver_vk) = es256_keypair();
+        sender.register_verifying_key(RECEIVER_FQDN, receiver_vk);
+        let receiver = receiver.with_signing_key(receiver_sk);
+        for body in [
+            "{}",
+            "[]",
+            "null",
+            r#"{"a":{},"b":{"c":{}},"d":[{}]}"#,
+            r#"{"a":[],"b":null,"c":{"d":[],"e":null},"f":[[],null,{"g":{}}]}"#,
+        ] {
+            let msg = protect_message(&sender, "POST", "/x", &[], Some(body.as_bytes())).unwrap();
+            let got = unprotect_message(&receiver, &msg).unwrap().body.unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), body);
+
+            let bytes = Some(body.as_bytes());
+            let msg = protect_response_message(&receiver, "1", 200, &[], bytes).unwrap();
+            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            assert_eq!(String::from_utf8(got.body.unwrap()).unwrap(), body);
+        }
     }
 
     /// N32-f response path (TS 29.573 §6.2.5.2.5): the receiving SEPP protects
