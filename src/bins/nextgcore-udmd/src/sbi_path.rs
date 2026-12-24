@@ -3,6 +3,8 @@
 //! Port of src/udm/sbi-path.c - SBI server and client path functions
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::context::{udm_self, NfProfileConfig};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
@@ -228,127 +230,14 @@ pub async fn udm_nrf_heartbeat(nrf_host: &str, nrf_port: u16) -> Result<(), Stri
     }
 }
 
-/// Discover NF instances via NRF
-///
-/// Queries /nnrf-disc/v1/nf-instances?target-nf-type={type}
-pub async fn udm_nrf_discover(
-    nrf_host: &str,
-    nrf_port: u16,
-    target_nf_type: NfType,
-) -> Result<Vec<NfInstance>, String> {
-    let sbi_ctx = global_context();
-    let _self_instance = sbi_ctx
-        .get_self_instance()
-        .await
-        .ok_or("Self NF instance not initialized")?;
-
-    let client = sbi_ctx.get_client(nrf_host, nrf_port).await;
-
-    let target_type_str = match target_nf_type {
-        NfType::Udr => "UDR",
-        NfType::Ausf => "AUSF",
-        NfType::Amf => "AMF",
-        NfType::Smf => "SMF",
-        _ => "UNKNOWN",
-    };
-
-    let request = SbiRequest::get("/nnrf-disc/v1/nf-instances")
-        .with_param("target-nf-type", target_type_str)
-        .with_param("requester-nf-type", "UDM");
-
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| format!("NRF discovery request failed: {e}"))?;
-
-    if !response.is_success() {
-        return Err(format!(
-            "NRF discovery failed with status {}",
-            response.status
-        ));
-    }
-
-    // Parse discovered NF instances from response body
-    let body = response
-        .http
-        .content
-        .ok_or_else(|| "NRF discovery response has no body".to_string())?;
-    let search_result: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("Failed to parse NRF discovery response: {e}"))?;
-
-    // #235: the SearchResult's validityPeriod bounds how long these profiles may
-    // be selected; without it a cached peer was chosen for the process lifetime.
-    let validity = nextgcore_sbi::context::search_result_validity(&search_result);
-
-    let mut instances = Vec::new();
-    if let Some(nf_instances) = search_result.get("nfInstances").and_then(|v| v.as_array()) {
-        for nf_json in nf_instances {
-            let id = nf_json
-                .get("nfInstanceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mut instance = NfInstance::new(&id, target_nf_type);
-
-            // #1324: IPv4, IPv6 and FQDN alike.
-            nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
-
-            // Cache discovered instance in SBI context, bounded by validityPeriod
-            sbi_ctx
-                .add_nf_instance_with_validity(instance.clone(), validity)
-                .await;
-            instances.push(instance);
-        }
-    }
-
-    log::info!(
-        "NRF discovery found {} {} instances",
-        instances.len(),
-        target_type_str
-    );
-    Ok(instances)
-}
-
-/// Discover ONE NF instance by id (TS 29.510 §6.2.3.2.3.1 `target-nf-instance-id`)
-/// and cache it with its services, so a later request reaches the instance that
-/// was asked for rather than any of its type (#1440: the AMF serving a UE).
-///
-/// Unlike [`udm_nrf_discover`], the profile's `nfServices` are read too, since
-/// the caller needs a service endpoint, not only the instance address.
-pub async fn udm_nrf_discover_instance(
-    target_nf_type: NfType,
-    nf_instance_id: &str,
-) -> Result<(), String> {
-    let sbi_ctx = global_context();
-    let nrf_uri = sbi_ctx.get_nrf_uri().await.ok_or("no NRF configured")?;
-    let (host, port, _) =
-        parse_callback_uri(&nrf_uri).ok_or_else(|| format!("bad NRF URI {nrf_uri}"))?;
-    let client = sbi_ctx.get_client(&host, port).await;
-    let request = SbiRequest::get("/nnrf-disc/v1/nf-instances")
-        .with_param("target-nf-type", target_nf_type.to_str())
-        .with_param("requester-nf-type", "UDM")
-        .with_param("target-nf-instance-id", nf_instance_id);
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| format!("NRF discovery request failed: {e}"))?;
-    if !response.is_success() {
-        return Err(format!("NRF discovery returned {}", response.status));
-    }
-    let result: serde_json::Value = response
-        .http
-        .content
-        .as_deref()
-        .and_then(|b| serde_json::from_str(b).ok())
-        .ok_or("NRF discovery response is not JSON")?;
-    let validity = nextgcore_sbi::context::search_result_validity(&result);
-    let profile = result["nfInstances"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|p| p["nfInstanceId"] == nf_instance_id)
-        .ok_or_else(|| format!("NRF knows no instance {nf_instance_id}"))?;
-    let mut instance = NfInstance::new(nf_instance_id, target_nf_type);
+/// The instance an NRF `NFProfile` describes, with its addresses and services.
+/// `None` for a profile without an `nfInstanceId`.
+fn instance_from_profile(profile: &serde_json::Value, nf_type: NfType) -> Option<NfInstance> {
+    let id = profile["nfInstanceId"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let mut instance = NfInstance::new(id, nf_type);
+    // #1324: IPv4, IPv6 and FQDN alike.
     nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, profile);
     for svc in profile["nfServices"].as_array().into_iter().flatten() {
         let Some(name) = svc["serviceName"].as_str() else {
@@ -364,10 +253,242 @@ pub async fn udm_nrf_discover_instance(
         }
         instance.add_service(service);
     }
-    sbi_ctx
-        .add_nf_instance_with_validity(instance, validity)
+    Some(instance)
+}
+
+/// One NFDiscover request (TS 29.510 §5.3.2.2): the instances of `target_nf_type`,
+/// only `nf_instance_id` when given, and how long the answer may be cached (#235).
+async fn nrf_search(
+    nrf_host: &str,
+    nrf_port: u16,
+    target_nf_type: NfType,
+    nf_instance_id: Option<&str>,
+) -> Result<(Vec<NfInstance>, Duration), String> {
+    let client = global_context().get_client(nrf_host, nrf_port).await;
+    let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances")
+        .with_param("target-nf-type", target_nf_type.to_str())
+        .with_param("requester-nf-type", "UDM");
+    if let Some(id) = nf_instance_id {
+        request = request.with_param("target-nf-instance-id", id);
+    }
+    let response = client
+        .send_request(request)
+        .await
+        .map_err(|e| format!("NRF discovery request failed: {e}"))?;
+    if !response.is_success() {
+        return Err(format!("NRF discovery returned {}", response.status));
+    }
+    let result: serde_json::Value = response
+        .http
+        .content
+        .as_deref()
+        .and_then(|b| serde_json::from_str(b).ok())
+        .ok_or("NRF discovery response is not JSON")?;
+    let validity = nextgcore_sbi::context::search_result_validity(&result);
+    let instances = result["nfInstances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| instance_from_profile(p, target_nf_type))
+        .collect();
+    Ok((instances, validity))
+}
+
+/// The `(host, port)` of the configured NRF.
+async fn nrf_endpoint() -> Result<(String, u16), String> {
+    let nrf_uri = global_context()
+        .get_nrf_uri()
+        .await
+        .ok_or("no NRF configured")?;
+    let (host, port, _) =
+        parse_callback_uri(&nrf_uri).ok_or_else(|| format!("bad NRF URI {nrf_uri}"))?;
+    Ok((host, port))
+}
+
+/// Discover the instances of `target_nf_type` at the NRF and cache them for the
+/// answer's `validityPeriod` (#235). The answer replaces the cached instances of the
+/// type, so one the NRF no longer lists is not selected again (#664).
+pub async fn udm_nrf_discover(
+    nrf_host: &str,
+    nrf_port: u16,
+    target_nf_type: NfType,
+) -> Result<Vec<NfInstance>, String> {
+    let (instances, validity) = nrf_search(nrf_host, nrf_port, target_nf_type, None).await?;
+    global_context()
+        .replace_nf_instances(target_nf_type, instances.clone(), validity)
         .await;
-    Ok(())
+    log::info!(
+        "NRF discovery found {} {} instances",
+        instances.len(),
+        target_nf_type.to_str()
+    );
+    Ok(instances)
+}
+
+/// The instance `nf_instance_id` as the NRF has it, cached for later requests.
+/// `Ok(None)` when the NRF answered and has no such instance.
+async fn find_instance_at_nrf(
+    target_nf_type: NfType,
+    nf_instance_id: &str,
+) -> Result<Option<NfInstance>, String> {
+    let (host, port) = nrf_endpoint().await?;
+    let (instances, validity) =
+        nrf_search(&host, port, target_nf_type, Some(nf_instance_id)).await?;
+    let Some(instance) = instances.into_iter().find(|i| i.id == nf_instance_id) else {
+        return Ok(None);
+    };
+    global_context()
+        .add_nf_instance_with_validity(instance.clone(), validity)
+        .await;
+    Ok(Some(instance))
+}
+
+/// Discover ONE NF instance by id (TS 29.510 §6.2.3.2.3.1 `target-nf-instance-id`)
+/// and cache it with its services, so a later request reaches the instance that
+/// was asked for rather than any of its type (#1440: the AMF serving a UE).
+pub async fn udm_nrf_discover_instance(
+    target_nf_type: NfType,
+    nf_instance_id: &str,
+) -> Result<(), String> {
+    find_instance_at_nrf(target_nf_type, nf_instance_id)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("NRF knows no instance {nf_instance_id}"))
+}
+
+/// The longest a request to a UDR or an AUSF waits for the NRF to name its target.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the NRF is not asked again after it failed, or had no instance of a type.
+/// Without it every UDR request would wait for an NRF that is down before it uses
+/// `UDR_SBI_ADDR`.
+const DISCOVERY_BACK_OFF: Duration = Duration::from_secs(10);
+
+/// What the NRF is not asked for now, and since when: an NRF endpoint that failed, or
+/// a type it had no instance of. At most one entry per endpoint and type.
+static DISCOVERY_BACKED_OFF: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// One discovery by type at a time: requests that find the cache empty together ask once.
+static DISCOVERY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn discovery_backed_off(key: &str) -> bool {
+    let mut held = DISCOVERY_BACKED_OFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    held.retain(|(_, since)| since.elapsed() < DISCOVERY_BACK_OFF);
+    held.iter().any(|(k, _)| k == key)
+}
+
+fn back_off_discovery(key: String) {
+    let mut held = DISCOVERY_BACKED_OFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    held.retain(|(k, _)| *k != key);
+    held.push((key, Instant::now()));
+}
+
+/// Run `search` against the NRF within [`DISCOVERY_TIMEOUT`], and not at all while the
+/// NRF is backed off after a failure.
+async fn bounded_search<T>(
+    search: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let (host, port) = nrf_endpoint().await?;
+    let nrf = format!("{host}:{port}");
+    if discovery_backed_off(&nrf) {
+        return Err("the NRF failed a moment ago and is not asked again yet".to_string());
+    }
+    let found = tokio::time::timeout(DISCOVERY_TIMEOUT, search)
+        .await
+        .unwrap_or_else(|_| Err("NRF discovery timed out".to_string()));
+    if found.is_err() {
+        back_off_discovery(nrf);
+    }
+    found
+}
+
+/// The instances of `nf_type`: the cached ones that `usable` accepts, else those the NRF
+/// lists now. Empty when there is no NRF, it fails or it has none.
+async fn known_or_discovered(
+    nf_type: NfType,
+    usable: impl Fn(&NfInstance) -> bool,
+) -> Vec<NfInstance> {
+    let ctx = global_context();
+    let cached = || async {
+        let mut found = ctx.find_nf_instances_by_type(nf_type).await;
+        found.retain(|i| usable(i));
+        found
+    };
+    let found = cached().await;
+    if !found.is_empty() {
+        return found;
+    }
+    let _turn = DISCOVERY_TURN.lock().await;
+    let found = cached().await;
+    if !found.is_empty() {
+        return found;
+    }
+    let Ok((host, port)) = nrf_endpoint().await else {
+        return Vec::new();
+    };
+    let key = format!("{host}:{port} {}", nf_type.to_str());
+    if discovery_backed_off(&key) {
+        return Vec::new();
+    }
+    match bounded_search(udm_nrf_discover(&host, port, nf_type)).await {
+        Ok(mut found) => {
+            found.retain(|i| usable(i));
+            if found.is_empty() {
+                back_off_discovery(key);
+            }
+            found
+        }
+        Err(e) => {
+            log::warn!("{} discovery failed: {e}", nf_type.to_str());
+            Vec::new()
+        }
+    }
+}
+
+/// Register the SBI client's re-discovery (#664): a request that could not be delivered
+/// to a cached UDR is sent once to another one the NRF lists. The AUSF is looked up too,
+/// for one that came back at a new address; [`send_to_the_ues_ausf`] keeps such a
+/// request at the same instance. Other types are left out: the UDM addresses an AMF as
+/// the one that serves the UE, so no other AMF may stand in for it.
+pub(crate) fn register_rediscovery_hook() {
+    global_context().set_rediscovery_hook(std::sync::Arc::new(|nf_type, _service| {
+        Box::pin(async move {
+            if !matches!(nf_type, NfType::Udr | NfType::Ausf) {
+                return;
+            }
+            let Ok((host, port)) = nrf_endpoint().await else {
+                return;
+            };
+            if let Err(e) = bounded_search(udm_nrf_discover(&host, port, nf_type)).await {
+                log::warn!("Re-discovery of the {} failed: {e}", nf_type.to_str());
+            }
+        })
+    }));
+}
+
+/// `(host, port)` of `service` at `instance`, else of its first service.
+fn instance_endpoint(instance: &NfInstance, service: SbiServiceType) -> Option<(String, u16)> {
+    instance.endpoint_for(service).or_else(|| {
+        let port = instance.services.first().map(|s| s.port).unwrap_or(80);
+        Some((instance.host()?.clone(), port))
+    })
+}
+
+/// `<nf>_SBI_ADDR` and `<nf>_SBI_PORT` (default 7777), the address an operator sets for
+/// a set-up whose NRF does not name the peer.
+fn env_endpoint(nf: &str) -> Option<(String, u16)> {
+    let host = std::env::var(format!("{nf}_SBI_ADDR"))
+        .ok()
+        .filter(|h| !h.is_empty())?;
+    let port = std::env::var(format!("{nf}_SBI_PORT"))
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7777);
+    Some((host, port))
 }
 
 // #235: `udm_nrf_deregister(nrf_host, nrf_port)` used to live here — a per-NF
@@ -461,12 +582,30 @@ pub async fn udm_sbi_send_request(
 #[cfg(test)]
 pub(crate) static UDR_ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Discover UDR and send a NUDR-DR request
-///
-/// Port of udm_sbi_discover_and_send() for UDR queries.
-/// 1. Looks up cached UDR instances in SBI context
-/// 2. If none found, returns error (caller should trigger NRF discovery first)
-/// 3. Sends the request to the first available UDR
+/// The UDR to send to (#2773): a discovered one that has not just failed, else
+/// `UDR_SBI_ADDR`, else a discovered one that did fail. With its instance ID when it was
+/// discovered.
+async fn resolve_udr() -> Result<(Option<String>, String, u16), String> {
+    let ctx = global_context();
+    let endpoint = |i: &NfInstance| instance_endpoint(i, SbiServiceType::NudrDr);
+    let up = |i: &NfInstance| endpoint(i).is_some_and(|(h, p)| !ctx.endpoint_held_down(&h, p));
+    let selected = |i: &NfInstance| endpoint(i).map(|(h, p)| (Some(i.id.clone()), h, p));
+    let found = known_or_discovered(NfType::Udr, up).await;
+    if let Some(udr) = found.first().and_then(selected) {
+        return Ok(udr);
+    }
+    if let Some((host, port)) = env_endpoint("UDR") {
+        log::debug!("no UDR discovered; using UDR_SBI_ADDR: {host}:{port}");
+        return Ok((None, host, port));
+    }
+    ctx.find_nf_instances_by_type(NfType::Udr)
+        .await
+        .first()
+        .and_then(selected)
+        .ok_or_else(|| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())
+}
+
+/// Send a Nudr_DataRepository request to the UDR that [`resolve_udr`] selects.
 pub async fn udm_sbi_discover_and_send_nudr_dr(
     udm_ue_id: u64,
     stream_id: u64,
@@ -474,34 +613,8 @@ pub async fn udm_sbi_discover_and_send_nudr_dr(
 ) -> Result<SbiResponse, String> {
     let sbi_ctx = global_context();
 
-    // Find UDR instances (from discovery cache or env var fallback)
-    let udr_instances = sbi_ctx.find_nf_instances_by_type(NfType::Udr).await;
-
-    // #235: remember WHICH cached profile was selected, so a transport failure
-    // can evict that entry rather than leaving the consumer retrying a dead
-    // endpoint. `None` on the env-var fallback path — there is no cache entry to
-    // blame for a misconfigured environment variable.
-    let selected_instance_id: Option<String>;
-
-    let (host_str, port);
-    if let Some(udr) = udr_instances.first() {
-        selected_instance_id = Some(udr.id.clone());
-        host_str = udr.host().ok_or("UDR has no address")?.clone();
-        port = udr
-            .find_service(SbiServiceType::NudrDr)
-            .map(|s| s.port)
-            .unwrap_or(80);
-    } else {
-        selected_instance_id = None;
-        // Fallback: use UDR_SBI_ADDR/UDR_SBI_PORT env vars
-        host_str = std::env::var("UDR_SBI_ADDR")
-            .map_err(|_| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())?;
-        port = std::env::var("UDR_SBI_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(7777);
-        log::info!("Using UDR env var fallback: {host_str}:{port}");
-    }
+    // #235: the instance ID is kept so that a transport failure can evict its profile.
+    let (selected_instance_id, host_str, port) = resolve_udr().await?;
 
     // Attach an NRF-issued Bearer token to the Nudr_DataRepository call when
     // OAuth2 enforcement is on (Wave-6 H8 Phase A); pooled/no-op otherwise.
@@ -880,118 +993,108 @@ pub async fn udm_sbi_send_callback_notification(
 // Nausf_SoRProtection client (Wave-6 F-04, TS 29.509 / TS 33.501 §6.14.2.1)
 // ---------------------------------------------------------------------------
 
-/// POST a `SorInfo` to the AUSF's Nausf_SoRProtection Protect custom operation
-/// (`POST /nausf-sorprotection/v1/{supi}/ue-sor`, specs/TS29509_Nausf_SoRProtection.yaml:27).
+/// The AUSF that holds the latest KAUSF of a UE (#2773; TS 33.501 §6.14.2.1, §6.15.2.1):
+/// the one recorded at its authentication, from the cache or the NRF.
 ///
-/// AUSF selection (TS 33.501 §6.14.2.1 step 8 — "the AUSF that holds the latest
-/// K_AUSF"): prefer the `ausf_instance_id` captured at authentication time;
-/// fall back to a cached AUSF instance, then to the `AUSF_SBI_ADDR`/
-/// `AUSF_SBI_PORT` env vars (mirrors the UDR fallback). When none resolves the
-/// call errors and the caller withholds `sorInfo` (fail-closed).
+/// No other AUSF stands in for a recorded one: it has no KAUSF of the UE, or an older one
+/// whose MAC the UE refuses. `AUSF_SBI_ADDR` is used only when the NRF cannot be asked. For
+/// a UE with no recorded AUSF (the UDM restarted since), the only AUSF there is can be
+/// named, several cannot be told apart.
+///
+/// Returns the instance ID when it was discovered, and where `service` is reached.
+async fn ausf_of_ue(
+    ausf_instance_id: Option<&str>,
+    service: SbiServiceType,
+) -> Result<(Option<String>, String, u16), String> {
+    let discovered = |ausf: NfInstance| {
+        let (host, port) = instance_endpoint(&ausf, service)
+            .ok_or_else(|| format!("AUSF {} has no address", ausf.id))?;
+        Ok((Some(ausf.id), host, port))
+    };
+    let configured = |why: String| {
+        env_endpoint("AUSF")
+            .map(|(host, port)| (None, host, port))
+            .ok_or_else(|| format!("{why}, and AUSF_SBI_ADDR is not set"))
+    };
+    let Some(id) = ausf_instance_id else {
+        let mut found = known_or_discovered(NfType::Ausf, |_| true).await;
+        return match (found.len(), found.pop()) {
+            (1, Some(ausf)) => discovered(ausf),
+            (n, _) => configured(format!("no AUSF is recorded for the UE and {n} are known")),
+        };
+    };
+    if let Some(ausf) = global_context().get_nf_instance(id).await {
+        return discovered(ausf);
+    }
+    match bounded_search(find_instance_at_nrf(NfType::Ausf, id)).await {
+        Ok(Some(ausf)) => discovered(ausf),
+        Ok(None) => Err(format!(
+            "AUSF {id}, which authenticated the UE, is not registered at the NRF"
+        )),
+        Err(e) => configured(format!("AUSF {id} could not be discovered ({e})")),
+    }
+}
+
+/// Send a Nausf `service` request for a UE to the AUSF that holds its KAUSF. An error
+/// means the caller withholds the payload.
+async fn send_to_the_ues_ausf(
+    ausf_instance_id: Option<&str>,
+    service: SbiServiceType,
+    mut request: SbiRequest,
+) -> Result<SbiResponse, String> {
+    let (instance_id, host, port) = ausf_of_ue(ausf_instance_id, service).await?;
+    if let Some(id) = instance_id {
+        // TS 29.500 §6.12: only this instance has the UE's KAUSF, so the client's
+        // resend of an undelivered request (#664) may go to no other.
+        request
+            .http
+            .set_routing_binding(format!("bl=nf-instance; nfinst={id}"));
+    }
+    crate::app::peer_client(&host, port, NfType::Ausf)
+        .await
+        .send_request(request)
+        .await
+        .map_err(|e| format!("{} request to the AUSF failed: {e}", service.to_name()))
+}
+
+/// POST a `SorInfo` to the Nausf_SoRProtection Protect operation of the UE's AUSF
+/// (`POST /nausf-sorprotection/v1/{supi}/ue-sor`, TS 33.501 §6.14.2.1).
 pub async fn udm_ausf_send_sor_protect(
     supi: &str,
     ausf_instance_id: Option<&str>,
     sor_info: &serde_json::Value,
 ) -> Result<SbiResponse, String> {
-    let path = format!("/nausf-sorprotection/v1/{supi}/ue-sor");
-    let build_request = || {
-        SbiRequest::post(&path)
-            .with_json_body(sor_info)
-            .map_err(|e| format!("Failed to serialize SorInfo: {e}"))
-    };
-
-    // 1. Prefer the AUSF that authenticated this UE (holds the latest KAUSF).
-    if let Some(id) = ausf_instance_id {
-        if global_context().get_nf_instance(id).await.is_some() {
-            return udm_sbi_send_request(id, build_request()?).await;
-        }
-    }
-
-    let sbi_ctx = global_context();
-
-    // 2. Any cached AUSF instance discovered via NRF.
-    let ausf_instances = sbi_ctx.find_nf_instances_by_type(NfType::Ausf).await;
-    if let Some(ausf) = ausf_instances.first() {
-        let host = ausf.host().ok_or("AUSF instance has no address")?;
-        let port = ausf.services.first().map(|s| s.port).unwrap_or(80);
-        let client = crate::app::peer_client(host, port, NfType::Ausf).await;
-        return client
-            .send_request(build_request()?)
-            .await
-            .map_err(|e| format!("Nausf_SoRProtection request to AUSF failed: {e}"));
-    }
-
-    // 3. Env-var fallback (matches the UDR env fallback pattern).
-    let host = std::env::var("AUSF_SBI_ADDR")
-        .map_err(|_| "No AUSF instance discovered and AUSF_SBI_ADDR not set".to_string())?;
-    let port: u16 = std::env::var("AUSF_SBI_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(7777);
-    let client = crate::app::peer_client(&host, port, NfType::Ausf).await;
-    client
-        .send_request(build_request()?)
-        .await
-        .map_err(|e| format!("Nausf_SoRProtection request to AUSF failed: {e}"))
+    let request = SbiRequest::post(format!("/nausf-sorprotection/v1/{supi}/ue-sor"))
+        .with_json_body(sor_info)
+        .map_err(|e| format!("Failed to serialize SorInfo: {e}"))?;
+    send_to_the_ues_ausf(
+        ausf_instance_id,
+        SbiServiceType::NausfSorprotection,
+        request,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
 // Nausf_UPUProtection client (Wave-6 F-05, TS 29.509 / TS 33.501 §6.15.2.1)
 // ---------------------------------------------------------------------------
 
-/// POST a `UpuInfo` to the AUSF's Nausf_UPUProtection Protect custom operation
-/// (`POST /nausf-upuprotection/v1/{supi}/ue-upu`, specs/TS29509_Nausf_UPUProtection.yaml:27).
-///
-/// AUSF selection (TS 33.501 §6.15.2.1 — "the AUSF that holds the latest
-/// K_AUSF"): prefer the `ausf_instance_id` captured at authentication time;
-/// fall back to a cached AUSF instance, then to the `AUSF_SBI_ADDR`/
-/// `AUSF_SBI_PORT` env vars (mirrors the SoR helper). When none resolves the
-/// call errors and the caller withholds `upuInfo` (fail-closed).
+/// POST a `UpuInfo` to the Nausf_UPUProtection Protect operation of the UE's AUSF
+/// (`POST /nausf-upuprotection/v1/{supi}/ue-upu`, TS 33.501 §6.15.2.1).
 pub async fn udm_ausf_send_upu_protect(
     supi: &str,
     ausf_instance_id: Option<&str>,
     upu_info: &serde_json::Value,
 ) -> Result<SbiResponse, String> {
-    let path = format!("/nausf-upuprotection/v1/{supi}/ue-upu");
-    let build_request = || {
-        SbiRequest::post(&path)
-            .with_json_body(upu_info)
-            .map_err(|e| format!("Failed to serialize UpuInfo: {e}"))
-    };
-
-    // 1. Prefer the AUSF that authenticated this UE (holds the latest KAUSF).
-    if let Some(id) = ausf_instance_id {
-        if global_context().get_nf_instance(id).await.is_some() {
-            return udm_sbi_send_request(id, build_request()?).await;
-        }
-    }
-
-    let sbi_ctx = global_context();
-
-    // 2. Any cached AUSF instance discovered via NRF.
-    let ausf_instances = sbi_ctx.find_nf_instances_by_type(NfType::Ausf).await;
-    if let Some(ausf) = ausf_instances.first() {
-        let host = ausf.host().ok_or("AUSF instance has no address")?;
-        let port = ausf.services.first().map(|s| s.port).unwrap_or(80);
-        let client = crate::app::peer_client(host, port, NfType::Ausf).await;
-        return client
-            .send_request(build_request()?)
-            .await
-            .map_err(|e| format!("Nausf_UPUProtection request to AUSF failed: {e}"));
-    }
-
-    // 3. Env-var fallback (matches the SoR env fallback pattern).
-    let host = std::env::var("AUSF_SBI_ADDR")
-        .map_err(|_| "No AUSF instance discovered and AUSF_SBI_ADDR not set".to_string())?;
-    let port: u16 = std::env::var("AUSF_SBI_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(7777);
-    let client = crate::app::peer_client(&host, port, NfType::Ausf).await;
-    client
-        .send_request(build_request()?)
-        .await
-        .map_err(|e| format!("Nausf_UPUProtection request to AUSF failed: {e}"))
+    let request = SbiRequest::post(format!("/nausf-upuprotection/v1/{supi}/ue-upu"))
+        .with_json_body(upu_info)
+        .map_err(|e| format!("Failed to serialize UpuInfo: {e}"))?;
+    send_to_the_ues_ausf(
+        ausf_instance_id,
+        SbiServiceType::NausfUpuprotection,
+        request,
+    )
+    .await
 }
 
 /// SBI transaction for tracking requests
@@ -1363,6 +1466,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
     async fn transport_failure_evicts_the_selected_udr() {
+        // #2773: UDR_SBI_ADDR comes before a UDR that has just failed.
+        let _udr_env = UDR_ENV_TEST_LOCK.lock().await;
+        std::env::remove_var("UDR_SBI_ADDR");
         // The discovery cache is process-global and all three #235 tests below
         // seed `NfType::Udr` entries, so `.first()` in the by-type test could pick
         // up a sibling's profile. `CONTEXT_GUARD` is udmd's existing process-wide
@@ -1399,6 +1505,188 @@ mod tests {
             sbi_ctx.get_nf_instance(instance_id).await.is_none(),
             "a transport failure must evict the UDR profile that was selected"
         );
+    }
+
+    /// A stand-in NRF whose NFDiscover answers from `peers` (`instance ID`, NF type,
+    /// service, port), by type and by `target-nf-instance-id`, and counts its requests.
+    async fn discovery_nrf(
+        peers: Vec<(&'static str, &'static str, &'static str, u16)>,
+    ) -> (
+        nextgcore_sbi::server::SbiServer,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        server
+            .start(move |req: SbiRequest| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let param = |n: &str| req.http.params.get(n).cloned();
+                let (nf_type, id) = (param("target-nf-type"), param("target-nf-instance-id"));
+                let found: Vec<_> = peers
+                    .iter()
+                    .filter(|p| nf_type.as_deref() == Some(p.1))
+                    .filter(|p| id.as_deref().is_none_or(|id| id == p.0))
+                    .map(|(id, nf_type, service, port)| {
+                        serde_json::json!({
+                            "nfInstanceId": id, "nfType": nf_type, "nfStatus": "REGISTERED",
+                            "ipv4Addresses": ["127.0.0.1"],
+                            "nfServices": [
+                                // Not the service asked for: its port must not be taken.
+                                {"serviceName": "nausf-auth", "scheme": "http",
+                                 "ipEndPoints": [{"ipv4Address": "127.0.0.1", "port": 1}]},
+                                {"serviceName": service, "scheme": "http",
+                                 "ipEndPoints": [{"ipv4Address": "127.0.0.1", "port": port}]},
+                            ],
+                        })
+                    })
+                    .collect();
+                async move {
+                    SbiResponse::ok()
+                        .with_json_body(
+                            &serde_json::json!({"validityPeriod": 3600, "nfInstances": found}),
+                        )
+                        .unwrap()
+                }
+            })
+            .await
+            .expect("stand-in NRF starts");
+        global_context().set_nrf_uri(format!("http://{addr}")).await;
+        (server, asked)
+    }
+
+    /// A peer that answers every request `status`; returns its port.
+    async fn answering_peer(status: u16) -> (nextgcore_sbi::server::SbiServer, u16) {
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        server
+            .start(move |_: SbiRequest| async move { SbiResponse::with_status(status) })
+            .await
+            .expect("peer starts");
+        (server, addr.port())
+    }
+
+    async fn forget_udrs_and_ausfs() {
+        let ctx = global_context();
+        for nf_type in [NfType::Udr, NfType::Ausf] {
+            for i in ctx.find_nf_instances_by_type(nf_type).await {
+                ctx.remove_nf_instance(&i.id).await;
+            }
+        }
+    }
+
+    /// The process-wide NRF URI cannot be unset: leave it at a port that refuses.
+    async fn leave_no_nrf() {
+        global_context()
+            .set_nrf_uri(format!(
+                "http://127.0.0.1:{}",
+                nextgcore_sbi::test_support::refused_port()
+            ))
+            .await;
+    }
+
+    /// #2773: SoR and UPU protection are asked of the AUSF that authenticated the UE, found
+    /// at the NRF with nothing cached and no `AUSF_SBI_ADDR`. No other AUSF stands in for
+    /// it, neither when the NRF does not know it nor when it cannot be reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn the_ausf_of_the_ue_is_found_at_the_nrf_2773() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        register_rediscovery_hook();
+        forget_udrs_and_ausfs().await;
+        let (_a, port_a) = answering_peer(201).await;
+        let (_b, port_b) = answering_peer(202).await;
+        let dead = nextgcore_sbi::test_support::refused_port();
+        let (_nrf, _) = discovery_nrf(vec![
+            ("ausf-2773-a", "AUSF", "nausf-sorprotection", port_a),
+            ("ausf-2773-b", "AUSF", "nausf-sorprotection", port_b),
+            ("ausf-2773-dead", "AUSF", "nausf-sorprotection", dead),
+            ("ausf-2773-u", "AUSF", "nausf-upuprotection", port_b),
+        ])
+        .await;
+        let body = serde_json::json!({});
+        let supi = "imsi-001010000002773";
+        let mut sor = Vec::new();
+        for id in [
+            "ausf-2773-b",
+            "ausf-2773-a",
+            "ausf-2773-dead",
+            "ausf-2773-gone",
+        ] {
+            let answer = udm_ausf_send_sor_protect(supi, Some(id), &body).await;
+            sor.push(answer.ok().map(|r| r.status));
+        }
+        let upu = udm_ausf_send_upu_protect(supi, Some("ausf-2773-u"), &body).await;
+        // Several AUSFs and none recorded: which one has the KAUSF is not known.
+        let unrecorded = udm_ausf_send_sor_protect(supi, None, &body).await;
+        leave_no_nrf().await;
+        forget_udrs_and_ausfs().await;
+
+        assert_eq!(sor, [Some(202), Some(201), None, None]);
+        assert_eq!(upu.map(|r| r.status), Ok(202));
+        assert!(unrecorded.is_err());
+    }
+
+    /// #2773: the UDR is found at the NRF, before `UDR_SBI_ADDR`, and asked for once. A
+    /// request that cannot reach it goes to the other UDR the NRF lists. With no UDR at the
+    /// NRF the variable is used, and the NRF is not asked again for each request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn the_udr_is_found_at_the_nrf_before_the_variable_2773() {
+        let _udr_env = UDR_ENV_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        register_rediscovery_hook();
+        let (_udr, udr_port) = answering_peer(201).await;
+        let (_env, env_port) = answering_peer(202).await;
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", env_port.to_string());
+        let get = || async {
+            udm_sbi_discover_and_send_nudr_dr(1, 1, SbiRequest::get("/nudr-dr/v2/ping"))
+                .await
+                .map(|r| r.status)
+        };
+
+        forget_udrs_and_ausfs().await;
+        let (_nrf1, asked1) = discovery_nrf(vec![("udr-2773", "UDR", "nudr-dr", udr_port)]).await;
+        let discovered = (get().await, get().await, asked1.load(Ordering::SeqCst));
+
+        // A cached UDR that is gone, with a live one at the NRF.
+        forget_udrs_and_ausfs().await;
+        let mut gone = NfInstance::new("udr-2773-gone", NfType::Udr);
+        gone.ipv4_addresses.push("127.0.0.1".to_string());
+        let mut svc = NfService::new("nudr-dr", SbiServiceType::NudrDr);
+        svc.port = nextgcore_sbi::test_support::refused_port();
+        gone.add_service(svc);
+        global_context()
+            .add_nf_instance_with_validity(gone, Duration::from_secs(3600))
+            .await;
+        let resent = get().await;
+
+        forget_udrs_and_ausfs().await;
+        let (_nrf2, asked2) = discovery_nrf(Vec::new()).await;
+        let from_env = (get().await, get().await, asked2.load(Ordering::SeqCst));
+
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        leave_no_nrf().await;
+        forget_udrs_and_ausfs().await;
+
+        assert_eq!(discovered, (Ok(201), Ok(201), 1));
+        assert_eq!(resent, Ok(201));
+        assert_eq!(from_env, (Ok(202), Ok(202), 1));
     }
 
     /// #235: the discovery WIRING — a profile learned from the NRF must carry the
@@ -1451,11 +1739,6 @@ mod tests {
             .expect("stub NRF starts");
 
         let sbi_ctx = global_context();
-        // `udm_nrf_discover` refuses to run without a self instance.
-        sbi_ctx
-            .set_self_instance(NfInstance::new("udmd-235-self", NfType::Udm))
-            .await;
-
         let discovered = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             udm_nrf_discover("127.0.0.1", addr.port(), NfType::Udr),

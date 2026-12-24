@@ -370,6 +370,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
   other gNBs are served meanwhile.
+- **udmd resynchronises TUAK subscribers** (#2652). It checked every AUTS with MILENAGE, so a USIM with
+  TUAK that was out of step was refused with 403 and could not register again.
+- **udmd resynchronises after a restart, and with several instances** (#2781). It accepted an AUTS only
+  for the last RAND it had issued itself. Now the RAND of the request counts, checked by MAC-S. An old
+  AUTS no longer takes the stored SQN back to values that were used.
+- **udmd finds the UDR and the AUSF at the NRF** (#2773). It never asked, so without `UDR_SBI_ADDR` every
+  request failed, and without `AUSF_SBI_ADDR` SoR and UPU data were withheld. SoR and UPU protection
+  now go only to the AUSF that authenticated the UE; before, any cached AUSF could be asked, and the UE
+  refuses its MAC. A discovered UDR comes before `UDR_SBI_ADDR`.
 - **One busy gNB no longer delays the SCTP timers of the others** (#2677): retransmissions and
   handshakes waited until no packet had arrived for 100 ms.
 - **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
