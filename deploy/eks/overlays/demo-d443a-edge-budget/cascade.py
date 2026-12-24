@@ -549,12 +549,12 @@ def fixture(arm, recs=None):
     cur['ue.log'].append(
         ue_line(f'cascade weights verified id=small k=3 sha256={SMALL} tau={round(tau_of_arm(arm) * 100)}% deadline=25 ms; '
                 f'held-out first_seq=4398046511104 n=200 sha256={HELDOUT}') if small_ok else
-        ue_line(f'cascade refused: small weights: sha256 is {SMALL}, not {LARGE}; fallback=none', 'ERROR'))
+        ue_line(f'cascade refused: small weights: sha256 {SMALL}, expected "{LARGE}"; fallback=none', 'ERROR'))
     for e in A.EAS:
         cur['eas.log'].append(
             eas_line(e, f'cascade weights verified id=large k=64 sha256={LARGE}; EAS {e} serves inference on 127.0.0.1:9474')
             if large_ok else
-            eas_line(e, f'cascade weights refused: id=large sha256 is {LARGE}, not {SMALL}; no infer listener', 'ERROR'))
+            eas_line(e, f'cascade weights refused: id=large sha256 {LARGE}, expected "{SMALL}"; no infer listener', 'ERROR'))
     fx, ul = {}, 1000
 
     def snap(act, **files):
