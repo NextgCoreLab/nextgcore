@@ -121,6 +121,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
+  the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
+  connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
+  PING that it must answer within 20 s, as TS 29.500 §5.2.6 requires. A listener holds at most 4096
+  connections and 2048 from one address, fewer where the open-file limit is low. Clients that keep a
+  connection open must open a new one after a GOAWAY; nextgcore's and nextgsim's do. An SCP or a NAT
+  that needs more than 2048 connections to one NF needs `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER`.
+- **While the NRF cannot be reached, an NF goes on using the token keys it holds, for up to an hour**
+  (#2914). A key that the NRF withdraws just before such an outage is therefore accepted for up to an
+  hour instead of 5 minutes. A fetch that succeeds replaces the keys at once.
+  With `NEXTGCORE_SBI_KEY_MAX_AGE_SECS=0` no key is used past the 5 minutes, as before.
 - **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
   is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
   consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
@@ -467,6 +478,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
+  client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
+  an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
+  least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
+  the NRF suspended the NF. A connection on which a request got no answer is not used again,
+  also when the caller gave up before the time-out.
+- **A quiet or slow peer no longer keeps an SBI connection for ever** (#2911): time-outs, a PING and
+  connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
+  configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New
+  metrics: `nextgcore_sbi_connections` and `nextgcore_sbi_connections_refused_total`.
+- **An NRF outage no longer makes every NF refuse valid tokens after 5 minutes** (#2914). The keys an
+  NF holds stay in use for up to an hour while the NRF cannot be reached. Requests share one fetch
+  of the keys, it starts before the keys run out, and after a failure the next one waits.
+- **Tokens with unknown key names no longer cost one NRF request each** (#2915). An NF asks the NRF
+  for its keys again at most every 10 s because of such a token. Until then it is refused with 401,
+  or with 503 while the NRF cannot be reached.
 - eesd checks both sides of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
   configured peer EES, and the pull and push operations admit only such a peer, known by the subject
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
