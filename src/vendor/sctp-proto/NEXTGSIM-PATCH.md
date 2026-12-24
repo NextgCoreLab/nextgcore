@@ -42,6 +42,9 @@ and lints are not counted as nextgsim's. Its own suite passes with the patch:
 and the INIT / INIT ACK stream-count negotiation per RFC 9260 §5.1.1 (outbound
 bounded by the peer's MIS, inbound by the peer's OS). See `HOME.md`.
 
+**Third change (nextgcore #2673):** HEARTBEAT, Association.Max.Retrans, and one
+report and one release for each association that ends. See `HOME.md`.
+
 **Diff against upstream (the PPID patch):**
 
 ```diff

@@ -20,7 +20,8 @@ use anyhow::Result;
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use nextgcore_sctp::{
-    NextgcoreSctpInfo, SctpServer, SctpServerConfig, ServerEvent, NEXTGCORE_NGAP_SCTP_PORT,
+    FailureDetection, NextgcoreSctpInfo, SctpServer, SctpServerConfig, ServerEvent,
+    NEXTGCORE_NGAP_SCTP_PORT,
 };
 
 use crate::context::{AmfGnb, AmfUe, Guti5gs, PlmnId, SNssai, UeSecurityCapability};
@@ -241,6 +242,10 @@ pub const MAX_GNB_CONNECTIONS: usize = 64;
 
 /// SCTP receive timeout
 const SCTP_RECV_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How many UEs of a lost association one turn of the NGAP task releases (#2673). The
+/// task serves every gNB, and a lost one can leave thousands of UEs.
+const LOST_UES_PER_TURN: usize = 100;
 
 /// What `NgapServer::poll` returns for how its receive ended: `true` ("poll again
 /// at once") only when N2 data came in.
@@ -2226,6 +2231,9 @@ pub struct NgapServer {
     /// Uplink NAS Transport create a context under the ID. Bounded by
     /// [`MAX_CONTEXTLESS_UE_IDS`], oldest first.
     contextless_ue_ids: std::collections::VecDeque<ContextlessUeId>,
+    /// #2673: the UEs of lost associations still to be released, as (association, AMF UE
+    /// NGAP ID). See [`Self::release_lost_ues`].
+    lost_ues: std::collections::VecDeque<(u64, u64)>,
 }
 
 /// What the #739 UE-association gate decided for one received NGAP PDU.
@@ -2704,6 +2712,18 @@ impl NgapServer {
         backend: SctpBackend,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
+        Self::with_failure_detection(bind_addr, backend, FailureDetection::default(), event_tx)
+            .await
+    }
+
+    /// [`Self::new`] with `amf.ngap.sctp` (#2673): when a gNB that stopped answering is
+    /// given up.
+    pub async fn with_failure_detection(
+        bind_addr: SocketAddr,
+        backend: SctpBackend,
+        failure_detection: FailureDetection,
+        event_tx: mpsc::Sender<AmfEvent>,
+    ) -> Result<Self> {
         // Configure SCTP server
         let config = SctpServerConfig {
             max_inbound_streams: 2,
@@ -2713,6 +2733,7 @@ impl NgapServer {
             // NGAP PPID 60 (TS 38.412) — the default, named explicitly here so
             // the contrast with the S1AP server's PPID 18 is visible.
             ppid: nextgcore_sctp::NGAP_PPID,
+            failure_detection,
         };
 
         let mut transport = NgapTransport::bind(backend, bind_addr, config).await?;
@@ -2819,6 +2840,7 @@ impl NgapServer {
                 RESTORE_PEER_UPDATES_PER_SMF,
             )),
             contextless_ue_ids: std::collections::VecDeque::new(),
+            lost_ues: std::collections::VecDeque::new(),
             timer_configs: {
                 // Reachability timers derive from the CONFIGURED T3512
                 // (`amf.time.t3512.value`), per TS 24.501 §5.3.7, with
@@ -3000,6 +3022,12 @@ impl NgapServer {
         &mut self,
         timeout: Duration,
     ) -> Result<nextgcore_sctp::RecvOutcome> {
+        // More of them wait: take what N2 has, but do not wait for it.
+        let timeout = if self.release_lost_ues().await {
+            Duration::ZERO
+        } else {
+            timeout
+        };
         let outcome = self
             .transport
             .recv_or_wake(timeout, self.sbi_offload.report_arrived())
@@ -3048,11 +3076,17 @@ impl NgapServer {
                 // #1039: the UE-associated connections the association carried are gone
                 // with it; its UEs are released as by an NG Reset rather than left
                 // CM-CONNECTED on a dead pair. (#758's contextless allocations go too.)
-                self.reset_ue_associations_of(
-                    association_id,
-                    &format!("SCTP association loss ({reason})"),
-                )
-                .await;
+                // #2673: a slice per turn, so the other gNBs are served meanwhile.
+                let lost = self.connected_ues_of(association_id, "SCTP association loss");
+                if !lost.is_empty() {
+                    log::warn!(
+                        "SCTP association loss ({reason}) on association {association_id}: its \
+                         {} UE-associated NG connection(s) are released as by an NG Reset",
+                        lost.len()
+                    );
+                }
+                self.lost_ues
+                    .extend(lost.into_iter().map(|ue| (association_id, ue)));
                 self.handle_association_closed(association_id, &reason)
                     .await?;
             }
@@ -4112,6 +4146,19 @@ impl NgapServer {
     async fn release_ng_connections(&mut self, affected: Vec<u64>) -> (usize, Vec<NgResetSmfCall>) {
         let mut smf_work: Vec<NgResetSmfCall> = Vec::new();
         let mut idled = 0usize;
+        // One pass over the sessions of all UEs, not one for each UE released.
+        let released: std::collections::HashSet<u64> = affected.iter().copied().collect();
+        self.handover_target_transfers
+            .retain(|(ue, _), _| !released.contains(ue));
+        let mut sessions: HashMap<u64, Vec<(u8, String, SessionSmf)>> = HashMap::new();
+        for ((ue, psi), sm_ref) in &self.sm_context_refs {
+            if released.contains(ue) {
+                let smf = self.smf_target_for(*ue, *psi);
+                let of_ue = sessions.entry(*ue).or_default();
+                of_ue.push((*psi, sm_ref.clone(), smf));
+            }
+        }
+        let mut went_idle: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for amf_ue_ngap_id in affected {
             // #2370 review R2 B1: a provisional copy is not a UE to take to CM-IDLE. Its
             // authentication ended with the connection, and the context it stood in for
@@ -4144,21 +4191,20 @@ impl NgapServer {
                 .flatten();
             // The handover relay state of a preparation the reset ended (§8.7.4.2.2).
             self.handover_target_assoc.remove(&amf_ue_ngap_id);
-            self.handover_target_transfers
-                .retain(|(ue, _), _| *ue != amf_ue_ngap_id);
+            let sm_contexts = sessions.remove(&amf_ue_ngap_id).unwrap_or_default();
             match outcome {
                 // TS 24.501 §5.5.2.3.5 b): a lower layer failure during a network-initiated
                 // de-registration aborts it and the network enters 5GMM-DEREGISTERED. The
                 // NG connection is gone, so no UE Context Release Command either.
                 Some((_, AbortedProcedure::Deregistration)) => {
-                    smf_work.extend(self.ue_sm_contexts(amf_ue_ngap_id).into_iter().map(
-                        |(psi, sm_ref, smf)| NgResetSmfCall::Release {
+                    smf_work.extend(sm_contexts.into_iter().map(|(psi, sm_ref, smf)| {
+                        NgResetSmfCall::Release {
                             amf_ue_ngap_id,
                             psi,
                             sm_ref,
                             smf,
-                        },
-                    ));
+                        }
+                    }));
                     self.terminate_policy_associations(amf_ue_ngap_id);
                     // #1876: a de-registration an NG Reset aborted is a de-registration.
                     self.count_out_at_nsacf(amf_ue_ngap_id);
@@ -4166,16 +4212,15 @@ impl NgapServer {
                 }
                 Some((true, _)) => {
                     idled += 1;
-                    // #778: the reset ended every user plane on the NG connection.
-                    self.clear_up_active_for_ue(amf_ue_ngap_id);
-                    smf_work.extend(self.ue_sm_contexts(amf_ue_ngap_id).into_iter().map(
-                        |(psi, sm_ref, smf)| NgResetSmfCall::Deactivate {
+                    went_idle.insert(amf_ue_ngap_id);
+                    smf_work.extend(sm_contexts.into_iter().map(|(psi, sm_ref, smf)| {
+                        NgResetSmfCall::Deactivate {
                             amf_ue_ngap_id,
                             psi,
                             sm_ref,
                             smf,
-                        },
-                    ));
+                        }
+                    }));
                     self.start_reachability_supervision(amf_ue_ngap_id).await;
                 }
                 // Already CM-IDLE (and supervised since): nothing more to release.
@@ -4183,6 +4228,8 @@ impl NgapServer {
                 None => self.forget_ue(amf_ue_ngap_id),
             }
         }
+        // #778: the reset ended every user plane on the NG connections.
+        self.up_active.retain(|(ue, _)| !went_idle.contains(ue));
         crate::metrics::global().add(crate::metrics::GlobalMetric::NgResetUeIdled, idled as u64);
         (idled, smf_work)
     }
@@ -4195,36 +4242,66 @@ impl NgapServer {
     /// UE-associated connection it carried is gone. Each UE of `association_id` is
     /// released as by a whole-interface NG Reset, and its SMF calls start at once.
     async fn reset_ue_associations_of(&mut self, association_id: u64, why: &str) {
-        #[cfg(test)]
-        crate::test_support::refuse_releasing_the_shared_test_association(association_id, why);
-        self.drop_contextless_ue_ids_for_reset(
-            association_id,
-            &crate::ngap_types::ResetType::NgInterface,
-        );
-        // `snapshot`: the release re-enters the store (see `ue_store`).
-        let affected: Vec<u64> = self
-            .ue_auth_state
-            .snapshot()
-            .into_iter()
-            .filter(|(_, state)| state.association_id == association_id && !state.is_cm_idle())
-            .map(|(id, _)| id)
-            .collect();
+        let affected = self.connected_ues_of(association_id, why);
         if affected.is_empty() {
             return;
         }
         let count = affected.len();
-        let (idled, smf_work) = self.release_ng_connections(affected).await;
+        let (idled, updates) = self.release_and_tell_smfs(affected).await;
         log::warn!(
             "{why} on association {association_id}: its {count} UE-associated NG \
              connection(s) are released as by an NG Reset ({idled} UE(s) moved to CM-IDLE, \
-             {} SMF update(s) to follow)",
-            smf_work.len()
+             {updates} SMF update(s) to follow)"
         );
+    }
+
+    /// The UEs CM-CONNECTED on `association_id`, all of whose UE-associated connections
+    /// are about to be released. Its contextless UE IDs (#758) are dropped here.
+    fn connected_ues_of(&mut self, association_id: u64, why: &str) -> Vec<u64> {
+        #[cfg(test)]
+        crate::test_support::refuse_releasing_the_shared_test_association(association_id, why);
+        #[cfg(not(test))]
+        let _ = why;
+        self.drop_contextless_ue_ids_for_reset(
+            association_id,
+            &crate::ngap_types::ResetType::NgInterface,
+        );
+        self.ue_auth_state
+            .ids_matching(|s| s.association_id == association_id && !s.is_cm_idle())
+    }
+
+    /// Release up to [`LOST_UES_PER_TURN`] UEs of lost associations (#2673). Whether more
+    /// of them wait. A UE that meanwhile came back at another gNB, or went CM-IDLE, is
+    /// left alone.
+    async fn release_lost_ues(&mut self) -> bool {
+        if self.lost_ues.is_empty() {
+            return false;
+        }
+        let slice = self.lost_ues.len().min(LOST_UES_PER_TURN);
+        let mut affected = Vec::with_capacity(slice);
+        for (association_id, ue) in self.lost_ues.drain(..slice) {
+            let still_there = self.ue_auth_state.with_mut(ue, |s| {
+                s.association_id == association_id && !s.is_cm_idle()
+            });
+            if still_there == Some(true) {
+                affected.push(ue);
+            }
+        }
+        self.release_and_tell_smfs(affected).await;
+        !self.lost_ues.is_empty()
+    }
+
+    /// Release `affected` as by an NG Reset and start their SMF calls. How many UEs went
+    /// CM-IDLE, and how many calls there are.
+    async fn release_and_tell_smfs(&mut self, affected: Vec<u64>) -> (usize, usize) {
+        let (idled, smf_work) = self.release_ng_connections(affected).await;
+        let updates = smf_work.len();
         let superseded: Vec<(u64, u8)> = smf_work
             .into_iter()
             .filter_map(|call| self.offload_ng_reset_smf_call(call))
             .collect();
         self.resolve_superseded_join_parts(&superseded).await;
+        (idled, updates)
     }
 
     /// Parse NG Setup Request (fallback when ASN.1 parsing fails)
@@ -26269,9 +26346,12 @@ impl NgapServerHandle {
     pub async fn new(
         bind_addr: SocketAddr,
         backend: SctpBackend,
+        failure_detection: FailureDetection,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        let server = NgapServer::new(bind_addr, backend, event_tx).await?;
+        let server =
+            NgapServer::with_failure_detection(bind_addr, backend, failure_detection, event_tx)
+                .await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(server)),
         })
@@ -26304,6 +26384,7 @@ static NGAP_SERVER: once_cell::sync::OnceCell<NgapServerHandle> = once_cell::syn
 pub async fn amf_ngap_open(
     bind_addr: Option<SocketAddr>,
     backend: SctpBackend,
+    failure_detection: FailureDetection,
     event_tx: mpsc::Sender<AmfEvent>,
 ) -> Result<()> {
     let addr = bind_addr.unwrap_or_else(|| {
@@ -26312,7 +26393,7 @@ pub async fn amf_ngap_open(
             .expect("value expected")
     });
 
-    let handle = NgapServerHandle::new(addr, backend, event_tx).await?;
+    let handle = NgapServerHandle::new(addr, backend, failure_detection, event_tx).await?;
     // #686: the stored UE contexts are restored before the first poll accepts an NG
     // association, so a returning UE finds its context.
     {
@@ -26607,6 +26688,7 @@ fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> Aborted
 
 #[cfg(test)]
 mod tests {
+    mod association_loss_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod handler_tests;
     /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
@@ -26785,7 +26867,13 @@ mod tests {
     async fn test_ngap_server_creation() {
         let (tx, _rx) = mpsc::channel(100);
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let handle = NgapServerHandle::new(addr, SctpBackend::Userspace, tx).await;
+        let handle = NgapServerHandle::new(
+            addr,
+            SctpBackend::Userspace,
+            FailureDetection::default(),
+            tx,
+        )
+        .await;
 
         assert!(handle.is_ok());
         let handle = handle.unwrap();
@@ -39318,6 +39406,8 @@ mod tests {
                 }
             };
             server.handle_server_event(event).await.expect("handled");
+            // A loss is worked off on the loop's next turns (#2673).
+            while server.release_lost_ues().await {}
             drive_sbi(&mut server).await;
             let steps: Vec<HoStep> = std::mem::take(&mut *seen.lock().expect("sink"));
             let what = if restart { "restart" } else { "loss" };
