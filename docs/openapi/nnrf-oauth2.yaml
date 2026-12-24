@@ -39,8 +39,55 @@ paths:
               schema:
                 $ref: "#/components/schemas/AccessTokenErr"
 
+  /oauth2/retrieve-key:
+    post:
+      summary: Retrieve the key that validates an access token of this NRF
+      operationId: RetrieveKeyRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RetrieveKeyReq"
+      responses:
+        "200":
+          description: The public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetrieveKeyRsp"
+        "400":
+          description: Not a RetrieveKeyReq, or no such key (KEY_IDENTIFICATION_FAIL)
+        "404":
+          description: The issuer is not this NRF (UNKNOWN_ISSUER)
+
 components:
   schemas:
+    RetrieveKeyReq:
+      type: object
+      required:
+        - issuer
+        - headerParameters
+      properties:
+        issuer:
+          type: string
+          format: uuid
+          description: NF instance ID of the issuer of the token (its iss claim)
+        headerParameters:
+          type: object
+          description: Header parameters of the token by name; kid is needed
+          additionalProperties:
+            type: string
+          minProperties: 1
+
+    RetrieveKeyRsp:
+      type: object
+      properties:
+        rawPubKey:
+          type: string
+          format: byte
+          description: DER SubjectPublicKeyInfo of the ES256 public key
+
     AccessTokenReq:
       type: object
       required:

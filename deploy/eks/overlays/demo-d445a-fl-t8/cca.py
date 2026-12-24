@@ -5,9 +5,10 @@
                                    hex P-256 scalar nextgsim's CcaKey reads, 0600)
                                    and DIR/<ID>.jwk (the public JWK nextgcore's
                                    NRF trusts from its cca_trusted_keys_dir)
-    cca.py cca DIR ID              a Client Credentials Assertion (TS 33.501
+    cca.py cca DIR ID [LIFETIME]   a Client Credentials Assertion (TS 33.501
                                    §13.3.8.2) signed with DIR/<ID>.key, for an NRF
                                    token request: sub = iss = ID, aud NRF, 5 min
+                                   or LIFETIME seconds; `none`: without an exp
     cca.py af-config ARM MODE      the AF's config for an arm: the rendered
                                    af.yaml on stdin (with its demo: block), the
                                    arm's on stdout
@@ -44,7 +45,7 @@ def keygen(d, ids):
         print(f'{i}: key and JWK written')
 
 
-def cca(d, i, now=None):
+def cca(d, i, now=None, lifetime=300):
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -52,8 +53,10 @@ def cca(d, i, now=None):
     k = ec.derive_private_key(scalar, ec.SECP256R1())
     now = int(now or time.time())
     head = b64(json.dumps({'alg': 'ES256', 'typ': 'JWT'}, separators=(',', ':')).encode())
-    body = b64(json.dumps({'sub': i, 'iss': i, 'aud': 'NRF', 'iat': now, 'exp': now + 300},
-                          separators=(',', ':')).encode())
+    claims = {'sub': i, 'iss': i, 'aud': 'NRF', 'iat': now}
+    if lifetime is not None:
+        claims['exp'] = now + lifetime
+    body = b64(json.dumps(claims, separators=(',', ':')).encode())
     r, s = decode_dss_signature(k.sign(f'{head}.{body}'.encode(), ec.ECDSA(hashes.SHA256())))
     return f'{head}.{body}.{b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))}'
 
@@ -116,6 +119,8 @@ def self_test():
         pad = lambda x: base64.urlsafe_b64decode(x + '=' * (-len(x) % 4))
         claims = json.loads(pad(b))
         assert claims == {'sub': 'id-1', 'iss': 'id-1', 'aud': 'NRF', 'iat': 1000, 'exp': 1300}, claims
+        claims = json.loads(pad(cca(d, 'id-1', now=1000, lifetime=None).split('.')[1]))
+        assert claims == {'sub': 'id-1', 'iss': 'id-1', 'aud': 'NRF', 'iat': 1000}, claims
         pub = ec.EllipticCurvePublicNumbers(int.from_bytes(pad(jwk['x']), 'big'),
                                             int.from_bytes(pad(jwk['y']), 'big'), ec.SECP256R1()).public_key()
         sig = pad(s)
@@ -136,8 +141,9 @@ if __name__ == '__main__':
         self_test()
     elif len(a) >= 3 and a[0] == 'keygen':
         keygen(a[1], a[2:])
-    elif len(a) == 3 and a[0] == 'cca':
-        print(cca(a[1], a[2]))
+    elif len(a) in (3, 4) and a[0] == 'cca':
+        life = a[3] if len(a) == 4 else '300'
+        print(cca(a[1], a[2], lifetime=None if life == 'none' else int(life)))
     elif len(a) == 3 and a[0] == 'af-config':
         sys.stdout.write(af_config(a[1], a[2], sys.stdin.read()))
     else:

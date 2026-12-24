@@ -189,8 +189,7 @@ async fn token(
         "targetNfType": "NWDAF", "scope": scope,
         "cca": mint_cca(key, subject, "NRF", now(), 60, &[]),
     });
-    let req = SbiRequest::post("/nnrf-oauth2/v1/access-token")
-        .with_body(request.to_string(), "application/json");
+    let req = SbiRequest::post("/oauth2/token").with_body(request.to_string(), "application/json");
     let r = nrf.send_request(req).await.expect("an answer");
     let answer = body(&r.http.content);
     match answer["access_token"].as_str() {

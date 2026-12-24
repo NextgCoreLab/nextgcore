@@ -3211,7 +3211,7 @@ mod tests {
     // --- T1.1: automatic OAuth2 token acquisition + attachment ---
 
     /// A combined stub that serves the NRF token endpoint
-    /// (`/nnrf-oauth2/v1/access-token`) and echoes the request's
+    /// (`/oauth2/token`) and echoes the request's
     /// `authorization` header back as the response body for every other path.
     /// Returns the bound socket address.
     async fn serve_token_and_echo(token: &'static str) -> std::net::SocketAddr {
@@ -3233,7 +3233,7 @@ mod tests {
                             .unwrap_or("<none>")
                             .to_string();
                         async move {
-                            let body = if path == "/nnrf-oauth2/v1/access-token" {
+                            let body = if path == OAuth2Client::TOKEN_PATH_STANDARD {
                                 format!(
                                     r#"{{"access_token":"{token}","token_type":"Bearer","expires_in":3600}}"#
                                 )
@@ -3259,10 +3259,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth2_token_attached_when_enabled() {
-        // The stub below answers the BESPOKE token path only, so this test reads the
-        // process-wide OAuth2 path selector through `OAuth2Client::new` and must take
-        // the same guard `oauth.rs`'s writers take (#308).
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let addr = serve_token_and_echo("test-access-token").await;
         let nrf_uri = format!("http://{addr}");
 
@@ -3428,7 +3424,7 @@ mod tests {
                             .unwrap_or("<none>")
                             .to_string();
                         async move {
-                            let mut resp = if path == "/nnrf-oauth2/v1/access-token" {
+                            let mut resp = if path == OAuth2Client::TOKEN_PATH_STANDARD {
                                 let n = c.token_fetches.fetch_add(1, SeqCst) + 1;
                                 hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(
                                     format!(
@@ -3499,7 +3495,6 @@ mod tests {
     #[tokio::test]
     async fn a_401_invalid_token_evicts_the_token_and_resends_once_1676() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1"], 401, "invalid_token").await;
         let (client, oauth2) = client_1676(addr);
@@ -3554,7 +3549,6 @@ mod tests {
     #[tokio::test]
     async fn a_403_claim_mismatch_evicts_the_token_and_resends_once_1964() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1"], 403, "invalid_token").await;
         let (client, oauth2) = client_1676(addr);
@@ -3586,7 +3580,6 @@ mod tests {
     #[tokio::test]
     async fn a_second_invalid_token_is_returned_not_retried_1676() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1", "token-2", "token-3"], 401, "invalid_token")
                 .await;
@@ -3615,7 +3608,6 @@ mod tests {
     #[tokio::test]
     async fn a_persistent_invalid_token_backs_off_the_resend_1986() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) = serve_rotating_token_producer(
             &["token-1", "token-2", "token-3", "token-4"],
             403,
@@ -3664,7 +3656,6 @@ mod tests {
     #[tokio::test]
     async fn the_refusal_backoff_is_per_producer_instance_2023() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1", "token-2"], 403, "invalid_token").await;
         let (client, _) = client_1676(addr);
@@ -3825,7 +3816,6 @@ mod tests {
     #[tokio::test]
     async fn insufficient_scope_and_a_caller_token_are_not_retried_1676() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1"], 403, "insufficient_scope").await;
         let (client, oauth2) = client_1676(addr);
@@ -3871,7 +3861,6 @@ mod tests {
     #[tokio::test]
     async fn a_401_other_than_invalid_token_is_returned_not_retried_1676() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         for error in ["", "invalid_request"] {
             let (addr, counts) = serve_rotating_token_producer(&["token-1"], 401, error).await;
             let (client, oauth2) = client_1676(addr);
@@ -3914,7 +3903,6 @@ mod tests {
     #[tokio::test]
     async fn a_403_insufficient_scope_is_returned_not_retried_1779() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (addr, counts) =
             serve_rotating_token_producer(&["token-1"], 403, "insufficient_scope").await;
         let (client, oauth2) = client_1676(addr);
@@ -3965,7 +3953,6 @@ mod tests {
     #[tokio::test]
     async fn the_sbi_server_s_invalid_token_challenge_gets_one_fresh_token_1676() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _paths = crate::oauth::lock_path_mode_async().await;
         let (nrf, counts) = serve_rotating_token_producer(&[], 401, "invalid_token").await;
         let (listener, addr) = crate::test_support::bound_listener().into_parts();
         let mut cfg = crate::server::SbiServerConfig::new(addr);

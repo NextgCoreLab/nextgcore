@@ -2,10 +2,15 @@
 //!
 //! Port of src/nrf/nnrf-handler.c - Handlers for NF management and discovery
 
+use crate::json_limits::{
+    json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
+};
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
+use crate::timer::deadline_after;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// The registry key of an NF Instance ID (#1633): a UUID in lower case. TS 29.510
 /// §5.2.2.2.2: "if the NF Service Consumer sends a request where the UUIDs are
@@ -970,6 +975,59 @@ pub enum HandlerResult {
     Error(u16, String),
 }
 
+/// A subscription the NRF holds, and when it ends.
+struct HeldSubscription {
+    data: SubscriptionData,
+    /// The end of the granted validity, on the monotonic clock: a step of the wall
+    /// clock neither ends a subscription early nor keeps it.
+    expires_at: Instant,
+}
+
+impl HeldSubscription {
+    fn new(data: SubscriptionData) -> Self {
+        let expires_at = deadline_after(Duration::from_secs(data.validity_duration));
+        Self { data, expires_at }
+    }
+
+    /// The record for the state file. The end of the validity goes in as wall-clock
+    /// time, the one clock that means the same after a restart.
+    fn to_json(&self) -> serde_json::Value {
+        let mut record = subscription_to_json(&self.data);
+        let left = self.expires_at.saturating_duration_since(Instant::now());
+        record[VALID_UNTIL] = since_epoch().saturating_add(left).as_secs().into();
+        record
+    }
+
+    /// The record of a state file, or `None` when it is malformed or its validity has
+    /// ended. A file from before the end was stored grants the whole duration again.
+    /// More than the granted duration is never left, whatever the clock says now.
+    fn from_json(record: &serde_json::Value) -> Option<Self> {
+        let data = subscription_from_json(record)?;
+        let mut held = Self::new(data);
+        if let Some(until) = record.get(VALID_UNTIL).and_then(|v| v.as_u64()) {
+            let left = Duration::from_secs(until).saturating_sub(since_epoch());
+            if left.is_zero() {
+                log::info!(
+                    "Subscription {} ended while the NRF was down, not restored",
+                    held.data.id
+                );
+                return None;
+            }
+            held.expires_at = held.expires_at.min(deadline_after(left));
+        }
+        Some(held)
+    }
+}
+
+/// The member of a stored subscription that holds its end, in seconds since the epoch.
+const VALID_UNTIL: &str = "validUntil";
+
+fn since_epoch() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 /// NF Instance manager
 ///
 /// When a `state_path` is configured, registered NFProfiles and subscriptions
@@ -982,7 +1040,7 @@ pub struct NfInstanceManager {
     /// NF profiles by ID
     profiles: RwLock<HashMap<String, NfProfile>>,
     /// Subscriptions by ID
-    subscriptions: RwLock<HashMap<String, SubscriptionData>>,
+    subscriptions: RwLock<HashMap<String, HeldSubscription>>,
     /// Optional on-disk snapshot path. `None` => purely in-memory.
     state_path: Option<PathBuf>,
     /// Issue #66: set when `load` could not read the snapshot. While set,
@@ -1025,7 +1083,7 @@ impl NfInstanceManager {
         let subscriptions: Vec<serde_json::Value> = self
             .subscriptions
             .read()
-            .map(|s| s.values().map(subscription_to_json).collect())
+            .map(|s| s.values().map(HeldSubscription::to_json).collect())
             .unwrap_or_default();
         serde_json::json!({
             "version": 1,
@@ -1127,9 +1185,9 @@ impl NfInstanceManager {
         }
         if let Some(arr) = doc.get("subscriptions").and_then(|v| v.as_array()) {
             for sd in arr {
-                if let Some(sub) = subscription_from_json(sd) {
+                if let Some(held) = HeldSubscription::from_json(sd) {
                     if let Ok(mut subs) = self.subscriptions.write() {
-                        subs.insert(sub.id.clone(), sub);
+                        subs.insert(held.data.id.clone(), held);
                     }
                 }
             }
@@ -1325,7 +1383,7 @@ impl NfInstanceManager {
     pub fn add_subscription(&self, subscription: SubscriptionData) -> bool {
         let added = {
             if let Ok(mut subscriptions) = self.subscriptions.write() {
-                subscriptions.insert(subscription.id.clone(), subscription);
+                subscriptions.insert(subscription.id.clone(), HeldSubscription::new(subscription));
                 true
             } else {
                 false
@@ -1340,18 +1398,26 @@ impl NfInstanceManager {
     /// Find a subscription by ID
     pub fn find_subscription(&self, id: &str) -> Option<SubscriptionData> {
         let subscriptions = self.subscriptions.read().ok()?;
-        subscriptions.get(id).cloned()
+        subscriptions.get(id).map(|held| held.data.clone())
     }
 
-    /// Replace a subscription's validity duration, returning false when no such
+    /// How long a subscription is still valid.
+    pub fn subscription_time_left(&self, id: &str) -> Option<Duration> {
+        let subscriptions = self.subscriptions.read().ok()?;
+        let held = subscriptions.get(id)?;
+        Some(held.expires_at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Grant a subscription `validity_duration` from now, returning false when no such
     /// subscription exists (so the caller can answer 404 rather than a silent
     /// 200 -- TS 29.510 §5.2.2.5.6).
     pub fn set_subscription_validity(&self, id: &str, validity_duration: u64) -> bool {
         let updated = {
             match self.subscriptions.write() {
                 Ok(mut subscriptions) => match subscriptions.get_mut(id) {
-                    Some(sub) => {
-                        sub.validity_duration = validity_duration;
+                    Some(held) => {
+                        held.data.validity_duration = validity_duration;
+                        held.expires_at = deadline_after(Duration::from_secs(validity_duration));
                         true
                     }
                     None => false,
@@ -1412,22 +1478,22 @@ impl NfInstanceManager {
     pub fn list_subscriptions(&self) -> Vec<SubscriptionData> {
         self.subscriptions
             .read()
-            .map(|s| s.values().cloned().collect())
+            .map(|s| s.values().map(|held| held.data.clone()).collect())
             .expect("value expected")
     }
 
-    /// Remove expired subscriptions (returns number removed)
-    pub fn remove_expired_subscriptions(&self, expired_ids: &[String]) -> usize {
-        let mut removed = 0;
-        if let Ok(mut subscriptions) = self.subscriptions.write() {
-            for id in expired_ids {
-                if subscriptions.remove(id).is_some() {
-                    log::info!("Removed expired subscription: {id}");
-                    removed += 1;
-                }
+    /// Remove a subscription whose validity has ended at `now`. One renewed in the
+    /// meantime stays, so a timer that fires while the renewal is being stored does
+    /// not take it (TS 29.510 §5.2.2.5.6). Returns whether it was removed.
+    pub fn remove_subscription_if_expired(&self, id: &str, now: Instant) -> bool {
+        let removed = match self.subscriptions.write() {
+            Ok(mut subscriptions) => {
+                let ended = subscriptions.get(id).is_some_and(|h| h.expires_at <= now);
+                ended && subscriptions.remove(id).is_some()
             }
-        }
-        if removed > 0 {
+            Err(_) => false,
+        };
+        if removed {
             self.persist();
         }
         removed
@@ -1764,13 +1830,16 @@ pub struct Snssai {
 
 /// Patch application failure, mapped to HTTP statuses by the caller:
 /// `Malformed` -> 400 Bad Request, `TestFailed` -> 409 Conflict
-/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops).
+/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops),
+/// `TooLarge` -> 413 Content Too Large.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
     /// Structurally invalid patch document or inapplicable operation.
     Malformed(String),
     /// An RFC 6902 `test` operation did not match.
     TestFailed(String),
+    /// The operations add more than [`MAX_PROFILE_BYTES`].
+    TooLarge(String),
 }
 
 impl std::fmt::Display for PatchError {
@@ -1778,6 +1847,7 @@ impl std::fmt::Display for PatchError {
         match self {
             PatchError::Malformed(m) => write!(f, "malformed patch: {m}"),
             PatchError::TestFailed(m) => write!(f, "test operation failed: {m}"),
+            PatchError::TooLarge(m) => write!(f, "patch too large: {m}"),
         }
     }
 }
@@ -1947,10 +2017,35 @@ fn pointer_remove(
     }
 }
 
+/// What the operations of one JSON Patch may still add to the document (#2704). It is
+/// charged before a value is copied and never given back, so neither the document nor
+/// the work grows with each operation.
+struct PatchBudget {
+    bytes: usize,
+}
+
+impl PatchBudget {
+    /// Allow `value` at `path`, or refuse the patch.
+    fn charge(&mut self, path: &str, value: &serde_json::Value) -> Result<(), PatchError> {
+        if pointer_tokens(path)?.len() + json_depth(value) > MAX_PROFILE_DEPTH {
+            return Err(PatchError::Malformed(format!(
+                "the result would be over {MAX_PROFILE_DEPTH} levels deep"
+            )));
+        }
+        self.bytes = self.bytes.checked_sub(json_bytes(value)).ok_or_else(|| {
+            PatchError::TooLarge(format!(
+                "the operations add more than {MAX_PROFILE_BYTES} bytes"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
 /// Applies an RFC 6902 JSON Patch (TS 29.510 PatchItem array, minItems 1) to
 /// `doc` in place. Supports all six operations (add/remove/replace/move/copy/
 /// test). On error the document is left in a partially patched state — callers
-/// must apply to a copy and only commit on success.
+/// must apply to a copy and only commit on success. It is held to
+/// [`MAX_PATCH_OPERATIONS`], [`MAX_PROFILE_DEPTH`] and [`MAX_PROFILE_BYTES`].
 pub fn apply_json_patch(
     doc: &mut serde_json::Value,
     patch: &serde_json::Value,
@@ -1963,6 +2058,15 @@ pub fn apply_json_patch(
             "PatchItem array must contain at least one item (TS 29.510)".into(),
         ));
     }
+    if items.len() > MAX_PATCH_OPERATIONS {
+        return Err(PatchError::Malformed(format!(
+            "the patch has {} operations, more than {MAX_PATCH_OPERATIONS}",
+            items.len()
+        )));
+    }
+    let mut budget = PatchBudget {
+        bytes: MAX_PROFILE_BYTES,
+    };
     for (i, item) in items.iter().enumerate() {
         let op = item
             .get("op")
@@ -1974,7 +2078,6 @@ pub fn apply_json_patch(
             .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing path")))?;
         let value = || {
             item.get("value")
-                .cloned()
                 .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing value")))
         };
         let from = || {
@@ -1983,28 +2086,38 @@ pub fn apply_json_patch(
                 .ok_or_else(|| PatchError::Malformed(format!("PatchItem[{i}]: missing from")))
         };
         match op {
-            "add" => pointer_add(doc, path, value()?)?,
+            "add" => {
+                let value = value()?;
+                budget.charge(path, value)?;
+                pointer_add(doc, path, value.clone())?;
+            }
             "remove" => {
                 pointer_remove(doc, path)?;
             }
             "replace" => {
+                let value = value()?;
+                budget.charge(path, value)?;
                 // Target location must exist (RFC 6902 §4.3).
                 pointer_get(doc, path)?;
                 pointer_remove(doc, path)?;
-                pointer_add(doc, path, value()?)?;
+                pointer_add(doc, path, value.clone())?;
             }
             "move" => {
-                let moved = pointer_remove(doc, from()?)?;
+                let from = from()?;
+                budget.charge(path, pointer_get(doc, from)?)?;
+                let moved = pointer_remove(doc, from)?;
                 pointer_add(doc, path, moved)?;
             }
             "copy" => {
-                let copied = pointer_get(doc, from()?)?.clone();
+                let copied = pointer_get(doc, from()?)?;
+                budget.charge(path, copied)?;
+                let copied = copied.clone();
                 pointer_add(doc, path, copied)?;
             }
             "test" => {
                 let actual = pointer_get(doc, path)?;
                 let expected = value()?;
-                if *actual != expected {
+                if actual != expected {
                     return Err(PatchError::TestFailed(format!(
                         "PatchItem[{i}]: value at {path:?} does not match"
                     )));

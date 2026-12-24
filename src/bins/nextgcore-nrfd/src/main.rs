@@ -6,8 +6,11 @@
 //! - NF status notifications
 //! - Subscription management
 
+mod retrieve_key;
+
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_SECS};
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, same_nf_instance_id, ConsumerInstance,
 };
@@ -107,6 +110,9 @@ struct SbiOauth2Yaml {
     /// `require_client_auth` demands evidence of identity and then accepts forged
     /// evidence — which is why gaps 1 and 2 had to be fixed together.
     cca_verify_signature: Option<bool>,
+    /// The longest lifetime (`exp` minus `iat`, in seconds) of a CCA. 0 or
+    /// anything else that is no positive number stops the start.
+    cca_max_lifetime: Option<std::num::NonZeroU64>,
     /// I1: the trusted per-NF ES256 public keys the NRF verifies CCA signatures
     /// against, keyed by the signing NF's `nfInstanceId`. Each entry carries an
     /// RFC 7517 EC/P-256 JWK. When signature verification is ON and an issuer
@@ -697,6 +703,8 @@ struct NrfPolicy {
     /// is then REFUSED rather than downgraded to the trust store — see the
     /// precedence rules on the YAML field.
     cca_trust_anchors: Vec<Vec<u8>>,
+    /// `nrf.sbi.oauth2.cca_max_lifetime`: the longest `exp` minus `iat` of a CCA.
+    cca_max_lifetime: u64,
     /// #1719: `nrf.nf_set_allowlist`. `None` accepts every registrant's
     /// `nfSetIdList` as sent.
     nf_set_allowlist: Option<Vec<NfSetAllowYaml>>,
@@ -719,6 +727,7 @@ impl Default for NrfPolicy {
             // requirement at all.
             require_client_auth: true,
             cca_verify_signature: true,
+            cca_max_lifetime: CCA_MAX_LIFETIME_SECS,
             // Requiring mTLS *specifically* remains opt-in: a plaintext dev
             // deployment cannot satisfy it, and a signed CCA is the TS 33.501
             // §13.3.8 alternative for exactly that case.
@@ -1195,6 +1204,9 @@ impl NrfPolicy {
             // I1 (TS 33.501 §13.3.8.3): CCA ES256 JWS signature verification.
             if let Some(v) = o.cca_verify_signature {
                 p.cca_verify_signature = v;
+            }
+            if let Some(v) = o.cca_max_lifetime {
+                p.cca_max_lifetime = v.get();
             }
             if let Some(keys) = o.cca_trusted_keys.as_ref() {
                 let mut inline = TrustedKeySet::new("cca_trusted_keys");
@@ -2526,6 +2538,15 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
     // - /nnrf-nfm/v1/subscriptions/{subscriptionId}
     // - /nnrf-disc/v1/nf-instances
 
+    // The access token service has no version segment either (TS 29.510 §5.4.2).
+    if let ["oauth2", operation @ ("token" | "retrieve-key")] = parts[..] {
+        return match (operation, method) {
+            ("token", "POST") => serve_access_token(&request).await,
+            ("retrieve-key", "POST") => retrieve_key::handle_retrieve_key(&request),
+            _ => send_method_not_allowed(method, uri),
+        };
+    }
+
     if parts.len() < 3 {
         return send_not_found("Invalid path", None);
     }
@@ -2543,7 +2564,6 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
             Some(NrfOperation::Deregister)
         }
         ("nnrf-nfm", "subscriptions", "POST") => Some(NrfOperation::Subscribe),
-        ("nnrf-oauth2", "access-token", "POST") => Some(NrfOperation::AccessToken),
         _ => None,
     };
     let discovery = (service, resource, method) == ("nnrf-disc", "nf-instances", "GET");
@@ -2599,8 +2619,9 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
 
         // OAuth2 Access Token Service (nnrf-oauth2)
         ("nnrf-oauth2", "access-token", "POST") => {
-            // Access Token Request: POST /nnrf-oauth2/v1/access-token
-            handle_access_token_request(&request).await
+            // Access Token Request at the URI this NRF had before the standard
+            // `/oauth2/token`: the same endpoint, for the clients that still use it.
+            serve_access_token(&request).await
         }
         // JWKS: GET /nnrf-oauth2/v1/jwks — publishes the ES256 public key so
         // consumers can verify access tokens (no shared secret needed).
@@ -2652,6 +2673,30 @@ fn refuse_range_patterns(profile: &serde_json::Value) -> Option<SbiResponse> {
     Some(SbiResponse::with_status(400).with_body(body.to_string(), "application/problem+json"))
 }
 
+/// 400 or 413 for an NF profile over a limit of this NRF, before anything is stored.
+/// `held` is the stored profile it replaces.
+fn refuse_over_limit(
+    profile: &serde_json::Value,
+    held: Option<&serde_json::Value>,
+) -> Option<SbiResponse> {
+    use nextgcore_nrfd::json_limits::{profile_over_limit, LimitExceeded};
+    let exceeded = profile_over_limit(profile, held)?;
+    Some(match exceeded {
+        LimitExceeded::Depth => send_bad_request(&exceeded.to_string(), Some("INVALID_MSG_FORMAT")),
+        LimitExceeded::Bytes => refuse_too_large(&exceeded.to_string()),
+    })
+}
+
+/// 413 as TS 29.500 Table 5.2.7.2-1 has it for a JSON body that is too large.
+fn refuse_too_large(detail: &str) -> SbiResponse {
+    send_error(
+        413,
+        "Content Too Large",
+        detail,
+        Some(nextgcore_sbi::server::MAX_JSON_SIZE_EXCEEDED),
+    )
+}
+
 async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiResponse {
     // #1633: the registry key (TS 29.510 §5.2.2.2.2: upper-case UUIDs are handled as
     // lower-case).
@@ -2684,6 +2729,9 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
+    if let Some(refused) = refuse_over_limit(&profile, None) {
+        return refused;
+    }
     if let Some(refused) = refuse_range_patterns(&profile) {
         return refused;
     }
@@ -3095,6 +3143,10 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         Err(PatchError::Malformed(msg)) => {
             return send_bad_request(&msg, Some("INVALID_MSG_FORMAT"))
         }
+        Err(PatchError::TooLarge(msg)) => return refuse_too_large(&msg),
+    }
+    if let Some(refused) = refuse_over_limit(&doc, Some(&pre_patch_doc)) {
+        return refused;
     }
 
     // A patch that adds or changes range patterns is held to the caps. One that
@@ -3435,8 +3487,8 @@ fn handle_bootstrapping(request: &SbiRequest) -> SbiResponse {
             "manage": { "href": format!("{api_root}/nnrf-nfm/v1/nf-instances") },
             "subscribe": { "href": format!("{api_root}/nnrf-nfm/v1/subscriptions") },
             "discover": { "href": format!("{api_root}/nnrf-disc/v1/nf-instances") },
-            "authorize": { "href": format!("{api_root}/nnrf-oauth2/v1/access-token") },
-            "retrieve-key": { "href": format!("{api_root}/nnrf-oauth2/v1/jwks") },
+            "authorize": { "href": format!("{api_root}/oauth2/token") },
+            "retrieve-key": { "href": format!("{api_root}/oauth2/retrieve-key") },
         },
         // Keyed by NRF service name per §6.1.6.3.11. Reports the posture this
         // NRF actually enforces (`require_oauth2_server`), so the answer cannot
@@ -3757,13 +3809,7 @@ async fn handle_subscription_create_under(
     let manager = nf_manager();
     manager.add_subscription(subscription_data);
 
-    // Start a subscription validity timer
-    let timer_mgr = timer_manager();
-    timer_mgr.start_timer(
-        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-        Duration::from_secs(validity_duration),
-        subscription_id.clone(),
-    );
+    arm_subscription_timer(&subscription_id, Duration::from_secs(validity_duration));
 
     log::info!("Created subscription: {subscription_id} (validity={validity_duration}s)");
 
@@ -3812,6 +3858,33 @@ fn subscription_response_json(
     obj
 }
 
+/// Arm the validity timer of a subscription, in place of the one it has. Call it
+/// after the validity is stored, so the timer never fires before the stored end.
+fn arm_subscription_timer(subscription_id: &str, validity: Duration) {
+    timer_manager().replace_timer(
+        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
+        validity,
+        subscription_id.to_string(),
+    );
+}
+
+/// The validity timer of a subscription fired: remove the subscription. One that was
+/// renewed in the meantime gets a timer for what is left, so that it always has one.
+fn on_subscription_timer(subscription_id: &str) {
+    let manager = nf_manager();
+    if manager.remove_subscription_if_expired(subscription_id, std::time::Instant::now()) {
+        log::info!("Subscription {subscription_id} validity expired, removed");
+    } else if let Some(left) = manager.subscription_time_left(subscription_id) {
+        arm_subscription_timer(subscription_id, rearm_delay(left));
+    }
+}
+
+/// How long the timer of a subscription with `left` to go waits when it is armed again:
+/// at least a second, so that a timer that keeps firing early does not keep the NRF busy.
+fn rearm_delay(left: Duration) -> Duration {
+    left.max(Duration::from_secs(1))
+}
+
 /// Re-arm supervision timers for records restored from the state file.
 ///
 /// Restored NFs get a no-heartbeat timer so a stale registration is eventually
@@ -3827,7 +3900,6 @@ fn subscription_response_json(
 /// missed heartbeat still suspends it.
 fn rearm_restored_timers() {
     let manager = nf_manager();
-    let timer_mgr = timer_manager();
 
     let mut nf_count = 0usize;
     for profile in manager.list() {
@@ -3838,17 +3910,8 @@ fn rearm_restored_timers() {
 
     let mut sub_count = 0usize;
     for id in manager.subscription_ids() {
-        if let Some(sub) = manager.find_subscription(&id) {
-            let validity = restored_validity(&sub);
-            if validity != sub.validity_duration {
-                // Stored too, so what the NRF holds matches what it enforces.
-                manager.set_subscription_validity(&id, validity);
-            }
-            timer_mgr.start_timer(
-                nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-                Duration::from_secs(validity),
-                id.clone(),
-            );
+        if let Some(left) = restored_validity(&manager, &id) {
+            arm_subscription_timer(&id, left);
             sub_count += 1;
         }
     }
@@ -3872,19 +3935,25 @@ fn rearm_restored_timers() {
 // leap-year or offset fix applied here would otherwise stay unapplied in the other
 // five copies.
 
-/// #1809 (R26 on #1831): the validity a restored subscription is re-armed
-/// with. An ownerless one (written before #1809) is frozen under production,
-/// so it must not outlive the NRF's own maximum: it is capped at
+/// The validity a restored subscription is re-armed with: what is left of the one
+/// it was granted, so a restart does not move its end (TS 29.510 §5.2.2.5.2).
+///
+/// #1809 (R26 on #1831): an ownerless one (written before #1809) is frozen under
+/// production, so it must not outlive the NRF's own maximum: it is capped at
 /// [`NRF_SUBSCRIPTION_DEFAULT_VALIDITY`] (24 h), after which its consumer
 /// re-subscribes, bound. Before that cap a PATCH could set any validity, so a
 /// frozen subscription could otherwise have lasted indefinitely. An owned
 /// subscription keeps what was stored: its owner can still extend or cancel it.
-fn restored_validity(sub: &nextgcore_nrfd::SubscriptionData) -> u64 {
-    if sub.owner.is_none() {
-        sub.validity_duration.min(NRF_SUBSCRIPTION_DEFAULT_VALIDITY)
-    } else {
-        sub.validity_duration
+fn restored_validity(manager: &nextgcore_nrfd::NfInstanceManager, id: &str) -> Option<Duration> {
+    let sub = manager.find_subscription(id)?;
+    let left = manager.subscription_time_left(id)?;
+    let cap = Duration::from_secs(NRF_SUBSCRIPTION_DEFAULT_VALIDITY);
+    if sub.owner.is_some() || left <= cap {
+        return Some(left);
     }
+    // Stored too, so what the NRF holds matches what it enforces.
+    manager.set_subscription_validity(id, NRF_SUBSCRIPTION_DEFAULT_VALIDITY);
+    Some(cap)
 }
 
 /// Handle Subscription Delete request
@@ -3904,6 +3973,10 @@ async fn handle_subscription_delete(subscription_id: &str, request: &SbiRequest)
         }
     }
     if manager.remove_subscription(subscription_id) {
+        timer_manager().cancel_timers(
+            nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
+            subscription_id,
+        );
         log::info!("Subscription {subscription_id} removed");
         SbiResponse::with_status(204) // No Content
     } else {
@@ -3991,23 +4064,14 @@ async fn handle_subscription_update(subscription_id: &str, request: &SbiRequest)
     let validity_time = epoch_to_rfc3339(now + validity_duration);
 
     if !manager.set_subscription_validity(subscription_id, validity_duration) {
-        return send_error(
-            500,
-            "Internal Server Error",
-            "Failed to store the updated subscription validity",
-            Some("SYSTEM_FAILURE"),
+        // It ended or was removed since it was looked up above.
+        return send_not_found(
+            &format!("Subscription {subscription_id} not found"),
+            Some("SUBSCRIPTION_NOT_FOUND"),
         );
     }
 
-    // Re-arm the validity timer, which is the whole point of the PATCH: without
-    // this the subscription still expires at the ORIGINAL time and the
-    // consumer's extension is silently ineffective.
-    let timer_mgr = timer_manager();
-    timer_mgr.start_timer(
-        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-        Duration::from_secs(validity_duration),
-        subscription_id.to_string(),
-    );
+    arm_subscription_timer(subscription_id, Duration::from_secs(validity_duration));
     log::info!(
         "Subscription {subscription_id} validity extended to {validity_time} \
          ({validity_duration}s); timer re-armed"
@@ -4590,11 +4654,12 @@ fn authorize_access_token_for(
 
 /// nrfd-05 / CCA hardening: client-credentials-assertion (CCA) binding check
 /// (TS 29.510 §6.7.5, TS 33.501 §13.3.8.3). Decodes the CCA JWT payload and
-/// verifies its subject/issuer are the body `nfInstanceId`, that it has not
-/// expired, that the `iat` timestamp is present and not in the future, and that
-/// the `aud` claim matches the NRF's own NF type ("NRF").
+/// verifies its subject/issuer are the body `nfInstanceId`, that its `iat` and
+/// `exp` hold with a lifetime of at most `max_lifetime` seconds
+/// ([`check_cca_times`]), and that the `aud` claim matches the NRF's own NF type
+/// ("NRF").
 ///
-/// This function performs the claim-binding plus the iat/aud validation mandated
+/// This function performs the claim-binding plus the time/aud validation mandated
 /// of the NRF by §13.3.8.3. The CCA's ES256 JWS SIGNATURE is verified by the
 /// companion [`verify_cca_signature`] (I1), against a key resolved by
 /// [`resolve_cca_verifying_key`] — which is where §13.3.8.3's FOURTH and final
@@ -4614,6 +4679,7 @@ fn verify_cca_binding(
     cca_jwt: &str,
     expected_nf_instance_id: &str,
     now: u64,
+    max_lifetime: u64,
 ) -> Result<(), (&'static str, String)> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -4655,34 +4721,12 @@ fn verify_cca_binding(
             ));
         }
     }
-    // Reject an expired assertion when it carries an `exp` (TS 29.510 §6.7.5).
-    if let Some(exp) = payload.get("exp").and_then(|v| v.as_u64()) {
-        if exp <= now {
-            return Err((
-                "invalid_client",
-                "Client Credentials Assertion has expired".to_string(),
-            ));
-        }
-    }
-    // TS 33.501 §13.3.8.3: the NRF validates the timestamp (iat). The CCA carries
-    // it (§13.3.8.2); require its presence and reject a future-dated assertion,
-    // allowing a small clock skew.
-    const CCA_CLOCK_SKEW_SECS: u64 = 60;
-    match payload.get("iat").and_then(|v| v.as_u64()) {
-        Some(iat) if iat > now.saturating_add(CCA_CLOCK_SKEW_SECS) => {
-            return Err((
-                "invalid_client",
-                "Client Credentials Assertion iat is in the future".to_string(),
-            ));
-        }
-        Some(_) => {}
-        None => {
-            return Err((
-                "invalid_client",
-                "Client Credentials Assertion is missing the mandatory iat claim".to_string(),
-            ));
-        }
-    }
+    check_cca_times(&payload, now, max_lifetime).map_err(|fault| {
+        (
+            "invalid_client",
+            format!("Client Credentials Assertion refused: {}", fault.describe()),
+        )
+    })?;
     // TS 33.501 §13.3.8.3: the receiving NRF checks that the audience claim
     // matches its own NF type ("NRF"). `aud` is a JSON string or array of strings.
     let aud_matches_nrf = match payload.get("aud") {
@@ -5748,13 +5792,15 @@ fn relayed_by_scp(policy: &NrfPolicy, request: &SbiRequest, cca: &str) -> bool {
 
 /// Whether a CCA carries a numeric `exp` (mandatory, TS 33.501 §13.3.8.2).
 fn cca_has_expiry(cca: &str) -> bool {
+    cca_claims(cca).is_some_and(|claims| claims["exp"].is_u64())
+}
+
+/// The claims of a CCA, not verified.
+fn cca_claims(cca: &str) -> Option<serde_json::Value> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    cca.split('.')
-        .nth(1)
-        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|claims| claims["exp"].is_u64())
+    let payload = URL_SAFE_NO_PAD.decode(cca.split('.').nth(1)?).ok()?;
+    serde_json::from_slice(&payload).ok()
 }
 
 /// The result of authenticating a token requester (issue #64 gaps 1+2).
@@ -5832,7 +5878,7 @@ fn authenticate_token_client(
     }
 
     if !cca.is_empty() {
-        verify_cca_binding(cca, nf_instance_id, now)?;
+        verify_cca_binding(cca, nf_instance_id, now, policy.cca_max_lifetime)?;
         if policy.cca_verify_signature {
             // Issue #393: resolve the verifying key, which is also where the
             // certificate-to-instance-ID binding of TS 33.501 §13.3.8.3's final
@@ -6085,6 +6131,14 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
     }
 }
 
+/// The token endpoint, at either of its URIs, with its outcome counted.
+async fn serve_access_token(request: &SbiRequest) -> SbiResponse {
+    use nextgcore_nrfd::metrics::{observe, NrfOperation};
+    let response = handle_access_token_request(request).await;
+    observe(NrfOperation::AccessToken, response.status);
+    response
+}
+
 async fn handle_access_token_request(request: &SbiRequest) -> SbiResponse {
     handle_access_token_request_with_policy(request, nrf_policy()).await
 }
@@ -6254,12 +6308,26 @@ fn answer_access_token_request(
                     target_nf_type: &req.target_nf_type,
                     target_nf_instance_id: &req.target_nf_instance_id,
                     scope: &req.scope,
+                    assertion_fault: (error == "invalid_client")
+                        .then(|| cca_time_fault(policy, &req.cca))
+                        .flatten(),
                 },
                 now,
             );
             (token_error(error, &description), line)
         }
     }
+}
+
+/// The check of its times that `cca` fails, for the log line of a refusal.
+fn cca_time_fault(policy: &NrfPolicy, cca: &str) -> Option<&'static str> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    check_cca_times(&cca_claims(cca)?, now, policy.cca_max_lifetime)
+        .err()
+        .map(CcaTimeFault::describe)
 }
 
 /// Authenticates the client, authorizes the request and mints the token, or the
@@ -6614,11 +6682,8 @@ async fn run_event_loop_async(_nrf_sm: &mut NrfSmContext, shutdown: Arc<AtomicBo
 
             match event.timer_id {
                 Some(nextgcore_nrfd::NrfTimerId::SubscriptionValidity) => {
-                    // Subscription has expired -- remove it
                     if let Some(ref subscription_id) = event.subscription_id {
-                        log::info!("Subscription {subscription_id} validity expired, removing");
-                        let manager = nf_manager();
-                        manager.remove_subscription(subscription_id);
+                        on_subscription_timer(subscription_id);
                     }
                 }
                 Some(nextgcore_nrfd::NrfTimerId::NfInstanceNoHeartbeat) => {
@@ -6788,6 +6853,15 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
         nextgcore_sbi::uri_encode::encode_query_value(&cert.pem())
     )
 }
+
+#[cfg(test)]
+mod profile_limit_tests;
+
+#[cfg(test)]
+mod standard_oauth2_uri_tests;
+
+#[cfg(test)]
+mod subscription_validity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -10044,6 +10118,8 @@ mod tests {
         use serde_json::json;
 
         let now = 1_000_000u64;
+        let verify_cca_binding =
+            |cca: &str, id: &str, now| super::verify_cca_binding(cca, id, now, 600);
         // Encode arbitrary CCA claims into a placeholder-signed JWT (signature
         // verification is FLAGGED; this function checks the claim binding + iat/aud).
         let encode_cca = |claims: serde_json::Value| -> String {
@@ -10051,9 +10127,9 @@ mod tests {
             let p = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
             format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(b"sig"))
         };
-        // Conformant CCA defaults: iat=now, aud="NRF" (the NRF's own NF type).
+        // Conformant CCA defaults: iat in the past, aud="NRF" (the NRF's own NF type).
         let cca = |sub: &str, iss: Option<&str>, exp: Option<u64>| -> String {
-            let mut claims = json!({ "sub": sub, "iat": now, "aud": "NRF" });
+            let mut claims = json!({ "sub": sub, "iat": now - 100, "aud": "NRF" });
             if let Some(i) = iss {
                 claims["iss"] = json!(i);
             }
@@ -10069,18 +10145,27 @@ mod tests {
         );
         // Subject mismatch -> invalid_client.
         assert_eq!(
-            verify_cca_binding(&cca("nf-2", None, None), "nf-1", now)
+            verify_cca_binding(&cca("nf-2", None, Some(now + 100)), "nf-1", now)
                 .unwrap_err()
                 .0,
             "invalid_client"
         );
         // Expired -> invalid_client.
         assert_eq!(
-            verify_cca_binding(&cca("nf-1", None, Some(now - 1)), "nf-1", now)
+            verify_cca_binding(&cca("nf-1", None, Some(now - 60)), "nf-1", now)
                 .unwrap_err()
                 .0,
             "invalid_client"
         );
+        // No expiry, or a lifetime over the limit -> invalid_client (#2703).
+        for exp in [None, Some(now + 501)] {
+            assert_eq!(
+                verify_cca_binding(&cca("nf-1", None, exp), "nf-1", now)
+                    .unwrap_err()
+                    .0,
+                "invalid_client"
+            );
+        }
         // Malformed (not a 3-part JWT) -> invalid_client.
         assert_eq!(
             verify_cca_binding("not-a-jwt", "nf-1", now).unwrap_err().0,
@@ -10100,7 +10185,9 @@ mod tests {
         // Future-dated iat (beyond skew) -> invalid_client.
         assert_eq!(
             verify_cca_binding(
-                &encode_cca(json!({ "sub": "nf-1", "aud": "NRF", "iat": now + 10_000 })),
+                &encode_cca(
+                    json!({ "sub": "nf-1", "aud": "NRF", "iat": now + 10_000, "exp": now + 10_060 })
+                ),
                 "nf-1",
                 now
             )
@@ -10111,7 +10198,7 @@ mod tests {
         // Audience not the NRF -> invalid_client.
         assert_eq!(
             verify_cca_binding(
-                &encode_cca(json!({ "sub": "nf-1", "aud": "UDM", "iat": now })),
+                &encode_cca(json!({ "sub": "nf-1", "aud": "UDM", "iat": now, "exp": now + 60 })),
                 "nf-1",
                 now
             )
@@ -10121,7 +10208,9 @@ mod tests {
         );
         // aud as an array containing NRF -> Ok.
         assert!(verify_cca_binding(
-            &encode_cca(json!({ "sub": "nf-1", "aud": ["UDM", "NRF"], "iat": now })),
+            &encode_cca(
+                json!({ "sub": "nf-1", "aud": ["UDM", "NRF"], "iat": now, "exp": now + 60 })
+            ),
             "nf-1",
             now
         )
@@ -10961,7 +11050,7 @@ mod tests {
         let forged = format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode([0u8; 64]));
 
         // The claim binding passes -- which is exactly the trap.
-        assert!(verify_cca_binding(&forged, &consumer_id, now).is_ok());
+        assert!(verify_cca_binding(&forged, &consumer_id, now, CCA_MAX_LIFETIME_SECS).is_ok());
 
         // The consumer DOES have a trusted key registered, so the fail-closed
         // "no trusted key for this issuer" branch cannot be what rejects this.
@@ -11229,7 +11318,8 @@ mod tests {
             "the CCA must arrive byte-identical, or its signature cannot verify"
         );
         // The assertion the NRF reconstructed still passes both NRF-side checks.
-        verify_cca_binding(&parsed.cca, "amf-1", now).expect("binding holds after the round trip");
+        verify_cca_binding(&parsed.cca, "amf-1", now, CCA_MAX_LIFETIME_SECS)
+            .expect("binding holds after the round trip");
         verify_cca_signature(&parsed.cca, key.verifying_key())
             .expect("signature holds after the round trip");
     }
@@ -13684,7 +13774,11 @@ mod tests {
         );
         assert_eq!(
             body["_links"]["authorize"]["href"],
-            format!("{api_root}/nnrf-oauth2/v1/access-token")
+            format!("{api_root}/oauth2/token")
+        );
+        assert_eq!(
+            body["_links"]["retrieve-key"]["href"],
+            format!("{api_root}/oauth2/retrieve-key")
         );
 
         // oauth2Required must report the posture actually enforced, keyed by NRF
@@ -18128,6 +18222,81 @@ mod token_refusal_log_tests_2620 {
                 )),
                 "{line}"
             );
+        }
+    }
+
+    /// A CCA of the NF's own trusted key is refused when its times do not hold
+    /// (TS 33.501 §13.3.8.3), and the line says which check failed (#2703).
+    #[test]
+    fn a_cca_with_bad_times_is_refused_and_the_line_says_why_2703() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use p256::ecdsa::signature::Signer;
+        let s = Setup::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (times, why) in [
+            (json!({"iat": now}), CcaTimeFault::NoExpiry),
+            (
+                json!({"iat": now, "exp": "4102444800"}),
+                CcaTimeFault::NoExpiry,
+            ),
+            (
+                json!({"iat": now - 600, "exp": now - 300}),
+                CcaTimeFault::Expired,
+            ),
+            (
+                json!({"iat": now, "exp": now + 601}),
+                CcaTimeFault::LifetimeOverLimit,
+            ),
+        ] {
+            let mut claims = json!({"sub": s.consumer, "iss": s.consumer, "aud": "NRF"});
+            claims
+                .as_object_mut()
+                .unwrap()
+                .extend(times.as_object().unwrap().clone());
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256"}"#),
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            let signature: p256::ecdsa::Signature = s.key.sign(input.as_bytes());
+            let cca = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+            let (response, line) = s.ask(&cca);
+            assert_eq!(response.status, 400, "{times}");
+            assert!(
+                response
+                    .http
+                    .content
+                    .as_deref()
+                    .is_some_and(|b| b.contains("\"invalid_client\"")),
+                "{times}"
+            );
+            assert!(line.contains(&s.consumer), "{line}");
+            assert!(
+                line.ends_with(&format!("; its assertion: {}", why.describe())),
+                "{line}"
+            );
+        }
+        // The same request with the CCA of the SBI library gets past this check.
+        let (_, line) = s.ask(&s.assertion(&s.key));
+        assert!(line.contains("(unauthorized_client)"), "{line}");
+    }
+
+    #[test]
+    fn the_longest_cca_lifetime_is_a_positive_number_2703() {
+        let policy = |value: &str| {
+            serde_yaml::from_str::<NrfYaml>(&format!(
+                "nrf:\n  sbi:\n    oauth2:\n      cca_max_lifetime: {value}\n"
+            ))
+            .map(|yaml| NrfPolicy::from_yaml(&yaml).cca_max_lifetime)
+        };
+        assert_eq!(policy("120").unwrap(), 120);
+        assert_eq!(NrfPolicy::default().cca_max_lifetime, 600);
+        for bad in ["0", "-1", "ten", "\"600\"", "1.5"] {
+            assert!(policy(bad).is_err(), "{bad}");
         }
     }
 
