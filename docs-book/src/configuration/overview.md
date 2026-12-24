@@ -280,7 +280,7 @@ E2E path is unchanged:
 
 | knob | effect |
 |---|---|
-| `nef.sbi.oauth2.require: true` / `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` | require an OAuth2 token with audience `NEF` on every northbound route |
+| `nef.sbi.oauth2.require: true` / `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` | require an OAuth2 token with audience `NEF` on every northbound route; the AF-facing APIs take the scope `nnef-eventexposure` (#2640, see [NEF](nef.md)) |
 | `--verify-client` (needs `--tls`) | require and verify a client certificate; its URI SAN becomes the caller's identity |
 | `--verify-client-cacert` | CA bundle for the above |
 | `--udm-sdm-uri` | UDM used for GPSI→SUPI resolution; defaults to `--udm-uri` |

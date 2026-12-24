@@ -103,6 +103,10 @@ pub const DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 8 * 1024;
 /// OAuth2 scope it needs beyond the service-level scope, if any.
 pub type OAuth2ResourceScopeFn = fn(&str, &str) -> Option<&'static str>;
 
+/// The service-level scope of a request URI whose API defines none, see
+/// [`SbiServerConfig::oauth2_service_scopes`].
+pub type OAuth2ServiceScopeFn = fn(&str) -> Option<&'static str>;
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct SbiServerConfig {
@@ -172,6 +176,13 @@ pub struct SbiServerConfig {
     /// checks the service-level scope only. Only consulted when `require_oauth2`
     /// is enabled.
     pub oauth2_resource_scopes: Option<OAuth2ResourceScopeFn>,
+    /// #2640: the service-level scope a request needs when it is not the invoked
+    /// apiName, given the request URI. For an API that defines no scope and that
+    /// no NF profile offers, such as the NEF northbound APIs (TS 29.522 §7.2): the
+    /// NRF grants the names of offered services only. Where it returns `None`, and
+    /// by default, the apiName is required. It never takes the check away. Only
+    /// consulted when `require_oauth2` is enabled.
+    pub oauth2_service_scopes: Option<OAuth2ServiceScopeFn>,
     /// Maximum request body size, in bytes, accepted before the body is
     /// buffered. Oversize requests are rejected with 413 (ProblemDetails)
     /// without allocating the full body. Defaults to
@@ -237,6 +248,7 @@ impl Default for SbiServerConfig {
             oauth2_expected_audience_instance: None,
             oauth2_callback_exemptions: Vec::new(),
             oauth2_resource_scopes: None,
+            oauth2_service_scopes: None,
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             raw_body: false,
             max_concurrent_streams: Some(DEFAULT_MAX_CONCURRENT_STREAMS),
@@ -331,6 +343,13 @@ impl SbiServerConfig {
     /// `require_oauth2` is also enabled.
     pub fn with_oauth2_resource_scopes(mut self, scopes: OAuth2ResourceScopeFn) -> Self {
         self.oauth2_resource_scopes = Some(scopes);
+        self
+    }
+
+    /// Require the scope `scopes` names for a request URI in place of the invoked
+    /// apiName ([`Self::oauth2_service_scopes`]).
+    pub fn with_oauth2_service_scopes(mut self, scopes: OAuth2ServiceScopeFn) -> Self {
+        self.oauth2_service_scopes = Some(scopes);
         self
     }
 
@@ -429,6 +448,8 @@ struct OAuthVerifier {
     callback_exemptions: Vec<OAuth2CallbackExemption>,
     /// #1811: the resource-level scope each request needs, if any.
     resource_scopes: Option<OAuth2ResourceScopeFn>,
+    /// #2640: the scope that stands for the apiName, if any.
+    service_scopes: Option<OAuth2ServiceScopeFn>,
 }
 
 impl OAuthVerifier {
@@ -455,6 +476,7 @@ impl OAuthVerifier {
             expected_audience_instance: config.oauth2_expected_audience_instance.clone(),
             callback_exemptions: config.oauth2_callback_exemptions.clone(),
             resource_scopes: config.oauth2_resource_scopes,
+            service_scopes: config.oauth2_service_scopes,
         })
     }
 
@@ -1003,8 +1025,12 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                     .get_header("authorization")
                     .map(|s| s.as_str());
                 // TS 33.501 §13.4.1.2: reject a token whose scope does not
-                // authorize the invoked service (the decomposed apiName).
-                let required_scope = sbi_request.header.service_name.as_deref();
+                // authorize the invoked service (the decomposed apiName, or
+                // #2640 the scope the NF set for an API that defines none).
+                let required_scope = verifier
+                    .service_scopes
+                    .and_then(|scope_for| scope_for(&sbi_request.header.uri))
+                    .or(sbi_request.header.service_name.as_deref());
                 // #1811: and the resource-level scope the resource needs, if any.
                 let resource_scope = verifier.resource_scopes.and_then(|scope_for| {
                     scope_for(&sbi_request.header.method, &sbi_request.header.uri)
@@ -2667,6 +2693,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let err = unconfigured
             .authorize(Some("Bearer a.b.c"), None, None)
@@ -2682,6 +2709,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let err = static_v.authorize(None, None, None).await.unwrap_err();
         assert!(matches!(err, BearerRefusal::Absent(_)), "{err:?}");
@@ -2700,6 +2728,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let err = remote
             .authorize(Some("Bearer a.b.c"), None, None)
@@ -3409,6 +3438,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let header = format!("Bearer {token}");
         assert!(verifier.authorize(Some(&header), None, None).await.is_ok());
@@ -3421,6 +3451,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let err = wrong
             .authorize(Some(&header), None, None)
@@ -3438,6 +3469,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         assert!(none.authorize(Some(&header), None, None).await.is_ok());
     }
@@ -3458,6 +3490,7 @@ mod tests {
             expected_audience_instance: Some("ausf-legit".into()),
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let header = |t: &str| format!("Bearer {t}");
 
@@ -3499,6 +3532,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: None,
+            service_scopes: None,
         };
         let header = format!("Bearer {token}");
 
@@ -3523,6 +3557,44 @@ mod tests {
         assert!(verifier.authorize(Some(&header), None, None).await.is_ok());
     }
 
+    /// #2640: a service scope set for a path replaces the apiName there and
+    /// nowhere else; the request still needs a token.
+    #[tokio::test]
+    async fn a_service_scope_stands_for_the_api_name_on_its_paths_only_2640() {
+        // The helper's token carries scope "nudm-sdm".
+        let (token, jwks) = token_jwks_with_aud("UDM");
+        let (listener, addr) = crate::test_support::bound_listener().into_parts();
+        let mut config = SbiServerConfig::new(addr);
+        config.require_oauth2 = true;
+        config.oauth2_jwks = Some(jwks);
+        let config = config.with_oauth2_service_scopes(|uri| match uri {
+            "/scopeless-api/v1/a" => Some("nudm-sdm"),
+            "/nudm-sdm/v2/b" => Some("nudm-uecm"),
+            _ => None,
+        });
+        let server = SbiServer::on_listener(config, listener);
+        server
+            .start(|_req| async { SbiResponse::with_status(204) })
+            .await
+            .expect("server start");
+        let client = crate::client::SbiClient::with_host_port("127.0.0.1", addr.port());
+        for (path, bearer, want) in [
+            ("/scopeless-api/v1/a", true, 204),
+            ("/scopeless-api/v1/a", false, 401),
+            ("/scopeless-api/v1/other", true, 403),
+            ("/nudm-sdm/v2/a", true, 204),
+            ("/nudm-sdm/v2/b", true, 403),
+        ] {
+            let mut request = SbiRequest::get(path);
+            if bearer {
+                request = request.with_header("Authorization", format!("Bearer {token}"));
+            }
+            let answer = client.send_request(request).await.expect("an answer");
+            assert_eq!(answer.status, want, "{path}, token: {bearer}");
+        }
+        server.stop().await.expect("stop");
+    }
+
     /// #1811: a resource-level scope is required IN ADDITION to the service
     /// scope. A token scoped for the service alone is refused 403
     /// insufficient_scope naming the resource scope; one carrying both passes;
@@ -3536,6 +3608,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: Some(crate::resource_scope::required_resource_scope),
+            service_scopes: None,
         };
 
         let (service_only, jwks) = token_jwks_with_scope("UDR", "nudr-dr");
@@ -3604,6 +3677,7 @@ mod tests {
             expected_audience_instance: None,
             callback_exemptions: Vec::new(),
             resource_scopes: Some(crate::resource_scope::required_resource_scope),
+            service_scopes: None,
         };
         let check = |scope: String| async move {
             let (token, jwks) = token_jwks_with_scope("UDR", &scope);

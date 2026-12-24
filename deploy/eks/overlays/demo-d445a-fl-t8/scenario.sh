@@ -535,7 +535,8 @@ d445a_gates() {
 
 # d445a_location S: the monitoring API (TS 29.122 §5.3) for an AF without an entry
 # in nef.af_policy, then with one for the location of fl.nextg's UEs at cell level
-# (nef.cell_location_afs), nextgcore#2636 and #2637. Both for this step only.
+# (nef.cell_location_afs), nextgcore#2636 and #2637, and at the end the AF-facing
+# APIs of a nefd that requires OAuth2 (#2640). All for this step only.
 # d445a_gates calls it, whose gate, token, status, nef_with and AF2 it uses. The
 # reports go to the nrf pod's `sink` (nrf-probe.yaml): it prints what nefd sends,
 # and as it never answers, nefd logs the notification as failed.
@@ -587,8 +588,9 @@ PY
   local body; body="$(wanted CGI_ECGI none)"
   uncovered AF d445a-gates "${body}" "an AF without an entry"
   # The overlay's nefd needs no AMF of its own; a location report comes from there.
-  "${K[@]}" patch deploy/nef --type=json -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--amf-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://amf:7777\"}]" >/dev/null \
-    || gate FAIL "nefd --amf-uri"
+  # The UDR is for the UE ID mappings, which d445a_scopes lists.
+  "${K[@]}" patch deploy/nef --type=json -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--amf-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://amf:7777\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--udr-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://udr:7777\"}]" >/dev/null \
+    || gate FAIL "nefd --amf-uri and --udr-uri"
   nef_with "${S}/nef-cell.yaml"
   "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd with the AF's entry never became ready"
   sleep 8
@@ -633,8 +635,39 @@ PY
   r="$(status "$(monitoring - DELETE "${first:-/none}")") $(status "$(monitoring "${own}" DELETE "${first:-/none}")")"
   if [[ "${r}" == "404 204" ]]; then gate PASS "DELETE of the subscription: 404 without its AF's token, 204 with it"
   else gate FAIL "DELETE of the subscription without and with its AF's token: ${r}, want 404 204"; fi
+  d445a_scopes
   nef_with "${S}/nef-on.yaml"
   "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd did not come back on"
+}
+
+# d445a_scopes: nefd with nef.sbi.oauth2.require. Each AF-facing API (TS 29.122,
+# TS 29.522) takes the NRF's token for nnef-eventexposure and no other
+# (nextgcore#2640), and the APIs that go by the AF's identity still refuse another
+# AF's. d445a_location calls it, whose variables and monitoring() it uses.
+d445a_scopes() {
+  python3 - "${S}/nef-cell.yaml" >"${S}/nef-require.yaml" <<'PY' || { gate FAIL "no nef.yaml that requires OAuth2"; return; }
+import sys, yaml
+config = yaml.safe_load(open(sys.argv[1]))
+config['nef'].setdefault('sbi', {}).setdefault('oauth2', {})['require'] = True
+yaml.safe_dump(config, sys.stdout, sort_keys=False)
+PY
+  nef_with "${S}/nef-require.yaml"
+  "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd that requires OAuth2 never became ready"
+  sleep 8
+  nef_ip="$(nef_address)"
+  api() {   # WANT METHOD PATH: without a token, with another scope, with the scope
+    local got
+    got="$(status "$(monitoring - "$2" "$3")") $(status "$(monitoring "${scoped}" "$2" "$3")") $(status "$(monitoring "${own}" "$2" "$3")")"
+    if [[ "${got}" == "$1" ]]; then gate PASS "OAuth2 required, $2 ${3%%/v1/*}: $1 (no token, another scope, nnef-eventexposure)"
+    else gate FAIL "OAuth2 required, $2 ${3%%/v1/*}: ${got}, want $1"; fi
+  }
+  # 404: the route looked for the subscription, which does not exist.
+  api "401 403 404" DELETE /3gpp-monitoring-event/v1/d445a-gates/subscriptions/none
+  api "401 403 200" GET "/3gpp-device-triggering/v1/${AF2}/transactions"
+  api "401 403 200" GET "/3gpp-ueid/v1/${AF2}/pp"
+  r="$(status "$(monitoring "${own}" GET /3gpp-device-triggering/v1/d445a-fl-af/transactions)") $(status "$(monitoring "${own}" GET /3gpp-ueid/v1/d445a-fl-af/pp)")"
+  if [[ "${r}" == "403 403" ]]; then gate PASS "OAuth2 required, another AF's identifier in device triggering and UE ID provisioning: 403"
+  else gate FAIL "OAuth2 required, another AF's identifier: ${r}, want 403 403"; fi
 }
 
 # nef_t8_probe: 10 cycles on ue3. Each: ue3 is a member with a T8 subscription
