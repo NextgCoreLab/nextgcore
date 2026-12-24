@@ -59,7 +59,10 @@ compose files in step:
      UUID (its env, args, command and the ConfigMap keys it reads; a peer
      target as in rule 3 excepted, and checked to be a row), or, when
      one container hands several rows to processes of their own (the d443a
-     EAS sidecar), each mounted row's ID is in what it configures;
+     EAS sidecar), each mounted row's ID is in what it configures. Two keys name
+     an ID that is not the container's own (nextgsim#485), exempt at that key only:
+     an NWDAF's nwdaf.demo_d446c.granted_instances, checked to be rows, and the
+     one agent of agent_oauth.agents that has no identity (NO_IDENTITY_AGENT);
    - a client other than the NRF names its pair and the CA with
      NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / _CA (files <name>.crt, <name>.key,
      ca.crt) and sets NEXTGCORE_NRF_TLS_SERVER_NAME=nrf: the URIs dial the
@@ -130,6 +133,9 @@ HELM_VERSION = '0123456789abcdef'
 UUID4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
 K8S_SECRET = re.compile(r'^nf-tls-([a-z0-9-]+)$')
 K8S_URI = re.compile(r'(https?)://([^\s"\'/]*nrf[^\s"\'/]*)', re.I)
+# nextgsim#485: D446C's agent C (id, nf_instance_id) sends a token it made itself. It
+# has no certificate and no row, because the demo shows that such a caller is refused.
+NO_IDENTITY_AGENT = ('agent-c', 'd446c000-0485-4000-8000-00000000000c')
 POD_KINDS = ('Deployment', 'StatefulSet', 'DaemonSet', 'Job')
 INTERP = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*(?::?-([^}]*))?\}')
 
@@ -586,7 +592,9 @@ def check_k8s(table, fname, docs):
                 continue
             env = k8s_env(c)
             errors += check_peer_targets(where, table, text)
-            ids = {u.lower() for u in UUID.findall(without_peer_targets(text))}
+            ids = {u.lower() for t in k8s_texts(c, pod, configmaps)
+                   for u in UUID.findall(without_peer_targets(without_no_identity_agent(t)))}
+            errors += check_no_identity_agent(where, table, text)
             image = str(c.get('image', ''))
             uid = (c.get('securityContext') or {}).get(
                 'runAsUser', (pod.get('securityContext') or {}).get('runAsUser'))
@@ -645,6 +653,11 @@ def check_k8s(table, fname, docs):
                     errors += check_nrf_allowlist(w, table, allowlist)
                     ids = {u.lower() for t in k8s_texts(c, pod, configmaps)
                            for u in UUID.findall(without_peer_targets(without_nrf_allowlist(t)))}
+                if nf_type == 'NWDAF':
+                    texts = k8s_texts(c, pod, configmaps)
+                    errors += check_granted_instances(w, table, texts)
+                    ids = {u.lower() for t in texts
+                           for u in UUID.findall(without_peer_targets(without_granted_instances(t)))}
                 if not ids:
                     errors.append('%s pins no nfInstanceId; its certificate names urn:uuid:%s'
                                   % (w, want))
@@ -687,21 +700,81 @@ def nrf_allowlist(texts):
     return out
 
 
-def without_nrf_allowlist(text):
-    """#2103: `text` with its `nrf.nf_set_allowlist` subtree removed, so the IDs only
-    the allowlist names are not read as the NRF's own, while the same ID anywhere
-    else still is. A text that is not YAML, or has no allowlist, is returned as is."""
+def without_yaml(text, drop):
+    """`text` after `drop(document)` on each YAML mapping in it; `drop` removes a
+    subtree and says whether it did. A text that is not YAML, or that `drop` leaves
+    alone, is returned as is."""
     try:
         docs = list(yaml.safe_load_all(text))
     except yaml.YAMLError:
         return text
-    changed = False
-    for doc in docs:
-        nrf = doc.get('nrf') if isinstance(doc, dict) else None
-        if isinstance(nrf, dict) and 'nf_set_allowlist' in nrf:
-            del nrf['nf_set_allowlist']
-            changed = True
-    return yaml.safe_dump_all(docs) if changed else text
+    changed = [drop(d) for d in docs if isinstance(d, dict)]
+    return yaml.safe_dump_all(docs) if any(changed) else text
+
+
+def without_nrf_allowlist(text):
+    """#2103: `text` with its `nrf.nf_set_allowlist` subtree removed, so the IDs only
+    the allowlist names are not read as the NRF's own, while the same ID anywhere
+    else still is."""
+    def drop(doc):
+        nrf = doc.get('nrf')
+        return isinstance(nrf, dict) and nrf.pop('nf_set_allowlist', None) is not None
+    return without_yaml(text, drop)
+
+
+def granted_instances(doc):
+    """nextgsim#485: `nwdaf.demo_d446c`, if it grants anybody, else None."""
+    nwdaf = doc.get('nwdaf')
+    demo = nwdaf.get('demo_d446c') if isinstance(nwdaf, dict) else None
+    return demo if isinstance(demo, dict) and 'granted_instances' in demo else None
+
+
+def without_granted_instances(text):
+    """`text` without `nwdaf.demo_d446c.granted_instances`: the agents that the NWDAF
+    serves, not itself. The same ID at any other key still counts as its own."""
+    def drop(doc):
+        demo = granted_instances(doc)
+        return demo is not None and demo.pop('granted_instances', None) is not None
+    return without_yaml(text, drop)
+
+
+def check_granted_instances(where, table, texts):
+    """Every agent the NWDAF grants is a row: the NRF gives a token to nobody else."""
+    rows = {want.lower() for _, want in table.values()}
+    granted = []
+
+    def collect(doc):
+        granted.extend((granted_instances(doc) or {}).get('granted_instances') or [])
+    for t in texts:
+        without_yaml(t, collect)
+    return ['%s: nwdaf.demo_d446c.granted_instances names %s, which no row of '
+            'certs/nf-identities.txt has' % (where, i)
+            for i in granted if str(i).strip().lower() not in rows]
+
+
+def without_no_identity_agent(text):
+    """`text` without the `nf_instance_id` of NO_IDENTITY_AGENT in
+    `agent_oauth.agents`, while that entry names no certificate and no key. Any other
+    agent, and the same ID at any other key, still needs a certificate."""
+    def drop(doc):
+        oauth = doc.get('agent_oauth')
+        agents = oauth.get('agents') if isinstance(oauth, dict) else None
+        found = False
+        for a in agents if isinstance(agents, list) else []:
+            if isinstance(a, dict) and (a.get('id'), a.get('nf_instance_id')) == NO_IDENTITY_AGENT \
+                    and set(a) == {'id', 'nf_instance_id', 'behaviour'}:
+                del a['nf_instance_id']
+                found = True
+        return found
+    return without_yaml(text, drop)
+
+
+def check_no_identity_agent(where, table, text):
+    """NO_IDENTITY_AGENT stays without a row, which a certificate would be issued from."""
+    name, nf_id = NO_IDENTITY_AGENT
+    return ['%s: %s (%s) must have no identity, but certs/nf-identities.txt has row %s'
+            % (where, name, nf_id, row) for row, (_, want) in table.items()
+            if want.lower() == nf_id and nf_id in text.lower()]
 
 
 def check_nrf_allowlist(where, table, allowlist):
@@ -1241,6 +1314,53 @@ def self_test():
         eases_with(extra)(docs)
         errs = check_k8s(t6p, 'r', docs)
         assert any(needle in e for e in errs), (needle, errs)
+    # nextgsim#485: the agents an NWDAF grants, and the one agent without an identity.
+    c_name, c_id = NO_IDENTITY_AGENT
+    t485 = dict(t6, nwdaf=('NWDAF', '6b1d7e3c-0000-4000-8000-00000000fdaf'))
+    a_id, no_row = t6['eas-a'][1], '6b1d7e3c-0000-4000-8000-0000000004ff'
+    agent_a = {'id': 'agent-a', 'nf_instance_id': a_id, 'behaviour': 'client-credentials',
+               'client_cert': CERT_DIR + '/eas-a/eas-a.crt'}
+    agent_b = dict(agent_a, id='agent-b', nf_instance_id=t6['eas-b'][1])
+    agent_c = {'id': c_name, 'nf_instance_id': c_id, 'behaviour': 'forged-bearer'}
+
+    def d446c(granted=(a_id,), agents=(agent_a, agent_b, agent_c), nwdaf=None, gnb=None, table=t485):
+        docs = copy.deepcopy(good6)
+        docs[0]['data'].update({
+            'nwdaf.yaml': yaml.safe_dump(dict({'nwdaf': {'demo_d446c': {
+                'granted_instances': list(granted)}}}, **(nwdaf or {}))),
+            'eases': yaml.safe_dump(dict({'agent_oauth': {'agents': list(agents)}}, **(gnb or {})))})
+        c = copy.deepcopy(amf_c)
+        c['env'] = [{'name': e['name'].replace('AMF', 'NWDAF'),
+                     'value': e['value'].replace('amf.', 'nwdaf.').replace(*(t[1] for t in (t6['amf'], t485['nwdaf'])))}
+                    for e in c['env']]
+        c['volumeMounts'][1] = {'name': 'config', 'mountPath': '/etc/nextgcore/nwdaf.yaml',
+                                'subPath': 'nwdaf.yaml'}
+        docs.append(dep('nwdaf', [c], [tls_vol('nwdaf'), cfg_vol]))
+        return check_k8s(table, 'r', docs)
+    assert d446c() == [], d446c()
+    for change, needle in (
+            # Granted, but nobody the NRF knows.
+            ({'granted': (a_id, no_row)}, 'granted_instances names %s' % no_row),
+            # The granted ID at another key of the NWDAF is an ID of its own.
+            ({'nwdaf': {'peer': a_id}}, 'configures %s, but its certificate' % a_id),
+            ({'nwdaf': {'demo_d446c': {'granted_instances': [a_id]}}},
+             'configures %s, but its certificate' % a_id),
+            # The agent without an identity: not at another key, not under another
+            # name, not with a certificate, and not another ID in its place.
+            ({'gnb': {'peer': c_id}}, 'configures %s, which none' % c_id),
+            ({'agents': (agent_a, agent_b, dict(agent_c, id='agent-d'))}, 'configures %s, which none' % c_id),
+            ({'agents': (agent_a, agent_b, dict(agent_c, client_cert='/x.crt'))},
+             'configures %s, which none' % c_id),
+            ({'agents': (agent_a, agent_b, dict(agent_c, nf_instance_id=no_row))},
+             'configures %s, which none' % no_row),
+            ({'nwdaf': {'peer': c_id}}, 'configures %s, but its certificate' % c_id),
+            ({'table': dict(t485, x=('AF', c_id))}, 'must have no identity')):
+        errs = d446c(**change)
+        assert len(errs) == 1 and needle in errs[0], (needle, errs)
+    # Only an NWDAF grants: in the AMF's config the same key names an ID of its own.
+    errs = broken6(lambda d: d[0]['data'].update({'amf.yaml': yaml.safe_dump(
+        {'nwdaf': {'demo_d446c': {'granted_instances': [a_id]}}})}))
+    assert len(errs) == 1 and 'configures %s, but its certificate' % a_id in errs[0], errs
     # #2052: the NRF's nf_set_allowlist names the AMF's ID; that is not the NRF
     # configuring another identity, but it must name a row of a type it admits.
     def nrf_with(entries):

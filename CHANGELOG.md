@@ -404,6 +404,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   also no longer selects the S-EAS itself when its endpoint is written with other address forms.
 
 ### Demos (feature-gated, off by default)
+- **D446C, agents authorised by the core: the Kubernetes overlay** (NextgCoreLab/nextgsim#485).
+  `deploy/eks/overlays/demo-d446c-agent-oauth/` runs nwdafd and three agents in the gNB over the demo
+  base, the same on EKS, kind and OpenShift: A is granted and reads NF load analytics, B is
+  authenticated and refused a token, C's forged token is refused by the NWDAF. `k8s/demo-check.sh
+  d446c-agent-oauth granted|deny-default|off` runs an arm; `DEMO_VARIANT=no-producer` stops the NWDAF,
+  and three variants run an nwdaf image built with a patch of `reverts/`, which must break its check.
+  `docker/rust/certs/nf-identities.txt` has two new rows, `agent-a` and `agent-b`. Not yet run on a
+  cluster.
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
   of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
   on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU

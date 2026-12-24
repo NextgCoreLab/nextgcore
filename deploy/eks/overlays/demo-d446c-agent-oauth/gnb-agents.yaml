@@ -1,0 +1,50 @@
+# The D446C gNB pod (nextgsim#485): the agents' certificates and keys.
+#
+#   agent-a, agent-b   Secrets nf-tls-agent-a and -b, issued at deploy time by
+#                      k8s/nf-tls-secrets.sh from the rows of
+#                      docker/rust/certs/nf-identities.txt. Each names its agent's
+#                      nf_instance_id (sim-configs.yaml) and the NF type AF.
+#   agents             the CCA keys, made in the pod at start-up and kept in memory;
+#                      the public JWKs beside them, which scenario.sh copies to the
+#                      NRF. The private keys never leave the pod.
+#   RUST_LOG=info      the base runs the gNB at debug, a line for each packet, and
+#                      the kubelet would rotate the agents' lines away.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+spec:
+  template:
+    spec:
+      containers:
+        - name: gnb
+          env:
+            - name: RUST_LOG
+              value: info
+            # nrf.crt names DNS:nrf. The agents take the name from gnb.yaml
+            # (agent_oauth.nrf_server_name); every other NRF client in the gNB
+            # reads this.
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+          volumeMounts:
+            - name: agent-a
+              mountPath: /etc/nextgcore/certs/agent-a
+              readOnly: true
+            - name: agent-b
+              mountPath: /etc/nextgcore/certs/agent-b
+              readOnly: true
+            - name: agents
+              mountPath: /run/agents
+      volumes:
+        - name: agent-a
+          secret:
+            secretName: nf-tls-agent-a
+            defaultMode: 0440
+        - name: agent-b
+          secret:
+            secretName: nf-tls-agent-b
+            defaultMode: 0440
+        - name: agents
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

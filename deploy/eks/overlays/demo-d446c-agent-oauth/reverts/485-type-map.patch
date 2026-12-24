@@ -1,0 +1,13 @@
+diff --git a/src/bins/nextgcore-nwdafd/src/agent_oauth.rs b/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
+index 69a8723b..45ce9e19 100644
+--- a/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
++++ b/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
+@@ -147,7 +147,7 @@ impl Grants {
+             if !admitted.iter().any(|t| is_af(t)) {
+                 continue;
+             }
+-            admitted.retain(|t| !is_af(t));
++            // d446c revert arm (af-in-type-map): AF keeps its default.
+             let name = service["serviceName"].as_str().unwrap_or("").to_string();
+             let per_type: serde_json::Map<String, Value> = admitted
+                 .iter()
