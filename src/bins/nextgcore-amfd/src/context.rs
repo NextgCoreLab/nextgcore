@@ -3633,11 +3633,9 @@ impl AmfContext {
     pub fn amf_ue_find_by_gpsi(&self, gpsi: &str) -> Option<AmfUe> {
         if let Some((_, ue)) = self
             .ue_store
-            .snapshot()
-            .into_iter()
-            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().gpsi.as_deref() == Some(gpsi))
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().gpsi.as_deref() == Some(gpsi))
         {
-            return Some(ue.amf_ue().clone());
+            return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;
         amf_ue_list
@@ -3651,11 +3649,9 @@ impl AmfContext {
         // #1641 review (m5): the live store first, as for the GPSI.
         if let Some((_, ue)) = self
             .ue_store
-            .snapshot()
-            .into_iter()
-            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
         {
-            return Some(ue.amf_ue().clone());
+            return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;
         amf_ue_list
