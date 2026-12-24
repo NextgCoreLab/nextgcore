@@ -551,7 +551,9 @@ pub enum N32fDirection {
 /// one (key, salt) pair per (role, direction). Both SEPPs derive an identical
 /// `N32fKeyMaterial` because the master is shared (RFC 5705 exporter) and the
 /// N32-f context ID is canonical (`{initiator}-{responder}`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Every copy is overwritten when it is dropped.
+#[derive(Clone, PartialEq, Eq)]
 pub struct N32fKeyMaterial {
     /// Initiator-originated request: (key, iv_salt)
     pub parallel_req: ([u8; 32], [u8; 8]),
@@ -561,6 +563,27 @@ pub struct N32fKeyMaterial {
     pub reverse_req: ([u8; 32], [u8; 8]),
     /// Responder-originated response: (key, iv_salt)
     pub reverse_resp: ([u8; 32], [u8; 8]),
+}
+
+impl std::fmt::Debug for N32fKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("N32fKeyMaterial(redacted)")
+    }
+}
+
+impl Drop for N32fKeyMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (key, salt) in [
+            &mut self.parallel_req,
+            &mut self.parallel_resp,
+            &mut self.reverse_req,
+            &mut self.reverse_resp,
+        ] {
+            key.zeroize();
+            salt.zeroize();
+        }
+    }
 }
 
 impl N32fKeyMaterial {
@@ -785,6 +808,7 @@ pub fn handle_exchange_params_request(
         &local_context_id,
         allow_insecure_no_tls(),
     )
+    .map(zeroize::Zeroizing::new)
     .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&req.n32f_context_id, &local_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
@@ -796,12 +820,12 @@ pub fn handle_exchange_params_request(
         negotiate_protection_policy(req.protection_policy_info.as_ref());
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
-        seq: Default::default(),
         local_context_id: local_context_id.clone(),
         peer_context_id: req.n32f_context_id.clone(),
         key_material,
         role: N32fRole::Responder,
         kid: n32_context_id,
+        seq: Default::default(),
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
         enc_profiles,
@@ -873,7 +897,8 @@ pub fn handle_exchange_params_response(
         &sent_req.n32f_context_id,
         &rsp.n32f_context_id,
         allow_insecure_no_tls(),
-    )?;
+    )
+    .map(zeroize::Zeroizing::new)?;
     let n32_context_id = canonical_n32f_context_id(&sent_req.n32f_context_id, &rsp.n32f_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
@@ -889,12 +914,12 @@ pub fn handle_exchange_params_response(
     };
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
-        seq: Default::default(),
         local_context_id: sent_req.n32f_context_id.clone(),
         peer_context_id: rsp.n32f_context_id.clone(),
         key_material,
         role: N32fRole::Initiator,
         kid: n32_context_id,
+        seq: Default::default(),
         jwe_cipher_suite: rsp.selected_jwe_cipher_suite.clone(),
         jws_cipher_suite: rsp.selected_jws_cipher_suite.clone(),
         enc_profiles,
@@ -1451,9 +1476,10 @@ mod tests {
         );
     }
 
-    /// The SEQ counters go with their context, as responder and as initiator: they go
-    /// on while it is in use and with whoever still has it once another one is stored.
-    /// The new one starts at 0.
+    /// A second exchange-params replaces the N32-f context when it is stored, as
+    /// responder and as initiator, and one that is not stored changes nothing. The
+    /// replaced context keeps its SEQ counters while it is there. The responder
+    /// sends with it until the initiator has used the new one or refuses the old.
     #[test]
     fn a_replaced_n32f_context_keeps_its_seq_counters() {
         let _g = crate::context::lock_global_test_state();
@@ -1476,11 +1502,12 @@ mod tests {
             }]),
         };
         let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
+        // Each statement has its own guard: what they call reads the context too.
         let ctx = sepp_self();
-        let context = ctx.read().unwrap();
+        let context = || ctx.read().unwrap();
         for by_peer in [true, false] {
             let peer = format!("sepp-2096-{by_peer}.example.com");
-            let mut node = context.node_find_or_add(&peer, None).unwrap();
+            let mut node = context().node_find_or_add(&peer, None).unwrap();
             node.negotiated_security_scheme = SecurityCapability::Prins;
             let mut exchange = |id: &str| {
                 let mut req = request(id);
@@ -1498,41 +1525,127 @@ mod tests {
                 node.clone()
             };
             let kept = || {
-                let node = context.node_find_by_receiver(&peer).unwrap();
+                let node = context().node_find_by_receiver(&peer).unwrap();
                 node.n32f_security.unwrap().kid
             };
 
             // The first context, after its first message.
             let first = exchange("first");
-            context.node_store_context(&first, by_peer).unwrap();
+            context().node_store_context(&first, by_peer).unwrap();
             let old = kept();
-            let used = crate::sbi_path::build_prins_context(first.id).unwrap();
-            let sent = |ctx: &crate::prins::PrinsContext| {
+            let sent = |kid: &str| {
+                let ctx = crate::sbi_path::build_prins_context(first.id).unwrap();
+                assert_eq!(ctx.kid, kid);
                 ctx.next_send_seq(N32fDirection::Request).unwrap()
             };
-            assert_eq!(sent(&used), 0);
+            assert_eq!(sent(&old), 0);
 
             let second = exchange("second");
             if by_peer {
-                context.node_begin_exchange(second.id).unwrap();
+                context().node_begin_exchange(second.id).unwrap();
                 assert_eq!(
-                    context.node_store_context(&second, true),
+                    context().node_store_context(&second, true),
                     Err(StoreRefusal::OwnExchange)
                 );
-                context.node_end_exchange(second.id);
+                context().node_end_exchange(second.id);
             }
             assert_eq!(kept(), old, "not stored yet");
-            let again = crate::sbi_path::build_prins_context(first.id).unwrap();
-            assert_eq!(sent(&again), 1);
+            assert_eq!(sent(&old), 1);
 
-            context.node_store_context(&second, by_peer).unwrap();
-            assert_ne!(kept(), old);
-            // Whoever still has the old one goes on with its counter.
-            assert_eq!(sent(&used), 2);
-            let new = crate::sbi_path::build_prins_context(first.id).unwrap();
+            context().node_store_context(&second, by_peer).unwrap();
+            let new = kept();
+            assert_ne!(new, old);
+            let node = || context().node_find(first.id).unwrap();
+            let previous = node().n32f_previous.unwrap();
+            assert_eq!(previous.security.kid, old);
+            if by_peer {
+                assert_eq!(sent(&old), 2);
+                // The peer has used the old one once more, then the new one.
+                context().node_confirm_context(first.id, &old);
+                assert_eq!(sent(&old), 3);
+                context().node_confirm_context(first.id, &new);
+            }
             assert_eq!(sent(&new), 0);
-            context.node_remove(second.id);
+
+            // The peer refuses the context in use, and makes another one.
+            context().node_refuse_context(first.id, &old);
+            assert!(!node().needs_handshake());
+            context().node_refuse_context(first.id, &new);
+            assert!(node().needs_handshake());
+            let third = exchange("third");
+            context().node_store_context(&third, by_peer).unwrap();
+            assert!(!node().needs_handshake());
+            assert_eq!(sent(&kept()), 0);
+            context().node_remove(second.id);
         }
+    }
+
+    /// Every exchange makes other keys, also with the exporter secret of the same
+    /// connection and when the peer uses its context ID again: the IDs of both
+    /// SEPPs are part of the derivation (TS 33.501 §13.2.4.4.1), and this SEPP
+    /// takes a random one each time. So no key is used with a counter that starts
+    /// again, also not after a restart.
+    #[test]
+    fn exchanges_on_one_connection_have_different_keys() {
+        let _g = crate::context::lock_global_test_state();
+        sepp_self()
+            .write()
+            .unwrap()
+            .set_sender("sepp.local.example.com");
+        let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
+        let request = |id: &str| SecParamExchReqData {
+            sender: None,
+            n32f_context_id: id.to_string(),
+            jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+            jws_cipher_suite_list: vec!["ES256".to_string()],
+            protection_policy_info: None,
+            sec_profiles: None,
+            ipx_provider_sec_info_list: None,
+        };
+        let node = || {
+            let mut node = SeppNode::new(0, "sepp-a.example.com");
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            node
+        };
+        let mut all = Vec::new();
+        // As responder, to a peer that repeats its ID.
+        for _ in 0..2 {
+            let mut node = node();
+            handle_exchange_params_request(&mut node, &request("0123456789ABCDEF"), secret)
+                .unwrap();
+            all.push(node.n32f_security.unwrap().key_material.clone());
+        }
+        // As initiator, to a peer that repeats its ID.
+        for _ in 0..2 {
+            let mut node = node();
+            let req = request(&crate::prins::generate_n32f_context_id());
+            let rsp = SecParamExchRspData {
+                sender: None,
+                n32f_context_id: "FEDCBA9876543210".to_string(),
+                selected_jwe_cipher_suite: "A256GCM".to_string(),
+                selected_jws_cipher_suite: "ES256".to_string(),
+                sel_protection_policy_info: None,
+                sel_sec_profiles: None,
+                ipx_provider_sec_info_list: None,
+            };
+            handle_exchange_params_response(&mut node, &req, &rsp, secret).unwrap();
+            all.push(node.n32f_security.unwrap().key_material.clone());
+        }
+        let mut keys: Vec<[u8; 32]> = all
+            .iter()
+            .flat_map(|m| {
+                [
+                    m.parallel_req.0,
+                    m.parallel_resp.0,
+                    m.reverse_req.0,
+                    m.reverse_resp.0,
+                ]
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 16);
+        assert_eq!(format!("{:?}", all[0]), "N32fKeyMaterial(redacted)");
     }
 
     /// #100: an `exchange-params` request that OMITS `sender` is accepted end to end

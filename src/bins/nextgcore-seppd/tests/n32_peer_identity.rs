@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{
-    configure_peer, forward_via_n32f, initiate_n32c_handshake, set_n32_client_tls,
+    configure_peer, forward_via_n32f, initiate_n32c_handshake, renew_context, set_n32_client_tls,
     set_n32f_forward_policy, start_n32_listener, start_sbi_server, take_received_n32f_errors,
     N32TlsConfig, N32fForwardPolicy,
 };
@@ -39,7 +39,7 @@ use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspDa
 use nextgcore_seppd::peer_link::keep_established;
 use nextgcore_seppd::peer_policy::PeerPolicy;
 use nextgcore_seppd::prins::{self, PrinsContext};
-use nextgcore_seppd::sbi_path::select_peer_for_target;
+use nextgcore_seppd::sbi_path::{build_prins_context, select_peer_for_target};
 
 const HOME: &str = "sepp.home.example";
 const A: &str = "sepp.a.example";
@@ -1033,11 +1033,17 @@ async fn a_peer_that_was_down_gets_requests_after_its_own_handshake() {
 
 /// TS 29.573 §5.2.2, §5.2.3.2: when both SEPPs start a handshake, the one whose
 /// FQDN comes first goes on and refuses the other's, which waits for it. The
-/// peer here starts its own while it has this SEPP's request.
+/// peer here starts its own while it has this SEPP's request. The same when both
+/// replace a context: it stays the previous one, of one new context.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
     let _one = ONE_AT_A_TIME.lock().await;
-    for (peer_name, home_goes_on) in [(A, false), (STRANGER, true)] {
+    for (peer_name, home_goes_on, renewal) in [
+        (A, false, false),
+        (STRANGER, true, false),
+        (A, false, true),
+        (STRANGER, true, true),
+    ] {
         let home = Home::start(true).await;
         sepp_self().write().unwrap().peer_policy =
             PeerPolicy::new(&[(peer_name.to_string(), plmn(1, 1))], &[plmn(999, 70)]).unwrap();
@@ -1060,6 +1066,10 @@ async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
             "jwsCipherSuiteList": ["ES256"],
         });
         let client = Arc::new(home.peer(&[peer_name]));
+        let old = match renewal {
+            true => Some(client.establish_prins(peer_name).await.kid),
+            false => None,
+        };
         // The peer's side of the context, if this SEPP makes it.
         let theirs = Arc::new(Mutex::new(SeppNode::new(0, HOME)));
         let own = Arc::new(Mutex::new(Vec::new()));
@@ -1101,7 +1111,7 @@ async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
                     // It waits at this SEPP until this request has an answer.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     assert!(node(peer_name).unwrap().own_exchange);
-                    assert!(node(peer_name).unwrap().n32f_security.is_none());
+                    assert_eq!(node(peer_name).unwrap().handshakes, u64::from(renewal));
                     let refused = json!({ "cause": "N32C_EXCHANGE_CAPABILITY_ONGOING" });
                     SbiResponse::with_status(409)
                         .with_json_body(&refused)
@@ -1114,7 +1124,9 @@ async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
         let outcome = initiate_n32c_handshake(peer_name, &root, Some(&tls)).await;
         assert_eq!(outcome.unwrap().security, SecurityCapability::Prins);
         let mine = node(peer_name).unwrap();
-        assert_eq!((mine.handshakes, mine.own_exchange), (1, false));
+        assert_eq!(mine.handshakes, 1 + u64::from(renewal));
+        assert!(!mine.own_exchange);
+        assert_eq!(mine.n32f_previous.map(|p| p.security.kid), old);
         let mine = mine.n32f_security.unwrap();
         let tasks = std::mem::take(&mut *own.lock().unwrap());
         for task in tasks {
@@ -1283,6 +1295,118 @@ async fn a_terminated_context_is_negotiated_again() {
         assert!(node(A).unwrap().needs_handshake());
         ctx = peer.establish_prins(A).await;
     }
+    link.abort();
+}
+
+/// No message is lost when a context is replaced. This SEPP sends with the old
+/// one until the peer has used the new one, or says that it does not have the old
+/// one, and takes messages with it for its time. Two exchanges on one connection
+/// make different keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_context_takes_over_without_a_lost_message() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let peer = home.peer(&[A]);
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    // The peer's side of the contexts that it has; the last one that was used.
+    let has: Arc<Mutex<Vec<PrinsContext>>> = Arc::default();
+    let used = Arc::new(Mutex::new(String::new()));
+    let (cert, key) = home.pki.issue(&["localhost", A]);
+    let (count, theirs, last) = (handshakes.clone(), has.clone(), used.clone());
+    let (_a, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |req: SbiRequest| {
+            let refuse = |cause: &str| {
+                SbiResponse::with_status(403)
+                    .with_json_body(&json!({ "cause": cause }))
+                    .unwrap()
+            };
+            let answer = if req.header.uri.starts_with("/n32c-handshake/") {
+                count.fetch_add(1, Ordering::SeqCst);
+                refuse("NEGOTIATION_NOT_ALLOWED")
+            } else {
+                let msg = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+                let of = |ctx: &&PrinsContext| prins::unprotect_message(ctx, &msg).is_ok();
+                match theirs.lock().unwrap().iter().find(of) {
+                    Some(ctx) => {
+                        *last.lock().unwrap() = ctx.kid.clone();
+                        let aad = msg.reformatted_data.aad.as_ref().unwrap();
+                        let aad = nextgcore_seppd::jose::b64url_decode(aad).unwrap();
+                        let aad: Value = serde_json::from_slice(&aad).unwrap();
+                        let id = aad["metaData"]["messageId"].as_str().unwrap();
+                        let msg = prins::protect_response_message(ctx, id, 204, &[], None);
+                        SbiResponse::ok().with_json_body(&msg.unwrap()).unwrap()
+                    }
+                    None => refuse("CONTEXT_NOT_FOUND"),
+                }
+            };
+            async move { answer }
+        },
+    )
+    .await;
+    let root = format!("https://localhost:{}", addr.port());
+    let tls = home_client(&home.pki);
+    configure_peer(A, &root).unwrap();
+
+    let first = peer.establish_prins(A).await;
+    let second = peer.establish_prins(A).await;
+    assert!(first.key_material != second.key_material);
+    has.lock().unwrap().extend([first.clone(), second.clone()]);
+    let id = node(A).unwrap().id;
+    let request = [(
+        "3gpp-Sbi-Target-apiRoot".to_string(),
+        "https://udm.a.example".to_string(),
+    )];
+    let send = || forward_via_n32f(id, "GET", "/nudm-sdm/v2/x", &request, None, Some(&tls));
+    let used = || used.lock().unwrap().clone();
+    assert_eq!(send().await.unwrap().status, 204);
+    assert_eq!(used(), first.kid);
+    // A message of the peer that was under way, then its first one of the new context.
+    assert_eq!(peer.send_prins(&first, &home.target).await.0, 200);
+    assert_eq!(build_prins_context(id).unwrap().kid, first.kid);
+    assert_eq!(peer.send_prins(&second, &home.target).await.0, 200);
+    assert_eq!(send().await.unwrap().status, 204);
+    assert_eq!(used(), second.kid);
+    assert_eq!(peer.send_prins(&first, &home.target).await.0, 200);
+    assert_eq!(home.hits(), 3);
+
+    // The time of the first one is over.
+    let mut peer_node = node(A).unwrap();
+    peer_node.n32f_previous.as_mut().unwrap().until = tokio::time::Instant::now();
+    sepp_self().read().unwrap().node_update(&peer_node);
+    let (status, body) = peer.send_prins(&first, &home.target).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+    assert_eq!(home.hits(), 3);
+
+    // The peer has lost the old one: the request goes out again with the new one.
+    let third = peer.establish_prins(A).await;
+    *has.lock().unwrap() = vec![third.clone()];
+    assert_eq!(build_prins_context(id).unwrap().kid, second.kid);
+    assert_eq!(send().await.unwrap().status, 204);
+    assert_eq!(used(), third.kid);
+    assert!(!node(A).unwrap().needs_handshake());
+
+    // The answer to an exchange is lost, and the peer starts another one. Each side
+    // sends once with a context that the other one does not have.
+    peer.establish_prins(A).await;
+    let last = peer.establish_prins(A).await;
+    has.lock().unwrap().push(last.clone());
+    assert_eq!(send().await.unwrap().status, 204);
+    assert_eq!(used(), last.kid);
+    let (status, body) = peer.send_prins(&third, &home.target).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+    assert_eq!(peer.send_prins(&last, &home.target).await.0, 200);
+    assert!(!node(A).unwrap().needs_handshake());
+
+    // A renewal is of the context in use only, which stays when it fails.
+    let link = tokio::spawn(keep_established(A.to_string(), root, Some(tls.clone())));
+    renew_context(id, &second.kid);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handshakes.load(Ordering::SeqCst), 0);
+    renew_context(id, &last.kid);
+    until("a handshake", || handshakes.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(send().await.unwrap().status, 204);
+    assert_eq!(used(), last.kid);
     link.abort();
 }
 

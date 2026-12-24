@@ -294,16 +294,28 @@ pub fn forward_n32f_request(
     })
 }
 
-/// Build a PRINS protection context for a peer node from the N32-f
-/// security material established during the N32-c handshake.
-/// No guard is held afterwards; the SEQ counters and replay windows are shared,
-/// not copied.
+/// The PRINS context to protect the next request to a peer node with.
 pub fn build_prins_context(node_id: u64) -> Option<crate::prins::PrinsContext> {
+    prins_context_of(node_id, |node| node.sending_context().cloned())
+}
+
+/// The PRINS context of a peer node with the ID that this SEPP gave it.
+pub fn prins_context_with_id(node_id: u64, id: &str) -> Option<crate::prins::PrinsContext> {
+    prins_context_of(node_id, |node| node.context_with_id(id).cloned())
+}
+
+/// The PRINS context from the N32-f security material that `choose` takes from a
+/// peer node, established during the N32-c handshake. No guard is held
+/// afterwards; the SEQ counters and replay windows are shared, not copied.
+fn prins_context_of(
+    node_id: u64,
+    choose: impl Fn(&crate::context::SeppNode) -> Option<crate::context::N32fSecurityInfo>,
+) -> Option<crate::prins::PrinsContext> {
     let ctx = sepp_self();
     let (security, local_fqdn, local_plmns, peer_plmns) = {
         let context = ctx.read().ok()?;
         let node = context.node_find(node_id)?;
-        let security = node.n32f_security.clone()?;
+        let security = choose(&node)?;
         let local_fqdn = context.sender.clone().unwrap_or_default();
         let local_plmns = context.serving_plmn_ids.clone();
         let peer_plmns = node.plmn_ids.clone();

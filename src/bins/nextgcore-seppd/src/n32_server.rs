@@ -52,6 +52,19 @@ use crate::prins::{
 const N32_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const N32_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a PRINS context takes messages after another one has replaced it: a
+/// minute, or longer if a request can be under way for longer.
+pub(crate) const OLD_CONTEXT_TIME: Duration = {
+    let (minute, request) = (60, (N32_REQUEST_TIMEOUT.as_secs() + OLD_CONTEXT_MARGIN));
+    Duration::from_secs(if minute > request { minute } else { request })
+};
+/// How long this SEPP sends with it at most: every request then ends before the
+/// context does, also at a peer that replaced it a little earlier.
+pub(crate) const SEND_ON_OLD_CONTEXT: Duration = Duration::from_secs(
+    OLD_CONTEXT_TIME.as_secs() - N32_REQUEST_TIMEOUT.as_secs() - OLD_CONTEXT_MARGIN,
+);
+const OLD_CONTEXT_MARGIN: u64 = 5;
+
 // ============================================================================
 // Listener
 // ============================================================================
@@ -463,6 +476,16 @@ fn store_context(agreed: &SeppNode, by_peer: bool) -> Result<(), NotStored> {
     let context = ctx.read().map_err(|_| NotStored::Internal)?;
     context.node_store_context(agreed, by_peer)?;
     HANDSHAKE_CHANGED.notify_waiters();
+    let previous = context.node_find(agreed.id).and_then(|n| n.n32f_previous);
+    if let Some(previous) = previous {
+        let (id, until, kid) = (agreed.id, previous.until, previous.security.kid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until).await;
+            if let Ok(context) = sepp_self().read() {
+                context.node_end_previous(id, &kid);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -1441,13 +1464,18 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
         return no_context();
     }
 
-    let Some(prins_ctx) = crate::sbi_path::build_prins_context(node.id) else {
+    let context_id = context_id.unwrap_or_default();
+    let Some(prins_ctx) = crate::sbi_path::prins_context_with_id(node.id, &context_id) else {
         log::error!("peer [{}] has no N32-f security context", node.receiver);
         return no_context();
     };
 
     match prins::unprotect_message(&prins_ctx, msg) {
         Ok(mut rec) => {
+            if let Ok(context) = sepp_self().read() {
+                context.node_confirm_context(node.id, &prins_ctx.kid);
+            }
+            renew_if_due(node.id, &prins_ctx);
             log::info!(
                 "N32-f PRINS request verified: {} {} (peer [{}], msg_id={})",
                 logged_method(&rec.method),
@@ -2531,31 +2559,51 @@ fn send_again_within(headers: &[(String, String)]) -> Duration {
         .map_or(SEND_AGAIN_WITHIN, |limit| limit.min(SEND_AGAIN_WITHIN))
 }
 
-/// The peer SEPP answered that it does not have the context of `node`: this SEPP
-/// negotiates again ([`crate::peer_link`]). Only on the word of the peer itself:
-/// over `https` the client has checked that the certificate names it. Without
-/// `https` nothing shows that, and only the `dev` profile goes on, as for N32-c.
-fn peer_has_no_context(node: &SeppNode, api_root: &str) {
+/// The peer SEPP answered that it does not have the context of `node`, or the
+/// PRINS context `kid`: this SEPP negotiates again ([`crate::peer_link`]). Only
+/// on the word of the peer itself: over `https` the client has checked that the
+/// certificate names it. Without `https` nothing shows that, and only the `dev`
+/// profile goes on, as for N32-c.
+fn peer_has_no_context(node: &SeppNode, api_root: &str, kid: Option<&str>) {
     let verified = parse_api_root(api_root).is_ok_and(|(https, ..)| https);
     if !verified && SbiProfile::resolve().is_production() {
         return;
     }
     if let Ok(context) = sepp_self().read() {
-        context.node_refuse_context(node.id, node.handshakes);
+        match kid {
+            Some(kid) => context.node_refuse_context(node.id, kid),
+            None => context.node_refuse_handshake(node.id, node.handshakes),
+        }
     }
     HANDSHAKE_CHANGED.notify_waiters();
 }
 
-/// The node of `refused` with the context of a later handshake, which is there
-/// before `deadline`. `None` at once if the next one starts only after that.
-async fn with_new_context(refused: &SeppNode, deadline: Instant) -> Option<SeppNode> {
-    let now = sepp_self().read().ok()?.node_find(refused.id)?;
-    let renewed = |node: &SeppNode| node.handshakes > refused.handshakes;
+/// The node once it has another PRINS context to send with than `refused`, before
+/// `deadline`. `None` at once if the next handshake starts only after that.
+async fn with_new_context(node_id: u64, refused: &str, deadline: Instant) -> Option<SeppNode> {
+    let now = sepp_self().read().ok()?.node_find(node_id)?;
+    let renewed = |node: &SeppNode| node.sending_context().is_some_and(|s| s.kid != refused);
     if !renewed(&now) && now.next_handshake.is_some_and(|at| at >= deadline) {
         return None;
     }
     let left = deadline.saturating_duration_since(Instant::now());
-    wait_for_node(refused.id, left, renewed).await
+    wait_for_node(node_id, left, renewed).await
+}
+
+/// Start an exchange of new keys if `prins_ctx` has used half of its SEQ values.
+fn renew_if_due(node_id: u64, prins_ctx: &prins::PrinsContext) {
+    if prins_ctx.seq.renewal_due() {
+        renew_context(node_id, &prins_ctx.kid);
+    }
+}
+
+/// Replace the PRINS context `kid` of a node by a new handshake
+/// ([`crate::peer_link`]). It stays in use until then.
+pub fn renew_context(node_id: u64, kid: &str) {
+    if let Ok(context) = sepp_self().read() {
+        context.node_renew_context(node_id, kid);
+    }
+    HANDSHAKE_CHANGED.notify_waiters();
 }
 
 /// An SBI request on its way to a peer SEPP.
@@ -2569,14 +2617,14 @@ struct Outgoing<'a> {
 /// Send a request to the peer SEPP in PRINS mode, once.
 async fn forward_in_prins_mode(
     node: &SeppNode,
+    prins_ctx: &prins::PrinsContext,
     api_root: &str,
     request: &Outgoing<'_>,
     tls: Option<&N32TlsConfig>,
 ) -> Result<HttpResponse, ForwardError> {
-    let prins_ctx = crate::sbi_path::build_prins_context(node.id)
-        .ok_or("PRINS negotiated but no N32-f security context")?;
+    renew_if_due(node.id, prins_ctx);
     let msg = prins::protect_message(
-        &prins_ctx,
+        prins_ctx,
         request.method,
         request.url,
         request.headers,
@@ -2596,9 +2644,9 @@ async fn forward_in_prins_mode(
     let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
         .await
         .map_err(|e| ForwardError::of(node, &e))?;
-    let answer = prins_answer(node, &prins_ctx, id, status, &answer);
+    let answer = prins_answer(node, prins_ctx, id, status, &answer);
     if matches!(answer, Err(ForwardError::NoContext(_))) {
-        peer_has_no_context(node, api_root);
+        peer_has_no_context(node, api_root, Some(&prins_ctx.kid));
     }
     answer
 }
@@ -2642,15 +2690,20 @@ pub async fn forward_via_n32f(
                 headers: &headers,
                 body,
             };
-            let refused = match forward_in_prins_mode(&node, &api_root, &request, tls).await {
+            let first = crate::sbi_path::build_prins_context(node_id)
+                .ok_or("PRINS negotiated but no N32-f security context")?;
+            let sent = forward_in_prins_mode(&node, &first, &api_root, &request, tls);
+            let refused = match sent.await {
                 Err(ForwardError::NoContext(refused)) => refused,
                 answer => return answer,
             };
-            let node = with_new_context(&node, deadline)
+            let node = with_new_context(node_id, &first.kid, deadline)
                 .await
                 .filter(|node| node.negotiated_security_scheme == SecurityCapability::Prins)
                 .ok_or(ForwardError::NoContext(refused))?;
-            let again = forward_in_prins_mode(&node, &api_root, &request, tls);
+            let second = crate::sbi_path::build_prins_context(node_id)
+                .ok_or("the new N32-f context is gone again")?;
+            let again = forward_in_prins_mode(&node, &second, &api_root, &request, tls);
             tokio::time::timeout_at(deadline, again)
                 .await
                 .unwrap_or_else(|_| {
@@ -2667,7 +2720,7 @@ pub async fn forward_via_n32f(
             if answer.status == 403 {
                 let body = body_of(&answer.http).unwrap_or_default();
                 if stated_cause(&String::from_utf8_lossy(&body)) == NO_CONTEXT {
-                    peer_has_no_context(&node, &api_root);
+                    peer_has_no_context(&node, &api_root, None);
                 }
             }
             Ok(answer)
@@ -3420,6 +3473,66 @@ mod tests {
         id
     }
 
+    /// The context that a handshake of the peer replaces is there for a minute:
+    /// this SEPP sends with it at first, and takes messages. The answer to a
+    /// request under way goes on with its SEQ values, and after that minute
+    /// nothing is sent with its keys.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_context_ends_after_a_minute() {
+        use crate::n32c_handler::N32fDirection::Response;
+        let id = tls_peer_with_context("sepp-old.example.com", "ctx-old");
+        let node = || sepp_self().read().unwrap().node_find(id).unwrap();
+        let mut agreed = node();
+        let new = agreed.n32f_security.as_mut().unwrap();
+        new.local_context_id = "ctx-new".to_string();
+        new.kid = "ctx-new".to_string();
+        new.seq = Default::default();
+        let under_way = crate::sbi_path::prins_context_with_id(id, "ctx-old").unwrap();
+        assert_eq!(under_way.next_send_seq(Response).unwrap(), 0);
+
+        store_context(&agreed, true).unwrap();
+        let sends_with = || crate::sbi_path::build_prins_context(id).unwrap().kid;
+        assert_eq!(sends_with(), "ctx-old");
+        tokio::time::sleep(SEND_ON_OLD_CONTEXT).await;
+        assert_eq!(sends_with(), "ctx-new");
+        let late = crate::sbi_path::prins_context_with_id(id, "ctx-old").unwrap();
+        assert_eq!(late.next_send_seq(Response).unwrap(), 1);
+        assert_eq!(under_way.next_send_seq(Response).unwrap(), 2);
+
+        assert_eq!(OLD_CONTEXT_TIME, Duration::from_secs(60));
+        tokio::time::sleep(OLD_CONTEXT_TIME - SEND_ON_OLD_CONTEXT).await;
+        assert!(node().context_with_id("ctx-old").is_none());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(node().n32f_previous.is_none());
+        assert!(under_way.next_send_seq(Response).is_err());
+        assert!(node().context_with_id("ctx-new").is_some());
+    }
+
+    /// Half of the SEQ values used, by either side, makes a new exchange due. The
+    /// context stays in use.
+    #[tokio::test]
+    async fn a_context_is_renewed_when_half_of_its_messages_are_sent() {
+        for (peer, id, used) in [
+            ("sepp-few.example.com", "ctx-few", (1 << 31) - 2),
+            ("sepp-half.example.com", "ctx-half", 1 << 31),
+        ] {
+            let node_id = tls_peer_with_context(peer, id);
+            let find = || sepp_self().read().unwrap().node_find(node_id).unwrap();
+            let mut node = find();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let at = nextgcore_sbi::test_support::free_port();
+            node.peer_api_root = Some(format!("https://localhost:{at}"));
+            let seq = std::sync::Arc::new(prins::SeqState::starting_at(used));
+            node.n32f_security.as_mut().unwrap().seq = seq;
+            assert!(sepp_self().read().unwrap().node_update(&node));
+            prins::generate_local_identity();
+            let sent = forward_via_n32f(node_id, "GET", "/x", &[], None, None).await;
+            assert!(matches!(sent, Err(ForwardError::NotSent(_))), "{sent:?}");
+            assert_eq!(find().renewal_due, used >= 1 << 31, "{peer}");
+            assert!(!find().needs_handshake());
+        }
+    }
+
     /// Without a target NF the request ends here, and the answer does not have
     /// the request in it.
     #[tokio::test]
@@ -3806,7 +3919,7 @@ mod tests {
         let before = held();
         assert!(before.0);
         // A request of the context is under way.
-        let used = crate::sbi_path::build_prins_context(node_id).unwrap();
+        let used = crate::sbi_path::prins_context_with_id(node_id, "ctx-2076").unwrap();
         let next = || used.next_send_seq(crate::n32c_handler::N32fDirection::Response);
         assert_eq!(next().unwrap(), 0);
 

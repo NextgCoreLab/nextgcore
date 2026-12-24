@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use tokio::time::Instant;
+
 use crate::handshake_sm::HandshakeState;
+use crate::n32_server::{OLD_CONTEXT_TIME, SEND_ON_OLD_CONTEXT};
 use crate::peer_policy::{same_route, PeerPolicy};
 
 /// Maximum number of PLMN IDs per SEPP node
@@ -197,6 +200,17 @@ pub struct N32fSecurityInfo {
     pub enc_profiles: Vec<crate::prins::DataTypeProfile>,
 }
 
+/// The N32-f context that a newer one has replaced.
+#[derive(Debug, Clone)]
+pub struct PreviousContext {
+    pub security: N32fSecurityInfo,
+    /// Messages of the peer are taken until then.
+    pub until: Instant,
+    /// This SEPP sends with it until then, or until the peer has used the new one:
+    /// the peer started the exchange, and may not have the answer yet.
+    pub send_until: Option<Instant>,
+}
+
 /// SEPP Node structure - represents a peer SEPP
 /// Port of sepp_node_t from context.h
 #[derive(Debug, Clone)]
@@ -228,6 +242,10 @@ pub struct SeppNode {
     pub peer_api_root: Option<String>,
     /// N32-f security material (PRINS), established via exchange-params
     pub n32f_security: Option<N32fSecurityInfo>,
+    /// The PRINS context before that one, for messages under way.
+    pub n32f_previous: Option<PreviousContext>,
+    /// The PRINS context is in use and should be replaced ([`crate::prins::SeqState`]).
+    pub renewal_due: bool,
     /// An N32-c exchange that this SEPP started with the peer is not finished.
     pub own_exchange: bool,
     /// How many handshakes with the peer were completed, by either side.
@@ -235,7 +253,7 @@ pub struct SeppNode {
     /// The peer answered that it does not have the context of the last handshake.
     pub context_refused: bool,
     /// This SEPP starts no handshake with the peer before this time.
-    pub next_handshake: Option<tokio::time::Instant>,
+    pub next_handshake: Option<Instant>,
 }
 
 /// Why the result of an N32-c exchange is not stored.
@@ -266,6 +284,8 @@ impl SeppNode {
             n32f_client_id: None,
             peer_api_root: None,
             n32f_security: None,
+            n32f_previous: None,
+            renewal_due: false,
             own_exchange: false,
             handshakes: 0,
             context_refused: false,
@@ -276,6 +296,27 @@ impl SeppNode {
     /// Whether messages can go to the peer only after another handshake.
     pub fn needs_handshake(&self) -> bool {
         self.handshake_state != HandshakeState::Established || self.context_refused
+    }
+
+    /// The PRINS context for the next message to the peer.
+    pub fn sending_context(&self) -> Option<&N32fSecurityInfo> {
+        let now = Instant::now();
+        self.n32f_previous
+            .as_ref()
+            .filter(|previous| previous.send_until.is_some_and(|until| now < until))
+            .map(|previous| &previous.security)
+            .or(self.n32f_security.as_ref())
+    }
+
+    /// The PRINS context with the ID that this SEPP gave it, which the peer puts
+    /// into its messages.
+    pub fn context_with_id(&self, local_context_id: &str) -> Option<&N32fSecurityInfo> {
+        let now = Instant::now();
+        let previous = self.n32f_previous.as_ref();
+        self.n32f_security
+            .iter()
+            .chain(previous.filter(|p| now < p.until).map(|p| &p.security))
+            .find(|security| security.local_context_id == local_context_id)
     }
 
     pub fn add_plmn_id(&mut self, plmn_id: PlmnId) {
@@ -551,11 +592,7 @@ impl SeppContext {
         let peer_list = self.peer_list.read().ok()?;
         peer_list
             .values()
-            .find(|n| {
-                n.n32f_security
-                    .as_ref()
-                    .is_some_and(|s| s.local_context_id == context_id)
-            })
+            .find(|n| n.context_with_id(context_id).is_some())
             .cloned()
     }
 
@@ -620,6 +657,8 @@ impl SeppContext {
         node.supported_features = agreed.supported_features;
         if agreed.negotiated_security_scheme != SecurityCapability::Prins {
             node.n32f_security = None;
+            node.n32f_previous = None;
+            node.renewal_due = false;
         }
         node.handshake_state = match agreed.negotiated_security_scheme {
             SecurityCapability::Tls => {
@@ -634,48 +673,100 @@ impl SeppContext {
     }
 
     /// Store the PRINS context of `agreed`, which a parameter exchange made. The
-    /// one that it replaces goes only then, with its SEQ counters and replay
-    /// windows: they belong to its keys.
+    /// one that it replaces takes messages of the peer for `OLD_CONTEXT_TIME`.
+    /// The answer to an exchange `by_peer` is still on its way, so this SEPP sends
+    /// with the old one until the peer uses the new one, unless the peer has said
+    /// that it does not have the old one.
     pub fn node_store_context(&self, agreed: &SeppNode, by_peer: bool) -> Result<(), StoreRefusal> {
         let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
         let node = peer_list.get_mut(&agreed.id).ok_or(StoreRefusal::NoNode)?;
         if by_peer && node.own_exchange {
             return Err(StoreRefusal::OwnExchange);
         }
-        node.n32f_security = agreed.n32f_security.clone();
+        if let Some(old) = std::mem::replace(&mut node.n32f_security, agreed.n32f_security.clone())
+        {
+            let now = Instant::now();
+            let send = by_peer && !node.context_refused;
+            node.n32f_previous = Some(PreviousContext {
+                security: old,
+                until: now + OLD_CONTEXT_TIME,
+                send_until: send.then(|| now + SEND_ON_OLD_CONTEXT),
+            });
+        }
+        node.renewal_due = false;
         node.handshake_state = HandshakeState::Established;
         node.handshakes += 1;
         node.context_refused = false;
         Ok(())
     }
 
-    /// The peer does not have the context of handshake number `handshake`.
-    /// `false` if a later handshake has replaced it, or if this is known.
-    pub fn node_refuse_context(&self, id: u64, handshake: u64) -> bool {
-        let Ok(mut peer_list) = self.peer_list.write() else {
-            return false;
-        };
-        match peer_list.get_mut(&id) {
-            Some(node) if node.handshakes == handshake && !node.context_refused => {
-                node.context_refused = true;
-                true
+    /// The peer does not have the context of handshake number `handshake`: another
+    /// one is needed, if no later one has replaced it.
+    pub fn node_refuse_handshake(&self, id: u64, handshake: u64) {
+        self.with_node(id, |node| {
+            node.context_refused |= node.handshakes == handshake;
+        });
+    }
+
+    /// The peer does not have the PRINS context `kid`: the same, if it is the one
+    /// in use. If a newer one has replaced it, this SEPP sends with that now.
+    pub fn node_refuse_context(&self, id: u64, kid: &str) {
+        self.with_node(id, |node| {
+            let is_it = |security: &N32fSecurityInfo| security.kid == kid;
+            node.context_refused |= node.n32f_security.as_ref().is_some_and(is_it);
+            if let Some(previous) = node.n32f_previous.as_mut() {
+                if is_it(&previous.security) {
+                    previous.send_until = None;
+                }
             }
-            _ => false,
+        });
+    }
+
+    /// The peer has sent a message with the PRINS context `kid`: it has it, and
+    /// this SEPP sends with it too if it is the one in use.
+    pub fn node_confirm_context(&self, id: u64, kid: &str) {
+        self.with_node(id, |node| {
+            if node.n32f_security.as_ref().is_some_and(|s| s.kid == kid) {
+                if let Some(previous) = node.n32f_previous.as_mut() {
+                    previous.send_until = None;
+                }
+            }
+        });
+    }
+
+    /// The PRINS context `kid` should be replaced, if it is the one in use.
+    pub fn node_renew_context(&self, id: u64, kid: &str) {
+        self.with_node(id, |node| {
+            node.renewal_due |= node.n32f_security.as_ref().is_some_and(|s| s.kid == kid);
+        });
+    }
+
+    /// The time of the replaced PRINS context `kid` is over: its keys and SEQ
+    /// counters go, and nothing more is sent with it.
+    pub fn node_end_previous(&self, id: u64, kid: &str) {
+        self.with_node(id, |node| {
+            if let Some(old) = node.n32f_previous.take_if(|p| p.security.kid == kid) {
+                old.security.seq.close();
+            }
+        });
+    }
+
+    fn with_node(&self, id: u64, change: impl FnOnce(&mut SeppNode)) {
+        if let Ok(mut peer_list) = self.peer_list.write() {
+            if let Some(node) = peer_list.get_mut(&id) {
+                change(node);
+            }
         }
     }
 
     /// This SEPP starts the next handshake with the peer at `at` or later.
-    pub fn node_set_next_handshake(&self, id: u64, at: tokio::time::Instant) {
-        if let Ok(mut peer_list) = self.peer_list.write() {
-            if let Some(node) = peer_list.get_mut(&id) {
-                node.next_handshake = Some(at);
-            }
-        }
+    pub fn node_set_next_handshake(&self, id: u64, at: Instant) {
+        self.with_node(id, |node| node.next_handshake = Some(at));
     }
 
     /// Delete the PRINS context `context_id` of a node, with its keys, SEQ
     /// counters and replay windows; nothing more is sent with it, also not the
-    /// answer to a request under way. `false` if the node has another one or none.
+    /// answer to a request under way. `false` if the node has no such context.
     pub fn node_delete_context(&self, id: u64, context_id: &str) -> bool {
         let Ok(mut peer_list) = self.peer_list.write() else {
             return false;
@@ -683,13 +774,19 @@ impl SeppContext {
         let Some(node) = peer_list.get_mut(&id) else {
             return false;
         };
-        let Some(old) = node
-            .n32f_security
-            .take_if(|security| security.local_context_id == context_id)
-        else {
+        let is_it = |security: &N32fSecurityInfo| security.local_context_id == context_id;
+        if let Some(old) = node.n32f_previous.take_if(|p| is_it(&p.security)) {
+            old.security.seq.close();
+            return true;
+        }
+        let Some(old) = node.n32f_security.take_if(|security| is_it(security)) else {
             return false;
         };
         old.seq.close();
+        if let Some(previous) = node.n32f_previous.take() {
+            previous.security.seq.close();
+        }
+        node.renewal_due = false;
         node.handshake_state = HandshakeState::Initial;
         true
     }

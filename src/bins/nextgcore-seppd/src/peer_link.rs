@@ -3,7 +3,8 @@
 //! One task for each `--peer-sepp` starts the N32-c handshake, again after a
 //! failure, and again when the context is gone: the peer SEPP answered
 //! `CONTEXT_NOT_FOUND` (TS 29.573 Table 6.2.4.2.2-2), for example after a
-//! restart, or ended the context with `n32f-terminate`.
+//! restart, or ended the context with `n32f-terminate`. It also replaces a PRINS
+//! context before the SEQ values of its keys are used up.
 
 use std::time::Duration;
 
@@ -72,16 +73,17 @@ pub async fn keep_established(fqdn: String, api_root: String, tls: Option<N32Tls
     let mut backoff = Backoff::default();
     let mut seen = 0;
     let mut last_error = String::new();
-    while let Some(node) = wait_for_node(node_id, Duration::MAX, SeppNode::needs_handshake).await {
+    let wanted = |node: &SeppNode| node.needs_handshake() || node.renewal_due;
+    while let Some(node) = wait_for_node(node_id, Duration::MAX, wanted).await {
         if node.handshakes > seen {
             // The peer has completed one since the last one of this SEPP.
             backoff = Backoff::default();
         }
-        if node.handshakes > 0 && last_error.is_empty() {
+        if node.handshakes > 0 && node.needs_handshake() && last_error.is_empty() {
             log::warn!("Peer SEPP [{fqdn}]: the N32-f context is gone, negotiating again");
         }
         let wait = backoff.wait(Instant::now());
-        if wait_for_node(node_id, wait, |node| !node.needs_handshake())
+        if wait_for_node(node_id, wait, |node| !wanted(node))
             .await
             .is_some()
         {

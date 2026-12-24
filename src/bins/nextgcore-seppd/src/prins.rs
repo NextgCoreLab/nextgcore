@@ -109,6 +109,9 @@ pub fn generate_local_identity() -> VerifyingKey {
 // and runs a sliding-window anti-replay check.
 // ============================================================================
 
+/// A new exchange of keys is due when half of the SEQ values are used.
+const RENEW_AT: u32 = 1 << 31;
+
 /// The SEQ counters and replay windows of one N32-f context, by direction. They
 /// belong to its keys: every user of the context shares this one, for as long as
 /// it has the keys, so that no SEQ is used twice with a key.
@@ -141,6 +144,18 @@ impl SeqState {
         for next in &self.next {
             next.store(u32::MAX, Ordering::SeqCst);
         }
+    }
+
+    /// Whether so many SEQ values are used, by this SEPP or by the peer, that the
+    /// context must be replaced. The peer's count too: it may have no address of
+    /// this SEPP, and cannot start the exchange then.
+    pub fn renewal_due(&self) -> bool {
+        let sent = |next: &AtomicU32| next.load(Ordering::SeqCst) >= RENEW_AT;
+        let received = |window: &Mutex<ReplayWindow>| {
+            let window = window.lock().unwrap_or_else(|e| e.into_inner());
+            window.high.is_some_and(|seq| seq >= RENEW_AT)
+        };
+        self.next.iter().any(sent) || self.received.iter().any(received)
     }
 
     /// A state in which `next` is the next SEQ in both directions (tests).
@@ -2134,6 +2149,23 @@ mod tests {
         assert!(state.next(N32fDirection::Response).is_ok());
         state.close();
         assert!(state.next(N32fDirection::Response).is_err());
+    }
+
+    #[test]
+    fn a_renewal_is_due_at_half_of_the_seq_values_of_either_side() {
+        let state = SeqState::starting_at(RENEW_AT - 1);
+        assert!(!state.renewal_due());
+        state.next(N32fDirection::Response).unwrap();
+        assert!(state.renewal_due());
+
+        let (sender, receiver) = ctx_pair();
+        for (seq, due) in [(RENEW_AT - 1, false), (RENEW_AT, true)] {
+            receiver
+                .check_recv_seq(N32fDirection::Request, seq)
+                .unwrap();
+            assert_eq!(receiver.seq.renewal_due(), due);
+        }
+        assert!(!sender.seq.renewal_due());
     }
 
     /// The part of `msg` that is not encrypted.
