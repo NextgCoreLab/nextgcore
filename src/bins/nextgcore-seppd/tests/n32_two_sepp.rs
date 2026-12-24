@@ -16,9 +16,11 @@
 //! 5. Capability mismatch -> negotiation failure (HTTP 403,
 //!    NEGOTIATION_NOT_ALLOWED)
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nextgcore_sbi::test_support::{NfProcess, NfSpawn};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::test_support::{sbi_server_on_free_port, NfProcess, NfSpawn};
 
 use nextgcore_seppd::context::{sepp_self, SecurityCapability};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
@@ -156,15 +158,6 @@ async fn raw_post(api_root: &str, path: &str, body: String) -> (u16, String) {
     (response.status, response.http.content.unwrap_or_default())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReconstructedJson {
-    method: String,
-    url: String,
-    body: Option<String>,
-    message_id: Option<String>,
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sepp_n32_handshake_and_forwarding() {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -223,26 +216,30 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Phase 2: full PRINS request + response round trip (TS 29.573
         // §6.2.4.2). The receiving SEPP (B1) unprotects the request, forwards
-        // it to the target NF — here routed back to B1's own HTTP server via
-        // 3gpp-Sbi-Target-apiRoot — then PRINS-protects the NF's HTTP response
-        // as an N32fReformattedRspMsg and returns it; forward_via_n32f
-        // unprotects that response. B1 exposes no /nudm-sdm resource, so it
-        // answers 404 RESOURCE_NOT_FOUND: end-to-end proof that the request
-        // path was reconstructed + forwarded and the response was PRINS-
-        // protected, returned, and unprotected.
+        // it to the target NF, then PRINS-protects the NF's HTTP response as an
+        // N32fReformattedRspMsg and returns it; forward_via_n32f unprotects it.
         // ------------------------------------------------------------------
+        let seen = Arc::new(Mutex::new(Vec::<SbiRequest>::new()));
+        let keep = seen.clone();
+        let (_nf, nf) = sbi_server_on_free_port(move |req: SbiRequest| {
+            keep.lock().unwrap().push(req);
+            async { SbiResponse::with_status(201).with_body("{\"nf\":1}", "application/json") }
+        })
+        .await;
         let body = serde_json::json!({
             "supi": "imsi-999700000000001",
             "nssai": {"sst": 1}
         });
         let headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
-            // Route the reconstructed request back to B1's own HTTP server.
-            ("3gpp-Sbi-Target-apiRoot".to_string(), b1.api_root()),
+            (
+                "3gpp-Sbi-Target-apiRoot".to_string(),
+                format!("http://{nf}"),
+            ),
         ];
         // Include a query string so the spec RequestLine (sepp-03,
         // scheme/authority/path/queryFragment) round-trips over real HTTP.
-        let forward_url = "/nudm-sdm/v1/supi?supported-features=1";
+        let forward_url = "/nudm-sdm/v1/supi?supported-features=1&dnn=a%2Cb&dnn=c%20d&flag";
         let (status, rsp_body) = forward_via_n32f(
             outcome.node_id,
             "POST",
@@ -253,13 +250,16 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         )
         .await
         .expect("N32-f forward round trip");
-        // The unprotected response is the target NF's (B1's) answer to the
-        // forwarded request.
-        assert_eq!(status, 404, "unexpected N32-f response status: {rsp_body}");
-        assert!(
-            rsp_body.contains("RESOURCE_NOT_FOUND"),
-            "expected forwarded 404 from target NF, got: {rsp_body}"
-        );
+        assert_eq!((status, rsp_body.as_str()), (201, "{\"nf\":1}"));
+        let arrived = |body: &serde_json::Value| {
+            let got = seen.lock().unwrap().pop().expect("the NF got the request");
+            assert_eq!(got.header.method, "POST");
+            assert_eq!(got.header.uri, "/nudm-sdm/v1/supi");
+            let query = forward_url.split_once('?').map(|(_, query)| query);
+            assert_eq!(got.header.query.as_deref(), query);
+            assert_eq!(got.http.content, Some(body.to_string()));
+        };
+        arrived(&body);
 
         // ------------------------------------------------------------------
         // Phase 3: tampered message -> 403 + n32f-error report back to A
@@ -334,38 +334,17 @@ async fn two_sepp_n32_handshake_and_forwarding() {
 
         let (status, rsp_body) = forward_via_n32f(
             outcome2.node_id,
-            "GET",
-            "/nnrf-disc/v1/nf-instances",
+            "POST",
+            forward_url,
             &headers,
-            None,
+            Some(body.to_string().as_bytes()),
             None,
         )
         .await
         .expect("TLS-mode N32-f forward");
-        // Issue #99, criterion 2: the receiving SEPP must FORWARD to the target
-        // NF, not echo the reconstructed request back to us.
-        //
-        // This block used to assert the echo -- `rec.method == "GET"` and
-        // `rec.url == "/nnrf-disc/v1/nf-instances"` -- i.e. it pinned the defect
-        // as the expected behaviour. In TLS security mode roaming SBI traffic
-        // therefore never traversed the SEPP-to-NF hop and no service request was
-        // ever fulfilled, while this test stayed green.
-        //
-        // No target NF is reachable here and the URL is relative with no
-        // `3gpp-Sbi-Target-apiRoot`, so the SEPP cannot resolve a target and
-        // answers 400. That is the honest outcome of an ATTEMPTED forward, and it
-        // is what distinguishes forwarding from echoing.
-        assert_ne!(
-            status, 200,
-            "a TLS-mode N32-f message with no resolvable target must not succeed; \
-             a 200 here means the request was echoed rather than forwarded"
-        );
-        assert!(
-            serde_json::from_str::<ReconstructedJson>(&rsp_body)
-                .map(|rec| rec.url != "/nnrf-disc/v1/nf-instances")
-                .unwrap_or(true),
-            "the response must not be the inbound reconstructed request, got {rsp_body}"
-        );
+        // The target NF got the request, and its answer came back (#99, #2938).
+        assert_eq!((status, rsp_body.as_str()), (201, "{\"nf\":1}"));
+        arrived(&body);
 
         // ------------------------------------------------------------------
         // Phase 5: capability mismatch -> negotiation failure

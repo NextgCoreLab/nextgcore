@@ -34,7 +34,6 @@ use nextgcore_seppd::n32_server::{
     initiate_n32c_handshake, set_n32_client_tls, set_n32f_forward_policy, start_n32_listener,
     start_sbi_server, take_received_n32f_errors, N32TlsConfig, N32fForwardPolicy,
 };
-use nextgcore_seppd::n32c_build::build_n32f_tls_message;
 use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
 use nextgcore_seppd::peer_policy::PeerPolicy;
 use nextgcore_seppd::prins::{self, PrinsContext};
@@ -284,12 +283,7 @@ impl Peer {
         let mut request = SbiRequest::post(path);
         request.http.set_content(body.to_string());
         request.http.set_header("Content-Type", "application/json");
-        let response = self.0.send_request(request).await.expect("N32 request");
-        let body = response.http.content.unwrap_or_default();
-        (
-            response.status,
-            serde_json::from_str(&body).unwrap_or(Value::Null),
-        )
+        self.send(request).await
     }
 
     /// N32-c exchange-capability as `sender`, claiming `plmns`.
@@ -305,7 +299,7 @@ impl Peer {
             .await
     }
 
-    /// An N32-f message in TLS mode for `target` that states `sender`.
+    /// An SBI request in TLS mode for `target`; `Via` names `sender`.
     async fn send_tls(&self, target: &str, sender: Option<&str>) -> (u16, Value) {
         self.send_tls_with(target, sender, &[]).await
     }
@@ -316,17 +310,25 @@ impl Peer {
         sender: Option<&str>,
         extra: &[(String, String)],
     ) -> (u16, Value) {
-        let mut headers = vec![("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string())];
+        let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
+        request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
         if let Some(sender) = sender {
-            headers.push(("3gpp-sbi-sender-sepp".to_string(), sender.to_string()));
+            let via = format!("2.0 SEPP-{sender}");
+            request.http.set_header("Via", via);
         }
-        headers.extend_from_slice(extra);
-        let msg = build_n32f_tls_message("GET", "/nudm-sdm/v2/x/am-data", &headers, None);
-        self.post(
-            "/n32f-forward/v1/n32f-process",
-            serde_json::to_value(msg).unwrap(),
+        for (name, value) in extra {
+            request.http.append_header(name, value);
+        }
+        self.send(request).await
+    }
+
+    async fn send(&self, request: SbiRequest) -> (u16, Value) {
+        let response = self.0.send_request(request).await.expect("N32 request");
+        let body = response.http.content.unwrap_or_default();
+        (
+            response.status,
+            serde_json::from_str(&body).unwrap_or(Value::Null),
         )
-        .await
     }
 
     /// The whole PRINS handshake as `fqdn`; the peer's side of the context.
@@ -555,6 +557,85 @@ async fn a_peer_sepp_represents_only_its_configured_plmns() {
     }
 }
 
+/// A message in the JSON form that seppd used in TLS mode before it sent the
+/// request itself is refused, and reaches no NF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapped_request_of_an_older_seppd_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let (a, b) = (home.peer(&[A]), home.peer(&[B]));
+    assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+    let message = json!({
+        "requestLine": {
+            "method": "POST", "url": "/nudm-uecm/v1/x/registrations", "protocol": "HTTP/2",
+        },
+        "header": [
+            { "name": "3gpp-Sbi-Target-apiRoot", "value": home.target },
+            { "name": "3gpp-sbi-sender-sepp", "value": A },
+        ],
+        "payload": "e30",
+    });
+    let path = "/n32f-forward/v1/n32f-process";
+    let (status, body) = a.post(path, message.clone()).await;
+    assert_eq!(
+        (status, &body["cause"]),
+        (400, &json!("INVALID_MSG_FORMAT"))
+    );
+    assert!(
+        body["detail"].as_str().unwrap().contains("upgraded"),
+        "{body}"
+    );
+    // Without a context it gets the answer of any other message.
+    let (status, body) = b.post(path, message).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+    assert_eq!(home.hits(), 0, "nothing was forwarded");
+}
+
+/// TLS mode: the target NF is one of this PLMN, whether the header or the
+/// request URI names it. A PRINS context does not admit a request in TLS mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_message_goes_to_a_target_of_this_plmn() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let a = home.peer(&[A]);
+    assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+    for target in [
+        "https://udm.5gc.mnc001.mcc001.3gppnetwork.org",
+        "https://127.0.0.1:1",
+        &home.target.replace("https", "http"),
+        &format!("{0}, {0}", home.target),
+    ] {
+        let (status, body) = a.send_tls(target, None).await;
+        assert_eq!(status, 400, "{target}: {body}");
+    }
+    // The peer did not say that it supports the header, so the authority of the
+    // request URI counts when the header is missing.
+    for (target, wanted) in [
+        (home.target.as_str(), 204),
+        ("https://udm.5gc.mnc001.mcc001.3gppnetwork.org", 400),
+    ] {
+        let request = SbiRequest::get(format!("{target}/nudm-sdm/v2/x/am-data"));
+        let (status, body) = a.send(request).await;
+        assert_eq!(status, wanted, "{target}: {body}");
+    }
+    assert_eq!(home.hits(), 1);
+    let mut peer = node(A).unwrap();
+    peer.target_apiroot_supported = true;
+    sepp_self().read().unwrap().node_update(&peer);
+    let request = SbiRequest::get(format!("{}/nudm-sdm/v2/x/am-data", home.target));
+    let (status, body) = a.send(request).await;
+    assert_eq!(
+        (status, &body["cause"]),
+        (400, &json!("MANDATORY_IE_MISSING"))
+    );
+
+    peer.negotiated_security_scheme = SecurityCapability::Prins;
+    sepp_self().read().unwrap().node_update(&peer);
+    let (status, body) = a.send_tls(&home.target, None).await;
+    assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+    assert_eq!(home.hits(), 1);
+}
+
 /// PRINS mode: B protects a message with its own keys and puts A's
 /// n32fContextId in it. It is refused, and A's context still works.
 #[tokio::test(flavor = "multi_thread")]
@@ -776,18 +857,11 @@ async fn a_message_leaves_with_a_serving_plmn() {
     let (_peer, addr) = sbi_server_on_free_port_with(
         |addr| SbiServerConfig::new(addr).with_tls(key, cert),
         move |req: SbiRequest| {
-            let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
-            let answer = if req.header.uri.ends_with("/n32f-process") {
-                let fields = body["header"].as_array().unwrap().iter();
-                let text = |v: &Value| v.as_str().unwrap().to_string();
-                seen.lock().unwrap().push(
-                    fields
-                        .map(|h| (text(&h["name"]), text(&h["value"])))
-                        .collect(),
-                );
-                json!({})
-            } else {
+            let answer = if req.header.uri.starts_with("/n32c-handshake/") {
                 json!({ "sender": A, "selectedSecCapability": "TLS" })
+            } else {
+                seen.lock().unwrap().push(req.http.headers);
+                json!({})
             };
             async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
         },
@@ -1276,7 +1350,7 @@ async fn a_request_that_was_not_sent_is_told_from_one_without_an_answer() {
             move |req: SbiRequest| {
                 let hits = hits.clone();
                 async move {
-                    if req.header.uri.ends_with("/n32f-process") {
+                    if !req.header.uri.starts_with("/n32c-handshake/") {
                         hits.fetch_add(1, Ordering::SeqCst);
                         std::future::pending::<()>().await;
                     }
@@ -1512,15 +1586,56 @@ async fn a_log_line_has_no_part_of_a_message() {
     ] {
         assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
     }
-    // The other crates write their own lines, some of them below `info` with
-    // the frames of a connection.
     for watch in &watches {
-        let own = |r: &String| {
-            r.split(' ')
-                .nth(1)
-                .is_some_and(|t| t.starts_with("nextgcore_seppd"))
-        };
-        let found: Vec<String> = watch.records().into_iter().filter(own).collect();
+        let found = own_lines(watch);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+}
+
+/// The lines of seppd itself. The other crates write their own, some of them
+/// below `info` with the frames of a connection.
+fn own_lines(watch: &nextgcore_core::test_log::Watch) -> Vec<String> {
+    let own = |line: &String| {
+        let target = line.split(' ').nth(1);
+        target.is_some_and(|t| t.starts_with("nextgcore_seppd"))
+    };
+    watch.records().into_iter().filter(own).collect()
+}
+
+/// The same for a request from the peer in TLS mode, which is the SBI request
+/// itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_line_has_no_part_of_a_request_in_tls_mode() {
+    const SUPI: &str = "imsi-001017766554434";
+    const TOKEN: &str = "cb7f3a91d2e5";
+    assert!(nextgcore_core::test_log::init(), "the capturing logger");
+    let watches = [SUPI, TOKEN].map(nextgcore_core::test_log::watch);
+    let all = nextgcore_core::test_log::watch("nextgcore_seppd");
+
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let a = home.peer(&[A]);
+    assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+    let refused = format!("https://nf/{SUPI}/{TOKEN}");
+    for (target, status) in [(home.target.as_str(), 204), (refused.as_str(), 400)] {
+        let mut request = SbiRequest::post(format!("/namf-callback/v1/{SUPI}/{TOKEN}?t={TOKEN}"));
+        request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
+        request
+            .http
+            .set_header("3gpp-Sbi-Callback", refused.as_str());
+        request
+            .http
+            .set_content(json!({ "supi": SUPI }).to_string());
+        let (got, answer) = a.send(request).await;
+        assert_eq!(got, status, "{answer}");
+        assert!(!answer.to_string().contains(SUPI), "{answer}");
+    }
+    let seen = all.records();
+    for line in ["N32-f request in TLS mode", "N32-f: refusing target NF"] {
+        assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
+    }
+    for watch in &watches {
+        let found = own_lines(watch);
         assert!(found.is_empty(), "{found:#?}");
     }
 }

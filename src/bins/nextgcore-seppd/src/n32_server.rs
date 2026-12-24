@@ -4,7 +4,8 @@
 //! - POST /n32c-handshake/v1/exchange-capability  (sec 6.1.5.2)
 //! - POST /n32c-handshake/v1/exchange-params      (sec 6.1.5.3)
 //! - POST /n32c-handshake/v1/n32f-error           (sec 6.1.5.4)
-//! - POST /n32f-forward/v1/n32f-process           (sec 6.2)
+//! - POST /n32f-forward/v1/n32f-process           (sec 6.2, PRINS mode)
+//! - any other path: an SBI request in TLS mode   (sec 5.3.3.1)
 //!
 //! Client side: `initiate_n32c_handshake` drives exchange-capability and
 //! (for PRINS) exchange-params against a peer SEPP; `forward_via_n32f`
@@ -147,6 +148,12 @@ pub async fn start_n32_listener(
     Ok(server)
 }
 
+/// The apiRoot of the target NF (TS 29.500 §5.2.3.2.4).
+const TARGET_APIROOT: &str = crate::sbi_path::headers::TARGET_APIROOT;
+
+/// The sender in the TLS-mode messages of older versions of seppd.
+const SENDER_SEPP: &str = "3gpp-sbi-sender-sepp";
+
 /// Top-level N32 request router
 async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
     let method = request.header.method.clone();
@@ -176,12 +183,15 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
         // below, so terminated contexts and their keys persisted indefinitely.
         ("POST", "/n32c-handshake/v1/n32f-terminate") => handle_n32f_terminate(&body, &request),
         ("POST", "/n32f-forward/v1/n32f-process") => handle_n32f_process(&body, &request).await,
-        _ => send_error(
-            404,
-            "Not Found",
-            "No such N32 resource",
-            Some("RESOURCE_NOT_FOUND"),
-        ),
+        _ if path.starts_with("/n32c-handshake/") || path.starts_with("/n32f-forward/") => {
+            send_error(
+                404,
+                "Not Found",
+                "No such N32 resource",
+                Some("RESOURCE_NOT_FOUND"),
+            )
+        }
+        _ => handle_tls_mode_request(&request).await,
     }
 }
 
@@ -788,80 +798,116 @@ async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse 
         };
         handle_prins_message(&msg).await
     } else if json.get("requestLine").is_some() {
-        // TLS-mode pass-through envelope
-        match crate::n32c_build::parse_n32f_message(body.as_bytes()) {
-            Ok(msg) => {
-                // The sender is the SEPP of the verified certificate, with an
-                // established TLS context; the name it states only chooses
-                // between the names of that certificate.
-                let sender_sepp = msg
-                    .header
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case("3gpp-sbi-sender-sepp"))
-                    .map(|h| h.value.clone());
-                let peer = match n32f_tls_peer(request, sender_sepp.as_deref()) {
-                    Ok(node) => node,
-                    Err(refused) => return *refused,
-                };
-                // Issue #99: FORWARD to the target NF. This used to build a
-                // `ReconstructedRequestJson` and return it as a 200 body -- the
-                // reconstructed request was reflected to the SENDING SEPP instead
-                // of being delivered, so in TLS security mode no roaming service
-                // request ever traversed the SEPP-to-NF hop and nothing was ever
-                // fulfilled (TS 29.573 5.3.3.1, TS 29.500 6.1.4.3.4,
-                // TS 33.501 5.9.3: the SEPP is a proxy here, not an endpoint).
-                let mut rec = prins::ReconstructedRequest {
-                    method: msg.request_line.method,
-                    url: msg.request_line.url,
-                    headers: msg
-                        .header
-                        .iter()
-                        .map(|h| (h.name.clone(), h.value.clone()))
-                        .collect(),
-                    // The TLS envelope carries the payload as text; the
-                    // forwarder wants bytes.
-                    body: msg.payload.map(String::into_bytes),
-                    // The TLS envelope carries no messageId; it is a PRINS
-                    // correlation field. Empty rather than fabricated.
-                    message_id: String::new(),
-                };
-                log::info!(
-                    "N32-f TLS-mode message from [{}] accepted, forwarding to target NF: {}",
-                    peer.receiver,
-                    logged_method(&rec.method)
-                );
-                if let Err(refused) = check_originating_network(&peer, &mut rec) {
-                    return *refused;
-                }
-                let (status, resp_headers, resp_body) = forward_to_target_nf(&rec).await;
-                // Relay the NF's REAL response verbatim. Deliberately NOT via
-                // `forward_and_protect_response`, which the PRINS branch uses:
-                // that wraps the response in an N32fReformattedRspMsg and
-                // JOSE-protects it, which a peer that negotiated TLS cannot
-                // deserialise. In TLS mode the transport IS the protection
-                // (TS 33.501 5.9.3), so the two modes share the forwarding step
-                // and diverge on the response step.
-                let mut out = HttpResponse::with_status(status);
-                for (k, v) in resp_headers {
-                    out.http.set_header(k, v);
-                }
-                if let Some(body) = resp_body {
-                    if let Ok(text) = String::from_utf8(body) {
-                        out.http.set_content(text);
-                    }
-                }
-                out
-            }
-            Err(e) => send_error(400, "Bad Request", &e, Some("MANDATORY_IE_INCORRECT")),
-        }
+        refuse_wrapped_request(&json, request)
     } else {
         send_error(
             400,
             "Bad Request",
-            "Neither PRINS nor TLS N32-f message shape",
+            "Not an N32-f message in PRINS mode",
             Some("MANDATORY_IE_INCORRECT"),
         )
     }
+}
+
+/// An SBI request from a peer SEPP in TLS mode: the request itself, sent to the
+/// apiRoot of this SEPP with the target NF in `3gpp-Sbi-Target-apiRoot`
+/// (TS 29.573 §5.3.3.1, TS 29.500 §6.1.4.3.4). It goes on to the target NF
+/// after the same checks as a request in PRINS mode.
+async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
+    let via = request
+        .http
+        .get_header("Via")
+        .and_then(|via| last_sepp(via));
+    let peer = match n32f_tls_peer(request, via) {
+        Ok(node) => node,
+        Err(refused) => return *refused,
+    };
+    let mut headers = request.http.headers.clone();
+    if request.http.get_header(TARGET_APIROOT).is_none() {
+        // The request URI has the target NF only if a SEPP does not support the
+        // header.
+        let target = request.header.authority.as_deref();
+        let Some(target) = target.filter(|_| !target_header_negotiated(&peer)) else {
+            return send_error(
+                400,
+                "Bad Request",
+                "3gpp-Sbi-Target-apiRoot is missing",
+                Some("MANDATORY_IE_MISSING"),
+            );
+        };
+        headers.insert(TARGET_APIROOT.to_string(), format!("https://{target}"));
+    }
+    let mut rec = prins::ReconstructedRequest {
+        method: request.header.method.clone(),
+        url: path_and_query(request),
+        headers,
+        body: request.http.content.clone().map(String::into_bytes),
+        // Of PRINS mode only.
+        message_id: String::new(),
+    };
+    if let Err(refused) = check_originating_network(&peer, &mut rec) {
+        return *refused;
+    }
+    log::info!(
+        "N32-f request in TLS mode from [{}], forwarding to the target NF: {}",
+        peer.receiver,
+        logged_method(&rec.method)
+    );
+    let (status, headers, body) = forward_to_target_nf(&rec).await;
+    let mut answer = HttpResponse::with_status(status);
+    for (name, value) in headers {
+        answer.http.set_header(name, value);
+    }
+    if let Some(text) = body.and_then(|body| String::from_utf8(body).ok()) {
+        answer.http.set_content(text);
+    }
+    answer
+}
+
+/// The SEPP that a `Via` value names last: the one that sent the message
+/// (TS 29.500 Table 5.2.2.2-2, `<protocol> SEPP-<FQDN>`).
+fn last_sepp(via: &str) -> Option<&str> {
+    via.rsplit(',').find_map(|entry| {
+        let received_by = entry.split_whitespace().nth(1)?;
+        received_by.strip_prefix("SEPP-")
+    })
+}
+
+/// Whether both SEPPs support `3gpp-Sbi-Target-apiRoot` on N32-f in TLS mode
+/// (`3GppSbiTargetApiRootSupported`, TS 29.573 §6.1.5.2).
+fn target_header_negotiated(peer: &SeppNode) -> bool {
+    peer.target_apiroot_supported
+        && sepp_self()
+            .read()
+            .is_ok_and(|context| context.target_apiroot_supported)
+}
+
+/// The answer to a TLS-mode request in the JSON object that seppd used before
+/// it sent the request itself. TS 29.573 has no such message.
+fn refuse_wrapped_request(message: &serde_json::Value, request: &HttpRequest) -> HttpResponse {
+    let text = |field: &serde_json::Value, key: &str| Some(field.get(key)?.as_str()?.to_string());
+    let stated = message["header"].as_array().and_then(|fields| {
+        fields
+            .iter()
+            .find(|f| text(f, "name").is_some_and(|n| n.eq_ignore_ascii_case(SENDER_SEPP)))
+            .and_then(|f| text(f, "value"))
+    });
+    let peer = match n32f_tls_peer(request, stated.as_deref()) {
+        Ok(node) => node,
+        Err(refused) => return *refused,
+    };
+    log::warn!(
+        "[DROP] N32-f request in TLS mode from peer SEPP [{}] in the JSON form of an older seppd: \
+         that SEPP must be upgraded",
+        peer.receiver
+    );
+    send_error(
+        400,
+        "Bad Request",
+        "In TLS mode N32-f has the HTTP request itself (TS 29.573 §5.3.3.1): the sending SEPP \
+         must be upgraded",
+        Some("INVALID_MSG_FORMAT"),
+    )
 }
 
 /// `POST /n32c-handshake/v1/n32f-terminate` — N32-f context termination
@@ -1565,6 +1611,8 @@ fn n32f_forward_policy() -> N32fForwardPolicy {
 /// token is minted by the home NRF for the home producer and carried through
 /// both SEPPs to it (TS 33.501 §13.4.1.2), protected on N32-f (§13.2.4.4).
 /// Stripping it would make the producer refuse every roaming request 401.
+///
+/// [`SENDER_SEPP`] is of older versions of seppd; `Via` has the name now.
 fn is_n32f_hop_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -1579,7 +1627,8 @@ fn is_n32f_hop_header(name: &str) -> bool {
             | "upgrade"
             | "host"
             | "content-length"
-            | "3gpp-sbi-target-apiroot"
+            | TARGET_APIROOT
+            | SENDER_SEPP
     ) || name.starts_with(':')
 }
 
@@ -1621,7 +1670,7 @@ async fn forward_to_target_nf_under(
     let api_root = rec
         .headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("3gpp-Sbi-Target-apiRoot"))
+        .find(|(k, _)| k.eq_ignore_ascii_case(TARGET_APIROOT))
         .map(|(_, v)| v.clone())
         .or_else(|| authority_from_url(&rec.url));
 
@@ -1641,17 +1690,18 @@ async fn forward_to_target_nf_under(
     };
 
     let path = path_and_query_from_url(&rec.url);
-    let mut request = match rec.method.to_ascii_uppercase().as_str() {
-        "GET" => HttpRequest::get(&path),
-        "POST" => HttpRequest::post(&path),
-        "PUT" => HttpRequest::put(&path),
-        "PATCH" => HttpRequest::patch(&path),
-        "DELETE" => HttpRequest::delete(&path),
-        _ => return problem_response(405, "unsupported method"),
-    };
+    let method = rec.method.to_ascii_uppercase();
+    if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
+        return problem_response(405, "unsupported method");
+    }
+    let mut request = HttpRequest::get(path);
+    request.header.method = method;
     // #1870: hop-by-hop fields and the SEPP routing header stay on this hop.
     for (k, v) in forwardable_n32f_headers(&rec.headers) {
         request.http.set_header(k, v);
+    }
+    if let Some(via) = own_via() {
+        request.http.append_header("Via", via);
     }
     if let Some(body) = &rec.body {
         if let Ok(s) = String::from_utf8(body.clone()) {
@@ -1709,7 +1759,7 @@ fn authority_from_url(url: &str) -> Option<String> {
     } else {
         return None;
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     (!authority.is_empty()).then(|| format!("{scheme}://{authority}"))
 }
 
@@ -1720,7 +1770,8 @@ fn path_and_query_from_url(url: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     {
-        Some(rest) => match rest.find('/') {
+        Some(rest) => match rest.find(['/', '?']) {
+            Some(idx) if rest[idx..].starts_with('?') => format!("/{}", &rest[idx..]),
             Some(idx) => rest[idx..].to_string(),
             None => "/".to_string(),
         },
@@ -1998,6 +2049,18 @@ pub enum ForwardError {
     OutcomeUnknown(String),
 }
 
+impl ForwardError {
+    /// The request to the peer SEPP `node` ended with `error`.
+    fn of(node: &SeppNode, error: &SbiError) -> Self {
+        let text = format!("N32-f request to [{}] failed: {error}", node.receiver);
+        if never_sent(error) {
+            Self::NotSent(text)
+        } else {
+            Self::OutcomeUnknown(text)
+        }
+    }
+}
+
 impl From<String> for ForwardError {
     fn from(text: String) -> Self {
         Self::NotSent(text)
@@ -2094,8 +2157,75 @@ fn prins_answer(
     }
 }
 
-/// Forward an SBI request to the peer SEPP over N32-f, applying the
-/// negotiated protection (PRINS JWE/JWS or TLS pass-through envelope).
+/// This SEPP in a `Via` header (TS 29.500 Table 5.2.2.2-2).
+fn own_via() -> Option<String> {
+    let context = sepp_self();
+    let context = context.read().ok()?;
+    Some(format!("2.0 SEPP-{}", context.sender.as_deref()?))
+}
+
+/// `headers` with this SEPP added to `Via`.
+fn with_own_via(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut headers = headers.to_vec();
+    if let Some(own) = own_via() {
+        match headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("via"))
+        {
+            Some((_, via)) => *via = format!("{via}, {own}"),
+            None => headers.push(("via".to_string(), own)),
+        }
+    }
+    headers
+}
+
+/// Send a request to the peer SEPP in TLS mode: the request itself, with the
+/// apiRoot of that SEPP (TS 29.573 §5.3.3.1, TS 29.500 §6.1.4.3.4). Hop-by-hop
+/// headers stay here.
+async fn forward_in_tls_mode(
+    node: &SeppNode,
+    client: &nextgcore_sbi::client::SbiClient,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, String), ForwardError> {
+    let target = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT))
+        .map(|(_, value)| value.trim().trim_end_matches('/').to_string())
+        .or_else(|| authority_from_url(url))
+        .filter(|target| authority_from_url(target).is_some())
+        .ok_or("no apiRoot of the target NF")?;
+    let path = path_and_query_from_url(url);
+    // Without the header at both SEPPs the request URI names the target NF. The
+    // connection is to the peer SEPP either way.
+    let by_header = target_header_negotiated(node);
+    let mut request = HttpRequest::get(if by_header {
+        path
+    } else {
+        format!("{target}{path}")
+    });
+    request.header.method = method.to_string();
+    for (name, value) in forwardable_n32f_headers(&headers.iter().cloned().collect()) {
+        request.http.set_header(name, value);
+    }
+    if by_header {
+        request.http.set_header(TARGET_APIROOT, target);
+    }
+    if let Some(body) = body {
+        let text = String::from_utf8(body.to_vec()).map_err(|_| "the body is not text")?;
+        request.http.set_content(text);
+    }
+    let answer = client
+        .send_request(request)
+        .await
+        .map_err(|e| ForwardError::of(node, &e))?;
+    Ok((answer.status, answer.http.content.unwrap_or_default()))
+}
+
+/// Forward an SBI request to the peer SEPP over N32-f in the negotiated
+/// security mode: PRINS (JWE/JWS), or TLS.
 pub async fn forward_via_n32f(
     node_id: u64,
     method: &str,
@@ -2115,36 +2245,22 @@ pub async fn forward_via_n32f(
         .peer_api_root
         .clone()
         .ok_or("Peer apiRoot not configured")?;
+    let headers = with_own_via(headers);
 
     let mut prins_request = None;
     let n32f_body = match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
             let prins_ctx = crate::sbi_path::build_prins_context(node_id)
                 .ok_or("PRINS negotiated but no N32-f security context")?;
-            let msg = prins::protect_message(&prins_ctx, method, url, headers, body)
+            let msg = prins::protect_message(&prins_ctx, method, url, &headers, body)
                 .map_err(|e| format!("PRINS protection failed: {e}"))?;
             let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
             prins_request = Some((prins_ctx, id));
             serde_json::to_string(&msg).map_err(|e| e.to_string())?
         }
         SecurityCapability::Tls => {
-            // Carry our sender-SEPP identity so the receiver can bind the
-            // message to the established N32-c TLS negotiation.
-            let local_sender = {
-                let ctx = sepp_self();
-                ctx.read().ok().and_then(|c| c.sender.clone())
-            };
-            let mut tls_headers = headers.to_vec();
-            if let Some(sender) = local_sender {
-                if !tls_headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("3gpp-sbi-sender-sepp"))
-                {
-                    tls_headers.push(("3gpp-sbi-sender-sepp".to_string(), sender));
-                }
-            }
-            let msg = crate::n32c_build::build_n32f_tls_message(method, url, &tls_headers, body);
-            serde_json::to_string(&msg).map_err(|e| e.to_string())?
+            let client = n32_client(&node.receiver, &api_root, tls)?;
+            return forward_in_tls_mode(&node, &client, method, url, &headers, body).await;
         }
         other => return Err(format!("No N32-f security established ({other:?})").into()),
     };
@@ -2152,14 +2268,7 @@ pub async fn forward_via_n32f(
     let client = n32_client(&node.receiver, &api_root, tls)?;
     let (status, resp_body) = post_n32(&client, "/n32f-forward/v1/n32f-process", n32f_body)
         .await
-        .map_err(|e| {
-            let text = format!("N32-f request to [{}] failed: {e}", node.receiver);
-            if never_sent(&e) {
-                ForwardError::NotSent(text)
-            } else {
-                ForwardError::OutcomeUnknown(text)
-            }
-        })?;
+        .map_err(|e| ForwardError::of(&node, &e))?;
 
     if let Some((prins_ctx, request_id)) = prins_request {
         return prins_answer(&node, &prins_ctx, request_id, status, &resp_body);
@@ -2361,7 +2470,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         .http
         .headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(crate::sbi_path::headers::TARGET_APIROOT))
+        .find(|(k, _)| k.eq_ignore_ascii_case(TARGET_APIROOT))
         .map(|(_, v): (&String, &String)| v.clone());
 
     let Some(target_apiroot) = target_apiroot else {
@@ -2879,60 +2988,50 @@ mod tests {
         id
     }
 
-    /// **Criterion 2, the regression guard.** The TLS-mode handler must not
-    /// return the reconstructed request.
-    ///
-    /// It used to answer `200` with the request echoed back via
-    /// `with_json_body(&rec)`, so in TLS security mode roaming SBI traffic never
-    /// reached the target NF and no service request was ever fulfilled. With no
-    /// resolvable target here the forward attempt fails, which is the honest
-    /// outcome -- and crucially NOT a 200 carrying the request.
+    /// Without a target NF the request ends here, and the answer does not have
+    /// the request in it.
     #[tokio::test]
-    async fn tls_mode_does_not_echo_the_reconstructed_request() {
-        tls_peer_with_context("sepp-echo-guard.example.com", "ctx-echo-guard");
-        // Built with the real sender-side builder, not hand-written JSON: an
-        // envelope missing a field (`protocol`) is rejected at 400 before the TLS
-        // branch runs, which would make this assertion vacuous.
-        let msg = crate::n32c_build::build_n32f_tls_message(
-            "GET",
-            "/nnrf-disc/v1/nf-instances",
-            &[(
-                "3gpp-sbi-sender-sepp".to_string(),
-                "sepp-echo-guard.example.com".to_string(),
-            )],
-            None,
-        );
-        let resp = handle_n32f_process(
-            &serde_json::to_string(&msg).unwrap(),
-            &from_sepp(HttpRequest::default(), &["sepp-echo-guard.example.com"]),
-        )
-        .await;
-        // Must have reached the TLS branch: a parse/authorisation rejection would
-        // make the assertions below pass for the wrong reason.
-        let body = resp.http.content.clone().unwrap_or_default();
+    async fn a_tls_mode_request_needs_a_target_nf() {
+        let peer = "sepp-no-target.example.com";
+        tls_peer_with_context(peer, "ctx-no-target");
+        let request = HttpRequest::get("/nnrf-disc/v1/nf-instances");
+        let answer = n32_request_handler(from_sepp(request, &[peer])).await;
+        assert_eq!(answer.status, 400, "{answer:?}");
+        let body = answer.http.content.unwrap();
+        assert!(body.contains("MANDATORY_IE_MISSING"), "{body}");
+        assert!(!body.contains("nnrf-disc"), "{body}");
+    }
 
-        // POSITIVE evidence that the forward was ATTEMPTED, not merely that the
-        // echo is gone. Without a `3gpp-Sbi-Target-apiRoot` header and with a
-        // relative URL there is no target to resolve, so `forward_to_target_nf`
-        // answers with its own problem response -- and that string is only
-        // reachable from inside the forwarding path.
-        //
-        // Asserting this rather than just `status != 200` matters: an earlier
-        // version of this test hand-wrote the envelope, which failed to parse at
-        // 400 before the TLS branch ran, so every assertion passed for the wrong
-        // reason. A vacuous guard is worse than none.
-        assert!(
-            body.contains("target NF apiRoot could not be resolved"),
-            "the TLS branch must reach forward_to_target_nf, got {resp:?}"
-        );
-        assert_ne!(
-            resp.status, 200,
-            "a 200 here means the request was echoed rather than forwarded"
-        );
-        assert!(
-            !body.contains("requestLine") && !body.contains("/nnrf-disc/v1/nf-instances"),
-            "the response must not be the inbound reconstructed request, got {body}"
-        );
+    /// The apiRoot of an absolute URI, which is logged, has no query in it.
+    #[test]
+    fn an_absolute_uri_is_its_api_root_and_its_path() {
+        for (url, path) in [
+            ("https://udm.example:8443/x?supi=a/b", "/x?supi=a/b"),
+            ("https://udm.example:8443?supi=a/b", "/?supi=a/b"),
+            ("https://udm.example:8443", "/"),
+        ] {
+            let api_root = authority_from_url(url);
+            assert_eq!(api_root.as_deref(), Some("https://udm.example:8443"));
+            assert_eq!(path_and_query_from_url(url), path);
+        }
+    }
+
+    #[test]
+    fn the_last_sepp_of_a_via_header_is_the_sender() {
+        for (via, sepp) in [
+            ("2.0 SEPP-a.example", Some("a.example")),
+            ("HTTP/2.0 SEPP-a.example", Some("a.example")),
+            (
+                "2.0 SCP-s.example, 2.0 SEPP-a.example (x)",
+                Some("a.example"),
+            ),
+            ("2.0 SEPP-b.example, 2.0 SEPP-a.example", Some("a.example")),
+            ("2.0 SCP-s.example", None),
+            ("SEPP-a.example", None),
+            ("", None),
+        ] {
+            assert_eq!(last_sepp(via), sepp, "{via}");
+        }
     }
 
     /// **Criterion 3.** `n32f-terminate` returns `N32fContextInfo`, and deletes
@@ -3657,7 +3756,8 @@ mod tests {
             node.peer_api_root = Some(format!("https://{addr}"));
             c.node_update(&node);
         }
-        let err = forward_via_n32f(id, "GET", "/nudm-sdm/v2/x/am-data", &[], None, None)
+        let target = (TARGET_APIROOT.to_string(), format!("https://udm.{HOME}"));
+        let err = forward_via_n32f(id, "GET", "/nudm-sdm/v2/x/am-data", &[target], None, None)
             .await
             .unwrap_err();
         set_n32_client_tls(None);

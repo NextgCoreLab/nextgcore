@@ -69,6 +69,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
   §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
   N32-f too, as it already must on N32-c.
+- **Upgrade both SEPPs of a pair together when N32-f uses TLS mode** (#2938). seppd now sends the
+  HTTP request itself, as TS 29.573 §5.3.3.1 says; it used a JSON object of its own on
+  `/n32f-forward/v1/n32f-process`. There is no fallback. A request in the old form is refused 400
+  `INVALID_MSG_FORMAT`, with a WARN that names the peer SEPP to upgrade. An older seppd answers the
+  request of a new one with 404 `RESOURCE_NOT_FOUND`, and the consumer NF gets that error. It can read
+  it as "not found" from the target NF, for example an unknown subscriber, so upgrade both SEPPs in
+  one maintenance window.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
   (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB at the sixth in a
   row that stays unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A
@@ -492,6 +499,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **seppd uses the standard form of N32-f in TLS mode** (#2938). It sends and accepts ordinary SBI
+  requests on N32-f: method, path, query, headers and body, with the target NF in
+  `3gpp-Sbi-Target-apiRoot`, or in the request URI when a SEPP does not support that header (TS 29.500
+  §6.1.4.3.4). Request bodies now reach the target NF. The checks of a received request are the same
+  as before.
 - **seppd forwards the query of a request** (#2939). A request to another PLMN lost everything after
   `?`, in TLS and in PRINS mode. It now leaves as the NF encoded it, and
   `GET /nsepp-telescopic/v1/mapping` reads its two parameters from a real request.
