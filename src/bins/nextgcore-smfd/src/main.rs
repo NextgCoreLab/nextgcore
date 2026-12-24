@@ -74,6 +74,7 @@ mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod smf_sm;
+mod state_writer; // #3232: the durable state is written off the request path
 mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
@@ -149,6 +150,7 @@ fn render_metrics() -> String {
     reconcile::render(&mut out);
     n4_release::render(&mut out);
     event_delivery::NOTIFICATIONS.render(&mut out);
+    state_writer::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
@@ -3092,7 +3094,7 @@ async fn smf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         .uri
         .trim_start_matches('/')
         .starts_with("nsmf-pdusession/");
-    let mut response = smf_sbi_route(request).await;
+    let mut response = state_writer::on_disk(smf_sbi_route(request)).await;
     if pdu_session {
         response
             .http
@@ -5805,7 +5807,7 @@ async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) ->
         answered: false,
     };
     let establishment = async move {
-        let response = establish_sm_context(&request, req_body).await;
+        let response = state_writer::on_disk(establish_sm_context(&request, req_body)).await;
         CreateHandoff::finish(&handoff, &response);
         response
     };
@@ -9892,6 +9894,7 @@ fn spawn_sm_policy_delete(pol_id: String) -> tokio::task::JoinHandle<()> {
         let Ok(_permit) = sm_policy_delete_permits().clone().acquire_owned().await else {
             return;
         };
+        let _ = state_writer::written().await;
         delete_sm_policy(&pol_id).await
     });
     if let Ok(mut tasks) = sm_policy_delete_tasks().lock() {
@@ -10543,6 +10546,7 @@ fn spawn_release_side_effects_with(
         ReleaseInFlight::begin_with(&binding.supi, binding.psi, nsac_release_of(&binding));
     RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(async move {
+        let _ = state_writer::written().await;
         // #1072 review M1: the NSACF DECREASE in the early, ungated stage, beside
         // the UDM cleanup and inside the same in-flight entry, so a create for the
         // same PSI counts in only after it.
@@ -10939,6 +10943,7 @@ async fn send_n2_release_transfer(amf_uri: &str, supi: &str, psi: u8, n2: &[u8])
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
+    let _ = state_writer::written().await;
     match client.send_request(request).await {
         Ok(resp) => log::info!(
             "N1N2MessageTransfer (UP deactivation, SUPI {supi}, PSI {psi}) → {host}:{port}: \
@@ -11164,6 +11169,7 @@ async fn send_n1_n2_release_transfer(
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
+    let _ = state_writer::written().await;
     match client.send_request(request).await {
         Ok(resp) => {
             log::info!(
@@ -11755,6 +11761,7 @@ async fn send_n1n2_honouring_paging_conflict(
     sm_context_ref: String,
     retries: PagingRetries,
 ) -> nextgcore_sbi::SbiResult<nextgcore_sbi::message::SbiResponse> {
+    let _ = state_writer::written().await;
     let resp = namf_client(config.clone())
         .send_request(request.clone())
         .await?;
@@ -12102,7 +12109,7 @@ async fn graceful_shutdown(
     // #1075: a coalesced write still pending is written now, not lost with the
     // runtime.
     if let Ok(ctx) = smf_self().read() {
-        ctx.flush_pending_persist();
+        ctx.flush_pending_persist_now();
     }
 }
 
@@ -12923,6 +12930,7 @@ async fn send_sm_context_status_notification(
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
+    let _ = state_writer::written().await;
     match client.post_json(&path, &body).await {
         Ok(resp) => log::info!(
             "SmContextStatusNotification ({resource_status}) → {status_uri}: status={}",
@@ -24647,6 +24655,7 @@ mod tests {
             .load(Ordering::Relaxed)
             - before;
         tokio::time::sleep(context::PERSIST_COALESCE * 3).await;
+        assert_eq!(state_writer::written().await, Ok(()));
         let after = handle
             .read()
             .unwrap()
@@ -26385,6 +26394,7 @@ mod tests {
             supi: "imsi-001010000019002".to_string(),
             subscription_id: "sub-park-1900".to_string(),
         });
+        assert_eq!(state_writer::written().await, Ok(()));
         let written = std::fs::read_to_string(&path).unwrap_or_default();
         reconcile::clear_for_test();
         drop(armed);

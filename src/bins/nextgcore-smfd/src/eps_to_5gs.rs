@@ -982,11 +982,12 @@ pub(crate) async fn handle_create(body: &serde_json::Value) -> SbiResponse {
 /// whatever await it had reached: a PREPARED dropped mid-modification left the UPF's
 /// new forwarding rules recorded nowhere, and released the handover lock to a
 /// CANCELLED that then had nothing to remove. Spawned, the handler finishes and leaves
-/// the session consistent; only its answer is lost.
+/// the session consistent; only its answer is lost. The changes it makes are on disk
+/// before that answer (#3232).
 async fn detached(
     handler: impl std::future::Future<Output = SbiResponse> + Send + 'static,
 ) -> SbiResponse {
-    match tokio::spawn(handler).await {
+    match tokio::spawn(crate::state_writer::on_disk(handler)).await {
         Ok(response) => response,
         Err(e) => {
             log::error!("EPS→5GS handover handler failed: {e}");

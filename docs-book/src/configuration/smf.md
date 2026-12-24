@@ -250,6 +250,22 @@ A release (or a create's rollback) owes four peers a cleanup: the NSACF DECREASE
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result`: `delivered`, `superseded`, `refused`, `abandoned` | parked cleanups the reconciler ended, and how |
 
+## State file
+
+`--state-file <path>` or `NEXTGCORE_SMF_STATE_FILE` keeps the PDU sessions over a restart (off by default; see [Durable state snapshots](./overview.md#durable-state-snapshots)).
+
+- **One JSON document**, without indentation (use `jq .` to read it): about 22 MB for 10,000 sessions with one PCC rule each, 2.2 MB for 1,000.
+- **Written whole** by one thread. Changes that come during a write share the next one.
+- **A request is answered once its change is on disk**, and a message to a UPF or another NF that follows from the change is sent only then. Other requests do not wait for the disk.
+- **A failed write is logged and counted**, and the SMF goes on. A restart then loses the changes since the last good write.
+
+A PDU session establishment waits for up to four writes. For at most half a second, one write must take under 0.125 s. For 10,000 sessions that needs, as an estimate, a volume with 350 MB/s or more; one with 125 MB/s takes about 0.2 s for a write. Measured on a laptop with a local disk: 0.09 s for 10,000 sessions, 0.02 s for 1,000.
+
+| Metric | Type | Counts |
+|---|---|---|
+| `smf_state_write_duration_seconds` | histogram | time of one write, with its snapshot |
+| `smf_state_write_failures_total` | counter | writes that failed |
+
 ## Unconfirmed session deletions (#2658)
 
 A released session's UE address goes back to the pool only when the UPF has confirmed the PFCP Session Deletion. Until then the UPF may still forward for it.

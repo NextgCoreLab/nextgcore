@@ -136,6 +136,8 @@ Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SD
 | `smf_release_cleanups_pending` | gauge | `kind` | cleanups parked now |
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_event_notifications_total` | counter | `result` | Nsmf_EventExposure notifications: `delivered`, `refused` (another answer, not sent again), `failed` (one attempt: no answer, 429 or 5xx), `dropped` (given up after 5 attempts, or more than 256 waiting for one subscription) |
+| `smf_state_write_duration_seconds` | histogram | | Time of one write of the state file, with its snapshot; an establishment waits for up to four |
+| `smf_state_write_failures_total` | counter | | Writes of the state file that failed: the changes are in memory only until one succeeds |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result` (`delivered`, `superseded`, `refused`, `abandoned`) | parked cleanups the reconciler ended |
 
 ### SMF unconfirmed session deletions (`src/bins/nextgcore-smfd/src/n4_release.rs`, #2658)

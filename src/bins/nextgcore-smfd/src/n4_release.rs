@@ -255,7 +255,9 @@ impl Establishment {
         }
     }
 
+    /// Sent once its record is on disk.
     pub async fn send(&self, body: &[u8]) -> Result<PfcpAnswer, PfcpRequestError> {
+        let _ = crate::state_writer::written().await;
         let answer = self
             .client
             .session_request(
@@ -393,6 +395,7 @@ impl Deletion {
         if !self.owner {
             anyhow::bail!("a PFCP Session Deletion for this session is already being sent");
         }
+        let _ = crate::state_writer::written().await;
         let recorded = |e: &Entry| e.pending.upf_seids.contains(&self.upf_seid);
         if !lock().get(&self.smf_seid).is_some_and(recorded) {
             // The UPF lost its sessions since `begin`: this SEID may be another's now.
@@ -1079,7 +1082,7 @@ mod tests {
         before.set_state_file(path.clone()).unwrap();
         assert!(before.ipv4_pool.reserve(ip));
         restore(vec![pending.clone()], &before.ipv4_pool, |_| false);
-        before.persist();
+        before.persist_now();
         retain_for_test(&Default::default(), &before.ipv4_pool);
         assert!(before.ipv4_pool.reserve(ip), "the test's own hold ended");
 

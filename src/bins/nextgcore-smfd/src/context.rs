@@ -7,7 +7,7 @@
 #![allow(unused_imports)]
 #![allow(unused_variables)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Write back the fields of a working copy that the caller changed (#2291). For each
@@ -2093,6 +2093,78 @@ impl PolicyBinding {
     }
 }
 
+/// The durable state, as written to the state file ([`SmfContext::set_state_file`]).
+///
+/// `BTreeMap`, not `HashMap`: a `HashMap` iterates in a different order on every process,
+/// so the file would change wholesale on each write and a diff would never show which
+/// record changed.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    version: u64,
+    pfcp_sessions: BTreeMap<String, u64>,
+    policy_bindings: BTreeMap<String, PolicyBinding>,
+    ipv4_allocations: Vec<Ipv4Addr>,
+    #[serde(rename = "cpN4Seids")]
+    cp_n4_seids: BTreeMap<String, u64>,
+    far_peers: BTreeMap<String, BTreeMap<u32, FarPeer>>,
+    session_upfs: BTreeMap<String, String>,
+    iupf_legs: BTreeMap<String, crate::iupf::IupfLeg>,
+    upf_ul_endpoints: BTreeMap<String, UplinkEndpoint>,
+    failed_up_paths: BTreeMap<String, u64>,
+    boot_epoch: u64,
+    /// #1875: the release-side cleanups still owed a peer, so a restart does not forget
+    /// them.
+    pending_cleanups: Vec<crate::reconcile::Cleanup>,
+    /// #2658: the N4 sessions a UPF may still have, and the addresses held for them. The
+    /// process's records, so the global context's.
+    #[serde(rename = "pendingN4Deletions")]
+    pending_n4_deletions: Vec<crate::n4_release::Pending>,
+}
+
+/// A UPF's N3 uplink F-TEID.
+#[derive(serde::Serialize)]
+struct UplinkEndpoint {
+    teid: u32,
+    addr: Ipv4Addr,
+}
+
+/// A snapshot and where it goes, so that it is written without the context.
+struct StateToWrite {
+    started: std::time::Instant,
+    number: u64,
+    doc: Snapshot,
+    store: Arc<nextgcore_core::state_store::StateStore>,
+    /// The number of the last one written.
+    last_written: Arc<std::sync::Mutex<u64>>,
+}
+
+impl StateToWrite {
+    /// Write it, unless a newer one has been (#1150 review m2).
+    fn write(self) -> Result<(), nextgcore_core::state_store::StateStoreError> {
+        let mut last = self.last_written.lock().unwrap_or_else(|e| e.into_inner());
+        if *last > self.number {
+            return Ok(());
+        }
+        let result = self.store.persist_compact(&self.doc);
+        if result.is_ok() {
+            *last = self.number;
+        }
+        crate::state_writer::observe(self.started.elapsed(), result.is_err());
+        result
+    }
+}
+
+/// Write the global context's state: the snapshot under its read lock, the write without.
+pub(crate) fn write_global_state() -> Result<(), String> {
+    let handle = smf_self();
+    let state = handle
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .state_to_write();
+    state.map_or(Ok(()), |s| s.write().map_err(|e| e.to_string()))
+}
+
 /// How long a [`SmfContext::persist_soon`] waits, gathering changes, before it writes.
 pub const PERSIST_COALESCE: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -2320,8 +2392,11 @@ pub struct SmfContext {
     pub persist_pending: std::sync::atomic::AtomicBool,
     /// Snapshot writes this context made: the coalescing's observable (#1075).
     pub persist_writes: std::sync::atomic::AtomicU64,
-    /// Serialises taking a snapshot with writing it (#1150 review m2).
-    persist_lock: std::sync::Mutex<()>,
+    /// The number of the last snapshot written, locked during a write, so an older one is
+    /// not written over a newer one (#1150 review m2).
+    last_written: Arc<std::sync::Mutex<u64>>,
+    /// The number of the last snapshot taken.
+    snapshots: std::sync::atomic::AtomicU64,
     /// Whether this is the process-global context, the one a scheduled write flushes.
     /// A context of its own (a test's) persists at once instead.
     is_global: bool,
@@ -2348,7 +2423,7 @@ pub struct SmfContext {
     /// `StateStore` rather than the `read_snapshot`/`write_snapshot` free
     /// functions: it enforces "never overwrite a snapshot you could not read"
     /// internally, and a new adopter has no reason to take that on manually.
-    state: nextgcore_core::state_store::StateStore,
+    state: Arc<nextgcore_core::state_store::StateStore>,
 }
 
 /// A session the SMF restored but cannot actually serve, because the record that
@@ -2454,12 +2529,13 @@ impl SmfContext {
             iupf_legs: RwLock::new(HashMap::new()),
             persist_pending: std::sync::atomic::AtomicBool::new(false),
             persist_writes: std::sync::atomic::AtomicU64::new(0),
-            persist_lock: std::sync::Mutex::new(()),
+            last_written: Arc::default(),
+            snapshots: std::sync::atomic::AtomicU64::new(0),
             is_global: false,
             unrestorable_sessions: RwLock::new(Vec::new()),
             reactivate_at_boot: RwLock::new(Vec::new()),
             policy_bindings: RwLock::new(HashMap::new()),
-            state: nextgcore_core::state_store::StateStore::disabled(),
+            state: Arc::default(),
         }
     }
 
@@ -2495,7 +2571,10 @@ impl SmfContext {
         // write an empty snapshot over a good one and lose every live session and
         // its address. Disabling first is the only ordering that cannot lose data
         // regardless of what runs next.
-        self.state = nextgcore_core::state_store::StateStore::disabled();
+        // #3232: what the writer thread was asked for and has not taken yet is written
+        // here, for the last time.
+        self.persist_now();
+        self.state = Arc::default();
         self.ue_remove_all();
         self.initialized.store(false, Ordering::SeqCst);
         log::info!("SMF context finalized");
@@ -2533,20 +2612,22 @@ impl SmfContext {
     /// Disarm the state file again (a test that armed one on the global context).
     #[cfg(test)]
     pub(crate) fn clear_state_file_for_test(&mut self) {
-        self.state = nextgcore_core::state_store::StateStore::disabled();
+        self.state = Arc::default();
     }
 
     pub fn set_state_file(&mut self, path: std::path::PathBuf) -> Result<usize, SmfStateError> {
         use nextgcore_core::state_store::{Loaded, StateStore};
-        self.state = StateStore::new(Some(path.clone()));
-        let restored = match self.state.load()? {
+        let mut store = StateStore::new(Some(path.clone()));
+        let loaded = store.load();
+        self.state = Arc::new(store);
+        let restored = match loaded? {
             Loaded::Snapshot(doc) => {
                 let restored = self.restore_from(&doc, &path);
                 if restored.is_err() {
                     // The store is not poisoned (the load itself succeeded), so a
                     // caller that logged and carried on could otherwise overwrite a
                     // snapshot this build cannot fully read. Disable instead.
-                    self.state = StateStore::disabled();
+                    self.state = Arc::default();
                     return restored;
                 }
                 let previous = doc.get("bootEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2560,7 +2641,7 @@ impl SmfContext {
         };
         // Written now, not at the first mutation: a crash before any would
         // otherwise let the next incarnation reuse this one's epoch.
-        self.persist();
+        self.persist_now();
         restored
     }
 
@@ -2605,7 +2686,7 @@ impl SmfContext {
     /// That is acceptable: every mutation persists immediately after its guards
     /// drop, so the next write reconciles any skew -- and the alternative risks
     /// wedging the NF, which no amount of snapshot precision is worth.
-    fn snapshot(&self) -> serde_json::Value {
+    fn snapshot(&self) -> Snapshot {
         // Each of these acquires and releases before the next begins.
         // #1178: a poisoned map is read through the poison. Its contents are what the
         // panicking writer left, which is the state the SMF runs on; the empty default
@@ -2688,58 +2769,46 @@ impl SmfContext {
                 })
                 .collect()
         };
-        let upf_ul_endpoints: std::collections::BTreeMap<String, serde_json::Value> =
+        let upf_ul_endpoints: std::collections::BTreeMap<String, UplinkEndpoint> =
             read_through(&self.upf_ul_endpoints, "upf_ul_endpoints")
                 .iter()
                 .filter(|(r, _)| pfcp_sessions.contains_key(*r))
                 .map(|(r, (teid, addr))| {
                     (
                         r.clone(),
-                        serde_json::json!({
-                            "teid": teid,
-                            "addr": Ipv4Addr::from(*addr).to_string(),
-                        }),
+                        UplinkEndpoint {
+                            teid: *teid,
+                            addr: Ipv4Addr::from(*addr),
+                        },
                     )
                 })
                 .collect();
         // Ascending already (see `Ipv4Pool::allocated_addrs`), and as strings so
         // the file is readable by an operator diagnosing a double assignment.
-        let ipv4_allocations: Vec<String> = self
-            .ipv4_pool
-            .allocated_addrs()
-            .into_iter()
-            .map(|a| a.to_string())
-            .collect();
+        let ipv4_allocations = self.ipv4_pool.allocated_addrs();
 
-        // BTreeMap, not HashMap: a HashMap iterates in a different order on every
-        // process, so the file would churn wholesale on each write and a diff
-        // would never show which record actually changed.
-        serde_json::json!({
-            "version": Self::SNAPSHOT_VERSION,
-            "pfcpSessions": pfcp_sessions,
-            "policyBindings": policy_bindings,
-            "ipv4Allocations": ipv4_allocations,
-            "cpN4Seids": cp_n4_seids,
-            "farPeers": far_peers,
-            "sessionUpfs": session_upfs,
-            "iupfLegs": iupf_legs,
-            "upfUlEndpoints": upf_ul_endpoints,
-            "failedUpPaths": read_through(&self.failed_up_paths, "failed_up_paths")
+        Snapshot {
+            version: Self::SNAPSHOT_VERSION,
+            pfcp_sessions,
+            policy_bindings,
+            ipv4_allocations,
+            cp_n4_seids,
+            far_peers,
+            session_upfs,
+            iupf_legs,
+            upf_ul_endpoints,
+            failed_up_paths: read_through(&self.failed_up_paths, "failed_up_paths")
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            "bootEpoch": self.boot_epoch.load(Ordering::SeqCst),
-            // #1875: the release-side cleanups still owed a peer, so a restart does
-            // not forget them.
-            "pendingCleanups": crate::reconcile::snapshot(),
-            // #2658: the N4 sessions a UPF may still have, and the addresses held for them.
-            // The process's records, so the global context's.
-            "pendingN4Deletions": if self.is_global {
+                .collect(),
+            boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
+            pending_cleanups: crate::reconcile::snapshot(),
+            pending_n4_deletions: if self.is_global {
                 crate::n4_release::snapshot()
             } else {
                 Vec::new()
             },
-        })
+        }
     }
 
     /// Restore the three durable concerns.
@@ -3254,12 +3323,16 @@ impl SmfContext {
     }
 
     /// Write the snapshot if a [`Self::persist_soon`] is pending.
-    pub fn flush_pending_persist(&self) {
-        if self
-            .persist_pending
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+    fn flush_pending_persist(&self) {
+        if self.persist_pending.swap(false, Ordering::AcqRel) {
             self.persist();
+        }
+    }
+
+    /// The same at shutdown, before returning: nothing may be left to a later task.
+    pub fn flush_pending_persist_now(&self) {
+        if self.persist_pending.swap(false, Ordering::AcqRel) {
+            self.persist_now();
         }
     }
 
@@ -3278,18 +3351,43 @@ impl SmfContext {
         if !self.state.is_enabled() {
             return;
         }
-        // #1150 review m2: the snapshot and its write under one lock, so a coalesced
-        // write racing a synchronous one cannot rename an older snapshot over a
-        // newer one (they share the store's temp file).
-        let _writing = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.persist_writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let doc = self.snapshot();
-        if let Err(e) = self.state.persist(&doc) {
-            // The session exists in memory but not on disk: the request was
-            // answered and will not survive a restart.
+        // #3232: the global context's is written by a thread of its own, and an async
+        // caller waits for it in `state_writer::written`. Without a runtime (the boot, a
+        // test) nobody could wait: it is written here.
+        let deferred = self.is_global
+            && tokio::runtime::Handle::try_current().is_ok()
+            && crate::state_writer::request();
+        if !deferred {
+            self.persist_now();
+        }
+    }
+
+    /// Write the snapshot before returning, on the calling thread: the boot, the shutdown
+    /// and a context of a test's own.
+    pub(crate) fn persist_now(&self) {
+        if let Err(e) = self.state_to_write().map_or(Ok(()), StateToWrite::write) {
             log::error!("SMF state was NOT persisted: {e}");
         }
+    }
+
+    /// The snapshot, to be written once the caller has released this context. `None`
+    /// without a state file.
+    fn state_to_write(&self) -> Option<StateToWrite> {
+        if !self.state.is_enabled() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        // Numbered before it is taken, so it has every change that asked for a write
+        // before a snapshot of a lower number was taken.
+        let number = self.snapshots.fetch_add(1, Ordering::SeqCst) + 1;
+        self.persist_writes.fetch_add(1, Ordering::Relaxed);
+        Some(StateToWrite {
+            started,
+            number,
+            doc: self.snapshot(),
+            store: self.state.clone(),
+            last_written: self.last_written.clone(),
+        })
     }
 
     /// Clear the poison of every context map a panic left poisoned (#1178 follow-up),
