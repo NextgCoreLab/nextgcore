@@ -255,6 +255,29 @@ pub(crate) fn setup_unsuccessful_transfer(tmgi: NgapTmgi) -> Result<Vec<u8>, Tra
     )
 }
 
+/// The answer to a `BroadcastTransportRequestTransfer` whose tunnel cannot be set
+/// up (TS 38.413 §8.17.5.3): the TMGI of the request, and the
+/// `BroadcastTransportFailureTransfer` for the same MBS session.
+pub(crate) fn broadcast_transport_failure_for(
+    request: &[u8],
+) -> Result<(NgapTmgi, Vec<u8>), TransferError> {
+    const WHAT: &str = "BroadcastTransportRequestTransfer";
+    let request = decode::<g::BroadcastTransportRequestTransfer>(WHAT, request)?;
+    let tmgi = tmgi_of(WHAT, &request.mbs_session_id)?;
+    let failure = encode(
+        "BroadcastTransportFailureTransfer",
+        &g::BroadcastTransportFailureTransfer {
+            mbs_session_id: request.mbs_session_id,
+            cause: g::Cause::Transport(g::CauseTransport(
+                g::CauseTransport::TRANSPORT_RESOURCE_UNAVAILABLE,
+            )),
+            criticality_diagnostics: None,
+            ie_extensions: None,
+        },
+    )?;
+    Ok((tmgi, failure))
+}
+
 /// The TMGI of an `MBS-DistributionSetupRequestTransfer` (TS 38.413 §9.3.5.7).
 pub(crate) fn parse_setup_request_tmgi(bytes: &[u8]) -> Result<NgapTmgi, TransferError> {
     const WHAT: &str = "MBS-DistributionSetupRequestTransfer";

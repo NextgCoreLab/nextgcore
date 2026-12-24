@@ -2,7 +2,8 @@
 //!
 //! Every type here is produced at build time from `asn/ngap-17.9.asn` by the
 //! same forked `asn1-compiler` nextgsim uses (NextgCoreLab/asn1-codegen), with
-//! the APER codec. The root
+//! the APER codec. The Broadcast Session Transport transfers of Release 18 come
+//! from `asn/ngap-18-broadcast-transport.asn` (#3119). The root
 //! CHOICE therefore carries its key structurally:
 //!
 //! ```text
