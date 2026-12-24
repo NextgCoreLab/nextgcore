@@ -921,8 +921,12 @@ pub fn protect_message(
 /// the target NF, to protect that NF's HTTP response for return over N32-f.
 /// The body is carried integrity-protected in the clear (response-IE
 /// encryption is policy-driven and not applied here).
+///
+/// `request_id` is the message ID of the request it answers: a response has the
+/// same one (TS 33.501 §13.2.4.3.1.2).
 pub fn protect_response_message(
     ctx: &PrinsContext,
+    request_id: &str,
     status_code: u16,
     headers: &[(String, String)],
     body: Option<&[u8]>,
@@ -962,7 +966,7 @@ pub fn protect_response_message(
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
             n32f_context_id: ctx.peer_context_id.clone(),
-            message_id: generate_message_id(),
+            message_id: request_id.to_string(),
             authorized_ipx_id: AUTHORIZED_IPX_ID_NONE.to_string(),
             sender_plmn_id: ctx.local_plmn_ids.first().map(PlmnIdMeta::from_plmn),
         },
@@ -1424,13 +1428,23 @@ pub fn unprotect_message(
 }
 
 /// Verify and remove PRINS protection from a received N32-f *response*
-/// (N32fReformattedRspMsg), reconstructing the original SBI response.
+/// (N32fReformattedRspMsg), reconstructing the original SBI response. It must
+/// answer the request with message ID `request_id` (TS 33.501 §13.2.4.3.1.2),
+/// and `ctx` is the context that request was protected with.
 pub fn unprotect_response_message(
     ctx: &PrinsContext,
     msg: &N32fReformattedMessage,
+    request_id: &str,
 ) -> Result<ReconstructedResponse, N32fUnprotectError> {
     let (integrity_block, headers, body, message_id) =
         unprotect_common(ctx, msg, N32fDirection::Response)?;
+    if !same_message_id(&message_id, request_id) {
+        return Err(N32fUnprotectError::new(
+            N32fErrorType::IntegrityCheckFailed,
+            Some(message_id),
+            "the N32-f response has the message ID of another request",
+        ));
+    }
     let status_line = integrity_block.status_line.ok_or_else(|| {
         N32fUnprotectError::new(
             N32fErrorType::MessageReconstructionFailed,
@@ -1636,6 +1650,15 @@ pub fn extract_service_name(url: &str) -> String {
         .to_string()
 }
 
+/// Whether two message IDs are the same 64-bit integer, which is written as 1 to
+/// 16 hexadecimal digits of either case (TS 29.573 Table 6.2.5.2.9-1).
+fn same_message_id(a: &str, b: &str) -> bool {
+    match (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Generate a unique message ID for n32f-error correlation
 fn generate_message_id() -> String {
     use rand::Rng as _;
@@ -1781,7 +1804,7 @@ mod tests {
             "authType": "5G_AKA"
         }))
         .unwrap();
-        let msg = protect_response_message(&receiver, 200, &headers, Some(&body)).unwrap();
+        let msg = protect_response_message(&receiver, "00ab", 200, &headers, Some(&body)).unwrap();
 
         // AAD carries statusLine (not requestLine).
         let aad = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
@@ -1790,7 +1813,7 @@ mod tests {
         assert!(block.request_line.is_none());
 
         // The sending SEPP recovers the NF response.
-        let rec = unprotect_response_message(&sender, &msg).unwrap();
+        let rec = unprotect_response_message(&sender, &msg, "AB").unwrap();
         assert_eq!(rec.status_code, 200);
         let rbody: serde_json::Value = serde_json::from_slice(&rec.body.unwrap()).unwrap();
         assert_eq!(rbody["supi"], "imsi-001010000000001");
@@ -1799,6 +1822,13 @@ mod tests {
 
         // A request-unprotect on a response message must fail (no requestLine).
         assert!(unprotect_message(&sender, &msg).is_err());
+
+        // The answer to another request (TS 33.501 §13.2.4.3.1.2).
+        let msg = protect_response_message(&receiver, "ac", 200, &headers, Some(&body)).unwrap();
+        let err = unprotect_response_message(&sender, &msg, "ab").unwrap_err();
+        assert_eq!(err.error_type, N32fErrorType::IntegrityCheckFailed);
+        assert_eq!(err.message_id.as_deref(), Some("ac"));
+        assert!(!same_message_id("x", "y"), "not an ID");
     }
 
     #[test]

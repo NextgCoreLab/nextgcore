@@ -16,7 +16,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **seppd gives a consumer NF only a verified answer in PRINS mode** (TS 33.501 §5.9.3.3). Any other
   answer of the peer SEPP is `502` without a cause, with the detail that the request may have been
   processed. In TLS mode too, a request that was sent and got no answer is this `502`;
-  `TARGET_NF_NOT_REACHABLE` now means that the request was not sent.
+  `TARGET_NF_NOT_REACHABLE` now means that the request was not sent. An answer needs the message ID of
+  its request (TS 33.501 §13.2.4.3.1.2), so in PRINS mode upgrade both SEPPs: one without this
+  change answers with an ID of its own and is refused.
 - **seppd verifies a peer SEPP against its own CA** (TS 33.501 §13.1.2) when `--peer-ca <fqdn>=<path>`
   gives one. A peer without it is verified against the common bundle, as before. Under `production`
   with several peers a start-up warning lists those peers; give each its own CA.

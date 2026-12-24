@@ -1274,7 +1274,14 @@ async fn forward_and_protect_response(
     rec: prins::ReconstructedRequest,
 ) -> HttpResponse {
     let (status, resp_headers, resp_body) = forward_to_target_nf(&rec).await;
-    match prins::protect_response_message(prins_ctx, status, &resp_headers, resp_body.as_deref()) {
+    let answer = prins::protect_response_message(
+        prins_ctx,
+        &rec.message_id,
+        status,
+        &resp_headers,
+        resp_body.as_deref(),
+    );
+    match answer {
         Ok(reformatted) => HttpResponse::ok()
             .with_json_body(&reformatted)
             .unwrap_or_else(|_| HttpResponse::internal_error()),
@@ -2008,9 +2015,13 @@ fn never_sent(error: &SbiError) -> bool {
 /// answer of the target NF. Another status is an error of the peer SEPP or of an
 /// intermediary. An invalid `200` is reported to the peer SEPP, by its message
 /// ID or, when it has none, by the `request_id` it answers.
+///
+/// `prins_ctx` is the context the request was protected with, as the handshake
+/// can be renewed meanwhile. Its replay window is shared by key ID, not a copy.
 fn prins_answer(
     node: &SeppNode,
-    request_id: Option<String>,
+    prins_ctx: &prins::PrinsContext,
+    request_id: String,
     status: u16,
     body: &str,
 ) -> Result<(u16, String), ForwardError> {
@@ -2024,8 +2035,6 @@ fn prins_answer(
             .unwrap_or_else(|| "none".to_string());
         return Err(unknown(format!("HTTP {status}, cause {cause:?}")));
     }
-    let prins_ctx = crate::sbi_path::build_prins_context(node.id)
-        .ok_or_else(|| unknown("the N32-f context is gone".to_string()))?;
     let answer = serde_json::from_str::<N32fReformattedMessage>(body)
         .map_err(|_| {
             N32fUnprotectError::new(
@@ -2034,7 +2043,7 @@ fn prins_answer(
                 "the answer is not a protected message",
             )
         })
-        .and_then(|msg| prins::unprotect_response_message(&prins_ctx, &msg));
+        .and_then(|msg| prins::unprotect_response_message(prins_ctx, &msg, &request_id));
     match answer {
         Ok(rec) => {
             let body = rec
@@ -2044,7 +2053,7 @@ fn prins_answer(
             Ok((rec.status_code, body))
         }
         Err(mut e) => {
-            e.message_id = e.message_id.or(request_id);
+            e.message_id = e.message_id.or(Some(request_id));
             report_n32f_error(node, &e);
             Err(unknown(e.to_string()))
         }
@@ -2073,14 +2082,15 @@ pub async fn forward_via_n32f(
         .clone()
         .ok_or("Peer apiRoot not configured")?;
 
-    let mut request_id = None;
+    let mut prins_request = None;
     let n32f_body = match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
             let prins_ctx = crate::sbi_path::build_prins_context(node_id)
                 .ok_or("PRINS negotiated but no N32-f security context")?;
             let msg = prins::protect_message(&prins_ctx, method, url, headers, body)
                 .map_err(|e| format!("PRINS protection failed: {e}"))?;
-            request_id = peek_meta_data(&msg, "messageId");
+            let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
+            prins_request = Some((prins_ctx, id));
             serde_json::to_string(&msg).map_err(|e| e.to_string())?
         }
         SecurityCapability::Tls => {
@@ -2117,8 +2127,8 @@ pub async fn forward_via_n32f(
             }
         })?;
 
-    if node.negotiated_security_scheme == SecurityCapability::Prins {
-        return prins_answer(&node, request_id, status, &resp_body);
+    if let Some((prins_ctx, request_id)) = prins_request {
+        return prins_answer(&node, &prins_ctx, request_id, status, &resp_body);
     }
     Ok((status, resp_body))
 }
