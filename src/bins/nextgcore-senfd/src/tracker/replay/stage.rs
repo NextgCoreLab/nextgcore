@@ -273,6 +273,17 @@ pub enum Mode {
     Biased,
     /// Every σ halved.
     Overconfident,
+    /// Every σ stated 1.5 times too large. A control of the replay only: the
+    /// gNB has no such mode.
+    Underconfident,
+}
+
+/// Every stated σ times `k`.
+fn scale_sigmas(s: &mut Sigma, k: f64) {
+    s.range_m *= k;
+    s.az_deg *= k;
+    s.el_deg *= k;
+    s.doppler_mps = s.doppler_mps.map(|d| d * k);
 }
 
 /// The SEN2 encoding of an engine detection (sen2/v0 conventions), after the
@@ -304,12 +315,8 @@ pub fn encode(
                 return None;
             }
         }
-        Mode::Overconfident => {
-            out.sigma.range_m /= 2.0;
-            out.sigma.az_deg /= 2.0;
-            out.sigma.el_deg /= 2.0;
-            out.sigma.doppler_mps = out.sigma.doppler_mps.map(|s| s / 2.0);
-        }
+        Mode::Overconfident => scale_sigmas(&mut out.sigma, 0.5),
+        Mode::Underconfident => scale_sigmas(&mut out.sigma, 1.5),
     }
     Some(out)
 }

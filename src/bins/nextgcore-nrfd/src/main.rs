@@ -11,6 +11,7 @@ use clap::Parser;
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, same_nf_instance_id, ConsumerInstance,
 };
+use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
     nrf_context_init, nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async,
@@ -32,7 +33,7 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Typed YAML configuration structs for the SBI OAuth2 knob
@@ -6157,48 +6158,106 @@ async fn handle_access_token_request_with_policy(
     request: &SbiRequest,
     policy: &NrfPolicy,
 ) -> SbiResponse {
+    let (response, refusal) =
+        answer_access_token_request(request, policy, token_refusal_log(), Instant::now());
+    if let Some(line) = refusal {
+        log::warn!("{line}");
+    }
+    response
+}
+
+/// The process's limiter for the refusal lines (#2620).
+fn token_refusal_log() -> &'static TokenRefusalLog {
+    static LOG: OnceLock<TokenRefusalLog> = OnceLock::new();
+    LOG.get_or_init(TokenRefusalLog::default)
+}
+
+/// The answer to an access token request and, when it is refused, the line to log
+/// (`None` when `refusals` limits it).
+fn answer_access_token_request(
+    request: &SbiRequest,
+    policy: &NrfPolicy,
+    refusals: &TokenRefusalLog,
+    now: Instant,
+) -> (SbiResponse, Option<String>) {
     log::info!("OAuth2 Access Token Request");
 
     let body = match &request.http.content {
         Some(content) => content,
-        None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
+        None => {
+            return (
+                send_bad_request("Missing request body", Some("MISSING_BODY")),
+                None,
+            )
+        }
     };
 
     // nrfd-04/-09: parse JSON or percent-decoded form, including the
     // conditional targetNfInstanceId and optional requester PLMN/S-NSSAI lists.
     let req = parse_token_request(body);
-    let nf_instance_id = req.nf_instance_id;
-    let nf_type = req.nf_type;
-    let mut target_nf_type = req.target_nf_type;
-    let mut target_nf_instance_id = req.target_nf_instance_id;
+    let mut proof = InstanceIdProof::Claimed;
+    match grant_access_token(request, policy, &req, &mut proof) {
+        Ok(response) => (response, None),
+        Err((error, description)) => {
+            let line = refusals.note(
+                &RefusedRequest {
+                    error,
+                    nf_instance_id: &req.nf_instance_id,
+                    proof,
+                    nf_type: &req.nf_type,
+                    target_nf_type: &req.target_nf_type,
+                    target_nf_instance_id: &req.target_nf_instance_id,
+                    scope: &req.scope,
+                },
+                now,
+            );
+            (token_error(error, &description), line)
+        }
+    }
+}
+
+/// Authenticates the client, authorizes the request and mints the token, or the
+/// RFC 6749 §5.2 error `(code, description)`. `proof` is set as soon as the client's
+/// NF instance ID is proven, so a later refusal can be logged against it.
+fn grant_access_token(
+    request: &SbiRequest,
+    policy: &NrfPolicy,
+    req: &TokenRequestParams,
+    proof: &mut InstanceIdProof,
+) -> Result<SbiResponse, (&'static str, String)> {
+    let nf_instance_id = req.nf_instance_id.as_str();
+    let nf_type = req.nf_type.as_str();
+    let mut target_nf_type = req.target_nf_type.clone();
+    let mut target_nf_instance_id = req.target_nf_instance_id.clone();
 
     // RFC 6749 §5.2 error responses, carried as TS 29.510 AccessTokenErr.
     if req.grant_type != "client_credentials" {
-        return token_error(
+        return Err((
             "unsupported_grant_type",
-            &format!(
+            format!(
                 "Unsupported grant_type: {:?} (expected client_credentials)",
                 req.grant_type
             ),
-        );
+        ));
     }
 
     if nf_instance_id.is_empty() {
-        return token_error("invalid_request", "Missing nfInstanceId");
+        return Err(("invalid_request", "Missing nfInstanceId".to_string()));
     }
     if nf_type.is_empty() {
-        return token_error("invalid_request", "Missing nfType");
+        return Err(("invalid_request", "Missing nfType".to_string()));
     }
     // nrfd-04: targetNfType is Conditional — accept targetNfInstanceId as an
     // alternative target selector; require at least one of the two.
     if target_nf_type.is_empty() && target_nf_instance_id.is_empty() {
-        return token_error(
+        return Err((
             "invalid_request",
-            "Missing target selector (one of targetNfType or targetNfInstanceId required)",
-        );
+            "Missing target selector (one of targetNfType or targetNfInstanceId required)"
+                .to_string(),
+        ));
     }
     if req.scope.is_empty() {
-        return token_error("invalid_scope", "Missing scope");
+        return Err(("invalid_scope", "Missing scope".to_string()));
     }
     // #1753: never mint a token whose audience is an NF type no NF of the current
     // release can be. NFType is extensible (TS 29.501 §5.3.12: the free-string
@@ -6208,13 +6267,13 @@ async fn handle_access_token_request_with_policy(
     // whatever a registrant chose to call itself. A pinned instance
     // (targetNfInstanceId alone) is still served: its `aud` names that instance.
     if !target_nf_type.is_empty() && !is_ts29510_nf_type(&target_nf_type) {
-        return token_error(
+        return Err((
             "invalid_request",
-            &format!(
+            format!(
                 "targetNfType {target_nf_type:?} is not a TS 29.510 NFType, so no access token \
                  is issued for it"
             ),
-        );
+        ));
     }
 
     let now = std::time::SystemTime::now()
@@ -6227,35 +6286,36 @@ async fn handle_access_token_request_with_policy(
     // unforgeable evidence proved — a certificate identity from a trusted TLS
     // terminator, or a CCA whose ES256 signature verified against a key this NRF
     // trusts for that issuer. Every binding or signature failure is fail-closed.
-    let authentication =
-        match authenticate_token_client(policy, request, &nf_instance_id, &req.cca, now) {
-            Ok(auth) => auth,
-            Err((code, desc)) => return token_error(code, &desc),
+    let authentication = authenticate_token_client(policy, request, nf_instance_id, &req.cca, now)?;
+    if authentication.is_authenticated() {
+        *proof = if authentication.via_transport {
+            InstanceIdProof::Certificate
+        } else {
+            InstanceIdProof::Assertion
         };
+    }
 
     // nrfd-05 + I2: enforce the client-authentication policy against what was
     // actually proven. `require_client_auth` defaults ON, so an unauthenticated
     // request is rejected unless an operator explicitly opted out.
-    if let Err((code, desc)) = enforce_client_authentication(
+    enforce_client_authentication(
         policy,
         authentication.is_authenticated(),
         authentication.via_transport,
-    ) {
-        return token_error(code, &desc);
-    }
+    )?;
 
     // Verify that the requesting NF is registered: an unknown client is an
     // invalid_client error (RFC 6749 §5.2; TS 29.510 carries it in a 400
     // AccessTokenErr rather than a bare 401). The one exception is a token for
     // this NRF's own APIs (#1667): see `unregistered_nrf_api_consumer`.
     let manager = nf_manager();
-    let consumer = match manager.get(&nf_instance_id) {
+    let consumer = match manager.get(nf_instance_id) {
         Some(consumer) => consumer,
         None => match unregistered_nrf_api_consumer(
             request,
             policy,
             &authentication,
-            &nf_type,
+            nf_type,
             &target_nf_type,
             &target_nf_instance_id,
             &req.scope,
@@ -6272,10 +6332,10 @@ async fn handle_access_token_request_with_policy(
                 consumer
             }
             Err(why) => {
-                return token_error(
+                return Err((
                     "invalid_client",
-                    &format!("NF instance {nf_instance_id} is not registered with this NRF{why}"),
-                );
+                    format!("NF instance {nf_instance_id} is not registered with this NRF{why}"),
+                ));
             }
         },
     };
@@ -6334,14 +6394,14 @@ async fn handle_access_token_request_with_policy(
                     // other. Minting a token whose audience is targetNfType on
                     // the strength of an instance of a different type would let
                     // one producer's allowedNfTypes authorize another type.
-                    return token_error(
+                    return Err((
                         "invalid_request",
-                        &format!(
+                        format!(
                             "targetNfInstanceId {target_nf_instance_id} is a {} producer, not \
                              the requested targetNfType {target_nf_type}",
                             p.nf_type
                         ),
-                    );
+                    ));
                 }
             }
             // Issue #1391: a pinned producer that is not registered authorizes
@@ -6350,13 +6410,13 @@ async fn handle_access_token_request_with_policy(
             // second route; answer it here, explicitly, so neither route depends
             // on the other.
             None => {
-                return token_error(
+                return Err((
                     "invalid_scope",
-                    &format!(
+                    format!(
                         "targetNfInstanceId {target_nf_instance_id} is not an operative NF \
                          instance registered with this NRF, so it authorizes no service"
                     ),
-                );
+                ));
             }
         }
         inst
@@ -6377,9 +6437,9 @@ async fn handle_access_token_request_with_policy(
     // token. Without this, the endpoint is an OAuth2 authorization bypass.
     let requested_scopes: Vec<String> = req.scope.split_whitespace().map(String::from).collect();
     let acceptors = token_acceptors(&registered, &target_nf_type, target_instance.as_ref());
-    let granted_scopes = match authorize_access_token_for(
+    let granted_scopes = authorize_access_token_for(
         &consumer,
-        &nf_type,
+        nf_type,
         &target_nf_type,
         &requested_scopes,
         &producers,
@@ -6387,10 +6447,7 @@ async fn handle_access_token_request_with_policy(
         &req.requester_plmns,
         &req.requester_snssais,
         authentication.is_authenticated(),
-    ) {
-        Ok(granted) => granted,
-        Err((code, desc)) => return token_error(code, &desc),
-    };
+    )?;
     let scope = granted_scopes.join(" ");
 
     // Issue a JWT access token signed with ES256 (ECDSA P-256).
@@ -6406,7 +6463,7 @@ async fn handle_access_token_request_with_policy(
     // subject no longer comes from the request at all.
     // #1633 review: with no proven identity (require_client_auth off) the
     // asserted ID stands in, in the registry's spelling like a proven one.
-    let unproven = canonical_nf_instance_id(&nf_instance_id);
+    let unproven = canonical_nf_instance_id(nf_instance_id);
     let subject = authentication.identity.as_deref().unwrap_or(&unproven);
     // nrfd-07: `iss` is the NRF NF Instance ID (TS 29.510 §6.3.5.2.4); when a
     // producer instance was pinned, `aud` is its instance-ID array and the
@@ -6457,11 +6514,11 @@ async fn handle_access_token_request_with_policy(
 
     // Cache-Control: no-store and Pragma: no-cache are mandatory on the
     // token response (TS29510_Nnrf_AccessToken.yaml response headers).
-    SbiResponse::with_status(200)
+    Ok(SbiResponse::with_status(200)
         .with_header("Cache-Control", "no-store")
         .with_header("Pragma", "no-cache")
         .with_json_body(&response)
-        .unwrap_or_else(|_| SbiResponse::with_status(200))
+        .unwrap_or_else(|_| SbiResponse::with_status(200)))
 }
 
 /// Initialize logging based on command line arguments
@@ -17882,5 +17939,154 @@ mod verification_required_tests_1926 {
         ] {
             assert!(main[at..].contains(policy), "{policy}");
         }
+    }
+}
+
+/// #2620: a refused access token request is logged, with what was proven about the
+/// client and nothing of its assertion.
+#[cfg(test)]
+mod token_refusal_log_tests_2620 {
+    use super::*;
+    use serde_json::json;
+
+    /// An AF, a key trusted for it, and an NWDAF that admits only AMFs.
+    struct Setup {
+        consumer: String,
+        producer: String,
+        key: p256::ecdsa::SigningKey,
+        policy: NrfPolicy,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let consumer = uuid::Uuid::new_v4().to_string();
+            let producer = uuid::Uuid::new_v4().to_string();
+            for profile in [
+                json!({"nfInstanceId": consumer, "nfType": "AF", "nfStatus": "REGISTERED"}),
+                json!({"nfInstanceId": producer, "nfType": "NWDAF", "nfStatus": "REGISTERED",
+                       "nfServices": [{"serviceInstanceId": "s0", "serviceName": "svc-2620",
+                                       "allowedNfTypes": ["AMF"]}]}),
+            ] {
+                nf_manager()
+                    .register(NfProfile::from_json(&profile).unwrap())
+                    .unwrap();
+            }
+            let key = nextgcore_sbi::oauth::generate_es256_key();
+            let mut policy = NrfPolicy::default();
+            policy
+                .cca_trusted_keys
+                .insert(consumer.clone(), *key.verifying_key());
+            Self {
+                consumer,
+                producer,
+                key,
+                policy,
+            }
+        }
+
+        fn assertion(&self, key: &p256::ecdsa::SigningKey) -> String {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            nextgcore_sbi::oauth::mint_cca(key, &self.consumer, "NRF", now, 60, &[])
+        }
+
+        fn request(&self, cca: &str) -> SbiRequest {
+            let mut r = SbiRequest::post("/nnrf-oauth2/v1/access-token");
+            r.http.set_content(
+                json!({
+                    "grant_type": "client_credentials",
+                    "nfInstanceId": self.consumer,
+                    "nfType": "AF",
+                    "targetNfInstanceId": self.producer,
+                    "scope": "svc-2620",
+                    "cca": cca,
+                })
+                .to_string(),
+            );
+            r
+        }
+
+        fn ask(&self, cca: &str) -> (SbiResponse, String) {
+            let (response, line) = answer_access_token_request(
+                &self.request(cca),
+                &self.policy,
+                &TokenRefusalLog::default(),
+                Instant::now(),
+            );
+            (response, line.expect("a refusal is logged"))
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            nf_manager().deregister(&self.consumer).ok();
+            nf_manager().deregister(&self.producer).ok();
+        }
+    }
+
+    #[test]
+    fn an_authenticated_client_without_a_grant_is_logged_as_verified() {
+        let s = Setup::new();
+        let cca = s.assertion(&s.key);
+        let (response, line) = s.ask(&cca);
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            line,
+            format!(
+                "Access token refused (unauthorized_client): nfInstanceId \"{}\" (verified by its \
+                 client credentials assertion); the request claims nfType \"AF\", target \"\" \
+                 instance \"{}\", scope \"svc-2620\"",
+                s.consumer, s.producer
+            )
+        );
+    }
+
+    /// Without a valid assertion the ID is somebody's claim: with no assertion, and
+    /// with one that names the consumer but is signed with another key.
+    #[test]
+    fn a_client_that_proves_nothing_is_logged_as_claimed() {
+        let s = Setup::new();
+        let foreign = s.assertion(&nextgcore_sbi::oauth::generate_es256_key());
+        for cca in ["", foreign.as_str()] {
+            let (response, line) = s.ask(cca);
+            assert_eq!(response.status, 400);
+            assert!(
+                line.starts_with(&format!(
+                    "Access token refused (invalid_client): nfInstanceId \"{}\" (claimed, not \
+                     verified)",
+                    s.consumer
+                )),
+                "{line}"
+            );
+        }
+    }
+
+    /// The endpoint itself writes the line, once for a client that retries, and no
+    /// record holds any part of the assertion.
+    #[tokio::test]
+    async fn the_endpoint_logs_a_retried_refusal_once_and_no_assertion() {
+        assert!(nextgcore_core::test_log::init());
+        let s = Setup::new();
+        let own = nextgcore_core::test_log::watch(s.consumer.clone());
+        let assertions: Vec<String> = (0..3).map(|_| s.assertion(&s.key)).collect();
+        let leaks: Vec<_> = assertions
+            .iter()
+            .flat_map(|a| a.split('.'))
+            .map(|part| nextgcore_core::test_log::watch(part[..16].to_string()))
+            .collect();
+        for cca in &assertions {
+            let response =
+                handle_access_token_request_with_policy(&s.request(cca), &s.policy).await;
+            assert_eq!(response.status, 400);
+        }
+        let lines: Vec<String> = own
+            .records()
+            .into_iter()
+            .filter(|l| l.contains("Access token refused (unauthorized_client)"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(leaks.iter().all(|w| w.records().is_empty()));
     }
 }

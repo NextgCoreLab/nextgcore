@@ -384,6 +384,37 @@ fn three_hits_in_the_first_four_confirm_at_one_report_a_second_2504() {
     }
 }
 
+/// Two SenEs that each report once a second, half a second apart, both seeing
+/// the object: the third hit can come after 1 s, and 3 of 4 is taken over all
+/// opportunities since the track's first detection. An object missed twice at
+/// the start is below that for 3 s, so its track is dropped and the next one is
+/// confirmed. (Before nextgcore#2504 the last four opportunities counted, and
+/// it was confirmed at 2.5 s.)
+#[test]
+fn two_senes_half_a_second_apart_confirm_on_three_of_four_2504() {
+    let senes = [west(), east()];
+    let p = [60.0, 0.0, 30.0];
+    for (missed, confirmed_ms) in [
+        (&[][..], 1_000),
+        (&[1], 1_500),
+        (&[2], 1_500),
+        (&[1, 2], 4_500),
+    ] {
+        let mut tr = Tracker::new(TrackerConfig::default());
+        let first = (0..12u64).find(|&k| {
+            let s = &senes[(k % 2) as usize];
+            let dets = if missed.contains(&k) {
+                vec![]
+            } else {
+                vec![det(s, p, None)]
+            };
+            let out = tr.process(&report(s, k, T0 + 500 * k, dets));
+            !out.confirmed.is_empty()
+        });
+        assert_eq!(first.map(|k| 500 * k), Some(confirmed_ms), "{missed:?}");
+    }
+}
+
 /// An object drifting slowly past due south of a SenE, where the bearing
 /// wraps from −180° to 180°: with noise, the measured and the predicted
 /// bearings fall on opposite sides of the wrap again and again, and the
@@ -915,23 +946,54 @@ fn crossing_objects_with_doppler_do_not_swap_2488() {
     }
 }
 
-/// nextgcore#2488: an old Doppler does not overrule the positions. One object
-/// hovers; the other starts from a hover 3 m away and passes it 1 m off at
-/// 2.5 m/s, with a Doppler 2 s old, so it still shows a hover when they are
-/// closest. On position alone no seed swaps, and none may with Doppler;
-/// without the bound [`TrackerConfig::doppler_d2_max`] about one in ten do.
-#[test]
-fn a_lagging_doppler_does_not_overrule_the_positions_2488() {
+/// One object hovers; the other starts from a hover 3 m away at `speed` m/s and
+/// passes it 1 m off. Its Doppler is `lag_s` old, so it can still show a hover
+/// when they are closest. In how many of `seeds` they swap.
+fn swaps_in_passing(speed: f64, lag_s: f64, seeds: std::ops::Range<u64>) -> usize {
     let hover = |_t: f64| ([60.0, 0.0, 30.0], [0.0; 3]);
     let mover = |t: f64| {
-        let v = if t > 22.0 { 2.5 } else { 0.0 };
-        let e = 57.0 + 2.5 * (t - 20.0).max(0.0);
+        let v = if t > 20.0 + lag_s { speed } else { 0.0 };
+        let e = 57.0 + speed * (t - 20.0).max(0.0);
         ([e, -1.0, 30.0], [v, 0.0, 0.0])
     };
-    let swaps = (5000..5200)
-        .filter(|&seed| !keep_their_ids(seed, 100, (20.0, 30.0), [&hover, &mover]))
-        .count();
-    assert_eq!(swaps, 0);
+    seeds
+        .filter(|&seed| !keep_their_ids(seed, 100, (20.0, 26.0), [&hover, &mover]))
+        .count()
+}
+
+/// The rows of the two tests below: the speed (m/s), the Doppler's age (s) and
+/// the swaps allowed in 100 passes.
+const PASSING: [(f64, f64, f64); 4] = [
+    (2.5, 2.0, 2.0),
+    (5.0, 2.0, 2.0),
+    (2.5, 0.0, 0.0),
+    (5.0, 0.0, 0.0),
+];
+
+/// An old Doppler does not overrule the positions (nextgcore#2488), nor does
+/// the manoeuvre step (nextgcore#2614) mix up a drone that passes another. With
+/// a current Doppler none swap.
+#[test]
+fn a_passing_drone_keeps_its_object_id_2488_2614() {
+    for (speed, lag_s, percent) in PASSING {
+        let swaps = swaps_in_passing(speed, lag_s, 5_000..5_400);
+        assert!(
+            swaps as f64 <= 4.0 * percent,
+            "{speed} m/s, Doppler {lag_s} s old: {swaps} of 400"
+        );
+    }
+}
+
+/// The evidence for [`PASSING`]'s limits. Chosen on seeds 1 000 000 and up,
+/// checked here on others.
+#[test]
+#[ignore = "calibration: 80 000 passes; run with --release"]
+fn calibration_passing() {
+    for (speed, lag_s, percent) in PASSING {
+        let swaps = swaps_in_passing(speed, lag_s, 2_000_000..2_020_000);
+        eprintln!("{speed} m/s, Doppler {lag_s} s old: {swaps} of 20000 swap");
+        assert!(swaps as f64 <= 200.0 * percent, "{speed} {lag_s}: {swaps}");
+    }
 }
 
 /// nextgcore#2488: Doppler chooses between pairs and does nothing else. For a
@@ -1286,6 +1348,7 @@ fn stats_add_field_by_field() {
         tracks_started: 7,
         tracks_confirmed: 8,
         tracks_deleted: 9,
+        manoeuvres: 10,
     };
     let mut sum = a;
     sum += a;
@@ -1301,6 +1364,110 @@ fn stats_add_field_by_field() {
             tracks_started: 14,
             tracks_confirmed: 16,
             tracks_deleted: 18,
+            manoeuvres: 20,
         }
     );
+}
+
+/// The bits of every object's state and covariance at `t_ms`.
+fn object_bits(tr: &Tracker, t_ms: u64) -> Vec<u64> {
+    tr.objects(t_ms)
+        .iter()
+        .flat_map(|o| {
+            let state = o.position_enu_m.into_iter().chain(o.velocity_enu_mps);
+            std::iter::once(o.object_id).chain(
+                state
+                    .chain(o.cov.into_iter().flatten())
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// A track is the same to the bit with and without the manoeuvre step until the
+/// step is first taken (nextgcore#2614): never on a steady flight, and only
+/// after it has sped up on one that does.
+#[test]
+fn a_track_that_does_not_manoeuvre_is_bit_identical_2614() {
+    let (w, e) = (west(), east());
+    for accelerates in [false, true] {
+        let mut on = Tracker::new(TrackerConfig::default());
+        let mut off = Tracker::new(TrackerConfig {
+            manoeuvre_d2: f64::INFINITY,
+            ..Default::default()
+        });
+        let mut rng = Rng(2614);
+        let mut stepped_at = None;
+        for k in 0..300u64 {
+            let t_ms = T0 + k * 100;
+            let t = k as f64 / 10.0;
+            let fast = if accelerates {
+                2.0 * (t - 20.0).max(0.0).powi(2)
+            } else {
+                0.0
+            };
+            let truth = [30.0 + t + fast.min(40.0), 5.0, 30.0];
+            let s = if k % 2 == 0 { &w } else { &e };
+            let r = report(s, k, t_ms, vec![det(s, truth, Some(&mut rng))]);
+            on.process(&r);
+            off.process(&r);
+            if on.stats().manoeuvres == 0 {
+                assert_eq!(object_bits(&on, t_ms), object_bits(&off, t_ms), "{t} s");
+            } else if stepped_at.is_none() {
+                stepped_at = Some(t);
+            }
+        }
+        assert!(!on.objects(T0 + 29_900).is_empty());
+        assert_eq!(off.stats().manoeuvres, 0);
+        match stepped_at {
+            Some(t) => assert!(accelerates && (20.0..22.0).contains(&t), "{t} s"),
+            None => assert!(!accelerates, "no step"),
+        }
+    }
+}
+
+/// A bird that crosses a hovering drone, through it or up to 4 m beside it,
+/// does not take its Object Id (nextgcore#2614: the step widens the drone's
+/// velocity only if the drone's own detections move).
+#[test]
+fn a_crossing_bird_does_not_take_the_drones_object_id_2614() {
+    let (w, e) = (west(), east());
+    let drone = [60.0, 0.0, 30.0];
+    let mut swapped = 0;
+    for speed in [3.0, 8.0, 15.0] {
+        for beside in [0.0, 1.0, 2.0, 4.0] {
+            for seed in 0..40 {
+                let mut rng = Rng(9_000 + seed);
+                let mut tr = Tracker::new(TrackerConfig::default());
+                let mut ids = [None; 2];
+                let mut birds = 0;
+                for k in 0..700u64 {
+                    let s = if k % 2 == 0 { &w } else { &e };
+                    let t = k as f64 / 20.0;
+                    let bird = [60.0 + beside, (t - 20.0) * speed, 30.0];
+                    let mut dets = vec![det(s, drone, Some(&mut rng))];
+                    if bird[1].abs() < 40.0 {
+                        dets.push(det(s, bird, Some(&mut rng)));
+                    }
+                    if rng.uniform() < 0.5 {
+                        dets.reverse();
+                    }
+                    tr.process(&report(s, k, T0 + k * 50, dets));
+                    let objects = tr.objects(T0 + k * 50);
+                    birds = birds.max(objects.len());
+                    let nearest = objects.iter().min_by(|a, b| {
+                        dist(&a.position_enu_m, &drone).total_cmp(&dist(&b.position_enu_m, &drone))
+                    });
+                    ids[usize::from(t >= 5.0)] = nearest.map(|o| o.object_id);
+                }
+                assert_eq!(birds, 2, "the bird was not tracked");
+                assert!(ids[0].is_some());
+                swapped += u32::from(ids[0] != ids[1]);
+            }
+        }
+    }
+    // 2 of 4 800 with the step off and on, both with the slowest bird flying
+    // through the drone.
+    assert!(swapped <= 1, "{swapped} of 480");
 }

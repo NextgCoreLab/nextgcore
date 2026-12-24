@@ -506,12 +506,30 @@ fn one_of_one_mode() -> ReplayConfig {
     cfg
 }
 
-/// The story's honest coverage: 0.95 less a point, and up to three above it.
-/// With positions to the millimetre and a velocity that does not lag, the
-/// story covers 0.970 to 0.971. `q_accel` stays: a smaller one would bring that
-/// nearer 0.95 but lower the coverage of a flight that turns
-/// ([`calibration_d442s`]), where it is short of 0.95 already.
-const HONEST_COV95: std::ops::RangeInclusive<f64> = 0.94..=0.98;
+/// The story's honest coverage: at least 0.95 less a point, and below what
+/// sensors that state their σ 1.5 times too large give (nextgcore#2614).
+/// Measured at one report a second and at 100 ms: honest 0.981 and 0.984,
+/// [`underconfident_mode`] 0.996 and 0.993. The margin at 100 ms is thin: less
+/// than a point between the two. `q_accel` stays: a smaller one
+/// would bring the honest story nearer 0.95 but lower the coverage of a flight
+/// that turns ([`calibration_d442s`]), where it is short of 0.95 already.
+const HONEST_COV95: std::ops::RangeInclusive<f64> = 0.94..=0.988;
+
+/// The story with both SenEs' σ stated 1.5 times too large: the control for
+/// [`HONEST_COV95`]'s upper bound.
+fn underconfident_mode() -> ReplayConfig {
+    let mut cfg = ReplayConfig::story();
+    for s in &mut cfg.senes {
+        s.mode = Mode::Underconfident;
+    }
+    cfg
+}
+
+/// The underconfident arm covers more than an honest one may.
+fn assert_underconfident(t: &Tally) {
+    assert_eq!(t.one_of_one, t.replays, "{}", t.summary());
+    assert!(t.cov95() > *HONEST_COV95.end(), "{}", t.summary());
+}
 
 /// The CI smoke (plan §6 row C4): 1000 honest replays of the story. Every one
 /// has exactly one truth-associated Object Id, the drone is reported at every
@@ -551,6 +569,10 @@ fn control_replays_still_track() {
     eprintln!("overconfident smoke: {}", over.summary());
     assert_eq!(over.one_of_one, over.replays, "{}", over.summary());
     assert!(over.phase_rate(2, 1) < 0.8, "{}", over.summary());
+
+    let under = tally(&underconfident_mode(), 3200..3400);
+    eprintln!("underconfident smoke: {}", under.summary());
+    assert_underconfident(&under);
 }
 
 /// `one-of-one` (plan §8 arm) confirms every false alarm and ghost, so it
@@ -610,6 +632,9 @@ fn calibration() {
         eprintln!("calibration {mode:?}: {}", t.summary());
         assert!(t.one_of_one >= 9_990, "{mode:?}: {}", t.summary());
     }
+    let under = tally(&underconfident_mode(), 400_000..410_000);
+    eprintln!("calibration Underconfident: {}", under.summary());
+    assert_underconfident(&under);
     assert!(honest.one_of_one >= 9_997, "{}", honest.summary());
     // The `one-of-one` arm's signature is a ghost count above the honest
     // bound: how often a replay shows it.
@@ -698,6 +723,7 @@ fn live_period_smoke() {
     let biased = tally(&live(with_mode(Mode::Biased)), 5100..5150);
     let over = tally(&live(with_mode(Mode::Overconfident)), 5150..5200);
     let loose = tally(&live(one_of_one_mode()), 5000..5050);
+    assert_underconfident(&tally(&live(underconfident_mode()), 5200..5300));
     eprintln!(
         "live biased smoke: {}\nlive overconfident smoke: {}\nlive one-of-one smoke: {}",
         biased.summary(),
@@ -713,7 +739,7 @@ fn live_period_smoke() {
 /// nextgcore-senfd --release --bin nextgcore-senfd
 /// tracker::replay::tests::calibration_live -- --ignored --nocapture`.
 #[test]
-#[ignore = "13 000 replays at 100 ms: run by hand, in release"]
+#[ignore = "14 000 replays at 100 ms: run by hand, in release"]
 fn calibration_live() {
     let honest = tally(&ReplayConfig::story_live(), 0..10_000);
     eprintln!("calibration live honest: {}", honest.summary());
@@ -723,6 +749,9 @@ fn calibration_live() {
     eprintln!("calibration live Overconfident: {}", over.summary());
     let loose = tally(&live(one_of_one_mode()), 300_000..301_000);
     eprintln!("calibration live one-of-one: {}", loose.summary());
+    let under = tally(&live(underconfident_mode()), 400_000..401_000);
+    eprintln!("calibration live Underconfident: {}", under.summary());
+    assert_underconfident(&under);
     // The 1 s calibration's bars.
     assert!(honest.one_of_one >= 9_997, "{}", honest.summary());
     assert!(
@@ -1090,5 +1119,128 @@ fn calibration_one_object_id() {
         let one = one_object_id(&cfg, 0..10_000);
         eprintln!("{name}: one Object Id in {one} of 10000");
         assert!(one >= 9_990, "{name}: {one} of 10000");
+    }
+}
+
+/// From 10 m east, 70 m further east after a 30 s hover, reaching `V` dm/s at
+/// `A` dm/s² (0: at once).
+fn dash<const V: u64, const A: u64>(t_ms: u64) -> V3 {
+    let t = (t_ms as f64 / 1000.0 - 30.0).max(0.0);
+    let (v, a) = (V as f64 / 10.0, A as f64 / 10.0);
+    let ramp_s = if A == 0 { 0.0 } else { v / a };
+    let x = if t < ramp_s {
+        a * t * t / 2.0
+    } else {
+        v * (t - ramp_s / 2.0)
+    };
+    [10.0 + x.min(70.0), 0.0, 30.0]
+}
+
+/// A flight of [`dash`] at the live report period; `manoeuvre_d2` infinite turns the manoeuvre step off.
+fn dash_cfg(truth: fn(u64) -> V3, manoeuvre_d2: f64) -> ReplayConfig {
+    let mut cfg = ReplayConfig::story_run(60_000);
+    cfg.truth = truth;
+    cfg.tracker.manoeuvre_d2 = manoeuvre_d2;
+    for s in &mut cfg.senes {
+        let from = if s.sene.id == "gnb-east" { 33_000 } else { 0 };
+        s.active_ms = (from, u64::MAX);
+    }
+    cfg
+}
+
+/// The story in heavy clutter, a ghost every other report and one false alarm
+/// in each, with every detection confirming a track: the step acts on confirmed
+/// tracks only, and the default rule confirms only about one ghost a replay here.
+fn cluttered(manoeuvre_d2: f64) -> ReplayConfig {
+    let mut cfg = live(one_of_one_mode());
+    cfg.model.ghost_rate = 0.5;
+    cfg.model.fa_rate = 1.0;
+    cfg.tracker.manoeuvre_d2 = manoeuvre_d2;
+    cfg
+}
+
+/// A drone that accelerates to 10 m/s after a hover keeps its Object Id
+/// (nextgcore#2614). Without the manoeuvre step it loses it nearly every time.
+#[test]
+fn an_accelerating_drone_keeps_its_object_id_2614() {
+    for (name, truth) in [
+        ("5 m/s at 4 m/s2", dash::<50, 40> as fn(u64) -> V3),
+        ("10 m/s at 2 m/s2", dash::<100, 20>),
+        ("10 m/s at 4 m/s2", dash::<100, 40>),
+    ] {
+        let limit = TrackerConfig::default().manoeuvre_d2;
+        let one = one_object_id(&dash_cfg(truth, limit), 0..100);
+        assert!(one >= 99, "{name}: {one} of 100");
+    }
+    let one = one_object_id(&dash_cfg(dash::<100, 20>, f64::INFINITY), 0..100);
+    assert!(one <= 5, "without the step: {one} of 100");
+}
+
+/// The manoeuvre step neither splits the drone in heavy clutter nor makes more
+/// ghosts of it (nextgcore#2614).
+#[test]
+fn the_manoeuvre_step_is_harmless_in_clutter_2614() {
+    let on = tally(&cluttered(TrackerConfig::default().manoeuvre_d2), 0..10);
+    let off = tally(&cluttered(f64::INFINITY), 0..10);
+    assert_eq!(on.one_of_one, on.replays, "{}", on.summary());
+    assert!(on.ghosts > 5_000, "not cluttered: {}", on.summary());
+    assert!(
+        on.ghosts * 100 <= off.ghosts * 102,
+        "{} against {} without",
+        on.ghosts,
+        off.ghosts
+    );
+}
+
+/// The evidence for the manoeuvre step, off and on: on seeds its constants were
+/// not chosen on, replays of 10 000 in which the drone keeps one Object Id, the
+/// largest horizontal error and the coverage in flight.
+#[test]
+#[ignore = "calibration: 200 000 replays; run with --release"]
+fn calibration_manoeuvre() {
+    const SEEDS: std::ops::Range<u64> = 2_000_000..2_010_000;
+    let row = |name: &str, cfg: &ReplayConfig, from: u64, to: u64| {
+        let one = one_object_id(cfg, SEEDS);
+        let (mut n, mut inside, mut max, mut steps) = (0u32, 0u32, 0.0f64, 0u64);
+        for seed in SEEDS {
+            let r = run(cfg, seed);
+            steps += r.tracker.manoeuvres;
+            for e in &r.sp {
+                if (from..to).contains(&(e.t_ms - T0)) {
+                    if let Some(m) = scored(&r, e) {
+                        n += 1;
+                        inside += u32::from(m.inside_95);
+                        max = max.max(m.horizontal_err_m);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{name}: one Object Id {one} | max error {max:.2} m | cov95 {:.3} | steps {steps}",
+            f64::from(inside) / f64::from(n.max(1))
+        );
+        one
+    };
+    for limit in [f64::INFINITY, TrackerConfig::default().manoeuvre_d2] {
+        eprintln!("limit {limit}");
+        let [(_, p1), (_, p2), ..] = flights(MOTION);
+        for (name, mut cfg, to) in [("p1", p1, 73_000), ("p2", p2, 82_500)] {
+            cfg.tracker.manoeuvre_d2 = limit;
+            let one = row(name, &cfg, 60_000, to);
+            assert!(one >= 9_990, "{name}: {one}");
+        }
+        for (name, truth, floor) in [
+            ("2.5 m/s at once", dash::<25, 0> as fn(u64) -> V3, 9_990),
+            ("5 m/s at 2 m/s2", dash::<50, 20>, 9_990),
+            ("5 m/s at 4 m/s2", dash::<50, 40>, 9_990),
+            ("5 m/s at once", dash::<50, 0>, 0),
+            ("10 m/s at 2 m/s2", dash::<100, 20>, 9_950),
+            ("10 m/s at 4 m/s2", dash::<100, 40>, 9_950),
+            ("10 m/s at once", dash::<100, 0>, 0),
+            ("15 m/s at 4 m/s2", dash::<150, 40>, 0),
+        ] {
+            let one = row(name, &dash_cfg(truth, limit), 30_000, 45_000);
+            assert!(limit.is_infinite() || one >= floor, "{name}: {one}");
+        }
     }
 }

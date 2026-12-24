@@ -80,6 +80,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   defaults. A GMLC that sent them must use the TS 29.518 names.
 
 ### Added
+- **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
+  the NF instance ID with whether it was verified or only claimed, and the NF type, target and scope
+  the request claims. Values are escaped and bounded, a value that looks like a token is withheld,
+  and a client that retries is logged once a minute. The answer to the client is unchanged, and
+  `nrf_access_tokens_total{result="denied"}` still counts every refusal.
 - **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438 → PR #2478, part C3a
   of NextgCoreLab/nextgsim#469). A new NF, `nextgcore-senfd`, off by default: no compose or Helm
   profile runs it and no image is published yet. It registers with the NRF as nfType `SENF`
@@ -207,6 +212,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   old counts came to 0.2 s and 0.3 s: there a new object is now reported later (0.7 s) and a gone one
   longer (3 s); in return most ghosts get no Object Id and a short gap does not cost an object its
   own.
+- **senfd: a drone that accelerates keeps its Object Id** (#2614). A drone that went from a hover to
+  10 m/s left its track's gate, and got a new Object Id nearly every time. When the recent position
+  errors of a confirmed track all point one way, the tracker now takes it to manoeuvre and makes its
+  velocity uncertain again (2 m/s, 1σ). A track that does not manoeuvre is unchanged.
+  `senf_tracker_manoeuvres_total` counts these.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on

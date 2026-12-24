@@ -448,7 +448,7 @@ impl Tracking {
              # TYPE senf_tracker_tracks gauge\n\
              senf_tracker_tracks {held}"
         );
-        let counters: [(&str, &str, u64); 10] = [
+        let counters: [(&str, &str, u64); 11] = [
             (
                 "senf_sen2_late_dropped_total",
                 "Accepted SEN2 reports that arrived after their reorder slot was released, dropped.",
@@ -498,6 +498,11 @@ impl Tracking {
                 "senf_tracker_tracks_deleted_total",
                 "Tracks deleted (missed or coasted too long).",
                 t.tracks_deleted,
+            ),
+            (
+                "senf_tracker_manoeuvres_total",
+                "Times a confirmed track was taken to manoeuvre and its velocity made uncertain.",
+                t.manoeuvres,
             ),
         ];
         for (name, help, v) in counters {
@@ -677,6 +682,37 @@ pub(crate) mod tests {
             },
             cfg
         );
+    }
+
+    /// The metrics count the manoeuvres the tracker saw: none for a hovering
+    /// drone, at least one for a drone that takes off to 5 m/s.
+    #[test]
+    fn the_metrics_count_manoeuvres_2614() {
+        let now = Arc::new(AtomicI64::new(0));
+        // 50 m from the SenE, as in the demos: at 500 m noise hides the take-off.
+        let hover = |_t: f64| [30.0, 40.0, 20.0];
+        // Still until 6 s before the last report, then 4 m/s2 up to 5 m/s.
+        let take_off = |t: f64| {
+            let t = (t - T0 as f64 / 1000.0 + 6.0).max(0.0);
+            let x = if t < 1.25 {
+                2.0 * t * t
+            } else {
+                5.0 * (t - 0.625)
+            };
+            [30.0 + x, 40.0, 20.0]
+        };
+        let count = |path: &dyn Fn(f64) -> [f64; 3]| -> u64 {
+            let (t, _) = run(TrackingMode::Honest, &now, T0, &[sene()], 40, &[path]);
+            let mut m = String::new();
+            t.render_metrics(&mut m);
+            m.lines()
+                .find_map(|l| l.strip_prefix("senf_tracker_manoeuvres_total "))
+                .expect("the counter")
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(count(&hover), 0);
+        assert!(count(&take_off) >= 1);
     }
 
     /// The seam nextgsim#451's HINT reads: each processed report, in order,
