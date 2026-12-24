@@ -13,6 +13,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
+  instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
+  client that only names an instance no longer gets what a producer grants to that instance, and an
+  entry with `allowedOperationsPerNfInstanceOverrides` does not fall back to the NF type's rule:
+  both are refused `unauthorized_client`. `allowedNfTypes` and `allowedOperationsPerNfType` decide
+  as before. With client authentication on, the default, nothing changes.
 - **smfd refuses to start with an instance ID that is not a UUID** (#2331 → PR #2386, #2412). An
   smfd whose `NEXTGCORE_SMF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID` is set to anything but a UUID
   version 4 (TS 29.571 §5.3.2 `NfInstanceId`), such as `smf-1`, now exits at startup, naming the

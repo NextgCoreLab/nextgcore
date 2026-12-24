@@ -8,7 +8,9 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nextgcore_nrfd::nnrf_handler::{canonical_nf_instance_id, same_nf_instance_id};
+use nextgcore_nrfd::nnrf_handler::{
+    canonical_nf_instance_id, same_nf_instance_id, ConsumerInstance,
+};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
     nrf_context_init, nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async,
@@ -4442,6 +4444,7 @@ fn authorize_access_token(
         producers,
         requester_plmns,
         requester_snssais,
+        true,
     )
 }
 
@@ -4479,6 +4482,7 @@ fn authorize_access_token_for(
     acceptors: &[NfProfile],
     requester_plmns: &[serde_json::Value],
     requester_snssais: &[serde_json::Value],
+    instance_proven: bool,
 ) -> Result<Vec<String>, (&'static str, String)> {
     // (1) The asserted nfType must match the registered consumer profile.
     if !req_nf_type.eq_ignore_ascii_case(&consumer.nf_type) {
@@ -4505,6 +4509,13 @@ fn authorize_access_token_for(
         ));
     }
 
+    // nextgsim#485: a grant to one instance needs proof of that instance.
+    let instance = if instance_proven {
+        ConsumerInstance::Proven(&consumer.nf_instance_id)
+    } else {
+        ConsumerInstance::Claimed(&consumer.nf_instance_id)
+    };
+
     // (nrfd-04) Restrict to producers serving the requester's PLMN/slice set.
     let eligible: Vec<&NfProfile> = producers
         .iter()
@@ -4520,7 +4531,7 @@ fn authorize_access_token_for(
         // consumers the producer's allowedOperationsPerNf* name.
         let decisions: Vec<(bool, bool)> = eligible
             .iter()
-            .map(|p| p.authorizes_scope(&consumer.nf_type, &consumer.nf_instance_id, service))
+            .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
             .collect();
         let offered = decisions.iter().any(|(o, _)| *o);
         let permitted = if service.contains(':') {
@@ -4536,9 +4547,7 @@ fn authorize_access_token_for(
             decisions.iter().any(|(_, perm)| *perm)
                 && acceptors
                     .iter()
-                    .map(|p| {
-                        p.authorizes_scope(&consumer.nf_type, &consumer.nf_instance_id, service)
-                    })
+                    .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
                     .filter(|(o, _)| *o)
                     .all(|(_, perm)| perm)
         } else {
@@ -6377,6 +6386,7 @@ async fn handle_access_token_request_with_policy(
         &acceptors,
         &req.requester_plmns,
         &req.requester_snssais,
+        authentication.is_authenticated(),
     ) {
         Ok(granted) => granted,
         Err((code, desc)) => return token_error(code, &desc),
@@ -7462,6 +7472,7 @@ mod tests {
             &token_acceptors(&all, "UDR", None),
             &[],
             &slice,
+            true,
         )
         .expect("the service scope is granted");
         assert_eq!(
@@ -7510,6 +7521,7 @@ mod tests {
             &acceptors,
             &[],
             &[],
+            true,
         )
         .unwrap();
         assert_eq!(granted, vec!["nudr-dr".to_string()]);
@@ -7524,6 +7536,7 @@ mod tests {
             &pinned,
             &[],
             &[],
+            true,
         )
         .unwrap();
         assert_eq!(granted, requested);
@@ -7619,6 +7632,201 @@ mod tests {
             !grant(udr(true, modify), AUTH_SUBS_READ),
             "overridden: the type map no longer grants this instance"
         );
+    }
+
+    /// nextgsim#485: who may have the token when the consumer's instance ID is only
+    /// claimed (`require_client_auth: false`), over every combination of
+    /// `allowedNfTypes`, the type map, the instance map and the override. The
+    /// instance map never grants, and an overriding entry never falls back to the
+    /// type map.
+    #[test]
+    fn a_claimed_instance_id_gets_nothing_from_the_instance_map_485() {
+        let consumer = auth_consumer("AF");
+        let id = consumer.nf_instance_id.clone();
+        // allowedNfTypes, type map lists AF, instance map lists the ID (None: no
+        // map), overrides -> granted to a proven ID, to a claimed one.
+        let (af, other) = (Some("AF"), Some("PCF"));
+        let cases = [
+            // No map: allowedNfTypes alone decides, proven or not.
+            (None, None, None, false, true, true),
+            (af, None, None, false, true, true),
+            (other, None, None, false, false, false),
+            // The type map alone: the same for both.
+            (af, Some(true), None, false, true, true),
+            (af, Some(false), None, false, false, false),
+            (other, Some(true), None, false, false, false),
+            // The instance map alone.
+            (None, None, Some(true), false, true, false),
+            (af, None, Some(true), false, true, false),
+            (af, None, Some(false), false, false, false),
+            (other, None, Some(true), false, false, false),
+            (af, None, Some(true), true, true, false),
+            // Both maps, either grants.
+            (af, Some(false), Some(true), false, true, false),
+            (af, Some(true), Some(true), false, true, true),
+            (af, Some(true), Some(false), false, true, true),
+            (other, Some(true), Some(true), false, false, false),
+            // Both maps, the instance's entry overrides.
+            (af, Some(false), Some(true), true, true, false),
+            (af, Some(true), Some(true), true, true, false),
+            (af, Some(true), Some(false), true, false, false),
+        ];
+        for (n, (types, by_type, by_instance, overrides, proven, claimed)) in
+            cases.into_iter().enumerate()
+        {
+            let ops = |listed: bool| if listed { vec!["svc"] } else { vec![] };
+            let mut service = serde_json::json!({"serviceInstanceId": "s0", "serviceName": "svc"});
+            if let Some(t) = types {
+                service["allowedNfTypes"] = serde_json::json!([t]);
+            }
+            if let Some(listed) = by_type {
+                service["allowedOperationsPerNfType"] =
+                    serde_json::json!({"PCF": ["svc"], "AF": ops(listed)});
+            }
+            if let Some(listed) = by_instance {
+                service["allowedOperationsPerNfInstance"] =
+                    serde_json::json!({id.clone(): ops(listed)});
+                service["allowedOperationsPerNfInstanceOverrides"] = serde_json::json!(overrides);
+            }
+            let producer = [auth_producer("NWDAF", serde_json::json!([service]), None)];
+            for (is_proven, expected) in [(true, proven), (false, claimed)] {
+                let answer = authorize_access_token_for(
+                    &consumer,
+                    "AF",
+                    "NWDAF",
+                    &["svc".to_string()],
+                    &producer,
+                    &producer,
+                    &[],
+                    &[],
+                    is_proven,
+                );
+                match answer {
+                    Ok(_) => assert!(expected, "case {n}, proven {is_proven}: granted"),
+                    Err((code, _)) => {
+                        assert!(!expected, "case {n}, proven {is_proven}: refused");
+                        assert_eq!(code, "unauthorized_client", "case {n}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// nextgsim#485, at the endpoint. The producer grants instance A and no type.
+    /// A gets its token by proving its ID. B cannot get it by naming A: signing
+    /// with its own key, or presenting its own certificate, is refused; and with
+    /// `require_client_auth` off, where naming A is enough to be served, the
+    /// instance grant is refused.
+    #[tokio::test]
+    async fn an_instance_grant_needs_the_instance_s_own_proof_485() {
+        let a = uuid::Uuid::new_v4().to_string();
+        let b = uuid::Uuid::new_v4().to_string();
+        let producer = uuid::Uuid::new_v4().to_string();
+        let af = |id: &str| serde_json::json!({"nfInstanceId": id, "nfType": "AF", "nfStatus": "REGISTERED"});
+        let nwdaf = serde_json::json!({
+            "nfInstanceId": producer, "nfType": "NWDAF", "nfStatus": "REGISTERED",
+            "nfServices": [{
+                "serviceInstanceId": "s0", "serviceName": "svc-485", "allowedNfTypes": ["AF"],
+                "allowedOperationsPerNfType": {"PCF": ["svc-485"]},
+                "allowedOperationsPerNfInstance": {a.clone(): ["svc-485"]},
+            }]
+        });
+        for profile in [af(&a), af(&b), nwdaf] {
+            nf_manager()
+                .register(NfProfile::from_json(&profile).unwrap())
+                .unwrap();
+        }
+        let (key_a, key_b) = (
+            nextgcore_sbi::oauth::generate_es256_key(),
+            nextgcore_sbi::oauth::generate_es256_key(),
+        );
+        let mut policy = NrfPolicy::default();
+        policy
+            .cca_trusted_keys
+            .insert(a.clone(), *key_a.verifying_key());
+        policy
+            .cca_trusted_keys
+            .insert(b.clone(), *key_b.verifying_key());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cca = |key, id: &str| nextgcore_sbi::oauth::mint_cca(key, id, "NRF", now, 60, &[]);
+        let ask = |id: &str, cca: Option<String>, cert: Option<&str>| {
+            let mut body = serde_json::json!({
+                "grant_type": "client_credentials", "nfInstanceId": id, "nfType": "AF",
+                "targetNfInstanceId": producer, "scope": "svc-485",
+            });
+            if let Some(cca) = cca {
+                body["cca"] = serde_json::json!(cca);
+            }
+            let mut r = SbiRequest::post("/nnrf-oauth2/v1/access-token");
+            r.http.set_content(body.to_string());
+            r.peer_cert_nf_instance_id = cert.map(str::to_string);
+            r
+        };
+        let opted_out = NrfPolicy {
+            require_client_auth: false,
+            ..policy.clone()
+        };
+        for (what, policy, request, expected) in [
+            ("A", &policy, ask(&a, Some(cca(&key_a, &a)), None), None),
+            ("A, certificate", &policy, ask(&a, None, Some(&a)), None),
+            (
+                "B as itself",
+                &policy,
+                ask(&b, Some(cca(&key_b, &b)), None),
+                Some("unauthorized_client"),
+            ),
+            (
+                "B claims A, own key",
+                &policy,
+                ask(&a, Some(cca(&key_b, &a)), None),
+                Some("invalid_client"),
+            ),
+            (
+                "B claims A, own assertion",
+                &policy,
+                ask(&a, Some(cca(&key_b, &b)), None),
+                Some("invalid_client"),
+            ),
+            (
+                "B claims A, own certificate",
+                &policy,
+                ask(&a, None, Some(&b)),
+                Some("invalid_client"),
+            ),
+            (
+                "B claims A, no proof asked",
+                &opted_out,
+                ask(&a, None, None),
+                Some("unauthorized_client"),
+            ),
+            (
+                "A proves itself, no proof asked",
+                &opted_out,
+                ask(&a, Some(cca(&key_a, &a)), None),
+                None,
+            ),
+        ] {
+            let response = handle_access_token_request_with_policy(&request, policy).await;
+            let body: serde_json::Value =
+                serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                body["error"].as_str(),
+                expected,
+                "{what}: {}",
+                response.status
+            );
+            assert_eq!(
+                response.status,
+                if expected.is_none() { 200 } else { 400 },
+                "{what}"
+            );
+        }
+        for id in [&a, &b, &producer] {
+            nf_manager().deregister(id).ok();
+        }
     }
 
     #[test]
