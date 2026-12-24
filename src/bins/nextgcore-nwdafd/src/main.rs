@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "demo-d446c-agent-oauth")]
+mod agent_oauth; // nextgsim#485: deny by default for AFs
 #[cfg(feature = "amf-mobility")]
 pub mod amf_mobility; // nextgsim#466: UE_MOBILITY from AMF LOCATION_REPORT events
 pub mod analytics;
@@ -533,6 +535,18 @@ async fn main() -> Result<()> {
     let allowed_nf_types =
         allowed_nf_types_from_config(&args.config).map_err(|e| anyhow::anyhow!("{e}"))?;
     log::info!("NFProfile allowedNfTypes: {allowed_nf_types:?}");
+    // nextgsim#485: which AF instances the NRF may give a token for this NWDAF. A
+    // bad nwdaf.demo_d446c, or no OAuth2 enforced, fails start-up.
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    agent_oauth::install(
+        agent_oauth::resolve(
+            nextgcore_demo::active_mode(agent_oauth::DEMO_KEY),
+            &config_root,
+            oauth2_required(&args.config),
+            &allowed_nf_types,
+        )
+        .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?,
+    );
 
     // Issue #66/#192: restore durable state AFTER the context knows its capacity
     // cap and BEFORE the SBI server can accept a subscription, so a restored
@@ -857,7 +871,8 @@ async fn main() -> Result<()> {
     #[cfg(any(
         feature = "amf-mobility",
         feature = "demo-d441e-model-retrain",
-        feature = "hfl"
+        feature = "hfl",
+        feature = "demo-d446c-agent-oauth"
     ))]
     let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
         "NWDAF",
@@ -1221,6 +1236,9 @@ fn build_nf_profile(
     for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
         log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
     }
+    // nextgsim#485: after the narrowing, so the maps follow the final lists.
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    agent_oauth::advertise(&mut profile);
     profile
 }
 
@@ -1495,6 +1513,8 @@ fn demo_registry() -> nextgcore_demo::DemoRegistry {
     specs.push(model_retrain::DEMO_SPEC);
     #[cfg(feature = "hfl")]
     specs.push(fl::DEMO_SPEC);
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    specs.push(agent_oauth::DEMO_SPEC);
     nextgcore_demo::DemoRegistry::new(&specs)
 }
 
@@ -1503,7 +1523,8 @@ fn demo_registry() -> nextgcore_demo::DemoRegistry {
 #[cfg(any(
     feature = "amf-mobility",
     feature = "demo-d441e-model-retrain",
-    feature = "hfl"
+    feature = "hfl",
+    feature = "demo-d446c-agent-oauth"
 ))]
 fn render_prometheus() -> String {
     #[allow(unused_mut)]

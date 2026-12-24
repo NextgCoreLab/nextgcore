@@ -629,3 +629,46 @@ fn d445e_off_shapes_run_nothing() {
         assert_eq!(log.contains("[demo:"), on, "{log}");
     }
 }
+
+// ── nextgsim#485: demo d446c-agent-oauth ───────────────────────────────────
+
+/// Start-up fails, with no fallback, on an unknown mode, without OAuth2 enforced
+/// (in both modes), and in `granted` without an instance to grant.
+#[cfg(feature = "demo-d446c-agent-oauth")]
+#[test]
+fn d446c_a_bad_config_fails_startup() {
+    let demo = |mode: &str| {
+        config(
+            "d446c",
+            &format!(
+                "demo:\n  enabled: true\n  d446c-agent-oauth:\n    enabled: true\n    mode: {mode}\n"
+            ),
+        )
+    };
+    let oauth2 = |c: String| c.replace("  sbi:\n", "  sbi:\n    oauth2:\n      require: true\n");
+    for (cfg, error) in [
+        (
+            demo("bogus"),
+            r#"UnknownMode { demo: "d446c-agent-oauth", mode: "bogus""#,
+        ),
+        (demo("granted"), "RequiresOauth2"),
+        (demo("deny-default"), "RequiresOauth2"),
+        (oauth2(demo("granted")), "NoGrantedInstance"),
+    ] {
+        let (ok, err) = run_to_exit(&cfg);
+        assert!(!ok, "start-up must fail: {error}");
+        assert!(err.contains(error), "{error}: {err}");
+    }
+}
+
+#[cfg(not(feature = "demo-d446c-agent-oauth"))]
+#[test]
+fn the_d446c_key_fails_startup_in_a_build_without_its_feature() {
+    let cfg = config(
+        "d446c-no-feature",
+        "demo:\n  enabled: true\n  d446c-agent-oauth:\n    enabled: true\n    mode: granted\n",
+    );
+    let (ok, err) = run_to_exit(&cfg);
+    assert!(!ok, "start-up must fail");
+    assert!(err.contains("UnknownKey"), "{err}");
+}

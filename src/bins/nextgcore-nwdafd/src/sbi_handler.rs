@@ -496,6 +496,8 @@ pub async fn handle_analytics_info_query_with_ctx(
     let params = request_query_params(request);
     let response = analytics_info_answer(ctx, &params).await;
     log::info!("{}", analytics_info_log_line(&params, &response));
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    crate::agent_oauth::log_answer(&loggable_event(&params), request, &response);
     response
 }
 
@@ -512,11 +514,7 @@ pub async fn handle_analytics_info_query_with_ctx(
 /// its cells (`nrCellId`/`eutraCellId`), a ProblemDetails `cause`, or the
 /// length of its analytics member, none of which identifies a UE.
 fn analytics_info_log_line(params: &HashMap<String, String>, response: &SbiResponse) -> String {
-    let event = params
-        .get("event-id")
-        .map(String::as_str)
-        .filter(|t| !t.is_empty())
-        .map_or_else(|| "<no event-id>".to_string(), loggable_token);
+    let event = loggable_event(params);
     let tgt_ue = match parse_target_ue(params.get("tgt-ue")) {
         Ok(None) => String::new(),
         Ok(Some(t)) => format!(" (tgt-ue {})", t.log_summary()),
@@ -539,10 +537,19 @@ fn analytics_info_log_line(params: &HashMap<String, String>, response: &SbiRespo
     format!("AnalyticsInfo {event}{tgt_ue}: {}{detail}", response.status)
 }
 
+/// The query's `event-id` as it may be logged.
+fn loggable_event(params: &HashMap<String, String>) -> String {
+    params
+        .get("event-id")
+        .map(String::as_str)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "<no event-id>".to_string(), loggable_token)
+}
+
 /// A query token (`event-id`, a `cause`) as it may be logged: kept when it is an
 /// enumeration-shaped token, otherwise replaced, so a client cannot inject
 /// line breaks or an unbounded string into the log.
-fn loggable_token(token: &str) -> String {
+pub(crate) fn loggable_token(token: &str) -> String {
     if !token.is_empty()
         && token.len() <= 64
         && token

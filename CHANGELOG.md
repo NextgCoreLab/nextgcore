@@ -13,6 +13,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
+  instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
+  client that only names an instance no longer gets what a producer grants to that instance, and an
+  entry with `allowedOperationsPerNfInstanceOverrides` does not fall back to the NF type's rule:
+  both are refused `unauthorized_client`. `allowedNfTypes` and `allowedOperationsPerNfType` decide
+  as before. With client authentication on, the default, nothing changes.
 - **smfd refuses to start with an instance ID that is not a UUID** (#2331 → PR #2386, #2412). An
   smfd whose `NEXTGCORE_SMF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID` is set to anything but a UUID
   version 4 (TS 29.571 §5.3.2 `NfInstanceId`), such as `smf-1`, now exits at startup, naming the
@@ -211,6 +217,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   errors of a confirmed track all point one way, the tracker now takes it to manoeuvre and makes its
   velocity uncertain again (2 m/s, 1σ). A track that does not manoeuvre is unchanged.
   `senf_tracker_manoeuvres_total` counts these.
+- **senfd: a track goes 5 s after its last detection, reports or not** (#2630). senfd deleted such a
+  track only while processing a report. When every SenE stopped reporting, the object stayed listed
+  for ever, moved on at its last velocity, and area watches sent events for that movement.
 - **SEN2 `HINT` defined; the AF probe's truth offset** (PR #2500, part N2a of NextgCoreLab/nextgsim#451).
   - `docs/sen2-v0.md` §5.4 defines the reserved `HINT` command for demo `d442s-sense-to-connect`:
     a predicted change of a tracked object's nearest SenE (`objectId` the same decimal string as on
@@ -299,6 +308,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
+  body of a refusal, or the value a malformed token response carried, went into the log of the NF
+  that asked and, through the SCP, into the ProblemDetails sent to the consumer. The error now
+  carries the status and a known code (TS 29.510 AccessTokenErr, `MISSING_PARAMETER`,
+  `MISSING_BODY`), else `(unknown code)`; the NRF's own log has the reason. The SCP chooses 400
+  `MISSING_ACCESS_TOKEN_INFO` or 403 `ACCESS_TOKEN_DENIED` by that code, not by searching the text.
+  The `Debug` output of the token request, response and consumer shows no token and no assertion.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
@@ -335,6 +351,21 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
+  of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
+  on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU
+  session's Session-AMBR until it is deleted, or a PATCH takes that `afAppId` away; a PATCH that sets
+  it caps too. Mode `observe` only logs it. A restarted pcfd puts the
+  cap back while that app session exists, and restores the subscribed rate when the demo is off.
+  Refused at start-up together with `d441a-congestion-loop`. In every build, pcfd now checks its
+  `demo:` block before it restores its durable state, so a bad block fails start-up without sending
+  the SMF anything.
+- **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
+  `demo-d446c-agent-oauth`, demo key `d446c-agent-oauth`). While the demo is on, nwdafd registers
+  TS 29.510 `allowedOperationsPerNfType` without AF on every service that admits AFs, and in mode
+  `granted` lists the instances of `nwdaf.demo_d446c.granted_instances` for
+  `nnwdaf-analyticsinfo`. Both modes need `sbi.oauth2.require`. With the demo off the NF profile is
+  unchanged.
 - **D445E, federated learning among NWDAFs: the Kubernetes overlay** (NextgCoreLab/nextgsim#482,
   part P6). `deploy/eks/overlays/demo-d445e-nwdaf-hfl/` runs the FL server, two FL clients and the
   model's consumer over the demo base, the same on EKS, kind and OpenShift. `k8s/demo-check.sh
@@ -343,6 +374,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   tokens only, so the scenario puts their public CCA keys in the NRF's trust store; the private keys
   never leave their pods. `docker/rust/configs/demo-d445e/chain.py` checks the logs. Not yet run on
   a cluster.
+- **D447A's scenario deletes the NetworkPolicy it applies** (#2632). It cut the BSF's egress and
+  left the policy behind, so in an OpenShift project, which outlives the run, every later deploy had
+  a BSF without egress. The policy now goes on every exit; a run fails if it cannot be deleted, or if
+  an earlier one left it.
 - **D445E, federated learning among NWDAFs: the demo's data, scoring and consumer**
   (NextgCoreLab/nextgsim#482, part P5; nwdafd feature `demo-d445e-nwdaf-hfl`). With it a federated
   run is complete. All of it needs `demo.d445e-nwdaf-hfl` on; the data and metric are synthetic and
@@ -370,6 +405,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
     5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
     subscription.
+- **The AF probe's geofence policy** (part of NextgCoreLab/nextgsim#798). With `--geofence-pcf`,
+  `nsenf_af_probe` creates one app session (TS 29.514) when the drone enters the event area. It
+  deletes it when the drone leaves, when senfd has not listed the drone for `--geofence-hold-s`
+  (default 10 s; this fails open), when the PCF terminates it, and at the end of the run. The reason
+  is logged. Which object is the drone comes from the simulated ground truth, a demo aid that a real
+  AF does not have. Exit status 6 means an app session was left behind. Without the flag nothing
+  changes.
 - **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
   example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
   senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as
