@@ -5065,7 +5065,7 @@ async fn handle_sm_context_create_inner(request: &SbiRequest) -> SbiResponse {
             );
         };
         if create.existing {
-            return adopt_existing_session(&create, &req_body).await;
+            return adopt_existing_session(&create, reject_to).await;
         }
         create.release_replaced().await;
         establish_detached(request.clone(), req_body.clone()).await
@@ -5311,9 +5311,8 @@ impl SessionCreate {
 /// with 5GSM cause #54 when there is none, or it is being released.
 async fn adopt_existing_session(
     create: &SessionCreate,
-    req_body: &serde_json::Value,
+    reject_to: policy::RejectTo,
 ) -> SbiResponse {
-    let reject_to = policy::RejectTo::from_create(None, req_body);
     let refuse =
         |status, cause: &str, gsm_cause| create.refuse(status, cause, gsm_cause, reject_to);
     let held = create.held().into_iter().find(|(_, b)| {
@@ -13471,7 +13470,7 @@ async fn handle_pdu_session_create(_request: &SbiRequest) -> SbiResponse {
 /// fabricated `201`. `501` is taken, for two reasons.
 ///
 /// **What it replaces was actively misleading.** Create answered `201` with
-/// `{"pduSessionRef": "1", "cause": "PDU_SESSION_HANDED_OVER"}` — a **release cause on a
+/// `{"pduSessionRef": "1", "cause": "REL_DUE_TO_HO"}` — a **release cause on a
 /// create success**, at a hardcoded reference, with no session created. A partner
 /// V-SMF parsing that gets "your session was established, and by the way it was
 /// released for handover", about a session that does not exist. Update and Release
@@ -31643,7 +31642,7 @@ mod tests {
     /// cause on a create success.
     ///
     /// It used to answer `201` with `{"pduSessionRef": "1", "cause":
-    /// "PDU_SESSION_HANDED_OVER"}` — a release cause on a create — at a hardcoded reference,
+    /// "REL_DUE_TO_HO"}` — a release cause on a create — at a hardcoded reference,
     /// with no session created. `501` is the recorded answer in this project for a
     /// spec-defined resource whose dependency is absent.
     #[tokio::test]
@@ -31662,7 +31661,7 @@ mod tests {
             assert_eq!(resp.status, 501, "{method} {path} must answer 501");
             let body = resp.http.content.clone().unwrap_or_default();
             assert!(
-                !body.contains("PDU_SESSION_HANDED_OVER"),
+                !body.contains("REL_DUE_TO_HO") && !body.contains("PDU_SESSION_HANDED_OVER"),
                 "a create must never carry a release cause, got {body}"
             );
             let json: serde_json::Value = serde_json::from_str(&body).expect("ProblemDetails");

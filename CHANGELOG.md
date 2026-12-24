@@ -552,7 +552,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   forwarded for the old one. The deletion is now kept, over a restart too with durable state, and sent
   again until the UPF confirms it; the address waits for it. It is also freed when the UPF is taken out
   of `UPF_PFCP_ADDR`, or once it has had no association for the new
-  `SMF_N4_DELETION_ADDRESS_HOLD_SECS` (unset: no limit). New gauges: `smf_ipv4_pool_held_addresses`, `smf_n4_deletions_unconfirmed`.
+  `SMF_N4_DELETION_ADDRESS_HOLD_SECS` (unset: no limit). New gauges:
+  `smf_ipv4_pool_held_addresses`, `smf_n4_deletions_unconfirmed`.
 - **smfd checks the PTI of the UE's 5GSM messages** (#2659, TS 24.501 §7.3.1). A RELEASE COMPLETE that
   answered no release command dropped a live session. An answer whose PTI is not in use now gets 5GSM
   STATUS #47, a request with PTI 0 gets #81, and a reserved PTI is ignored.

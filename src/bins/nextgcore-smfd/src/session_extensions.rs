@@ -718,8 +718,6 @@ impl EthernetSessionManager {
 mod tests {
     use super::*;
 
-    /// #1178: a poisoned bitmap still reports what is allocated, so the durable
-    /// snapshot does not record an empty pool.
     /// #2658: a held address is not allocated again, whichever ends first, the hold or
     /// the session.
     #[test]
@@ -748,6 +746,8 @@ mod tests {
         assert_eq!(pool.stale_releases(), 0);
     }
 
+    /// #1178: a poisoned bitmap still reports what is allocated, so the durable
+    /// snapshot does not record an empty pool.
     #[test]
     fn a_poisoned_pool_still_reports_its_allocations() {
         let pool = Ipv4Pool::new(10, 45);
