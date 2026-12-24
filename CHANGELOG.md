@@ -438,6 +438,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **Demos D443F and D445A no longer use calls an OpenShift node refuses** (#2588): their sidecars use a
   routed veth pair and `nsenter --net` instead of a bridge, `ip netns exec` and `ip -n`, the same on
   every platform. CI refuses those calls in any overlay.
+- **Demo D445D, the checks of its Kubernetes run** (NextgCoreLab/nextgsim#481): `checks.py` of overlay
+  `demo-d445d-fl-handover` reads the N3 capture and the logs of a run in which a UE hands over by N2 while its
+  FL update is held, and tells which gNB carried each FL frame. The overlay itself follows.
 
 ## [0.2.0] — 2026-12-10
 
