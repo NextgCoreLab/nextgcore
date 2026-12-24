@@ -455,10 +455,8 @@ async fn the_ue_address_file_is_read_at_the_create_798() {
 #[test]
 fn the_geofence_flags_are_checked_798() {
     let area = NO_FLY;
-    let base = format!(
-        "--senf http://10.0.0.5:7820 --af-id a --notify-bind 0.0.0.0:9000 --notify-base \
-         http://h:1 --target-area {{}} --window-s 60 --out-dir /tmp/x"
-    );
+    let base = "--senf http://10.0.0.5:7820 --af-id a --notify-bind 0.0.0.0:9000 --notify-base \
+                http://h:1 --target-area {} --window-s 60 --out-dir /tmp/x";
     let full = format!(
         "{base} --event-area {area} --truth /t --geofence-pcf http://pcf:80 \
          --geofence-ue-ipv4 @/f --geofence-origin 0,0"
@@ -470,7 +468,7 @@ fn the_geofence_flags_are_checked_798() {
     let g = parse(&full).expect("valid").geofence.expect("on");
     assert_eq!((g.hold.as_secs(), g.gate_m), (10, 10.0));
     assert_eq!(g.af_app_id, "d442f-no-fly");
-    assert!(parse(&base).expect("valid").geofence.is_none());
+    assert!(parse(base).expect("valid").geofence.is_none());
     for (args, needle) in [
         (
             format!("{base} --geofence-hold-s 5"),
