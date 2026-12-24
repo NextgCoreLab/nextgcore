@@ -74,6 +74,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   defaults. A GMLC that sent them must use the TS 29.518 names.
 
 ### Added
+- **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
+  the NF instance ID with whether it was verified or only claimed, and the NF type, target and scope
+  the request claims. Values are escaped and bounded, a value that looks like a token is withheld,
+  and a client that retries is logged once a minute. The answer to the client is unchanged, and
+  `nrf_access_tokens_total{result="denied"}` still counts every refusal.
 - **senfd, the Sensing Function (TS 23.137, Rel-20 ISAC): the skeleton** (#2438 → PR #2478, part C3a
   of NextgCoreLab/nextgsim#469). A new NF, `nextgcore-senfd`, off by default: no compose or Helm
   profile runs it and no image is published yet. It registers with the NRF as nfType `SENF`
