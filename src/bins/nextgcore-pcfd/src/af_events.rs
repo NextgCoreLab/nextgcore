@@ -319,7 +319,10 @@ mod tests {
         app.pcc_rule_ids = vec!["PccRule-af-5-1-1".into(), "PccRule-af-5-1-2".into()];
         let rule = |n: u32, active| (format!("PccRule-af-5-1-{n}"), active);
         let other = ("PccRule-af-5-2-1".to_string(), false);
-        assert_eq!(notification(&app, SUCCESS, &[other.clone()]), None);
+        assert_eq!(
+            notification(&app, SUCCESS, std::slice::from_ref(&other)),
+            None
+        );
         let n = notification(&app, SUCCESS, &[rule(1, true), rule(2, true)]).unwrap();
         assert_eq!(n["evNotifs"], json!([{ "event": SUCCESS }]));
         let n = notification(&app, SUCCESS, &[rule(2, true), other.clone()]).unwrap();

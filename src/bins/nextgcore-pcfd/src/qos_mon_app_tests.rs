@@ -487,7 +487,7 @@ async fn an_app_session_delete_removes_its_rules_at_the_smf_2221() {
         let gone = entries.iter().filter(|(_, v)| v.is_null());
         gone.map(|(id, _)| id.clone()).collect()
     };
-    assert_eq!(nulls("pccRules"), [rule_a.clone()], "{d}");
+    assert_eq!(nulls("pccRules"), std::slice::from_ref(&rule_a), "{d}");
     assert_eq!(nulls("qosDecs"), [qos_a], "{d}");
     assert_eq!(
         d["qosMonDecs"],
