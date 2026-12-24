@@ -1,7 +1,9 @@
 //! nextgsim#458 / #465: the `demo:` block at pcfd start-up, through the real
 //! binary. An unknown key or mode fails start-up with no fallback; an active
-//! `d441a-congestion-loop` needs its `pcf.congestion_loop` block, logs the banner
-//! and exports `nextg_demo_enabled`; the demo-off shapes leave pcfd unchanged.
+//! `d441a-congestion-loop` needs its `pcf.congestion_loop` block and an active
+//! `d442f-geofence-policy` (nextgsim#798) its `pcf.geofence_policy` block; each logs
+//! the banner and exports `nextg_demo_enabled`; the demo-off shapes leave pcfd
+//! unchanged.
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -237,4 +239,112 @@ fn the_demo_off_shapes_run_no_controller() {
         assert!(!err.contains("[demo:"), "{tag}: {err}");
         assert!(!err.contains("congestion-loop"), "{tag}: {err}");
     }
+}
+
+#[allow(dead_code)]
+const GEOFENCE_BLOCK: &str = "  geofence_policy:\n    af_app_id: d442f-no-fly\n    ambr_cap: {uplink: 1 Mbps, downlink: 1 Mbps}\n";
+
+fn geofence_demo(mode: &str) -> String {
+    format!(
+        "demo:\n  enabled: true\n  d442f-geofence-policy:\n    enabled: true\n    mode: {mode}\n"
+    )
+}
+
+#[cfg(not(feature = "demo-d442f-geofence-policy"))]
+#[test]
+fn the_d442f_key_fails_startup_in_a_build_without_its_feature_798() {
+    let (ok, err) = run_to_exit(&config("d442f-no-feature", "", &geofence_demo("restrict")));
+    assert!(!ok, "start-up must fail");
+    assert!(err.contains("UnknownKey"), "{err}");
+}
+
+/// A bogus mode, no block, and a cap of 0 each fail start-up, naming the fault.
+#[cfg(feature = "demo-d442f-geofence-policy")]
+#[test]
+fn a_bad_geofence_configuration_fails_startup_798() {
+    for (tag, block, mode, names) in [
+        (
+            "d442f-bogus",
+            GEOFENCE_BLOCK.to_string(),
+            "bogus",
+            r#"UnknownMode { demo: "d442f-geofence-policy", mode: "bogus""#,
+        ),
+        (
+            "d442f-no-block",
+            String::new(),
+            "restrict",
+            "pcf.geofence_policy is absent",
+        ),
+        (
+            "d442f-cap-0",
+            GEOFENCE_BLOCK.replace("uplink: 1 Mbps", "uplink: 0 bps"),
+            "observe",
+            "pcf.geofence_policy.ambr_cap.uplink",
+        ),
+    ] {
+        let (ok, err) = run_to_exit(&config(tag, &block, &geofence_demo(mode)));
+        assert!(!ok, "{tag}: no fallback, start-up must fail");
+        assert!(err.contains(names), "{tag}: {err}");
+    }
+}
+
+/// Each mode: the banner, the policy's start line, the metric. And the demo-off
+/// shapes, with the block present: none of them.
+#[cfg(feature = "demo-d442f-geofence-policy")]
+#[test]
+fn the_geofence_policy_runs_only_with_its_demo_on_798() {
+    for mode in ["restrict", "observe"] {
+        let (nf, port) = running(
+            &format!("d442f-{mode}"),
+            GEOFENCE_BLOCK,
+            &geofence_demo(mode),
+        );
+        let body = scrape(port, Duration::from_secs(20)).expect("/metrics");
+        assert!(
+            body.contains(&format!(
+                r#"nextg_demo_enabled{{demo="d442f-geofence-policy",mode="{mode}"}} 1"#
+            )),
+            "{body}"
+        );
+        let err = nf.log();
+        assert!(
+            err.contains(&format!("DEMO MODE ACTIVE: d442f-geofence-policy={mode}")),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "[demo:d442f-geofence-policy] geofence: on (mode={mode};"
+            )),
+            "{err}"
+        );
+    }
+    let killed = geofence_demo("restrict").replacen("enabled: true", "enabled: false", 1);
+    for (tag, demo) in [("d442f-absent", ""), ("d442f-killswitch", killed.as_str())] {
+        let (nf, port) = running(tag, GEOFENCE_BLOCK, demo);
+        let body = scrape(port, Duration::from_secs(20)).expect("/metrics");
+        assert!(!body.contains("nextg_demo_enabled"), "{tag}: {body}");
+        let err = nf.log();
+        assert!(!err.contains("DEMO MODE ACTIVE"), "{tag}: {err}");
+        assert!(!err.contains("geofence"), "{tag}: {err}");
+    }
+}
+
+/// Both demos write the Session-AMBR override layer, so they are refused together.
+#[cfg(all(
+    feature = "demo-d441a-congestion-loop",
+    feature = "demo-d442f-geofence-policy"
+))]
+#[test]
+fn the_two_session_ambr_demos_are_refused_together_798() {
+    let demo = format!(
+        "{}  d441a-congestion-loop:\n    enabled: true\n    mode: statistics\n",
+        geofence_demo("restrict")
+    );
+    let (ok, err) = run_to_exit(&config(
+        "both",
+        &format!("{LOOP_BLOCK}{GEOFENCE_BLOCK}"),
+        &demo,
+    ));
+    assert!(!ok, "start-up must fail");
+    assert!(err.contains("enable one"), "{err}");
 }

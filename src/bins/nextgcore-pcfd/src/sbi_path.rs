@@ -1009,17 +1009,41 @@ pub(crate) fn decision_session_data(
     sess: &crate::context::PcfSess,
     sd: &crate::nudr_handler::SessionData,
 ) -> crate::nudr_handler::SessionData {
+    effective_session_data(&sess.sm_policy_id, &without_override(sess, sd))
+}
+
+/// [`decision_session_data`] before any override cap.
+fn without_override(
+    sess: &crate::context::PcfSess,
+    sd: &crate::nudr_handler::SessionData,
+) -> crate::nudr_handler::SessionData {
     let capped = crate::session_ambr_cap::apply(sd, sess.subscribed_sess_ambr.as_ref());
     // #1541: the VPLMN's constraints (home-routed roaming), whatever the
     // operator cap above says (TS 29.512 §4.2.2.5, TS 23.503 §6.1.3.6).
-    let capped = crate::vplmn_qos::apply(&capped, sess.vplmn_qos.as_ref());
-    effective_session_data(&sess.sm_policy_id, &capped)
+    crate::vplmn_qos::apply(&capped, sess.vplmn_qos.as_ref())
+}
+
+/// The Session-AMBR (uplink, downlink, bps) a decision for `sess` would carry
+/// without any override cap, and with the caps now in force (nextgsim#798). `None`
+/// when there is no session data to decide from.
+#[cfg(feature = "demo-d442f-geofence-policy")]
+pub(crate) fn session_ambr_with_and_without_cap(
+    sess: &crate::context::PcfSess,
+) -> Option<((u64, u64), (u64, u64))> {
+    let supi = session_supi(sess)?;
+    let sd = session_data_for_reevaluation(sess, &supi, "geofence policy")?;
+    let without = without_override(sess, &sd);
+    let with = effective_session_data(&sess.sm_policy_id, &without);
+    Some((
+        (without.ambr_uplink, without.ambr_downlink),
+        (with.ambr_uplink, with.ambr_downlink),
+    ))
 }
 
 /// The session data a decision for `sm_policy_id` is built from: `sd` with its
 /// Session-AMBR lowered to any active override cap (nextgsim#465,
 /// [`crate::ambr_override`]).
-#[cfg(feature = "demo-d441a-congestion-loop")]
+#[cfg(feature = "ambr-override")]
 pub(crate) fn effective_session_data(
     sm_policy_id: &str,
     sd: &crate::nudr_handler::SessionData,
@@ -1029,7 +1053,7 @@ pub(crate) fn effective_session_data(
 
 /// The session data a decision for `sm_policy_id` is built from: without the
 /// nextgsim#465 demo feature there is no override layer, so `sd` unchanged.
-#[cfg(not(feature = "demo-d441a-congestion-loop"))]
+#[cfg(not(feature = "ambr-override"))]
 #[inline]
 pub(crate) fn effective_session_data(
     _sm_policy_id: &str,
@@ -1271,6 +1295,63 @@ pub enum RestoreOutcome {
     Failed,
 }
 
+/// The SMF's answer to [`post_current_decision`].
+pub(crate) enum PostedDecision {
+    /// 2xx: it holds the decision, built from `sd` with the default ARP `arp`, whose
+    /// Session-AMBR is `ambr` (uplink, downlink, bps).
+    Delivered {
+        sd: crate::nudr_handler::SessionData,
+        arp: crate::npcf_handler::QosArp,
+        #[cfg_attr(not(feature = "demo-d442f-geofence-policy"), allow(dead_code))]
+        ambr: (u64, u64),
+    },
+    /// 404: it has no such association (any more).
+    Gone,
+}
+
+/// Send the SMF the decision now in force for `sess`, once, and wait for its
+/// answer. `Err` says why it is not confirmed; the caller retries. `what` names the
+/// caller in the log.
+pub(crate) async fn post_current_decision(
+    sess: &crate::context::PcfSess,
+    what: &str,
+) -> Result<PostedDecision, String> {
+    let Some(uri) = sess.notification_uri.as_deref() else {
+        return Err("no notification URI".to_string());
+    };
+    let Some((mut body, sd, arp)) = build_sm_policy_notification(sess) else {
+        return Err("no decision could be built".to_string());
+    };
+    let ambr = sent_session_ambr(&body);
+    hold_reported_rules_of(sess.id, &mut body);
+    match send_notification_post_answer(uri, "/update", &body).await? {
+        (s, answer) if (200..300).contains(&s) => {
+            let reports = answer
+                .as_deref()
+                .map(partial_success_rule_reports)
+                .unwrap_or_default();
+            record_rule_reports(&sess.sm_policy_id, &reports, what);
+            Ok(PostedDecision::Delivered { sd, arp, ambr })
+        }
+        (404, _) => Ok(PostedDecision::Gone),
+        (s, _) => Err(format!("the SMF answered {s}")),
+    }
+}
+
+/// The Session-AMBR (uplink, downlink, bps) of the session rule in an
+/// `SmPolicyNotification`; 0 for a direction it does not state.
+fn sent_session_ambr(body: &serde_json::Value) -> (u64, u64) {
+    let rate = |direction: &str| {
+        body["smPolicyDecision"]["sessRules"]
+            .as_object()
+            .and_then(|rules| rules.values().next())
+            .and_then(|rule| rule["authSessAmbr"][direction].as_str())
+            .and_then(crate::sm_policy_build::parse_bitrate)
+            .unwrap_or(0)
+    };
+    (rate("uplink"), rate("downlink"))
+}
+
 /// nextgsim#465: tell the SMF the subscribed Session-AMBR again for a restored
 /// session that a demo had capped ([`crate::context::PcfSess::demo_ambr_cap`]),
 /// and clear the record **only once the SMF confirmed it** (2xx, or a 404 for an
@@ -1294,39 +1375,22 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
         let Some(recorded) = sess.demo_ambr_cap.clone() else {
             return RestoreOutcome::Gone;
         };
-        #[cfg(feature = "demo-d441a-congestion-loop")]
+        #[cfg(feature = "ambr-override")]
         if crate::ambr_override::get(&sess.sm_policy_id).is_some() {
             return RestoreOutcome::Superseded;
         }
-        let Some(uri) = sess.notification_uri.clone() else {
+        if sess.notification_uri.is_none() {
             log::warn!(
                 "[sm_policy_id={}] demo cap restore: no notification URI; keeping the record",
                 sess.sm_policy_id
             );
             return RestoreOutcome::Failed;
-        };
-        let Some((mut body, sd, arp)) = build_sm_policy_notification(&sess) else {
-            continue;
-        };
-        hold_reported_rules_of(sess_id, &mut body);
-        let status = send_notification_post_answer(&uri, "/update", &body).await;
-        let outcome = match status {
-            Ok((s, answer)) if (200..300).contains(&s) => {
-                let reports = answer
-                    .as_deref()
-                    .map(partial_success_rule_reports)
-                    .unwrap_or_default();
-                record_rule_reports(&sess.sm_policy_id, &reports, "demo cap restore");
-                RestoreOutcome::Delivered
+        }
+        let (outcome, delivered) = match post_current_decision(&sess, "demo cap restore").await {
+            Ok(PostedDecision::Delivered { sd, arp, .. }) => {
+                (RestoreOutcome::Delivered, Some((sd, arp)))
             }
-            Ok((404, _)) => RestoreOutcome::Gone,
-            Ok((s, _)) => {
-                log::warn!(
-                    "[sm_policy_id={}] demo cap restore: the SMF answered {s} (round {round})",
-                    sess.sm_policy_id
-                );
-                continue;
-            }
+            Ok(PostedDecision::Gone) => (RestoreOutcome::Gone, None),
             Err(e) => {
                 log::warn!(
                     "[sm_policy_id={}] demo cap restore: {e} (round {round})",
@@ -1340,7 +1404,7 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
         // applied last, leaving it at the subscribed rate while pcfd holds a cap.
         // The decision in force (the cap) is sent again, after this one, so the
         // SMF ends where pcfd is. The new record is the new throttle's, and stays.
-        #[cfg(feature = "demo-d441a-congestion-loop")]
+        #[cfg(feature = "ambr-override")]
         if outcome == RestoreOutcome::Delivered
             && crate::ambr_override::get(&sess.sm_policy_id).is_some()
         {
@@ -1361,7 +1425,7 @@ pub async fn restore_demo_cap(sess_id: u64, retry: RestoreRetry) -> RestoreOutco
                 if stored.demo_ambr_cap.as_ref() == Some(&recorded) {
                     stored.demo_ambr_cap = None;
                 }
-                if outcome == RestoreOutcome::Delivered {
+                if let Some((sd, arp)) = delivered {
                     stored.authorised_session_data = Some(sd);
                     // #2384 review m8: as the UpdateNotify path stores them.
                     stored.af_pcc_rules =
@@ -1407,6 +1471,8 @@ pub fn pcf_restore_demo_capped_sessions() -> usize {
             .sess_all()
             .into_iter()
             .filter(|s| s.demo_ambr_cap.is_some())
+            // nextgsim#798: not one whose demo has just capped it again.
+            .filter(|s| !override_in_force(&s.sm_policy_id))
             .map(|s| s.id)
             .collect(),
         Err(_) => return 0,
@@ -1418,6 +1484,18 @@ pub fn pcf_restore_demo_capped_sessions() -> usize {
         handle.spawn(restore_demo_cap(*id, RestoreRetry::DEFAULT));
     }
     capped.len()
+}
+
+/// Whether an override cap is in force on `sm_policy_id`; never in a build without
+/// the layer.
+fn override_in_force(sm_policy_id: &str) -> bool {
+    #[cfg(feature = "ambr-override")]
+    return crate::ambr_override::get(sm_policy_id).is_some();
+    #[cfg(not(feature = "ambr-override"))]
+    {
+        let _ = sm_policy_id;
+        false
+    }
 }
 
 pub fn pcf_notify_unrestorable_associations() -> (usize, usize) {
