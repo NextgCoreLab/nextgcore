@@ -516,9 +516,12 @@ wiring_control() {   # <label> <python edit>
   cp "${HERE}/scenario.sh" "${T}/wiring.sh"; edit "${T}/wiring.sh" "$2"
   expect fail "wiring control: $1" wiring "${T}/wiring.sh"
 }
+# shellcheck disable=SC2016  # the edit's text, not an expansion
 wiring_control "a wrong image only reported" 's = s.replace("PCF_IMAGE}\")\" || { say \"FAIL: ${why}\"; exit 1; }", "PCF_IMAGE}\")\" || say \"${why}\"", 1)'
+# shellcheck disable=SC2016  # the edit's text, not an expansion
 wiring_control "the chain's verdict unread" 's = s.replace("  [[ \"${PIPESTATUS[0]}\" == 0 ]] || exit 1\nfi", "fi", 1)'
 wiring_control "pcfd restored before its log is read" 's = s.replace("\ncapture\n", "\nd442a_restore pcf policy-off\n", 1) + "\ncapture\n"'
+# shellcheck disable=SC2016  # the edit's text, not an expansion
 wiring_control "the scorer's failure unread" 's = s.replace("[[ \"${score_rc}\" == 0 ]] || exit \"${score_rc}\"\nif", "if", 1)'
 
 # --- 9. build-images.sh ------------------------------------------------------------------------------------
