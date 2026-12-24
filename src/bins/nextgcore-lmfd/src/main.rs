@@ -1935,10 +1935,10 @@ async fn await_positioning_outcome(
 async fn await_positioning_outcome_within(
     input: &nlmf::InputData,
     corr: String,
-    rx: tokio::sync::oneshot::Receiver<PositioningOutcome>,
+    mut rx: tokio::sync::oneshot::Receiver<PositioningOutcome>,
     budget: Duration,
 ) -> SbiResponse {
-    match tokio::time::timeout(budget, rx).await {
+    match tokio::time::timeout(budget, &mut rx).await {
         Ok(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
         Ok(Ok(PositioningOutcome::SolverFailed)) => problem(
             500,
@@ -1954,28 +1954,33 @@ async fn await_positioning_outcome_within(
         Err(_elapsed) => {
             // #715 review: a leg that reported is used; only a session that heard from
             // nobody is unreachable.
-            let solved = lmf_self()
-                .read()
-                .ok()
-                .and_then(|c| c.positioning_session_solve_now(&corr));
-            match solved {
-                Some(PositioningOutcome::Fix(est)) => encode_location_response(input, &est, 0),
-                Some(PositioningOutcome::SolverFailed) => problem(
+            let unreachable = lmf_self().read().ok().is_none_or(|c| {
+                c.positioning_session_solve_now(&corr);
+                // Still there: no leg reported.
+                c.positioning_session_expire(&corr)
+            });
+            // Otherwise the session is complete, by the call above or by a leg that
+            // arrived at the same moment, and whoever completed it sends the outcome
+            // (or drops the sender) without waiting for anything.
+            let outcome = if unreachable { None } else { Some(rx.await) };
+            match outcome {
+                Some(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
+                Some(Ok(PositioningOutcome::SolverFailed)) => problem(
                     500,
                     nlmf::cause::POSITIONING_FAILED,
                     "The measurements received within the response-time budget give no \
                      location fix",
                 ),
-                None => {
-                    if let Ok(context) = lmf_self().read() {
-                        context.positioning_session_expire(&corr);
-                    }
-                    problem(
-                        504,
-                        nlmf::cause::UNREACHABLE_USER,
-                        "Positioning did not complete within the response-time budget",
-                    )
-                }
+                Some(Err(_)) => problem(
+                    500,
+                    nlmf::cause::POSITIONING_FAILED,
+                    "The positioning session was aborted",
+                ),
+                None => problem(
+                    504,
+                    nlmf::cause::UNREACHABLE_USER,
+                    "Positioning did not complete within the response-time budget",
+                ),
             }
         }
     }
@@ -5176,6 +5181,31 @@ mod tests {
             .is_none());
     }
 
+    /// #3082: a leg can complete the session just as the budget runs out. The
+    /// session is then gone from the store and its outcome not yet on the channel;
+    /// the request waits for it instead of answering 504.
+    #[tokio::test]
+    async fn an_outcome_that_arrives_as_the_budget_ends_is_served() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        let input: nlmf::InputData =
+            serde_json::from_str(r#"{ "supi": "imsi-001010000003082" }"#).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = tx.send(PositioningOutcome::SolverFailed);
+        });
+        let taken = "a session no longer in the store".to_string();
+        let resp =
+            await_positioning_outcome_within(&input, taken, rx, Duration::from_millis(10)).await;
+        assert_eq!(resp.status, 500, "{:?}", resp.http.content);
+        assert_eq!(
+            body_json(&resp)["cause"],
+            nlmf::cause::POSITIONING_FAILED,
+            "the outcome, not UNREACHABLE_USER"
+        );
+    }
+
     // -- A2: no target UE identity -> 400 MANDATORY_IE_MISSING ---------------
     #[tokio::test]
     async fn test_determine_location_no_target_identity_400() {
@@ -7894,11 +7924,14 @@ lmf:
             "ueLocationServiceInd":"LOCATION_ESTIMATE",
             "lppMessage":{"contentId":"lpp-mo-lr"}}"#;
         let req = multipart_lpp_request(input, &[("lpp-mo-lr", lpp)]);
+        let held = || lmf_self().read().unwrap().measurement_count();
+        let before = held();
         let resp = handle_determine_location(&req).await;
         assert_eq!(
             resp.status, 200,
             "the UE-provided LPP measurements must be decoded and solved"
         );
+        assert_eq!(held(), before, "#3082: it leaves nothing in the store");
         let v = body_json(&resp);
         // A real-solver fix (NOT the (0,0) placeholder): near the seeded scene.
         let lat = v["locationEstimate"]["point"]["lat"].as_f64().unwrap();
@@ -8298,15 +8331,16 @@ lmf:
             Vec::new(),
         );
 
-        // The session completed (outcome delivered) and the report was stored.
+        // The session completed: the outcome is delivered, and nothing of the
+        // session stays in the stores (#3082).
         let _outcome = tokio::time::timeout(Duration::from_secs(2), rx)
             .await
             .expect("session completed within budget")
             .expect("completion sender was not dropped");
-        assert!(
-            lmf_self().read().unwrap().report_find(request_id).is_some(),
-            "the uplink NRPPa report must be attached to the session's request_id"
-        );
+        let ctx = lmf_self();
+        let ctx = ctx.read().unwrap();
+        assert!(ctx.report_find(request_id).is_none());
+        assert!(ctx.measurement_find(request_id).is_none());
     }
 
     // -- #859: a real NR gNB's E-CID answer (NR-TADV, SS-RSRP) arrives over

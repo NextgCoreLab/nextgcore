@@ -534,7 +534,8 @@ pub struct LmfContext {
     reports: RwLock<HashMap<u64, NrppaMeasurementReport>>,
     /// Next measurement request ID
     next_request_id: AtomicUsize,
-    /// Maximum concurrent measurements
+    /// Maximum concurrent measurements: positionings in progress, and the debug
+    /// routes' requests
     max_measurements: usize,
     /// Supported positioning methods
     supported_methods: Vec<PositioningMethod>,
@@ -900,7 +901,10 @@ impl LmfContext {
             .unwrap_or(false)
     }
 
-    /// Create a measurement request (NLs: AMF -> LMF)
+    /// Create a measurement request (NLs: AMF -> LMF). `None` when
+    /// `max_measurements` are in progress. A positioning session's entry goes with
+    /// the session ([`Self::positioning_session_take`]); a debug route's has no
+    /// session, so its finished entries are dropped here, once the store is full.
     pub fn measurement_request(
         &self,
         amf_ue_ngap_id: u64,
@@ -911,6 +915,13 @@ impl LmfContext {
     ) -> Option<NrppaMeasurementRequest> {
         let mut measurements = self.measurements.write().ok()?;
 
+        if measurements.len() >= self.max_measurements {
+            measurements.retain(|_, m| m.state != MeasurementState::Completed);
+            // Lock order as in `measurement_report`: measurements, then reports.
+            if let Ok(mut reports) = self.reports.write() {
+                reports.retain(|id, _| measurements.contains_key(id));
+            }
+        }
         if measurements.len() >= self.max_measurements {
             log::error!(
                 "Maximum concurrent measurements [{}] reached",
@@ -1275,7 +1286,9 @@ impl LmfContext {
         (corr, rx)
     }
 
-    /// Remove a session from all three maps. Returns the removed session.
+    /// Remove a session from all three maps, and its measurement-store entry and
+    /// report (#3082). Every end of a session goes through here: completed,
+    /// expired or reaped. Returns the removed session.
     fn positioning_session_take(&self, corr: &str) -> Option<PositioningSession> {
         let session = self.positioning_sessions.write().ok()?.remove(corr)?;
         if let Ok(mut t) = self.positioning_txn_index.write() {
@@ -1284,6 +1297,14 @@ impl LmfContext {
             }
         }
         if let Ok(mut r) = self.positioning_request_index.write() {
+            r.remove(&session.request_id);
+        }
+        // The measurement first: `measurement_report` stores a report only while
+        // it holds the measurement, so none can be added after this.
+        if let Ok(mut m) = self.measurements.write() {
+            m.remove(&session.request_id);
+        }
+        if let Ok(mut r) = self.reports.write() {
             r.remove(&session.request_id);
         }
         Some(session)
@@ -1520,7 +1541,8 @@ impl LmfContext {
     /// The response-time budget of session `corr` ran out (#807): solve with the
     /// legs that did report and complete the session. `None`, and the session left
     /// in place, when no leg reported at all, which the caller answers as
-    /// unreachable.
+    /// unreachable. A leg that completes the session at the same moment may win;
+    /// the outcome that counts is the one sent on the session's channel.
     pub fn positioning_session_solve_now(&self, corr: &str) -> Option<PositioningOutcome> {
         let (request_id, cells, missing) = {
             let sessions = self.positioning_sessions.read().ok()?;
@@ -1592,13 +1614,7 @@ impl LmfContext {
         };
         let mut reaped = 0;
         for corr in stale {
-            if let Some(session) = self.positioning_session_take(&corr) {
-                if let Ok(mut m) = self.measurements.write() {
-                    m.remove(&session.request_id);
-                }
-                if let Ok(mut r) = self.reports.write() {
-                    r.remove(&session.request_id);
-                }
+            if self.positioning_session_take(&corr).is_some() {
                 reaped += 1;
             }
         }
@@ -5453,6 +5469,87 @@ mod tests_session_bounds {
         let mut ranged = nrppa;
         ranged.ecid_rtt_ns = Some(1.0);
         assert_eq!(unranged_nr_tadv(&[cell(None), ranged]), None);
+    }
+
+    /// #3082: `max_measurements` limits the positionings in progress. A session
+    /// leaves nothing in the stores however it ends, so with a limit of 2 any
+    /// number of them can follow each other, and a third at a time is refused.
+    #[test]
+    fn a_finished_session_frees_its_measurement_slot() {
+        let mut c = LmfContext::new();
+        c.init(2);
+        c.set_cell_coord("pci-7", TrpCoord::new(40.1, -74.5, 0.0));
+        let start = || {
+            c.measurement_request(
+                0,
+                PositioningMethod::Ecid,
+                None,
+                None,
+                PositioningQos::BestEffort,
+            )
+            .map(|r| {
+                let (corr, rx) =
+                    c.positioning_session_register(Some("imsi-3082".into()), 1, r.request_id);
+                (r.request_id, corr, rx)
+            })
+        };
+        let empty = |how: &str, i: usize| {
+            assert_eq!(c.measurement_count(), 0, "{how} {i}");
+            assert_eq!(c.reports.read().unwrap().len(), 0, "{how} {i}");
+            assert_eq!(c.positioning_session_count(), 0, "{how} {i}");
+        };
+        for i in 0..10 {
+            let (id, _corr, mut rx) = start().unwrap_or_else(|| panic!("solved {i} refused"));
+            let done = c.measurement_leg_report(
+                id,
+                MeasurementLeg::Lpp,
+                vec![cell(true, Some(1000.0)), cell(true, Some(1000.0))],
+            );
+            assert!(matches!(done, LegProgress::Completed(_)), "{i}");
+            assert!(rx.try_recv().is_ok(), "{i}: the outcome was delivered");
+            empty("solved", i);
+        }
+        for i in 0..10 {
+            let (_id, corr, _rx) = start().unwrap_or_else(|| panic!("expired {i} refused"));
+            assert!(c.positioning_session_expire(&corr));
+            empty("expired", i);
+        }
+        let a = start().expect("first");
+        let _b = start().expect("second");
+        assert!(start().is_none(), "two are in progress");
+        assert!(c.positioning_session_expire(&a.1));
+        assert!(start().is_some(), "one ended");
+    }
+
+    /// #3082: a debug route's measurement has no session. Finished ones make room
+    /// when the store is full; ones still waiting for a report do not.
+    #[test]
+    fn a_full_store_drops_finished_debug_measurements_only() {
+        let mut c = LmfContext::new();
+        c.init(2);
+        let request = || {
+            c.measurement_request(
+                1,
+                PositioningMethod::Ecid,
+                None,
+                None,
+                PositioningQos::BestEffort,
+            )
+            .map(|r| r.request_id)
+        };
+        let waiting = request().unwrap();
+        for _ in 0..5 {
+            let id = request().expect("the finished one made room");
+            c.measurement_report(id, Vec::new());
+            assert!(c.report_find(id).is_some(), "readable until room is needed");
+        }
+        let last = request().unwrap();
+        assert!(c.measurement_find(waiting).is_some());
+        assert_eq!(c.reports.read().unwrap().len(), 0);
+        assert!(
+            request().is_none(),
+            "{waiting} and {last} wait for a report"
+        );
     }
 
     /// A session older than the reap age goes, with its measurement-store entry;

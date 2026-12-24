@@ -345,6 +345,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   server (cause `MAX_JSON_SIZE_EXCEEDED`), built by the same function, logs the same WARN, and
   enforces `Http3ServerConfig::max_request_body_size`. That field is new: build the config with
   `Http3ServerConfig::new`, which sets the default, and `with_max_request_body_size`.
+- **lmfd: a finished positioning leaves the measurement store** (#3082). Its entry and its report are
+  removed when it completes, fails, times out or is reaped, so `--max-measurements` limits the
+  positionings in progress and not all of them since the start. A result that arrives in the moment
+  the response-time budget ends is returned instead of 504.
 - **The HTTP/3 SBI transport answers a malformed path as HTTP/2 does** (#2490; feature `http3`).
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
