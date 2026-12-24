@@ -30,6 +30,13 @@ ctrlc.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# The consumer identity tests: the capturing logger, and real certificates and
+# client credentials assertions. No production path here generates either.
+nextgcore-core = { workspace = true, features = ["test-log"] }
+p256 = { workspace = true, features = ["ecdsa"] }
+rcgen = "0.13"
+time = { version = "0.3", default-features = false, features = ["std"] }
+tempfile = "3.24"
 
 [lints]
 workspace = true

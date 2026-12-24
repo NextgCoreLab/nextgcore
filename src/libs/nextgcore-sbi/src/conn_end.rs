@@ -21,12 +21,12 @@
 //! sends as a RST rather than a FIN, so the same probe read as EOF or as a reset
 //! depending on timing (1 in 30 runs of the #1338 test on macOS). A peer that
 //! sent nothing never spoke HTTP/2, so nothing it reset was lost. A reset after
-//! any byte stays `warn`. [`PeerSpoke`] records whether a byte came.
+//! any byte stays `warn`. [`PeerSpoke`] counts the bytes that came.
 
 use std::error::Error as StdError;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -147,24 +147,29 @@ fn io_cause(err: &hyper::Error) -> Option<&io::Error> {
     None
 }
 
-/// A server connection's stream that records whether the peer sent any byte
-/// (#2388), for [`log_server_conn_end`].
+/// The bytes of the HTTP/2 client preface with the smallest SETTINGS frame
+/// (RFC 9113 §3.4): a peer that has sent fewer has not opened HTTP/2 (#2911).
+pub(crate) const PREFACE_LEN: usize = 24 + 9;
+
+/// A server connection's stream that counts the bytes the peer sent: none is a
+/// probe ([`log_server_conn_end`], #2388), fewer than [`PREFACE_LEN`] is a
+/// connection that has not opened HTTP/2.
 pub(crate) struct PeerSpoke<S> {
     inner: S,
-    spoke: Arc<AtomicBool>,
+    received: Arc<AtomicUsize>,
 }
 
 impl<S> PeerSpoke<S> {
     pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
-            spoke: Arc::new(AtomicBool::new(false)),
+            received: Arc::default(),
         }
     }
 
-    /// Set once a read returned at least one byte.
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.spoke)
+    /// The number of bytes read so far.
+    pub(crate) fn received(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.received)
     }
 }
 
@@ -176,8 +181,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for PeerSpoke<S> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.spoke.store(true, Ordering::Relaxed);
+        let read = buf.filled().len() - before;
+        if read > 0 {
+            self.received.fetch_add(read, Ordering::Relaxed);
         }
         polled
     }

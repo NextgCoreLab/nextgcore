@@ -42,10 +42,14 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let config = SctpServerConfig {
+        Self::start_with(SctpServerConfig {
             failure_detection: FAST,
             ..Default::default()
-        };
+        })
+        .await
+    }
+
+    async fn start_with(config: SctpServerConfig) -> Self {
         let mut server = SctpServer::bind("127.0.0.1:0".parse().unwrap(), config)
             .await
             .expect("bind");
@@ -397,9 +401,10 @@ async fn repeated_connections_leave_nothing_behind() {
     }
 }
 
-/// The end of an old association from an address leaves the newer one from it reachable.
+/// #2674: a peer that restarts and connects again from its address ends its old
+/// association first; the new one is reported after it and is the one reached.
 #[tokio::test]
-async fn closing_an_old_association_keeps_the_newer_one_from_its_address() {
+async fn a_restarted_peer_ends_its_old_association_first() {
     let mut server = Server::start().await;
     let addr = server.server.local_addr();
     let old = Client::connect(&mut server).await;
@@ -410,13 +415,123 @@ async fn closing_an_old_association_keeps_the_newer_one_from_its_address() {
         assert!(Instant::now() < deadline, "handshake within 5 s");
         turn(&mut server, &mut [&mut new]).await;
     }
-    server.server.close_association(1).unwrap();
+    let seen: Vec<String> = server
+        .events()
+        .into_iter()
+        .map(|e| match e {
+            ServerEvent::NewAssociation { association_id, .. } => format!("new {association_id}"),
+            ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            } => format!("{association_id} {reason}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(seen, ["new 1", "1 restarted by the peer", "new 2"]);
     server.assert_holds(1);
-    server
-        .server
-        .send_to_addr(peer, 0, b"downlink")
-        .await
-        .expect("the newer association");
+    let sent = server.server.send_to_addr(peer, 0, b"downlink").await;
+    sent.expect("the new association");
+}
+
+/// #2674: INITs whose sender goes no further hold nothing, and above the limit a peer is
+/// refused until another one leaves.
+#[tokio::test]
+async fn only_finished_handshakes_count_against_the_limit() {
+    let config = SctpServerConfig {
+        failure_detection: FAST,
+        max_associations: 1,
+        ..Default::default()
+    };
+    let mut server = Server::start_with(config).await;
+    let addr = server.server.local_addr();
+    for _ in 0..50 {
+        Client::start(addr).await.flush().await;
+    }
+    let mut first = Client::connect(&mut server).await;
+    server.assert_holds(1);
+    assert_eq!(server.server.refused_handshakes(), 0);
+
+    let mut second = Client::start(addr).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.server.refused_handshakes() == 0 {
+        assert!(Instant::now() < deadline, "refused within 5 s");
+        turn(&mut server, &mut [&mut first, &mut second]).await;
+    }
+    server.assert_holds(1);
+
+    first.association.shutdown().unwrap();
+    until_left(&mut server, &mut [&mut first], 0, Duration::from_secs(5)).await;
+    let _third = Client::connect(&mut server).await;
+    server.assert_holds(1);
+
+    let none = SctpServerConfig {
+        max_associations: 0,
+        ..Default::default()
+    };
+    assert!(SctpServer::bind(addr, none).await.is_err());
+}
+
+/// #2674: at the limit a peer from another address gets the place of one that stopped
+/// answering, before that one is given up, and never the place of one that answers.
+#[tokio::test]
+async fn at_the_limit_a_silent_peer_gives_way() {
+    let slow = FailureDetection {
+        max_retransmissions: 1_000,
+        ..FAST
+    };
+    let config = SctpServerConfig {
+        failure_detection: slow,
+        max_associations: 2,
+        ..Default::default()
+    };
+    let mut server = Server::start_with(config).await;
+    let addr = server.server.local_addr();
+    let _crashed = Client::connect(&mut server).await;
+    let mut healthy = Client::connect(&mut server).await;
+    server.events();
+
+    // Neither INITs nor made-up cookies end it, long after it could give way.
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let started = Instant::now();
+    while started.elapsed() < GIVEN_UP {
+        Client::start(addr).await.flush().await;
+        let mut packet = vec![0x13, 0x88, 0x13, 0x88, 0, 0, 0, 9, 0, 0, 0, 0];
+        packet.extend_from_slice(&[10, 0, 0, 4 + 77]);
+        packet.extend_from_slice(&[7; 80]);
+        set_checksum(&mut packet);
+        stranger.send_to(&packet, addr).await.expect("send");
+        turn(&mut server, &mut [&mut healthy]).await;
+    }
+    assert!(server.events().is_empty());
+    server.assert_holds(2);
+    assert_eq!(server.server.refused_handshakes(), 0);
+
+    // It has been silent for that long: the first try gets in.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut back = Client::start(addr).await;
+    while back.association.is_handshaking() {
+        assert!(Instant::now() < deadline, "let in within 10 s");
+        turn(&mut server, &mut [&mut healthy, &mut back]).await;
+    }
+    server.assert_holds(2);
+    let ended = server.closed();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].0, 1, "the crashed one");
+    assert!(ended[0].1.contains("not answering"), "{}", ended[0].1);
+
+    // Both answer now: a third one is refused however long it tries.
+    let refused = server.server.refused_handshakes();
+    let started = Instant::now();
+    let mut third = Client::start(addr).await;
+    while started.elapsed() < GIVEN_UP {
+        if third.association.is_closed() {
+            third = Client::start(addr).await;
+        }
+        turn(&mut server, &mut [&mut healthy, &mut back, &mut third]).await;
+    }
+    assert!(server.server.refused_handshakes() > refused);
+    assert!(server.closed().is_empty());
+    server.assert_holds(2);
 }
 
 #[tokio::test]

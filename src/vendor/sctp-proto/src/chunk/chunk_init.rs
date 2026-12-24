@@ -273,6 +273,14 @@ impl Chunk for ChunkInit {
 }
 
 impl ChunkInit {
+    /// Whether the sender takes FORWARD TSN (RFC 3758), as its Supported Extensions say.
+    pub(crate) fn supports_forward_tsn(&self) -> bool {
+        self.params
+            .iter()
+            .filter_map(|p| p.as_any().downcast_ref::<ParamSupportedExtensions>())
+            .any(|p| p.chunk_types.contains(&CT_FORWARD_TSN))
+    }
+
     pub(crate) fn set_supported_extensions(&mut self) {
         // RFC5061 https://tools.ietf.org/html/rfc6525#section-5.2
         // An implementation supporting this (Supported Extensions Parameter)

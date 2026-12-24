@@ -67,6 +67,8 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `nextgcore_sbi_request_total` | counter | `service`, `operation`, `status` | SBI requests this NF served |
 | `nextgcore_sbi_error_total` | counter | `service`, `operation`, `status` | those answered 4xx/5xx |
 | `nextgcore_sbi_request_duration_seconds` | histogram | `service` | time to answer |
+| `nextgcore_sbi_connections` | gauge | | connections this NF's SBI listeners hold |
+| `nextgcore_sbi_connections_refused_total` | counter | `reason` (`total`, `peer`, `descriptors`) | connections refused because of a [connection limit](configuration/overview.md#sbi-time-outs-and-connection-limits) |
 | `nextgcore_nrf_registered` | gauge | | 1 while the NF holds an NRF registration (NFRegister answered, no 404 heartbeat since) |
 | `nextgcore_nrf_registrations_total` | counter | | successful NFRegisters, re-registrations included |
 | `nextgcore_nrf_heartbeats_total` | counter | `result` (`ok`, `not_found`, `rejected`, `transport_error`) | NFUpdate heartbeats |
@@ -95,6 +97,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_auth_failure_total` | counter | `source` (`network`: Authentication Reject sent; `ue`: Authentication Failure received) | failed authentications |
 | `amf_ngap_messages_total` | counter | `direction` (`rx`, `tx`), `procedure` (TS 38.413 §9.4.7 name), `outcome` (`initiating`, `successful`, `unsuccessful`) | NGAP PDUs |
 | `amf_ngap_failures_total` | counter | `direction`, `procedure` | NGAP unsuccessful outcomes |
+| `amf_sctp_handshakes_refused_total` | counter | | SCTP handshakes refused because `amf.ngap.sctp.max_associations` is reached (`userspace` backend only, #2674) |
 | `amf_ng_reset_ue_idled` | counter | | registered UEs an NG Reset moved to CM-IDLE (#754) |
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |
 | `amf_nsac_ue_admissions` | gauge | | UE admissions (SUPI, access type, S-NSSAI) the NSACF granted and the AMF holds, each to be counted out on deregistration (#1876) |

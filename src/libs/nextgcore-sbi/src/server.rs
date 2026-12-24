@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_rustls::TlsAcceptor;
 
 pub use crate::callback_auth::OAuth2CallbackExemption;
+use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse};
 use crate::overload::OverloadReporter;
@@ -41,6 +42,19 @@ pub(crate) fn body_too_large_response(max_body: usize) -> SbiResponse {
     })
     .to_string();
     SbiResponse::with_status(413).with_body(body, "application/problem+json")
+}
+
+/// The answer to a request whose body did not arrive within `limit` (#2911): 408,
+/// which TS 29.500 Table 5.2.7.1-1 lists for every method and Table 5.2.7.2-1 has
+/// no cause for.
+fn body_too_slow_response(limit: Duration) -> SbiResponse {
+    let body = serde_json::json!({
+        "title": "Request Timeout",
+        "status": 408,
+        "detail": format!("the request body did not arrive within {} s", limit.as_secs()),
+    })
+    .to_string();
+    SbiResponse::with_status(408).with_body(body, "application/problem+json")
 }
 
 /// The answer to a request whose path fails [`path_segment_refusal`] (#1934),
@@ -189,6 +203,9 @@ pub struct SbiServerConfig {
     /// The NF owns the metric — see [`OverloadReporter`] for why this layer does
     /// not try to measure load itself.
     pub overload_reporter: Option<Arc<OverloadReporter>>,
+    /// #2911: how long a peer may hold a connection that does nothing, and how
+    /// many connections it may hold. Defaults to the environment's values.
+    pub connection_limits: ConnectionLimits,
 }
 
 impl Default for SbiServerConfig {
@@ -216,6 +233,7 @@ impl Default for SbiServerConfig {
             server_nf_type: None,
             server_nf_id: None,
             overload_reporter: None,
+            connection_limits: ConnectionLimits::default(),
         }
     }
 }
@@ -552,8 +570,9 @@ pub fn bearer_decision(
 /// §6.7.3: a request that "did not contain a token" is answered without an
 /// `error` attribute. A request using another scheme carries no Bearer token
 /// either (RFC 6750 §3.1), and nor does a bare `Bearer` with nothing after it.
-/// Same test as nrfd's `oauth2_gate`.
-fn bearer_presented(auth_header: Option<&str>) -> bool {
+/// Same test as nrfd's `oauth2_gate`. Public for a handler that verifies a token
+/// only when one is presented (nefd, #2637).
+pub fn bearer_presented(auth_header: Option<&str>) -> bool {
     auth_header.is_some_and(|h| {
         h.trim()
             .get(..7)
@@ -732,6 +751,10 @@ struct SbiService<H: SbiRequestHandler> {
     /// Maximum request body size, in bytes, buffered before rejecting with
     /// 413 (T1.4).
     max_request_body_size: usize,
+    /// How long the peer has to send a request body (#2911).
+    request_body_timeout: Duration,
+    /// Counts the requests in progress on this connection (#2911).
+    activity: Arc<Activity>,
     /// RFC 5705 TLS exporter secret extracted from the N32-c TLS connection
     /// once per connection (T1.5b). Shared across all multiplexed requests on
     /// the same HTTP/2 connection and threaded into each `SbiRequest`.
@@ -769,6 +792,8 @@ impl<H: SbiRequestHandler> Clone for SbiService<H> {
             handler: self.handler.clone(),
             oauth: self.oauth.clone(),
             max_request_body_size: self.max_request_body_size,
+            request_body_timeout: self.request_body_timeout,
+            activity: self.activity.clone(),
             tls_exporter_secret: self.tls_exporter_secret.clone(),
             peer_cert_nf_instance_id: self.peer_cert_nf_instance_id.clone(),
             peer_cert_nf_types: self.peer_cert_nf_types.clone(),
@@ -792,6 +817,8 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
         let handler = self.handler.clone();
         let oauth = self.oauth.clone();
         let max_body = self.max_request_body_size;
+        let body_timeout = self.request_body_timeout;
+        let in_progress = self.activity.request();
         let tls_exporter_secret = self.tls_exporter_secret.clone();
         let peer_cert_nf_instance_id = self.peer_cert_nf_instance_id.clone();
         let peer_cert_nf_types = self.peer_cert_nf_types.clone();
@@ -811,6 +838,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
         let counted = (!probe).then(|| (method, path.clone()));
 
         let serve = Box::pin(async move {
+            let _in_progress = in_progress;
             // Health/readiness probe — handled before the NF handler
             if probe {
                 let body = Full::new(Bytes::from(r#"{"status":"healthy"}"#));
@@ -824,49 +852,61 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             // Convert hyper request to SbiRequest, enforcing the body-size cap
             // BEFORE buffering (T1.4). An oversize body is rejected with 413
             // ProblemDetails without allocating the full body.
-            let mut sbi_request =
-                match convert_request(req, max_body, tls_exporter_secret, peer_cert_nf_instance_id)
-                    .await
-                {
-                    Ok(mut request) => {
-                        // #1611: the verified leaf's RFC 9310 NF types travel with
-                        // the request (the NRF binds an NFRegister's nfType to them).
-                        request.peer_cert_nf_types = peer_cert_nf_types.clone();
-                        request.peer_cert_present = peer_cert_present;
-                        request.peer_cert_uri_sans = peer_cert_uri_sans.clone();
-                        request.peer_cert_dns_sans = peer_cert_dns_sans.clone();
-                        request.peer_cert_der = peer_cert_der.clone();
-                        request.peer_addr = Some(peer_addr);
-                        request
-                    }
-                    Err(ConvertRequestError::BodyTooLarge) => {
-                        let resp = body_too_large_response(max_body);
-                        return Ok(convert_response_with_identity(
-                            resp,
-                            server_identity.as_ref(),
-                            overload_reporter.as_ref(),
-                        ));
-                    }
-                    // #867: an incomplete request is answered 400 (TS 29.500 §5.2.7.2,
-                    // INVALID_MSG_FORMAT) and never reaches the handler. The peer has
-                    // usually reset the stream, so the answer may not arrive.
-                    Err(ConvertRequestError::BodyReadFailed) => {
-                        let body = serde_json::json!({
-                            "title": "Bad Request",
-                            "status": 400,
-                            "detail": "the request body could not be read",
-                            "cause": "INVALID_MSG_FORMAT",
-                        })
-                        .to_string();
-                        let resp = SbiResponse::with_status(400)
-                            .with_body(body, "application/problem+json");
-                        return Ok(convert_response_with_identity(
-                            resp,
-                            server_identity.as_ref(),
-                            overload_reporter.as_ref(),
-                        ));
-                    }
-                };
+            let mut sbi_request = match convert_request(
+                req,
+                max_body,
+                body_timeout,
+                tls_exporter_secret,
+                peer_cert_nf_instance_id,
+            )
+            .await
+            {
+                Ok(mut request) => {
+                    // #1611: the verified leaf's RFC 9310 NF types travel with
+                    // the request (the NRF binds an NFRegister's nfType to them).
+                    request.peer_cert_nf_types = peer_cert_nf_types.clone();
+                    request.peer_cert_present = peer_cert_present;
+                    request.peer_cert_uri_sans = peer_cert_uri_sans.clone();
+                    request.peer_cert_dns_sans = peer_cert_dns_sans.clone();
+                    request.peer_cert_der = peer_cert_der.clone();
+                    request.peer_addr = Some(peer_addr);
+                    request
+                }
+                Err(ConvertRequestError::BodyTooLarge) => {
+                    let resp = body_too_large_response(max_body);
+                    return Ok(convert_response_with_identity(
+                        resp,
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
+                }
+                Err(ConvertRequestError::BodyTooSlow) => {
+                    return Ok(convert_response_with_identity(
+                        body_too_slow_response(body_timeout),
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
+                }
+                // #867: an incomplete request is answered 400 (TS 29.500 §5.2.7.2,
+                // INVALID_MSG_FORMAT) and never reaches the handler. The peer has
+                // usually reset the stream, so the answer may not arrive.
+                Err(ConvertRequestError::BodyReadFailed) => {
+                    let body = serde_json::json!({
+                        "title": "Bad Request",
+                        "status": 400,
+                        "detail": "the request body could not be read",
+                        "cause": "INVALID_MSG_FORMAT",
+                    })
+                    .to_string();
+                    let resp =
+                        SbiResponse::with_status(400).with_body(body, "application/problem+json");
+                    return Ok(convert_response_with_identity(
+                        resp,
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
+                }
+            };
 
             // #1934 review M1: one path shape for every check that follows. A
             // router that drops empty segments and a scope rule that does not
@@ -1063,6 +1103,8 @@ enum ConvertRequestError {
     /// The body could not be read: the peer reset the stream or the connection
     /// failed mid-body (#867). The request is incomplete and is never dispatched.
     BodyReadFailed,
+    /// The body did not arrive in time (#2911).
+    BodyTooSlow,
 }
 
 /// HTTP/2 server-side resource limits applied to every accepted connection
@@ -1073,6 +1115,7 @@ struct Http2Limits {
     max_concurrent_streams: Option<u32>,
     max_frame_size: Option<u32>,
     max_header_list_size: Option<u32>,
+    connection: ConnectionLimits,
 }
 
 impl Http2Limits {
@@ -1081,6 +1124,7 @@ impl Http2Limits {
             max_concurrent_streams: config.max_concurrent_streams,
             max_frame_size: config.max_frame_size,
             max_header_list_size: config.max_header_list_size,
+            connection: config.connection_limits,
         }
     }
 
@@ -1096,6 +1140,11 @@ impl Http2Limits {
         if let Some(sz) = self.max_header_list_size {
             builder.max_header_list_size(sz);
         }
+        // #2911: a peer that vanished without closing is found by a PING.
+        builder
+            .timer(hyper_util::rt::TokioTimer::new())
+            .keep_alive_interval(self.connection.ping_interval)
+            .keep_alive_timeout(self.connection.ping_timeout);
     }
 }
 
@@ -1156,6 +1205,7 @@ pub fn path_segment_refusal(path: &str) -> Option<String> {
 async fn convert_request(
     req: Request<Incoming>,
     max_body_size: usize,
+    body_timeout: Duration,
     tls_exporter_secret: Option<Vec<u8>>,
     peer_cert_nf_instance_id: Option<String>,
 ) -> Result<SbiRequest, ConvertRequestError> {
@@ -1246,7 +1296,15 @@ async fn convert_request(
     let declared_length: Option<usize> = http
         .get_header("content-length")
         .and_then(|v| v.trim().parse().ok());
-    match limited.collect().await {
+    let Ok(collected) = tokio::time::timeout(body_timeout, limited.collect()).await else {
+        log::warn!(
+            "cid={correlation_id} method={method} service={} reason=BODY_TIMEOUT: the body did \
+             not arrive within {body_timeout:?}; the request is not dispatched",
+            nextgcore_metrics::nf::sbi_service(&uri)
+        );
+        return Err(ConvertRequestError::BodyTooSlow);
+    };
+    match collected {
         // #867: hyper ends an HTTP/2 request body quietly when the peer resets the
         // stream with CANCEL (or NO_ERROR), so a request cut off mid-body arrives as
         // a complete one with what was sent so far, empty included. A body shorter
@@ -1725,6 +1783,9 @@ impl SbiServer {
         // #65: the producer-side OCI source, shared by every connection.
         let overload_reporter = self.config.overload_reporter.clone();
 
+        // #2911: the connections this listener holds.
+        let table = ConnectionTable::new(&self.config.connection_limits);
+
         // Spawn the server task
         tokio::spawn(async move {
             let mut accept_backoff = AcceptBackoff::default();
@@ -1734,6 +1795,12 @@ impl SbiServer {
                         match result {
                             Ok((stream, peer)) => {
                                 accept_backoff.on_success();
+                                // Refused by closing it: left in the queue, the
+                                // connections of one peer would hold up the others.
+                                let Some(admitted) = table.admit(peer.ip(), &local_addr) else {
+                                    continue;
+                                };
+                                let activity = Activity::new();
                                 let handler_ref = handler.clone();
                                 let oauth_ref = oauth.clone();
                                 let http2_limits = http2_limits;
@@ -1744,13 +1811,29 @@ impl SbiServer {
                                 // not inside the spawned task: cloning inside
                                 // races with `stop()` observing the channel
                                 // closed before the new task has registered.
-                                let conn_graceful = graceful_rx.clone();
+                                let mut conn_graceful = graceful_rx.clone();
                                 let conn_drain = drain_tx.clone();
 
                                 if let Some(ref acceptor) = tls_acceptor {
                                     let acceptor = acceptor.clone();
                                     tokio::spawn(async move {
-                                        match acceptor.accept(stream).await {
+                                        // #2911: a handshake ends with `stop()`, and
+                                        // by itself when the peer does not go on.
+                                        let limit = http2_limits.connection.handshake_timeout;
+                                        let accepted = tokio::select! {
+                                            accepted = tokio::time::timeout(
+                                                limit,
+                                                acceptor.accept(stream),
+                                            ) => accepted,
+                                            Ok(()) = conn_graceful.changed() => return,
+                                        };
+                                        let accepted = accepted.unwrap_or_else(|_| {
+                                            Err(std::io::Error::new(
+                                                std::io::ErrorKind::TimedOut,
+                                                format!("no TLS handshake within {limit:?}"),
+                                            ))
+                                        });
+                                        match accepted {
                                             Ok(tls_stream) => {
                                                 // ── T1.5b: extract RFC 5705 exporter secret ──
                                                 // `get_ref()` on a tokio_rustls server TlsStream
@@ -1855,6 +1938,8 @@ impl SbiServer {
                                                     handler: handler_ref,
                                                     oauth: oauth_ref,
                                                     max_request_body_size,
+                                                    request_body_timeout: http2_limits.connection.request_body_timeout,
+                                                    activity: activity.clone(),
                                                     tls_exporter_secret,
                                                     peer_cert_nf_instance_id,
                                                     peer_cert_nf_types,
@@ -1869,15 +1954,16 @@ impl SbiServer {
                                                 };
                                                 let tls_stream =
                                                     crate::conn_end::PeerSpoke::new(tls_stream);
-                                                let peer_spoke = tls_stream.flag();
+                                                let received = tls_stream.received();
                                                 let io = TokioIo::new(tls_stream);
                                                 serve_connection_gracefully(
                                                     io,
-                                                    peer_spoke,
+                                                    received,
+                                                    activity,
                                                     service,
                                                     http2_limits,
                                                     conn_graceful,
-                                                    conn_drain,
+                                                    (conn_drain, admitted),
                                                     "SBI server HTTP/2 TLS",
                                                     peer,
                                                 )
@@ -1896,6 +1982,8 @@ impl SbiServer {
                                         handler: handler_ref,
                                         oauth: oauth_ref,
                                         max_request_body_size,
+                                        request_body_timeout: http2_limits.connection.request_body_timeout,
+                                        activity: activity.clone(),
                                         // No TLS on plaintext connections, so no
                                         // exporter secret and no peer certificate.
                                         tls_exporter_secret: None,
@@ -1910,15 +1998,16 @@ impl SbiServer {
                                         overload_reporter: overload_reporter_ref,
                                     };
                                     let stream = crate::conn_end::PeerSpoke::new(stream);
-                                    let peer_spoke = stream.flag();
+                                    let received = stream.received();
                                     let io = TokioIo::new(stream);
                                     tokio::spawn(serve_connection_gracefully(
                                         io,
-                                        peer_spoke,
+                                        received,
+                                        activity,
                                         service,
                                         http2_limits,
                                         conn_graceful,
-                                        conn_drain,
+                                        (conn_drain, admitted),
                                         "SBI server HTTP/2",
                                         peer,
                                     ));
@@ -2030,43 +2119,79 @@ impl SbiServer {
 /// still being driven. Returning here instead (the tempting one-liner) sends
 /// nothing and drops everything.
 ///
-/// `drain_token` is never used; holding it until this function returns is the
-/// point. [`RunningState::drain`] resolves once every token has dropped.
+/// #2911: it also ends a connection the peer leaves unused: one that has not
+/// opened HTTP/2 within the handshake time-out (or by the time of the signal) is
+/// dropped, one without a request for the idle time-out is closed with a GOAWAY.
+///
+/// `_held` is never used; holding it until this function returns is the point.
+/// [`RunningState::drain`] resolves once every token has dropped, and the
+/// connection's place in the [`ConnectionTable`] comes free.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection_gracefully<I, H>(
     io: I,
-    peer_spoke: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+    activity: Arc<Activity>,
     service: SbiService<H>,
     http2_limits: Http2Limits,
     mut graceful: watch::Receiver<bool>,
-    drain_token: mpsc::Sender<()>,
+    _held: (mpsc::Sender<()>, Admitted),
     label: &'static str,
     peer: SocketAddr,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     H: SbiRequestHandler,
 {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let limits = http2_limits.connection;
     let mut builder = http2::Builder::new(hyper_util::rt::TokioExecutor::new());
     http2_limits.apply(&mut builder);
     let conn = builder.serve_connection(io, service);
     let mut conn = std::pin::pin!(conn);
 
-    // Two futures race: the connection finishing on its own, and the shutdown
-    // signal arriving. Only the second needs handling; the first is the normal
-    // keep-alive close.
-    let drained = tokio::select! {
-        result = conn.as_mut() => result,
-        signal = graceful.changed() => {
-            match signal {
-                // `stop()` fired: queue the GOAWAY, then drive the connection to
-                // completion so it is actually written and the in-flight streams
-                // get their responses.
-                Ok(()) => {
+    let opened = || received.load(Relaxed) >= crate::conn_end::PREFACE_LEN;
+    let preface_due = tokio::time::sleep(limits.handshake_timeout);
+    let mut preface_due = std::pin::pin!(preface_due);
+    let mut preface_checked = false;
+    let mut signalled = false;
+
+    let drained = loop {
+        tokio::select! {
+            result = conn.as_mut() => break result,
+            signal = graceful.changed(), if !signalled => {
+                signalled = true;
+                // An error means that the server was dropped without stop():
+                // there is nothing to wait for, serve the connection out.
+                if signal.is_ok() {
+                    if !opened() {
+                        return;
+                    }
+                    // `stop()` fired: queue the GOAWAY, then drive the connection
+                    // to completion so it is actually written and the in-flight
+                    // streams get their responses.
                     conn.as_mut().graceful_shutdown();
-                    conn.as_mut().await
+                    break conn.as_mut().await;
                 }
-                // The watch sender is gone (the server was dropped without
-                // stop()). Nothing to wait for; serve the connection out.
-                Err(_) => conn.as_mut().await,
+            }
+            () = preface_due.as_mut(), if !preface_checked => {
+                preface_checked = true;
+                if !opened() {
+                    log::debug!(
+                        "{label} connection with {peer} dropped: no HTTP/2 preface within {:?}",
+                        limits.handshake_timeout
+                    );
+                    return;
+                }
+            }
+            () = idle_for(&activity, limits.idle_timeout) => {
+                log::debug!("{label} connection with {peer} closed: no request for a while");
+                conn.as_mut().graceful_shutdown();
+                // A request that crossed the GOAWAY is still answered; a peer that
+                // does not close is dropped.
+                break tokio::select! {
+                    result = conn.as_mut() => result,
+                    () = idle_for(&activity, Some(GRACEFUL_DRAIN_TIMEOUT)) => return,
+                };
             }
         }
     };
@@ -2078,10 +2203,28 @@ async fn serve_connection_gracefully<I, H>(
             label,
             &peer.to_string(),
             &e,
-            peer_spoke.load(std::sync::atomic::Ordering::Relaxed),
+            received.load(Relaxed) > 0,
         );
     }
-    drop(drain_token);
+}
+
+/// Return once `activity` has seen no request for `limit`; never for `None`.
+async fn idle_for(activity: &Activity, limit: Option<Duration>) {
+    let Some(limit) = limit else {
+        return std::future::pending().await;
+    };
+    let mut from = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(from + limit).await;
+        // While a request is in progress the wait starts again: it cannot have
+        // ended `limit` ago yet.
+        let now = tokio::time::Instant::now();
+        match activity.idle_since() {
+            Some(since) if since + limit <= now => return,
+            Some(since) => from = since,
+            None => from = now,
+        }
+    }
 }
 
 /// Stream identifier for tracking requests

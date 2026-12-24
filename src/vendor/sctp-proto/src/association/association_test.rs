@@ -308,97 +308,44 @@ fn test_assoc_create_new_stream() -> Result<()> {
     Ok(())
 }
 
-fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: bool) {
-    let mut a = create_association(TransportConfig::default());
-    a.set_state(initial_state);
-    let pkt = Packet {
-        common_header: CommonHeader {
-            source_port: 5001,
-            destination_port: 5002,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut init = ChunkInit {
-        initial_tsn: 1234,
-        num_outbound_streams: 1001,
-        num_inbound_streams: 1002,
-        initiate_tag: 5678,
-        advertised_receiver_window_credit: 512 * 1024,
-        ..Default::default()
-    };
-    init.set_supported_extensions();
-
-    let result = a.handle_init(&pkt, &init);
-    if expect_err {
-        assert!(result.is_err(), "{} should fail", name);
-        return;
-    } else {
-        assert!(result.is_ok(), "{} should be ok", name);
-    }
-    assert_eq!(
-        if init.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            init.initial_tsn - 1
-        },
-        a.peer_last_tsn,
-        "{} should match",
-        name
-    );
-    // nextgcore patch (#813), RFC 9260 §5.1.1: the outbound count is bounded by the
-    // peer's MIS (1002), the inbound count by the peer's OS (1001).
-    assert_eq!(1002, a.my_max_num_outbound_streams, "{} should match", name);
-    assert_eq!(1001, a.my_max_num_inbound_streams, "{} should match", name);
-    assert_eq!(5678, a.peer_verification_tag, "{} should match", name);
-    assert_eq!(
-        pkt.common_header.source_port, a.destination_port,
-        "{} should match",
-        name
-    );
-    assert_eq!(
-        pkt.common_header.destination_port, a.source_port,
-        "{} should match",
-        name
-    );
-    assert!(a.use_forward_tsn, "{} should be set to true", name);
-}
-
 #[test]
-fn test_assoc_handle_init() -> Result<()> {
-    handle_init_test("normal", AssociationState::Closed, false);
-
-    handle_init_test(
-        "unexpected state established",
-        AssociationState::Established,
-        true,
+fn an_accepted_association_has_what_the_cookie_says() {
+    let cookie = Cookie {
+        local_tag: 1,
+        peer_tag: 5678,
+        local_tsn: 0,
+        peer_tsn: 1234,
+        peer_window: 70_000,
+        outbound_streams: 5,
+        inbound_streams: 3,
+        local_port: 38412,
+        peer_port: 5001,
+        forward_tsn: true,
+        tie_tag: 0,
+    };
+    let a = Association::accept(
+        Arc::new(ServerConfig::new()),
+        1400,
+        SocketAddr::from_str("192.0.2.1:9899").unwrap(),
+        None,
+        Instant::now(),
+        &cookie,
+        Bytes::from_static(b"cookie"),
+        None,
     );
-
-    handle_init_test(
-        "unexpected state shutdownAckSent",
-        AssociationState::ShutdownAckSent,
-        true,
-    );
-
-    handle_init_test(
-        "unexpected state shutdownPending",
-        AssociationState::ShutdownPending,
-        true,
-    );
-
-    handle_init_test(
-        "unexpected state shutdownReceived",
-        AssociationState::ShutdownReceived,
-        true,
-    );
-
-    handle_init_test(
-        "unexpected state shutdownSent",
-        AssociationState::ShutdownSent,
-        true,
-    );
-
-    Ok(())
+    assert_eq!(a.state(), AssociationState::Established);
+    assert!(a.side.is_server());
+    assert_eq!(a.my_verification_tag, 1);
+    assert_eq!(a.peer_verification_tag, 5678);
+    assert_eq!(a.my_next_tsn, 0);
+    assert_eq!(a.cumulative_tsn_ack_point, u32::MAX);
+    assert_eq!(a.peer_last_tsn, 1233);
+    assert_eq!(a.rwnd, 70_000);
+    assert_eq!(a.ssthresh, 70_000);
+    assert_eq!(a.my_max_num_outbound_streams, 5);
+    assert_eq!(a.my_max_num_inbound_streams, 3);
+    assert_eq!((a.source_port, a.destination_port), (38412, 5001));
+    assert!(a.use_forward_tsn);
 }
 
 #[test]

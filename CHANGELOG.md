@@ -13,6 +13,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
+  33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
+  and `-requester-nf-type` must be shown by the client certificate of the connection or by the
+  consumer's `3gpp-Sbi-Client-Credentials` assertion, on every request. Otherwise the answer is 403
+  `ACCESS_TOKEN_DENIED`; without the instance ID it is 400 `MISSING_ACCESS_TOKEN_INFO`. scpd no
+  longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
+  `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
+  arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
+  certificate an assertion too. No shipped NF sends Model D requests. The client certificate that
+  scpd verified on the consumer's connection goes with the token request in
+  `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
+  (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
+- **nrfd accepts a token request that an SCP relays for a consumer** (TS 33.501 §13.4.1.3.2). When
+  the certificate of the connection has the NF type `SCP` and names another instance than the
+  request, the consumer's client credentials assertion decides, if nrfd verified it itself
+  (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
+  certificate of any other NF type still speaks only for its own instance, and
+  `require_client_cert_binding` still needs a certificate of the consumer.
 - **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
   profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
   seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
@@ -38,9 +56,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
   N32-f too, as it already must on N32-c.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
-  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
-  unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
-  HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB at the sixth in a
+  row that stays unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A
+  gNB must answer a HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+- **The default SCTP backend holds at most 1024 associations** (#2674), in amfd (N2) and in mmed (S1
+  and SBc). The next peer is refused with an ABORT, "Out of Resource". amfd reads another limit from
+  `amf.ngap.sctp.max_associations` and counts the refusals in `amf_sctp_handshakes_refused_total`.
+  At the limit an association that has left 2 probes in a row unanswered ends for a new peer.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -105,6 +127,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   rest in `ascReqData` and `ascRespData`. `SUCCESSFUL_RESOURCES_ALLOCATION` used to be sent, under
   another name, as soon as pcfd had made a rule. It now needs an SMF that reports `SUCC_RES_ALLO`,
   which smfd does not yet (#3155), so no AF gets it until then.
+- **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
+  the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
+  connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
+  PING that it must answer within 20 s, as TS 29.500 §5.2.6 requires. A listener holds at most 4096
+  connections and 2048 from one address, fewer where the open-file limit is low. Clients that keep a
+  connection open must open a new one after a GOAWAY; nextgcore's and nextgsim's do. An SCP or a NAT
+  that needs more than 2048 connections to one NF needs `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER`.
+- **While the NRF cannot be reached, an NF goes on using the token keys it holds, for up to an hour**
+  (#2914). A key that the NRF withdraws just before such an outage is therefore accepted for up to an
+  hour instead of 5 minutes. A fetch that succeeds replaces the keys at once.
+  With `NEXTGCORE_SBI_KEY_MAX_AGE_SECS=0` no key is used past the 5 minutes, as before.
 - **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
   is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
   consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
@@ -118,6 +151,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `GEO_AREA` and `CIVIC_ADDR` are still subscribed, and the 201 now says the accuracy applied
   (`CGI_ECGI` for an AF on `nef.cell_location_afs`, else `TA_RA`). Requests without `accuracy`, or
   with `TA_RA`, are unchanged.
+- **nefd's T8 location reports have the TS 29.122 form** (#2636). `locationInfo` was the AMF's
+  `UserLocation` (`{"nrLocation": ...}`). It is now a `LocationInfo`: `cellId`, `trackingAreaId`,
+  `plmnId` and `ageOfLocationInfo`, or `{"userLocation": ...}` for an AF that offers the feature
+  `enNB1` in `supportedFeatures`. A subscription at TA level no longer gets the cell; before, every
+  report named it, whatever accuracy the 201 said. An AF that read `locationInfo.nrLocation` must
+  offer `enNB1` and read `locationInfo.userLocation.nrLocation`, or read the attributes. The 201 now
+  carries the common `supportedFeatures` instead of echoing the offer.
+- **nefd refuses a monitoring request whose access token does not verify, also when no token is
+  required** (#2637). Before, a listener without OAuth2 enforcement ignored the token. An AF that
+  sends none is served as before.
 - **lmfd reports `velocityEstimate` speeds in km/h** (#2467). The `hSpeed` of the velocity lmfd
   derives from two fixes (DetermineLocation with `velocityRequested`) is now in kilometres per hour,
   as TS 29.572 §6.1.6.2.18 defines it; before, it was metres per second, so 3.6 times too low. The
@@ -379,6 +422,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **The default SCTP backend keeps nothing for an INIT** (#2674). An association began with the INIT
+  and stayed if the peer went no further. Now its state travels in the State Cookie, signed and valid
+  for 60 s, and the COOKIE ECHO sets the association up (RFC 9260 section 5.1.3). An INIT no longer
+  reaches a live association. When a gNB restarts and connects again from its address, amfd first
+  ends the old association, with its UEs, and then takes up the new one (section 5.2.4).
 - **sctp-proto checks lengths before it reads.** A chunk or parameter shorter than its fields (RFC
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
@@ -387,6 +435,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
   other gNBs are served meanwhile.
+- **udmd resynchronises TUAK subscribers** (#2652). It checked every AUTS with MILENAGE, so a USIM with
+  TUAK that was out of step was refused with 403 and could not register again.
+- **udmd resynchronises after a restart, and with several instances** (#2781). It accepted an AUTS only
+  for the last RAND it had issued itself. Now the RAND of the request counts, checked by MAC-S. An old
+  AUTS no longer takes the stored SQN back to values that were used.
+- **udmd finds the UDR and the AUSF at the NRF** (#2773). It never asked, so without `UDR_SBI_ADDR` every
+  request failed, and without `AUSF_SBI_ADDR` SoR and UPU data were withheld. SoR and UPU protection
+  now go only to the AUSF that authenticated the UE; before, any cached AUSF could be asked, and the UE
+  refuses its MAC. A discovered UDR comes before `UDR_SBI_ADDR`.
 - **One busy gNB no longer delays the SCTP timers of the others** (#2677): retransmissions and
   handshakes waited until no packet had arrived for 100 ms.
 - **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
@@ -396,6 +453,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `MISSING_BODY`), else `(unknown code)`; the NRF's own log has the reason. The SCP chooses 400
   `MISSING_ACCESS_TOKEN_INFO` or 403 `ACCESS_TOKEN_DENIED` by that code, not by searching the text.
   The `Debug` output of the token request, response and consumer shows no token and no assertion.
+- **nefd identifies an AF by the access token it presents, without requiring one** (#2637). Under the
+  `dev` SBI profile no caller had an identity, so no AF could have the cell-level location
+  `nef.cell_location_afs` lists it for, and its subscriptions were anyone's to delete. A token
+  presented to the monitoring APIs is now verified (the NRF's signature, expiry, audience `NEF`, scope
+  `nnef-eventexposure`) and its subject owns what it creates.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
@@ -436,6 +498,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **pcfd's allocation events have the names of TS 29.514 and say what the SMF reported** (#2844, #2845):
   `SUCCESSFUL_RESOURCES_ALLOCATION` and `FAILED_RESOURCES_ALLOCATION`, the latter with
   `failedResourcAllocReports`. See the upgrade note.
+- **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
+  client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
+  an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
+  least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
+  the NRF suspended the NF. A connection on which a request got no answer is not used again,
+  also when the caller gave up before the time-out.
+- **A quiet or slow peer no longer keeps an SBI connection for ever** (#2911): time-outs, a PING and
+  connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
+  configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New
+  metrics: `nextgcore_sbi_connections` and `nextgcore_sbi_connections_refused_total`.
+- **An NRF outage no longer makes every NF refuse valid tokens after 5 minutes** (#2914). The keys an
+  NF holds stay in use for up to an hour while the NRF cannot be reached. Requests share one fetch
+  of the keys, it starts before the keys run out, and after a failure the next one waits.
+- **Tokens with unknown key names no longer cost one NRF request each** (#2915). An NF asks the NRF
+  for its keys again at most every 10 s because of such a token. Until then it is refused with 401,
+  or with 503 while the NRF cannot be reached.
 - eesd checks both sides of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
   configured peer EES, and the pull and push operations admit only such a peer, known by the subject
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A

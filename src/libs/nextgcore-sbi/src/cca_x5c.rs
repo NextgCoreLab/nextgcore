@@ -351,6 +351,123 @@ pub fn verify_x5c_binding(
     })
 }
 
+/// Clock skew allowed on a CCA's `iat`.
+const CCA_IAT_SKEW_SECS: u64 = 60;
+
+fn cca_error(what: &str) -> SbiError {
+    SbiError::AuthenticationFailed(format!("client credentials assertion: {what}"))
+}
+
+/// Decode one base64url JSON part of a CCA.
+fn cca_json(part: &str, what: &str) -> SbiResult<serde_json::Value> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    URL_SAFE_NO_PAD
+        .decode(part)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| cca_error(&format!("the {what} is not base64url JSON")))
+}
+
+/// The three parts of a compact JWS.
+fn cca_parts(cca: &str) -> SbiResult<[&str; 3]> {
+    let parts: Vec<&str> = cca.split('.').collect();
+    <[&str; 3]>::try_from(parts).map_err(|_| cca_error("not a three-part JWT"))
+}
+
+/// Check the claims of a CCA (TS 33.501 §13.3.8.2, §13.3.8.3) without its
+/// signature: `sub` (and `iss`, when present) name `nf_instance_id`, `exp` is
+/// there and in the future, `iat` is there and not in the future, and `aud`
+/// holds `audience`.
+///
+/// This proves nothing about who sent it: anyone can write claims. Use
+/// [`verify_cca`] for a proof. The error never quotes the assertion.
+pub fn check_cca_claims(
+    cca: &str,
+    nf_instance_id: &str,
+    audience: &str,
+    now: u64,
+) -> SbiResult<()> {
+    use crate::owner_binding::same_nf_instance_id;
+
+    let claims = cca_json(cca_parts(cca)?[1], "payload")?;
+    let text = |name: &str| claims.get(name).and_then(|v| v.as_str());
+    if !text("sub").is_some_and(|sub| same_nf_instance_id(sub, nf_instance_id)) {
+        return Err(cca_error("the subject is not the claimed NF instance"));
+    }
+    if claims.get("iss").is_some()
+        && !text("iss").is_some_and(|iss| same_nf_instance_id(iss, nf_instance_id))
+    {
+        return Err(cca_error("the issuer is not the claimed NF instance"));
+    }
+    match claims.get("exp").and_then(|v| v.as_u64()) {
+        Some(exp) if exp > now => {}
+        Some(_) => return Err(cca_error("expired")),
+        None => return Err(cca_error("no expiration time")),
+    }
+    match claims.get("iat").and_then(|v| v.as_u64()) {
+        Some(iat) if iat <= now.saturating_add(CCA_IAT_SKEW_SECS) => {}
+        Some(_) => return Err(cca_error("issued in the future")),
+        None => return Err(cca_error("no issue time")),
+    }
+    let for_us = match claims.get("aud") {
+        Some(serde_json::Value::String(one)) => one == audience,
+        Some(serde_json::Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(audience)),
+        _ => false,
+    };
+    if !for_us {
+        return Err(cca_error("the audience does not match"));
+    }
+    Ok(())
+}
+
+/// Verify a CCA completely (TS 33.501 §13.3.8.3): the claims of
+/// [`check_cca_claims`], its `x5c` chain up to one of `trust_anchors`, the NF
+/// Instance ID of the signing certificate, and the ES256 signature against that
+/// certificate's key. `Ok` proves that `nf_instance_id` signed it.
+///
+/// A CCA without `x5c`, or with an `x5u`, is refused: this function has no other
+/// source for the key. The error never quotes the assertion.
+pub fn verify_cca(
+    cca: &str,
+    nf_instance_id: &str,
+    audience: &str,
+    trust_anchors: &[Vec<u8>],
+    now: u64,
+) -> SbiResult<()> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::ecdsa::signature::Verifier;
+
+    check_cca_claims(cca, nf_instance_id, audience, now)?;
+    let [header, payload, signature] = cca_parts(cca)?;
+    let jose = cca_json(header, "header")?;
+    if jose.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err(cca_error("the algorithm is not ES256"));
+    }
+    let chain = match cert_reference_from_jose_header(&jose)? {
+        CcaCertReference::Chain(chain) => chain,
+        CcaCertReference::Url(_) => {
+            return Err(cca_error("the certificate is only referenced by a URL"))
+        }
+        CcaCertReference::Absent => return Err(cca_error("no signing certificate")),
+    };
+    let cert = verify_x5c_binding(&chain, trust_anchors, now)?;
+    if !crate::owner_binding::same_nf_instance_id(&cert.nf_instance_id, nf_instance_id) {
+        return Err(cca_error(
+            "the signing certificate names another NF instance",
+        ));
+    }
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature)
+        .ok()
+        .and_then(|b| p256::ecdsa::Signature::from_slice(&b).ok())
+        .ok_or_else(|| cca_error("the signature is not an ES256 signature"))?;
+    cert.es256_verifying_key()?
+        .verify(format!("{header}.{payload}").as_bytes(), &signature)
+        .map_err(|_| cca_error("the signature does not verify"))
+}
+
 /// DER encoding of the `id-kp-jwt` extended key usage OID, `1.3.6.1.5.5.7.3.37`
 /// (RFC 9509 §2.2), as the raw OID contents webpki's [`webpki::KeyUsage`] expects
 /// — the value octets of the OBJECT IDENTIFIER, without the tag or length.
@@ -708,5 +825,75 @@ mod tests {
             der: vec![b"not a certificate".to_vec()],
         };
         assert!(verify_x5c_binding(&chain, &[ca], now()).is_err());
+    }
+
+    /// [`verify_cca`] accepts an assertion only when every part of it holds.
+    #[test]
+    fn verify_cca_checks_claims_chain_and_signature() {
+        const ID: &str = "0a000000-0000-4000-8000-000000000001";
+        const OTHER: &str = "0b000000-0000-4000-8000-000000000002";
+        let key = p256::ecdsa::SigningKey::from_slice(&[3u8; 32]).expect("key");
+        let (ca, leaf, issuer, issuer_key) = ca_and_leaf(&key, &format!("urn:uuid:{ID}"));
+        let other_leaf = leaf_signed_by(&key, &format!("urn:uuid:{OTHER}"), &issuer, &issuer_key);
+        let anchors = [ca];
+        let t = now();
+        let mint = |sub: &str, aud: &str, iat: u64, chain: &[Vec<u8>]| {
+            crate::oauth::mint_cca(&key, sub, aud, iat, 300, chain)
+        };
+        let check = |cca: &str| verify_cca(cca, ID, "NRF", &anchors, t);
+        let chain = [leaf.clone()];
+
+        let good = mint(ID, "NRF", t, &chain);
+        check(&good).expect("a complete assertion");
+        verify_cca(&good, &ID.to_uppercase(), "NRF", &anchors, t).expect("a UUID has no case");
+
+        let wrong_key = p256::ecdsa::SigningKey::from_slice(&[4u8; 32]).expect("key");
+        for (why, cca) in [
+            ("subject", mint(OTHER, "NRF", t, &chain)),
+            ("audience", mint(ID, "UDM", t, &chain)),
+            ("expired", mint(ID, "NRF", t - 301, &chain)),
+            ("future", mint(ID, "NRF", t + 61, &chain)),
+            ("no certificate", mint(ID, "NRF", t, &[])),
+            (
+                "certificate of another NF",
+                mint(ID, "NRF", t, &[other_leaf]),
+            ),
+            (
+                "signed with another key",
+                crate::oauth::mint_cca(&wrong_key, ID, "NRF", t, 300, &chain),
+            ),
+            ("no JWT", "abc".to_string()),
+        ] {
+            let err = check(&cca).expect_err(why).to_string();
+            assert!(!err.contains(&cca), "{why}: the error quotes the assertion");
+        }
+        assert!(verify_cca(&good, ID, "NRF", &[], t).is_err(), "no anchor");
+    }
+
+    /// The time claims are required, and `iss` may not contradict `sub`.
+    #[test]
+    fn check_cca_claims_requires_the_time_claims() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let check = |claims: serde_json::Value| {
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            check_cca_claims(&format!("e30.{payload}.c2ln"), "nf-1", "NRF", 1000)
+        };
+        let full = serde_json::json!({
+            "sub": "nf-1", "iss": "nf-1", "aud": ["UDM", "NRF"], "iat": 990, "exp": 1001,
+        });
+        check(full.clone()).expect("complete");
+        for (name, value) in [
+            ("exp", serde_json::Value::Null),
+            ("exp", 1000.into()),
+            ("iat", serde_json::Value::Null),
+            ("iss", "nf-2".into()),
+            ("aud", serde_json::Value::Null),
+            ("sub", serde_json::Value::Null),
+        ] {
+            let mut claims = full.clone();
+            claims[name] = value;
+            assert!(check(claims.clone()).is_err(), "{claims}");
+        }
     }
 }

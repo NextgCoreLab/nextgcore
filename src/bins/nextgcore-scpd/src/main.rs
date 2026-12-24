@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 mod cache;
 mod circuit_breaker;
 mod config;
+mod consumer_identity;
 mod context;
 mod event;
 mod proxy;
@@ -352,6 +353,17 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Who sent a Model D request (TS 33.501 §13.4.1.3.2).
+    let cca_trust_anchors = load_cca_trust_anchors(scp_yaml.cca_trust_anchors())?;
+    if nrf_uri.is_some() {
+        if let Some(warning) = consumer_identity::missing_trust_anchors_warning(
+            defaults.sbi_profile.is_production(),
+            cca_trust_anchors.is_some(),
+        ) {
+            log::warn!("{warning}");
+        }
+    }
+
     // Start the actual HTTP/2 proxy (TS 29.500 §6.10: Model C + Model D)
     let scp_proxy = Arc::new(ScpProxy::new(ScpProxyConfig {
         nrf_uri,
@@ -363,6 +375,7 @@ async fn main() -> Result<()> {
         max_cache_entries,
         cache_ttl,
         max_producer_attempts,
+        cca_trust_anchors,
         ..defaults
     }));
     let mut http_config =
@@ -433,6 +446,18 @@ async fn main() -> Result<()> {
 /// or not a valid integer.
 fn env_u64(key: &str) -> Option<u64> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+/// Load the CAs of `scp.sbi.oauth2.cca_trust_anchors` as DER. A configured file
+/// that cannot be used is a start-up error: going on without it would verify less
+/// than the operator asked for.
+fn load_cca_trust_anchors(path: Option<&str>) -> Result<Option<Vec<Vec<u8>>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let certs = nextgcore_sbi::tls::load_certs(path)
+        .map_err(|e| anyhow::anyhow!("scp.sbi.oauth2.cca_trust_anchors: {e}"))?;
+    Ok(Some(certs.iter().map(|c| c.to_vec()).collect()))
 }
 
 /// Resolve the SCP identity from the first configured source, falling back to
@@ -561,8 +586,49 @@ async fn run_event_loop_async(
 }
 
 #[cfg(test)]
+mod consumer_identity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No setting is no anchors; a set file must hold certificates, else the
+    /// start-up fails naming the setting.
+    #[test]
+    fn an_unusable_cca_trust_anchor_file_is_a_startup_error() {
+        assert!(load_cca_trust_anchors(None).unwrap().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchors.pem");
+        let load = || load_cca_trust_anchors(path.to_str());
+        assert!(load()
+            .unwrap_err()
+            .to_string()
+            .contains("cca_trust_anchors"));
+        std::fs::write(&path, "").unwrap();
+        assert!(load()
+            .unwrap_err()
+            .to_string()
+            .contains("cca_trust_anchors"));
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(Vec::new())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(&path, cert.pem()).unwrap();
+        assert_eq!(load().unwrap(), Some(vec![cert.der().to_vec()]));
+    }
+
+    #[test]
+    fn the_cca_trust_anchor_setting_is_read() {
+        let yaml = "scp:\n  sbi:\n    oauth2:\n      cca_trust_anchors: /pki/cca-ca.crt\n";
+        assert_eq!(
+            config::parse(yaml).unwrap().cca_trust_anchors(),
+            Some("/pki/cca-ca.crt")
+        );
+        assert_eq!(config::parse("scp: {}").unwrap().cca_trust_anchors(), None);
+    }
 
     #[test]
     fn test_args_default() {

@@ -57,6 +57,7 @@ pub mod server;
 #[cfg(feature = "sctp-proto")]
 pub use server::{
     FailureDetection, RecvOutcome, SctpServer, SctpServerConfig, ServerError, ServerEvent,
+    DEFAULT_MAX_ASSOCIATIONS,
 };
 
 // QUIC transport option (B13.3 - 6G forward-looking)
