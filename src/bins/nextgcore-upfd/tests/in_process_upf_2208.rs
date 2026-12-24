@@ -81,15 +81,13 @@ async fn exchange(sock: &UdpSocket, to: SocketAddr, pkt: &[u8], want: u8) -> Vec
 /// A non-blocking datagram socket pair: (the UPF's N6 end, the test's end).
 fn n6_pair() -> (RawFd, RawFd) {
     let mut fds = [0 as libc::c_int; 2];
-    let rc = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
-            0,
-            fds.as_mut_ptr(),
-        )
-    };
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
     assert_eq!(rc, 0, "socketpair");
+    // Non-blocking by fcntl, not `SOCK_NONBLOCK`, which is Linux-only (#2388).
+    for fd in fds {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(rc, 0, "F_SETFL O_NONBLOCK");
+    }
     (fds[0], fds[1])
 }
 
@@ -107,6 +105,8 @@ async fn a_upf_runs_in_process_and_forwards_uplink_to_n6_2208() {
     let mut dp = DataPlane::new(shutdown.clone());
     dp.bind_gtpu("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let gtpu_addr = dp.gtpu_socket.as_ref().unwrap().local_addr().unwrap();
+    // #2742: the address peers send to, not the N4 one, goes into a chosen F-TEID.
+    *dp.local_gtpu_addr.write().unwrap() = Ipv4Addr::new(198, 51, 100, 7);
     let dp = Arc::new(dp);
     let (upf_n6, test_n6) = n6_pair();
     let rt = runtime::start(
@@ -169,6 +169,7 @@ async fn a_upf_runs_in_process_and_forwards_uplink_to_n6_2208() {
         .expect("the F-TEID the UPF chose")
         .1;
     let teid = u32::from_be_bytes(fteid[1..5].try_into().unwrap());
+    assert_eq!(fteid[5..], [198, 51, 100, 7], "the N3 address (#2742)");
 
     // A G-PDU from the gNB carrying an IPv4 packet from the UE.
     let mut ip = vec![

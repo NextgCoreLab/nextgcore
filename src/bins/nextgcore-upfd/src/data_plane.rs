@@ -4056,7 +4056,9 @@ pub struct DataPlane {
     pub stats: DataPlaneStats,
     /// Channel toward the PFCP layer for Session Report triggers
     pub report_tx: RwLock<Option<mpsc::Sender<UpfReportEvent>>>,
-    /// Local GTP-U address (used as GTP-U Peer Address in Error Indications)
+    /// The IPv4 address GTP-U peers send to: the bound one, or the advertised one
+    /// when the socket is bound to 0.0.0.0. It is the GTP-U Peer Address of Error
+    /// Indications and the address of the F-TEIDs this UPF chooses (#2742).
     pub local_gtpu_addr: RwLock<Ipv4Addr>,
     /// Local IPv6 GTP-U address, once the IPv6 socket is bound: the GTP-U Peer
     /// Address of an Error Indication for a G-PDU that arrived over IPv6 (#985).
@@ -12322,9 +12324,15 @@ mod tests {
     /// writes to `.1` can be read back from `.0`.
     fn n6_pipe() -> (std::fs::File, std::fs::File) {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: a two-element array for pipe2 to fill.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        assert_eq!(rc, 0, "pipe2: {}", io::Error::last_os_error());
+        // SAFETY: a two-element array for pipe to fill.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe: {}", io::Error::last_os_error());
+        // Non-blocking by fcntl, not `pipe2`, which is Linux-only.
+        for fd in fds {
+            // SAFETY: a descriptor just created.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            assert_eq!(rc, 0, "F_SETFL: {}", io::Error::last_os_error());
+        }
         // SAFETY: both fds were just created and are owned by nothing else.
         unsafe {
             (

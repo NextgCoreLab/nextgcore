@@ -104,21 +104,15 @@ data:
       # 0 bytes received and a UE ping got 100% loss.
       #
       # POD_IP is a single-homed pod address, so it is correct for both roles.
-      # PFCP stays on 0.0.0.0: that is only a listen socket, and the F-SEID the
-      # UPF sends is derived separately.
       if [ -z "${POD_IP}" ]; then
         echo "[wrapper] FATAL: POD_IP is not set. Inject it with a fieldRef on" >&2
         echo "[wrapper] status.podIP, or the gNB will be told to send uplink to" >&2
         echo "[wrapper] 0.0.0.0 and the user plane will silently loop back." >&2
         exit 1
       fi
-      # --pfcp-addr must ALSO be the pod IP, not 0.0.0.0. The UPF derives its
-      # PFCP Node ID from the pfcp bind address (pfcp_path.rs:520), and that
-      # Node ID -- NOT --gtpu-addr -- is what it writes into the N3 F-TEID's
-      # IPv4 field in the Created PDR (pfcp_path.rs:1028, `self.local_node_id`).
-      # The SMF then relays that F-TEID address to the gNB as the uplink N3
-      # endpoint (nextgcore-smfd/src/main.rs:1376,2359). So a 0.0.0.0 pfcp-addr
-      # made the gNB send uplink to 0.0.0.0 even with --gtpu-addr set correctly.
+      # --pfcp-addr is the pod IP too: the PFCP Node ID and the UP F-SEID carry the
+      # address PFCP is bound to, so 0.0.0.0 would name no UPF. The F-TEIDs carry
+      # the --gtpu-addr one (#2742), so N4 and N3 may be on different networks.
       # Binding the pod IP is fine here: single-homed pod, one routable address.
       echo "[wrapper] advertising N3 (GTP-U) endpoint ${POD_IP}:2152, PFCP node ${POD_IP}"
       exec /usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr "${POD_IP}" --gtpu-addr "${POD_IP}"

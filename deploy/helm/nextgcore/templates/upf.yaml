@@ -92,11 +92,9 @@ data:
         echo "[wrapper] 0.0.0.0 and the user plane will silently loop back." >&2
         exit 1
       fi
-      # --pfcp-addr must ALSO be the pod IP. The UPF derives its PFCP Node ID
-      # from the pfcp bind address, and that Node ID -- NOT --gtpu-addr -- is
-      # what it writes into the N3 F-TEID's IPv4 field in the Created PDR. So a
-      # 0.0.0.0 pfcp-addr made the gNB send uplink to 0.0.0.0 even with
-      # --gtpu-addr set correctly.
+      # --pfcp-addr is the pod IP too: the PFCP Node ID and the UP F-SEID carry the
+      # address PFCP is bound to, so 0.0.0.0 would name no UPF. The F-TEIDs carry
+      # the --gtpu-addr one (#2742), so N4 and N3 may be on different networks.
       echo "[wrapper] advertising N3 (GTP-U) endpoint ${POD_IP}:{{ .Values.upf.service.gtpuPort }}, PFCP node ${POD_IP}"
       exec /usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr "${POD_IP}" --gtpu-addr "${POD_IP}"
     else

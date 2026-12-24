@@ -1077,6 +1077,8 @@ pub struct PfcpServer {
     /// The CP-function hosts an Association Setup is accepted from (security, #968).
     /// Fail closed: empty refuses every Setup.
     allowed_peers: std::sync::RwLock<PeerAllowlist>,
+    /// #2742: the N3 IPv4 address of a chosen local F-TEID ([`Self::set_n3_ipv4`]).
+    n3_ipv4: std::sync::RwLock<Option<Ipv4Addr>>,
     /// The IPv6 N3 GTP-U address, set once the IPv6 GTP-U socket is bound (#985).
     n3_ipv6: std::sync::RwLock<Option<Ipv6Addr>>,
     /// #1851: recent responses, so a retransmitted request is answered with the
@@ -1647,9 +1649,19 @@ impl PfcpServer {
             resolver: std::sync::RwLock::new(|list: &PeerAllowlist| {
                 list.resolve_hosts();
             }),
+            n3_ipv4: std::sync::RwLock::new(None),
             n3_ipv6: std::sync::RwLock::new(None),
             replies: std::sync::Mutex::new(crate::pfcp_dup::ResponseCache::default()),
         })
+    }
+
+    /// The IPv4 address the UPF's GTP-U peers send to (#2742), which a local F-TEID
+    /// carries. `runtime::start` takes it from the data plane. Not the N4 address
+    /// of the Node ID: N3 and N4 may be on different networks.
+    pub fn set_n3_ipv4(&self, addr: Option<Ipv4Addr>) {
+        if let Ok(mut a) = self.n3_ipv4.write() {
+            *a = addr;
+        }
     }
 
     /// The UPF's IPv6 N3 GTP-U address, once its IPv6 GTP-U socket is bound
@@ -1663,30 +1675,32 @@ impl PfcpServer {
     /// The addresses of a local F-TEID the UP function assigns (TS 29.244 §8.2.3,
     /// #985). With CH set, "the UP function shall assign an F-TEID with an IPv4 or an
     /// IPv6 address if the V4 or V6 bit is set respectively", and both may be set.
-    /// The IPv4 address is the Node ID's, as before. An IPv6 address is given only
+    /// Both are addresses of the GTP-U sockets (#2742, §5.5.3: the F-TEID is assigned
+    /// for the interface of the PDR's Source Interface). An IPv6 address is given only
     /// when the UPF has an IPv6 GTP-U socket. No flag at all (this tree's SMF asks
     /// with a zero TEID and no address) means IPv4.
     ///
-    /// `None` when IPv6 alone is asked for and the UPF has no IPv6 N3 address: the
+    /// `None` when the UPF has no address of a family that was asked for: the
     /// request cannot be met, so the caller refuses the rule rather than answering
-    /// with an IPv4 F-TEID the CP function did not ask for (#985 review). With V4 and
-    /// V6 both set, IPv4 alone meets it.
+    /// with an F-TEID the CP function did not ask for (#985 review). With V4 and
+    /// V6 both set, one of them meets it.
     fn local_f_teid_addrs(
         &self,
         req: &crate::n4_build::ParsedFTeid,
     ) -> Option<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
-        let node_v4 = match &self.local_node_id {
-            NodeId::Ipv4(addr) => Some(*addr),
-            _ => None,
-        };
+        let n3_v4 = self.n3_ipv4.read().ok().and_then(|a| *a);
         let n3_v6 = self.n3_ipv6.read().ok().and_then(|a| *a);
         let ipv6 = if req.v6 { n3_v6 } else { None };
-        let ipv4 = if req.v4 || !req.v6 { node_v4 } else { None };
+        let ipv4 = if req.v4 || !req.v6 { n3_v4 } else { None };
         if req.v6 && !req.v4 && ipv6.is_none() {
             log::warn!(
                 "F-TEID with IPv6 only requested, but the UPF has no IPv6 GTP-U socket \
                  (set --gtpu-addr6): the PDR is refused"
             );
+            return None;
+        }
+        if ipv4.is_none() && ipv6.is_none() {
+            log::warn!("F-TEID requested, but the UPF has no GTP-U address: the PDR is refused");
             return None;
         }
         Some((ipv4, ipv6))
@@ -6203,6 +6217,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        server.set_n3_ipv4(Some(Ipv4Addr::LOCALHOST));
         // The test SMF's host and its Node ID address (fail closed, #968).
         server.set_allowed_peers(PeerAllowlist::parse("127.0.0.1, 127.0.0.9").unwrap());
         let server_addr = server.socket.local_addr().unwrap();
@@ -8946,6 +8961,51 @@ mod tests {
         }
     }
 
+    /// #2742 (TS 29.244 §5.5.3): a chosen F-TEID carries the GTP-U address, at an
+    /// establishment and in a modification, while the Node ID and the UP F-SEID keep
+    /// the N4 address. Without a GTP-U address the PDR is refused.
+    #[tokio::test]
+    async fn a_chosen_f_teid_carries_the_n3_address_not_the_n4_one_2742() {
+        let (server, smf, addr, _rx) = spawn_test_server().await;
+        let n3 = Ipv4Addr::new(198, 51, 100, 7);
+        server.set_n3_ipv4(Some(n3));
+        let assoc = build_association_setup_request_payload(Some(1));
+        let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+        assert_eq!(
+            ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::NODE_ID)
+                .unwrap()
+                .value,
+            [0, 127, 0, 0, 1],
+            "the Node ID is the N4 address"
+        );
+        let est = establishment_choosing(&[0x05]);
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &est)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(created_f_teid(&resp, 1).ipv4, Some(n3), "establishment");
+        let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+        let f_seid = ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::F_SEID)
+            .unwrap()
+            .value
+            .clone();
+        assert_eq!(
+            f_seid[9..],
+            [127, 0, 0, 1],
+            "the UP F-SEID is the N4 address"
+        );
+        let upf_seid = u64::from_be_bytes(f_seid[1..9].try_into().unwrap());
+        let resp = modify_creating_pdr(&smf, addr, upf_seid, 3, 0x70, &[0x05]).await;
+        assert_eq!(created_f_teid(&resp, 0x70).ipv4, Some(n3), "modification");
+
+        server.set_n3_ipv4(None);
+        let est = establishment_choosing(&[0x05]);
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 4, &est)).await;
+        assert_eq!(
+            response_cause(&resp),
+            PfcpCause::RuleCreationModificationFailure as u8
+        );
+    }
+
     /// #985: the establishment path assigns the same way: CH+V6 with an IPv6 GTP-U
     /// socket gives an IPv6-only local F-TEID in the Created PDR, and without one the
     /// establishment is refused (#985 review).
@@ -8995,9 +9055,14 @@ mod tests {
 
     /// A Session Establishment Request with one Access PDR whose F-TEID is CH+V6.
     fn establishment_ch_v6() -> Vec<u8> {
+        establishment_choosing(&[0x06])
+    }
+
+    /// A Session Establishment Request with one Access PDR whose F-TEID IE is `f_teid`.
+    fn establishment_choosing(f_teid: &[u8]) -> Vec<u8> {
         let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
         pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
-        pdi.add_tlv(pfcp_ie::F_TEID, &[0x06]); // CH + V6
+        pdi.add_tlv(pfcp_ie::F_TEID, f_teid);
         let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
         pdr.add_pdr_id(1);
         pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
@@ -15435,6 +15500,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        server.set_n3_ipv4(Some(Ipv4Addr::LOCALHOST));
         let smf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let smf_addr = smf.local_addr().unwrap();
         let (upf_seid, smf_seid) = (0x77u64, 0x1077u64);
