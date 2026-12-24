@@ -156,8 +156,8 @@ impl SmRemovals {
 }
 
 /// One attempt's notification, and what its answer settles.
-pub(crate) struct Prepared {
-    pub(crate) body: Value,
+pub struct Prepared {
+    pub body: Value,
     removals: SmRemovals,
     /// The records of refused rules this attempt sends again because they changed.
     retried: BTreeMap<String, FailedRule>,
@@ -183,8 +183,18 @@ pub(crate) fn finish(sess: &mut PcfSess, mut body: Value) -> Prepared {
     }
 }
 
+/// The next notify of what the AF app sessions have on `sess`: the rules it holds now,
+/// and the removals the SMF has not confirmed, in one decision.
+pub fn prepare_af_rules(sess: &mut PcfSess) -> Prepared {
+    let body = crate::npcf_handler::build_af_sm_policy_notification(sess);
+    let mut prepared = finish(sess, body);
+    crate::af_events::ask(sess, &mut prepared.body["smPolicyDecision"]);
+    prepared.changes = sess.af_outcomes.unsent();
+    prepared
+}
+
 /// The SMF took `prepared`.
-pub(crate) fn confirm(sess: &mut PcfSess, prepared: &Prepared) {
+pub fn confirm(sess: &mut PcfSess, prepared: &Prepared) {
     sess.sm_removals.confirm(&prepared.removals);
     sess.af_outcomes.settle(&prepared.changes);
 }
@@ -222,13 +232,7 @@ fn prepare(sess_id: u64, kind: SmNotify) -> Option<Prepared> {
                 finish(stored, body)
             })
         }
-        SmNotify::AfRules => change(sess_id, |stored| {
-            let body = crate::npcf_handler::build_af_sm_policy_notification(stored);
-            let mut prepared = finish(stored, body);
-            crate::af_events::ask(stored, &mut prepared.body["smPolicyDecision"]);
-            prepared.changes = stored.af_outcomes.unsent();
-            prepared
-        }),
+        SmNotify::AfRules => change(sess_id, prepare_af_rules),
         SmNotify::PcscfRestoration => {
             let body = sbi_path::build_pcscf_restoration_notification(&session(sess_id)?);
             Some(Prepared {
