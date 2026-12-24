@@ -13,6 +13,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
+  instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
+  client that only names an instance no longer gets what a producer grants to that instance, and an
+  entry with `allowedOperationsPerNfInstanceOverrides` does not fall back to the NF type's rule:
+  both are refused `unauthorized_client`. `allowedNfTypes` and `allowedOperationsPerNfType` decide
+  as before. With client authentication on, the default, nothing changes.
 - **smfd refuses to start with an instance ID that is not a UUID** (#2331 → PR #2386, #2412). An
   smfd whose `NEXTGCORE_SMF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID` is set to anything but a UUID
   version 4 (TS 29.571 §5.3.2 `NfInstanceId`), such as `smf-1`, now exits at startup, naming the
@@ -335,6 +341,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
+  `demo-d446c-agent-oauth`, demo key `d446c-agent-oauth`). While the demo is on, nwdafd registers
+  TS 29.510 `allowedOperationsPerNfType` without AF on every service that admits AFs, and in mode
+  `granted` lists the instances of `nwdaf.demo_d446c.granted_instances` for
+  `nnwdaf-analyticsinfo`. Both modes need `sbi.oauth2.require`. With the demo off the NF profile is
+  unchanged.
 - **D445E, federated learning among NWDAFs: the Kubernetes overlay** (NextgCoreLab/nextgsim#482,
   part P6). `deploy/eks/overlays/demo-d445e-nwdaf-hfl/` runs the FL server, two FL clients and the
   model's consumer over the demo base, the same on EKS, kind and OpenShift. `k8s/demo-check.sh
