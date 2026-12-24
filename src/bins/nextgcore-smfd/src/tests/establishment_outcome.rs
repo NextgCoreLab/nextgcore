@@ -25,6 +25,8 @@ struct State {
     answers: Answers,
     /// Whether a session replaces the one with its CP F-SEID.
     replaces: bool,
+    /// How many Created PDRs its answer has.
+    created: u8,
     kept: Vec<Vec<u8>>,
     seen: Vec<u8>,
 }
@@ -35,13 +37,15 @@ struct Upf {
     smf: std::net::SocketAddr,
     state: Arc<Mutex<State>>,
     tasks: [tokio::task::JoinHandle<()>; 2],
-    _n4: crate::context::TestLockGuard,
+    _n4: Option<crate::context::TestLockGuard>,
 }
 
 impl Drop for Upf {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
-        pfcp_path::clear_global_upf_for_test();
+        if self._n4.is_some() {
+            pfcp_path::clear_global_upf_for_test();
+        }
     }
 }
 
@@ -74,9 +78,11 @@ impl State {
         answer.extend([0, 57, 0, 13, 2]);
         answer.extend(self.next.to_be_bytes());
         answer.extend([127, 0, 0, 1]);
-        // Created PDR 1 with F-TEID 0x1001.
-        answer.extend([0, 8, 0, 19, 0, 56, 0, 2, 0, 1, 0, 21, 0, 9, 1]);
-        answer.extend([0, 0, 0x10, 1, 127, 0, 0, 1]);
+        // Created PDR n with F-TEID 0x1000 + n.
+        for n in 1..=self.created {
+            answer.extend([0, 8, 0, 19, 0, 56, 0, 2, 0, n, 0, 21, 0, 9, 1]);
+            answer.extend([0, 0, 0x10, n, 127, 0, 0, 1]);
+        }
         (t::SESSION_ESTABLISHMENT_RESPONSE, answer)
     }
 }
@@ -86,6 +92,12 @@ impl Upf {
     async fn start(t1: Duration) -> Self {
         let n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
+        let upf = Self::another(t1, Some(n4)).await;
+        pfcp_path::set_global_pool(vec![upf.client.clone()]);
+        upf
+    }
+
+    async fn another(t1: Duration, n4: Option<crate::context::TestLockGuard>) -> Self {
         let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
         let socket = Arc::new(bind().await.unwrap());
         let smf = Arc::new(bind().await.unwrap());
@@ -94,6 +106,7 @@ impl Upf {
             next: 0x3169,
             answers: Answers::Now,
             replaces: true,
+            created: 1,
             kept: Vec::new(),
             seen: Vec::new(),
         }));
@@ -130,7 +143,6 @@ impl Upf {
             PfcpClient::new(smf.clone(), socket.local_addr().unwrap(), [127, 0, 0, 1])
                 .with_establishment_timer_for_test(t1, 1),
         );
-        pfcp_path::set_global_pool(vec![client.clone()]);
         client.set_assoc_state_for_test(true, None, None).await;
         let address = smf.local_addr().unwrap();
         let listener = spawn_pfcp_listener(smf, vec![client.clone()]);
@@ -383,4 +395,80 @@ async fn a_session_nobody_stored_is_deleted_3169() {
     release(ip);
     n4_release::sessions_lost(&upf.client, "a test");
     assert_eq!((gauges(), held()), ((0, 0), 0));
+}
+
+/// #3229: an I-UPF whose answer is late, lost or not usable has no session of the UE
+/// afterwards. The PDU session goes on through the PSA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_i_upf_keeps_no_session_the_smf_does_not_use_3229() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let psa = Upf::start(PATIENCE).await;
+    let iupf = Upf::another(Duration::from_millis(20), None).await;
+    crate::iupf::set(Some((iupf.client.clone(), Vec::new())));
+    iupf.state.lock().unwrap().created = 2;
+    let qos = SessionQos {
+        qfi: 9,
+        ambr_ul_bps: 1,
+        ambr_dl_bps: 1,
+        xr_flow: None,
+    };
+    let establish = |seid| pfcp_session_establish(seid, [10, 45, 32, 29], "internet", 1, &qos);
+    let gone = || async {
+        until("the I-UPF has nothing left", || {
+            gauges() == (0, 0) && iupf.sessions() == 0
+        })
+        .await;
+    };
+
+    // Late.
+    iupf.set(Answers::Later, true);
+    establish(0x3229_0001).await.unwrap().record.established();
+    assert_eq!((iupf.sessions(), gauges(), held()), (1, (1, 1), 0));
+    iupf.associated_again().await;
+    iupf.send_kept(&iupf.socket).await;
+    gone().await;
+
+    // Lost, also over a restart of the SMF.
+    for (seid, restart) in [(0x3229_0002, false), (0x3229_0003, true)] {
+        iupf.set(Answers::Later, true);
+        establish(seid).await.unwrap().record.established();
+        assert_eq!(
+            (iupf.sessions(), gauges()),
+            (1, (1, 1)),
+            "restart={restart}"
+        );
+        if restart {
+            let records = n4_release::snapshot();
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            n4_release::retain_for_test(&Default::default(), &ctx.ipv4_pool);
+            n4_release::restore(records, &ctx.ipv4_pool, |_| false);
+        }
+        n4_release::drop_unconfigured();
+        assert_eq!(gauges(), (1, 1), "the I-UPF is configured");
+        iupf.set(Answers::Now, true);
+        iupf.associated_again().await;
+        n4_release::spawn_retry(&iupf.client);
+        gone().await;
+    }
+
+    // Accepted without the F-TEID of its N9 side.
+    iupf.state.lock().unwrap().created = 1;
+    let made = establish(0x3229_0004).await.unwrap();
+    assert_eq!(made.upf_teid, 0x1001);
+    made.record.established();
+    gone().await;
+    assert_eq!(psa.sessions(), 4, "the PDU sessions are at the PSA");
+
+    // Inserted: it stays, and goes with a PDU session that nobody stored.
+    iupf.state.lock().unwrap().created = 2;
+    let made = establish(0x3229_0005).await.unwrap();
+    n4_release::retry(&iupf.client).await;
+    assert_eq!((iupf.sessions(), gauges()), (1, (0, 0)));
+    assert!(crate::iupf::leg_of(0x3229_0005).is_some());
+    drop(made);
+    gone().await;
+    until("the PSA's session is deleted", || psa.sessions() == 4).await;
 }

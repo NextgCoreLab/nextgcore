@@ -3786,7 +3786,8 @@ async fn pfcp_session_establish_with(
     // Send through the transaction engine: T1 retransmission up to N1
     // attempts, exhaustion = error (TS 29.244 7.2.1). SEID=0 for a new
     // session (TS 29.244 7.2.2.4.2).
-    let record = n4_release::Establishment::begin(&client, smf_n4_seid, ue_ip.into(), &payload);
+    let record =
+        n4_release::Establishment::begin(&client, smf_n4_seid, Some(ue_ip.into()), &payload);
     let (resp_type, resp_body) = record
         .send(&payload)
         .await

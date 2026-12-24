@@ -24,9 +24,13 @@
 //! session gets it. It is freed without the UPF's word in two cases: the UPF is no longer
 //! configured, or it has had no association for the time `HOLD_ENV` sets.
 //!
+//! **An I-UPF's session** ([`crate::iupf`]) is recorded here while it is established. It has
+//! no address, and its PDU session goes on through the PSA. Its deletions have a queue of
+//! their own.
+//!
 //! The records are durable with the SMF state (`pendingN4Deletions`), like the sessions.
-//! They need no size limit of their own: each has an address of the pool, or is one of the
-//! sessions a UPF had.
+//! They need no size limit of their own: each has an address of the pool, belongs to a PDU
+//! session that had one, or is one of the sessions a UPF had.
 //!
 //! [`Ipv4Pool::hold`]: crate::session_extensions::Ipv4Pool::hold
 
@@ -223,8 +227,14 @@ pub struct Establishment {
 }
 
 impl Establishment {
-    pub fn begin(client: &Arc<PfcpClient>, smf_seid: u64, address: Ipv4Addr, body: &[u8]) -> Self {
-        let address = hold(Some(address));
+    /// `address`: the UE's, which waits with the session; an I-UPF's session has none.
+    pub fn begin(
+        client: &Arc<PfcpClient>,
+        smf_seid: u64,
+        address: Option<Ipv4Addr>,
+        body: &[u8],
+    ) -> Self {
+        let address = hold(address);
         let hex = body.iter().map(|b| format!("{b:02x}")).collect();
         let mut entry = Entry::new(Pending {
             smf_seid,
@@ -278,15 +288,19 @@ impl Drop for Establishment {
             return;
         };
         log::warn!(
-            "UPF {} {} a session for SEID {:#x} that no SM context has: it is deleted, and its \
-             address is not given out until then",
+            "UPF {} {} a session for SEID {:#x} that no SM context has: it is deleted{}",
             left.upf,
             if left.upf_seids.is_empty() {
                 "may have"
             } else {
                 "has"
             },
-            self.smf_seid
+            self.smf_seid,
+            if left.address.is_some() {
+                ", and its address is not given out until then"
+            } else {
+                ""
+            }
         );
         persist();
         if !left.upf_seids.is_empty() {
@@ -670,7 +684,7 @@ pub fn spawn_retry(client: &PfcpClient) {
     if !lock().values().any(|e| e.pending.upf == key && e.is_due()) {
         return;
     }
-    let client = pfcp_path::global_pool()
+    let client = pfcp_path::n4_clients()
         .into_iter()
         .find(|c| c.recovery_time_stamp_key() == key);
     if let (Some(client), Ok(rt)) = (client, tokio::runtime::Handle::try_current()) {
@@ -681,7 +695,7 @@ pub fn spawn_retry(client: &PfcpClient) {
 /// Drop the deletions of UPFs that are not configured any more: nothing can be sent to
 /// them, and no session is served by them. Call it once the UPF pool is known.
 pub fn drop_unconfigured() {
-    let known: std::collections::HashSet<String> = pfcp_path::global_pool()
+    let known: std::collections::HashSet<String> = pfcp_path::n4_clients()
         .iter()
         .map(|c| c.recovery_time_stamp_key())
         .collect();
@@ -764,7 +778,7 @@ pub fn spawn_retrier() -> tokio::task::JoinHandle<()> {
                 free_overdue(limit);
             }
             // One task per UPF: a silent one costs its own time only.
-            for client in pfcp_path::global_pool() {
+            for client in pfcp_path::n4_clients() {
                 spawn_retry(&client);
             }
         }
