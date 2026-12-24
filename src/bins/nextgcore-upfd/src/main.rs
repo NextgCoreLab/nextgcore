@@ -159,6 +159,12 @@ struct Args {
     #[arg(long, default_value = "false")]
     gtpu_path_qos_monitoring: bool,
 
+    /// Seconds after the start in which a G-PDU on an unknown TEID is dropped without a
+    /// GTP-U Error Indication (TS 23.527 §4.3.2, #2746), so that an SMF can restore its
+    /// PFCP sessions before the 5G-AN releases theirs. 0 sends them from the start.
+    #[arg(long, default_value = "60")]
+    error_indication_holdoff_secs: u64,
+
     /// Interval between GTP-U path QoS probes, in milliseconds (with
     /// `--gtpu-path-qos-monitoring`).
     #[arg(long, default_value = "1000")]
@@ -548,6 +554,8 @@ async fn main() -> Result<()> {
     // Initialize data plane (optional based on --no-dataplane flag)
     let mut data_plane = DataPlane::new(shutdown.clone());
     let data_plane_enabled = !args.no_dataplane;
+    data_plane.error_indication_holdoff =
+        std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     // #1455: both refuse to start on a bad value rather than run with less than asked.
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())

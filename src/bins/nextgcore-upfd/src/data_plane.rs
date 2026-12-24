@@ -4186,6 +4186,11 @@ pub struct DataPlane {
     /// Whether [`Self::transport_delay`] holds any PDR: read on every uplink
     /// G-PDU, so the forwarding path takes no lock while none does.
     transport_delay_active: AtomicBool,
+    /// #2746: when this UPF started.
+    started: std::time::Instant,
+    /// #2746: how long after the start a G-PDU on an unknown TEID gets no Error
+    /// Indication (TS 23.527 §4.3.2, §4.3.4). Zero: none is held back.
+    pub error_indication_holdoff: std::time::Duration,
 }
 
 /// Data plane statistics
@@ -4606,6 +4611,8 @@ impl DataPlane {
                 crate::transport_delay::TransportDelayMonitor::default(),
             ),
             transport_delay_active: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            error_indication_holdoff: std::time::Duration::ZERO,
         }
     }
 
@@ -5116,7 +5123,11 @@ impl DataPlane {
         let session = match session {
             Some(s) => s,
             None => {
-                if header.teid != 0 {
+                // #2746: after a restart the SMF needs time to restore its PFCP sessions,
+                // and an Error Indication makes the 5G-AN release the PDU session at
+                // once (TS 23.527 §5.3.3.1), so none is sent for a while (§4.3.2).
+                let held_back = self.started.elapsed() < self.error_indication_holdoff;
+                if header.teid != 0 && !held_back {
                     log::warn!(
                         "G-PDU for unknown TEID 0x{:x} from {from} — sending Error Indication",
                         header.teid
@@ -5139,8 +5150,9 @@ impl DataPlane {
                     }
                 } else {
                     log::trace!(
-                        "G-PDU with TEID=0 from {from} — dropped without Error Indication \
-                         (TS 29.281 §7.3.1)"
+                        "G-PDU with TEID 0x{:x} from {from} dropped without Error Indication \
+                         (TS 29.281 §7.3.1, TS 23.527 §4.3.2)",
+                        header.teid
                     );
                 }
                 self.stats.record_drop(DropReason::UnknownTeid, || {
@@ -12658,6 +12670,27 @@ mod tests {
             "the session's own TEID reaches N6"
         );
         assert_eq!(rig.dp.stats.ul_packets.load(Ordering::Relaxed), 1);
+    }
+
+    /// #2746 (TS 23.527 §4.3.2): for a configurable period after the start a G-PDU on
+    /// an unknown TEID is dropped and counted without an Error Indication; after it one
+    /// is sent.
+    ///
+    /// REVERT-VERIFIED: without the period the first G-PDU gets an Error Indication.
+    #[tokio::test]
+    async fn no_error_indication_is_sent_right_after_a_start_2746() {
+        let mut rig = drop_rig().await;
+        rig.dp.error_indication_holdoff = std::time::Duration::from_secs(3600);
+        let inner = make_ipv4_udp_packet(rig.ue_ip.octets(), [8, 8, 8, 8], 1234, 53);
+        let gpdu = encapsulate_dl_gpdu(&inner, 0x0002_2746, None);
+        rig.ul(&gpdu).await;
+        assert!(!rig.gnb_received(200).await, "within the period");
+        rig.assert_only(DropReason::UnknownTeid, 1);
+
+        rig.dp.error_indication_holdoff = rig.dp.started.elapsed();
+        rig.ul(&gpdu).await;
+        assert!(rig.gnb_received(1000).await, "after the period");
+        rig.assert_only(DropReason::UnknownTeid, 2);
     }
 
     /// #2234: a G-PDU with TEID 0 carrying a UE's source address is discarded
