@@ -6666,6 +6666,23 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         }
         Err(e) => Err(e),
     };
+    // #2877: held, and reported as enforced only in part.
+    let partly = pcc_sdf::partly_enforced(&sdf_rules, &[]);
+    establish_rule_reports.extend(pcc_sdf::not_enforced_reports(&partly, &[]));
+    // #3155: what the PCF asked to be told of, once the UPF has it.
+    let allocated_rules = if pcc_sdf::enabled() && !decision.is_config_default {
+        let failed: Vec<String> = decision
+            .pcc_decisions
+            .pcc_rules
+            .keys()
+            .filter(|id| !held_pcc_decisions.pcc_rules.contains_key(*id))
+            .chain(partly.iter().map(|n| &n.rule_id))
+            .cloned()
+            .collect();
+        held_pcc_decisions.take_allocated(&failed)
+    } else {
+        Vec::new()
+    };
 
     let (upf_teid, upf_addr) = match est_result {
         Ok(result) => {
@@ -7010,11 +7027,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // establishment succeeded, or a rule is not enforced (R2 m6), report the
     // un-installed rules to the PCF (TS 29.512 §4.2.4.15), off the request path (R2
     // m5), and apply its answer (R2 MAJOR 2).
-    if !establish_rule_reports.is_empty() && !decision.is_config_default {
-        spawn_pcc_rule_failure_report(
+    if !decision.is_config_default {
+        spawn_pcc_rule_report(
             &sm_context_ref,
             &decision.sm_policy_id,
             establish_rule_reports,
+            allocated_rules,
         );
     }
 
@@ -9028,10 +9046,13 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 }
             }
             drop(_applying);
-            if !pcc_sdf.rule_reports.is_empty() {
-                if let Some(pol_id) = enforced.as_ref().and_then(|b| b.sm_policy_id.as_deref()) {
-                    spawn_pcc_rule_failure_report(sm_context_ref, pol_id, pcc_sdf.rule_reports);
-                }
+            if let Some(pol_id) = enforced.as_ref().and_then(|b| b.sm_policy_id.as_deref()) {
+                spawn_pcc_rule_report(
+                    sm_context_ref,
+                    pol_id,
+                    pcc_sdf.rule_reports,
+                    pcc_sdf.allocated,
+                );
             }
 
             // N1: PDU Session Modification Command (PTI echoed, authorized AMBR); N2:
@@ -14483,6 +14504,16 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // #1385: the UE and the NG-RAN learn the change too (TS 23.502 §4.3.3.2 step 3b).
     signal_policy_change(sm_context_ref, &binding);
 
+    // #3155: the failures go in this answer, the allocated rules in an Update.
+    if let Some(pol_id) = binding.sm_policy_id.as_deref() {
+        spawn_pcc_rule_report(
+            sm_context_ref,
+            pol_id,
+            Vec::new(),
+            std::mem::take(&mut pcc_sdf.allocated),
+        );
+    }
+
     if !pcc_sdf.rule_reports.is_empty() {
         return SbiResponse::with_status(200)
             .with_json_body(&partial_success_reports(pcc_sdf.rule_reports))
@@ -14510,6 +14541,8 @@ fn partial_success_reports(rule_reports: Vec<serde_json::Value>) -> serde_json::
 /// UPF did not take.
 #[derive(Default)]
 struct PccSdfOutcome {
+    /// The session's PCC rules are enforced: the knob is on and its default flow known.
+    enforcing: bool,
     installed: Option<Vec<pcc_sdf::SdfRule>>,
     rule_reports: Vec<serde_json::Value>,
     failed_rule_ids: Vec<String>,
@@ -14519,6 +14552,10 @@ struct PccSdfOutcome {
     /// R2 m6: the rules this SMF does not enforce, as decided or as they were
     /// (reported INACTIVE), which it no longer holds.
     inactive_rule_ids: Vec<String>,
+    /// #2877: the rules enforced only in part, held and not reported as allocated.
+    partly_rule_ids: Vec<String>,
+    /// #3155: the rules to report as allocated ([`Self::held_decisions`] finds them).
+    allocated: Vec<String>,
     /// R2 m7: the binding's `pcc_sdf_unconfirmed` from now on, when it changes: none
     /// once the UPF accepted a modification (which removed them), more after one
     /// timed out.
@@ -14535,7 +14572,7 @@ impl PccSdfOutcome {
     /// enforce: a modification it does not enforce is not held (the rule as it was
     /// is), and a rule reported INACTIVE is not held at all.
     fn held_decisions(
-        &self,
+        &mut self,
         merged: &policy::PccDecisions,
         binding: &context::PolicyBinding,
     ) -> policy::PccDecisions {
@@ -14548,47 +14585,95 @@ impl PccSdfOutcome {
             .collect();
         held.keep_rules_as_before(&binding.pcc_decisions, &as_before);
         held.keep_rules_as_before(&policy::PccDecisions::default(), &self.inactive_rule_ids);
+        if self.enforcing {
+            let mut failed = as_before;
+            failed.extend_from_slice(&self.inactive_rule_ids);
+            failed.extend_from_slice(&self.partly_rule_ids);
+            self.allocated = held.take_allocated(&failed);
+        }
         held
     }
 }
 
-/// Report the PCC rules the UPF did not take to the PCF in an
-/// Npcf_SMPolicyControl_Update (`ruleReports`, TS 29.512 §4.2.4.15), and apply the
-/// PCF's answer, the updated policies (§4.2.4.2), which may retain, re-install,
-/// modify or remove the rule (§4.2.4.15), as an UpdateNotify is applied
+/// Report PCC rules to the PCF in one Npcf_SMPolicyControl_Update: the `failures`
+/// (`ruleReports`, TS 29.512 §4.2.4.15) and the rules `allocated` (§4.2.4.14); nothing
+/// when there are neither. The PCF's answer, the updated policies (§4.2.4.2), which may
+/// retain, re-install, modify or remove a rule, is applied as an UpdateNotify is
 /// ([`apply_pcf_update_answer`]; #2315 review R2 MAJOR 2).
 ///
-/// Spawned (R2 m5): the caller is answering the AMF, which is not to wait on the
-/// PCF's connect and request timeouts. The caller holds no policy lock.
-fn spawn_pcc_rule_failure_report(
+/// Spawned (R2 m5): the caller is answering the AMF or the PCF, which is not to wait on
+/// the PCF's connect and request timeouts. The caller holds no policy lock.
+///
+/// Sent again while the PCF cannot be reached or is overloaded, at most
+/// [`RULE_REPORT_ATTEMPTS`] times, and as long as the session has that SM policy.
+fn spawn_pcc_rule_report(
     sm_context_ref: &str,
     sm_policy_id: &str,
-    reports: Vec<serde_json::Value>,
+    failures: Vec<serde_json::Value>,
+    allocated: Vec<String>,
 ) {
+    if failures.is_empty() && allocated.is_empty() {
+        return;
+    }
     let (r, sm_policy_id) = (sm_context_ref.to_string(), sm_policy_id.to_string());
     tokio::spawn(async move {
-        let Some(pcf) = policy::resolve_pcf_endpoint().await else {
+        let mut wait = RULE_REPORT_WAIT;
+        for attempt in 1..=RULE_REPORT_ATTEMPTS {
+            let sent = match policy::resolve_pcf_endpoint().await {
+                Some(pcf) => {
+                    policy::sm_policy_update_rule_reports(
+                        &pcf,
+                        &sm_policy_id,
+                        &failures,
+                        &allocated,
+                    )
+                    .await
+                }
+                None => Err(policy::PolicyError::Transport("no PCF found".into())),
+            };
+            let e = match sent {
+                Ok(answer) => {
+                    log::info!(
+                        "ref={r}: PCC rules reported to the PCF (smPolicyId={sm_policy_id}): \
+                         {} failure report(s), allocated {allocated:?}",
+                        failures.len()
+                    );
+                    return apply_pcf_update_answer(&r, answer, "PCC rule report").await;
+                }
+                Err(e) => e,
+            };
+            let again = attempt < RULE_REPORT_ATTEMPTS
+                && match &e {
+                    policy::PolicyError::Rejected { status, .. } => {
+                        *status == 429 || *status >= 500
+                    }
+                    _ => true,
+                };
             log::warn!(
-                "ref={r}: PCF unresolved, PCC rule failure report not sent \
-                 (smPolicyId={sm_policy_id})"
+                "ref={r}: PCC rule report to the PCF failed (smPolicyId={sm_policy_id}, attempt \
+                 {attempt}): {e}{}",
+                if again { "; sent again" } else { "" }
             );
-            return;
-        };
-        match policy::sm_policy_update_rule_reports(&pcf, &sm_policy_id, reports).await {
-            Ok(answer) => {
-                log::info!(
-                    "ref={r}: PCC rule failures reported to the PCF (smPolicyId={sm_policy_id}, \
-                     TS 29.512 §4.2.4.15)"
-                );
-                apply_pcf_update_answer(&r, answer, "PCC rule failure report").await;
+            if !again {
+                return;
             }
-            Err(e) => log::warn!(
-                "ref={r}: PCC rule failure report to the PCF failed (smPolicyId={sm_policy_id}): \
-                 {e}"
-            ),
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+            let current = lookup_policy_binding(&r).and_then(|b| b.sm_policy_id);
+            if current.as_deref() != Some(sm_policy_id.as_str()) {
+                return;
+            }
         }
     });
 }
+
+/// How often a PCC rule report is sent, and the wait after the first, doubled each time.
+const RULE_REPORT_ATTEMPTS: u32 = 5;
+const RULE_REPORT_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(20)
+} else {
+    std::time::Duration::from_secs(1)
+};
 
 /// #2315, the second slice: the PCC rules of `dec`, a PCF decision merged onto what
 /// `binding` enforces, put to the UPF of `upf_seid` against those it enforces
@@ -14619,6 +14704,7 @@ async fn apply_pcc_sdf(
         .not_enforced_ids()
         .into_iter()
         .filter(|id| binding.pcc_decisions.pcc_rules.contains_key(id))
+        .filter(|id| !pcc_sdf::not_to_be_kept(id, &dec.pcc_decisions, &binding.pcc_sdf))
         .collect();
     let plan = if held_before.is_empty() {
         pcc_sdf::Plan {
@@ -14637,11 +14723,25 @@ async fn apply_pcc_sdf(
         .filter(|n| !plan.not_enforced.iter().any(|i| i.rule_id == n.rule_id))
         .cloned()
         .collect();
+    let partly = pcc_sdf::partly_enforced(&plan.rules, &binding.pcc_sdf);
     let not_enforced = PccSdfOutcome {
+        enforcing: true,
         rule_reports: pcc_sdf::not_enforced_reports(&plan.not_enforced, &retained),
         retained_rule_ids: retained.iter().map(|n| n.rule_id.clone()).collect(),
         inactive_rule_ids: plan.not_enforced_ids(),
+        partly_rule_ids: plan
+            .rules
+            .iter()
+            .filter(|r| r.partly.is_some())
+            .map(|r| r.rule_id.clone())
+            .collect(),
         ..Default::default()
+    };
+    let with_partly = |mut outcome: PccSdfOutcome| {
+        outcome
+            .rule_reports
+            .extend(pcc_sdf::not_enforced_reports(&partly, &[]));
+        outcome
     };
     let update = pcc_sdf::update(&binding.pcc_sdf, &binding.pcc_sdf_unconfirmed, plan.rules);
     let Some(flow) = binding.pcc_sdf_flow else {
@@ -14666,7 +14766,10 @@ async fn apply_pcc_sdf(
         );
     }
     if update.is_empty() {
-        return not_enforced;
+        return with_partly(PccSdfOutcome {
+            installed: Some(update.rules),
+            ..not_enforced
+        });
     }
     let params = update.modification(binding.ue_ip, flow, SESSION_URR_ID);
     // #2508: each line names the UPF's SEID as upfd does, so a check ties this
@@ -14681,11 +14784,11 @@ async fn apply_pcc_sdf(
             for line in &after {
                 log::info!("{line}");
             }
-            PccSdfOutcome {
+            with_partly(PccSdfOutcome {
                 installed: Some(update.rules),
                 unconfirmed: Some(pcc_sdf::Unconfirmed::default()),
                 ..not_enforced
-            }
+            })
         }
         Err(e) => {
             let (reason, _) = pcc_sdf::classify_pfcp_failure(&e);
@@ -15044,10 +15147,13 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         ctx.persist();
     }
     drop(_applying);
-    if !pcc_sdf.rule_reports.is_empty() {
-        if let Some(ref pol_id) = binding.sm_policy_id {
-            spawn_pcc_rule_failure_report(sm_context_ref, pol_id, pcc_sdf.rule_reports);
-        }
+    if let Some(ref pol_id) = binding.sm_policy_id {
+        spawn_pcc_rule_report(
+            sm_context_ref,
+            pol_id,
+            pcc_sdf.rule_reports,
+            pcc_sdf.allocated,
+        );
     }
 
     // #1385: as the PCF-notify path, through the same function.
@@ -15220,6 +15326,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 mod tests {
     mod establishment_outcome;
     mod event_targets;
+    mod pcc_rules;
     mod session_release;
     mod subscription;
 
@@ -37668,6 +37775,8 @@ mod tests {
                 qer_id: 0x200,
                 mbr_ul_bps: 1_000_000,
                 mbr_dl_bps: 10_000_000,
+                dl_closed: false,
+                partly: None,
             }]
         );
         cancel_gsm_timer_for_test(&reference);
@@ -37877,6 +37986,8 @@ mod tests {
                 qer_id: qer,
                 mbr_ul_bps: 1_000_000,
                 mbr_dl_bps: mbr_dl,
+                dl_closed: false,
+                partly: None,
             };
         assert_eq!(
             held(&reference),
@@ -38262,8 +38373,9 @@ mod tests {
         reference: Option<String>,
         /// Its policy binding's `pcc_sdf` and whether it holds the AF rule.
         held: Option<(usize, bool)>,
-        /// The AF rule's id.
+        /// The AF rule's id, and that of pcfd's default rule.
         af_id: String,
+        default_id: String,
         /// The `ruleReports` of each Npcf_SMPolicyControl_Update the PCF received.
         reports: Vec<serde_json::Value>,
         /// How much `smf_pcc_sdf_rule_failures_total{establish,rejected}` grew.
@@ -38360,7 +38472,18 @@ mod tests {
         pfcp_path::set_global_pool(vec![client.clone()]);
         client.set_assoc_state_for_test(true, None, None).await;
 
-        let (decision, af_id) = pcfd_create_answer_2315(af_arp);
+        // #3155: the PCF asks to be told of each rule's allocation.
+        let (mut decision, af_id) = pcfd_create_answer_2315(af_arp);
+        let rules: Vec<String> = decision["pccRules"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let default_id = rules.iter().find(|id| **id != af_id).unwrap().clone();
+        decision["policyCtrlReqTriggers"] = serde_json::json!(["SUCC_RES_ALLO"]);
+        decision["lastReqRuleData"] =
+            serde_json::json!([{ "refPccRuleIds": rules, "reqData": ["SUCC_RES_ALLO"] }]);
         let reports = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let sink = reports.clone();
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -38457,6 +38580,7 @@ mod tests {
             reference: reference.clone(),
             held,
             af_id,
+            default_id,
             reports: reports.lock().unwrap().clone(),
             counted: pcc_sdf::RULE_FAILURES.get(&["establish", "rejected"]) - before,
         };
@@ -38506,6 +38630,10 @@ mod tests {
                     "pccRuleIds": [seen.af_id],
                     "ruleStatus": "INACTIVE",
                     "failureCode": code,
+                }, {
+                    // #3155: the default flow enforces it.
+                    "pccRuleIds": [seen.default_id],
+                    "ruleStatus": "ACTIVE",
                 }])],
                 "cause {cause}"
             );
@@ -38534,6 +38662,9 @@ mod tests {
                 "pccRuleIds": [seen.af_id],
                 "ruleStatus": "INACTIVE",
                 "failureCode": "NO_QOS_FLOW_BOUND",
+            }, {
+                "pccRuleIds": [seen.default_id],
+                "ruleStatus": "ACTIVE",
             }])]
         );
         // pcfd reads it as sent (TS 29.512 `ruleReports`).
@@ -38542,7 +38673,10 @@ mod tests {
             read.iter()
                 .map(|r| (r.pcc_rule_ids.clone(), r.rule_status.as_str()))
                 .collect::<Vec<_>>(),
-            vec![(vec![seen.af_id.clone()], "INACTIVE")]
+            vec![
+                (vec![seen.af_id.clone()], "INACTIVE"),
+                (vec![seen.default_id.clone()], "ACTIVE")
+            ]
         );
     }
 
@@ -39123,7 +39257,7 @@ mod tests {
     /// nor changes it.
     ///
     /// REVERT-VERIFIED: with the answer dropped again (no `apply_pcf_update_answer`
-    /// in `spawn_pcc_rule_failure_report`), "the PCF's removal applied" fails.
+    /// in `spawn_pcc_rule_report`), "the PCF's removal applied" fails.
     #[tokio::test]
     async fn the_pcf_s_answer_to_a_rule_failure_report_is_applied_2315() {
         use n4_build::pfcp_ie;
@@ -39303,6 +39437,8 @@ mod tests {
             qer_id: 0x200,
             mbr_ul_bps: 1_000_000,
             mbr_dl_bps: 10_000_000,
+            dl_closed: false,
+            partly: None,
         }];
         let rejected = |what: &str, c: u8| {
             format!(

@@ -141,6 +141,12 @@ pub struct PccDecisions {
     pub traff_cont_decs: serde_json::Map<String, serde_json::Value>,
     /// `chgDecs`, by charging decision id (a rule's `refChgData`).
     pub chg_decs: serde_json::Map<String, serde_json::Value>,
+    /// `policyCtrlReqTriggers`: the triggers in force. A decision that carries the
+    /// attribute replaces them (an array, bullet 3).
+    pub policy_ctrl_req_triggers: Vec<String>,
+    /// `lastReqRuleData`: the rule data the PCF asked for last (§4.1.6), less what
+    /// was answered or can no longer be ([`Self::take_allocated`]).
+    pub last_req_rule_data: Vec<serde_json::Value>,
 }
 
 impl PccDecisions {
@@ -172,6 +178,66 @@ impl PccDecisions {
                 _ => {}
             }
         }
+        match json.get("policyCtrlReqTriggers") {
+            Some(serde_json::Value::Null) => self.policy_ctrl_req_triggers.clear(),
+            Some(serde_json::Value::Array(t)) => {
+                self.policy_ctrl_req_triggers = t
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            }
+            _ => {}
+        }
+        match json.get("lastReqRuleData") {
+            Some(serde_json::Value::Null) => self.last_req_rule_data.clear(),
+            Some(serde_json::Value::Array(r)) => self.last_req_rule_data = r.clone(),
+            _ => {}
+        }
+    }
+
+    /// #3155, TS 29.512 §4.2.4.14: the rules held for which the PCF asked to be told
+    /// that their resources are allocated, to report now. Each is reported once: its
+    /// request is taken out, as is that of a rule in `failed`, which is reported as
+    /// failed instead. A request for a rule not held yet stays.
+    pub fn take_allocated(&mut self, failed: &[String]) -> Vec<String> {
+        const TRIGGER: &str = "SUCC_RES_ALLO";
+        let set = self.policy_ctrl_req_triggers.iter().any(|t| t == TRIGGER);
+        let mut allocated = std::collections::BTreeSet::new();
+        let mut kept = Vec::new();
+        for request in std::mem::take(&mut self.last_req_rule_data) {
+            let strings = |member: &str| -> Vec<String> {
+                let list = request.get(member).and_then(|v| v.as_array());
+                list.into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            };
+            let (rules, mut data) = (strings("refPccRuleIds"), strings("reqData"));
+            if !set || !data.iter().any(|d| d == TRIGGER) {
+                kept.push(request);
+                continue;
+            }
+            data.retain(|d| d != TRIGGER);
+            if !data.is_empty() {
+                kept.push(serde_json::json!({ "refPccRuleIds": rules, "reqData": data }));
+            }
+            let mut waiting = Vec::new();
+            for id in rules {
+                if failed.contains(&id) {
+                    continue;
+                }
+                if self.pcc_rules.contains_key(&id) {
+                    allocated.insert(id);
+                } else {
+                    waiting.push(id);
+                }
+            }
+            if !waiting.is_empty() {
+                kept.push(serde_json::json!({ "refPccRuleIds": waiting, "reqData": [TRIGGER] }));
+            }
+        }
+        self.last_req_rule_data = kept;
+        allocated.into_iter().collect()
     }
 
     /// #2315 review R2 m3: the rules `ids`, whose new decision the UPF did not take,
@@ -340,7 +406,6 @@ pub struct PolicyDecision {
     pub pcc_rules: Vec<PccRule>,
     /// #2313: the PCF's PCC-rule decisions in force for the session, merged.
     pub pcc_decisions: PccDecisions,
-    pub triggers: Vec<String>,
     /// True when this decision is the documented config-default fallback
     /// (no PCF configured), not an authorized PCF decision.
     pub is_config_default: bool,
@@ -597,7 +662,6 @@ impl PolicyDecision {
             def_arp: None,
             pcc_rules: Vec::new(),
             pcc_decisions: PccDecisions::default(),
-            triggers: Vec::new(),
             is_config_default: true,
             // No PCF means no TSC authorisation. There is deliberately no local
             // default here: TSC configuration comes from a TSN AF via the PCF, and
@@ -1719,17 +1783,23 @@ pub async fn sm_policy_update_qos_mon_reports(
     post_sm_policy_update(pcf, sm_policy_id, &body).await
 }
 
-/// Npcf_SMPolicyControl_Update reporting PCC rule enforcement failures (#2315,
-/// TS 29.512 §4.2.3.16 / §4.2.4.2): `ruleReports` carrying `pccRuleIds`,
-/// `ruleStatus` (`INACTIVE` or `ACTIVE`), and `failureCode` (`NF_MAL` / `RES_LIM`).
+/// Npcf_SMPolicyControl_Update reporting PCC rules in `ruleReports`: `failures`
+/// (#2315, TS 29.512 §4.2.3.16 / §4.2.4.2), and the `allocated` rules, ACTIVE with
+/// SUCC_RES_ALLO in `repPolicyCtrlReqTriggers` (#3155, §4.2.4.14).
 pub async fn sm_policy_update_rule_reports(
     pcf: &PcfEndpoint,
     sm_policy_id: &str,
-    reports: Vec<serde_json::Value>,
+    failures: &[serde_json::Value],
+    allocated: &[String],
 ) -> Result<serde_json::Value, PolicyError> {
-    let body = serde_json::json!({
-        "ruleReports": reports,
-    });
+    let mut body = serde_json::json!({ "ruleReports": failures });
+    if !allocated.is_empty() {
+        body["repPolicyCtrlReqTriggers"] = serde_json::json!(["SUCC_RES_ALLO"]);
+        body["ruleReports"]
+            .as_array_mut()
+            .expect("an array")
+            .push(serde_json::json!({ "pccRuleIds": allocated, "ruleStatus": "ACTIVE" }));
+    }
     post_sm_policy_update(pcf, sm_policy_id, &body).await
 }
 
@@ -1920,13 +1990,6 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
             .filter(|r| !dec.pcc_decisions.pcc_rules.contains_key(&r.id)),
     );
     dec.pcc_rules = rules;
-
-    if let Some(triggers) = json.get("policyCtrlReqTriggers").and_then(|v| v.as_array()) {
-        dec.triggers = triggers
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-    }
 }
 
 /// Parse a TS 29.571 BitRate string ("100 Mbps", "1 Gbps", "500 Kbps").
@@ -3219,7 +3282,7 @@ mod tests {
         assert_eq!(r.gbr_dl_bps, Some(2_000_000));
         assert!(!r.flow_enabled); // traffContDec DISABLED applied
         assert!(r.has_charging); // chgDec reference resolved
-        assert_eq!(dec.triggers, vec!["SE_AMBR_CH"]);
+        assert_eq!(dec.pcc_decisions.policy_ctrl_req_triggers, ["SE_AMBR_CH"]);
     }
 
     #[test]
