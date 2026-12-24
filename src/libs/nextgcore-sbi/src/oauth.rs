@@ -2060,7 +2060,9 @@ pub fn outbound_oauth2_client(
 /// fetch the next one waits 1 s, then 2 s, 4 s and so on.
 ///
 /// When a token carries a `kid` that is not in the document (NRF key rotation or
-/// restart), [`JwksCache::authorize`] fetches again before rejecting.
+/// restart), [`JwksCache::authorize`] fetches again before rejecting, but not more
+/// often than every [`JwksCache::UNKNOWN_KID_INTERVAL`] (#2915): the `kid` is read
+/// before the signature is checked, so anybody can send one.
 ///
 /// The fetch speaks cleartext HTTP/2 (h2c prior knowledge) for `http://` JWKS
 /// URIs; enable TLS for `https://` URIs with [`JwksCache::with_tls`] /
@@ -2077,6 +2079,8 @@ pub struct JwksCache {
     ttl: Duration,
     /// How old a document may get while the NRF cannot be reached.
     max_age: Duration,
+    /// The least time between two fetches for an unknown `kid`.
+    unknown_kid_interval: Duration,
     /// TLS connector for `https://` JWKS URIs; `None` keeps the cleartext
     /// `http://` path unchanged.
     tls: Option<TlsConnector>,
@@ -2097,6 +2101,8 @@ struct JwksState {
     failures: u32,
     /// No fetch before this instant (set by a failure).
     retry_at: Option<Instant>,
+    /// When a fetch was last started for an unknown `kid`.
+    unknown_kid_at: Option<Instant>,
 }
 
 /// The result of a fetch, `None` while it is running.
@@ -2140,6 +2146,8 @@ impl JwksCache {
     /// Environment variable with that maximum age in seconds; less than
     /// [`JwksCache::DEFAULT_TTL`] means the document is never used past its TTL.
     pub const MAX_AGE_ENV: &'static str = "NEXTGCORE_SBI_KEY_MAX_AGE_SECS";
+    /// The least time between two fetches for an unknown `kid` (#2915).
+    pub const UNKNOWN_KID_INTERVAL: Duration = Duration::from_secs(10);
     /// Bespoke (Open5GS-style) JWKS endpoint path — the **default** used by
     /// [`JwksCache::for_nrf`], kept until the nrfd consumer is migrated
     /// (sbi-06).
@@ -2170,6 +2178,7 @@ impl JwksCache {
             state: Arc::default(),
             ttl: Self::DEFAULT_TTL,
             max_age: crate::conn_limits::env_secs(Self::MAX_AGE_ENV, Self::DEFAULT_MAX_AGE),
+            unknown_kid_interval: Self::UNKNOWN_KID_INTERVAL,
             tls: None,
             nrf_uri: None,
         }
@@ -2380,6 +2389,39 @@ impl JwksCache {
         Self::wait(fetch).await
     }
 
+    /// The document to try after `seen` did not hold a token's `kid`: a newer one
+    /// if there is one, or one fetched now if the last such fetch is long enough
+    /// ago; else `seen` again.
+    async fn after_unknown_kid(&self, seen: serde_json::Value) -> SbiResult<serde_json::Value> {
+        let fetch = {
+            let mut state = self.state();
+            let state = &mut *state;
+            if let Some((doc, _)) = state.cached.as_ref().filter(|(doc, _)| *doc != seen) {
+                return Ok(doc.clone());
+            }
+            let now = Instant::now();
+            if state.running.is_none() {
+                if state.retry_at.is_some_and(|at| now < at) {
+                    // The key may be a new one: this NF cannot tell.
+                    return Err(SbiError::ServiceUnavailable(
+                        "the token names a key this NF does not hold, and the last fetch from \
+                         the NRF failed"
+                            .to_string(),
+                    ));
+                }
+                if state
+                    .unknown_kid_at
+                    .is_some_and(|at| now.duration_since(at) < self.unknown_kid_interval)
+                {
+                    return Ok(seen);
+                }
+                state.unknown_kid_at = Some(now);
+            }
+            self.join_fetch(state)
+        };
+        Self::wait(fetch).await
+    }
+
     /// Seed the cache without fetching (static provisioning / tests).
     pub async fn seed(&self, jwks: serde_json::Value) {
         self.state().cached = Some((jwks, Instant::now()));
@@ -2387,11 +2429,11 @@ impl JwksCache {
 
     /// Verify an `Authorization` header against the cached JWKS.
     ///
-    /// On a `kid` miss the document is re-fetched once and verification
-    /// retried, so a rotated NRF key does not lock out fresh tokens for a
-    /// full TTL. Fetch failures surface as non-`AuthorizationFailed` errors
-    /// so callers can distinguish "bad token" (401) from "keys unavailable"
-    /// (503).
+    /// On a `kid` miss the document is re-fetched and verification retried (at
+    /// most once per [`JwksCache::UNKNOWN_KID_INTERVAL`]), so a rotated NRF key
+    /// does not lock out fresh tokens for a full TTL. Fetch failures surface as
+    /// non-`AuthorizationFailed` errors so callers can distinguish "bad token"
+    /// (401) from "keys unavailable" (503).
     pub async fn authorize(&self, auth_header: Option<&str>) -> SbiResult<AccessTokenClaims> {
         self.authorize_aud(auth_header, None).await
     }
@@ -2407,7 +2449,7 @@ impl JwksCache {
         let jwks = self.get().await?;
         match authorize_bearer_aud(auth_header, &jwks, expected_audience) {
             Err(SbiError::AuthorizationFailed(msg)) if msg == KID_MISMATCH_MSG => {
-                let fresh = self.refresh().await?;
+                let fresh = self.after_unknown_kid(jwks).await?;
                 authorize_bearer_aud(auth_header, &fresh, expected_audience)
             }
             other => other,

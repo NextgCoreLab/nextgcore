@@ -367,6 +367,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **An NRF outage no longer makes every NF refuse valid tokens after 5 minutes** (#2914). The keys an
   NF holds stay in use for up to an hour while the NRF cannot be reached. Requests share one fetch
   of the keys, it starts before the keys run out, and after a failure the next one waits.
+- **Tokens with unknown key names no longer cost one NRF request each** (#2915). An NF asks the NRF
+  for its keys again at most every 10 s because of such a token. Until then it is refused with 401,
+  or with 503 while the NRF cannot be reached.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,

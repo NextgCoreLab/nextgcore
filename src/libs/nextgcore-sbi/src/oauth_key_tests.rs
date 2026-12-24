@@ -1,4 +1,5 @@
-//! [`JwksCache`] while the NRF is away or slow (#2914).
+//! [`JwksCache`] while the NRF is away, slow or asked for keys it does not have
+//! (#2914, #2915).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -202,4 +203,48 @@ fn the_wait_after_a_failed_fetch_doubles_to_a_limit() {
     };
     assert_eq!(waits(true), [1, 2, 4, 8, 16, 30, 30, 30]);
     assert_eq!(waits(false), [1, 2, 4, 5, 5, 5, 5, 5]);
+}
+
+/// Tokens that name keys nobody has do not make this NF ask the NRF once each.
+#[tokio::test]
+async fn unknown_key_names_do_not_each_ask_the_nrf() {
+    let nrf = KeyNrf::start(Some(jwks_for(&key(7), "k1"))).await;
+    let mut cache = JwksCache::new(&nrf.uri);
+    let known = bearer(7, "k1");
+    cache.authorize(Some(&known)).await.expect("known");
+    for i in 0..20 {
+        let refused = cache
+            .authorize(Some(&bearer(9, &format!("made-up-{i}"))))
+            .await;
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(refused, SbiError::AuthorizationFailed(_)),
+            "{refused}"
+        );
+    }
+    assert_eq!(nrf.asked(), 2, "one fetch for all of them");
+
+    // A new key is found as soon as the interval is over.
+    nrf.set(Some(jwks_for(&key(9), "k2")));
+    cache.unknown_kid_interval = Duration::ZERO;
+    cache.authorize(Some(&bearer(9, "k2"))).await.expect("k2");
+    assert_eq!(nrf.asked(), 3);
+}
+
+/// While the NRF cannot be asked, a token with an unknown key name may be good:
+/// it is not called invalid, and the NRF is not asked for each one.
+#[tokio::test]
+async fn an_unknown_key_name_during_an_outage_is_not_an_invalid_token() {
+    let nrf = KeyNrf::start(None).await;
+    let cache = JwksCache::new(&nrf.uri);
+    cache.seed(jwks_for(&key(7), "k1")).await;
+    for _ in 0..5 {
+        let refused = cache.authorize(Some(&bearer(9, "k2"))).await.unwrap_err();
+        assert!(
+            matches!(refused, SbiError::ServiceUnavailable(_)),
+            "{refused}"
+        );
+    }
+    assert_eq!(nrf.asked(), 1);
+    cache.authorize(Some(&bearer(7, "k1"))).await.expect("k1");
 }
