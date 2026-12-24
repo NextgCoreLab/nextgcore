@@ -163,9 +163,179 @@ pub fn generate_av(
     }
 }
 
+/// The largest lead of the stored SEQ over the USIM's that the USIM still accepts
+/// (the limit on the jump of SEQ, TS 33.102 Annex C). A stored value further ahead
+/// is refused by the USIM each time, so a resynchronisation has to go back to its value.
+const MAX_SEQ_LEAD: u64 = 1 << 28;
+
+/// SQN_MS and the expected MAC-S of an AUTS, computed with f5* and f1* of the
+/// subscriber's own algorithm (#2652; TS 33.501 §6.1.3.3.2, TS 35.206, TS 35.231).
+///
+/// `inputs.rand` is the RAND the UE was challenged with. `inputs.sqn` and `inputs.amf`
+/// are not used: f1* runs over the USIM's SQN and an all-zero AMF.
+pub fn auts_sqn(
+    algorithm: AvAlgorithm,
+    inputs: &AvInputs<'_>,
+    conc_sqn_ms: &[u8; 6],
+) -> Result<([u8; 6], [u8; 8]), AvError> {
+    match algorithm {
+        AvAlgorithm::Milenage => {
+            nextgcore_crypt::kdf::nextgcore_auc_sqn(inputs.opc, inputs.k, inputs.rand, conc_sqn_ms)
+                .map_err(|e| {
+                    AvError::Algorithm(format!("Milenage resynchronisation failed: {e:?}"))
+                })
+        }
+        AvAlgorithm::Tuak => {
+            let topc = inputs.topc.ok_or(AvError::MissingOperatorField {
+                field: "encTopcKey",
+            })?;
+            let failed = |e| AvError::Algorithm(format!("TUAK resynchronisation failed: {e}"));
+            let ak = nextgcore_crypt::tuak::tuak_f5star(topc, inputs.k, inputs.rand, 1)
+                .map_err(failed)?;
+            let mut sqn_ms = *conc_sqn_ms;
+            for (s, a) in sqn_ms.iter_mut().zip(ak) {
+                *s ^= a;
+            }
+            // An AUTS carries a 64-bit MAC-S whatever the algorithm.
+            let mac = nextgcore_crypt::tuak::tuak_f1star(
+                topc,
+                inputs.k,
+                inputs.rand,
+                &sqn_ms,
+                &[0, 0],
+                8,
+                1,
+            )
+            .map_err(failed)?;
+            let mut mac_s = [0u8; 8];
+            mac_s.copy_from_slice(&mac);
+            Ok((sqn_ms, mac_s))
+        }
+    }
+}
+
+/// The SQN to generate the next vector from after a verified AUTS (#2781).
+///
+/// A stored SEQ that is ahead of the USIM's is kept: the USIM accepts it, and an old
+/// AUTS sent again must not take the stored SQN back to values already used. Otherwise,
+/// or when the stored SEQ is so far ahead that the USIM would refuse it, generation
+/// goes on with the SEQ after SEQ_MS and the same IND: a USIM may compare SEQ alone,
+/// so a larger IND is not enough.
+pub fn sqn_after_resync(stored: [u8; 6], sqn_ms: [u8; 6]) -> [u8; 6] {
+    let value = |sqn: [u8; 6]| sqn.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
+    // SQN = SEQ || IND, IND the 5 low bits (`app::advance_sqn_ind`).
+    let (seq, seq_ms) = (value(stored) >> 5, value(sqn_ms) >> 5);
+    if seq > seq_ms && seq - seq_ms <= MAX_SEQ_LEAD {
+        return stored;
+    }
+    crate::app::advance_sqn_ind(sqn_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arr<const N: usize>(hex: &str) -> [u8; N] {
+        crate::nudm_handler::hex_to_bytes(hex)
+            .try_into()
+            .expect("length")
+    }
+
+    /// #2652: a TUAK AUTS is opened with f5* and f1* of TUAK. The key, TOPc, RAND and
+    /// AK* are TS 35.232 test set 1 (f5* = e7af6b3d0e38), so the concealed SQN here is
+    /// built from the standard's value and not from the function under test.
+    #[test]
+    fn a_tuak_auts_is_opened_with_tuak_2652() {
+        let k: [u8; 16] = [0xab; 16];
+        let rand: [u8; 16] = [0x42; 16];
+        let topc: [u8; 32] =
+            arr("bd04d9530e87513c5d837ac2ad954623a8e2330c115305a73eb45d1f40cccbff");
+        let ak_star: [u8; 6] = arr("e7af6b3d0e38");
+        let sqn_ms: [u8; 6] = arr("000000001234");
+        let mut conc = sqn_ms;
+        for (c, a) in conc.iter_mut().zip(ak_star) {
+            *c ^= a;
+        }
+        let inputs = AvInputs {
+            k: &k,
+            opc: &[0x55; 16],
+            topc: Some(&topc),
+            amf: &[0x80, 0],
+            sqn: &[0; 6],
+            rand: &rand,
+        };
+        let (sqn, mac_s) = auts_sqn(AvAlgorithm::Tuak, &inputs, &conc).expect("tuak");
+        assert_eq!(sqn, sqn_ms);
+        let mac =
+            nextgcore_crypt::tuak::tuak_f1star(&topc, &k, &rand, &sqn_ms, &[0, 0], 8, 1).unwrap();
+        assert_eq!(mac_s.to_vec(), mac);
+
+        // MILENAGE keeps its own functions.
+        assert_eq!(
+            auts_sqn(AvAlgorithm::Milenage, &inputs, &conc).expect("milenage"),
+            nextgcore_crypt::kdf::nextgcore_auc_sqn(&[0x55; 16], &k, &rand, &conc).unwrap()
+        );
+
+        let no_topc = AvInputs {
+            topc: None,
+            ..inputs
+        };
+        assert_eq!(
+            auts_sqn(AvAlgorithm::Tuak, &no_topc, &conc),
+            Err(AvError::MissingOperatorField {
+                field: "encTopcKey"
+            })
+        );
+    }
+
+    /// #2781: the next vector has a SEQ the USIM accepts, and the stored SQN is never
+    /// taken back by an AUTS it is already ahead of.
+    #[test]
+    fn an_auts_does_not_take_the_stored_sqn_back_2781() {
+        let seq = |sqn: [u8; 6]| sqn.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)) >> 5;
+        for (stored, sqn_ms, next, why) in [
+            (
+                "000000000021",
+                "000000001003",
+                "000000001023",
+                "the USIM is ahead",
+            ),
+            (
+                "000000001021",
+                "000000000040",
+                "000000001021",
+                "an AUTS sent again",
+            ),
+            (
+                "000000001001",
+                "000000001000",
+                "000000001020",
+                "the same SEQ, larger IND",
+            ),
+            (
+                "000000001000",
+                "000000001000",
+                "000000001020",
+                "the same SQN",
+            ),
+            (
+                "000200000000",
+                "000000000000",
+                "000200000000",
+                "a lead of 2^28",
+            ),
+            (
+                "000200000020",
+                "000000000000",
+                "000000000020",
+                "a lead the USIM refuses",
+            ),
+        ] {
+            let got = sqn_after_resync(arr(stored), arr(sqn_ms));
+            assert_eq!(got, arr(next), "{why}");
+            assert!(seq(got) > seq(arr(sqn_ms)), "{why}");
+        }
+    }
 
     /// The one behaviour that must not change: no `algorithmId` means MILENAGE, which is
     /// what every subscriber provisioned before #115 has.
