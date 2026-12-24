@@ -20,7 +20,8 @@ use anyhow::Result;
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use nextgcore_sctp::{
-    NextgcoreSctpInfo, SctpServer, SctpServerConfig, ServerEvent, NEXTGCORE_NGAP_SCTP_PORT,
+    FailureDetection, NextgcoreSctpInfo, SctpServer, SctpServerConfig, ServerEvent,
+    NEXTGCORE_NGAP_SCTP_PORT,
 };
 
 use crate::context::{AmfGnb, AmfUe, Guti5gs, PlmnId, SNssai, UeSecurityCapability};
@@ -2704,6 +2705,18 @@ impl NgapServer {
         backend: SctpBackend,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
+        Self::with_failure_detection(bind_addr, backend, FailureDetection::default(), event_tx)
+            .await
+    }
+
+    /// [`Self::new`] with `amf.ngap.sctp` (#2673): when a gNB that stopped answering is
+    /// given up.
+    pub async fn with_failure_detection(
+        bind_addr: SocketAddr,
+        backend: SctpBackend,
+        failure_detection: FailureDetection,
+        event_tx: mpsc::Sender<AmfEvent>,
+    ) -> Result<Self> {
         // Configure SCTP server
         let config = SctpServerConfig {
             max_inbound_streams: 2,
@@ -2713,7 +2726,7 @@ impl NgapServer {
             // NGAP PPID 60 (TS 38.412) — the default, named explicitly here so
             // the contrast with the S1AP server's PPID 18 is visible.
             ppid: nextgcore_sctp::NGAP_PPID,
-            failure_detection: Default::default(),
+            failure_detection,
         };
 
         let mut transport = NgapTransport::bind(backend, bind_addr, config).await?;
@@ -26270,9 +26283,12 @@ impl NgapServerHandle {
     pub async fn new(
         bind_addr: SocketAddr,
         backend: SctpBackend,
+        failure_detection: FailureDetection,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        let server = NgapServer::new(bind_addr, backend, event_tx).await?;
+        let server =
+            NgapServer::with_failure_detection(bind_addr, backend, failure_detection, event_tx)
+                .await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(server)),
         })
@@ -26305,6 +26321,7 @@ static NGAP_SERVER: once_cell::sync::OnceCell<NgapServerHandle> = once_cell::syn
 pub async fn amf_ngap_open(
     bind_addr: Option<SocketAddr>,
     backend: SctpBackend,
+    failure_detection: FailureDetection,
     event_tx: mpsc::Sender<AmfEvent>,
 ) -> Result<()> {
     let addr = bind_addr.unwrap_or_else(|| {
@@ -26313,7 +26330,7 @@ pub async fn amf_ngap_open(
             .expect("value expected")
     });
 
-    let handle = NgapServerHandle::new(addr, backend, event_tx).await?;
+    let handle = NgapServerHandle::new(addr, backend, failure_detection, event_tx).await?;
     // #686: the stored UE contexts are restored before the first poll accepts an NG
     // association, so a returning UE finds its context.
     {
@@ -26786,7 +26803,13 @@ mod tests {
     async fn test_ngap_server_creation() {
         let (tx, _rx) = mpsc::channel(100);
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let handle = NgapServerHandle::new(addr, SctpBackend::Userspace, tx).await;
+        let handle = NgapServerHandle::new(
+            addr,
+            SctpBackend::Userspace,
+            FailureDetection::default(),
+            tx,
+        )
+        .await;
 
         assert!(handle.is_ok());
         let handle = handle.unwrap();
